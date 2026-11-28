@@ -259,7 +259,7 @@ from rag_app.agentic import REWRITE_MAX_TOKENS
 from rag_app.assistant.fast_path import CHITCHAT_REPLY_MAX_TOKENS
 from rag_app.assistant.memory import MEMORY_SUMMARY_MAX_TOKENS
 from rag_app.assistant.replies import ABSTENTION_REPLY_MAX_TOKENS, OFFTOPIC_REPLY_MAX_TOKENS
-from rag_app.assistant.router import ROUTER_MAX_TOKENS
+from rag_app.assistant.router import ROUTER_MAX_TOKENS, RouterOutput, build_router_messages
 from rag_app.config import Settings, get_settings
 from rag_app.eval.dataset import DEFAULT_GOLDEN_SET_V2, Dialogue, load_dialogues
 from rag_app.eval.judge import JUDGE_MAX_TOKENS
@@ -270,8 +270,22 @@ from rag_app.llm import (
     AzureOpenAIChat,
     AzureReasoningBudgetExhausted,
     Message,
+    _strict_json_schema,
     parse_azure_chat_response,
 )
+
+# Part 2j: the SAME response_format shape `llm.AzureOpenAIChat.chat_json` sends for a
+# `RouterOutput` reply -- used by both `measure_token_budget`'s router entry and
+# `measure_router_only` so this phase's measurement exercises the REAL schema-constrained
+# call production makes, never a schema-free one (the root cause this part fixes).
+ROUTER_RESPONSE_FORMAT: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "RouterOutput",
+        "schema": _strict_json_schema(RouterOutput),
+        "strict": True,
+    },
+}
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -1162,14 +1176,26 @@ def representative_prompts(
     dialogues: list[Dialogue], n: int = 3
 ) -> list[tuple[str, list[Message]]]:
     """Up to ``n`` ``(call_type, messages)`` pairs built from real golden-set v2 text: for each
-    of up to ``n`` answerable "security" turns, a router-shaped prompt (the raw message), an
+    of up to ``n`` answerable "security" turns, a router-shaped prompt (the REAL
+    ``assistant.router.build_router_messages`` shape, part 2j fix -- see below), an
     answer-shaped prompt (system + the question, no retrieved chunks) and a groundedness-shaped
     prompt (question + ground truth as the "claim" to check).
 
+    **Part 2j fix (root cause of the "583-713 visible router tokens" DA-14.7-migration-live-
+    2g-2/run-6 flagged):** the router entry used to send a BARE ``{"role": "user", "content":
+    turn.message}`` -- no system prompt, no instruction to classify at all. A reasoning model
+    given that shape has no reason to think it is anything other than an open-ended question,
+    so it answered the underlying security question in PROSE -- never representative of the
+    real ``assistant.router.route`` call, which always sends ``_ROUTER_SYSTEM`` (the
+    classification instructions) as its own message. Caller (:func:`measure_token_budget`)
+    additionally sends :data:`ROUTER_RESPONSE_FORMAT` for this call type, matching
+    ``chat_json``'s own ``response_format`` -- this function only fixes the MESSAGES half of
+    the gap; the schema-constraint half is the caller's.
+
     Self-reported scope limit: these are representative SHAPES, not the exact prompts
-    ``generation.py`` builds (which need real retrieved chunks from a live DB) -- good enough to
-    see the reasoning/visible token RATIO on this app's own text, not a substitute for phase
-    (c)'s full-pipeline eval."""
+    ``generation.py``/``assistant.router`` build in production (which need real retrieved
+    chunks/conversation memory from a live DB) -- good enough to see the reasoning/visible
+    token RATIO on this app's own text, not a substitute for phase (c)'s full-pipeline eval."""
     turns = [
         turn
         for dialogue in dialogues
@@ -1178,7 +1204,7 @@ def representative_prompts(
     ][:n]
     prompts: list[tuple[str, list[Message]]] = []
     for turn in turns:
-        prompts.append(("router", [{"role": "user", "content": turn.message}]))
+        prompts.append(("router", build_router_messages(turn.message)))
         prompts.append(
             (
                 "answer",
@@ -1214,15 +1240,32 @@ def _raw_reasoning_chat_call(
     messages: list[Message],
     max_tokens: int,
     post: Callable[..., httpx.Response] | None = None,
+    response_format: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Direct HTTP call (bypassing ``AzureOpenAIChat.chat``, which discards ``usage``) so phase
     (b) can read ``usage.completion_tokens_details.reasoning_tokens``. Always sends the
     reasoning-model shape (``max_completion_tokens``, no ``temperature``) -- this phase only ever
     measures the candidate reasoning deployment. ``post`` resolves to ``httpx.post`` INSIDE the
     call (see :func:`probe_api_versions`'s docstring for why -- same monkeypatch-friendliness
-    reason)."""
+    reason).
+
+    ``response_format`` (part 2j, added -- was always ``None`` before, for EVERY call type):
+    when given, forwarded verbatim in the request body, same shape ``llm.AzureOpenAIChat.
+    chat_json`` sends (``{"type": "json_schema", "json_schema": {...}}``). This is the ROOT
+    CAUSE fix for the inflated "583-713 visible router tokens" DA-14.7-migration-live-2g-2/
+    run-6 flagged: the "router"-shaped prompt (:func:`representative_prompts`) is the ONE call
+    type whose real production call (``assistant.router.route``) always goes through
+    ``chat_json``'s schema-constrained path, never plain ``chat`` -- measuring it without the
+    schema (as every prior part did) asked gpt-5-mini an open-ended security question with no
+    instruction to classify at all, so it answered in prose instead."""
     caller = post or httpx.post
-    body = {"messages": messages, "stream": False, "max_completion_tokens": max_tokens}
+    body: dict[str, Any] = {
+        "messages": messages,
+        "stream": False,
+        "max_completion_tokens": max_tokens,
+    }
+    if response_format is not None:
+        body["response_format"] = response_format
     response = caller(
         _azure_url(endpoint, deployment, api_version),
         headers=_azure_headers(api_key),
@@ -1308,8 +1351,17 @@ def measure_token_budget(
     for call_type, messages in representative_prompts(dialogues):
         base = base_tokens_by_call_type.get(call_type, effective_settings.max_tokens)
         bound = effective_settings.effective_bound(base, call_type)
+        # Part 2j: "router" is the ONE call type here whose real production call
+        # (`assistant.router.route`) always goes through `chat_json`'s schema-constrained
+        # path -- send the SAME `response_format` so this measurement is not asking an
+        # open-ended question (the root cause of the inflated run-6 figures).
+        response_format = ROUTER_RESPONSE_FORMAT if call_type == "router" else None
 
-        def _call_raw(messages: list[Message] = messages, bound: int = bound) -> dict[str, Any]:
+        def _call_raw(
+            messages: list[Message] = messages,
+            bound: int = bound,
+            response_format: dict[str, Any] | None = response_format,
+        ) -> dict[str, Any]:
             return _raw_reasoning_chat_call(
                 endpoint=effective_settings.azure_openai_endpoint,
                 api_key=effective_settings.azure_openai_api_key,
@@ -1318,6 +1370,7 @@ def measure_token_budget(
                 messages=messages,
                 max_tokens=bound,
                 post=guarded_post,
+                response_format=response_format,
             )
 
         try:
@@ -1372,6 +1425,136 @@ def measure_token_budget(
         "provisional_max_tokens": effective_bounds_used["answer"],
         "provisional_groundedness_max_tokens": effective_bounds_used["groundedness"],
         "recommended_max_tokens": recommended,
+    }
+
+
+def router_only_prompts(dialogues: list[Dialogue]) -> list[tuple[str, list[Message]]]:
+    """Part 2j (``--router-only``): the REAL ``assistant.router.build_router_messages`` shape
+    for EVERY turn of ``dialogues`` (the 30-dialogue Azure subset, see :func:`azure_subset`),
+    labelled ``"<dialogue.id>:<turn index>"``.
+
+    Self-reported scope limit, SAME class as :func:`representative_prompts`'s own: each
+    turn's ``summary``/``last_turn`` here is a crude, LOCAL approximation (the previous turn's
+    raw message text, never the real ``assistant.memory.summarize_turn`` output a live
+    conversation would carry) -- good enough to see the router's real schema-constrained
+    token usage ACROSS the whole subset's text, not a substitute for phase (c)'s full-pipeline
+    eval (which does carry the real memory)."""
+    prompts: list[tuple[str, list[Message]]] = []
+    for dialogue in dialogues:
+        last_turn: str | None = None
+        for index, turn in enumerate(dialogue.turns):
+            prompts.append(
+                (
+                    f"{dialogue.id}:{index}",
+                    build_router_messages(turn.message, last_turn=last_turn),
+                )
+            )
+            last_turn = turn.message
+    return prompts
+
+
+def measure_router_only(
+    settings: Settings,
+    cost_guard: CostGuard,
+    dialogues: list[Dialogue],
+    subset: list[Dialogue],
+    *,
+    post: Callable[..., httpx.Response] | None = None,
+) -> dict[str, Any]:
+    """``--router-only`` (part 2j): measure ONLY the router call type for
+    :data:`CANDIDATE_DEPLOYMENT`, using the REAL production router prompt + schema shape (see
+    :data:`ROUTER_RESPONSE_FORMAT`/:func:`build_router_messages`) -- never
+    :func:`representative_prompts`' pre-2j bare-message shape.
+
+    Covers (a) ``dialogues``' up-to-3 ``representative_prompts`` router-shaped entries
+    (``group="golden"``) and (b) EVERY turn of ``subset`` (the 30-dialogue Azure subset,
+    ``group="subset"``, :func:`router_only_prompts`) -- in that order, stopping as soon as
+    ``cost_guard`` would refuse the next reservation (:class:`CostCapExceeded` caught here,
+    NOT re-raised: a deliberate, expected budget stop for a tool whose whole point is a cheap,
+    capped measurement, never a run failure like :func:`run_side_by_side`'s own per-dialogue
+    cost-guard stop)."""
+    effective_settings = _settings_for_production(
+        settings,
+        deployment=CANDIDATE_DEPLOYMENT,
+        api_version=settings.azure_openai_reasoning_api_version,
+        reasoning=True,
+    )
+    guarded_post = make_guarded_post(
+        cost_guard,
+        "router-only",
+        azure_endpoint=effective_settings.azure_openai_endpoint,
+        post=post,
+    )
+    bound = effective_settings.effective_bound(ROUTER_MAX_TOKENS, "router")
+    groups: list[tuple[str, list[tuple[str, list[Message]]]]] = [
+        (
+            "golden",
+            [
+                (label, msgs)
+                for label, msgs in representative_prompts(dialogues)
+                if label == "router"
+            ],
+        ),
+        ("subset", router_only_prompts(subset)),
+    ]
+    measurements: list[dict[str, Any]] = []
+    stopped_early = False
+    for group, prompts in groups:
+        if stopped_early:
+            break
+        for label, messages in prompts:
+            try:
+                data = _raw_reasoning_chat_call(
+                    endpoint=effective_settings.azure_openai_endpoint,
+                    api_key=effective_settings.azure_openai_api_key,
+                    deployment=CANDIDATE_DEPLOYMENT,
+                    api_version=effective_settings.azure_openai_reasoning_api_version,
+                    messages=messages,
+                    max_tokens=bound,
+                    post=guarded_post,
+                    response_format=ROUTER_RESPONSE_FORMAT,
+                )
+            except CostCapExceeded:
+                stopped_early = True
+                break
+            except (httpx.HTTPStatusError, httpx.HTTPError, ValueError) as exc:
+                info = _diagnostic_info(exc)
+                measurements.append(
+                    {
+                        "group": group,
+                        "label": label,
+                        "bound": bound,
+                        "completion_tokens": None,
+                        "reasoning_tokens": None,
+                        "visible_tokens": None,
+                        "error_type": info["exception_class"],
+                        "status_code": info["status_code"],
+                        "error_code": info["error_code"],
+                    }
+                )
+                continue
+            usage = data.get("usage", {})
+            completion_tokens = int(usage.get("completion_tokens", 0))
+            reasoning_tokens = int(
+                usage.get("completion_tokens_details", {}).get("reasoning_tokens", 0)
+            )
+            visible_tokens = max(completion_tokens - reasoning_tokens, 0)
+            measurements.append(
+                {
+                    "group": group,
+                    "label": label,
+                    "bound": bound,
+                    "completion_tokens": completion_tokens,
+                    "reasoning_tokens": reasoning_tokens,
+                    "visible_tokens": visible_tokens,
+                }
+            )
+    return {
+        "bound": bound,
+        "measurements": measurements,
+        "stopped_early": stopped_early,
+        "n_golden": sum(1 for m in measurements if m["group"] == "golden"),
+        "n_subset": sum(1 for m in measurements if m["group"] == "subset"),
     }
 
 
@@ -1776,6 +1959,29 @@ def summarize(report: dict[str, Any]) -> str:
         flipped = side_by_side.get("flipped")
         if flipped is not None:
             lines.append(f"  flipped questions (baseline vs candidate): {len(flipped)}")
+    router_only = report.get("router_only")
+    if router_only:
+        lines.append(
+            f"router-only: bound={router_only.get('bound')} "
+            f"stopped_early={router_only.get('stopped_early')} "
+            f"n_golden={router_only.get('n_golden')} n_subset={router_only.get('n_subset')}"
+        )
+        for group in ("golden", "subset"):
+            entries = [m for m in router_only.get("measurements", []) if m.get("group") == group]
+            completions = [
+                m["completion_tokens"] for m in entries if m.get("completion_tokens") is not None
+            ]
+            if not completions:
+                continue
+            reasonings = [
+                m["reasoning_tokens"] for m in entries if m.get("reasoning_tokens") is not None
+            ]
+            visibles = [m["visible_tokens"] for m in entries if m.get("visible_tokens") is not None]
+            lines.append(
+                f"  {group}: n={len(entries)} completion={min(completions)}-{max(completions)} "
+                f"reasoning={min(reasonings)}-{max(reasonings)} "
+                f"visible={min(visibles)}-{max(visibles)}"
+            )
     for blocked_key in ("smoke_blocked", "token_budget_blocked", "side_by_side_blocked"):
         if report.get(blocked_key):
             lines.append(f"COST GUARD STOPPED {blocked_key}: {report[blocked_key]}")
@@ -1974,6 +2180,18 @@ def main(argv: list[str] | None = None) -> int:
             "(part 2h, load_baseline_results())."
         ),
     )
+    parser.add_argument(
+        "--router-only",
+        action="store_true",
+        help=(
+            "run ONLY the router call type for gpt-5-mini, on representative_prompts' "
+            "golden-set router entries and every turn of the 30-dialogue Azure subset -- "
+            "reports visible/reasoning/completion tokens vs bound and EUR, stops as soon as "
+            "--max-eur would be exceeded (part 2j). No DB/Ollama preflight needed (the "
+            "router call needs neither). Expected cost: well under the default --max-eur "
+            "-- pass a small explicit --max-eur (e.g. 0.02) to keep this cheap."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -2053,6 +2271,24 @@ def _run(args: argparse.Namespace) -> int:
     # cost guard even exist, exactly like resolve_prices_path()'s own fail-closed discipline.
     dialogues = load_dialogues()
     subset = azure_subset(dialogues)
+
+    if args.router_only:
+        # Part 2j: router needs neither the DB nor Ollama (it is one Azure call per prompt,
+        # no retrieval, no conversation memory) -- skip phase (a)/(b)/(c) and the DB/Ollama
+        # preflight below entirely, same early-exit discipline as --show-bounds/
+        # --preflight-only, except this flag DOES spend real EUR (cost-guarded, part 2j).
+        settings = get_settings()
+        cost_guard = CostGuard.from_file(args.max_eur, path=prices_path)
+        router_only_report: dict[str, Any] = {
+            "generated_at_utc": _dt.datetime.now(_dt.UTC).isoformat(),
+            "max_eur": args.max_eur,
+            "router_only": measure_router_only(settings, cost_guard, dialogues, subset),
+        }
+        router_only_report["cost_log"] = cost_guard.log
+        router_only_report["total_eur"] = round(cost_guard.spent_eur, 6)
+        _write_report(router_only_report, args.output_dir)
+        print(summarize(router_only_report))
+        return 0
 
     baseline_reuse: dict[str, Any] | None = None
     if args.candidate_only:

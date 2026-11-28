@@ -2297,6 +2297,114 @@ same proportional-rigour discipline parts 2f/2h used):**
    not scoped to a thread/call -- unchanged from part 2h's own limitation 2, since
    `run_side_by_side` still runs its two deployments strictly sequentially.
 
+## Decision — Azure OpenAI model migration, live checks part 2j: root cause of the verbose
+router + per-call-type headroom + `--router-only` (DEC-067 = A, block 14.7-migration-live,
+2026-11-28)
+
+**Root cause, confirmed by reading the code, 0 live Azure calls (F43):** the "583-713 visible
+router tokens" DA-14.7-migration-live-2g-2/run-6 flagged (router completion totals 1075-1097 of
+the 1224 bound) were a MEASUREMENT-TOOL bug in `eval.azure_side_by_side`, never evidence that
+the real production router call is verbose. `representative_prompts`' router-shaped entry sent
+only `[{"role": "user", "content": turn.message}]` to `_raw_reasoning_chat_call` -- no
+`_ROUTER_SYSTEM` system prompt (the classification instructions), no `response_format` schema
+constraint. A reasoning model given that bare shape has no reason to think it is anything other
+than an open-ended security question, so it answered it in PROSE (reasoning_tokens 384-512,
+comparable to the "answer"-shaped entry's own 256-384) instead of emitting a `RouterOutput`
+JSON. The REAL `assistant.router.route` call always sends BOTH (`llm.chat_json`'s
+`response_format: {type: json_schema, strict: true}`, Azure's own structural guarantee of
+`additionalProperties: false` + all-fields-`required`) -- this measurement never exercised that
+call shape at all, for any of parts 2g/2h/2i's own runs.
+
+**Fix 1 (root cause, measurement-tool-only): `representative_prompts`'s router entry now
+builds the REAL `assistant.router.build_router_messages(turn.message)` shape** (system +
+delimited user message), and `measure_token_budget`/the new `measure_router_only` send the
+SAME `response_format` the real `chat_json` call sends (`ROUTER_RESPONSE_FORMAT`, built from
+`llm._strict_json_schema(RouterOutput)` -- the one function every `chat_json` implementation
+already shares, reused here rather than duplicated). `_raw_reasoning_chat_call` gained an
+optional `response_format` parameter, forwarded verbatim when given, omitted otherwise (every
+OTHER call type -- answer/groundedness -- unaffected, proven by a negative-control test).
+
+**Fix 2 (belt-and-braces, `assistant/router.py`, APP CODE):** `route()`'s final return applies
+a server-side length cap (`ROUTER_STANDALONE_QUERY_MAX_CHARS`/`ROUTER_CLARIFICATION_MAX_CHARS`,
+300 each) to whatever text the model (or any tie-breaker) produced -- **never to the
+conservative failure `fallback`**, which still deliberately carries the user's raw, unmodified
+query regardless of length (this function's own, pre-existing documented contract). This is
+defence-in-depth, not a fix for a bug confirmed to exist in this module's own prompt/schema --
+the measurement-tool bug above is the actual root cause. **Self-reported, not live-verified
+(F43):** Azure/OpenAI's documented strict `json_schema` structured-output subset has no
+`minLength`/`maxLength`/`pattern` support for strings (confirmed by reading
+`llm._strict_json_schema`, which only ever adds `additionalProperties`/`required`, never a
+string-length keyword, and by this agent's own training-time knowledge of OpenAI's documented
+supported-keyword list for `strict: true`) -- the schema itself cannot enforce the cap, which
+is why it is a plain Python truncation instead. Every golden-set item today is far shorter than
+either limit (proved by the deterministic eval result below), so this is a no-op in practice, a
+safety net for a verbose response only.
+
+**Tried and reverted: a brevity sentence in `_ROUTER_SYSTEM`.** The first version of this fix
+also added one sentence to the prompt ("keep standalone_query/clarification short... reply with
+ONLY the classification itself"). The local deterministic eval (Ollama, seed 42,
+`scripts/gate.sh --only eval`) caught a REAL regression this introduced:
+`conversational_reply_rate` 1.000 -> 0.944 and `intent_accuracy` 1.000 -> 0.987 (one chitchat
+turn mis-routed). Confirmed by isolating the change (reverting only that sentence, re-running
+the identical eval, both metrics back to 1.000) -- not assumed harmless because the schema
+already constrains the OUTPUT shape; an extra instruction can still shift which CLASSIFICATION
+the model picks. Removed entirely rather than kept: this block's own instruction ("must NOT
+change routing decisions") is the floor, not "it should be harmless." The length-cap
+TRUNCATION (post-processing the model's own already-decided output) has no such effect --
+proven by the SAME eval passing at 1.000 across every metric with the truncation code present
+and the prompt sentence absent.
+
+**Fix 3 (`config.py`, APP CODE): `effective_bound`'s `call_type` parameter is now actually
+READ**, via a new `azure_openai_reasoning_headroom_by_call_type` map (default: `{"router":
+512}`) consulted before falling back to the flat `azure_openai_reasoning_headroom_tokens`
+(1024, unchanged) for every call type not listed. Arithmetic for router's 512: a >2x margin
+over a reasoning spend comparable to groundedness's own measured worst case (up to 192 tokens)
+plus a visible JSON held under this block's own <100-token brevity target -- an estimated worst
+total ~300 tokens, 512 headroom (bound 712) comfortably above it while far below the OLD flat
+1024 (bound 1224). Every other call type (answer/groundedness/rewrite/chitchat/offtopic/
+abstention/memory/judge) is untouched -- same values, same byte-identical non-reasoning-path
+behaviour, proven by a negative-control test per call type (extending part 2g's own suite).
+
+**Fix 4 (`eval/azure_side_by_side.py` + `openai_live_check.sh`, TOOL): `--router-only`** runs
+ONLY the router call type for `gpt-5-mini`, on (a) `representative_prompts`' up-to-3 golden-set
+router entries and (b) every turn of the 30-dialogue Azure subset (`router_only_prompts`, a new
+helper using the real memory-carrying `build_router_messages` shape per turn) -- reports
+visible/reasoning/completion tokens vs bound and EUR, cost-guarded (stops as soon as `--max-eur`
+would be exceeded, reporting how many calls completed rather than erroring). No DB/Ollama
+preflight needed (the router call needs neither).
+
+**Verification (local, deterministic, Ollama, seed 42 -- gate's own `eval` step,
+`scripts/gate.sh --only eval`, 3 runs: baseline / with the reverted prompt sentence / final):**
+proves the FINAL diff (Fix 2's truncation only -- the only change on the LIVE, non-Azure code
+path, since `OllamaChat.chat_json` never reads `response_format`/the headroom map at all) does
+not change any routing decision: `intent_accuracy` 1.0, `noisy_recall` 1.0,
+`follow_up_resolution` 1.0 (>= 0.90 floor), `clarification_rate` 1.0, `conversational_reply_
+rate` 1.0 -- identical to the baseline run (router.py reverted to `fbeac48`) on the same 75-turn
+golden set. The rejected intermediate version (brevity sentence + truncation) measured
+`intent_accuracy` 0.987 and `conversational_reply_rate` 0.944 on the SAME golden set -- the
+exact regression the "tried and reverted" paragraph above documents.
+
+### Known limitations (self-reported, not just design) -- part 2j
+
+1. **Router's new 512-token headroom is NOT live-verified against a real Azure response**
+   (0 Azure calls in this block, F43) -- it is a reasoned estimate from the CORRECTED
+   understanding of the real call shape (schema-constrained, truncation-bounded on the way
+   out), not a re-measurement. `--router-only --show-bounds` is the standing rule before
+   relying on it for a paid run (see this part's own "Needs the user's decision").
+2. **The 300-character truncation is a blunt cut, not a smart one** -- it can end mid-word
+   (`.rstrip()` only trims trailing whitespace after the cut, never re-wraps to a word
+   boundary). Acceptable because it is a safety net for an already-pathological response (every
+   real golden-set item is far shorter), never expected to fire on legitimate traffic.
+3. **`router_only_prompts`' per-turn `last_turn` context is a crude local approximation** (the
+   previous turn's own raw message text), never the real `assistant.memory.summarize_turn`
+   output a live conversation would carry -- same self-reported scope limit class as
+   `representative_prompts`' own (part 2b), good enough to exercise the router's real
+   schema-constrained token usage across the subset's text, not a substitute for phase (c)'s
+   full-pipeline eval (which does carry the real memory).
+4. **This part does not re-run the Azure side-by-side live comparison** -- DEC-067's own
+   decision was to defer that to the cheap `--router-only` re-measure plus a future full switch
+   decision (Jan-Feb 2027), not to re-verify gpt-5-mini's cost/quality trade-off again here.
+
 ## Rollback
 
 14-D2: ride-along 1 changes LIVE runtime behaviour (a context-free raw `"followup"` now
@@ -2488,3 +2596,24 @@ additive CLI surface with no effect on any existing flag's behaviour; `_producti
 own (incomplete, F44) fix — reopening the exact gap the user's 4th AND 5th real runs both hit —
 with zero effect on anything else; same "never invoked by CI/gate.sh/any automation" property
 as every prior part of this block.
+
+14.7-migration-live, part 2j: **no live Azure call made by this agent** (same self-reported
+boundary as every prior part). The eval-module/script/ADR edits (`representative_prompts`'
+fixed router shape, `ROUTER_RESPONSE_FORMAT`, `router_only_prompts`/`measure_router_only`,
+`--router-only`) are additive/tool-only, same "never invoked by CI/gate.sh/any automation"
+property as parts 2b/2c/2d/2e/2h/2i — a plain `git revert` of that part restores the pre-2j
+measurement (bare router prompt, no schema) with zero effect on the live app. The TWO app-code
+changes are each independently revertible with a narrow, well-understood blast radius: (1)
+`assistant/router.py`'s final-return truncation only ever SHORTENS already-long
+`standalone_query`/`clarification` text (never changes `intent`/`language`, never touches the
+`fallback` path) — reverting restores the exact pre-2j text for any reply, verified unaffected
+on today's golden set (every item is far under the 300-character cap) by the deterministic
+eval result above (a prompt-level brevity sentence was ALSO tried and reverted during this
+part, precisely because it did change a routing decision — see the "tried and reverted"
+paragraph above; the shipped diff never carries it); (2) `config.py`'s
+`azure_openai_reasoning_headroom_by_call_
+type` map only takes effect on the reasoning path (`llm_provider == "azure_openai" and
+azure_openai_reasoning_model`, both still `False` in every deployed environment today) —
+reverting it restores the flat 1024 headroom for router, with zero effect on the currently-live
+`gpt-4.1-mini` deployment either way (proven by this part's own non-reasoning-path
+negative-control tests, byte-identical before and after).

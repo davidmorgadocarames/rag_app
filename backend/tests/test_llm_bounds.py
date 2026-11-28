@@ -216,6 +216,48 @@ def test_effective_bound_arithmetic_matches_the_measured_values_used_by_config()
     assert settings.effective_bound(settings.max_tokens, "answer") == 2048
 
 
+# --- Part 2j: per-call-type headroom override (effective_bound's own `call_type` -----------
+# parameter, now actually read, not just accepted) -------------------------------------------
+
+
+def test_effective_bound_reads_the_per_call_type_headroom_map_for_router() -> None:
+    """Would FAIL on the pre-2j code (`call_type` accepted but never read -- every call type,
+    including router, always got the flat `azure_openai_reasoning_headroom_tokens` default)."""
+    settings = _reasoning_settings()
+    router_headroom = settings.azure_openai_reasoning_headroom_by_call_type["router"]
+    assert router_headroom != settings.azure_openai_reasoning_headroom_tokens
+    assert settings.effective_bound(ROUTER_MAX_TOKENS, "router") == ROUTER_MAX_TOKENS + (
+        router_headroom
+    )
+
+
+def test_effective_bound_falls_back_to_the_flat_default_for_every_other_call_type() -> None:
+    """Negative control: a call type NOT in the override map (today: everything except
+    "router") is untouched by part 2j -- byte-identical to part 2g's own flat-headroom
+    behaviour."""
+    settings = _reasoning_settings()
+    for call_type, base in (
+        ("answer", 1024),
+        ("groundedness", GROUNDEDNESS_MAX_TOKENS),
+        ("rewrite", 128),
+        ("chitchat", 80),
+        ("offtopic", 80),
+        ("abstention", 100),
+        ("memory", 300),
+        ("judge", 64),
+    ):
+        assert call_type not in settings.azure_openai_reasoning_headroom_by_call_type
+        assert settings.effective_bound(base, call_type) == (
+            base + settings.azure_openai_reasoning_headroom_tokens
+        )
+
+
+def test_effective_bound_per_call_type_override_never_applies_on_the_non_reasoning_path() -> None:
+    """Non-reasoning path stays byte-identical regardless of the per-call-type map (part 2j
+    must not change today's gpt-4.1-mini/Ollama behaviour)."""
+    assert Settings().effective_bound(ROUTER_MAX_TOKENS, "router") == ROUTER_MAX_TOKENS
+
+
 def test_chat_path_uses_reasoning_bounds_on_the_reasoning_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -419,12 +461,16 @@ def test_fast_path_chitchat_unchanged_on_the_non_reasoning_path() -> None:
 
 
 def test_router_route_adds_headroom_on_the_reasoning_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Part 2j: "router" has its own, smaller per-call-type override
+    (``azure_openai_reasoning_headroom_by_call_type``) -- not the flat 1024 default every
+    other call type below still gets (see ``_reasoning_settings()``'s own default)."""
     from rag_app.assistant import router
 
     monkeypatch.setattr(router, "get_settings", _reasoning_settings)
     chat = _RecordingChat()
     router.route(chat, "how do I prevent sql injection?")
-    assert chat.bounds == [("chat_json", router.ROUTER_MAX_TOKENS + 1024)]
+    router_headroom = _reasoning_settings().azure_openai_reasoning_headroom_by_call_type["router"]
+    assert chat.bounds == [("chat_json", router.ROUTER_MAX_TOKENS + router_headroom)]
 
 
 def test_router_route_unchanged_on_the_non_reasoning_path() -> None:

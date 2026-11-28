@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 import pytest
 
+from rag_app.config import Settings
 from rag_app.eval import azure_side_by_side as sbs
 from rag_app.eval.dataset import Dialogue, Turn
 from rag_app.eval.metrics import DialogueTurnResult
@@ -1168,6 +1169,21 @@ def test_representative_prompts_builds_router_answer_groundedness_triples() -> N
     assert call_types == ["router", "answer", "groundedness"]
 
 
+def test_representative_prompts_router_entry_uses_the_real_system_prompt() -> None:
+    """Part 2j, root cause fix: the router entry used to be a BARE
+    ``{"role": "user", "content": turn.message}`` -- no system prompt at all, which a
+    reasoning model could (and, measured live, did) mistake for an open-ended question to
+    ANSWER rather than classify. This would FAIL on the pre-2j code (``len(messages) == 1``,
+    no system role, no classification instructions)."""
+    prompts = sbs.representative_prompts(_fixture_dialogues(), n=3)
+    router_messages = next(messages for call_type, messages in prompts if call_type == "router")
+    assert len(router_messages) == 2
+    assert router_messages[0]["role"] == "system"
+    assert "intent" in router_messages[0]["content"]
+    assert router_messages[1]["role"] == "user"
+    assert "<<<MESSAGE>>>" in router_messages[1]["content"]
+
+
 def test_measure_token_budget_never_stores_prompt_or_response_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1308,11 +1324,14 @@ def test_measure_token_budget_applies_reasoning_headroom_even_when_settings_says
 
     bounds_by_call_type = {m["call_type"]: m["bound"] for m in result["measurements"]}
     headroom = settings.azure_openai_reasoning_headroom_tokens
-    assert bounds_by_call_type["router"] == sbs.ROUTER_MAX_TOKENS + headroom
+    # Part 2j: "router" has its own, smaller per-call-type override -- every other call type
+    # below still gets the flat default.
+    router_headroom = settings.azure_openai_reasoning_headroom_by_call_type["router"]
+    assert bounds_by_call_type["router"] == sbs.ROUTER_MAX_TOKENS + router_headroom
     assert bounds_by_call_type["groundedness"] == sbs.GROUNDEDNESS_MAX_TOKENS + headroom
     assert bounds_by_call_type["answer"] == settings.max_tokens + headroom
     assert result["effective_bounds_used"] == {
-        "router": sbs.ROUTER_MAX_TOKENS + headroom,
+        "router": sbs.ROUTER_MAX_TOKENS + router_headroom,
         "answer": settings.max_tokens + headroom,
         "groundedness": sbs.GROUNDEDNESS_MAX_TOKENS + headroom,
     }
@@ -1357,9 +1376,191 @@ def test_measure_token_budget_applies_headroom_even_when_llm_provider_is_the_dev
 
     bounds_by_call_type = {m["call_type"]: m["bound"] for m in result["measurements"]}
     headroom = settings.azure_openai_reasoning_headroom_tokens
-    assert bounds_by_call_type["router"] == sbs.ROUTER_MAX_TOKENS + headroom
+    router_headroom = settings.azure_openai_reasoning_headroom_by_call_type["router"]
+    assert bounds_by_call_type["router"] == sbs.ROUTER_MAX_TOKENS + router_headroom
     assert bounds_by_call_type["groundedness"] == sbs.GROUNDEDNESS_MAX_TOKENS + headroom
     assert bounds_by_call_type["answer"] == settings.max_tokens + headroom
+
+
+# --- Part 2j: root-cause fix -- the router entry now sends the real schema constraint too --
+
+
+def test_raw_reasoning_chat_call_forwards_response_format_when_given() -> None:
+    """Would FAIL on the pre-2j code (no ``response_format`` parameter existed at all)."""
+    captured: dict[str, Any] = {}
+
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        captured["body"] = json
+        request = httpx.Request("POST", "http://fake")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {"completion_tokens": 5, "completion_tokens_details": {}},
+            },
+        )
+
+    sbs._raw_reasoning_chat_call(
+        endpoint="https://fake",
+        api_key="x",
+        deployment="gpt-5-mini",
+        api_version="2024-10-21",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=50,
+        post=fake_post,
+        response_format={"type": "json_schema", "json_schema": {"name": "x"}},
+    )
+    assert captured["body"]["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "x"},
+    }
+
+
+def test_raw_reasoning_chat_call_omits_response_format_when_not_given() -> None:
+    """Negative control: every OTHER call type (answer/groundedness) is unaffected by part
+    2j -- no ``response_format`` key appears when the caller does not pass one."""
+    captured: dict[str, Any] = {}
+
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        captured["body"] = json
+        request = httpx.Request("POST", "http://fake")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"completion_tokens": 5, "completion_tokens_details": {}},
+            },
+        )
+
+    sbs._raw_reasoning_chat_call(
+        endpoint="https://fake",
+        api_key="x",
+        deployment="gpt-5-mini",
+        api_version="2024-10-21",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=50,
+        post=fake_post,
+    )
+    assert "response_format" not in captured["body"]
+
+
+def test_measure_token_budget_sends_response_format_only_for_the_router_call_type() -> None:
+    """Root cause fix (DA-14.7-migration-live-2g-2/run-6): the "router"-shaped measurement
+    must send the SAME schema constraint the real router call sends, never the bare,
+    schema-free prompt the pre-2j tool used (which let the reasoning model answer the
+    underlying security question in prose instead of classifying it)."""
+    seen_response_formats: dict[str, Any] = {}
+
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        # call_type is inferred from the message shape here: the router prompt is the only
+        # one carrying `_ROUTER_SYSTEM`'s own classification instructions.
+        is_router = any("intent" in m.get("content", "") for m in json["messages"])
+        seen_response_formats["router" if is_router else "other"] = json.get("response_format")
+        request = httpx.Request("POST", "http://fake")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"completion_tokens": 5, "completion_tokens_details": {}},
+            },
+        )
+
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings()
+    sbs.measure_token_budget(settings, guard, _fixture_dialogues(), post=fake_post)
+
+    assert seen_response_formats["router"] == sbs.ROUTER_RESPONSE_FORMAT
+    assert seen_response_formats["other"] is None
+
+
+# --- Part 2j: --router-only ------------------------------------------------------------------
+
+
+def test_router_only_prompts_covers_every_turn_of_every_dialogue() -> None:
+    dialogues = [
+        Dialogue(
+            id="d0",
+            turns=(
+                Turn(message="hi", expected_intent="chitchat", language="en"),
+                Turn(message="what about sqli?", expected_intent="security", language="en"),
+            ),
+        ),
+        Dialogue(
+            id="d1",
+            turns=(
+                Turn(message="how do I prevent xss?", expected_intent="security", language="en"),
+            ),
+        ),
+    ]
+    prompts = sbs.router_only_prompts(dialogues)
+    labels = [label for label, _ in prompts]
+    assert labels == ["d0:0", "d0:1", "d1:0"]
+    for _label, messages in prompts:
+        assert messages[0]["role"] == "system"
+        assert "<<<MESSAGE>>>" in messages[1]["content"]
+
+
+def test_measure_router_only_covers_golden_and_subset_groups_and_stops_at_the_cost_cap() -> None:
+    """Would FAIL on the pre-2j code (no :func:`measure_router_only` existed at all)."""
+    call_count = 0
+
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        request = httpx.Request("POST", "http://fake")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": '{"intent": "security", "language": "en"}'}}],
+                "usage": {
+                    "completion_tokens": 20,
+                    "completion_tokens_details": {"reasoning_tokens": 5},
+                },
+            },
+        )
+
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings()
+    dialogues = _fixture_dialogues()
+    subset = _fixture_dialogues()
+    result = sbs.measure_router_only(settings, guard, dialogues, subset, post=fake_post)
+
+    assert result["stopped_early"] is False
+    assert result["n_golden"] == 1  # one "security" answerable turn in the fixture
+    assert result["n_subset"] == 1  # one turn in the fixture subset
+    assert call_count == 2
+    for measurement in result["measurements"]:
+        assert measurement["visible_tokens"] == 15
+        assert measurement["reasoning_tokens"] == 5
+
+
+def test_measure_router_only_stops_before_exceeding_max_eur_and_reports_partial_progress() -> None:
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        request = httpx.Request("POST", "http://fake")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": '{"intent": "security", "language": "en"}'}}],
+                "usage": {
+                    "completion_tokens": 20,
+                    "completion_tokens_details": {"reasoning_tokens": 5},
+                },
+            },
+        )
+
+    guard = _guard(max_eur=0.0)  # the very first reservation already exceeds this
+    settings = _fake_settings()
+    dialogues = _fixture_dialogues()
+    subset = _fixture_dialogues()
+    result = sbs.measure_router_only(settings, guard, dialogues, subset, post=fake_post)
+
+    assert result["stopped_early"] is True
+    assert result["measurements"] == []
 
 
 def test_settings_for_production_overrides_the_four_fields_only() -> None:
@@ -1776,8 +1977,12 @@ def test_run_side_by_side_makes_every_call_type_see_production_reasoning_switch_
 
     headroom = settings.azure_openai_reasoning_headroom_tokens
     for call_type in ("router", "answer", "groundedness", "judge", "memory"):
+        # Part 2j: "router" has its own, smaller per-call-type override.
+        expected_headroom = settings.azure_openai_reasoning_headroom_by_call_type.get(
+            call_type, headroom
+        )
         assert observed[sbs.BASELINE_DEPLOYMENT][call_type] == 1  # no headroom
-        assert observed[sbs.CANDIDATE_DEPLOYMENT][call_type] == 1 + headroom  # headroom applied
+        assert observed[sbs.CANDIDATE_DEPLOYMENT][call_type] == 1 + expected_headroom
     # restored afterwards -- the real process environment must not carry the override past the
     # call that needed it, and must end up back at this test's own "ollama" (not "azure_openai").
     for name in sbs._PRODUCTION_ENV_VARS:
@@ -2532,6 +2737,51 @@ def test_run_skips_preflight_entirely_for_smoke_only(monkeypatch: pytest.MonkeyP
     assert exit_code == 0
 
 
+def test_main_router_only_flag_skips_preflight_and_writes_a_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Part 2j: ``--router-only`` needs no DB/Ollama preflight (would FAIL -- the boom --
+    if it ever tried)."""
+
+    def _boom() -> list[sbs.PreflightCheck]:
+        raise AssertionError("--router-only must never run the DB/Ollama preflight")
+
+    monkeypatch.setattr(sbs, "run_preflight", _boom)
+    monkeypatch.setattr(sbs, "get_settings", lambda: _fake_settings())
+    monkeypatch.setattr(sbs, "load_dialogues", lambda: _fixture_dialogues())
+
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        request = httpx.Request("POST", "http://fake")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": '{"intent": "security", "language": "en"}'}}],
+                "usage": {
+                    "completion_tokens": 20,
+                    "completion_tokens_details": {"reasoning_tokens": 5},
+                },
+            },
+        )
+
+    monkeypatch.setattr(sbs.httpx, "post", fake_post)
+    output_dir = tmp_path / "evidence"
+
+    exit_code = sbs.main(
+        [
+            "--router-only",
+            "--prices",
+            str(_write_fake_prices_file(monkeypatch)),
+            "--output-dir",
+            str(output_dir),
+        ]
+    )
+    assert exit_code == 0
+    results = json.loads((output_dir / "results.json").read_text(encoding="utf-8"))
+    assert "router_only" in results
+    assert results["router_only"]["stopped_early"] is False
+
+
 def _write_fake_prices_file(monkeypatch: pytest.MonkeyPatch) -> Path:
     import tempfile
 
@@ -2558,6 +2808,16 @@ _SHOW_BOUNDS_EXPECTED_HEADROOM: dict[str, int] = {
 }
 
 
+def _expected_call_type_headroom(call_type: str) -> int:
+    """Part 2j: "router" has its own, smaller per-call-type override
+    (``Settings.azure_openai_reasoning_headroom_by_call_type``) -- every other call type still
+    falls back to the flat ``azure_openai_reasoning_headroom_tokens`` default."""
+    defaults = Settings()
+    return defaults.azure_openai_reasoning_headroom_by_call_type.get(
+        call_type, defaults.azure_openai_reasoning_headroom_tokens
+    )
+
+
 def test_show_bounds_lines_reports_the_headroom_inclusive_candidate_bounds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2574,10 +2834,10 @@ def test_show_bounds_lines_reports_the_headroom_inclusive_candidate_bounds(
     lines = sbs.show_bounds_lines()
     text = "\n".join(lines)
 
-    headroom = 1024  # Settings.azure_openai_reasoning_headroom_tokens's own default
     for call_type, base in _SHOW_BOUNDS_EXPECTED_HEADROOM.items():
         row = next(line for line in lines if line.strip().startswith(call_type))
         values = [int(tok) for tok in row.split()[1:]]
+        headroom = _expected_call_type_headroom(call_type)
         assert values == [base, base + headroom], f"{call_type}: {row!r}"
     # zero secrets anywhere in the output.
     assert "AZURE_OPENAI_API_KEY" not in text
@@ -2643,4 +2903,5 @@ def test_openai_live_check_script_show_bounds_works_with_a_scrubbed_env() -> Non
     for call_type, base in _SHOW_BOUNDS_EXPECTED_HEADROOM.items():
         row = next(line for line in lines if line.strip().startswith(call_type))
         values = [int(tok) for tok in row.split()[1:]]
-        assert values == [base, base + 1024], f"{call_type}: {row!r}"
+        headroom = _expected_call_type_headroom(call_type)
+        assert values == [base, base + headroom], f"{call_type}: {row!r}"

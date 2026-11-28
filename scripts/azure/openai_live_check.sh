@@ -2,13 +2,22 @@
 # Azure OpenAI gpt-4.1-mini vs gpt-5-mini live side-by-side check (14.7-migration-live, part 2b;
 # --check-config / --prices added in part 2c; --gate-db / --no-gate-db / --preflight-only added
 # in part 2f; --candidate-only / --baseline-from added in part 2h; --show-bounds added in part
-# 2i, F44).
+# 2i, F44; --router-only added in part 2j).
 #
 #   bash scripts/azure/openai_live_check.sh --check-config [--prices <path>]
 #   bash scripts/azure/openai_live_check.sh --preflight-only
 #   bash scripts/azure/openai_live_check.sh --show-bounds
+#   bash scripts/azure/openai_live_check.sh --router-only [--max-eur 0.02]
 #   bash scripts/azure/openai_live_check.sh [--smoke-only] [--max-eur 0.30] [--no-gate-db] [--prices <path>]
 #   bash scripts/azure/openai_live_check.sh --candidate-only --baseline-from <previous results.json> [--max-eur 0.30]
+#
+# --router-only (part 2j, cheap -- RUN THIS before a full re-run after any router/config.py
+# headroom change): runs ONLY the router call type for gpt-5-mini, on representative_prompts'
+# up-to-3 golden-set router entries AND every turn of the 30-dialogue Azure subset -- reports
+# visible/reasoning/completion tokens vs bound and EUR, stops as soon as --max-eur would be
+# exceeded. Needs the secret env file (it IS a real Azure call) but NO DB/Ollama (the router
+# needs neither) -- no gate DB stack is brought up for this flag. Expected cost: well under
+# the default --max-eur; pass a small explicit one (e.g. --max-eur 0.02) to keep it cheap.
 #
 # --show-bounds (part 2i, F44, RUN THIS before any paid re-run after a change near
 # effective_bound/LLM_PROVIDER/the reasoning switch): no secret env file, no Azure call, no DB,
@@ -295,6 +304,7 @@ max_eur="0.30"
 check_config=0
 preflight_only=0
 show_bounds=0
+router_only=0
 no_gate_db=0
 prices_path=""
 candidate_only=0
@@ -306,6 +316,7 @@ while [ $# -gt 0 ]; do
     --check-config) check_config=1 ;;
     --preflight-only) preflight_only=1 ;;
     --show-bounds) show_bounds=1 ;;
+    --router-only) router_only=1 ;;
     --gate-db) : ;;   # the default -- accepted as a no-op so the behaviour has an explicit name
     --no-gate-db) no_gate_db=1 ;;
     --prices) prices_path="${2:?--prices needs a value}"; shift ;;
@@ -359,8 +370,10 @@ fi
 
 # Phase (c) (and --preflight-only, which checks exactly phase (c)'s own prerequisites) need a
 # Postgres with the seeded corpus; --smoke-only never reaches phase (c), so it never needs one.
+# --router-only (part 2j) is one Azure call per prompt, no retrieval, no conversation memory --
+# it never needs the DB/Ollama either, regardless of --smoke-only.
 needs_db=0
-if [ "$preflight_only" = 1 ] || [ "$smoke_only" = 0 ]; then
+if [ "$router_only" = 0 ] && { [ "$preflight_only" = 1 ] || [ "$smoke_only" = 0 ]; }; then
   needs_db=1
 fi
 
@@ -412,6 +425,9 @@ set +a
 args=(-m rag_app.eval.azure_side_by_side --max-eur "$max_eur" --output-dir "$evidence_dir")
 if [ "$smoke_only" = 1 ]; then
   args+=(--smoke-only)
+fi
+if [ "$router_only" = 1 ]; then
+  args+=(--router-only)
 fi
 args+=("${prices_args[@]}")
 args+=("${candidate_only_args[@]}")

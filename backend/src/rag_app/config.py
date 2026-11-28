@@ -240,22 +240,62 @@ class Settings(JobSettings):
     # happens in practice.
     azure_openai_reasoning_headroom_tokens: int = 1024
 
+    # Part 2j (14.7-migration-live, DEC-067 = A): the flat 1024 above is still the DEFAULT for
+    # every call type not listed here. This map is the per-call-type override `effective_bound`'s
+    # own `call_type` parameter was always built to accept (part 2g's docstring named it "the
+    # extension point", never read until now).
+    #
+    # Root cause this map corrects (ADR "Decision -- part 2j", confirmed by reading the code, no
+    # live call needed): the "583-713 visible router tokens" DA-14.7-migration-live-2g-2/run-6
+    # flagged were an artifact of `eval.azure_side_by_side`'s OWN measurement-tool bug --
+    # `representative_prompts`'s router-shaped entry sent a BARE user message with no system
+    # prompt and no `response_format` json_schema constraint, so gpt-5-mini treated a security
+    # question as an open-ended chat and wrote a full prose ANSWER to it, not a `RouterOutput`
+    # classification. The real production router call (`assistant.router.route` ->
+    # `llm.chat_json`) always sends the full `_ROUTER_SYSTEM` prompt plus Azure's
+    # `strict: true` json_schema (`RouterOutput`: two enums, two short strings,
+    # `additionalProperties: false`) -- structurally forbidding both the extra prose and any
+    # field outside the schema. That measurement bug is fixed in the same part (phase (b)'s
+    # router entry now uses the real prompt + schema shape).
+    #
+    # Arithmetic for "router" (512): a generous (>2x) margin over a reasoning spend comparable to
+    # groundedness's own measured worst case (up to 192 tokens, a similarly short yes/no-shaped
+    # judgement) plus a visible JSON held under this block's own <100-token target by the
+    # schema's own small field count AND `assistant/router.py`'s `ROUTER_STANDALONE_QUERY_MAX_
+    # CHARS`/`ROUTER_CLARIFICATION_MAX_CHARS` truncation safety net (a server-side cap on the
+    # way OUT, never a prompt instruction -- a tried prompt-level brevity sentence measurably
+    # changed a routing decision in the deterministic eval and was reverted, see that module's
+    # own comment) -- an estimated worst total ~300 tokens, 512 headroom (bound 712) comfortably
+    # above it while far below the OLD flat 1024 (bound 1224). **Not live-verified against a
+    # real Azure response** (0 Azure calls in this block, F43): confirm with
+    # `openai_live_check.sh --router-only --show-bounds` before
+    # relying on it for a paid run; raise ONLY this one map entry (never the flat default, which
+    # every other, already-safely-measured call type still depends on) if a real measurement
+    # ever gets close to the 712-token bound it produces.
+    azure_openai_reasoning_headroom_by_call_type: dict[str, int] = Field(
+        default_factory=lambda: {"router": 512}
+    )
+
     def effective_bound(self, base: int, call_type: str = "") -> int:
         """THE one helper (14.7-migration-live part 2g) every LLM call site uses to get its
         token bound: `base` (that call site's own small, fixed, non-reasoning constant)
         unchanged on the non-reasoning path (today's gpt-4.1-mini/Ollama -- byte-identical
-        behaviour to before this helper existed), `base + azure_openai_reasoning_headroom_tokens`
-        on the reasoning path (gpt-5-mini family) because hidden reasoning tokens share the
-        same completion-token budget as the visible reply (see that field's own docstring for
-        the measured arithmetic).
+        behaviour to before this helper existed), `base + <this call type's headroom>` on the
+        reasoning path (gpt-5-mini family) because hidden reasoning tokens share the same
+        completion-token budget as the visible reply (see that field's own docstring for the
+        measured arithmetic).
 
-        `call_type` (accepted, not currently read) is the extension point for a future
-        per-call-type headroom override -- one flat constant today, kept as the parameter
-        shape so a caller never needs to change when/if that override is added. Replaces the
+        `call_type` (part 2j: now actually READ, not just accepted): looked up in
+        `azure_openai_reasoning_headroom_by_call_type` first; any call type not listed there
+        (today: everything except "router") falls back to the flat
+        `azure_openai_reasoning_headroom_tokens` default, unchanged from part 2g. Replaces the
         old `effective_max_tokens`/`effective_groundedness_max_tokens` pair (DA-14.7-
         migration-2), which only ever had room for exactly two call sites."""
         if self.llm_provider == "azure_openai" and self.azure_openai_reasoning_model:
-            return base + self.azure_openai_reasoning_headroom_tokens
+            headroom = self.azure_openai_reasoning_headroom_by_call_type.get(
+                call_type, self.azure_openai_reasoning_headroom_tokens
+            )
+            return base + headroom
         return base
 
     # --- Token cost estimation (T14.5.4) ---

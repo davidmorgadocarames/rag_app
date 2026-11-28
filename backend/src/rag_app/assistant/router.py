@@ -162,10 +162,40 @@ logger = logging.getLogger("rag_app.assistant.router")
 Intent = Literal["chitchat", "security", "followup", "ambiguous", "off_topic"]
 Language = Literal["en", "es"]
 
-# Bounded like every other LLM call (DA-31b-3). The JSON payload is tiny (one short sentence
-# of standalone_query/clarification plus two enum-ish fields), so this is generous headroom,
-# not a tight fit.
+# Bounded like every other LLM call (DA-31b-3). The JSON payload IS meant to be tiny (one
+# short sentence of standalone_query/clarification plus two enum-ish fields) -- part 2j
+# (14.7-migration-live, DEC-067 = A) found the comment this replaced ("generous headroom, not
+# a tight fit") was never actually tested against the real prompt shape on a reasoning model:
+# the 583-713 "visible router tokens" DA-14.7-migration-live-2g-2/run-6 flagged turned out to
+# be a measurement-TOOL bug (`eval.azure_side_by_side.representative_prompts` sent a bare user
+# message with no system prompt and no `response_format` schema, so gpt-5-mini answered the
+# underlying security question in PROSE instead of classifying it -- never a real `route()`
+# call, which always sends `_ROUTER_SYSTEM` + Azure's `strict: true` json_schema). The
+# server-side truncation in `route()` below is belt-and-braces for a reasoning model's own
+# verbosity tendency, not a fix for a bug confirmed in THIS module's prompt/schema.
+#
+# Self-reported, tried-and-reverted (part 2j): an explicit brevity sentence was first added
+# to `_ROUTER_SYSTEM` ("keep standalone_query/clarification short... reply with ONLY the
+# classification") but the LOCAL deterministic eval (Ollama, seed 42) measured a real
+# regression (`conversational_reply_rate` 1.000 -> 0.944, `intent_accuracy` 1.000 -> 0.987) --
+# confirmed by reverting ONLY that one sentence and re-running the same eval, which restored
+# both to 1.000. Removed rather than kept "because it should be harmless": this block's own
+# instruction (never change a routing decision) is the floor, not the prompt wording.
 ROUTER_MAX_TOKENS = 200
+
+# Part 2j: a server-side length cap on the two free-text fields. Azure/OpenAI's documented
+# strict `json_schema` structured-output subset has no `minLength`/`maxLength`/`pattern`
+# support for strings (confirmed by reading `llm._strict_json_schema`, which only ever adds
+# `additionalProperties`/`required`, and OpenAI's own documented supported-keyword list for
+# `strict: true` -- never live-verified against a real Azure rejection, 0 Azure calls in this
+# block, F43), so the schema itself cannot enforce this -- see `route()`'s own final
+# truncation step (pure post-processing, proven NOT to change any routing decision by the
+# same deterministic eval -- unlike the prompt sentence above, this is kept). Both well above
+# any golden-set item's real length today (byte-identical for every item that stays under the
+# limit), short enough to keep a worst-case reasoning-path
+# response small.
+ROUTER_STANDALONE_QUERY_MAX_CHARS = 300
+ROUTER_CLARIFICATION_MAX_CHARS = 300
 
 
 class RouterOutput(BaseModel):
@@ -254,6 +284,14 @@ _SPANISH_HINT_RE = re.compile(
 
 def _delimited(label: str, text: str) -> str:
     return f"<<<{label}>>>\n{text}\n<<<END {label}>>>"
+
+
+def _truncate(text: str, max_chars: int) -> str:
+    """Part 2j's server-side length cap (see ``ROUTER_STANDALONE_QUERY_MAX_CHARS``'s own
+    comment for why this cannot live in the schema instead). Never raises; a value already
+    within ``max_chars`` is returned byte-identical -- every golden-set item today is far
+    shorter than either limit, so this never fires in the deterministic eval."""
+    return text if len(text) <= max_chars else text[:max_chars].rstrip()
 
 
 def build_router_messages(
@@ -559,4 +597,18 @@ def route(
             intent="security", language=result.language, standalone_query=query, clarification=None
         )
 
-    return result
+    # Part 2j: a server-side length cap, applied ONCE here after every tie-breaker above has
+    # had its say, to whatever text `result` carries at this point -- never to `fallback`
+    # (returned earlier, on failure, carrying the user's RAW, unmodified query regardless of
+    # length, per this function's own docstring). A value already within the limit (every
+    # golden-set item today) is returned byte-identical -- see `_truncate`'s own docstring.
+    return RouterOutput(
+        intent=result.intent,
+        language=result.language,
+        standalone_query=_truncate(result.standalone_query, ROUTER_STANDALONE_QUERY_MAX_CHARS),
+        clarification=(
+            _truncate(result.clarification, ROUTER_CLARIFICATION_MAX_CHARS)
+            if result.clarification
+            else result.clarification
+        ),
+    )
