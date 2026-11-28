@@ -733,6 +733,89 @@ def test_main_without_a_resolvable_prices_file_fails_closed_before_any_call(
     assert "no Azure OpenAI prices file found" in captured.err
 
 
+def test_main_candidate_only_without_baseline_from_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prices_path = tmp_path / "prices.json"
+    prices_path.write_text(json.dumps(FAKE_PRICES), encoding="utf-8")
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("must fail before touching settings or the network")
+
+    monkeypatch.setattr(sbs, "get_settings", _boom)
+    monkeypatch.setattr(sbs.httpx, "post", _boom)
+
+    exit_code = sbs.main(["--candidate-only", "--prices", str(prices_path)])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "--candidate-only requires --baseline-from" in captured.err
+
+
+def test_main_baseline_from_without_candidate_only_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prices_path = tmp_path / "prices.json"
+    prices_path.write_text(json.dumps(FAKE_PRICES), encoding="utf-8")
+    baseline_path = tmp_path / "old-results.json"
+    baseline_path.write_text("{}", encoding="utf-8")
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("must fail before touching settings or the network")
+
+    monkeypatch.setattr(sbs, "get_settings", _boom)
+    monkeypatch.setattr(sbs.httpx, "post", _boom)
+
+    exit_code = sbs.main(["--baseline-from", str(baseline_path), "--prices", str(prices_path)])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "only used together with --candidate-only" in captured.err
+
+
+def test_main_candidate_only_refuses_a_bad_baseline_file_before_any_azure_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mismatched/partial --baseline-from file must stop the whole run BEFORE preflight,
+    get_settings or any Azure call -- zero EUR spent."""
+    prices_path = tmp_path / "prices.json"
+    prices_path.write_text(json.dumps(FAKE_PRICES), encoding="utf-8")
+    baseline_path = tmp_path / "old-results.json"
+    baseline_path.write_text(
+        json.dumps(
+            {
+                "side_by_side": {
+                    sbs.BASELINE_DEPLOYMENT: {
+                        "dialogues_completed": 1,
+                        "dialogues_total": 999,  # wrong -- refuse
+                        "per_turn": [],
+                        "failures": [],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("must fail before touching settings, preflight or the network")
+
+    monkeypatch.setattr(sbs, "get_settings", _boom)
+    monkeypatch.setattr(sbs, "run_preflight", _boom)
+    monkeypatch.setattr(sbs.httpx, "post", _boom)
+
+    exit_code = sbs.main(
+        [
+            "--candidate-only",
+            "--baseline-from",
+            str(baseline_path),
+            "--prices",
+            str(prices_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "refusing to reuse" in captured.err
+
+
 @pytest.mark.skipif(
     not os.access(_OPENAI_LIVE_CHECK_VENV_PYTHON, os.X_OK),
     reason="needs a resolvable backend venv (scripts/azure/openai_live_check.sh's own"
@@ -945,7 +1028,15 @@ def test_run_smoke_uses_a_generous_bound_for_the_reasoning_deployment_not_16_or_
     """DA-14.7-migration-live-2e-2: the FIRST real user run sent max_completion_tokens=32 for
     gpt-5-mini's smoke chat_json call -- entirely consumed by hidden reasoning tokens. The
     reasoning deployment's smoke calls must now reserve/send a much bigger bound; the
-    non-reasoning deployment's calls stay unchanged (16/32)."""
+    non-reasoning deployment's calls stay unchanged (16/32).
+
+    Part 2h: the reasoning deployment's bound is computed from
+    ``_settings_for_reasoning(settings, True)`` (production-mirrored), never the raw
+    ``settings`` this test's own ``_fake_settings()`` leaves at ``azure_openai_reasoning_model
+    =False`` -- so the expected value includes part 2g's headroom on top of the
+    ``SMOKE_MAX_TOKENS_REASONING_MIN`` floor, not just the bare floor (this is the exact part 2h
+    bug: the un-fixed code silently used the bare floor here because it read the wrong,
+    env-sourced flag)."""
     captured: dict[str, list[int]] = {"chat": [], "chat_json": []}
 
     def fake_post(url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
@@ -963,8 +1054,16 @@ def test_run_smoke_uses_a_generous_bound_for_the_reasoning_deployment_not_16_or_
     settings = _fake_settings()
     sbs.run_smoke(settings, guard)
 
-    assert captured["chat"] == [sbs.SMOKE_MAX_TOKENS, sbs.SMOKE_MAX_TOKENS_REASONING_MIN]
-    assert captured["chat_json"] == [sbs.SMOKE_JSON_MAX_TOKENS, sbs.SMOKE_MAX_TOKENS_REASONING_MIN]
+    reasoning_settings = sbs._settings_for_reasoning(settings, True)
+    expected_chat_bound = sbs._smoke_bound(
+        reasoning_settings, reasoning=True, non_reasoning_bound=sbs.SMOKE_MAX_TOKENS
+    )
+    expected_json_bound = sbs._smoke_bound(
+        reasoning_settings, reasoning=True, non_reasoning_bound=sbs.SMOKE_JSON_MAX_TOKENS
+    )
+    assert expected_chat_bound > sbs.SMOKE_MAX_TOKENS_REASONING_MIN  # proves headroom was added
+    assert captured["chat"] == [sbs.SMOKE_MAX_TOKENS, expected_chat_bound]
+    assert captured["chat_json"] == [sbs.SMOKE_JSON_MAX_TOKENS, expected_json_bound]
 
 
 def test_run_smoke_records_reasoning_budget_exhausted_distinctly_not_as_a_json_error(
@@ -1128,6 +1227,120 @@ def test_measure_token_budget_tolerates_a_fully_reasoning_exhausted_response() -
         assert "error_type" not in measurement
         assert measurement["reasoning_tokens"] == 512
         assert measurement["visible_tokens"] == 0
+
+
+# --- Part 2h: measure_token_budget must apply reasoning headroom regardless of the raw,
+# env-sourced `settings` passed in (the exact bug the user's 4th real run caught) ------------
+
+
+def test_measure_token_budget_applies_reasoning_headroom_even_when_settings_says_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Part 2h: this phase ALWAYS measures the reasoning candidate, yet the ``settings`` object
+    callers pass in (built from the real env, same as ``_fake_settings()`` here) has
+    ``azure_openai_reasoning_model=False`` until the production switch. This would FAIL on the
+    pre-2h code, which fed that raw ``settings`` straight into ``effective_bound`` and measured
+    the bare non-reasoning base (router=200/answer=1024/groundedness=16 -- exactly what the 4th
+    real run's own evidence file recorded)."""
+
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        bound = json.get("max_completion_tokens", json.get("max_tokens"))
+        request = httpx.Request("POST", "http://fake")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {
+                    "completion_tokens": bound,
+                    "completion_tokens_details": {"reasoning_tokens": bound},
+                },
+            },
+        )
+
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings()  # azure_openai_reasoning_model=False, the real env's default
+    assert settings.azure_openai_reasoning_model is False
+    result = sbs.measure_token_budget(settings, guard, _fixture_dialogues(), post=fake_post)
+
+    bounds_by_call_type = {m["call_type"]: m["bound"] for m in result["measurements"]}
+    headroom = settings.azure_openai_reasoning_headroom_tokens
+    assert bounds_by_call_type["router"] == sbs.ROUTER_MAX_TOKENS + headroom
+    assert bounds_by_call_type["groundedness"] == sbs.GROUNDEDNESS_MAX_TOKENS + headroom
+    assert bounds_by_call_type["answer"] == settings.max_tokens + headroom
+    assert result["effective_bounds_used"] == {
+        "router": sbs.ROUTER_MAX_TOKENS + headroom,
+        "answer": settings.max_tokens + headroom,
+        "groundedness": sbs.GROUNDEDNESS_MAX_TOKENS + headroom,
+    }
+    assert result["provisional_max_tokens"] == result["effective_bounds_used"]["answer"]
+    assert (
+        result["provisional_groundedness_max_tokens"]
+        == result["effective_bounds_used"]["groundedness"]
+    )
+
+
+def test_settings_for_reasoning_overrides_only_that_one_field() -> None:
+    settings = _fake_settings(max_tokens=999)
+    copy_true = sbs._settings_for_reasoning(settings, True)
+    copy_false = sbs._settings_for_reasoning(settings, False)
+
+    assert copy_true.azure_openai_reasoning_model is True
+    assert copy_false.azure_openai_reasoning_model is False
+    # every other field is untouched -- including the fake secret-shaped values.
+    for copy in (copy_true, copy_false):
+        assert copy.azure_openai_endpoint == settings.azure_openai_endpoint
+        assert copy.azure_openai_api_key == settings.azure_openai_api_key
+        assert copy.azure_openai_deployment == settings.azure_openai_deployment
+        assert copy.max_tokens == 999
+
+
+# --- Part 2h: the env var `_production_reasoning_env` sets must reach get_settings() ---------
+
+
+def test_get_settings_is_never_cached_so_an_env_override_is_never_leaked_between_deployments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Safety net for the mechanism `_production_reasoning_env` depends on: `get_settings()`
+    must be a plain, uncached constructor call that re-reads the environment every time -- if a
+    future change ever memoized it (e.g. `functools.lru_cache`), the baseline pass's settings
+    would leak into the candidate pass (or vice versa) instead of each seeing its own
+    AZURE_OPENAI_REASONING_MODEL value. This would FAIL against a cached `get_settings`."""
+    from rag_app.config import get_settings
+
+    monkeypatch.setenv("AZURE_OPENAI_REASONING_MODEL", "false")
+    first = get_settings()
+    assert first.azure_openai_reasoning_model is False
+
+    monkeypatch.setenv("AZURE_OPENAI_REASONING_MODEL", "true")
+    second = get_settings()
+    assert second.azure_openai_reasoning_model is True
+
+
+def test_production_reasoning_env_sets_and_restores_the_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(sbs._REASONING_MODEL_ENV_VAR, raising=False)
+
+    with sbs._production_reasoning_env(True):
+        assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "true"
+    assert sbs._REASONING_MODEL_ENV_VAR not in os.environ  # restored to "absent"
+
+    monkeypatch.setenv(sbs._REASONING_MODEL_ENV_VAR, "custom-pre-existing-value")
+    with sbs._production_reasoning_env(False):
+        assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "false"
+    assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "custom-pre-existing-value"  # restored
+
+
+def test_production_reasoning_env_restores_even_on_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(sbs._REASONING_MODEL_ENV_VAR, raising=False)
+    with pytest.raises(RuntimeError):
+        with sbs._production_reasoning_env(True):
+            assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "true"
+            raise RuntimeError("boom")
+    assert sbs._REASONING_MODEL_ENV_VAR not in os.environ
 
 
 # --- Side-by-side phase: cost guard still gates it, metrics flow through -------------------
@@ -1357,6 +1570,269 @@ def test_run_side_by_side_isolates_a_non_cost_cap_dialogue_failure_and_continues
     # the SECOND deployment's run still happened in full -- not lost either
     assert result[sbs.CANDIDATE_DEPLOYMENT]["dialogues_completed"] == 2
     assert result[sbs.CANDIDATE_DEPLOYMENT]["failures"][0]["dialogue_id"] == "d1"
+
+
+# --- Part 2h: run_smoke/run_side_by_side's skip_baseline + the candidate's own reasoning env ---
+
+
+def test_run_smoke_skip_baseline_only_runs_the_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--candidate-only``: smoke's baseline entry must be skipped entirely (no key at all --
+    never a placeholder), and the candidate entry must still be produced normally."""
+
+    def fake_post(url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        content = '{"ok": true}' if "response_format" in json else "ok"
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200, request=request, json={"choices": [{"message": {"content": content}}]}
+        )
+
+    monkeypatch.setattr(sbs.httpx, "post", fake_post)
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings()
+    result = sbs.run_smoke(settings, guard, skip_baseline=True)
+
+    assert set(result) == {sbs.CANDIDATE_DEPLOYMENT}
+    assert result[sbs.CANDIDATE_DEPLOYMENT]["chat_ok"] is True
+
+
+def test_run_side_by_side_makes_every_call_type_see_production_reasoning_switch_per_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Part 2h: the ROOT CAUSE, reproduced directly -- while the candidate deployment's dialogue
+    is being evaluated, EVERY call type's own fresh ``get_settings().effective_bound(1,
+    call_type)`` must already include the reasoning headroom (production post-switch
+    behaviour); while the baseline's dialogue is being evaluated, the SAME call must return the
+    bare base. This would FAIL on the pre-2h code (effective_bound stayed at the bare base for
+    BOTH deployments, since nothing ever set AZURE_OPENAI_REASONING_MODEL)."""
+    from rag_app.config import get_settings as real_get_settings
+
+    observed: dict[str, dict[str, int]] = {}
+
+    def fake_evaluate(
+        session: Any, dialogues: list[Dialogue], chat: Any = None, top_n: Any = None
+    ) -> list[DialogueTurnResult]:
+        settings_now = real_get_settings()
+        observed[chat.deployment] = {
+            call_type: settings_now.effective_bound(1, call_type)
+            for call_type in ("router", "answer", "groundedness", "judge", "memory")
+        }
+        return [
+            DialogueTurnResult(
+                dialogue_id=dialogues[0].id,
+                turn_index=0,
+                expected_intent="security",
+                observed_intent="security",
+                is_noisy=False,
+                retrieved_docs=[],
+                expected_doc=None,
+                answerable=True,
+                abstained=False,
+                reply_text="x",
+                correct=True,
+                clarified=False,
+                abstention_no_claims=None,
+                latency_s=0.1,
+            )
+        ]
+
+    monkeypatch.setattr(sbs, "evaluate_dialogues", fake_evaluate)
+    monkeypatch.delenv("AZURE_OPENAI_REASONING_MODEL", raising=False)
+    # effective_bound's OTHER condition (llm_provider == "azure_openai") must also hold for the
+    # REAL get_settings() this test calls directly -- the test process's own env/.env otherwise
+    # defaults to "ollama" (Settings' own dev default), which would short-circuit effective_bound
+    # regardless of AZURE_OPENAI_REASONING_MODEL and silently pass even on the pre-2h code.
+    monkeypatch.setenv("LLM_PROVIDER", "azure_openai")
+
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings()
+    dialogues = [
+        Dialogue(id="d0", turns=(Turn(message="hi", expected_intent="security", language="en"),))
+    ]
+    sbs.run_side_by_side(settings, guard, lambda: _FakeSession(), dialogues)
+
+    headroom = settings.azure_openai_reasoning_headroom_tokens
+    for call_type in ("router", "answer", "groundedness", "judge", "memory"):
+        assert observed[sbs.BASELINE_DEPLOYMENT][call_type] == 1  # no headroom
+        assert observed[sbs.CANDIDATE_DEPLOYMENT][call_type] == 1 + headroom  # headroom applied
+    # restored afterwards -- the real process environment must not carry the override past the
+    # call that needed it.
+    assert "AZURE_OPENAI_REASONING_MODEL" not in os.environ
+
+
+def test_run_side_by_side_skip_baseline_reuses_the_given_entry_and_never_calls_evaluate_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``--candidate-only``: the baseline deployment must make ZERO calls into
+    ``evaluate_dialogues`` -- its entry comes from ``baseline_reuse`` verbatim -- while the
+    candidate still runs for real and ``flipped`` is computed against the reused baseline."""
+    calls: list[str] = []
+
+    def fake_evaluate(
+        session: Any, dialogues: list[Dialogue], chat: Any = None, top_n: Any = None
+    ) -> list[DialogueTurnResult]:
+        calls.append(chat.deployment)
+        return [
+            DialogueTurnResult(
+                dialogue_id=dialogues[0].id,
+                turn_index=0,
+                expected_intent="security",
+                observed_intent="security",
+                is_noisy=False,
+                retrieved_docs=[],
+                expected_doc=None,
+                answerable=True,
+                abstained=False,
+                reply_text="x",
+                correct=False,  # candidate wrong
+                clarified=False,
+                abstention_no_claims=None,
+                latency_s=0.1,
+            )
+        ]
+
+    monkeypatch.setattr(sbs, "evaluate_dialogues", fake_evaluate)
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings()
+    dialogues = [
+        Dialogue(id="d0", turns=(Turn(message="hi", expected_intent="security", language="en"),))
+    ]
+    baseline_reuse = {
+        "metrics": {"intent_accuracy": 1.0},
+        "n_turns": 1,
+        "wall_time_s": 1.0,
+        "dialogues_completed": 1,
+        "dialogues_total": 1,
+        "per_turn": [
+            {
+                "dialogue_id": "d0",
+                "turn_index": 0,
+                "correct": True,  # baseline right
+                "latency_s": 0.1,
+                "tokens_in": 1.0,
+                "tokens_out": 1.0,
+                "eur": 0.0,
+            }
+        ],
+        "failures": [],
+    }
+
+    result = sbs.run_side_by_side(
+        settings,
+        guard,
+        lambda: _FakeSession(),
+        dialogues,
+        skip_baseline=True,
+        baseline_reuse=baseline_reuse,
+    )
+
+    assert calls == [sbs.CANDIDATE_DEPLOYMENT]  # baseline never evaluated
+    assert result[sbs.BASELINE_DEPLOYMENT] is baseline_reuse
+    assert result["flipped"] == [
+        {
+            "dialogue_id": "d0",
+            "turn_index": 0,
+            f"{sbs.BASELINE_DEPLOYMENT}_correct": True,
+            f"{sbs.CANDIDATE_DEPLOYMENT}_correct": False,
+        }
+    ]
+
+
+def test_run_side_by_side_skip_baseline_without_baseline_reuse_raises() -> None:
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings()
+    with pytest.raises(ValueError, match="baseline_reuse"):
+        sbs.run_side_by_side(
+            settings, guard, lambda: _FakeSession(), [], skip_baseline=True, baseline_reuse=None
+        )
+
+
+# --- Part 2h: load_baseline_results's fail-closed validation --------------------------------
+
+
+def _subset_with_ids(*ids: str) -> list[Dialogue]:
+    return [
+        Dialogue(id=i, turns=(Turn(message="hi", expected_intent="chitchat", language="en"),))
+        for i in ids
+    ]
+
+
+def _write_results(tmp_path: Path, payload: dict[str, Any]) -> Path:
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_load_baseline_results_accepts_a_matching_complete_baseline(tmp_path: Path) -> None:
+    subset = _subset_with_ids("d0", "d1")
+    baseline_entry = {
+        "dialogues_completed": 2,
+        "dialogues_total": 2,
+        "per_turn": [
+            {"dialogue_id": "d0", "turn_index": 0, "correct": True},
+            {"dialogue_id": "d1", "turn_index": 0, "correct": False},
+        ],
+        "failures": [],
+    }
+    path = _write_results(tmp_path, {"side_by_side": {sbs.BASELINE_DEPLOYMENT: baseline_entry}})
+
+    result = sbs.load_baseline_results(path, subset)
+    assert result == baseline_entry
+
+
+def test_load_baseline_results_refuses_a_partial_baseline(tmp_path: Path) -> None:
+    subset = _subset_with_ids("d0", "d1")
+    baseline_entry = {
+        "dialogues_completed": 1,  # partial -- the first run lost a dialogue
+        "dialogues_total": 2,
+        "per_turn": [{"dialogue_id": "d0", "turn_index": 0, "correct": True}],
+        "failures": [],
+    }
+    path = _write_results(tmp_path, {"side_by_side": {sbs.BASELINE_DEPLOYMENT: baseline_entry}})
+
+    with pytest.raises(ValueError, match="dialogues_completed=1/dialogues_total=2"):
+        sbs.load_baseline_results(path, subset)
+
+
+def test_load_baseline_results_refuses_mismatched_dialogue_ids(tmp_path: Path) -> None:
+    subset = _subset_with_ids("d0", "d1")
+    baseline_entry = {
+        "dialogues_completed": 2,
+        "dialogues_total": 2,
+        "per_turn": [
+            {"dialogue_id": "d0", "turn_index": 0, "correct": True},
+            {"dialogue_id": "d99", "turn_index": 0, "correct": True},  # different golden set
+        ],
+        "failures": [],
+    }
+    path = _write_results(tmp_path, {"side_by_side": {sbs.BASELINE_DEPLOYMENT: baseline_entry}})
+
+    with pytest.raises(ValueError, match="dialogue ids do not match"):
+        sbs.load_baseline_results(path, subset)
+
+
+def test_load_baseline_results_refuses_a_missing_baseline_entry(tmp_path: Path) -> None:
+    subset = _subset_with_ids("d0")
+    path = _write_results(tmp_path, {"side_by_side": {}})
+
+    with pytest.raises(ValueError, match="no side_by_side"):
+        sbs.load_baseline_results(path, subset)
+
+
+def test_load_baseline_results_refuses_unreadable_file(tmp_path: Path) -> None:
+    subset = _subset_with_ids("d0")
+    missing = tmp_path / "does-not-exist.json"
+
+    with pytest.raises(ValueError, match="could not read"):
+        sbs.load_baseline_results(missing, subset)
+
+
+def test_load_baseline_results_refuses_invalid_json(tmp_path: Path) -> None:
+    subset = _subset_with_ids("d0")
+    path = tmp_path / "bad.json"
+    path.write_text("{not valid json", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not valid JSON"):
+        sbs.load_baseline_results(path, subset)
 
 
 def test_azure_subset_is_the_first_n_dialogues_deterministically() -> None:

@@ -146,6 +146,43 @@ matches too. Any failure stops the run before the FIRST Azure call -- zero EUR s
 one clear, actionable message. ``--preflight-only`` runs just this (zero env-file read, zero
 Azure call, zero cost guard), so ``scripts/azure/openai_live_check.sh --gate-db
 --preflight-only`` can prove the gate DB stack works before any real/costed run.
+
+**Part 2h fix (bug confirmed against the user's 4th real run, 2026-11-28 16:23): the
+token-budget phase (and every candidate call phase (c)'s real pipeline makes) was NOT getting
+part 2g's own reasoning headroom.** That run's ``token_budget`` measurements show bounds of
+exactly ``router=200``/``groundedness=16``/``answer=1024`` -- the bare, non-reasoning BASE
+constants, zero headroom -- and phase (c) lost 15/30 ``gpt-5-mini`` dialogues to
+``AzureReasoningBudgetExhausted`` (groundedness 12, answer 2, judge 1). Root cause:
+``Settings.effective_bound`` (config.py) only adds headroom when
+``settings.azure_openai_reasoning_model`` is ``True`` on the GLOBAL ``Settings`` instance every
+call site fetches via its OWN ``get_settings()`` -- this module only ever sets that flag on the
+per-deployment :class:`AzureOpenAIChat` client it builds (the ``reasoning_model=`` constructor
+kwarg), never on the environment ``get_settings()`` itself reads. In production, the deployment
+switch sets ``AZURE_OPENAI_REASONING_MODEL=true`` as a real env var, so this is a BLIND SPOT of
+this tool alone, not a production bug.
+
+Fix: :func:`_settings_for_reasoning` (a ``Settings.model_copy`` with only
+``azure_openai_reasoning_model`` overridden, every other field -- endpoint/api_key/deployment --
+left exactly as the caller already had it) feeds this module's OWN ``effective_bound`` calls
+(``measure_token_budget``, ``run_smoke``'s ``_smoke_bound``); :func:`_production_reasoning_env`
+(an ``AZURE_OPENAI_REASONING_MODEL`` env-var context manager, restoring the exact previous value
+on exit) wraps :func:`run_side_by_side`'s per-deployment ``evaluate_dialogues`` call so every
+``get_settings()`` call the REAL pipeline makes along the way (``generation.py``,
+``assistant/{router,fast_path,memory,replies}.py``, ``eval/judge.py`` -- router/answer/
+groundedness/chitchat/offtopic/abstention/memory/judge, every call type) sees the SAME
+``azure_openai_reasoning_model`` the deployment under test actually has, matching the
+production post-switch configuration exactly, baseline and candidate alike. ``measure_token_budget``
+now also reports an explicit ``effective_bounds_used`` dict (router/answer/groundedness) so a
+run's own evidence file states the bounds it actually used, not just each measurement's own
+``bound`` field.
+
+**Part 2h also adds ``--candidate-only --baseline-from <results.json>``**: re-runs ONLY
+``gpt-5-mini`` (smoke's baseline entry skipped, phase (c)'s baseline loop iteration skipped),
+reusing a PREVIOUS run's ``gpt-4.1-mini`` ``side_by_side`` entry as-is
+(:func:`load_baseline_results`, which refuses -- before any Azure call -- unless that entry
+completed exactly as many dialogues as today's subset AND covers the identical set of dialogue
+ids) so a user whose baseline already passed 30/30 never has to pay for it again while
+iterating on the candidate-only bug above.
 """
 
 from __future__ import annotations
@@ -742,6 +779,56 @@ def _patched_post(guarded: Callable[..., httpx.Response]) -> Any:
         httpx.post = original
 
 
+# Part 2h: the ONE env var name `Settings.azure_openai_reasoning_model` reads (pydantic-settings'
+# default case-insensitive env-name-from-field-name mapping) -- the production deployment switch
+# sets this; this module mirrors it for the duration of a candidate/baseline call, never beyond.
+_REASONING_MODEL_ENV_VAR = "AZURE_OPENAI_REASONING_MODEL"
+
+
+def _settings_for_reasoning(settings: Settings, reasoning: bool) -> Settings:
+    """Part 2h: a copy of ``settings`` with ONLY ``azure_openai_reasoning_model`` forced to
+    ``reasoning`` -- every other field (endpoint/api_key/deployment/...) stays exactly what the
+    caller's own ``settings`` already has. Used for this MODULE's own direct
+    ``settings.effective_bound(...)`` calls (``measure_token_budget``, ``run_smoke``'s
+    ``_smoke_bound``) so they compute the SAME bound the deployment under test would actually get
+    in production, regardless of what ``AZURE_OPENAI_REASONING_MODEL`` happens to be set to in
+    the user's own shell/`.env` right now (the part 2h bug: it is ``False`` there until the real
+    production switch, so the un-fixed code silently measured/sent the bare non-reasoning base).
+    Never re-reads the environment (a fresh ``get_settings()`` would lose any constructor-level
+    override a caller/test made, e.g. a fake endpoint) -- a pure, local ``model_copy``."""
+    return settings.model_copy(update={"azure_openai_reasoning_model": reasoning})
+
+
+@contextlib.contextmanager
+def _production_reasoning_env(reasoning: bool) -> Any:
+    """Part 2h: temporarily set :data:`_REASONING_MODEL_ENV_VAR` in the REAL process
+    environment to ``reasoning``, for the duration of the ``with`` block -- restores the exact
+    previous value (present or absent) on exit, success or exception, same discipline as
+    :func:`_patched_post`.
+
+    Unlike :func:`_settings_for_reasoning` (a local copy this module's own code reads), this is
+    what makes the REAL pipeline (``evaluate_dialogues`` -> ``generation.py``/
+    ``assistant/{router,fast_path,memory,replies}.py``/``eval/judge.py``) see the right value:
+    every one of those modules calls its OWN fresh ``rag_app.config.get_settings()`` (never
+    cached -- ``get_settings()`` is a plain ``Settings()`` constructor call, re-reading the
+    environment every time, verified by
+    ``test_get_settings_is_never_cached_so_an_env_override_is_never_leaked_between_deployments``)
+    with no settings-injection point of its own, so an env var is the only lever this module has
+    to make every one of THEIR ``get_settings()`` calls agree with the ``AzureOpenAIChat`` client
+    this module itself built with ``reasoning_model=reasoning``. Wrapping each deployment's own
+    call (never left set across the baseline/candidate boundary) is what "restored afterwards
+    for the baseline" means in this block's instructions."""
+    original = os.environ.get(_REASONING_MODEL_ENV_VAR)
+    os.environ[_REASONING_MODEL_ENV_VAR] = "true" if reasoning else "false"
+    try:
+        yield
+    finally:
+        if original is None:
+            os.environ.pop(_REASONING_MODEL_ENV_VAR, None)
+        else:
+            os.environ[_REASONING_MODEL_ENV_VAR] = original
+
+
 # ---------------------------------------------------------------------------
 # Phase (a): smoke + API-version probe
 # ---------------------------------------------------------------------------
@@ -832,7 +919,9 @@ def _smoke_bound(settings: Settings, *, reasoning: bool, non_reasoning_bound: in
     )
 
 
-def run_smoke(settings: Settings, cost_guard: CostGuard) -> dict[str, Any]:
+def run_smoke(
+    settings: Settings, cost_guard: CostGuard, *, skip_baseline: bool = False
+) -> dict[str, Any]:
     """Phase (a): one ``chat`` + one ``chat_json`` call against each deployment. Each call
     reserves (and settles) its OWN worst case from ``cost_guard`` -- via :func:`make_guarded_post`
     patched into the global ``httpx.post`` for the duration of this call -- instead of one flat
@@ -843,9 +932,22 @@ def run_smoke(settings: Settings, cost_guard: CostGuard) -> dict[str, Any]:
     whose hidden reasoning tokens STILL exhaust that bound (``AzureReasoningBudgetExhausted``,
     ``rag_app.llm``) is recorded as a distinct, explicit ``"reasoning_budget_exhausted"`` error
     type rather than surfacing as an opaque JSON-decode failure (or, for ``chat_json``, being
-    silently swallowed by its own retry+fallback and wrongly reported as ``chat_json_ok=True``)."""
+    silently swallowed by its own retry+fallback and wrongly reported as ``chat_json_ok=True``).
+
+    Part 2h fix: ``_smoke_bound`` is now fed :func:`_settings_for_reasoning` (not the raw,
+    env-sourced ``settings``) so its own ``effective_bound`` call sees the SAME
+    ``azure_openai_reasoning_model`` the deployment actually under test has, not whatever the
+    user's own shell/.env happens to be set to right now. ``skip_baseline`` (``--candidate-only``,
+    part 2h) runs only :data:`CANDIDATE_DEPLOYMENT` -- the returned dict then has no
+    :data:`BASELINE_DEPLOYMENT` key at all (never a placeholder/zeroed entry)."""
     results: dict[str, Any] = {}
-    for deployment, reasoning in ((BASELINE_DEPLOYMENT, False), (CANDIDATE_DEPLOYMENT, True)):
+    deployments = (
+        ((CANDIDATE_DEPLOYMENT, True),)
+        if skip_baseline
+        else ((BASELINE_DEPLOYMENT, False), (CANDIDATE_DEPLOYMENT, True))
+    )
+    for deployment, reasoning in deployments:
+        effective_settings = _settings_for_reasoning(settings, reasoning)
         chat = AzureOpenAIChat(
             endpoint=settings.azure_openai_endpoint,
             api_key=settings.azure_openai_api_key,
@@ -857,10 +959,10 @@ def run_smoke(settings: Settings, cost_guard: CostGuard) -> dict[str, Any]:
             cost_guard, "smoke", azure_endpoint=settings.azure_openai_endpoint
         )
         chat_bound = _smoke_bound(
-            settings, reasoning=reasoning, non_reasoning_bound=SMOKE_MAX_TOKENS
+            effective_settings, reasoning=reasoning, non_reasoning_bound=SMOKE_MAX_TOKENS
         )
         json_bound = _smoke_bound(
-            settings, reasoning=reasoning, non_reasoning_bound=SMOKE_JSON_MAX_TOKENS
+            effective_settings, reasoning=reasoning, non_reasoning_bound=SMOKE_JSON_MAX_TOKENS
         )
 
         with _patched_post(guarded_post):
@@ -1074,11 +1176,25 @@ def measure_token_budget(
     helper/base every real call site uses, so this measurement is against the bound production
     will actually send, not a separate hand-picked number), now also SETTLED down to the real
     ``usage.completion_tokens`` the response reports.
+
+    **Part 2h fix (the bug the user's 4th real run caught):** this phase ALWAYS measures
+    :data:`CANDIDATE_DEPLOYMENT` (the only deployment with hidden reasoning tokens to measure),
+    yet it used to call ``settings.effective_bound`` on the raw, env-sourced ``settings`` --
+    which has ``azure_openai_reasoning_model=False`` until the real production switch, so every
+    bound this phase measured/reserved was the bare non-reasoning base (``router=200``,
+    ``answer=1024``, ``groundedness=16`` -- exactly what the 4th real run's own evidence file
+    shows). Every use below now goes through :func:`_settings_for_reasoning` (forced ``True``),
+    so this measurement -- and the ``bound`` it reserves -- matches what production actually
+    sends once the switch is flipped.
     """
+    effective_settings = _settings_for_reasoning(settings, True)
     measurements: list[dict[str, Any]] = []
     max_visible = 0
     guarded_post = make_guarded_post(
-        cost_guard, "token-budget", azure_endpoint=settings.azure_openai_endpoint, post=post
+        cost_guard,
+        "token-budget",
+        azure_endpoint=effective_settings.azure_openai_endpoint,
+        post=post,
     )
     # Part 2g: the REAL non-reasoning base each call type's own production call site uses
     # (``assistant.router.ROUTER_MAX_TOKENS``, ``generation.GROUNDEDNESS_MAX_TOKENS``,
@@ -1090,15 +1206,15 @@ def measure_token_budget(
         "groundedness": GROUNDEDNESS_MAX_TOKENS,
     }
     for call_type, messages in representative_prompts(dialogues):
-        base = base_tokens_by_call_type.get(call_type, settings.max_tokens)
-        bound = settings.effective_bound(base, call_type)
+        base = base_tokens_by_call_type.get(call_type, effective_settings.max_tokens)
+        bound = effective_settings.effective_bound(base, call_type)
 
         def _call_raw(messages: list[Message] = messages, bound: int = bound) -> dict[str, Any]:
             return _raw_reasoning_chat_call(
-                endpoint=settings.azure_openai_endpoint,
-                api_key=settings.azure_openai_api_key,
+                endpoint=effective_settings.azure_openai_endpoint,
+                api_key=effective_settings.azure_openai_api_key,
                 deployment=CANDIDATE_DEPLOYMENT,
-                api_version=settings.azure_openai_reasoning_api_version,
+                api_version=effective_settings.azure_openai_reasoning_api_version,
                 messages=messages,
                 max_tokens=bound,
                 post=guarded_post,
@@ -1142,12 +1258,19 @@ def measure_token_budget(
     # (part 2g: ``settings.effective_bound``, headroom-based, replacing the old flat 3072/512
     # provisional defaults it is still useful to print alongside the measured recommendation).
     recommended = ((int(max_visible * 1.5) // 256) + 1) * 256 if max_visible else None
+    # Part 2h: an explicit, top-level record of the EFFECTIVE bound this phase actually used for
+    # every call type it measures (not just buried inside each `measurements` row) -- this is
+    # what the user's run evidence now states plainly, instead of requiring a re-derivation.
+    effective_bounds_used = {
+        "router": effective_settings.effective_bound(ROUTER_MAX_TOKENS, "router"),
+        "answer": effective_settings.effective_bound(effective_settings.max_tokens, "answer"),
+        "groundedness": effective_settings.effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness"),
+    }
     return {
         "measurements": measurements,
-        "provisional_max_tokens": settings.effective_bound(settings.max_tokens, "answer"),
-        "provisional_groundedness_max_tokens": settings.effective_bound(
-            GROUNDEDNESS_MAX_TOKENS, "groundedness"
-        ),
+        "effective_bounds_used": effective_bounds_used,
+        "provisional_max_tokens": effective_bounds_used["answer"],
+        "provisional_groundedness_max_tokens": effective_bounds_used["groundedness"],
         "recommended_max_tokens": recommended,
     }
 
@@ -1271,6 +1394,63 @@ def azure_subset(dialogues: list[Dialogue], size: int = AZURE_SUBSET_SIZE) -> li
     return dialogues[:size]
 
 
+def load_baseline_results(path: Path, subset: list[Dialogue]) -> dict[str, Any]:
+    """Part 2h (``--candidate-only``): load a PREVIOUS run's ``results.json`` and return its
+    ``side_by_side[BASELINE_DEPLOYMENT]`` entry, to be reused as-is by :func:`run_side_by_side`
+    instead of re-running ``gpt-4.1-mini``.
+
+    **Fails CLOSED** (raises :class:`ValueError`, before any Azure call, before the cost guard
+    even exists) unless the baseline entry:
+
+    1. Exists at all (``side_by_side.<BASELINE_DEPLOYMENT>`` in the file).
+    2. Completed EXACTLY ``len(subset)`` dialogues -- both ``dialogues_completed`` and
+       ``dialogues_total`` -- never a partial/cost-capped baseline run.
+    3. Covers the IDENTICAL set of dialogue ids ``subset`` has today -- a baseline from a
+       different golden-set version/subset size would silently misalign with the candidate's
+       own ids, corrupting :func:`_flipped_questions`'s comparison.
+
+    Never reads or returns anything from the file beyond that one entry -- the same no-secrets
+    shape (ids, token counts, EUR, exception classes only) :func:`run_side_by_side` itself ever
+    produces, since the source file was written by this same tool."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"--baseline-from: could not read {path}: {type(exc).__name__}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--baseline-from: {path} is not valid JSON: {exc}") from exc
+    side_by_side = data.get("side_by_side", {}) if isinstance(data, dict) else {}
+    baseline = side_by_side.get(BASELINE_DEPLOYMENT)
+    if not isinstance(baseline, dict):
+        raise ValueError(
+            f"--baseline-from: {path} has no side_by_side.{BASELINE_DEPLOYMENT} entry -- "
+            "refusing to reuse it"
+        )
+    expected_n = len(subset)
+    completed = baseline.get("dialogues_completed")
+    total = baseline.get("dialogues_total")
+    if completed != expected_n or total != expected_n:
+        raise ValueError(
+            f"--baseline-from: {path}'s {BASELINE_DEPLOYMENT} entry has "
+            f"dialogues_completed={completed}/dialogues_total={total}, expected "
+            f"{expected_n}/{expected_n} -- refusing to reuse a partial or mismatched-size "
+            "baseline"
+        )
+    per_turn = baseline.get("per_turn")
+    if not isinstance(per_turn, list):
+        raise ValueError(f"--baseline-from: {path}'s {BASELINE_DEPLOYMENT} entry has no per_turn")
+    baseline_ids = {row.get("dialogue_id") for row in per_turn}
+    current_ids = {dialogue.id for dialogue in subset}
+    if baseline_ids != current_ids:
+        raise ValueError(
+            f"--baseline-from: {path}'s {BASELINE_DEPLOYMENT} dialogue ids do not match "
+            "today's golden-set subset -- refusing to reuse a baseline from a different "
+            "golden-set version/subset"
+        )
+    return baseline
+
+
 def _flipped_questions(results: dict[str, Any]) -> list[dict[str, Any]]:
     """DA-14.7-migration-live-2a-3: every ``(dialogue_id, turn_index)`` whose judge verdict
     (``correct``) differs between :data:`BASELINE_DEPLOYMENT` and :data:`CANDIDATE_DEPLOYMENT` --
@@ -1303,6 +1483,9 @@ def run_side_by_side(
     cost_guard: CostGuard,
     session_factory: Callable[[], Any],
     subset: list[Dialogue],
+    *,
+    skip_baseline: bool = False,
+    baseline_reuse: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Phase (c): Option B -- re-run BOTH deployments on the identical subset, reusing the real
     pipeline (``evaluate_dialogues``) so the comparison exercises router/memory/retrieval exactly
@@ -1337,10 +1520,37 @@ def run_side_by_side(
     exactly like :func:`run_smoke`/:func:`measure_token_budget` already isolate failures per
     call. Only :class:`CostCapExceeded` (a deliberate budget stop, never a per-call bug) still
     breaks the loop early.
+
+    **Part 2h fix (the bug the user's 4th real run caught):** every Azure HTTP call
+    ``evaluate_dialogues`` makes goes through ``generation.py``/``assistant/*.py``/
+    ``eval/judge.py``, each of which calls its OWN ``get_settings()`` to decide its
+    ``max_tokens`` bound via ``settings.effective_bound`` -- none of those modules receive this
+    function's own ``settings``/``chat`` objects. Without :func:`_production_reasoning_env`
+    wrapping the whole per-deployment call below, every one of THOSE bounds silently stayed at
+    the bare non-reasoning base for the candidate deployment too (exactly how 15/30
+    ``gpt-5-mini`` dialogues were lost: groundedness 12, answer 2, judge 1 -- all
+    ``AzureReasoningBudgetExhausted``).
+
+    **Part 2h also adds** ``skip_baseline``/``baseline_reuse`` (``--candidate-only``): when
+    ``skip_baseline`` is ``True``, the baseline deployment's own loop iteration (and therefore
+    every Azure call it would have made) is skipped entirely -- ``baseline_reuse`` (a PREVIOUS
+    run's ``results[BASELINE_DEPLOYMENT]`` entry, validated by :func:`load_baseline_results`
+    before this function is ever called) is reused verbatim as ``results[BASELINE_DEPLOYMENT]``
+    instead, so ``flipped`` (:func:`_flipped_questions`) still compares the fresh candidate
+    ``per_turn`` against a real (if older) baseline, never a synthetic one.
     """
+    if skip_baseline and baseline_reuse is None:
+        raise ValueError("run_side_by_side: skip_baseline=True requires baseline_reuse")
     results: dict[str, Any] = {}
+    if skip_baseline:
+        results[BASELINE_DEPLOYMENT] = baseline_reuse
     n = len(subset)
-    for deployment, reasoning in ((BASELINE_DEPLOYMENT, False), (CANDIDATE_DEPLOYMENT, True)):
+    deployments = (
+        ((CANDIDATE_DEPLOYMENT, True),)
+        if skip_baseline
+        else ((BASELINE_DEPLOYMENT, False), (CANDIDATE_DEPLOYMENT, True))
+    )
+    for deployment, reasoning in deployments:
         chat = AzureOpenAIChat(
             endpoint=settings.azure_openai_endpoint,
             api_key=settings.azure_openai_api_key,
@@ -1358,7 +1568,11 @@ def run_side_by_side(
         dialogues_completed = 0
         stopped: CostCapExceeded | None = None
         start = time.perf_counter()
-        with session_factory() as session, _patched_post(guarded_post):
+        with (
+            session_factory() as session,
+            _patched_post(guarded_post),
+            _production_reasoning_env(reasoning),
+        ):
             for dialogue in subset:
                 log_start = len(cost_guard.log)
                 try:
@@ -1549,6 +1763,25 @@ def main(argv: list[str] | None = None) -> int:
             "live-2f-1). Use this to prove the gate DB stack works before a real run."
         ),
     )
+    parser.add_argument(
+        "--candidate-only",
+        action="store_true",
+        help=(
+            "run only gpt-5-mini (smoke's baseline entry and phase (c)'s baseline loop are "
+            "both skipped); requires --baseline-from (part 2h)."
+        ),
+    )
+    parser.add_argument(
+        "--baseline-from",
+        type=Path,
+        default=None,
+        help=(
+            "with --candidate-only: reuse a PREVIOUS run's results.json gpt-4.1-mini "
+            "side_by_side entry instead of re-running it -- refused unless it completed "
+            "exactly as many dialogues as today's subset, with the identical dialogue ids "
+            "(part 2h, load_baseline_results())."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1607,6 +1840,29 @@ def _run(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    # Part 2h: --candidate-only/--baseline-from are only ever meaningful together -- checked
+    # BEFORE anything else (zero EUR, zero env-file read either way).
+    if args.candidate_only and not args.baseline_from:
+        print("ERROR: --candidate-only requires --baseline-from <results.json>", file=sys.stderr)
+        return 2
+    if args.baseline_from and not args.candidate_only:
+        print("ERROR: --baseline-from is only used together with --candidate-only", file=sys.stderr)
+        return 2
+
+    # Loaded early (part 2h) -- a pure local file read, no Azure call, no env-file read -- so
+    # --candidate-only's baseline validation below can refuse BEFORE preflight/get_settings/any
+    # cost guard even exist, exactly like resolve_prices_path()'s own fail-closed discipline.
+    dialogues = load_dialogues()
+    subset = azure_subset(dialogues)
+
+    baseline_reuse: dict[str, Any] | None = None
+    if args.candidate_only:
+        try:
+            baseline_reuse = load_baseline_results(args.baseline_from, subset)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
     # Part 2f (DA-14.7-migration-live-2f-1): the FIRST real user run lost 13/30 and 18/30
     # dialogues to OperationalError because no DB was running at all -- checked BEFORE
     # phase (a)'s first Azure call (never after), whenever phase (c) is going to run.
@@ -1662,7 +1918,7 @@ def _run(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        report["smoke"] = run_smoke(settings, cost_guard)
+        report["smoke"] = run_smoke(settings, cost_guard, skip_baseline=args.candidate_only)
     except CostCapExceeded as exc:
         return _fail("smoke_blocked", exc)
     except Exception as exc:  # noqa: BLE001 - 2e: phase isolation -- see this function's
@@ -1671,7 +1927,6 @@ def _run(args: argparse.Namespace) -> int:
         report["smoke_error"] = _diagnostic_info(exc)
     _checkpoint()
 
-    dialogues = load_dialogues()
     try:
         report["token_budget"] = measure_token_budget(settings, cost_guard, dialogues)
     except CostCapExceeded as exc:
@@ -1683,10 +1938,16 @@ def _run(args: argparse.Namespace) -> int:
     if not args.smoke_only:
         from rag_app.db.session import make_session_factory
 
-        subset = azure_subset(dialogues)
         session_factory = make_session_factory()
         try:
-            report["side_by_side"] = run_side_by_side(settings, cost_guard, session_factory, subset)
+            report["side_by_side"] = run_side_by_side(
+                settings,
+                cost_guard,
+                session_factory,
+                subset,
+                skip_baseline=args.candidate_only,
+                baseline_reuse=baseline_reuse,
+            )
         except CostCapExceeded as exc:
             return _fail("side_by_side_blocked", exc)
         except Exception as exc:  # noqa: BLE001 - 2e: phase isolation, see above.

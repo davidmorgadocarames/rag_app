@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Azure OpenAI gpt-4.1-mini vs gpt-5-mini live side-by-side check (14.7-migration-live, part 2b;
 # --check-config / --prices added in part 2c; --gate-db / --no-gate-db / --preflight-only added
-# in part 2f).
+# in part 2f; --candidate-only / --baseline-from added in part 2h).
 #
 #   bash scripts/azure/openai_live_check.sh --check-config [--prices <path>]
 #   bash scripts/azure/openai_live_check.sh --preflight-only
 #   bash scripts/azure/openai_live_check.sh [--smoke-only] [--max-eur 0.30] [--no-gate-db] [--prices <path>]
+#   bash scripts/azure/openai_live_check.sh --candidate-only --baseline-from <previous results.json> [--max-eur 0.30]
+#
+# --candidate-only --baseline-from <path> (part 2h): re-runs ONLY gpt-5-mini (smoke's baseline
+# entry and phase (c)'s baseline loop are both skipped) and reuses a PREVIOUS run's
+# gpt-4.1-mini side_by_side entry from <path> instead of paying for it again. The Python module
+# refuses (before any Azure call) unless that entry completed exactly as many dialogues as
+# today's golden-set subset, with the identical dialogue ids (rag_app.eval.azure_side_by_side.
+# load_baseline_results()). Requires --baseline-from; --baseline-from without --candidate-only
+# is also refused (there would be nothing to reuse it for).
 #
 # RUN THIS YOURSELF, in your own Ubuntu/WSL terminal, from this worktree
 # (~/proyectos/wt/14-A1 or wherever branch phase-14-assistant is checked out). NEVER from an
@@ -274,6 +283,8 @@ check_config=0
 preflight_only=0
 no_gate_db=0
 prices_path=""
+candidate_only=0
+baseline_from=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --smoke-only) smoke_only=1 ;;
@@ -283,6 +294,8 @@ while [ $# -gt 0 ]; do
     --gate-db) : ;;   # the default -- accepted as a no-op so the behaviour has an explicit name
     --no-gate-db) no_gate_db=1 ;;
     --prices) prices_path="${2:?--prices needs a value}"; shift ;;
+    --candidate-only) candidate_only=1 ;;
+    --baseline-from) baseline_from="${2:?--baseline-from needs a value}"; shift ;;
     -h|--help) sed -n '2,50p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -292,6 +305,18 @@ done
 prices_args=()
 if [ -n "$prices_path" ]; then
   prices_args=(--prices "$prices_path")
+fi
+
+# part 2h: --candidate-only re-runs only gpt-5-mini, reusing a previous run's gpt-4.1-mini
+# results.json entry (--baseline-from) instead of paying for it again -- both forwarded
+# straight through to the Python module, which does the real validation (load_baseline_results,
+# fail-closed before any Azure call) and refuses one without the other.
+candidate_only_args=()
+if [ "$candidate_only" = 1 ]; then
+  candidate_only_args+=(--candidate-only)
+fi
+if [ -n "$baseline_from" ]; then
+  candidate_only_args+=(--baseline-from "$baseline_from")
 fi
 
 # --check-config needs none of the secret-env-file machinery below: no sourcing, no evidence
@@ -361,6 +386,7 @@ if [ "$smoke_only" = 1 ]; then
   args+=(--smoke-only)
 fi
 args+=("${prices_args[@]}")
+args+=("${candidate_only_args[@]}")
 
 echo "[openai_live_check] running (this talks to Azure OpenAI; cap --max-eur=$max_eur; evidence -> $evidence_dir)"
 # Same convention as scripts/gate.sh: run from backend/ with backend/src on PYTHONPATH (this

@@ -2159,6 +2159,79 @@ dialogue id.
    public documentation, the same "generous, documented stand-in, not a tuned measurement"
    caveat part 2a's own provisional bounds had.
 
+## Decision — Azure OpenAI model migration, live checks part 2h: part 2g's headroom was never
+reaching the candidate (tool-only fix) + `--candidate-only` (block 14.7-migration-live,
+2026-11-28)
+
+The user's FOURTH real run (`--max-eur 0.25`, 2026-11-28 16:23) still lost 15/30 `gpt-5-mini`
+dialogues to `AzureReasoningBudgetExhausted` (groundedness 12, answer 2, judge 1) despite part
+2g's fix landing one commit earlier. That run's own `token_budget` measurements show bounds of
+exactly `router=200`/`groundedness=16`/`answer=1024` -- the bare non-reasoning BASE constants,
+zero headroom. Root cause: `Settings.effective_bound` (config.py, unchanged by this part) only
+adds headroom when `settings.azure_openai_reasoning_model` is `True` on the Settings instance
+each real call site fetches via its OWN `get_settings()` -- a GLOBAL, env-sourced flag. This
+block's own `eval/azure_side_by_side.py` only ever set that flag on the per-deployment
+`AzureOpenAIChat` client it builds (the `reasoning_model=` constructor kwarg), never on the
+process environment `get_settings()` reads -- so every real call site's own `effective_bound`
+call (inside `generation.py`/`assistant/*.py`/`eval/judge.py`, reached through
+`evaluate_dialogues`) kept computing against the bare base for BOTH deployments, regardless of
+which one was actually running. In production this is a non-issue: the deployment switch sets
+`AZURE_OPENAI_REASONING_MODEL=true` as a real env var, so this was a blind spot of THIS TOOL
+alone, never a production bug -- confirmed by this part before writing any fix (reading
+`config.py`/`llm.py` and tracing every `effective_bound` call site back to its own
+`get_settings()`, and the 4th run's evidence file directly).
+
+**Fix (tool-only, `eval/azure_side_by_side.py` + its tests + `openai_live_check.sh` — no
+`config.py`/`llm.py`/`generation.py`/`assistant/*.py` change; `scripts/gate.sh --fast` only,
+per ORCHESTRATION §0 proportional rigour):**
+
+- `_settings_for_reasoning(settings, reasoning)` — a `Settings.model_copy` with ONLY
+  `azure_openai_reasoning_model` overridden, every other field (endpoint/api_key/deployment)
+  left exactly as the caller's own `settings` already had it. Feeds this module's OWN direct
+  `effective_bound` calls (`measure_token_budget`, always candidate-only by design; `run_smoke`'s
+  `_smoke_bound`) so they compute what production would actually send, without re-reading the
+  environment (which would lose a test's/caller's own constructor-level override).
+- `_production_reasoning_env(reasoning)` — a context manager that temporarily sets the real
+  process env var `AZURE_OPENAI_REASONING_MODEL` to `reasoning`, restoring the exact previous
+  value on exit. Wraps `run_side_by_side`'s per-deployment `evaluate_dialogues` call: this is
+  the ONLY lever available to make the REAL pipeline's own, independent `get_settings()` calls
+  (router/answer/groundedness/chitchat/offtopic/abstention/memory/judge — every call type) see
+  the right value, since none of those modules accept a settings object from this tool.
+  Depends on `get_settings()` staying an uncached, plain `Settings()` constructor call (verified
+  directly, not assumed:
+  `test_get_settings_is_never_cached_so_an_env_override_is_never_leaked_between_deployments`).
+- `measure_token_budget` now also returns an explicit `effective_bounds_used` dict
+  (router/answer/groundedness) so a run's evidence file states the bounds it actually used in
+  one place, not only inferred from each measurement's own `bound` field.
+- `--candidate-only --baseline-from <results.json>` (`load_baseline_results`): re-runs ONLY
+  `gpt-5-mini` (smoke's baseline entry and phase (c)'s baseline loop iteration both skipped),
+  reusing a PREVIOUS run's `gpt-4.1-mini` `side_by_side` entry as-is. Fails CLOSED -- before any
+  Azure call, before the cost guard exists -- unless that entry completed EXACTLY as many
+  dialogues as today's golden-set subset (`dialogues_completed == dialogues_total ==
+  len(subset)`) AND covers the IDENTICAL set of dialogue ids; a baseline from a different
+  golden-set version/subset size would silently misalign with the candidate's own ids and
+  corrupt the `flipped` comparison.
+
+### Known limitations (self-reported, not just design) -- part 2h
+
+1. **This was a bug in THIS TOOL's own measurement/replay harness, not in application code** --
+   `config.py`/`llm.py`/`generation.py`/`assistant/*.py` are byte-identical to part 2g; the fix
+   is entirely in how `eval/azure_side_by_side.py` drives those already-correct call sites. A
+   future caller of `effective_bound` that is NOT reached through `get_settings()` (e.g. a
+   hypothetical caller that is handed a `Settings` instance directly, bypassing the module-level
+   singleton pattern every current call site uses) would not be covered by
+   `_production_reasoning_env`'s env-var mechanism and would need the SAME fix applied again.
+2. **The env-var mechanism is global-process, not scoped to a thread/call** -- `run_side_by_side`
+   already runs its two deployments strictly sequentially (same discipline as the cost guard's
+   own lock, part 2d), so this is not exercised concurrently today; a future concurrent caller
+   of this module would need a different mechanism (e.g. passing `effective_settings` through
+   `evaluate_dialogues` explicitly, which is out of this block's declared `touches`).
+3. **`--candidate-only`'s reused baseline is only validated for completeness/id-match, never
+   for recency** -- an operator could reuse a baseline from a stale prompt/code version that
+   still happens to report the same dialogue ids and completion counts; this is a deliberate
+   trust-the-operator trade-off (the same one `--baseline-from`'s whole purpose assumes), not
+   re-verified against the current golden-set CONTENT (only its id set).
+
 ## Rollback
 
 14-D2: ride-along 1 changes LIVE runtime behaviour (a context-free raw `"followup"` now
