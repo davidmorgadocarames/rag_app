@@ -2390,7 +2390,9 @@ exact regression the "tried and reverted" paragraph above documents.
    (0 Azure calls in this block, F43) -- it is a reasoned estimate from the CORRECTED
    understanding of the real call shape (schema-constrained, truncation-bounded on the way
    out), not a re-measurement. `--router-only --show-bounds` is the standing rule before
-   relying on it for a paid run (see this part's own "Needs the user's decision").
+   relying on it for a paid run (see this part's own "Needs the user's decision"). **Superseded
+   by part 2k below:** a real `--router-only` run proved this estimate too tight for ambiguous
+   messages; the headroom was raised from 512 to 1024 there, with the real evidence cited.
 2. **The 300-character truncation is a blunt cut, not a smart one** -- it can end mid-word
    (`.rstrip()` only trims trailing whitespace after the cut, never re-wraps to a word
    boundary). Acceptable because it is a safety net for an already-pathological response (every
@@ -2404,6 +2406,58 @@ exact regression the "tried and reverted" paragraph above documents.
 4. **This part does not re-run the Azure side-by-side live comparison** -- DEC-067's own
    decision was to defer that to the cheap `--router-only` re-measure plus a future full switch
    decision (Jan-Feb 2027), not to re-verify gpt-5-mini's cost/quality trade-off again here.
+
+## Decision — Azure OpenAI model migration, live checks part 2k: the 300-char truncation is no
+longer silent (fix for DA-14.7-migration-live-2j-2, block 14.7-migration-live, 2026-11-28)
+
+**Finding fixed:** the DA's "Part 2j review" (medium, not a blocker) found `_truncate` fired with
+zero log output and no metric, unlike every other degrade path in `route()` (the fallback,
+suspicious-output and every tie-breaker branch all log) -- part 2j's own limitation #2 above
+("never expected to fire on legitimate traffic") was therefore unmonitorable in production: if it
+ever DID fire, nothing would show it.
+
+**Fix (`assistant/router.py`, APP CODE):** `_truncate` now takes a `field` keyword
+(`"standalone_query"`/`"clarification"`, always a literal at both call sites, never
+caller-supplied text) and, only when it actually shortens its input, logs
+`logger.warning("router %s truncated (original %d chars, max %d chars)", field,
+original_length, max_chars)` -- the same style as the module's other warnings (a short,
+hand-built message with safe, bounded fields only). The truncated/original TEXT itself is never
+logged (it is user content, same discipline as every other call site in this module). A value
+already within the limit is unchanged: no log line, same byte-identical return as before.
+
+**Self-reported boundary (not fixed in this part):** the DA's finding also recommended a
+matching Prometheus counter (e.g. `secrag_router_field_truncated_total{field=...}`). That
+requires a new `Counter` in `rag_app.metrics` (the module that centralises every metric
+definition behind the `check_no_pii_labels`/`SAFE_METRIC_LABELS` review gate) and, for
+consistency with the existing per-feature pattern, a listing in `rag_app.features`' assistant
+registry entry -- both files are outside this block's own `touches`, so adding either here would
+fail `dag.py check-touches`. Deferred to a follow-up block that either block owns, or whose
+`touches` is widened first (living-graph rule). The warning above is a real, non-vacuous signal
+in the application log in the meantime; it is just not yet queryable as a Prometheus time
+series.
+
+**Tests:** two new positive tests (standalone_query/clarification each overlong) assert exactly
+one `WARNING`-level log record naming the field and both lengths, and assert the planted
+character never appears in the message; one new negative control (both fields short) asserts
+zero `WARNING` records. All three would FAIL on the pre-2k code (no log line at all).
+
+**Fix 2 (`config.py`, APP CODE, scope addition from a REAL user run while this part was in
+progress):** the user's own `openai_live_check.sh --router-only` run (evidence
+`~/secrag-agent-logs/14.7-migration-live/evidence/live-20261128T221541Z/results.json`)
+confirmed part 2j's root-cause fix (visible router output is genuinely small, 37-62 tokens) but
+also showed part 2j's 512-token headroom was too tight specifically for `"ambiguous"`
+messages: `ambiguous-is-it-safe:0` exhausted the FULL 712-token bound (reasoning 712, visible
+0 -- no classification emitted at all, the exact `AzureReasoningBudgetExhausted` failure mode
+this headroom mechanism exists to prevent) and `ambiguous-fix-it:0` used 702; most OTHER
+messages still reasoned only ~128. `azure_openai_reasoning_headroom_by_call_type["router"]`
+raised 512 -> 1024 (bound 200+1024 = 1224, the SAME value every other call type's flat default
+already uses) -- comment updated with the real evidence; the non-reasoning path is untouched
+(`effective_bound` still returns `base` unchanged whenever `azure_openai_reasoning_model` is
+`False`, the live default). `test_effective_bound_reads_the_per_call_type_headroom_map_for_router`
+(part 2j) plants a deliberately different override via `model_copy` so its own assertion stays
+non-vacuous now that the production router value coincidentally equals the flat default; a new
+`test_effective_bound_production_router_headroom_is_1024_part_2k` pins the real shipped value
+so a future silent regression back toward 512 would fail it.
 
 ## Rollback
 

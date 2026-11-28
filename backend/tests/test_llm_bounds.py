@@ -222,13 +222,33 @@ def test_effective_bound_arithmetic_matches_the_measured_values_used_by_config()
 
 def test_effective_bound_reads_the_per_call_type_headroom_map_for_router() -> None:
     """Would FAIL on the pre-2j code (`call_type` accepted but never read -- every call type,
-    including router, always got the flat `azure_openai_reasoning_headroom_tokens` default)."""
-    settings = _reasoning_settings()
+    including router, always got the flat `azure_openai_reasoning_headroom_tokens` default).
+
+    Part 2k raised the production router override to 1024 -- the SAME value as the flat
+    default (see that field's own comment: a real `--router-only` run showed ambiguous
+    messages reasoning well past the old 512 headroom). That coincidence would make an
+    equality-with-the-production-map assertion vacuous (a map that was silently never
+    consulted would produce the identical bound today), so this test instead plants a
+    DELIBERATELY DIFFERENT override via `model_copy` to prove the lookup mechanism itself is
+    actually exercised, independent of what the production default happens to be."""
+    settings = _reasoning_settings().model_copy(
+        update={"azure_openai_reasoning_headroom_by_call_type": {"router": 777}}
+    )
     router_headroom = settings.azure_openai_reasoning_headroom_by_call_type["router"]
     assert router_headroom != settings.azure_openai_reasoning_headroom_tokens
     assert settings.effective_bound(ROUTER_MAX_TOKENS, "router") == ROUTER_MAX_TOKENS + (
         router_headroom
     )
+
+
+def test_effective_bound_production_router_headroom_is_1024_part_2k() -> None:
+    """The real, shipped router override (part 2k, raised from part 2j's original 512) --
+    would FAIL if a future change silently lowered it back without updating this test and the
+    ADR's own cited evidence (live-20261128T221541Z: an ambiguous message exhausted the full
+    712-token bound under the old 512 headroom)."""
+    settings = _reasoning_settings()
+    assert settings.azure_openai_reasoning_headroom_by_call_type["router"] == 1024
+    assert settings.effective_bound(ROUTER_MAX_TOKENS, "router") == ROUTER_MAX_TOKENS + 1024
 
 
 def test_effective_bound_falls_back_to_the_flat_default_for_every_other_call_type() -> None:
@@ -461,9 +481,12 @@ def test_fast_path_chitchat_unchanged_on_the_non_reasoning_path() -> None:
 
 
 def test_router_route_adds_headroom_on_the_reasoning_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Part 2j: "router" has its own, smaller per-call-type override
-    (``azure_openai_reasoning_headroom_by_call_type``) -- not the flat 1024 default every
-    other call type below still gets (see ``_reasoning_settings()``'s own default)."""
+    """Part 2j introduced "router"'s own per-call-type override
+    (``azure_openai_reasoning_headroom_by_call_type``); part 2k raised it to 1024 (same value
+    as the flat default every other call type below also gets, see
+    ``_reasoning_settings()``'s own default) after a real run showed the original 512 was too
+    tight for ambiguous messages -- the override entry is kept (rather than removed) so a
+    future call-type-specific value can still be set independently of the flat default."""
     from rag_app.assistant import router
 
     monkeypatch.setattr(router, "get_settings", _reasoning_settings)

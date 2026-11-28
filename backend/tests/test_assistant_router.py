@@ -15,6 +15,8 @@ router can therefore never make the pipeline less safe than before it existed.
 
 from __future__ import annotations
 
+import pytest
+
 from rag_app import metrics
 from rag_app.assistant.router import (
     ROUTER_CLARIFICATION_MAX_CHARS,
@@ -876,3 +878,71 @@ def test_route_never_truncates_the_fallbacks_raw_query_even_if_long() -> None:
     out = route(chat, overlong_query)
     assert out.intent == "security"
     assert out.standalone_query == overlong_query  # untouched, not truncated
+
+
+# --- Part 2k (DA-14.7-migration-live-2j-2): truncation is observable, never silent ---------
+
+
+def test_route_logs_a_warning_with_no_user_text_when_standalone_query_is_truncated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Would FAIL on the pre-2k code (truncation fired with zero log output). The warning
+    must carry the field name and lengths only -- never the truncated text itself (user
+    content)."""
+    overlong = "x" * (ROUTER_STANDALONE_QUERY_MAX_CHARS + 50)
+    chat = _FakeChat(
+        result=RouterOutput(intent="security", language="en", standalone_query=overlong)
+    )
+    with caplog.at_level("WARNING", logger="rag_app.assistant.router"):
+        out = route(chat, "how do I prevent sql injection?")
+    assert len(out.standalone_query) == ROUTER_STANDALONE_QUERY_MAX_CHARS
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "standalone_query" in message
+    assert str(ROUTER_STANDALONE_QUERY_MAX_CHARS + 50) in message  # original length
+    assert str(ROUTER_STANDALONE_QUERY_MAX_CHARS) in message  # max
+    assert "x" * 10 not in message  # never the truncated text itself (a run of the planted char)
+
+
+def test_route_logs_a_warning_with_no_user_text_when_clarification_is_truncated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    overlong_clarification = "y" * (ROUTER_CLARIFICATION_MAX_CHARS + 50)
+    chat = _FakeChat(
+        result=RouterOutput(
+            intent="ambiguous",
+            language="en",
+            standalone_query="how do I fix this?",
+            clarification=overlong_clarification,
+        )
+    )
+    with caplog.at_level("WARNING", logger="rag_app.assistant.router"):
+        out = route(chat, "how do I fix this?")
+    assert out.clarification is not None
+    assert len(out.clarification) == ROUTER_CLARIFICATION_MAX_CHARS
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "clarification" in message
+    assert str(ROUTER_CLARIFICATION_MAX_CHARS + 50) in message
+    assert str(ROUTER_CLARIFICATION_MAX_CHARS) in message
+    assert "y" * 10 not in message  # never the truncated text itself (a run of the planted char)
+
+
+def test_route_logs_no_warning_when_standalone_query_and_clarification_stay_short(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Negative control: no truncation fires for normal-length output, so no warning is
+    logged either -- the degrade-path signal stays quiet on the happy path."""
+    chat = _FakeChat(
+        result=RouterOutput(
+            intent="ambiguous",
+            language="en",
+            standalone_query="how do I fix this?",
+            clarification="what exactly would you like help fixing?",
+        )
+    )
+    with caplog.at_level("WARNING", logger="rag_app.assistant.router"):
+        route(chat, "how do I fix this?")
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]

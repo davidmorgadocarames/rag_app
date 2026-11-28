@@ -1324,8 +1324,9 @@ def test_measure_token_budget_applies_reasoning_headroom_even_when_settings_says
 
     bounds_by_call_type = {m["call_type"]: m["bound"] for m in result["measurements"]}
     headroom = settings.azure_openai_reasoning_headroom_tokens
-    # Part 2j: "router" has its own, smaller per-call-type override -- every other call type
-    # below still gets the flat default.
+    # Part 2j: "router" has its own per-call-type override (raised to the same value as the
+    # flat default in part 2k, see config.py's own comment) -- every other call type below
+    # still gets the flat default.
     router_headroom = settings.azure_openai_reasoning_headroom_by_call_type["router"]
     assert bounds_by_call_type["router"] == sbs.ROUTER_MAX_TOKENS + router_headroom
     assert bounds_by_call_type["groundedness"] == sbs.GROUNDEDNESS_MAX_TOKENS + headroom
@@ -1977,7 +1978,8 @@ def test_run_side_by_side_makes_every_call_type_see_production_reasoning_switch_
 
     headroom = settings.azure_openai_reasoning_headroom_tokens
     for call_type in ("router", "answer", "groundedness", "judge", "memory"):
-        # Part 2j: "router" has its own, smaller per-call-type override.
+        # Part 2j: "router" has its own per-call-type override (part 2k: same value as the
+        # flat default -- see config.py's own comment).
         expected_headroom = settings.azure_openai_reasoning_headroom_by_call_type.get(
             call_type, headroom
         )
@@ -2809,8 +2811,9 @@ _SHOW_BOUNDS_EXPECTED_HEADROOM: dict[str, int] = {
 
 
 def _expected_call_type_headroom(call_type: str) -> int:
-    """Part 2j: "router" has its own, smaller per-call-type override
-    (``Settings.azure_openai_reasoning_headroom_by_call_type``) -- every other call type still
+    """Part 2j: "router" has its own per-call-type override
+    (``Settings.azure_openai_reasoning_headroom_by_call_type``, part 2k: same value as the
+    flat default) -- every other call type still
     falls back to the flat ``azure_openai_reasoning_headroom_tokens`` default."""
     defaults = Settings()
     return defaults.azure_openai_reasoning_headroom_by_call_type.get(

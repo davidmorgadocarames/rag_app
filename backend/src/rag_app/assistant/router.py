@@ -286,12 +286,34 @@ def _delimited(label: str, text: str) -> str:
     return f"<<<{label}>>>\n{text}\n<<<END {label}>>>"
 
 
-def _truncate(text: str, max_chars: int) -> str:
+def _truncate(text: str, max_chars: int, *, field: str) -> str:
     """Part 2j's server-side length cap (see ``ROUTER_STANDALONE_QUERY_MAX_CHARS``'s own
     comment for why this cannot live in the schema instead). Never raises; a value already
     within ``max_chars`` is returned byte-identical -- every golden-set item today is far
-    shorter than either limit, so this never fires in the deterministic eval."""
-    return text if len(text) <= max_chars else text[:max_chars].rstrip()
+    shorter than either limit, so this never fires in the deterministic eval.
+
+    **Part 2k (DA-14.7-migration-live-2j-2, medium):** when it DOES fire, log a warning in
+    the same style as every other degrade path in ``route()`` below (field name + lengths
+    only -- NEVER the text itself, which is user content, per this module's own no-raw-text
+    discipline). ``field`` is always one of the two literal call-site names below, never a
+    caller-supplied string, so the log line can never carry attacker-controlled text either.
+    **Self-reported boundary:** the matching Prometheus counter the same finding recommends
+    (``secrag_router_field_truncated_total{field=...}``) is deferred to a follow-up block --
+    ``rag_app.metrics``/``rag_app.features`` (the module that centralises every metric
+    definition and the admin feature registry that lists them) are outside this block's own
+    ``touches``, so adding a new ``Counter`` here would fail ``dag.py check-touches``. The
+    warning below is a real, non-vacuous signal in the meantime (visible in the application
+    log), just not yet queryable as a time series."""
+    if len(text) <= max_chars:
+        return text
+    original_length = len(text)
+    logger.warning(
+        "router %s truncated (original %d chars, max %d chars)",
+        field,
+        original_length,
+        max_chars,
+    )
+    return text[:max_chars].rstrip()
 
 
 def build_router_messages(
@@ -605,9 +627,11 @@ def route(
     return RouterOutput(
         intent=result.intent,
         language=result.language,
-        standalone_query=_truncate(result.standalone_query, ROUTER_STANDALONE_QUERY_MAX_CHARS),
+        standalone_query=_truncate(
+            result.standalone_query, ROUTER_STANDALONE_QUERY_MAX_CHARS, field="standalone_query"
+        ),
         clarification=(
-            _truncate(result.clarification, ROUTER_CLARIFICATION_MAX_CHARS)
+            _truncate(result.clarification, ROUTER_CLARIFICATION_MAX_CHARS, field="clarification")
             if result.clarification
             else result.clarification
         ),

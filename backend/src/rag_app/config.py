@@ -258,22 +258,23 @@ class Settings(JobSettings):
     # field outside the schema. That measurement bug is fixed in the same part (phase (b)'s
     # router entry now uses the real prompt + schema shape).
     #
-    # Arithmetic for "router" (512): a generous (>2x) margin over a reasoning spend comparable to
-    # groundedness's own measured worst case (up to 192 tokens, a similarly short yes/no-shaped
-    # judgement) plus a visible JSON held under this block's own <100-token target by the
-    # schema's own small field count AND `assistant/router.py`'s `ROUTER_STANDALONE_QUERY_MAX_
-    # CHARS`/`ROUTER_CLARIFICATION_MAX_CHARS` truncation safety net (a server-side cap on the
-    # way OUT, never a prompt instruction -- a tried prompt-level brevity sentence measurably
-    # changed a routing decision in the deterministic eval and was reverted, see that module's
-    # own comment) -- an estimated worst total ~300 tokens, 512 headroom (bound 712) comfortably
-    # above it while far below the OLD flat 1024 (bound 1224). **Not live-verified against a
-    # real Azure response** (0 Azure calls in this block, F43): confirm with
-    # `openai_live_check.sh --router-only --show-bounds` before
-    # relying on it for a paid run; raise ONLY this one map entry (never the flat default, which
-    # every other, already-safely-measured call type still depends on) if a real measurement
-    # ever gets close to the 712-token bound it produces.
+    # Arithmetic for "router" (1024, raised from part 2j's original 512 -- part 2k, from a REAL
+    # `openai_live_check.sh --router-only` run, evidence
+    # `~/secrag-agent-logs/14.7-migration-live/evidence/live-20261128T221541Z/results.json`):
+    # part 2j's 512-headroom estimate assumed a router reasoning spend comparable to
+    # groundedness's own worst case (up to 192 tokens) -- the real run disproved that for
+    # AMBIGUOUS messages specifically: `ambiguous-is-it-safe:0` exhausted the FULL 712-token
+    # bound (reasoning 712, visible 0 -- no classification emitted at all) and
+    # `ambiguous-fix-it:0` used 702, both far past the 512 headroom (most OTHER messages still
+    # reason only ~128, confirming non-ambiguous router calls stay cheap). Raised to 1024 --
+    # the SAME flat default every other, already-safely-measured call type already uses, no
+    # longer a distinct override -- bound 1224, comfortably clear of the worst observed total
+    # (712) with margin for a harder ambiguous case still to be seen. **Confirmed live** (this
+    # run), unlike part 2j's own estimate; `openai_live_check.sh --router-only --show-bounds`
+    # remains the standing check before a future paid run if router reasoning spend ever grows
+    # again.
     azure_openai_reasoning_headroom_by_call_type: dict[str, int] = Field(
-        default_factory=lambda: {"router": 512}
+        default_factory=lambda: {"router": 1024}
     )
 
     def effective_bound(self, base: int, call_type: str = "") -> int:
