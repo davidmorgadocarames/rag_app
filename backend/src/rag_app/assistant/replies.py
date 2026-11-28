@@ -97,12 +97,13 @@ def generate_offtopic_reply(chat: ChatClient, query: str, language: str) -> str:
         {"role": "system", "content": system},
         _delimited_message(query),
     ]
+    settings = get_settings()
     try:
         reply = chat.chat(
             messages,
             temperature=0.7,
-            max_tokens=OFFTOPIC_REPLY_MAX_TOKENS,
-            num_ctx=get_settings().num_ctx_answer,
+            max_tokens=settings.effective_bound(OFFTOPIC_REPLY_MAX_TOKENS, "offtopic"),
+            num_ctx=settings.num_ctx_answer,
             call_type="offtopic",
         )
     except Exception as exc:  # noqa: BLE001 - any failure -> the safe template fallback
@@ -183,12 +184,13 @@ def generate_abstention_reply(
         {"role": "system", "content": system},
         {"role": "user", "content": content},
     ]
+    settings = get_settings()
     try:
         reply = chat.chat(
             messages,
             temperature=0.7,
-            max_tokens=ABSTENTION_REPLY_MAX_TOKENS,
-            num_ctx=get_settings().num_ctx_answer,
+            max_tokens=settings.effective_bound(ABSTENTION_REPLY_MAX_TOKENS, "abstention"),
+            num_ctx=settings.num_ctx_answer,
             call_type="abstention",
         )
     except Exception as exc:  # noqa: BLE001 - any failure -> the safe template fallback

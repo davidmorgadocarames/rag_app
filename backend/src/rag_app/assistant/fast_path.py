@@ -206,12 +206,13 @@ def generate_chitchat_reply(chat: ChatClient, query: str, language: str) -> str:
         {"role": "system", "content": system},
         _delimited_message(query),
     ]
+    settings = get_settings()
     try:
         reply = chat.chat(
             messages,
             temperature=0.7,
-            max_tokens=CHITCHAT_REPLY_MAX_TOKENS,
-            num_ctx=get_settings().num_ctx_answer,
+            max_tokens=settings.effective_bound(CHITCHAT_REPLY_MAX_TOKENS, "chitchat"),
+            num_ctx=settings.num_ctx_answer,
             call_type="chitchat",
         )
     except Exception as exc:  # noqa: BLE001 - any failure -> the safe template fallback

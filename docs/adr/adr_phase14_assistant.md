@@ -2056,6 +2056,109 @@ deliberately held by another process confirmed the non-blocking refusal fires co
    and its own call pattern (used by two self-invocations today) made it safe to call this way,
    but it was not originally designed with a second caller in mind.
 
+## Decision — Azure OpenAI model migration, live checks part 2g: reasoning headroom at every
+LLM call site, DEBT-069, Azure call pacing (block 14.7-migration-live, 2026-11-28)
+
+The user's THIRD real run (`bash scripts/azure/openai_live_check.sh --max-eur 0.25`,
+2026-11-28 13:24, €0.08) finished all three phases but lost calls to two distinct causes
+neither of the first two real runs had surfaced yet: `gpt-4.1-mini` hit HTTP 429
+(`rate_limit_exceeded`) on 13/30 dialogues (the deployment's own capacity, not a code bug);
+`gpt-5-mini` hit 6× 429 and 16× `AzureReasoningBudgetExhausted` -- every non-router/non-
+generation call site (`agentic.REWRITE_MAX_TOKENS`, `fast_path.CHITCHAT_REPLY_MAX_TOKENS`,
+`router.ROUTER_MAX_TOKENS`, `replies.OFFTOPIC_REPLY_MAX_TOKENS`/`ABSTENTION_REPLY_MAX_TOKENS`,
+`memory.MEMORY_SUMMARY_MAX_TOKENS`, `eval.judge.JUDGE_MAX_TOKENS`) still sent its bare,
+non-reasoning-aware constant on the reasoning path -- only `generation.py`'s own two call
+types had a reasoning-aware bound (part 2a). Measured token usage
+(`~/secrag-agent-logs/14.7-migration-live/evidence/live-20261128T132401Z/results.json`,
+re-confirmed by this block's own read of the same file): per-call `reasoning_tokens` up to
+512 (router), 448 (answer), 192 (groundedness); the worst single-call TOTAL (reasoning +
+visible) reached 1208 of the then-provisional 3072 bound (router); `measure_token_budget`'s
+own 1.5×-worst-observed-total formula independently recommended 2048.
+
+**Fix A.1 -- ONE headroom helper, every call site.** `Settings.azure_openai_reasoning_headroom_tokens`
+(default 1024) replaces the two old flat fields (`azure_openai_reasoning_max_tokens` 3072,
+`azure_openai_reasoning_groundedness_max_tokens` 512); `Settings.effective_bound(base, call_type)`
+replaces `effective_max_tokens()`/`effective_groundedness_max_tokens()` (removed) as the ONE
+helper every call site (all 8 named above, plus `generation.py`'s own 4 call sites) now wraps
+its own fixed, non-reasoning constant with. Arithmetic: 1024 ~= 2x the worst single-call
+`reasoning_tokens` observed (512); cross-check, answer's base (`Settings.max_tokens`, 1024) +
+1024 = 2048, matching `measure_token_budget`'s own INDEPENDENTLY-derived recommendation from
+the same run's data. Non-reasoning (today's gpt-4.1-mini/Ollama) behaviour is BYTE-IDENTICAL
+(`effective_bound` returns `base` unchanged outside the reasoning path) -- proven by a
+negative-control test at every one of the 8 call sites (`backend/tests/test_llm_bounds.py`).
+
+**Fix A.2 -- DEBT-069 (2).** `rag_app.llm.parse_azure_chat_response` now takes a
+`reasoning_model` flag (default `False`) and only raises `AzureReasoningBudgetExhausted` when
+`True` -- the identical wire shape (empty content, `finish_reason=="length"`) on the
+non-reasoning path is a plain output-bound truncation, not a "reasoning budget" anything.
+`_chat_json_with_retry` now catches `AzureReasoningBudgetExhausted` as part of the SAME
+validate/retry/fallback contract every other invalid output gets (logged with its own distinct
+reason), restoring `chat_json`'s documented "never raises, always degrades to the fallback"
+contract -- it used to escape that contract entirely (part 2e), relying on every caller's own
+blanket `except Exception` (true for `router.route`/`memory.summarize_turn` today, never this
+function's own guarantee). `AzureOpenAIChat.chat()`/`chat_json()` also tag any exception they
+raise with `call_type` (`rag_app.llm._tag_call_type`, via `exc.__dict__` -- never a typed
+attribute) so a caller several layers up can report which call type failed.
+
+**Fix B.1 -- `eval.azure_side_by_side` pacing (B.2).** `_DeploymentPacer` (one per deployment,
+closure-scoped to one `make_guarded_post`) paces proactively: before a call, if it would
+exceed this deployment's remaining per-minute token budget (`DEFAULT_TOKENS_PER_MINUTE`
+10_000 -- Azure's own "10 capacity units ~= 10K tokens/min" for this SKU -- until a REAL
+response reports `x-ratelimit-remaining-tokens`/`-requests`, which then overrides the
+estimate), it sleeps instead of firing. `_call_with_bounded_retries` replaces the old
+single-retry `_call_with_single_retry`: up to `MAX_RETRIES_ON_429` (3) retries on HTTP 429,
+waiting the time `retry-after`/`retry-after-ms` indicates when present
+(`_retry_after_seconds`), each attempt its OWN cost-guard reservation/settlement (never
+double-counted, unchanged discipline).
+
+**Fix B.2 -- DEBT-069 (1).** `make_guarded_post` now takes a required `azure_endpoint` kwarg;
+a call whose URL does not match the known chat-completions shape (`_deployment_from_url`
+returns `None`) is only passed through unreserved when its HOST genuinely differs from
+`azure_endpoint`'s own host (the local-Ollama case, unchanged); a call on the SAME host that
+this guard does not recognise (e.g. a future `/openai/responses`/`/openai/v1/...` path shape)
+is now REFUSED (`RuntimeError`) rather than silently bypassing the cost guard.
+
+**Fix B.3 -- DEBT-069 (3).** `_azure_error_code` caps the Azure-reported `code` field to 64
+characters and strips any character outside `[A-Za-z0-9_.-]` before it is ever logged, printed
+or written to `results.json` -- the field is service/attacker-controlled response text, even
+though Azure's own codes are always short and enum-like.
+
+**Fix B.4 -- per-failure `call_type`.** `_diagnostic_info` now includes `call_type`
+(`exc.__dict__.get("call_type")`, A.2's tag) in every recorded failure, including
+`run_side_by_side`'s own `failures` list -- a 429/exhaustion during a real dialogue replay now
+says WHICH call type failed (router/answer/groundedness/memory/judge/...), not just the
+dialogue id.
+
+### Known limitations (self-reported, not just design) -- part 2g
+
+1. **One flat headroom, not per-call-type.** `effective_bound`'s `call_type` parameter is
+   accepted but not currently read -- every call type gets the SAME 1024-token headroom.
+   Router's own base (`ROUTER_MAX_TOKENS`, 200) is the smallest of the eight, so its reasoning
+   bound (1224) sits closest to the worst router TOTAL this one run already observed (1208); a
+   future run with a larger router reasoning spend could still exhaust it. B.4's per-failure
+   `call_type` is the intended signal to raise this constant (or add a real per-call-type
+   override via the same parameter) if that happens in practice -- not solved here.
+2. **Smoke's `chat_json_ok` heuristic (run_smoke).** Since `chat_json()` no longer raises
+   `AzureReasoningBudgetExhausted` (A.2), `run_smoke`'s own smoke check can only infer
+   "reasoning budget exhausted" by identity-comparing the result against its own `fallback`
+   sentinel AND checking `reasoning_model` is true -- it can no longer distinguish that
+   specific cause from a genuine invalid-JSON reply on the reasoning path (both now look like
+   "got the fallback"). A diagnostic-only approximation (this is a one-off tooling smoke
+   check, not a production code path), not re-derived from `chat_json`'s own internal retry
+   log.
+3. **Pacing is a single estimate, not a true distributed rate limiter.** `_DeploymentPacer`'s
+   per-minute window is wall-clock, process-local, and reset to a flat estimate whenever no
+   response has reported `x-ratelimit-remaining-*` yet (e.g. right after a long idle gap) --
+   it reduces, but does not guarantee zero, 429s under heavy concurrent load from OTHER
+   callers of the same deployment (this tool never runs concurrently with itself, but another
+   process hitting the same Azure deployment is outside its visibility).
+4. **`DEFAULT_TOKENS_PER_MINUTE` (10_000) is Azure's documented capacity-unit relationship,
+   not a live-measured per-deployment TPM figure** -- this block's live run did not reach a
+   state where Azure reported a real `x-ratelimit-remaining-tokens` value before this fix
+   existed (the pacer did not exist yet during that run), so the default is carried over from
+   public documentation, the same "generous, documented stand-in, not a tuned measurement"
+   caveat part 2a's own provisional bounds had.
+
 ## Rollback
 
 14-D2: ride-along 1 changes LIVE runtime behaviour (a context-free raw `"followup"` now

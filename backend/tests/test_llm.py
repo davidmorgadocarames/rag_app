@@ -48,6 +48,9 @@ def test_parse_azure_chat_response_rejects_non_string_content() -> None:
 # `finish_reason="length"` (its hidden reasoning tokens consumed the whole `max_completion_tokens`
 # bound) -- json.loads("") raised JSONDecodeError twice, then chat_json's own retry+fallback
 # silently swallowed it. This is a distinct, nameable outcome, not a generic malformed body.
+#
+# DEBT-069 (2) fix (part 2g): gated behind ``reasoning_model`` -- these tests would FAIL on the
+# pre-fix code (which raised unconditionally, with no ``reasoning_model`` parameter at all).
 
 
 def test_parse_azure_chat_response_raises_reasoning_budget_exhausted_on_empty_length_content() -> (
@@ -55,13 +58,13 @@ def test_parse_azure_chat_response_raises_reasoning_budget_exhausted_on_empty_le
 ):
     data = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
     with pytest.raises(AzureReasoningBudgetExhausted):
-        parse_azure_chat_response(data)
+        parse_azure_chat_response(data, reasoning_model=True)
 
 
 def test_azure_reasoning_budget_exhausted_is_a_value_error_with_a_fixed_safe_message() -> None:
     data = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
     with pytest.raises(ValueError) as excinfo:
-        parse_azure_chat_response(data)
+        parse_azure_chat_response(data, reasoning_model=True)
     assert isinstance(excinfo.value, AzureReasoningBudgetExhausted)
     # fixed literal text -- never echoes the (empty) content or any request/response detail
     assert "max_completion_tokens" in str(excinfo.value)
@@ -72,14 +75,30 @@ def test_parse_azure_chat_response_returns_empty_content_when_finish_reason_is_n
     (the actual reasoning-budget-exhaustion signature); any other finish_reason with empty
     content is returned as-is, unchanged from the pre-2e behaviour."""
     data = {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}
-    assert parse_azure_chat_response(data) == ""
+    assert parse_azure_chat_response(data, reasoning_model=True) == ""
 
 
 def test_parse_azure_chat_response_non_empty_content_never_raises_with_finish_reason_length() -> (
     None
 ):
     data = {"choices": [{"message": {"content": "ok"}, "finish_reason": "length"}]}
-    assert parse_azure_chat_response(data) == "ok"
+    assert parse_azure_chat_response(data, reasoning_model=True) == "ok"
+
+
+def test_parse_azure_chat_response_defaults_to_non_reasoning_and_never_raises() -> None:
+    """``reasoning_model`` defaults to ``False`` -- the same empty-content/finish_reason=length
+    shape that raises above does NOT raise here; it is a plain non-reasoning output-bound
+    truncation, returned as-is."""
+    data = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    assert parse_azure_chat_response(data) == ""
+
+
+def test_parse_azure_chat_response_non_reasoning_path_ignores_the_exhausted_shape() -> None:
+    """DEBT-069 (2): the exact wire shape that means "reasoning budget exhausted" for a
+    reasoning deployment is just a normal truncated, empty, non-reasoning reply -- explicit
+    ``reasoning_model=False``."""
+    data = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    assert parse_azure_chat_response(data, reasoning_model=False) == ""
 
 
 def test_make_chat_client_defaults_to_ollama() -> None:
@@ -386,3 +405,92 @@ def test_azure_chat_explicit_api_version_kwarg_wins_over_either_setting() -> Non
         reasoning_model=True,
     )
     assert client.api_version == "2025-03-01-preview"
+
+
+# --- DEBT-069 (2)/part 2g: AzureOpenAIChat.chat() gates AzureReasoningBudgetExhausted on
+# reasoning_model, and tags any raised exception with call_type (B.3's "record per-failure
+# call_type") -----------------------------------------------------------------------------
+
+
+def test_azure_chat_reasoning_model_raises_reasoning_budget_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> _FakeHttpResponse:
+        return _FakeHttpResponse(
+            {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(
+        endpoint="http://fake", api_key="k", deployment="d", api_version="v", reasoning_model=True
+    )
+    with pytest.raises(AzureReasoningBudgetExhausted):
+        client.chat([{"role": "user", "content": "hi"}], max_tokens=32, call_type="answer")
+
+
+def test_azure_chat_non_reasoning_model_never_raises_reasoning_budget_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative control (DEBT-069 (2)): the identical wire shape, through a non-reasoning
+    client, is a plain (empty) reply -- this would FAIL on the pre-fix code, which raised
+    unconditionally regardless of ``reasoning_model``."""
+
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> _FakeHttpResponse:
+        return _FakeHttpResponse(
+            {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(
+        endpoint="http://fake", api_key="k", deployment="d", api_version="v", reasoning_model=False
+    )
+    assert client.chat([{"role": "user", "content": "hi"}], max_tokens=32, call_type="answer") == ""
+
+
+def test_azure_chat_tags_a_raised_exception_with_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Part 2g (B.3): any exception ``AzureOpenAIChat.chat`` raises carries the ``call_type``
+    it was called with, so a caller several layers up (``eval.azure_side_by_side``'s
+    per-dialogue failure recording) can report WHICH call type failed."""
+    import httpx
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        request = httpx.Request("POST", "http://fake")
+        response = httpx.Response(429, request=request)
+        raise httpx.HTTPStatusError("429", request=request, response=response)
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="groundedness")
+    assert excinfo.value.__dict__["call_type"] == "groundedness"
+
+
+def test_azure_chat_json_tags_a_raised_exception_with_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same tagging contract as ``chat()`` above, through ``chat_json``'s own ``_call`` --
+    an error that escapes the validate/retry/fallback contract (e.g. a 429) is tagged too."""
+    import httpx
+    from pydantic import BaseModel
+
+    class _Schema(BaseModel):
+        ok: bool
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        request = httpx.Request("POST", "http://fake")
+        response = httpx.Response(429, request=request)
+        raise httpx.HTTPStatusError("429", request=request, response=response)
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        client.chat_json(
+            [{"role": "user", "content": "hi"}],
+            _Schema,
+            fallback=_Schema(ok=False),
+            max_tokens=16,
+            call_type="router",
+        )
+    assert excinfo.value.__dict__["call_type"] == "router"

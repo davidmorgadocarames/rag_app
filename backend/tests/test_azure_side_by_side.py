@@ -167,6 +167,10 @@ _FAKE_GPT5_URL = (
     "https://fake.example.openai.azure.com/openai/deployments/gpt-5-mini/"
     "chat/completions?api-version=2024-10-21"
 )
+# Part 2g (DEBT-069 (1)): the Azure endpoint host every ``make_guarded_post`` test below passes
+# -- matches ``_FAKE_GPT5_URL``'s own host, so the existing "pass straight through" test (a
+# DIFFERENT host, Ollama's own localhost) keeps its original behaviour unchanged.
+_FAKE_AZURE_ENDPOINT = "https://fake.example.openai.azure.com"
 
 
 def test_make_guarded_post_reserves_the_real_per_call_bound_not_a_flat_estimate() -> None:
@@ -182,7 +186,9 @@ def test_make_guarded_post_reserves_the_real_per_call_bound_not_a_flat_estimate(
         )
 
     guard = _guard(max_eur=1.0)
-    guarded = sbs.make_guarded_post(guard, "test-phase", post=fake_post)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
     guarded(
         _FAKE_GPT5_URL,
         headers={},
@@ -203,7 +209,9 @@ def test_make_guarded_post_refuses_a_call_with_no_max_tokens_bound() -> None:
         raise AssertionError("must never be called without a reservable bound")
 
     guard = _guard(max_eur=1.0)
-    guarded = sbs.make_guarded_post(guard, "test-phase", post=fake_post)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
     with pytest.raises(RuntimeError, match="no worst case to reserve"):
         guarded(_FAKE_GPT5_URL, headers={}, json={"messages": []}, timeout=30)
     assert calls == []
@@ -218,7 +226,9 @@ def test_make_guarded_post_negative_control_blocks_before_the_real_call() -> Non
         raise AssertionError("must never be called once the cap is exhausted")
 
     guard = _guard(max_eur=0.0)
-    guarded = sbs.make_guarded_post(guard, "test-phase", post=fake_post)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
     with pytest.raises(sbs.CostCapExceeded):
         guarded(
             _FAKE_GPT5_URL,
@@ -250,7 +260,9 @@ def test_make_guarded_post_429_retry_re_reserves_without_double_counting(
         )
 
     guard = _guard(max_eur=1.0)
-    guarded = sbs.make_guarded_post(guard, "test-phase", post=fake_post)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
     response = guarded(
         _FAKE_GPT5_URL,
         headers={},
@@ -288,7 +300,9 @@ def test_make_guarded_post_stops_before_call_n_when_the_cap_is_tight(
     )["eur"]
     # cap big enough for exactly 2 calls' worst case, too tight for a 3rd.
     guard = _guard(max_eur=one_call_eur * 2.0 + one_call_eur * 0.5)
-    guarded = sbs.make_guarded_post(guard, "test-phase", post=fake_post)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
 
     guarded(_FAKE_GPT5_URL, headers={}, json=body, timeout=30)
     guarded(_FAKE_GPT5_URL, headers={}, json=body, timeout=30)
@@ -319,7 +333,9 @@ def test_make_guarded_post_passes_a_non_azure_call_straight_through_unreserved()
         return httpx.Response(200, request=request, json={"embeddings": [[0.1, 0.2]]})
 
     guard = _guard(max_eur=1.0)
-    guarded = sbs.make_guarded_post(guard, "side-by-side:test", post=fake_post)
+    guarded = sbs.make_guarded_post(
+        guard, "side-by-side:test", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
     response = guarded(
         "http://localhost:11434/api/embed",
         json={"model": "bge-m3", "input": ["hello"]},
@@ -328,6 +344,233 @@ def test_make_guarded_post_passes_a_non_azure_call_straight_through_unreserved()
     assert response.status_code == 200
     assert calls == ["http://localhost:11434/api/embed"]  # real_post genuinely reached
     assert guard.log == []  # nothing reserved -- not this guard's concern
+
+
+# --- DEBT-069 (1) fix (part 2g): refuse an unpriceable call to the Azure endpoint HOST --------
+
+
+def test_make_guarded_post_refuses_an_unrecognised_call_to_the_azure_host() -> None:
+    """A future Azure OpenAI path shape (e.g. ``/openai/responses``) this guard's
+    ``_deployment_from_url`` does not parse, on the SAME host as ``azure_endpoint`` -- must be
+    refused, never silently passed through unpriced. This would FAIL on the pre-fix code
+    (which only checked ``_deployment_from_url is None``, with no host comparison at all)."""
+    calls: list[str] = []
+
+    def fake_post(url: str, **_kw: Any) -> httpx.Response:
+        calls.append(url)
+        raise AssertionError("must never be called -- refused before any reservation")
+
+    guard = _guard(max_eur=1.0)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
+    with pytest.raises(RuntimeError, match="unpriceable"):
+        guarded(
+            "https://fake.example.openai.azure.com/openai/responses?api-version=2024-10-21",
+            json={"input": "hi"},
+            timeout=30,
+        )
+    assert calls == []
+    assert guard.log == []
+
+
+def test_make_guarded_post_still_passes_through_a_genuinely_different_host() -> None:
+    """Negative control: a different host (Ollama's own localhost) is unaffected by the
+    DEBT-069 (1) fix -- same behaviour as
+    ``test_make_guarded_post_passes_a_non_azure_call_straight_through_unreserved`` above,
+    proven again here right next to the refusal test for contrast."""
+    calls: list[str] = []
+
+    def fake_post(url: str, **_kw: Any) -> httpx.Response:
+        calls.append(url)
+        request = httpx.Request("POST", url)
+        return httpx.Response(200, request=request, json={"embeddings": [[0.1, 0.2]]})
+
+    guard = _guard(max_eur=1.0)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
+    response = guarded("http://localhost:11434/api/embed", json={}, timeout=30)
+    assert response.status_code == 200
+    assert calls == ["http://localhost:11434/api/embed"]
+    assert guard.log == []
+
+
+# --- DEBT-069 (3) fix (part 2g): cap the Azure error `code` length and character set ---------
+
+
+def test_azure_error_code_caps_length_and_strips_unsafe_characters() -> None:
+    long_code = "a" * 200
+    request = httpx.Request("POST", _FAKE_GPT5_URL)
+    response = httpx.Response(
+        400, request=request, json={"error": {"code": long_code, "message": "irrelevant"}}
+    )
+    code = sbs._azure_error_code(response)
+    assert code is not None
+    assert len(code) == 64
+    assert code == "a" * 64
+
+
+def test_azure_error_code_strips_control_and_punctuation_characters() -> None:
+    request = httpx.Request("POST", _FAKE_GPT5_URL)
+    response = httpx.Response(
+        400,
+        request=request,
+        json={"error": {"code": "unsupported_parameter\n<script>!", "message": "x"}},
+    )
+    code = sbs._azure_error_code(response)
+    assert code == "unsupported_parameterscript"
+
+
+def test_azure_error_code_short_safe_code_is_unchanged() -> None:
+    """Positive control: a normal, short Azure error code passes through unchanged."""
+    request = httpx.Request("POST", _FAKE_GPT5_URL)
+    response = httpx.Response(
+        400, request=request, json={"error": {"code": "content_filter", "message": "x"}}
+    )
+    assert sbs._azure_error_code(response) == "content_filter"
+
+
+# --- Pacing + bounded retry (part 2g, B.2) ----------------------------------------------------
+
+
+def test_make_guarded_post_retries_a_429_with_retry_after_header_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fake Azure that returns 429 with a ``retry-after`` header, then succeeds on retry --
+    the guard waits the INDICATED time (not a hard-coded guess), and the failed attempt is
+    settled to zero before the retry is re-reserved (no double counting)."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(sbs.time, "sleep", lambda s: sleeps.append(s))
+    attempts: list[int] = []
+
+    def fake_post(url: str, *, headers: Any, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        request = httpx.Request("POST", url)
+        attempts.append(1)
+        if len(attempts) == 1:
+            return httpx.Response(
+                429,
+                request=request,
+                headers={"retry-after": "3"},
+                json={"error": {"message": "slow down"}},
+            )
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"completion_tokens": 10, "prompt_tokens": 20},
+            },
+        )
+
+    guard = _guard(max_eur=1.0)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
+    response = guarded(
+        _FAKE_GPT5_URL,
+        headers={},
+        json={"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 3072},
+        timeout=30,
+    )
+    assert response.status_code == 200
+    assert len(attempts) == 2
+    assert 3.0 in sleeps  # the retry-after header's own value, not a hard-coded default
+    assert len(guard.log) == 2
+    assert guard.log[0]["actual_eur"] == 0.0  # the rejected 429 attempt billed nothing
+    assert guard.spent_eur == pytest.approx(guard.log[1]["actual_eur"])
+
+
+def test_make_guarded_post_retries_up_to_three_times_then_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 4th consecutive 429 (past ``MAX_RETRIES_ON_429``) propagates -- never an infinite
+    retry loop."""
+    monkeypatch.setattr(sbs.time, "sleep", lambda *_a, **_kw: None)
+    attempts: list[int] = []
+
+    def fake_post(url: str, *, headers: Any, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        request = httpx.Request("POST", url)
+        attempts.append(1)
+        return httpx.Response(429, request=request, json={"error": {"message": "slow down"}})
+
+    guard = _guard(max_eur=1.0)
+    guarded = sbs.make_guarded_post(
+        guard, "test-phase", azure_endpoint=_FAKE_AZURE_ENDPOINT, post=fake_post
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        guarded(
+            _FAKE_GPT5_URL,
+            headers={},
+            json={"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 3072},
+            timeout=30,
+        )
+    assert len(attempts) == sbs.MAX_RETRIES_ON_429 + 1  # 1 initial + 3 retries, then raise
+
+
+def test_deployment_pacer_waits_when_the_token_budget_would_be_exceeded() -> None:
+    sleeps: list[float] = []
+    pacer = sbs._DeploymentPacer(tokens_per_minute=1000.0)
+    pacer.wait_before_call(600.0, sleep=sleeps.append)
+    assert sleeps == []  # first call fits easily, no wait
+    pacer.wait_before_call(600.0, sleep=sleeps.append)
+    assert len(sleeps) == 1  # second call would exceed the 1000-token/min budget -- paced
+    assert sleeps[0] > 0
+
+
+def test_deployment_pacer_never_waits_when_calls_stay_under_budget() -> None:
+    """Negative control: calls that always fit under the budget are never paced."""
+    sleeps: list[float] = []
+    pacer = sbs._DeploymentPacer(tokens_per_minute=10_000.0)
+    for _ in range(5):
+        pacer.wait_before_call(500.0, sleep=sleeps.append)
+    assert sleeps == []
+
+
+def test_deployment_pacer_uses_the_real_remaining_tokens_header_once_observed() -> None:
+    """Azure's own ``x-ratelimit-remaining-tokens`` header (once a response has reported one)
+    overrides this pacer's own running estimate for the rest of the window."""
+    pacer = sbs._DeploymentPacer(tokens_per_minute=10_000.0)
+    request = httpx.Request("POST", _FAKE_GPT5_URL)
+    response = httpx.Response(
+        200,
+        request=request,
+        headers={"x-ratelimit-remaining-tokens": "100", "x-ratelimit-remaining-requests": "5"},
+        json={"choices": [{"message": {"content": "ok"}}]},
+    )
+    pacer.observe_response(response)
+    sleeps: list[float] = []
+    pacer.wait_before_call(500.0, sleep=sleeps.append)  # 500 > the reported 100 remaining
+    assert len(sleeps) == 1
+
+
+def test_deployment_pacer_waits_when_remaining_requests_header_is_zero() -> None:
+    pacer = sbs._DeploymentPacer(tokens_per_minute=10_000.0)
+    request = httpx.Request("POST", _FAKE_GPT5_URL)
+    response = httpx.Response(
+        200,
+        request=request,
+        headers={"x-ratelimit-remaining-tokens": "9000", "x-ratelimit-remaining-requests": "0"},
+        json={"choices": [{"message": {"content": "ok"}}]},
+    )
+    pacer.observe_response(response)
+    sleeps: list[float] = []
+    pacer.wait_before_call(10.0, sleep=sleeps.append)  # tiny token ask, but 0 requests left
+    assert len(sleeps) == 1
+
+
+def test_retry_after_seconds_prefers_the_ms_header() -> None:
+    request = httpx.Request("POST", _FAKE_GPT5_URL)
+    response = httpx.Response(
+        429, request=request, headers={"retry-after": "9", "retry-after-ms": "250"}
+    )
+    assert sbs._retry_after_seconds(response, default=99.0) == pytest.approx(0.25)
+
+
+def test_retry_after_seconds_falls_back_to_the_default_when_no_header_is_present() -> None:
+    request = httpx.Request("POST", _FAKE_GPT5_URL)
+    response = httpx.Response(429, request=request)
+    assert sbs._retry_after_seconds(response, default=5.0) == 5.0
 
 
 # --- resolve_prices_path: resolution order (part 2c, F22-class worktree bug) ----------------

@@ -170,6 +170,20 @@ def _strict_json_schema(schema: type[BaseModel]) -> dict[str, Any]:
     return raw
 
 
+def _tag_call_type(exc: BaseException, call_type: str) -> None:
+    """Attach ``call_type`` onto ``exc`` (part 2g, B.3's "record per-failure call_type"): a
+    caller several layers up (``eval.azure_side_by_side``'s per-dialogue failure recording)
+    can then report WHICH call type (router/answer/groundedness/memory/judge/...) was in
+    flight when an Azure HTTP or parse error happened, without this module needing to know
+    anything about that caller. ``exc.__dict__`` (never a typed attribute -- ``BaseException``
+    has no ``call_type`` field, and mypy would reject assigning one) keeps this a plain,
+    best-effort diagnostic tag, never a contract any exception type promises. Never overwrites
+    an existing tag -- an exception re-raised through a nested call keeps the INNERMOST
+    ``call_type``."""
+    if "call_type" not in exc.__dict__:
+        exc.__dict__["call_type"] = call_type
+
+
 def _validate_json_content(content: str, schema: type[SchemaT]) -> SchemaT:
     """Parse ``content`` as JSON and validate it against ``schema``; raises
     ``json.JSONDecodeError``/``pydantic.ValidationError`` on failure (caught by
@@ -191,12 +205,30 @@ def _chat_json_with_retry(
     attempts total); a second failure returns the caller's safe ``fallback`` rather
     than raising -- a malformed router/summary reply must never break the chat flow.
     No prompt/response content is logged (same discipline as the rest of this module),
-    only the call type, schema name and error class."""
+    only the call type, schema name and error class.
+
+    DEBT-069 (2) fix (14.7-migration-live part 2g): a reasoning deployment's hidden tokens
+    exhausting the whole bound before any visible content (:class:`AzureReasoningBudgetExhausted`,
+    only ever raised when the client is ``reasoning_model=True`` -- see
+    ``parse_azure_chat_response``) is now PART of this same validate/retry/fallback contract,
+    logged with its own distinct reason rather than the generic "invalid output" message, instead
+    of escaping this function and relying on every caller's own ``except Exception`` to catch it
+    (which happened to be true for ``router.route``/``memory.summarize_turn`` today, but was never
+    this function's own documented guarantee -- a future ``chat_json`` caller without that
+    blanket catch would have broken on it)."""
     attempts = 2
     for attempt in range(1, attempts + 1):
-        content = perform_call()
         try:
+            content = perform_call()
             return _validate_json_content(content, schema)
+        except AzureReasoningBudgetExhausted:
+            logger.warning(
+                "chat_json reasoning budget exhausted (attempt %d/%d): call_type=%s schema=%s",
+                attempt,
+                attempts,
+                call_type,
+                schema.__name__,
+            )
         except (json.JSONDecodeError, ValidationError) as exc:
             logger.warning(
                 "chat_json invalid output (attempt %d/%d): call_type=%s schema=%s error=%s",
@@ -362,7 +394,7 @@ class OllamaChat:
 
 
 class AzureReasoningBudgetExhausted(ValueError):
-    """Raised by :func:`parse_azure_chat_response` when a reasoning-family deployment's
+    """Raised by :func:`parse_azure_chat_response` when a REASONING-family deployment's
     hidden reasoning tokens consumed the entire ``max_completion_tokens`` bound, leaving no
     visible content at all (``finish_reason == "length"`` and ``content == ""``) --
     14.7-migration-live part 2e. Deliberately distinct from the generic ``ValueError`` this
@@ -372,16 +404,25 @@ class AzureReasoningBudgetExhausted(ValueError):
     message is a fixed, hard-coded literal -- never interpolates the response body, the
     endpoint or the key, so it is always safe to surface in a diagnostic (DA-14.7-migration-
     live-2a-2's "our own exception messages only, never str() of a third-party exception"
-    rule)."""
+    rule).
+
+    DEBT-069 (2) fix (part 2g): only ever raised when ``reasoning_model=True`` was passed to
+    :func:`parse_azure_chat_response` -- see that function's own docstring. On the NON-reasoning
+    path (today's gpt-4.1-mini), the exact same wire shape (empty ``content``,
+    ``finish_reason=="length"``) is a plain output-bound truncation, not a "reasoning budget"
+    anything, so it is no longer mislabeled with this reasoning-specific exception."""
 
 
-def parse_azure_chat_response(data: dict[str, Any]) -> str:
+def parse_azure_chat_response(data: dict[str, Any], *, reasoning_model: bool = False) -> str:
     """Extract the assistant message content from an Azure OpenAI chat response.
 
-    Raises :class:`AzureReasoningBudgetExhausted` (never the generic ``ValueError`` below)
-    when the response is well-formed but a reasoning deployment's hidden reasoning tokens
-    consumed the whole output bound before any visible content was produced -- see that
-    exception's own docstring.
+    ``reasoning_model`` (DEBT-069 (2) fix, part 2g) gates :class:`AzureReasoningBudgetExhausted`:
+    when the response is well-formed but hidden reasoning tokens consumed the whole output bound
+    before any visible content was produced, this raises that exception ONLY when the CALLER is
+    a reasoning deployment (``reasoning_model=True``) -- otherwise it is the non-reasoning path's
+    own plain output-bound truncation and this simply returns the (empty) ``content`` string like
+    any other short/empty reply, exactly as it always did before this exception existed. Still
+    raises the generic ``ValueError`` below for a genuinely malformed body either way.
     """
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -390,7 +431,7 @@ def parse_azure_chat_response(data: dict[str, Any]) -> str:
     content = choice.get("message", {}).get("content")
     if not isinstance(content, str):
         raise ValueError(f"unexpected azure chat response: {data!r}")
-    if content == "" and choice.get("finish_reason") == "length":
+    if reasoning_model and content == "" and choice.get("finish_reason") == "length":
         raise AzureReasoningBudgetExhausted(
             "reasoning deployment exhausted its token budget before producing any visible "
             "content (finish_reason=length, content empty) -- raise max_completion_tokens"
@@ -499,18 +540,24 @@ class AzureOpenAIChat:
     ) -> str:
         """Send a chat request and return the assistant message content.
 
-        ``num_ctx``/``call_type`` are accepted (the same ``ChatClient`` shape as
-        ``OllamaChat``) but unused: Azure OpenAI's context window is fixed by the deployment,
-        not by a per-request option (T11.3.4 — see config.py's ``num_ctx_answer`` note).
+        ``num_ctx`` is accepted (the same ``ChatClient`` shape as ``OllamaChat``) but unused:
+        Azure OpenAI's context window is fixed by the deployment, not by a per-request option
+        (T11.3.4 — see config.py's ``num_ctx_answer`` note). ``call_type`` is used to tag any
+        exception this call raises (part 2g, :func:`_tag_call_type`) for a caller several
+        layers up to report which call type failed.
         """
-        response = httpx.post(
-            self._url(),
-            headers=self._headers(),
-            json=self._body(messages, temperature, max_tokens, stream=False),
-            timeout=_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
-        return parse_azure_chat_response(response.json())
+        try:
+            response = httpx.post(
+                self._url(),
+                headers=self._headers(),
+                json=self._body(messages, temperature, max_tokens, stream=False),
+                timeout=_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            return parse_azure_chat_response(response.json(), reasoning_model=self.reasoning_model)
+        except Exception as exc:
+            _tag_call_type(exc, call_type)
+            raise
 
     def chat_stream(
         self,
@@ -573,19 +620,27 @@ class AzureOpenAIChat:
         ``response_format: {type: json_schema, strict: true}``, with
         ``additionalProperties: false`` added to every object sub-schema (see
         ``_strict_json_schema`` -- Azure's strict mode requires it, Pydantic does not
-        set it). ``num_ctx``/``call_type`` accepted and unused for ``num_ctx`` -- see
-        ``chat``. See module-level ``_chat_json_with_retry`` for the validate/retry/
-        fallback contract (T14.1.2)."""
+        set it). ``num_ctx`` accepted and unused -- see ``chat``. See module-level
+        ``_chat_json_with_retry`` for the validate/retry/fallback contract (T14.1.2, extended
+        by DEBT-069 (2)/part 2g to also cover :class:`AzureReasoningBudgetExhausted`). Any
+        exception that still escapes that contract (e.g. an HTTP error) is tagged with
+        ``call_type`` (:func:`_tag_call_type`) before propagating."""
 
         def _call() -> str:
-            response = httpx.post(
-                self._url(),
-                headers=self._headers(),
-                json=self._json_body(messages, temperature, max_tokens, schema),
-                timeout=_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            return parse_azure_chat_response(response.json())
+            try:
+                response = httpx.post(
+                    self._url(),
+                    headers=self._headers(),
+                    json=self._json_body(messages, temperature, max_tokens, schema),
+                    timeout=_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                return parse_azure_chat_response(
+                    response.json(), reasoning_model=self.reasoning_model
+                )
+            except Exception as exc:
+                _tag_call_type(exc, call_type)
+                raise
 
         return _chat_json_with_retry(_call, schema, fallback, call_type=call_type)
 

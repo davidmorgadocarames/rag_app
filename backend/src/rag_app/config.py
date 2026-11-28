@@ -205,42 +205,58 @@ class Settings(JobSettings):
     # block's status file for the blocker; confirm/override this value before the first real
     # gpt-5-mini call.
     azure_openai_reasoning_api_version: str = "2024-10-21"
-    # DA-14.7-migration-2 (reasoning-token re-tune): reasoning-family models spend hidden
-    # "reasoning tokens" from the SAME budget as `max_completion_tokens` as the visible
-    # completion -- a bound sized for the non-reasoning gpt-4.1-mini path (`max_tokens` below,
-    # `generation.GROUNDEDNESS_MAX_TOKENS`) can silently truncate or empty the visible answer
-    # on the reasoning path. These two fields are the reasoning path's OWN bounds, read only
-    # when `azure_openai_reasoning_model` is True (`Settings.effective_max_tokens`/
-    # `effective_groundedness_max_tokens` below); the non-reasoning defaults are untouched.
-    # **Provisional, not live-measured** (same blocker as above -- DA-14.7-migration-2's own
-    # "measure reasoning_tokens vs visible tokens from a real response" step could not run
-    # either): sized from Azure/OpenAI's own published description of reasoning-family token
-    # budgets (reasoning tokens routinely run from the low hundreds to low thousands depending
-    # on `reasoning_effort`, which this app never sets -- so the service default applies),
-    # never a measurement on this app's own prompts. Re-tune with real numbers once the live
-    # blocker is resolved; until then these are a deliberately generous, cheap (well under one
-    # cent per call at gpt-5-mini's published per-token price) safety margin, not a tuned
-    # minimum.
-    azure_openai_reasoning_max_tokens: int = 3072
-    azure_openai_reasoning_groundedness_max_tokens: int = 512
+    # DA-14.7-migration-2 / 14.7-migration-live part 2g (reasoning-token headroom): reasoning-
+    # family models spend hidden "reasoning tokens" from the SAME budget as
+    # `max_completion_tokens` as the visible completion -- a bound sized for the non-reasoning
+    # gpt-4.1-mini path (every call site's own small, fixed constant: `max_tokens` below,
+    # `generation.GROUNDEDNESS_MAX_TOKENS`, `assistant.router.ROUTER_MAX_TOKENS`, ...) can
+    # silently truncate or empty the visible reply on the reasoning path (exactly what the
+    # user's 3rd real run hit: 16/30 `gpt-5-mini` dialogues failed with
+    # `AzureReasoningBudgetExhausted`, `finish_reason=length`, empty content).
+    #
+    # **Live-measured** (2026-11-28 13:24 run, `scripts/azure/openai_live_check.sh`'s own
+    # phase (b), `~/secrag-agent-logs/14.7-migration-live/evidence/live-20261128T132401Z/
+    # results.json["token_budget"]`): per-call `reasoning_tokens` ranged ~64-512 (router up to
+    # 512, answer up to 448, groundedness up to 192); the worst single-call TOTAL
+    # (`reasoning_tokens` + visible) reached 1208 of the then-provisional 3072 bound (router).
+    # One FLAT headroom, added on top of every call type's own small non-reasoning base,
+    # replaces that one bound (and the groundedness-only second bound) -- `call_type`-specific
+    # tuning is a documented self-reported limitation (ADR "Decision -- part 2g"), not solved
+    # here.
+    #
+    # Arithmetic: headroom = 1024 ~= 2x the worst single-call `reasoning_tokens` observed (512)
+    # -- generous margin for the per-call variance the measurement showed, without re-tuning
+    # per call type. Cross-check: answer's own base (`max_tokens`, 1024) + this headroom (1024)
+    # = 2048, which independently matches `measure_token_budget`'s own `recommended_max_tokens`
+    # (a different, 1.5x-worst-observed-total formula) computed from the SAME run's data --
+    # two independent derivations landing on the same number. For groundedness: base
+    # (`generation.GROUNDEDNESS_MAX_TOKENS`, 16) + 1024 = 1040, comfortably above the worst
+    # groundedness total observed (261) in that run. Self-reported boundary: router's own base
+    # is tiny (`ROUTER_MAX_TOKENS`, 200), so its reasoning bound (1224) sits close to the
+    # worst router TOTAL this one run already observed (1208) -- a future run with a larger
+    # router reasoning spend could still exhaust it; `eval.azure_side_by_side`'s per-failure
+    # `call_type` (part 2g) is the intended signal to raise this constant (or add a
+    # per-call-type override via `effective_bound`'s own `call_type` parameter) if that
+    # happens in practice.
+    azure_openai_reasoning_headroom_tokens: int = 1024
 
-    def effective_max_tokens(self) -> int:
-        """Visible-answer token bound (DA-14.7-migration-2): the reasoning path uses its own,
-        larger bound (`azure_openai_reasoning_max_tokens`) because hidden reasoning tokens
-        share the same budget as the visible completion; the non-reasoning gpt-4.1-mini path
-        keeps `max_tokens` unchanged."""
-        if self.llm_provider == "azure_openai" and self.azure_openai_reasoning_model:
-            return self.azure_openai_reasoning_max_tokens
-        return self.max_tokens
+    def effective_bound(self, base: int, call_type: str = "") -> int:
+        """THE one helper (14.7-migration-live part 2g) every LLM call site uses to get its
+        token bound: `base` (that call site's own small, fixed, non-reasoning constant)
+        unchanged on the non-reasoning path (today's gpt-4.1-mini/Ollama -- byte-identical
+        behaviour to before this helper existed), `base + azure_openai_reasoning_headroom_tokens`
+        on the reasoning path (gpt-5-mini family) because hidden reasoning tokens share the
+        same completion-token budget as the visible reply (see that field's own docstring for
+        the measured arithmetic).
 
-    def effective_groundedness_max_tokens(self, default: int) -> int:
-        """Groundedness-check token bound (DA-14.7-migration-2): same reasoning-path switch as
-        `effective_max_tokens`, over the caller's own non-reasoning default
-        (`generation.GROUNDEDNESS_MAX_TOKENS`) so this module never needs to import
-        `generation` (which already imports `config`, the other way around)."""
+        `call_type` (accepted, not currently read) is the extension point for a future
+        per-call-type headroom override -- one flat constant today, kept as the parameter
+        shape so a caller never needs to change when/if that override is added. Replaces the
+        old `effective_max_tokens`/`effective_groundedness_max_tokens` pair (DA-14.7-
+        migration-2), which only ever had room for exactly two call sites."""
         if self.llm_provider == "azure_openai" and self.azure_openai_reasoning_model:
-            return self.azure_openai_reasoning_groundedness_max_tokens
-        return default
+            return base + self.azure_openai_reasoning_headroom_tokens
+        return base
 
     # --- Token cost estimation (T14.5.4) ---
     # Plain Settings, NEVER the private status/azure_prices.json file (that file must never

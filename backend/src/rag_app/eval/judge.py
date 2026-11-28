@@ -71,12 +71,13 @@ def judge_correctness(chat: ChatClient, question: str, reference: str, candidate
         {"role": "system", "content": _JUDGE_SYSTEM},
         {"role": "user", "content": user},
     ]
+    settings = get_settings()
     return parse_verdict(
         chat.chat(
             messages,
             temperature=0.0,
-            max_tokens=JUDGE_MAX_TOKENS,
-            num_ctx=get_settings().num_ctx_answer,
+            max_tokens=settings.effective_bound(JUDGE_MAX_TOKENS, "judge"),
+            num_ctx=settings.num_ctx_answer,
             call_type="judge",
         )
     )
@@ -96,12 +97,13 @@ def judge_no_claims(chat: ChatClient, question: str, abstention_text: str) -> bo
         {"role": "system", "content": _NO_CLAIMS_SYSTEM},
         {"role": "user", "content": user},
     ]
+    settings = get_settings()
     return parse_no_claims_verdict(
         chat.chat(
             messages,
             temperature=0.0,
-            max_tokens=JUDGE_MAX_TOKENS,
-            num_ctx=get_settings().num_ctx_answer,
+            max_tokens=settings.effective_bound(JUDGE_MAX_TOKENS, "judge"),
+            num_ctx=settings.num_ctx_answer,
             call_type="judge",
         )
     )

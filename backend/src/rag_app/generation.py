@@ -76,7 +76,10 @@ _SYSTEM_PROMPT = (
 # Output bounds (DA-31b-3): every LLM call passes ``max_tokens`` so the worst-case cost of one
 # answer is fixed (see ADR 11 "Costs"). Generation uses ``Settings.max_tokens`` (1024, the value
 # it has always had). The groundedness verdict is one word (GROUNDED / NOT_GROUNDED, a few
-# tokens), so 16 is ample and caps a runaway reply.
+# tokens), so 16 is ample and caps a runaway reply. Both are the non-reasoning BASE bound --
+# ``settings.effective_bound(base, call_type)`` (config.py, 14.7-migration-live part 2g) adds a
+# measured reasoning headroom on top when the reasoning (gpt-5-mini) path is active; see that
+# method's own docstring.
 GROUNDEDNESS_MAX_TOKENS = 16
 
 _GROUNDEDNESS_SYSTEM = (
@@ -174,7 +177,7 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
         raw = chat.chat(
             messages,
             temperature=0.0,
-            max_tokens=settings.effective_groundedness_max_tokens(GROUNDEDNESS_MAX_TOKENS),
+            max_tokens=settings.effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness"),
             num_ctx=settings.num_ctx_groundedness,
             call_type="groundedness",
         )
@@ -209,7 +212,7 @@ def answer_from_chunks(
         )
 
     settings = get_settings()
-    max_tokens = settings.effective_max_tokens()
+    max_tokens = settings.effective_bound(settings.max_tokens, "answer")
     # T13.8.1: build_prompt/llm_first_token/parse_answer (pipeline stage "generating") -- a
     # separate channel from the unchanged "generate" stage total. The non-streaming path has
     # no incremental token stream (one blocking call): "llm_first_token" covers the WHOLE
@@ -579,7 +582,7 @@ def _stream_answer_tokens(
     emitting = False
     full = ""
     settings = get_settings()
-    max_tokens = settings.effective_max_tokens()
+    max_tokens = settings.effective_bound(settings.max_tokens, "answer")
     with timing.step("generating", "build_prompt"):
         messages = build_messages(query, chunks)
     stream = chat.chat_stream(
@@ -899,7 +902,7 @@ def _check_groundedness_counted(
             chat.chat_stream(
                 messages,
                 temperature=0.0,
-                max_tokens=settings.effective_groundedness_max_tokens(GROUNDEDNESS_MAX_TOKENS),
+                max_tokens=settings.effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness"),
                 usage=usage,
                 num_ctx=settings.num_ctx_groundedness,
                 call_type="groundedness",

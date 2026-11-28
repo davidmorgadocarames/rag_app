@@ -448,7 +448,7 @@ def route(
             messages,
             RouterOutput,
             fallback=fallback,
-            max_tokens=ROUTER_MAX_TOKENS,
+            max_tokens=settings.effective_bound(ROUTER_MAX_TOKENS, "router"),
             num_ctx=settings.num_ctx_answer,
             call_type="router",
         )

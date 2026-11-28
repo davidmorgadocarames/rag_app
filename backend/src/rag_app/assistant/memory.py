@@ -190,7 +190,7 @@ def summarize_turn(
             messages,
             ConversationSummary,
             fallback=fallback,
-            max_tokens=MEMORY_SUMMARY_MAX_TOKENS,
+            max_tokens=settings.effective_bound(MEMORY_SUMMARY_MAX_TOKENS, "memory"),
             num_ctx=settings.num_ctx_answer,
             call_type="memory",
         )

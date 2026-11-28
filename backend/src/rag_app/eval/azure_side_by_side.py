@@ -24,9 +24,9 @@ call is made (never after):
 (b) **token budget** -- measures ``usage.completion_tokens_details.reasoning_tokens`` vs the
     visible completion on a handful of representative router/answer/groundedness-shaped prompts
     drawn from ``eval/golden_set_v2.jsonl`` (see :func:`representative_prompts`'s own
-    self-reported scope limit), and prints a recommended ``max_tokens`` /
-    ``GROUNDEDNESS_MAX_TOKENS`` bound compared to the 7e6b6f0 provisional 3072/512
-    (DA-14.7-migration-2).
+    self-reported scope limit), and prints a recommended ``max_tokens`` bound compared to the
+    current ``settings.effective_bound``-derived provisional bounds (part 2g, config.py --
+    replaces the old flat 3072/512 fields).
 (c) **side-by-side eval** -- unless ``--smoke-only``, runs Option B
     (``status/blocks/14.7-migration.md`` §4: fresh baseline + candidate re-run on the same golden
     set v2 Azure subset) against both deployments, reusing
@@ -39,18 +39,19 @@ call is made (never after):
 Part 2b's phase (c) reserved one flat, FIXED estimate
 (``TOKENS_IN_PER_QUESTION``/``TOKENS_OUT_PER_QUESTION`` -- the original plan's arithmetic, ~600
 output tokens/question) per deployment, upfront, for the WHOLE 30-question run -- this understated
-``gpt-5-mini``'s real worst case by ~6x (up to 3584 output tokens in a single turn:
-``settings.azure_openai_reasoning_max_tokens`` + ``...groundedness_max_tokens``, part 2a). Every
+``gpt-5-mini``'s real worst case by several times over (part 2a; part 2g re-measured and replaced
+the flat reasoning bounds this used with ``settings.effective_bound``, config.py). Every
 phase now routes its Azure HTTP calls through :func:`make_guarded_post`, which:
 
 1. Reserves the real worst case for THAT ONE call, read straight off the request body's
    ``max_completion_tokens``/``max_tokens`` field -- this is already exactly
-   ``settings.effective_max_tokens()`` for an answer call, ``effective_groundedness_max_tokens()``
-   for a groundedness check, or the router's/chit-chat's/off-topic's/memory's/judge's own fixed
-   bound for a ``chat_json`` or short reply call (every call site in ``generation.py``/
-   ``assistant/*.py``/``eval/judge.py`` already passes its own real bound as ``max_tokens`` --
-   reading it off the wire, rather than re-deriving it here, means this guard is correct for ANY
-   call site, including ones this block never had to enumerate by hand).
+   ``settings.effective_bound(settings.max_tokens, "answer")`` for an answer call,
+   ``settings.effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness")`` for a groundedness
+   check, or the router's/chit-chat's/off-topic's/memory's/judge's own ``effective_bound``-
+   wrapped fixed bound for a ``chat_json`` or short reply call (every call site in
+   ``generation.py``/``assistant/*.py``/``eval/judge.py`` already passes its own real bound as
+   ``max_tokens`` -- reading it off the wire, rather than re-deriving it here, means this guard
+   is correct for ANY call site, including ones this block never had to enumerate by hand).
 2. Makes the call ONLY if that reservation fits under ``--max-eur``'s remaining budget (never a
    whole phase/deployment upfront) -- :class:`CostCapExceeded` is raised BEFORE the HTTP call if
    it would not fit.
@@ -58,10 +59,15 @@ phase now routes its Azure HTTP calls through :func:`make_guarded_post`, which:
    reports once the call succeeds (reasoning tokens counted as part of the output total, since
    Azure's own ``completion_tokens`` already includes them) -- :meth:`CostGuard.settle`. A failed
    call (network error or non-2xx) settles to ZERO (nothing is billed for a rejected request).
-4. Retries at most ONCE on HTTP 429 (:func:`_call_with_single_retry`, unchanged contract): the
-   failed attempt's reservation is settled to zero BEFORE a FRESH reservation is made for the
-   retry, so the two attempts are never double-counted and the retry's own worst case is checked
-   against the remaining cap again, not assumed to still fit.
+4. Retries up to :data:`MAX_RETRIES_ON_429` times on HTTP 429 (part 2g,
+   :func:`_call_with_bounded_retries`, waiting Azure's own ``retry-after``/``retry-after-ms``
+   when the response carries it): each failed attempt's reservation is settled to zero BEFORE a
+   FRESH reservation is made for the retry, so no attempt is ever double-counted and each
+   retry's own worst case is checked against the remaining cap again, not assumed to still fit.
+   A per-deployment :class:`_DeploymentPacer` (part 2g) also PACES calls proactively -- before
+   a call that would exceed this deployment's remaining per-minute token budget (Azure's own
+   ``x-ratelimit-remaining-tokens``/``-requests`` headers when a response has reported them,
+   :data:`DEFAULT_TOKENS_PER_MINUTE` otherwise), it sleeps instead of firing and hoping.
 5. Reservation/settlement are protected by :class:`CostGuard`'s own lock, making them atomic --
    today every phase in this module makes its Azure calls strictly SEQUENTIALLY (no threads, no
    concurrency anywhere in this file), so the lock is pure insurance against a future caller that
@@ -157,14 +163,17 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
 
+from rag_app.assistant.router import ROUTER_MAX_TOKENS
 from rag_app.config import Settings, get_settings
 from rag_app.eval.dataset import DEFAULT_GOLDEN_SET_V2, Dialogue, load_dialogues
 from rag_app.eval.metrics import compute_dialogue_metrics
 from rag_app.eval.runner import evaluate_dialogues
+from rag_app.generation import GROUNDEDNESS_MAX_TOKENS
 from rag_app.llm import (
     AzureOpenAIChat,
     AzureReasoningBudgetExhausted,
@@ -308,11 +317,25 @@ _SAFE_MESSAGE_EXCEPTION_TYPES: tuple[type[BaseException], ...] = (
 )
 
 
+# DEBT-069 (3): the Azure error `code` field is attacker/service-controlled text embedded in a
+# response body -- cap it defensively before it is ever logged/printed/written to results.json,
+# rather than trusting Azure to always send a short, enum-like string.
+_AZURE_ERROR_CODE_MAX_LEN = 64
+_AZURE_ERROR_CODE_RE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
 def _azure_error_code(response: httpx.Response | None) -> str | None:
     """Extract ONLY the Azure error ``code`` field (a short, enum-like string such as
     ``"unsupported_parameter"``/``"content_filter"``) from a non-2xx response body -- never
     the ``message`` field (which can echo request content back) and never the raw body.
-    Returns ``None`` for any shape this does not recognise (never raises)."""
+    Returns ``None`` for any shape this does not recognise (never raises).
+
+    DEBT-069 (3) fix (part 2g): the raw string is capped to
+    :data:`_AZURE_ERROR_CODE_MAX_LEN` characters and any character outside
+    ``[A-Za-z0-9_.-]`` is stripped -- Azure's own error codes are always short, enum-like
+    identifiers, but the field is still attacker/service-controlled response text; this keeps
+    a malformed or hostile value from ever reaching a log line or ``results.json`` unbounded or
+    with control characters."""
     if response is None:
         return None
     try:
@@ -321,23 +344,30 @@ def _azure_error_code(response: httpx.Response | None) -> str | None:
         return None
     error = data.get("error") if isinstance(data, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
-    return code if isinstance(code, str) else None
+    if not isinstance(code, str):
+        return None
+    cleaned = _AZURE_ERROR_CODE_RE.sub("", code)[:_AZURE_ERROR_CODE_MAX_LEN]
+    return cleaned or None
 
 
 def _diagnostic_info(exc: BaseException) -> dict[str, Any]:
     """The ONLY facts ever recorded about a caught exception, anywhere in this module (part
     2e, used by every phase AND by ``main()``'s last-resort handler): exception class name,
     HTTP status code (if the exception carries an ``httpx.Response``), the Azure error
-    ``code`` field (never ``message``), and -- ONLY for the explicitly allow-listed exception
-    types above, built by THIS module from safe constants -- that exception's own message
-    text. Never ``str(exc)`` for anything else (a third-party exception's ``__str__`` can
-    embed the live endpoint, e.g. ``httpx.HTTPStatusError``), and never a traceback."""
+    ``code`` field (never ``message``), the ``call_type`` the failing call was tagged with
+    (part 2g, B.3 -- ``rag_app.llm._tag_call_type``, ``None`` if the exception was never tagged,
+    e.g. a cost-guard-raised :class:`CostCapExceeded`), and -- ONLY for the explicitly
+    allow-listed exception types above, built by THIS module from safe constants -- that
+    exception's own message text. Never ``str(exc)`` for anything else (a third-party
+    exception's ``__str__`` can embed the live endpoint, e.g. ``httpx.HTTPStatusError``), and
+    never a traceback."""
     response = getattr(exc, "response", None)
     status_code = getattr(response, "status_code", None) if response is not None else None
     info: dict[str, Any] = {
         "exception_class": type(exc).__name__,
         "status_code": status_code,
         "error_code": _azure_error_code(response),
+        "call_type": exc.__dict__.get("call_type"),
     }
     if isinstance(exc, _SAFE_MESSAGE_EXCEPTION_TYPES):
         info["message"] = str(exc)
@@ -443,27 +473,152 @@ class CostGuard:
             return entry
 
 
-def _call_with_single_retry(fn: Callable[[], Any], *, backoff_s: float = 2.0) -> Any:
-    """At most ONE retry, only on HTTP 429, with a short fixed backoff. Never a retry loop:
-    a second 429 (or any other error) propagates."""
+# ---------------------------------------------------------------------------
+# Pacing + bounded retry (part 2g, B.2): the user's 3rd real run hit 19 HTTP 429s across both
+# deployments (13/30 gpt-4.1-mini dialogues, 6/30 gpt-5-mini) -- a single fixed-backoff retry
+# (the old ``_call_with_single_retry``) is not enough when the deployment's own capacity is
+# simply too small for this run's call rate. Two independent mechanisms, both per deployment:
+#
+# 1. **Proactive pacing** (:class:`_DeploymentPacer`): BEFORE a call, if this deployment's
+#    estimated remaining per-minute token budget would not cover this call's own worst-case
+#    bound, sleep until the next minute window instead of firing and hoping. Budget defaults
+#    to :data:`DEFAULT_TOKENS_PER_MINUTE` (10_000 -- Azure's own "10 capacity units ~= 10K
+#    tokens/min" for this SKU) until a REAL response reports ``x-ratelimit-remaining-tokens``/
+#    ``x-ratelimit-remaining-requests``, which then replaces the estimate with Azure's own
+#    number for the rest of that window (closer to the truth than our own running count).
+# 2. **Reactive 429 retry** (:func:`_call_with_bounded_retries`): up to
+#    :data:`MAX_RETRIES_ON_429` retries (unchanged default backoff if neither header is
+#    present), waiting the time Azure's own ``retry-after``/``retry-after-ms`` response header
+#    indicates when present (:func:`_retry_after_seconds`) rather than a fixed guess. Each
+#    attempt is its OWN reservation/settlement (``_attempt`` inside :func:`make_guarded_post`,
+#    called fresh on every retry) -- never double-counted, same discipline the single-retry
+#    version always had.
+# ---------------------------------------------------------------------------
+
+DEFAULT_TOKENS_PER_MINUTE = 10_000.0
+_RATE_WINDOW_S = 60.0
+MAX_RETRIES_ON_429 = 3
+_DEFAULT_RETRY_BACKOFF_S = 2.0
+
+_RATELIMIT_REMAINING_REQUESTS_HEADER = "x-ratelimit-remaining-requests"
+_RATELIMIT_REMAINING_TOKENS_HEADER = "x-ratelimit-remaining-tokens"
+_RETRY_AFTER_HEADER = "retry-after"
+_RETRY_AFTER_MS_HEADER = "retry-after-ms"
+
+
+def _header_float(response: httpx.Response, header: str) -> float | None:
+    """Parse ``header`` as a float, or ``None`` if absent/unparseable. Never raises."""
+    value = response.headers.get(header)
+    if value is None:
+        return None
     try:
-        return fn()
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code == 429:
-            time.sleep(backoff_s)
+        return float(value)
+    except ValueError:
+        return None
+
+
+def _retry_after_seconds(response: httpx.Response, *, default: float) -> float:
+    """``retry-after-ms`` (higher precision) wins over ``retry-after`` (whole seconds); falls
+    back to ``default`` when the response carries neither (or neither parses as a number).
+    Never raises, never negative."""
+    ms = _header_float(response, _RETRY_AFTER_MS_HEADER)
+    if ms is not None:
+        return max(0.0, ms / 1000.0)
+    seconds = _header_float(response, _RETRY_AFTER_HEADER)
+    if seconds is not None:
+        return max(0.0, seconds)
+    return default
+
+
+@dataclass
+class _DeploymentPacer:
+    """Per-deployment token-bucket pacing (one instance per deployment, kept for the whole
+    life of one :func:`make_guarded_post` closure -- see its own docstring). Sleeps BEFORE a
+    call that would exceed this window's remaining budget, never after; a call that fits is
+    never delayed."""
+
+    tokens_per_minute: float = DEFAULT_TOKENS_PER_MINUTE
+    _window_start: float = field(default_factory=time.monotonic, repr=False)
+    _tokens_used: float = field(default=0.0, repr=False)
+    _last_remaining_tokens: float | None = field(default=None, repr=False)
+    _last_remaining_requests: float | None = field(default=None, repr=False)
+
+    def wait_before_call(self, worst_case_tokens: float, *, sleep: Callable[[float], None]) -> None:
+        now = time.monotonic()
+        elapsed = now - self._window_start
+        if elapsed >= _RATE_WINDOW_S:
+            self._reset_window(now)
+            elapsed = 0.0
+        # Azure's own last-reported remaining budget (if this window has seen a real response)
+        # is more accurate than our own running estimate -- prefer it when available.
+        tokens_budget_left = (
+            self._last_remaining_tokens
+            if self._last_remaining_tokens is not None
+            else self.tokens_per_minute - self._tokens_used
+        )
+        out_of_requests = (
+            self._last_remaining_requests is not None and self._last_remaining_requests <= 0
+        )
+        if worst_case_tokens > tokens_budget_left or out_of_requests:
+            wait_s = _RATE_WINDOW_S - elapsed
+            if wait_s > 0:
+                sleep(wait_s)
+            self._reset_window(time.monotonic())
+        self._tokens_used += worst_case_tokens
+
+    def observe_response(self, response: httpx.Response) -> None:
+        """Read Azure's own rate-limit headers (when present) so the NEXT call in this same
+        window paces off the real remaining budget instead of our own estimate. Never raises
+        on a response with neither header (most fakes in tests, and any non-Azure SKU that
+        does not emit them)."""
+        remaining_tokens = _header_float(response, _RATELIMIT_REMAINING_TOKENS_HEADER)
+        if remaining_tokens is not None:
+            self._last_remaining_tokens = remaining_tokens
+        remaining_requests = _header_float(response, _RATELIMIT_REMAINING_REQUESTS_HEADER)
+        if remaining_requests is not None:
+            self._last_remaining_requests = remaining_requests
+
+    def _reset_window(self, now: float) -> None:
+        self._window_start = now
+        self._tokens_used = 0.0
+        self._last_remaining_tokens = None
+        self._last_remaining_requests = None
+
+
+def _call_with_bounded_retries(
+    fn: Callable[[], httpx.Response], *, max_retries: int = MAX_RETRIES_ON_429
+) -> httpx.Response:
+    """Up to ``max_retries`` retries, only on HTTP 429 (part 2g -- replaces the old
+    ``_call_with_single_retry``'s single fixed retry). Waits the time Azure's own
+    ``retry-after``/``retry-after-ms`` header indicates (:func:`_retry_after_seconds`) before
+    each retry, falling back to a short growing backoff when neither header is present. A
+    429 past ``max_retries`` (or any other error) propagates -- never a silent infinite loop."""
+    attempt = 0
+    while True:
+        try:
             return fn()
-        raise
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 429 or attempt >= max_retries:
+                raise
+            wait_s = _retry_after_seconds(
+                exc.response, default=_DEFAULT_RETRY_BACKOFF_S * (attempt + 1)
+            )
+            time.sleep(wait_s)
+            attempt += 1
 
 
 def make_guarded_post(
     cost_guard: CostGuard,
     phase: str,
     *,
+    azure_endpoint: str,
     post: Callable[..., httpx.Response] | None = None,
 ) -> Callable[..., httpx.Response]:
     """Return a drop-in replacement for ``httpx.post`` that reserves (and later settles) its OWN
     PER-CALL worst case from ``cost_guard`` around every single request it makes (DA-14.7-
-    migration-live-2a-1) -- never a flat estimate for a whole phase or deployment.
+    migration-live-2a-1) -- never a flat estimate for a whole phase or deployment. Also paces
+    and bounded-retries each deployment's calls (part 2g, B.2 -- see the module-level pacing
+    section above these two helpers).
 
     ``post`` (default ``None``) is resolved to the real ``httpx.post`` ONCE, right here, at
     construction time -- deliberately NOT a dynamic per-call lookup like
@@ -478,21 +633,30 @@ def make_guarded_post(
     (:func:`probe_api_versions`) see exactly what they already expect; callers that call
     ``raise_for_status()`` themselves (:class:`AzureOpenAIChat`, :func:`_raw_reasoning_chat_call`)
     still get the same exception they always did. A 429 IS raised here (as
-    ``httpx.HTTPStatusError``) so :func:`_call_with_single_retry` can retry it with the cost
+    ``httpx.HTTPStatusError``) so :func:`_call_with_bounded_retries` can retry it with the cost
     guard settled-then-re-reserved correctly (see the module docstring's point 4).
 
     Refuses (``RuntimeError``, before any reservation) a call whose body carries no
     ``max_completion_tokens``/``max_tokens`` -- there would be no worst case to reserve against,
     which would silently bypass the cost guard entirely.
 
-    **Passes straight through, unreserved** (DA-14.7-migration-live-2e-1, part 2e) a call
-    whose URL is not an Azure OpenAI chat-completions call at all (:func:`_deployment_from_url`
-    returns ``None``) -- this guard only prices Azure OpenAI chat spend; a local Ollama
-    embeddings call made through the SAME globally-patched ``httpx.post`` while phase (c)'s
-    real pipeline runs (see :func:`_patched_post`) is not this guard's concern and must never
-    be refused.
+    **Passes straight through, unreserved** (DA-14.7-migration-live-2e-1, part 2e) a call whose
+    URL is not an Azure OpenAI chat-completions call (:func:`_deployment_from_url` returns
+    ``None``) AND whose host differs from ``azure_endpoint``'s own host -- this guard only
+    prices Azure OpenAI chat spend; a local Ollama embeddings call made through the SAME
+    globally-patched ``httpx.post`` while phase (c)'s real pipeline runs (see
+    :func:`_patched_post`) is not this guard's concern and must never be refused.
+
+    **DEBT-069 (1) fix (part 2g):** a call whose URL is NOT a recognised chat-completions call
+    (``_deployment_from_url`` returns ``None``) but whose HOST IS ``azure_endpoint``'s own host
+    (e.g. a future ``/openai/responses``/``/openai/v1/...`` Azure OpenAI path shape this guard
+    does not parse yet) is now REFUSED (``RuntimeError``, before any call) rather than passed
+    through unpriced -- an unrecognised Azure-host call must never silently bypass the cost
+    guard. Only a genuinely DIFFERENT host (the local Ollama case above) passes through.
     """
     real_post = post if post is not None else httpx.post
+    azure_host = urlparse(azure_endpoint).hostname if azure_endpoint else None
+    pacers: dict[str, _DeploymentPacer] = {}
 
     def _guarded(
         url: str,
@@ -505,8 +669,16 @@ def make_guarded_post(
         body = json or {}
         deployment = _deployment_from_url(url)
         if deployment is None:
-            # Not an Azure OpenAI chat-completions call (e.g. Ollama's /api/embed during
-            # phase (c)'s real retrieval) -- not this guard's concern; pass straight through.
+            url_host = urlparse(url).hostname
+            if azure_host is not None and url_host == azure_host:
+                # DEBT-069 (1): same host as the Azure endpoint, but not a shape this guard
+                # knows how to price -- refuse rather than let it bypass the cost guard.
+                raise RuntimeError(
+                    f"{phase}: refusing an unpriceable call to the Azure endpoint host "
+                    f"({url_host!r}) -- no cost guard would ever see it (DEBT-069 (1))"
+                )
+            # A genuinely different host (e.g. Ollama's own /api/embed during phase (c)'s real
+            # retrieval) -- not this guard's concern; pass straight through.
             return real_post(url, headers=headers, json=json, timeout=timeout, **kwargs)
         max_out = body.get("max_completion_tokens", body.get("max_tokens"))
         if max_out is None:
@@ -515,16 +687,21 @@ def make_guarded_post(
                 "there is no worst case to reserve against (DA-14.7-migration-live-2a-1)"
             )
         tokens_in = _estimate_input_tokens(body.get("messages", []))
+        pacer = pacers.setdefault(deployment, _DeploymentPacer())
 
         def _attempt() -> httpx.Response:
+            # Reserve FIRST (cheap, synchronous, may raise CostCapExceeded immediately with no
+            # sleep) -- pacing only ever delays a call the cost guard has already approved.
             reservation = cost_guard.reserve(
                 phase, model=deployment, tokens_in=tokens_in, tokens_out=float(max_out)
             )
+            pacer.wait_before_call(float(max_out), sleep=time.sleep)
             try:
                 response = real_post(url, headers=headers, json=json, timeout=timeout, **kwargs)
             except httpx.HTTPError:
                 cost_guard.settle(reservation, tokens_in=0.0, tokens_out=0.0)
                 raise
+            pacer.observe_response(response)
             if response.status_code == 429:
                 cost_guard.settle(reservation, tokens_in=0.0, tokens_out=0.0)
                 raise httpx.HTTPStatusError(
@@ -542,7 +719,7 @@ def make_guarded_post(
             cost_guard.settle(reservation, tokens_in=actual_in, tokens_out=actual_out)
             return response
 
-        response: httpx.Response = _call_with_single_retry(_attempt)
+        response: httpx.Response = _call_with_bounded_retries(_attempt)
         return response
 
     return _guarded
@@ -638,17 +815,20 @@ SMOKE_JSON_MAX_TOKENS = 32
 # SMOKE_JSON_MAX_TOKENS=32 was entirely consumed by gpt-5-mini's hidden reasoning tokens before
 # any visible content was produced (empty content, finish_reason="length", two JSONDecodeErrors
 # then a silent fallback) -- a reasoning deployment needs a much bigger bound even for a
-# one-word smoke reply. Never smaller than this floor, and never smaller than the app's own
-# already-tuned reasoning groundedness bound (part 2a) -- cheap at either model's price,
+# one-word smoke reply. Never smaller than this floor -- cheap at either model's price,
 # generous enough to leave room for the hidden reasoning tokens a trivial prompt still spends.
 SMOKE_MAX_TOKENS_REASONING_MIN = 1024
 
 
 def _smoke_bound(settings: Settings, *, reasoning: bool, non_reasoning_bound: int) -> int:
+    """Part 2g: never smaller than :data:`SMOKE_MAX_TOKENS_REASONING_MIN`, and never smaller
+    than ``settings.effective_bound(non_reasoning_bound, "smoke")`` either (the SAME headroom
+    helper every real call site now uses, config.py) -- replaces the removed
+    ``azure_openai_reasoning_groundedness_max_tokens`` field this used to read directly."""
     if not reasoning:
         return non_reasoning_bound
     return max(
-        SMOKE_MAX_TOKENS_REASONING_MIN, settings.azure_openai_reasoning_groundedness_max_tokens
+        SMOKE_MAX_TOKENS_REASONING_MIN, settings.effective_bound(non_reasoning_bound, "smoke")
     )
 
 
@@ -673,7 +853,9 @@ def run_smoke(settings: Settings, cost_guard: CostGuard) -> dict[str, Any]:
             reasoning_model=reasoning,
         )
         entry: dict[str, Any] = {"deployment": deployment, "reasoning_model": reasoning}
-        guarded_post = make_guarded_post(cost_guard, "smoke")
+        guarded_post = make_guarded_post(
+            cost_guard, "smoke", azure_endpoint=settings.azure_openai_endpoint
+        )
         chat_bound = _smoke_bound(
             settings, reasoning=reasoning, non_reasoning_bound=SMOKE_MAX_TOKENS
         )
@@ -730,30 +912,44 @@ def run_smoke(settings: Settings, cost_guard: CostGuard) -> dict[str, Any]:
                 entry["chat_error_type"] = _diagnostic_info(exc)["exception_class"]
 
             try:
+                # DEBT-069 (2) fix (part 2g): chat_json() now ABSORBS
+                # AzureReasoningBudgetExhausted into its own validate/retry/fallback contract
+                # (rag_app.llm) instead of raising it -- it can no longer be caught here. The
+                # SAME sentinel-identity check memory.summarize_turn already uses
+                # (`result is fallback`) tells a genuine "ok": true reply apart from a silent
+                # fallback, so this smoke check still reports "reasoning budget exhausted"
+                # distinctly rather than a false-positive `chat_json_ok=True`.
+                smoke_fallback = _SmokeSchema(ok=False)
 
                 def _call_chat_json(
-                    chat: AzureOpenAIChat = chat, bound: int = json_bound
+                    chat: AzureOpenAIChat = chat,
+                    bound: int = json_bound,
+                    fallback: _SmokeSchema = smoke_fallback,
                 ) -> _SmokeSchema:
                     return chat.chat_json(
                         [{"role": "user", "content": 'Reply with JSON {"ok": true}.'}],
                         _SmokeSchema,
-                        fallback=_SmokeSchema(ok=False),
+                        fallback=fallback,
                         max_tokens=bound,
                         call_type="smoke",
                     )
 
-                _call_chat_json()
-                entry["chat_json_ok"] = True
+                result = _call_chat_json()
+                if result is smoke_fallback and reasoning:
+                    # Only the reasoning deployment can hit this (DEBT-069 (2): the exception is
+                    # gated on reasoning_model) -- the non-reasoning path's fallback is a
+                    # genuine invalid-JSON case, left to the generic error path below.
+                    entry["chat_json_ok"] = False
+                    entry["chat_json_error_type"] = "reasoning_budget_exhausted"
+                    entry["chat_json_bound_used"] = json_bound
+                else:
+                    entry["chat_json_ok"] = True
             except httpx.HTTPStatusError as exc:
                 entry["chat_json_ok"] = False
                 info = _diagnostic_info(exc)
                 entry["chat_json_status_code"] = info["status_code"]
                 entry["chat_json_error_type"] = info["exception_class"]
                 entry["chat_json_error_code"] = info["error_code"]
-            except AzureReasoningBudgetExhausted:
-                entry["chat_json_ok"] = False
-                entry["chat_json_error_type"] = "reasoning_budget_exhausted"
-                entry["chat_json_bound_used"] = json_bound
             except (httpx.HTTPError, ValueError) as exc:
                 entry["chat_json_ok"] = False
                 entry["chat_json_error_type"] = _diagnostic_info(exc)["exception_class"]
@@ -841,7 +1037,9 @@ def _raw_reasoning_chat_call(
     response.raise_for_status()
     data: dict[str, Any] = response.json()
     try:
-        parse_azure_chat_response(data)  # validate the shape; raises ValueError on a malformed body
+        # reasoning_model=True (DEBT-069 (2)/part 2g): this function always measures the
+        # CANDIDATE reasoning deployment, never the baseline -- see the module docstring.
+        parse_azure_chat_response(data, reasoning_model=True)
     except AzureReasoningBudgetExhausted:
         # Expected/measured outcome for THIS phase, not a failure: phase (b)'s whole purpose is
         # to detect exactly this (hidden reasoning tokens consuming the entire `max_tokens`
@@ -871,20 +1069,29 @@ def measure_token_budget(
     the REMAINING representative prompts.
 
     DA-14.7-migration-live-2a-1 fix: routed through the SAME :func:`make_guarded_post` every
-    other phase uses -- each call's reservation is still the real per-call worst case
-    (``bound`` == ``settings.azure_openai_reasoning_max_tokens``/``...groundedness_max_tokens``,
-    exactly what phase (b) already reserved correctly in part 2b), now also SETTLED down to the
-    real ``usage.completion_tokens`` the response reports.
+    other phase uses -- each call's reservation is still the real per-call worst case (``bound``
+    == ``settings.effective_bound(<call type's own real base>, call_type)``, part 2g -- the SAME
+    helper/base every real call site uses, so this measurement is against the bound production
+    will actually send, not a separate hand-picked number), now also SETTLED down to the real
+    ``usage.completion_tokens`` the response reports.
     """
     measurements: list[dict[str, Any]] = []
     max_visible = 0
-    guarded_post = make_guarded_post(cost_guard, "token-budget", post=post)
+    guarded_post = make_guarded_post(
+        cost_guard, "token-budget", azure_endpoint=settings.azure_openai_endpoint, post=post
+    )
+    # Part 2g: the REAL non-reasoning base each call type's own production call site uses
+    # (``assistant.router.ROUTER_MAX_TOKENS``, ``generation.GROUNDEDNESS_MAX_TOKENS``,
+    # ``Settings.max_tokens`` for "answer") -- ``settings.effective_bound`` then adds the SAME
+    # measured headroom every real call site gets, so this measurement exercises the bound
+    # production will actually send, never a number hand-picked just for this tool.
+    base_tokens_by_call_type: dict[str, int] = {
+        "router": ROUTER_MAX_TOKENS,
+        "groundedness": GROUNDEDNESS_MAX_TOKENS,
+    }
     for call_type, messages in representative_prompts(dialogues):
-        bound = (
-            settings.azure_openai_reasoning_groundedness_max_tokens
-            if call_type == "groundedness"
-            else settings.azure_openai_reasoning_max_tokens
-        )
+        base = base_tokens_by_call_type.get(call_type, settings.max_tokens)
+        bound = settings.effective_bound(base, call_type)
 
         def _call_raw(messages: list[Message] = messages, bound: int = bound) -> dict[str, Any]:
             return _raw_reasoning_chat_call(
@@ -931,13 +1138,15 @@ def measure_token_budget(
             }
         )
     # A generous safety margin over the worst observed total (reasoning + visible), rounded up
-    # to the next 256 -- compared against the 7e6b6f0 provisional defaults (3072/512).
+    # to the next 256 -- compared against the current "answer"/"groundedness" effective bounds
+    # (part 2g: ``settings.effective_bound``, headroom-based, replacing the old flat 3072/512
+    # provisional defaults it is still useful to print alongside the measured recommendation).
     recommended = ((int(max_visible * 1.5) // 256) + 1) * 256 if max_visible else None
     return {
         "measurements": measurements,
-        "provisional_max_tokens": settings.azure_openai_reasoning_max_tokens,
-        "provisional_groundedness_max_tokens": (
-            settings.azure_openai_reasoning_groundedness_max_tokens
+        "provisional_max_tokens": settings.effective_bound(settings.max_tokens, "answer"),
+        "provisional_groundedness_max_tokens": settings.effective_bound(
+            GROUNDEDNESS_MAX_TOKENS, "groundedness"
         ),
         "recommended_max_tokens": recommended,
     }
@@ -1138,7 +1347,11 @@ def run_side_by_side(
             deployment=deployment,
             reasoning_model=reasoning,
         )
-        guarded_post = make_guarded_post(cost_guard, f"side-by-side:{deployment}")
+        guarded_post = make_guarded_post(
+            cost_guard,
+            f"side-by-side:{deployment}",
+            azure_endpoint=settings.azure_openai_endpoint,
+        )
         turn_results: list[Any] = []
         per_turn: list[dict[str, Any]] = []
         failures: list[dict[str, Any]] = []

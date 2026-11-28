@@ -185,26 +185,35 @@ def _reasoning_settings() -> Settings:
     return Settings(
         llm_provider="azure_openai",
         azure_openai_reasoning_model=True,
-        azure_openai_reasoning_max_tokens=3072,
-        azure_openai_reasoning_groundedness_max_tokens=512,
+        azure_openai_reasoning_headroom_tokens=1024,
     )
 
 
-def test_effective_max_tokens_switches_only_on_the_reasoning_path() -> None:
-    assert _reasoning_settings().effective_max_tokens() == 3072
-    assert Settings().effective_max_tokens() == Settings().max_tokens
-    # Reasoning flag alone, without the azure_openai provider, must NOT switch (Ollama never
-    # reads these reasoning-only fields).
-    assert (
-        Settings(azure_openai_reasoning_model=True).effective_max_tokens() == Settings().max_tokens
+def test_effective_bound_switches_only_on_the_reasoning_path() -> None:
+    """14.7-migration-live part 2g: ONE helper, `base` + the measured headroom on the
+    reasoning path, `base` unchanged otherwise -- replaces the old `effective_max_tokens`/
+    `effective_groundedness_max_tokens` pair (removed)."""
+    assert _reasoning_settings().effective_bound(1024, "answer") == 2048
+    assert _reasoning_settings().effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness") == (
+        GROUNDEDNESS_MAX_TOKENS + 1024
     )
-
-
-def test_effective_groundedness_max_tokens_switches_only_on_the_reasoning_path() -> None:
-    assert _reasoning_settings().effective_groundedness_max_tokens(GROUNDEDNESS_MAX_TOKENS) == 512
-    assert Settings().effective_groundedness_max_tokens(GROUNDEDNESS_MAX_TOKENS) == (
+    assert Settings().effective_bound(1024, "answer") == 1024
+    assert Settings().effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness") == (
         GROUNDEDNESS_MAX_TOKENS
     )
+    # Reasoning flag alone, without the azure_openai provider, must NOT switch (Ollama never
+    # reads the reasoning-only headroom field).
+    assert Settings(azure_openai_reasoning_model=True).effective_bound(1024, "answer") == 1024
+
+
+def test_effective_bound_arithmetic_matches_the_measured_values_used_by_config() -> None:
+    """ADR "Decision -- part 2g": answer base (`Settings.max_tokens`, 1024) + the default
+    headroom (1024) == 2048, the SAME value `eval.azure_side_by_side.measure_token_budget`
+    independently recommends from the live run's own data -- a cross-check, not a
+    coincidence re-derived here by accident."""
+    settings = Settings(llm_provider="azure_openai", azure_openai_reasoning_model=True)
+    assert settings.azure_openai_reasoning_headroom_tokens == 1024
+    assert settings.effective_bound(settings.max_tokens, "answer") == 2048
 
 
 def test_chat_path_uses_reasoning_bounds_on_the_reasoning_path(
@@ -214,7 +223,10 @@ def test_chat_path_uses_reasoning_bounds_on_the_reasoning_path(
     chat = _RecordingChat()
     answer = answer_from_chunks(chat, "How do I prevent SQL injection?", [_chunk()])
     assert not answer.abstained
-    assert chat.bounds == [("chat", 3072), ("chat", 512)]
+    assert chat.bounds == [
+        ("chat", Settings().max_tokens + 1024),
+        ("chat", GROUNDEDNESS_MAX_TOKENS + 1024),
+    ]
 
 
 def test_stream_path_uses_reasoning_bounds_on_the_reasoning_path(
@@ -234,10 +246,14 @@ def test_stream_path_uses_reasoning_bounds_on_the_reasoning_path(
     )
     result = events[-1]
     assert isinstance(result, StreamResult) and not result.answer.abstained
+    # The router call lands in `assistant.router`, which binds its OWN `get_settings` -- only
+    # `generation.get_settings` is patched above, so the router call still reads the real
+    # (non-reasoning, test-default) settings; ROUTER_MAX_TOKENS is therefore unchanged, same
+    # as before this helper existed.
     assert chat.bounds == [
         ("chat_json", ROUTER_MAX_TOKENS),
-        ("chat_stream", 3072),
-        ("chat_stream", 512),
+        ("chat_stream", Settings().max_tokens + 1024),
+        ("chat_stream", GROUNDEDNESS_MAX_TOKENS + 1024),
     ]
 
 
@@ -353,3 +369,195 @@ def test_agentic_reformulate_passes_num_ctx_answer_and_call_type_rewrite() -> No
     reformulate(chat, "sqli?")
     settings = get_settings()
     assert chat.calls == [("chat", REWRITE_MAX_TOKENS, settings.num_ctx_answer, "rewrite")]
+
+
+# --- 14.7-migration-live part 2g: every small, fixed call-type bound now goes through
+# ``settings.effective_bound`` -- these tests would FAIL on the pre-part-2g code (which always
+# passed the bare constant, with no reasoning-path awareness at all, the exact bug the user's
+# 3rd real run hit: 16/30 gpt-5-mini dialogues failed with AzureReasoningBudgetExhausted
+# because e.g. the router/chit-chat/memory/judge calls never grew their tiny bound). Each pair
+# below is a positive (reasoning path adds the headroom) / negative (non-reasoning path is
+# byte-identical to before this helper existed) control. ------------------------------------
+
+
+def test_agentic_reformulate_adds_headroom_on_the_reasoning_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_app import agentic
+
+    monkeypatch.setattr(agentic, "get_settings", _reasoning_settings)
+    chat = _RecordingChat()
+    agentic.reformulate(chat, "sqli?")
+    assert chat.bounds == [("chat", agentic.REWRITE_MAX_TOKENS + 1024)]
+
+
+def test_agentic_reformulate_unchanged_on_the_non_reasoning_path() -> None:
+    from rag_app.agentic import REWRITE_MAX_TOKENS, reformulate
+
+    chat = _RecordingChat()
+    reformulate(chat, "sqli?")
+    assert chat.bounds == [("chat", REWRITE_MAX_TOKENS)]
+
+
+def test_fast_path_chitchat_adds_headroom_on_the_reasoning_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_app.assistant import fast_path
+
+    monkeypatch.setattr(fast_path, "get_settings", _reasoning_settings)
+    chat = _RecordingChat()
+    fast_path.generate_chitchat_reply(chat, "hi", "en")
+    assert chat.bounds == [("chat", fast_path.CHITCHAT_REPLY_MAX_TOKENS + 1024)]
+
+
+def test_fast_path_chitchat_unchanged_on_the_non_reasoning_path() -> None:
+    from rag_app.assistant.fast_path import CHITCHAT_REPLY_MAX_TOKENS, generate_chitchat_reply
+
+    chat = _RecordingChat()
+    generate_chitchat_reply(chat, "hi", "en")
+    assert chat.bounds == [("chat", CHITCHAT_REPLY_MAX_TOKENS)]
+
+
+def test_router_route_adds_headroom_on_the_reasoning_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rag_app.assistant import router
+
+    monkeypatch.setattr(router, "get_settings", _reasoning_settings)
+    chat = _RecordingChat()
+    router.route(chat, "how do I prevent sql injection?")
+    assert chat.bounds == [("chat_json", router.ROUTER_MAX_TOKENS + 1024)]
+
+
+def test_router_route_unchanged_on_the_non_reasoning_path() -> None:
+    from rag_app.assistant.router import ROUTER_MAX_TOKENS, route
+
+    chat = _RecordingChat()
+    route(chat, "how do I prevent sql injection?")
+    assert chat.bounds == [("chat_json", ROUTER_MAX_TOKENS)]
+
+
+def test_replies_offtopic_and_abstention_add_headroom_on_the_reasoning_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_app.assistant import replies
+
+    monkeypatch.setattr(replies, "get_settings", _reasoning_settings)
+    chat = _RecordingChat()
+    replies.generate_offtopic_reply(chat, "what's the weather?", "en")
+    replies.generate_abstention_reply(chat, "q", "en")
+    assert chat.bounds == [
+        ("chat", replies.OFFTOPIC_REPLY_MAX_TOKENS + 1024),
+        ("chat", replies.ABSTENTION_REPLY_MAX_TOKENS + 1024),
+    ]
+
+
+def test_replies_offtopic_and_abstention_unchanged_on_the_non_reasoning_path() -> None:
+    from rag_app.assistant.replies import (
+        ABSTENTION_REPLY_MAX_TOKENS,
+        OFFTOPIC_REPLY_MAX_TOKENS,
+        generate_abstention_reply,
+        generate_offtopic_reply,
+    )
+
+    chat = _RecordingChat()
+    generate_offtopic_reply(chat, "what's the weather?", "en")
+    generate_abstention_reply(chat, "q", "en")
+    assert chat.bounds == [
+        ("chat", OFFTOPIC_REPLY_MAX_TOKENS),
+        ("chat", ABSTENTION_REPLY_MAX_TOKENS),
+    ]
+
+
+def test_memory_summarize_turn_adds_headroom_on_the_reasoning_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_app.assistant import memory
+
+    monkeypatch.setattr(memory, "get_settings", _reasoning_settings)
+    chat = _RecordingChat()
+    memory.summarize_turn(chat, previous_summary=None, last_turn=None, question="q", answer="a")
+    assert chat.bounds == [("chat_json", memory.MEMORY_SUMMARY_MAX_TOKENS + 1024)]
+
+
+def test_memory_summarize_turn_unchanged_on_the_non_reasoning_path() -> None:
+    from rag_app.assistant.memory import MEMORY_SUMMARY_MAX_TOKENS, summarize_turn
+
+    chat = _RecordingChat()
+    summarize_turn(chat, previous_summary=None, last_turn=None, question="q", answer="a")
+    assert chat.bounds == [("chat_json", MEMORY_SUMMARY_MAX_TOKENS)]
+
+
+def test_judge_calls_add_headroom_on_the_reasoning_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rag_app.eval import judge
+
+    monkeypatch.setattr(judge, "get_settings", _reasoning_settings)
+    chat = _RecordingChat()
+    judge.judge_correctness(chat, "Q?", "reference", "candidate")
+    judge.judge_no_claims(chat, "Q?", "I don't know")
+    assert chat.bounds == [
+        ("chat", judge.JUDGE_MAX_TOKENS + 1024),
+        ("chat", judge.JUDGE_MAX_TOKENS + 1024),
+    ]
+
+
+def test_judge_calls_unchanged_on_the_non_reasoning_path() -> None:
+    from rag_app.eval.judge import JUDGE_MAX_TOKENS, judge_correctness, judge_no_claims
+
+    chat = _RecordingChat()
+    judge_correctness(chat, "Q?", "reference", "candidate")
+    judge_no_claims(chat, "Q?", "I don't know")
+    assert chat.bounds == [("chat", JUDGE_MAX_TOKENS), ("chat", JUDGE_MAX_TOKENS)]
+
+
+# --- End-to-end proof (part 2g, C): a real call site fails with just its small base bound on
+# the reasoning path, but succeeds once ``effective_bound`` adds the headroom -- exactly the
+# user's 3rd real run's own failure mode (AzureReasoningBudgetExhausted on agentic.reformulate-
+# shaped small-bound calls), fixed by this block. ------------------------------------------
+
+
+def test_reformulate_fails_with_the_bare_base_bound_but_succeeds_with_the_headroom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from rag_app import llm as llm_module
+    from rag_app.agentic import REWRITE_MAX_TOKENS, reformulate
+    from rag_app.llm import AzureOpenAIChat, AzureReasoningBudgetExhausted
+
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> Any:
+        request = httpx.Request("POST", _url)
+        sent_bound = json["max_completion_tokens"]
+        if sent_bound < REWRITE_MAX_TOKENS + 1024:
+            # The bare base bound (no headroom) -- the reasoning deployment's hidden tokens
+            # exhaust it before any visible content, exactly the live-run failure mode.
+            return httpx.Response(
+                200,
+                request=request,
+                json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+            )
+        return httpx.Response(
+            200,
+            request=request,
+            json={"choices": [{"message": {"content": "precise rewritten query"}}]},
+        )
+
+    monkeypatch.setattr(llm_module.httpx, "post", fake_post)
+
+    # Negative control: the bare base bound alone (no headroom) fails.
+    bare_client = AzureOpenAIChat(
+        endpoint="http://fake", api_key="k", deployment="d", api_version="v", reasoning_model=True
+    )
+    with pytest.raises(AzureReasoningBudgetExhausted):
+        bare_client.chat(
+            [{"role": "user", "content": "sqli?"}],
+            max_tokens=REWRITE_MAX_TOKENS,
+            call_type="rewrite",
+        )
+
+    # Positive: the real call site (agentic.reformulate), through effective_bound, adds the
+    # headroom automatically and succeeds.
+    monkeypatch.setattr(
+        "rag_app.agentic.get_settings",
+        lambda: Settings(llm_provider="azure_openai", azure_openai_reasoning_model=True),
+    )
+    result = reformulate(bare_client, "sqli?")
+    assert result == "precise rewritten query"
