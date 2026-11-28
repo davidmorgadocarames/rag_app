@@ -2183,7 +2183,8 @@ alone, never a production bug -- confirmed by this part before writing any fix (
 
 **Fix (tool-only, `eval/azure_side_by_side.py` + its tests + `openai_live_check.sh` — no
 `config.py`/`llm.py`/`generation.py`/`assistant/*.py` change; `scripts/gate.sh --fast` only,
-per ORCHESTRATION §0 proportional rigour):**
+proportional to this block's rigour level — one-off non-deployed tooling, the project's own
+"proportional rigour" rule, same discipline part 2f's fix used):**
 
 - `_settings_for_reasoning(settings, reasoning)` — a `Settings.model_copy` with ONLY
   `azure_openai_reasoning_model` overridden, every other field (endpoint/api_key/deployment)
