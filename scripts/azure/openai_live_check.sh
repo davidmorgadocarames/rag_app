@@ -1,12 +1,25 @@
 #!/usr/bin/env bash
 # Azure OpenAI gpt-4.1-mini vs gpt-5-mini live side-by-side check (14.7-migration-live, part 2b;
 # --check-config / --prices added in part 2c; --gate-db / --no-gate-db / --preflight-only added
-# in part 2f; --candidate-only / --baseline-from added in part 2h).
+# in part 2f; --candidate-only / --baseline-from added in part 2h; --show-bounds added in part
+# 2i, F44).
 #
 #   bash scripts/azure/openai_live_check.sh --check-config [--prices <path>]
 #   bash scripts/azure/openai_live_check.sh --preflight-only
+#   bash scripts/azure/openai_live_check.sh --show-bounds
 #   bash scripts/azure/openai_live_check.sh [--smoke-only] [--max-eur 0.30] [--no-gate-db] [--prices <path>]
 #   bash scripts/azure/openai_live_check.sh --candidate-only --baseline-from <previous results.json> [--max-eur 0.30]
+#
+# --show-bounds (part 2i, F44, RUN THIS before any paid re-run after a change near
+# effective_bound/LLM_PROVIDER/the reasoning switch): no secret env file, no Azure call, no DB,
+# no cost guard -- prints the effective token bound (Settings.effective_bound) every real call
+# type (router/answer/groundedness/rewrite/chitchat/offtopic/abstention/memory/judge) would get
+# for BOTH deployments, from YOUR OWN real shell, with no special env needed. F44: two real runs
+# (2026-11-28 16:23 and 18:14) still used the bare non-reasoning bounds because this tool only
+# ever forced AZURE_OPENAI_REASONING_MODEL, never LLM_PROVIDER (which stayed at this shell's own
+# dev default, "ollama", so `effective_bound`'s OTHER condition silently failed) -- if the
+# gpt-5-mini column below ever again matches the gpt-4.1-mini column (no headroom), STOP and
+# report it before spending anything.
 #
 # --candidate-only --baseline-from <path> (part 2h): re-runs ONLY gpt-5-mini (smoke's baseline
 # entry and phase (c)'s baseline loop are both skipped) and reuses a PREVIOUS run's
@@ -281,6 +294,7 @@ smoke_only=0
 max_eur="0.30"
 check_config=0
 preflight_only=0
+show_bounds=0
 no_gate_db=0
 prices_path=""
 candidate_only=0
@@ -291,6 +305,7 @@ while [ $# -gt 0 ]; do
     --max-eur) max_eur="${2:?--max-eur needs a value}"; shift ;;
     --check-config) check_config=1 ;;
     --preflight-only) preflight_only=1 ;;
+    --show-bounds) show_bounds=1 ;;
     --gate-db) : ;;   # the default -- accepted as a no-op so the behaviour has an explicit name
     --no-gate-db) no_gate_db=1 ;;
     --prices) prices_path="${2:?--prices needs a value}"; shift ;;
@@ -326,6 +341,19 @@ if [ "$check_config" = 1 ]; then
   status=0
   (cd "$REPO_ROOT/backend" && PYTHONPATH="$REPO_ROOT/backend/src" "$PY" \
     -m rag_app.eval.azure_side_by_side --check-config "${prices_args[@]}") || status=$?
+  exit "$status"
+fi
+
+# --show-bounds (part 2i, F44) needs none of the secret-env-file/DB machinery either: no
+# sourcing, no evidence dir, no network call, no gate DB stack -- just the real
+# get_settings().effective_bound() for each call type, run through the same venv, from this
+# shell's OWN real env (no special env needed, by design -- that is the whole point of F44's
+# dry check).
+if [ "$show_bounds" = 1 ]; then
+  echo "[openai_live_check] --show-bounds: printing effective token bounds only, no env file, no network call"
+  status=0
+  (cd "$REPO_ROOT/backend" && PYTHONPATH="$REPO_ROOT/backend/src" "$PY" \
+    -m rag_app.eval.azure_side_by_side --show-bounds) || status=$?
   exit "$status"
 fi
 

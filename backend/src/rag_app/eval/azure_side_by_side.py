@@ -183,6 +183,56 @@ reusing a PREVIOUS run's ``gpt-4.1-mini`` ``side_by_side`` entry as-is
 completed exactly as many dialogues as today's subset AND covers the identical set of dialogue
 ids) so a user whose baseline already passed 30/30 never has to pay for it again while
 iterating on the candidate-only bug above.
+
+**Part 2i fix (F44, status/failures.md -- confirmed against the user's 5th real run,
+2026-11-28 18:14): part 2h's own fix was itself incomplete.** ``Settings.effective_bound``
+(config.py) gates on TWO conditions, ``self.llm_provider == "azure_openai" AND
+self.azure_openai_reasoning_model`` -- part 2h's :func:`_production_reasoning_env` only ever
+forced the SECOND one (``AZURE_OPENAI_REASONING_MODEL``) as a real env var. The user's own
+shell leaves ``LLM_PROVIDER`` at ``Settings``' dev default (``"ollama"``), never
+``"azure_openai"`` -- so the FIRST condition stayed ``False`` for every real call site's own
+``get_settings()``, short-circuiting ``effective_bound`` back to the bare base regardless of
+the reasoning flag. The 5th run's evidence
+(``~/secrag-agent-logs/14.7-migration-live/evidence/live-20261128T181400Z/results.json``)
+shows exactly that: ``effective_bounds_used`` reports ``router=200``/``answer=1024``/
+``groundedness=16`` (bare bases, zero headroom), and 14 groundedness + 1 judge call lost to
+``AzureReasoningBudgetExhausted``. Every offline test that exercised this path (part 2h's own,
+and the part 2h-era ``test_run_side_by_side_makes_every_call_type_see_production_reasoning_
+switch_per_deployment``) had ALSO forced ``LLM_PROVIDER=azure_openai`` in the TEST's own
+``monkeypatch`` -- masking the exact gap production (and a real run) still had.
+
+Fix: :func:`_settings_for_reasoning`/:func:`_production_reasoning_env` are replaced by
+:func:`_settings_for_production`/:func:`_production_env`, which force the FULL production
+post-switch configuration -- ``LLM_PROVIDER=azure_openai``, ``AZURE_OPENAI_DEPLOYMENT=<the
+deployment under test>``, ``AZURE_OPENAI_API_VERSION=<that deployment's own API version>``,
+``AZURE_OPENAI_REASONING_MODEL=<true/false>`` -- in BOTH this module's own local ``Settings``
+copy (``_settings_for_production``, for ``measure_token_budget``/``run_smoke``'s own direct
+``effective_bound`` calls) and the REAL process env (``_production_env``, restoring all FOUR
+vars to their exact previous value, present or absent, on exit -- success or exception --
+same discipline :func:`_patched_post` already has), for EVERY Azure phase and BOTH
+deployments (the baseline, ``gpt-4.1-mini``, also runs under ``LLM_PROVIDER=azure_openai`` --
+correct, since that is what production's own baseline deployment actually has today; its
+``effective_bound`` is unaffected either way because ``azure_openai_reasoning_model=False``
+for it). Confirmed this forcing cannot bypass the cost guard or change which client answers a
+call: every real call site this module's own ``evaluate_dialogues`` chain reaches
+(``generation.answer_from_chunks``, ``assistant.{router.route, fast_path.
+generate_chitchat_reply, replies.generate_offtopic_reply}``, ``assistant.memory.
+summarize_turn``, ``eval.judge.{judge_correctness,judge_no_claims}``) takes its ``ChatClient``
+as an EXPLICIT, required parameter -- never ``rag_app.llm.make_chat_client()`` (which is the
+only place ``LLM_PROVIDER`` picks between ``OllamaChat``/``AzureOpenAIChat`` at all) -- so
+every one of those calls keeps going through the SAME ``AzureOpenAIChat`` instance this
+module built and patched behind :func:`make_guarded_post`, baseline and candidate alike,
+regardless of what this fix forces ``LLM_PROVIDER`` to for the duration of the call.
+
+**``--show-bounds``** (:func:`show_bounds_lines`): zero env-file read, zero network call --
+for EACH deployment, inside the exact SAME :func:`_production_env` the real run uses, calls
+the real, fresh ``get_settings().effective_bound(base, call_type)`` for every call type this
+app's call sites actually use (router/answer/groundedness/rewrite/chitchat/offtopic/
+abstention/memory/judge) and prints a table. Runs from the user's own real shell with no
+special env (no ``AZURE_*``, no ``LLM_PROVIDER`` needed) -- this is the no-cost, real-
+environment dry check F44's rule now requires BEFORE any paid re-run: if this table's
+``gpt-5-mini`` column does not already show the headroom-inclusive numbers, nothing
+downstream will either, and no EUR should be spent yet.
 """
 
 from __future__ import annotations
@@ -205,9 +255,14 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel
 
+from rag_app.agentic import REWRITE_MAX_TOKENS
+from rag_app.assistant.fast_path import CHITCHAT_REPLY_MAX_TOKENS
+from rag_app.assistant.memory import MEMORY_SUMMARY_MAX_TOKENS
+from rag_app.assistant.replies import ABSTENTION_REPLY_MAX_TOKENS, OFFTOPIC_REPLY_MAX_TOKENS
 from rag_app.assistant.router import ROUTER_MAX_TOKENS
 from rag_app.config import Settings, get_settings
 from rag_app.eval.dataset import DEFAULT_GOLDEN_SET_V2, Dialogue, load_dialogues
+from rag_app.eval.judge import JUDGE_MAX_TOKENS
 from rag_app.eval.metrics import compute_dialogue_metrics
 from rag_app.eval.runner import evaluate_dialogues
 from rag_app.generation import GROUNDEDNESS_MAX_TOKENS
@@ -779,54 +834,89 @@ def _patched_post(guarded: Callable[..., httpx.Response]) -> Any:
         httpx.post = original
 
 
-# Part 2h: the ONE env var name `Settings.azure_openai_reasoning_model` reads (pydantic-settings'
-# default case-insensitive env-name-from-field-name mapping) -- the production deployment switch
-# sets this; this module mirrors it for the duration of a candidate/baseline call, never beyond.
+# Part 2i (F44): the FOUR env var names `Settings` reads (pydantic-settings' default
+# case-insensitive env-name-from-field-name mapping) that together make `get_settings()` see
+# the EXACT production post-switch configuration for one deployment -- the real deployment
+# switch sets all four; this module mirrors them for the duration of a candidate/baseline
+# call, never beyond. `AZURE_OPENAI_REASONING_MODEL` alone (part 2h) was not enough: F44 found
+# `Settings.effective_bound` ALSO gates on `llm_provider == "azure_openai"`, which stayed at
+# the user's own shell's dev default (`"ollama"`) the whole time.
+_LLM_PROVIDER_ENV_VAR = "LLM_PROVIDER"
+_DEPLOYMENT_ENV_VAR = "AZURE_OPENAI_DEPLOYMENT"
+_API_VERSION_ENV_VAR = "AZURE_OPENAI_API_VERSION"
 _REASONING_MODEL_ENV_VAR = "AZURE_OPENAI_REASONING_MODEL"
+_PRODUCTION_ENV_VARS = (
+    _LLM_PROVIDER_ENV_VAR,
+    _DEPLOYMENT_ENV_VAR,
+    _API_VERSION_ENV_VAR,
+    _REASONING_MODEL_ENV_VAR,
+)
 
 
-def _settings_for_reasoning(settings: Settings, reasoning: bool) -> Settings:
-    """Part 2h: a copy of ``settings`` with ONLY ``azure_openai_reasoning_model`` forced to
-    ``reasoning`` -- every other field (endpoint/api_key/deployment/...) stays exactly what the
-    caller's own ``settings`` already has. Used for this MODULE's own direct
-    ``settings.effective_bound(...)`` calls (``measure_token_budget``, ``run_smoke``'s
-    ``_smoke_bound``) so they compute the SAME bound the deployment under test would actually get
-    in production, regardless of what ``AZURE_OPENAI_REASONING_MODEL`` happens to be set to in
-    the user's own shell/`.env` right now (the part 2h bug: it is ``False`` there until the real
-    production switch, so the un-fixed code silently measured/sent the bare non-reasoning base).
-    Never re-reads the environment (a fresh ``get_settings()`` would lose any constructor-level
+def _settings_for_production(
+    settings: Settings, *, deployment: str, api_version: str, reasoning: bool
+) -> Settings:
+    """Part 2i (F44): a copy of ``settings`` with ``llm_provider`` forced to ``"azure_openai"``,
+    ``azure_openai_deployment``/``azure_openai_api_version`` forced to ``deployment``/
+    ``api_version``, and ``azure_openai_reasoning_model`` forced to ``reasoning`` -- every OTHER
+    field (endpoint/api_key/...) stays exactly what the caller's own ``settings`` already has.
+    Used for this MODULE's own direct ``settings.effective_bound(...)`` calls
+    (``measure_token_budget``, ``run_smoke``'s ``_smoke_bound``) so they compute the SAME bound
+    the deployment under test would actually get in production, regardless of what this shell's
+    own ``LLM_PROVIDER``/``AZURE_OPENAI_REASONING_MODEL`` happen to be set to right now (the F44
+    bug: ``LLM_PROVIDER`` is ``"ollama"``, ``Settings``' own dev default, until the real
+    production switch -- part 2h forced the SECOND condition alone and missed this one). Never
+    re-reads the environment (a fresh ``get_settings()`` would lose any constructor-level
     override a caller/test made, e.g. a fake endpoint) -- a pure, local ``model_copy``."""
-    return settings.model_copy(update={"azure_openai_reasoning_model": reasoning})
+    return settings.model_copy(
+        update={
+            "llm_provider": "azure_openai",
+            "azure_openai_deployment": deployment,
+            "azure_openai_api_version": api_version,
+            "azure_openai_reasoning_model": reasoning,
+        }
+    )
 
 
 @contextlib.contextmanager
-def _production_reasoning_env(reasoning: bool) -> Any:
-    """Part 2h: temporarily set :data:`_REASONING_MODEL_ENV_VAR` in the REAL process
-    environment to ``reasoning``, for the duration of the ``with`` block -- restores the exact
-    previous value (present or absent) on exit, success or exception, same discipline as
-    :func:`_patched_post`.
+def _production_env(*, deployment: str, api_version: str, reasoning: bool) -> Any:
+    """Part 2i (F44): temporarily set ALL FOUR :data:`_PRODUCTION_ENV_VARS` in the REAL process
+    environment to the production post-switch values for ``deployment``, for the duration of
+    the ``with`` block -- restores each one's exact previous value (present or absent)
+    independently on exit, success or exception, same discipline as :func:`_patched_post`.
 
-    Unlike :func:`_settings_for_reasoning` (a local copy this module's own code reads), this is
-    what makes the REAL pipeline (``evaluate_dialogues`` -> ``generation.py``/
-    ``assistant/{router,fast_path,memory,replies}.py``/``eval/judge.py``) see the right value:
+    Unlike :func:`_settings_for_production` (a local copy this module's own code reads), this
+    is what makes the REAL pipeline (``evaluate_dialogues`` -> ``generation.py``/
+    ``assistant/{router,fast_path,memory,replies}.py``/``eval/judge.py``) see the right values:
     every one of those modules calls its OWN fresh ``rag_app.config.get_settings()`` (never
     cached -- ``get_settings()`` is a plain ``Settings()`` constructor call, re-reading the
     environment every time, verified by
     ``test_get_settings_is_never_cached_so_an_env_override_is_never_leaked_between_deployments``)
-    with no settings-injection point of its own, so an env var is the only lever this module has
-    to make every one of THEIR ``get_settings()`` calls agree with the ``AzureOpenAIChat`` client
-    this module itself built with ``reasoning_model=reasoning``. Wrapping each deployment's own
-    call (never left set across the baseline/candidate boundary) is what "restored afterwards
-    for the baseline" means in this block's instructions."""
-    original = os.environ.get(_REASONING_MODEL_ENV_VAR)
+    with no settings-injection point of its own, so these env vars are the only lever this
+    module has to make every one of THEIR ``get_settings()`` calls agree with the
+    ``AzureOpenAIChat`` client this module itself built for ``deployment``. Forcing
+    ``LLM_PROVIDER=azure_openai`` for the BASELINE deployment too is correct, not an
+    over-reach: production's own baseline deployment already runs under
+    ``LLM_PROVIDER=azure_openai`` today (its ``effective_bound`` is unaffected either way,
+    since ``azure_openai_reasoning_model=False`` for it) -- see the module docstring's "Part 2i"
+    section for why this cannot change which client answers any call (every real call site this
+    module's ``evaluate_dialogues`` chain reaches takes its ``ChatClient`` as an explicit,
+    required parameter, never ``rag_app.llm.make_chat_client()``). Wrapping each deployment's
+    own call (never left set across the baseline/candidate boundary) is what "restored
+    afterwards for the baseline" means in this block's instructions."""
+    originals = {name: os.environ.get(name) for name in _PRODUCTION_ENV_VARS}
+    os.environ[_LLM_PROVIDER_ENV_VAR] = "azure_openai"
+    os.environ[_DEPLOYMENT_ENV_VAR] = deployment
+    os.environ[_API_VERSION_ENV_VAR] = api_version
     os.environ[_REASONING_MODEL_ENV_VAR] = "true" if reasoning else "false"
     try:
         yield
     finally:
-        if original is None:
-            os.environ.pop(_REASONING_MODEL_ENV_VAR, None)
-        else:
-            os.environ[_REASONING_MODEL_ENV_VAR] = original
+        for name, original in originals.items():
+            if original is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = original
 
 
 # ---------------------------------------------------------------------------
@@ -934,12 +1024,13 @@ def run_smoke(
     type rather than surfacing as an opaque JSON-decode failure (or, for ``chat_json``, being
     silently swallowed by its own retry+fallback and wrongly reported as ``chat_json_ok=True``).
 
-    Part 2h fix: ``_smoke_bound`` is now fed :func:`_settings_for_reasoning` (not the raw,
-    env-sourced ``settings``) so its own ``effective_bound`` call sees the SAME
-    ``azure_openai_reasoning_model`` the deployment actually under test has, not whatever the
-    user's own shell/.env happens to be set to right now. ``skip_baseline`` (``--candidate-only``,
-    part 2h) runs only :data:`CANDIDATE_DEPLOYMENT` -- the returned dict then has no
-    :data:`BASELINE_DEPLOYMENT` key at all (never a placeholder/zeroed entry)."""
+    Part 2h/2i fix: ``_smoke_bound`` is now fed :func:`_settings_for_production` (not the raw,
+    env-sourced ``settings``) so its own ``effective_bound`` call sees the SAME ``llm_provider``/
+    ``azure_openai_deployment``/``azure_openai_api_version``/``azure_openai_reasoning_model`` the
+    deployment actually under test has, not whatever the user's own shell/.env happens to be set
+    to right now (F44: part 2h forced only the last of those four). ``skip_baseline``
+    (``--candidate-only``, part 2h) runs only :data:`CANDIDATE_DEPLOYMENT` -- the returned dict
+    then has no :data:`BASELINE_DEPLOYMENT` key at all (never a placeholder/zeroed entry)."""
     results: dict[str, Any] = {}
     deployments = (
         ((CANDIDATE_DEPLOYMENT, True),)
@@ -947,12 +1038,14 @@ def run_smoke(
         else ((BASELINE_DEPLOYMENT, False), (CANDIDATE_DEPLOYMENT, True))
     )
     for deployment, reasoning in deployments:
-        effective_settings = _settings_for_reasoning(settings, reasoning)
         chat = AzureOpenAIChat(
             endpoint=settings.azure_openai_endpoint,
             api_key=settings.azure_openai_api_key,
             deployment=deployment,
             reasoning_model=reasoning,
+        )
+        effective_settings = _settings_for_production(
+            settings, deployment=deployment, api_version=chat.api_version, reasoning=reasoning
         )
         entry: dict[str, Any] = {"deployment": deployment, "reasoning_model": reasoning}
         guarded_post = make_guarded_post(
@@ -1177,17 +1270,24 @@ def measure_token_budget(
     will actually send, not a separate hand-picked number), now also SETTLED down to the real
     ``usage.completion_tokens`` the response reports.
 
-    **Part 2h fix (the bug the user's 4th real run caught):** this phase ALWAYS measures
-    :data:`CANDIDATE_DEPLOYMENT` (the only deployment with hidden reasoning tokens to measure),
-    yet it used to call ``settings.effective_bound`` on the raw, env-sourced ``settings`` --
-    which has ``azure_openai_reasoning_model=False`` until the real production switch, so every
-    bound this phase measured/reserved was the bare non-reasoning base (``router=200``,
-    ``answer=1024``, ``groundedness=16`` -- exactly what the 4th real run's own evidence file
-    shows). Every use below now goes through :func:`_settings_for_reasoning` (forced ``True``),
-    so this measurement -- and the ``bound`` it reserves -- matches what production actually
-    sends once the switch is flipped.
+    **Part 2h/2i fix (F44, the bug the user's 4th AND 5th real runs both caught):** this phase
+    ALWAYS measures :data:`CANDIDATE_DEPLOYMENT` (the only deployment with hidden reasoning
+    tokens to measure), yet it used to call ``settings.effective_bound`` on the raw,
+    env-sourced ``settings`` -- which has ``llm_provider=="ollama"``/``azure_openai_reasoning_
+    model=False`` until the real production switch, so every bound this phase measured/
+    reserved was the bare non-reasoning base (``router=200``, ``answer=1024``,
+    ``groundedness=16`` -- exactly what the 4th AND 5th real runs' own evidence files show;
+    part 2h fixed only the SECOND of those two conditions). Every use below now goes through
+    :func:`_settings_for_production` (``llm_provider`` forced to ``"azure_openai"``,
+    ``reasoning`` forced ``True``), so this measurement -- and the ``bound`` it reserves --
+    matches what production actually sends once the switch is flipped.
     """
-    effective_settings = _settings_for_reasoning(settings, True)
+    effective_settings = _settings_for_production(
+        settings,
+        deployment=CANDIDATE_DEPLOYMENT,
+        api_version=settings.azure_openai_reasoning_api_version,
+        reasoning=True,
+    )
     measurements: list[dict[str, Any]] = []
     max_visible = 0
     guarded_post = make_guarded_post(
@@ -1521,15 +1621,17 @@ def run_side_by_side(
     call. Only :class:`CostCapExceeded` (a deliberate budget stop, never a per-call bug) still
     breaks the loop early.
 
-    **Part 2h fix (the bug the user's 4th real run caught):** every Azure HTTP call
-    ``evaluate_dialogues`` makes goes through ``generation.py``/``assistant/*.py``/
+    **Part 2h/2i fix (F44, the bug the user's 4th AND 5th real runs both caught):** every Azure
+    HTTP call ``evaluate_dialogues`` makes goes through ``generation.py``/``assistant/*.py``/
     ``eval/judge.py``, each of which calls its OWN ``get_settings()`` to decide its
     ``max_tokens`` bound via ``settings.effective_bound`` -- none of those modules receive this
-    function's own ``settings``/``chat`` objects. Without :func:`_production_reasoning_env`
-    wrapping the whole per-deployment call below, every one of THOSE bounds silently stayed at
-    the bare non-reasoning base for the candidate deployment too (exactly how 15/30
-    ``gpt-5-mini`` dialogues were lost: groundedness 12, answer 2, judge 1 -- all
-    ``AzureReasoningBudgetExhausted``).
+    function's own ``settings``/``chat`` objects. Without :func:`_production_env` forcing ALL
+    FOUR of ``LLM_PROVIDER``/``AZURE_OPENAI_DEPLOYMENT``/``AZURE_OPENAI_API_VERSION``/
+    ``AZURE_OPENAI_REASONING_MODEL`` around the whole per-deployment call below (part 2h forced
+    only the last one), every one of THOSE bounds silently stayed at the bare non-reasoning base
+    for the candidate deployment too (exactly how 15/30, then 15/30 again, ``gpt-5-mini``
+    dialogues were lost: groundedness 12, answer 2, judge 1 -- all
+    ``AzureReasoningBudgetExhausted``, both times).
 
     **Part 2h also adds** ``skip_baseline``/``baseline_reuse`` (``--candidate-only``): when
     ``skip_baseline`` is ``True``, the baseline deployment's own loop iteration (and therefore
@@ -1571,7 +1673,9 @@ def run_side_by_side(
         with (
             session_factory() as session,
             _patched_post(guarded_post),
-            _production_reasoning_env(reasoning),
+            _production_env(
+                deployment=deployment, api_version=chat.api_version, reasoning=reasoning
+            ),
         ):
             for dialogue in subset:
                 log_start = len(cost_guard.log)
@@ -1720,6 +1824,83 @@ def check_config_lines(explicit_prices: Path | None = None) -> list[str]:
     return lines
 
 
+# The 9 call types every real LLM call site in this app tags its own `effective_bound` call
+# with (config.py part 2g) -- `call_type -> that call site's own real, fixed, non-reasoning
+# base constant`. "answer" has no module-level constant of its own (its base is
+# `Settings.max_tokens`, read fresh below instead).
+_SHOW_BOUNDS_CALL_TYPES: tuple[str, ...] = (
+    "router",
+    "answer",
+    "groundedness",
+    "rewrite",
+    "chitchat",
+    "offtopic",
+    "abstention",
+    "memory",
+    "judge",
+)
+
+
+def show_bounds_lines() -> list[str]:
+    """``--show-bounds`` (part 2i, F44): proves -- with ZERO env-file read, ZERO network call --
+    that the SAME :func:`_production_env` this module's own real run (:func:`run_side_by_side`)
+    wraps every deployment's dialogues in makes every real call site's OWN, independent
+    ``get_settings().effective_bound()`` compute the production post-switch bound, for BOTH
+    deployments, for every call type this app's call sites actually use
+    (:data:`_SHOW_BOUNDS_CALL_TYPES`). Must run from the user's own real shell with no special
+    env (no ``AZURE_*``, no ``LLM_PROVIDER`` needed) -- this is exactly the no-cost,
+    real-environment dry check F44 says must run BEFORE any paid re-run: if this table's
+    ``gpt-5-mini`` column does not already show the headroom-inclusive numbers, nothing
+    downstream will either, and no EUR should be spent yet.
+
+    Reads the base settings ONCE, before forcing anything, only for its own
+    ``azure_openai_api_version``/``azure_openai_reasoning_api_version`` (never a secret -- both
+    are plain, hard-coded API-version strings by default, see config.py) so each deployment's
+    forced ``AZURE_OPENAI_API_VERSION`` matches what that deployment's own ``AzureOpenAIChat``
+    would actually send -- and for ``settings.max_tokens`` (the "answer" call type's own base,
+    which has no module-level constant)."""
+    base_settings = get_settings()
+    call_type_bases: dict[str, int] = {
+        "router": ROUTER_MAX_TOKENS,
+        "answer": base_settings.max_tokens,
+        "groundedness": GROUNDEDNESS_MAX_TOKENS,
+        "rewrite": REWRITE_MAX_TOKENS,
+        "chitchat": CHITCHAT_REPLY_MAX_TOKENS,
+        "offtopic": OFFTOPIC_REPLY_MAX_TOKENS,
+        "abstention": ABSTENTION_REPLY_MAX_TOKENS,
+        "memory": MEMORY_SUMMARY_MAX_TOKENS,
+        "judge": JUDGE_MAX_TOKENS,
+    }
+    deployments = (
+        (BASELINE_DEPLOYMENT, base_settings.azure_openai_api_version, False),
+        (CANDIDATE_DEPLOYMENT, base_settings.azure_openai_reasoning_api_version, True),
+    )
+    bounds: dict[str, dict[str, int]] = {call_type: {} for call_type in _SHOW_BOUNDS_CALL_TYPES}
+    for deployment, api_version, reasoning in deployments:
+        with _production_env(deployment=deployment, api_version=api_version, reasoning=reasoning):
+            # Fresh, INSIDE the context manager -- the exact real mechanism every real call
+            # site's own get_settings() call uses, never this function's own `base_settings`.
+            live_settings = get_settings()
+            for call_type in _SHOW_BOUNDS_CALL_TYPES:
+                bounds[call_type][deployment] = live_settings.effective_bound(
+                    call_type_bases[call_type], call_type
+                )
+    name_width = max(len(call_type) for call_type in _SHOW_BOUNDS_CALL_TYPES) + 2
+    col_width = max(len(BASELINE_DEPLOYMENT), len(CANDIDATE_DEPLOYMENT)) + 4
+    lines = [
+        "effective token bounds (get_settings().effective_bound, real env, no secrets):",
+        f"  {'call_type':<{name_width}}{BASELINE_DEPLOYMENT:<{col_width}}"
+        f"{CANDIDATE_DEPLOYMENT:<{col_width}}",
+    ]
+    for call_type in _SHOW_BOUNDS_CALL_TYPES:
+        lines.append(
+            f"  {call_type:<{name_width}}"
+            f"{bounds[call_type][BASELINE_DEPLOYMENT]:<{col_width}}"
+            f"{bounds[call_type][CANDIDATE_DEPLOYMENT]:<{col_width}}"
+        )
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Azure OpenAI gpt-4.1-mini vs gpt-5-mini live side-by-side check (part 2b)."
@@ -1761,6 +1942,17 @@ def main(argv: list[str] | None = None) -> int:
             "Ollama (reachable, embedding dimension matches) checks phase (c) needs, then exit "
             "-- no env file read, no Azure call, no cost guard run (part 2f, DA-14.7-migration-"
             "live-2f-1). Use this to prove the gate DB stack works before a real run."
+        ),
+    )
+    parser.add_argument(
+        "--show-bounds",
+        action="store_true",
+        help=(
+            "print the effective token bound (get_settings().effective_bound) every real call "
+            "type would get for each deployment, then exit -- no env file read, no network "
+            "call, no cost guard run (part 2i, F44). Run this from your own real shell, with no "
+            "special env, BEFORE a paid re-run -- it is the no-cost proof the production "
+            "post-switch reasoning headroom actually reaches every call type."
         ),
     )
     parser.add_argument(
@@ -1823,6 +2015,13 @@ def _run(args: argparse.Namespace) -> int:
         except FileNotFoundError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
+        return 0
+
+    if args.show_bounds:
+        # Part 2i (F44): zero env-file read, zero Azure call, zero cost guard -- same
+        # discipline as --check-config/--preflight-only.
+        for line in show_bounds_lines():
+            print(line)
         return 0
 
     if args.preflight_only:

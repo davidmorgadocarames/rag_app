@@ -2233,6 +2233,70 @@ proportional to this block's rigour level — one-off non-deployed tooling, the 
    trust-the-operator trade-off (the same one `--baseline-from`'s whole purpose assumes), not
    re-verified against the current golden-set CONTENT (only its id set).
 
+## Decision — Azure OpenAI model migration, live checks part 2i: part 2h's own fix was itself
+incomplete (F44) + `--show-bounds` (block 14.7-migration-live, 2026-11-28)
+
+The user's FIFTH real run (`--candidate-only`, 2026-11-28 18:14) still lost 15/30 `gpt-5-mini`
+dialogues to `AzureReasoningBudgetExhausted` (14 groundedness + 1 judge), with the exact same
+bare-base `token_budget` numbers (`router=200`/`answer=1024`/`groundedness=16`) part 2h was
+supposed to have already fixed. Root cause (status/failures.md F44): `Settings.effective_bound`
+gates on **two** conditions, `self.llm_provider == "azure_openai" AND
+self.azure_openai_reasoning_model` -- part 2h's `_production_reasoning_env` only ever forced the
+SECOND one. The user's own shell leaves `LLM_PROVIDER` at `Settings`' dev default (`"ollama"`),
+never `"azure_openai"`, so the FIRST condition stayed `False` for every real call site's own
+`get_settings()`, short-circuiting `effective_bound` back to the bare base regardless of the
+reasoning flag. Confirmed directly against the 5th run's evidence file (`effective_bounds_used`
+reports the bare bases; every lost call is `AzureReasoningBudgetExhausted`). **Every offline
+test that exercised this exact path (part 2h's own `test_run_side_by_side_makes_every_call_
+type_see_production_reasoning_switch_per_deployment`) had ALSO forced
+`LLM_PROVIDER=azure_openai` in the TEST's own `monkeypatch`** -- a test built on a fabricated
+env shape, not the user's real one, so it never caught the gap it was meant to prove closed.
+
+**Fix (tool-only, `eval/azure_side_by_side.py` + its tests + `openai_live_check.sh` — no
+`config.py`/`llm.py`/`generation.py`/`assistant/*.py` change; `scripts/gate.sh --fast` only,
+same proportional-rigour discipline parts 2f/2h used):**
+
+- `_settings_for_reasoning`/`_production_reasoning_env` are replaced by
+  `_settings_for_production`/`_production_env`, which force the FULL production post-switch
+  configuration -- `LLM_PROVIDER=azure_openai`, `AZURE_OPENAI_DEPLOYMENT=<the deployment under
+  test>`, `AZURE_OPENAI_API_VERSION=<that deployment's own api_version>`,
+  `AZURE_OPENAI_REASONING_MODEL=<true/false>` -- in BOTH this module's own local `Settings` copy
+  and the real process env (all four restored to their exact previous value, present or absent,
+  independently, on exit, success or exception), for EVERY Azure phase and BOTH deployments.
+  Forcing `LLM_PROVIDER=azure_openai` for the BASELINE too is correct, not an over-reach:
+  production's own baseline deployment already runs under it today, and its `effective_bound`
+  is unaffected either way (`azure_openai_reasoning_model=False` for it).
+- Verified this forcing cannot bypass the cost guard or change which client answers a call:
+  every real call site `evaluate_dialogues` reaches (`generation.answer_from_chunks`,
+  `assistant.{router.route, fast_path.generate_chitchat_reply, replies.
+  generate_offtopic_reply}`, `assistant.memory.summarize_turn`, `eval.judge.{judge_correctness,
+  judge_no_claims}`) takes its `ChatClient` as an explicit, required parameter -- never
+  `rag_app.llm.make_chat_client()` (the ONLY place `LLM_PROVIDER` picks between
+  `OllamaChat`/`AzureOpenAIChat`) -- so every call keeps going through the same
+  `AzureOpenAIChat` instance this module built and patched behind `make_guarded_post`.
+- `--show-bounds` (`show_bounds_lines`): zero env-file read, zero network call -- for each
+  deployment, inside the exact same `_production_env` the real run uses, calls the real, fresh
+  `get_settings().effective_bound(base, call_type)` for every call type this app's call sites
+  use (router/answer/groundedness/rewrite/chitchat/offtopic/abstention/memory/judge) and prints
+  a table. Runs from the user's own real shell with no special env -- this is the no-cost,
+  real-environment dry check F44's rule now requires BEFORE any paid re-run.
+
+### Known limitations (self-reported, not just design) -- part 2i
+
+1. **Same class of blind spot as part 2h, one layer up**: this remains a bug in THIS TOOL's own
+   measurement/replay harness, never in application code (`config.py`/`llm.py`/`generation.py`/
+   `assistant/*.py` are byte-identical to part 2h). A future `effective_bound` caller reached
+   through some OTHER mechanism than `get_settings()`'s default env-sourced constructor would
+   still need its own equivalent forcing.
+2. **`--show-bounds` cannot prove a REAL Azure response fits inside the printed bound** -- it
+   only proves the bound ITSELF is computed correctly (headroom included) for the given
+   deployment/call type; a future run whose real `reasoning_tokens` spend exceeds today's
+   measured worst case (part 2g's own self-reported boundary) would still exhaust it, exactly
+   as documented there. This dry check is a necessary, not sufficient, pre-flight.
+3. **The four env vars `_production_env` forces are still a single, global-process mechanism**,
+   not scoped to a thread/call -- unchanged from part 2h's own limitation 2, since
+   `run_side_by_side` still runs its two deployments strictly sequentially.
+
 ## Rollback
 
 14-D2: ride-along 1 changes LIVE runtime behaviour (a context-free raw `"followup"` now
@@ -2412,3 +2476,15 @@ anything else (same "never invoked by CI/gate.sh/any automation" property as par
 the eval module/script; `llm.py`'s own existing production tests — unmodified except for the new
 additions — stay green, proving the non-reasoning `gpt-4.1-mini` path is byte-for-byte
 unchanged).
+
+14.7-migration-live, part 2i: edits only the same part-2b/2c/2d/2e eval-module/test files plus
+`scripts/azure/openai_live_check.sh` (no new files), **no live Azure call made by this agent**
+(same self-reported-no-live-call boundary as every prior part). `--show-bounds` is new,
+additive CLI surface with no effect on any existing flag's behaviour; `_production_env`/
+`_settings_for_production` are a tool-only rename+extension of part 2h's own
+`_production_reasoning_env`/`_settings_for_reasoning` (now forcing `LLM_PROVIDER`/
+`AZURE_OPENAI_DEPLOYMENT`/`AZURE_OPENAI_API_VERSION` too, not just
+`AZURE_OPENAI_REASONING_MODEL`). A plain `git revert` of this block's commit restores part 2h's
+own (incomplete, F44) fix — reopening the exact gap the user's 4th AND 5th real runs both hit —
+with zero effect on anything else; same "never invoked by CI/gate.sh/any automation" property
+as every prior part of this block.

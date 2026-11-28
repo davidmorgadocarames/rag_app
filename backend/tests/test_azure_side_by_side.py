@@ -1030,8 +1030,8 @@ def test_run_smoke_uses_a_generous_bound_for_the_reasoning_deployment_not_16_or_
     reasoning deployment's smoke calls must now reserve/send a much bigger bound; the
     non-reasoning deployment's calls stay unchanged (16/32).
 
-    Part 2h: the reasoning deployment's bound is computed from
-    ``_settings_for_reasoning(settings, True)`` (production-mirrored), never the raw
+    Part 2h/2i: the reasoning deployment's bound is computed from
+    ``_settings_for_production(settings, ...)`` (production-mirrored), never the raw
     ``settings`` this test's own ``_fake_settings()`` leaves at ``azure_openai_reasoning_model
     =False`` -- so the expected value includes part 2g's headroom on top of the
     ``SMOKE_MAX_TOKENS_REASONING_MIN`` floor, not just the bare floor (this is the exact part 2h
@@ -1054,7 +1054,18 @@ def test_run_smoke_uses_a_generous_bound_for_the_reasoning_deployment_not_16_or_
     settings = _fake_settings()
     sbs.run_smoke(settings, guard)
 
-    reasoning_settings = sbs._settings_for_reasoning(settings, True)
+    reasoning_chat = sbs.AzureOpenAIChat(
+        endpoint=settings.azure_openai_endpoint,
+        api_key=settings.azure_openai_api_key,
+        deployment=sbs.CANDIDATE_DEPLOYMENT,
+        reasoning_model=True,
+    )
+    reasoning_settings = sbs._settings_for_production(
+        settings,
+        deployment=sbs.CANDIDATE_DEPLOYMENT,
+        api_version=reasoning_chat.api_version,
+        reasoning=True,
+    )
     expected_chat_bound = sbs._smoke_bound(
         reasoning_settings, reasoning=True, non_reasoning_bound=sbs.SMOKE_MAX_TOKENS
     )
@@ -1064,6 +1075,38 @@ def test_run_smoke_uses_a_generous_bound_for_the_reasoning_deployment_not_16_or_
     assert expected_chat_bound > sbs.SMOKE_MAX_TOKENS_REASONING_MIN  # proves headroom was added
     assert captured["chat"] == [sbs.SMOKE_MAX_TOKENS, expected_chat_bound]
     assert captured["chat_json"] == [sbs.SMOKE_JSON_MAX_TOKENS, expected_json_bound]
+
+
+def test_run_smoke_applies_headroom_even_when_llm_provider_is_the_dev_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F44, reproduced directly for ``run_smoke``: ``settings.llm_provider`` is explicitly
+    ``"ollama"`` (the real env's own dev default), nothing else fabricated to compensate. This
+    would FAIL on the pre-2i code (which fed ``_settings_for_reasoning`` -- only ever forcing
+    ``azure_openai_reasoning_model`` -- so ``effective_bound``'s OTHER condition, ``llm_provider
+    == "azure_openai"``, stayed ``False`` and the reasoning deployment's smoke calls used the
+    bare ``SMOKE_MAX_TOKENS_REASONING_MIN`` floor with zero headroom)."""
+    captured: dict[str, list[int]] = {"chat": [], "chat_json": []}
+
+    def fake_post(url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        bound = json.get("max_completion_tokens", json.get("max_tokens"))
+        key = "chat_json" if "response_format" in json else "chat"
+        captured[key].append(bound)
+        request = httpx.Request("POST", url)
+        content = '{"ok": true}' if key == "chat_json" else "ok"
+        return httpx.Response(
+            200, request=request, json={"choices": [{"message": {"content": content}}]}
+        )
+
+    monkeypatch.setattr(sbs.httpx, "post", fake_post)
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings(llm_provider="ollama")
+    sbs.run_smoke(settings, guard)
+
+    headroom = settings.azure_openai_reasoning_headroom_tokens
+    expected_chat_bound = max(sbs.SMOKE_MAX_TOKENS_REASONING_MIN, sbs.SMOKE_MAX_TOKENS + headroom)
+    assert expected_chat_bound > sbs.SMOKE_MAX_TOKENS_REASONING_MIN  # proves headroom was added
+    assert captured["chat"][1] == expected_chat_bound  # [0] is the baseline's unchanged 16
 
 
 def test_run_smoke_records_reasoning_budget_exhausted_distinctly_not_as_a_json_error(
@@ -1229,8 +1272,8 @@ def test_measure_token_budget_tolerates_a_fully_reasoning_exhausted_response() -
         assert measurement["visible_tokens"] == 0
 
 
-# --- Part 2h: measure_token_budget must apply reasoning headroom regardless of the raw,
-# env-sourced `settings` passed in (the exact bug the user's 4th real run caught) ------------
+# --- Part 2h/2i (F44): measure_token_budget must apply reasoning headroom regardless of the
+# raw, env-sourced `settings` passed in (the exact bug the user's 4th AND 5th real runs caught) -
 
 
 def test_measure_token_budget_applies_reasoning_headroom_even_when_settings_says_false(
@@ -1280,31 +1323,84 @@ def test_measure_token_budget_applies_reasoning_headroom_even_when_settings_says
     )
 
 
-def test_settings_for_reasoning_overrides_only_that_one_field() -> None:
-    settings = _fake_settings(max_tokens=999)
-    copy_true = sbs._settings_for_reasoning(settings, True)
-    copy_false = sbs._settings_for_reasoning(settings, False)
+def test_measure_token_budget_applies_headroom_even_when_llm_provider_is_the_dev_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F44, reproduced directly: ``_fake_settings()`` (above) still fabricates
+    ``llm_provider="azure_openai"`` -- this is the EXACT gap F44 found (every offline test built
+    ``Settings`` with that field already fabricated, never the user's real env shape). Here
+    ``settings.llm_provider`` is explicitly ``"ollama"`` -- ``Settings``' own dev default, and
+    what the user's real shell actually has -- with NOTHING else fabricated to compensate. This
+    would FAIL on the pre-2i code (which only forced ``azure_openai_reasoning_model``, leaving
+    ``effective_bound``'s OTHER condition, ``llm_provider == "azure_openai"``, false -- exactly
+    why the 4th AND 5th real runs both measured the bare base)."""
 
+    def fake_post(_url: str, *, json: dict[str, Any], **_kw: Any) -> httpx.Response:
+        bound = json.get("max_completion_tokens", json.get("max_tokens"))
+        request = httpx.Request("POST", "http://fake")
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {
+                    "completion_tokens": bound,
+                    "completion_tokens_details": {"reasoning_tokens": bound},
+                },
+            },
+        )
+
+    guard = _guard(max_eur=1.0)
+    settings = _fake_settings(llm_provider="ollama")
+    assert settings.llm_provider == "ollama"  # the real env's own dev default, never fabricated
+    result = sbs.measure_token_budget(settings, guard, _fixture_dialogues(), post=fake_post)
+
+    bounds_by_call_type = {m["call_type"]: m["bound"] for m in result["measurements"]}
+    headroom = settings.azure_openai_reasoning_headroom_tokens
+    assert bounds_by_call_type["router"] == sbs.ROUTER_MAX_TOKENS + headroom
+    assert bounds_by_call_type["groundedness"] == sbs.GROUNDEDNESS_MAX_TOKENS + headroom
+    assert bounds_by_call_type["answer"] == settings.max_tokens + headroom
+
+
+def test_settings_for_production_overrides_the_four_fields_only() -> None:
+    settings = _fake_settings(
+        max_tokens=999,
+        llm_provider="ollama",
+        azure_openai_deployment="old-deployment",
+        azure_openai_api_version="2000-01-01",
+    )
+    copy_true = sbs._settings_for_production(
+        settings, deployment="gpt-5-mini", api_version="2099-12-31", reasoning=True
+    )
+    copy_false = sbs._settings_for_production(
+        settings, deployment="gpt-4.1-mini", api_version="2024-10-21", reasoning=False
+    )
+
+    assert copy_true.llm_provider == "azure_openai"
+    assert copy_true.azure_openai_deployment == "gpt-5-mini"
+    assert copy_true.azure_openai_api_version == "2099-12-31"
     assert copy_true.azure_openai_reasoning_model is True
+    assert copy_false.llm_provider == "azure_openai"
+    assert copy_false.azure_openai_deployment == "gpt-4.1-mini"
+    assert copy_false.azure_openai_api_version == "2024-10-21"
     assert copy_false.azure_openai_reasoning_model is False
     # every other field is untouched -- including the fake secret-shaped values.
     for copy in (copy_true, copy_false):
         assert copy.azure_openai_endpoint == settings.azure_openai_endpoint
         assert copy.azure_openai_api_key == settings.azure_openai_api_key
-        assert copy.azure_openai_deployment == settings.azure_openai_deployment
         assert copy.max_tokens == 999
 
 
-# --- Part 2h: the env var `_production_reasoning_env` sets must reach get_settings() ---------
+# --- Part 2h/2i: the env vars `_production_env` sets must reach get_settings() --------------
 
 
 def test_get_settings_is_never_cached_so_an_env_override_is_never_leaked_between_deployments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Safety net for the mechanism `_production_reasoning_env` depends on: `get_settings()`
-    must be a plain, uncached constructor call that re-reads the environment every time -- if a
-    future change ever memoized it (e.g. `functools.lru_cache`), the baseline pass's settings
-    would leak into the candidate pass (or vice versa) instead of each seeing its own
+    """Safety net for the mechanism `_production_env` depends on: `get_settings()` must be a
+    plain, uncached constructor call that re-reads the environment every time -- if a future
+    change ever memoized it (e.g. `functools.lru_cache`), the baseline pass's settings would
+    leak into the candidate pass (or vice versa) instead of each seeing its own
     AZURE_OPENAI_REASONING_MODEL value. This would FAIL against a cached `get_settings`."""
     from rag_app.config import get_settings
 
@@ -1317,30 +1413,49 @@ def test_get_settings_is_never_cached_so_an_env_override_is_never_leaked_between
     assert second.azure_openai_reasoning_model is True
 
 
-def test_production_reasoning_env_sets_and_restores_the_env_var(
+def test_production_env_sets_and_restores_all_four_vars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(sbs._REASONING_MODEL_ENV_VAR, raising=False)
+    """Part 2i (F44): all FOUR vars -- not just AZURE_OPENAI_REASONING_MODEL (part 2h's own
+    scope) -- are set for the duration of the `with` block and independently restored
+    afterwards, whether each one was absent or already held a custom value beforehand."""
+    for name in sbs._PRODUCTION_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
 
-    with sbs._production_reasoning_env(True):
+    with sbs._production_env(deployment="gpt-5-mini", api_version="2024-10-21", reasoning=True):
+        assert os.environ[sbs._LLM_PROVIDER_ENV_VAR] == "azure_openai"
+        assert os.environ[sbs._DEPLOYMENT_ENV_VAR] == "gpt-5-mini"
+        assert os.environ[sbs._API_VERSION_ENV_VAR] == "2024-10-21"
         assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "true"
-    assert sbs._REASONING_MODEL_ENV_VAR not in os.environ  # restored to "absent"
+    for name in sbs._PRODUCTION_ENV_VARS:
+        assert name not in os.environ  # restored to "absent"
 
+    monkeypatch.setenv(sbs._LLM_PROVIDER_ENV_VAR, "custom-llm-provider")
+    monkeypatch.setenv(sbs._DEPLOYMENT_ENV_VAR, "custom-deployment")
+    monkeypatch.setenv(sbs._API_VERSION_ENV_VAR, "custom-api-version")
     monkeypatch.setenv(sbs._REASONING_MODEL_ENV_VAR, "custom-pre-existing-value")
-    with sbs._production_reasoning_env(False):
+    with sbs._production_env(deployment="gpt-4.1-mini", api_version="2024-06-01", reasoning=False):
+        assert os.environ[sbs._LLM_PROVIDER_ENV_VAR] == "azure_openai"
+        assert os.environ[sbs._DEPLOYMENT_ENV_VAR] == "gpt-4.1-mini"
+        assert os.environ[sbs._API_VERSION_ENV_VAR] == "2024-06-01"
         assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "false"
-    assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "custom-pre-existing-value"  # restored
+    assert os.environ[sbs._LLM_PROVIDER_ENV_VAR] == "custom-llm-provider"  # restored
+    assert os.environ[sbs._DEPLOYMENT_ENV_VAR] == "custom-deployment"
+    assert os.environ[sbs._API_VERSION_ENV_VAR] == "custom-api-version"
+    assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "custom-pre-existing-value"
 
 
-def test_production_reasoning_env_restores_even_on_exception(
+def test_production_env_restores_even_on_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(sbs._REASONING_MODEL_ENV_VAR, raising=False)
+    for name in sbs._PRODUCTION_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
     with pytest.raises(RuntimeError):
-        with sbs._production_reasoning_env(True):
+        with sbs._production_env(deployment="gpt-5-mini", api_version="2024-10-21", reasoning=True):
             assert os.environ[sbs._REASONING_MODEL_ENV_VAR] == "true"
             raise RuntimeError("boom")
-    assert sbs._REASONING_MODEL_ENV_VAR not in os.environ
+    for name in sbs._PRODUCTION_ENV_VARS:
+        assert name not in os.environ
 
 
 # --- Side-by-side phase: cost guard still gates it, metrics flow through -------------------
@@ -1598,12 +1713,21 @@ def test_run_smoke_skip_baseline_only_runs_the_candidate(monkeypatch: pytest.Mon
 def test_run_side_by_side_makes_every_call_type_see_production_reasoning_switch_per_deployment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Part 2h: the ROOT CAUSE, reproduced directly -- while the candidate deployment's dialogue
-    is being evaluated, EVERY call type's own fresh ``get_settings().effective_bound(1,
-    call_type)`` must already include the reasoning headroom (production post-switch
-    behaviour); while the baseline's dialogue is being evaluated, the SAME call must return the
-    bare base. This would FAIL on the pre-2h code (effective_bound stayed at the bare base for
-    BOTH deployments, since nothing ever set AZURE_OPENAI_REASONING_MODEL)."""
+    """F44, reproduced directly (part 2h's own version of this test masked the exact gap it was
+    supposed to catch -- see below): while the candidate deployment's dialogue is being
+    evaluated, EVERY call type's own fresh ``get_settings().effective_bound(1, call_type)`` must
+    already include the reasoning headroom (production post-switch behaviour); while the
+    baseline's dialogue is being evaluated, the SAME call must return the bare base.
+
+    This test's OWN process env mimics the user's real shell -- ``LLM_PROVIDER`` explicitly
+    ``"ollama"`` (``Settings``' own dev default), NEVER set to ``"azure_openai"`` by this test
+    itself. The part 2h-era version of this test DID set ``LLM_PROVIDER=azure_openai`` in its own
+    ``monkeypatch`` (see status/failures.md F44) -- masking the exact production-env gap part 2h
+    left behind: it proved ``_production_reasoning_env`` reached ``get_settings()``, but only
+    because the TEST had already fixed the other half of ``effective_bound``'s condition for it.
+    This version would FAIL on the pre-2i code (``_production_reasoning_env`` only ever forced
+    ``AZURE_OPENAI_REASONING_MODEL``; ``LLM_PROVIDER`` stays ``"ollama"`` here, so
+    ``effective_bound`` keeps returning the bare base for BOTH deployments)."""
     from rag_app.config import get_settings as real_get_settings
 
     observed: dict[str, dict[str, int]] = {}
@@ -1636,12 +1760,12 @@ def test_run_side_by_side_makes_every_call_type_see_production_reasoning_switch_
         ]
 
     monkeypatch.setattr(sbs, "evaluate_dialogues", fake_evaluate)
-    monkeypatch.delenv("AZURE_OPENAI_REASONING_MODEL", raising=False)
-    # effective_bound's OTHER condition (llm_provider == "azure_openai") must also hold for the
-    # REAL get_settings() this test calls directly -- the test process's own env/.env otherwise
-    # defaults to "ollama" (Settings' own dev default), which would short-circuit effective_bound
-    # regardless of AZURE_OPENAI_REASONING_MODEL and silently pass even on the pre-2h code.
-    monkeypatch.setenv("LLM_PROVIDER", "azure_openai")
+    for name in sbs._PRODUCTION_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    # F44: the user's real shell, reproduced -- NEVER fixed up by this test itself. If the tool
+    # under test does not force this for the duration of each deployment's call, the assertions
+    # below fail exactly like the 4th/5th real runs did.
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
 
     guard = _guard(max_eur=1.0)
     settings = _fake_settings()
@@ -1655,8 +1779,12 @@ def test_run_side_by_side_makes_every_call_type_see_production_reasoning_switch_
         assert observed[sbs.BASELINE_DEPLOYMENT][call_type] == 1  # no headroom
         assert observed[sbs.CANDIDATE_DEPLOYMENT][call_type] == 1 + headroom  # headroom applied
     # restored afterwards -- the real process environment must not carry the override past the
-    # call that needed it.
-    assert "AZURE_OPENAI_REASONING_MODEL" not in os.environ
+    # call that needed it, and must end up back at this test's own "ollama" (not "azure_openai").
+    for name in sbs._PRODUCTION_ENV_VARS:
+        if name == sbs._LLM_PROVIDER_ENV_VAR:
+            assert os.environ[name] == "ollama"
+        else:
+            assert name not in os.environ
 
 
 def test_run_side_by_side_skip_baseline_reuses_the_given_entry_and_never_calls_evaluate_for_it(
@@ -2413,3 +2541,106 @@ def _write_fake_prices_file(monkeypatch: pytest.MonkeyPatch) -> Path:
     path.write_text(json.dumps(FAKE_PRICES), encoding="utf-8")
     monkeypatch.setattr(sbs, "REPO_ROOT", path.parent)
     return path
+
+
+# --- Part 2i (F44): --show-bounds -----------------------------------------------------------
+
+_SHOW_BOUNDS_EXPECTED_HEADROOM: dict[str, int] = {
+    "router": 200,
+    "answer": 1024,
+    "groundedness": 16,
+    "rewrite": 128,
+    "chitchat": 80,
+    "offtopic": 80,
+    "abstention": 100,
+    "memory": 300,
+    "judge": 64,
+}
+
+
+def test_show_bounds_lines_reports_the_headroom_inclusive_candidate_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F44, reproduced directly: with the user's real dev-default env (``LLM_PROVIDER`` unset,
+    no ``AZURE_*`` vars set), :func:`sbs.show_bounds_lines` must still report the headroom-
+    inclusive bound for EVERY call type on the ``gpt-5-mini`` column, and the bare base on
+    ``gpt-4.1-mini`` -- this would FAIL on the pre-2i code's ``effective_bound`` (bare base for
+    both columns, since nothing forced ``LLM_PROVIDER``)."""
+    for name in sbs._PRODUCTION_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+
+    lines = sbs.show_bounds_lines()
+    text = "\n".join(lines)
+
+    headroom = 1024  # Settings.azure_openai_reasoning_headroom_tokens's own default
+    for call_type, base in _SHOW_BOUNDS_EXPECTED_HEADROOM.items():
+        row = next(line for line in lines if line.strip().startswith(call_type))
+        values = [int(tok) for tok in row.split()[1:]]
+        assert values == [base, base + headroom], f"{call_type}: {row!r}"
+    # zero secrets anywhere in the output.
+    assert "AZURE_OPENAI_API_KEY" not in text
+    # the dev-default env was never mutated by this call -- `_production_env` restored it.
+    for name in sbs._PRODUCTION_ENV_VARS:
+        assert name not in os.environ
+
+
+def test_show_bounds_lines_never_touches_the_network_or_an_env_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("--show-bounds must never touch the network")
+
+    monkeypatch.setattr(sbs.httpx, "post", _boom)
+    sbs.show_bounds_lines()  # must not raise
+
+
+def test_main_show_bounds_flag_prints_table_and_returns_zero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("--show-bounds must never touch the network or the cost guard")
+
+    monkeypatch.setattr(sbs.httpx, "post", _boom)
+    monkeypatch.setattr(sbs, "resolve_prices_path", _boom)
+    monkeypatch.setattr(sbs, "run_preflight", _boom)
+
+    exit_code = sbs.main(["--show-bounds"])
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "effective token bounds" in captured.out
+    assert sbs.CANDIDATE_DEPLOYMENT in captured.out
+    assert sbs.BASELINE_DEPLOYMENT in captured.out
+    assert "router" in captured.out and "judge" in captured.out
+
+
+@pytest.mark.skipif(
+    not os.access(_OPENAI_LIVE_CHECK_VENV_PYTHON, os.X_OK),
+    reason="needs a resolvable backend venv (scripts/azure/openai_live_check.sh's own"
+    " prerequisite -- see _resolve_openai_live_check_venv_python())",
+)
+def test_openai_live_check_script_show_bounds_works_with_a_scrubbed_env() -> None:
+    """F44's real no-cost dry check, run exactly as the user would: a SCRUBBED env (no
+    ``LLM_PROVIDER``, no ``AZURE_*`` vars at all -- not even the ones this process may already
+    have) still produces the correct headroom-inclusive ``gpt-5-mini`` column, proving the real
+    script + module (not just an in-process call) need no special env."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "LLM_PROVIDER" and not key.startswith("AZURE_OPENAI_")
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT_PATH), "--show-bounds"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(REPO_ROOT),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "effective token bounds" in result.stdout
+    lines = result.stdout.splitlines()
+    for call_type, base in _SHOW_BOUNDS_EXPECTED_HEADROOM.items():
+        row = next(line for line in lines if line.strip().startswith(call_type))
+        values = [int(tok) for tok in row.split()[1:]]
+        assert values == [base, base + 1024], f"{call_type}: {row!r}"
