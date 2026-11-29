@@ -2459,6 +2459,44 @@ non-vacuous now that the production router value coincidentally equals the flat 
 `test_effective_bound_production_router_headroom_is_1024_part_2k` pins the real shipped value
 so a future silent regression back toward 512 would fail it.
 
+## Decision — 14.7 cost routing measured and not built (T14.7.1, block 14.7, DEC-068)
+
+**Context.** 14.7 was scoped to add difficulty-based routing — sending each question to a
+cheap model or a stronger model depending on how hard it looks — plus an optional semantic
+cache, both gated on the eval (golden set v2 plus a live Azure subset) showing no quality loss
+and a real saving over the model already in production.
+
+**Evidence (2026-11-28 Azure side-by-side, golden set v2 subset, 30 dialogues, run 6, DEC-067).**
+The current deployment and a candidate "stronger" deployment both completed 30/30 dialogues,
+with every routing, recall, follow-up and abstention metric at 1.0; clarification was 0.8 for
+the current deployment vs 1.0 for the candidate. The judge's graded-answer check tied at 8/10
+correct for each deployment, with one flip each way — one dialogue only the candidate answered
+correctly, a different one only the current deployment did — a genuine quality tie, not a win
+for the stronger, costlier model. The candidate cost ≈3.2× per turn, driven by hidden reasoning
+tokens rather than visible output, and ran ≈2× slower (median latency per turn roughly
+doubled).
+
+**Decision.** No cheap/strong routing is built. On this measurement, no candidate model is
+reliably stronger than the one already in production on our own question set, so routing would
+add complexity and latency for a cost swing with no quality upside. Revisit only if a future
+model shows a real, measured quality gain over the model then in production on this same
+golden-set methodology, not on vendor-reported benchmarks alone.
+
+**Self-reported boundary.** The tie is measured on one 30-dialogue subset and one side-by-side
+run; it is evidence against routing today, not a permanent proof that no model will ever be
+meaningfully stronger. The router's own context-window headroom margin was also narrow (around
+10 %) during this comparison, so a different "strong" model could legitimately need different
+bounds before it could even be fairly compared again.
+
+**Consequence.** The semantic cache originally paired with routing in this block's scope is
+kept, but moves out of this phase: it is redesigned as a permission-safe, retrieval-keyed
+answer cache plus provider-side prompt caching, and built in a later phase's answer-cache
+block instead of here, since a naive shared cache risked leaking an answer built from a
+confidential document across permission boundaries.
+
+**Rollback.** None — this is a documentation-only decision; no code, schema or deployed-image
+change exists to revert.
+
 ## Rollback
 
 14-D2: ride-along 1 changes LIVE runtime behaviour (a context-free raw `"followup"` now
