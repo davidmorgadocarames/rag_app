@@ -11,6 +11,48 @@ product: authentication, rate limiting, GDPR-grade data erasure, an evaluation g
 blocks regressions, containers, CI/CD and a cloud deployment on Azure. It is built to show
 how a RAG system is engineered for production, not just prototyped.
 
+## Status
+
+**Live on Azure today:** a conversational assistant with an intent router (chit-chat,
+security questions, follow-ups, off-topic redirects), short-term conversation memory, a
+dialogue-level golden set (v2) as the regression gate, and Azure OpenAI `gpt-4.1-mini` as
+the generation model — on top of the full security baseline (sessions, CSRF, admin RBAC +
+MFA, rate limiting) and the admin dashboard from earlier phases. **In progress:** advanced
+security hardening (object/function-level authorization, session-lifecycle management,
+a security audit log, LLM-specific defences, supply-chain checks). See the
+[Roadmap](#roadmap) below for the full phase list.
+
+## Roadmap
+
+One line per phase, in the order it was (or will be) executed. ✅ live in production ·
+🚧 in progress · ⏳ planned.
+
+| Phase | Delivers | Status |
+|---|---|---|
+| 0 | Foundation: docs, monorepo skeleton, CI | ✅ |
+| 1 | Corpus & ingestion (OWASP PDFs/Markdown → versioned, metadata-tagged chunks) | ✅ |
+| 2 | Embeddings + hybrid retrieval (pgvector + full-text) + cross-encoder rerank | ✅ |
+| 3 | Grounded generation with citations + abstention on unsupported questions | ✅ |
+| 4 | Evaluation golden set + a regression gate that blocks a bad deploy | ✅ |
+| 5 | Agentic retrieval router — benchmarked and explicitly **not** adopted | ✅ |
+| 6 | Auth & abuse defense (sessions, argon2, rate limiting, signup risk scoring) | ✅ |
+| 7 | Frontend screens (chat, history, account) wired to the backend | ✅ |
+| 8 | GDPR-grade compliance: per-user encryption, crypto-shred account erasure | ✅ |
+| 9 | Containerization and CI/CD to a free tier | ✅ |
+| 10 | Cloud deployment on Azure (Container Apps, managed Postgres, Azure OpenAI) | ✅ |
+| 11 | Stability: data persistence, backups, rerank latency, demo mode | ✅ |
+| 12 | Security baseline: server-side sessions, CSRF, CSP, admin RBAC + MFA | ✅ |
+| 13 | Admin dashboard (health, latency, quality, erasure) + a local defence lab | ✅ |
+| 14 | Conversational assistant: intent router, memory, golden set v2, Azure OpenAI | ✅ |
+| 15 | Advanced security: authorization hardening, session lifecycle, audit log, LLM security, supply chain | 🚧 |
+| 16 | Kubernetes: a local cluster, manifests, autoscaling, cluster security | 🚧 |
+| 17 | Agentic task orchestration: corpus expansion, async job workers, an MCP server | ⏳ |
+| 19 | Data engineering: bronze/silver/gold layers over structured data | ⏳ |
+| 20 | An autonomous code-fix agent with sandboxed static verification | ⏳ |
+| 21 | An enterprise multi-tenant agent: department RBAC, per-document authorization, simulated MCP tools, a prompt-injection evaluation suite | ⏳ |
+| 22 | Offensive security evaluation: authenticated DAST/pentest tooling, triaged fixes, a light pass against Azure | ⏳ |
+| 18 | Demo video and project close-out | ⏳ |
+
 ## Why this project
 
 Most RAG demos stop at "retrieve, then generate". The hard problems start after that, and
