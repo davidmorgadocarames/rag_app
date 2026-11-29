@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
@@ -114,6 +115,15 @@ export default function AccountPage() {
       >
         Sign out
       </button>
+
+      {/* T15.2.1: no mockup exists for this screen -- kept in the existing account-page
+          style (plain link, same border/tracking convention as the buttons around it). */}
+      <Link
+        href="/account/sessions"
+        className="w-fit text-sm text-vault-steel transition-colors hover:text-vault-steel-light"
+      >
+        Active sessions →
+      </Link>
 
       <div className="mt-4 border border-vault-danger p-4">
         <p className="font-medium tracking-[0.06em] text-vault-danger-text">Delete my data</p>

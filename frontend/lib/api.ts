@@ -243,6 +243,36 @@ export function deleteAccount(): Promise<{ detail: string }> {
   return request("/account", { method: "DELETE" });
 }
 
+// --- active sessions (T15.2.1/T15.2.2) -----------------------------------------------------
+
+export interface AccountSession {
+  id: string;
+  device_hint: string | null;
+  created_at: string;
+  last_seen_at: string;
+  current: boolean;
+}
+
+export interface AccountSessionsResponse {
+  sessions: AccountSession[];
+}
+
+export function listSessions(wake: WakeHooks = {}): Promise<AccountSessionsResponse> {
+  return request("/account/sessions", {}, wake);
+}
+
+export function logoutEverywhere(): Promise<{ detail: string }> {
+  return request("/account/sessions/logout-everywhere", { method: "POST" });
+}
+
+// T15.2.10 (DEBT-055e): role-only probe, no MFA step-up required -- resolves (200) for an
+// admin, rejects (403/401) for anyone else. `/chat` uses the resolved/rejected shape alone
+// (never the response body) to decide whether to render the "Admin" button, same "reuse an
+// admin-permissioned route's pass/fail" discipline `adminPing` already established.
+export function isAdmin(): Promise<{ detail: string }> {
+  return request("/account/is-admin");
+}
+
 // --- admin MFA (T12.3.4/T12.3.5; written in 12b-A, frontend verification is Phase 2) ------
 
 export interface MfaEnrollResponse {
