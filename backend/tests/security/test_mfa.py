@@ -6,6 +6,7 @@ Same cookie/CSRF harness as ``test_auth_cookies.py``/``test_csrf.py``.
 
 from __future__ import annotations
 
+import datetime as dt
 import inspect
 import threading
 import uuid
@@ -15,6 +16,7 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
+from sqlalchemy import update as _sa_update
 from sqlalchemy.orm import Session
 
 from rag_app import metrics
@@ -23,12 +25,20 @@ from rag_app.api.admin import claim_recovery_code
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
-from rag_app.db.models import MfaRecoveryCode, User, UserMfa
+from rag_app.db.models import MfaRecoveryCode, User, UserMfa, UserSession
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.mfa import hash_recovery_code
 from rag_app.risk import SignupTracker
 from rag_app.security import hash_password
+from rag_app.sessions import MFA_STEP_UP_TTL_MINUTES as _STEP_UP_TTL_MINUTES
 from rag_app.sessions import SESSION_COOKIE_NAME
+
+_timedelta = dt.timedelta
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
@@ -588,3 +598,120 @@ def test_a_stepped_up_admin_gets_200_on_admin_ping(api_env: Engine, db_engine: E
 def test_no_session_at_all_gets_401_on_admin_ping(api_env: Engine) -> None:
     client = _client()
     assert client.get("/admin/ping").status_code == 401
+
+
+# --- T15.2.10 (DEBT-055e): /account/is-admin, role only, no MFA required ------------------
+
+
+def test_account_is_admin_is_200_for_an_admin_with_no_step_up_at_all(
+    api_env: Engine, db_engine: Engine
+) -> None:
+    """The whole point: unlike /admin/ping, this must say yes BEFORE any step-up -- the
+    frontend uses it to decide whether to show the button that LEADS to step-up."""
+    client = _client()
+    _login_as_admin(db_engine, client)
+    assert client.get("/account/is-admin").status_code == 200
+
+
+def test_account_is_admin_is_403_for_an_ordinary_user(api_env: Engine) -> None:
+    client = _client()
+    _register_and_login(client)
+    assert client.get("/account/is-admin").status_code == 403
+
+
+def test_account_is_admin_is_401_with_no_session(api_env: Engine) -> None:
+    client = _client()
+    assert client.get("/account/is-admin").status_code == 401
+
+
+# --- T15.2.7/DEBT-055b: the step-up decays after its TTL, end to end ----------------------
+
+
+def test_admin_ping_403s_again_after_the_step_up_ttl_without_a_fresh_one(
+    api_env: Engine, db_engine: Engine
+) -> None:
+    client = _client()
+    _password, csrf = _login_as_admin(db_engine, client)
+    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    secret = enroll.json()["secret"]
+    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    step_up = client.post(
+        "/account/mfa/step-up", json={"code": pyotp.TOTP(secret).now()}, headers=csrf
+    )
+    assert step_up.status_code == 200
+    assert client.get("/admin/ping").status_code == 200  # fresh: still granted
+
+    # Simulate the TTL elapsing by moving every session row's own `mfa_verified_at` into the
+    # past -- the session itself (idle/absolute timeouts) stays untouched, only the step-up.
+    decayed = _utc_now() - _timedelta(minutes=_STEP_UP_TTL_MINUTES + 1)
+    with Session(db_engine) as session:
+        session.execute(_sa_update(UserSession).values(mfa_verified_at=decayed))
+        session.commit()
+
+    response = client.get("/admin/ping")
+    assert response.status_code == 403
+    assert response.json()["detail"] == "MFA step-up required"
+    # The session itself (cookie auth) still works -- only the elevated step-up decayed.
+    assert client.get("/auth/me").status_code == 200
+
+
+# --- T15.2.3 (DEBT-055 bundle, revoke on trust change): MFA re-enrolment ------------------
+
+
+def test_reenrolling_mfa_revokes_every_other_session_but_keeps_this_one(
+    api_env: Engine, db_engine: Engine
+) -> None:
+    email = f"reenroll-{uuid.uuid4().hex[:10]}@example.test"
+    password = "correct horse battery staple " + uuid.uuid4().hex[:6]
+    with Session(db_engine) as session:
+        create_admin(session, email, password)
+
+    client = _client()
+    login = client.post("/auth/login", json={"email": email, "password": password})
+    assert login.status_code == 200
+    csrf = _csrf_header(login)
+    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    secret = enroll.json()["secret"]
+    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+
+    # A SECOND device logs in as the same admin -- its session must be revoked once the
+    # re-enrolment below proves possession of the current factor.
+    other_client = _client()
+    other_login = other_client.post("/auth/login", json={"email": email, "password": password})
+    assert other_login.status_code == 200
+    assert other_client.get("/auth/me").status_code == 200  # alive before the re-enrolment
+
+    response = client.post(
+        "/account/mfa/enroll", json={"code": pyotp.TOTP(secret).now()}, headers=csrf
+    )
+    assert response.status_code == 200
+    # The CURRENT session (the one that just re-enrolled) still works...
+    assert client.get("/auth/me").status_code == 200
+    # ...but the OTHER device's session is gone.
+    assert other_client.get("/auth/me").status_code == 401
+
+
+def test_reenrolling_mfa_with_a_wrong_code_revokes_no_session(
+    api_env: Engine, db_engine: Engine
+) -> None:
+    """The negative control: a FAILED re-enrolment attempt must not have any side effect on
+    other sessions either (the revoke only follows a PROVEN re-enrolment, T15.2.3)."""
+    email = f"reenroll-fail-{uuid.uuid4().hex[:10]}@example.test"
+    password = "correct horse battery staple " + uuid.uuid4().hex[:6]
+    with Session(db_engine) as session:
+        create_admin(session, email, password)
+
+    client = _client()
+    login = client.post("/auth/login", json={"email": email, "password": password})
+    csrf = _csrf_header(login)
+    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    secret = enroll.json()["secret"]
+    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+
+    other_client = _client()
+    other_login = other_client.post("/auth/login", json={"email": email, "password": password})
+    assert other_login.status_code == 200
+
+    bad = client.post("/account/mfa/enroll", json={"code": "000000"}, headers=csrf)
+    assert bad.status_code == 403
+    assert other_client.get("/auth/me").status_code == 200  # untouched
