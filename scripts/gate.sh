@@ -638,6 +638,16 @@ E2E_WAKEUP_EMAIL="e2e-wakeup@example.test"
 # blocked by risk check"). Never shares E2E_WAKEUP_EMAIL itself so a parallel wakeup*.spec.ts
 # run's own chat/login traffic can never interleave with this one account's.
 E2E_PLAN_PANEL_EMAIL="e2e-plan-panel@example.test"
+# T15.2.9/T15.2.10 (block 15-B-fix2): sessions.spec.ts's own plain user, seeded directly for
+# the SAME signup-velocity reason as E2E_PLAIN_USER_EMAIL/E2E_WAKEUP_EMAIL/
+# E2E_PLAN_PANEL_EMAIL above. 15-B's own first version called `registerAndReachChat` three
+# times (once per test in that spec) -- caught by `lib/e2eSignupBudget.test.ts`
+# (DA-14-D2-2) before the spec ever ran for real. Safe to reuse across sessions.spec.ts's
+# own 3 tests (each gets its own Playwright browser context/session): that spec's idle-
+# timeout path calls `logout()` (current session only), never `logoutEverywhere()` -- see
+# sessions.spec.ts's own comment. Never shares another spec's dedicated account so its
+# idle-timeout/Admin-button traffic can never interleave with theirs.
+E2E_SESSIONS_EMAIL="e2e-sessions@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -792,7 +802,10 @@ e2e_seed_admin() {
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_EMAIL" --role user) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAN_PANEL_EMAIL" --role user)
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAN_PANEL_EMAIL" --role user) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_EMAIL" --role user)
 }
 
 step_e2e() {
@@ -839,6 +852,12 @@ step_e2e() {
   # originally registered through the UI (`registerAndReachChat`) -- see E2E_PLAN_PANEL_EMAIL's
   # own comment above for why that tipped the signup-velocity budget and 403-ed an unrelated
   # test; now logs in with its own seeded account instead, same pattern as E2E_WAKEUP_EMAIL.
+  # sessions.spec.ts (T15.2.9/T15.2.10, block 15-B, **fixed 15-B-fix2**): added to this
+  # explicit list for the SAME "a spec not named here simply never executes" reason as
+  # plan-panel.spec.ts above -- 15-B committed this spec but never wired it in, so it never
+  # actually ran in `gate.sh --full`/CI before now. Originally called `registerAndReachChat`
+  # three times -- caught by `lib/e2eSignupBudget.test.ts` (DA-14-D2-2) before it ever ran;
+  # now logs in with its own seeded E2E_SESSIONS_EMAIL account instead.
   # MAILPIT_API_URL (T12.4.4): auth.spec.ts's register -> Mailpit -> verify test reads the
   # verification email through the gate's own Mailpit (e2e_ensure_mailpit, above).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
@@ -849,9 +868,10 @@ step_e2e() {
     E2E_PLAIN_USER_EMAIL="$E2E_PLAIN_USER_EMAIL" \
     E2E_WAKEUP_EMAIL="$E2E_WAKEUP_EMAIL" \
     E2E_PLAN_PANEL_EMAIL="$E2E_PLAN_PANEL_EMAIL" \
+    E2E_SESSIONS_EMAIL="$E2E_SESSIONS_EMAIL" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
-      e2e/not-found.spec.ts e2e/plan-panel.spec.ts)
+      e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for

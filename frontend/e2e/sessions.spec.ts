@@ -1,9 +1,27 @@
 // T15.2.9 (idle-timeout modal, fake clock) + T15.2.10 (Admin button, non-admin negative
 // control). Same gate/env conventions as the other specs in this directory (never run
 // outside `scripts/gate.sh`'s `e2e` step -- see playwright.config.ts).
+//
+// E2E_SESSIONS_EMAIL (scripts/gate.sh's own e2e_seed_admin): seeded directly, never
+// registered through the UI (same DA-14-D2-2/14-D2-fix reasoning as plan-panel.spec.ts's
+// own E2E_PLAN_PANEL_EMAIL) -- this spec's own intent is the Admin button visibility and
+// the idle-timeout modal, not registration itself (already proven by auth.spec.ts). The
+// original version called `registerAndReachChat` three times (once per test below), which
+// would have spent 3 more of `rag_app.risk.SignupTracker`'s 5/hour/IP signup-velocity
+// budget inside `scripts/gate.sh`'s ONE shared backend process for this step (caught by
+// `lib/e2eSignupBudget.test.ts`, DA-14-D2-2, before this spec ever ran for real).
+//
+// A single DEDICATED account (never shared with another spec, e.g. E2E_WAKEUP_EMAIL) --
+// but SAFE to reuse across this spec's own 3 tests below, each of which gets its own
+// Playwright browser context/cookies (an independent server-side session per test): the
+// idle-timeout tests' own "Back to login" path calls `logout()` (`POST /auth/logout`,
+// `lib/api.ts`), which revokes only the CURRENT session -- never `logoutEverywhere()`
+// (`POST /account/sessions/logout-everywhere`), which this spec never calls. No risk of one
+// test's idle-expiry silently invalidating another test's still-open session on the same
+// account.
 import { expect, test } from "@playwright/test";
 
-import { loginAndReachChat, registerAndReachChat, uniqueEmail } from "./helpers.ts";
+import { loginAndReachChat } from "./helpers.ts";
 
 // T13.2.10-style seeded accounts (scripts/gate.sh's `e2e_seed_admin`) -- same env-var
 // convention admin-dashboard.spec.ts/security-headers.spec.ts already use. This spec's
@@ -11,11 +29,17 @@ import { loginAndReachChat, registerAndReachChat, uniqueEmail } from "./helpers.
 // E2E_ADMIN_EMAIL/E2E_ADMIN_PASSWORD rather than needing its own dedicated account.
 const ADMIN_EMAIL = process.env.E2E_ADMIN_EMAIL;
 const ADMIN_PASSWORD = process.env.E2E_ADMIN_PASSWORD;
+const SESSIONS_EMAIL = process.env.E2E_SESSIONS_EMAIL;
+const SESSIONS_PASSWORD = process.env.E2E_ADMIN_PASSWORD;
+
+test.skip(
+  !SESSIONS_EMAIL || !SESSIONS_PASSWORD,
+  "E2E_SESSIONS_EMAIL/E2E_ADMIN_PASSWORD not set -- only scripts/gate.sh's step_e2e sets these",
+);
 
 test.describe("T15.2.10: the /chat Admin button", () => {
   test("is never shown to an ordinary user (non-admin negative control)", async ({ page }) => {
-    const email = uniqueEmail("sessions-plain");
-    await registerAndReachChat(page, email, "correct-horse-battery-staple");
+    await loginAndReachChat(page, SESSIONS_EMAIL as string, SESSIONS_PASSWORD as string);
     await expect(page).toHaveURL(/\/chat$/);
 
     // Give the /account/is-admin probe a moment to resolve either way, then assert it never
@@ -50,8 +74,7 @@ test.describe("T15.2.9: 15-minute idle timeout", () => {
     // be running on the real clock underneath the fake one.
     await page.clock.install();
 
-    const email = uniqueEmail("sessions-idle");
-    await registerAndReachChat(page, email, "correct-horse-battery-staple");
+    await loginAndReachChat(page, SESSIONS_EMAIL as string, SESSIONS_PASSWORD as string);
     await expect(page).toHaveURL(/\/chat$/);
 
     // No modal yet, well before the timeout.
@@ -77,8 +100,7 @@ test.describe("T15.2.9: 15-minute idle timeout", () => {
   }) => {
     await page.clock.install();
 
-    const email = uniqueEmail("sessions-idle-active");
-    await registerAndReachChat(page, email, "correct-horse-battery-staple");
+    await loginAndReachChat(page, SESSIONS_EMAIL as string, SESSIONS_PASSWORD as string);
     await expect(page).toHaveURL(/\/chat$/);
 
     await page.clock.fastForward("14:00"); // 1 minute short of the 15-minute timeout

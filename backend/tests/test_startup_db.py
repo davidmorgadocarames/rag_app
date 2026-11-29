@@ -375,14 +375,16 @@ def test_0008_grants_follow_the_migration_map(db_engine: Engine) -> None:
 
 
 def test_0009_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Targets 0009 directly (not "head", now 0010, T15.2.1): isolates 0009's own round trip
+    from 0010's (see the 0010 tests below)."""
     cfg = _alembic(fresh_db)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0009_conversation_summary")
     engine = _engine(fresh_db)
     try:
         assert _version(engine) == "0009_conversation_summary"
         command.downgrade(cfg, "-1")
         assert _version(engine) == "0008_admin_dashboard"
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0009_conversation_summary")
         assert _version(engine) == "0009_conversation_summary"
     finally:
         engine.dispose()
@@ -390,7 +392,7 @@ def test_0009_round_trip_on_an_empty_database(fresh_db: URL) -> None:
 
 def test_0009_downgrade_refuses_while_a_conversation_holds_a_summary(fresh_db: URL) -> None:
     cfg = _alembic(fresh_db)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0009_conversation_summary")
     engine = _engine(fresh_db)
     try:
         user_id, conv_id = uuid.uuid4(), uuid.uuid4()
@@ -417,7 +419,7 @@ def test_0009_downgrade_succeeds_when_no_summary_exists(fresh_db: URL) -> None:
     """Negative control: the SAME conversation with a NULL summary (the normal case for most
     conversations) does not block the downgrade — only a real, non-null summary does."""
     cfg = _alembic(fresh_db)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0009_conversation_summary")
     engine = _engine(fresh_db)
     try:
         user_id = uuid.uuid4()
@@ -454,6 +456,80 @@ def test_0009_summary_encrypted_follows_the_conversations_table_grants(
 
     assert can_column("secrag_purger", "summary_encrypted", "SELECT")
     assert can_column("secrag_backup", "summary_encrypted", "SELECT")
+
+
+# --- 0010 (T15.2.1: sessions.device_hint, block 15-B) ------------------------------------
+
+
+def test_0010_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Targets 0010 directly (not "head"): the next migration to land stacks on top of this
+    one and gets its own test here, not a rewrite of this one (see the 0009 comment above for
+    why "head" is never used in these per-migration round-trip tests)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        assert _version(engine) == "0010_session_device_hint"
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0009_conversation_summary"
+        command.upgrade(cfg, "0010_session_device_hint")
+        assert _version(engine) == "0010_session_device_hint"
+    finally:
+        engine.dispose()
+
+
+def test_0010_downgrade_refuses_while_a_session_holds_a_device_hint(fresh_db: URL) -> None:
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO sessions (id, user_id, created_at, last_seen_at,"
+                    " idle_expires_at, absolute_expires_at, device_hint)"
+                    " VALUES (:s, :u, now(), now(), now(), now(), 'Chrome on Windows')"
+                ),
+                {"s": uuid.uuid4().hex, "u": user_id},
+            )
+        with pytest.raises(RuntimeError, match="refusing to downgrade 0010"):
+            command.downgrade(cfg, "-1")
+        assert _version(engine) == "0010_session_device_hint"  # nothing was changed
+    finally:
+        engine.dispose()
+
+
+def test_0010_downgrade_succeeds_when_no_device_hint_exists(fresh_db: URL) -> None:
+    """Negative control: the SAME session with a NULL device_hint (the normal case before
+    this migration's own upgrade sets one) does not block the downgrade — only a real,
+    non-null hint does."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO sessions (id, user_id, created_at, last_seen_at,"
+                    " idle_expires_at, absolute_expires_at)"
+                    " VALUES (:s, :u, now(), now(), now(), now())"
+                ),
+                {"s": uuid.uuid4().hex, "u": user_id},
+            )
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0009_conversation_summary"
+    finally:
+        engine.dispose()
 
 
 def test_0006_grants_follow_the_migration_map(db_engine: Engine) -> None:
