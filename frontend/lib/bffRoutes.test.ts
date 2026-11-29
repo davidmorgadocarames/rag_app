@@ -22,6 +22,10 @@ test("the allow-listed backend routes pass", () => {
   assert.equal(isAllowedUpstreamPath("POST", "/account/mfa/enroll"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/account/mfa/confirm"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/account/mfa/step-up"), true);
+  // T15.2.1/T15.2.2/T15.2.10 (DEBT-073): session lifecycle + the role-only admin probe.
+  assert.equal(isAllowedUpstreamPath("GET", "/account/sessions"), true);
+  assert.equal(isAllowedUpstreamPath("POST", "/account/sessions/logout-everywhere"), true);
+  assert.equal(isAllowedUpstreamPath("GET", "/account/is-admin"), true);
   assert.equal(isAllowedUpstreamPath("GET", "/admin/ping"), true);
   // T12.4.6 (12b-C): forgot-password request + the reset page's token+password submit.
   assert.equal(isAllowedUpstreamPath("POST", "/auth/forgot-password"), true);

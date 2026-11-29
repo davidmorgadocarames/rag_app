@@ -36,6 +36,13 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "POST", pattern: /^\/account\/mfa\/enroll$/ },
   { method: "POST", pattern: /^\/account\/mfa\/confirm$/ },
   { method: "POST", pattern: /^\/account\/mfa\/step-up$/ },
+  // T15.2.1/T15.2.2/T15.2.10 (DEBT-073): the session-lifecycle + role-probe routes 15-B
+  // added on the backend never made it into this allow-list -- the same class of gap this
+  // file's own header comment warns about ("anything not listed here is a 404, by
+  // construction").
+  { method: "GET", pattern: /^\/account\/sessions$/ },
+  { method: "POST", pattern: /^\/account\/sessions\/logout-everywhere$/ },
+  { method: "GET", pattern: /^\/account\/is-admin$/ },
   { method: "GET", pattern: /^\/admin\/ping$/ },
   // T13.2.9: the admin dashboard -- `/admin/*` ONLY (never a wider prefix; each route is
   // still its own explicit entry here, matching this file's own rule that nothing reaches
