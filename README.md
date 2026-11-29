@@ -728,6 +728,20 @@ bound, so the worst-case cost of a day at the cap is known in advance
   facing summary: scope, method (threat model, the catalogue, automated tests, OWASP ZAP,
   devil's-advocate reviews) and every finding with its severity and how it was closed
   (fix/commit/test) or accepted as a risk, with the debt ID.
+- **Session lifecycle (T15.2):** every session idle-expires after 15 minutes, whatever the
+  role (`rag_app.sessions.IDLE_TIMEOUT_MINUTES`); an admin's MFA step-up ("fresh" elevated
+  privilege on top of a normal session) decays on its own after another 15 minutes
+  (`MFA_STEP_UP_TTL_MINUTES`) and must be repeated — it is never good for the rest of a long
+  session. `GET /account/sessions` lists an account's own live sessions (device/browser
+  hint, created/last-seen, never a raw IP) with a "log out everywhere" action; a password
+  reset, an erasure or a proven MFA re-enrolment all revoke every other session.
+- **Operator guidance — a separate admin account (T15.2.8, no code enforces this):** create
+  the admin account used to sign in to `/admin` with its OWN email address and password via
+  `python -m rag_app.admin create`, never by promoting (there is no "promote" — `role` is
+  never writable through any route, see `rag_app.admin`'s own module docstring) or reusing a
+  personal/demo account. Keeping the two separate means an admin's day-to-day browsing (the
+  personal account) is never itself a stepped-up admin session, and losing one account's
+  credentials never also hands over the other.
 
 ## Architecture decision records
 
