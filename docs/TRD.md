@@ -9,10 +9,10 @@ Next.js (React/TS)  ──REST/JSON──▶  FastAPI backend
                                         │
    ┌────────────────────────────────────┼───────────────────────────────┐
    │ Auth & abuse            RAG pipeline                 Data/infra       │
-   │  - email/password        router → retrieve → rerank   - PostgreSQL    │
-   │  - argon2, JWT           → generate → groundedness     + pgvector     │
-   │  - email verification     → cite / abstain            - Ollama (LLM)  │
-   │  - rate limit (bucket)                                                │
+   │  - email/password        understand (intent, lang,    - PostgreSQL    │
+   │  - argon2, JWT             memory, Phase 14) → retrieve  + pgvector     │
+   │  - email verification     → rerank → generate          - Ollama (LLM)  │
+   │  - rate limit (bucket)    → groundedness → cite/abstain               │
    └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -89,6 +89,18 @@ kept under `data/markdown/` for human inspection of chunk quality **before** it 
 
 Agentic behavior (steps 1 and 4) is added **only if** evaluation shows it beats the simple pipeline on
 correctness without unacceptable cost/latency (see §7 benchmark).
+
+**Phase 14 note:** step 1's "router" above was the *retrieval*-routing idea from this original plan
+(no-retrieval / single-hop / multi-hop / reformulate+retry); Phase 14 instead built a
+*conversational-understanding* router in front of this whole pipeline — intent classification
+(chitchat/security/followup/ambiguous/off_topic), language detection and query rewriting, with
+bounded conversation memory — see §6.2 "Understanding step" and §6.3 "Conversation memory" below.
+Steps 2–6 (hybrid retrieval → rerank → grade/retry → generate → groundedness check) are unchanged
+and still run for every `security`/`followup`-routed turn. Query decomposition/multi-hop retrieval
+itself was never built — no evaluation showed a need for it — and difficulty-based model routing
+(a candidate "agentic" extension once Azure OpenAI was available) was evaluated and discarded
+(DEC-068): the 2026-11-28 side-by-side showed a quality tie between `gpt-4.1-mini` and
+`gpt-5-mini` at ~3.2× the cost, so no "strong" model is measurably stronger on our set today.
 
 ## 6. Evaluation (the deploy gate)
 

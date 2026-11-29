@@ -89,9 +89,15 @@ flowchart LR
   token by token, and conversations are stored encrypted.
 - **Pluggable LLM:** a `ChatClient` interface lets the same code run on free local models
   in development (Ollama + qwen on a GPU) or on Azure OpenAI in the cloud.
-- **Agentic routing was benchmarked and rejected.** An LLM router added latency without
-  improving quality, so the pipeline stays deterministic
-  ([ADR phase 5](docs/adr/adr_phase05_agentic_router.md)).
+- **Agentic *retrieval* routing was benchmarked and rejected.** An LLM router deciding
+  no-retrieval/single-hop/multi-hop/retry added latency without improving quality, so the RAG
+  pipeline itself stays deterministic ([ADR phase 5](docs/adr/adr_phase05_agentic_router.md)).
+  Phase 14 later added a different kind of router — classifying conversational *intent*
+  (chitchat/security/followup/ambiguous/off_topic) ahead of this same deterministic pipeline, not
+  deciding how to retrieve — measured to actually help on the dialogue golden set
+  ([ADR phase 14](docs/adr/adr_phase14_assistant.md)). Difficulty-based routing to a stronger
+  (reasoning) model was also benchmarked, on Azure OpenAI, and discarded (DEC-068): no
+  measurable quality gain at ~3.2× the cost.
 
 ### Deployment
 
