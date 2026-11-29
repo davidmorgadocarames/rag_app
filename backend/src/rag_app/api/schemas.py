@@ -118,6 +118,29 @@ class MessageResponse(BaseModel):
     detail: str
 
 
+class AccountSessionOut(BaseModel):
+    """One row of ``GET /account/sessions`` (T15.2.1): ``id`` is the session's own hashed
+    primary key (``rag_app.sessions``'s ``hash_token(raw)`` — a one-way SHA-256 digest of a
+    256-bit random value, not a secret itself; it never yields a usable session on its own,
+    same reasoning the table's own docstring already applies to a stolen row) so the
+    frontend has a stable key for the list and "log out everywhere" has something to point
+    at. Never a raw IP (the Done-when's own wording) — ``device_hint`` is the only
+    client-recognisable field, and it is coarse by construction
+    (``rag_app.sessions.device_hint_from_user_agent``)."""
+
+    id: str
+    device_hint: str | None
+    created_at: dt.datetime
+    last_seen_at: dt.datetime
+    # True for the session the CURRENT request authenticated with -- computed server-side
+    # from the request's own cookie (the frontend can never read an HttpOnly cookie itself).
+    current: bool
+
+
+class AccountSessionsResponse(BaseModel):
+    sessions: list[AccountSessionOut]
+
+
 class ResendVerificationResponse(BaseModel):
     # T12.1.11: the verification link never travels in an API response (dev or prod) — only
     # by email, now via Mailpit locally (DA-G2-5 taken further: not even ENV=dev is special).

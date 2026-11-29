@@ -22,6 +22,8 @@ from rag_app.api.deps import (
     rate_limit_login,
 )
 from rag_app.api.schemas import (
+    AccountSessionOut,
+    AccountSessionsResponse,
     ForgotPasswordRequest,
     LoginRequest,
     MessageResponse,
@@ -156,9 +158,9 @@ def _clear_csrf_cookie(response: Response) -> None:
 def get_current_user(session: SessionDep, http: Request) -> User:
     """T12.1.3 + T12.5.3: the ``__Host-secrag_session`` cookie is the ONLY way to
     authenticate -- the legacy Bearer JWT path (the pre-BFF frontend's 12a rollback, TF10)
-    is gone; ``/auth/login`` no longer issues or returns a token at all (``create_token``/
-    ``decode_token`` stay in ``rag_app.security`` as plain, independently-tested utility
-    functions -- full removal is T15.2.5, see the module they live in).
+    is gone; ``/auth/login`` no longer issues or returns a token at all, and the JWT
+    infrastructure itself (``create_token``/``decode_token``, ``JWT_SECRET``) is fully
+    removed (T15.2.5).
 
     No cookie at all, or one that does not resolve (unknown, idle-expired, absolute-expired
     or revoked -- ``rag_app.sessions.authenticate`` does not distinguish which, by design) —
@@ -462,7 +464,9 @@ def reset_password(request: ResetPasswordRequest, session: SessionDep) -> Messag
     tags=["identity"],
     dependencies=[Depends(require_origin), Depends(rate_limit_login)],
 )
-def login(request: LoginRequest, session: SessionDep, response: Response) -> MessageResponse:
+def login(
+    request: LoginRequest, http: Request, session: SessionDep, response: Response
+) -> MessageResponse:
     """T12.4.1 (constant-time, F3 user enumeration via timing) + T12.4.2 (lockout, F5/API-6).
 
     A dummy argon2 verify runs on EVERY failing path (no such email, no password hash, or a
@@ -500,7 +504,10 @@ def login(request: LoginRequest, session: SessionDep, response: Response) -> Mes
 
     lockout.clear_lockout(session, settings.lockout_hmac_secret, request.email)
     # T12.5.3: login no longer returns a JWT -- only the session + CSRF cookies.
-    raw_session = session_service.create_session(session, user)
+    # T15.2.1: a coarse device hint for /account/sessions, derived once at creation (never
+    # re-derived or updated later -- the hint is a label for THIS session's own lifetime).
+    device_hint = session_service.device_hint_from_user_agent(http.headers.get("user-agent"))
+    raw_session = session_service.create_session(session, user, device_hint=device_hint)
     session.commit()
     set_session_cookie(response, raw_session)
     set_csrf_cookie(response, raw_session)
@@ -531,6 +538,58 @@ def logout(http: Request, session: SessionDep, response: Response) -> MessageRes
     _clear_session_cookie(response)
     _clear_csrf_cookie(response)
     return MessageResponse(detail="Logged out.")
+
+
+@router.get(
+    "/account/sessions",
+    response_model=AccountSessionsResponse,
+    tags=["identity"],
+    dependencies=[Depends(rate_limit_account("account_sessions"))],
+)
+def account_sessions(
+    user: CurrentUserDep, http: Request, session: SessionDep
+) -> AccountSessionsResponse:
+    """T15.2.1: the caller's OWN live sessions only (``CurrentUserDep`` already scopes
+    everything to ``user.id`` -- there is no "list someone else's sessions" code path to
+    even guard against). ``current`` is computed from the CURRENT request's own cookie
+    (the frontend can never read it itself, HttpOnly) so the UI can mark "this device"
+    without the backend ever handing back anything the raw cookie value could be
+    reconstructed from -- the row's own hashed ``id`` is already a one-way digest."""
+    cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
+    current_id = hash_token(cookie_raw) if cookie_raw else None
+    rows = session_service.list_sessions(session, user.id)
+    return AccountSessionsResponse(
+        sessions=[
+            AccountSessionOut(
+                id=row.id,
+                device_hint=row.device_hint,
+                created_at=row.created_at,
+                last_seen_at=row.last_seen_at,
+                current=row.id == current_id,
+            )
+            for row in rows
+        ]
+    )
+
+
+@router.post(
+    "/account/sessions/logout-everywhere",
+    response_model=MessageResponse,
+    tags=["identity"],
+    dependencies=[Depends(require_csrf), Depends(rate_limit_account("logout_everywhere"))],
+)
+def logout_everywhere(
+    user: CurrentUserDep, response: Response, session: SessionDep
+) -> MessageResponse:
+    """T15.2.2: revokes EVERY session of the account, including the one making this call
+    (same "you are signed out everywhere, including here" semantics as a password reset's
+    own ``revoke_all`` -- unlike the MFA-reset trust change, T15.2.3, there is no follow-up
+    call on THIS session that still needs to work afterwards)."""
+    session_service.revoke_all(session, user.id)
+    session.commit()
+    _clear_session_cookie(response)
+    _clear_csrf_cookie(response)
+    return MessageResponse(detail="Logged out everywhere.")
 
 
 @router.get(

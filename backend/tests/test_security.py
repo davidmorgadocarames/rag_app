@@ -1,24 +1,15 @@
-"""Unit tests for password hashing and JWT."""
+"""Unit tests for password hashing.
+
+T15.2.5: the JWT roundtrip tests that used to live here (``create_token``/``decode_token``)
+are removed along with the functions themselves -- see ``rag_app.security``'s module
+docstring."""
 
 from __future__ import annotations
 
 import secrets
 import time
 
-import pytest
-
-from rag_app.security import (
-    create_token,
-    decode_token,
-    dummy_password_hash,
-    hash_password,
-    verify_password,
-)
-
-# Throwaway HS256 keys: 32+ bytes (PyJWT warns on shorter HMAC keys) and deliberately
-# low-entropy, so secret scanners do not mistake them for real credentials.
-KEY_A = "a" * 40
-KEY_B = "b" * 40
+from rag_app.security import dummy_password_hash, hash_password, verify_password
 
 
 def test_password_roundtrip() -> None:
@@ -26,30 +17,6 @@ def test_password_roundtrip() -> None:
     assert digest != "correct horse battery staple"  # not stored in plaintext
     assert verify_password("correct horse battery staple", digest) is True
     assert verify_password("wrong password", digest) is False
-
-
-def test_jwt_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JWT_SECRET", KEY_A)
-    token = create_token("user-1", expires_minutes=5)
-    assert decode_token(token) == "user-1"
-
-
-def test_jwt_rejects_garbage(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JWT_SECRET", KEY_A)
-    assert decode_token("not-a-jwt") is None
-
-
-def test_jwt_rejects_wrong_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JWT_SECRET", KEY_A)
-    token = create_token("user-1")
-    monkeypatch.setenv("JWT_SECRET", KEY_B)
-    assert decode_token(token) is None
-
-
-def test_jwt_rejects_expired(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JWT_SECRET", KEY_A)
-    token = create_token("user-1", expires_minutes=-1)
-    assert decode_token(token) is None
 
 
 # --- T12.4.1: constant-time login (F3, user enumeration via timing) ------------------------

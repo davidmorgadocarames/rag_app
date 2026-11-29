@@ -4,7 +4,6 @@ safety refusals. No Azure, no compose stack."""
 
 from __future__ import annotations
 
-import base64
 import importlib.util
 import os
 import shutil
@@ -68,7 +67,6 @@ def test_snippet_prints_only_the_verdicts_when_the_db_is_unreachable(tmp_path: P
         {
             "DATABASE_URL": "postgresql+psycopg://nobody:secretpw@127.0.0.1:1/none",
             "DATA_MASTER_KEY": "not-a-fernet-key",
-            "JWT_SECRET": "short",
         },
         tmp_path,  # no .env here: settings come from the environment only
     )
@@ -76,7 +74,6 @@ def test_snippet_prints_only_the_verdicts_when_the_db_is_unreachable(tmp_path: P
         "N: error (OperationalError)",
         "OK: error (OperationalError)",
         "KO: error (OperationalError)",
-        "JWT_SECRET length >= 32: KO",
         "DATA_MASTER_KEY valid Fernet: KO",
     ]
 
@@ -97,7 +94,6 @@ def test_snippet_says_unknown_when_the_settings_cannot_be_loaded(tmp_path: Path)
         "N: error (ModuleNotFoundError)",
         "OK: -",
         "KO: -",
-        "JWT_SECRET length >= 32: unknown",
         "DATA_MASTER_KEY valid Fernet: unknown",
     ]
 
@@ -125,13 +121,12 @@ def test_snippet_counts_unwrappable_keys(db_engine, tmp_path: Path, oneliner: bo
         env = {
             "DATABASE_URL": os.environ["DATABASE_URL"],
             "DATA_MASTER_KEY": master.decode(),
-            "JWT_SECRET": base64.urlsafe_b64encode(os.urandom(32)).decode(),
         }
         lines = _run_snippet(env, tmp_path, oneliner=oneliner)
         n = int(lines[0].split(": ")[1])
         assert n >= 3  # the session DB may hold other tests' users; ours: 2 OK, 1 KO
         assert int(lines[1].split(": ")[1]) >= 2 and int(lines[2].split(": ")[1]) >= 1
-        assert lines[3:] == ["JWT_SECRET length >= 32: OK", "DATA_MASTER_KEY valid Fernet: OK"]
+        assert lines[3:] == ["DATA_MASTER_KEY valid Fernet: OK"]
         out = "\n".join(lines)
         assert not any(e in out for e in emails) and master.decode() not in out
     finally:

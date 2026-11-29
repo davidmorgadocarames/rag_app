@@ -230,7 +230,11 @@ class UserSession(Base):
     only its SHA-256 hash is the primary key here (``rag_app.security.hash_token``), so a
     stolen row of this table never yields a working session. ``idle_expires_at`` is pushed
     forward on every throttled touch; ``absolute_expires_at`` is fixed at creation (P12-D3).
-    ``mfa_verified_at`` arrives empty in 12a, set by the 12b step-up flow."""
+    ``mfa_verified_at`` arrives empty in 12a, set by the 12b step-up flow. ``device_hint``
+    (0010, T15.2.1) is a short, coarse browser/OS label derived from ``User-Agent`` at
+    creation time — never the raw header, never an IP (``rag_app.sessions.device_hint_
+    from_user_agent``) — shown on ``/account/sessions`` so an owner can recognise which
+    device is which; ``NULL`` for a session created before this column existed."""
 
     __tablename__ = "sessions"
 
@@ -245,6 +249,7 @@ class UserSession(Base):
     mfa_verified_at: Mapped[dt.datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    device_hint: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class UserMfa(Base):

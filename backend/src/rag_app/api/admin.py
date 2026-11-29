@@ -203,6 +203,28 @@ def admin_ping() -> MessageResponse:
     return MessageResponse(detail="pong")
 
 
+@router.get(
+    "/account/is-admin",
+    tags=["identity"],
+    dependencies=[
+        Depends(require_permission("admin:read", route=("GET", "/account/is-admin"))),
+        Depends(rate_limit_account("account_is_admin")),
+    ],
+)
+def account_is_admin() -> MessageResponse:
+    """T15.2.10 (DEBT-055e): a role-only probe -- ``admin:read``, deliberately NO MFA
+    step-up requirement (unlike ``/admin/ping``) -- the frontend's ``/chat`` page calls this
+    to decide whether to render the "Admin" button AT ALL, before any step-up has happened;
+    gating it on step-up too would hide the very button that leads to step-up. Same
+    discipline ``UserOut.mfa_enabled``'s docstring (T13.7.4) already established: the role
+    string itself is never returned by any response body, only this route's own pass
+    (admin, 200) / fail (anyone else, a plain 403 raised by ``require_permission`` before
+    this body ever runs) -- the same "reuse an admin-permissioned route's pass/fail"
+    pattern ``/account/security`` already uses for its post-step-up "Admin panel" link
+    (``adminPing``), just without the MFA half of that gate."""
+    return MessageResponse(detail="admin")
+
+
 # --- T13.0.2/T13.1.2: feature registry (list + detail in one response) --------------------
 
 
@@ -963,7 +985,10 @@ def admin_erase_user(
     ],
 )
 def mfa_enroll(
-    user: CurrentUserDep, session: SessionDep, request: MfaEnrollRequest | None = None
+    user: CurrentUserDep,
+    http: Request,
+    session: SessionDep,
+    request: MfaEnrollRequest | None = None,
 ) -> MfaEnrollResponse:
     """(Re-)start enrolment: a fresh, PENDING secret -- MFA is OFF (or off again, if it was
     already on) until ``/account/mfa/confirm`` proves the user can generate a valid code.
@@ -995,6 +1020,14 @@ def mfa_enroll(
             metrics.MFA_REENROLL_TOTAL.labels(result="failure").inc()
             raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid code")
         metrics.MFA_REENROLL_TOTAL.labels(result="success").inc()
+        # T15.2.3 (DEBT-055 bundle, "revoke on trust change"): proven re-enrolment is as
+        # strong a signal as a password reset -- end every OTHER session now, same as
+        # `reset_password`'s `revoke_all`. The CURRENT session is kept (`revoke_all_except`,
+        # not `revoke_all`): this same request still needs it alive to reach
+        # `/account/mfa/confirm` next.
+        cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
+        if cookie_raw:
+            session_service.revoke_all_except(session, user.id, cookie_raw)
 
     secret = mfa_service.generate_totp_secret()
     if record is None:

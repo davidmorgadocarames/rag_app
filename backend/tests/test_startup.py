@@ -24,7 +24,9 @@ from rag_app.config import (
 from rag_app.keycheck import fingerprint
 
 BACKEND = Path(__file__).resolve().parents[1]
-SECRET_ENV = ("JWT_SECRET", "DATA_MASTER_KEY", "DATABASE_URL", "ENV")
+# T15.2.5: JWT_SECRET removed -- it is no longer read, validated or cleared by anything
+# here (Settings has no such field any more).
+SECRET_ENV = ("DATA_MASTER_KEY", "DATABASE_URL", "ENV")
 GOOD_URL = "postgresql+psycopg://user:pw-not-echoed@127.0.0.1:15432/startup_unit"
 
 
@@ -37,7 +39,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def _settings(**overrides: str) -> Settings:
     values = {
         "database_url": GOOD_URL,
-        "jwt_secret": "j" * 32,
         "csrf_secret": "c" * 32,
         "lockout_hmac_secret": "l" * 32,
         "client_ip_hmac_keys": "k" * 32,
@@ -51,11 +52,18 @@ def test_valid_settings_pass() -> None:
     validate_api_settings(_settings())
 
 
+def test_jwt_secret_is_not_a_setting_at_all() -> None:
+    """T15.2.5: passing it is silently ignored (``extra="ignore"``, same as any other
+    unknown kwarg) -- there is no field, and nothing in ``validate_api_settings`` looks for
+    one any more."""
+    settings = _settings(jwt_secret="whatever")  # type: ignore[call-arg]
+    assert not hasattr(settings, "jwt_secret")
+    validate_api_settings(settings)  # still valid: the extra kwarg changed nothing
+
+
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
-        ({"jwt_secret": "short-secret-value"}, "JWT_SECRET must be at least 32 characters"),
-        ({"jwt_secret": ""}, "JWT_SECRET must be at least 32 characters"),
         ({"csrf_secret": "short-secret-value"}, "CSRF_SECRET must be at least 32 characters"),
         ({"csrf_secret": ""}, "CSRF_SECRET must be at least 32 characters"),
         (
@@ -86,8 +94,8 @@ def test_each_invalid_setting_is_named_without_its_value(
 
 def test_every_problem_is_reported_at_once() -> None:
     with pytest.raises(SettingsValidationError) as info:
-        validate_api_settings(_settings(jwt_secret="x", data_master_key="y"))
-    assert "JWT_SECRET" in str(info.value) and "DATA_MASTER_KEY" in str(info.value)
+        validate_api_settings(_settings(csrf_secret="x", data_master_key="y"))
+    assert "CSRF_SECRET" in str(info.value) and "DATA_MASTER_KEY" in str(info.value)
 
 
 def test_client_ip_hmac_keys_required_only_with_env_prod() -> None:
@@ -99,9 +107,7 @@ def test_client_ip_hmac_keys_required_only_with_env_prod() -> None:
 
 
 def test_prod_refuses_the_development_database_default() -> None:
-    settings = Settings(
-        _env_file=None, jwt_secret="j" * 32, data_master_key=Fernet.generate_key().decode()
-    )
+    settings = Settings(_env_file=None, data_master_key=Fernet.generate_key().decode())
     assert settings.env == "prod" and settings.database_url == DEV_DATABASE_URL
     with pytest.raises(SettingsValidationError, match="DATABASE_URL is not set"):
         validate_api_settings(settings)
@@ -133,7 +139,6 @@ def test_dev_accepts_the_development_database_default(monkeypatch: pytest.Monkey
     monkeypatch.setenv("ENV", "dev")
     settings = Settings(
         _env_file=None,
-        jwt_secret="j" * 32,
         csrf_secret="c" * 32,
         lockout_hmac_secret="l" * 32,
         data_master_key=Fernet.generate_key().decode(),
@@ -143,7 +148,6 @@ def test_dev_accepts_the_development_database_default(monkeypatch: pytest.Monkey
 
 def test_database_url_from_the_environment_counts_as_set(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATABASE_URL", GOOD_URL)
-    monkeypatch.setenv("JWT_SECRET", "j" * 32)
     monkeypatch.setenv("CSRF_SECRET", "c" * 32)
     monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "l" * 32)
     monkeypatch.setenv("CLIENT_IP_HMAC_KEYS", "k" * 32)
@@ -154,14 +158,14 @@ def test_database_url_from_the_environment_counts_as_set(monkeypatch: pytest.Mon
 def test_settings_construction_never_fails_on_missing_secrets() -> None:
     """Validation lives in the lifespan only: importing/constructing settings is harmless."""
     settings = Settings(_env_file=None)
-    assert settings.jwt_secret == "" and settings.data_master_key == ""
+    assert settings.data_master_key == ""
 
 
 def test_the_api_lifespan_refuses_invalid_settings_before_touching_the_db(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[object] = []
-    monkeypatch.setattr("rag_app.api.app.get_settings", lambda: _settings(jwt_secret="short"))
+    monkeypatch.setattr("rag_app.api.app.get_settings", lambda: _settings(csrf_secret="short"))
     monkeypatch.setattr(
         "rag_app.api.app.check_master_key_fingerprint", lambda *a: calls.append(a) or "match"
     )
@@ -267,9 +271,10 @@ def test_job_settings_have_no_api_secrets() -> None:
     assert isinstance(get_job_settings(), JobSettings)
 
 
-def test_a_job_starts_without_jwt_secret_or_master_key(tmp_path: Path) -> None:
-    """A Job process (no JWT_SECRET/DATA_MASTER_KEY in its environment, no .env) imports the
-    Job modules and builds its engine; the migrations env reads JobSettings only."""
+def test_a_job_starts_without_a_master_key(tmp_path: Path) -> None:
+    """A Job process (no DATA_MASTER_KEY in its environment, no .env) imports the Job
+    modules and builds its engine; the migrations env reads JobSettings only. JWT_SECRET is
+    no longer part of this story at all (T15.2.5) -- the Job never carried it even before."""
     env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
     env["PYTHONPATH"] = str(BACKEND / "src")
     env["DATABASE_URL"] = GOOD_URL
