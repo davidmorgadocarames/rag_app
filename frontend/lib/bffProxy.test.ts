@@ -202,6 +202,49 @@ test("no X-SecRAG-Client-IP is sent when signing is disabled (no keys configured
   assert.equal(sentHeaders?.has("x-secrag-client-ip"), false);
 });
 
+test("User-Agent is forwarded upstream (15-B-fix4: device_hint_from_user_agent needs it)", async () => {
+  let sentHeaders: Headers | undefined;
+  const fetchImpl = (async (_url, init) => {
+    sentHeaders = new Headers(init?.headers as HeadersInit);
+    return new Response(JSON.stringify({ detail: "ok" }), { status: 200 });
+  }) as typeof fetch;
+
+  await proxyToBackend(
+    baseRequest({
+      method: "POST",
+      path: "/auth/login",
+      headers: new Headers({ "user-agent": "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0" }),
+    }),
+    baseConfig({ fetchImpl }),
+  );
+
+  assert.equal(sentHeaders?.get("user-agent"), "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0");
+});
+
+test("a client-supplied X-SecRAG-Client-IP is never forwarded (negative control: only the allow-listed headers above, plus the BFF's own signed value, ever reach the upstream call)", async () => {
+  let sentHeaders: Headers | undefined;
+  const fetchImpl = (async (_url, init) => {
+    sentHeaders = new Headers(init?.headers as HeadersInit);
+    return new Response(JSON.stringify({ detail: "ok" }), { status: 200 });
+  }) as typeof fetch;
+
+  await proxyToBackend(
+    baseRequest({
+      method: "GET",
+      path: "/conversations",
+      headers: new Headers({
+        "user-agent": "Mozilla/5.0",
+        "x-secrag-client-ip": "9.9.9.9|0|forged-by-the-client",
+      }),
+    }),
+    // No clientIpKeys configured, same as production's default-off path -- proves the BFF
+    // never simply passes a client-supplied value through under its own name.
+    baseConfig({ fetchImpl }),
+  );
+
+  assert.equal(sentHeaders?.has("x-secrag-client-ip"), false);
+});
+
 test("DEC-006: the BFF's own timeout never fires before the configured duration", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
 

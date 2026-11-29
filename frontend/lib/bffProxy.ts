@@ -34,7 +34,19 @@ export interface ProxyConfig {
 
 const STRIP_ACCESS_TOKEN_PATHS = new Set(["/auth/register", "/auth/login"]);
 // Only these are ever forwarded upstream -- never a client-supplied Host/Connection/etc.
-const FORWARDED_REQUEST_HEADERS = ["cookie", "x-csrf-token", "origin", "content-type", "accept"];
+// `user-agent` (15-B-fix4, DA-15-B-verify-1) feeds `device_hint_from_user_agent`
+// (rag_app.sessions), which only ever derives a short, fixed-vocabulary label
+// ("<Browser> on <OS>" / "Unknown device") -- it never stores or echoes the raw header, so
+// no extra length cap is added here: a pathologically long User-Agent costs one bounded
+// regex scan server-side and is discarded, never persisted or logged verbatim.
+const FORWARDED_REQUEST_HEADERS = [
+  "cookie",
+  "x-csrf-token",
+  "origin",
+  "content-type",
+  "accept",
+  "user-agent",
+];
 const CLIENT_IP_HEADER = "x-secrag-client-ip";
 
 function jsonResponse(status: number, detail: string): Response {

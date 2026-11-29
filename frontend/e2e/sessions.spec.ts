@@ -65,6 +65,22 @@ test.describe("T15.2.10: the /chat Admin button", () => {
   });
 });
 
+test.describe("BFF regression (15-B-fix4, DA-15-B-verify-1): user-agent reaches device_hint_from_user_agent", () => {
+  test("the sessions page shows a real device hint, not 'Unknown device', for a real browser", async ({
+    page,
+  }) => {
+    // Playwright's own browser sends a real User-Agent header -- before the BFF fix this
+    // always rendered "Unknown device" because the header never reached the backend at all
+    // (frontend/lib/bffProxy.ts's FORWARDED_REQUEST_HEADERS omitted "user-agent").
+    await loginAndReachChat(page, SESSIONS_EMAIL as string, SESSIONS_PASSWORD as string);
+    await page.goto("/account/sessions");
+
+    const row = page.getByTestId("session-row").first();
+    await expect(row).toBeVisible();
+    await expect(row).not.toContainText("Unknown device");
+  });
+});
+
 test.describe("T15.2.9: 15-minute idle timeout", () => {
   test("shows the modal on the SAME page after 15 idle minutes, no silent redirect", async ({
     page,
