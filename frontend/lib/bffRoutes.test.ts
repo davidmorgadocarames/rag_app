@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import * as api from "./api.ts";
 import { isAllowedUpstreamPath } from "./bffRoutes.ts";
 
 test("the allow-listed backend routes pass", () => {
@@ -82,4 +83,140 @@ test("the bare /chat route (legacy, non-stream) is not on the BFF allow-list", (
 
 test("an unknown path is a 404 by construction, not a special case", () => {
   assert.equal(isAllowedUpstreamPath("GET", "/anything/else"), false);
+});
+
+// --- DEBT-073: a GENERATED guard tying lib/api.ts to this allow-list ----------------------
+//
+// The gap DEBT-073 recorded (twice: the lab per-probe route, then 15-B's own three new
+// routes) was never a missing fact anyone could have hand-typed correctly -- it was a new
+// api.ts call that nobody remembered to ALSO add here. A hand-maintained list of "every path
+// api.ts calls" (like the test above) can drift the same way again. This block instead
+// EXECUTES every network-reaching export of api.ts with a mocked `fetch` and reads back the
+// real (method, upstream path) each one used, so the comparison is against the actual code,
+// not a second hand-typed copy of it.
+
+interface CapturedCall {
+  method: string;
+  path: string; // upstream path, no "/api" prefix
+}
+
+function stripApiPrefix(url: string): string {
+  assert.ok(url.startsWith("/api"), `expected a relative /api/... BFF path, got "${url}"`);
+  return url.slice(4) || "/";
+}
+
+/** Runs `invoke`, capturing the single upstream (method, path) its mocked `fetch` used. */
+async function captureRoute(invoke: () => Promise<unknown>): Promise<CapturedCall> {
+  const calls: CapturedCall[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({
+      method: (init?.method ?? "GET").toUpperCase(),
+      path: stripApiPrefix(String(url)),
+    });
+    // A generic always-OK response: this guard only cares which (method, path) was used,
+    // never the parsed result -- whatever happens to the Promise afterwards is swallowed
+    // below.
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await invoke();
+  } catch {
+    // Downstream parsing/typing of the generic stub response is irrelevant here -- the
+    // fetch call itself (captured above) already happened before any of that could matter.
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(calls.length, 1, "expected exactly one fetch call for this invocation");
+  return calls[0];
+}
+
+// Every api.ts export that reaches the BFF, paired with one representative, valid-shaped
+// invocation. Deliberately explicit, not auto-derived from the function signature: the test
+// right below this table fails CLOSED (not silently skips) the moment api.ts exports a new
+// callable that isn't listed in EITHER this table or NON_ROUTE_EXPORTS, so an export added
+// here without ever being wired into one of the two is impossible to miss.
+const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
+  register: () => api.register("new@example.test", "a-password"),
+  login: () => api.login("new@example.test", "a-password"),
+  logout: () => api.logout(),
+  me: () => api.me(),
+  resendVerification: () => api.resendVerification("new@example.test"),
+  verifyEmail: () => api.verifyEmail("a-token"),
+  confirmPasswordReset: () => api.confirmPasswordReset("a-token", "a-new-password"),
+  forgotPassword: () => api.forgotPassword("new@example.test"),
+  deleteAccount: () => api.deleteAccount(),
+  listSessions: () => api.listSessions(),
+  logoutEverywhere: () => api.logoutEverywhere(),
+  isAdmin: () => api.isAdmin(),
+  mfaEnroll: () => api.mfaEnroll(),
+  mfaConfirm: () => api.mfaConfirm("123456"),
+  mfaStepUp: () => api.mfaStepUp("123456"),
+  adminPing: () => api.adminPing(),
+  adminFeatures: () => api.adminFeatures(),
+  adminMetrics: () => api.adminMetrics(),
+  adminLatency: () => api.adminLatency(),
+  adminEval: () => api.adminEval(),
+  adminErasure: () => api.adminErasure(),
+  adminErasurePurgeNow: () => api.adminErasurePurgeNow("req-1"),
+  adminErasureRetry: () => api.adminErasureRetry("req-1"),
+  adminEraseUser: () => api.adminEraseUser("new@example.test", "ERASE"),
+  adminLabRun: () => api.adminLabRun(),
+  adminLabRunProbe: () => api.adminLabRunProbe("sql-injection"),
+  adminLabRuns: () => api.adminLabRuns(),
+  listConversations: () => api.listConversations(),
+  getConversation: () => api.getConversation("conv-1"),
+  renameConversation: () => api.renameConversation("conv-1", "new title"),
+  deleteConversation: () => api.deleteConversation("conv-1"),
+  streamChat: () => api.streamChat({ question: "hi" }, {}),
+};
+
+// api.ts exports that exist but never reach the BFF: a pure helper, the error class, and a
+// plain string constant (the last would already be filtered out below by its runtime type,
+// listed anyway for completeness).
+const NON_ROUTE_EXPORTS = new Set(["readCookie", "ApiError", "CSRF_COOKIE_NAME"]);
+
+test("DEBT-073 guard, part 1: every callable api.ts export is accounted for (fail-closed)", () => {
+  const callable = Object.keys(api).filter(
+    (k) => typeof (api as unknown as Record<string, unknown>)[k] === "function",
+  );
+  for (const name of callable) {
+    assert.ok(
+      name in ROUTE_CALLS || NON_ROUTE_EXPORTS.has(name),
+      `lib/api.ts exports a callable "${name}" this guard does not know about -- add it to ` +
+        `ROUTE_CALLS (it calls the BFF) or NON_ROUTE_EXPORTS (it never does) in bffRoutes.test.ts`,
+    );
+  }
+  // Non-vacuous: this suite must know about a real, non-trivial number of actual routes --
+  // never pass by accident because ROUTE_CALLS silently became empty.
+  assert.ok(Object.keys(ROUTE_CALLS).length >= 25, "ROUTE_CALLS looks suspiciously small");
+});
+
+test("DEBT-073 guard, part 2: every route lib/api.ts actually calls is on the BFF allow-list", async () => {
+  const seen: string[] = [];
+  for (const [name, invoke] of Object.entries(ROUTE_CALLS)) {
+    const call = await captureRoute(invoke);
+    seen.push(`${call.method} ${call.path}`);
+    assert.ok(
+      isAllowedUpstreamPath(call.method, call.path),
+      `api.ts's ${name}() calls ${call.method} ${call.path}, which is NOT on bffRoutes.ts's allow-list`,
+    );
+  }
+  // Non-vacuous + regression guard: the extracted list must be non-empty and include the
+  // exact routes DEBT-073 was opened about, so a refactor that silently stopped calling any
+  // of them (or a revert of this fix) cannot pass by accident.
+  assert.ok(seen.length >= 25, "the extracted route list looks suspiciously small");
+  assert.ok(seen.includes("GET /account/sessions"));
+  assert.ok(seen.includes("POST /account/sessions/logout-everywhere"));
+  assert.ok(seen.includes("GET /account/is-admin"));
+  assert.ok(seen.includes("POST /admin/lab/run/sql-injection"));
+});
+
+test("DEBT-073 guard, negative control: an unlisted path is refused (proves the guard above is not vacuous)", () => {
+  // If isAllowedUpstreamPath always returned true, part 2 above would pass for the wrong
+  // reason. This proves it genuinely discriminates.
+  assert.equal(isAllowedUpstreamPath("GET", "/account/definitely-not-a-real-route"), false);
+  // The dead code this same fix deleted (adminAlerts -> GET /admin/alerts) must never have
+  // been, and still is not, allow-listed.
+  assert.equal(isAllowedUpstreamPath("GET", "/admin/alerts"), false);
 });
