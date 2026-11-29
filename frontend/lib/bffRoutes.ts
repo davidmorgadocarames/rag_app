@@ -62,6 +62,9 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   // only when LAB_ENABLED is on; this allow-list entry just decides what COULD reach the
   // backend -- the backend itself is a 404 when the lab is off, same as everything else.
   { method: "POST", pattern: /^\/admin\/lab\/run$/ },
+  // DEBT-073: the per-probe "Run probe" button (adminLabRunProbe) calls this -- missing
+  // before, 404 in local (the lab is off in Azure, LAB_ENABLED, so this never surfaced there).
+  { method: "POST", pattern: /^\/admin\/lab\/run\/[^/]+$/ },
   { method: "GET", pattern: /^\/admin\/lab\/runs$/ },
 ];
 

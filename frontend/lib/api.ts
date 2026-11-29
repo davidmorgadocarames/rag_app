@@ -435,10 +435,6 @@ export interface AdminAlertOut {
   feature_ids?: string[];
 }
 
-export interface AdminAlertsResponse {
-  alerts: AdminAlertOut[];
-}
-
 export interface ErasureActionResponse {
   detail: string;
   request_id: string;
@@ -467,10 +463,6 @@ export function adminEval(wake: WakeHooks = {}): Promise<AdminEvalResponse> {
 
 export function adminErasure(wake: WakeHooks = {}): Promise<AdminErasureResponse> {
   return request("/admin/erasure", {}, wake);
-}
-
-export function adminAlerts(): Promise<AdminAlertsResponse> {
-  return request("/admin/alerts");
 }
 
 export function adminErasurePurgeNow(requestId: string): Promise<ErasureActionResponse> {

@@ -42,6 +42,8 @@ test("the allow-listed backend routes pass", () => {
   assert.equal(isAllowedUpstreamPath("POST", "/admin/users/erase"), true);
   // T13.3.5 (13-D, local only): the defence lab's routes.
   assert.equal(isAllowedUpstreamPath("POST", "/admin/lab/run"), true);
+  // DEBT-073: the per-probe "Run probe" button (adminLabRunProbe).
+  assert.equal(isAllowedUpstreamPath("POST", "/admin/lab/run/sql-injection"), true);
   assert.equal(isAllowedUpstreamPath("GET", "/admin/lab/runs"), true);
 });
 
