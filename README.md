@@ -19,7 +19,8 @@ dialogue-level golden set (v2) as the regression gate, and Azure OpenAI `gpt-4.1
 the generation model — on top of the full security baseline (sessions, CSRF, admin RBAC +
 MFA, rate limiting) and the admin dashboard from earlier phases. **In progress:** advanced
 security hardening (object/function-level authorization, session-lifecycle management,
-a security audit log, LLM-specific defences, supply-chain checks). See the
+a security audit log, LLM-specific defences, supply-chain checks) and Kubernetes (a local
+cluster with manifests, autoscaling and cluster security). See the
 [Roadmap](#roadmap) below for the full phase list.
 
 ## Roadmap
