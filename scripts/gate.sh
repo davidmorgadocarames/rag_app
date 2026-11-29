@@ -660,7 +660,6 @@ ensure_e2e_env() {
     {
       echo "# Local secrets shared by the e2e/security-headers/zap-baseline native backends."
       echo "# Git-ignored; regenerated only when missing (see the comment above in gate.sh)."
-      echo "E2E_JWT_SECRET=$(openssl rand -hex 24)"
       echo "E2E_CSRF_SECRET=$(openssl rand -hex 24)"
       echo "E2E_LOCKOUT_SECRET=$(openssl rand -hex 24)"
       echo "E2E_CLIENT_IP_KEY=$(openssl rand -hex 16)"
@@ -721,7 +720,7 @@ e2e_start_backend() {
   # sends and its link actually points at a page this run serves, so the dedicated Mailpit
   # e2e test (auth.spec.ts) can fetch and follow it.
   (cd "$REPO_ROOT/backend" && exec env \
-      DATABASE_URL="$DATABASE_URL" ENV=dev JWT_SECRET="$E2E_JWT_SECRET" CSRF_SECRET="$E2E_CSRF_SECRET" \
+      DATABASE_URL="$DATABASE_URL" ENV=dev CSRF_SECRET="$E2E_CSRF_SECRET" \
       LOCKOUT_HMAC_SECRET="$E2E_LOCKOUT_SECRET" \
       DATA_MASTER_KEY="$E2E_MASTER_KEY" CLIENT_IP_HMAC_KEYS="$E2E_CLIENT_IP_KEY" \
       FRONTEND_ORIGIN="http://localhost:$E2E_FRONTEND_PORT" OLLAMA_HOST="$OLLAMA_HOST" \

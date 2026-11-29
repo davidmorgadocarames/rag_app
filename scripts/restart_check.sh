@@ -30,7 +30,7 @@
 # project's OWN Mailpit HTTP API on 127.0.0.1:$RESTART_CHECK_MAILPIT_API_PORT (default 18025),
 # so it can run while the development stack is up. Refuses the development projects (rag_ia,
 # rag_app), any resolved development volume, an existing throwaway volume and a busy API/
-# Mailpit port. Fresh random JWT_SECRET / CSRF_SECRET / DATA_MASTER_KEY per run unless set.
+# Mailpit port. Fresh random CSRF_SECRET / DATA_MASTER_KEY per run unless set.
 # Removes both projects (containers, network, locally built images) and the throwaway volume
 # at the end unless --keep.
 set -euo pipefail
@@ -92,15 +92,14 @@ new_master_key() { python3 -c 'import base64,os; print(base64.urlsafe_b64encode(
 
 RESTART_CHECK_VOLUME="${project}-pgdata-$(rand 4)"
 export RESTART_CHECK_VOLUME
-export JWT_SECRET="${JWT_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
-# CSRF_SECRET (T12.1.4): required by docker-compose.yml like JWT_SECRET/DATA_MASTER_KEY --
+# CSRF_SECRET (T12.1.4): required by docker-compose.yml like DATA_MASTER_KEY --
 # a fresh random one per run unless set, so `docker compose config` never refuses here.
 export CSRF_SECRET="${CSRF_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
 # CLIENT_IP_HMAC_KEYS (T12.1.6, DEBT-033/DA-12aC-1): required with ENV=prod (this script's
 # default below) since 12a-C's validate_api_settings change -- same throwaway-value pattern
-# as CSRF_SECRET/JWT_SECRET, else the backend refuses to start and every `up` step here fails.
+# as CSRF_SECRET, else the backend refuses to start and every `up` step here fails.
 export CLIENT_IP_HMAC_KEYS="${CLIENT_IP_HMAC_KEYS:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')}"
-# LOCKOUT_HMAC_SECRET (T12.4.2): required like CSRF_SECRET/JWT_SECRET, else the backend
+# LOCKOUT_HMAC_SECRET (T12.4.2): required like CSRF_SECRET, else the backend
 # refuses to start and every `up` step here fails.
 export LOCKOUT_HMAC_SECRET="${LOCKOUT_HMAC_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
 export DATA_MASTER_KEY="${DATA_MASTER_KEY:-$(new_master_key)}"

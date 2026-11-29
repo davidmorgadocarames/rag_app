@@ -19,7 +19,7 @@
 # Every published port is bound to 127.0.0.1 only. Compose reads its variables from the shell
 # or from an OPTIONAL repository-root .env (git-ignored; not created by the setup steps, and
 # not the same file as backend/.env, which compose does not read; keys: .env.example).
-# JWT_SECRET and DATA_MASTER_KEY must be set. ENV defaults to prod (fail-closed): with no
+# DATA_MASTER_KEY must be set. ENV defaults to prod (fail-closed): with no
 # ENV in the shell or a root .env, dev-only features stay off — export ENV=dev (or add it
 # to a root .env) for local development.
 services:
@@ -152,9 +152,8 @@ services:
       DATABASE_URL: postgresql+psycopg://rag:rag@db:5432/rag
       # Native Ollama through host.docker.internal (see the header); override with CONTAINER_OLLAMA_HOST.
       OLLAMA_HOST: ${CONTAINER_OLLAMA_HOST:-http://host.docker.internal:11434}
-      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
       CSRF_SECRET: ${CSRF_SECRET:?set CSRF_SECRET}
-      # Login lockout (T12.4.2): required like JWT_SECRET/CSRF_SECRET (always, not only with
+      # Login lockout (T12.4.2): required like CSRF_SECRET (always, not only with
       # ENV=prod) -- a throwaway dev value is fine, never a real secret.
       LOCKOUT_HMAC_SECRET: ${LOCKOUT_HMAC_SECRET:?set LOCKOUT_HMAC_SECRET}
       # Signed client IP (T12.1.6): empty is fine locally (the feature degrades to the

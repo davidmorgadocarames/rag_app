@@ -243,10 +243,9 @@ $env:PYTHONPATH = "src"
 Copy-Item ..\.env.example .env
 ```
 
-Fill in three required secrets in `backend/.env` (it is git-ignored and must never be committed):
+Fill in two required secrets in `backend/.env` (it is git-ignored and must never be committed):
 
 ```bash
-python -c "import secrets; print('JWT_SECRET=' + secrets.token_urlsafe(64))"
 python -c "import secrets; print('CSRF_SECRET=' + secrets.token_urlsafe(64))"   # T12.1.4
 python -c "from cryptography.fernet import Fernet; print('DATA_MASTER_KEY=' + Fernet.generate_key().decode())"
 chmod 600 .env                                 # secrets: owner-only (scripts/prereqs/check.sh checks it)
@@ -255,7 +254,7 @@ chmod 600 .env                                 # secrets: owner-only (scripts/pr
 Keep **one** `DATA_MASTER_KEY` per database, and keep a copy in your password manager: every
 user's data key is wrapped with it. Native runs read `backend/.env`; compose reads the shell or
 a root `.env` — use the same key in both. The API checks this at start-up: it validates
-`DATABASE_URL`, `JWT_SECRET` (≥ 32 characters), `CSRF_SECRET` (same length rule) and
+`DATABASE_URL`, `CSRF_SECRET` (≥ 32 characters) and
 `DATA_MASTER_KEY` (a Fernet key), and it refuses to start when the key is not the one the
 database was initialised with (a stored key fingerprint) — see
 [Recovering from a changed master key](#recovering-from-a-changed-master-key).
@@ -396,7 +395,7 @@ The containers use a **native** Ollama (GPU, `ollama serve` in WSL2) by default:
 OLLAMA_NUM_PARALLEL=1 ollama serve &             # listens on 127.0.0.1:11434 only
 ollama pull bge-m3 && ollama pull qwen2.5:7b-instruct-q4_K_M
 scripts/dev/create_dev_volume.sh                 # once
-JWT_SECRET=... DATA_MASTER_KEY=... docker compose up -d --build   # db → roles → migrate → backend :8000, frontend :3000
+DATA_MASTER_KEY=... docker compose up -d --build   # db → roles → migrate → backend :8000, frontend :3000
 ```
 
 The backend container reaches it as `host.docker.internal:11434`: Docker Desktop forwards
@@ -566,8 +565,8 @@ count, because an old key still opens the accounts wrapped under it), re-checks 
 key and every candidate on that account, and uses the app's own erasure path (tombstone).
 When no recovery is attempted (no candidate file), `check` and `erase` take `--no-candidates`
 and there is nothing to shred. It needs migration 0005 and never runs against Azure — there
-the owner deletes the account in the app. Locally, compose needs `JWT_SECRET=unused
-DATA_MASTER_KEY=unused` **inline** (interpolation only) to start `db`, `db-roles` and
+the owner deletes the account in the app. Locally, compose needs `DATA_MASTER_KEY=unused`
+**inline** (interpolation only) to start `db`, `db-roles` and
 `migrate`; a stale container on the same volume is removed first; the plaintext pre-erase
 `pg_dump` goes to `~/secrag-backups` and is deleted within 14 days; and the first API start
 after the erase is the **native** one (it reads `backend/.env`, with no `DATA_MASTER_KEY` in
