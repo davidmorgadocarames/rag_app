@@ -248,7 +248,21 @@ email rather than IP is deliberate, because an IP axis cannot stop one source fl
 different accounts/addresses from a shared address — the exact shape this alert must also
 catch.
 
-### 15-C-fix3 — the real `--full` failure was `/wake`'s rate-limit blocks, not login_failure/lockout
+### 15-C-fix3 (a) — `/wake`'s rate-limit blocks: a real, disclosed noise source, but NOT the cause of the observed failure (correction below)
+
+**Self-correction (same block, after the fix below was verified): this section's own
+original title claimed `/wake` was "the real `--full` failure" — re-running the full-order
+repro WITH this fix applied still FAILED, with the identical `audit_anomaly`/count 12
+message, proving that claim wrong.** A temporary debug probe (added and reverted during
+this investigation, never committed) printed the actual top group at the exact moment
+`admin-dashboard.spec.ts`'s assertion ran: `('csp_report', 'script-src-elem:https://
+evil.example.com', 12)` — not any `rate_limit_block` group at all, `/wake` included. The
+REAL cause is documented in the next section, 15-C-fix3 (b). The fix below is kept
+regardless: `/wake` genuinely does return 57× 429 in one real `--full` run (confirmed from
+`.gate/e2e/backend.log`), and the reasoning for excluding it from `audit_anomaly`'s
+aggregate — a shared-IP test harness (and, in production, any shared-IP caller population)
+cannot ever give `/wake` a real per-source signal — holds on its own merits as a genuine,
+disclosed improvement; it was just never the proximate cause of the two observed failures.
 
 **The two fixes above (per-group counting, then per-address `target` for login_failure/
 lockout) were real but did not fix the actual `gate --full` failure.** Reproduced with
@@ -302,12 +316,79 @@ exclusion is scoped to `wake` alone).
 so a future regression of this kind names its own alert code and count directly from the
 gate log — this is what surfaced `audit_anomaly`/12 for the run above, instead of a guess.
 
-**Full-order repro, fixed:** `scripts/gate.sh --only environment,secrets,git-modes,
-pinned-deps,venv,ruff-lint,ruff-format,mypy,pytest,gitleaks,shellcheck,schema-check,
-adr-links,private-names,threat-catalogue,registry,frontend,dependency-audit,db-tests,
-security-suite,defence-suite,migrations-roundtrip,backup-drill,erasure-scale,restart-check,
-eval,latency,e2e` — the exact ordering that failed above — re-run after this fix: see the
-15-C-fix3 block report for the PASS log.
+**This fix alone did NOT make the full-order repro pass** — see 15-C-fix3 (b) immediately
+below for what actually did, and why re-running the same ordering after only this commit
+still failed with the identical count.
+
+### 15-C-fix3 (b) — the REAL cause: a "No DB needed" backend test silently writing into the shared gate database
+
+**Found by adding a temporary debug probe** (reverted, never committed — see (a) above) to
+`_banner_alerts`: right before appending the `audit_anomaly` alert, it logged the full
+`GROUP BY event_type, COALESCE(...)` breakdown. Re-running the exact failing order
+(`gate-20261130T070147Z`-shaped run) showed the backend's log contained, at the moment the
+alert fired, EXACTLY ONE group in the whole 15-minute window: `('csp_report',
+'script-src-elem:https://evil.example.com', 12)`. No `login_failure`/`lockout` row, no
+`wake` row (those only accumulate LATER in the `e2e` run — the admin-dashboard test that
+checks "nothing to alert on" happens to be one of the FIRST to finish, well before most of
+`e2e`'s own 36 tests have even started) — this single, fixed, literal CSP report target was
+already sitting in `audit_events` from BEFORE `e2e` ever started.
+
+**Root cause:** `backend/tests/test_csp_report.py`'s own module docstring has promised "No
+DB needed" since T12.2.2 (plain `pytest` step, no `@pytest.mark.db`). T15.3.2 (this block)
+added a `BackgroundTask` to the `/csp-report` route (`_record_csp_report_events`) that opens
+its OWN engine from `DATABASE_URL` at call time to write the `csp_report` audit event —
+`test_accepts_legacy_content_type` posts a real report with `blocked-uri:
+https://evil.example.com/x.js` and `violated-directive: script-src-elem` through a real
+`TestClient`, triggering this background write for real. Because the file carries no `db`
+marker, NEITHER of the two existing isolation guards apply to it:
+`backend/tests/conftest.py`'s `_db_tests_use_the_harness_database` autouse fixture
+explicitly `yield; return`s for any test without the `db` marker, and
+`test_db_isolation.py`'s own `DA-B-3` `check_app_url` guard (which would literally REFUSE a
+URL naming `secrag_gate`) is only ever invoked by `@pytest.mark.db` tests. Plain `pytest`
+never sets `DATABASE_URL` itself, but `scripts/gate.sh` exports it GLOBALLY, once, the
+moment the gate stack comes up for ANY earlier `db`/`seed`-mode step in the SAME `--only`
+invocation (`db-tests`, `security-suite`, ... all need it) — and that export stays live for
+every LATER step in the same process tree, `pytest` included. So this one test's background
+write, which has silently FAILED CLOSED (connection refused, logged, swallowed) in every
+"plain `pytest` alone" run since T12.2.2 — exactly what
+`test_a_crlf_injection_in_the_directive_stays_a_single_log_line`'s own pre-existing comment
+already documents as the expected "DB-less" path — SUCCEEDS instead the moment `pytest`
+runs as one step among several in a combined invocation, writing a real row into the
+SHARED `secrag_gate` database that every later `seed`-mode step (`eval`, `latency`, `e2e`,
+...) also reads from.
+
+**Fix:** a new `_no_live_database` autouse fixture in `test_csp_report.py` pins
+`DATABASE_URL` to a deliberately unreachable, well-formed address
+(`postgresql+psycopg://x:x@127.0.0.1:1/x` — the SAME connect-refused convention already
+used elsewhere in this suite) for every test in the file, restoring the module's own
+documented guarantee regardless of what else happens to be live when it runs. Deliberately
+NOT an unset/deleted env var: `Settings`/`JobSettings.database_url`'s own class default is
+the LOCAL DEV Postgres URL — removing the variable entirely would silently fall back to
+that, and if a developer's own dev stack happens to be up on its usual port, this exact bug
+would instead write into their REAL local database, a worse outcome than the one being
+fixed. Two new tests: `test_database_url_is_pinned_unreachable_for_every_test_in_this_file`
+(fails outright without the fixture — confirmed directly by temporarily disabling it and
+re-running with an ambient gate-shaped `DATABASE_URL` set, which produced the write this
+fix prevents) and
+`test_the_audit_write_background_task_cannot_reach_a_live_database` (proves the real,
+end-to-end consequence: the background task's own "csp-report audit write failed" log line
+fires through a real request).
+
+**Residual, disclosed limit:** this fixes the ONE test file found to have this shape (the
+only non-`db`-marked test in the suite that exercises a route with a `BackgroundTask` DB
+write — confirmed by reading every `background_tasks.add_task` call site and checking its
+test file for a `db` marker). Nothing structurally prevents a FUTURE non-`db` test from
+making the same mistake again; `test_db_isolation.py`'s own `DA-B-3` guard could in
+principle be widened to also run for non-`db` tests specifically when
+`scripts/gate.sh`'s own stack happens to be up, but that is a broader test-harness change
+out of this fix block's scope — noted as a fair follow-up, not fixed here.
+
+**Full-order repro, now genuinely fixed:** `scripts/gate.sh --only environment,secrets,
+git-modes,pinned-deps,venv,ruff-lint,ruff-format,mypy,pytest,gitleaks,shellcheck,
+schema-check,adr-links,private-names,threat-catalogue,registry,frontend,dependency-audit,
+db-tests,security-suite,defence-suite,migrations-roundtrip,backup-drill,erasure-scale,
+restart-check,eval,latency,e2e` — the exact ordering that failed twice above — re-run after
+this fix: see the 15-C-fix3 block report for the PASS log.
 
 ### 15-C-fix — the audit panel (T15.3.6 completed)
 
