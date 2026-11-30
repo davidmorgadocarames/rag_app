@@ -165,24 +165,74 @@ purger_database_url`; unset is a NO-OP (logs a warning, touches nothing) rather 
 fallback to the wider credential — fails CLOSED, not open. `backend/tests/test_purger.py`
 proves both directions (no-op when unset; actually runs, through that URL, when set).
 
-## Dashboard (T15.3.6) — banner alert shipped, the events panel is API-only
+## Dashboard (T15.3.6) — banner alert + audit panel (completed, 15-C-fix)
 
-A new `audit_anomaly` alert (`rag_app.api.admin._banner_alerts`) fires when
+A new `audit_anomaly` alert (`rag_app.api.admin._banner_alerts`) fires on a windowed spike of
 `ANOMALY_EVENT_TYPES` (failed logins, lockouts, MFA step-up failures, rate-limit blocks, CSP
-reports) cross a windowed threshold — it rides the EXISTING, already-generic banner
-mechanism (`AdminAlertOut`), so the dashboard renders it with no frontend change at all. A
-new `GET /admin/audit/events` route (opaque fields only, same "no PII" rule `audit.py`
-itself follows) is the data layer for a future audit-events panel.
+reports) — it rides the EXISTING, already-generic banner mechanism (`AdminAlertOut`), so the
+dashboard renders it with no frontend change at all. `GET /admin/audit/events` is the data
+layer; 15-C-fix (below) adds a real React panel (`components/admin/AuditPanel.tsx`) that
+consumes it, and a `User.role` LEFT JOIN (`actor_role` on the wire) so the panel can show who
+each event belongs to without a second lookup round trip.
+
+### 15-C-fix — the anomaly rule was system-wide, not per-source (root cause of a gate failure)
+
+`gate.sh --full`'s `e2e` step (`gate-20261130T035948Z-1274000.log`) failed
+`frontend/e2e/admin-dashboard.spec.ts:57` ("a freshly seeded e2e stack has nothing to alert
+on") for real: `_banner_alerts`' first cut of the anomaly check summed every qualifying event
+SYSTEM-WIDE in the 15-minute window, with no notion of "from where" or "against whom". That
+is correct when a single account/IP is genuinely under attack, but it equally counts N
+UNRELATED, low-level failures from N DIFFERENT people as if they were one incident — exactly
+what 10 parallel Playwright workers, each independently exercising its OWN seeded account's
+negative controls (a wrong password, a rejected re-enrolment, a rate-limit probe) against the
+SAME shared gate database, legitimately produces. A fixed threshold over an UNGROUPED
+aggregate structurally cannot distinguish "one attacker, many attempts" from "many unrelated
+people, one attempt each" — the second is background noise in both this test suite and real
+production traffic, not an anomaly.
+
+**Fix (root cause, not the test):** `_AUDIT_ANOMALY_COUNT_SQL` now groups by `event_type` +
+a best-available identity key (`user_id` when authenticated, else the hashed `ip_hmac`, else
+the CSP report's own `target` — a (directive, origin) pair, so repeated reports about the
+SAME page/directive still group together — else a shared `'unscoped'` bucket for
+`EVENT_LOCKOUT`, which deliberately records neither key by design, `api/auth.py`'s own
+comment) and alerts on the LARGEST single group, never the grand total. A real brute-force/
+credential-stuffing burst (concentrated on one account or from one IP) still crosses the
+threshold on its own group; independently-below-threshold noise from many different sources
+never sums into a false positive. `test_admin_api.py`'s
+`test_admin_alerts_stays_clean_below_the_audit_anomaly_threshold` (below → no alert),
+`test_admin_alerts_audit_anomaly_many_distinct_actors_never_sums_to_a_false_positive` (the
+exact regression this fixes — many actors, each below threshold, never trips it even though
+their system-wide total would) and
+`test_admin_alerts_audit_anomaly_fires_for_one_concentrated_source_amid_noise` (a negative
+control: a real single-source burst still fires, even surrounded by the same kind of
+harmless noise) cover all three directions.
+
+**Self-reported boundary:** `EVENT_LOCKOUT` and `EVENT_CSP_REPORT` have no reliable
+per-source identity (by design — recording one for `EVENT_LOCKOUT` would be a NEW
+enumeration surface, `api/auth.py`'s own comment; `csp_report.py` never captures an IP or
+session at all). Several DIFFERENT real lockouts (different accounts) or several DIFFERENT
+real CSP issues (different directive/origin pairs) still group together under their own
+`'unscoped'`/target bucket and can still sum toward the threshold — a narrower residual
+version of the same class of false positive this fix closes for the other three event types,
+accepted because both signals are already individually rare in practice and `lockout_spike`
+(a SEPARATE, pre-existing per-replica alert) already covers the lockout case from a different
+angle.
+
+### 15-C-fix — the audit panel (T15.3.6 completed)
+
+`components/admin/AuditPanel.tsx`: a new "Audit" nav section, appended AFTER the approved
+mockup's own five sections — the mockup (`status/mockups/admin-dashboard_Main.dc.html`) has
+no audit section at all, so this reuses the EXISTING `ErasurePanel.tsx`/`LatencyPanel.tsx`
+card/table pattern rather than inventing a new one. Columns: event type, time, actor (the
+LEFT-JOINed live role, or "system" for an event with no actor by design, or "unknown" for an
+actor whose account no longer resolves), result, and the emitter's own opaque `target` —
+`ip_hmac` (already a keyed digest, never a raw address) is deliberately not rendered at all,
+on top of never being raw PII in the first place. Fetched lazily (only once the section is
+actually opened), never on the hot poll/SSE path every other section's data rides — a
+deliberate scope choice, not an oversight: this section is viewed occasionally, not a KPI
+the dashboard needs live.
 
 ## Self-reported boundary (15-C)
-
-**The actual React audit-events panel (a table/list view of `GET /admin/audit/events`) was
-NOT built this block** — only its backend data layer and the banner alert (which needed no
-new frontend code) were. Scoped down deliberately given this block's already-wide surface
-(8 subtasks, T15.3.1-8); the endpoint is independently tested
-(`test_admin_api.py::test_admin_audit_events_lists_recent_events_newest_first`) and small
-enough that a follow-up panel component is a short, low-risk addition reusing the existing
-`LatencyPanel.tsx`/erasure-panel patterns.
 
 **`secrag_app`'s grants are created and proven correct, but compose/CI/the gate still run
 the backend as the DB owner, not as `secrag_app`, in this phase** — see the 15-C block

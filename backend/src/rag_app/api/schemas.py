@@ -367,11 +367,17 @@ class AdminErasureResponse(BaseModel):
 class AuditEventOut(BaseModel):
     """T15.3.6: one row of the security audit log (``rag_app.audit``) -- ``target`` is
     always the SAME opaque value the emitter wrote (never raw PII); ``user_id``/``ip_hmac``
-    are already-opaque identifiers (an account id, a keyed digest), never a raw address."""
+    are already-opaque identifiers (an account id, a keyed digest), never a raw address.
+    ``actor_role`` (15-C-fix, the audit panel): a LEFT JOIN against the live ``users`` table,
+    done once per response, never stored on ``audit_events`` itself -- null whenever
+    ``user_id`` is null (``lockout``/``csp_report`` never carry one by design, see
+    ``rag_app/api/auth.py``'s own comment) or once the actor's account no longer exists
+    (erasure already nulls ``user_id`` first)."""
 
     id: str
     event_type: str
     user_id: str | None
+    actor_role: str | None
     target: str | None
     result: str
     ip_hmac: str | None

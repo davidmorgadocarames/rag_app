@@ -327,6 +327,38 @@ def test_admin_audit_events_lists_recent_events_newest_first(api_env: Engine) ->
     assert mine[0]["event_type"] == "login_success"
     assert mine[0]["result"] == "success"
     assert "@" not in (mine[0]["target"] or "")  # opaque only, never an email
+    # 15-C-fix (the audit panel's own "actor role" column): a plain, never-erased user.
+    assert mine[0]["actor_role"] == "user"
+
+
+def test_admin_audit_events_actor_role_reflects_the_real_live_role(api_env: Engine) -> None:
+    """15-C-fix: ``actor_role`` is a LEFT JOIN against the live `users` table, not a value
+    copied onto the row at write time -- an admin account's own events show "admin", and an
+    event with no actor at all (``lockout``, by design, ``rag_app/api/auth.py``) shows
+    ``None``, never a crash or a silently wrong default."""
+    from rag_app import audit
+
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    creds = _creds()
+    with Session(api_env) as session:
+        admin_user_id = create_admin(session, creds["email"], creds["password"]).id
+        session.commit()
+    with Session(api_env) as session:
+        audit.record_event(session, audit.EVENT_ROLE_CHANGE, user_id=admin_user_id, result="admin")
+        audit.record_event(session, audit.EVENT_LOCKOUT, result="blocked")
+        session.commit()
+
+    response = client.get("/admin/audit/events", headers=headers)
+    assert response.status_code == 200, response.text
+    events = response.json()["events"]
+    admin_events = [e for e in events if e["user_id"] == str(admin_user_id)]
+    assert admin_events, events
+    assert admin_events[0]["actor_role"] == "admin"
+    lockout_events = [e for e in events if e["event_type"] == "lockout"]
+    assert lockout_events, events
+    assert lockout_events[0]["user_id"] is None
+    assert lockout_events[0]["actor_role"] is None
 
 
 def test_admin_audit_events_requires_admin_mfa(api_env: Engine) -> None:
@@ -340,11 +372,98 @@ def test_admin_alerts_fires_audit_anomaly_above_the_threshold(api_env: Engine) -
     from rag_app import audit
     from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
 
+    _clear_audit_events(api_env)
     client = _client()
     headers = _admin_headers(api_env, stepped_up=True)
     with Session(api_env) as session:
         for _ in range(AUDIT_ANOMALY_THRESHOLD):
             audit.record_event(session, audit.EVENT_LOGIN_FAILURE, result="invalid_credentials")
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" in codes
+
+
+def test_admin_alerts_stays_clean_below_the_audit_anomaly_threshold(api_env: Engine) -> None:
+    """Below-threshold half of the Done-when: one source, one fewer event than
+    ``AUDIT_ANOMALY_THRESHOLD`` -> no ``audit_anomaly`` alert at all."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    with Session(api_env) as session:
+        for _ in range(AUDIT_ANOMALY_THRESHOLD - 1):
+            audit.record_event(session, audit.EVENT_LOGIN_FAILURE, result="invalid_credentials")
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_admin_alerts_audit_anomaly_many_distinct_actors_never_sums_to_a_false_positive(
+    api_env: Engine,
+) -> None:
+    """15-C-fix (DA-15-C/gate-20261130T035948Z, root cause of the e2e failure): the FIRST
+    version of this rule summed every qualifying event SYSTEM-WIDE, so N UNRELATED people/
+    tests each contributing one or two low-level failures (e.g. `scripts/gate.sh --full`'s
+    `e2e` step: 10 parallel Playwright workers, each with its own seeded account, each
+    producing its own one-off negative control) could sum past the threshold even though no
+    single account/IP ever did anything resembling an attack. Reproduces exactly that shape
+    -- many distinct ``user_id``s, each safely BELOW the threshold on its own, whose total
+    is a multiple of it -- and proves it no longer fires."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    per_actor = AUDIT_ANOMALY_THRESHOLD - 1
+    actor_count = 5
+    assert per_actor * actor_count > AUDIT_ANOMALY_THRESHOLD  # the old, buggy total
+    with Session(api_env) as session:
+        for _ in range(actor_count):
+            actor = uuid.uuid4()  # a distinct "account" each time -- no FK, never created
+            for _ in range(per_actor):
+                audit.record_event(
+                    session, audit.EVENT_LOGIN_FAILURE, user_id=actor, result="invalid_credentials"
+                )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_admin_alerts_audit_anomaly_fires_for_one_concentrated_source_amid_noise(
+    api_env: Engine,
+) -> None:
+    """Negative control for the fix above: a REAL anomaly -- one single account hit at/above
+    the threshold -- still fires the banner even surrounded by the SAME kind of harmless,
+    many-distinct-actors noise the previous test proves is never enough on its own."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    with Session(api_env) as session:
+        for _ in range(4):  # unrelated noise, each actor well below the threshold
+            actor = uuid.uuid4()
+            audit.record_event(
+                session, audit.EVENT_LOGIN_FAILURE, user_id=actor, result="invalid_credentials"
+            )
+        victim = uuid.uuid4()
+        for _ in range(AUDIT_ANOMALY_THRESHOLD):  # one account, hit repeatedly -- the real signal
+            audit.record_event(
+                session, audit.EVENT_LOGIN_FAILURE, user_id=victim, result="invalid_credentials"
+            )
         session.commit()
 
     response = client.get("/admin/alerts", headers=headers)

@@ -554,9 +554,17 @@ AUDIT_EVENTS_LIMIT = 200
 def admin_audit_events(session: SessionDep) -> AdminAuditEventsResponse:
     """T15.3.6: the most recent security audit events, newest first -- every field here is
     already opaque by construction (``rag_app.audit``'s own "no PII" rule), so there is
-    nothing further to redact before handing this to the dashboard."""
-    rows = session.scalars(
-        select(AuditEvent).order_by(AuditEvent.created_at.desc()).limit(AUDIT_EVENTS_LIMIT)
+    nothing further to redact before handing this to the dashboard. 15-C-fix: a LEFT JOIN
+    against ``users`` adds ``actor_role`` for the audit panel (T15.3.6's own Done-when) --
+    ``audit_events.user_id`` has no FK (by design, T15.3.1), so this is a plain LEFT JOIN,
+    never an inner one: a row whose actor has no user_id, or whose account no longer exists
+    (role_change's own admin-bootstrap writer never calls this with a deleted account, but
+    erasure legitimately nulls ``user_id`` on a LIVE account afterwards), gets ``None``."""
+    rows = session.execute(
+        select(AuditEvent, User.role)
+        .outerjoin(User, User.id == AuditEvent.user_id)
+        .order_by(AuditEvent.created_at.desc())
+        .limit(AUDIT_EVENTS_LIMIT)
     ).all()
     return AdminAuditEventsResponse(
         events=[
@@ -564,12 +572,13 @@ def admin_audit_events(session: SessionDep) -> AdminAuditEventsResponse:
                 id=str(row.id),
                 event_type=row.event_type,
                 user_id=str(row.user_id) if row.user_id is not None else None,
+                actor_role=actor_role,
                 target=row.target,
                 result=row.result,
                 ip_hmac=row.ip_hmac,
                 created_at=row.created_at,
             )
-            for row in rows
+            for row, actor_role in rows
         ]
     )
 
@@ -595,9 +604,38 @@ LOCKOUT_SPIKE_THRESHOLD = 5
 AUDIT_ANOMALY_WINDOW_MINUTES = 15
 AUDIT_ANOMALY_THRESHOLD = 10
 
+# 15-C-fix (gate --full, gate-20261130T035948Z): the FIRST version of this query summed
+# every qualifying event SYSTEM-WIDE in the window, with no notion of "from where"/"against
+# whom". That counts correctly when a single account/IP is actually under attack, but
+# equally counts N UNRELATED, low-level failures from N DIFFERENT people/tests as if they
+# were one incident -- exactly what `scripts/gate.sh --full`'s own `e2e` step does by design
+# (10 parallel Playwright workers each independently exercising failed-login/MFA-failure/
+# rate-limit/CSP negative controls against a SHARED gate database): the raw SYSTEM-WIDE
+# total legitimately crossed 10 in that run even though no single source produced more than
+# a couple of events, firing `frontend/e2e/admin-dashboard.spec.ts`'s "a freshly seeded
+# stack has nothing to alert on" assertion for real. A fixed, dev-chosen window/threshold
+# over an UNGROUPED aggregate can never tell "one attacker, many attempts" apart from "many
+# unrelated people, one attempt each" -- the second case is background noise in both
+# production and this test suite, not an anomaly. Grouped by a best-available identity key
+# (`user_id` when authenticated, else the hashed `ip_hmac`, else the CSP report's own
+# `target` -- itself a (directive, origin) pair, so repeat reports about the SAME page/
+# directive still group together, else a shared 'unscoped' bucket for `EVENT_LOCKOUT`, which
+# deliberately records neither by design, see `api/auth.py`'s own comment) and alerts on the
+# LARGEST single group, not the grand total: a real brute-force/credential-stuffing burst
+# (many attempts concentrated on one account or from one IP) still crosses the threshold on
+# its own group; unrelated, independently-below-threshold noise from many different sources
+# never sums together into a false positive. `test_admin_api.py`'s
+# `test_admin_alerts_audit_anomaly_*` tests prove both directions plus the exact regression
+# this fixes (many distinct actors, each below threshold, never trips it even though their
+# system-wide total would).
 _AUDIT_ANOMALY_COUNT_SQL = """
-    SELECT count(*) FROM audit_events
-     WHERE event_type = ANY(:types) AND created_at > now() - make_interval(mins => :mins)
+    SELECT COALESCE(MAX(group_count), 0) FROM (
+        SELECT count(*) AS group_count
+          FROM audit_events
+         WHERE event_type = ANY(:types)
+           AND created_at > now() - make_interval(mins => :mins)
+         GROUP BY event_type, COALESCE(user_id::text, ip_hmac, target, 'unscoped')
+    ) grouped
 """
 
 
@@ -710,10 +748,12 @@ def _banner_alerts(
                 )
             )
 
-    # T15.3.6: a windowed spike of security-anomaly events (failed logins, lockouts, MFA
-    # failures, rate-limit blocks, CSP reports -- rag_app.audit.ANOMALY_EVENT_TYPES).
-    # feature_ids="admin-api": the closest existing registry entry (DA-13-G1-5's own
-    # precedent above) -- no dedicated "security audit log" registry id exists yet.
+    # T15.3.6 (redesigned 15-C-fix, see _AUDIT_ANOMALY_COUNT_SQL's own comment): the LARGEST
+    # single-source concentration of security-anomaly events (failed logins, lockouts, MFA
+    # failures, rate-limit blocks, CSP reports -- rag_app.audit.ANOMALY_EVENT_TYPES) in the
+    # window, never the raw system-wide total. feature_ids="admin-api": the closest existing
+    # registry entry (DA-13-G1-5's own precedent above) -- no dedicated "security audit log"
+    # registry id exists yet.
     anomaly_count = session.execute(
         text(_AUDIT_ANOMALY_COUNT_SQL),
         {"types": list(audit.ANOMALY_EVENT_TYPES), "mins": AUDIT_ANOMALY_WINDOW_MINUTES},
@@ -724,9 +764,9 @@ def _banner_alerts(
                 code="audit_anomaly",
                 severity="amber",
                 message=(
-                    f"{anomaly_count} security anomaly event(s) (failed logins, lockouts,"
-                    f" MFA failures, rate-limit blocks, CSP reports) in the last"
-                    f" {AUDIT_ANOMALY_WINDOW_MINUTES} min."
+                    f"{anomaly_count} security anomaly event(s) from a single source"
+                    f" (failed logins, lockouts, MFA failures, rate-limit blocks, CSP"
+                    f" reports) in the last {AUDIT_ANOMALY_WINDOW_MINUTES} min."
                 ),
                 feature_ids=["admin-api"],
             )

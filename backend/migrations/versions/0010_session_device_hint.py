@@ -192,7 +192,19 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
-    if bind.execute(text(AUDIT_REFUSE_DOWNGRADE_SQL)).scalar_one():
+    # DA-15-C-2: `AUDIT_REFUSE_DOWNGRADE_SQL` references `audit_events` directly, which
+    # Postgres must resolve at PARSE time -- same reasoning as
+    # `scripts/azure/sql/diag_counts.sql`'s own `to_regclass` guard note (a CASE/`to_regclass`
+    # check INSIDE the same statement does not help; the table reference is still resolved
+    # before any condition runs). A database that already ran a PRE-15-C-fix copy of this
+    # SAME revision id (0010 was extended in place, not given a new revision -- see this
+    # file's own module docstring) never created `audit_events` at all, so it must never even
+    # be sent that query -- guarded here as a separate, existence-only statement first, same
+    # two-step shape as diag_counts.sql's `\if :has_sessions`.
+    audit_events_exists = bind.execute(
+        text("SELECT to_regclass('audit_events') IS NOT NULL")
+    ).scalar_one()
+    if audit_events_exists and bind.execute(text(AUDIT_REFUSE_DOWNGRADE_SQL)).scalar_one():
         raise RuntimeError(
             "refusing to downgrade 0010: an audit_events row still carries a user_id. The"
             " downgrade is not a rollback path once such data exists — roll back images"

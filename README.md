@@ -355,6 +355,18 @@ alembic upgrade head                           # schema (needs the db-roles step
 python -m rag_app.indexing                     # embed chunks with bge-m3 → pgvector
 ```
 
+**If your local Postgres already ran `alembic upgrade head` before 2026-11-30** (DA-15-C-2):
+revision `0010_session_device_hint` was extended IN PLACE for block 15-C (the security audit
+log) rather than given a new revision — a long-lived local database that already recorded
+`alembic_version = 0010_session_device_hint` from the OLD content (just the `sessions.
+device_hint` column) will silently skip `upgrade()` on the next `alembic upgrade head` — no
+error, just a missing `audit_events`/`daily_token_budget`/`secrag_app` grant set, until the
+app crashes on the first `record_event()` call with "relation audit_events does not exist".
+Recreate the local database (`docker compose down -v db` then redo steps 2-4 above) rather
+than relying on the upgrade — `alembic downgrade 0009` from this state does not cleanly
+reach the old content either (the `REVOKE`/`DROP` statements 15-C added still assume the
+tables/roles it created actually exist).
+
 Try it from the command line:
 
 ```bash
