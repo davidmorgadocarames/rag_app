@@ -19,9 +19,7 @@ pytestmark = pytest.mark.db
 
 
 def _make_admin(session: Session) -> uuid.UUID:
-    user = User(
-        email=f"{uuid.uuid4().hex}@example.test", password_hash="x", role="admin"
-    )
+    user = User(email=f"{uuid.uuid4().hex}@example.test", password_hash="x", role="admin")
     session.add(user)
     session.flush()
     session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
@@ -32,14 +30,10 @@ def _make_admin(session: Session) -> uuid.UUID:
 def test_record_admin_action_writes_both_tables(db_engine: Engine) -> None:
     with Session(db_engine) as session:
         admin_id = _make_admin(session)
-        record_admin_action(
-            session, admin_id, "erase_user", target="req-123", result="accepted"
-        )
+        record_admin_action(session, admin_id, "erase_user", target="req-123", result="accepted")
         session.commit()
 
-        action = session.scalar(
-            select(AdminAction).where(AdminAction.admin_user_id == admin_id)
-        )
+        action = session.scalar(select(AdminAction).where(AdminAction.admin_user_id == admin_id))
         assert action is not None
         assert action.action == "erase_user"
         assert action.target == "req-123"

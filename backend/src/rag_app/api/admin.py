@@ -1094,9 +1094,7 @@ def mfa_enroll(
             # can never succeed again.
             verified = claim_recovery_code(session, user.id, code)
         if not verified:
-            audit.record_event(
-                session, audit.EVENT_MFA_REENROLL, user_id=user.id, result="failure"
-            )
+            audit.record_event(session, audit.EVENT_MFA_REENROLL, user_id=user.id, result="failure")
             session.commit()  # persist the (non-)claim attempt either way, same as step-up
             metrics.MFA_REENROLL_TOTAL.labels(result="failure").inc()
             raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid code")

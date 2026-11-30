@@ -102,3 +102,22 @@ def test_retention_sweep_default_is_at_least_a_month() -> None:
 
 def test_anomaly_event_types_are_a_subset_of_event_types() -> None:
     assert audit.ANOMALY_EVENT_TYPES <= audit.EVENT_TYPES
+
+
+def test_csp_report_background_task_writes_an_audit_event(db_engine: Engine) -> None:
+    """``rag_app.csp_report``'s ``_record_csp_report_events`` (T15.3.2): a ``BackgroundTask``
+    with its own engine (``make_engine()``, which reads the SAME ``DATABASE_URL`` the ``db``
+    harness already points at the test database for the duration of this test), never a
+    request-scoped session (the route itself must keep working with no live DB at all --
+    see that module's docstring)."""
+    from rag_app.csp_report import _record_csp_report_events
+
+    _record_csp_report_events([("style-src", "https://evil.example")])
+    with db_engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT target, result FROM audit_events"
+                " WHERE event_type = 'csp_report' ORDER BY created_at DESC LIMIT 1"
+            )
+        ).one()
+    assert row == ("style-src:https://evil.example", "reported")

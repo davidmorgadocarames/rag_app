@@ -316,9 +316,7 @@ def test_admin_audit_events_lists_recent_events_newest_first(api_env: Engine) ->
     headers = _admin_headers(api_env, stepped_up=True)
     user_id = _make_live_user(api_env, f"audit-{uuid.uuid4().hex[:8]}@example.test")
     with Session(api_env) as session:
-        audit.record_event(
-            session, audit.EVENT_LOGIN_SUCCESS, user_id=user_id, result="success"
-        )
+        audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user_id, result="success")
         session.commit()
 
     response = client.get("/admin/audit/events", headers=headers)

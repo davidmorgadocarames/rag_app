@@ -262,9 +262,7 @@ def rate_limit_csp_report(
     everyone else's genuine reports either."""
     if not limiter.allow(f"csp-report:{_client_ip(request)}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="csp_report").inc()
-        background_tasks.add_task(
-            _record_rate_limit_block, "csp_report", None, _client_ip(request)
-        )
+        background_tasks.add_task(_record_rate_limit_block, "csp_report", None, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -361,9 +359,7 @@ def rate_limit_email(action: str) -> Callable[..., Coroutine[Any, Any, None]]:
             pass
         if not limiter.allow(action, _client_ip(request), email):
             metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="email").inc()
-            background_tasks.add_task(
-                _record_rate_limit_block, action, None, _client_ip(request)
-            )
+            background_tasks.add_task(_record_rate_limit_block, action, None, _client_ip(request))
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
     RATE_LIMIT_DEPENDENCIES.add(_dependency)

@@ -94,6 +94,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         "mfa_recovery_codes",
         "user_mfa",
         "admin_actions",
+        # T15.3.5 (0010): two new leaf-first steps, before users.
+        "audit_events",
+        "daily_token_budget",
         "users",
     ]
     for step in erasure.PURGE_STEPS:

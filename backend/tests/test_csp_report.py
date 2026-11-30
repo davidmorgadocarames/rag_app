@@ -194,8 +194,13 @@ def test_a_crlf_injection_in_the_directive_stays_a_single_log_line(
             "/csp-report", content=body, headers={"Content-Type": "application/csp-report"}
         )
     assert response.status_code == 204
-    assert len(caplog.records) == 1
-    message = caplog.records[0].getMessage()
+    # T15.3.2: the audit-write BackgroundTask (rag_app.audit, best-effort) ALSO logs on this
+    # module's logger when it cannot reach a database (expected in this DB-less fast test,
+    # not the thing under test here) -- scope the "stays a single line" assertion to the CSP
+    # violation message itself, not the whole logger's record count.
+    csp_records = [r for r in caplog.records if r.getMessage().startswith("csp violation:")]
+    assert len(csp_records) == 1
+    message = csp_records[0].getMessage()
     assert "\n" not in message
     assert "\r" not in message
 
