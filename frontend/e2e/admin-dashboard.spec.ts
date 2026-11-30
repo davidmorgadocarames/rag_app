@@ -54,7 +54,24 @@ test("an admin can enrol MFA, step up, and see the redesigned dashboard shell", 
   await expect(page.getByText("Operations dashboard")).toBeVisible();
 
   // T13.5.2: a freshly seeded e2e stack has nothing to alert on -- no banner at all.
-  await expect(page.getByTestId("admin-alert-banner")).toHaveCount(0);
+  // DA-15-C-fix2-1/15-C-fix3: the banner section itself is a SINGLE element whenever
+  // `alerts.length > 0` (AdminDashboard.tsx's `AlertBanner`) -- `toHaveCount` alone never
+  // says WHICH alert(s) actually fired. On a mismatch, read every `admin-alert-<code>` child
+  // and fail with their visible text so a future failure is self-explaining from the gate
+  // log alone, with no need for a temporary debug print (15-C-fix's own words for why this
+  // was missing the first time around).
+  try {
+    await expect(page.getByTestId("admin-alert-banner")).toHaveCount(0);
+  } catch (err) {
+    const alerts = await page
+      .locator('[data-testid^="admin-alert-"]:not([data-testid="admin-alert-banner"])')
+      .allTextContents();
+    throw new Error(
+      `admin-alert-banner rendered unexpectedly -- visible alert(s): ${
+        alerts.length > 0 ? alerts.join(" | ") : "(none captured -- banner gone by the time of the retry)"
+      }\n${err}`,
+    );
+  }
 
   await expect(page.getByTestId("admin-kpi-tiles")).toBeVisible();
 

@@ -47,6 +47,7 @@ from rag_app import sessions as session_service
 from rag_app.admin_audit import record_admin_action
 from rag_app.api.auth import CurrentUserDep, set_csrf_cookie, set_session_cookie
 from rag_app.api.deps import (
+    RATE_LIMIT_BLOCK_ACTION_WAKE,
     RATE_LIMIT_DEPENDENCIES,
     MetricsBackendDep,
     SessionDep,
@@ -628,12 +629,39 @@ AUDIT_ANOMALY_THRESHOLD = 10
 # `test_admin_alerts_audit_anomaly_*` tests prove both directions plus the exact regression
 # this fixes (many distinct actors, each below threshold, never trips it even though their
 # system-wide total would).
+# 15-C-fix3 (gate --full, gate-20261130T062309Z): the per-group fix above (15-C-fix/fix2)
+# was real but incomplete -- it never reproduced under the REAL `--full` step order because
+# the actual largest group in that run was never login_failure/lockout at all. Reproduced
+# with every `STEP_TABLE` step before `e2e` in order (`scripts/gate.sh --only
+# environment,...,restart-check,eval,latency,e2e`): `e2e` FAILED again, `admin-alert-banner`
+# now reporting its own alert text (this fix's other half, the spec message) --
+# `audit_anomaly`, count 12. The real `e2e` backend log
+# (`.gate/e2e/backend.log`) showed the cause directly: `GET /wake` returned **57× 429, 1×
+# 204** in that single run -- `POST /auth/login` had ZERO 429s. `/wake`'s own rate limiter
+# (`rag_app.api.deps.rate_limit_wake_narrow`/`get_wake_rate_limiter`, DEC-050/T13.13.2) is
+# DELIBERATELY a single, GLOBAL 1-request-per-60-seconds bucket keyed ONLY by client IP (no
+# account exists for an unauthenticated ping) -- correct and unchanged by 15-C. Every one of
+# `e2e`'s 10 parallel Playwright workers reaches the backend through the SAME BFF/reverse-
+# proxy hop (ADR `adr_phase15_security_advanced.md`'s own "Deliberately target, not ip_hmac"
+# paragraph already names this exact "no source-distinguishing IP in this harness" property,
+# just never checked against this UNCHANGED, pre-existing route): `sendWakePing`
+# (`frontend/lib/wakePing.ts`) fires once per `/login`/`/chat` mount, and with ~36 tests
+# across 10 workers all sharing one apparent IP, nearly every ping after the very first loses
+# the bucket's single token and gets blocked -- each blocked call writes its own
+# `rate_limit_block` audit row, ALL coalescing into ONE group (`ip_hmac`, the only key `wake`
+# ever has) regardless of which of the many unrelated tests triggered it. This is background
+# test-harness noise, not a security signal: the 429 itself is already the full mitigation
+# (DEC-050 -- a blocked `/wake` call touches nothing, costs nothing, and proves nothing
+# beyond "the rate limiter is working"), so excluding it from THIS alert's aggregate loses no
+# real detection -- `rate_limit_block` from `login`/`chat`/`account`/`csp_report` (every
+# action that still has, or could have, a REAL distinguishing key) is unaffected.
 _AUDIT_ANOMALY_COUNT_SQL = """
     SELECT COALESCE(MAX(group_count), 0) FROM (
         SELECT count(*) AS group_count
           FROM audit_events
          WHERE event_type = ANY(:types)
            AND created_at > now() - make_interval(mins => :mins)
+           AND NOT (event_type = 'rate_limit_block' AND target = :wake_action)
          GROUP BY event_type, COALESCE(user_id::text, ip_hmac, target, 'unscoped')
     ) grouped
 """
@@ -756,7 +784,11 @@ def _banner_alerts(
     # registry id exists yet.
     anomaly_count = session.execute(
         text(_AUDIT_ANOMALY_COUNT_SQL),
-        {"types": list(audit.ANOMALY_EVENT_TYPES), "mins": AUDIT_ANOMALY_WINDOW_MINUTES},
+        {
+            "types": list(audit.ANOMALY_EVENT_TYPES),
+            "mins": AUDIT_ANOMALY_WINDOW_MINUTES,
+            "wake_action": RATE_LIMIT_BLOCK_ACTION_WAKE,
+        },
     ).scalar_one()
     if anomaly_count >= AUDIT_ANOMALY_THRESHOLD:
         alerts.append(

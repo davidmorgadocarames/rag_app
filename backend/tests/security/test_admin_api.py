@@ -616,6 +616,76 @@ def test_admin_alerts_audit_anomaly_fires_for_one_concentrated_source_amid_noise
     assert "audit_anomaly" in codes
 
 
+def test_admin_alerts_audit_anomaly_many_wake_rate_limit_blocks_never_sums_to_a_false_positive(
+    api_env: Engine,
+) -> None:
+    """15-C-fix3 (gate-20261130T062309Z): the real `gate.sh --full` failure was never
+    login_failure/lockout -- the e2e backend log showed `GET /wake` returning 57x 429 (1x
+    204) in one run, all sharing the SAME `ip_hmac` (every Playwright worker reaches the
+    backend through one BFF hop, DEC-050's rate_limit_wake_narrow bucket is global-by-IP,
+    unauthenticated by design). Many wake rate-limit blocks from the SAME apparent source --
+    harmless test-harness noise, the 429 itself is already the full mitigation -- must never
+    sum into a false `audit_anomaly`. Fails on the pre-fix code (which summed every
+    `rate_limit_block` row into one ip_hmac-keyed group regardless of `target`)."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+    from rag_app.config import get_settings
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    shared_ip_hmac = audit.ip_hmac(secret, "203.0.113.9")  # one apparent source, like e2e's BFF
+    with Session(api_env) as session:
+        for _ in range(AUDIT_ANOMALY_THRESHOLD * 3):  # far above threshold, same as the real run
+            audit.record_event(
+                session,
+                audit.EVENT_RATE_LIMIT_BLOCK,
+                target="wake",
+                result="blocked",
+                ip_hmac_value=shared_ip_hmac,
+            )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_admin_alerts_audit_anomaly_fires_for_a_concentrated_non_wake_rate_limit_source(
+    api_env: Engine,
+) -> None:
+    """Negative control for the fix above: the `wake` exclusion is scoped to that ONE action
+    -- a real single-source burst of a DIFFERENT `rate_limit_block` action (e.g. repeated
+    `login` rate-limit hits from one IP, a genuine credential-stuffing-adjacent shape) still
+    fires, even though it shares the SAME `ip_hmac`-only grouping key `wake` does."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+    from rag_app.config import get_settings
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    shared_ip_hmac = audit.ip_hmac(secret, "203.0.113.10")
+    with Session(api_env) as session:
+        for _ in range(AUDIT_ANOMALY_THRESHOLD):
+            audit.record_event(
+                session,
+                audit.EVENT_RATE_LIMIT_BLOCK,
+                target="login",
+                result="blocked",
+                ip_hmac_value=shared_ip_hmac,
+            )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" in codes
+
+
 def test_admin_features_carries_the_alerts_from_a_single_probe_sweep(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:

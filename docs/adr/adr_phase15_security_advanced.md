@@ -248,6 +248,67 @@ email rather than IP is deliberate, because an IP axis cannot stop one source fl
 different accounts/addresses from a shared address — the exact shape this alert must also
 catch.
 
+### 15-C-fix3 — the real `--full` failure was `/wake`'s rate-limit blocks, not login_failure/lockout
+
+**The two fixes above (per-group counting, then per-address `target` for login_failure/
+lockout) were real but did not fix the actual `gate --full` failure.** Reproduced with
+every `scripts/gate.sh` `STEP_TABLE` step before `e2e` in order, in one invocation
+(`--only environment,...,restart-check,eval,latency,e2e`): `e2e` FAILED again
+(`gate-20261130T062309Z-1789244.log`) on the SAME assertion, now reporting its own alert
+text (the companion spec fix below): `audit_anomaly`, count 12. The `e2e` backend's own log
+(`.gate/e2e/backend.log`) showed the real cause directly: `GET /wake` returned **57× 429, 1×
+204** in that one run — `POST /auth/login` had **zero** 429s. `/wake`'s rate limiter
+(`rag_app.api.deps.rate_limit_wake_narrow`/`get_wake_rate_limiter`, DEC-050/T13.13.2, this
+ADR's own earlier section) is a single, GLOBAL 1-request-per-60-seconds bucket keyed ONLY by
+client IP — correct, unchanged, and pre-dating 15-C entirely. `sendWakePing`
+(`frontend/lib/wakePing.ts`) fires once per `/login`/`/chat` mount; with ~36 `e2e` tests
+across 10 parallel Playwright workers all reaching the backend through the SAME BFF/
+reverse-proxy hop (the "no source-distinguishing IP in this harness" property this ADR's own
+"Deliberately `target`, not `ip_hmac`" paragraph above already names — just never checked
+against THIS unrelated, pre-existing route), nearly every ping after the very first loses the
+bucket's single token and gets blocked. Every blocked call writes its own `rate_limit_block`
+row, and because `wake` has no account at all, `_AUDIT_ANOMALY_COUNT_SQL`'s `COALESCE`
+resolves ALL of them to the SAME `ip_hmac` group regardless of which of the ~36 unrelated
+tests triggered the ping — the exact "many unrelated sources, one apparent IP" false-positive
+shape the per-group fix above was meant to close, just for a route that per-group grouping
+alone cannot help (it has no OTHER key to fall back to; `wake` genuinely has none).
+
+**Fix:** `_AUDIT_ANOMALY_COUNT_SQL` excludes `rate_limit_block` rows whose `target =
+'wake'` from the aggregate entirely (a new `AND NOT (...)` clause, a literal shared between
+`rag_app.api.deps.RATE_LIMIT_BLOCK_ACTION_WAKE` and the query's `:wake_action` bind
+parameter, never duplicated). The audit row itself, the Prometheus counter
+(`secrag_rate_limit_hits_total{route_group="wake"}`) and the rate limiter are all UNCHANGED —
+only this one alert's aggregate stops counting it. **Why this loses no real detection:** the
+429 is already the full mitigation for `/wake` (DEC-050 — a blocked call touches nothing,
+costs nothing, never even reaches the handler); the alert's own job is surfacing a genuine
+single-SOURCE security event, and `wake` is structurally unable to ever provide one beyond
+"one IP" (unauthenticated by design, no email to hash the way `login`/`lockout` do) — in ANY
+environment where more than one real caller shares an apparent IP (this test harness's one
+BFF hop, or a production CGNAT/shared-office IP), a `wake`-only alert would be guaranteed
+noise, not signal. Every OTHER `rate_limit_block` action (`login`, `chat`, `account`,
+`csp_report`) is unaffected and still aggregates exactly as before.
+
+**Tests** (`backend/tests/security/test_admin_api.py`):
+`test_admin_alerts_audit_anomaly_many_wake_rate_limit_blocks_never_sums_to_a_false_positive`
+(3× the threshold of `wake` blocks sharing one `ip_hmac` → no alert; fails on the pre-fix
+code) and its negative control,
+`test_admin_alerts_audit_anomaly_fires_for_a_concentrated_non_wake_rate_limit_source` (the
+SAME threshold of `login`-action blocks sharing one `ip_hmac` → still fires, proving the
+exclusion is scoped to `wake` alone).
+
+**Spec self-diagnosis (companion fix, no root-cause change):**
+`frontend/e2e/admin-dashboard.spec.ts`'s "nothing to alert on" assertion now catches a
+`toHaveCount` failure and re-throws with every visible `admin-alert-<code>` element's text,
+so a future regression of this kind names its own alert code and count directly from the
+gate log — this is what surfaced `audit_anomaly`/12 for the run above, instead of a guess.
+
+**Full-order repro, fixed:** `scripts/gate.sh --only environment,secrets,git-modes,
+pinned-deps,venv,ruff-lint,ruff-format,mypy,pytest,gitleaks,shellcheck,schema-check,
+adr-links,private-names,threat-catalogue,registry,frontend,dependency-audit,db-tests,
+security-suite,defence-suite,migrations-roundtrip,backup-drill,erasure-scale,restart-check,
+eval,latency,e2e` — the exact ordering that failed above — re-run after this fix: see the
+15-C-fix3 block report for the PASS log.
+
 ### 15-C-fix — the audit panel (T15.3.6 completed)
 
 `components/admin/AuditPanel.tsx`: a new "Audit" nav section, appended AFTER the approved
@@ -261,6 +322,48 @@ on top of never being raw PII in the first place. Fetched lazily (only once the 
 actually opened), never on the hot poll/SSE path every other section's data rides — a
 deliberate scope choice, not an oversight: this section is viewed occasionally, not a KPI
 the dashboard needs live.
+
+### 15-C-fix3 — erasure now also scrubs `audit_events.target` (DA-15-C-fix2-1)
+
+**Finding:** 15-C-fix2 gave `login_failure`/`lockout` rows a real per-address `target` —
+`rag_app.lockout.lockout_key(secret, email)`, the SAME keyed HMAC `login_lockouts.email_hmac`
+already uses — but erasure never cleared it. `erasure.PURGE_STEPS`' `audit_events` step only
+nulls `user_id` (batched by uid, run later by the purger); `target` is keyed by EMAIL, not
+uid, so a batched-by-uid step can never reach it. The identical key is already deleted from
+`login_lockouts` at request time, while the email is still known (`delete_lockout_for_email`,
+inside `_short_step`) — nothing distinguishes the two columns as personal data once the same
+bytes live in `audit_events.target` instead.
+
+**Fix:** `_short_step` now also runs `UPDATE audit_events SET target = NULL WHERE target =
+:target AND event_type = ANY(:event_types)` (only `login_failure`/`lockout`, the only two
+event types that ever carry this key) in the SAME transaction, using the SAME still-live
+email, immediately after `delete_lockout_for_email`. Pseudonymise, keep the row — the same
+convention as the `audit_events`/`admin_actions` PURGE_STEPS entries, not a delete (the audit
+log must outlive the account it is about).
+
+**X3 detection gap, closed too:** `uncovered_user_columns`'s two automated scans (column-NAME
+pattern, FK-target) structurally cannot find `audit_events.target` — it is not named
+`user_id`/`*_hmac` and has no FK at all (by design). Worse, the function's own
+table-level `covered` check (`{step.table for step in PURGE_STEPS}`) would have EXCUSED it
+even if a scan had found it, purely because `audit_events` already has an unrelated step for
+`user_id` — exactly how this went unnoticed. Fixed with a manually curated registry,
+`X3_NONOBVIOUS_USER_LINKED_COLUMNS` (today: `{("audit_events", "target")}`), checked
+UNCONDITIONALLY, never excused by table-level `PURGE_STEPS` membership; each entry needs a
+covering note in `X3_NONOBVIOUS_COVERED` or an `X3_EXEMPTIONS` entry, or the scan flags it.
+`test_x3_nonobvious_registry_is_enforced_not_just_declared` is the negative control: removing
+the covering note makes the scan flag `audit_events.target` again.
+
+**Residual, disclosed limit:** this registry is still a manually curated list, not a
+structural detector — a FUTURE column that is equally non-obvious (no `*_hmac`/`user_id`
+name, no FK) needs a human to notice it and add an entry here; nothing automatically proves
+the registry itself is exhaustive. Separately: the scrub above runs through whatever
+connection `_short_step`'s caller uses — today that is the backend's own DB-owner connection
+(see "Self-reported boundary (15-C)" below, `secrag_app` is not yet the backend's runtime
+role) — so no new grant was needed this block. If/when the `secrag_app` cutover (T15.3.7)
+happens, `secrag_app` will need its own `UPDATE (target)` grant on `audit_events` (today's
+0010 migration only grants `secrag_purger` `UPDATE (user_id)`), or this scrub must move to a
+purger-side, email-keyed path instead — not a problem introduced by this fix, but a dependency
+the cutover work will need to account for.
 
 ## Self-reported boundary (15-C)
 

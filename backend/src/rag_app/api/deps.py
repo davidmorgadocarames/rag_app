@@ -136,6 +136,13 @@ def _client_ip(request: Request) -> str:
     return _connection_ip(request)
 
 
+# 15-C-fix3: the ``rate_limit_block`` action string `rate_limit_wake_narrow` passes to
+# `_record_rate_limit_block` below -- named here (not just inline) so
+# `rag_app.api.admin`'s audit_anomaly aggregate can exclude it by reference instead of
+# duplicating the literal (see that module's own comment for why).
+RATE_LIMIT_BLOCK_ACTION_WAKE = "wake"
+
+
 def _record_rate_limit_block(action: str, user_id: uuid.UUID | None, client_ip: str) -> None:
     """T15.3.2: a ``rate_limit_block`` audit event, written AFTER the 429 response is sent
     (``BackgroundTasks``, never on the hot allow-path) -- same "own short-lived engine, never
@@ -303,7 +310,9 @@ def rate_limit_wake_narrow(
     shared one every other unauthenticated route uses."""
     if not limiter.allow(f"wake:{_client_ip(request)}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="wake").inc()
-        background_tasks.add_task(_record_rate_limit_block, "wake", None, _client_ip(request))
+        background_tasks.add_task(
+            _record_rate_limit_block, RATE_LIMIT_BLOCK_ACTION_WAKE, None, _client_ip(request)
+        )
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
