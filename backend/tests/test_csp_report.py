@@ -2,8 +2,13 @@
 capped, logs only the violated directive + blocked origin (no query string, no PII),
 explicitly CSRF-exempt, accepts both report shapes a browser sends.
 
-No DB needed (in-memory rate limiter, no session/account lookup) -- plain ``pytest`` step,
-like ``test_security_headers.py`` (T12.2.4's own gate)."""
+No DB needed on the route's own hot path (in-memory rate limiter, no session/account
+lookup) -- plain ``pytest`` step, like ``test_security_headers.py`` (T12.2.4's own gate).
+**T15.3.2 added a ``BackgroundTask`` that DOES open its own engine** (``rag_app.csp_report.
+_record_csp_report_events`` -> ``make_engine()``, from ``DATABASE_URL`` at call time) to
+write the ``csp_report`` audit event -- see ``_no_live_database`` below for why every test
+here pins that URL to a deliberately unreachable address rather than relying on it being
+unset/absent."""
 
 from __future__ import annotations
 
@@ -18,6 +23,36 @@ from rag_app.api.app import create_app
 from rag_app.api.deps import get_rate_limiter
 from rag_app.csp_report import _sanitize_directive, blocked_origin, parse_report_entries
 from rag_app.ratelimit import RateLimiter
+
+
+@pytest.fixture(autouse=True)
+def _no_live_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """15-C-fix3 (DA-15-C-fix2-1's own sibling bug): this file's module docstring has
+    promised "No DB needed" since T12.2.2, but T15.3.2's ``BackgroundTask`` audit write
+    (``_record_csp_report_events``) opens a REAL engine from ``DATABASE_URL`` at call time,
+    with no marker/fixture enforcing isolation the way ``@pytest.mark.db`` tests get
+    (``backend/tests/conftest.py``'s ``_db_tests_use_the_harness_database`` explicitly
+    SKIPS non-``db`` tests, and ``test_db_isolation.py``'s own `DA-B-3` guard is never
+    invoked for them either). Plain ``pytest`` (this file's own gate step, no ``db`` marker)
+    never sets ``DATABASE_URL`` on its own, but when it runs as ONE step inside a single
+    `scripts/gate.sh --only ...` invocation that ALSO brings up the real gate stack for an
+    EARLIER step (`db-tests`, `security-suite`, ...), that stack's own `DATABASE_URL` stays
+    exported globally for every LATER step too -- so this file's background task silently
+    SUCCEEDS instead of failing closed, writing a real `csp_report` audit row into the
+    SHARED `secrag_gate` database. Reproduced for real
+    (`gate-20261130T062309Z-1789244.log`/`gate-20261130T070147Z`-shaped runs): that row's
+    `(event_type, target)` group -- `('csp_report', 'script-src-elem:https://evil.
+    example.com')` -- was the SOLE group inside `e2e`'s own 15-minute `audit_anomaly`
+    window at the exact moment `admin-dashboard.spec.ts`'s "nothing to alert on" check ran,
+    tripping the alert for real; neither `login_failure`/`lockout` nor the `wake`
+    rate-limit floods this fix's OTHER half excludes were the actual cause. A deliberately
+    unreachable, well-formed URL (never an unset/deleted env var, which would fall back to
+    `Settings.database_url`'s own dev-Postgres default and could just as easily write into
+    a DEVELOPER'S REAL local database instead) makes the background task fail closed
+    exactly as `test_a_crlf_injection_in_the_directive_stays_a_single_log_line`'s own
+    comment already documents as the expected "DB-less" path -- restoring this file's own
+    promise regardless of what else happens to be up when it runs."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://x:x@127.0.0.1:1/x")
 
 
 def _client() -> TestClient:
@@ -125,6 +160,46 @@ def test_accepts_legacy_content_type(caplog: pytest.LogCaptureFixture) -> None:
     assert "script-src-elem" in caplog.text
     assert "https://evil.example.com" in caplog.text
     assert "token=abc" not in caplog.text
+
+
+def test_database_url_is_pinned_unreachable_for_every_test_in_this_file() -> None:
+    """15-C-fix3: ``_no_live_database`` (autouse) must win over whatever ``DATABASE_URL`` an
+    EARLIER `scripts/gate.sh` step in the SAME `--only` invocation (e.g. `db-tests`, which
+    brings up the real gate stack before this file's own `pytest` step runs) already
+    exported into this process's environment. Fails outright without that fixture -- a
+    normal standalone run leaves it unset, a gate run leaves it pointing at the REAL
+    `secrag_gate` database, neither matches this exact, deliberately-unreachable literal."""
+    import os
+
+    assert os.environ.get("DATABASE_URL") == "postgresql+psycopg://x:x@127.0.0.1:1/x"
+
+
+def test_the_audit_write_background_task_cannot_reach_a_live_database(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """15-C-fix3: proves ``_no_live_database`` is actually enforced, not just documented --
+    the SAME request as ``test_accepts_legacy_content_type`` above, but asserting the
+    ``BackgroundTask``'s own audit write genuinely fails closed (logs "csp-report audit
+    write failed", never raises, never reaches a real database) -- regardless of whatever
+    real, reachable ``DATABASE_URL`` an EARLIER `scripts/gate.sh` step in the SAME
+    invocation (e.g. `db-tests`, which brings up the real gate stack) left exported in this
+    process's environment; this test asserts the autouse fixture's own override, not
+    whatever happens to be ambient. Fails on the pre-fix code (no such fixture existed, so
+    whatever ambient `DATABASE_URL` the gate run happened to export would have been used
+    verbatim -- exactly the real failure this fix closes, `gate-20261130T062309Z-
+    1789244.log`)."""
+    client = _client()
+    with caplog.at_level(logging.WARNING, logger="rag_app.csp_report"):
+        response = client.post(
+            "/csp-report",
+            content=(
+                b'{"csp-report": {"violated-directive": "script-src-elem", '
+                b'"blocked-uri": "https://evil.example.com/x.js?token=abc"}}'
+            ),
+            headers={"Content-Type": "application/csp-report"},
+        )
+    assert response.status_code == 204
+    assert "csp-report audit write failed" in caplog.text
 
 
 def test_accepts_reporting_api_content_type(caplog: pytest.LogCaptureFixture) -> None:
