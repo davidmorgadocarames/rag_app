@@ -491,11 +491,21 @@ def login(
     if lock is not None and lock > dt.datetime.now(dt.UTC):
         retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
         metrics.LOCKOUT_HITS_TOTAL.inc()
-        # T15.3.2: no user lookup here on purpose -- the lock is keyed by email HMAC, not a
-        # user id, and adding one just for this audit row would both cost an extra query on
-        # every blocked attempt and create a new enumeration surface this route does not
-        # have today (user_id/target stay unset: the event itself is the signal).
-        audit.record_event(session, audit.EVENT_LOCKOUT, result="blocked")
+        # T15.3.2 (redesigned 15-C-fix2, DA-15-C-fix-1): no user LOOKUP here on purpose --
+        # the lock is keyed by email HMAC, not a user id, and adding a user_id would cost an
+        # extra query on every blocked attempt plus a new enumeration surface this route does
+        # not have today. But `lockout.lockout_key` (the SAME deterministic, one-way HMAC the
+        # lock itself is already keyed by) is free -- no extra query, no new information
+        # (it reveals only "repeat activity against the same address", exactly what the lock
+        # mechanism already signals by existing at all) -- and gives this event a REAL
+        # identity key instead of collapsing every locked-out address into one shared
+        # 'unscoped' bucket (_AUDIT_ANOMALY_COUNT_SQL's COALESCE fallback).
+        audit.record_event(
+            session,
+            audit.EVENT_LOCKOUT,
+            target=lockout.lockout_key(settings.lockout_hmac_secret, request.email),
+            result="blocked",
+        )
         session.commit()
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
@@ -514,13 +524,30 @@ def login(
     valid = verify_password(request.password, password_hash)
     if user is None or user.password_hash is None or not valid:
         lockout.record_failed_login(session, settings.lockout_hmac_secret, request.email)
-        # T15.3.2: user_id only when a real account exists (never guessed from the email) --
-        # an unknown email still logs the failure, just with no user_id (same enumeration-
-        # safe collapse as the rest of this route).
+        # T15.3.2 (redesigned 15-C-fix2, DA-15-C-fix-1): user_id only when a real account
+        # exists (never guessed from the email) -- an unknown email still logs the failure,
+        # with no user_id (same enumeration-safe collapse as the rest of this route).
+        # `target` is ALWAYS set to `lockout.lockout_key(email)` -- the SAME free,
+        # deterministic, one-way per-address HMAC the lockout counter itself is already keyed
+        # by (no extra query, no new enumeration surface: see the EVENT_LOCKOUT comment
+        # above). `_AUDIT_ANOMALY_COUNT_SQL`'s COALESCE picks `user_id` over `target` when
+        # both are present, so this only changes anything for the unknown-email branch, which
+        # is exactly DA-15-C-fix-1's gap: previously EVERY unknown-email failure collapsed
+        # into the single, literal 'unscoped' bucket together with EVERY OTHER unrelated
+        # unknown-email failure from any other source; now each distinct GUESSED address gets
+        # its own bucket -- deliberately NOT the submitter's IP (`audit.ip_hmac`): grouping by
+        # the TARGETED address catches a credential-stuffing burst against one account/address
+        # regardless of how many source IPs it comes from (the realistic botnet shape), which
+        # an IP-keyed bucket would instead split up and under-count. It also happens to be the
+        # key that is actually source-distinguishing inside this repo's own test harness
+        # (`scripts/gate.sh`'s pytest/e2e clients all share one fixed connection identity, so
+        # an IP-keyed bucket would still have collapsed every unrelated test's unknown-email
+        # failures together -- see the ADR's "Dashboard" section).
         audit.record_event(
             session,
             audit.EVENT_LOGIN_FAILURE,
             user_id=user.id if user is not None else None,
+            target=lockout.lockout_key(settings.lockout_hmac_secret, request.email),
             result="invalid_credentials",
         )
         session.commit()

@@ -441,6 +441,150 @@ def test_admin_alerts_audit_anomaly_many_distinct_actors_never_sums_to_a_false_p
     assert "audit_anomaly" not in codes
 
 
+def test_admin_alerts_audit_anomaly_many_unknown_emails_never_sums_to_a_false_positive(
+    api_env: Engine,
+) -> None:
+    """15-C-fix2 (DA-15-C-fix-1): the SAME false-positive shape as the ``user_id`` test
+    above, but for the branch that test did not cover -- ``EVENT_LOGIN_FAILURE`` with NO
+    ``user_id`` (an unknown/non-existent email), which used to collapse into the single,
+    literal ``'unscoped'`` bucket together with every OTHER unrelated unknown-email failure
+    from any other source. Many DIFFERENT guessed addresses, each hit below the threshold on
+    its own, must never sum into one false positive now that each carries its own
+    ``target = lockout.lockout_key(email)``."""
+    from rag_app import audit, lockout
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    per_address = AUDIT_ANOMALY_THRESHOLD - 1
+    address_count = 5
+    assert per_address * address_count > AUDIT_ANOMALY_THRESHOLD  # the old, buggy total
+    with Session(api_env) as session:
+        for i in range(address_count):
+            email = f"guessed-{i}-{uuid.uuid4().hex[:8]}@example.test"  # never created
+            target = lockout.lockout_key(secret, email)
+            for _ in range(per_address):
+                audit.record_event(
+                    session,
+                    audit.EVENT_LOGIN_FAILURE,
+                    target=target,
+                    result="invalid_credentials",
+                )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_admin_alerts_audit_anomaly_fires_for_one_concentrated_unknown_email(
+    api_env: Engine,
+) -> None:
+    """Negative control for the test above: many attempts against the SAME guessed address
+    (one target, repeated -- the real credential-stuffing-against-one-account shape) still
+    fires, even surrounded by the same kind of harmless many-distinct-addresses noise."""
+    from rag_app import audit, lockout
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    with Session(api_env) as session:
+        for i in range(4):  # unrelated noise, each address well below the threshold
+            email = f"noise-{i}-{uuid.uuid4().hex[:8]}@example.test"
+            audit.record_event(
+                session,
+                audit.EVENT_LOGIN_FAILURE,
+                target=lockout.lockout_key(secret, email),
+                result="invalid_credentials",
+            )
+        victim_target = lockout.lockout_key(secret, "victim@example.test")
+        for _ in range(AUDIT_ANOMALY_THRESHOLD):  # one address, hit repeatedly
+            audit.record_event(
+                session,
+                audit.EVENT_LOGIN_FAILURE,
+                target=victim_target,
+                result="invalid_credentials",
+            )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" in codes
+
+
+def test_admin_alerts_audit_anomaly_many_distinct_lockouts_never_sum_to_a_false_positive(
+    api_env: Engine,
+) -> None:
+    """15-C-fix2: ``EVENT_LOCKOUT`` gained the same ``target`` identity key as
+    ``EVENT_LOGIN_FAILURE`` above -- many DIFFERENT locked-out addresses must not sum into
+    one false positive either, now that each carries its own
+    ``target = lockout.lockout_key(email)`` instead of the shared ``'unscoped'`` bucket."""
+    from rag_app import audit, lockout
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    per_address = AUDIT_ANOMALY_THRESHOLD - 1
+    address_count = 5
+    assert per_address * address_count > AUDIT_ANOMALY_THRESHOLD  # the old, buggy total
+    with Session(api_env) as session:
+        for i in range(address_count):
+            email = f"locked-{i}-{uuid.uuid4().hex[:8]}@example.test"
+            target = lockout.lockout_key(secret, email)
+            for _ in range(per_address):
+                audit.record_event(session, audit.EVENT_LOCKOUT, target=target, result="blocked")
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_login_failure_for_an_unknown_email_carries_a_real_per_address_target(
+    api_env: Engine,
+) -> None:
+    """15-C-fix2 (DA-15-C-fix-1), end-to-end through the real ``POST /auth/login`` route --
+    not just the unit-level ``record_event`` calls above: a wrong-password attempt against an
+    email with no account writes a ``login_failure`` row with NO ``user_id`` but a real,
+    non-null ``target``, and two DIFFERENT unknown emails get two DIFFERENT targets (never the
+    literal ``'unscoped'`` string)."""
+    from rag_app import lockout
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    email_a = f"unknown-a-{uuid.uuid4().hex[:8]}@example.test"
+    email_b = f"unknown-b-{uuid.uuid4().hex[:8]}@example.test"
+    for email in (email_a, email_b):
+        response = client.post("/auth/login", json={"email": email, "password": "whatever"})
+        assert response.status_code == 401
+
+    with api_env.begin() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT user_id, target FROM audit_events WHERE event_type = 'login_failure'"
+                " ORDER BY created_at"
+            )
+        ).all()
+    assert len(rows) == 2
+    for row in rows:
+        assert row.user_id is None
+        assert row.target is not None
+        assert row.target != "unscoped"
+    assert rows[0].target == lockout.lockout_key(secret, email_a)
+    assert rows[1].target == lockout.lockout_key(secret, email_b)
+    assert rows[0].target != rows[1].target
+
+
 def test_admin_alerts_audit_anomaly_fires_for_one_concentrated_source_amid_noise(
     api_env: Engine,
 ) -> None:

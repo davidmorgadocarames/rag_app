@@ -207,16 +207,46 @@ their system-wide total would) and
 control: a real single-source burst still fires, even surrounded by the same kind of
 harmless noise) cover all three directions.
 
-**Self-reported boundary:** `EVENT_LOCKOUT` and `EVENT_CSP_REPORT` have no reliable
-per-source identity (by design — recording one for `EVENT_LOCKOUT` would be a NEW
-enumeration surface, `api/auth.py`'s own comment; `csp_report.py` never captures an IP or
-session at all). Several DIFFERENT real lockouts (different accounts) or several DIFFERENT
-real CSP issues (different directive/origin pairs) still group together under their own
-`'unscoped'`/target bucket and can still sum toward the threshold — a narrower residual
-version of the same class of false positive this fix closes for the other three event types,
-accepted because both signals are already individually rare in practice and `lockout_spike`
-(a SEPARATE, pre-existing per-replica alert) already covers the lockout case from a different
-angle.
+**Self-reported boundary, closed in 15-C-fix2 (DA-15-C-fix-1):** the first cut above was
+undocumented-wider than it claimed — `EVENT_LOGIN_FAILURE` against an unknown/non-existent
+email ALSO fell into the literal `'unscoped'` bucket (no `user_id`, since no account exists;
+`api/auth.py:520` passed no `target`/`ip_hmac` either), not just `EVENT_LOCKOUT`/
+`EVENT_CSP_REPORT` as first written here. The single most common brute-force/
+credential-stuffing shape (guessing many emails, most of which don't exist) therefore shared
+ONE bucket with every OTHER unrelated unknown-email failure from any other source — the exact
+class of false positive this whole fix exists to close, just left open for this one path.
+
+**Fix (15-C-fix2):** both `EVENT_LOCKOUT` and the unknown-email branch of
+`EVENT_LOGIN_FAILURE` now carry `target = rag_app.lockout.lockout_key(secret, email)` — the
+SAME deterministic, one-way, per-address HMAC the lockout counter itself is already keyed by
+(free: no extra query, no new enumeration surface — it reveals only "repeat activity against
+the same address", exactly what the lock mechanism already signals by existing at all). This
+makes `'unscoped'` **unreachable today** for every event type `ANOMALY_EVENT_TYPES` currently
+lists: `mfa_stepup_failure` always has `user_id` (only reachable once authenticated),
+`rate_limit_block` always has `user_id` or `ip_hmac`, `csp_report` always has `target`, and
+`lockout`/`login_failure` now always have `user_id` or `target`. The `'unscoped'` branch of
+`_AUDIT_ANOMALY_COUNT_SQL`'s `COALESCE` is kept as a defensive fallback for a future
+`ANOMALY_EVENT_TYPES` addition that genuinely carries no identity key, not because any current
+event type still reaches it.
+
+**Deliberately `target` (the address), not `ip_hmac` (the source), for this pair of events:**
+DA-15-C-fix-1 suggested `audit.ip_hmac(client_ip)` (the same key `rate_limit_block` already
+uses) as one option. Rejected in favour of the per-address key for two reasons, not just
+gate-harness convenience: (1) grouping by the TARGETED address catches a credential-stuffing
+burst against one account regardless of how many source IPs it comes from (the realistic
+botnet shape) — an IP-keyed bucket would instead SPLIT that same attack across many buckets
+and under-count it, the opposite of what this alert is for; (2) empirically, this repo's own
+test/CI harness has no source-distinguishing IP at all — every `pytest`/`TestClient` call
+shares one fixed connection identity, and every `e2e` Playwright worker's traffic reaches the
+backend through the one BFF/reverse-proxy hop, so an `ip_hmac`-keyed bucket would still have
+collapsed every unrelated test's unknown-email failures into one group, the SAME failure mode
+`gate.sh --full` hit, just renamed. `CLIENT_IP_HMAC_KEYS`-signed `ip_hmac` remains the right
+key for `rate_limit_block` (an IP-sourced-abuse signal, not an account-targeting one) and
+`csp_report` keeps its own `target` (directive:origin) — neither changed here. Consistent
+with `rag_app.lockout`'s own pre-existing DEBT-034 design note: keying the LOCK ITSELF by
+email rather than IP is deliberate, because an IP axis cannot stop one source flooding MANY
+different accounts/addresses from a shared address — the exact shape this alert must also
+catch.
 
 ### 15-C-fix — the audit panel (T15.3.6 completed)
 
