@@ -17,6 +17,7 @@ from rag_app import sessions as session_service
 from rag_app.api.deps import (
     SessionDep,
     SignupTrackerDep,
+    _client_ip,
     rate_limit_account,
     rate_limit_email,
     rate_limit_login,
@@ -210,7 +211,16 @@ def register(
     outcomes are now the literal same code path up to that point, never a cheaper one for an
     attacker to time against (``test_register_timing_does_not_distinguish_an_existing_account_
     from_a_new_one``)."""
-    ip = http.client.host if http.client else "unknown"
+    # DEBT-074 (fix block 15-F): the raw connection address used to be scored here directly
+    # (``http.client.host``), which on Azure is the BFF's own single internal address for
+    # EVERY caller (internal ingress only) -- any 5 sign-ups in an hour, by anyone, blocked
+    # ALL registrations for up to an hour, making the per-IP anti-Sybil check meaningless.
+    # ``_client_ip`` (``api/deps.py``, T12.1.6) resolves the signed, BFF-derived real client
+    # address when ``CLIENT_IP_HMAC_KEYS`` is configured, and only falls back to the raw
+    # connection address (recorded as a security event) when the signature is missing, stale
+    # or forged -- the same resolution every other unauthenticated rate limit in this module
+    # already uses (``rate_limit_login``, ``rate_limit_email``).
+    ip = _client_ip(http)
     if is_high_risk(signup_risk_score(request.email, tracker.count(ip))):
         # T13.0.6: "reason" is a 2-value bounded vocabulary, never the address/IP itself
         # (log hygiene) -- disposable-domain is checked first since it alone is enough to

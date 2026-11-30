@@ -797,6 +797,26 @@ catalogue analysis; this is the implementation summary.
   missing/forged/stale signature falls back to the connection address and emits a
   `result`-labelled security event (`client_ip_signature_total{result="verified|fallback|
   stale|forged"}`, no IP label — `rag_app.metrics.CLIENT_IP_SIGNATURE_TOTAL`).
+  **`CLIENT_IP_TRUSTED_HOPS` semantics (T15.8.1, DEBT-063):** `X-Forwarded-For` is a
+  comma-separated list that each hop (proxy/ingress) APPENDS to on its way in; the entry at
+  `trustedHops` positions in from the RIGHT is the one the BFF trusts as "the real client" —
+  `frontend/lib/clientIp.ts::extractClientIp` (tested fixture-by-fixture in
+  `frontend/lib/clientIp.test.ts`). `0` (the default) trusts the right-most entry outright —
+  correct when Azure's own ingress is the only thing that ever appends to the header before
+  the BFF reads it. **Too LOW** (e.g. `0` when the BFF's own runtime also appends a local
+  hop) picks up that extra, usually-identical local/socket address instead of the real
+  client — not a spoofing risk by itself, but it quietly re-creates the exact "one shared
+  bucket" problem signing exists to fix (measured once per environment at the T12.6a.5 Azure
+  smoke, not re-measured automatically). **Too HIGH is a real spoofing risk, not just a
+  degradation:** `X-Forwarded-For` is client-settable on the way IN — a caller can prepend
+  arbitrary fake entries of its own before any trusted hop ever appends anything; trusting
+  more hops in from the right than your own infrastructure actually adds walks back into
+  that attacker-controlled prefix, letting a single attacker claim a fresh IP on every
+  request and defeat the rate limit entirely (`extractClientIp` clamps an excessive
+  `trustedHops` to the FIRST entry rather than erroring, so a misconfiguration this far wrong
+  is silent, not a crash — `frontend/lib/clientIp.test.ts::"extractClientIp never goes
+  negative: too many trusted hops clamps to the first entry"`). Set it to the exact number of
+  hops your own infrastructure adds between the real client and the BFF, no more.
   **Caveat (DA-12aC-2, DEBT-034, accepted until 12b):** this only protects callers that
   actually go through the BFF — a request reaching the still-public backend directly in 12a
   falls back to the shared address, so `login:<email>:<ip>` collapses to `login:<email>`
