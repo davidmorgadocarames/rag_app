@@ -55,6 +55,8 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "GET", pattern: /^\/admin\/eval$/ },
   { method: "GET", pattern: /^\/admin\/erasure$/ },
   { method: "GET", pattern: /^\/admin\/stream$/ },
+  // T15.3.6 (15-C-fix): the audit panel's own read.
+  { method: "GET", pattern: /^\/admin\/audit\/events$/ },
   { method: "POST", pattern: /^\/admin\/erasure\/[^/]+\/purge-now$/ },
   { method: "POST", pattern: /^\/admin\/erasure\/[^/]+\/retry$/ },
   { method: "POST", pattern: /^\/admin\/users\/erase$/ },

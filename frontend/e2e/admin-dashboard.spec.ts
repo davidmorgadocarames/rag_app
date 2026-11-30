@@ -156,6 +156,17 @@ test("an admin can enrol MFA, step up, and see the redesigned dashboard shell", 
 
   await page.getByTestId("admin-nav-erasure").click();
   await expect(page.getByTestId("admin-erasure-panel")).toBeVisible();
+
+  // T15.3.6 (15-C-fix): the audit panel -- a new, non-mockup section (reuses the
+  // Erasure/Latency panels' own card/table pattern, see AuditPanel.tsx's own header
+  // comment). Lazily fetched (GET /admin/audit/events) only once this nav item is actually
+  // opened -- by now this admin has already logged in and enrolled/stepped-up MFA, each a
+  // real `audit_events` row, so at least one row is guaranteed, never an empty table.
+  await page.getByTestId("admin-nav-audit").click();
+  await expect(page.getByTestId("admin-audit-panel")).toBeVisible();
+  await expect(page.getByTestId("audit-event-row").first()).toBeVisible();
+  // Pseudonymous ids only: never a raw IP address or an e-mail anywhere in the panel.
+  await expect(page.getByTestId("admin-audit-panel")).not.toContainText("@");
 });
 
 test("the admin can erase another account's data through the erasure panel", async ({ page }) => {

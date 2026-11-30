@@ -435,6 +435,29 @@ export interface AdminAlertOut {
   feature_ids?: string[];
 }
 
+// T15.3.6 (15-C-fix): one row of the security audit log (backend `rag_app.audit`) -- every
+// field is already opaque by construction on the wire (the backend's own "no PII" rule):
+// `user_id`/`ip_hmac` are an account id / a keyed digest, never a raw address, and `target`
+// is whatever opaque value the emitter wrote (e.g. a rate-limit action name, a CSP
+// directive:origin pair) -- never an email. `actor_role` is a LEFT JOIN against the live
+// `users` table, so it is null once an actor's account no longer exists (erasure/
+// pseudonymisation already nulls `user_id` itself first) or for events that never carry an
+// actor (`lockout`, `csp_report` -- "the event itself is the signal", `rag_app/api/auth.py`).
+export interface AuditEventOut {
+  id: string;
+  event_type: string;
+  user_id: string | null;
+  actor_role: string | null;
+  target: string | null;
+  result: string;
+  ip_hmac: string | null;
+  created_at: string;
+}
+
+export interface AdminAuditEventsResponse {
+  events: AuditEventOut[];
+}
+
 export interface ErasureActionResponse {
   detail: string;
   request_id: string;
@@ -463,6 +486,13 @@ export function adminEval(wake: WakeHooks = {}): Promise<AdminEvalResponse> {
 
 export function adminErasure(wake: WakeHooks = {}): Promise<AdminErasureResponse> {
   return request("/admin/erasure", {}, wake);
+}
+
+// T15.3.6 (15-C-fix): the audit panel's own read -- fetched lazily (AdminDashboard only
+// calls this once the Audit nav section is actually opened), never on the hot poll/SSE path
+// every other section's data rides.
+export function adminAuditEvents(wake: WakeHooks = {}): Promise<AdminAuditEventsResponse> {
+  return request("/admin/audit/events", {}, wake);
 }
 
 export function adminErasurePurgeNow(requestId: string): Promise<ErasureActionResponse> {

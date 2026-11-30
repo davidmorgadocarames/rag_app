@@ -38,6 +38,8 @@ test("the allow-listed backend routes pass", () => {
   assert.equal(isAllowedUpstreamPath("GET", "/admin/eval"), true);
   assert.equal(isAllowedUpstreamPath("GET", "/admin/erasure"), true);
   assert.equal(isAllowedUpstreamPath("GET", "/admin/stream"), true);
+  // T15.3.6 (15-C-fix): the audit panel's own read.
+  assert.equal(isAllowedUpstreamPath("GET", "/admin/audit/events"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/admin/erasure/abc-123/purge-now"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/admin/erasure/abc-123/retry"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/admin/users/erase"), true);
@@ -158,6 +160,7 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   adminLatency: () => api.adminLatency(),
   adminEval: () => api.adminEval(),
   adminErasure: () => api.adminErasure(),
+  adminAuditEvents: () => api.adminAuditEvents(),
   adminErasurePurgeNow: () => api.adminErasurePurgeNow("req-1"),
   adminErasureRetry: () => api.adminErasureRetry("req-1"),
   adminEraseUser: () => api.adminEraseUser("new@example.test", "ERASE"),
