@@ -95,9 +95,12 @@ export RESTART_CHECK_VOLUME
 # CSRF_SECRET (T12.1.4): required by docker-compose.yml like DATA_MASTER_KEY --
 # a fresh random one per run unless set, so `docker compose config` never refuses here.
 export CSRF_SECRET="${CSRF_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
-# CLIENT_IP_HMAC_KEYS (T12.1.6, DEBT-033/DA-12aC-1): required with ENV=prod (this script's
-# default below) since 12a-C's validate_api_settings change -- same throwaway-value pattern
-# as CSRF_SECRET, else the backend refuses to start and every `up` step here fails.
+# CLIENT_IP_HMAC_KEYS (T12.1.6, DEBT-033/DA-12aC-1, 15-F-fix2): required with ENV=prod (this
+# script's default below) since 12a-C's validate_api_settings change, AND unconditionally
+# required by docker-compose.yml itself since 15-F-fix2 (both the backend and frontend
+# services now use `:?`, like CSRF_SECRET) -- `docker compose config`/`up` interpolates every
+# service's variables up front, so an unset value here would fail even though this script
+# never starts the `frontend` service. Same throwaway-value pattern as CSRF_SECRET.
 export CLIENT_IP_HMAC_KEYS="${CLIENT_IP_HMAC_KEYS:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')}"
 # LOCKOUT_HMAC_SECRET (T12.4.2): required like CSRF_SECRET, else the backend
 # refuses to start and every `up` step here fails.

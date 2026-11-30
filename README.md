@@ -432,25 +432,50 @@ the script's own re-entrant calls never write a log file; nothing prunes the dir
 
 ### Run everything with Docker
 
-The containers use a **native** Ollama (GPU, `ollama serve` in WSL2) by default:
+The containers use a **native** Ollama (GPU, `ollama serve` in WSL2) by default. Compose
+requires four secrets up front — `DATA_MASTER_KEY`, `CSRF_SECRET`, `LOCKOUT_HMAC_SECRET` and
+`CLIENT_IP_HMAC_KEYS` (the last one joined the other three in 15-F-fix2) — either in the
+shell or in an optional repository-root `.env` (not `backend/.env`, which compose does not
+read; keys in `.env.example`); a root `.env` is the least error-prone way to run `up`
+repeatedly without retyping them every time:
 
 ```bash
 OLLAMA_NUM_PARALLEL=1 ollama serve &             # listens on 127.0.0.1:11434 only
 ollama pull bge-m3 && ollama pull qwen2.5:7b-instruct-q4_K_M
 scripts/dev/create_dev_volume.sh                 # once
-DATA_MASTER_KEY=... docker compose up -d --build   # db → roles → migrate → backend :8000, frontend :3000
+
+# Generate the four required secrets into a root .env (git-ignored); CSRF_SECRET/
+# LOCKOUT_HMAC_SECRET/CLIENT_IP_HMAC_KEYS share the same value on every run only if you keep
+# this file -- a fresh value each time still works, it just forces a re-login/re-signing.
+{
+  echo "DATA_MASTER_KEY=$(python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")"
+  echo "CSRF_SECRET=$(openssl rand -hex 32)"
+  echo "LOCKOUT_HMAC_SECRET=$(openssl rand -hex 32)"
+  echo "CLIENT_IP_HMAC_KEYS=$(openssl rand -hex 32)"
+} > .env
+chmod 600 .env
+
+docker compose up -d --build                     # db → roles → migrate → backend :8000, frontend :3000
 ```
 
-The backend container reaches it as `host.docker.internal:11434`: Docker Desktop forwards
+Leaving any of the four unset makes `docker compose config`/`up` refuse immediately with a
+clear "set `<NAME>` — see .env.example" message — never a container that starts and then
+crash-loops partway through boot (15-F-fix2: before it, an empty `CLIENT_IP_HMAC_KEYS` let
+the frontend container build and start, then crash-loop on its first request because its
+built image bakes `NODE_ENV=production`, which makes `frontend/lib/bffConfig.ts` refuse an
+empty key, DA-15-F-1). `CLIENT_IP_HMAC_KEYS` must be the SAME value on both the `backend` and
+`frontend` services (compose passes one shell variable to both) for the BFF's signed client
+IP to verify end to end; `CLIENT_IP_TRUSTED_HOPS` stays `0` for this topology (no reverse
+proxy sits in front of either container locally).
+
+The backend container reaches Ollama as `host.docker.internal:11434`: Docker Desktop forwards
 that to Windows' loopback, and WSL2's localhost forwarding relays it to Ollama's loopback
 port inside WSL, so Ollama (which has no authentication) is never exposed on the network.
 Every published port is bound to `127.0.0.1`. To use the containerised Ollama instead:
 `docker compose --profile ci up -d` with `CONTAINER_OLLAMA_HOST=http://ollama:11434`.
 A one-shot `db-roles` service applies `db/roles.sql` before the backend starts.
-Compose reads its variables from the shell or from an optional repository-root `.env` (not
-`backend/.env`, which compose does not read; keys in `.env.example`). The backend container
-runs with `ENV=prod` unless `ENV=dev` is set there, so development-only features stay off
-by default.
+The backend container runs with `ENV=prod` unless `ENV=dev` is set in the shell or the root
+`.env`, so development-only features stay off by default.
 
 Migrations run **once per `up`** in the one-shot `migrate` service (the slim `jobs` image,
 `backend/Dockerfile.jobs`: no torch, PostgreSQL 16 client, `age`), after `db-roles` and before

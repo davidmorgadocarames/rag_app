@@ -19,7 +19,9 @@
 # Every published port is bound to 127.0.0.1 only. Compose reads its variables from the shell
 # or from an OPTIONAL repository-root .env (git-ignored; not created by the setup steps, and
 # not the same file as backend/.env, which compose does not read; keys: .env.example).
-# DATA_MASTER_KEY must be set. ENV defaults to prod (fail-closed): with no
+# DATA_MASTER_KEY, CSRF_SECRET, LOCKOUT_HMAC_SECRET and CLIENT_IP_HMAC_KEYS must all be set
+# (15-F-fix2: CLIENT_IP_HMAC_KEYS joined the other three -- generate one the same way, see
+# .env.example). ENV defaults to prod (fail-closed): with no
 # ENV in the shell or a root .env, dev-only features stay off — export ENV=dev (or add it
 # to a root .env) for local development.
 services:
@@ -156,10 +158,16 @@ services:
       # Login lockout (T12.4.2): required like CSRF_SECRET (always, not only with
       # ENV=prod) -- a throwaway dev value is fine, never a real secret.
       LOCKOUT_HMAC_SECRET: ${LOCKOUT_HMAC_SECRET:?set LOCKOUT_HMAC_SECRET}
-      # Signed client IP (T12.1.6): empty is fine locally (the feature degrades to the
-      # connection address, no event) -- set the SAME value as the frontend's below to adopt
-      # it end to end.
-      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:-}
+      # Signed client IP (T12.1.6, 15-F-fix2): ALWAYS required here now, like CSRF_SECRET/
+      # LOCKOUT_HMAC_SECRET above -- not only with ENV=prod (the backend's own
+      # validate_api_settings check). Reason: the frontend's own image bakes
+      # NODE_ENV=production and refuses to start with an empty key (frontend/lib/
+      # bffConfig.ts, DA-15-F-1), so a `docker compose up` with this unset would otherwise
+      # crash-loop the frontend while leaving the backend to start fine with an unsigned
+      # fallback -- requiring it here too keeps both sides consistent and fails fast with
+      # one clear compose error instead of a mid-boot container crash. Set the SAME value as
+      # the frontend's below to sign/verify end to end.
+      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS — see .env.example}
       DATA_MASTER_KEY: ${DATA_MASTER_KEY:?set DATA_MASTER_KEY}
       ENV: ${ENV:-prod}
       # Global daily answer cap (R6-1): high locally; must stay positive with ENV=prod.
@@ -214,9 +222,21 @@ services:
       # client bundle. Since T12.1.7 the UI calls only relative /api/... paths (no build-time
       # backend URL at all -- NEXT_PUBLIC_API_URL is gone).
       BACKEND_URL: http://backend:8000
-      # Signed client IP (T12.1.6): same value as the backend's above to adopt it end to
-      # end; empty disables signing (the backend then just uses the connection address).
-      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:-}
+      # Signed client IP (T12.1.6, 15-F-fix2): ALWAYS required here, same value as the
+      # backend's above, to sign/verify end to end. `frontend/lib/bffConfig.ts` already
+      # refuses to start on an empty key with NODE_ENV=production (baked into this built
+      # image, DA-15-F-1) -- requiring it at the compose level too turns that into one
+      # clear `docker compose config`/`up` error instead of a container crash-loop.
+      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS — see .env.example}
+      # Number of X-Forwarded-For entries (from the right) added by something OTHER than
+      # the ingress whose client-IP entry we want. 0 (the default) is correct for this
+      # local topology: no reverse proxy sits in front of this container either (the host
+      # browser connects straight to 127.0.0.1:3000, same as `next dev`), so a real
+      # X-Forwarded-For header is normally absent locally and signing has nothing to sign --
+      # the key being mandatory above only guarantees BOTH sides are ready to sign/verify
+      # the moment something upstream (a future local reverse proxy, or a curl/e2e caller
+      # that sets X-Forwarded-For itself) starts appending one hop (docs/TRD.md's CLIENT_IP
+      # section).
       CLIENT_IP_TRUSTED_HOPS: ${CLIENT_IP_TRUSTED_HOPS:-0}
     depends_on:
       - backend
