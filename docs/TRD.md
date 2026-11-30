@@ -804,26 +804,51 @@ catalogue analysis; this is the implementation summary.
   signing too, a frontend secretRef gone empty after initial setup (rotation mistake, a
   redeploy missing `--set-env-vars`, a manual portal edit) silently reverted EVERY per-client
   control to the shared-bucket bug, with no crash and no alert — only a
-  `client_ip_signature_total{result="fallback"}` counter tick. `frontend/lib/bffConfig.ts` now
+  `client_ip_signature_total{result="fallback"}` counter tick. `frontend/lib/bffConfig.ts`
   mirrors the backend's style (throw at config load, like its existing `BACKEND_URL` check):
   with `NODE_ENV=production` (the only production signal that already exists anywhere in the
   BFF — `frontend/Dockerfile` bakes it into every built image, including the one CD deploys to
   Azure; the frontend has no `ENV=dev/prod` variable of its own to mirror) and an
-  empty/missing/whitespace-only `CLIENT_IP_HMAC_KEYS`, the BFF now refuses to start rather than
-  silently falling back. The thrown message names the variable only, never a key value.
+  empty/missing/whitespace-only `CLIENT_IP_HMAC_KEYS`, `bffConfig()` refuses the config rather
+  than silently falling back. The thrown message names the variable only, never a key value.
   Dev (`next dev`) and `node --test` never set `NODE_ENV=production`, so today's
   unsigned/fallback behaviour there is unchanged (`bffConfig.test.ts`'s negative controls).
-  **Self-reported boundary:** the local full-stack `docker compose up` workflow
-  (`README.md` "Run everything with Docker") builds the SAME image (`frontend/Dockerfile`,
-  `NODE_ENV=production` baked in) as Azure — unlike the backend, whose own `ENV` variable can
-  be set to `dev` in a root `.env` to opt out of its `ENV=prod` checks, the frontend has no
-  such knob. A developer who runs `docker compose up` with the documented empty
-  `CLIENT_IP_HMAC_KEYS` default (`.env.example`) will now see the frontend container refuse to
-  start/crash-loop, where before it silently ran unsigned. Mitigation: set
-  `CLIENT_IP_HMAC_KEYS` in the root `.env` for a full `docker compose up` run, or use
-  `npm run dev` (`next dev`, `NODE_ENV=development`) for frontend-only local work instead —
-  `.env.example`'s own comment has not yet been updated to say so (flagged for the user,
-  15-F-fix report, not fixed in this block to keep its diff scoped to the fail-fast itself).
+  **A real boot-time crash, not a per-request 500 (15-F-fix3, correcting 15-F-fix's own
+  claim):** 15-F-fix originally called `bffConfig()` only lazily, inside each route handler's
+  own function body (`api/health`, `api/wake`, `api/[...path]`, `admin/page.tsx`) — the
+  standalone server (`node server.js`) started fine, the port opened, and every real request
+  (including `/api/health`) came back as a 500 from an otherwise `Running`/`Healthy` replica;
+  `/admin` additionally mapped the thrown config error into the SAME misleading "waking, reload
+  this page" banner a genuine cold start shows (`app/admin/page.tsx`'s old inline
+  `loadFeatures()` caught `bffConfig()`'s throw in the same catch-all as the backend fetch —
+  fixed by extracting the decision into `lib/adminLoadFeatures.ts`, which calls the config
+  loader OUTSIDE the try/catch so a config error always propagates). Neither of those is a
+  "crash-loop". 15-F-fix3 adds `frontend/instrumentation.ts` (Next's own server-boot hook,
+  stable since Next 15, no config flag needed) so the SAME check now runs once at boot. Its
+  `register()` does not just let the thrown error propagate, though: measured directly on this
+  repo's built standalone server (`next build` then `node .next/standalone/server.js`), a plain
+  throw from `register()` is only logged ("Failed to prepare server") by an eager,
+  fire-and-forget `prepare()` call inside Next's own server code — the process stays up and a
+  lazily-initialized render path keeps answering every request with its own 500, which is the
+  SAME non-crash signature as before, just with one extra log line. `register()` therefore logs
+  the error and calls `process.exit(1)` itself. Re-measured with that fix in place: the process
+  exits non-zero in well under a second, before any request can be served — a real, observable
+  crash Container Apps restarts (a genuine crash-loop) and CD's own post-deploy
+  `scripts/cd/health_check.sh` correctly never sees a healthy response to roll forward on.
+  `next build` never calls `register()` at all (Next skips it during
+  `NEXT_PHASE=phase-production-build`), so this is a boot-time-only check, same as
+  `BACKEND_URL`'s own pre-existing unconditional throw in `bffConfig.ts` never having broken a
+  build either.
+  **Local `docker compose up` is no longer a self-reported boundary (closed by 15-F-fix2,
+  2026-11-30):** this paragraph used to flag that the local full-stack `docker compose up`
+  workflow built the SAME image (`NODE_ENV=production` baked in) as Azure, with
+  `CLIENT_IP_HMAC_KEYS` defaulting to empty in `.env.example` — so the documented local flow
+  would hit the same guard Azure does. 15-F-fix2 fixed this (not just documented it):
+  `docker-compose.yml` now requires `CLIENT_IP_HMAC_KEYS` (the same `${VAR:?...}` pattern
+  already used for `CSRF_SECRET`/`LOCKOUT_HMAC_SECRET`) on BOTH the `backend` and `frontend`
+  services, and `README.md`/`.env.example` were updated to generate it alongside the other
+  three secrets. `docker compose config`/`up` now fails immediately with one clear message if
+  it is unset, never a container that starts and then fails on its first request.
   **`CLIENT_IP_TRUSTED_HOPS` semantics (T15.8.1, DEBT-063):** `X-Forwarded-For` is a
   comma-separated list that each hop (proxy/ingress) APPENDS to on its way in; the entry at
   `trustedHops` positions in from the RIGHT is the one the BFF trusts as "the real client" —

@@ -161,12 +161,15 @@ services:
       # Signed client IP (T12.1.6, 15-F-fix2): ALWAYS required here now, like CSRF_SECRET/
       # LOCKOUT_HMAC_SECRET above -- not only with ENV=prod (the backend's own
       # validate_api_settings check). Reason: the frontend's own image bakes
-      # NODE_ENV=production and refuses to start with an empty key (frontend/lib/
-      # bffConfig.ts, DA-15-F-1), so a `docker compose up` with this unset would otherwise
-      # crash-loop the frontend while leaving the backend to start fine with an unsigned
-      # fallback -- requiring it here too keeps both sides consistent and fails fast with
-      # one clear compose error instead of a mid-boot container crash. Set the SAME value as
-      # the frontend's below to sign/verify end to end.
+      # NODE_ENV=production and refuses to boot on an empty key (frontend/instrumentation.ts
+      # + frontend/lib/bffConfig.ts, DA-15-F-1/15-F-fix3: the frontend process calls
+      # `process.exit(1)` itself before serving anything), so a `docker compose up` with this
+      # unset would otherwise leave the frontend container exited (no `restart:` policy here
+      # -- a one-time crash locally, not a loop; Azure's Container Apps replica IS what
+      # actually loops/restarts) while the backend starts fine with an unsigned fallback --
+      # requiring it here too keeps both sides consistent and fails fast with one clear
+      # compose error instead of a container that builds, starts, then exits. Set the SAME
+      # value as the frontend's below to sign/verify end to end.
       CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS — see .env.example}
       DATA_MASTER_KEY: ${DATA_MASTER_KEY:?set DATA_MASTER_KEY}
       ENV: ${ENV:-prod}
@@ -223,10 +226,13 @@ services:
       # backend URL at all -- NEXT_PUBLIC_API_URL is gone).
       BACKEND_URL: http://backend:8000
       # Signed client IP (T12.1.6, 15-F-fix2): ALWAYS required here, same value as the
-      # backend's above, to sign/verify end to end. `frontend/lib/bffConfig.ts` already
-      # refuses to start on an empty key with NODE_ENV=production (baked into this built
-      # image, DA-15-F-1) -- requiring it at the compose level too turns that into one
-      # clear `docker compose config`/`up` error instead of a container crash-loop.
+      # backend's above, to sign/verify end to end. `frontend/instrumentation.ts` (Next's
+      # own boot hook) already calls `bffConfig()` and exits the process non-zero BEFORE it
+      # ever serves anything on an empty key with NODE_ENV=production (baked into this built
+      # image, DA-15-F-1/15-F-fix3) -- requiring it at the compose level too turns that into
+      # one clear `docker compose config`/`up` error instead of a container that exits right
+      # after it starts (locally a one-time exit, no `restart:` policy on this service; on
+      # Azure Container Apps the equivalent is a genuine, repeating crash-loop).
       CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS — see .env.example}
       # Number of X-Forwarded-For entries (from the right) added by something OTHER than
       # the ingress whose client-IP entry we want. 0 (the default) is correct for this

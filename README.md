@@ -286,10 +286,12 @@ $env:PYTHONPATH = "src"
 Copy-Item ..\.env.example .env
 ```
 
-Fill in two required secrets in `backend/.env` (it is git-ignored and must never be committed):
+Fill in three required secrets in `backend/.env` (it is git-ignored and must never be
+committed):
 
 ```bash
 python -c "import secrets; print('CSRF_SECRET=' + secrets.token_urlsafe(64))"   # T12.1.4
+python -c "import secrets; print('LOCKOUT_HMAC_SECRET=' + secrets.token_urlsafe(64))"   # T12.4.2
 python -c "from cryptography.fernet import Fernet; print('DATA_MASTER_KEY=' + Fernet.generate_key().decode())"
 chmod 600 .env                                 # secrets: owner-only (scripts/prereqs/check.sh checks it)
 ```
@@ -297,9 +299,9 @@ chmod 600 .env                                 # secrets: owner-only (scripts/pr
 Keep **one** `DATA_MASTER_KEY` per database, and keep a copy in your password manager: every
 user's data key is wrapped with it. Native runs read `backend/.env`; compose reads the shell or
 a root `.env` — use the same key in both. The API checks this at start-up: it validates
-`DATABASE_URL`, `CSRF_SECRET` (≥ 32 characters) and
-`DATA_MASTER_KEY` (a Fernet key), and it refuses to start when the key is not the one the
-database was initialised with (a stored key fingerprint) — see
+`DATABASE_URL`, `CSRF_SECRET` (≥ 32 characters), `LOCKOUT_HMAC_SECRET` (same length rule,
+T12.4.2, login lockout) and `DATA_MASTER_KEY` (a Fernet key), and it refuses to start when the
+key is not the one the database was initialised with (a stored key fingerprint) — see
 [Recovering from a changed master key](#recovering-from-a-changed-master-key).
 `CLIENT_IP_HMAC_KEYS` (T12.1.6, signed client IP) is required only with `ENV=prod` — leave it
 unset locally.
@@ -459,12 +461,15 @@ docker compose up -d --build                     # db → roles → migrate → 
 ```
 
 Leaving any of the four unset makes `docker compose config`/`up` refuse immediately with a
-clear "set `<NAME>` — see .env.example" message — never a container that starts and then
-crash-loops partway through boot (15-F-fix2: before it, an empty `CLIENT_IP_HMAC_KEYS` let
-the frontend container build and start, then crash-loop on its first request because its
-built image bakes `NODE_ENV=production`, which makes `frontend/lib/bffConfig.ts` refuse an
-empty key, DA-15-F-1). `CLIENT_IP_HMAC_KEYS` must be the SAME value on both the `backend` and
-`frontend` services (compose passes one shell variable to both) for the BFF's signed client
+clear "set `<NAME>` — see .env.example" message — never a container that starts and then fails
+partway through boot (15-F-fix2: before it, an empty `CLIENT_IP_HMAC_KEYS` let the frontend
+container build and start, then exit non-zero at boot, before serving anything, because its
+built image bakes `NODE_ENV=production`, which makes `frontend/instrumentation.ts` +
+`frontend/lib/bffConfig.ts` refuse an empty key, DA-15-F-1/15-F-fix3 — locally that is one
+container exit, not a loop (no `restart:` policy on these services); on Azure Container Apps
+the equivalent is a genuine, repeating crash-loop). `CLIENT_IP_HMAC_KEYS` must be the SAME
+value on both the `backend` and `frontend` services (compose passes one shell variable to both)
+for the BFF's signed client
 IP to verify end to end; `CLIENT_IP_TRUSTED_HOPS` stays `0` for this topology (no reverse
 proxy sits in front of either container locally).
 

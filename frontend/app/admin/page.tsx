@@ -8,51 +8,37 @@
 
 import { headers } from "next/headers";
 
-import type { AdminFeaturesResponse } from "@/lib/api";
 import { bffConfig } from "@/lib/bffConfig";
 import { proxyToBackend } from "@/lib/bffProxy";
-import { classifyWakeSignal } from "@/lib/wakeUp";
+import { loadAdminFeatures } from "@/lib/adminLoadFeatures";
 import AdminDashboard from "@/components/admin/AdminDashboard";
 import WakeBanner from "@/components/WakeBanner";
 
 export const dynamic = "force-dynamic"; // never statically generated (D12.2) -- a fresh check every time
 
-type LoadResult =
-  | { ok: true; data: AdminFeaturesResponse }
-  // T13.9.1 (DEBT-056): distinguishes "really not an admin" (a real 4xx: show today's
-  // message) from a cold-start-shaped failure (never show it as "you do not have access" --
-  // that would be a 4xx-shaped lie about a user who may well be an admin).
-  | { ok: false; waking: boolean };
-
-async function loadFeatures(): Promise<LoadResult> {
+// 15-F-fix3 (DA re-check on c73f835): the actual decision logic (a BFF config error vs. a
+// real cold start vs. a real 4xx) lives in lib/adminLoadFeatures.ts, where `node --test` can
+// exercise it directly against an injected config loader/backend call. This wrapper only
+// supplies the two Next.js-dependent pieces (`headers()`, `bffConfig()`/`proxyToBackend()`)
+// -- same thin-wrapper-around-a-pure-module pattern as middleware.ts.
+async function loadFeatures() {
   // next/headers' ReadonlyHeaders only differs from DOM Headers in being read-only --
   // proxyToBackend only ever calls .get() on it, so this cast is structurally safe.
   const incoming = (await headers()) as unknown as Headers;
-  try {
-    const response = await proxyToBackend(
-      {
-        method: "GET",
-        path: "/admin/features",
-        search: "",
-        headers: incoming,
-        body: null,
-      },
-      bffConfig(),
-    );
-    if (response.ok) return { ok: true, data: (await response.json()) as AdminFeaturesResponse };
-    let detail: string | null = null;
-    try {
-      const body = await response.json();
-      if (typeof body?.detail === "string") detail = body.detail;
-    } catch {
-      // keep detail null
-    }
-    return { ok: false, waking: classifyWakeSignal(response.status, detail) !== "none" };
-  } catch {
-    // The BFF's own fetch to the backend never got a response at all -- the same signature
-    // as a cold start with no replica listening yet.
-    return { ok: false, waking: true };
-  }
+  return loadAdminFeatures(
+    () => bffConfig(),
+    (config) =>
+      proxyToBackend(
+        {
+          method: "GET",
+          path: "/admin/features",
+          search: "",
+          headers: incoming,
+          body: null,
+        },
+        config,
+      ),
+  );
 }
 
 export default async function AdminPage() {
