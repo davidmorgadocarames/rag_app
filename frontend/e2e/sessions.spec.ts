@@ -73,7 +73,9 @@ test.describe("BFF regression (15-B-fix4, DA-15-B-verify-1): user-agent reaches 
     // always rendered "Unknown device" because the header never reached the backend at all
     // (frontend/lib/bffProxy.ts's FORWARDED_REQUEST_HEADERS omitted "user-agent").
     await loginAndReachChat(page, SESSIONS_EMAIL as string, SESSIONS_PASSWORD as string);
+    await expect(page).toHaveURL(/\/chat$/);
     await page.goto("/account/sessions");
+    await expect(page.getByTestId("session-list")).toBeVisible();
 
     const row = page.getByTestId("session-row").first();
     await expect(row).toBeVisible();
