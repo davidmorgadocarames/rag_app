@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from rag_app import lockout, metrics, warmup
+from rag_app import audit, lockout, metrics, warmup
 from rag_app import sessions as session_service
 from rag_app.api.deps import (
     SessionDep,
@@ -464,6 +464,7 @@ def reset_password(request: ResetPasswordRequest, session: SessionDep) -> Messag
     session_service.revoke_all(session, user.id)
     if user.email is not None:
         lockout.clear_lockout(session, get_settings().lockout_hmac_secret, user.email)
+    audit.record_event(session, audit.EVENT_PASSWORD_RESET, user_id=user.id, result="success")
     session.commit()
     return MessageResponse(detail="Password has been reset. Please log in again.")
 
@@ -490,6 +491,12 @@ def login(
     if lock is not None and lock > dt.datetime.now(dt.UTC):
         retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
         metrics.LOCKOUT_HITS_TOTAL.inc()
+        # T15.3.2: no user lookup here on purpose -- the lock is keyed by email HMAC, not a
+        # user id, and adding one just for this audit row would both cost an extra query on
+        # every blocked attempt and create a new enumeration surface this route does not
+        # have today (user_id/target stay unset: the event itself is the signal).
+        audit.record_event(session, audit.EVENT_LOCKOUT, result="blocked")
+        session.commit()
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "too many failed attempts; account temporarily locked",
@@ -507,6 +514,15 @@ def login(
     valid = verify_password(request.password, password_hash)
     if user is None or user.password_hash is None or not valid:
         lockout.record_failed_login(session, settings.lockout_hmac_secret, request.email)
+        # T15.3.2: user_id only when a real account exists (never guessed from the email) --
+        # an unknown email still logs the failure, just with no user_id (same enumeration-
+        # safe collapse as the rest of this route).
+        audit.record_event(
+            session,
+            audit.EVENT_LOGIN_FAILURE,
+            user_id=user.id if user is not None else None,
+            result="invalid_credentials",
+        )
         session.commit()
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
     if settings.require_email_verification and not user.email_verified:
@@ -518,6 +534,7 @@ def login(
     # re-derived or updated later -- the hint is a label for THIS session's own lifetime).
     device_hint = session_service.device_hint_from_user_agent(http.headers.get("user-agent"))
     raw_session = session_service.create_session(session, user, device_hint=device_hint)
+    audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user.id, result="success")
     session.commit()
     set_session_cookie(response, raw_session)
     set_csrf_cookie(response, raw_session)

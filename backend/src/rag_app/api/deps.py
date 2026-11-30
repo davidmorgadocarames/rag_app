@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Callable, Coroutine, Iterator
 from typing import Annotated, Any
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from rag_app import metrics
+from rag_app import audit, metrics
 from rag_app.assistant.fast_path import match_fast_path
 from rag_app.client_ip import CLIENT_IP_HEADER, classify_client_ip_header
 from rag_app.config import get_settings
-from rag_app.db.session import make_session_factory
+from rag_app.db.session import make_engine, make_session_factory
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.generation import Answer, answer_question
 from rag_app.metrics_backend import MetricsBackend
@@ -135,8 +136,36 @@ def _client_ip(request: Request) -> str:
     return _connection_ip(request)
 
 
+def _record_rate_limit_block(action: str, user_id: uuid.UUID | None, client_ip: str) -> None:
+    """T15.3.2: a ``rate_limit_block`` audit event, written AFTER the 429 response is sent
+    (``BackgroundTasks``, never on the hot allow-path) -- same "own short-lived engine, never
+    raises" contract as ``rag_app.purger.run_one_in_background`` (a rate-limit dependency has
+    no request-scoped DB session of its own, and must not open one on every request just to
+    cover the rare blocked case)."""
+    engine = make_engine()
+    try:
+        from sqlalchemy.orm import Session as _Session
+
+        with _Session(engine) as session:
+            audit.record_event(
+                session,
+                audit.EVENT_RATE_LIMIT_BLOCK,
+                user_id=user_id,
+                target=action,
+                result="blocked",
+                ip_hmac_value=audit.ip_hmac(get_settings().lockout_hmac_secret, client_ip),
+            )
+            session.commit()
+    except Exception:  # noqa: BLE001 - best-effort audit write, never fails the 429 itself
+        logger.exception("rate-limit audit write failed for action=%s", action)
+    finally:
+        engine.dispose()
+
+
 def rate_limit_chat(
-    request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+    request: Request,
+    background_tasks: BackgroundTasks,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
     """Keyed by user + real IP (T12.1.6): the authenticated user's id (set by
     ``get_current_user`` on ``request.state.user_id`` -- it always runs before this
@@ -147,6 +176,7 @@ def rate_limit_chat(
     key = f"chat:{user_id}:{_client_ip(request)}" if user_id else f"chat:{_client_ip(request)}"
     if not limiter.allow(key, cost=cost):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="chat").inc()
+        background_tasks.add_task(_record_rate_limit_block, "chat", user_id, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -163,12 +193,17 @@ def rate_limit_account(action: str) -> Callable[..., None]:
     (``get_rate_limiter``); ``action`` only separates one route's bucket from another's."""
 
     def _dependency(
-        request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+        request: Request,
+        background_tasks: BackgroundTasks,
+        limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     ) -> None:
         user_id = getattr(request.state, "user_id", None)
         key = f"{action}:{user_id}:{_client_ip(request)}"
         if not limiter.allow(key, cost=1.0):
             metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="account").inc()
+            background_tasks.add_task(
+                _record_rate_limit_block, action, user_id, _client_ip(request)
+            )
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
     RATE_LIMIT_DEPENDENCIES.add(_dependency)
@@ -218,13 +253,18 @@ def get_answer_reserver() -> ReserveFn:
 
 
 def rate_limit_csp_report(
-    request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+    request: Request,
+    background_tasks: BackgroundTasks,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
     """``/csp-report`` (T12.2.2, E5): no account to key by (unauthenticated, no session) --
     the real client IP (T12.1.6) alone, so one noisy/hostile reporter cannot drown out
     everyone else's genuine reports either."""
     if not limiter.allow(f"csp-report:{_client_ip(request)}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="csp_report").inc()
+        background_tasks.add_task(
+            _record_rate_limit_block, "csp_report", None, _client_ip(request)
+        )
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -255,7 +295,9 @@ def get_wake_rate_limiter() -> RateLimiter:
 
 
 def rate_limit_wake_narrow(
-    request: Request, limiter: Annotated[RateLimiter, Depends(get_wake_rate_limiter)]
+    request: Request,
+    background_tasks: BackgroundTasks,
+    limiter: Annotated[RateLimiter, Depends(get_wake_rate_limiter)],
 ) -> None:
     """``GET /wake`` (DEC-050, T13.J4-fix): same shape as ``rate_limit_csp_report`` -- no
     account to key by (unauthenticated by design, no session), the real client IP alone --
@@ -263,6 +305,7 @@ def rate_limit_wake_narrow(
     shared one every other unauthenticated route uses."""
     if not limiter.allow(f"wake:{_client_ip(request)}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="wake").inc()
+        background_tasks.add_task(_record_rate_limit_block, "wake", None, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -270,7 +313,9 @@ RATE_LIMIT_DEPENDENCIES.add(rate_limit_wake_narrow)
 
 
 async def rate_limit_login(
-    request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+    request: Request,
+    background_tasks: BackgroundTasks,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
     """Keyed by account + real IP (T12.1.6): the submitted email (read from the raw body here
     -- NOT a typed ``LoginRequest`` parameter, which would make FastAPI treat this as a
@@ -285,6 +330,9 @@ async def rate_limit_login(
         pass
     if not limiter.allow(f"login:{email}:{_client_ip(request)}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="login").inc()
+        # T15.3.2: never the submitted email itself (target) -- same enumeration-safe
+        # collapse as the rest of the login path; the event alone is the signal.
+        background_tasks.add_task(_record_rate_limit_block, "login", None, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -300,7 +348,9 @@ def rate_limit_email(action: str) -> Callable[..., Coroutine[Any, Any, None]]:
     degrades to IP+global limiting only, and the route's own 422 still covers it."""
 
     async def _dependency(
-        request: Request, limiter: Annotated[EmailAbuseLimiter, Depends(get_email_abuse_limiter)]
+        request: Request,
+        background_tasks: BackgroundTasks,
+        limiter: Annotated[EmailAbuseLimiter, Depends(get_email_abuse_limiter)],
     ) -> None:
         email = "unknown"
         try:
@@ -311,6 +361,9 @@ def rate_limit_email(action: str) -> Callable[..., Coroutine[Any, Any, None]]:
             pass
         if not limiter.allow(action, _client_ip(request), email):
             metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="email").inc()
+            background_tasks.add_task(
+                _record_rate_limit_block, action, None, _client_ip(request)
+            )
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
     RATE_LIMIT_DEPENDENCIES.add(_dependency)

@@ -322,6 +322,59 @@ class EmailVerificationToken(Base):
     )
 
 
+class AuditEvent(Base):
+    """The security audit log (0010, T15.3.1, DEBT-007): one row per security-relevant
+    event (login, lockout, MFA, role change, admin action, erasure, password reset, session
+    revocation, rate-limit block, CSP report, defence-lab run -- see ``rag_app.audit`` for
+    the event-type constants and the emitter functions every call site uses).
+
+    ``user_id`` is deliberately OPAQUE and carries **no FK at all** -- not even
+    ``ON DELETE SET NULL`` (``AdminAction.admin_user_id``'s shape): the restricted app role
+    (``secrag_app``) must never be able to make an erasure fail on this table, and the row
+    must outlive the referenced account. ``rag_app.erasure.PURGE_STEPS``' own
+    ``audit_events`` step is what nulls it, leaf-first, before the ``users`` row goes.
+    ``target`` is always an opaque identifier, never raw PII (same "no PII in the audit
+    trail" rule ``AdminAction.target`` already follows). ``ip_hmac`` is
+    ``HMAC(LOCKOUT_HMAC_SECRET, ip)`` where an IP is available at all -- never the raw
+    address (same "signed/hashed, never raw" convention as ``rag_app.client_ip``).
+
+    Append-only for the real app role (T15.3.3, X4): ``secrag_app`` has ``INSERT, SELECT``
+    only -- the 0010 migration ``REVOKE``s ``UPDATE``/``DELETE`` right after the broad grant
+    every other table gets. ``secrag_purger`` has ``UPDATE (user_id)`` only (pseudonymise);
+    ``secrag_retention`` has ``SELECT, DELETE`` only (the daily retention Job, T15.3.4)."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+    )
+    event_type: Mapped[str] = mapped_column(String, index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    target: Mapped[str | None] = mapped_column(String, nullable=True)
+    result: Mapped[str] = mapped_column(String)
+    ip_hmac: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class DailyTokenBudget(Base):
+    """Per-user, per-day LLM token counter (0010, T15.3.1): created here so Phase 15 authors
+    exactly one migration; 15-D (T15.4.6) adds the code that reads/writes it for the daily
+    per-user cap. Unlike ``AuditEvent``, this HAS a real FK (``ON DELETE CASCADE``) -- it is
+    a pure usage counter, never a security record, so there is no reason to keep it once the
+    account is erased; the cascade is defence in depth, and ``rag_app.erasure.PURGE_STEPS``'
+    own leaf-first batched delete (before ``users``) is the primary, resumable mechanism."""
+
+    __tablename__ = "daily_token_budget"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    day: Mapped[dt.date] = mapped_column(Date, primary_key=True)
+    tokens_used: Mapped[int] = mapped_column(BigInteger, server_default="0")
+
+
 class AdminAction(Base):
     """Audit trail for every mutating ``/admin/*`` call (0008, T13.1.6): one row per admin
     POST, written in the SAME request. ``target`` is always an OPAQUE identifier (an erasure

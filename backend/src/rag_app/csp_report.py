@@ -9,6 +9,12 @@ conversations.py`` -- a cross-site form cannot "forge" a report that is itself t
 information this endpoint exists to collect.
 ``test_csp_report.py::test_a_request_with_no_csrf_token_is_still_accepted`` pins this.
 
+**T15.3.1/T15.3.2 (0010):** each parsed report ALSO writes the generic security audit log
+(``rag_app.audit.record_event``, event type ``csp_report``, ``user_id`` always unset -- this
+route still never reads or writes session/account state) -- the audit row's ``target`` is
+the SAME sanitised directive/origin pair already logged, nothing additional or less
+sanitised.
+
 Accepts both report shapes a browser may send:
 - the legacy ``application/csp-report`` body, ``{"csp-report": {"violated-directive": ...,
   "blocked-uri": ...}}`` (still what Firefox/Safari send for ``report-uri``);
@@ -38,8 +44,8 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request, Response, status
 
-from rag_app import metrics
-from rag_app.api.deps import rate_limit_csp_report
+from rag_app import audit, metrics
+from rag_app.api.deps import SessionDep, rate_limit_csp_report
 
 logger = logging.getLogger("rag_app.csp_report")
 
@@ -125,7 +131,7 @@ def parse_report_entries(payload: object) -> list[tuple[str, str]]:
     tags=["browser-security"],
     dependencies=[Depends(rate_limit_csp_report)],
 )
-async def csp_report(request: Request) -> Response:
+async def csp_report(request: Request, session: SessionDep) -> Response:
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
@@ -141,7 +147,13 @@ async def csp_report(request: Request) -> Response:
     except ValueError:
         return _NO_CONTENT
 
-    for directive, origin in parse_report_entries(payload):
+    entries = parse_report_entries(payload)
+    for directive, origin in entries:
         metrics.CSP_REPORTS_TOTAL.inc()
         logger.warning("csp violation: directive=%s blocked_origin=%s", directive, origin)
+        audit.record_event(
+            session, audit.EVENT_CSP_REPORT, target=f"{directive}:{origin}", result="reported"
+        )
+    if entries:
+        session.commit()
     return _NO_CONTENT

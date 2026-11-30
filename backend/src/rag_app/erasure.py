@@ -52,6 +52,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from rag_app import audit
 from rag_app.config import get_settings
 from rag_app.db.models import DeletionRequest, User, UserKey, UserSession
 from rag_app.lockout import delete_lockout_for_email
@@ -223,6 +224,34 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM admin_actions WHERE admin_user_id = :uid)",
         remaining_count="SELECT count(*) FROM admin_actions WHERE admin_user_id = :uid",
     ),
+    # audit_events (0010, T15.3.1/T15.3.5): NOT a delete -- same "pseudonymise, keep the row"
+    # shape as the admin_actions step above (the audit log must outlive the account it is
+    # about). secrag_purger's grant here is UPDATE (user_id) only, never DELETE.
+    PurgeStep(
+        name="audit_events",
+        table="audit_events",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM audit_events WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            UPDATE audit_events SET user_id = NULL WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM audit_events WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM audit_events WHERE user_id = :uid",
+    ),
+    # daily_token_budget (0010, T15.3.1/T15.3.5): a pure usage counter, never a security
+    # record -- deleted outright (leaf-first, before users), unlike audit_events above.
+    PurgeStep(
+        name="daily_token_budget",
+        table="daily_token_budget",
+        delete_batch="""
+            WITH victim AS (
+                SELECT user_id, day FROM daily_token_budget WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM daily_token_budget WHERE (user_id, day) IN (
+                SELECT user_id, day FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM daily_token_budget WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM daily_token_budget WHERE user_id = :uid",
+    ),
     # Lockout rows join here when 12b-B adds its table.
     PurgeStep(
         name="users",
@@ -381,6 +410,10 @@ def _short_step(session: Session, user_id: uuid.UUID, now: dt.datetime) -> bool:
     # only once the purger's "sessions" step above gets to it.
     session.execute(delete(UserSession).where(UserSession.user_id == user_id))
     _enqueue(session, user_id, now)
+    # T15.3.2: the generic security audit log, in the SAME short transaction -- covers both
+    # self-service (DELETE /account) and admin-triggered (admin_erase_user, which ALSO logs
+    # its own, distinct "admin_action" event) erasure requests.
+    audit.record_event(session, audit.EVENT_ERASURE_REQUESTED, user_id=user_id, result="accepted")
     return True
 
 

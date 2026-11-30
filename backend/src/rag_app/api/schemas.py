@@ -364,6 +364,24 @@ class AdminErasureResponse(BaseModel):
     last_purger_run: LastPurgerRunOut | None
 
 
+class AuditEventOut(BaseModel):
+    """T15.3.6: one row of the security audit log (``rag_app.audit``) -- ``target`` is
+    always the SAME opaque value the emitter wrote (never raw PII); ``user_id``/``ip_hmac``
+    are already-opaque identifiers (an account id, a keyed digest), never a raw address."""
+
+    id: str
+    event_type: str
+    user_id: str | None
+    target: str | None
+    result: str
+    ip_hmac: str | None
+    created_at: dt.datetime
+
+
+class AdminAuditEventsResponse(BaseModel):
+    events: list[AuditEventOut]
+
+
 class ErasureActionResponse(BaseModel):
     detail: str
     request_id: str

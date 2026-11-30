@@ -408,6 +408,17 @@ class Settings(JobSettings):
     # work the same way in dev and prod, so a developer who forgets to set it finds out
     # immediately (validate_api_settings), not only once ENV=prod.
     lockout_hmac_secret: str = ""
+    # DEBT-048 (T15.3.8): a secrag_purger-scoped connection string for the API process' ONE
+    # purger-adjacent code path, `rag_app.purger.run_one_in_background` (admin purge-now/
+    # retry) -- deliberately a SEPARATE, OPTIONAL setting from `database_url`, never a
+    # fallback to it. Before this, that path's own `make_engine()` call (no argument) read
+    # the SAME `database_url` the rest of the API uses (the DB OWNER credential locally,
+    # same widening DA-13-B-4/DEC-034 already documented) to run the purger's own batch-
+    # delete SQL -- functionally harmless (the owner is a superset of secrag_purger's
+    # grants) but not least-privilege. Unset = the feature fails closed (logs a warning,
+    # runs nothing inline; the hourly Job still finishes the tombstone within the 24 h
+    # promise either way) rather than falling back to the wider credential.
+    purger_database_url: str | None = None
     # CSRF (T12.1.4, P12-D2, DEC-010 = A): HMAC key for the double-submit token bound to the
     # session id. Same fail-fast treatment as LOCKOUT_HMAC_SECRET (validate_api_settings) --
     # always required, at least SECRET_MIN_LENGTH characters, never a real secret in

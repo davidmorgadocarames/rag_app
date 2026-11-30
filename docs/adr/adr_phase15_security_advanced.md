@@ -1,11 +1,11 @@
 # ADR phase 15 — Security tiers 2–3
 
 - **Status:** **In progress.** Created at block **15-A** (object/function-level
-  authorisation, BOLA/BFLA — see that block's own report for its design); this section is
-  added at block **15-B** (session lifecycle + the DEBT-055 identity/UX bundle). The audit
-  log, LLM security, software-supply-chain and the Phase-15 promotion decisions (blocks
-  15-C, 15-D, 15-E1/E2, 15-B2, 15-P) are added as those blocks land. Do not read this file as
-  a complete phase-15 ADR until the promotion block (15-P) closes it out.
+  authorisation, BOLA/BFLA — see that block's own report for its design); session lifecycle
+  (15-B) and the security audit log (15-C) sections are below. LLM security, software-
+  supply-chain and the Phase-15 promotion decisions (blocks 15-D, 15-E1/E2, 15-B2, 15-P) are
+  added as those blocks land. Do not read this file as a complete phase-15 ADR until the
+  promotion block (15-P) closes it out.
 - **Branch:** `phase-15-security-advanced`.
 - **Related:** `docs/security/THREAT_MODEL.md` §5.5 (REC-14/15/16, the Elevation-of-
   privilege/API-5 rows); `docs/TRD.md` §(admin MFA); `README.md` "Security"; DEBT-055 (the
@@ -109,3 +109,87 @@ different purpose.
   (`node --test lib/idleTimer.test.ts` aside) were not run this block** — PC-busy signal,
   no Playwright, no `npm install` (no `node_modules` existed in this worktree at all; `tsc`/
   `eslint` could not be run either). Needs a real `gate.sh --full`/e2e pass before promotion.
+
+## Context (block 15-C) — the security audit log (DEBT-007)
+
+`F15.3`/DEBT-007: no server-side record of security-relevant events (who logged in or failed
+to, who got locked out, who stepped up MFA, who did what as an admin, when an erasure fired,
+when a password reset or a logout-everywhere happened, which rate-limit bucket or CSP
+directive got hit). `admin_actions` (0008) already covered the narrow "admin dashboard
+mutating action" case; nothing covered the rest.
+
+## Decision — one new table, append-only for the restricted app role (T15.3.1-3)
+
+`audit_events` (migration 0010, appended to 15-B's own file rather than a new revision —
+Phase 15 authors exactly one migration, a precedent 15-B documented first): opaque, nullable
+`user_id` with **no FK at all**, stronger than `admin_actions.admin_user_id`'s `ON DELETE
+SET NULL` — the restricted app role must never be able to make an erasure fail on this
+table, and the row must outlive the account it is about. `rag_app.audit.record_event` is the
+single writer every call site uses (`admin_audit.record_admin_action` now writes BOTH
+tables; `api/auth.py`; `api/admin.py`'s MFA routes; `api/deps.py`'s rate-limit dependencies,
+via a `BackgroundTask` so the hot allow-path never opens a DB session just to cover the rare
+blocked case; `csp_report.py`; `erasure.py`; `sessions.py`'s `revoke_all`/`revoke_all_except`;
+the offline admin-bootstrap CLI for `role_change`) — never a direct `session.add(AuditEvent
+(...))` anywhere else, so `EVENT_TYPES` stays a single, test-pinned vocabulary.
+
+**This migration also introduces `secrag_app`, the first-ever grant for a restricted
+application DB role** (every earlier migration ran the app as the DB owner). It gets broad
+CRUD on every existing table via a blanket `GRANT ... ON ALL TABLES` (covers an in-place
+upgrade), narrowed right back down for `audit_events` (INSERT/SELECT only — T15.3.3's own
+append-only requirement, proven with a REAL connection in `test_db_roles.py`, not only
+`has_table_privilege`), `master_key_fingerprint` (INSERT/SELECT only — never UPDATE/DELETE,
+or the mismatch check it exists for could itself be defeated) and `purger_runs` (no access —
+purger/Job bookkeeping only). `db/roles.sql`'s matching `ALTER DEFAULT PRIVILEGES` covers
+whatever a LATER migration creates on a fresh database.
+
+## Decision — DEBT-007's remaining pieces (T15.3.4/5)
+
+`daily_token_budget` (15-D's own future per-user LLM cap) is created in the SAME migration
+for the same "author exactly one Phase-15 migration" reason, with a real FK (`ON DELETE
+CASCADE`, unlike `audit_events`) since it is a pure usage counter, never a security record.
+Both new tables get an `X3` purge-step entry (`rag_app.erasure.PURGE_STEPS`): `audit_events`
+is pseudonymised (user_id nulled, row kept, leaf-first) under `secrag_purger`'s `UPDATE
+(user_id)`-only grant; `daily_token_budget` is deleted outright under `DELETE`. A new
+`secrag_retention` role (`SELECT, DELETE` on `audit_events` only) runs the daily retention
+sweep (`rag_app.audit.retention_sweep`, `python -m rag_app.audit loop`, a new compose
+service `audit-retention` mirroring the existing `purger` service) — age-based, same shape
+as `rag_app.lockout.purge_expired_lockouts`, no DB-level age constraint.
+
+## Decision — DEBT-048 fixed alongside (purger least privilege, T15.3.8)
+
+`rag_app.purger.run_one_in_background` (admin purge-now/retry) used to run the purger's own
+batch-delete SQL through `make_engine()`'s default — the API's own, wider `database_url` —
+rather than `secrag_purger`'s narrower one (DA-13-B-4/DEC-034, pre-existing, functionally
+harmless but not least-privilege). It now reads a SEPARATE, OPTIONAL `Settings.
+purger_database_url`; unset is a NO-OP (logs a warning, touches nothing) rather than a
+fallback to the wider credential — fails CLOSED, not open. `backend/tests/test_purger.py`
+proves both directions (no-op when unset; actually runs, through that URL, when set).
+
+## Dashboard (T15.3.6) — banner alert shipped, the events panel is API-only
+
+A new `audit_anomaly` alert (`rag_app.api.admin._banner_alerts`) fires when
+`ANOMALY_EVENT_TYPES` (failed logins, lockouts, MFA step-up failures, rate-limit blocks, CSP
+reports) cross a windowed threshold — it rides the EXISTING, already-generic banner
+mechanism (`AdminAlertOut`), so the dashboard renders it with no frontend change at all. A
+new `GET /admin/audit/events` route (opaque fields only, same "no PII" rule `audit.py`
+itself follows) is the data layer for a future audit-events panel.
+
+## Self-reported boundary (15-C)
+
+**The actual React audit-events panel (a table/list view of `GET /admin/audit/events`) was
+NOT built this block** — only its backend data layer and the banner alert (which needed no
+new frontend code) were. Scoped down deliberately given this block's already-wide surface
+(8 subtasks, T15.3.1-8); the endpoint is independently tested
+(`test_admin_api.py::test_admin_audit_events_lists_recent_events_newest_first`) and small
+enough that a follow-up panel component is a short, low-risk addition reusing the existing
+`LatencyPanel.tsx`/erasure-panel patterns.
+
+**`secrag_app`'s grants are created and proven correct, but compose/CI/the gate still run
+the backend as the DB owner, not as `secrag_app`, in this phase** — see the 15-C block
+report for the full reasoning (the Python DB-test harness' shared `db_url`/`db_engine`
+fixtures are used by hundreds of pre-existing tests across every earlier phase; retrofitting
+their default role without auditing every one of those tests' own assumptions is a
+materially larger, separately-risked piece of work than this block's own rows). The literal
+"compose ... runs the app with the restricted role" wording is therefore only partially
+delivered: `PURGER_DATABASE_URL`/the new `audit-retention` compose service DO run under
+their own least-privilege roles; the main `backend` service does not yet.

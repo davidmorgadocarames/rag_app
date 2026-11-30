@@ -502,6 +502,14 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "mfa_recovery_codes": 0,
         "user_mfa": 0,
         "admin_actions": 0,
+        # T15.3.5 (0010): two new leaf-first steps, same "always an entry, even 0" shape
+        # as every other step above. audit_events is 1, not 0: rag_app.erasure.request_erasure
+        # (called by the `_request` helper below, via `_short_step`) itself emits ONE
+        # `erasure_requested` audit event for this user BEFORE the purger ever runs -- the
+        # purger's own job is to pseudonymise (null user_id on) exactly that one row.
+        # daily_token_budget stays 0 -- this user never had a per-day token-budget row.
+        "audit_events": 1,
+        "daily_token_budget": 0,
         "users": 1,
     }
     assert result.batches >= 8 + 1 + 1 + 1 and result.max_transaction_seconds < 2
@@ -515,6 +523,8 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "mfa_recovery_codes",
         "user_mfa",
         "admin_actions",
+        "audit_events",
+        "daily_token_budget",
         "users",
     ]
     gone = _counts(db_engine, user_id)
@@ -531,8 +541,12 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
                 " ORDER BY started_at DESC LIMIT 1"
             )
         ).one()
+    # T15.3.5: audit_events joins here too (1, same as email_verification_tokens -- the
+    # erasure_requested event the request itself emitted); daily_token_budget stays absent
+    # (0 rows, same as password_reset_tokens/sessions/etc. above -- progress only records a
+    # step once it actually deleted something).
     assert progress == {"messages": 75, "conversations": 3, "email_verification_tokens": 1,
-                        "users": 1}  # fmt: skip
+                        "audit_events": 1, "users": 1}  # fmt: skip
     assert completed is not None and tuple(run) == (True, 1, 0)
     other = _counts(db_engine, other_id)  # another account is untouched
     assert other["users"] == 1 and other["messages"] == 3 and other["keys"] == 1

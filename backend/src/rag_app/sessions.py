@@ -26,6 +26,7 @@ import uuid
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
+from rag_app import audit
 from rag_app.db.models import User, UserSession
 from rag_app.security import hash_token
 
@@ -232,8 +233,10 @@ def revoke(session: Session, raw: str) -> None:
 
 def revoke_all(session: Session, user_id: uuid.UUID) -> None:
     """Delete every session of ``user_id`` (logout-everywhere, erasure, password reset).
-    Caller commits."""
+    Caller commits. T15.3.2: logs a single ``session_revoked`` audit event per call, not one
+    per deleted row -- the trust-change event is what matters, not the row count."""
     session.execute(delete(UserSession).where(UserSession.user_id == user_id))
+    audit.record_event(session, audit.EVENT_SESSION_REVOKED, user_id=user_id, result="all")
 
 
 def revoke_all_except(session: Session, user_id: uuid.UUID, keep_raw: str) -> None:
@@ -243,11 +246,14 @@ def revoke_all_except(session: Session, user_id: uuid.UUID, keep_raw: str) -> No
     strong-enough trust change to end every other device, but the CURRENT request is mid-
     flow (it still needs its session alive to reach ``/account/mfa/confirm`` next) -- unlike
     a password reset (``revoke_all``, no session context at that point) there IS a "this
-    one" to keep. Caller commits."""
+    one" to keep. Caller commits. T15.3.2: same single audit event per call as ``revoke_all``."""
     session.execute(
         delete(UserSession).where(
             UserSession.user_id == user_id, UserSession.id != hash_token(keep_raw)
         )
+    )
+    audit.record_event(
+        session, audit.EVENT_SESSION_REVOKED, user_id=user_id, result="all_except_current"
     )
 
 

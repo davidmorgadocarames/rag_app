@@ -1,0 +1,203 @@
+"""The security audit log (0010, T15.3.1-5, DEBT-007).
+
+``record_event`` is the single writer every call site in this codebase uses
+(``rag_app.admin_audit.record_admin_action``, ``rag_app.api.auth``, ``rag_app.api.admin``,
+``rag_app.api.deps``, ``rag_app.csp_report``, ``rag_app.erasure``, ``rag_app.sessions``,
+``rag_app.admin``'s offline CLI) -- never a direct ``session.add(AuditEvent(...))`` anywhere
+else, so the event-type vocabulary (``EVENT_TYPES``) stays the single source of truth a test
+can pin.
+
+**No PII (X4/T15.3.2).** ``target`` is always an opaque identifier (an id, a bucket/action
+name) -- never an email or any other raw value a caller submitted, same convention as
+``rag_app.admin_audit.record_admin_action``'s own docstring. An IP, where one is available
+and worth recording at all, is only ever ``ip_hmac(...)`` below -- the keyed digest, never
+the raw address (same "signed/hashed, never raw" rule as ``rag_app.client_ip``). Reusing
+``LOCKOUT_HMAC_SECRET`` for this hash (rather than a brand-new dedicated secret) is a
+deliberate, disclosed simplification (see the 15-C block report): it is already a
+non-reversible keyed digest used elsewhere in this codebase for a similar purpose
+(correlating repeat activity from one source without storing the raw value), never a
+signing/authentication key, so reusing it here creates no forgery surface.
+
+**Append-only (T15.3.3).** The restricted app role (``secrag_app``) has ``INSERT, SELECT``
+only on ``audit_events`` (0010's migration revokes ``UPDATE``/``DELETE`` right after the
+broad grant every other table gets) -- enforced at the database level, not just by this
+module never calling ``UPDATE``/``DELETE`` itself.
+
+**Erasure (T15.3.5).** ``rag_app.erasure.PURGE_STEPS`` carries the ``audit_events``
+pseudonymisation step (nulls ``user_id``, row kept) -- see that module.
+
+**Retention (T15.3.4).** ``retention_sweep`` below is the daily audit-retention Job's own
+query (``secrag_retention``, ``DELETE`` only) -- age-based, same shape as
+``rag_app.lockout.purge_expired_lockouts``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import uuid
+
+from sqlalchemy import Engine, text
+from sqlalchemy.orm import Session
+
+from rag_app.db.models import AuditEvent
+
+# --- event types (T15.3.2) -----------------------------------------------------------------
+
+EVENT_LOGIN_SUCCESS = "login_success"
+EVENT_LOGIN_FAILURE = "login_failure"
+EVENT_LOCKOUT = "lockout"
+EVENT_MFA_ENROLL = "mfa_enroll"
+EVENT_MFA_CONFIRM = "mfa_confirm"
+EVENT_MFA_STEPUP_SUCCESS = "mfa_stepup_success"
+EVENT_MFA_STEPUP_FAILURE = "mfa_stepup_failure"
+EVENT_MFA_REENROLL = "mfa_reenroll"
+EVENT_ROLE_CHANGE = "role_change"
+EVENT_ADMIN_ACTION = "admin_action"
+EVENT_ERASURE_REQUESTED = "erasure_requested"
+EVENT_PASSWORD_RESET = "password_reset"
+EVENT_SESSION_REVOKED = "session_revoked"
+EVENT_RATE_LIMIT_BLOCK = "rate_limit_block"
+EVENT_CSP_REPORT = "csp_report"
+
+EVENT_TYPES = frozenset(
+    {
+        EVENT_LOGIN_SUCCESS,
+        EVENT_LOGIN_FAILURE,
+        EVENT_LOCKOUT,
+        EVENT_MFA_ENROLL,
+        EVENT_MFA_CONFIRM,
+        EVENT_MFA_STEPUP_SUCCESS,
+        EVENT_MFA_STEPUP_FAILURE,
+        EVENT_MFA_REENROLL,
+        EVENT_ROLE_CHANGE,
+        EVENT_ADMIN_ACTION,
+        EVENT_ERASURE_REQUESTED,
+        EVENT_PASSWORD_RESET,
+        EVENT_SESSION_REVOKED,
+        EVENT_RATE_LIMIT_BLOCK,
+        EVENT_CSP_REPORT,
+    }
+)
+
+# Anomaly alerting (T15.3.6): event types the dashboard banner counts over a recent window.
+# Kept here (not re-derived from EVENT_TYPES) so adding a new, non-anomalous event type later
+# does not silently start firing the banner.
+ANOMALY_EVENT_TYPES = frozenset(
+    {
+        EVENT_LOGIN_FAILURE,
+        EVENT_LOCKOUT,
+        EVENT_MFA_STEPUP_FAILURE,
+        EVENT_RATE_LIMIT_BLOCK,
+        EVENT_CSP_REPORT,
+    }
+)
+
+
+def ip_hmac(secret: str, ip: str) -> str:
+    """``HMAC-SHA256(secret, ip)``, hex-encoded -- never the raw address (see the module
+    docstring for why ``LOCKOUT_HMAC_SECRET`` is reused here)."""
+    return hmac.new(secret.encode(), ip.encode(), hashlib.sha256).hexdigest()
+
+
+def record_event(
+    session: Session,
+    event_type: str,
+    *,
+    user_id: uuid.UUID | None = None,
+    target: str | None = None,
+    result: str = "n/a",
+    ip_hmac_value: str | None = None,
+) -> None:
+    """Adds the row (caller commits, same convention as ``rag_app.admin_audit.
+    record_admin_action`` / ``rag_app.erasure._enqueue``). Raises on an event type outside
+    ``EVENT_TYPES`` -- a typo here must fail loudly, not silently create a new, unpinned
+    vocabulary entry."""
+    if event_type not in EVENT_TYPES:
+        raise ValueError(f"unknown audit event type: {event_type!r}")
+    session.add(
+        AuditEvent(
+            event_type=event_type,
+            user_id=user_id,
+            target=target,
+            result=result,
+            ip_hmac=ip_hmac_value,
+        )
+    )
+
+
+# --- retention (T15.3.4, age-based, no X3 purge step: this is NOT a per-user batch) --------
+
+AUDIT_RETENTION_DAYS = 90
+
+_RETENTION_SQL = """
+    WITH victim AS (
+        SELECT id FROM audit_events WHERE created_at < now() - make_interval(days => :days)
+         LIMIT :n FOR UPDATE SKIP LOCKED)
+    DELETE FROM audit_events WHERE id IN (SELECT id FROM victim)
+"""
+
+
+def retention_sweep(
+    engine: Engine, *, retention_days: int = AUDIT_RETENTION_DAYS, batch_size: int = 1000
+) -> int:
+    """Age-based retention sweep (run by the daily audit-retention Job, ``secrag_retention``):
+    deletes ``audit_events`` rows older than ``retention_days`` -- same batched, short-
+    transaction shape as ``rag_app.lockout.purge_expired_lockouts``. Returns the number
+    deleted."""
+    deleted = 0
+    while True:
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '2s'"))
+            conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+            batch = conn.execute(
+                text(_RETENTION_SQL), {"days": retention_days, "n": batch_size}
+            ).rowcount
+        deleted += batch
+        if batch < batch_size:
+            break
+    return deleted
+
+
+# --- CLI (the local compose loop + the Azure daily Job) -------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import sys
+    import time
+
+    from rag_app.db.session import make_engine
+
+    parser = argparse.ArgumentParser(prog="python -m rag_app.audit")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    retain = sub.add_parser("retain", help="one retention sweep over audit_events")
+    retain.add_argument("--retention-days", type=int, default=AUDIT_RETENTION_DAYS)
+    retain.add_argument("--batch-size", type=int, default=1000)
+    loop = sub.add_parser("loop", help="run the retention sweep every --interval seconds")
+    loop.add_argument("--interval", type=int, default=86400)
+    loop.add_argument("--retention-days", type=int, default=AUDIT_RETENTION_DAYS)
+    loop.add_argument("--batch-size", type=int, default=1000)
+    args = parser.parse_args(argv)
+
+    engine = make_engine()
+    try:
+        if args.cmd == "retain":
+            deleted = retention_sweep(
+                engine, retention_days=args.retention_days, batch_size=args.batch_size
+            )
+            print(f"audit retention: {deleted} row(s) deleted (older than {args.retention_days} d)")
+            return 0
+        while True:  # loop: the local compose runner
+            deleted = retention_sweep(
+                engine, retention_days=args.retention_days, batch_size=args.batch_size
+            )
+            print(f"audit retention: {deleted} row(s) deleted (older than {args.retention_days} d)")
+            sys.stdout.flush()
+            time.sleep(max(1, args.interval))
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

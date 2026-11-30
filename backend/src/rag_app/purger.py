@@ -465,10 +465,29 @@ def run_one_in_background(request_id: uuid.UUID) -> None:
     hourly Job run finishes it (the admin panel says so). Never raises: a ``BackgroundTask``
     exception is only logged by Starlette and nothing here retries it, so a failure here is
     not worse than never having triggered it manually at all -- the hourly Job still owns
-    eventual completion either way."""
+    eventual completion either way.
+
+    **DEBT-048 (T15.3.8, least privilege).** This is the ONE code path in the whole API
+    process that ever runs the purger's own batch-delete SQL -- it now ALWAYS does so
+    through ``Settings.purger_database_url`` (a separate, ``secrag_purger``-scoped
+    connection string), never through ``make_engine()``'s default (the API's own, wider
+    ``database_url``). When the setting is unset this is a NO-OP (logs a warning, touches
+    nothing) -- fails CLOSED, not open: the hourly Job still finishes the tombstone within
+    the 24 h promise either way, so refusing to run inline here costs nothing but the "now"
+    convenience."""
+    from rag_app.config import get_settings
     from rag_app.db.session import make_engine
 
-    engine = make_engine()
+    purger_url = get_settings().purger_database_url
+    if not purger_url:
+        logger.warning(
+            "admin-triggered purge of %s skipped: PURGER_DATABASE_URL is not set (DEBT-048"
+            " -- this path never falls back to the API's own database_url); the hourly Job"
+            " will still finish it",
+            request_id,
+        )
+        return
+    engine = make_engine(purger_url)
     try:
         Purger(engine).run(only=request_id)
     except Exception:  # noqa: BLE001 - best-effort manual trigger; the hourly Job retries

@@ -18,7 +18,7 @@ import json
 import logging
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from starlette.requests import Request
 
 from rag_app import metrics
@@ -204,10 +204,14 @@ def test_rate_limit_chat_buckets_two_signed_clients_separately(client_ip_env: No
         request.state.user_id = user_id
         return request
 
-    rate_limit_chat(req("203.0.113.1"), limiter)  # exhausts client A's bucket
+    # T15.3.2: rate_limit_chat now also takes a BackgroundTasks (the rate_limit_block audit
+    # emitter, never inspected by this test -- a plain throwaway instance, same discipline
+    # as a real route's own FastAPI-injected one).
+    tasks = BackgroundTasks()
+    rate_limit_chat(req("203.0.113.1"), tasks, limiter)  # exhausts client A's bucket
     with pytest.raises(HTTPException):
-        rate_limit_chat(req("203.0.113.1"), limiter)  # same client again: refused
-    rate_limit_chat(req("203.0.113.2"), limiter)  # a DIFFERENT real IP: its own, still-full bucket
+        rate_limit_chat(req("203.0.113.1"), tasks, limiter)  # same client again: refused
+    rate_limit_chat(req("203.0.113.2"), tasks, limiter)  # a DIFFERENT real IP: its own bucket
 
 
 def test_rate_limit_login_is_keyed_by_account_not_only_ip() -> None:
@@ -230,7 +234,12 @@ def test_rate_limit_login_is_keyed_by_account_not_only_ip() -> None:
         }
         return Request(scope, receive)
 
-    asyncio.run(rate_limit_login(make_request("alice@example.test"), limiter))  # exhausts alice
+    tasks = BackgroundTasks()
+    asyncio.run(
+        rate_limit_login(make_request("alice@example.test"), tasks, limiter)
+    )  # exhausts alice
     with pytest.raises(HTTPException):
-        asyncio.run(rate_limit_login(make_request("alice@example.test"), limiter))
-    asyncio.run(rate_limit_login(make_request("bob@example.test"), limiter))  # a different account
+        asyncio.run(rate_limit_login(make_request("alice@example.test"), tasks, limiter))
+    asyncio.run(
+        rate_limit_login(make_request("bob@example.test"), tasks, limiter)
+    )  # a different account

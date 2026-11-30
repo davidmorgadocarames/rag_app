@@ -41,7 +41,7 @@ from sqlalchemy import Engine, delete, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from rag_app import metrics
+from rag_app import audit, metrics
 from rag_app import mfa as mfa_service
 from rag_app import sessions as session_service
 from rag_app.admin_audit import record_admin_action
@@ -50,6 +50,8 @@ from rag_app.api.deps import (
     RATE_LIMIT_DEPENDENCIES,
     MetricsBackendDep,
     SessionDep,
+    _client_ip,
+    _record_rate_limit_block,
     get_rate_limiter,
     get_session_factory,
     rate_limit_account,
@@ -57,6 +59,7 @@ from rag_app.api.deps import (
 from rag_app.api.schemas import (
     AdminAlertOut,
     AdminAlertsResponse,
+    AdminAuditEventsResponse,
     AdminEraseUserRequest,
     AdminEraseUserResponse,
     AdminErasureResponse,
@@ -64,6 +67,7 @@ from rag_app.api.schemas import (
     AdminFeaturesResponse,
     AdminLatencyResponse,
     AdminMetricsResponse,
+    AuditEventOut,
     ErasureActionResponse,
     ErasureRequestOut,
     EvalMetricOut,
@@ -83,7 +87,7 @@ from rag_app.authz import ROLE_PERMISSIONS, require_permission, require_permissi
 from rag_app.config import get_settings
 from rag_app.crypto import unwrap_key, wrap_key
 from rag_app.csrf import require_csrf
-from rag_app.db.models import DeletionRequest, MfaRecoveryCode, PurgerRun, User, UserMfa
+from rag_app.db.models import AuditEvent, DeletionRequest, MfaRecoveryCode, PurgerRun, User, UserMfa
 from rag_app.erasure import (
     ERASURE_ACCEPTED_MESSAGE,
     ERASURE_RETRY_AFTER_SECONDS,
@@ -147,13 +151,17 @@ _admin_stream_connections = 0
 
 
 def _rate_limit_mfa(
-    user: CurrentUserDep, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+    request: Request,
+    background_tasks: BackgroundTasks,
+    user: CurrentUserDep,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
     """Bounds TOTP/recovery-code guessing per account, independently of the general
     chat/login limits (T12.3.5). Keyed by user id only here -- the real-IP dimension joins
     once 12b-B's lockout work (T12.4.2) lands alongside this."""
     if not limiter.allow(f"mfa:{user.id}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="mfa").inc()
+        background_tasks.add_task(_record_rate_limit_block, "mfa", user.id, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -529,6 +537,43 @@ def admin_erasure(session: SessionDep) -> AdminErasureResponse:
     return _erasure_payload(session)
 
 
+# T15.3.6: the security audit log panel's own read, same matrix=True shape as the GET
+# routes above (no path/body parameter a bare matrix probe cannot supply).
+AUDIT_EVENTS_LIMIT = 200
+
+
+@router.get(
+    "/admin/audit/events",
+    response_model=AdminAuditEventsResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission_and_mfa("admin:read", route=("GET", "/admin/audit/events"))),
+        Depends(rate_limit_account("admin_audit_events")),
+    ],
+)
+def admin_audit_events(session: SessionDep) -> AdminAuditEventsResponse:
+    """T15.3.6: the most recent security audit events, newest first -- every field here is
+    already opaque by construction (``rag_app.audit``'s own "no PII" rule), so there is
+    nothing further to redact before handing this to the dashboard."""
+    rows = session.scalars(
+        select(AuditEvent).order_by(AuditEvent.created_at.desc()).limit(AUDIT_EVENTS_LIMIT)
+    ).all()
+    return AdminAuditEventsResponse(
+        events=[
+            AuditEventOut(
+                id=str(row.id),
+                event_type=row.event_type,
+                user_id=str(row.user_id) if row.user_id is not None else None,
+                target=row.target,
+                result=row.result,
+                ip_hmac=row.ip_hmac,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ]
+    )
+
+
 # --- T13.5.2: banner alerts (R6-1, P13-D4) --------------------------------------------------
 #
 # Every condition is pre-computed SERVER-SIDE (never a client-side threshold), so the exact
@@ -543,6 +588,17 @@ ERASURE_ALERT_AMBER_HOURS = 20  # T13.5.2: an early warning before the 24h promi
 # an absolute count since the replica started, never a rate): more than a handful of
 # lockouts in one replica's lifetime is worth an admin's attention.
 LOCKOUT_SPIKE_THRESHOLD = 5
+
+# T15.3.6: unlike LOCKOUT_SPIKE_THRESHOLD above, audit_events HAS timestamps -- this alert
+# is a real WINDOWED rate (query, not a per-replica Prometheus counter), so it is meaningful
+# even across a restart/multiple replicas.
+AUDIT_ANOMALY_WINDOW_MINUTES = 15
+AUDIT_ANOMALY_THRESHOLD = 10
+
+_AUDIT_ANOMALY_COUNT_SQL = """
+    SELECT count(*) FROM audit_events
+     WHERE event_type = ANY(:types) AND created_at > now() - make_interval(mins => :mins)
+"""
 
 
 def _banner_alerts(
@@ -653,6 +709,28 @@ def _banner_alerts(
                     feature_ids=["abuse-rate-limiting"],
                 )
             )
+
+    # T15.3.6: a windowed spike of security-anomaly events (failed logins, lockouts, MFA
+    # failures, rate-limit blocks, CSP reports -- rag_app.audit.ANOMALY_EVENT_TYPES).
+    # feature_ids="admin-api": the closest existing registry entry (DA-13-G1-5's own
+    # precedent above) -- no dedicated "security audit log" registry id exists yet.
+    anomaly_count = session.execute(
+        text(_AUDIT_ANOMALY_COUNT_SQL),
+        {"types": list(audit.ANOMALY_EVENT_TYPES), "mins": AUDIT_ANOMALY_WINDOW_MINUTES},
+    ).scalar_one()
+    if anomaly_count >= AUDIT_ANOMALY_THRESHOLD:
+        alerts.append(
+            AdminAlertOut(
+                code="audit_anomaly",
+                severity="amber",
+                message=(
+                    f"{anomaly_count} security anomaly event(s) (failed logins, lockouts,"
+                    f" MFA failures, rate-limit blocks, CSP reports) in the last"
+                    f" {AUDIT_ANOMALY_WINDOW_MINUTES} min."
+                ),
+                feature_ids=["admin-api"],
+            )
+        )
     return alerts
 
 
@@ -1016,9 +1094,13 @@ def mfa_enroll(
             # can never succeed again.
             verified = claim_recovery_code(session, user.id, code)
         if not verified:
+            audit.record_event(
+                session, audit.EVENT_MFA_REENROLL, user_id=user.id, result="failure"
+            )
             session.commit()  # persist the (non-)claim attempt either way, same as step-up
             metrics.MFA_REENROLL_TOTAL.labels(result="failure").inc()
             raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid code")
+        audit.record_event(session, audit.EVENT_MFA_REENROLL, user_id=user.id, result="success")
         metrics.MFA_REENROLL_TOTAL.labels(result="success").inc()
         # T15.2.3 (DEBT-055 bundle, "revoke on trust change"): proven re-enrolment is as
         # strong a signal as a password reset -- end every OTHER session now, same as
@@ -1037,6 +1119,7 @@ def mfa_enroll(
         record.enabled = False
         record.confirmed_at = None
     session.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user.id))
+    audit.record_event(session, audit.EVENT_MFA_ENROLL, user_id=user.id, result="started")
     session.commit()
     # A live, authenticated user always has an email (an erased account cannot authenticate
     # at all -- rag_app.sessions.authenticate filters deleted_at).
@@ -1072,6 +1155,7 @@ def mfa_confirm(
     codes = mfa_service.generate_recovery_codes()
     for code in codes:
         session.add(MfaRecoveryCode(user_id=user.id, code_hash=hash_recovery_code(code)))
+    audit.record_event(session, audit.EVENT_MFA_CONFIRM, user_id=user.id, result="success")
     session.commit()
     return MfaConfirmResponse(recovery_codes=codes)
 
@@ -1114,6 +1198,9 @@ def mfa_step_up(
         verified = claim_recovery_code(session, user.id, request.code)
 
     if not verified:
+        audit.record_event(
+            session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
+        )
         session.commit()  # persist the (non-)claim attempt either way
         metrics.MFA_STEP_UP_TOTAL.labels(result="failure").inc()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid code")
@@ -1123,6 +1210,7 @@ def mfa_step_up(
         session.commit()
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session no longer valid")
     session_service.set_mfa_verified(session, new_raw)
+    audit.record_event(session, audit.EVENT_MFA_STEPUP_SUCCESS, user_id=user.id, result="success")
     session.commit()
     set_session_cookie(response, new_raw)
     set_csrf_cookie(response, new_raw)

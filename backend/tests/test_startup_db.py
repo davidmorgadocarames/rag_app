@@ -532,6 +532,144 @@ def test_0010_downgrade_succeeds_when_no_device_hint_exists(fresh_db: URL) -> No
         engine.dispose()
 
 
+# --- 0010, part 2 (T15.3.1: audit_events + daily_token_budget, block 15-C) ----------------
+
+
+def test_0010_copies_admin_actions_into_audit_events(fresh_db: URL) -> None:
+    """T15.3.1: an admin_actions row that exists BEFORE 0010 runs is copied into
+    audit_events (writes switch from here on; admin_actions itself is kept)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0009_conversation_summary")
+    engine = _engine(fresh_db)
+    try:
+        # 0008 (admin_actions) is already on this DB -- insert one row before 0010 runs.
+        admin_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": admin_id, "e": f"{admin_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO admin_actions (admin_user_id, action, target, result)"
+                    " VALUES (:a, 'erase_user', 'req-1', 'accepted')"
+                ),
+                {"a": admin_id},
+            )
+        command.upgrade(cfg, "0010_session_device_hint")
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT event_type, user_id, target, result FROM audit_events"
+                    " WHERE event_type = 'admin_action'"
+                )
+            ).one()
+        assert row == ("admin_action", admin_id, "erase_user:req-1", "accepted")
+        # admin_actions itself is KEPT (expand-only; a later contract release drops it).
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM admin_actions")).scalar_one() == 1
+    finally:
+        engine.dispose()
+
+
+def test_0010_downgrade_refuses_while_an_audit_event_has_a_user_id(fresh_db: URL) -> None:
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO audit_events (event_type, user_id, result)"
+                    " VALUES ('login_success', :u, 'success')"
+                ),
+                {"u": user_id},
+            )
+        with pytest.raises(RuntimeError, match="refusing to downgrade 0010"):
+            command.downgrade(cfg, "-1")
+        assert _version(engine) == "0010_session_device_hint"  # nothing was changed
+    finally:
+        engine.dispose()
+
+
+def test_0010_downgrade_succeeds_when_every_audit_event_user_id_is_null(fresh_db: URL) -> None:
+    """Negative control: a pseudonymised (user_id NULL) audit row does not block the
+    downgrade -- only a row still carrying a real user_id does."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO audit_events (event_type, user_id, result)"
+                    " VALUES ('login_success', NULL, 'success')"
+                )
+            )
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0009_conversation_summary"
+    finally:
+        engine.dispose()
+
+
+def test_0010_grants_follow_the_migration_map(db_engine: Engine) -> None:
+    def can(role: str, table: str, privilege: str) -> bool:
+        with db_engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_table_privilege(:r, :t, :p)"),
+                    {"r": role, "t": f"public.{table}", "p": privilege},
+                ).scalar_one()
+            )
+
+    def can_column(role: str, table: str, column: str, privilege: str) -> bool:
+        with db_engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_column_privilege(:r, :t, :c, :p)"),
+                    {"r": role, "t": f"public.{table}", "c": column, "p": privilege},
+                ).scalar_one()
+            )
+
+    # secrag_app (T15.3.3/T15.3.7): append-only on audit_events -- INSERT/SELECT, never
+    # UPDATE/DELETE.
+    assert can("secrag_app", "audit_events", "SELECT")
+    assert can("secrag_app", "audit_events", "INSERT")
+    assert not can("secrag_app", "audit_events", "UPDATE")
+    assert not can("secrag_app", "audit_events", "DELETE")
+    # secrag_app: broad CRUD elsewhere (the blanket grant every other table gets).
+    assert can("secrag_app", "conversations", "SELECT")
+    assert can("secrag_app", "conversations", "INSERT")
+    assert can("secrag_app", "conversations", "UPDATE")
+    assert can("secrag_app", "conversations", "DELETE")
+    assert can("secrag_app", "daily_token_budget", "INSERT")
+    # secrag_app: write-once first-boot table -- never UPDATE/DELETE the fingerprint.
+    assert can("secrag_app", "master_key_fingerprint", "SELECT")
+    assert can("secrag_app", "master_key_fingerprint", "INSERT")
+    assert not can("secrag_app", "master_key_fingerprint", "UPDATE")
+    assert not can("secrag_app", "master_key_fingerprint", "DELETE")
+    # secrag_app: purger/Job bookkeeping only -- no access at all.
+    assert not can("secrag_app", "purger_runs", "SELECT")
+
+    # secrag_purger (X4, T15.3.5): pseudonymise audit_events (column UPDATE only, never
+    # DELETE -- the row is kept); delete daily_token_budget outright.
+    assert can_column("secrag_purger", "audit_events", "user_id", "UPDATE")
+    assert not can_column("secrag_purger", "audit_events", "event_type", "UPDATE")
+    assert not can("secrag_purger", "audit_events", "DELETE")
+    assert can("secrag_purger", "daily_token_budget", "DELETE")
+
+    # secrag_retention (T15.3.4): DELETE on audit_events only, nothing else.
+    assert can("secrag_retention", "audit_events", "SELECT")
+    assert can("secrag_retention", "audit_events", "DELETE")
+    assert not can("secrag_retention", "audit_events", "UPDATE")
+    assert not can("secrag_retention", "sessions", "SELECT")
+
+
 def test_0006_grants_follow_the_migration_map(db_engine: Engine) -> None:
     def can(role: str, privilege: str) -> bool:
         with db_engine.connect() as conn:

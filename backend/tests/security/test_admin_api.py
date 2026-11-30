@@ -306,6 +306,55 @@ def test_admin_erasure_exposes_completed_at_for_done_rows(api_env: Engine) -> No
     assert row["completed_at"] is not None
 
 
+# --- T15.3.6: GET /admin/audit/events + the audit_anomaly banner alert --------------------
+
+
+def test_admin_audit_events_lists_recent_events_newest_first(api_env: Engine) -> None:
+    from rag_app import audit
+
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    user_id = _make_live_user(api_env, f"audit-{uuid.uuid4().hex[:8]}@example.test")
+    with Session(api_env) as session:
+        audit.record_event(
+            session, audit.EVENT_LOGIN_SUCCESS, user_id=user_id, result="success"
+        )
+        session.commit()
+
+    response = client.get("/admin/audit/events", headers=headers)
+    assert response.status_code == 200, response.text
+    events = response.json()["events"]
+    mine = [e for e in events if e["user_id"] == str(user_id)]
+    assert mine, events
+    assert mine[0]["event_type"] == "login_success"
+    assert mine[0]["result"] == "success"
+    assert "@" not in (mine[0]["target"] or "")  # opaque only, never an email
+
+
+def test_admin_audit_events_requires_admin_mfa(api_env: Engine) -> None:
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=False)
+    response = client.get("/admin/audit/events", headers=headers)
+    assert response.status_code == 403
+
+
+def test_admin_alerts_fires_audit_anomaly_above_the_threshold(api_env: Engine) -> None:
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    with Session(api_env) as session:
+        for _ in range(AUDIT_ANOMALY_THRESHOLD):
+            audit.record_event(session, audit.EVENT_LOGIN_FAILURE, result="invalid_credentials")
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" in codes
+
+
 def test_admin_features_carries_the_alerts_from_a_single_probe_sweep(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -376,6 +425,16 @@ def _close_every_open_erasure_request(engine: Engine) -> None:
         conn.execute(text("UPDATE deletion_requests SET status = 'done' WHERE status != 'done'"))
 
 
+def _clear_audit_events(engine: Engine) -> None:
+    """Same reasoning as ``_close_every_open_erasure_request`` above, for T15.3.6's
+    ``audit_anomaly`` banner alert (``rag_app.api.admin.AUDIT_ANOMALY_THRESHOLD``): the
+    shared ``db_engine`` accumulates `login_failure`/`lockout`/MFA-failure/rate-limit/CSP
+    audit events from every OTHER test in this session, which would otherwise leak into a
+    "clean dashboard" test's windowed count. Defensive baseline, not a behaviour under test."""
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM audit_events"))
+
+
 def test_admin_alerts_is_empty_with_a_clean_stack(api_env: Engine) -> None:
     """Done-when (T13.5.2): nothing wrong -> no banner at all. ``start_metrics_server`` is
     idempotent (``rag_app.metrics`` docstring) -- the real app's own lifespan calls it too;
@@ -385,6 +444,7 @@ def test_admin_alerts_is_empty_with_a_clean_stack(api_env: Engine) -> None:
 
     real_metrics.start_metrics_server(0, addr="127.0.0.1")
     _close_every_open_erasure_request(api_env)
+    _clear_audit_events(api_env)
     client = _client()
     headers = _admin_headers(api_env, stepped_up=True)
     response = client.get("/admin/alerts", headers=headers)
@@ -451,6 +511,7 @@ def test_admin_alerts_stays_empty_below_the_daily_answer_cap(
 
     real_metrics.start_metrics_server(0, addr="127.0.0.1")
     _close_every_open_erasure_request(api_env)
+    _clear_audit_events(api_env)
     monkeypatch.setenv("DAILY_ANSWER_CAP", "5")
     with Session(api_env) as session:
         assert reserve_answer(session, 5) is True

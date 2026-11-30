@@ -8,8 +8,12 @@
 # database owner — the role that runs Alembic (see db/roles.sql).
 #
 # Passwords (optional; a role without one stays NOLOGIN):
-#   SECRAG_PURGER_PASSWORD   → secrag_purger
-#   SECRAG_BACKUP_PASSWORD   → secrag_backup
+#   SECRAG_PURGER_PASSWORD     → secrag_purger
+#   SECRAG_BACKUP_PASSWORD     → secrag_backup
+#   SECRAG_APP_PASSWORD        → secrag_app (T15.3.7; unused by compose/CI/the gate in this
+#                                phase, see the 15-C block report — supported here so a
+#                                later cutover needs no apply_roles.sh change)
+#   SECRAG_RETENTION_PASSWORD  → secrag_retention (T15.3.4, the daily audit-retention Job)
 # The plaintext never leaves this machine (DA-C-3): scram_verifier.pl computes a
 # SCRAM-SHA-256 verifier client-side and only that is sent (`PASSWORD 'SCRAM-SHA-256$…'`),
 # so server logs (log_statement=ddl/all, or the failing statement at log_min_error_statement)
@@ -43,7 +47,7 @@ psql_q() { psql "$url" -X -q -v ON_ERROR_STOP=1 "$@"; }
 psql_q -f "$roles_sql"
 echo "apply_roles: $(basename "$roles_sql") applied"
 
-for role in purger backup; do
+for role in purger backup app retention; do
   var="SECRAG_${role^^}_PASSWORD"
   if [ -z "${!var:-}" ]; then
     echo "apply_roles: secrag_$role stays NOLOGIN ($var not set)"
