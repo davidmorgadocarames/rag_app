@@ -27,6 +27,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from rag_app import erasure
+from rag_app.config import get_settings
 from rag_app.retention import BACKUP_RETENTION_DAYS
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -287,6 +288,24 @@ def test_a_foreign_key_to_users_with_a_non_standard_column_name_fails_the_scan(
             conn.execute(text("DROP TABLE x3_fk_probe"))
 
 
+@pytest.mark.db
+def test_x3_nonobvious_registry_is_enforced_not_just_declared(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-15-C-fix2-1: ``audit_events.target`` carries an email-derived HMAC for
+    login_failure/lockout rows but is named ``target`` (not ``*_hmac``/``user_id``) and has
+    no FK -- NEITHER ``X3_SCAN_SQL`` nor ``X3_FK_SCAN_SQL`` can ever find it; only the manual
+    ``X3_NONOBVIOUS_USER_LINKED_COLUMNS`` registry does. Negative control: remove its
+    covering entry and the scan must flag it again -- proving the registry is actually
+    enforced by ``uncovered_user_columns``, not just a comment nobody checks."""
+    monkeypatch.setattr(erasure, "X3_NONOBVIOUS_COVERED", {})
+    with Session(db_engine) as session:
+        assert erasure.uncovered_user_columns(session) == ["audit_events.target"]
+    monkeypatch.undo()  # explicit: the normal, covered state stays clean again
+    with Session(db_engine) as session:
+        assert erasure.uncovered_user_columns(session) == []
+
+
 # --- T11.2b.2 + T11.2b.3: request path via the API ----------------------------------------
 
 
@@ -477,6 +496,81 @@ def test_verify_ignores_an_erased_account(db_engine: Engine, master_key: str) ->
             {"u": user_id},
         ).one()
     assert verified is False and used is None  # no state change on the erased account
+
+
+@pytest.mark.db
+def test_erasure_scrubs_the_audit_target_for_the_erased_users_email(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DA-15-C-fix2-1: ``audit_events.target`` stores ``lockout.lockout_key(secret, email)``
+    for ``login_failure``/``lockout`` rows (``auth.py``'s ``login()``) -- a keyed pseudonym of
+    the email, just like ``login_lockouts.email_hmac``, which the request path already
+    deletes while the email is still known. Erasure must do the SAME for this column: the
+    erased user's own rows lose their ``target`` (pseudonymised, row KEPT -- never deleted,
+    same convention as every other ``audit_events``/``admin_actions`` purge step), but an
+    UNRELATED user's own rows, created in the same window, are untouched. Fails on the
+    pre-fix code (``_short_step`` only ever nulled ``user_id``, never ``target``)."""
+    from rag_app import audit
+    from rag_app.lockout import lockout_key
+
+    secret = get_settings().lockout_hmac_secret
+    user_id, email = _make_user(db_engine, conversations=0, messages=0, token=False)
+    other_id, other_email = _make_user(db_engine, conversations=0, messages=0, token=False)
+    target = lockout_key(secret, email)
+    other_target = lockout_key(secret, other_email)
+    with Session(db_engine) as session:
+        audit.record_event(
+            session,
+            audit.EVENT_LOGIN_FAILURE,
+            user_id=user_id,
+            target=target,
+            result="invalid_credentials",
+        )
+        audit.record_event(session, audit.EVENT_LOCKOUT, target=target, result="blocked")
+        audit.record_event(
+            session,
+            audit.EVENT_LOGIN_FAILURE,
+            user_id=other_id,
+            target=other_target,
+            result="invalid_credentials",
+        )
+        session.commit()
+    with db_engine.connect() as conn:
+        lockout_id = conn.execute(
+            text("SELECT id FROM audit_events WHERE event_type = 'lockout' AND target = :t"),
+            {"t": target},
+        ).scalar_one()
+
+    with Session(db_engine) as session:
+        assert erasure.request_erasure(session, user_id)
+
+    with db_engine.connect() as conn:
+        # Anchored by `user_id` (a fresh uuid for this test), never a blind `target IS NULL`
+        # scan -- the harness database is shared (session-scoped) across every `db` test in
+        # this run, so a loose filter could pick up an unrelated row.
+        login_failure_target, login_failure_user = conn.execute(
+            text(
+                "SELECT target, user_id FROM audit_events"
+                " WHERE event_type = 'login_failure' AND user_id = :u"
+            ),
+            {"u": user_id},
+        ).one()
+        lockout_target = conn.execute(
+            text("SELECT target FROM audit_events WHERE id = :i"), {"i": lockout_id}
+        ).scalar_one()
+        other_row = conn.execute(
+            text(
+                "SELECT target, user_id FROM audit_events"
+                " WHERE event_type = 'login_failure' AND user_id = :u"
+            ),
+            {"u": other_id},
+        ).one()
+    # The erased user's login_failure row: target scrubbed; user_id NOT yet nulled (that is
+    # the audit_events PURGE_STEPS entry's own job, run later, batched, by the purger).
+    assert login_failure_target is None and login_failure_user == user_id
+    assert lockout_target is None  # the lockout row never had a user_id at all
+    # The unrelated user's row, from the same window: completely untouched.
+    assert tuple(other_row) == (other_target, other_id)
 
 
 # --- T11.2b.4: the batched purger as secrag_purger ---------------------------------------
