@@ -55,6 +55,37 @@ test("register() is OK (never exits) in dev/unset NODE_ENV with an empty key (ne
   assert.deepEqual(dev.exitCodes, []);
 });
 
+test("register() exits(1) in production with BACKEND_URL unset (not just CLIENT_IP_HMAC_KEYS)", () => {
+  // 15-F-fix4: bffConfig()'s BACKEND_URL check is unconditional (every NODE_ENV) -- in
+  // production register() must still treat it as an equally fatal boot error.
+  const { exitCodes, exit } = recordingExit();
+  register({ NODE_ENV: "production", CLIENT_IP_HMAC_KEYS: "a-shared-secret-key" }, exit);
+  assert.deepEqual(exitCodes, [1]);
+});
+
+test("register() does NOT exit in dev with BACKEND_URL unset (15-F-fix4 negative control)", () => {
+  // Before 15-F-fix4, register() exited(1) here too (bffConfig()'s BACKEND_URL throw is
+  // unconditional on NODE_ENV) -- `next dev` started failing at boot instead of failing
+  // lazily on first use, a regression this test would have caught.
+  const originalConsoleWarn = console.warn;
+  const warnings: unknown[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args);
+  };
+  try {
+    const dev = recordingExit();
+    register({ NODE_ENV: "development" }, dev.exit);
+    assert.deepEqual(dev.exitCodes, []);
+    assert.equal(warnings.length, 1);
+
+    const unset = recordingExit();
+    register({}, unset.exit);
+    assert.deepEqual(unset.exitCodes, []);
+  } finally {
+    console.warn = originalConsoleWarn;
+  }
+});
+
 test("register() never runs the Node-only check for a non-nodejs runtime", () => {
   // Next sets NEXT_RUNTIME="edge" for an edge-runtime instrumentation bundle; this app has
   // no edge routes today, but register() must not crash an edge worker over a Node env var

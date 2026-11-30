@@ -34,6 +34,25 @@
 // guard is boot-time only, matching `BACKEND_URL`'s own pre-existing unconditional throw in
 // the same file never having broken a build either.
 //
+// **Scoped to NODE_ENV=production only (15-F-fix4, DA re-check on e8c4390/medium).**
+// `bffConfig()`'s own throw conditions are not uniformly production-gated: the
+// `CLIENT_IP_HMAC_KEYS` check IS gated on `NODE_ENV=production`, but the pre-existing
+// `BACKEND_URL` check is unconditional (throws in every `NODE_ENV` whenever it's unset) --
+// before this file existed that was harmless because the check only ran lazily, inside a
+// route handler, so `next dev` without `BACKEND_URL` set just failed on first use. Once
+// `register()` started calling `bffConfig()` at BOOT (15-F-fix3) with no `NODE_ENV` guard of
+// its own, that unconditional `BACKEND_URL` check became a boot-time `process.exit(1)` in
+// EVERY `NODE_ENV`, including `next dev` -- a materially worse first-run failure for a
+// contributor who has not yet created `frontend/.env.local`, never mentioned by 15-F-fix3's
+// own commit/docs/tests (flagged by the DA's re-check on e8c4390, not caught before). Fix:
+// `register()` itself only calls `exitProcess` when `env.NODE_ENV === "production"` --
+// catching and exiting on ANY `bffConfig()` error in production (keep: a missing
+// `BACKEND_URL` in prod is just as fatal as an empty `CLIENT_IP_HMAC_KEYS`, and Azure's built
+// image always sets `NODE_ENV=production`, so this still guards both conditions there); in
+// dev/test, a `bffConfig()` boot-time error is logged as a warning only, with no process
+// side effect -- restoring the pre-15-F-fix3 behaviour of "starts, fails lazily on first
+// request" for anything that is not a production boot.
+//
 // A relative import, not the "@/" alias: `node --test` (lib/instrumentation.test.ts) runs
 // this file's TypeScript directly without Next's own bundler/alias resolution, same reason
 // every other lib/*.test.ts-covered module uses relative imports.
@@ -53,14 +72,26 @@ export function register(
   if (env.NEXT_RUNTIME !== undefined && env.NEXT_RUNTIME !== "nodejs") return;
   try {
     // Throws when NODE_ENV=production and CLIENT_IP_HMAC_KEYS is empty/missing/
-    // whitespace-only -- see lib/bffConfig.ts for the check itself (not duplicated here on
-    // purpose: one place decides what "a bad BFF config" means, boot-time and per-request
-    // callers both use it).
+    // whitespace-only, OR (in every NODE_ENV, unconditionally) when BACKEND_URL is unset --
+    // see lib/bffConfig.ts for the check itself (not duplicated here on purpose: one place
+    // decides what "a bad BFF config" means, boot-time and per-request callers both use it).
     bffConfig(env);
   } catch (err) {
-    // Never swallow/soften the message -- log it in full, then exit non-zero immediately
-    // (see the file header above for why a plain throw/rejection is not enough here).
-    console.error(err);
-    exitProcess(1);
+    // 15-F-fix4: only a PRODUCTION boot gets the hard exit -- any bffConfig() error there
+    // (missing BACKEND_URL, empty CLIENT_IP_HMAC_KEYS) is equally fatal before serving.
+    // In dev/test, never exit: log a warning and keep the pre-15-F-fix3 behaviour of
+    // failing lazily on first use (see the file header above).
+    if (env.NODE_ENV === "production") {
+      // Never swallow/soften the message -- log it in full, then exit non-zero immediately
+      // (see the file header above for why a plain throw/rejection is not enough here).
+      console.error(err);
+      exitProcess(1);
+    } else {
+      console.warn(
+        "bffConfig() failed at boot (non-production -- not exiting; this will still fail " +
+          "on the first request that needs it):",
+        err,
+      );
+    }
   }
 }

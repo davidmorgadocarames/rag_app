@@ -376,12 +376,18 @@ In a second terminal:
 ```bash
 cd frontend
 npm install
+echo "BACKEND_URL=http://localhost:8000" > .env.local   # required -- see note below
 npm run dev                                    # http://localhost:3000
 ```
 
 The frontend calls the backend only through its own BFF route handlers (`/api/...`), using
-the server-side `BACKEND_URL` (default `http://localhost:8000`, never built into the
-browser bundle).
+the server-side `BACKEND_URL` (never built into the browser bundle). `bffConfig.ts` has no
+built-in default for it -- `BACKEND_URL` must be set (e.g. via `frontend/.env.local`, which
+Next.js loads automatically and which is already in `.gitignore`) before running `npm run
+dev`: since 15-F-fix3/15-F-fix4, `next dev` calls `bffConfig()` once at server boot
+(`frontend/instrumentation.ts`), so a missing `BACKEND_URL` is now reported immediately as a
+boot-time warning (dev never exits over it, only production does) rather than only failing
+the first page that calls the BFF.
 
 ### 7. Tests, quality checks and the eval gate
 

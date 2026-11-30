@@ -839,6 +839,23 @@ catalogue analysis; this is the implementation summary.
   `NEXT_PHASE=phase-production-build`), so this is a boot-time-only check, same as
   `BACKEND_URL`'s own pre-existing unconditional throw in `bffConfig.ts` never having broken a
   build either.
+  **The boot-time exit is scoped to `NODE_ENV=production` only (15-F-fix4, DA re-check on
+  e8c4390/medium).** 15-F-fix3's `register()` exited(1) on ANY `bffConfig()` error in every
+  `NODE_ENV`, not just production — `bffConfig()`'s pre-existing `BACKEND_URL` check is
+  unconditional (always throws if unset, regardless of `NODE_ENV`), and before 15-F-fix3 that
+  only ever ran lazily per request, so `next dev` without `BACKEND_URL` set started fine and
+  only failed on the first page that hit the BFF. Once `register()` ran at boot with no
+  `NODE_ENV` guard of its own, the same unconditional check became a boot-time exit for a
+  contributor who had not yet created `frontend/.env.local` — a materially worse first-run
+  failure, undisclosed by 15-F-fix3's own scope. Fixed: `register()` now only calls
+  `exitProcess` when `env.NODE_ENV === "production"`; in production any `bffConfig()` error
+  (missing `BACKEND_URL` or empty `CLIENT_IP_HMAC_KEYS`) still exits before serving (kept —
+  both are equally fatal there, and Azure's built image always sets `NODE_ENV=production`),
+  but in dev/test a `bffConfig()` boot error is only logged as a warning, restoring the
+  pre-15-F-fix3 "starts, fails lazily on first use" behaviour for anything short of a
+  production boot. See `README.md`'s "Run the frontend" section for the corrected
+  `BACKEND_URL`/`frontend/.env.local` guidance (it previously claimed a
+  `http://localhost:8000` default that does not exist in `bffConfig.ts`).
   **Local `docker compose up` is no longer a self-reported boundary (closed by 15-F-fix2,
   2026-11-30):** this paragraph used to flag that the local full-stack `docker compose up`
   workflow built the SAME image (`NODE_ENV=production` baked in) as Azure, with
