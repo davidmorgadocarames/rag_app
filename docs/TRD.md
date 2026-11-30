@@ -797,6 +797,33 @@ catalogue analysis; this is the implementation summary.
   missing/forged/stale signature falls back to the connection address and emits a
   `result`-labelled security event (`client_ip_signature_total{result="verified|fallback|
   stale|forged"}`, no IP label — `rag_app.metrics.CLIENT_IP_SIGNATURE_TOTAL`).
+  **BFF-side production fail-fast (DA-15-F-1, 2026-11-30):** the backend's own
+  `validate_api_settings` (`config.py`) already refuses to start with `ENV=prod` and an empty
+  `CLIENT_IP_HMAC_KEYS` — but that only checked the backend's OWN setting, not whether the BFF
+  was actually signing. Once DEBT-074 made `register()`'s per-client velocity limit depend on
+  signing too, a frontend secretRef gone empty after initial setup (rotation mistake, a
+  redeploy missing `--set-env-vars`, a manual portal edit) silently reverted EVERY per-client
+  control to the shared-bucket bug, with no crash and no alert — only a
+  `client_ip_signature_total{result="fallback"}` counter tick. `frontend/lib/bffConfig.ts` now
+  mirrors the backend's style (throw at config load, like its existing `BACKEND_URL` check):
+  with `NODE_ENV=production` (the only production signal that already exists anywhere in the
+  BFF — `frontend/Dockerfile` bakes it into every built image, including the one CD deploys to
+  Azure; the frontend has no `ENV=dev/prod` variable of its own to mirror) and an
+  empty/missing/whitespace-only `CLIENT_IP_HMAC_KEYS`, the BFF now refuses to start rather than
+  silently falling back. The thrown message names the variable only, never a key value.
+  Dev (`next dev`) and `node --test` never set `NODE_ENV=production`, so today's
+  unsigned/fallback behaviour there is unchanged (`bffConfig.test.ts`'s negative controls).
+  **Self-reported boundary:** the local full-stack `docker compose up` workflow
+  (`README.md` "Run everything with Docker") builds the SAME image (`frontend/Dockerfile`,
+  `NODE_ENV=production` baked in) as Azure — unlike the backend, whose own `ENV` variable can
+  be set to `dev` in a root `.env` to opt out of its `ENV=prod` checks, the frontend has no
+  such knob. A developer who runs `docker compose up` with the documented empty
+  `CLIENT_IP_HMAC_KEYS` default (`.env.example`) will now see the frontend container refuse to
+  start/crash-loop, where before it silently ran unsigned. Mitigation: set
+  `CLIENT_IP_HMAC_KEYS` in the root `.env` for a full `docker compose up` run, or use
+  `npm run dev` (`next dev`, `NODE_ENV=development`) for frontend-only local work instead —
+  `.env.example`'s own comment has not yet been updated to say so (flagged for the user,
+  15-F-fix report, not fixed in this block to keep its diff scoped to the fail-fast itself).
   **`CLIENT_IP_TRUSTED_HOPS` semantics (T15.8.1, DEBT-063):** `X-Forwarded-For` is a
   comma-separated list that each hop (proxy/ingress) APPENDS to on its way in; the entry at
   `trustedHops` positions in from the RIGHT is the one the BFF trusts as "the real client" —

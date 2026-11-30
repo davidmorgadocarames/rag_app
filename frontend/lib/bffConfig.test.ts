@@ -43,3 +43,57 @@ test("CLIENT_IP_TRUSTED_HOPS defaults to 0 and parses a configured value", () =>
     1,
   );
 });
+
+// DA-15-F-1 (DEC = A, 2026-11-30): NODE_ENV=production + an empty/missing/whitespace-only
+// CLIENT_IP_HMAC_KEYS must now refuse at config load, mirroring the backend's ENV=prod
+// fail-fast (config.py::validate_api_settings) -- never a silent unsigned fallback in prod.
+test("NODE_ENV=production with CLIENT_IP_HMAC_KEYS unset throws, naming the variable", () => {
+  assert.throws(
+    () => bffConfig({ BACKEND_URL: "http://backend:8000", NODE_ENV: "production" }),
+    /CLIENT_IP_HMAC_KEYS/,
+  );
+});
+
+test("NODE_ENV=production with CLIENT_IP_HMAC_KEYS as whitespace/commas only throws", () => {
+  assert.throws(
+    () =>
+      bffConfig({
+        BACKEND_URL: "http://backend:8000",
+        NODE_ENV: "production",
+        CLIENT_IP_HMAC_KEYS: " , ,  ,",
+      }),
+    /CLIENT_IP_HMAC_KEYS/,
+  );
+});
+
+test("the thrown message never echoes any key value", () => {
+  try {
+    bffConfig({ BACKEND_URL: "http://backend:8000", NODE_ENV: "production" });
+    assert.fail("expected bffConfig to throw");
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    assert.match(message, /CLIENT_IP_HMAC_KEYS/);
+    assert.doesNotMatch(message, /current-key|previous-key|a-shared-secret-key/);
+  }
+});
+
+test("NODE_ENV=production with a real CLIENT_IP_HMAC_KEYS is OK", () => {
+  const config = bffConfig({
+    BACKEND_URL: "http://backend:8000",
+    NODE_ENV: "production",
+    CLIENT_IP_HMAC_KEYS: "current-key",
+  });
+  assert.deepEqual(config.clientIpKeys, ["current-key"]);
+});
+
+// Negative control (DA-15-F-2 spirit): dev/test keep today's behaviour unchanged -- no
+// NODE_ENV=production means an empty CLIENT_IP_HMAC_KEYS is still just "not adopted yet".
+test("NODE_ENV unset (dev/test) with CLIENT_IP_HMAC_KEYS empty does NOT throw", () => {
+  const config = bffConfig({ BACKEND_URL: "http://backend:8000" });
+  assert.deepEqual(config.clientIpKeys, []);
+});
+
+test("NODE_ENV=development with CLIENT_IP_HMAC_KEYS empty does NOT throw", () => {
+  const config = bffConfig({ BACKEND_URL: "http://backend:8000", NODE_ENV: "development" });
+  assert.deepEqual(config.clientIpKeys, []);
+});
