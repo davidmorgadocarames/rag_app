@@ -464,6 +464,42 @@ db-tests,security-suite,defence-suite,migrations-roundtrip,backup-drill,erasure-
 restart-check,eval,latency,e2e` — the exact ordering that failed twice above — re-run after
 this fix: see the 15-C-fix3 block report for the PASS log.
 
+### 15-C-fix6 — `_rate_limit_block_audit_last_write` bounded (DA-15-C-fix5-1); `test_admin_audit.py`'s ambient `.env` leak fixed (DA-15-C-fix5-2)
+
+**DA-15-C-fix5-1 (unbounded cooldown map):** `_rate_limit_block_audit_last_write` had no
+eviction at all — every distinct `action:user_id:client_ip` key that ever triggered a 429
+stayed in the dict for the process' lifetime, a slow memory-DoS vector under many distinct
+source IPs. Fixed with a small cap (`_RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS = 1000`): once the map
+exceeds it, every entry whose cooldown has already elapsed is swept before the new key is
+added (`_prune_rate_limit_block_audit_last_write`). **Residual limits, not fixed here, same
+class as the pre-existing `RateLimiter._buckets` (`ratelimit.py`):** (1) entries added
+*within* the same cooldown window are never eligible for the sweep yet, so a single-window
+flood of more than the cap's worth of distinct keys can still push the map briefly above it;
+(2) this is an in-memory, per-replica structure — each Azure Container Apps replica keeps
+its own independent map (and its own independent "at most one row per key per cooldown
+window" guarantee), not a global one. `test_the_audit_cooldown_map_stays_bounded_under_
+many_distinct_keys` (`backend/tests/security/test_client_ip.py`) proves the sweep keeps the
+map at or below the cap across many times the cap's worth of distinct keys.
+
+**DA-15-C-fix5-2 (CI red since `d909ae8`, 15-C's own first push):** `backend/tests/
+test_admin_audit.py`'s `_make_admin` calls `wrap_key(generate_user_key())`, which needs a
+real 32-byte `DATA_MASTER_KEY` — every other file in the suite that touches this path sets
+its own throwaway key first (`monkeypatch.setenv("DATA_MASTER_KEY",
+Fernet.generate_key().decode())`, e.g. `test_erasure.py`/`test_crypto.py`); this file never
+did. It passed locally only because the worktree's `backend/.env` (never read, printed or
+edited) supplies a real key, which pydantic-settings auto-loads — CI has no such file, so
+`data_master_key` defaults to `""` and `Fernet(...)` raises. The same "ambient `.env` masks
+a missing-isolation bug" shape `1df2ada`/15-C-fix4 already diagnosed twice for
+`DATABASE_URL`, now a third instance for `DATA_MASTER_KEY`. **Fix:** an autouse
+`_master_key` fixture in `test_admin_audit.py`, same convention as the rest of the suite —
+no CI workflow/secrets change (that would have been the wrong fix: it would special-case a
+real secret into CI for one file instead of the codebase's own one-line throwaway-key
+convention every other test already follows). **Swept for other instances:** ran the
+backend unit + DB + security suites from a copy of the tree with `backend/.env` absent
+(never the real file moved/edited — a separate copy with the `.env` symlink removed) against
+a throwaway Postgres container, matching CI's own fresh-checkout shape; all three suites
+pass with no other ambient-`.env`-reliant test found.
+
 ### 15-C-fix — the audit panel (T15.3.6 completed)
 
 `components/admin/AuditPanel.tsx`: a new "Audit" nav section, appended AFTER the approved

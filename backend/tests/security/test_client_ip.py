@@ -351,6 +351,29 @@ def test_a_sustained_flood_writes_at_most_one_audit_row_per_cooldown_window(
     assert count == 1
 
 
+def test_the_audit_cooldown_map_stays_bounded_under_many_distinct_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-15-C-fix5-1: before this fix ``_rate_limit_block_audit_last_write`` had no
+    eviction at all -- every distinct ``(action, user_id, client_ip)`` key that ever
+    triggered a 429 stayed in the dict forever, so an attacker rotating keys (or just
+    organic traffic from many distinct IPs) grows it without bound. Shrinks the cooldown
+    to effectively zero (every earlier key is already expired the next time the sweep
+    runs) and stubs ``make_engine`` to fail fast -- never a real DB write; this test is
+    about the in-memory map, not the audit trail -- so many times the cap's worth of
+    distinct keys can run quickly. Asserts the map never grows past the configured cap."""
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("db outage (simulated, irrelevant to this test)")
+
+    monkeypatch.setattr(deps_module, "make_engine", _boom)
+    monkeypatch.setattr(deps_module, "_RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS", 1e-9)
+    cap = deps_module._RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS
+    for i in range(cap * 5):
+        deps_module._record_rate_limit_block("chat", None, f"203.0.113.{i}")
+        assert len(deps_module._rate_limit_block_audit_last_write) <= cap + 1
+
+
 def test_a_db_outage_during_a_rate_limit_block_still_raises_429_not_500(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

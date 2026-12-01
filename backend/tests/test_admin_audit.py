@@ -7,6 +7,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
@@ -16,6 +17,15 @@ from rag_app.crypto import generate_user_key, wrap_key
 from rag_app.db.models import AdminAction, AuditEvent, User, UserKey
 
 pytestmark = pytest.mark.db
+
+
+@pytest.fixture(autouse=True)
+def _master_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A THROWAWAY master key so ``_make_admin``'s ``wrap_key`` call never relies on the
+    worktree's ambient ``backend/.env`` (DA-15-C-fix5-2): CI has no ``.env`` so
+    ``data_master_key`` would otherwise default to ``""`` and the ``Fernet(...)`` construction
+    in ``rag_app.crypto`` raises. Same convention as ``test_erasure.py``/``test_crypto.py``."""
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
 
 
 def _make_admin(session: Session) -> uuid.UUID:

@@ -165,8 +165,35 @@ RATE_LIMIT_BLOCK_ACTION_WAKE = "wake"
 # future consumer needs exact per-request counts; `metrics.RATE_LIMIT_HITS_TOTAL` already
 # gives the exact count via Prometheus, uncoalesced, for that need).
 _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS = 5.0
+# DA-15-C-fix5-1: an attacker (or just organic traffic) rotating `(action, user_id,
+# client_ip)` keys would otherwise grow this dict forever (process lifetime, no eviction) --
+# a slow memory-DoS vector, same shape as the pre-existing `RateLimiter._buckets`
+# (`ratelimit.py`). Bounded with a small cap: once the map exceeds it, every entry whose
+# cooldown has already expired is swept before the new key is added (see
+# `_prune_rate_limit_block_audit_last_write` below). Residual limit, same class as
+# `RateLimiter._buckets`, documented in the ADR (15-C-fix5/fix6 section): entries added
+# WITHIN the same cooldown window are never expired yet, so a single-window flood of more
+# than this many distinct keys can still push the map briefly above the cap; this is a
+# per-replica, in-memory structure too (each Azure replica keeps its own independent map).
+_RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS = 1000
 _rate_limit_block_audit_lock = threading.Lock()
 _rate_limit_block_audit_last_write: dict[str, float] = {}
+
+
+def _prune_rate_limit_block_audit_last_write(now: float) -> None:
+    """Called under ``_rate_limit_block_audit_lock``, only once the map has grown past
+    ``_RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS``: drops every entry whose cooldown window has
+    already elapsed -- the same expiry test the caller already uses to decide whether a
+    key is still coalescing. A no-op while the map is small."""
+    if len(_rate_limit_block_audit_last_write) <= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS:
+        return
+    expired = [
+        k
+        for k, t in _rate_limit_block_audit_last_write.items()
+        if now - t >= _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS
+    ]
+    for k in expired:
+        del _rate_limit_block_audit_last_write[k]
 
 
 def _record_rate_limit_block(action: str, user_id: uuid.UUID | None, client_ip: str) -> None:
@@ -184,6 +211,7 @@ def _record_rate_limit_block(action: str, user_id: uuid.UUID | None, client_ip: 
         last = _rate_limit_block_audit_last_write.get(key)
         if last is not None and now - last < _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS:
             return
+        _prune_rate_limit_block_audit_last_write(now)
         _rate_limit_block_audit_last_write[key] = now
     engine = None
     try:
