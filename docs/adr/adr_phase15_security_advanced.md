@@ -374,45 +374,88 @@ fix prevents) and
 end-to-end consequence: the background task's own "csp-report audit write failed" log line
 fires through a real request).
 
-**Residual, disclosed limit (corrected 15-C-fix4, DA-15-C-fix3-1):** the "confirmed by
-reading every `background_tasks.add_task` call site" claim above was itself wrong, not
-just incomplete. That check used a single-line grep pattern (`add_task(_record`), which
-silently skips any call site written across more than one line; two of `rag_app.api.deps`'s
-seven `_record_rate_limit_block` call sites ARE written that way
+**Residual, disclosed limit (corrected 15-C-fix4, DA-15-C-fix3-1; file count corrected
+again 15-C-fix5, see below):** the "confirmed by reading every `background_tasks.add_task`
+call site" claim above was itself wrong, not just incomplete. That check used a
+single-line grep pattern (`add_task(_record`), which silently skips any call site written
+across more than one line; two of the 7 `_record_rate_limit_block` call sites (6 in
+`rag_app.api.deps`, 1 in `rag_app.api.admin` — **not "`deps.py`'s seven"**, a nit DA-15-C-
+fix4-1 flagged and this section corrects) ARE written that way
 (`rate_limit_account`/`_dependency` at `deps.py:211-213`, and `rate_limit_wake_narrow` at
 `deps.py:313-315`). Re-grepped with a multi-line-aware search
 (`grep -rn -A3 "add_task(" backend/src | grep -n _record`, cross-checked with `rg -U`) and
-every one of the seven call sites' own test coverage checked by hand (not just grepped) for
+every one of the 7 call sites' own test coverage checked by hand (not just grepped) for
 a `db` marker or an unreachable-`DATABASE_URL` pin: a SECOND instance of the exact same gap
 already existed, in `backend/tests/test_wake.py` (`rate_limit_wake_narrow`'s own
 `BackgroundTask`), found and fixed in 15-C-fix4 — not a future, hypothetical risk, a
 CURRENT one at the time this ADR was first written. This fix now covers TWO files:
 `backend/tests/test_csp_report.py` (`1df2ada`, 15-C-fix3) and `backend/tests/test_wake.py`
 (15-C-fix4) — both the only non-`db`-marked tests in the suite that drive a route with a
-`BackgroundTask` DB write, confirmed by the multi-line-aware re-grep above (no third
+DB-writing audit emitter, confirmed by the multi-line-aware re-grep above (no third
 instance found). Nothing structurally prevents a FUTURE non-`db` test from making the same
 mistake again; `test_db_isolation.py`'s own `DA-B-3` guard could in principle be widened to
 also run for non-`db` tests specifically when `scripts/gate.sh`'s own stack happens to be
 up, but that is a broader test-harness change out of this fix block's scope — noted as a
 fair follow-up, not fixed here.
 
-**Separate boundary found while writing 15-C-fix4's own proof test, not fixed here:**
-`_record_rate_limit_block` is queued via `background_tasks.add_task(...)` immediately
-before its calling dependency raises `HTTPException` (all seven call sites follow this
-shape). FastAPI's `http_exception_handler` builds a brand-new `Response` for that path
-without ever carrying over the request's queued `BackgroundTasks` (confirmed with a
-minimal, app-independent repro against the pinned `fastapi==0.142.2`: a background task
-queued right before a dependency-raised `HTTPException` never runs, through a real
-`TestClient` or in production). Practically, this means `_record_rate_limit_block` does
-not currently execute through ANY of its seven call sites when the rate limit it guards is
-actually hit — the `rate_limit_block` audit event this ADR and `8b729dc`'s
-`audit_anomaly` exclusion both reason about is, today, unreachable in practice. This makes
-the DATABASE_URL-pinning fix above still correct and worth keeping (defensive, zero-risk,
-and correct the moment this framework gap closes or a direct, non-`TestClient` call site
-is added), but narrows its CURRENT practical urgency; fixing the framework gap itself
-(carrying `BackgroundTasks` across FastAPI's own exception-handling path, or moving the
-audit write off the raise-then-add_task pattern entirely) is a real, separate fix, out of
-this small block's scope — noted here, not fixed.
+### 15-C-fix5 — the dead-path finding resolved: `_record_rate_limit_block` is now synchronous, not queued
+
+15-C-fix4 found (see the paragraph just above, as it stood before this correction) that
+`_record_rate_limit_block` was queued via `background_tasks.add_task(...)` immediately
+before its calling dependency raised `HTTPException`, and that FastAPI's exception
+handling builds a brand-new `Response` for that path without ever carrying over the
+request's queued `BackgroundTasks` — so the write never executed through any of the 7 call
+sites (6 in `deps.py`, 1 in `admin.py`) when a rate limit actually tripped.
+
+**DA-15-C-fix4-1 then flagged a real contradiction:** `8b729dc` (15-C-fix3)'s own commit
+message/ADR text claimed a REAL `scripts/gate.sh --full` run observed `GET /wake` return
+57× 429 and `audit_anomaly` fire at count 12, attributed to real `rate_limit_block`/
+`target='wake'` rows — which should be impossible if the write genuinely never executes.
+**Settled with real evidence, not more reading:** reproduced against a real `uvicorn`
+worker (never `TestClient`, per DA-15-C-fix4-1's own recommended check) on a throwaway
+local `secrag-gate` Postgres stack (never Azure, never a real `.env`) — a real `GET /wake`
+429 and a real flooded `POST /csp-report` 429 (65 rapid requests past its 60-capacity
+bucket) both wrote **ZERO** rows to `audit_events`, confirming the mechanism claim exactly.
+`8b729dc`'s own attribution was itself unverified (same "confirmed by reading" pattern
+DA-15-C-fix3-1 already caught once): the block's own later text (15-C-fix3 (b), this ADR,
+above) already shows the REAL cause of that run's `audit_anomaly` count-12 firing was
+`test_csp_report.py`'s pre-`1df2ada` DB-isolation leak (`('csp_report', 'script-src-elem:
+https://evil.example.com', 12)`), not any real `wake` block — re-running immediately after
+`8b729dc`'s own wake-exclusion landed reproduced the SAME failure, proving the exclusion
+had zero observable effect at the time. The wake exclusion itself is kept (still correct
+defensively, and — see below — now genuinely load-bearing).
+
+**Fix:** every one of the 7 call sites now calls `_record_rate_limit_block` DIRECTLY,
+synchronously, immediately before raising its `HTTPException` — never via
+`background_tasks.add_task`. To keep the 429 path cheap and fail-closed under a flood past
+an already-exhausted bucket (the realistic shape once a limiter starts blocking — every
+further request would otherwise open a fresh DB engine), an in-memory cooldown
+(`_rate_limit_block_audit_last_write`, keyed by `action:user_id:client_ip`, 5s default)
+coalesces repeat writes: at most one real DB write per key per cooldown window, however
+many requests arrive. The audit trail becomes "at least one row per sustained block
+episode", not "one row per blocked request" — `metrics.RATE_LIMIT_HITS_TOTAL` remains the
+exact, uncoalesced count for any future consumer that needs it. A second, independent bug
+surfaced by this fix's own failure-injection test: `make_engine()` was called OUTSIDE the
+existing `try/except`, so an engine-creation failure (not just a write failure) would have
+propagated and turned the 429 into a 500 the moment this path became reachable — moved
+inside the `try` alongside the write.
+
+**This makes the wake exclusion genuinely load-bearing for the first time:** now that a
+sustained `/wake` flood really does write coalesced-but-real `rate_limit_block`/`target=
+'wake'` rows, `_AUDIT_ANOMALY_COUNT_SQL`'s exclusion of them is what stops a future
+`--full` run's 10 parallel Playwright workers (sharing one apparent IP through the BFF,
+DEC-050) from re-tripping `audit_anomaly` for real, rather than being defensively correct
+but practically inert as it was between 15-C-fix3 and this fix.
+
+Tests (real-request shape per distinct call site, `backend/tests/security/
+test_client_ip.py`, `backend/tests/test_wake.py`, `backend/tests/test_csp_report.py`):
+a sync dependency (`rate_limit_chat`) and an async one (`rate_limit_login`) each writing a
+real row through a direct call against the harness database; a 50-call flood against the
+same key writing exactly one row (the coalescing bound); a DB-outage failure injection
+(`make_engine` raising) still returning 429, logged, never a 500; and, through REAL 429s
+via `TestClient` (not a direct call bypassing the route), `/wake` and `/csp-report` each
+failing closed against their files' own pinned-unreachable `DATABASE_URL` — all fail on
+the pre-fix code (no write ever reached these assertions at all).
 
 **Full-order repro, now genuinely fixed:** `scripts/gate.sh --only environment,secrets,
 git-modes,pinned-deps,venv,ruff-lint,ruff-format,mypy,pytest,gitleaks,shellcheck,

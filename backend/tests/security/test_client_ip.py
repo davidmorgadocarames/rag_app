@@ -16,12 +16,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Iterator
 
 import pytest
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
+from sqlalchemy import Engine, text
 from starlette.requests import Request
 
 from rag_app import metrics
+from rag_app.api import deps as deps_module
 from rag_app.api.deps import _client_ip, rate_limit_chat, rate_limit_login
 from rag_app.client_ip import (
     CLIENT_IP_HEADER,
@@ -33,6 +36,38 @@ from rag_app.config import get_settings
 from rag_app.ratelimit import RateLimiter
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limit_block_audit_cooldown() -> None:
+    """15-C-fix5: same reasoning as ``test_wake.py``/``test_csp_report.py``'s own reset --
+    ``_record_rate_limit_block``'s coalescing cache is a process-wide singleton keyed by
+    action/user/IP; without a reset, an earlier test's block could still be inside the
+    cooldown window and silently skip this file's own write, which this module's tests
+    below now assert on directly."""
+    deps_module._rate_limit_block_audit_last_write.clear()
+
+
+def _clear_audit_events(engine: Engine) -> None:
+    """Same helper as ``test_admin_api.py``'s own (duplicated rather than imported -- that
+    module is not a shared fixture library): keeps this file's own new assertions isolated
+    from whatever other test in the same session already wrote a ``rate_limit_block`` row."""
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM audit_events"))
+
+
+@pytest.fixture(autouse=True)
+def _clear_audit_events_after_every_test(db_engine: Engine) -> Iterator[None]:
+    """15-C-fix5: a handful of this file's tests call ``rate_limit_chat``/``rate_limit_login``
+    directly, and those now genuinely write a ``rate_limit_block`` row (see
+    ``_record_rate_limit_block``'s module docstring in ``rag_app.api.deps``). Clean up after
+    EVERY test, not just the new ones that assert on the row, so this file never becomes
+    another source of ``audit_anomaly`` pollution for a later ``e2e``/dashboard test sharing
+    the same gate database (the exact class of bug 15-C-fix/fix2/fix3 already found and
+    fixed for other files)."""
+    yield
+    _clear_audit_events(db_engine)
+
 
 # Low-entropy, repeated-character throwaway values (not real secrets) -- a readable,
 # "current-key-..." style literal here trips gitleaks' generic-api-key rule in git history.
@@ -204,14 +239,10 @@ def test_rate_limit_chat_buckets_two_signed_clients_separately(client_ip_env: No
         request.state.user_id = user_id
         return request
 
-    # T15.3.2: rate_limit_chat now also takes a BackgroundTasks (the rate_limit_block audit
-    # emitter, never inspected by this test -- a plain throwaway instance, same discipline
-    # as a real route's own FastAPI-injected one).
-    tasks = BackgroundTasks()
-    rate_limit_chat(req("203.0.113.1"), tasks, limiter)  # exhausts client A's bucket
+    rate_limit_chat(req("203.0.113.1"), limiter)  # exhausts client A's bucket
     with pytest.raises(HTTPException):
-        rate_limit_chat(req("203.0.113.1"), tasks, limiter)  # same client again: refused
-    rate_limit_chat(req("203.0.113.2"), tasks, limiter)  # a DIFFERENT real IP: its own bucket
+        rate_limit_chat(req("203.0.113.1"), limiter)  # same client again: refused
+    rate_limit_chat(req("203.0.113.2"), limiter)  # a DIFFERENT real IP: its own bucket
 
 
 def test_rate_limit_login_is_keyed_by_account_not_only_ip() -> None:
@@ -234,12 +265,115 @@ def test_rate_limit_login_is_keyed_by_account_not_only_ip() -> None:
         }
         return Request(scope, receive)
 
-    tasks = BackgroundTasks()
-    asyncio.run(
-        rate_limit_login(make_request("alice@example.test"), tasks, limiter)
-    )  # exhausts alice
+    asyncio.run(rate_limit_login(make_request("alice@example.test"), limiter))  # exhausts alice
     with pytest.raises(HTTPException):
-        asyncio.run(rate_limit_login(make_request("alice@example.test"), tasks, limiter))
-    asyncio.run(
-        rate_limit_login(make_request("bob@example.test"), tasks, limiter)
-    )  # a different account
+        asyncio.run(rate_limit_login(make_request("alice@example.test"), limiter))
+    asyncio.run(rate_limit_login(make_request("bob@example.test"), limiter))  # a different account
+
+
+# --- 15-C-fix5: the rate_limit_block audit write, now synchronous ---------------------------
+
+
+def test_rate_limit_chat_block_writes_a_real_audit_row(
+    client_ip_env: None, db_engine: Engine
+) -> None:
+    """15-C-fix5 (DA-15-C-fix4-1): ``rate_limit_chat`` is a SYNC dependency -- this proves
+    that shape of call site really writes a ``rate_limit_block`` row now (never reachable
+    before 15-C-fix5, see ``rag_app.api.deps``'s own module comment). Fails on the pre-fix
+    code (the write was queued via a dropped ``BackgroundTask`` and never ran at all)."""
+    _clear_audit_events(db_engine)
+    cost = get_settings().rate_limit_chat_cost
+    limiter = RateLimiter(capacity=cost, refill_per_second=0.0)
+    request = _request(
+        {CLIENT_IP_HEADER: sign_client_ip(KEY, "203.0.113.50", "POST", "/chat/stream")}
+    )
+    request.state.user_id = "22222222-2222-2222-2222-222222222222"
+    rate_limit_chat(request, limiter)  # exhausts the bucket
+    with pytest.raises(HTTPException):
+        rate_limit_chat(request, limiter)  # the real, audited block
+    with db_engine.begin() as conn:
+        rows = conn.execute(
+            text("SELECT target, result FROM audit_events WHERE event_type = 'rate_limit_block'")
+        ).all()
+    assert [tuple(r) for r in rows] == [("chat", "blocked")]
+
+
+def test_rate_limit_login_block_writes_a_real_audit_row(db_engine: Engine) -> None:
+    """15-C-fix5: ``rate_limit_login`` is an ASYNC dependency -- the other distinct call
+    shape (vs. ``rate_limit_chat``'s sync one) sharing the SAME ``_record_rate_limit_block``
+    helper. Fails on the pre-fix code for the same reason as the chat test above."""
+    _clear_audit_events(db_engine)
+    limiter = RateLimiter(capacity=1.0, refill_per_second=0.0)
+
+    def make_request() -> Request:
+        async def receive() -> dict[str, object]:
+            body = json.dumps({"email": "carol@example.test", "password": "x"}).encode()
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("198.51.100.77", 51234),
+        }
+        return Request(scope, receive)
+
+    asyncio.run(rate_limit_login(make_request(), limiter))
+    with pytest.raises(HTTPException):
+        asyncio.run(rate_limit_login(make_request(), limiter))
+    with db_engine.begin() as conn:
+        rows = conn.execute(
+            text("SELECT target, result FROM audit_events WHERE event_type = 'rate_limit_block'")
+        ).all()
+    assert [tuple(r) for r in rows] == [("login", "blocked")]
+
+
+def test_a_sustained_flood_writes_at_most_one_audit_row_per_cooldown_window(
+    db_engine: Engine,
+) -> None:
+    """15-C-fix5: the realistic shape once a bucket is exhausted is MANY requests in a row,
+    not one -- every one of them would previously have queued (never-run) a fresh
+    ``add_task``; now every one calls ``_record_rate_limit_block`` directly, so without the
+    in-memory cooldown a flood would open one DB engine/write per request. Calls the helper
+    directly 50 times for the SAME key within the SAME cooldown window and asserts exactly
+    ONE row landed -- proving the write is bounded, not proving the rate limiter itself
+    (that is ``test_ratelimit.py``'s job)."""
+    _clear_audit_events(db_engine)
+    from rag_app.api.deps import _record_rate_limit_block
+
+    for _ in range(50):
+        _record_rate_limit_block("chat", None, "203.0.113.99")
+    with db_engine.begin() as conn:
+        count = conn.execute(
+            text("SELECT count(*) FROM audit_events WHERE event_type = 'rate_limit_block'")
+        ).scalar_one()
+    assert count == 1
+
+
+def test_a_db_outage_during_a_rate_limit_block_still_raises_429_not_500(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """15-C-fix5: failure injection -- the DB is unreachable (a bad engine, not just an
+    unreachable URL this time, to prove the ``try/except`` around the write itself, not
+    just connection refusal) while a dependency is blocking a request. The caller must
+    still see its own 429, never a 500, and the failure must be logged, not swallowed
+    silently."""
+    import rag_app.api.deps as deps_module_local
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("db outage (simulated)")
+
+    monkeypatch.setattr(deps_module_local, "make_engine", _boom)
+    cost = get_settings().rate_limit_chat_cost
+    limiter = RateLimiter(capacity=cost, refill_per_second=0.0)
+    request = _request(
+        {CLIENT_IP_HEADER: sign_client_ip(KEY, "203.0.113.60", "POST", "/chat/stream")}
+    )
+    request.state.user_id = "33333333-3333-3333-3333-333333333333"
+    rate_limit_chat(request, limiter)
+    with caplog.at_level(logging.ERROR, logger="rag_app.api.deps"):
+        with pytest.raises(HTTPException) as excinfo:
+            rate_limit_chat(request, limiter)
+    assert excinfo.value.status_code == 429
+    assert "rate-limit audit write failed" in caplog.text

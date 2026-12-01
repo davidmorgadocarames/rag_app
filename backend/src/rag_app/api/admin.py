@@ -153,7 +153,6 @@ _admin_stream_connections = 0
 
 def _rate_limit_mfa(
     request: Request,
-    background_tasks: BackgroundTasks,
     user: CurrentUserDep,
     limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
@@ -162,7 +161,7 @@ def _rate_limit_mfa(
     once 12b-B's lockout work (T12.4.2) lands alongside this."""
     if not limiter.allow(f"mfa:{user.id}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="mfa").inc()
-        background_tasks.add_task(_record_rate_limit_block, "mfa", user.id, _client_ip(request))
+        _record_rate_limit_block("mfa", user.id, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 

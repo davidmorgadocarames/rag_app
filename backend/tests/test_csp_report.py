@@ -19,10 +19,21 @@ import pytest
 from fastapi.testclient import TestClient
 
 from rag_app import metrics
+from rag_app.api import deps as deps_module
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_rate_limiter
 from rag_app.csp_report import _sanitize_directive, blocked_origin, parse_report_entries
 from rag_app.ratelimit import RateLimiter
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limit_block_audit_cooldown() -> None:
+    """15-C-fix5: ``_record_rate_limit_block``'s coalescing cache (module-level, keyed by
+    action/user/IP) is a process-wide singleton -- without a reset, an earlier test's block
+    (in THIS file or another one sharing TestClient's default loopback IP) could still be
+    inside the cooldown window and silently skip this file's own write attempt, which would
+    make the fail-closed log assertion below flaky depending on test order."""
+    deps_module._rate_limit_block_audit_last_write.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -342,6 +353,29 @@ def test_rate_limited_per_ip() -> None:
     second = client.post("/csp-report", content=body, headers=headers)
     assert first.status_code == 204
     assert second.status_code == 429
+
+
+def test_rate_limited_block_fails_closed_through_a_real_429_with_no_live_database(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """15-C-fix5 (DA-15-C-fix4-1): unlike before, ``rate_limit_csp_report``'s
+    ``_record_rate_limit_block`` call is now SYNCHRONOUS (never a dropped
+    ``BackgroundTask`` -- see ``rag_app.api.deps``'s own comment for why the old shape
+    never worked), so a real 429 through this real route now genuinely exercises it. This
+    file's own ``_no_live_database`` fixture (still pinned to the same unreachable URL)
+    proves the write fails closed -- logged, swallowed, the response still 429, never a
+    500 -- even though the write is reachable now."""
+    app = create_app()
+    shared_limiter = RateLimiter(capacity=1, refill_per_second=0.0)
+    app.dependency_overrides[get_rate_limiter] = lambda: shared_limiter
+    client = TestClient(app)
+    body = b'{"csp-report": {"violated-directive": "img-src", "blocked-uri": ""}}'
+    headers = {"Content-Type": "application/csp-report"}
+    client.post("/csp-report", content=body, headers=headers)
+    with caplog.at_level(logging.ERROR, logger="rag_app.api.deps"):
+        second = client.post("/csp-report", content=body, headers=headers)
+    assert second.status_code == 429
+    assert "rate-limit audit write failed" in caplog.text
 
 
 def test_rate_limited_report_increments_rate_limit_hits_total_csp_report_group() -> None:
