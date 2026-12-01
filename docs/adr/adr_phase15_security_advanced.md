@@ -374,14 +374,45 @@ fix prevents) and
 end-to-end consequence: the background task's own "csp-report audit write failed" log line
 fires through a real request).
 
-**Residual, disclosed limit:** this fixes the ONE test file found to have this shape (the
-only non-`db`-marked test in the suite that exercises a route with a `BackgroundTask` DB
-write — confirmed by reading every `background_tasks.add_task` call site and checking its
-test file for a `db` marker). Nothing structurally prevents a FUTURE non-`db` test from
-making the same mistake again; `test_db_isolation.py`'s own `DA-B-3` guard could in
-principle be widened to also run for non-`db` tests specifically when
-`scripts/gate.sh`'s own stack happens to be up, but that is a broader test-harness change
-out of this fix block's scope — noted as a fair follow-up, not fixed here.
+**Residual, disclosed limit (corrected 15-C-fix4, DA-15-C-fix3-1):** the "confirmed by
+reading every `background_tasks.add_task` call site" claim above was itself wrong, not
+just incomplete. That check used a single-line grep pattern (`add_task(_record`), which
+silently skips any call site written across more than one line; two of `rag_app.api.deps`'s
+seven `_record_rate_limit_block` call sites ARE written that way
+(`rate_limit_account`/`_dependency` at `deps.py:211-213`, and `rate_limit_wake_narrow` at
+`deps.py:313-315`). Re-grepped with a multi-line-aware search
+(`grep -rn -A3 "add_task(" backend/src | grep -n _record`, cross-checked with `rg -U`) and
+every one of the seven call sites' own test coverage checked by hand (not just grepped) for
+a `db` marker or an unreachable-`DATABASE_URL` pin: a SECOND instance of the exact same gap
+already existed, in `backend/tests/test_wake.py` (`rate_limit_wake_narrow`'s own
+`BackgroundTask`), found and fixed in 15-C-fix4 — not a future, hypothetical risk, a
+CURRENT one at the time this ADR was first written. This fix now covers TWO files:
+`backend/tests/test_csp_report.py` (`1df2ada`, 15-C-fix3) and `backend/tests/test_wake.py`
+(15-C-fix4) — both the only non-`db`-marked tests in the suite that drive a route with a
+`BackgroundTask` DB write, confirmed by the multi-line-aware re-grep above (no third
+instance found). Nothing structurally prevents a FUTURE non-`db` test from making the same
+mistake again; `test_db_isolation.py`'s own `DA-B-3` guard could in principle be widened to
+also run for non-`db` tests specifically when `scripts/gate.sh`'s own stack happens to be
+up, but that is a broader test-harness change out of this fix block's scope — noted as a
+fair follow-up, not fixed here.
+
+**Separate boundary found while writing 15-C-fix4's own proof test, not fixed here:**
+`_record_rate_limit_block` is queued via `background_tasks.add_task(...)` immediately
+before its calling dependency raises `HTTPException` (all seven call sites follow this
+shape). FastAPI's `http_exception_handler` builds a brand-new `Response` for that path
+without ever carrying over the request's queued `BackgroundTasks` (confirmed with a
+minimal, app-independent repro against the pinned `fastapi==0.142.2`: a background task
+queued right before a dependency-raised `HTTPException` never runs, through a real
+`TestClient` or in production). Practically, this means `_record_rate_limit_block` does
+not currently execute through ANY of its seven call sites when the rate limit it guards is
+actually hit — the `rate_limit_block` audit event this ADR and `8b729dc`'s
+`audit_anomaly` exclusion both reason about is, today, unreachable in practice. This makes
+the DATABASE_URL-pinning fix above still correct and worth keeping (defensive, zero-risk,
+and correct the moment this framework gap closes or a direct, non-`TestClient` call site
+is added), but narrows its CURRENT practical urgency; fixing the framework gap itself
+(carrying `BackgroundTasks` across FastAPI's own exception-handling path, or moving the
+audit write off the raise-then-add_task pattern entirely) is a real, separate fix, out of
+this small block's scope — noted here, not fixed.
 
 **Full-order repro, now genuinely fixed:** `scripts/gate.sh --only environment,secrets,
 git-modes,pinned-deps,venv,ruff-lint,ruff-format,mypy,pytest,gitleaks,shellcheck,
