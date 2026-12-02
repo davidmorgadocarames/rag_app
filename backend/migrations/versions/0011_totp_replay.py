@@ -46,9 +46,7 @@ down_revision: str | None = "0010_session_device_hint"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-REFUSE_DOWNGRADE_SQL = (
-    "SELECT EXISTS (SELECT 1 FROM user_mfa WHERE last_totp_step IS NOT NULL)"
-)
+REFUSE_DOWNGRADE_SQL = "SELECT EXISTS (SELECT 1 FROM user_mfa WHERE last_totp_step IS NOT NULL)"
 
 
 def upgrade() -> None:

@@ -790,7 +790,7 @@ the exact replay DEBT-052 closes, so both were fixed to use a genuinely later ti
 enrolment and then stepping up with the SAME code a moment later — is not a flow the
 frontend ever asks for (confirm and step-up are two separate forms, normally minutes to
 days apart); `frontend/e2e/*.spec.ts`'s own confirm-then-step-up flows were not re-run this
-block (PC-busy, per PHASE_STATUS) and should be watched the next time they run for the same
+block (PC-busy) and should be watched the next time they run for the same
 same-instant-double-code pattern, even though real browser timing between two separate page
 actions makes it unlikely in practice.
 
@@ -843,12 +843,12 @@ shared session database, so this tool's own singleton row (`master_key_fingerpri
 **Self-reported boundary.** The row lock the tool takes (`SELECT ... FOR UPDATE` on
 `master_key_fingerprint`) serialises two concurrent rewrap attempts against each other, but
 takes no lock against the live API inserting a NEW `user_keys`/`user_mfa` row mid-rotation.
-The runbook step (below, for 15-P to transcribe into `RUNBOOK_AZURE.md`) therefore says to
-run rotation with the app scaled to zero, or to accept re-running the tool once more
+The runbook step (below, for 15-P to transcribe into the private Azure runbook) therefore
+says to run rotation with the app scaled to zero, or to accept re-running the tool once more
 immediately afterwards (idempotent, see above) to pick up anything created meanwhile.
 
-**Runbook step (orchestrator note for 15-P — not written into Azure or `RUNBOOK_AZURE.md` by
-this block):**
+**Runbook step (orchestrator note for 15-P — not written into Azure or the private runbook
+by this block):**
 
 1. Scale the backend Container App to 0 (or otherwise stop write traffic) for the duration.
 2. From the Windows CLI (per the `azure-write` skill), open a `containerapp exec` session or
