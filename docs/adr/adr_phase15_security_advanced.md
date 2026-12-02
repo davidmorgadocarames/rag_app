@@ -782,17 +782,23 @@ code still works; recovery codes proven unaffected; `test_startup_db.py`'s round
 for 0011 (empty-DB round trip, downgrade refuses while a step is recorded, downgrade
 succeeds when none is). Catalogued as REC-17 (`docs/security/THREAT_MODEL.md`).
 
-**Self-reported boundary.** Two pre-existing test helpers (`test_mfa.py`,
-`test_client_tampering.py`) called `pyotp.TOTP(secret).now()` twice in a row for the same
-secret (confirm, then immediately step-up) — convenient test shorthand that is now itself
-the exact replay DEBT-052 closes, so both were fixed to use a genuinely later time-step
-(never the literal same code). The equivalent real-world sequence — a user confirming
-enrolment and then stepping up with the SAME code a moment later — is not a flow the
-frontend ever asks for (confirm and step-up are two separate forms, normally minutes to
-days apart); `frontend/e2e/*.spec.ts`'s own confirm-then-step-up flows were not re-run this
-block (PC-busy) and should be watched the next time they run for the same
-same-instant-double-code pattern, even though real browser timing between two separate page
-actions makes it unlikely in practice.
+**Found and fixed in three places, same root cause.** Two pre-existing BACKEND test helpers
+(`test_mfa.py`, `test_client_tampering.py`) called `pyotp.TOTP(secret).now()` twice in a row
+for the same secret (confirm, then immediately step-up) — convenient test shorthand that is
+now itself the exact replay DEBT-052 closes — fixed to use a genuinely later time-step
+(never the literal same code). **Confirmed for real by `gate.sh --full`:** the equivalent
+FRONTEND e2e pattern (`frontend/e2e/helpers.ts`'s `enrolAndStepUpMfa`, shared by
+`admin-dashboard.spec.ts` and `security-headers.spec.ts`, and `frontend/e2e/mfa.spec.ts`'s
+own inline copy) called `totpCode(secret)` twice in a row too — both calls land inside the
+SAME 30s step under headless automation (no real human typing delay), so
+`security-headers.spec.ts`'s admin-dashboard walk failed at the step-up call the first time
+this ran after the anti-replay landed. Fixed the same way: `frontend/e2e/totp.ts` gained
+`nextTotpCode`, used for every SECOND code a spec needs for one secret. Residual, lower-risk
+case left as-is (not hit by this run, not rewritten pre-emptively): `stepUpOnlyMfa`
+(`admin-dashboard.spec.ts`) reuses an earlier `enrolAndStepUpMfa` call's secret in a LATER,
+separate `test()` block — real page loads/navigations/assertions between the two make a
+same-instant collision unlikely, but it is not mathematically excluded; watch for it if that
+spec ever flakes on a step-up 403.
 
 ### DATA_MASTER_KEY re-wrap tool (DEBT-041)
 
