@@ -371,7 +371,75 @@ def test_the_audit_cooldown_map_stays_bounded_under_many_distinct_keys(
     cap = deps_module._RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS
     for i in range(cap * 5):
         deps_module._record_rate_limit_block("chat", None, f"203.0.113.{i}")
-        assert len(deps_module._rate_limit_block_audit_last_write) <= cap + 1
+        # 15-C-fix7: tightened from `<= cap + 1` to `<= cap` -- the map is now a true hard
+        # bound (OrderedDict, evict-oldest-if-still-at-cap), never "cap plus one".
+        assert len(deps_module._rate_limit_block_audit_last_write) <= cap
+
+
+def test_the_audit_cooldown_map_is_a_hard_bound_under_a_realistic_sustained_flood(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """15-C-fix7 (DA-15-C-fix6-1, medium, not a blocker): the test above shrinks the
+    cooldown to ``1e-9`` so EVERY earlier entry is already expired by the very next call --
+    it can never exercise the realistic case DA-15-C-fix6-1 flagged: a flood of MORE than
+    the cap's worth of distinct keys arriving WITHIN one real cooldown window, where nothing
+    has expired yet and the old implementation's full-map scan + "briefly above the cap"
+    behaviour actually showed up. This test keeps the REAL
+    ``_RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS`` (``5.0``, untouched -- no monkeypatch) and
+    sends ``cap + 50`` distinct keys; the whole loop runs in well under a second (no real
+    DB/network I/O -- ``make_engine`` returns a throwaway in-memory sqlite engine and
+    ``audit.record_event`` is stubbed to a cheap in-process counter, so wall-clock speed is
+    never the thing under test), so every one of those keys genuinely lands inside the SAME
+    5.0s window -- the exact condition the old implementation mishandled.
+
+    Asserts the three properties DA-15-C-fix6-1 asked for:
+
+    1. **hard bound** -- the map's size never exceeds the cap at ANY point during the flood
+       (not "briefly above it", as the pre-fix7 ADR wording put it);
+    2. **no skipped row for a live key** -- the most-recently-written key (still inside its
+       cooldown, never evicted since it sits at the newest end of the write order) writes
+       NO additional audit row when repeated immediately;
+    3. **documented residual trade, not a silent loss** -- the FIRST key sent (the one
+       evicted purely to make room once the flood reached the cap, even though its own
+       cooldown had not actually elapsed) writes AGAIN when repeated -- one extra row on
+       that key, exactly the acceptable trade this fix documents, never a permanently
+       skipped one."""
+    from sqlalchemy import create_engine
+
+    write_count = 0
+
+    def _fake_record_event(session: object, event_type: object, **kwargs: object) -> None:
+        nonlocal write_count
+        write_count += 1
+
+    monkeypatch.setattr(deps_module, "make_engine", lambda: create_engine("sqlite://"))
+    monkeypatch.setattr(deps_module.audit, "record_event", _fake_record_event)
+
+    cap = deps_module._RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS
+    flood = cap + 50
+    max_size_seen = 0
+    for i in range(flood):
+        deps_module._record_rate_limit_block("chat", None, f"203.0.113.{i}")
+        max_size_seen = max(max_size_seen, len(deps_module._rate_limit_block_audit_last_write))
+    assert max_size_seen <= cap, (
+        f"map grew past the cap during a {flood}-key flood inside one real cooldown "
+        f"window: saw {max_size_seen} > {cap}"
+    )
+
+    # Property 2: the LAST key sent is still inside its cooldown (never evicted -- it sits
+    # at the newest end of the write order) -- repeating it writes nothing new.
+    write_count = 0
+    deps_module._record_rate_limit_block("chat", None, f"203.0.113.{flood - 1}")
+    assert write_count == 0, "a key still inside its real cooldown must not write again"
+
+    # Property 3: the FIRST key sent was evicted purely to enforce the hard cap (its real
+    # cooldown had not elapsed -- the flood finished in well under 5.0s) -- repeating it
+    # must write again, never be silently and permanently skipped.
+    write_count = 0
+    deps_module._record_rate_limit_block("chat", None, "203.0.113.0")
+    assert (
+        write_count == 1
+    ), "a key evicted only to enforce the cap must write again, not be skipped"
 
 
 def test_a_db_outage_during_a_rate_limit_block_still_raises_429_not_500(

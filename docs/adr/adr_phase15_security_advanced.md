@@ -500,6 +500,66 @@ backend unit + DB + security suites from a copy of the tree with `backend/.env` 
 a throwaway Postgres container, matching CI's own fresh-checkout shape; all three suites
 pass with no other ambient-`.env`-reliant test found.
 
+### 15-C-fix7 — `_rate_limit_block_audit_last_write` is now a TRUE hard bound (DA-15-C-fix6-1); DEBT-050 timing-test flake family hardened
+
+**DA-15-C-fix6-1 (medium, not a blocker):** fix6's cap only swept entries whose cooldown had
+already elapsed, so a single-window flood of more than the cap's worth of distinct keys
+(faster than `cap / cooldown_seconds` ≈ 200 keys/s, realistic under organic traffic or a
+rotating-IP attacker) left the map **transiently above the cap** and made `_prune_...`'s own
+full-map-scan list comprehension run on **every** call for as long as the flood continued —
+`O(n)` per call, not the amortised `O(1)` the mitigation's purpose implied. Fixed:
+`_rate_limit_block_audit_last_write` is now a plain `collections.OrderedDict` kept in
+last-write order (every real write pops then re-inserts its key, moving it to the end, so the
+FRONT is always the single oldest entry); `_prune_rate_limit_block_audit_last_write` pops
+expired entries only from the front (amortised `O(1)` — the total pops across the process'
+lifetime can never exceed the total inserts) and, if the map is still at/over the cap once
+popping stops, evicts that one remaining front entry regardless of expiry. This gives a
+**true** `len(map) <= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS` at every point, not "briefly above
+it". **Residual, accepted trade (same class as fix6's own, now precise):** a key evicted
+purely to enforce the cap (its own cooldown had not actually elapsed) writes one EXTRA audit
+row on its next 429 instead of continuing to coalesce for the rest of its original window —
+never a SKIPPED row, for that key or any other. **Still a per-replica, in-memory structure**
+(each Azure Container Apps replica keeps its own independent map) and **the pre-existing
+`RateLimiter._buckets` (`ratelimit.py`) stays unbounded** — a separate, already-tracked debt,
+not touched by this fix. `test_the_audit_cooldown_map_is_a_hard_bound_under_a_realistic_
+sustained_flood` (`backend/tests/security/test_client_ip.py`) exercises the REAL `5.0`s
+cooldown (no monkeypatch) with `cap + 50` distinct keys inside one window and asserts all
+three properties DA-15-C-fix6-1 asked for: the map never exceeds the cap, a still-live key
+writes no duplicate row, and a key evicted only to enforce the cap writes again rather than
+being silently and permanently skipped.
+
+**DEBT-050 (timing-test flake family hardened):** `test_password_reset.py`'s
+`test_forgot_password_timing_does_not_distinguish_an_existing_account_from_an_unknown_one`
+had failed once in real CI (`44060512656`, ratio 2.28) on a shared-runner jitter DEBT-050
+flagged as "not yet a known flake". Reproducing it locally while fixing it took three
+successively-hardened shapes before a stable one was found — each attempt's own failure is
+left in the test's docstring as the record of why the final shape needs every one of its
+three parts: (a) the original two-sequential-blocks-by-mean shape reproduced the flake
+(ratio ~4.0); (b) interleaving one known/one unknown call per iteration but comparing
+MEDIANS still failed (ratio ~4.3) because a *systematic* drift across the whole run (not a
+one-off blip) lands on whichever branch is always measured first; (c) ABBA-alternating which
+branch goes first every other iteration fixed the systematic-drift case but still caught a
+genuine, transient disk-I/O stall on the known-account branch's extra INSERT+commit once in
+20 local runs (ratio ~4.4) — Docker Desktop/WSL2's fsync latency is noisier than a native-
+Linux CI runner, which is consistent with DEBT-050's own CI failure sitting much closer to
+the floor (2.28) than these local reproductions. **Final shape:** 3 independent trials (each
+its own 5-pair warm-up + ABBA-alternated `samples=25` measurement), take the MEDIAN of the 3
+trial ratios — a transient stall confined to one trial no longer fails the test (the median
+of 3 only reflects a bad trial if at least 2 of 3 are bad, which is what a REAL, persistent
+regression would produce), while a genuine regression still fails every trial and so still
+fails the test. The `2.0x` floor per trial is unchanged. Verified with a 20-run local loop
+(`~/secrag-agent-logs/15-C-fix7/`): **20/20 passed**, per-trial ratios ~1.34-1.46x.
+
+**Same shape found and fixed in two more files (swept, same file-family):**
+`test_register_timing.py::test_register_timing_does_not_distinguish_an_existing_account_from_a_new_one`
+(same 3-trial/ABBA/median shape; 20/20 local, ratios ~1.06-1.12x — never seen failing, hardened
+pre-emptively) and `test_security.py::test_login_timing_does_not_distinguish_a_real_account_
+from_a_missing_one` (ABBA + median only, no DB round trip to pick up runner jitter from, so
+no 3-trial wrapper needed; never seen failing either, hardened for consistency with the
+family). The product code's own timing-equalisation logic (constant-time argon2 verify
+against a real-or-dummy hash, identical SELECT+write shape on both forgot-password branches)
+is untouched — only the tests' statistical robustness changed.
+
 ### 15-C-fix — the audit panel (T15.3.6 completed)
 
 `components/admin/AuditPanel.tsx`: a new "Audit" nav section, appended AFTER the approved

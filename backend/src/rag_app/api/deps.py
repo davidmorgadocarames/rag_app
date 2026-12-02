@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Iterator
 from typing import Annotated, Any
 
@@ -165,35 +166,51 @@ RATE_LIMIT_BLOCK_ACTION_WAKE = "wake"
 # future consumer needs exact per-request counts; `metrics.RATE_LIMIT_HITS_TOTAL` already
 # gives the exact count via Prometheus, uncoalesced, for that need).
 _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS = 5.0
-# DA-15-C-fix5-1: an attacker (or just organic traffic) rotating `(action, user_id,
-# client_ip)` keys would otherwise grow this dict forever (process lifetime, no eviction) --
-# a slow memory-DoS vector, same shape as the pre-existing `RateLimiter._buckets`
-# (`ratelimit.py`). Bounded with a small cap: once the map exceeds it, every entry whose
-# cooldown has already expired is swept before the new key is added (see
-# `_prune_rate_limit_block_audit_last_write` below). Residual limit, same class as
-# `RateLimiter._buckets`, documented in the ADR (15-C-fix5/fix6 section): entries added
-# WITHIN the same cooldown window are never expired yet, so a single-window flood of more
-# than this many distinct keys can still push the map briefly above the cap; this is a
-# per-replica, in-memory structure too (each Azure replica keeps its own independent map).
+# DA-15-C-fix5-1 / DA-15-C-fix6-1 (15-C-fix7): an attacker (or just organic traffic) rotating
+# `(action, user_id, client_ip)` keys would otherwise grow this dict forever (process
+# lifetime, no eviction) -- a slow memory-DoS vector, same shape as the pre-existing
+# `RateLimiter._buckets` (`ratelimit.py`). Bounded with a HARD cap, amortised O(1) per call:
+# the map is an `OrderedDict` kept in last-write order (every write moves its key to the
+# end, so the FRONT is always the single least-recently-written entry); `_prune_...` below
+# pops expired entries only from the front, and once popping stops (the front entry is not
+# yet expired) it also evicts that one front entry if the map is still at the cap, giving a
+# true `len(map) <= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS` bound at all times, not just "usually".
+# Residual limit, same class as `RateLimiter._buckets`, documented in the ADR (15-C-fix5/
+# fix6/fix7 sections): the ONE key evicted purely to enforce the hard cap (not because its
+# cooldown expired) pays one extra audit row on its very next 429 instead of continuing to
+# coalesce for the rest of its original window -- never a SKIPPED row, just one written
+# slightly earlier than the cooldown would otherwise have allowed. This is a per-replica,
+# in-memory structure too (each Azure replica keeps its own independent map).
 _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS = 1000
 _rate_limit_block_audit_lock = threading.Lock()
-_rate_limit_block_audit_last_write: dict[str, float] = {}
+_rate_limit_block_audit_last_write: OrderedDict[str, float] = OrderedDict()
 
 
 def _prune_rate_limit_block_audit_last_write(now: float) -> None:
-    """Called under ``_rate_limit_block_audit_lock``, only once the map has grown past
-    ``_RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS``: drops every entry whose cooldown window has
-    already elapsed -- the same expiry test the caller already uses to decide whether a
-    key is still coalescing. A no-op while the map is small."""
-    if len(_rate_limit_block_audit_last_write) <= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS:
-        return
-    expired = [
-        k
-        for k, t in _rate_limit_block_audit_last_write.items()
-        if now - t >= _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS
-    ]
-    for k in expired:
-        del _rate_limit_block_audit_last_write[k]
+    """Called under ``_rate_limit_block_audit_lock``, right before a new key is written.
+    Amortised O(1): ``_rate_limit_block_audit_last_write`` is kept in last-write order (every
+    write below moves its key to the end), so the FRONT of the map is always the single
+    oldest (least recently written) entry -- once it is not expired, nothing behind it can be
+    either, so the while-loop below never scans the whole map. Each ``popitem(last=False)``
+    removes one entry that was inserted exactly once, so the total number of pops across the
+    process' lifetime can never exceed the total number of inserts -- O(1) amortised per
+    call, not O(n) per call under a sustained flood (DA-15-C-fix6-1).
+
+    Hard bound: after sweeping every already-expired front entry, if the map is STILL at or
+    over the cap (a single-window flood of more than the cap's worth of distinct keys, none
+    expired yet), evict the one remaining oldest entry anyway -- a true
+    ``len(map) <= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS`` at all times, never "briefly above it".
+    That evicted key's own cooldown is simply forgotten early; its next 429 writes one extra
+    audit row instead of coalescing for the rest of its original window -- acceptable and
+    documented, never a skipped row for anyone."""
+    m = _rate_limit_block_audit_last_write
+    while m:
+        oldest_key = next(iter(m))
+        if now - m[oldest_key] < _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS:
+            break
+        m.popitem(last=False)
+    if len(m) >= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS:
+        m.popitem(last=False)
 
 
 def _record_rate_limit_block(action: str, user_id: uuid.UUID | None, client_ip: str) -> None:
@@ -212,6 +229,12 @@ def _record_rate_limit_block(action: str, user_id: uuid.UUID | None, client_ip: 
         if last is not None and now - last < _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS:
             return
         _prune_rate_limit_block_audit_last_write(now)
+        # Explicit pop + re-insert (not a plain `m[key] = now`): `OrderedDict.__setitem__`
+        # on an ALREADY-PRESENT key updates the value in place but does NOT move it to the
+        # end -- the prune loop above relies on the front of the map always being the
+        # single oldest (least recently written) entry, which only holds if every write,
+        # including a re-write of an existing-but-expired key, lands at the end.
+        _rate_limit_block_audit_last_write.pop(key, None)
         _rate_limit_block_audit_last_write[key] = now
     engine = None
     try:
