@@ -306,6 +306,14 @@ key is not the one the database was initialised with (a stored key fingerprint) 
 `CLIENT_IP_HMAC_KEYS` (T12.1.6, signed client IP) is required only with `ENV=prod` — leave it
 unset locally.
 
+**If your `backend/.env` predates 15-G1 (access modes):** add the new settings from
+`.env.example` — `AUTH_MODE` (defaults to `enterprise` if unset, so this one is optional
+locally), `AUTH_ALLOW_OPEN_SIGNUP=true` (local-dev-only; without it `POST /auth/register`
+always refuses) and `NEW_ACCOUNT_DAILY_CAP`. **A generic 403 on `/auth/register` locally
+means `AUTH_ALLOW_OPEN_SIGNUP` is missing from your `backend/.env`** — accounts are
+admin-created in both modes once this flag is off (`POST /admin/users`, or the bootstrap CLI
+below).
+
 #### Email setup
 
 SMTP is optional. Without it no email is sent and nothing personal is logged; the verification
