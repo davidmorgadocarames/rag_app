@@ -5,7 +5,7 @@
 // UI-driving helpers across spec files is safe.
 import { expect, type Page } from "@playwright/test";
 
-import { previousTotpCode, totpCode } from "./totp.ts";
+import { previousTotpCode, totpCode, waitForFreshTotpStep } from "./totp.ts";
 
 export function uniqueEmail(prefix = "e2e"): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}@example.test`;
@@ -100,12 +100,20 @@ export async function enrolAndStepUpMfa(page: Page): Promise<string> {
  * (`secret` from an earlier `enrolAndStepUpMfa` call, possibly in a different session/
  * browser context) -- never touches enrolment. Proves `/account/security` shows only the
  * step-up form for a returning account (no "Start enrolment"/QR code) and that pressing
- * Enter in the code field submits it (no button click). */
+ * Enter in the code field submits it (no button click).
+ *
+ * T15.2.12/DEBT-052: `secret` is one `enrolAndStepUpMfa` already stepped up with, possibly
+ * moments ago in an earlier test -- headless Playwright can run fast enough that the
+ * "genuinely current" code would be the EXACT SAME one already claimed for that step-up,
+ * which the backend correctly refuses as a replay (found failing for real). Waits for a
+ * fresh TOTP step first, rather than guessing an offset, so the code computed here was
+ * never possibly used by anything earlier. */
 export async function stepUpOnlyMfa(page: Page, secret: string): Promise<void> {
   await page.goto("/account/security");
   await expect(page.getByRole("button", { name: "Start enrolment" })).toHaveCount(0);
   await expect(page.getByTestId("mfa-qr-code")).toHaveCount(0);
 
+  await waitForFreshTotpStep();
   const codeInput = page.getByLabel(/Step up this session now/);
   await codeInput.fill(totpCode(secret));
   await codeInput.press("Enter");
