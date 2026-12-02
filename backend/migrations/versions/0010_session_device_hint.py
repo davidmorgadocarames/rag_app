@@ -66,10 +66,16 @@ migration creates on a fresh database), narrowed immediately after for the three
 where broad access is wrong: ``audit_events`` (append-only -- INSERT/SELECT only, T15.3.3),
 ``master_key_fingerprint`` (write-once at first boot, ``rag_app.keycheck`` -- INSERT/SELECT
 only, never UPDATE/DELETE, or the mismatch check this table exists for could itself be
-defeated) and ``purger_runs`` (purger/Job bookkeeping only -- the app never reads or writes
-it). A future append-only-shaped table must repeat the same narrow ``REVOKE`` pattern in ITS
+defeated) and ``purger_runs`` (purger/Job bookkeeping -- read-only for the app: SELECT only,
+found needed for real once the app ran as secrag_app, T15.3.7/15-C2 -- the admin dashboard's
+own erasure panel reads the latest run's status through the API's own session; it never
+writes). A future append-only-shaped table must repeat the same narrow ``REVOKE`` pattern in ITS
 OWN migration (``db/roles.sql``'s default privileges would otherwise hand it broad access
-too). ``secrag_purger`` gets ``UPDATE (user_id)`` on ``audit_events`` (pseudonymisation,
+too). ``secrag_app`` gets exactly one column back on ``audit_events`` -- ``UPDATE (target)``
+(15-C-fix3/15-C2) -- for the request-path erasure scrub, which runs through the API's own
+session; every other column on that table stays append-only (T15.3.3, proven by a REAL
+connection in ``security/test_db_roles.py``, including this one column's own negative
+control). ``secrag_purger`` gets ``UPDATE (user_id)`` on ``audit_events`` (pseudonymisation,
 leaf-first, same shape as the existing ``admin_actions`` step) and ``SELECT, DELETE`` on
 ``daily_token_budget`` (purge step, leaf-first). ``secrag_retention`` (new role, created
 ``NOLOGIN`` in ``db/roles.sql``) gets ``SELECT, DELETE`` on ``audit_events`` only -- the age
@@ -142,7 +148,17 @@ AUDIT_GRANTS = (
     "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO secrag_app",
     "REVOKE UPDATE, DELETE ON audit_events FROM secrag_app",
     "REVOKE UPDATE, DELETE ON master_key_fingerprint FROM secrag_app",
-    "REVOKE ALL ON purger_runs FROM secrag_app",
+    # T15.3.7/15-C2: SELECT only (never INSERT/UPDATE/DELETE -- the purger/Job is the only
+    # writer) -- found for real once the app ran as secrag_app: the admin dashboard's own
+    # erasure panel (api/admin.py's _erasure_payload) reads the latest purger_runs row
+    # through the API's own session to show "last run" status; it never writes to it.
+    "REVOKE INSERT, UPDATE, DELETE ON purger_runs FROM secrag_app",
+    # 15-C-fix3/15-C2 (T15.3.7 cutover): the request-path erasure scrub
+    # (rag_app.erasure._short_step) pseudonymises audit_events.target for login_failure/
+    # lockout rows WHILE the live email is still known, through the API's own session --
+    # now genuinely secrag_app (T15.3.7), so it needs this one column back, never the whole
+    # table (append-only still holds for every other column, T15.3.3).
+    "GRANT UPDATE (target) ON audit_events TO secrag_app",
     # secrag_purger: pseudonymisation + token-budget purge step. UPDATE (user_id) on BOTH
     # tables -- even on daily_token_budget, whose purge step only ever DELETEs -- because
     # the leaf-first batched CTE's "FOR UPDATE SKIP LOCKED" row lock itself needs an UPDATE

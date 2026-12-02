@@ -957,10 +957,22 @@ def test_the_blob_export_uploads_and_prunes(
 
 @pytest.mark.db
 def test_the_cli_prints_counts_only(
-    db_engine: Engine, master_key: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    db_engine: Engine,
+    db_url: URL,
+    master_key: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from rag_app.purger import main
 
+    # T15.3.7/15-C2: main() (the real standalone CLI, run_one_in_background too) builds its
+    # OWN engine from ambient DATABASE_URL -- correct in production (the purger Job/compose
+    # service sets its own secrag_purger-scoped DATABASE_URL), but this in-process call
+    # otherwise inherits the APP's own secrag_app DATABASE_URL (no access to purger_runs).
+    # Pin it to the harness OWNER for just this CLI simulation, same "test setup/teardown
+    # legitimately needs owner rights" rule as db_engine itself.
+    monkeypatch.setenv("DATABASE_URL", db_url.render_as_string(hide_password=False))
     user_id, _ = _make_user(db_engine, conversations=1, messages=2)
     request_id = _request(db_engine, user_id)
     assert main(["purge-now", str(request_id), "--export-dir", str(tmp_path / "e")]) == 0
@@ -983,15 +995,20 @@ def _age(engine: Engine, request_id: uuid.UUID, hours: float) -> None:
 @pytest.mark.db
 def test_an_overdue_erasure_is_a_warning_and_exit_1(
     db_engine: Engine,
+    db_url: URL,
     purger_engine: Engine,
     master_key: str,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DA-G1-1: a tombstone still open more than PURGE_DEADLINE_HOURS after the request
     (the 202 promise) fails the run visibly — also a run that could not do the work (time
     limit) and a run skipped because another one holds the lock."""
     from rag_app.purger import ADVISORY_LOCK_KEY, Purger, main
 
+    # T15.3.7/15-C2: see test_the_cli_prints_counts_only's own comment -- main() below
+    # needs the harness OWNER's DATABASE_URL, not the app's own secrag_app one.
+    monkeypatch.setenv("DATABASE_URL", db_url.render_as_string(hide_password=False))
     user_id, _ = _make_user(db_engine, conversations=1, messages=2)
     request_id = _request(db_engine, user_id)
     try:
@@ -1020,14 +1037,19 @@ def test_an_overdue_erasure_is_a_warning_and_exit_1(
 @pytest.mark.db
 def test_until_done_fails_while_an_erasure_is_still_open(
     db_engine: Engine,
+    db_url: URL,
     purger_engine: Engine,
     master_key: str,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DA-G1-8: ``--until-done`` (restore.sh) exits 1 when the run stops at its time limit
     with work left; without it the same run is not an error (the next hourly run resumes)."""
     from rag_app.purger import Purger, main
 
+    # T15.3.7/15-C2: see test_the_cli_prints_counts_only's own comment -- main() below
+    # needs the harness OWNER's DATABASE_URL, not the app's own secrag_app one.
+    monkeypatch.setenv("DATABASE_URL", db_url.render_as_string(hide_password=False))
     user_id, _ = _make_user(db_engine, conversations=1, messages=2)
     request_id = _request(db_engine, user_id)
     try:

@@ -4,40 +4,34 @@ the security audit log -- not just "``has_table_privilege`` says no"
 connection as ``secrag_app`` that gets a REAL ``permission denied`` error from Postgres
 itself when it tries.
 
-``secrag_app`` has no real LOGIN password anywhere in this phase (compose/CI/the gate still
-run the backend as the DB owner -- see the 15-C block report's disclosed deviation); the
-fixture below grants it a throwaway, per-test password and revokes LOGIN again afterwards,
-never touching ``db/roles.sql``'s own NOLOGIN-by-default contract. First test in this
-codebase to connect AS a non-owner role rather than only asking Postgres what it WOULD
-allow -- documented here so a later author does not have to rediscover the pattern."""
+T15.3.7/15-C2: ``secrag_app`` now has a real (throwaway) LOGIN password for the whole
+pytest session -- granted ONCE by ``conftest.py``'s own ``db_url`` fixture (never here any
+more: this file used to grant+revoke its OWN per-test password, which silently stole and
+then fully revoked LOGIN out from under any other test running later in the same session --
+see ``db_url``'s docstring). ``secrag_app_url`` below just reads the CURRENT
+``DATABASE_URL`` env var, which ``db_url`` already points at ``secrag_app`` for every ``db``
+test. First test in this codebase to connect AS a non-owner role rather than only asking
+Postgres what it WOULD allow -- documented here so a later author does not have to
+rediscover the pattern."""
 
 from __future__ import annotations
 
-import secrets
-from collections.abc import Iterator
+import os
 
 import pytest
-from sqlalchemy import Engine, create_engine, text
-from sqlalchemy.engine import URL
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import DBAPIError
 
 pytestmark = pytest.mark.db
 
-# secrets.token_urlsafe only ever produces [A-Za-z0-9_-] -- safe to interpolate directly into
-# a SQL literal (never attacker-controlled, generated here) without a separate escaping step.
-_PASSWORD_BYTES = 24
-
 
 @pytest.fixture()
-def secrag_app_url(db_engine: Engine, db_url: URL) -> Iterator[URL]:
-    password = secrets.token_urlsafe(_PASSWORD_BYTES)
-    with db_engine.begin() as conn:
-        conn.execute(text(f"ALTER ROLE secrag_app LOGIN PASSWORD '{password}'"))
-    try:
-        yield db_url.set(username="secrag_app", password=password)
-    finally:
-        with db_engine.begin() as conn:
-            conn.execute(text("ALTER ROLE secrag_app NOLOGIN"))
+def secrag_app_url(db_url: URL) -> URL:
+    """``DATABASE_URL`` is already the ``secrag_app`` connection to this SAME harness
+    database for the whole session (``conftest.py``'s ``db_url`` fixture) -- ``db_url``
+    itself (requested here only to guarantee it has already run) stays the OWNER URL."""
+    return make_url(os.environ["DATABASE_URL"])
 
 
 def test_secrag_app_can_insert_and_select_audit_events(secrag_app_url: URL) -> None:
@@ -87,6 +81,43 @@ def test_secrag_app_cannot_delete_audit_events(secrag_app_url: URL) -> None:
         with pytest.raises(DBAPIError, match="permission denied"):
             with engine.begin() as conn:
                 conn.execute(text("DELETE FROM audit_events"))
+    finally:
+        engine.dispose()
+
+
+def test_secrag_app_can_update_only_the_target_column_on_audit_events(
+    secrag_app_url: URL,
+) -> None:
+    """T15.3.1/15-C-fix3/15-C2: ``secrag_app`` needs ``UPDATE (target)`` on ``audit_events``
+    for the erasure request path's own scrub (``rag_app.erasure._short_step``, which runs
+    through the API's own session -- now genuinely ``secrag_app`` end to end). Column-level
+    only: ``result``/``event_type``/etc. on the SAME row stay blocked (fails on a migration
+    that only re-widened the whole table)."""
+    engine = create_engine(secrag_app_url, future=True)
+    try:
+        with engine.begin() as conn:
+            row_id = conn.execute(
+                text(
+                    "INSERT INTO audit_events (event_type, target, result)"
+                    " VALUES ('login_failure', 'some-hmac-target', 'failure')"
+                    " RETURNING id"
+                )
+            ).scalar_one()
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE audit_events SET target = NULL WHERE id = :id"), {"id": row_id}
+            )
+        with engine.connect() as conn:
+            target = conn.execute(
+                text("SELECT target FROM audit_events WHERE id = :id"), {"id": row_id}
+            ).scalar_one()
+        assert target is None
+        with pytest.raises(DBAPIError, match="permission denied"):
+            with engine.begin() as conn:
+                conn.execute(
+                    text("UPDATE audit_events SET result = 'tampered' WHERE id = :id"),
+                    {"id": row_id},
+                )
     finally:
         engine.dispose()
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 
+import pytest
 from fastapi import APIRouter, FastAPI
 
 from rag_app import metrics
@@ -98,10 +99,18 @@ def test_run_health_probe_never_raises() -> None:
     assert "RuntimeError" in result.detail
 
 
+@pytest.mark.live_db_optional
 def test_every_health_probe_answers_within_budget() -> None:
     """Every registered health probe, run for real (no live stack assumed) — each must
     answer (``ok``/``degraded``/``down``), never hang or crash, well inside the 2 s budget
-    ``run_health_probe`` enforces structurally."""
+    ``run_health_probe`` enforces structurally.
+
+    ``live_db_optional`` (DA-B-3 exemption, 15-C2): ``probe_postgres``/``probe_migrations``
+    genuinely connect for real when a database happens to be reachable (e.g. this exact
+    file, run under the gate's ``--only`` with the stack up) -- that is the intended,
+    read-only "ok" case, not a DA-B-3 isolation violation; "down" (no stack reachable, e.g.
+    plain CI/``--fast``) is equally a pass.
+    """
     for entry in REGISTRY:
         if entry.health_probe is None:
             continue

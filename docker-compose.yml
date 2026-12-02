@@ -19,9 +19,11 @@
 # Every published port is bound to 127.0.0.1 only. Compose reads its variables from the shell
 # or from an OPTIONAL repository-root .env (git-ignored; not created by the setup steps, and
 # not the same file as backend/.env, which compose does not read; keys: .env.example).
-# DATA_MASTER_KEY, CSRF_SECRET, LOCKOUT_HMAC_SECRET and CLIENT_IP_HMAC_KEYS must all be set
-# (15-F-fix2: CLIENT_IP_HMAC_KEYS joined the other three -- generate one the same way, see
-# .env.example). ENV defaults to prod (fail-closed): with no
+# DATA_MASTER_KEY, CSRF_SECRET, LOCKOUT_HMAC_SECRET, CLIENT_IP_HMAC_KEYS and
+# SECRAG_APP_PASSWORD must all be set (15-F-fix2: CLIENT_IP_HMAC_KEYS joined the first
+# three; 15-C2/T15.3.7 added SECRAG_APP_PASSWORD -- the backend now connects as secrag_app,
+# least privilege, not the DB owner -- generate one the same way, see .env.example). ENV
+# defaults to prod (fail-closed): with no
 # ENV in the shell or a root .env, dev-only features stay off — export ENV=dev (or add it
 # to a root .env) for local development.
 services:
@@ -53,10 +55,12 @@ services:
       DATABASE_URL: postgresql://rag:rag@db:5432/rag
       SECRAG_PURGER_PASSWORD: ${SECRAG_PURGER_PASSWORD:-}
       SECRAG_BACKUP_PASSWORD: ${SECRAG_BACKUP_PASSWORD:-}
-      # T15.3.4: the daily audit-retention Job's role. secrag_app (T15.3.1/T15.3.7) has no
-      # LOGIN password here on purpose -- the backend keeps running as the DB owner locally
-      # in this phase (see the 15-C block report); only its grants are created/tested.
+      # T15.3.4: the daily audit-retention Job's role.
       SECRAG_RETENTION_PASSWORD: ${SECRAG_RETENTION_PASSWORD:-}
+      # T15.3.7/15-C2: the backend service below now connects as secrag_app (least
+      # privilege), not the DB owner -- required (unlike the three above), set with the
+      # SAME `:?` pattern the backend service itself uses for its other secrets.
+      SECRAG_APP_PASSWORD: ${SECRAG_APP_PASSWORD:?set SECRAG_APP_PASSWORD}
     volumes:
       - ./db:/secrag/db:ro
       - ./scripts/db:/secrag/scripts/db:ro
@@ -186,7 +190,10 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      DATABASE_URL: postgresql+psycopg://rag:rag@db:5432/rag
+      # T15.3.7/15-C2: secrag_app, not the DB owner (migrations still run as the owner --
+      # see the `migrate` service above, unchanged). Proven least-privilege by
+      # security/test_db_roles.py's real-connection tests; see the ADR's 15-C2 section.
+      DATABASE_URL: postgresql+psycopg://secrag_app:${SECRAG_APP_PASSWORD}@db:5432/rag
       # Native Ollama through host.docker.internal (see the header); override with CONTAINER_OLLAMA_HOST.
       OLLAMA_HOST: ${CONTAINER_OLLAMA_HOST:-http://host.docker.internal:11434}
       CSRF_SECRET: ${CSRF_SECRET:?set CSRF_SECRET}

@@ -105,6 +105,10 @@ export CLIENT_IP_HMAC_KEYS="${CLIENT_IP_HMAC_KEYS:-$(python3 -c 'import secrets;
 # LOCKOUT_HMAC_SECRET (T12.4.2): required like CSRF_SECRET, else the backend
 # refuses to start and every `up` step here fails.
 export LOCKOUT_HMAC_SECRET="${LOCKOUT_HMAC_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
+# SECRAG_APP_PASSWORD (T15.3.7/15-C2): required by docker-compose.yml's db-roles AND backend
+# services since the backend now connects as secrag_app (least privilege), not the DB
+# owner -- same throwaway-value-unless-set pattern as every secret above.
+export SECRAG_APP_PASSWORD="${SECRAG_APP_PASSWORD:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')}"
 export DATA_MASTER_KEY="${DATA_MASTER_KEY:-$(new_master_key)}"
 export ENV="${ENV:-prod}"
 # T12.4.4: with this script's own ENV=prod default, REQUIRE_EMAIL_VERIFICATION also

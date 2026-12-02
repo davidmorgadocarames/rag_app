@@ -33,6 +33,11 @@ jobs:
       TEST_DATABASE_URL: postgresql+psycopg://secrag_ci:ci-throwaway@localhost:15432/postgres
       # DB tests must execute in CI: a missing TEST_DATABASE_URL fails instead of skipping.
       SECRAG_REQUIRE_DB_TESTS: "1"
+      # T15.3.7/15-C2: job-level (not just the "Database roles" step below) so
+      # backend/tests/conftest.py's `db_url` fixture also sees it, in every later step that
+      # runs `db`-marked tests -- a STABLE password (never regenerated per pytest session;
+      # see that fixture's own docstring for why).
+      SECRAG_APP_PASSWORD: ci-throwaway-app
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -62,6 +67,9 @@ jobs:
           bash ../scripts/db/apply_roles.sh
           PGPASSWORD="$SECRAG_PURGER_PASSWORD" psql -X -tA "postgresql://secrag_purger@localhost:15432/secrag_ci" -c 'SELECT current_user'
           PGPASSWORD="$SECRAG_BACKUP_PASSWORD" psql -X -tA "postgresql://secrag_backup@localhost:15432/secrag_ci" -c 'SELECT current_user'
+          # T15.3.7/15-C2: SECRAG_APP_PASSWORD is job-level (above) -- apply_roles.sh already
+          # picked it up in the two calls above; just prove the login here too.
+          PGPASSWORD="$SECRAG_APP_PASSWORD" psql -X -tA "postgresql://secrag_app@localhost:15432/secrag_ci" -c 'SELECT current_user'
       # migrations-roundtrip (T11.2.9): fresh DB → roles.sql (above) → upgrade head →
       # downgrade -1 → upgrade head, as the gate step does; a broken downgrade fails here.
       - name: Alembic round trip (upgrade head → downgrade -1 → upgrade head)
@@ -71,6 +79,12 @@ jobs:
           alembic upgrade head && alembic current
           alembic downgrade -1 && alembic current
           alembic upgrade head && alembic current
+      # DEBT-076/F52: this step is already the "no backend/.env, no app secrets" shape the
+      # gate's own new `ci-parity` step reproduces locally (scripts/gate.sh) — a GitHub
+      # runner never has a backend/.env at all, and this step's own `env:` (job-level, above)
+      # only ever sets TEST_DATABASE_URL/SECRAG_REQUIRE_DB_TESTS, never an app secret. No
+      # workflow change needed here; recorded so a future reader does not have to rediscover
+      # why CI was never the place that masked this.
       - name: Pytest (unit)
         run: pytest -rs -m "not db"
       # "and not security": backend/tests/security/ is also marked `db` but runs as its own

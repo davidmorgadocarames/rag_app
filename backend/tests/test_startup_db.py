@@ -637,11 +637,15 @@ def test_0010_grants_follow_the_migration_map(db_engine: Engine) -> None:
             )
 
     # secrag_app (T15.3.3/T15.3.7): append-only on audit_events -- INSERT/SELECT, never
-    # UPDATE/DELETE.
+    # UPDATE/DELETE, EXCEPT the one column T15.3.7/15-C2 added (the erasure scrub's own
+    # UPDATE (target) -- `has_table_privilege(..., 'UPDATE')` is true the moment ANY column
+    # has it, so the table-level check below moved to `can_column` for the column that
+    # actually matters: `target` is grantable, every other column (here: `result`) is not.
     assert can("secrag_app", "audit_events", "SELECT")
     assert can("secrag_app", "audit_events", "INSERT")
-    assert not can("secrag_app", "audit_events", "UPDATE")
     assert not can("secrag_app", "audit_events", "DELETE")
+    assert can_column("secrag_app", "audit_events", "target", "UPDATE")
+    assert not can_column("secrag_app", "audit_events", "result", "UPDATE")
     # secrag_app: broad CRUD elsewhere (the blanket grant every other table gets).
     assert can("secrag_app", "conversations", "SELECT")
     assert can("secrag_app", "conversations", "INSERT")
@@ -653,8 +657,12 @@ def test_0010_grants_follow_the_migration_map(db_engine: Engine) -> None:
     assert can("secrag_app", "master_key_fingerprint", "INSERT")
     assert not can("secrag_app", "master_key_fingerprint", "UPDATE")
     assert not can("secrag_app", "master_key_fingerprint", "DELETE")
-    # secrag_app: purger/Job bookkeeping only -- no access at all.
-    assert not can("secrag_app", "purger_runs", "SELECT")
+    # secrag_app: purger/Job bookkeeping -- read-only (T15.3.7/15-C2: the admin dashboard's
+    # own erasure panel reads the latest run through the API's own session).
+    assert can("secrag_app", "purger_runs", "SELECT")
+    assert not can("secrag_app", "purger_runs", "INSERT")
+    assert not can("secrag_app", "purger_runs", "UPDATE")
+    assert not can("secrag_app", "purger_runs", "DELETE")
 
     # secrag_purger (X4, T15.3.5): pseudonymise audit_events (column UPDATE only, never
     # DELETE -- the row is kept); delete daily_token_budget outright.

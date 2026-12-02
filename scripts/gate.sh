@@ -144,6 +144,7 @@ ruff-lint        - 60
 ruff-format      - 60
 mypy             - 240
 pytest           - 300
+ci-parity        - 300
 gitleaks         - 180
 shellcheck       - 60
 schema-check     - 30
@@ -288,6 +289,31 @@ step_pytest() {
   need_venv || return 1
   (cd backend && env -u TEST_DATABASE_URL -u SECRAG_REQUIRE_DB_TESTS \
     "$VENV/bin/pytest" -m "not db" -p no:cacheprovider)
+}
+
+# DEBT-076/F52 (CI parity, 15-C2): the step above runs from `backend/` on purpose (local
+# convenience, same ambient backend/.env a developer's own shell sees) -- but
+# pydantic-settings resolves its OWN `env_file=".env"` relative to the process CWD at
+# Settings()-construction time, so that same convenience silently hands every non-db test
+# DATABASE_URL/DATA_MASTER_KEY/etc. for free. That masked a missing test-isolation fixture
+# THREE times (test_csp_report.py, test_wake.py, test_admin_audit.py — status/failures.md
+# F52): each passed locally only because backend/.env filled in what should have been
+# absent, and only failed in CI, where no backend/.env exists at all. This step reproduces
+# CI's own shape locally: a brand-new, guaranteed-EMPTY directory as CWD (the real
+# backend/.env -- a symlink outside this worktree -- is never read, printed or moved; it
+# simply never enters the picture because ".env" resolves relative to THIS cwd, not
+# backend/) plus every app secret explicitly unset. Same non-db selection as `pytest` above.
+step_ci-parity() {
+  need_venv || return 1
+  local workdir rc
+  workdir="$(mktemp -d)" || return 1
+  (cd "$workdir" && env -u TEST_DATABASE_URL -u SECRAG_REQUIRE_DB_TESTS \
+      -u DATABASE_URL -u DATA_MASTER_KEY -u CSRF_SECRET -u LOCKOUT_HMAC_SECRET \
+      -u CLIENT_IP_HMAC_KEYS -u JWT_SECRET -u PURGER_DATABASE_URL -u ENV \
+      "$VENV/bin/pytest" -m "not db" -p no:cacheprovider "$REPO_ROOT/backend/tests")
+  rc=$?
+  rm -rf "$workdir"
+  return "$rc"
 }
 
 step_gitleaks() {
@@ -729,8 +755,11 @@ e2e_start_backend() {
   # PUBLIC_APP_URL points at the e2e frontend -- register's verification email actually
   # sends and its link actually points at a page this run serves, so the dedicated Mailpit
   # e2e test (auth.spec.ts) can fetch and follow it.
+  # T15.3.7/15-C2: the native backend itself connects as secrag_app (least privilege), not
+  # the gate DB owner $DATABASE_URL every OTHER native step (migrations, raw-SQL seeding)
+  # uses.
   (cd "$REPO_ROOT/backend" && exec env \
-      DATABASE_URL="$DATABASE_URL" ENV=dev CSRF_SECRET="$E2E_CSRF_SECRET" \
+      DATABASE_URL="$APP_DATABASE_URL" ENV=dev CSRF_SECRET="$E2E_CSRF_SECRET" \
       LOCKOUT_HMAC_SECRET="$E2E_LOCKOUT_SECRET" \
       DATA_MASTER_KEY="$E2E_MASTER_KEY" CLIENT_IP_HMAC_KEYS="$E2E_CLIENT_IP_KEY" \
       FRONTEND_ORIGIN="http://localhost:$E2E_FRONTEND_PORT" OLLAMA_HOST="$OLLAMA_HOST" \
@@ -1163,6 +1192,9 @@ ensure_roles_env() {
       echo "# Local passwords for db/roles.sql roles (scripts/db/apply_roles.sh). Git-ignored."
       echo "SECRAG_PURGER_PASSWORD=$(openssl rand -hex 24)"
       echo "SECRAG_BACKUP_PASSWORD=$(openssl rand -hex 24)"
+      # T15.3.7/15-C2: the native e2e/security-headers/zap-baseline/email-e2e backends
+      # (e2e_start_backend) connect as secrag_app, not the gate DB owner (least privilege).
+      echo "SECRAG_APP_PASSWORD=$(openssl rand -hex 24)"
     } >"$ROLES_ENV.tmp" && mv -f "$ROLES_ENV.tmp" "$ROLES_ENV"
   )
 }
@@ -1219,6 +1251,19 @@ stack_up() {
     STACK_ERROR="db/roles.sql failed on the gate DB"
     return 1
   fi
+  # T15.3.7/15-C2: secrag_app now has a real LOGIN password (apply_roles.sh above, from
+  # ROLES_ENV's own SECRAG_APP_PASSWORD) -- the real APP_DATABASE_URL replaces the
+  # password-less placeholder main() exported for `set -u` safety before stack_up ran.
+  # SECRAG_APP_PASSWORD itself is also exported (not just embedded in APP_DATABASE_URL):
+  # `run_step`'s own `bash "$SELF" --run-step <name>` children inherit it, and
+  # backend/tests/conftest.py's `db_url` fixture reads it directly to grant the SAME
+  # stable password on each db-tests/security-suite pytest session's own fresh harness
+  # database (never a fresh random one per session -- see that fixture's own docstring for
+  # why a nested pytest subprocess, test_db_isolation.py's own, made that unsafe).
+  local app_password
+  app_password="$(sed -n 's/^SECRAG_APP_PASSWORD=//p' "$ROLES_ENV")"
+  export SECRAG_APP_PASSWORD="$app_password"
+  export APP_DATABASE_URL="postgresql+psycopg://secrag_app:$app_password@127.0.0.1:$GATE_DB_PORT/$GATE_DB_NAME"
   if ! (cd backend && "$VENV/bin/alembic" upgrade head 2>&1 | sed 's/^/  /'; exit "${PIPESTATUS[0]}"); then
     STACK_ERROR="alembic upgrade head failed on the gate DB"
     return 1
@@ -1430,6 +1475,11 @@ main() {
   # Native steps only ever see gate endpoints: the gate DB port (nothing listens there
   # until the gate project is up) and the gate's Ollama. Never the dev DB on 5432.
   export DATABASE_URL="postgresql+psycopg://$GATE_DB_USER@127.0.0.1:$GATE_DB_PORT/$GATE_DB_NAME"
+  # T15.3.7/15-C2: the real, LOGIN-capable secrag_app URL is only known once stack_up has
+  # applied db/roles.sql (ensure_roles_env's own SECRAG_APP_PASSWORD); this placeholder
+  # (no password, same unreachable-until-stack-up shape as DATABASE_URL above) only matters
+  # for `set -u` safety before that -- e2e_start_backend always runs after stack_up.
+  export APP_DATABASE_URL="postgresql+psycopg://secrag_app@127.0.0.1:$GATE_DB_PORT/$GATE_DB_NAME"
   unset TEST_DATABASE_URL
   OLLAMA_HOST="$(resolve_ollama_host)"
   export OLLAMA_HOST

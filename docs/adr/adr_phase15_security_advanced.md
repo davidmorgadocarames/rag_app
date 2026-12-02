@@ -610,6 +610,14 @@ method as 15-C-fix7's loop, `~/secrag-agent-logs/15-FP/before-*.log` / `after-*.
   [1.39, 1.41, 1.43], median 1.41 >= 1.3` — then reverted the mutation and re-ran: **passed**
   clean. Confirms the new floor actually catches this regression, not just a hypothetical
   one.
+- **DA-15-FP-1 (medium, open watch item):** the new `1.3x` floor sits only ~18% above the
+  measured post-fix band (1.07–1.15x), a thinner noise margin than the old floor's ~43%
+  margin over its own 1.34–1.46x band — watch for a repeat of DEBT-050's shape (a real CI run
+  once measured ratio 2.28 against a true 1.4x asymmetry, 15-C-fix7) over the next few CI
+  runs on this branch; if it recurs, reopen the hardening path (more trials, or a
+  CI-measured floor) rather than assuming one green run settles it. 15-C2's own CI run on
+  this branch (`gh run view`, `Backend` job) is one more data point: **success**, consistent
+  with every post-15-FP run so far.
 
 **Docs corrected:** this ADR's own 15-C-fix7 section above ("identical SELECT+write shape")
 and `status/blocks/15-C.md`'s "20-run loop ... on all three tests together" claim (DA-15-C-
@@ -665,22 +673,84 @@ the covering note makes the scan flag `audit_events.target` again.
 structural detector — a FUTURE column that is equally non-obvious (no `*_hmac`/`user_id`
 name, no FK) needs a human to notice it and add an entry here; nothing automatically proves
 the registry itself is exhaustive. Separately: the scrub above runs through whatever
-connection `_short_step`'s caller uses — today that is the backend's own DB-owner connection
-(see "Self-reported boundary (15-C)" below, `secrag_app` is not yet the backend's runtime
-role) — so no new grant was needed this block. If/when the `secrag_app` cutover (T15.3.7)
-happens, `secrag_app` will need its own `UPDATE (target)` grant on `audit_events` (today's
-0010 migration only grants `secrag_purger` `UPDATE (user_id)`), or this scrub must move to a
-purger-side, email-keyed path instead — not a problem introduced by this fix, but a dependency
-the cutover work will need to account for.
+connection `_short_step`'s caller uses — at the time of this fix that was the backend's own
+DB-owner connection (`secrag_app` was not yet the backend's runtime role). **Resolved in
+15-C2** (see its own ADR section below): `secrag_app` now has exactly the `UPDATE (target)`
+grant this scrub needs, column-level, and the backend's own runtime connection (compose, the
+gate, CI's pytest path) is `secrag_app`.
 
 ## Self-reported boundary (15-C)
 
-**`secrag_app`'s grants are created and proven correct, but compose/CI/the gate still run
-the backend as the DB owner, not as `secrag_app`, in this phase** — see the 15-C block
-report for the full reasoning (the Python DB-test harness' shared `db_url`/`db_engine`
-fixtures are used by hundreds of pre-existing tests across every earlier phase; retrofitting
-their default role without auditing every one of those tests' own assumptions is a
-materially larger, separately-risked piece of work than this block's own rows). The literal
-"compose ... runs the app with the restricted role" wording is therefore only partially
-delivered: `PURGER_DATABASE_URL`/the new `audit-retention` compose service DO run under
-their own least-privilege roles; the main `backend` service does not yet.
+**`secrag_app`'s grants were created and proven correct, but compose/CI/the gate still ran
+the backend as the DB owner, not as `secrag_app`, in this phase.** See the 15-C block report
+for the original reasoning. **Resolved in 15-C2** — see its own ADR section below.
+
+## 15-C2 (2026-12-02) — the restricted role everywhere locally (T15.3.7 cutover)
+
+**Design.** Two separate connections now exist, deliberately kept apart:
+
+1. **Test setup/teardown and migrations** (`db_harness.py`'s `create_database`/`migrate`/
+   `apply_roles`, `db_engine`, every direct-SQL fixture across the whole suite) keep using
+   the OWNER role (`admin_url`'s credentials) — unchanged, because hundreds of pre-existing
+   tests' own direct-SQL setup legitimately needs DDL/broad CRUD and auditing every one of
+   them individually to retrofit a narrower default would be a materially larger, separately
+   risked piece of work than this block's own scope (the same reasoning 15-C's own deviation
+   already gave, now resolved by NOT touching that fixture at all).
+2. **The app's own runtime connection** — `DATABASE_URL`, what `get_settings()`,
+   `make_engine()` and every real request resolve — is `secrag_app` (least privilege):
+   - **compose** (`docker-compose.yml`): the `backend` service's `DATABASE_URL` now
+     requires `SECRAG_APP_PASSWORD` (same `${VAR:?set VAR}` pattern as `CSRF_SECRET`); the
+     `migrate` service is untouched (still the owner — migrations need DDL).
+   - **the gate** (`scripts/gate.sh`): `ensure_roles_env` now also generates
+     `SECRAG_APP_PASSWORD`; a new `APP_DATABASE_URL` (built in `gate_urls`, alongside the
+     existing owner `DATABASE_URL`) is what the THREE native-backend steps
+     (`e2e`/`security-headers`/`zap-baseline`, all through `e2e_start_backend`, plus
+     `email-e2e`) hand to the `uvicorn` process; `alembic upgrade head` in `stack_up`
+     keeps using the owner `DATABASE_URL`.
+   - **CI and every local pytest run (`db-tests`, `security-suite`)**: no workflow/script
+     change needed at all — `conftest.py`'s own `db_url` fixture grants `secrag_app` a
+     throwaway, SESSION-scoped LOGIN password (once, not per-test — see its own docstring
+     for why per-test grant+revoke, `security/test_db_roles.py`'s OLD shape, was actually
+     unsafe: it silently revoked LOGIN out from under any later test in the same session)
+     and points `DATABASE_URL` at it; `db_url`'s own return value (used by `db_engine`/every
+     direct-SQL fixture) stays the owner. Every `db` test's `TestClient`-driven request
+     therefore already exercises the real app code as `secrag_app`, proving the cutover for
+     the pytest path the exact same way compose/the gate prove it for a real process.
+
+**Proof.** `security/test_db_roles.py`'s existing real-connection tests (permission denied on
+`UPDATE`/`DELETE` of `audit_events` except the new `target` column, no DDL rights at all —
+`secrag_app` has no `CREATE`/`ALTER TABLE` grant anywhere) now run against the SAME
+connection the app itself uses all session, not a separately-granted one; a new test
+(`test_secrag_app_can_update_only_the_target_column_on_audit_events`) proves the 15-C-fix3
+grant below is genuinely column-scoped, not a re-widening of the whole table.
+
+**Grant (0010, appended — 0010 has not shipped/promoted outside this phase branch yet, same
+"append, do not renumber" precedent the migration's own module docstring already
+documents):** `GRANT UPDATE (target) ON audit_events TO secrag_app` — exactly what
+15-C-fix3's own residual note above said the cutover would need. Nothing else in the app's
+own code path writes to `audit_events`/`master_key_fingerprint`/`purger_runs` beyond
+`secrag_app`'s existing grants (checked directly: the purger's leaf-first batch UPDATE and
+the retention sweep's DELETE both run through their OWN dedicated roles/URLs —
+`PURGER_DATABASE_URL`/the `audit-retention` service — never the app's own `DATABASE_URL`).
+
+**DA-B-3, widened (DEBT-076/F52).** `conftest.py` gained a second, global autouse fixture:
+every test WITHOUT the `db` marker is now covered by a SQLAlchemy `connect`-event listener
+that fails the test loudly the instant it opens any real (non-SQLite) database connection,
+instead of relying on each test file remembering its own unreachable-`DATABASE_URL` pinning
+fixture (the exact pattern that silently failed to get added twice — `test_csp_report.py`,
+`test_wake.py`). See that fixture's own docstring for why a blanket `DATABASE_URL` override
+was rejected (it would have broken config-default unit tests that legitimately assert
+behaviour tied to the var being genuinely absent).
+
+**Residual, disclosed limits:**
+
+- The owner/`secrag_app` split above is specific to the backend API service. Azure's own
+  Container App still runs as the DB owner today — T15.6.3 (15-P) is the block that switches
+  the Azure secret/connection string, not this one; this ADR section and 15-C2's own report
+  list what 15-P needs to know (the `SECRAG_APP_PASSWORD` env var shape, the owner-still-runs
+  -migrations split).
+- The global DA-B-3 `connect`-event guard (above) catches a REAL Postgres (or any
+  non-SQLite) connection; it cannot catch a test that reaches a live database through some
+  OTHER mechanism entirely (e.g. a raw socket, an `httpx` call to a server that itself holds
+  the connection) — no such path exists in this codebase today, but a future one would need
+  its own guard.

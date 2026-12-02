@@ -28,6 +28,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from sqlalchemy import Engine
 
 from rag_app import backup_blob, tombstones
 from rag_app.retention import BACKUP_RETENTION_DAYS
@@ -693,17 +694,21 @@ def test_gitignore_keeps_backups_and_tombstone_exports_out_of_git() -> None:
 
 @pytest.mark.db
 def test_the_union_re_erases_an_account_the_restored_database_still_has(
-    tmp_path: Path,
+    tmp_path: Path, db_engine: Engine
 ) -> None:
     from sqlalchemy import func, select
     from sqlalchemy.orm import Session
 
     from rag_app.db.models import DeletionRequest, User, UserKey
-    from rag_app.db.session import make_engine
     from rag_app.devtools import backup_drill
     from rag_app.purger import Purger
 
-    engine = make_engine()
+    # T15.3.7/15-C2: this test drives rag_app.purger.Purger DIRECTLY (test setup/teardown,
+    # not the real admin-triggered/Job-triggered path, which already uses its OWN dedicated
+    # PURGER_DATABASE_URL/secrag_purger role) -- it needs the harness OWNER connection
+    # (db_engine), never `make_engine()`'s ambient DATABASE_URL, which is secrag_app
+    # (restricted: no access at all to purger_runs, Purger's own bookkeeping table).
+    engine = db_engine
     try:
         with Session(engine) as session:
             ids = backup_drill.seed(session)
