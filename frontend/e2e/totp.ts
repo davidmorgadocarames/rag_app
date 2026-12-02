@@ -54,12 +54,20 @@ export function totpCode(secretBase32: string, options: TotpOptions = {}): strin
   return code;
 }
 
-/** T15.2.12/DEBT-052: a code for the step AFTER `.totpCode()`'s current one -- the backend's
- * anti-replay (``rag_app.api.admin.claim_totp_step``) now refuses the exact same time-step
- * twice, so a spec that needs a SECOND, still-valid code for the SAME secret (confirm, then
- * step up) must use this, never `totpCode(secret)` called twice in a row. */
-export function nextTotpCode(secretBase32: string, options: TotpOptions = {}): string {
+/** T15.2.12/DEBT-052: a code for the step BEFORE `.totpCode()`'s current one -- for the
+ * FIRST of a same-secret pair (confirm, immediately followed by step-up) that needs two
+ * DISTINCT, increasing steps under the backend's anti-replay
+ * (``rag_app.api.admin.claim_totp_step``). Deliberately a step in the PAST, never the
+ * future: an earlier version of this helper advanced the SECOND call instead, which claims
+ * a step real wall-clock time has not reached yet -- any THIRD, independent caller (e.g.
+ * `stepUpOnlyMfa` re-using the same secret in a LATER, separate test) computing the
+ * genuinely current code then finds its own real "now" step still behind the artificially
+ * future one already claimed, and gets refused as a replay it never was (found failing for
+ * real in `admin-dashboard.spec.ts`'s step-up-only test). Advancing the FIRST call
+ * backwards instead keeps every claimed step at or behind real time, so later callers using
+ * the genuinely current code are always >= the last claim, never blocked. */
+export function previousTotpCode(secretBase32: string, options: TotpOptions = {}): string {
   const stepSeconds = options.stepSeconds ?? 30;
   const nowMs = options.nowMs ?? Date.now();
-  return totpCode(secretBase32, { ...options, nowMs: nowMs + stepSeconds * 1000 });
+  return totpCode(secretBase32, { ...options, nowMs: nowMs - stepSeconds * 1000 });
 }

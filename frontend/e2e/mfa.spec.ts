@@ -6,7 +6,7 @@
 import { expect, test } from "@playwright/test";
 
 import { registerAndReachChat, uniqueEmail } from "./helpers.ts";
-import { nextTotpCode, totpCode } from "./totp.ts";
+import { previousTotpCode, totpCode } from "./totp.ts";
 
 test("starting MFA enrolment renders a QR code, and Enter submits the confirm/step-up codes", async ({
   page,
@@ -38,15 +38,17 @@ test("starting MFA enrolment renders a QR code, and Enter submits the confirm/st
 
   // T13.7.4: the code input sits inside a real <form onSubmit> on both the enrol-confirm
   // and the step-up form -- pressing Enter submits it, no button click needed.
+  // T15.2.12/DEBT-052: the backend's anti-replay refuses the SAME time-step twice, so
+  // confirm uses the PREVIOUS step and step-up uses the genuinely current one -- never the
+  // same code twice, and never a step ahead of real time either (see
+  // `previousTotpCode`'s own docstring for why the offset lives on confirm, not step-up).
   const confirmInput = page.getByLabel(/6-digit code your app shows/);
-  await confirmInput.fill(totpCode(secret));
+  await confirmInput.fill(previousTotpCode(secret));
   await confirmInput.press("Enter");
   await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();
 
-  // T15.2.12/DEBT-052: the backend's anti-replay refuses the SAME time-step twice, so the
-  // step-up code is the NEXT one, never `totpCode(secret)` again right after confirm.
   const stepUpInput = page.getByLabel(/Step up this session now/);
-  await stepUpInput.fill(nextTotpCode(secret));
+  await stepUpInput.fill(totpCode(secret));
   await stepUpInput.press("Enter");
   await expect(page.getByText("MFA verified.")).toBeVisible();
 });

@@ -5,7 +5,7 @@
 // UI-driving helpers across spec files is safe.
 import { expect, type Page } from "@playwright/test";
 
-import { nextTotpCode, totpCode } from "./totp.ts";
+import { previousTotpCode, totpCode } from "./totp.ts";
 
 export function uniqueEmail(prefix = "e2e"): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}@example.test`;
@@ -70,10 +70,14 @@ export async function loginAndReachChat(
  * `stepUpOnlyMfa` below, without ever re-enrolling.
  *
  * T15.2.12/DEBT-052: the backend's TOTP anti-replay now refuses the exact same time-step
- * twice, so the step-up code below is `nextTotpCode`, never `totpCode(secret)` called a
- * second time right after confirm -- found failing for real the first time this ran after
- * the anti-replay landed (both calls happen well within one 30s step in headless
- * automation). */
+ * twice, so the CONFIRM code below is `previousTotpCode` and the step-up code is the
+ * genuinely current `totpCode` -- never the same code twice, and never a code for a step
+ * real wall-clock time has not reached yet either (an earlier version of this fix advanced
+ * the STEP-UP call instead, which claims a step ahead of real time: `stepUpOnlyMfa`,
+ * re-using this same secret in a LATER, separate test, then computes the genuinely current
+ * code and gets refused because real time had not yet caught up to the already-claimed
+ * future step -- found failing for real in `admin-dashboard.spec.ts`). Advancing the
+ * EARLIER call backwards instead keeps every claim at or behind real time. */
 export async function enrolAndStepUpMfa(page: Page): Promise<string> {
   await page.goto("/account/security");
   await page.getByRole("button", { name: "Start enrolment" }).click();
@@ -82,11 +86,11 @@ export async function enrolAndStepUpMfa(page: Page): Promise<string> {
   const secret = secretText?.replace("Secret: ", "").trim();
   if (!secret) throw new Error("MFA secret was not rendered");
 
-  await page.getByLabel(/6-digit code your app shows/).fill(totpCode(secret));
+  await page.getByLabel(/6-digit code your app shows/).fill(previousTotpCode(secret));
   await page.getByRole("button", { name: "CONFIRM" }).click();
   await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();
 
-  await page.getByLabel(/Step up this session now/).fill(nextTotpCode(secret));
+  await page.getByLabel(/Step up this session now/).fill(totpCode(secret));
   await page.getByRole("button", { name: "Step up" }).click();
   await expect(page.getByText("MFA verified.")).toBeVisible();
   return secret;
