@@ -989,6 +989,7 @@ def test_api_lifespan_end_to_end(migrated: Engine, monkeypatch: pytest.MonkeyPat
             lockout_hmac_secret="l" * 40,
             client_ip_hmac_keys="k" * 32,
             data_master_key=master,
+            auth_mode="enterprise",  # T15.9.1: no default with ENV=prod
         )
 
     # T11.4.1: the lifespan now also warms up the real (heavy, downloaded) cross-encoder —

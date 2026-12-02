@@ -1125,7 +1125,8 @@ def admin_create_user(
             email=request.email,
             password_hash=None,
             email_verified=True,  # an admin already vouches for the address (trusted path)
-            role=request.role,
+            # No `role=` here (T12.3.3): the column's own DB default ('user') applies --
+            # the offline CLI (rag_app.admin) is the only writer of role='admin', anywhere.
             must_change_password=True,
         )
         session.add(user)

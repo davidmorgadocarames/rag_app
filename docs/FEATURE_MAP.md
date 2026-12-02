@@ -462,9 +462,24 @@
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/adr/adr_phase13_dashboard.md`
 
+### Auth
+
+| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|
+| `auth-closed-signup` | AUTH_MODE closed signup + admin-created accounts | 15 | enabled | /admin -&gt; Accounts section (15-G3; backend-only today, no page yet) | `POST /admin/users` registered | — | mutating |
+
+**`auth-closed-signup`** -- AUTH_MODE closed signup + admin-created accounts
+
+- Prerequisites: auth; role=admin; MFA step-up; CSRF
+- User steps: POST /admin/users {email, role}; the new account's own set-password link (emailed, or shown once if SMTP is not configured) completes POST /auth/reset
+- Observable result: account created with no usable password, forced to set one before any other route works; POST /auth/register refuses with AUTH_MODE on (both modes) unless AUTH_ALLOW_OPEN_SIGNUP (dev/test only)
+- Key source files: `backend/src/rag_app/api/admin.py`, `backend/src/rag_app/config.py`
+- Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
+- Docs: `docs/security/THREAT_MODEL.md`
+
 ## Coverage: features with no e2e spec
 
-**23 of 40** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
+**24 of 41** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
 
 - `stack-health-endpoint` -- Liveness endpoint (/health)
 - `stack-postgres` -- Postgres
@@ -489,4 +504,5 @@
 - `privacy-deletion-replay` -- Deletion replay (restore safety)
 - `browser-exposed-files` -- Exposed-files check (.git/.env/source maps never served)
 - `azure-internal-ingress` -- Internal ingress (backend has no public URL)
+- `auth-closed-signup` -- AUTH_MODE closed signup + admin-created accounts
 

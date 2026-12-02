@@ -433,11 +433,13 @@ class AdminEraseUserResponse(BaseModel):
 
 
 class AdminCreateUserRequest(StrictModel):
+    """T12.3.3: ``role`` is deliberately NOT a field here -- no request schema anywhere in
+    this codebase has one (``test_admin_cli.py::test_no_api_route_ever_sets_role``), so a
+    new, always-``role='user'`` account is the only thing this route can ever create. A
+    SEPARATE admin account (DEBT-055c, runbook guidance) is still provisioned only through
+    the offline CLI (``rag_app.admin``)."""
+
     email: str = Field(min_length=3, max_length=255)
-    # "user" unless the admin deliberately picks "admin" -- a SEPARATE admin account is the
-    # recommended practice (DEBT-055c, runbook guidance), and this route is now the normal
-    # way to provision one (role is never client-writable anywhere else, T12.3.3).
-    role: str = Field(default="user", pattern="^(user|admin)$")
 
 
 class AdminCreateUserResponse(BaseModel):
