@@ -19,15 +19,19 @@
 // invite/user, the real register page reads `?invite=` from the URL and submits it, the
 // one-time link is shown with a copy button and never persisted client-side, and the
 // no-invite neutral message replaces the form entirely.
+//
+// DA-14-D2-2 / lib/e2eSignupBudget.test.ts (SignupTracker budget, found the hard way): the
+// invite->register proof below INTERCEPTS the `/auth/register` request (`page.route`)
+// instead of letting it reach the real backend. step_e2e's ONE shared backend process
+// already carries 5 real registrations at the 5/hour/IP ceiling (admin.spec.ts x2 +
+// mfa.spec.ts x1 + auth.spec.ts x2) -- a 6th (an earlier draft of this file, a real
+// `registerAndReachChat` call) deterministically tripped it, refusing a DIFFERENT spec's
+// registration depending on worker scheduling. Intercepting proves the exact same frontend
+// contract (the register page reads `?invite=` and sends it, then renders the backend's own
+// generic success message) without spending any of that budget.
 import { expect, test } from "@playwright/test";
 
-import {
-  enrolAndStepUpMfa,
-  loginAndReachChat,
-  registerAndReachChat,
-  stepUpOnlyMfa,
-  uniqueEmail,
-} from "./helpers.ts";
+import { enrolAndStepUpMfa, loginAndReachChat, stepUpOnlyMfa, uniqueEmail } from "./helpers.ts";
 import { extractToken, waitForEmailBody } from "./mailpit.ts";
 
 const ADMIN_EMAIL = process.env.E2E_ACCESS_MODES_ADMIN_EMAIL;
@@ -50,6 +54,7 @@ test("admin creates an invite, the link is shown once and never persisted, then 
   page,
 }) => {
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
+  await expect(page).toHaveURL(/\/chat$/);
   adminSecret = await enrolAndStepUpMfa(page);
 
   await page.goto("/admin");
@@ -76,11 +81,14 @@ test("admin creates an invite, the link is shown once and never persisted, then 
     expect(value).not.toContain(invite);
   }
 
-  // Refreshing the invites list shows it as pending, with no token/hash rendered anywhere.
+  // Refreshing the invites list shows it as pending; the LIST TABLE itself (unlike the
+  // one-time link box right above it, which still legitimately shows the raw link at this
+  // point) never renders a token/hash (AdminInviteOut has no such field on the wire).
   await page.getByTestId("invites-refresh").click();
-  await expect(page.getByText("Pending")).toBeVisible();
-  const invitesPanelText = await page.getByTestId("admin-accounts-panel").textContent();
-  expect(invitesPanelText ?? "").not.toContain(invite);
+  const inviteRow = page.locator('[data-testid^="invite-row-"]').first();
+  await expect(inviteRow.getByText("Pending")).toBeVisible();
+  const tableText = await page.locator("table").textContent();
+  expect(tableText ?? "").not.toContain(invite);
 
   // T15.9.5: /register with NO invite shows the neutral message, never a form -- checked
   // from a fresh, unauthenticated context so the admin's own session cannot mask it.
@@ -90,19 +98,36 @@ test("admin creates an invite, the link is shown once and never persisted, then 
   await expect(anonPage.getByTestId("register-no-invite")).toBeVisible();
   await expect(anonPage.getByRole("button", { name: "REGISTER" })).toHaveCount(0);
 
-  // invite -> register -> login (DEC-072 = D1's own UI path). This stack's
-  // AUTH_ALLOW_OPEN_SIGNUP=true means the backend accepts the registration regardless of
-  // the token's real validity (see this file's own header comment) -- this proves the
-  // FRONTEND passes the invite through, not the backend's mode enforcement.
+  // invite -> register (DEC-072 = D1's own UI path, this file's header comment explains
+  // why the real `/auth/register` call is intercepted rather than spent for real here).
+  const captured: { body: Record<string, unknown> | null } = { body: null };
+  await anonPage.route("**/api/auth/register", async (route) => {
+    captured.body = route.request().postDataJSON() as Record<string, unknown>;
+    await route.fulfill({
+      status: 202,
+      contentType: "application/json",
+      body: JSON.stringify({
+        detail: "If that address can be used to register, you'll receive an email.",
+      }),
+    });
+  });
   const email = uniqueEmail("e2e-invite");
   const password = "correct-horse-battery-staple";
-  await registerAndReachChat(anonPage, email, password, invite as string);
-  await expect(anonPage).toHaveURL(/\/chat$/);
+  await anonPage.goto(`/register?invite=${invite}`);
+  await anonPage.getByPlaceholder("email").fill(email);
+  await anonPage.getByPlaceholder(/password/).fill(password);
+  await anonPage.getByRole("button", { name: "REGISTER" }).click();
+  await expect(anonPage.getByText(/you'll receive an email/i)).toBeVisible();
+  await expect(anonPage.getByRole("link", { name: "Go to sign in" })).toBeVisible();
+  expect(captured.body).not.toBeNull();
+  expect(captured.body?.email).toBe(email);
+  expect(captured.body?.invite).toBe(invite);
   await anon.close();
 });
 
 test("admin revokes a pending invite", async ({ page }) => {
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
+  await expect(page).toHaveURL(/\/chat$/);
   await stepUpOnlyMfa(page, adminSecret as string);
 
   await page.goto("/admin");
@@ -125,6 +150,7 @@ test("admin creates a user; the set-password link (via e-mail) unblocks a real l
   if (!apiBase) throw new Error("MAILPIT_API_URL not set (scripts/gate.sh's step_e2e)");
 
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
+  await expect(page).toHaveURL(/\/chat$/);
   await stepUpOnlyMfa(page, adminSecret as string);
 
   await page.goto("/admin");

@@ -22,26 +22,30 @@ const E2E_DIR = path.join(import.meta.dirname, "..", "e2e");
 const CALL_RE = /registerAndReachChat\s*\(/;
 
 // Reviewed, already-counted against the 5/hour/IP budget (DA-14-D2.md's own tally):
-// admin.spec.ts (needs a FRESH account to promote to admin -- cannot reuse a seeded one),
-// mfa.spec.ts (needs a fresh account to enrol MFA on), security-headers.spec.ts (walks a
-// registration page for CSP violations). auth.spec.ts itself registers via a direct
-// `page.request.post` call (T15.9.5, its own two tests, never through this shared helper)
-// and so is correctly absent from this list, not an oversight. plan-panel.spec.ts USED to
-// call registerAndReachChat too (14-D2) -- migrated OFF it by 14-D2-fix specifically because
-// adding it as a 6th call tripped the budget; it must never be added back to this list
-// without first re-checking the budget has headroom.
+// admin.spec.ts (TWO real calls, one per test -- each needs a FRESH account, cannot reuse
+// a seeded one), mfa.spec.ts (one, needs a fresh account to enrol MFA on),
+// security-headers.spec.ts (one, walks a registration page for CSP violations -- its own
+// SEPARATE gate step/backend process, so it never shares step_e2e's budget below).
+// auth.spec.ts itself registers via two direct `page.request.post` calls (T15.9.5, its own
+// two tests, never through this shared helper) and so is correctly absent from this list,
+// not an oversight. plan-panel.spec.ts USED to call registerAndReachChat too (14-D2) --
+// migrated OFF it by 14-D2-fix specifically because adding it as a 6th call tripped the
+// budget; it must never be added back to this list without first re-checking the budget
+// has headroom.
 //
-// T15.9.5: access-modes.spec.ts's own invite->register->login test calls this helper
-// ONCE (its one real registration) -- re-checked against step_e2e's ONE shared backend
-// process budget before adding: auth.spec.ts(2, direct calls, not via this helper) +
-// admin.spec.ts(1) + mfa.spec.ts(1) + access-modes.spec.ts(1) = 5 real
-// POST /auth/register calls, exactly AT the 5/hour/IP ceiling (not over it) -- any FUTURE
-// file added here (or to auth.spec.ts's own direct calls) needs a fresh re-check first.
+// T15.9.5 (found the hard way, this block's own gate run): access-modes.spec.ts's first draft called this
+// helper with a real invite token, assuming (wrongly) that admin.spec.ts only contributed
+// ONE call -- the real count within step_e2e's ONE shared backend process is
+// admin.spec.ts(2) + mfa.spec.ts(1) + auth.spec.ts(2, direct calls) = 5, already exactly AT
+// the 5/hour/IP ceiling; a 6th call (this file's own) deterministically tripped it on the
+// very next `--full`-equivalent run (`auth.spec.ts`'s second test got refused, 403). Fixed
+// by NOT spending a 6th real registration: access-modes.spec.ts proves the register page's
+// invite-passing wiring with a `page.route` interception instead (captures the POST body,
+// never reaches the real backend) -- it is correctly NOT in this list.
 const ALLOWED_FILES: ReadonlySet<string> = new Set([
   "admin.spec.ts",
   "mfa.spec.ts",
   "security-headers.spec.ts",
-  "access-modes.spec.ts",
 ]);
 
 function specFiles(): string[] {
