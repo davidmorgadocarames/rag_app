@@ -25,6 +25,7 @@ from rag_app.api.deps import (
 from rag_app.api.schemas import (
     AccountSessionOut,
     AccountSessionsResponse,
+    ChangePasswordRequest,
     ForgotPasswordRequest,
     LoginRequest,
     MessageResponse,
@@ -156,6 +157,22 @@ def _clear_csrf_cookie(response: Response) -> None:
     )
 
 
+# T15.9.2 (DEC-072 = E1): while an account's `must_change_password` is set, every
+# authenticated route is refused EXCEPT this short, closed allow-list -- a route-walker
+# style test (backend/tests/security/test_auth_modes.py) proves it over every registered
+# route. "MFA-enrol" covers both the start and the confirm step (enrolment is useless
+# without confirming); `/auth/logout` stays reachable so a forced-change session is never
+# unable to sign out.
+FORCED_CHANGE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("POST", "/auth/logout"),
+        ("POST", "/auth/change-password"),
+        ("POST", "/account/mfa/enroll"),
+        ("POST", "/account/mfa/confirm"),
+    }
+)
+
+
 def get_current_user(session: SessionDep, http: Request) -> User:
     """T12.1.3 + T12.5.3: the ``__Host-secrag_session`` cookie is the ONLY way to
     authenticate -- the legacy Bearer JWT path (the pre-BFF frontend's 12a rollback, TF10)
@@ -165,7 +182,11 @@ def get_current_user(session: SessionDep, http: Request) -> User:
 
     No cookie at all, or one that does not resolve (unknown, idle-expired, absolute-expired
     or revoked -- ``rag_app.sessions.authenticate`` does not distinguish which, by design) —
-    both are rejected the same way, a plain 401."""
+    both are rejected the same way, a plain 401.
+
+    T15.9.2: a session whose account still has ``must_change_password`` set is refused on
+    every route outside ``FORCED_CHANGE_ALLOWED_ROUTES`` -- a plain 403 (the caller IS
+    authenticated; it is simply not allowed to do anything else yet)."""
     cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
     if cookie_raw is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
@@ -173,6 +194,11 @@ def get_current_user(session: SessionDep, http: Request) -> User:
     session.commit()
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or expired session")
+    if (
+        user.must_change_password
+        and (http.method, http.url.path) not in FORCED_CHANGE_ALLOWED_ROUTES
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "password change required")
     http.state.user_id = user.id  # T12.1.6: rate_limit_chat keys on this, not just the IP
     # T12.3.5: admin-grade routes (rag_app.authz.require_permission_and_mfa) read this.
     http.state.mfa_verified_at = session_service.mfa_verified_at(session, cookie_raw)
@@ -211,6 +237,20 @@ def register(
     outcomes are now the literal same code path up to that point, never a cheaper one for an
     attacker to time against (``test_register_timing_does_not_distinguish_an_existing_account_
     from_a_new_one``)."""
+    # T15.9.1 (DEC-072 = E1 + D1): no open public signup in either mode -- checked BEFORE
+    # the risk check below, and with the SAME generic 202 the risk check already returns as
+    # a 403 (no enumeration -- there is nothing to distinguish; every caller is refused
+    # identically regardless of whether the email is real). `auth_allow_open_signup` is the
+    # dev/test-only escape hatch (changes-since-plan item (d)) the pre-existing test suite,
+    # scripts/gate.sh's e2e native backend and docker-compose.yml's dev stack set while
+    # 15-G2/15-G3 build the real invite link / admin "Accounts" UI -- `dev_only_flag()`
+    # makes it impossible to set with ENV=prod (rag_app.config.check_dev_only_flags).
+    settings = get_settings()
+    if not settings.auth_allow_open_signup:
+        reason = "auth_mode_demo" if settings.auth_mode == "demo" else "auth_mode_enterprise"
+        metrics.SIGNUP_BLOCKED_TOTAL.labels(reason=reason).inc()
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
+
     # DEBT-074 (fix block 15-F): the raw connection address used to be scored here directly
     # (``http.client.host``), which on Azure is the BFF's own single internal address for
     # EVERY caller (internal ingress only) -- any 5 sign-ups in an hour, by anyone, blocked
@@ -473,6 +513,11 @@ def reset_password(request: ResetPasswordRequest, session: SessionDep) -> Messag
         session.rollback()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid token")
     user.password_hash = hash_password(request.password)
+    # T15.9.2: setting a real, user-chosen password here IS "changing the password" --
+    # clears must_change_password whether or not it was set (a no-op otherwise). Lets an
+    # admin-created account (no usable password until this consume) reach a normal,
+    # unblocked session the first time it logs in.
+    user.must_change_password = False
     session_service.revoke_all(session, user.id)
     if user.email is not None:
         lockout.clear_lockout(session, get_settings().lockout_hmac_secret, user.email)
@@ -604,6 +649,35 @@ def logout(http: Request, session: SessionDep, response: Response) -> MessageRes
     _clear_session_cookie(response)
     _clear_csrf_cookie(response)
     return MessageResponse(detail="Logged out.")
+
+
+@router.post(
+    "/auth/change-password",
+    response_model=MessageResponse,
+    tags=["identity"],
+    dependencies=[Depends(require_csrf), Depends(rate_limit_account("change_password"))],
+)
+def change_password(
+    request: ChangePasswordRequest, user: CurrentUserDep, response: Response, session: SessionDep
+) -> MessageResponse:
+    """T15.9.2: the authenticated counterpart of ``reset_password`` -- no token to consume
+    (the session cookie + CSRF token together are the proof, same standard as every other
+    CSRF-protected account route), but the SAME effect: a new password, EVERY session
+    revoked including this one (same "logout everywhere" semantics as ``logout_everywhere``
+    -- a deliberate password change is as strong a signal as a reset), and
+    ``must_change_password`` cleared. The one route a forced-change session can always reach
+    (``FORCED_CHANGE_ALLOWED_ROUTES``) to get itself unblocked."""
+    problems = validate_password(request.password, user.email or "")
+    if problems:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "; ".join(problems))
+    user.password_hash = hash_password(request.password)
+    user.must_change_password = False
+    session_service.revoke_all(session, user.id)
+    audit.record_event(session, audit.EVENT_PASSWORD_RESET, user_id=user.id, result="success")
+    session.commit()
+    _clear_session_cookie(response)
+    _clear_csrf_cookie(response)
+    return MessageResponse(detail="Password changed. Please log in again.")
 
 
 @router.get(

@@ -76,10 +76,15 @@ def test_prod_without_dev_flags_starts() -> None:
 
 
 def test_the_registry_is_derived_from_the_field_declarations() -> None:
-    # 13-D (T13.3.1) is the first dev-only flag to actually land (Phases 16/19/20 still don't
-    # have one) -- inherited by every `Settings` subclass, including this test's own stand-in.
-    assert dev_only_flags(_SettingsWithDummyFlag) == ["lab_enabled", "sandbox_feature"]
-    assert dev_only_flags(Settings) == ["lab_enabled"]
+    # 13-D (T13.3.1) was the first dev-only flag to land; T15.9.1 (15-G1) added the second
+    # real one, `auth_allow_open_signup` -- inherited by every `Settings` subclass, including
+    # this test's own stand-in.
+    assert dev_only_flags(_SettingsWithDummyFlag) == [
+        "auth_allow_open_signup",
+        "lab_enabled",
+        "sandbox_feature",
+    ]
+    assert dev_only_flags(Settings) == ["auth_allow_open_signup", "lab_enabled"]
 
 
 def test_lab_enabled_with_prod_aborts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,9 +109,14 @@ def test_an_undeclared_flag_with_a_dev_only_name_is_still_refused_in_prod(
 ) -> None:
     """Backstop: forgetting `dev_only_flag` on e.g. `fake_llm` cannot open it in prod."""
     monkeypatch.setenv("FAKE_LLM", "true")
-    # 13-D added the real `lab_enabled` field to `Settings` itself, so every subclass
-    # inherits it too (`dev_only_flags` reads `model_fields`, which includes inherited ones).
-    assert dev_only_flags(_SettingsWithUndeclaredFlag) == ["fake_llm", "lab_enabled"]
+    # 13-D's `lab_enabled` and 15-G1's `auth_allow_open_signup` are both real fields on
+    # `Settings` itself, so every subclass inherits them too (`dev_only_flags` reads
+    # `model_fields`, which includes inherited ones).
+    assert dev_only_flags(_SettingsWithUndeclaredFlag) == [
+        "auth_allow_open_signup",
+        "fake_llm",
+        "lab_enabled",
+    ]
     with pytest.raises(DevOnlyFlagInProdError, match="fake_llm"):
         check_dev_only_flags(_SettingsWithUndeclaredFlag(_env_file=None))
 
@@ -123,9 +133,10 @@ class _SettingsWithWrappedBools(Settings):
 
 
 def test_bool_wrappers_with_a_dev_only_name_are_caught(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 13-D's real `lab_enabled` field is inherited too (see the comment above on the
-    # undeclared-flag test).
+    # 13-D's real `lab_enabled` field and 15-G1's `auth_allow_open_signup` are inherited too
+    # (see the comment above on the undeclared-flag test).
     assert dev_only_flags(_SettingsWithWrappedBools) == [
+        "auth_allow_open_signup",
         "data_explorer",
         "debug_endpoints",
         "defence_lab",
@@ -178,6 +189,7 @@ def _valid(settings_cls: type[Settings]) -> Settings:
         lockout_hmac_secret="l" * 40,
         client_ip_hmac_keys="k" * 32,
         data_master_key=Fernet.generate_key().decode(),
+        auth_mode="enterprise",  # T15.9.1: no default with ENV=prod
     )
 
 

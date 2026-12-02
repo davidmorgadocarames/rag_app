@@ -101,6 +101,25 @@ class ResetPasswordRequest(StrictModel):
         return self
 
 
+class ChangePasswordRequest(StrictModel):
+    """T15.9.2: an AUTHENTICATED route (unlike ``ResetPasswordRequest``, which consumes an
+    unauthenticated token) -- no old password is asked for: the forced-change gate
+    (``rag_app.api.auth.get_current_user``) already proves the caller holds a live,
+    cookie-authenticated session, the same proof ``/account/mfa/enroll``'s first-time path
+    already accepts as sufficient."""
+
+    password: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def _check_password_length_and_denylist(self) -> ChangePasswordRequest:
+        # Same reasoning as ResetPasswordRequest: the email-substring half of the policy is
+        # re-checked server-side once the caller's own email is known.
+        problems = validate_password(self.password, "")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+
 class UserOut(BaseModel):
     id: str
     email: str | None  # None once erasure scrubbed it (0005)
@@ -408,6 +427,25 @@ class AdminEraseUserRequest(StrictModel):
 class AdminEraseUserResponse(BaseModel):
     detail: str
     request_id: str
+
+
+# --- T15.9.2: admin-created accounts (DEC-072 = E1) ----------------------------------------
+
+
+class AdminCreateUserRequest(StrictModel):
+    email: str = Field(min_length=3, max_length=255)
+    # "user" unless the admin deliberately picks "admin" -- a SEPARATE admin account is the
+    # recommended practice (DEBT-055c, runbook guidance), and this route is now the normal
+    # way to provision one (role is never client-writable anywhere else, T12.3.3).
+    role: str = Field(default="user", pattern="^(user|admin)$")
+
+
+class AdminCreateUserResponse(BaseModel):
+    detail: str
+    # Populated ONLY when the e-mail could not be sent (SMTP not configured) -- the no-mail
+    # case the task names explicitly; otherwise None (the link only ever travels by email,
+    # same T12.1.11 discipline as every other token link in this codebase).
+    set_password_link: str | None = None
 
 
 # --- T13.3.5: defence lab (local only, DEC-028) --------------------------------------------

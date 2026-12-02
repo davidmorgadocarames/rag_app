@@ -512,6 +512,40 @@ class Settings(JobSettings):
         " with ENV=prod."
     )
 
+    # --- Access modes (T15.9.1, DEC-072 = E1 + D1) ---------------------------------------
+    # No open public signup in either mode: 'enterprise' (E1) refuses POST /auth/register
+    # unconditionally -- accounts are admin-created only (rag_app.api.admin's POST
+    # /admin/users, T15.9.2). 'demo' (D1) refuses it without a valid invite link; 15-G2
+    # adds the invite mechanism itself -- until it ships, 'demo' also refuses
+    # unconditionally (there is nothing yet that could make an invite "valid"). Defaults to
+    # 'enterprise' for local/dev convenience (same "fills in a default, ENV=prod must set it
+    # EXPLICITLY" pattern as `_default_require_email_verification_with_prod` below) -- see
+    # validate_api_settings. An unknown value (anything outside the Literal) is rejected the
+    # moment Settings() is constructed, by pydantic itself, in EVERY environment -- never
+    # only once ENV=prod.
+    auth_mode: Literal["enterprise", "demo"] = "enterprise"
+
+    # Dev/test-only escape hatch (changes-since-plan item (d), 15-G1): with this ON,
+    # POST /auth/register ignores AUTH_MODE entirely and behaves exactly as it did before
+    # this feature existed -- the pre-existing backend test suite, scripts/gate.sh's native
+    # e2e backend and docker-compose.yml's local dev stack all keep registering real
+    # accounts through the public endpoint while 15-G2/15-G3 build the real invite link /
+    # admin "Accounts" UI those call sites will eventually use instead.
+    # `dev_only_flag()` makes this structurally impossible as a production bypass: with
+    # ENV=prod, `check_dev_only_flags` (the API lifespan) refuses to start at all while it
+    # is on, exactly like `lab_enabled` above.
+    auth_allow_open_signup: bool = dev_only_flag(
+        "Dev/test only (T15.9.1): POST /auth/register ignores AUTH_MODE and behaves as open"
+        " signup. Off by default; refused with ENV=prod."
+    )
+
+    # Global cap on NEW accounts created per UTC day, across both modes (T15.9.1) --
+    # admin-created today (T15.9.2); invite redemptions join once 15-G2 ships. Counted only
+    # on a SUCCESSFUL creation (rag_app.signup_cap, the same reserve/release shape as
+    # DAILY_ANSWER_CAP/rag_app.usage_cap above). 0 = off (ENV=dev only); ENV=prod requires a
+    # positive cap -- see validate_api_settings.
+    new_account_daily_cap: int = 20
+
     @model_validator(mode="after")
     def _default_require_email_verification_with_prod(self) -> Settings:
         """T12.4.4: ``require_email_verification`` defaults to ``True`` with ``ENV=prod`` and
@@ -563,8 +597,10 @@ def validate_api_settings(settings: Settings) -> None:
     ``DATA_MASTER_KEY`` (a valid Fernet key) and ``ENV`` (``dev``/``prod``),
     ``DAILY_ANSWER_CAP`` (never negative; positive with ``ENV=prod``),
     ``EMBED_TIMEOUT_SECONDS`` (always positive, and at most ``EMBED_TIMEOUT_MAX_SECONDS`` --
-    DA-11bH-4) and ``CLIENT_IP_HMAC_KEYS`` (at least one key set with ``ENV=prod`` --
-    T12.1.6). ``JWT_SECRET`` is no longer checked here at all (T15.2.5 — the setting itself
+    DA-11bH-4), ``CLIENT_IP_HMAC_KEYS`` (at least one key set with ``ENV=prod`` --
+    T12.1.6), ``AUTH_MODE`` (explicitly set with ``ENV=prod`` -- T15.9.1) and
+    ``NEW_ACCOUNT_DAILY_CAP`` (never negative; positive with ``ENV=prod`` -- T15.9.1).
+    ``JWT_SECRET`` is no longer checked here at all (T15.2.5 — the setting itself
     is gone). Every problem is reported at once, by setting name only.
     """
     from cryptography.fernet import Fernet
@@ -599,6 +635,19 @@ def validate_api_settings(settings: Settings) -> None:
         problems.append(
             f"EMBED_TIMEOUT_SECONDS must be at most {EMBED_TIMEOUT_MAX_SECONDS} "
             "(above it, the Azure ingress's ~240s cutoff always fires first)"
+        )
+    # T15.9.1: AUTH_MODE has no production default -- the dev-friendly "enterprise" default
+    # only fills in a value; ENV=prod must set it EXPLICITLY (same `model_fields_set` check
+    # as `_database_url_problem`/`_default_require_email_verification_with_prod`). An
+    # unknown value is already rejected by pydantic's own Literal type, in every
+    # environment, before this function ever runs.
+    if settings.env == "prod" and "auth_mode" not in settings.model_fields_set:
+        problems.append("AUTH_MODE must be set explicitly with ENV=prod ('enterprise' or 'demo')")
+    if settings.new_account_daily_cap < 0:
+        problems.append("NEW_ACCOUNT_DAILY_CAP must be 0 (off, ENV=dev only) or a positive number")
+    elif settings.env == "prod" and settings.new_account_daily_cap == 0:
+        problems.append(
+            "NEW_ACCOUNT_DAILY_CAP must be positive with ENV=prod (0 = off is dev only)"
         )
     if problems:
         raise SettingsValidationError(

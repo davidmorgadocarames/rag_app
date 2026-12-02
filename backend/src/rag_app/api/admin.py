@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -38,7 +39,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import Engine, delete, or_, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from rag_app import audit, metrics
@@ -61,6 +62,8 @@ from rag_app.api.schemas import (
     AdminAlertOut,
     AdminAlertsResponse,
     AdminAuditEventsResponse,
+    AdminCreateUserRequest,
+    AdminCreateUserResponse,
     AdminEraseUserRequest,
     AdminEraseUserResponse,
     AdminErasureResponse,
@@ -86,9 +89,19 @@ from rag_app.api.schemas import (
 )
 from rag_app.authz import ROLE_PERMISSIONS, require_permission, require_permission_and_mfa
 from rag_app.config import get_settings
-from rag_app.crypto import unwrap_key, wrap_key
+from rag_app.crypto import generate_user_key, unwrap_key, wrap_key
 from rag_app.csrf import require_csrf
-from rag_app.db.models import AuditEvent, DeletionRequest, MfaRecoveryCode, PurgerRun, User, UserMfa
+from rag_app.db.models import (
+    AuditEvent,
+    DeletionRequest,
+    MfaRecoveryCode,
+    PasswordResetToken,
+    PurgerRun,
+    User,
+    UserKey,
+    UserMfa,
+)
+from rag_app.emailer import password_reset_link, send_account_created_email
 from rag_app.erasure import (
     ERASURE_ACCEPTED_MESSAGE,
     ERASURE_RETRY_AFTER_SECONDS,
@@ -107,6 +120,8 @@ from rag_app.metrics_backend import MetricsBackend
 from rag_app.mfa import hash_recovery_code
 from rag_app.purger import run_one_in_background
 from rag_app.ratelimit import RateLimiter
+from rag_app.security import generate_verification_token, hash_token
+from rag_app.signup_cap import release_new_account, reserve_new_account
 from rag_app.usage_cap import today_answers
 
 # The eval gate's own metric keys/regression epsilon (rag_app.eval.gate): kept as a local
@@ -119,6 +134,15 @@ EVAL_REGRESSION_EPSILON = 0.02
 # email re-typed (already identifies the target; typing it twice would only duplicate PII in
 # the request body, not add safety).
 ERASE_CONFIRMATION_PHRASE = "ERASE"
+
+# T15.9.2: longer-lived than PASSWORD_RESET_TOKEN_TTL (30 min, rag_app.api.auth) -- an
+# admin-created account's set-password link may sit in an inbox (or be handed over by the
+# admin) for a while before the new user acts on it; still single-use, hashed, expiring --
+# the SAME password_reset_tokens table/consume function (X10), just a different TTL at
+# creation time.
+ACCOUNT_SETUP_TOKEN_TTL = dt.timedelta(hours=72)
+
+logger = logging.getLogger("rag_app.api.admin")
 
 router = APIRouter()
 
@@ -1048,6 +1072,108 @@ async def admin_stream(
         _admin_stream_events(cookie_raw, stream_settings, metrics_backend),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# --- T15.9.2: admin creates an account (DEC-072 = E1) ----------------------------------------
+
+
+@router.post(
+    "/admin/users",
+    response_model=AdminCreateUserResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa("admin:users", route=("POST", "/admin/users"), matrix=False)
+        ),
+        Depends(rate_limit_account("admin_create_user")),
+    ],
+)
+def admin_create_user(
+    request: AdminCreateUserRequest, admin: CurrentUserDep, session: SessionDep
+) -> AdminCreateUserResponse:
+    """T15.9.1/T15.9.2 (DEC-072 = E1): the only way to get a new account while public signup
+    is closed, today. No usable password (``password_hash`` stays ``NULL`` -- login always
+    fails, same code path as an unknown/erased account, T12.4.1's dummy-hash branch) and
+    ``must_change_password=True`` until the one-time set-password link below is consumed
+    (``rag_app.api.auth.reset_password``, which clears it). MFA enrolment is not forced
+    HERE -- it is already mandatory for every admin at the point any admin-grade route is
+    first reached (``rag_app.authz.require_permission_and_mfa``: a session can never pass
+    MFA step-up without first enrolling), and T15.2.6 already enforces that for every
+    existing admin account.
+
+    **No account-existence oracle**: duplicate email and daily-cap-reached both reuse the
+    SAME generic 400 wording below -- the admin learns "this did not create an account",
+    never WHY, so this route cannot be used to probe which emails already exist (same
+    discipline as ``register``'s own enumeration-safe contract, just scoped to an
+    authenticated admin caller instead of the public)."""
+    settings = get_settings()
+    if not reserve_new_account(session, settings.new_account_daily_cap):
+        metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
+        audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+        session.commit()
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached")
+
+    # X10 (no TOCTOU): no upfront "does this email exist" SELECT -- the UNIQUE index on
+    # users.email (0002) is what actually decides it, caught below, exactly like
+    # ``rag_app.api.auth.register``'s own enumeration-safe insert.
+    raw_token = generate_verification_token()
+    try:
+        user = User(
+            email=request.email,
+            password_hash=None,
+            email_verified=True,  # an admin already vouches for the address (trusted path)
+            role=request.role,
+            must_change_password=True,
+        )
+        session.add(user)
+        session.flush()
+        session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
+        session.add(
+            PasswordResetToken(
+                user_id=user.id,
+                token_hash=hash_token(raw_token),
+                expires_at=dt.datetime.now(dt.UTC) + ACCOUNT_SETUP_TOKEN_TTL,
+            )
+        )
+    except IntegrityError as exc:
+        session.rollback()
+        release_new_account(session, settings.new_account_daily_cap)
+        orig = exc.orig
+        sqlstate = getattr(orig, "sqlstate", None)
+        diag = getattr(orig, "diag", None)
+        constraint = getattr(diag, "constraint_name", None) if diag is not None else None
+        # Same email-conflict detection as rag_app.api.auth._is_duplicate_email_conflict --
+        # only the users.email unique-constraint violation is treated as "already exists";
+        # anything else (a NOT NULL/FK problem on user_keys/password_reset_tokens) is a real
+        # bug and must surface as a 500, never be swallowed into this generic 400.
+        if sqlstate != "23505" or constraint != "users_email_key":
+            logger.error(
+                "admin_create_user: unexpected integrity error, not the email-conflict case"
+                " (%s)",
+                type(exc).__name__,
+            )
+            raise
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "could not create the account") from None
+
+    audit.record_event(
+        session, audit.EVENT_ACCOUNT_CREATED_BY_ADMIN, user_id=user.id, result="success"
+    )
+    record_admin_action(session, admin.id, "create_user", target=str(user.id), result="success")
+    session.commit()
+
+    # T12.1.11 discipline: the link only ever travels by email -- UNLESS SMTP is not
+    # configured at all, the task's own explicit "no-mail case" (local dev with no SMTP, or
+    # an operator who has not wired a mailbox yet) -- then, and only then, it is shown once
+    # in this response for the admin to copy/hand over directly.
+    link_shown = settings.smtp_host == ""
+    send_account_created_email(request.email, raw_token)
+
+    return AdminCreateUserResponse(
+        detail="Account created. A set-password link has been emailed.",
+        set_password_link=password_reset_link(raw_token) if link_shown else None,
     )
 
 

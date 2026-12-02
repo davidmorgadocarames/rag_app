@@ -308,6 +308,7 @@ def test_the_whole_auth_flow_logs_no_email_or_token(
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("SMTP_HOST", "")  # the dev path that used to log the link
     monkeypatch.setenv("REQUIRE_EMAIL_VERIFICATION", "true")
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")  # T15.9.1: reach register at all
 
     issued: list[str] = []
     real_generate = auth.generate_verification_token
@@ -392,6 +393,7 @@ def test_a_racing_duplicate_sign_up_still_gets_the_generic_response_and_logs_no_
     monkeypatch.setenv("JWT_SECRET", "t" * 48)
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("SMTP_HOST", "")
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")  # T15.9.1: reach register at all
 
     email = f"dave.{uuid.uuid4().hex[:8]}@example.test"
     password = "correct horse battery staple " + uuid.uuid4().hex[:6]

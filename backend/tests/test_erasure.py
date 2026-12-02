@@ -425,11 +425,15 @@ def test_a_lock_timeout_on_delete_account_is_a_retryable_503(
 
 @pytest.mark.db
 def test_an_erased_accounts_email_can_re_register_immediately(
-    db_engine: Engine, master_key: str
+    db_engine: Engine, master_key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T12.4.4 (D-ER): the scrubbed email is free at once -- register, erase, then register
     the SAME address again right away. A genuinely NEW account is created, not just the same
-    generic response masking the old (scrubbed) one."""
+    generic response masking the old (scrubbed) one.
+
+    T15.9.1: the dev/test-only escape hatch lets this test reach ``/auth/register`` at all
+    (closed signup, AUTH_MODE, would otherwise 403 before either call does anything)."""
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")
     from fastapi.testclient import TestClient
 
     from rag_app.api.app import create_app

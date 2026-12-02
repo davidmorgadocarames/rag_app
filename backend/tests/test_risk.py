@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from rag_app import metrics
@@ -12,6 +13,14 @@ from rag_app.risk import (
     is_high_risk,
     signup_risk_score,
 )
+
+
+@pytest.fixture(autouse=True)
+def _auth_allow_open_signup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T15.9.1: this file's own test below calls ``POST /auth/register`` to reach the risk
+    check UNDER it -- the dev/test-only escape hatch lets it reach that code at all (closed
+    signup, AUTH_MODE, would otherwise 403 before the risk check ever runs)."""
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")
 
 
 def test_disposable_detection() -> None:

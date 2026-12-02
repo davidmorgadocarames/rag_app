@@ -137,6 +137,9 @@ def create_app() -> FastAPI:
     # this only registers them for the walker.
     authz.declare_permission("GET", "/account/sessions", "user:base")
     authz.declare_permission("POST", "/account/sessions/logout-everywhere", "user:base")
+    # T15.9.2: same reasoning -- CurrentUserDep (+ require_csrf) already authenticates it;
+    # this only registers it for the walker.
+    authz.declare_permission("POST", "/auth/change-password", "user:base")
     app.include_router(conversations.router)
     app.include_router(csp_report.router)
     app.include_router(wake.router)

@@ -59,6 +59,13 @@ EVENT_PASSWORD_RESET = "password_reset"
 EVENT_SESSION_REVOKED = "session_revoked"
 EVENT_RATE_LIMIT_BLOCK = "rate_limit_block"
 EVENT_CSP_REPORT = "csp_report"
+# T15.9.1/T15.9.2 (DEC-072): closed signup. ``EVENT_ACCOUNT_CREATED_BY_ADMIN`` is keyed by
+# the NEW account's own user_id (never the admin's, never the e-mail address) -- the admin's
+# own identity is already recorded separately by ``rag_app.admin_audit.record_admin_action``
+# (``EVENT_ADMIN_ACTION``) in the SAME request. ``EVENT_NEW_ACCOUNT_CAP_HIT`` has no
+# user_id/target at all (there is no account to key it by -- the cap refused creation).
+EVENT_ACCOUNT_CREATED_BY_ADMIN = "account_created_by_admin"
+EVENT_NEW_ACCOUNT_CAP_HIT = "new_account_cap_hit"
 
 EVENT_TYPES = frozenset(
     {
@@ -77,6 +84,8 @@ EVENT_TYPES = frozenset(
         EVENT_SESSION_REVOKED,
         EVENT_RATE_LIMIT_BLOCK,
         EVENT_CSP_REPORT,
+        EVENT_ACCOUNT_CREATED_BY_ADMIN,
+        EVENT_NEW_ACCOUNT_CAP_HIT,
     }
 )
 
@@ -90,6 +99,7 @@ ANOMALY_EVENT_TYPES = frozenset(
         EVENT_MFA_STEPUP_FAILURE,
         EVENT_RATE_LIMIT_BLOCK,
         EVENT_CSP_REPORT,
+        EVENT_NEW_ACCOUNT_CAP_HIT,
     }
 )
 

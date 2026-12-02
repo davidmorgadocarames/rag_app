@@ -89,6 +89,15 @@ class User(Base):
     )
     # Set by the erasure request path (0005); login and token checks ignore such users.
     deleted_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # 0012 (T15.9.2): set True by an admin-created account (rag_app.api.admin's
+    # POST /admin/users) until the account's own password-reset-token consume
+    # (rag_app.api.auth.reset_password) sets a real, user-chosen password -- which also
+    # clears this flag (that IS "changing the password"). While True, every authenticated
+    # route except /auth/change-password, /auth/logout, /account/mfa/enroll and
+    # /account/mfa/confirm is refused (rag_app.api.auth.get_current_user).
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, server_default="false", default=False
+    )
 
     key: Mapped[UserKey | None] = relationship(
         back_populates="user", cascade="all, delete-orphan", uselist=False
@@ -209,6 +218,20 @@ class UsageDaily(Base):
     day: Mapped[dt.date] = mapped_column(Date, primary_key=True)
     answers: Mapped[int] = mapped_column(Integer, server_default="0")
     tokens: Mapped[int] = mapped_column(BigInteger, server_default="0")
+
+
+class NewAccountDaily(Base):
+    """Global daily new-account counter (0012, T15.9.1): one row per UTC day with
+    ``created_count`` -- no personal data, same shape as ``UsageDaily``. Counted by
+    ``rag_app.signup_cap`` (reserve/release, the same atomic UPSERT-with-WHERE pattern as
+    ``rag_app.usage_cap.reserve_answer``) BEFORE an admin-create insert is attempted, and
+    released if that insert then fails for an unrelated reason (e.g. a duplicate email) --
+    net effect: the counter only ever reflects SUCCESSFUL creations."""
+
+    __tablename__ = "new_accounts_daily"
+
+    day: Mapped[dt.date] = mapped_column(Date, primary_key=True)
+    created_count: Mapped[int] = mapped_column(Integer, server_default="0")
 
 
 class MasterKeyFingerprint(Base):

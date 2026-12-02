@@ -111,6 +111,20 @@ def send_password_reset_email(to_email: str, token: str) -> None:
     )
 
 
+def send_account_created_email(to_email: str, token: str) -> None:
+    """T15.9.2 (DEC-072 = E1): an admin-created account's one-time set-password link --
+    reuses the SAME password-reset token machinery/page as ``send_password_reset_email``
+    (single-use, hashed, expiring), just a different message and a longer-lived token
+    (``rag_app.api.admin.ACCOUNT_SETUP_TOKEN_TTL``)."""
+    link = password_reset_link(token)
+    _send(
+        to_email,
+        "Your SecRAG account is ready",
+        f"An administrator created a SecRAG account for you. Set your password: {link}",
+        kind="account_created",
+    )
+
+
 def send_password_reset_unknown_account_email(to_email: str) -> None:
     """T12.4.6: the enumeration-safe forgot-password contract sends THIS instead of the
     real reset link when ``to_email`` has no (live, verified) account -- the CALLER always

@@ -86,7 +86,8 @@ EMAIL_FAILED_TOTAL = Counter(
 # vocabulary -- never a user id, e-mail address or IP (log hygiene, same reasoning as
 # CLIENT_IP_SIGNATURE_TOTAL's ``result`` label):
 #   route_group  chat / login / email / csp_report / account / mfa / wake (RATE_LIMIT_HITS_TOTAL)
-#   reason       disposable_email / signup_velocity (SIGNUP_BLOCKED_TOTAL)
+#   reason       disposable_email / signup_velocity / auth_mode_enterprise / auth_mode_demo /
+#                new_account_cap (SIGNUP_BLOCKED_TOTAL; the last three added T15.9.1, DEC-072)
 #   result       success / failure (MFA_STEP_UP_TOTAL, MFA_REENROLL_TOTAL)
 RATE_LIMIT_HITS_TOTAL = Counter(
     "secrag_rate_limit_hits_total",
@@ -103,7 +104,7 @@ LOCKOUT_HITS_TOTAL = Counter(
 
 SIGNUP_BLOCKED_TOTAL = Counter(
     "secrag_signup_blocked_total",
-    "Registrations rejected by the signup risk check (rag_app.risk), by reason.",
+    "Registrations rejected (risk check or closed signup, T15.9.1), by reason.",
     ["reason"],
     registry=REGISTRY,
 )

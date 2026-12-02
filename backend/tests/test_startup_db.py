@@ -750,6 +750,66 @@ def test_0011_downgrade_succeeds_when_no_totp_step_is_recorded(fresh_db: URL) ->
         engine.dispose()
 
 
+# --- 0012 (T15.9.1/T15.9.2: users.must_change_password + new_accounts_daily, block 15-G1) --
+
+
+def test_0012_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Targets 0012 directly (not "head"): the next migration to land stacks on top of this
+    one and gets its own test here, not a rewrite of this one (see the 0009 comment above
+    for why "head" is never used in these per-migration round-trip tests)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0012_must_change_password")
+    engine = _engine(fresh_db)
+    try:
+        assert _version(engine) == "0012_must_change_password"
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0011_totp_replay"
+        command.upgrade(cfg, "0012_must_change_password")
+        assert _version(engine) == "0012_must_change_password"
+    finally:
+        engine.dispose()
+
+
+def test_0012_downgrade_refuses_while_a_user_must_change_password(fresh_db: URL) -> None:
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0012_must_change_password")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, must_change_password)"
+                    " VALUES (:u, :e, NULL, true)"
+                ),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+        with pytest.raises(RuntimeError, match="refusing to downgrade 0012"):
+            command.downgrade(cfg, "-1")
+        assert _version(engine) == "0012_must_change_password"  # nothing was changed
+    finally:
+        engine.dispose()
+
+
+def test_0012_downgrade_succeeds_when_no_user_must_change_password(fresh_db: URL) -> None:
+    """Negative control: the SAME account with the normal, default ``false`` value does not
+    block the downgrade -- only a real ``true`` does."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0012_must_change_password")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0011_totp_replay"
+    finally:
+        engine.dispose()
+
+
 def test_0006_grants_follow_the_migration_map(db_engine: Engine) -> None:
     def can(role: str, privilege: str) -> bool:
         with db_engine.connect() as conn:

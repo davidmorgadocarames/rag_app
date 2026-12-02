@@ -43,6 +43,12 @@ def _settings(**overrides: str) -> Settings:
         "lockout_hmac_secret": "l" * 32,
         "client_ip_hmac_keys": "k" * 32,
         "data_master_key": Fernet.generate_key().decode(),
+        "auth_mode": "enterprise",  # T15.9.1: no default with ENV=prod (this helper's default)
+        # T15.9.1: pinned explicitly (a kwarg always outranks the ambient env var) -- the
+        # whole suite's AUTH_ALLOW_OPEN_SIGNUP=true default (conftest.py, for register-based
+        # tests) must never leak into THIS helper's prod-settings construction and trip
+        # check_dev_only_flags for tests that have nothing to do with registration.
+        "auth_allow_open_signup": False,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
@@ -106,6 +112,72 @@ def test_client_ip_hmac_keys_required_only_with_env_prod() -> None:
     validate_api_settings(_settings(client_ip_hmac_keys="", env="dev"))
 
 
+# --- T15.9.1: AUTH_MODE / NEW_ACCOUNT_DAILY_CAP (DEC-072 = E1 + D1) ------------------------
+
+
+def test_auth_mode_required_only_with_env_prod(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_settings()`` always passes ``auth_mode`` explicitly (its own "good defaults" bag)
+    -- this test bypasses it, like ``test_prod_refuses_the_development_database_default``
+    does for ``database_url``, to prove the OMITTED case fails only with ``ENV=prod``."""
+    monkeypatch.delenv("AUTH_MODE", raising=False)
+    prod_settings = Settings(
+        _env_file=None,
+        csrf_secret="c" * 32,
+        lockout_hmac_secret="l" * 32,
+        client_ip_hmac_keys="k" * 32,
+        data_master_key=Fernet.generate_key().decode(),
+        database_url=GOOD_URL,
+    )
+    assert "auth_mode" not in prod_settings.model_fields_set
+    with pytest.raises(SettingsValidationError, match="AUTH_MODE"):
+        validate_api_settings(prod_settings)
+    # dev is unaffected: the dev-friendly default fills in, same pattern as
+    # CLIENT_IP_HMAC_KEYS above.
+    dev_settings = Settings(
+        _env_file=None,
+        env="dev",
+        csrf_secret="c" * 32,
+        lockout_hmac_secret="l" * 32,
+        data_master_key=Fernet.generate_key().decode(),
+        database_url=GOOD_URL,
+    )
+    validate_api_settings(dev_settings)
+
+
+def test_auth_mode_unknown_value_is_rejected_by_pydantic_in_every_environment() -> None:
+    """Fail-fast on an unknown value happens BEFORE ``validate_api_settings`` ever runs --
+    pydantic's own ``Literal`` type rejects it the moment ``Settings()`` is constructed, in
+    dev just as much as in prod."""
+    with pytest.raises(ValueError, match="auth_mode"):
+        Settings(_env_file=None, env="dev", auth_mode="not-a-real-mode")  # type: ignore[arg-type]
+
+
+def test_auth_mode_defaults_to_enterprise() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.auth_mode == "enterprise"
+
+
+def test_new_account_daily_cap_zero_requires_env_dev() -> None:
+    with pytest.raises(SettingsValidationError, match="NEW_ACCOUNT_DAILY_CAP"):
+        validate_api_settings(_settings(new_account_daily_cap=0))  # type: ignore[arg-type]
+    validate_api_settings(_settings(new_account_daily_cap=0, env="dev"))  # type: ignore[arg-type]
+
+
+def test_new_account_daily_cap_negative_is_always_refused() -> None:
+    with pytest.raises(SettingsValidationError, match="NEW_ACCOUNT_DAILY_CAP"):
+        validate_api_settings(_settings(new_account_daily_cap=-1, env="dev"))  # type: ignore[arg-type]
+
+
+def test_auth_allow_open_signup_refused_with_env_prod() -> None:
+    """Same structural guarantee as ``lab_enabled`` -- a development-only flag can never be
+    a production bypass (rag_app.config.check_dev_only_flags)."""
+    from rag_app.config import DevOnlyFlagInProdError, check_dev_only_flags
+
+    settings = _settings(env="prod", auth_allow_open_signup=True)  # type: ignore[arg-type]
+    with pytest.raises(DevOnlyFlagInProdError):
+        check_dev_only_flags(settings)
+
+
 def test_prod_refuses_the_development_database_default() -> None:
     settings = Settings(_env_file=None, data_master_key=Fernet.generate_key().decode())
     assert settings.env == "prod" and settings.database_url == DEV_DATABASE_URL
@@ -152,6 +224,7 @@ def test_database_url_from_the_environment_counts_as_set(monkeypatch: pytest.Mon
     monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "l" * 32)
     monkeypatch.setenv("CLIENT_IP_HMAC_KEYS", "k" * 32)
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("AUTH_MODE", "enterprise")
     validate_api_settings(Settings(_env_file=None))
 
 

@@ -17,7 +17,7 @@ pytestmark = pytest.mark.db
 # T13.16.1-style pin (same spirit as test_features.py's DoD-grandfathered-ids count): a
 # future PR adding a new event type must touch this number deliberately, not silently widen
 # the vocabulary a test never checks.
-EXPECTED_EVENT_TYPE_COUNT = 15
+EXPECTED_EVENT_TYPE_COUNT = 17  # T15.9.1/T15.9.2: +account_created_by_admin +new_account_cap_hit
 
 
 def test_event_types_count_is_pinned() -> None:
