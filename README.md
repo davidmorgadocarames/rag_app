@@ -314,6 +314,37 @@ means `AUTH_ALLOW_OPEN_SIGNUP` is missing from your `backend/.env`** — account
 admin-created in both modes once this flag is off (`POST /admin/users`, or the bootstrap CLI
 below).
 
+#### Access modes: who can sign in (DEC-072 = E1 + D1, T15.9.1-6)
+
+There is no open, self-service sign-up — **one** setting, `AUTH_MODE` (`enterprise` or
+`demo`), decides how the small number of accounts a deployment actually needs get created.
+Both targets this project ships to use it the same way, with a different value:
+
+- **Self-hosted install (`AUTH_MODE=enterprise`, the default if unset).** Accounts exist
+  only because an administrator created them: sign in to `/admin` → **Accounts** → **Create
+  a user** with the person's email. The backend e-mails a one-time set-password link (72 h
+  TTL) — or, if `SMTP_HOST` is left unset entirely (no mail server wired up yet), the admin's
+  own browser shows the raw link once instead, to copy and hand over however they choose.
+  **Who may be given an account is entirely the operator's own decision** — there is no
+  built-in allow-list limiting it to any e-mail domain; an admin can create an account for
+  any address they choose to. The very first admin account (and any SEPARATE admin account,
+  DEBT-055c) is still provisioned only through the offline `rag_app.admin` CLI with direct
+  server access (see "Operator guidance — a separate admin account" under Security below),
+  never over the network — no API route can ever set `role='admin'`.
+- **Azure demo deployment (`AUTH_MODE=demo`, set on `secrag-backend`, T15.6.3).** The same
+  Accounts panel also offers **Create an invite** (default 72 h, max 7 days): the raw
+  register link (`https://<frontend>/register?invite=<token>`) is shown once, to send
+  however the operator chooses (never e-mailed by the backend itself) — handing it to
+  someone lets them open `/register`, set an email + password, and use the app once.
+  Opening `/register` with no invite in the URL — or one that was already used, revoked or
+  has expired — shows the same neutral "Registration is by invitation" message either way,
+  never a form.
+
+`NEW_ACCOUNT_DAILY_CAP` (both modes, 0 = off, dev-only) caps total new accounts per day
+regardless of which path created them. `AUTH_ALLOW_OPEN_SIGNUP` (above) is a `dev_only_flag`
+escape hatch for local development/the gate's own e2e suite — it is refused outright with
+`ENV=prod` and must never be set on either real target.
+
 #### Email setup
 
 SMTP is optional. Without it no email is sent and nothing personal is logged; the verification

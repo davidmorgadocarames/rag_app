@@ -984,3 +984,125 @@ the register/Mailpit-verify dance entirely for this script. Not implemented in 1
 a live run to verify the exec/CLI wiring, outside this block's own `--fast`/named-steps
 scope) — recommended as the very next small fix, before the next `--full` that includes
 `restart-check`.
+
+## 15-G2 (2026-12-02) — one-time expiring invite links (DEC-072 = D1)
+
+**Added retroactively by 15-G3 (gap found, filled before writing 15-G3's own section
+below):** 15-G2 extended THREAT_MODEL's REC-18 and regenerated `docs/FEATURE_MAP.md`, but
+never added its own ADR section — this phase's own rule (block-close's "Docs/ADR content",
+DA-13-J2-1) is that a block documents its design AND self-reported boundaries in the ADR,
+not only in its `status/blocks/<block>.md` report. Summarised here from that report,
+attributed to the 15-G2 senior, not re-derived.
+
+**Design.** Migration `0013_signup_invites`: `signup_invites` (`token_hash` — only the
+SHA-256 is stored, same discipline as `password_reset_tokens`/`email_verification_tokens` —
+`created_by` FK `users.id` ON DELETE SET NULL, `expires_at`, `redeemed_at`, `revoked_at`).
+`rag_app.invites.create_invite`/`redeem_invite` (X10: one atomic
+`UPDATE … WHERE redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING`)
+/`revoke_invite`/`list_invites`/`purge_expired_invites` (an age-based retention sweep wired
+into the EXISTING `secrag_purger` loop, right alongside `purge_expired_lockouts` — no new
+Job or schedule). `POST /admin/invites` (`admin:users` + step-up + CSRF, `ttl_hours`
+1–168, default 72) returns the raw link exactly once; `GET /admin/invites` carries only each
+invite's own opaque id + timestamps + a derived `status` — no token/hash ever reaches a
+response body. `POST /auth/register` gained an optional `invite` field: in `demo` mode a
+request without a valid one gets the identical generic 403 every other closed-signup case
+already uses (`enterprise` never even attempts the redeem — no DB round trip, no timing
+tell between the two modes). The daily new-account cap applies to invite redemptions too,
+reserved before the redeem attempt and released if the redeem or the insert fails. The
+redeem and the new `User`/`UserKey`/`EmailVerificationToken` rows share the SAME transaction
+as `register`'s own try/except, so a duplicate-email `IntegrityError`'s rollback undoes the
+uncommitted redeem too — a failed insert never burns the invite.
+
+**Self-reported boundary, disclosed by 15-G2's own report, not previously in this ADR:**
+none beyond 15-G1's own `must_change_password` boundary above — invites are a fully
+reachable, end-to-end path in demo mode (unlike the admin-create flow's forced-change gate).
+
+**DA-15-G2-1 (fix block 15-G2-fix, same day):** the risk-check branch (disposable email /
+signup velocity) called `release_new_account` — which ends with its own `session.commit()`
+— on the SAME session as the still-uncommitted invite redeem, before raising the 403. That
+commit also committed the pending redeem: a disposable-email or bursty-IP attempt carrying a
+syntactically valid invite burned the admin's one-time link and never created an account.
+Fixed with an explicit `session.rollback()` before `release_new_account(...)` in that
+branch, mirroring the existing `IntegrityError` branch; proved by two new tests feeding the
+SAME raw token through a refused attempt and then a clean one.
+
+## 15-G3 (2026-12-02) — admin "Accounts" UI, invite register page, forced-change guard (T15.9.5/T15.9.6)
+
+**Design.** No mockup exists for this UI (the mockup rule's standing exception: a screen
+with no mockup follows the EXISTING app style) — the admin "Accounts" dashboard section
+(`components/admin/AccountsPanel.tsx`) reuses `ErasurePanel.tsx`'s own card/table/
+two-click-confirm shapes exactly (create user, create/revoke invite, the invite list), the
+same no-mockup precedent `AuditPanel.tsx` already set for its own section. Pure display
+logic (status tone/label, the one-time-link note's exact wording, expiry formatting) lives
+in `lib/adminAccounts.ts`, unit-tested with `node --test` the same way every other panel's
+logic already is (`adminKpi.ts`/`adminTriage.ts`/`adminAudit.ts`) — this repo has no
+component-test runner (no jsdom/testing-library dependency), so "component tests for the
+one-time link display" means this pure-logic suite plus a real-browser proof in
+`e2e/access-modes.spec.ts` (never a DOM-mocking unit test that would just restate the JSX).
+
+The one-time invite/set-password link is held in React state only, for the one render right
+after creation, with a visible copy button and the exact `ONE_TIME_LINK_NOTE` warning next
+to it — never written to `localStorage`/`sessionStorage`, never passed to `console.*`
+anywhere in `AccountsPanel.tsx` (changes-since-plan item (b)); `e2e/access-modes.spec.ts`
+proves this with a `page.evaluate` storage snapshot after the link is shown, not just an
+absence-of-code-path argument.
+
+`/register?invite=…` (`RegisterPanel.tsx`) reads the token from its own URL (never typed by
+hand) and sends it straight through; with no invite in the URL it renders a neutral
+"Registration is by invitation. Ask an administrator for an invite link." message and NO
+form at all (changes-since-plan item (c)) — there is nothing on this screen for a visitor to
+distinguish "enterprise mode" from "demo mode with no link issued yet" (no oracle about
+modes, same discipline `register()`'s own generic 403 already keeps server-side).
+`LoginPanel.tsx`'s old, always-visible inline register toggle is removed entirely (closed
+signup in both `AUTH_MODE` values) and replaced with a plain link to `/register`.
+
+**Forced-change guard (SSR + CSR, changes-since-plan item (d)).** `app/admin/page.tsx` is
+the one true Server Component among the protected pages — `lib/adminLoadFeatures.ts`'s
+`AdminLoadResult` gained its own `forcedChangeRequired` case (distinct from `waking`/a
+generic "no access"), detected from the EXACT `"password change required"` 403 detail
+`get_current_user` already raises (`rag_app.api.auth`, 15-G1), and the page calls Next's own
+`redirect("/change-password")` server-side on it. Every other protected page is CSR-only
+(`account`, `account/sessions`, `account/security`, `chat`) and already has its own
+`handleError`/`.catch` branch for a 401 → `/login`; each gained one more branch, the SAME
+`isForcedPasswordChangeError(err)` check (`lib/api.ts`, a shared classifier over the
+SAME detail string, same `err.message ===` precedent `account/security/page.tsx`'s own
+`REPLAYED_CODE_DETAIL` already set) → `/change-password` instead. `/change-password`
+(`ChangePasswordPanel.tsx`) needs no token (the session cookie + CSRF header are the proof,
+same discipline `/account/mfa/enroll`'s first-time path already accepts) and offers "Sign
+out instead" so a forced-change session is never trapped (changes-since-plan item (d)'s
+"logout still works").
+
+**Self-reported boundary (reaffirms 15-G1's own, from the frontend's side).** This guard is
+real, generic infrastructure — proven by `lib/adminLoadFeatures.test.ts`'s new case and by
+every CSR page's updated branch compiling/type-checking against the real `ApiError` shape —
+but, exactly as 15-G1 already disclosed, there is still no code path in this phase that
+actually PUTS a live, cookie-holding session into the `must_change_password=true` state (the
+admin-create flow's set-password link clears the flag in the same statement that first makes
+the account usable). `e2e/access-modes.spec.ts` therefore proves the REALISTIC admin-create
+flow end to end (create → Mailpit email → `/reset` → login → chat), not this specific guard
+firing live; the guard's own correctness is proven at the unit level
+(`adminLoadFeatures.test.ts`'s `forcedChangeRequired` case) instead.
+
+**Self-reported e2e scope boundary (disclosed, also in THREAT_MODEL REC-18 and in
+`access-modes.spec.ts`'s own header comment).** The gate's `e2e` step runs ONE shared native
+backend for every spec in it, with `AUTH_ALLOW_OPEN_SIGNUP=true` (needed so
+`auth.spec.ts`/`admin.spec.ts`/`mfa.spec.ts` keep registering real accounts) — this flag
+makes `register()` skip its entire `AUTH_MODE`/invite-validity branch (`api/auth.py`), so
+"enterprise mode refuses signup" and "a reused/expired invite is refused" cannot be
+exercised through THIS shared backend without a second, closed-mode process (judged
+disproportionate new gate.sh/CI infrastructure for this block's own scope). Those two
+behaviours are proven at the backend level instead
+(`backend/tests/security/test_auth_modes.py`/`test_invites.py`, already required by
+`security-suite`); `access-modes.spec.ts` proves the FRONTEND's own invite-passing wiring
+end to end (the backend happens to accept it here regardless of the token's real validity).
+Recommendation: leave as is — a dedicated closed-mode e2e backend is a reasonable future
+block if the orchestrator/user wants true cross-mode browser coverage, not a defect in this
+one.
+
+**Living-graph note.** This block's `touches` list needed several additions found while
+implementing (frontend account/chat pages' forced-change branch, `adminLoadFeatures.ts`,
+`authGuard.ts`, the new `adminAccounts.ts`, `e2e/helpers.ts`/`auth.spec.ts`'s own break from
+removing LoginPanel's inline register form, `e2eSignupBudget.test.ts`, `scripts/gate.sh`'s
+explicit e2e spec-file list and its own new seeded admin account, `README.md`) — each added
+to `PARALLEL_PLAN.md` and `dag.py validate`d BEFORE the file was created/edited, per the
+living-graph rule; see `status/blocks/15-G3.md` for the full list and reasoning.
