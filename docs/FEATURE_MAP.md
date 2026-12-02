@@ -471,9 +471,9 @@
 **`auth-closed-signup`** -- AUTH_MODE closed signup + admin-created accounts
 
 - Prerequisites: auth; role=admin; MFA step-up; CSRF
-- User steps: POST /admin/users {email, role}; the new account's own set-password link (emailed, or shown once if SMTP is not configured) completes POST /auth/reset
-- Observable result: account created with no usable password, forced to set one before any other route works; POST /auth/register refuses with AUTH_MODE on (both modes) unless AUTH_ALLOW_OPEN_SIGNUP (dev/test only)
-- Key source files: `backend/src/rag_app/api/admin.py`, `backend/src/rag_app/config.py`
+- User steps: POST /admin/users {email, role}; the new account's own set-password link (emailed, or shown once if SMTP is not configured) completes POST /auth/reset. T15.9.4 (DEC-072 = D1): POST /admin/invites {ttl_hours} returns a one-time register link once; GET /admin/invites lists them (no token/hash); POST /admin/invites/{id}/revoke closes one early; POST /auth/register {invite} is the only way a visitor registers in AUTH_MODE=demo
+- Observable result: account created with no usable password, forced to set one before any other route works; POST /auth/register refuses with AUTH_MODE on (both modes) unless AUTH_ALLOW_OPEN_SIGNUP (dev/test only) or (demo mode only) a valid, unexpired, unredeemed, unrevoked invite token
+- Key source files: `backend/src/rag_app/api/admin.py`, `backend/src/rag_app/api/auth.py`, `backend/src/rag_app/invites.py`, `backend/src/rag_app/config.py`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/security/THREAT_MODEL.md`
 
