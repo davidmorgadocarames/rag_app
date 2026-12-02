@@ -8,7 +8,7 @@ import { expect, test } from "@playwright/test";
 import { registerAndReachChat, uniqueEmail } from "./helpers.ts";
 import { previousTotpCode, totpCode } from "./totp.ts";
 
-test("starting MFA enrolment renders a QR code, and Enter submits the confirm/step-up codes", async ({
+test("starting MFA enrolment renders a QR code, Enter submits the confirm/step-up codes, and re-entering the just-confirmed code into step-up shows a reuse hint (DA-15-B2-2)", async ({
   page,
 }) => {
   const email = uniqueEmail("mfa");
@@ -43,41 +43,19 @@ test("starting MFA enrolment renders a QR code, and Enter submits the confirm/st
   // same code twice, and never a step ahead of real time either (see
   // `previousTotpCode`'s own docstring for why the offset lives on confirm, not step-up).
   const confirmInput = page.getByLabel(/6-digit code your app shows/);
-  await confirmInput.fill(previousTotpCode(secret));
-  await confirmInput.press("Enter");
-  await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();
-
-  const stepUpInput = page.getByLabel(/Step up this session now/);
-  await stepUpInput.fill(totpCode(secret));
-  await stepUpInput.press("Enter");
-  await expect(page.getByText("MFA verified.")).toBeVisible();
-});
-
-// DA-15-B2-2: a real first-time user can plausibly type the SAME still-displayed
-// authenticator code into the step-up field right below the confirm form, moments later.
-// The backend's anti-replay must keep refusing it (never weakened), but the page must say
-// something more useful than a bare "invalid code".
-test("re-entering the just-confirmed code into step-up shows a reuse hint, clears the field, and a fresh code still works", async ({
-  page,
-}) => {
-  const email = uniqueEmail("mfa-reuse");
-  const password = "correct-horse-battery-staple";
-  await registerAndReachChat(page, email, password);
-  await expect(page).toHaveURL(/\/chat$/);
-
-  await page.goto("/account/security");
-  await page.getByRole("button", { name: "Start enrolment" }).click();
-
-  const secretText = await page.getByText(/^Secret: /).textContent();
-  const secret = secretText?.replace("Secret: ", "").trim();
-  if (!secret) throw new Error("MFA secret was not rendered");
-
   const justUsedCode = previousTotpCode(secret);
-  const confirmInput = page.getByLabel(/6-digit code your app shows/);
   await confirmInput.fill(justUsedCode);
   await confirmInput.press("Enter");
   await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();
 
+  // DA-15-B2-2: a real first-time user can plausibly type the SAME still-displayed
+  // authenticator code into the step-up field right below the confirm form, moments later.
+  // Reuses THIS test's own account/secret rather than registering a second one --
+  // `rag_app.risk.SignupTracker`'s 5/hour/IP budget is shared across every spec in one
+  // `step_e2e` run (DA-14-D2-2/`lib/e2eSignupBudget.test.ts`); a second
+  // `registerAndReachChat` here would silently spend more of it for every OTHER spec that
+  // also registers. The backend's anti-replay must keep refusing it (never weakened), but
+  // the page must say something more useful than a bare "invalid code".
   const stepUpInput = page.getByLabel(/Step up this session now/);
   await stepUpInput.fill(justUsedCode);
   await stepUpInput.press("Enter");
