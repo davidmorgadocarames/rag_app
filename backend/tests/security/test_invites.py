@@ -286,12 +286,14 @@ def test_admin_create_list_and_revoke_invite(api_env: Engine) -> None:
     assert second_revoke.status_code == 409
 
     with Session(api_env) as session:
+        # Scoped to THIS invite's own id -- db_engine is shared across tests in this module.
         rows_audit = session.scalars(
             select(AuditEvent).where(
-                AuditEvent.event_type.in_(["invite_created", "invite_revoked"])
+                AuditEvent.event_type.in_(["invite_created", "invite_revoked"]),
+                AuditEvent.target == invite_id,
             )
         ).all()
-        assert len(rows_audit) == 2
+        assert {row.event_type for row in rows_audit} == {"invite_created", "invite_revoked"}
         for row in rows_audit:
             assert row.user_id == admin_id
             # No token/raw value anywhere in the audit target -- only the invite's own id.
@@ -345,6 +347,7 @@ def test_register_with_a_valid_invite_still_refused_in_enterprise_mode(
     client = _client()
     csrf, _ = _stepped_up_admin(api_env, client)
     created = client.post("/admin/invites", json={}, headers=csrf)
+    invite_id = created.json()["invite_id"]
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
 
     monkeypatch.setenv("AUTH_MODE", "enterprise")
@@ -358,9 +361,10 @@ def test_register_with_a_valid_invite_still_refused_in_enterprise_mode(
     )
     assert response.status_code == 403
 
-    # The token is still unredeemed -- enterprise mode never even attempted it.
+    # The token is still unredeemed -- enterprise mode never even attempted it. Scoped to
+    # THIS invite's own id (db_engine is shared across tests in this module).
     with Session(api_env) as session:
-        row = session.scalar(select(SignupInvite))
+        row = session.get(SignupInvite, uuid.UUID(invite_id))
         assert row is not None and row.redeemed_at is None
 
 
@@ -441,6 +445,7 @@ def test_a_failed_user_insert_does_not_burn_the_invite(api_env: Engine) -> None:
         session.commit()
 
     created = client.post("/admin/invites", json={}, headers=csrf)
+    invite_id = created.json()["invite_id"]
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
 
     collide = client.post(
@@ -450,8 +455,9 @@ def test_a_failed_user_insert_does_not_burn_the_invite(api_env: Engine) -> None:
     # Enumeration-safe: the SAME generic 202 whatever happened server-side.
     assert collide.status_code == 202
 
+    # Scoped to THIS invite's own id -- db_engine is shared across tests in this module.
     with Session(api_env) as session:
-        row = session.scalar(select(SignupInvite))
+        row = session.get(SignupInvite, uuid.UUID(invite_id))
         assert row is not None and row.redeemed_at is None  # not burned
 
     retry = client.post(
@@ -464,7 +470,7 @@ def test_a_failed_user_insert_does_not_burn_the_invite(api_env: Engine) -> None:
     )
     assert retry.status_code == 202, retry.text
     with Session(api_env) as session:
-        row = session.scalar(select(SignupInvite))
+        row = session.get(SignupInvite, uuid.UUID(invite_id))
         assert row is not None and row.redeemed_at is not None  # burned by the real success
 
 
@@ -474,6 +480,7 @@ def test_invite_redeemed_audit_row_has_no_token_and_is_keyed_by_the_new_account(
     client = _client()
     csrf, _ = _stepped_up_admin(api_env, client)
     created = client.post("/admin/invites", json={}, headers=csrf)
+    invite_id = created.json()["invite_id"]
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
     email = f"audit-{uuid.uuid4().hex[:10]}@example.test"
     response = client.post(
@@ -484,7 +491,13 @@ def test_invite_redeemed_audit_row_has_no_token_and_is_keyed_by_the_new_account(
     with Session(api_env) as session:
         user = session.scalar(select(User).where(User.email == email))
         assert user is not None
-        row = session.scalar(select(AuditEvent).where(AuditEvent.event_type == "invite_redeemed"))
+        # Scoped to THIS invite's own id -- db_engine is shared across tests in this module,
+        # so an earlier test's own invite_redeemed row must not be picked up instead.
+        row = session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "invite_redeemed", AuditEvent.target == invite_id
+            )
+        )
         assert row is not None
         assert row.user_id == user.id
         assert raw_token not in (row.target or "")

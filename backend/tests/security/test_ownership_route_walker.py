@@ -56,6 +56,12 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # at all, let alone a second user's. Same `admin:users` + MFA gate, same generated
         # 403 suite.
         ("POST", "/admin/lab/run/{probe_id}"),
+        # T15.9.4 (DEC-072 = D1): admin-only revoke of ANY invite link, by design -- same
+        # shape as the erasure actions above: `admin:users` + MFA step-up gates WHO may call
+        # it, not WHICH `invite_id`. An invite has no per-requester "owner" among admins to
+        # compare against (any admin may revoke any invite); see
+        # backend/tests/security/test_invites.py for its own 404/409-free coverage.
+        ("POST", "/admin/invites/{invite_id}/revoke"),
     }
 )
 
