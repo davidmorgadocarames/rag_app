@@ -295,9 +295,14 @@ def register(
     ip = _client_ip(http)
     if is_high_risk(signup_risk_score(request.email, tracker.count(ip))):
         if invite_claimed:
-            # The uncommitted redeem is rolled back for free when this request's session
-            # closes (HTTPException propagates out of the route); only the ALREADY-COMMITTED
-            # cap reservation needs giving back explicitly.
+            # DA-15-G2-1: the redeem above is an UNCOMMITTED UPDATE on this SAME session --
+            # it is NOT rolled back for free by the request ending, because
+            # release_new_account below ends with its own session.commit() on that same
+            # session, which would also commit the pending redeem. Explicit rollback first
+            # (mirroring the IntegrityError branch below) so a refused registration never
+            # burns the invite; only the ALREADY-COMMITTED cap reservation then needs giving
+            # back explicitly.
+            session.rollback()
             release_new_account(session, settings.new_account_daily_cap)
         # T13.0.6: "reason" is a 2-value bounded vocabulary, never the address/IP itself
         # (log hygiene) -- disposable-domain is checked first since it alone is enough to

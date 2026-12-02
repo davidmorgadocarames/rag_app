@@ -478,6 +478,100 @@ def test_a_failed_user_insert_does_not_burn_the_invite(api_env: Engine) -> None:
         assert row is not None and row.redeemed_at is not None  # burned by the real success
 
 
+def test_disposable_email_refusal_with_a_valid_invite_does_not_burn_it(api_env: Engine) -> None:
+    """DA-15-G2-1: the risk-check branch runs AFTER ``redeem_invite()`` on the SAME session.
+    A disposable-email refusal must roll back that uncommitted redeem before
+    ``release_new_account``'s own commit (which would otherwise also commit the pending
+    redeem) -- otherwise a 403 nobody can act on permanently burns the admin's one-time
+    link. Proven by redeeming the SAME raw token again afterwards for a clean signup."""
+    client = _client()
+    csrf, _ = _stepped_up_admin(api_env, client)
+    created = client.post("/admin/invites", json={}, headers=csrf)
+    invite_id = created.json()["invite_id"]
+    raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
+
+    blocked = client.post(
+        "/auth/register",
+        json={
+            "email": f"x-{uuid.uuid4().hex[:8]}@mailinator.com",
+            "password": _password(),
+            "invite": raw_token,
+        },
+    )
+    assert blocked.status_code == 403
+
+    with Session(api_env) as session:
+        row = session.get(SignupInvite, uuid.UUID(invite_id))
+        assert row is not None and row.redeemed_at is None  # not burned
+
+    retry = client.post(
+        "/auth/register",
+        json={
+            "email": f"fresh-{uuid.uuid4().hex[:10]}@example.test",
+            "password": _password(),
+            "invite": raw_token,
+        },
+    )
+    assert retry.status_code == 202, retry.text
+    with Session(api_env) as session:
+        row = session.get(SignupInvite, uuid.UUID(invite_id))
+        assert row is not None and row.redeemed_at is not None  # burned by the real success
+
+
+def test_signup_velocity_refusal_with_a_valid_invite_does_not_burn_it(
+    api_env: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same DA-15-G2-1 bug, the OTHER half of ``is_high_risk`` (velocity instead of a
+    disposable domain) -- a separate code path reaching the exact same ``if invite_claimed``
+    branch, so it needs its own proof the invite survives the refusal."""
+    from rag_app.client_ip import CLIENT_IP_HEADER, sign_client_ip
+
+    key = "k" * 36
+    monkeypatch.setenv("CLIENT_IP_HMAC_KEYS", key)
+    ip = "203.0.113.77"
+    tracker = SignupTracker()
+    for _ in range(5):
+        tracker.record(ip)
+
+    app = create_app()
+    app.dependency_overrides[get_signup_tracker] = lambda: tracker
+    app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
+    client = TestClient(app, base_url=BASE_URL)
+    csrf, _ = _stepped_up_admin(api_env, client)
+    created = client.post("/admin/invites", json={}, headers=csrf)
+    invite_id = created.json()["invite_id"]
+    raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
+
+    header = {CLIENT_IP_HEADER: sign_client_ip(key, ip, "POST", "/auth/register")}
+    blocked = client.post(
+        "/auth/register",
+        json={
+            "email": f"v-{uuid.uuid4().hex[:8]}@example.test",
+            "password": _password(),
+            "invite": raw_token,
+        },
+        headers=header,
+    )
+    assert blocked.status_code == 403
+
+    with Session(api_env) as session:
+        row = session.get(SignupInvite, uuid.UUID(invite_id))
+        assert row is not None and row.redeemed_at is None  # not burned
+
+    retry = client.post(
+        "/auth/register",
+        json={
+            "email": f"fresh-{uuid.uuid4().hex[:10]}@example.test",
+            "password": _password(),
+            "invite": raw_token,
+        },
+    )
+    assert retry.status_code == 202, retry.text
+    with Session(api_env) as session:
+        row = session.get(SignupInvite, uuid.UUID(invite_id))
+        assert row is not None and row.redeemed_at is not None  # burned by the real success
+
+
 def test_invite_redeemed_audit_row_has_no_token_and_is_keyed_by_the_new_account(
     api_env: Engine,
 ) -> None:
