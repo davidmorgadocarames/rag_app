@@ -21,13 +21,13 @@ from sqlalchemy.orm import Session
 
 from rag_app import metrics
 from rag_app.admin import create_admin
-from rag_app.api.admin import claim_recovery_code
+from rag_app.api.admin import claim_recovery_code, claim_totp_step
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 from rag_app.db.models import MfaRecoveryCode, User, UserMfa, UserSession
 from rag_app.email_abuse import EmailAbuseLimiter
-from rag_app.mfa import hash_recovery_code
+from rag_app.mfa import hash_recovery_code, verify_totp_code_with_step
 from rag_app.risk import SignupTracker
 from rag_app.security import hash_password
 from rag_app.sessions import MFA_STEP_UP_TTL_MINUTES as _STEP_UP_TTL_MINUTES
@@ -38,6 +38,18 @@ _timedelta = dt.timedelta
 
 def _utc_now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
+
+
+def _next_code(secret: str) -> str:
+    """T15.2.12/DEBT-052: a TOTP code for the step AFTER ``.now()``'s current one -- used
+    whenever a test needs a SECOND, still-valid code for the SAME secret in the same test
+    (e.g. confirm, then step-up). Anti-replay now refuses the exact same time-step twice, so
+    two calls for one secret must come from two different steps, never the literal
+    ``.now()`` called twice -- this models a real user's two SEPARATE actions (confirm one
+    day, step-up another) rather than a same-instant double-submit, which is exactly the
+    replay DEBT-052 closes."""
+    totp = pyotp.TOTP(secret)
+    return str(totp.at(dt.datetime.now() + dt.timedelta(seconds=totp.interval)))
 
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
@@ -193,7 +205,7 @@ def test_step_up_with_a_valid_totp_code_rotates_the_session_and_sets_mfa_verifie
 
     step_up = client.post(
         "/account/mfa/step-up",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"code": _next_code(secret)},
         headers=_csrf_header(register),
     )
     assert step_up.status_code == 200
@@ -261,7 +273,7 @@ def test_step_up_success_increments_the_mfa_step_up_metric(api_env: Engine) -> N
     before = metrics.MFA_STEP_UP_TOTAL.labels(result="success")._value.get()
     step_up = client.post(
         "/account/mfa/step-up",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"code": _next_code(secret)},
         headers=_csrf_header(register),
     )
     assert step_up.status_code == 200
@@ -378,7 +390,7 @@ def test_reenrolling_an_enabled_account_with_a_valid_totp_code_succeeds(api_env:
 
     reenroll = client.post(
         "/account/mfa/enroll",
-        json={"code": pyotp.TOTP(old_secret).now()},
+        json={"code": _next_code(old_secret)},
         headers=_csrf_header(register),
     )
     assert reenroll.status_code == 200
@@ -477,7 +489,7 @@ def test_reenroll_success_increments_the_mfa_reenroll_metric(api_env: Engine) ->
     before = metrics.MFA_REENROLL_TOTAL.labels(result="success")._value.get()
     reenroll = client.post(
         "/account/mfa/enroll",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"code": _next_code(secret)},
         headers=_csrf_header(register),
     )
     assert reenroll.status_code == 200
@@ -586,7 +598,7 @@ def test_a_stepped_up_admin_gets_200_on_admin_ping(api_env: Engine, db_engine: E
     secret = enroll.json()["secret"]
     client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
     step_up = client.post(
-        "/account/mfa/step-up", json={"code": pyotp.TOTP(secret).now()}, headers=csrf
+        "/account/mfa/step-up", json={"code": _next_code(secret)}, headers=csrf
     )
     assert step_up.status_code == 200
 
@@ -636,7 +648,7 @@ def test_admin_ping_403s_again_after_the_step_up_ttl_without_a_fresh_one(
     secret = enroll.json()["secret"]
     client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
     step_up = client.post(
-        "/account/mfa/step-up", json={"code": pyotp.TOTP(secret).now()}, headers=csrf
+        "/account/mfa/step-up", json={"code": _next_code(secret)}, headers=csrf
     )
     assert step_up.status_code == 200
     assert client.get("/admin/ping").status_code == 200  # fresh: still granted
@@ -682,7 +694,7 @@ def test_reenrolling_mfa_revokes_every_other_session_but_keeps_this_one(
     assert other_client.get("/auth/me").status_code == 200  # alive before the re-enrolment
 
     response = client.post(
-        "/account/mfa/enroll", json={"code": pyotp.TOTP(secret).now()}, headers=csrf
+        "/account/mfa/enroll", json={"code": _next_code(secret)}, headers=csrf
     )
     assert response.status_code == 200
     # The CURRENT session (the one that just re-enrolled) still works...
@@ -715,3 +727,180 @@ def test_reenrolling_mfa_with_a_wrong_code_revokes_no_session(
     bad = client.post("/account/mfa/enroll", json={"code": "000000"}, headers=csrf)
     assert bad.status_code == 403
     assert other_client.get("/auth/me").status_code == 200  # untouched
+
+
+# --- T15.2.12/DEBT-052: TOTP anti-replay (claim_totp_step) --------------------------------
+
+
+def test_confirming_enrolment_claims_the_totp_step_so_the_same_code_cannot_also_step_up(
+    api_env: Engine,
+) -> None:
+    """DEBT-052's own example scenario: the SAME code used for one action (confirm) must
+    not also work for a DIFFERENT action (step-up) a moment later, even though pyotp's own
+    ``valid_window=1`` would still accept it on its own."""
+    client = _client()
+    register = _register_and_login(client)
+    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    secret = enroll.json()["secret"]
+    code = pyotp.TOTP(secret).now()
+    confirm = client.post(
+        "/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register)
+    )
+    assert confirm.status_code == 200
+
+    step_up = client.post(
+        "/account/mfa/step-up", json={"code": code}, headers=_csrf_header(register)
+    )
+    assert step_up.status_code == 403
+
+
+def test_the_same_totp_code_cannot_step_up_twice(api_env: Engine) -> None:
+    """Negative control (sequential): a code that already stepped up once is refused the
+    second time it is presented, even for the very same account/session lineage."""
+    client = _client()
+    register = _register_and_login(client)
+    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    secret = enroll.json()["secret"]
+    client.post(
+        "/account/mfa/confirm",
+        json={"code": pyotp.TOTP(secret).now()},
+        headers=_csrf_header(register),
+    )
+
+    code = _next_code(secret)
+    first = client.post(
+        "/account/mfa/step-up", json={"code": code}, headers=_csrf_header(register)
+    )
+    assert first.status_code == 200
+
+    second = client.post("/account/mfa/step-up", json={"code": code}, headers=_csrf_header(first))
+    assert second.status_code == 403
+
+
+def test_a_fresh_code_at_the_next_time_step_after_a_claim_still_works(api_env: Engine) -> None:
+    """Positive control: anti-replay only refuses the EXACT step already claimed -- the very
+    next step's own (different) code still works normally."""
+    client = _client()
+    register = _register_and_login(client)
+    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    secret = enroll.json()["secret"]
+    client.post(
+        "/account/mfa/confirm",
+        json={"code": pyotp.TOTP(secret).now()},
+        headers=_csrf_header(register),
+    )
+
+    step_up = client.post(
+        "/account/mfa/step-up", json={"code": _next_code(secret)}, headers=_csrf_header(register)
+    )
+    assert step_up.status_code == 200
+
+
+def test_claim_totp_step_lets_exactly_one_concurrent_attempt_through(db_engine: Engine) -> None:
+    """DEBT-052, same shape as REC-04's recovery-code race (X10): ``claim_totp_step`` is a
+    SINGLE ``UPDATE ... WHERE last_totp_step IS NULL OR last_totp_step < :step`` statement,
+    so N threads racing to claim the SAME time-step for the SAME account get exactly one
+    success. Calls the production function directly at the DB level (own ``Session`` per
+    thread, each committing) -- same reasoning as the recovery-code race test for bypassing
+    the HTTP route."""
+    with Session(db_engine) as session:
+        user = User(
+            email=f"totp-race-{uuid.uuid4().hex[:10]}@example.test",
+            password_hash=hash_password("correct horse battery"),
+        )
+        session.add(user)
+        session.flush()
+        session.add(UserMfa(user_id=user.id, secret_encrypted=b"not-really-wrapped", enabled=True))
+        session.commit()
+        user_id = user.id
+
+    step = 123456789
+    thread_count = 8
+    barrier = threading.Barrier(thread_count)
+    results: list[bool] = []
+    lock = threading.Lock()
+
+    def claim() -> None:
+        barrier.wait()
+        with Session(db_engine) as session:
+            claimed = claim_totp_step(session, user_id, step)
+            session.commit()
+        with lock:
+            results.append(claimed)
+
+    threads = [threading.Thread(target=claim) for _ in range(thread_count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+
+    assert len(results) == thread_count
+    assert results.count(True) == 1, "more than one thread claimed the same TOTP step"
+    assert results.count(False) == thread_count - 1
+
+    with Session(db_engine) as session:
+        row = session.get(UserMfa, user_id)
+        assert row is not None and row.last_totp_step == step
+
+
+def test_claim_totp_step_is_a_single_atomic_statement() -> None:
+    """Deterministic companion to the threaded race test above (same reasoning as
+    ``test_claim_recovery_code_is_a_single_atomic_statement``): ``claim_totp_step`` must
+    issue exactly ONE ``session.execute`` call, and it must be the atomic conditional
+    ``UPDATE`` -- never a separate SELECT (TOCTOU) feeding a later UPDATE."""
+    source = inspect.getsource(claim_totp_step)
+    assert source.count("session.execute(") == 1, (
+        "claim_totp_step must issue exactly one DB statement (a single atomic UPDATE), not "
+        "a SELECT followed by a separate UPDATE"
+    )
+    assert "update(UserMfa)" in source
+    assert "UserMfa.last_totp_step.is_(None)" in source
+    assert "UserMfa.last_totp_step < step" in source
+    assert (
+        "select(" not in source and "session.query(" not in source and "session.get(" not in source
+    )
+
+
+def test_verify_totp_code_with_step_matches_the_window_and_returns_the_matched_step() -> None:
+    """Unit-level proof of the building block ``claim_totp_step`` is fed from: the current
+    step's own code matches and returns ITS step number; a wrong code matches nothing."""
+    secret = pyotp.random_base32()
+    now = dt.datetime.now()
+    totp = pyotp.TOTP(secret)
+    current_step = totp.timecode(now)
+
+    matched = verify_totp_code_with_step(secret, totp.at(now), for_time=now)
+    assert matched == current_step
+
+    next_code = totp.at(now, 1)
+    matched_next = verify_totp_code_with_step(secret, next_code, for_time=now)
+    assert matched_next == current_step + 1
+
+    assert verify_totp_code_with_step(secret, "000000", for_time=now) is None
+    assert verify_totp_code_with_step(secret, "not-digits", for_time=now) is None
+
+
+def test_a_recovery_code_is_still_single_use_unaffected_by_totp_anti_replay(
+    api_env: Engine,
+) -> None:
+    """Recovery codes go through the SEPARATE ``claim_recovery_code`` path -- DEBT-052 must
+    not change their own, pre-existing single-use behaviour (REC-04)."""
+    client = _client()
+    register = _register_and_login(client)
+    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    secret = enroll.json()["secret"]
+    confirm = client.post(
+        "/account/mfa/confirm",
+        json={"code": pyotp.TOTP(secret).now()},
+        headers=_csrf_header(register),
+    )
+    recovery_code = confirm.json()["recovery_codes"][1]
+
+    first = client.post(
+        "/account/mfa/step-up", json={"code": recovery_code}, headers=_csrf_header(register)
+    )
+    assert first.status_code == 200
+    second = client.post(
+        "/account/mfa/step-up", json={"code": recovery_code}, headers=_csrf_header(first)
+    )
+    assert second.status_code == 403

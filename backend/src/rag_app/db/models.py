@@ -269,6 +269,10 @@ class UserMfa(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     confirmed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # T15.2.12 (0011, DEBT-052): the last TOTP time-step this account's code was accepted
+    # at -- anti-replay (see rag_app.api.admin.claim_totp_step). NULL until the first code
+    # is ever accepted (fresh enrolment, or after a re-enrolment resets it).
+    last_totp_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class MfaRecoveryCode(Base):

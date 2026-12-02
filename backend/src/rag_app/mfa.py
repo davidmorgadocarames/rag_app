@@ -10,9 +10,11 @@ The TOTP secret is encrypted at rest with the master key (``rag_app.crypto.wrap_
 
 from __future__ import annotations
 
+import datetime as dt
 import secrets
 
 import pyotp
+from pyotp import utils as _pyotp_utils
 
 from rag_app.security import hash_token
 
@@ -40,11 +42,37 @@ def provisioning_uri(secret: str, email: str) -> str:
 def verify_totp_code(secret: str, code: str) -> bool:
     """A code valid for the current 30 s step, with ``valid_window=1`` (one step either
     side) -- the usual small clock-skew tolerance; still well inside the code's own 30-90 s
-    life, nothing like the request-signature windows elsewhere in this codebase."""
+    life, nothing like the request-signature windows elsewhere in this codebase.
+
+    Thin wrapper over ``verify_totp_code_with_step`` for callers that only need the
+    yes/no answer (e.g. a future caller outside the three anti-replay-protected routes)."""
+    return verify_totp_code_with_step(secret, code) is not None
+
+
+def verify_totp_code_with_step(
+    secret: str, code: str, *, for_time: dt.datetime | None = None
+) -> int | None:
+    """Same check as ``verify_totp_code`` (``valid_window=1``), but also returns WHICH
+    absolute time-step the code matched (``None`` if no step in the window matches) --
+    callers (T15.2.12/DEBT-052) feed that step into ``rag_app.api.admin.claim_totp_step``'s
+    atomic UPDATE so the exact same step can never be accepted twice for one account.
+
+    Reimplements ``pyotp.totp.TOTP.verify``'s own window loop instead of calling it, because
+    ``verify`` only ever returns ``True``/``False`` -- it already knows which counter value
+    matched inside its loop, but never gives that back to the caller. Uses pyotp's own
+    ``timecode``/``generate_otp``/``strings_equal`` building blocks (never a hand-rolled
+    HMAC or a non-constant-time compare), so this is exactly pyotp's matching logic with one
+    extra return value, not a parallel reimplementation that could drift from it."""
     code = code.strip()
     if not code.isdigit():
-        return False
-    return pyotp.totp.TOTP(secret).verify(code, valid_window=1)
+        return None
+    totp = pyotp.totp.TOTP(secret)
+    base_step = totp.timecode(for_time or dt.datetime.now())
+    for offset in (0, -1, 1):  # current step first, then the usual +/-1 skew tolerance
+        candidate_step = base_step + offset
+        if _pyotp_utils.strings_equal(code, totp.generate_otp(candidate_step)):
+            return candidate_step
+    return None
 
 
 def generate_recovery_codes(count: int = RECOVERY_CODE_COUNT) -> list[str]:

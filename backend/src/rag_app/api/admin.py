@@ -37,7 +37,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import Engine, delete, select, text, update
+from sqlalchemy import Engine, delete, or_, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -192,6 +192,34 @@ def claim_recovery_code(session: Session, user_id: uuid.UUID, code: str) -> bool
             MfaRecoveryCode.used_at.is_(None),
         )
         .values(used_at=dt.datetime.now(dt.UTC))
+    )
+    return claimed.rowcount > 0
+
+
+def claim_totp_step(session: Session, user_id: uuid.UUID, step: int) -> bool:
+    """X10 (no TOCTOU, T15.2.12/DEBT-052): atomically accepts TOTP time-step ``step`` for
+    this account only if it is strictly newer than the last one accepted -- ONE
+    ``UPDATE ... WHERE user_id = :uid AND (last_totp_step IS NULL OR last_totp_step <
+    :step)`` statement, never a SELECT-then-UPDATE (same shape as ``claim_recovery_code``
+    above). Under READ COMMITTED, a second concurrent call for the SAME step blocks on the
+    first's row lock, then re-evaluates its own ``WHERE`` against the row the first call
+    already committed (``last_totp_step`` now equals ``step``, so ``last_totp_step < step``
+    is false) -- at most one caller's ``UPDATE`` ever matches, whatever the scheduling. This
+    makes the SAME 6-digit code (same time-step) unacceptable a second time, for
+    ``/account/mfa/confirm``, ``/account/mfa/step-up`` and ``/account/mfa/enroll``'s
+    re-enrolment proof alike -- all three call this with the step
+    ``rag_app.mfa.verify_totp_code_with_step`` returns, never a re-derived one.
+
+    Returns whether THIS call is the one that claimed it (``rowcount > 0``). Caller commits
+    -- extracted out of the route handlers for the same reason as ``claim_recovery_code``:
+    a concurrency test exercises the EXACT statement production uses."""
+    claimed = session.execute(
+        update(UserMfa)
+        .where(
+            UserMfa.user_id == user_id,
+            or_(UserMfa.last_totp_step.is_(None), UserMfa.last_totp_step < step),
+        )
+        .values(last_totp_step=step)
     )
     return claimed.rowcount > 0
 
@@ -1152,13 +1180,20 @@ def mfa_enroll(
     So that path additionally requires a valid CURRENT TOTP code or an unused recovery code
     in the request body, the same proof ``/account/mfa/step-up`` already demands
     (``claim_recovery_code``'s single atomic UPDATE, X10, applies here too -- never a
-    SELECT-then-UPDATE)."""
+    SELECT-then-UPDATE). T15.2.12/DEBT-052: the TOTP half also goes through
+    ``claim_totp_step`` -- the SAME code cannot be replayed to re-enrol a second time
+    either."""
     record = session.get(UserMfa, user.id)
     if record is not None and record.enabled:
         code = request.code if request is not None else None
-        verified = code is not None and mfa_service.verify_totp_code(
-            unwrap_key(record.secret_encrypted).decode(), code
+        step = (
+            mfa_service.verify_totp_code_with_step(
+                unwrap_key(record.secret_encrypted).decode(), code
+            )
+            if code is not None
+            else None
         )
+        verified = step is not None and claim_totp_step(session, user.id, step)
         if not verified and code is not None:
             # X10 (no TOCTOU): claim_recovery_code is ONE atomic UPDATE -- two concurrent
             # attempts with the same code can never both succeed, and an already-used code
@@ -1187,6 +1222,11 @@ def mfa_enroll(
         record.secret_encrypted = wrap_key(secret.encode())
         record.enabled = False
         record.confirmed_at = None
+        # T15.2.12/DEBT-052: a brand-new secret has its own, unrelated time-step numbering
+        # -- carrying over the OLD secret's last-accepted step would have no security
+        # meaning (and could coincidentally block a legitimately fresh code under the new
+        # secret).
+        record.last_totp_step = None
     session.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user.id))
     audit.record_event(session, audit.EVENT_MFA_ENROLL, user_id=user.id, result="started")
     session.commit()
@@ -1216,7 +1256,11 @@ def mfa_confirm(
     if record is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "no pending MFA enrolment")
     secret = unwrap_key(record.secret_encrypted).decode()
-    if not mfa_service.verify_totp_code(secret, request.code):
+    # T15.2.12/DEBT-052: the confirming code is claimed through the SAME atomic anti-replay
+    # path as step-up/re-enrolment -- a code already used elsewhere for this secret cannot
+    # also confirm the enrolment.
+    step = mfa_service.verify_totp_code_with_step(secret, request.code)
+    if step is None or not claim_totp_step(session, user.id, step):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid code")
     record.enabled = True
     record.confirmed_at = dt.datetime.now(dt.UTC)
@@ -1260,7 +1304,11 @@ def mfa_step_up(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
 
     secret = unwrap_key(record.secret_encrypted).decode()
-    verified = mfa_service.verify_totp_code(secret, request.code)
+    # T15.2.12/DEBT-052: claim_totp_step is the SAME atomic anti-replay UPDATE as
+    # mfa_confirm/mfa_enroll use -- a code already accepted (here or on either of those two
+    # routes, since they share one `last_totp_step` column) cannot step up a second time.
+    step = mfa_service.verify_totp_code_with_step(secret, request.code)
+    verified = step is not None and claim_totp_step(session, user.id, step)
     if not verified:
         # X10 (no TOCTOU, docs/security/THREAT_MODEL.md "X10"): claim_recovery_code is ONE
         # atomic UPDATE -- two concurrent attempts with the same code can never both succeed.

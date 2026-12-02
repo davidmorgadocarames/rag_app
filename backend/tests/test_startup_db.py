@@ -678,6 +678,78 @@ def test_0010_grants_follow_the_migration_map(db_engine: Engine) -> None:
     assert not can("secrag_retention", "sessions", "SELECT")
 
 
+# --- 0011 (T15.2.12: user_mfa.last_totp_step, block 15-B2) --------------------------------
+
+
+def test_0011_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Targets 0011 directly (not "head"): the next migration to land stacks on top of this
+    one and gets its own test here, not a rewrite of this one (see the 0009 comment above
+    for why "head" is never used in these per-migration round-trip tests)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0011_totp_replay")
+    engine = _engine(fresh_db)
+    try:
+        assert _version(engine) == "0011_totp_replay"
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0010_session_device_hint"
+        command.upgrade(cfg, "0011_totp_replay")
+        assert _version(engine) == "0011_totp_replay"
+    finally:
+        engine.dispose()
+
+
+def test_0011_downgrade_refuses_while_a_user_has_an_accepted_totp_step(fresh_db: URL) -> None:
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0011_totp_replay")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO user_mfa (user_id, secret_encrypted, enabled, last_totp_step)"
+                    " VALUES (:u, :s, true, 123456789)"
+                ),
+                {"u": user_id, "s": b"not-really-encrypted-in-this-test"},
+            )
+        with pytest.raises(RuntimeError, match="refusing to downgrade 0011"):
+            command.downgrade(cfg, "-1")
+        assert _version(engine) == "0011_totp_replay"  # nothing was changed
+    finally:
+        engine.dispose()
+
+
+def test_0011_downgrade_succeeds_when_no_totp_step_is_recorded(fresh_db: URL) -> None:
+    """Negative control: the SAME account with a NULL last_totp_step (the normal case
+    before any code is ever accepted) does not block the downgrade -- only a real,
+    non-null step does."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0011_totp_replay")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO user_mfa (user_id, secret_encrypted, enabled)"
+                    " VALUES (:u, :s, false)"
+                ),
+                {"u": user_id, "s": b"not-really-encrypted-in-this-test"},
+            )
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0010_session_device_hint"
+    finally:
+        engine.dispose()
+
+
 def test_0006_grants_follow_the_migration_map(db_engine: Engine) -> None:
     def can(role: str, privilege: str) -> bool:
         with db_engine.connect() as conn:
