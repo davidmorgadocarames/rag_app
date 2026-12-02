@@ -63,6 +63,8 @@ test("starting MFA enrolment renders a QR code, Enter submits the confirm/step-u
     page.getByText(/wait for the next code in your authenticator app/i),
   ).toBeVisible();
   await expect(stepUpInput).toHaveValue("");
+  // DA-15-B2-2 verify-feature evidence: the reuse-hint state against the real running app.
+  await page.screenshot({ path: "test-results/mfa-evidence/reuse-hint.png", fullPage: true });
 
   // The anti-replay itself is never weakened: a genuinely fresh code still works right
   // after the hint was shown.
