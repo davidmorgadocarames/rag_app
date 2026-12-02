@@ -882,3 +882,105 @@ by this block):**
    confirm the API starts (its own `rag_app.keycheck` check will now match the new key).
 5. Keep the OLD key escrowed per DEBT-041's own note (backups made under it still need it)
    until every such backup has aged out past the retention window (X9, 14 days).
+
+## 15-G1 (2026-12-02) — access modes: AUTH_MODE closed signup + admin-created accounts (DEC-072 = E1 + D1)
+
+**Design.** One setting, `AUTH_MODE` (`enterprise`/`demo`, Literal, no production default —
+`ENV=prod` must set it explicitly, same `model_fields_set` pattern as `DATABASE_URL`/
+`REQUIRE_EMAIL_VERIFICATION`; an unknown value is rejected by pydantic itself, in every
+environment, the instant `Settings()` is constructed). With it, `POST /auth/register`
+refuses unconditionally: `enterprise` because accounts are admin-created only (E1); `demo`
+because the only legitimate bypass — a one-time invite link — does not exist yet (15-G2
+ships it; until then `demo` is, correctly, as closed as `enterprise`). Both branches reuse
+the SAME generic 403 wording and pay no extra, mode-dependent work, so there is no way to
+distinguish the two modes, or a real address from a fake one, by response or timing.
+
+`POST /admin/users` (`admin:users` + MFA step-up + CSRF) is the only way to create an
+account today. It inserts the row with `password_hash = NULL` (login always fails the same
+way an unknown/erased account does — no new code path) and `must_change_password = True`,
+then issues a one-time token through the EXISTING `password_reset_tokens` table/consume
+function (`rag_app.api.auth._consume_password_reset_token`, X10, single-use, hashed,
+expiring) rather than inventing a parallel mechanism — only the expiry (72 h,
+`ACCOUNT_SETUP_TOKEN_TTL`, vs. the self-service reset's 30 min) and the email wording
+differ. The link travels by email (`rag_app.emailer.send_account_created_email`); the task's
+own "no-mail case" is handled by also returning the raw link once in the response body, but
+ONLY when `SMTP_HOST` is unset — exactly the signal `rag_app.emailer._send` already uses to
+mean "nothing was actually sent" (T12.1.11 is otherwise unchanged: a configured SMTP server
+never leaks the link into a response). `POST /auth/reset` now also clears
+`must_change_password` on success — setting a real, user-chosen password through that route
+IS "changing the password".
+
+The global daily new-account cap (`NEW_ACCOUNT_DAILY_CAP`, `rag_app.signup_cap`) is the
+EXACT same reserve-before/release-on-failure shape as `rag_app.usage_cap`'s answer cap
+(X10: one atomic `INSERT … ON CONFLICT … DO UPDATE … WHERE … RETURNING`), on its own new
+table (`new_accounts_daily`) rather than overloading `usage_daily` with an unrelated
+counter. A refusal increments `SIGNUP_BLOCKED_TOTAL{reason="new_account_cap"}` and writes
+`audit_events` row `new_account_cap_hit` — both the metric and the audit row the task asked
+for, in the same request.
+
+**Deviation from the row's literal wording, disclosed:** `AdminCreateUserRequest` has no
+`role` field. T15.9.2's own text did not actually require one, and `rag_app.api.admin`'s
+first draft added one anyway ("let the admin provision a second admin account through the
+API") — `backend/tests/security/test_admin_cli.py::test_no_api_route_ever_sets_role` caught
+it immediately: an established, deliberate invariant (T12.3.2b/T12.3.3) is that NO request
+schema anywhere in this codebase may have a `role` field, so that no handler can ever accept
+one even by a future bug. Removed before this block closed, not after. A separate admin
+account (DEBT-055c) is still provisioned only through the offline `rag_app.admin` CLI, with
+direct server access — never over the network, by design.
+
+**Self-reported boundary.** `must_change_password`'s enforcement (`get_current_user`,
+`FORCED_CHANGE_ALLOWED_ROUTES` — every authenticated route 403s except
+`/auth/change-password`, `/auth/logout`, `/account/mfa/enroll` and `/account/mfa/confirm`)
+is implemented and proven as a GENERIC primitive
+(`test_forced_password_change_blocks_every_route_except_the_allowlist`, a route-walker style
+test over every `DECLARED_PERMISSION_ROUTES` entry, driven by a session created directly at
+the DB level) — but it is **not actually reachable** through today's admin-create flow by
+itself. An admin-created account's `password_hash` stays `NULL` (login impossible) until the
+set-password link is consumed via `POST /auth/reset`, and that SAME consume clears
+`must_change_password` in the same statement — so a real account is never simultaneously
+"holding a live session" and "still forced to change its password" under this block's own
+code paths. `POST /auth/change-password` (the one authenticated route the gate lets through)
+is therefore, today, dead code from the admin-create flow's point of view; it exists so the
+gate is a complete, generically reusable primitive — e.g. a future "admin forces a password
+rotation on an already-active account" action (not built in this block) would set the flag
+on a row that already HAS a usable password, and the gate's 403 would bite immediately, with
+no new code needed. Options for 15-G2/P or a later block, not decided here: (a) leave it as
+pure defence-in-depth/future-proofing (no user-facing effect today, documented here) —
+recommended, since nothing currently needs it to bite and inventing a reason would be
+scope creep; (b) add a temporary, admin-chosen password alongside the link so the forced
+path IS exercised at first login too — more realistic enterprise UX (a shared/rotated temp
+password handed over verbally), but a bigger change than this row asked for.
+
+**Changes-since-plan item (d) — keeping the existing suite registering real accounts.** With
+public signup closed by default, every pre-existing test/script that calls
+`POST /auth/register` needed either an individual rewrite (large blast radius, ~17 files) or
+a scoped escape hatch. Chose the latter: `AUTH_ALLOW_OPEN_SIGNUP`, a `dev_only_flag()` (so
+`ENV=prod` refuses it outright, structurally — never a production bypass, same mechanism as
+`LAB_ENABLED`). `docker-compose.yml`'s backend service and `scripts/gate.sh`'s shared e2e
+native-backend starter both default/set it `true`, so local `docker compose up` and the
+e2e/security-headers/zap-baseline gate steps keep registering real accounts unchanged while
+15-G2/15-G3 build the real invite-link/admin-UI paths those will eventually use instead. The
+backend security-test suite gets the SAME default through a new, narrowly-scoped
+`backend/tests/security/conftest.py` autouse fixture — deliberately NOT the root
+`backend/tests/conftest.py`: an earlier attempt at a root-level autouse default broke several
+UNRELATED tests (`test_env_guard.py`, `test_daily_cap.py`, `test_embed_timeout.py`) that
+construct a bare, `ENV=prod` `Settings()` for their own purposes — pydantic-settings reads
+the (now ambient) env var for any field those tests never explicitly override, tripping
+`check_dev_only_flags`'s `ENV=prod` refusal on a flag they never meant to touch. Fixed by
+scoping the fixture to `backend/tests/security/` only, with three small, explicit local
+overrides for the few root-level files (`test_log_hygiene.py`, `test_risk.py`,
+`test_erasure.py`) that also call `/auth/register`.
+
+**Known gap, not fixed in this block:** `scripts/restart_check.sh` (the `restart-check` gate
+step, `--full`/Docker-stack only — not exercised by this block's own gate run) runs its
+compose stack with `ENV` unset — i.e. the real production default — specifically to test
+production defaults end to end (`REQUIRE_EMAIL_VERIFICATION` among them); `AUTH_ALLOW_OPEN_SIGNUP`
+cannot be used there (refused under `ENV=prod`, by design), so its step 3
+(`POST /auth/register` → Mailpit verify → login) will now fail at the register call once this
+block merges. The clean fix is to swap that step for the EXISTING `rag_app.admin
+demo-account` CLI bootstrap (already built for exactly this "give me one throwaway,
+already-verified test account" need, T12.4.11/DEC-007) via `docker compose exec`, dropping
+the register/Mailpit-verify dance entirely for this script. Not implemented in 15-G1 (needs
+a live run to verify the exec/CLI wiring, outside this block's own `--fast`/named-steps
+scope) — recommended as the very next small fix, before the next `--full` that includes
+`restart-check`.

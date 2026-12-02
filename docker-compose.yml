@@ -225,6 +225,14 @@ services:
       ENV: ${ENV:-prod}
       # Global daily answer cap (R6-1): high locally; must stay positive with ENV=prod.
       DAILY_ANSWER_CAP: ${DAILY_ANSWER_CAP:-1000}
+      # T15.9.1 (DEC-072 = E1 + D1): AUTH_MODE has no production default -- set explicitly
+      # here (like ENV/DAILY_ANSWER_CAP above) so this stack always starts regardless of
+      # ENV. AUTH_ALLOW_OPEN_SIGNUP keeps the local dev flow registering real accounts
+      # through the public endpoint while 15-G2/15-G3 build the real invite link / admin
+      # "Accounts" UI; never set it true with ENV=prod (refused outright, dev-only flag).
+      AUTH_MODE: ${AUTH_MODE:-enterprise}
+      AUTH_ALLOW_OPEN_SIGNUP: ${AUTH_ALLOW_OPEN_SIGNUP:-true}
+      NEW_ACCOUNT_DAILY_CAP: ${NEW_ACCOUNT_DAILY_CAP:-20}
       FRONTEND_ORIGIN: http://localhost:3000
       # Per-stage latency histograms + the in-flight gauge (T11.3.2, TF4): a SEPARATE
       # internal port, never published to the host and never the API port. Only the
