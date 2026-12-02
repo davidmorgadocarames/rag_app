@@ -617,7 +617,11 @@ method as 15-C-fix7's loop, `~/secrag-agent-logs/15-FP/before-*.log` / `after-*.
   runs on this branch; if it recurs, reopen the hardening path (more trials, or a
   CI-measured floor) rather than assuming one green run settles it. 15-C2's own CI run on
   this branch (`gh run view`, `Backend` job) is one more data point: **success**, consistent
-  with every post-15-FP run so far.
+  with every post-15-FP run so far. Confirmed by `gh run view` (read-only) on 2026-12-02:
+  run `46807542935` (commit `b12f16d`) — `Backend` job success. A second run, `46810648712`
+  (commit `ed31565`, the 15-C2 resume's README-only follow-up), was still in progress as this
+  section was written — not cited as a data point here; whoever checks it next should add
+  its result the same way.
 
 **Docs corrected:** this ADR's own 15-C-fix7 section above ("identical SELECT+write shape")
 and `status/blocks/15-C.md`'s "20-run loop ... on all three tests together" claim (DA-15-C-
