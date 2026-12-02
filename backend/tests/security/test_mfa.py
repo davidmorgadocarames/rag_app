@@ -597,9 +597,7 @@ def test_a_stepped_up_admin_gets_200_on_admin_ping(api_env: Engine, db_engine: E
     enroll = client.post("/account/mfa/enroll", headers=csrf)
     secret = enroll.json()["secret"]
     client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
-    step_up = client.post(
-        "/account/mfa/step-up", json={"code": _next_code(secret)}, headers=csrf
-    )
+    step_up = client.post("/account/mfa/step-up", json={"code": _next_code(secret)}, headers=csrf)
     assert step_up.status_code == 200
 
     response = client.get("/admin/ping")
@@ -647,9 +645,7 @@ def test_admin_ping_403s_again_after_the_step_up_ttl_without_a_fresh_one(
     enroll = client.post("/account/mfa/enroll", headers=csrf)
     secret = enroll.json()["secret"]
     client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
-    step_up = client.post(
-        "/account/mfa/step-up", json={"code": _next_code(secret)}, headers=csrf
-    )
+    step_up = client.post("/account/mfa/step-up", json={"code": _next_code(secret)}, headers=csrf)
     assert step_up.status_code == 200
     assert client.get("/admin/ping").status_code == 200  # fresh: still granted
 
@@ -693,9 +689,7 @@ def test_reenrolling_mfa_revokes_every_other_session_but_keeps_this_one(
     assert other_login.status_code == 200
     assert other_client.get("/auth/me").status_code == 200  # alive before the re-enrolment
 
-    response = client.post(
-        "/account/mfa/enroll", json={"code": _next_code(secret)}, headers=csrf
-    )
+    response = client.post("/account/mfa/enroll", json={"code": _next_code(secret)}, headers=csrf)
     assert response.status_code == 200
     # The CURRENT session (the one that just re-enrolled) still works...
     assert client.get("/auth/me").status_code == 200
@@ -768,9 +762,7 @@ def test_the_same_totp_code_cannot_step_up_twice(api_env: Engine) -> None:
     )
 
     code = _next_code(secret)
-    first = client.post(
-        "/account/mfa/step-up", json={"code": code}, headers=_csrf_header(register)
-    )
+    first = client.post("/account/mfa/step-up", json={"code": code}, headers=_csrf_header(register))
     assert first.status_code == 200
 
     second = client.post("/account/mfa/step-up", json={"code": code}, headers=_csrf_header(first))

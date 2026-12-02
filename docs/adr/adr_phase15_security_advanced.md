@@ -758,3 +758,105 @@ behaviour tied to the var being genuinely absent).
   OTHER mechanism entirely (e.g. a raw socket, an `httpx` call to a server that itself holds
   the connection) — no such path exists in this codebase today, but a future one would need
   its own guard.
+
+## 15-B2 (2026-12-02) — DATA_MASTER_KEY re-wrap tool (T15.2.11/DEBT-041) + TOTP anti-replay (T15.2.12/DEBT-052)
+
+### TOTP anti-replay (DEBT-052)
+
+**Design.** Migration 0011 adds `user_mfa.last_totp_step` (nullable `bigint`, expand-only).
+`rag_app.mfa.verify_totp_code_with_step` reimplements pyotp's own `TOTP.verify` window loop
+(`timecode`/`generate_otp`/`strings_equal` — never a parallel HMAC) so it can hand back WHICH
+absolute time-step a code matched, not just true/false. `rag_app.api.admin.claim_totp_step`
+is the X10 atomic `UPDATE user_mfa SET last_totp_step = :step WHERE user_id = :uid AND
+(last_totp_step IS NULL OR last_totp_step < :step)` — same no-TOCTOU shape as
+`claim_recovery_code` (REC-04) — wired into all three places this codebase ever accepts a
+TOTP code: `/account/mfa/confirm`, `/account/mfa/step-up`, and `/account/mfa/enroll`'s
+re-enrolment proof. A fresh secret (new enrolment or a proven re-enrolment) resets
+`last_totp_step` to `NULL` — a new secret's time-steps carry no security meaning from the
+old one. Recovery codes are untouched (their own, pre-existing `claim_recovery_code` path).
+
+**Proof.** Sequential and concurrent (8-thread `threading.Barrier`, same template as REC-04)
+negative controls that the exact same code is refused a second time; a deterministic
+single-atomic-statement structural check; a positive control that the very next time-step's
+code still works; recovery codes proven unaffected; `test_startup_db.py`'s round-trip trio
+for 0011 (empty-DB round trip, downgrade refuses while a step is recorded, downgrade
+succeeds when none is). Catalogued as REC-17 (`docs/security/THREAT_MODEL.md`).
+
+**Self-reported boundary.** Two pre-existing test helpers (`test_mfa.py`,
+`test_client_tampering.py`) called `pyotp.TOTP(secret).now()` twice in a row for the same
+secret (confirm, then immediately step-up) — convenient test shorthand that is now itself
+the exact replay DEBT-052 closes, so both were fixed to use a genuinely later time-step
+(never the literal same code). The equivalent real-world sequence — a user confirming
+enrolment and then stepping up with the SAME code a moment later — is not a flow the
+frontend ever asks for (confirm and step-up are two separate forms, normally minutes to
+days apart); `frontend/e2e/*.spec.ts`'s own confirm-then-step-up flows were not re-run this
+block (PC-busy, per PHASE_STATUS) and should be watched the next time they run for the same
+same-instant-double-code pattern, even though real browser timing between two separate page
+actions makes it unlikely in practice.
+
+### DATA_MASTER_KEY re-wrap tool (DEBT-041)
+
+**Design.** `rag_app.keyrewrap` (`python -m rag_app.keyrewrap rewrap`) is an operator CLI —
+never an HTTP route, never imported by the API — that re-wraps every `user_keys.wrapped_key`
+and `user_mfa.secret_encrypted` row from an OLD `DATA_MASTER_KEY` to a NEW one and updates
+`master_key_fingerprint` to match, all inside ONE database transaction (`engine.connect()` +
+an explicit `Connection.begin()`, never `engine.begin()`'s own context manager, so a
+dry-run's own `rollback()` and the real commit share one code path). All-or-nothing by
+construction: a crash or Ctrl-C before `COMMIT` leaves Postgres to roll the whole
+transaction back on its own, so the database is never left half-rewrapped — a re-run after
+an interruption simply redoes the identical, still-valid rotation. Idempotent: if
+`master_key_fingerprint` already matches the NEW key (e.g. a previous run committed but the
+operator's own connection dropped before they saw the confirmation), the tool reports
+success and touches nothing further, rather than refusing.
+
+**Role (Changes-since-plan).** This tool needs `UPDATE` on `master_key_fingerprint`, which
+`secrag_app` (the API's own restricted role since T15.3.7/15-C2) deliberately cannot do —
+`INSERT`/`SELECT` only (0010's own narrowing), so the fingerprint check `rag_app.keycheck`
+relies on at every API start-up can never be defeated by the app's own, narrower
+credential. The tool therefore takes its connection from a SEPARATE, explicit
+`KEY_REWRAP_DATABASE_URL` env var the operator sets to the database OWNER (same precedent as
+`scripts/db/restore.sh`'s own `RESTORE_DATABASE_URL`) — it never falls back to `DATABASE_URL`
+and never widens `secrag_app`'s grants to work around this. It prints which role it
+connected as, and refuses outright if that role is `secrag_app` (belt and braces against a
+misconfigured operator run).
+
+**Safety.** Never prints key material or the fingerprint itself (same discipline as
+`rag_app.keycheck`'s own error messages). Refuses unless the OLD key's fingerprint matches
+the one already stored — never rewraps under an unexpected key. A row that fails to unwrap
+under the OLD key aborts the WHOLE run (all-or-nothing, proved by a test that seeds a
+second, differently-wrapped account and checks the FIRST account's otherwise-valid row is
+still unchanged afterwards).
+
+**Proof ("test on a restored backup", Changes-since-plan note).** A local test
+(`backend/tests/security/test_keyrewrap.py`) seeds a harness database with data wrapped
+under key A — a `user_keys` row AND a `user_mfa` row, both real Fernet ciphertext of real
+plaintext, not placeholder bytes — stores the fingerprint (the same first-boot path
+`rag_app.keycheck` uses), runs the tool A→B, then proves (a) `rag_app.keycheck`'s own
+fingerprint check now refuses key A exactly as the API would refuse it at the next
+start-up, (b) both rows decrypt correctly under key B, and (c) decrypting either row with
+key A now raises `InvalidToken`. No Azure, no real backup blob — the seeded database stands
+in for a backup restore, which is exactly the shape the rotation runbook step below
+describes. Every test uses its OWN freshly created and migrated database, never the suite's
+shared session database, so this tool's own singleton row (`master_key_fingerprint`,
+`id = 1`) cannot collide with every other test file's accounts.
+
+**Self-reported boundary.** The row lock the tool takes (`SELECT ... FOR UPDATE` on
+`master_key_fingerprint`) serialises two concurrent rewrap attempts against each other, but
+takes no lock against the live API inserting a NEW `user_keys`/`user_mfa` row mid-rotation.
+The runbook step (below, for 15-P to transcribe into `RUNBOOK_AZURE.md`) therefore says to
+run rotation with the app scaled to zero, or to accept re-running the tool once more
+immediately afterwards (idempotent, see above) to pick up anything created meanwhile.
+
+**Runbook step (orchestrator note for 15-P — not written into Azure or `RUNBOOK_AZURE.md` by
+this block):**
+
+1. Scale the backend Container App to 0 (or otherwise stop write traffic) for the duration.
+2. From the Windows CLI (per the `azure-write` skill), open a `containerapp exec` session or
+   a `db-tunnel.sh` session as the database OWNER.
+3. `KEY_REWRAP_DATABASE_URL=<owner connection string> OLD_DATA_MASTER_KEY=<current>
+   NEW_DATA_MASTER_KEY=<new> python -m rag_app.keyrewrap rewrap --dry-run` first, read the
+   counts, then re-run without `--dry-run`.
+4. Swap the `DATA_MASTER_KEY` Azure secret to the NEW value, scale the backend back up, and
+   confirm the API starts (its own `rag_app.keycheck` check will now match the new key).
+5. Keep the OLD key escrowed per DEBT-041's own note (backups made under it still need it)
+   until every such backup has aged out past the retention window (X9, 14 days).
