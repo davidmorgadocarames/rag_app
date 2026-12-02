@@ -52,6 +52,7 @@ from rag_app.erasure import (
     ERASURE_RETRYABLE_SQLSTATES,
     request_erasure,
 )
+from rag_app.invites import redeem_invite
 from rag_app.password_policy import validate_password
 from rag_app.risk import is_disposable, is_high_risk, signup_risk_score
 from rag_app.security import (
@@ -61,6 +62,7 @@ from rag_app.security import (
     hash_token,
     verify_password,
 )
+from rag_app.signup_cap import release_new_account, reserve_new_account
 
 logger = logging.getLogger("rag_app.api.auth")
 
@@ -243,13 +245,43 @@ def register(
     # identically regardless of whether the email is real). `auth_allow_open_signup` is the
     # dev/test-only escape hatch (changes-since-plan item (d)) the pre-existing test suite,
     # scripts/gate.sh's e2e native backend and docker-compose.yml's dev stack set while
-    # 15-G2/15-G3 build the real invite link / admin "Accounts" UI -- `dev_only_flag()`
-    # makes it impossible to set with ENV=prod (rag_app.config.check_dev_only_flags).
+    # 15-G3 builds the real admin "Accounts" UI -- `dev_only_flag()` makes it impossible to
+    # set with ENV=prod (rag_app.config.check_dev_only_flags).
+    #
+    # T15.9.4 (DEC-072 = D1, changes-since-plan item (b)): in `demo` mode ONLY, a request that
+    # carries an `invite` field is the one and only other way in -- enterprise mode refuses
+    # even with a token (never even attempts to redeem it: no DB round trip, no timing
+    # difference to leak between the two modes a single deployment can never be both of
+    # anyway). Every closed-signup outcome (no token, an unknown/expired/revoked/already-
+    # redeemed token, wrong mode, or the daily cap) reuses the exact SAME atomic-consume
+    # shape every other X10 token in this codebase already relies on for parity
+    # (`_consume_password_reset_token` etc. never special-case "expired" vs "unknown" either)
+    # and the SAME generic 403 wording -- reusing 15-FP's timing-parity principle: whatever
+    # the exact reason a demo-mode caller is refused, it must look and cost the same.
     settings = get_settings()
+    invite_claimed = False
+    invite_id: uuid.UUID | None = None
     if not settings.auth_allow_open_signup:
-        reason = "auth_mode_demo" if settings.auth_mode == "demo" else "auth_mode_enterprise"
-        metrics.SIGNUP_BLOCKED_TOTAL.labels(reason=reason).inc()
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
+        if settings.auth_mode == "demo" and request.invite:
+            if not reserve_new_account(session, settings.new_account_daily_cap):
+                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
+                audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+                session.commit()
+                raise HTTPException(
+                    status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached"
+                )
+            invite_id = redeem_invite(session, request.invite)
+            if invite_id is None:
+                # Not yet committed (X10: the redeem attempt matched zero rows, nothing to
+                # undo) -- only the ALREADY-COMMITTED cap reservation above needs giving back.
+                release_new_account(session, settings.new_account_daily_cap)
+                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="auth_mode_demo").inc()
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
+            invite_claimed = True
+        else:
+            reason = "auth_mode_demo" if settings.auth_mode == "demo" else "auth_mode_enterprise"
+            metrics.SIGNUP_BLOCKED_TOTAL.labels(reason=reason).inc()
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
 
     # DEBT-074 (fix block 15-F): the raw connection address used to be scored here directly
     # (``http.client.host``), which on Azure is the BFF's own single internal address for
@@ -262,6 +294,11 @@ def register(
     # already uses (``rate_limit_login``, ``rate_limit_email``).
     ip = _client_ip(http)
     if is_high_risk(signup_risk_score(request.email, tracker.count(ip))):
+        if invite_claimed:
+            # The uncommitted redeem is rolled back for free when this request's session
+            # closes (HTTPException propagates out of the route); only the ALREADY-COMMITTED
+            # cap reservation needs giving back explicitly.
+            release_new_account(session, settings.new_account_daily_cap)
         # T13.0.6: "reason" is a 2-value bounded vocabulary, never the address/IP itself
         # (log hygiene) -- disposable-domain is checked first since it alone is enough to
         # block regardless of velocity.
@@ -289,6 +326,12 @@ def register(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
+        if invite_claimed:
+            # T15.9.4 (changes-since-plan item (d)): the rollback above already undid the
+            # UNCOMMITTED invite redeem in the SAME transaction as the failed insert -- a
+            # failed user insert never burns the invite. Only the cap reservation (its own,
+            # already-committed transaction) needs giving back explicitly.
+            release_new_account(session, settings.new_account_daily_cap)
         if not _is_duplicate_email_conflict(exc):
             # T12.4.6 DA re-check: anything OTHER than the users.email unique-constraint
             # violation (e.g. a NOT NULL/FK problem on user_keys or
@@ -309,6 +352,20 @@ def register(
         tracker.record(ip)
         send_already_registered_email(request.email)
         return MessageResponse(detail=GENERIC_REGISTER_MESSAGE)
+
+    if invite_claimed:
+        # T15.9.4: the redeem (above, in the SAME now-committed transaction as the new user
+        # row) and this audit write are deliberately not the same statement -- recorded only
+        # once the account is known to exist for real, keyed by the NEW account's own
+        # user_id (never the admin who created the invite, never the token).
+        audit.record_event(
+            session,
+            audit.EVENT_INVITE_REDEEMED,
+            user_id=user.id,
+            target=str(invite_id),
+            result="success",
+        )
+        session.commit()
 
     send_verification_email(request.email, raw_token)
     tracker.record(ip)

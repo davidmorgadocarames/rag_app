@@ -224,6 +224,26 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM admin_actions WHERE admin_user_id = :uid)",
         remaining_count="SELECT count(*) FROM admin_actions WHERE admin_user_id = :uid",
     ),
+    # signup_invites (0013, T15.9.4): NOT a delete -- same "pseudonymise, keep the row" shape
+    # as the admin_actions step above. created_by is a real FK to users.id (caught by the
+    # FK-TARGET scan below, not the name-based one -- "created_by" matches neither
+    # user_id/admin_id/*_hmac): severing it here, leaf-first before the admin's own users
+    # row, is the PRIMARY mechanism (defence in depth with the column's own
+    # ON DELETE SET NULL). The age-based retention sweep that deletes a WHOLE closed invite
+    # row (rag_app.invites.purge_expired_invites) is a SEPARATE, non-per-user concern -- see
+    # that module, wired into rag_app.purger.Purger._run_locked, same shape as
+    # rag_app.lockout.purge_expired_lockouts.
+    PurgeStep(
+        name="signup_invites",
+        table="signup_invites",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM signup_invites WHERE created_by = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            UPDATE signup_invites SET created_by = NULL WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM signup_invites WHERE created_by = :uid)",
+        remaining_count="SELECT count(*) FROM signup_invites WHERE created_by = :uid",
+    ),
     # audit_events (0010, T15.3.1/T15.3.5): NOT a delete -- same "pseudonymise, keep the row"
     # shape as the admin_actions step above (the audit log must outlive the account it is
     # about). secrag_purger's grant here is UPDATE (user_id) only, never DELETE.

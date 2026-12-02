@@ -49,6 +49,11 @@ class RegisterRequest(StrictModel):
     # email local part) is `rag_app.password_policy.validate_password`, below -- this Field's
     # own bound is only a cheap backstop against an absurdly long body.
     password: str = Field(min_length=1, max_length=256)
+    # T15.9.4 (DEC-072 = D1): AUTH_MODE=demo's only way to register -- a one-time invite
+    # token (rag_app.invites). Ignored entirely in enterprise mode and when
+    # AUTH_ALLOW_OPEN_SIGNUP is set (changes-since-plan item (b)/(d)). Same length bound as
+    # every other raw-token field in this module (VerifyEmailRequest.token, etc.).
+    invite: str | None = Field(default=None, min_length=1, max_length=512)
 
     @model_validator(mode="after")
     def _check_password_policy(self) -> RegisterRequest:
@@ -448,6 +453,48 @@ class AdminCreateUserResponse(BaseModel):
     # case the task names explicitly; otherwise None (the link only ever travels by email,
     # same T12.1.11 discipline as every other token link in this codebase).
     set_password_link: str | None = None
+
+
+# --- T15.9.4: one-time expiring invite links (DEC-072 = D1) --------------------------------
+
+
+class AdminCreateInviteRequest(StrictModel):
+    """Changes-since-plan item (a): default 72h, max 7 days (168h) -- bounded here so an
+    out-of-range value is rejected with a plain 422, never reaching
+    ``rag_app.invites.create_invite``."""
+
+    ttl_hours: int = Field(default=72, ge=1, le=24 * 7)
+
+
+class AdminCreateInviteResponse(BaseModel):
+    detail: str
+    invite_id: str
+    # Shown exactly ONCE, here -- never emailed (changes-since-plan item (f): no new e-mail
+    # type), never logged, audited or metric-labelled (the audit row below carries only the
+    # invite's own opaque id).
+    register_link: str
+    expires_at: dt.datetime
+
+
+class AdminInviteOut(BaseModel):
+    """No token, no hash -- an opaque id only (T15.9.4's own "list endpoint shows no token or
+    hash" requirement). ``status`` is derived server-side from the three timestamps, never
+    computed client-side."""
+
+    id: str
+    created_at: dt.datetime
+    expires_at: dt.datetime
+    redeemed_at: dt.datetime | None
+    revoked_at: dt.datetime | None
+    status: str
+
+
+class AdminInvitesResponse(BaseModel):
+    invites: list[AdminInviteOut]
+
+
+class AdminRevokeInviteResponse(BaseModel):
+    detail: str
 
 
 # --- T13.3.5: defence lab (local only, DEC-028) --------------------------------------------

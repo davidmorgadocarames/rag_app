@@ -810,6 +810,61 @@ def test_0012_downgrade_succeeds_when_no_user_must_change_password(fresh_db: URL
         engine.dispose()
 
 
+# --- 0013 (T15.9.4: signup_invites, block 15-G2) -------------------------------------------
+
+
+def test_0013_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Always safe to drop (no "silently resurrects a security gap" risk, unlike 0012's
+    ``must_change_password``) -- a plain round trip is the whole trio here."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0013_signup_invites")
+    engine = _engine(fresh_db)
+    try:
+        assert _version(engine) == "0013_signup_invites"
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0012_must_change_password"
+        command.upgrade(cfg, "0013_signup_invites")
+        assert _version(engine) == "0013_signup_invites"
+    finally:
+        engine.dispose()
+
+
+def test_0013_grants_follow_the_migration_map(db_engine: Engine) -> None:
+    def can(role: str, privilege: str) -> bool:
+        with db_engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_table_privilege(:r, 'public.signup_invites', :p)"),
+                    {"r": role, "p": privilege},
+                ).scalar_one()
+            )
+
+    def can_column(role: str, column: str, privilege: str) -> bool:
+        with db_engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_column_privilege(:r, 'public.signup_invites', :c, :p)"),
+                    {"r": role, "c": column, "p": privilege},
+                ).scalar_one()
+            )
+
+    # secrag_app: narrowed -- SELECT/INSERT/UPDATE but never DELETE (changes-since-plan
+    # item (a): only the purger's retention sweep deletes a closed invite).
+    assert can("secrag_app", "SELECT")
+    assert can("secrag_app", "INSERT")
+    assert can("secrag_app", "UPDATE")
+    assert not can("secrag_app", "DELETE")
+    # secrag_purger: both jobs it runs on this table -- the X3 created_by pseudonymisation
+    # step and the age-based retention sweep (rag_app.invites.purge_expired_invites).
+    assert can("secrag_purger", "SELECT")
+    assert can("secrag_purger", "DELETE")
+    assert can_column("secrag_purger", "created_by", "UPDATE")
+    assert not can("secrag_purger", "INSERT")
+    # secrag_backup: covered by its own ALTER DEFAULT PRIVILEGES (no explicit grant needed).
+    assert can("secrag_backup", "SELECT")
+    assert not can("secrag_backup", "UPDATE")
+
+
 def test_0006_grants_follow_the_migration_map(db_engine: Engine) -> None:
     def can(role: str, privilege: str) -> bool:
         with db_engine.connect() as conn:

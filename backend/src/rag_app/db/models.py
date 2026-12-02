@@ -349,6 +349,34 @@ class EmailVerificationToken(Base):
     )
 
 
+class SignupInvite(Base):
+    """One-time, expiring admin-generated invite link (0013, T15.9.4, DEC-072 = D1) --
+    ``AUTH_MODE=demo``'s ONLY way to register without an admin creating the account directly
+    (T15.9.2). Only the SHA-256 hash of the raw token is ever stored (same discipline as
+    ``PasswordResetToken``/``EmailVerificationToken``) -- see ``rag_app.invites``.
+
+    ``created_by`` survives the creating admin's own later erasure: ``ON DELETE SET NULL``
+    here is defence in depth, and ``rag_app.erasure.PURGE_STEPS`` carries the primary, batched
+    pseudonymisation step (nulls it leaf-first, before the admin's own ``users`` row is
+    removed) -- same split as ``AdminAction.admin_user_id``. ``redeemed_at``/``revoked_at``
+    are each set by their own single atomic ``UPDATE ... WHERE ... RETURNING`` (X10, see
+    ``rag_app.invites.redeem_invite``/``revoke_invite``) -- never a SELECT-then-UPDATE."""
+
+    __tablename__ = "signup_invites"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    token_hash: Mapped[str] = mapped_column(String, unique=True, index=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    redeemed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class AuditEvent(Base):
     """The security audit log (0010, T15.3.1, DEBT-007): one row per security-relevant
     event (login, lockout, MFA, role change, admin action, erasure, password reset, session

@@ -95,6 +95,8 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         "mfa_recovery_codes",
         "user_mfa",
         "admin_actions",
+        # T15.9.4 (0013, block 15-G2): created_by's pseudonymisation step, before users.
+        "signup_invites",
         # T15.3.5 (0010): two new leaf-first steps, before users.
         "audit_events",
         "daily_token_budget",

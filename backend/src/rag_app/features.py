@@ -1502,13 +1502,24 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         page="/admin -> Accounts section (15-G3; backend-only today, no page yet)",
         prerequisites="auth; role=admin; MFA step-up; CSRF",
         steps="POST /admin/users {email, role}; the new account's own set-password link"
-        " (emailed, or shown once if SMTP is not configured) completes POST /auth/reset",
+        " (emailed, or shown once if SMTP is not configured) completes POST /auth/reset."
+        " T15.9.4 (DEC-072 = D1): POST /admin/invites {ttl_hours} returns a one-time"
+        " register link once; GET /admin/invites lists them (no token/hash); POST"
+        " /admin/invites/{id}/revoke closes one early; POST /auth/register {invite} is the"
+        " only way a visitor registers in AUTH_MODE=demo",
         observable="account created with no usable password, forced to set one before"
         " any other route works; POST /auth/register refuses with AUTH_MODE on (both"
-        " modes) unless AUTH_ALLOW_OPEN_SIGNUP (dev/test only)",
-        key_files=("backend/src/rag_app/api/admin.py", "backend/src/rag_app/config.py"),
+        " modes) unless AUTH_ALLOW_OPEN_SIGNUP (dev/test only) or (demo mode only) a valid,"
+        " unexpired, unredeemed, unrevoked invite token",
+        key_files=(
+            "backend/src/rag_app/api/admin.py",
+            "backend/src/rag_app/api/auth.py",
+            "backend/src/rag_app/invites.py",
+            "backend/src/rag_app/config.py",
+        ),
         # No e2e yet -- the admin "Accounts" UI and its spec are 15-G3's job (PHASE_TASKS
-        # T15.9.5-6); covered today by backend/tests/security/test_auth_modes.py only.
+        # T15.9.5-6); covered today by backend/tests/security/test_auth_modes.py and
+        # backend/tests/security/test_invites.py only.
         e2e=(),
         mode="mutating",
     ),

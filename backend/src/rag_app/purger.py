@@ -105,6 +105,10 @@ class RunResult:
     # T12.4.2: login_lockouts rows older than the retention window and not currently locked
     # -- an age-based sweep, not a per-tombstone PURGE_STEPS entry (no user_id to batch by).
     lockouts_purged: int = 0
+    # T15.9.4 (0013, block 15-G2): signup_invites rows CLOSED (redeemed/revoked/expired) for
+    # more than rag_app.invites.INVITE_RETENTION_DAYS -- same age-based-sweep shape as
+    # lockouts_purged above, not a per-tombstone PURGE_STEPS entry.
+    invites_purged: int = 0
     # After the run (DA-G1-1, DA-G1-8): tombstones still open, and those open for more than
     # PURGE_DEADLINE_HOURS; None when they could not be counted (that is an error).
     open_left: int | None = None
@@ -145,6 +149,7 @@ class RunResult:
             f"{self.batches} batch transaction(s), longest {self.max_transaction_seconds:.3f} s,"
             f" {self.backoffs} back-off(s)",
             f"login lockouts purged (retention): {self.lockouts_purged}",
+            f"signup invites purged (retention): {self.invites_purged}",
             f"export: {self.export or 'none'}; pruned {len(self.pruned)} old export(s)",
             still_open,
         ]
@@ -434,6 +439,13 @@ class Purger:
             except SQLAlchemyError as exc:
                 result.errors += 1
                 result.last_error = f"lockout retention purge: {_error_class(exc)}"
+            try:
+                from rag_app.invites import purge_expired_invites
+
+                result.invites_purged = purge_expired_invites(self.engine)
+            except SQLAlchemyError as exc:
+                result.errors += 1
+                result.last_error = f"invite retention purge: {_error_class(exc)}"
             if self.export is not None:
                 try:
                     result.export, result.pruned, result.problems = self.export.publish(self.engine)

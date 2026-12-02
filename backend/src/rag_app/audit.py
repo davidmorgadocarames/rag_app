@@ -66,6 +66,15 @@ EVENT_CSP_REPORT = "csp_report"
 # user_id/target at all (there is no account to key it by -- the cap refused creation).
 EVENT_ACCOUNT_CREATED_BY_ADMIN = "account_created_by_admin"
 EVENT_NEW_ACCOUNT_CAP_HIT = "new_account_cap_hit"
+# T15.9.4 (DEC-072 = D1, block 15-G2): invite links. EVENT_INVITE_CREATED/EVENT_INVITE_REVOKED
+# are keyed by the ADMIN's own user_id (the acting admin -- rag_app.admin_audit.
+# record_admin_action also logs the SAME request's admin_action event, same split as
+# EVENT_ACCOUNT_CREATED_BY_ADMIN's own docstring above); target is the invite's own opaque id,
+# never the token. EVENT_INVITE_REDEEMED is keyed by the NEW account's own user_id (the
+# redeeming caller, unauthenticated until this point -- there is no admin in this request).
+EVENT_INVITE_CREATED = "invite_created"
+EVENT_INVITE_REDEEMED = "invite_redeemed"
+EVENT_INVITE_REVOKED = "invite_revoked"
 
 EVENT_TYPES = frozenset(
     {
@@ -86,6 +95,9 @@ EVENT_TYPES = frozenset(
         EVENT_CSP_REPORT,
         EVENT_ACCOUNT_CREATED_BY_ADMIN,
         EVENT_NEW_ACCOUNT_CAP_HIT,
+        EVENT_INVITE_CREATED,
+        EVENT_INVITE_REDEEMED,
+        EVENT_INVITE_REVOKED,
     }
 )
 

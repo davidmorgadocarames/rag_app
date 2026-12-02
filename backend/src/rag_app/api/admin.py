@@ -62,6 +62,8 @@ from rag_app.api.schemas import (
     AdminAlertOut,
     AdminAlertsResponse,
     AdminAuditEventsResponse,
+    AdminCreateInviteRequest,
+    AdminCreateInviteResponse,
     AdminCreateUserRequest,
     AdminCreateUserResponse,
     AdminEraseUserRequest,
@@ -69,8 +71,11 @@ from rag_app.api.schemas import (
     AdminErasureResponse,
     AdminEvalResponse,
     AdminFeaturesResponse,
+    AdminInviteOut,
+    AdminInvitesResponse,
     AdminLatencyResponse,
     AdminMetricsResponse,
+    AdminRevokeInviteResponse,
     AuditEventOut,
     ErasureActionResponse,
     ErasureRequestOut,
@@ -97,6 +102,7 @@ from rag_app.db.models import (
     MfaRecoveryCode,
     PasswordResetToken,
     PurgerRun,
+    SignupInvite,
     User,
     UserKey,
     UserMfa,
@@ -116,6 +122,7 @@ from rag_app.erasure import (
 )
 from rag_app.eval.gate import BASELINE_PATH, RESULTS_PATH, THRESHOLDS_PATH
 from rag_app.features import REGISTRY, feature_expected_here, run_health_probe
+from rag_app.invites import create_invite, list_invites, revoke_invite
 from rag_app.metrics_backend import MetricsBackend
 from rag_app.mfa import hash_recovery_code
 from rag_app.purger import run_one_in_background
@@ -1176,6 +1183,131 @@ def admin_create_user(
         detail="Account created. A set-password link has been emailed.",
         set_password_link=password_reset_link(raw_token) if link_shown else None,
     )
+
+
+# --- T15.9.4: one-time expiring invite links (DEC-072 = D1) --------------------------------
+
+
+def _invite_register_link(raw_token: str) -> str:
+    """``/register?invite=...`` -- the FRONTEND's own page (T12.4.5/T12.4.6's own discipline:
+    every token link points at the frontend, never the backend directly), built the same way
+    as ``password_reset_link``. Invites are never emailed (changes-since-plan item (f)): the
+    admin always gets the raw link back in the create response, to copy or hand over
+    however they choose."""
+    base = get_settings().public_app_url.rstrip("/")
+    return f"{base}/register?invite={raw_token}"
+
+
+def _invite_status(invite: SignupInvite) -> str:
+    if invite.revoked_at is not None:
+        return "revoked"
+    if invite.redeemed_at is not None:
+        return "redeemed"
+    if invite.expires_at <= dt.datetime.now(dt.UTC):
+        return "expired"
+    return "pending"
+
+
+@router.post(
+    "/admin/invites",
+    response_model=AdminCreateInviteResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("POST", "/admin/invites"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_create_invite")),
+    ],
+)
+def admin_create_invite(
+    request: AdminCreateInviteRequest, admin: CurrentUserDep, session: SessionDep
+) -> AdminCreateInviteResponse:
+    """T15.9.4 (DEC-072 = D1): the only way a visitor registers while ``AUTH_MODE=demo`` --
+    see ``rag_app.api.auth.register``. The raw token is returned here ONCE (never emailed,
+    never logged, never audited or metric-labelled -- the audit row below carries only the
+    invite's own opaque id, same discipline as ``EVENT_ACCOUNT_CREATED_BY_ADMIN``)."""
+    invite_id, raw_token, expires_at = create_invite(session, admin.id, ttl_hours=request.ttl_hours)
+    audit.record_event(
+        session,
+        audit.EVENT_INVITE_CREATED,
+        user_id=admin.id,
+        target=str(invite_id),
+        result="success",
+    )
+    record_admin_action(session, admin.id, "create_invite", target=str(invite_id), result="success")
+    session.commit()
+    return AdminCreateInviteResponse(
+        detail="Invite created.",
+        invite_id=str(invite_id),
+        register_link=_invite_register_link(raw_token),
+        expires_at=expires_at,
+    )
+
+
+@router.get(
+    "/admin/invites",
+    response_model=AdminInvitesResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission_and_mfa("admin:users", route=("GET", "/admin/invites"))),
+        Depends(rate_limit_account("admin_list_invites")),
+    ],
+)
+def admin_list_invites(session: SessionDep) -> AdminInvitesResponse:
+    """No token, no hash, anywhere in this response (T15.9.4's own "list endpoint shows no
+    token or hash" requirement) -- only each invite's own opaque id and timestamps."""
+    rows = list_invites(session)
+    return AdminInvitesResponse(
+        invites=[
+            AdminInviteOut(
+                id=str(row.id),
+                created_at=row.created_at,
+                expires_at=row.expires_at,
+                redeemed_at=row.redeemed_at,
+                revoked_at=row.revoked_at,
+                status=_invite_status(row),
+            )
+            for row in rows
+        ]
+    )
+
+
+@router.post(
+    "/admin/invites/{invite_id}/revoke",
+    response_model=AdminRevokeInviteResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("POST", "/admin/invites/{invite_id}/revoke"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_revoke_invite")),
+    ],
+)
+def admin_revoke_invite(
+    invite_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> AdminRevokeInviteResponse:
+    """X10: ``revoke_invite`` is ONE atomic ``UPDATE`` -- an invite already redeemed or
+    revoked, or an unknown id, gets the SAME 409/404-free generic failure response (no
+    existence oracle beyond "this did not revoke anything")."""
+    if not revoke_invite(session, invite_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "invite could not be revoked")
+    audit.record_event(
+        session,
+        audit.EVENT_INVITE_REVOKED,
+        user_id=admin.id,
+        target=str(invite_id),
+        result="success",
+    )
+    record_admin_action(session, admin.id, "revoke_invite", target=str(invite_id), result="success")
+    session.commit()
+    return AdminRevokeInviteResponse(detail="Invite revoked.")
 
 
 # --- T13.1.8: admin erases another account (DEBT-002) --------------------------------------
