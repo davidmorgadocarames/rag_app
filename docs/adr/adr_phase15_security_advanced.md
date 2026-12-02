@@ -556,9 +556,66 @@ fails the test. The `2.0x` floor per trial is unchanged. Verified with a 20-run 
 pre-emptively) and `test_security.py::test_login_timing_does_not_distinguish_a_real_account_
 from_a_missing_one` (ABBA + median only, no DB round trip to pick up runner jitter from, so
 no 3-trial wrapper needed; never seen failing either, hardened for consistency with the
-family). The product code's own timing-equalisation logic (constant-time argon2 verify
-against a real-or-dummy hash, identical SELECT+write shape on both forgot-password branches)
-is untouched — only the tests' statistical robustness changed.
+family — note this test is NOT under pytest's `security` marker, so it is exercised by
+`gate.sh`'s `--full`/CI run, never by the `-m security`-scoped loop below). The product
+code's own timing-equalisation logic (constant-time argon2 verify against a real-or-dummy
+hash) was untouched here — only the tests' statistical robustness changed. **Correction
+(15-FP, DA-15-C-fix7-1):** this section originally also claimed "identical SELECT+write
+shape on both forgot-password branches" — that was never true: the real-account branch did
+one SELECT + one extra INSERT+commit (the `PasswordResetToken`) the unknown-account branch
+did not, a real, consistent ~1.3-1.46x asymmetry confirmed over 20 local runs (60 trial
+measurements, see 15-FP below), tolerated but not removed by the then-2.0x floor. See the
+15-FP section for the actual fix.
+
+### 15-FP — equalise `/auth/forgot-password` timing (DA-15-C-fix7-1)
+
+**Design:** both branches of `forgot_password()` now pay exactly one INSERT + one commit,
+not just a shared email call. The known-account branch is unchanged (it inserts the real
+`PasswordResetToken`). The unknown/unverified branch now writes an `audit.EVENT_PASSWORD_
+RESET` row with `result="unknown_account"` and deliberately **no** `user_id` and **no**
+`target` — unlike `login()`'s `EVENT_LOGIN_FAILURE`/`EVENT_LOCKOUT`, which key `target` by
+`lockout.lockout_key(email)` for per-address correlation, this event carries nothing derived
+from the submitted address. That was a deliberate scope decision, not an oversight: a
+`target` keyed the same way would need a new entry in `erasure._AUDIT_EMAIL_KEYED_EVENT_
+TYPES` and `erasure.X3_NONOBVIOUS_COVERED` (the registry `test_x3_nonobvious_registry_is_
+enforced_not_just_declared` enforces) to stay erasable — adding a correlatable key for a
+small, speculative defensive upside was not worth the extra erasure surface for this fix's
+actual goal (timing parity). The audit row is still a genuine, if modest, new signal: it is
+the first time an enumeration probe against forgot-password (an address with no live
+account) is recorded at all, as a plain count, in the same append-only, retained,
+pseudonymisation-exempt (`user_id` is already `NULL`) log every other security event uses.
+
+**Why not a different shape:** moving the token write + email off the request path for
+*both* branches equally (so the response returns before either happens) was considered and
+rejected — 15-C-fix5 already established that a dropped `BackgroundTask` silently loses the
+rate-limit audit write under the test client; the SAME risk applies here, but worse, because
+dropping the known branch's token write would silently break the real password-reset flow
+for the user, not just an audit row. Equalising the DB work actually done is the shape kept.
+
+**Measurement (20 runs × 3 trials = 60 trial-ratio measurements each, before and after, same
+method as 15-C-fix7's loop, `~/secrag-agent-logs/15-FP/before-*.log` / `after-*.log`):**
+- **Before** (unmodified `4be65f3`): every run's 3 trial ratios fell in **1.35–1.46x**
+  (e.g. run 1 `[1.40, 1.37, 1.39]`, run 13 `[1.45, 1.42, 1.41]`) — matches DA-15-C-fix7-1's
+  independently-measured 1.34–1.46x exactly.
+- **After:** every run's 3 trial ratios fell in **1.07–1.15x** (e.g. run 1
+  `[1.09, 1.11, 1.10]`, run 20 `[1.15, 1.12, 1.07]`) — essentially the same noise floor as
+  `test_register_timing.py`'s already-symmetric endpoint (1.06–1.12x measured in 15-C-fix7).
+- **New floor:** `test_forgot_password_timing_does_not_distinguish_an_existing_account_
+  from_an_unknown_one`'s per-trial-median floor is tightened from `2.0x` to **`1.3x`** —
+  comfortably above the measured 1.07–1.15x band (room for a slower/busier machine) and
+  strictly below the old asymmetry's lower bound (1.34x).
+- **Mutation-reintroduction proof (not committed):** temporarily commented out the new
+  unknown-branch `audit.record_event`/`commit()` call (reintroducing the exact pre-fix
+  asymmetry) and re-ran the test once: **failed** as expected — `per-trial ratios
+  [1.39, 1.41, 1.43], median 1.41 >= 1.3` — then reverted the mutation and re-ran: **passed**
+  clean. Confirms the new floor actually catches this regression, not just a hypothetical
+  one.
+
+**Docs corrected:** this ADR's own 15-C-fix7 section above ("identical SELECT+write shape")
+and `status/blocks/15-C.md`'s "20-run loop ... on all three tests together" claim (DA-15-C-
+fix7-2: `test_security.py`'s login-timing test is NOT under pytest's `security` marker, so
+the loop only ever exercised `forgot_password` + `register`) — see both files' own
+corrections. `docs/security/THREAT_MODEL.md`'s OWASP-A07 row gained a short note.
 
 ### 15-C-fix — the audit panel (T15.3.6 completed)
 

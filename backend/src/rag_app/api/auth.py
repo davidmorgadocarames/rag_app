@@ -388,13 +388,23 @@ def forgot_password(request: ForgotPasswordRequest, session: SessionDep) -> Mess
     account, or a fresh reset token actually issued) -- the SAME enumeration-safe discipline
     as register (F3/F11, GENERIC_FORGOT_PASSWORD_MESSAGE). Unlike register, there is no
     unique-index trick to make the DB write itself unconditional (a reset token needs a
-    REAL user_id to satisfy its foreign key) -- cost parity instead comes from ALWAYS
-    sending exactly one email via the same ``_send`` call either way: the real reset link to
-    the real owner, or a harmless "no account uses this address" notice to whoever
-    submitted an address with no live, verified account. The only remaining difference is
-    one small extra INSERT+commit on the real-account branch, well inside the timing test's
-    tolerance (see test_forgot_password_timing_does_not_distinguish_an_existing_account_
-    from_an_unknown_one)."""
+    REAL user_id to satisfy its foreign key) -- cost parity instead comes from BOTH branches
+    paying one INSERT + commit, not just a shared email call: the real-account branch
+    inserts the actual ``PasswordResetToken``; the unknown/unverified branch instead writes
+    an audit event (``audit.EVENT_PASSWORD_RESET``, ``result="unknown_account"``, no
+    ``user_id`` and deliberately no ``target`` either -- unlike ``login()``'s
+    ``EVENT_LOGIN_FAILURE``, this event carries nothing keyed by the submitted email, so it
+    needs no entry in ``erasure._AUDIT_EMAIL_KEYED_EVENT_TYPES``/``X3_NONOBVIOUS_COVERED``;
+    it is a plain count signal, not a per-address correlation). Both branches then send
+    exactly one email via the same ``_send`` call: the real reset link to the real owner, or
+    a harmless "no account uses this address" notice otherwise.
+
+    (15-FP, DA-15-C-fix7-1: before this fix, the real-account branch paid one extra
+    INSERT+commit the unknown branch did not, a real and consistent ~1.3-1.46x timing
+    asymmetry (confirmed over 20 runs, tolerated but not removed by the then-2.0x test
+    floor). This fix equalises the DB work itself instead of relying on a loose floor; see
+    test_forgot_password_timing_does_not_distinguish_an_existing_account_from_an_unknown_one
+    for the before/after measurement and the new, tighter floor.)"""
     user = session.scalar(
         select(User).where(User.email == request.email, User.deleted_at.is_(None))
     )
@@ -410,6 +420,8 @@ def forgot_password(request: ForgotPasswordRequest, session: SessionDep) -> Mess
         session.commit()
         send_password_reset_email(user.email, raw_token)
     else:
+        audit.record_event(session, audit.EVENT_PASSWORD_RESET, result="unknown_account")
+        session.commit()
         send_password_reset_unknown_account_email(request.email)
     return MessageResponse(detail=GENERIC_FORGOT_PASSWORD_MESSAGE)
 
