@@ -168,13 +168,17 @@ def test_revoke_invite_cannot_reopen_a_redeemed_or_already_revoked_invite(api_en
         assert revoke_invite(session, uuid.uuid4()) is False  # unknown id
 
 
-def test_concurrent_redeem_of_the_same_invite_lets_exactly_one_through(db_engine: Engine) -> None:
+def test_concurrent_redeem_of_the_same_invite_lets_exactly_one_through(api_env: Engine) -> None:
     """X10: ``redeem_invite`` is a SINGLE ``UPDATE ... WHERE redeemed_at IS NULL`` statement,
     so N threads racing to redeem the SAME token get exactly one success, whatever the
     scheduling -- same shape/precedent as
     ``test_mfa.py::test_concurrent_claims_of_the_same_recovery_code_let_exactly_one_through``.
-    Real connections (one ``Session`` per thread, each committing)."""
-    with Session(db_engine) as session:
+    Real connections (one ``Session`` per thread, each committing). Uses ``api_env`` (not a
+    bare ``db_engine``) -- ``create_admin``/``create_invite`` need a real ``DATA_MASTER_KEY``
+    to wrap the new admin's data key, which only exists ambiently in a developer's own
+    ``backend/.env``, never in CI (F51): a bare ``db_engine`` here passed locally and failed
+    in CI with ``Fernet key must be 32 url-safe base64-encoded bytes``."""
+    with Session(api_env) as session:
         admin_user = create_admin(session, f"a-{uuid.uuid4().hex[:8]}@example.test", _password())
         admin_id = admin_user.id
         _, raw_token, _ = create_invite(session, admin_id)
@@ -187,7 +191,7 @@ def test_concurrent_redeem_of_the_same_invite_lets_exactly_one_through(db_engine
 
     def claim() -> None:
         barrier.wait()
-        with Session(db_engine) as session:
+        with Session(api_env) as session:
             claimed = redeem_invite(session, raw_token)
             session.commit()
         with lock:
