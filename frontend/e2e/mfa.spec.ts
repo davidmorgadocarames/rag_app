@@ -6,7 +6,7 @@
 import { expect, test } from "@playwright/test";
 
 import { registerAndReachChat, uniqueEmail } from "./helpers.ts";
-import { totpCode } from "./totp.ts";
+import { nextTotpCode, totpCode } from "./totp.ts";
 
 test("starting MFA enrolment renders a QR code, and Enter submits the confirm/step-up codes", async ({
   page,
@@ -43,8 +43,10 @@ test("starting MFA enrolment renders a QR code, and Enter submits the confirm/st
   await confirmInput.press("Enter");
   await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();
 
+  // T15.2.12/DEBT-052: the backend's anti-replay refuses the SAME time-step twice, so the
+  // step-up code is the NEXT one, never `totpCode(secret)` again right after confirm.
   const stepUpInput = page.getByLabel(/Step up this session now/);
-  await stepUpInput.fill(totpCode(secret));
+  await stepUpInput.fill(nextTotpCode(secret));
   await stepUpInput.press("Enter");
   await expect(page.getByText("MFA verified.")).toBeVisible();
 });

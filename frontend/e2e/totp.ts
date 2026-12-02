@@ -53,3 +53,13 @@ export function totpCode(secretBase32: string, options: TotpOptions = {}): strin
   const code = (binary % 10 ** digits).toString().padStart(digits, "0");
   return code;
 }
+
+/** T15.2.12/DEBT-052: a code for the step AFTER `.totpCode()`'s current one -- the backend's
+ * anti-replay (``rag_app.api.admin.claim_totp_step``) now refuses the exact same time-step
+ * twice, so a spec that needs a SECOND, still-valid code for the SAME secret (confirm, then
+ * step up) must use this, never `totpCode(secret)` called twice in a row. */
+export function nextTotpCode(secretBase32: string, options: TotpOptions = {}): string {
+  const stepSeconds = options.stepSeconds ?? 30;
+  const nowMs = options.nowMs ?? Date.now();
+  return totpCode(secretBase32, { ...options, nowMs: nowMs + stepSeconds * 1000 });
+}

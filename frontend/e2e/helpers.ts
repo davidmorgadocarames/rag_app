@@ -5,7 +5,7 @@
 // UI-driving helpers across spec files is safe.
 import { expect, type Page } from "@playwright/test";
 
-import { totpCode } from "./totp.ts";
+import { nextTotpCode, totpCode } from "./totp.ts";
 
 export function uniqueEmail(prefix = "e2e"): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}@example.test`;
@@ -67,7 +67,13 @@ export async function loginAndReachChat(
  * from the real backend-issued secret, `e2e/totp.ts`). Shared by admin-dashboard.spec.ts
  * and security-headers.spec.ts's `/admin` walk (DEC-036). Returns the raw TOTP secret
  * (T13.7.5/DEBT-051) so a caller can later prove a step-up-only session with
- * `stepUpOnlyMfa` below, without ever re-enrolling. */
+ * `stepUpOnlyMfa` below, without ever re-enrolling.
+ *
+ * T15.2.12/DEBT-052: the backend's TOTP anti-replay now refuses the exact same time-step
+ * twice, so the step-up code below is `nextTotpCode`, never `totpCode(secret)` called a
+ * second time right after confirm -- found failing for real the first time this ran after
+ * the anti-replay landed (both calls happen well within one 30s step in headless
+ * automation). */
 export async function enrolAndStepUpMfa(page: Page): Promise<string> {
   await page.goto("/account/security");
   await page.getByRole("button", { name: "Start enrolment" }).click();
@@ -80,7 +86,7 @@ export async function enrolAndStepUpMfa(page: Page): Promise<string> {
   await page.getByRole("button", { name: "CONFIRM" }).click();
   await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();
 
-  await page.getByLabel(/Step up this session now/).fill(totpCode(secret));
+  await page.getByLabel(/Step up this session now/).fill(nextTotpCode(secret));
   await page.getByRole("button", { name: "Step up" }).click();
   await expect(page.getByText("MFA verified.")).toBeVisible();
   return secret;
