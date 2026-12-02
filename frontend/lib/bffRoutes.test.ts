@@ -31,6 +31,8 @@ test("the allow-listed backend routes pass", () => {
   // T12.4.6 (12b-C): forgot-password request + the reset page's token+password submit.
   assert.equal(isAllowedUpstreamPath("POST", "/auth/forgot-password"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/auth/reset"), true);
+  // T15.9.2/T15.9.5: the forced-change page's own submit.
+  assert.equal(isAllowedUpstreamPath("POST", "/auth/change-password"), true);
   // T13.2.9: the admin dashboard.
   assert.equal(isAllowedUpstreamPath("GET", "/admin/features"), true);
   assert.equal(isAllowedUpstreamPath("GET", "/admin/metrics"), true);
@@ -43,6 +45,11 @@ test("the allow-listed backend routes pass", () => {
   assert.equal(isAllowedUpstreamPath("POST", "/admin/erasure/abc-123/purge-now"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/admin/erasure/abc-123/retry"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/admin/users/erase"), true);
+  // T15.9.2/T15.9.4/T15.9.5 (DEC-072 = E1 + D1): admin-created accounts + invite links.
+  assert.equal(isAllowedUpstreamPath("POST", "/admin/users"), true);
+  assert.equal(isAllowedUpstreamPath("POST", "/admin/invites"), true);
+  assert.equal(isAllowedUpstreamPath("GET", "/admin/invites"), true);
+  assert.equal(isAllowedUpstreamPath("POST", "/admin/invites/abc-123/revoke"), true);
   // T13.3.5 (13-D, local only): the defence lab's routes.
   assert.equal(isAllowedUpstreamPath("POST", "/admin/lab/run"), true);
   // DEBT-073: the per-probe "Run probe" button (adminLabRunProbe).
@@ -148,6 +155,7 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   confirmPasswordReset: () => api.confirmPasswordReset("a-token", "a-new-password"),
   forgotPassword: () => api.forgotPassword("new@example.test"),
   deleteAccount: () => api.deleteAccount(),
+  changePassword: () => api.changePassword("a-new-password"),
   listSessions: () => api.listSessions(),
   logoutEverywhere: () => api.logoutEverywhere(),
   isAdmin: () => api.isAdmin(),
@@ -164,6 +172,10 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   adminErasurePurgeNow: () => api.adminErasurePurgeNow("req-1"),
   adminErasureRetry: () => api.adminErasureRetry("req-1"),
   adminEraseUser: () => api.adminEraseUser("new@example.test", "ERASE"),
+  adminCreateUser: () => api.adminCreateUser("new@example.test"),
+  adminCreateInvite: () => api.adminCreateInvite(72),
+  adminListInvites: () => api.adminListInvites(),
+  adminRevokeInvite: () => api.adminRevokeInvite("invite-1"),
   adminLabRun: () => api.adminLabRun(),
   adminLabRunProbe: () => api.adminLabRunProbe("sql-injection"),
   adminLabRuns: () => api.adminLabRuns(),
@@ -177,7 +189,13 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
 // api.ts exports that exist but never reach the BFF: a pure helper, the error class, and a
 // plain string constant (the last would already be filtered out below by its runtime type,
 // listed anyway for completeness).
-const NON_ROUTE_EXPORTS = new Set(["readCookie", "ApiError", "CSRF_COOKIE_NAME"]);
+const NON_ROUTE_EXPORTS = new Set([
+  "readCookie",
+  "ApiError",
+  "CSRF_COOKIE_NAME",
+  // T15.9.5: a pure classifier over an already-thrown ApiError -- never itself calls fetch.
+  "isForcedPasswordChangeError",
+]);
 
 test("DEBT-073 guard, part 1: every callable api.ts export is accounted for (fail-closed)", () => {
   const callable = Object.keys(api).filter(
@@ -213,6 +231,12 @@ test("DEBT-073 guard, part 2: every route lib/api.ts actually calls is on the BF
   assert.ok(seen.includes("POST /account/sessions/logout-everywhere"));
   assert.ok(seen.includes("GET /account/is-admin"));
   assert.ok(seen.includes("POST /admin/lab/run/sql-injection"));
+  // T15.9.5: the access-modes routes this block added.
+  assert.ok(seen.includes("POST /auth/change-password"));
+  assert.ok(seen.includes("POST /admin/users"));
+  assert.ok(seen.includes("POST /admin/invites"));
+  assert.ok(seen.includes("GET /admin/invites"));
+  assert.ok(seen.includes("POST /admin/invites/invite-1/revoke"));
 });
 
 test("DEBT-073 guard, negative control: an unlisted path is refused (proves the guard above is not vacuous)", () => {

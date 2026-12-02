@@ -2,7 +2,7 @@
 // extracted out of app/admin/page.tsx (15-F-fix3) so `node --test` can exercise the real
 // logic directly, and so the config-load step is a provable, separate step rather than
 // something only readable by eye inside a Server Component.
-import type { AdminFeaturesResponse } from "./api.ts";
+import { FORCED_PASSWORD_CHANGE_DETAIL, type AdminFeaturesResponse } from "./api.ts";
 import { classifyWakeSignal } from "./wakeUp.ts";
 
 export type AdminLoadResult =
@@ -10,7 +10,12 @@ export type AdminLoadResult =
   // T13.9.1 (DEBT-056): distinguishes "really not an admin" (a real 4xx: show today's
   // message) from a cold-start-shaped failure (never show it as "you do not have access" --
   // that would be a 4xx-shaped lie about a user who may well be an admin).
-  | { ok: false; waking: boolean };
+  // T15.9.5: `forcedChangeRequired` is its OWN third case, never folded into `waking` --
+  // app/admin/page.tsx redirects to /change-password on it instead of showing either the
+  // "no access" or the "waking" message (this is a real, authenticated account that is
+  // simply blocked everywhere else until it changes its password, rag_app.api.auth's
+  // FORCED_CHANGE_ALLOWED_ROUTES).
+  | { ok: false; waking: boolean; forcedChangeRequired: boolean };
 
 /**
  * 15-F-fix3 (DA re-check on c73f835): `loadConfig()` is called and awaited OUTSIDE the
@@ -41,10 +46,16 @@ export async function loadAdminFeatures<Config>(
     } catch {
       // keep detail null
     }
-    return { ok: false, waking: classifyWakeSignal(response.status, detail) !== "none" };
+    const forcedChangeRequired =
+      response.status === 403 && detail === FORCED_PASSWORD_CHANGE_DETAIL;
+    return {
+      ok: false,
+      waking: !forcedChangeRequired && classifyWakeSignal(response.status, detail) !== "none",
+      forcedChangeRequired,
+    };
   } catch {
     // The BFF's own fetch to the backend never got a response at all -- the same signature
     // as a cold start with no replica listening yet.
-    return { ok: false, waking: true };
+    return { ok: false, waking: true, forcedChangeRequired: false };
   }
 }

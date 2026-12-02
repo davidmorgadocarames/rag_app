@@ -14,6 +14,7 @@ import {
   ApiError,
   getConversation,
   isAdmin as checkIsAdmin,
+  isForcedPasswordChangeError,
   listConversations,
   renameConversation as apiRenameConversation,
   streamChat,
@@ -118,6 +119,11 @@ export default function ChatPage() {
       // passes the middleware's UX-only guard) -- the backend's own 401 is the real check.
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login");
+        return;
+      }
+      // T15.9.5: a forced-change session goes to /change-password instead.
+      if (isForcedPasswordChangeError(err)) {
+        router.replace("/change-password");
         return;
       }
       // other list errors are ignored; the thread still works

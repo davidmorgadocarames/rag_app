@@ -7,6 +7,7 @@
 // components/admin/AdminDashboard.tsx).
 
 import { headers } from "next/headers";
+import { redirect } from "next/navigation";
 
 import { bffConfig } from "@/lib/bffConfig";
 import { proxyToBackend } from "@/lib/bffProxy";
@@ -43,6 +44,14 @@ async function loadFeatures() {
 
 export default async function AdminPage() {
   const result = await loadFeatures();
+
+  // T15.9.5 (SSR guard): a forced-change session is authenticated but blocked everywhere
+  // except FORCED_CHANGE_ALLOWED_ROUTES on the backend -- redirect server-side rather than
+  // ever render the "you do not have access" message below for an account that is actually
+  // admin-eligible, just not unblocked yet.
+  if (!result.ok && result.forcedChangeRequired) {
+    redirect("/change-password");
+  }
 
   if (!result.ok && result.waking) {
     return (

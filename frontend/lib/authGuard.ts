@@ -13,7 +13,10 @@ export const SESSION_COOKIE_NAME = "__Host-secrag_session";
 // every other protected path -- the actual role + MFA step-up check is the backend's
 // (rag_app.authz), re-proven server-side by the page itself (SSR role check, see
 // app/admin/page.tsx).
-export const PROTECTED_PATHS = ["/chat", "/account", "/admin"] as const;
+// "/change-password" (T15.9.5): a forced-change session is still authenticated -- the same
+// cookie-presence UX guard applies. "/register" is deliberately NOT here: it is reached by
+// an unauthenticated visitor following an invite link.
+export const PROTECTED_PATHS = ["/chat", "/account", "/admin", "/change-password"] as const;
 
 export function isProtectedPath(pathname: string): boolean {
   return PROTECTED_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));

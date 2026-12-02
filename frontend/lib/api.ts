@@ -181,8 +181,19 @@ async function request<T>(
 
 // T12.4.4: a generic 202, no session/token any more -- the caller never learns whether the
 // address was new or already registered (only the real owner, by email, does).
-export function register(email: string, password: string): Promise<{ detail: string }> {
-  return request("/auth/register", { method: "POST", body: JSON.stringify({ email, password }) });
+// T15.9.4/T15.9.5 (DEC-072 = D1): `invite` is the one-time token from a `/register?invite=…`
+// link (omitted entirely when there is none -- the register page never sends an empty
+// string, see RegisterPanel.tsx); the backend treats a missing/invalid/expired/reused one
+// exactly like closed signup, the same generic response either way (no oracle).
+export function register(
+  email: string,
+  password: string,
+  invite?: string,
+): Promise<{ detail: string }> {
+  return request("/auth/register", {
+    method: "POST",
+    body: JSON.stringify(invite ? { email, password, invite } : { email, password }),
+  });
 }
 
 // T13.9.1 (reworded, DA-13-H-2): `idempotent: true` -- unlike a chat question, repeating a
@@ -241,6 +252,29 @@ export function forgotPassword(email: string): Promise<{ detail: string }> {
 
 export function deleteAccount(): Promise<{ detail: string }> {
   return request("/account", { method: "DELETE" });
+}
+
+// --- forced password change (T15.9.2/T15.9.5, DEC-072 = E1) -------------------------------
+
+// The EXACT 403 detail `rag_app.api.auth.get_current_user` raises for any authenticated
+// route outside `FORCED_CHANGE_ALLOWED_ROUTES` while `must_change_password` is set -- the
+// one signal every protected page (SSR or CSR) shares to decide "redirect to
+// /change-password instead of /login" (same `err.message ===` precedent as
+// account/security/page.tsx's own `REPLAYED_CODE_DETAIL`).
+export const FORCED_PASSWORD_CHANGE_DETAIL = "password change required";
+
+export function isForcedPasswordChangeError(err: unknown): boolean {
+  return (
+    err instanceof ApiError && err.status === 403 && err.message === FORCED_PASSWORD_CHANGE_DETAIL
+  );
+}
+
+// T15.9.2: the authenticated counterpart of `confirmPasswordReset` -- no token, the session
+// cookie + CSRF header are the proof. Ends every session including this one on success (same
+// "logout everywhere" semantics as the backend route), so the caller always ends up back at
+// /login afterwards.
+export function changePassword(password: string): Promise<{ detail: string }> {
+  return request("/auth/change-password", { method: "POST", body: JSON.stringify({ password }) });
 }
 
 // --- active sessions (T15.2.1/T15.2.2) -----------------------------------------------------
@@ -511,6 +545,58 @@ export function adminEraseUser(
     method: "POST",
     body: JSON.stringify({ email, confirmation }),
   });
+}
+
+// --- admin-created accounts + one-time invite links (T15.9.2/T15.9.4/T15.9.5, DEC-072 = E1 + D1) --
+
+export interface AdminCreateUserResponse {
+  detail: string;
+  // Populated ONLY when the e-mail could not be sent (no SMTP configured) -- the same
+  // "shown once, never stored" discipline as `register_link` below.
+  set_password_link: string | null;
+}
+
+export function adminCreateUser(email: string): Promise<AdminCreateUserResponse> {
+  return request("/admin/users", { method: "POST", body: JSON.stringify({ email }) });
+}
+
+export interface AdminCreateInviteResponse {
+  detail: string;
+  invite_id: string;
+  // Shown exactly ONCE here -- the backend never stores the raw token, so this value cannot
+  // be recovered later; the panel must never put it in localStorage/sessionStorage or log it.
+  register_link: string;
+  expires_at: string;
+}
+
+export function adminCreateInvite(ttlHours?: number): Promise<AdminCreateInviteResponse> {
+  return request("/admin/invites", {
+    method: "POST",
+    body: ttlHours ? JSON.stringify({ ttl_hours: ttlHours }) : JSON.stringify({}),
+  });
+}
+
+export type AdminInviteStatus = "pending" | "redeemed" | "revoked" | "expired";
+
+export interface AdminInviteOut {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  redeemed_at: string | null;
+  revoked_at: string | null;
+  status: AdminInviteStatus;
+}
+
+export interface AdminInvitesResponse {
+  invites: AdminInviteOut[];
+}
+
+export function adminListInvites(): Promise<AdminInvitesResponse> {
+  return request("/admin/invites");
+}
+
+export function adminRevokeInvite(inviteId: string): Promise<{ detail: string }> {
+  return request(`/admin/invites/${inviteId}/revoke`, { method: "POST" });
 }
 
 // --- defence lab (T13.3.5, local only -- DEC-028) -------------------------

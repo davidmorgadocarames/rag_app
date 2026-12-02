@@ -21,7 +21,15 @@ import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useState } from "react";
 
 import QrCode from "@/components/QrCode";
-import { ApiError, adminPing, me, mfaConfirm, mfaEnroll, mfaStepUp } from "@/lib/api";
+import {
+  ApiError,
+  adminPing,
+  isForcedPasswordChangeError,
+  me,
+  mfaConfirm,
+  mfaEnroll,
+  mfaStepUp,
+} from "@/lib/api";
 
 type Stage = "loading" | "firstEnroll" | "returning" | "enrolling" | "confirmed";
 
@@ -58,6 +66,12 @@ export default function AccountSecurityPage() {
   const [error, setError] = useState<string | null>(null);
 
   function handleError(err: unknown) {
+    // T15.9.5: a forced-change session goes to /change-password, never /login (it IS
+    // authenticated -- it is just blocked everywhere else until it changes its password).
+    if (isForcedPasswordChangeError(err)) {
+      router.replace("/change-password");
+      return;
+    }
     if (err instanceof ApiError && err.status === 401) {
       router.replace("/login");
       return;

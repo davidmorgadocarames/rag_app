@@ -26,23 +26,25 @@ export async function registerAndReachChat(
   email: string,
   password: string,
 ): Promise<void> {
-  // T12.4.4: register no longer opens a session -- LoginPanel shows a "check your email"
-  // message and switches back to the login form; every caller of this shared helper just
-  // wants a LOGGED-IN ordinary user (ENV=dev: REQUIRE_EMAIL_VERIFICATION defaults to false,
-  // so an unverified account can still log in -- the dedicated Mailpit verification flow is
+  // T15.9.1/T15.9.5 (DEC-072, closed signup): LoginPanel's old "Need access? Register"
+  // inline form is gone -- the real UI path now needs an admin-generated invite link (its
+  // own coverage: access-modes.spec.ts). Every caller of this shared helper just wants a
+  // LOGGED-IN ordinary user, so this registers the one fresh account directly against the
+  // BFF (still a real POST /auth/register, still counted by e2eSignupBudget.test.ts's
+  // ALLOWED_FILES/CALL_RE, same accounting as before this change) and reaches chat through
+  // the real UI exactly as before (ENV=dev: REQUIRE_EMAIL_VERIFICATION defaults to false, so
+  // an unverified account can still log in -- the dedicated Mailpit verification flow is
   // exercised by auth.spec.ts's own test, not every caller here).
+  const response = await page.request.post("/api/auth/register", {
+    data: { email, password },
+  });
+  if (!response.ok()) {
+    throw new Error(
+      `registerAndReachChat: POST /auth/register failed (${response.status()})`,
+    );
+  }
   await page.goto("/login");
   await openVaultDoor(page);
-  await page.getByText("Need access? Register").click();
-  await page.getByPlaceholder("email").fill(email);
-  await page.getByPlaceholder(/password/).fill(password);
-  await page.getByRole("button", { name: "REGISTER" }).click();
-  // Wait for LoginPanel's post-register message BEFORE refilling: it switches mode and
-  // clears the password field as part of the SAME state update -- filling first and
-  // waiting second would race that clear and silently submit an empty password (the
-  // browser's own `required` validation then blocks the submit with no network request
-  // at all, found running this helper for real).
-  await expect(page.getByText(/you'll receive an email/i)).toBeVisible();
   await page.getByPlaceholder("email").fill(email);
   await page.getByPlaceholder(/password/).fill(password);
   await page.getByRole("button", { name: "ENTER" }).click();

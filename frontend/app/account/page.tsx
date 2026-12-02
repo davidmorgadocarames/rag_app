@@ -4,7 +4,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
-import { ApiError, deleteAccount, logout, me, resendVerification, type UserInfo } from "@/lib/api";
+import {
+  ApiError,
+  deleteAccount,
+  isForcedPasswordChangeError,
+  logout,
+  me,
+  resendVerification,
+  type UserInfo,
+} from "@/lib/api";
 
 export default function AccountPage() {
   const router = useRouter();
@@ -32,8 +40,9 @@ export default function AccountPage() {
     // passes the middleware's UX-only guard) -- the backend's own 401 is the real check.
     me()
       .then(setUser)
-      .catch(() => {
-        router.replace("/login");
+      .catch((err) => {
+        // T15.9.5: a forced-change session goes to /change-password, never /login.
+        router.replace(isForcedPasswordChangeError(err) ? "/change-password" : "/login");
       });
   }, [router]);
 

@@ -46,6 +46,7 @@ import { useWakeState } from "@/lib/useWakeState";
 import { WakeUpError } from "@/lib/wakeUp";
 
 import WakeBanner from "../WakeBanner";
+import AccountsPanel from "./AccountsPanel";
 import AuditPanel from "./AuditPanel";
 import DefenceLabPanel from "./DefenceLabPanel";
 import ErasurePanel from "./ErasurePanel";
@@ -63,7 +64,7 @@ interface AdminDashboardProps {
   initial: AdminFeaturesResponse;
 }
 
-type Section = "triage" | "pipeline" | "quality" | "erasure" | "audit" | "lab";
+type Section = "triage" | "pipeline" | "quality" | "erasure" | "audit" | "accounts" | "lab";
 
 const SECTION_DEFS: { key: Section; label: string }[] = [
   { key: "triage", label: "Triage" },
@@ -73,6 +74,9 @@ const SECTION_DEFS: { key: Section; label: string }[] = [
   // T15.3.6 (15-C-fix): not in the approved mockup (no "Audit" section exists in it) --
   // appended after the mockup's own five sections, never inserted between them.
   { key: "audit", label: "Audit" },
+  // T15.9.5 (DEC-072 = E1 + D1): same "no mockup, append after the existing sections"
+  // precedent as Audit above -- admin-created accounts + one-time invite links.
+  { key: "accounts", label: "Accounts" },
   { key: "lab", label: "Defence lab" },
 ];
 
@@ -450,6 +454,9 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
     // T15.3.6 (15-C-fix): lazily fetched, so "n/a" until the section has been opened at
     // least once -- never a fabricated 0 before the real count is actually known.
     audit: auditNavTag(auditEvents?.events ?? null),
+    // T15.9.5: never fetched on the hot poll/SSE path (same lazy-load precedent as "audit"
+    // above) -- the panel loads its own invite list the first time it is opened.
+    accounts: "manage",
     lab: "local",
   };
 
@@ -610,6 +617,7 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
           {section === "audit" && (
             <AuditPanel events={auditEvents} loading={auditLoading} onRefresh={refreshAudit} />
           )}
+          {section === "accounts" && <AccountsPanel />}
           {section === "lab" && <DefenceLabPanel features={features} />}
         </div>
       </div>

@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import {
   type AccountSession,
   ApiError,
+  isForcedPasswordChangeError,
   listSessions,
   logoutEverywhere,
 } from "@/lib/api";
@@ -27,6 +28,11 @@ export default function AccountSessionsPage() {
   const [loggedOutEverywhere, setLoggedOutEverywhere] = useState(false);
 
   function handleError(err: unknown) {
+    // T15.9.5: a forced-change session goes to /change-password, never /login.
+    if (isForcedPasswordChangeError(err)) {
+      router.replace("/change-password");
+      return;
+    }
     if (err instanceof ApiError && err.status === 401) {
       router.replace("/login");
       return;

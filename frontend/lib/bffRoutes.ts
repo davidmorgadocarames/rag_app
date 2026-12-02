@@ -21,6 +21,9 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   // T12.4.6 (12b-C): forgot-password request + the reset page's token+password submit.
   { method: "POST", pattern: /^\/auth\/forgot-password$/ },
   { method: "POST", pattern: /^\/auth\/reset$/ },
+  // T15.9.2/T15.9.5: the authenticated counterpart of /auth/reset -- a forced-change session
+  // uses this to unblock itself.
+  { method: "POST", pattern: /^\/auth\/change-password$/ },
   { method: "DELETE", pattern: /^\/account$/ },
   { method: "POST", pattern: /^\/chat\/stream$/ },
   { method: "GET", pattern: /^\/conversations$/ },
@@ -60,6 +63,14 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "POST", pattern: /^\/admin\/erasure\/[^/]+\/purge-now$/ },
   { method: "POST", pattern: /^\/admin\/erasure\/[^/]+\/retry$/ },
   { method: "POST", pattern: /^\/admin\/users\/erase$/ },
+  // T15.9.2/T15.9.4/T15.9.5 (DEC-072 = E1 + D1): admin-created accounts + one-time invite
+  // links -- each still its own explicit entry here, same discipline as every other admin
+  // route (the backend gates every one of these with admin:users + step-up + CSRF; this
+  // allow-list only decides what reaches it at all).
+  { method: "POST", pattern: /^\/admin\/users$/ },
+  { method: "POST", pattern: /^\/admin\/invites$/ },
+  { method: "GET", pattern: /^\/admin\/invites$/ },
+  { method: "POST", pattern: /^\/admin\/invites\/[^/]+\/revoke$/ },
   // T13.3.5 (13-D, local only -- DEC-028): the defence lab's routes exist on the backend
   // only when LAB_ENABLED is on; this allow-list entry just decides what COULD reach the
   // backend -- the backend itself is a 404 when the lab is off, same as everything else.

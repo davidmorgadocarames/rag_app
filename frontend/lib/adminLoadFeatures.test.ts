@@ -36,7 +36,7 @@ test("the backend never answering at all (a real cold start) is reported as waki
       throw new Error("fetch failed: connect ECONNREFUSED");
     },
   );
-  assert.deepEqual(result, { ok: false, waking: true });
+  assert.deepEqual(result, { ok: false, waking: true, forcedChangeRequired: false });
 });
 
 test("a real 2xx response from the backend is reported ok with its data", async () => {
@@ -47,13 +47,13 @@ test("a real 2xx response from the backend is reported ok with its data", async 
   assert.deepEqual(result, { ok: true, data: { chat_enabled: true } });
 });
 
-test("a real 403 (not an admin) is reported NOT waking", async () => {
+test("a real 403 (not an admin) is reported NOT waking and NOT forced-change", async () => {
   const result = await loadAdminFeatures(
     () => "config",
     async () =>
       new Response(JSON.stringify({ detail: "not an admin" }), { status: 403 }),
   );
-  assert.deepEqual(result, { ok: false, waking: false });
+  assert.deepEqual(result, { ok: false, waking: false, forcedChangeRequired: false });
 });
 
 test("a 502 'upstream unreachable' pass-through from the BFF is reported waking", async () => {
@@ -62,7 +62,20 @@ test("a 502 'upstream unreachable' pass-through from the BFF is reported waking"
     async () =>
       new Response(JSON.stringify({ detail: "upstream unreachable" }), { status: 502 }),
   );
-  assert.deepEqual(result, { ok: false, waking: true });
+  assert.deepEqual(result, { ok: false, waking: true, forcedChangeRequired: false });
+});
+
+// T15.9.5: the SAME 403 `rag_app.api.auth.get_current_user` raises for a forced-change
+// session on EVERY route outside its own short allow-list -- a DIFFERENT case from "not an
+// admin" above (same status, different detail): never waking, and its own distinct flag so
+// app/admin/page.tsx can redirect to /change-password instead of showing "no access".
+test("a 403 'password change required' is reported forcedChangeRequired, not waking, not a generic no-access", async () => {
+  const result = await loadAdminFeatures(
+    () => "config",
+    async () =>
+      new Response(JSON.stringify({ detail: "password change required" }), { status: 403 }),
+  );
+  assert.deepEqual(result, { ok: false, waking: false, forcedChangeRequired: true });
 });
 
 test("callBackend receives exactly the value loadConfig returned", async () => {
