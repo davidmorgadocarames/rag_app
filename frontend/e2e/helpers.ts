@@ -25,18 +25,25 @@ export async function registerAndReachChat(
   page: Page,
   email: string,
   password: string,
+  invite?: string,
 ): Promise<void> {
   // T15.9.1/T15.9.5 (DEC-072, closed signup): LoginPanel's old "Need access? Register"
-  // inline form is gone -- the real UI path now needs an admin-generated invite link (its
-  // own coverage: access-modes.spec.ts). Every caller of this shared helper just wants a
-  // LOGGED-IN ordinary user, so this registers the one fresh account directly against the
-  // BFF (still a real POST /auth/register, still counted by e2eSignupBudget.test.ts's
-  // ALLOWED_FILES/CALL_RE, same accounting as before this change) and reaches chat through
-  // the real UI exactly as before (ENV=dev: REQUIRE_EMAIL_VERIFICATION defaults to false, so
-  // an unverified account can still log in -- the dedicated Mailpit verification flow is
-  // exercised by auth.spec.ts's own test, not every caller here).
+  // inline form is gone -- the real UI path now needs an admin-generated invite link.
+  // Every caller of this shared helper just wants a LOGGED-IN ordinary user, so this
+  // registers the one fresh account directly against the BFF (still a real
+  // POST /auth/register, still counted by e2eSignupBudget.test.ts's ALLOWED_FILES/CALL_RE,
+  // same accounting as before this change) and reaches chat through the real UI exactly as
+  // before (ENV=dev: REQUIRE_EMAIL_VERIFICATION defaults to false, so an unverified account
+  // can still log in -- the dedicated Mailpit verification flow is exercised by
+  // auth.spec.ts's own test, not every caller here). `invite` (T15.9.5,
+  // access-modes.spec.ts's own caller) is passed through unchanged -- this e2e stack runs
+  // with AUTH_ALLOW_OPEN_SIGNUP=true (e2e_start_backend), so the backend accepts the
+  // registration regardless of the token's real validity; this still proves the FRONTEND's
+  // own invite-passing wiring, never the backend's mode/invite enforcement (that is proven
+  // by backend/tests/security/test_invites.py and test_auth_modes.py instead, already in
+  // the gate's security-suite).
   const response = await page.request.post("/api/auth/register", {
-    data: { email, password },
+    data: invite ? { email, password, invite } : { email, password },
   });
   if (!response.ok()) {
     throw new Error(

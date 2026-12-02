@@ -24,16 +24,24 @@ const CALL_RE = /registerAndReachChat\s*\(/;
 // Reviewed, already-counted against the 5/hour/IP budget (DA-14-D2.md's own tally):
 // admin.spec.ts (needs a FRESH account to promote to admin -- cannot reuse a seeded one),
 // mfa.spec.ts (needs a fresh account to enrol MFA on), security-headers.spec.ts (walks a
-// registration page for CSP violations). auth.spec.ts itself registers INLINE (its own
-// form fill + click, never through this shared helper -- see its own two tests) and so is
-// correctly absent from this list, not an oversight. plan-panel.spec.ts USED to call
-// registerAndReachChat too (14-D2) -- migrated OFF it by 14-D2-fix specifically because
+// registration page for CSP violations). auth.spec.ts itself registers via a direct
+// `page.request.post` call (T15.9.5, its own two tests, never through this shared helper)
+// and so is correctly absent from this list, not an oversight. plan-panel.spec.ts USED to
+// call registerAndReachChat too (14-D2) -- migrated OFF it by 14-D2-fix specifically because
 // adding it as a 6th call tripped the budget; it must never be added back to this list
 // without first re-checking the budget has headroom.
+//
+// T15.9.5: access-modes.spec.ts's own invite->register->login test calls this helper
+// ONCE (its one real registration) -- re-checked against step_e2e's ONE shared backend
+// process budget before adding: auth.spec.ts(2, direct calls, not via this helper) +
+// admin.spec.ts(1) + mfa.spec.ts(1) + access-modes.spec.ts(1) = 5 real
+// POST /auth/register calls, exactly AT the 5/hour/IP ceiling (not over it) -- any FUTURE
+// file added here (or to auth.spec.ts's own direct calls) needs a fresh re-check first.
 const ALLOWED_FILES: ReadonlySet<string> = new Set([
   "admin.spec.ts",
   "mfa.spec.ts",
   "security-headers.spec.ts",
+  "access-modes.spec.ts",
 ]);
 
 function specFiles(): string[] {
