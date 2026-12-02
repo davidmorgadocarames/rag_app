@@ -782,23 +782,31 @@ code still works; recovery codes proven unaffected; `test_startup_db.py`'s round
 for 0011 (empty-DB round trip, downgrade refuses while a step is recorded, downgrade
 succeeds when none is). Catalogued as REC-17 (`docs/security/THREAT_MODEL.md`).
 
-**Found and fixed in three places, same root cause.** Two pre-existing BACKEND test helpers
-(`test_mfa.py`, `test_client_tampering.py`) called `pyotp.TOTP(secret).now()` twice in a row
-for the same secret (confirm, then immediately step-up) — convenient test shorthand that is
-now itself the exact replay DEBT-052 closes — fixed to use a genuinely later time-step
-(never the literal same code). **Confirmed for real by `gate.sh --full`:** the equivalent
-FRONTEND e2e pattern (`frontend/e2e/helpers.ts`'s `enrolAndStepUpMfa`, shared by
-`admin-dashboard.spec.ts` and `security-headers.spec.ts`, and `frontend/e2e/mfa.spec.ts`'s
+**Found and fixed, two rounds, same root cause -- confirmed for real by `gate.sh --full`,
+not just reasoned about.** Two pre-existing BACKEND test helpers (`test_mfa.py`,
+`test_client_tampering.py`) called `pyotp.TOTP(secret).now()` twice in a row for the same
+secret (confirm, then immediately step-up) — convenient test shorthand that is now itself
+the exact replay DEBT-052 closes — fixed to use a genuinely different time-step (never the
+literal same code; these two are isolated per test, so a future-step offset carries no risk
+for them, see below).
+
+The equivalent FRONTEND e2e pattern (`frontend/e2e/helpers.ts`'s `enrolAndStepUpMfa`, shared
+by `admin-dashboard.spec.ts` and `security-headers.spec.ts`, and `frontend/e2e/mfa.spec.ts`'s
 own inline copy) called `totpCode(secret)` twice in a row too — both calls land inside the
-SAME 30s step under headless automation (no real human typing delay), so
-`security-headers.spec.ts`'s admin-dashboard walk failed at the step-up call the first time
-this ran after the anti-replay landed. Fixed the same way: `frontend/e2e/totp.ts` gained
-`nextTotpCode`, used for every SECOND code a spec needs for one secret. Residual, lower-risk
-case left as-is (not hit by this run, not rewritten pre-emptively): `stepUpOnlyMfa`
-(`admin-dashboard.spec.ts`) reuses an earlier `enrolAndStepUpMfa` call's secret in a LATER,
-separate `test()` block — real page loads/navigations/assertions between the two make a
-same-instant collision unlikely, but it is not mathematically excluded; watch for it if that
-spec ever flakes on a step-up 403.
+SAME 30s step under headless automation (no real human typing delay). **Round 1** advanced
+the SECOND (step-up) call to the NEXT step (`nextTotpCode`) — this fixed the immediate pair,
+but broke a THIRD, independent test: `admin-dashboard.spec.ts`'s `stepUpOnlyMfa` re-uses
+`enrolAndStepUpMfa`'s secret in a LATER, separate `test()` block, computes the genuinely
+CURRENT code at that later point, and the backend correctly refused it — because
+`nextTotpCode` had already claimed a step real wall-clock time had not reached yet, so the
+later, genuinely-current code was still numerically behind the already-claimed one. **Round
+2** (the actual fix kept) renamed the helper to `previousTotpCode` and moved the offset onto
+the EARLIER call (confirm) instead: confirm claims step N-1, step-up claims the genuinely
+current step N — both always at or behind real time, so ANY later, independent caller's
+own "current" code is always >= the last claim, never blocked by an artificial future
+overhang. This is why the backend fix (isolated per test, no third caller ever reuses the
+secret) did not need the same correction, while the frontend one — which deliberately reuses
+a secret across tests, by design, T13.7.5/DEBT-051 — did.
 
 ### DATA_MASTER_KEY re-wrap tool (DEBT-041)
 
