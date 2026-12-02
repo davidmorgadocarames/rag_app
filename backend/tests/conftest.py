@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
+import warnings
 from collections.abc import Iterator
 from typing import Any
 
@@ -123,6 +124,22 @@ def _app_login_sql(password: str) -> str:
     return f"ALTER ROLE secrag_app LOGIN PASSWORD '{password}'"
 
 
+_APP_PASSWORD_FALLBACK_WARNING = (
+    "SECRAG_APP_PASSWORD is not set: db tests fall back to the OWNER connection -- the"
+    " least-privilege secrag_app cutover (T15.3.7) is NOT being exercised this session."
+    " Set SECRAG_APP_PASSWORD (as gate.sh/CI do) to exercise it."
+)
+
+
+def _warn_app_password_fallback_if_needed(app_password: str | None) -> None:
+    """DA-15-C2-2. Called unconditionally from ``db_url`` with whatever
+    ``APP_PASSWORD_ENV`` resolved to; a no-op when a password is present. Never includes the
+    password or any connection URL in the message -- only names the fact that the fallback
+    happened, so this is safe to surface in a pytest warning/terminal summary line."""
+    if not app_password:
+        warnings.warn(_APP_PASSWORD_FALLBACK_WARNING, stacklevel=2)
+
+
 @pytest.fixture(scope="session")
 def db_url(admin_url: URL) -> Iterator[URL]:
     """A fresh, migrated database created by the harness for this session, as the OWNER
@@ -146,6 +163,7 @@ def db_url(admin_url: URL) -> Iterator[URL]:
     url = create_database(admin_url)
     previous = os.environ.get("DATABASE_URL")
     app_password = os.environ.get(APP_PASSWORD_ENV)
+    _warn_app_password_fallback_if_needed(app_password)
     try:
         engine = create_engine(url, future=True)
         try:
@@ -201,9 +219,8 @@ def _db_tests_use_the_harness_database(request: pytest.FixtureRequest) -> Iterat
 _LIVE_DB_GUARD_ALLOWED_DBAPI_MODULES = frozenset({"sqlite3"})
 
 
-@pytest.fixture(autouse=True)
-def _non_db_tests_never_reach_a_live_database(
-    request: pytest.FixtureRequest,
+def _non_db_tests_never_reach_a_live_database_body(
+    db_marker: object | None, live_db_optional_marker: object | None
 ) -> Iterator[None]:
     """DA-B-3, widened beyond ``@pytest.mark.db`` (DEBT-076/F52, 15-C2). The fixture above
     routes a ``db``-marked test to the harness database; a test WITHOUT that marker must
@@ -230,11 +247,17 @@ def _non_db_tests_never_reach_a_live_database(
     ``test_features.py``'s health-probe sweep is exactly this -- its own docstring says "no
     live stack assumed", meaning EITHER outcome is a legitimate pass, not a DA-B-3 violation
     at all).
+
+    Factored out of the autouse fixture below (DA-15-C2-1) so a direct unit test -- no
+    pytest internals, no live database -- can drive this EXACT code (not a reimplementation)
+    with the two markers it actually depends on, and a fake, non-sqlite DBAPI connection
+    object, and assert it fails exactly as pytest would see it; see
+    ``test_db_isolation.py``'s "guard self-test" section.
     """
-    if request.node.get_closest_marker("db") is not None:
+    if db_marker is not None:
         yield
         return
-    if request.node.get_closest_marker("live_db_optional") is not None:
+    if live_db_optional_marker is not None:
         yield
         return
     violations: list[str] = []
@@ -255,6 +278,18 @@ def _non_db_tests_never_reach_a_live_database(
             f" connection: {violations[0]}. Mark it `db` (routed to the harness database) or"
             " fix the code path that reached ambient DATABASE_URL settings instead."
         )
+
+
+@pytest.fixture(autouse=True)
+def _non_db_tests_never_reach_a_live_database(
+    request: pytest.FixtureRequest,
+) -> Iterator[None]:
+    """Thin pytest wrapper around ``_non_db_tests_never_reach_a_live_database_body`` --
+    see that function's docstring for the actual guard logic and rationale."""
+    yield from _non_db_tests_never_reach_a_live_database_body(
+        request.node.get_closest_marker("db"),
+        request.node.get_closest_marker("live_db_optional"),
+    )
 
 
 @pytest.fixture()
