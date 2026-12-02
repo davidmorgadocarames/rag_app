@@ -1260,8 +1260,16 @@ def mfa_confirm(
     # path as step-up/re-enrolment -- a code already used elsewhere for this secret cannot
     # also confirm the enrolment.
     step = mfa_service.verify_totp_code_with_step(secret, request.code)
-    if step is None or not claim_totp_step(session, user.id, step):
+    if step is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid code")
+    if not claim_totp_step(session, user.id, step):
+        # T15.2.12-fix/DA-15-B2-2: `step` matching means this code IS correct for this
+        # secret -- it was only refused because it (or a later one) was already claimed.
+        # Safe to say so distinctly on this route only because this branch is reachable
+        # only for an ALREADY-AUTHENTICATED session with a code that matched a real TOTP
+        # window; an attacker who does not know the secret essentially never lands here
+        # (step is None instead), so this adds no guessing signal over "invalid code".
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "code already used")
     record.enabled = True
     record.confirmed_at = dt.datetime.now(dt.UTC)
     session.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user.id))
@@ -1320,7 +1328,15 @@ def mfa_step_up(
         )
         session.commit()  # persist the (non-)claim attempt either way
         metrics.MFA_STEP_UP_TOTAL.labels(result="failure").inc()
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid code")
+        # T15.2.12-fix/DA-15-B2-2: `step is not None` here means the code WAS correct for
+        # this secret (verify_totp_code_with_step matched a real window) but claim_totp_step
+        # already refused it, and the recovery-code fallback above also failed (a TOTP-shaped
+        # code never equals a recovery-code hash). Distinguishing this from a genuinely wrong
+        # code adds no guessing signal for an attacker who does not know the secret -- only a
+        # correct code reaches this branch at all -- and this route already requires an
+        # authenticated session.
+        detail = "code already used" if step is not None else "invalid code"
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail)
 
     new_raw = session_service.rotate(session, cookie_raw)
     if new_raw is None:

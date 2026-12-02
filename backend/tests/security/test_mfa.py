@@ -788,6 +788,96 @@ def test_a_fresh_code_at_the_next_time_step_after_a_claim_still_works(api_env: E
     assert step_up.status_code == 200
 
 
+def test_a_code_from_step_n_minus_1_is_refused_after_step_n_was_claimed(
+    api_env: Engine,
+) -> None:
+    """DA-15-B2 low-severity note: the tests above only cover the EXACT same step presented
+    twice. This names the distinct (but already covered by construction, per
+    ``test_claim_totp_step_is_a_single_atomic_statement``'s pinned WHERE clause) case of an
+    OLDER step's own code, still within pyotp's own ``valid_window=1``, presented AFTER a
+    NEWER step was already claimed -- refused because ``N-1 < N`` is false once ``N`` is
+    already stored, not because it is literally the same code as any prior request."""
+    client = _client()
+    register = _register_and_login(client)
+    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    secret = enroll.json()["secret"]
+    step_n_minus_1_code = pyotp.TOTP(secret).now()  # claims step N-1
+    confirm = client.post(
+        "/account/mfa/confirm", json={"code": step_n_minus_1_code}, headers=_csrf_header(register)
+    )
+    assert confirm.status_code == 200
+
+    step_n_code = _next_code(secret)  # claims step N
+    step_up = client.post(
+        "/account/mfa/step-up", json={"code": step_n_code}, headers=_csrf_header(register)
+    )
+    assert step_up.status_code == 200
+
+    # Step N-1's own code presented again now that step N is already claimed.
+    stale = client.post(
+        "/account/mfa/step-up",
+        json={"code": step_n_minus_1_code},
+        headers=_csrf_header(step_up),
+    )
+    assert stale.status_code == 403
+
+
+def test_confirm_with_an_already_claimed_step_says_so_distinctly_from_a_wrong_code(
+    api_env: Engine,
+) -> None:
+    """DA-15-B2-2 fix: ``/account/mfa/confirm`` can tell "this code WAS correct but already
+    claimed" apart from "this code never matched anything" for an already-authenticated
+    session, without creating a guessing oracle (only a correct code ever reaches the first
+    branch) -- the frontend hint (DA-15-B2-2) relies on this exact distinct detail string."""
+    client = _client()
+    register = _register_and_login(client)
+    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    secret = enroll.json()["secret"]
+    code = pyotp.TOTP(secret).now()
+    client.post("/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register))
+
+    replayed = client.post(
+        "/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register)
+    )
+    assert replayed.status_code == 400
+    assert replayed.json()["detail"] == "code already used"
+
+    wrong = client.post(
+        "/account/mfa/confirm", json={"code": "000000"}, headers=_csrf_header(register)
+    )
+    assert wrong.status_code == 400
+    assert wrong.json()["detail"] == "invalid code"
+
+
+def test_step_up_with_an_already_claimed_step_says_so_distinctly_from_a_wrong_code(
+    api_env: Engine,
+) -> None:
+    """Same distinction as the confirm test above, on ``/account/mfa/step-up``."""
+    client = _client()
+    register = _register_and_login(client)
+    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    secret = enroll.json()["secret"]
+    client.post(
+        "/account/mfa/confirm",
+        json={"code": pyotp.TOTP(secret).now()},
+        headers=_csrf_header(register),
+    )
+
+    code = _next_code(secret)
+    first = client.post("/account/mfa/step-up", json={"code": code}, headers=_csrf_header(register))
+    assert first.status_code == 200
+
+    replayed = client.post("/account/mfa/step-up", json={"code": code}, headers=_csrf_header(first))
+    assert replayed.status_code == 403
+    assert replayed.json()["detail"] == "code already used"
+
+    wrong = client.post(
+        "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(first)
+    )
+    assert wrong.status_code == 403
+    assert wrong.json()["detail"] == "invalid code"
+
+
 def test_claim_totp_step_lets_exactly_one_concurrent_attempt_through(db_engine: Engine) -> None:
     """DEBT-052, same shape as REC-04's recovery-code race (X10): ``claim_totp_step`` is a
     SINGLE ``UPDATE ... WHERE last_totp_step IS NULL OR last_totp_step < :step`` statement,

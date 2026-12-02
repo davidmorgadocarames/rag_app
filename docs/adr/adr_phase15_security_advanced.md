@@ -782,6 +782,14 @@ code still works; recovery codes proven unaffected; `test_startup_db.py`'s round
 for 0011 (empty-DB round trip, downgrade refuses while a step is recorded, downgrade
 succeeds when none is). Catalogued as REC-17 (`docs/security/THREAT_MODEL.md`).
 
+**UX follow-up (15-B2-fix, DA-15-B2-2).** A real user can plausibly re-type the SAME
+still-displayed code into the NEXT form down on `/account/security` (confirm -> step-up,
+step-up -> re-enrol) within the same 30s window; `/account/mfa/confirm`/`/account/mfa/step-up`
+now return a distinct `"code already used"` detail (safe — only a code that genuinely
+matched a TOTP window ever reaches that branch, and both routes already require an
+authenticated session) so the page can show a "wait for the next code" hint and clear the
+field, instead of a bare "invalid code" — the refusal itself is unchanged.
+
 **Found and fixed, two rounds, same root cause -- confirmed for real by `gate.sh --full`,
 not just reasoned about.** Two pre-existing BACKEND test helpers (`test_mfa.py`,
 `test_client_tampering.py`) called `pyotp.TOTP(secret).now()` twice in a row for the same
