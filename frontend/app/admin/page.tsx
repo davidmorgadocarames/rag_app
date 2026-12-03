@@ -21,7 +21,7 @@ export const dynamic = "force-dynamic"; // never statically generated (D12.2) --
 // real cold start vs. a real 4xx) lives in lib/adminLoadFeatures.ts, where `node --test` can
 // exercise it directly against an injected config loader/backend call. This wrapper only
 // supplies the two Next.js-dependent pieces (`headers()`, `bffConfig()`/`proxyToBackend()`)
-// -- same thin-wrapper-around-a-pure-module pattern as middleware.ts.
+// -- same thin-wrapper-around-a-pure-module pattern as proxy.ts.
 async function loadFeatures() {
   // next/headers' ReadonlyHeaders only differs from DOM Headers in being read-only --
   // proxyToBackend only ever calls .get() on it, so this cast is structurally safe.

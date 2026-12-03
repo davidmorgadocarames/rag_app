@@ -1,7 +1,7 @@
 // Admin dashboard live updates (T13.4.1 SSE / T13.4.2 polling, TF14). Pure, DOM/EventSource-
 // free logic only (C5 pattern): the actual `EventSource` wiring lives directly in the
 // "use client" dashboard component (untested directly here, same reasoning as
-// middleware.ts -- covered instead by the Playwright admin e2e spec), because jsdom is not
+// proxy.ts -- covered instead by the Playwright admin e2e spec), because jsdom is not
 // part of this project's toolchain and the native browser `EventSource` has no meaningful
 // Node equivalent to drive from `node --test`.
 //

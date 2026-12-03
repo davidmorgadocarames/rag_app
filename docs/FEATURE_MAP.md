@@ -400,7 +400,7 @@
 - Prerequisites: none
 - User steps: load any page
 - Observable result: CSP/nosniff/referrer-policy/no-store headers present, zero CSP violations
-- Key source files: `backend/src/rag_app/api/app.py`, `frontend/middleware.ts`
+- Key source files: `backend/src/rag_app/api/app.py`, `frontend/proxy.ts`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/TRD.md`
 

@@ -1,0 +1,68 @@
+# T15.5.1 (DEBT-003, 15-E1): scheduled version-update PRs, grouped per ecosystem so each
+# ecosystem opens at most one PR per run instead of one per package. "weekly" here is only
+# the SCHEDULE INTERVAL Dependabot polls on -- it does not change how/when a PR is reviewed
+# or merged. Effective once this lands on `main` (15.6); from then on a Dependabot branch is
+# merged locally into the phase branch currently in progress (X8) rather than merged directly,
+# except security-update PRs, which stay separate light promotions (PHASE_TASKS T15.5.1).
+#
+# GitHub's native Dependabot *security alerts* (the ones DEBT-003/DEBT-039 track) are a
+# separate, repo-settings feature and keep working independently of this file; this file only
+# adds the scheduled *version-update* PRs on top.
+version: 2
+updates:
+  # Python (pip): backend/requirements*.txt (pip-compile style; backend/pyproject.toml pins
+  # the compiler, not runtime versions, so it is not a separate ecosystem entry here).
+  - package-ecosystem: "pip"
+    directory: "/backend"
+    schedule:
+      interval: "weekly"
+    groups:
+      pip-dependencies:
+        patterns:
+          - "*"
+
+  # npm (frontend/package.json + package-lock.json).
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+    groups:
+      npm-dependencies:
+        patterns:
+          - "*"
+
+  # GitHub Actions (every workflow under .github/workflows/).
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions-dependencies:
+        patterns:
+          - "*"
+
+  # Docker base images: one entry per Dockerfile directory (Dependabot does not recurse).
+  - package-ecosystem: "docker"
+    directory: "/backend"
+    schedule:
+      interval: "weekly"
+    groups:
+      docker-dependencies:
+        patterns:
+          - "*"
+  - package-ecosystem: "docker"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+    groups:
+      docker-dependencies:
+        patterns:
+          - "*"
+  - package-ecosystem: "docker"
+    directory: "/ollama"
+    schedule:
+      interval: "weekly"
+    groups:
+      docker-dependencies:
+        patterns:
+          - "*"
