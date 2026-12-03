@@ -89,7 +89,56 @@ defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dorman
   "dormant"` forever, is the living proof `backend/tests/test_registry_dummy_feature.py`
   exercises — adding it needed no edit to any pre-existing file.
 
-Still `15-dormant`'s scope: the two-shape walkers/probes/e2e running as the gate's own
-check (this block only added the `preview_all` hook they will use), the reviewed sign-off
-field, `launch_target` + the gate warning, the authenticated `/me/features` endpoint, the
-admin panel's own "dormant" (vs "down") state, and `rollout` for launched ids.
+## Built in `15-dormant` (T15.10.6)
+
+- **Two-shape walkers** (`backend/tests/test_dormant_two_shape_walkers.py`): the route
+  walker, the ownership walker and the tamper matrix's own "no unauthenticated 200" floor
+  all re-run against `create_app(preview_all=True)`, not only the prod shape (DA-15-modular-3).
+- **Security-controls-never-dormant** (`backend/tests/test_dormant_security_controls.py`):
+  proven directly against `security_control=True` on all three registries (router, lifespan
+  task, job step), for every stage including a mistaken `dormant`/`retired`.
+- **Per-feature security sign-off** (`backend/src/rag_app/security_signoff.py`): a
+  `feature_id -> code hash` dict the orchestrator alone edits (a reviewed commit; CODEOWNERS
+  enforcement is 15-OSS-gh's own follow-up), checked against the feature's own current code
+  so a sign-off goes stale automatically the moment the code changes.
+- **`launch_target` + the gate's exceeded-target warning**
+  (`rag_app.features.PROMOTION_ORDER`/`overdue_dormant_features`,
+  `scripts/gate/dormant_check.sh`): `rag-answer-cache` declares `launch_target="15-P"`
+  (DA-cache-A-3).
+- **Authenticated `/me/features`** (`backend/src/rag_app/api/me_features.py`,
+  `frontend/lib/features.ts`): lists only `stage == "launched"` features, 401 with no
+  session, never a dormant/retired id even to a logged-in caller.
+- **Admin panel "Dormant" state** (`frontend/lib/adminTriage.ts`): checked BEFORE any
+  probe-based reading, so a dormant feature's naturally-absent/`down` probe is never
+  mistaken for a real failure. No mockup exists for this badge -- it reuses the "Off here"
+  tone's classes/colours verbatim (`frontend/lib/adminColours.ts`), only the label differs.
+- **`rollout` validation boundary** (`backend/src/rag_app/rollout.py`):
+  `validate_rollout_target` refuses a write for any id that is not currently `stage ==
+  "launched"` -- see "Follow-up for 15-switches-be" below for what is NOT built here.
+- **`gate.sh --final`**: the promotion gate -- fails while any `REGISTRY` entry is
+  `stage == "dormant"` (`scripts/gate/dormant_check.sh --final`).
+- **e2e** (`frontend/e2e/dormant.spec.ts`): `/me/features` (plain user, no session) +
+  the admin Triage panel's "Dormant" badge/filter for `rag-answer-cache`, through its own
+  seeded `E2E_DORMANT_ADMIN_EMAIL` account.
+
+## Follow-up for `15-switches-be` (soft dependency, not done in this block)
+
+`rag_app.rollout` only builds the VALIDATION boundary ("launched ids only") -- the
+PERSISTENT store, the admin-panel UI, the per-user percentage/group evaluation and the audit
+log entry for every rollout change are all `15-switches-be`'s own table (the project's own
+execution plan notes that rollout rows live in the switches table). That block's write path
+must call
+`validate_rollout_target` before every insert/update rather than re-deriving the rule.
+
+## Self-reported boundaries (not hidden)
+
+- `rag_app.security_signoff.feature_code_hash`: a route-only feature (no `modules` listed)
+  falls back to a stable identity string rather than hashing its actual route handler code
+  -- a change to such a feature's code today does not invalidate its sign-off automatically.
+  Giving every route-backed feature a `modules` entry is a reasonable follow-up.
+- `isFeatureVisible` (`frontend/lib/features.ts`) treats `"percentage"`/`"groups"` rollout as
+  visible -- the PER-USER evaluation of those two modes (e.g. "is THIS user in the rolled-out
+  10%") is `15-switches-be`'s own server-side answer, not built here.
+- "Only the orchestrator may edit `rag_app.security_signoff.SIGNOFFS`" is a PROCESS rule
+  today (reviewed commit), not yet CODEOWNERS-enforced -- `15-OSS-gh` (T15.12.1) is where
+  that enforcement lands.
