@@ -221,3 +221,177 @@ def test_add_symlinks_env_files_from_the_main_tree(tmp_path: Path) -> None:
     assert root_link.resolve() == (repo / ".env").resolve()
     assert backend_link.is_symlink()
     assert backend_link.resolve() == (repo / "backend" / ".env").resolve()
+
+
+@needs_tools
+def test_add_symlinks_status_from_the_main_tree(tmp_path: Path) -> None:
+    # worktree-policy-v2 S1 creation step 3: a new worktree also needs `status` symlinked
+    # (it is git-excluded, same as .env -- a fresh `git worktree add` never populates it).
+    repo = _make_main_repo(tmp_path)
+    (repo / "status").mkdir()
+    (repo / "status" / "marker.md").write_text("private\n", encoding="utf-8")
+    wt_root = tmp_path / "wt"
+
+    proc = _wt(repo, "add", "status-block", SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    link = wt_root / "status-block" / "status"
+    assert link.is_symlink()
+    assert link.resolve() == (repo / "status").resolve()
+
+
+# --- T13.20.3 `add --base <ref>` (Par-C, ORCHESTRATION Concurrency C4) ------------------
+
+
+def _make_main_repo_with_origin(tmp_path: Path) -> tuple[Path, Path, str]:
+    """A main repo plus a bare 'origin' remote with its default branch pushed AND fetched
+    back (so refs/remotes/origin/<branch> exists locally) -- the minimum setup `--base`
+    needs to assert sync without this script itself ever running `git fetch`."""
+    repo = _make_main_repo(tmp_path)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
+    default_branch = _git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-q", "origin", f"{default_branch}:{default_branch}")
+    _git(repo, "fetch", "-q", "origin")
+    return repo, origin, default_branch
+
+
+@needs_tools
+def test_add_with_base_creates_a_blk_branch_from_the_asserted_base(tmp_path: Path) -> None:
+    repo, _origin, default_branch = _make_main_repo_with_origin(tmp_path)
+    wt_root = tmp_path / "wt"
+    base_sha = _git(repo, "rev-parse", default_branch).stdout.strip()
+
+    proc = _wt(repo, "add", "par-c", "--base", default_branch, SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "blk/par-c" in proc.stdout
+
+    wt_dir = wt_root / "par-c"
+    assert wt_dir.exists()
+    branches = _git(repo, "branch", "--list", "blk/par-c").stdout
+    assert "blk/par-c" in branches
+    assert _git(wt_dir, "rev-parse", "HEAD").stdout.strip() == base_sha
+
+
+@needs_tools
+def test_add_with_base_defaults_the_branch_to_blk_prefixed_block_id(tmp_path: Path) -> None:
+    repo, _origin, default_branch = _make_main_repo_with_origin(tmp_path)
+    wt_root = tmp_path / "wt"
+    proc = _wt(repo, "add", "solo-base", "--base", default_branch, SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "blk/solo-base" in _git(repo, "branch", "--list", "blk/solo-base").stdout
+
+
+@needs_tools
+def test_add_with_base_sets_upstream_by_config_without_a_push_or_fetch(
+    tmp_path: Path,
+) -> None:
+    repo, origin, default_branch = _make_main_repo_with_origin(tmp_path)
+    wt_root = tmp_path / "wt"
+    proc = _wt(repo, "add", "cfg-block", "--base", default_branch, SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "upstream set by config" in proc.stdout
+
+    wt_dir = wt_root / "cfg-block"
+    remote = _git(wt_dir, "config", "--get", "branch.blk/cfg-block.remote").stdout.strip()
+    merge = _git(wt_dir, "config", "--get", "branch.blk/cfg-block.merge").stdout.strip()
+    assert remote == "origin"
+    assert merge == "refs/heads/blk/cfg-block"
+
+    # No push and no fetch ever happened for the new branch: the bare origin never heard
+    # of it, and this repo's own remote-tracking ref for it was never created either.
+    on_origin = subprocess.run(
+        ["git", "ls-remote", str(origin), "blk/cfg-block"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert on_origin == ""
+    no_tracking_ref = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "rev-parse",
+            "-q",
+            "--verify",
+            "refs/remotes/origin/blk/cfg-block",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert no_tracking_ref.returncode != 0
+
+
+@needs_tools
+def test_add_with_base_refuses_when_local_is_out_of_sync_with_origin(tmp_path: Path) -> None:
+    repo, _origin, default_branch = _make_main_repo_with_origin(tmp_path)
+    # Advance the local base branch WITHOUT pushing -- origin/<branch> now lags behind.
+    (repo / "unpushed.txt").write_text("local-only\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "local-only commit")
+    wt_root = tmp_path / "wt"
+
+    proc = _wt(repo, "add", "stale-base", "--base", default_branch, SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 1
+    out = proc.stdout + proc.stderr
+    assert "not in sync with origin" in out
+    assert not (wt_root / "stale-base").exists()
+
+
+@needs_tools
+def test_add_with_base_refuses_without_a_fetched_origin_ref(tmp_path: Path) -> None:
+    # No remote at all -- this script must refuse rather than silently skip the assertion
+    # (it never fetches itself, per C4: "only the orchestrator fetches").
+    repo = _make_main_repo(tmp_path)
+    default_branch = _git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    wt_root = tmp_path / "wt"
+
+    proc = _wt(repo, "add", "no-origin", "--base", default_branch, SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 1
+    out = proc.stdout + proc.stderr
+    assert "does not exist locally" in out
+    assert "fetch first" in out
+    assert not (wt_root / "no-origin").exists()
+
+
+@needs_tools
+def test_add_with_base_refuses_to_reuse_an_existing_branch(tmp_path: Path) -> None:
+    repo, _origin, default_branch = _make_main_repo_with_origin(tmp_path)
+    _git(repo, "branch", "blk/taken")
+    wt_root = tmp_path / "wt"
+
+    proc = _wt(repo, "add", "taken", "--base", default_branch, SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 1
+    assert "already exists" in proc.stdout + proc.stderr
+    assert not (wt_root / "taken").exists()
+
+
+@needs_tools
+def test_add_with_base_never_leaves_main_as_the_upstream_even_under_autosetupmerge_inherit(
+    tmp_path: Path,
+) -> None:
+    """F53: a worktree branch once ended up tracking origin/main because the start-point
+    branch itself tracked origin/main and git's autoSetupMerge inheritance kicked in. This
+    reproduces the exact precondition (`branch.autoSetupMerge=inherit` + a base branch that
+    tracks origin/main) and asserts the new `blk/<block>` branch's upstream is still its own
+    origin/blk/<block> -- never main -- because `--no-track` suppresses the inheritance and
+    the explicit config write points it at the right place regardless."""
+    repo, _origin, default_branch = _make_main_repo_with_origin(tmp_path)
+    _git(repo, "config", "branch.autoSetupMerge", "inherit")
+    # A "feature" branch that itself tracks origin/<default_branch> (standing in for main).
+    _git(repo, "checkout", "-q", "-b", "feature", default_branch)
+    _git(repo, "branch", f"--set-upstream-to=origin/{default_branch}", "feature")
+    _git(repo, "push", "-q", "origin", "feature")
+    _git(repo, "fetch", "-q", "origin")
+    _git(repo, "checkout", "-q", default_branch)
+    wt_root = tmp_path / "wt"
+
+    proc = _wt(repo, "add", "inherit-block", "--base", "feature", SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    wt_dir = wt_root / "inherit-block"
+    merge = _git(wt_dir, "config", "--get", "branch.blk/inherit-block.merge").stdout.strip()
+    assert merge == "refs/heads/blk/inherit-block"
+    assert merge != f"refs/heads/{default_branch}"

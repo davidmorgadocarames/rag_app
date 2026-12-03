@@ -1,18 +1,38 @@
 #!/usr/bin/env bash
-# scripts/dev/worktree.sh add|list|remove <block> [<branch>]
+# scripts/dev/worktree.sh add|list|remove <block> [<branch>] [--base <ref>]
 #
 # One throwaway `git worktree` per concurrent block under ~/proyectos/wt/<block> (Paralelo
 # problem #1: agents share one working tree -- a second full clone would duplicate the
 # venv/npm caches and the .gate/ seed for nothing). `add`:
-#   - creates the worktree (checks out <branch> if it exists, else creates it from HEAD);
-#   - symlinks .env / backend/.env from the main tree, the same way the pre-push hook's own
-#     temporary worktree does (.githooks/pre-push);
+#   - creates the worktree (checks out <branch> if it exists, else creates it from HEAD,
+#     or from the asserted `--base <ref>` -- see below);
+#   - symlinks .env / backend/.env / status from the main tree, the same way the pre-push
+#     hook's own temporary worktree does (.githooks/pre-push);
 #   - `npm ci` in frontend/, using npm's already-shared, per-user cache (~/.npm by default
 #     -- no override needed, every worktree already shares it);
 #   - warms the backend venv via scripts/gate.sh's own hash-keyed cache instead of
 #     duplicating that logic here: a cheap `--only environment` run resolves it as a side
 #     effect (reused unchanged when the worktree's pins match the main venv, built once
 #     into the shared cache otherwise -- see gate.sh's resolve_venv/build_venv).
+#
+# `add --base <ref>` (T13.20.3, Par-C; ORCHESTRATION Concurrency C4): the orchestrator's own
+# way to create `blk/<block>` from the integration branch (normally `--base next`). Unlike
+# the plain `add <block> [<branch>]` form:
+#   - the branch defaults to `blk/<block>` (not `<block>`), and must NOT already exist --
+#     --base always creates a fresh branch, never reuses/rebases one;
+#   - the base is ASSERTED in sync with origin before anything is created: the local
+#     `<ref>` and `refs/remotes/origin/<ref>` must resolve to the SAME commit. This script
+#     never fetches (C4: "only the orchestrator fetches") -- a mismatch means the caller
+#     must fetch first, and the command refuses rather than silently building on a stale or
+#     diverged base;
+#   - `git worktree add --no-track` (never git's own autoSetupMerge/autoSetupRebase
+#     inheritance), then the upstream is set BY CONFIG ONLY to `origin/blk/<block>` --
+#     never an actual `git push`/`fetch` -- so the branch is pre-wired to push there the
+#     first time without ever tracking `origin/main` (F53: a worktree branch created from a
+#     ref that itself tracks `origin/main` can silently inherit that tracking unless
+#     --no-track is used; this is additionally guarded by refusing outright if the
+#     resulting upstream ever resolves to `main`).
+#
 # `remove` refuses when the worktree has uncommitted changes (pass --force to override)
 # and always prunes stale worktree metadata afterwards. Both `add` and `remove` refuse any
 # computed worktree path that resolves to the main working tree, an ancestor of it, or
@@ -23,6 +43,9 @@
 #
 # Usage:
 #   scripts/dev/worktree.sh add <block> [<branch>]     branch defaults to the block id
+#   scripts/dev/worktree.sh add <block> [<branch>] --base <ref>
+#                                                       branch defaults to blk/<block>;
+#                                                       <ref> asserted == origin/<ref>
 #   scripts/dev/worktree.sh list
 #   scripts/dev/worktree.sh remove <block> [--force]
 #
@@ -33,7 +56,7 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 MAIN_ROOT="$(cd "$(dirname "$SELF")/../.." && pwd)" || exit 1
 WT_ROOT="${SECRAG_WT_ROOT:-$HOME/proyectos/wt}"
 
-usage() { sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,33p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 # Resolve $WT_ROOT/$block to an absolute path (via `realpath -m`, so it works even before
 # the directory exists) and refuse it when it is the main working tree, an ancestor of the
@@ -69,10 +92,50 @@ resolve_wt_path() {
   printf '%s\n' "$wt_real"
 }
 
+# base_in_sync_with_origin <ref>: prints the shared commit sha on stdout and returns 0 iff
+# the local <ref> and refs/remotes/origin/<ref> resolve to the SAME commit. Never fetches.
+base_in_sync_with_origin() {
+  local ref="$1" base_sha origin_sha
+  base_sha="$(git -C "$MAIN_ROOT" rev-parse --verify "${ref}^{commit}" 2>/dev/null)" \
+    || { echo "FAIL: cannot resolve base ref $ref" >&2; return 1; }
+  origin_sha="$(git -C "$MAIN_ROOT" rev-parse --verify "refs/remotes/origin/${ref}^{commit}" 2>/dev/null)" \
+    || { echo "FAIL: refs/remotes/origin/$ref does not exist locally -- only the orchestrator fetches; fetch first, then retry" >&2; return 1; }
+  if [ "$base_sha" != "$origin_sha" ]; then
+    echo "FAIL: base $ref ($base_sha) is not in sync with origin/$ref ($origin_sha) -- fetch first" >&2
+    return 1
+  fi
+  printf '%s\n' "$base_sha"
+}
+
 cmd_add() {
-  local block="${1:-}" branch wt
-  [ -n "$block" ] || { echo "usage: worktree.sh add <block> [<branch>]" >&2; return 2; }
-  branch="${2:-$block}"
+  local block="" branch="" base_ref="" wt positional=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base)
+        [ $# -ge 2 ] && [ -n "$2" ] || { echo "usage: worktree.sh add <block> [<branch>] --base <ref>" >&2; return 2; }
+        base_ref="$2"; shift 2 ;;
+      --base=*)
+        base_ref="${1#--base=}"; shift ;;
+      --)
+        shift
+        while [ $# -gt 0 ]; do positional+=("$1"); shift; done
+        ;;
+      -*)
+        echo "FAIL: unknown option $1" >&2; return 2 ;;
+      *)
+        positional+=("$1"); shift ;;
+    esac
+  done
+  block="${positional[0]:-}"
+  branch="${positional[1]:-}"
+  [ -n "$block" ] || { echo "usage: worktree.sh add <block> [<branch>] [--base <ref>]" >&2; return 2; }
+
+  if [ -n "$base_ref" ]; then
+    branch="${branch:-blk/$block}"
+  else
+    branch="${branch:-$block}"
+  fi
+
   wt="$WT_ROOT/$block"
   resolve_wt_path "$block" >/dev/null || return 1
 
@@ -82,17 +145,47 @@ cmd_add() {
   fi
   mkdir -p "$WT_ROOT" || return 1
 
-  if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$branch"; then
-    git -C "$MAIN_ROOT" worktree add "$wt" "$branch"
+  if [ -n "$base_ref" ]; then
+    # --base always creates a FRESH branch -- never silently reuses or rebases one.
+    if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$branch"; then
+      echo "FAIL: branch $branch already exists -- refusing to reuse it for a --base worktree" >&2
+      return 1
+    fi
+
+    local base_sha
+    base_sha="$(base_in_sync_with_origin "$base_ref")" || return 1
+
+    git -C "$MAIN_ROOT" worktree add --no-track -b "$branch" "$wt" "$base_sha" \
+      || { echo "FAIL: git worktree add failed" >&2; return 1; }
+
+    # Upstream set BY CONFIG ONLY -- never an actual push or fetch (F53 guard: --no-track
+    # above already stops git's own autoSetupMerge/rebase inheritance from a tracking base,
+    # and this belt-and-braces check refuses outright if the result ever names main).
+    git -C "$wt" config "branch.$branch.remote" origin
+    git -C "$wt" config "branch.$branch.merge" "refs/heads/$branch"
+    local up_merge
+    up_merge="$(git -C "$wt" config --get "branch.$branch.merge" 2>/dev/null || true)"
+    if [ "$up_merge" = "refs/heads/main" ]; then
+      echo "FAIL (F53): refusing -- $branch's upstream resolved to main" >&2
+      return 1
+    fi
+    echo "worktree.sh: $branch upstream set by config to origin/$branch (no push, no fetch)"
+  elif git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$MAIN_ROOT" worktree add "$wt" "$branch" \
+      || { echo "FAIL: git worktree add failed" >&2; return 1; }
   else
-    git -C "$MAIN_ROOT" worktree add -b "$branch" "$wt"
-  fi || { echo "FAIL: git worktree add failed" >&2; return 1; }
+    git -C "$MAIN_ROOT" worktree add --no-track -b "$branch" "$wt" \
+      || { echo "FAIL: git worktree add failed" >&2; return 1; }
+  fi
 
   for envfile in .env backend/.env; do
     if [ -f "$MAIN_ROOT/$envfile" ] && [ ! -e "$wt/$envfile" ]; then
       ln -s "$MAIN_ROOT/$envfile" "$wt/$envfile"
     fi
   done
+  if [ -e "$MAIN_ROOT/status" ] && [ ! -e "$wt/status" ]; then
+    ln -s "$MAIN_ROOT/status" "$wt/status"
+  fi
 
   if [ -f "$wt/frontend/package-lock.json" ]; then
     echo "worktree.sh: npm ci (shared cache) in $wt/frontend"
