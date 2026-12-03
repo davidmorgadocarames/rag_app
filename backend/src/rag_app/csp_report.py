@@ -9,6 +9,16 @@ conversations.py`` -- a cross-site form cannot "forge" a report that is itself t
 information this endpoint exists to collect.
 ``test_csp_report.py::test_a_request_with_no_csrf_token_is_still_accepted`` pins this.
 
+**T15.3.1/T15.3.2 (0010):** each parsed report ALSO writes the generic security audit log
+(``rag_app.audit.record_event``, event type ``csp_report``) -- through a ``BackgroundTask``
+with its OWN engine, same "never raises, best-effort" contract as
+``rag_app.api.deps._record_rate_limit_block``/``rag_app.purger.run_one_in_background`` --
+NOT a request-scoped ``SessionDep``: this route's whole design point is never needing a live
+DB connection to accept a report (it must keep responding even if the database is down), and
+a request-scoped session would also force every existing fast, DB-less test of this route
+onto the `db`-marked harness. The audit row's ``target`` is the SAME sanitised directive/
+origin pair already logged, nothing additional or less sanitised.
+
 Accepts both report shapes a browser may send:
 - the legacy ``application/csp-report`` body, ``{"csp-report": {"violated-directive": ...,
   "blocked-uri": ...}}`` (still what Firefox/Safari send for ``report-uri``);
@@ -36,9 +46,9 @@ import logging
 import re
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response, status
 
-from rag_app import metrics
+from rag_app import audit, metrics
 from rag_app.api.deps import rate_limit_csp_report
 
 logger = logging.getLogger("rag_app.csp_report")
@@ -118,6 +128,30 @@ def parse_report_entries(payload: object) -> list[tuple[str, str]]:
     return _legacy_entries(payload)
 
 
+def _record_csp_report_events(entries: list[tuple[str, str]]) -> None:
+    """T15.3.2: a ``BackgroundTask`` (never on the request's own hot path) -- same "own
+    short-lived engine, never raises" contract as ``rag_app.api.deps._record_rate_limit_block``."""
+    from sqlalchemy.orm import Session
+
+    from rag_app.db.session import make_engine
+
+    engine = make_engine()
+    try:
+        with Session(engine) as session:
+            for directive, origin in entries:
+                audit.record_event(
+                    session,
+                    audit.EVENT_CSP_REPORT,
+                    target=f"{directive}:{origin}",
+                    result="reported",
+                )
+            session.commit()
+    except Exception:  # noqa: BLE001 - best-effort audit write, never fails the report itself
+        logger.exception("csp-report audit write failed")
+    finally:
+        engine.dispose()
+
+
 @router.post(
     "/csp-report",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -125,7 +159,7 @@ def parse_report_entries(payload: object) -> list[tuple[str, str]]:
     tags=["browser-security"],
     dependencies=[Depends(rate_limit_csp_report)],
 )
-async def csp_report(request: Request) -> Response:
+async def csp_report(request: Request, background_tasks: BackgroundTasks) -> Response:
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
@@ -141,7 +175,10 @@ async def csp_report(request: Request) -> Response:
     except ValueError:
         return _NO_CONTENT
 
-    for directive, origin in parse_report_entries(payload):
+    entries = parse_report_entries(payload)
+    for directive, origin in entries:
         metrics.CSP_REPORTS_TOTAL.inc()
         logger.warning("csp violation: directive=%s blocked_origin=%s", directive, origin)
+    if entries:
+        background_tasks.add_task(_record_csp_report_events, entries)
     return _NO_CONTENT

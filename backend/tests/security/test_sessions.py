@@ -152,7 +152,12 @@ def test_last_seen_is_throttled_then_updated(db_engine: Engine) -> None:
         assert row is not None and row.last_seen_at == later
 
 
-def test_admin_role_gets_the_shorter_p12_d3_timeouts(db_engine: Engine) -> None:
+def test_admin_role_shares_the_unified_idle_timeout_but_keeps_the_shorter_absolute_one(
+    db_engine: Engine,
+) -> None:
+    """T15.2.9/DEBT-055d (2026-11-29): idle timeouts are now the SAME for every role (15
+    min) -- this test used to assert the admin idle timeout was strictly shorter; it no
+    longer is, on purpose. The absolute ceiling still differs (admins keep 8 h vs 12 h)."""
     user_id = _make_user(db_engine, role="admin")
     with Session(db_engine) as session:
         user = session.get(User, user_id)
@@ -166,9 +171,9 @@ def test_admin_role_gets_the_shorter_p12_d3_timeouts(db_engine: Engine) -> None:
         assert row.absolute_expires_at == t0 + dt.timedelta(
             hours=sessions.ADMIN_ABSOLUTE_TIMEOUT_HOURS
         )
-        # The ordinary user's timeouts must actually be longer, or this test would pass for
-        # the wrong reason.
-        assert sessions.ADMIN_IDLE_TIMEOUT_MINUTES < sessions.IDLE_TIMEOUT_MINUTES
+        # Idle is unified (T15.2.9); only the absolute ceiling must still differ, or this
+        # test would pass for the wrong reason.
+        assert sessions.ADMIN_IDLE_TIMEOUT_MINUTES == sessions.IDLE_TIMEOUT_MINUTES == 15
         assert sessions.ADMIN_ABSOLUTE_TIMEOUT_HOURS < sessions.ABSOLUTE_TIMEOUT_HOURS
 
 
@@ -265,3 +270,134 @@ def test_check_still_valid_rejects_an_erased_user(db_engine: Engine) -> None:
         )
         session.commit()
         assert sessions.check_still_valid(session, raw) is None
+
+
+# --- create_session / rotate carry device_hint (T15.2.1) -----------------------------------
+# (``device_hint_from_user_agent`` itself is pure and needs no DB -- tested separately in
+# test_session_device_hint.py, which carries no `pytest.mark.db` so it runs even without
+# TEST_DATABASE_URL, unlike every test in THIS file.)
+
+
+def test_create_session_stores_the_device_hint(db_engine: Engine) -> None:
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        raw = sessions.create_session(session, user, device_hint="Firefox on Linux")
+        session.commit()
+        row = session.scalar(select(UserSession).where(UserSession.id == hash_token(raw)))
+        assert row is not None and row.device_hint == "Firefox on Linux"
+
+
+def test_rotate_carries_the_old_sessions_device_hint_to_the_new_one(db_engine: Engine) -> None:
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        raw = sessions.create_session(session, user, device_hint="Edge on Windows")
+        session.commit()
+        new_raw = sessions.rotate(session, raw)
+        session.commit()
+        assert new_raw is not None
+        row = session.scalar(select(UserSession).where(UserSession.id == hash_token(new_raw)))
+        assert row is not None and row.device_hint == "Edge on Windows"
+
+
+# --- list_sessions (T15.2.1) ----------------------------------------------------------------
+
+
+def test_list_sessions_returns_only_this_users_rows_most_recent_first(db_engine: Engine) -> None:
+    user_id = _make_user(db_engine)
+    other_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        other = session.get(User, other_id)
+        assert user is not None and other is not None
+        t0 = dt.datetime.now(dt.UTC)
+        sessions.create_session(session, user, now=t0, device_hint="A")
+        sessions.create_session(session, user, now=t0 + dt.timedelta(minutes=1), device_hint="B")
+        sessions.create_session(session, other, now=t0, device_hint="not-mine")
+        session.commit()
+
+        rows = sessions.list_sessions(session, user_id)
+        assert [r.device_hint for r in rows] == ["B", "A"]  # most-recently-active first
+        assert all(r.user_id == user_id for r in rows)
+
+
+def test_list_sessions_is_empty_for_a_user_with_no_sessions(db_engine: Engine) -> None:
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        assert sessions.list_sessions(session, user_id) == []
+
+
+# --- revoke_all_except (T15.2.3, MFA-reset trust change) ------------------------------------
+
+
+def test_revoke_all_except_keeps_the_named_session_and_deletes_every_other_one(
+    db_engine: Engine,
+) -> None:
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        keep_raw = sessions.create_session(session, user)
+        other_raw_1 = sessions.create_session(session, user)
+        other_raw_2 = sessions.create_session(session, user)
+        session.commit()
+
+        sessions.revoke_all_except(session, user_id, keep_raw)
+        session.commit()
+
+        assert sessions.authenticate(session, keep_raw) is not None
+        session.commit()
+        assert sessions.authenticate(session, other_raw_1) is None
+        assert sessions.authenticate(session, other_raw_2) is None
+
+
+def test_revoke_all_except_is_a_noop_for_a_user_with_only_the_kept_session(
+    db_engine: Engine,
+) -> None:
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        keep_raw = sessions.create_session(session, user)
+        session.commit()
+        sessions.revoke_all_except(session, user_id, keep_raw)
+        session.commit()
+        assert sessions.authenticate(session, keep_raw) is not None
+
+
+# --- mfa_verified_at step-up TTL decay (T15.2.7/DEBT-055b) ----------------------------------
+
+
+def test_mfa_verified_at_decays_to_none_after_the_ttl(db_engine: Engine) -> None:
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        raw = sessions.create_session(session, user)
+        session.commit()
+        t0 = dt.datetime.now(dt.UTC)
+        sessions.set_mfa_verified(session, raw, now=t0)
+        session.commit()
+
+        just_before = t0 + dt.timedelta(minutes=sessions.MFA_STEP_UP_TTL_MINUTES, seconds=-1)
+        assert sessions.mfa_verified_at(session, raw, now=just_before) == t0
+
+        at_ttl = t0 + dt.timedelta(minutes=sessions.MFA_STEP_UP_TTL_MINUTES)
+        assert sessions.mfa_verified_at(session, raw, now=at_ttl) is None
+
+        # The decay never revokes/deletes the session row itself -- only the step-up.
+        row = session.scalar(select(UserSession).where(UserSession.id == hash_token(raw)))
+        assert row is not None and row.mfa_verified_at == t0
+
+
+def test_mfa_verified_at_is_none_when_never_stepped_up(db_engine: Engine) -> None:
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        raw = sessions.create_session(session, user)
+        session.commit()
+        assert sessions.mfa_verified_at(session, raw) is None

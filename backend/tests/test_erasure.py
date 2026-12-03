@@ -27,6 +27,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from rag_app import erasure
+from rag_app.config import get_settings
 from rag_app.retention import BACKUP_RETENTION_DAYS
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -94,6 +95,11 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         "mfa_recovery_codes",
         "user_mfa",
         "admin_actions",
+        # T15.9.4 (0013, block 15-G2): created_by's pseudonymisation step, before users.
+        "signup_invites",
+        # T15.3.5 (0010): two new leaf-first steps, before users.
+        "audit_events",
+        "daily_token_budget",
         "users",
     ]
     for step in erasure.PURGE_STEPS:
@@ -284,6 +290,24 @@ def test_a_foreign_key_to_users_with_a_non_standard_column_name_fails_the_scan(
             conn.execute(text("DROP TABLE x3_fk_probe"))
 
 
+@pytest.mark.db
+def test_x3_nonobvious_registry_is_enforced_not_just_declared(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-15-C-fix2-1: ``audit_events.target`` carries an email-derived HMAC for
+    login_failure/lockout rows but is named ``target`` (not ``*_hmac``/``user_id``) and has
+    no FK -- NEITHER ``X3_SCAN_SQL`` nor ``X3_FK_SCAN_SQL`` can ever find it; only the manual
+    ``X3_NONOBVIOUS_USER_LINKED_COLUMNS`` registry does. Negative control: remove its
+    covering entry and the scan must flag it again -- proving the registry is actually
+    enforced by ``uncovered_user_columns``, not just a comment nobody checks."""
+    monkeypatch.setattr(erasure, "X3_NONOBVIOUS_COVERED", {})
+    with Session(db_engine) as session:
+        assert erasure.uncovered_user_columns(session) == ["audit_events.target"]
+    monkeypatch.undo()  # explicit: the normal, covered state stays clean again
+    with Session(db_engine) as session:
+        assert erasure.uncovered_user_columns(session) == []
+
+
 # --- T11.2b.2 + T11.2b.3: request path via the API ----------------------------------------
 
 
@@ -403,11 +427,15 @@ def test_a_lock_timeout_on_delete_account_is_a_retryable_503(
 
 @pytest.mark.db
 def test_an_erased_accounts_email_can_re_register_immediately(
-    db_engine: Engine, master_key: str
+    db_engine: Engine, master_key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T12.4.4 (D-ER): the scrubbed email is free at once -- register, erase, then register
     the SAME address again right away. A genuinely NEW account is created, not just the same
-    generic response masking the old (scrubbed) one."""
+    generic response masking the old (scrubbed) one.
+
+    T15.9.1: the dev/test-only escape hatch lets this test reach ``/auth/register`` at all
+    (closed signup, AUTH_MODE, would otherwise 403 before either call does anything)."""
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")
     from fastapi.testclient import TestClient
 
     from rag_app.api.app import create_app
@@ -476,6 +504,81 @@ def test_verify_ignores_an_erased_account(db_engine: Engine, master_key: str) ->
     assert verified is False and used is None  # no state change on the erased account
 
 
+@pytest.mark.db
+def test_erasure_scrubs_the_audit_target_for_the_erased_users_email(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DA-15-C-fix2-1: ``audit_events.target`` stores ``lockout.lockout_key(secret, email)``
+    for ``login_failure``/``lockout`` rows (``auth.py``'s ``login()``) -- a keyed pseudonym of
+    the email, just like ``login_lockouts.email_hmac``, which the request path already
+    deletes while the email is still known. Erasure must do the SAME for this column: the
+    erased user's own rows lose their ``target`` (pseudonymised, row KEPT -- never deleted,
+    same convention as every other ``audit_events``/``admin_actions`` purge step), but an
+    UNRELATED user's own rows, created in the same window, are untouched. Fails on the
+    pre-fix code (``_short_step`` only ever nulled ``user_id``, never ``target``)."""
+    from rag_app import audit
+    from rag_app.lockout import lockout_key
+
+    secret = get_settings().lockout_hmac_secret
+    user_id, email = _make_user(db_engine, conversations=0, messages=0, token=False)
+    other_id, other_email = _make_user(db_engine, conversations=0, messages=0, token=False)
+    target = lockout_key(secret, email)
+    other_target = lockout_key(secret, other_email)
+    with Session(db_engine) as session:
+        audit.record_event(
+            session,
+            audit.EVENT_LOGIN_FAILURE,
+            user_id=user_id,
+            target=target,
+            result="invalid_credentials",
+        )
+        audit.record_event(session, audit.EVENT_LOCKOUT, target=target, result="blocked")
+        audit.record_event(
+            session,
+            audit.EVENT_LOGIN_FAILURE,
+            user_id=other_id,
+            target=other_target,
+            result="invalid_credentials",
+        )
+        session.commit()
+    with db_engine.connect() as conn:
+        lockout_id = conn.execute(
+            text("SELECT id FROM audit_events WHERE event_type = 'lockout' AND target = :t"),
+            {"t": target},
+        ).scalar_one()
+
+    with Session(db_engine) as session:
+        assert erasure.request_erasure(session, user_id)
+
+    with db_engine.connect() as conn:
+        # Anchored by `user_id` (a fresh uuid for this test), never a blind `target IS NULL`
+        # scan -- the harness database is shared (session-scoped) across every `db` test in
+        # this run, so a loose filter could pick up an unrelated row.
+        login_failure_target, login_failure_user = conn.execute(
+            text(
+                "SELECT target, user_id FROM audit_events"
+                " WHERE event_type = 'login_failure' AND user_id = :u"
+            ),
+            {"u": user_id},
+        ).one()
+        lockout_target = conn.execute(
+            text("SELECT target FROM audit_events WHERE id = :i"), {"i": lockout_id}
+        ).scalar_one()
+        other_row = conn.execute(
+            text(
+                "SELECT target, user_id FROM audit_events"
+                " WHERE event_type = 'login_failure' AND user_id = :u"
+            ),
+            {"u": other_id},
+        ).one()
+    # The erased user's login_failure row: target scrubbed; user_id NOT yet nulled (that is
+    # the audit_events PURGE_STEPS entry's own job, run later, batched, by the purger).
+    assert login_failure_target is None and login_failure_user == user_id
+    assert lockout_target is None  # the lockout row never had a user_id at all
+    # The unrelated user's row, from the same window: completely untouched.
+    assert tuple(other_row) == (other_target, other_id)
+
+
 # --- T11.2b.4: the batched purger as secrag_purger ---------------------------------------
 
 
@@ -502,6 +605,16 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "mfa_recovery_codes": 0,
         "user_mfa": 0,
         "admin_actions": 0,
+        # T15.9.4 (0013, block 15-G2): this user never created any invites as an admin.
+        "signup_invites": 0,
+        # T15.3.5 (0010): two new leaf-first steps, same "always an entry, even 0" shape
+        # as every other step above. audit_events is 1, not 0: rag_app.erasure.request_erasure
+        # (called by the `_request` helper below, via `_short_step`) itself emits ONE
+        # `erasure_requested` audit event for this user BEFORE the purger ever runs -- the
+        # purger's own job is to pseudonymise (null user_id on) exactly that one row.
+        # daily_token_budget stays 0 -- this user never had a per-day token-budget row.
+        "audit_events": 1,
+        "daily_token_budget": 0,
         "users": 1,
     }
     assert result.batches >= 8 + 1 + 1 + 1 and result.max_transaction_seconds < 2
@@ -515,6 +628,9 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "mfa_recovery_codes",
         "user_mfa",
         "admin_actions",
+        "signup_invites",
+        "audit_events",
+        "daily_token_budget",
         "users",
     ]
     gone = _counts(db_engine, user_id)
@@ -531,8 +647,12 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
                 " ORDER BY started_at DESC LIMIT 1"
             )
         ).one()
+    # T15.3.5: audit_events joins here too (1, same as email_verification_tokens -- the
+    # erasure_requested event the request itself emitted); daily_token_budget stays absent
+    # (0 rows, same as password_reset_tokens/sessions/etc. above -- progress only records a
+    # step once it actually deleted something).
     assert progress == {"messages": 75, "conversations": 3, "email_verification_tokens": 1,
-                        "users": 1}  # fmt: skip
+                        "audit_events": 1, "users": 1}  # fmt: skip
     assert completed is not None and tuple(run) == (True, 1, 0)
     other = _counts(db_engine, other_id)  # another account is untouched
     assert other["users"] == 1 and other["messages"] == 3 and other["keys"] == 1
@@ -846,10 +966,22 @@ def test_the_blob_export_uploads_and_prunes(
 
 @pytest.mark.db
 def test_the_cli_prints_counts_only(
-    db_engine: Engine, master_key: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    db_engine: Engine,
+    db_url: URL,
+    master_key: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from rag_app.purger import main
 
+    # T15.3.7/15-C2: main() (the real standalone CLI, run_one_in_background too) builds its
+    # OWN engine from ambient DATABASE_URL -- correct in production (the purger Job/compose
+    # service sets its own secrag_purger-scoped DATABASE_URL), but this in-process call
+    # otherwise inherits the APP's own secrag_app DATABASE_URL (no access to purger_runs).
+    # Pin it to the harness OWNER for just this CLI simulation, same "test setup/teardown
+    # legitimately needs owner rights" rule as db_engine itself.
+    monkeypatch.setenv("DATABASE_URL", db_url.render_as_string(hide_password=False))
     user_id, _ = _make_user(db_engine, conversations=1, messages=2)
     request_id = _request(db_engine, user_id)
     assert main(["purge-now", str(request_id), "--export-dir", str(tmp_path / "e")]) == 0
@@ -872,15 +1004,20 @@ def _age(engine: Engine, request_id: uuid.UUID, hours: float) -> None:
 @pytest.mark.db
 def test_an_overdue_erasure_is_a_warning_and_exit_1(
     db_engine: Engine,
+    db_url: URL,
     purger_engine: Engine,
     master_key: str,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DA-G1-1: a tombstone still open more than PURGE_DEADLINE_HOURS after the request
     (the 202 promise) fails the run visibly — also a run that could not do the work (time
     limit) and a run skipped because another one holds the lock."""
     from rag_app.purger import ADVISORY_LOCK_KEY, Purger, main
 
+    # T15.3.7/15-C2: see test_the_cli_prints_counts_only's own comment -- main() below
+    # needs the harness OWNER's DATABASE_URL, not the app's own secrag_app one.
+    monkeypatch.setenv("DATABASE_URL", db_url.render_as_string(hide_password=False))
     user_id, _ = _make_user(db_engine, conversations=1, messages=2)
     request_id = _request(db_engine, user_id)
     try:
@@ -909,14 +1046,19 @@ def test_an_overdue_erasure_is_a_warning_and_exit_1(
 @pytest.mark.db
 def test_until_done_fails_while_an_erasure_is_still_open(
     db_engine: Engine,
+    db_url: URL,
     purger_engine: Engine,
     master_key: str,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DA-G1-8: ``--until-done`` (restore.sh) exits 1 when the run stops at its time limit
     with work left; without it the same run is not an error (the next hourly run resumes)."""
     from rag_app.purger import Purger, main
 
+    # T15.3.7/15-C2: see test_the_cli_prints_counts_only's own comment -- main() below
+    # needs the harness OWNER's DATABASE_URL, not the app's own secrag_app one.
+    monkeypatch.setenv("DATABASE_URL", db_url.render_as_string(hide_password=False))
     user_id, _ = _make_user(db_engine, conversations=1, messages=2)
     request_id = _request(db_engine, user_id)
     try:

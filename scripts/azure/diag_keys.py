@@ -3,20 +3,24 @@
 Runs INSIDE the backend (the Azure replica through `az containerapp exec`, or a local
 throwaway copy), reading settings and the database exactly as the app does
 (`rag_app.config.get_settings`, `rag_app.db.session.make_engine`, `rag_app.crypto.unwrap_key`),
-in a read-only transaction. It prints ONLY these five lines — no key, email, id, host or
+in a read-only transaction. It prints ONLY these four lines — no key, email, id, host or
 exception message:
 
     N: <user_keys rows>
     OK: <unwrapped with DATA_MASTER_KEY>
     KO: <InvalidToken or any other unwrap failure>
-    JWT_SECRET length >= 32: OK|KO|unknown
     DATA_MASTER_KEY valid Fernet: OK|KO|unknown
 
+(T15.2.5, 2026-11-29: the original fifth line, `JWT_SECRET length >= 32: OK|KO|unknown`, is
+removed along with the setting itself — `rag_app.config.Settings` no longer has a
+``jwt_secret`` field to check. Historical runs of this tool that DID print that line are
+unchanged history, see `docs/adr/adr_phase11_stability.md`.)
+
 A failure prints "error (<exception class>)" in place of a value (never the message, which
-may echo a setting); when the settings cannot even be loaded, the two checks print
-"unknown" (not evaluated), never KO. Classification (PHASE_PLANNING 11.1), with the db-tunnel counts:
-users gone → (a) data gone; KO > 0 → (b) unreadable, key changed; N > 0 and KO = 0 →
-(c) session only.
+may echo a setting); when the settings cannot even be loaded, the remaining check prints
+"unknown" (not evaluated), never KO. Classification (PHASE_PLANNING 11.1), with the
+db-tunnel counts: users gone → (a) data gone; KO > 0 → (b) unreadable, key changed; N > 0
+and KO = 0 → (c) session only.
 
 `scripts/azure/exec_oneliner.py` wraps this file into a single `python -c …` argument for
 `az containerapp exec --command`.
@@ -42,7 +46,6 @@ def _diag() -> list[str]:
             f"N: {err(exc)}",
             "OK: -",
             "KO: -",
-            "JWT_SECRET length >= 32: unknown",
             "DATA_MASTER_KEY valid Fernet: unknown",
         ]
 
@@ -51,12 +54,14 @@ def _diag() -> list[str]:
         master = "OK"
     except Exception:  # noqa: BLE001
         master = "KO"
-    jwt = "OK" if len(settings.jwt_secret) >= 32 else "KO"
 
     try:
         engine = make_engine()
         with engine.connect().execution_options(postgresql_readonly=True) as conn:
-            wrapped = [row[0] for row in conn.execute(text("SELECT wrapped_key FROM user_keys"))]
+            wrapped = [
+                row[0]
+                for row in conn.execute(text("SELECT wrapped_key FROM user_keys"))
+            ]
         engine.dispose()
     except Exception as exc:  # noqa: BLE001
         e = err(exc)
@@ -64,7 +69,6 @@ def _diag() -> list[str]:
             f"N: {e}",
             f"OK: {e}",
             f"KO: {e}",
-            f"JWT_SECRET length >= 32: {jwt}",
             f"DATA_MASTER_KEY valid Fernet: {master}",
         ]
 
@@ -79,7 +83,6 @@ def _diag() -> list[str]:
         f"N: {len(wrapped)}",
         f"OK: {ok}",
         f"KO: {ko}",
-        f"JWT_SECRET length >= 32: {jwt}",
         f"DATA_MASTER_KEY valid Fernet: {master}",
     ]
 

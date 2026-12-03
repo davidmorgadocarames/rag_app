@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -37,19 +38,22 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import Engine, delete, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import Engine, delete, or_, select, text, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from rag_app import metrics
+from rag_app import audit, metrics
 from rag_app import mfa as mfa_service
 from rag_app import sessions as session_service
 from rag_app.admin_audit import record_admin_action
 from rag_app.api.auth import CurrentUserDep, set_csrf_cookie, set_session_cookie
 from rag_app.api.deps import (
+    RATE_LIMIT_BLOCK_ACTION_WAKE,
     RATE_LIMIT_DEPENDENCIES,
     MetricsBackendDep,
     SessionDep,
+    _client_ip,
+    _record_rate_limit_block,
     get_rate_limiter,
     get_session_factory,
     rate_limit_account,
@@ -57,13 +61,22 @@ from rag_app.api.deps import (
 from rag_app.api.schemas import (
     AdminAlertOut,
     AdminAlertsResponse,
+    AdminAuditEventsResponse,
+    AdminCreateInviteRequest,
+    AdminCreateInviteResponse,
+    AdminCreateUserRequest,
+    AdminCreateUserResponse,
     AdminEraseUserRequest,
     AdminEraseUserResponse,
     AdminErasureResponse,
     AdminEvalResponse,
     AdminFeaturesResponse,
+    AdminInviteOut,
+    AdminInvitesResponse,
     AdminLatencyResponse,
     AdminMetricsResponse,
+    AdminRevokeInviteResponse,
+    AuditEventOut,
     ErasureActionResponse,
     ErasureRequestOut,
     EvalMetricOut,
@@ -81,9 +94,20 @@ from rag_app.api.schemas import (
 )
 from rag_app.authz import ROLE_PERMISSIONS, require_permission, require_permission_and_mfa
 from rag_app.config import get_settings
-from rag_app.crypto import unwrap_key, wrap_key
+from rag_app.crypto import generate_user_key, unwrap_key, wrap_key
 from rag_app.csrf import require_csrf
-from rag_app.db.models import DeletionRequest, MfaRecoveryCode, PurgerRun, User, UserMfa
+from rag_app.db.models import (
+    AuditEvent,
+    DeletionRequest,
+    MfaRecoveryCode,
+    PasswordResetToken,
+    PurgerRun,
+    SignupInvite,
+    User,
+    UserKey,
+    UserMfa,
+)
+from rag_app.emailer import password_reset_link, send_account_created_email
 from rag_app.erasure import (
     ERASURE_ACCEPTED_MESSAGE,
     ERASURE_RETRY_AFTER_SECONDS,
@@ -98,10 +122,13 @@ from rag_app.erasure import (
 )
 from rag_app.eval.gate import BASELINE_PATH, RESULTS_PATH, THRESHOLDS_PATH
 from rag_app.features import REGISTRY, feature_expected_here, run_health_probe
+from rag_app.invites import create_invite, list_invites, revoke_invite
 from rag_app.metrics_backend import MetricsBackend
 from rag_app.mfa import hash_recovery_code
 from rag_app.purger import run_one_in_background
 from rag_app.ratelimit import RateLimiter
+from rag_app.security import generate_verification_token, hash_token
+from rag_app.signup_cap import release_new_account, reserve_new_account
 from rag_app.usage_cap import today_answers
 
 # The eval gate's own metric keys/regression epsilon (rag_app.eval.gate): kept as a local
@@ -114,6 +141,15 @@ EVAL_REGRESSION_EPSILON = 0.02
 # email re-typed (already identifies the target; typing it twice would only duplicate PII in
 # the request body, not add safety).
 ERASE_CONFIRMATION_PHRASE = "ERASE"
+
+# T15.9.2: longer-lived than PASSWORD_RESET_TOKEN_TTL (30 min, rag_app.api.auth) -- an
+# admin-created account's set-password link may sit in an inbox (or be handed over by the
+# admin) for a while before the new user acts on it; still single-use, hashed, expiring --
+# the SAME password_reset_tokens table/consume function (X10), just a different TTL at
+# creation time.
+ACCOUNT_SETUP_TOKEN_TTL = dt.timedelta(hours=72)
+
+logger = logging.getLogger("rag_app.api.admin")
 
 router = APIRouter()
 
@@ -147,13 +183,16 @@ _admin_stream_connections = 0
 
 
 def _rate_limit_mfa(
-    user: CurrentUserDep, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+    request: Request,
+    user: CurrentUserDep,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
     """Bounds TOTP/recovery-code guessing per account, independently of the general
     chat/login limits (T12.3.5). Keyed by user id only here -- the real-IP dimension joins
     once 12b-B's lockout work (T12.4.2) lands alongside this."""
     if not limiter.allow(f"mfa:{user.id}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="mfa").inc()
+        _record_rate_limit_block("mfa", user.id, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -188,6 +227,34 @@ def claim_recovery_code(session: Session, user_id: uuid.UUID, code: str) -> bool
     return claimed.rowcount > 0
 
 
+def claim_totp_step(session: Session, user_id: uuid.UUID, step: int) -> bool:
+    """X10 (no TOCTOU, T15.2.12/DEBT-052): atomically accepts TOTP time-step ``step`` for
+    this account only if it is strictly newer than the last one accepted -- ONE
+    ``UPDATE ... WHERE user_id = :uid AND (last_totp_step IS NULL OR last_totp_step <
+    :step)`` statement, never a SELECT-then-UPDATE (same shape as ``claim_recovery_code``
+    above). Under READ COMMITTED, a second concurrent call for the SAME step blocks on the
+    first's row lock, then re-evaluates its own ``WHERE`` against the row the first call
+    already committed (``last_totp_step`` now equals ``step``, so ``last_totp_step < step``
+    is false) -- at most one caller's ``UPDATE`` ever matches, whatever the scheduling. This
+    makes the SAME 6-digit code (same time-step) unacceptable a second time, for
+    ``/account/mfa/confirm``, ``/account/mfa/step-up`` and ``/account/mfa/enroll``'s
+    re-enrolment proof alike -- all three call this with the step
+    ``rag_app.mfa.verify_totp_code_with_step`` returns, never a re-derived one.
+
+    Returns whether THIS call is the one that claimed it (``rowcount > 0``). Caller commits
+    -- extracted out of the route handlers for the same reason as ``claim_recovery_code``:
+    a concurrency test exercises the EXACT statement production uses."""
+    claimed = session.execute(
+        update(UserMfa)
+        .where(
+            UserMfa.user_id == user_id,
+            or_(UserMfa.last_totp_step.is_(None), UserMfa.last_totp_step < step),
+        )
+        .values(last_totp_step=step)
+    )
+    return claimed.rowcount > 0
+
+
 @router.get(
     "/admin/ping",
     tags=["admin"],
@@ -201,6 +268,28 @@ def admin_ping() -> MessageResponse:
     step-up gate a real route end to end: an ordinary user -> 403 (no ``admin:read``); an
     admin without step-up -> 403 (MFA required); a stepped-up admin -> 200."""
     return MessageResponse(detail="pong")
+
+
+@router.get(
+    "/account/is-admin",
+    tags=["identity"],
+    dependencies=[
+        Depends(require_permission("admin:read", route=("GET", "/account/is-admin"))),
+        Depends(rate_limit_account("account_is_admin")),
+    ],
+)
+def account_is_admin() -> MessageResponse:
+    """T15.2.10 (DEBT-055e): a role-only probe -- ``admin:read``, deliberately NO MFA
+    step-up requirement (unlike ``/admin/ping``) -- the frontend's ``/chat`` page calls this
+    to decide whether to render the "Admin" button AT ALL, before any step-up has happened;
+    gating it on step-up too would hide the very button that leads to step-up. Same
+    discipline ``UserOut.mfa_enabled``'s docstring (T13.7.4) already established: the role
+    string itself is never returned by any response body, only this route's own pass
+    (admin, 200) / fail (anyone else, a plain 403 raised by ``require_permission`` before
+    this body ever runs) -- the same "reuse an admin-permissioned route's pass/fail"
+    pattern ``/account/security`` already uses for its post-step-up "Admin panel" link
+    (``adminPing``), just without the MFA half of that gate."""
+    return MessageResponse(detail="admin")
 
 
 # --- T13.0.2/T13.1.2: feature registry (list + detail in one response) --------------------
@@ -507,6 +596,52 @@ def admin_erasure(session: SessionDep) -> AdminErasureResponse:
     return _erasure_payload(session)
 
 
+# T15.3.6: the security audit log panel's own read, same matrix=True shape as the GET
+# routes above (no path/body parameter a bare matrix probe cannot supply).
+AUDIT_EVENTS_LIMIT = 200
+
+
+@router.get(
+    "/admin/audit/events",
+    response_model=AdminAuditEventsResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission_and_mfa("admin:read", route=("GET", "/admin/audit/events"))),
+        Depends(rate_limit_account("admin_audit_events")),
+    ],
+)
+def admin_audit_events(session: SessionDep) -> AdminAuditEventsResponse:
+    """T15.3.6: the most recent security audit events, newest first -- every field here is
+    already opaque by construction (``rag_app.audit``'s own "no PII" rule), so there is
+    nothing further to redact before handing this to the dashboard. 15-C-fix: a LEFT JOIN
+    against ``users`` adds ``actor_role`` for the audit panel (T15.3.6's own Done-when) --
+    ``audit_events.user_id`` has no FK (by design, T15.3.1), so this is a plain LEFT JOIN,
+    never an inner one: a row whose actor has no user_id, or whose account no longer exists
+    (role_change's own admin-bootstrap writer never calls this with a deleted account, but
+    erasure legitimately nulls ``user_id`` on a LIVE account afterwards), gets ``None``."""
+    rows = session.execute(
+        select(AuditEvent, User.role)
+        .outerjoin(User, User.id == AuditEvent.user_id)
+        .order_by(AuditEvent.created_at.desc())
+        .limit(AUDIT_EVENTS_LIMIT)
+    ).all()
+    return AdminAuditEventsResponse(
+        events=[
+            AuditEventOut(
+                id=str(row.id),
+                event_type=row.event_type,
+                user_id=str(row.user_id) if row.user_id is not None else None,
+                actor_role=actor_role,
+                target=row.target,
+                result=row.result,
+                ip_hmac=row.ip_hmac,
+                created_at=row.created_at,
+            )
+            for row, actor_role in rows
+        ]
+    )
+
+
 # --- T13.5.2: banner alerts (R6-1, P13-D4) --------------------------------------------------
 #
 # Every condition is pre-computed SERVER-SIDE (never a client-side threshold), so the exact
@@ -521,6 +656,73 @@ ERASURE_ALERT_AMBER_HOURS = 20  # T13.5.2: an early warning before the 24h promi
 # an absolute count since the replica started, never a rate): more than a handful of
 # lockouts in one replica's lifetime is worth an admin's attention.
 LOCKOUT_SPIKE_THRESHOLD = 5
+
+# T15.3.6: unlike LOCKOUT_SPIKE_THRESHOLD above, audit_events HAS timestamps -- this alert
+# is a real WINDOWED rate (query, not a per-replica Prometheus counter), so it is meaningful
+# even across a restart/multiple replicas.
+AUDIT_ANOMALY_WINDOW_MINUTES = 15
+AUDIT_ANOMALY_THRESHOLD = 10
+
+# 15-C-fix (gate --full, gate-20261130T035948Z): the FIRST version of this query summed
+# every qualifying event SYSTEM-WIDE in the window, with no notion of "from where"/"against
+# whom". That counts correctly when a single account/IP is actually under attack, but
+# equally counts N UNRELATED, low-level failures from N DIFFERENT people/tests as if they
+# were one incident -- exactly what `scripts/gate.sh --full`'s own `e2e` step does by design
+# (10 parallel Playwright workers each independently exercising failed-login/MFA-failure/
+# rate-limit/CSP negative controls against a SHARED gate database): the raw SYSTEM-WIDE
+# total legitimately crossed 10 in that run even though no single source produced more than
+# a couple of events, firing `frontend/e2e/admin-dashboard.spec.ts`'s "a freshly seeded
+# stack has nothing to alert on" assertion for real. A fixed, dev-chosen window/threshold
+# over an UNGROUPED aggregate can never tell "one attacker, many attempts" apart from "many
+# unrelated people, one attempt each" -- the second case is background noise in both
+# production and this test suite, not an anomaly. Grouped by a best-available identity key
+# (`user_id` when authenticated, else the hashed `ip_hmac`, else the CSP report's own
+# `target` -- itself a (directive, origin) pair, so repeat reports about the SAME page/
+# directive still group together, else a shared 'unscoped' bucket for `EVENT_LOCKOUT`, which
+# deliberately records neither by design, see `api/auth.py`'s own comment) and alerts on the
+# LARGEST single group, not the grand total: a real brute-force/credential-stuffing burst
+# (many attempts concentrated on one account or from one IP) still crosses the threshold on
+# its own group; unrelated, independently-below-threshold noise from many different sources
+# never sums together into a false positive. `test_admin_api.py`'s
+# `test_admin_alerts_audit_anomaly_*` tests prove both directions plus the exact regression
+# this fixes (many distinct actors, each below threshold, never trips it even though their
+# system-wide total would).
+# 15-C-fix3 (gate --full, gate-20261130T062309Z): the per-group fix above (15-C-fix/fix2)
+# was real but incomplete -- it never reproduced under the REAL `--full` step order because
+# the actual largest group in that run was never login_failure/lockout at all. Reproduced
+# with every `STEP_TABLE` step before `e2e` in order (`scripts/gate.sh --only
+# environment,...,restart-check,eval,latency,e2e`): `e2e` FAILED again, `admin-alert-banner`
+# now reporting its own alert text (this fix's other half, the spec message) --
+# `audit_anomaly`, count 12. The real `e2e` backend log
+# (`.gate/e2e/backend.log`) showed the cause directly: `GET /wake` returned **57× 429, 1×
+# 204** in that single run -- `POST /auth/login` had ZERO 429s. `/wake`'s own rate limiter
+# (`rag_app.api.deps.rate_limit_wake_narrow`/`get_wake_rate_limiter`, DEC-050/T13.13.2) is
+# DELIBERATELY a single, GLOBAL 1-request-per-60-seconds bucket keyed ONLY by client IP (no
+# account exists for an unauthenticated ping) -- correct and unchanged by 15-C. Every one of
+# `e2e`'s 10 parallel Playwright workers reaches the backend through the SAME BFF/reverse-
+# proxy hop (ADR `adr_phase15_security_advanced.md`'s own "Deliberately target, not ip_hmac"
+# paragraph already names this exact "no source-distinguishing IP in this harness" property,
+# just never checked against this UNCHANGED, pre-existing route): `sendWakePing`
+# (`frontend/lib/wakePing.ts`) fires once per `/login`/`/chat` mount, and with ~36 tests
+# across 10 workers all sharing one apparent IP, nearly every ping after the very first loses
+# the bucket's single token and gets blocked -- each blocked call writes its own
+# `rate_limit_block` audit row, ALL coalescing into ONE group (`ip_hmac`, the only key `wake`
+# ever has) regardless of which of the many unrelated tests triggered it. This is background
+# test-harness noise, not a security signal: the 429 itself is already the full mitigation
+# (DEC-050 -- a blocked `/wake` call touches nothing, costs nothing, and proves nothing
+# beyond "the rate limiter is working"), so excluding it from THIS alert's aggregate loses no
+# real detection -- `rate_limit_block` from `login`/`chat`/`account`/`csp_report` (every
+# action that still has, or could have, a REAL distinguishing key) is unaffected.
+_AUDIT_ANOMALY_COUNT_SQL = """
+    SELECT COALESCE(MAX(group_count), 0) FROM (
+        SELECT count(*) AS group_count
+          FROM audit_events
+         WHERE event_type = ANY(:types)
+           AND created_at > now() - make_interval(mins => :mins)
+           AND NOT (event_type = 'rate_limit_block' AND target = :wake_action)
+         GROUP BY event_type, COALESCE(user_id::text, ip_hmac, target, 'unscoped')
+    ) grouped
+"""
 
 
 def _banner_alerts(
@@ -631,6 +833,34 @@ def _banner_alerts(
                     feature_ids=["abuse-rate-limiting"],
                 )
             )
+
+    # T15.3.6 (redesigned 15-C-fix, see _AUDIT_ANOMALY_COUNT_SQL's own comment): the LARGEST
+    # single-source concentration of security-anomaly events (failed logins, lockouts, MFA
+    # failures, rate-limit blocks, CSP reports -- rag_app.audit.ANOMALY_EVENT_TYPES) in the
+    # window, never the raw system-wide total. feature_ids="admin-api": the closest existing
+    # registry entry (DA-13-G1-5's own precedent above) -- no dedicated "security audit log"
+    # registry id exists yet.
+    anomaly_count = session.execute(
+        text(_AUDIT_ANOMALY_COUNT_SQL),
+        {
+            "types": list(audit.ANOMALY_EVENT_TYPES),
+            "mins": AUDIT_ANOMALY_WINDOW_MINUTES,
+            "wake_action": RATE_LIMIT_BLOCK_ACTION_WAKE,
+        },
+    ).scalar_one()
+    if anomaly_count >= AUDIT_ANOMALY_THRESHOLD:
+        alerts.append(
+            AdminAlertOut(
+                code="audit_anomaly",
+                severity="amber",
+                message=(
+                    f"{anomaly_count} security anomaly event(s) from a single source"
+                    f" (failed logins, lockouts, MFA failures, rate-limit blocks, CSP"
+                    f" reports) in the last {AUDIT_ANOMALY_WINDOW_MINUTES} min."
+                ),
+                feature_ids=["admin-api"],
+            )
+        )
     return alerts
 
 
@@ -852,6 +1082,234 @@ async def admin_stream(
     )
 
 
+# --- T15.9.2: admin creates an account (DEC-072 = E1) ----------------------------------------
+
+
+@router.post(
+    "/admin/users",
+    response_model=AdminCreateUserResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa("admin:users", route=("POST", "/admin/users"), matrix=False)
+        ),
+        Depends(rate_limit_account("admin_create_user")),
+    ],
+)
+def admin_create_user(
+    request: AdminCreateUserRequest, admin: CurrentUserDep, session: SessionDep
+) -> AdminCreateUserResponse:
+    """T15.9.1/T15.9.2 (DEC-072 = E1): the only way to get a new account while public signup
+    is closed, today. No usable password (``password_hash`` stays ``NULL`` -- login always
+    fails, same code path as an unknown/erased account, T12.4.1's dummy-hash branch) and
+    ``must_change_password=True`` until the one-time set-password link below is consumed
+    (``rag_app.api.auth.reset_password``, which clears it). MFA enrolment is not forced
+    HERE -- it is already mandatory for every admin at the point any admin-grade route is
+    first reached (``rag_app.authz.require_permission_and_mfa``: a session can never pass
+    MFA step-up without first enrolling), and T15.2.6 already enforces that for every
+    existing admin account.
+
+    **No account-existence oracle**: duplicate email and daily-cap-reached both reuse the
+    SAME generic 400 wording below -- the admin learns "this did not create an account",
+    never WHY, so this route cannot be used to probe which emails already exist (same
+    discipline as ``register``'s own enumeration-safe contract, just scoped to an
+    authenticated admin caller instead of the public)."""
+    settings = get_settings()
+    if not reserve_new_account(session, settings.new_account_daily_cap):
+        metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
+        audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+        session.commit()
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached")
+
+    # X10 (no TOCTOU): no upfront "does this email exist" SELECT -- the UNIQUE index on
+    # users.email (0002) is what actually decides it, caught below, exactly like
+    # ``rag_app.api.auth.register``'s own enumeration-safe insert.
+    raw_token = generate_verification_token()
+    try:
+        user = User(
+            email=request.email,
+            password_hash=None,
+            email_verified=True,  # an admin already vouches for the address (trusted path)
+            # No `role=` here (T12.3.3): the column's own DB default ('user') applies --
+            # the offline CLI (rag_app.admin) is the only writer of role='admin', anywhere.
+            must_change_password=True,
+        )
+        session.add(user)
+        session.flush()
+        session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
+        session.add(
+            PasswordResetToken(
+                user_id=user.id,
+                token_hash=hash_token(raw_token),
+                expires_at=dt.datetime.now(dt.UTC) + ACCOUNT_SETUP_TOKEN_TTL,
+            )
+        )
+    except IntegrityError as exc:
+        session.rollback()
+        release_new_account(session, settings.new_account_daily_cap)
+        orig = exc.orig
+        sqlstate = getattr(orig, "sqlstate", None)
+        diag = getattr(orig, "diag", None)
+        constraint = getattr(diag, "constraint_name", None) if diag is not None else None
+        # Same email-conflict detection as rag_app.api.auth._is_duplicate_email_conflict --
+        # only the users.email unique-constraint violation is treated as "already exists";
+        # anything else (a NOT NULL/FK problem on user_keys/password_reset_tokens) is a real
+        # bug and must surface as a 500, never be swallowed into this generic 400.
+        if sqlstate != "23505" or constraint != "users_email_key":
+            logger.error(
+                "admin_create_user: unexpected integrity error, not the email-conflict case"
+                " (%s)",
+                type(exc).__name__,
+            )
+            raise
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "could not create the account") from None
+
+    audit.record_event(
+        session, audit.EVENT_ACCOUNT_CREATED_BY_ADMIN, user_id=user.id, result="success"
+    )
+    record_admin_action(session, admin.id, "create_user", target=str(user.id), result="success")
+    session.commit()
+
+    # T12.1.11 discipline: the link only ever travels by email -- UNLESS SMTP is not
+    # configured at all, the task's own explicit "no-mail case" (local dev with no SMTP, or
+    # an operator who has not wired a mailbox yet) -- then, and only then, it is shown once
+    # in this response for the admin to copy/hand over directly.
+    link_shown = settings.smtp_host == ""
+    send_account_created_email(request.email, raw_token)
+
+    return AdminCreateUserResponse(
+        detail="Account created. A set-password link has been emailed.",
+        set_password_link=password_reset_link(raw_token) if link_shown else None,
+    )
+
+
+# --- T15.9.4: one-time expiring invite links (DEC-072 = D1) --------------------------------
+
+
+def _invite_register_link(raw_token: str) -> str:
+    """``/register?invite=...`` -- the FRONTEND's own page (T12.4.5/T12.4.6's own discipline:
+    every token link points at the frontend, never the backend directly), built the same way
+    as ``password_reset_link``. Invites are never emailed (changes-since-plan item (f)): the
+    admin always gets the raw link back in the create response, to copy or hand over
+    however they choose."""
+    base = get_settings().public_app_url.rstrip("/")
+    return f"{base}/register?invite={raw_token}"
+
+
+def _invite_status(invite: SignupInvite) -> str:
+    if invite.revoked_at is not None:
+        return "revoked"
+    if invite.redeemed_at is not None:
+        return "redeemed"
+    if invite.expires_at <= dt.datetime.now(dt.UTC):
+        return "expired"
+    return "pending"
+
+
+@router.post(
+    "/admin/invites",
+    response_model=AdminCreateInviteResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("POST", "/admin/invites"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_create_invite")),
+    ],
+)
+def admin_create_invite(
+    request: AdminCreateInviteRequest, admin: CurrentUserDep, session: SessionDep
+) -> AdminCreateInviteResponse:
+    """T15.9.4 (DEC-072 = D1): the only way a visitor registers while ``AUTH_MODE=demo`` --
+    see ``rag_app.api.auth.register``. The raw token is returned here ONCE (never emailed,
+    never logged, never audited or metric-labelled -- the audit row below carries only the
+    invite's own opaque id, same discipline as ``EVENT_ACCOUNT_CREATED_BY_ADMIN``)."""
+    invite_id, raw_token, expires_at = create_invite(session, admin.id, ttl_hours=request.ttl_hours)
+    audit.record_event(
+        session,
+        audit.EVENT_INVITE_CREATED,
+        user_id=admin.id,
+        target=str(invite_id),
+        result="success",
+    )
+    record_admin_action(session, admin.id, "create_invite", target=str(invite_id), result="success")
+    session.commit()
+    return AdminCreateInviteResponse(
+        detail="Invite created.",
+        invite_id=str(invite_id),
+        register_link=_invite_register_link(raw_token),
+        expires_at=expires_at,
+    )
+
+
+@router.get(
+    "/admin/invites",
+    response_model=AdminInvitesResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission_and_mfa("admin:users", route=("GET", "/admin/invites"))),
+        Depends(rate_limit_account("admin_list_invites")),
+    ],
+)
+def admin_list_invites(session: SessionDep) -> AdminInvitesResponse:
+    """No token, no hash, anywhere in this response (T15.9.4's own "list endpoint shows no
+    token or hash" requirement) -- only each invite's own opaque id and timestamps."""
+    rows = list_invites(session)
+    return AdminInvitesResponse(
+        invites=[
+            AdminInviteOut(
+                id=str(row.id),
+                created_at=row.created_at,
+                expires_at=row.expires_at,
+                redeemed_at=row.redeemed_at,
+                revoked_at=row.revoked_at,
+                status=_invite_status(row),
+            )
+            for row in rows
+        ]
+    )
+
+
+@router.post(
+    "/admin/invites/{invite_id}/revoke",
+    response_model=AdminRevokeInviteResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("POST", "/admin/invites/{invite_id}/revoke"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_revoke_invite")),
+    ],
+)
+def admin_revoke_invite(
+    invite_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> AdminRevokeInviteResponse:
+    """X10: ``revoke_invite`` is ONE atomic ``UPDATE`` -- an invite already redeemed or
+    revoked, or an unknown id, gets the SAME 409/404-free generic failure response (no
+    existence oracle beyond "this did not revoke anything")."""
+    if not revoke_invite(session, invite_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "invite could not be revoked")
+    audit.record_event(
+        session,
+        audit.EVENT_INVITE_REVOKED,
+        user_id=admin.id,
+        target=str(invite_id),
+        result="success",
+    )
+    record_admin_action(session, admin.id, "revoke_invite", target=str(invite_id), result="success")
+    session.commit()
+    return AdminRevokeInviteResponse(detail="Invite revoked.")
+
+
 # --- T13.1.8: admin erases another account (DEBT-002) --------------------------------------
 
 
@@ -963,7 +1421,10 @@ def admin_erase_user(
     ],
 )
 def mfa_enroll(
-    user: CurrentUserDep, session: SessionDep, request: MfaEnrollRequest | None = None
+    user: CurrentUserDep,
+    http: Request,
+    session: SessionDep,
+    request: MfaEnrollRequest | None = None,
 ) -> MfaEnrollResponse:
     """(Re-)start enrolment: a fresh, PENDING secret -- MFA is OFF (or off again, if it was
     already on) until ``/account/mfa/confirm`` proves the user can generate a valid code.
@@ -978,23 +1439,40 @@ def mfa_enroll(
     So that path additionally requires a valid CURRENT TOTP code or an unused recovery code
     in the request body, the same proof ``/account/mfa/step-up`` already demands
     (``claim_recovery_code``'s single atomic UPDATE, X10, applies here too -- never a
-    SELECT-then-UPDATE)."""
+    SELECT-then-UPDATE). T15.2.12/DEBT-052: the TOTP half also goes through
+    ``claim_totp_step`` -- the SAME code cannot be replayed to re-enrol a second time
+    either."""
     record = session.get(UserMfa, user.id)
     if record is not None and record.enabled:
         code = request.code if request is not None else None
-        verified = code is not None and mfa_service.verify_totp_code(
-            unwrap_key(record.secret_encrypted).decode(), code
+        step = (
+            mfa_service.verify_totp_code_with_step(
+                unwrap_key(record.secret_encrypted).decode(), code
+            )
+            if code is not None
+            else None
         )
+        verified = step is not None and claim_totp_step(session, user.id, step)
         if not verified and code is not None:
             # X10 (no TOCTOU): claim_recovery_code is ONE atomic UPDATE -- two concurrent
             # attempts with the same code can never both succeed, and an already-used code
             # can never succeed again.
             verified = claim_recovery_code(session, user.id, code)
         if not verified:
+            audit.record_event(session, audit.EVENT_MFA_REENROLL, user_id=user.id, result="failure")
             session.commit()  # persist the (non-)claim attempt either way, same as step-up
             metrics.MFA_REENROLL_TOTAL.labels(result="failure").inc()
             raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid code")
+        audit.record_event(session, audit.EVENT_MFA_REENROLL, user_id=user.id, result="success")
         metrics.MFA_REENROLL_TOTAL.labels(result="success").inc()
+        # T15.2.3 (DEBT-055 bundle, "revoke on trust change"): proven re-enrolment is as
+        # strong a signal as a password reset -- end every OTHER session now, same as
+        # `reset_password`'s `revoke_all`. The CURRENT session is kept (`revoke_all_except`,
+        # not `revoke_all`): this same request still needs it alive to reach
+        # `/account/mfa/confirm` next.
+        cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
+        if cookie_raw:
+            session_service.revoke_all_except(session, user.id, cookie_raw)
 
     secret = mfa_service.generate_totp_secret()
     if record is None:
@@ -1003,7 +1481,13 @@ def mfa_enroll(
         record.secret_encrypted = wrap_key(secret.encode())
         record.enabled = False
         record.confirmed_at = None
+        # T15.2.12/DEBT-052: a brand-new secret has its own, unrelated time-step numbering
+        # -- carrying over the OLD secret's last-accepted step would have no security
+        # meaning (and could coincidentally block a legitimately fresh code under the new
+        # secret).
+        record.last_totp_step = None
     session.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user.id))
+    audit.record_event(session, audit.EVENT_MFA_ENROLL, user_id=user.id, result="started")
     session.commit()
     # A live, authenticated user always has an email (an erased account cannot authenticate
     # at all -- rag_app.sessions.authenticate filters deleted_at).
@@ -1031,14 +1515,27 @@ def mfa_confirm(
     if record is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "no pending MFA enrolment")
     secret = unwrap_key(record.secret_encrypted).decode()
-    if not mfa_service.verify_totp_code(secret, request.code):
+    # T15.2.12/DEBT-052: the confirming code is claimed through the SAME atomic anti-replay
+    # path as step-up/re-enrolment -- a code already used elsewhere for this secret cannot
+    # also confirm the enrolment.
+    step = mfa_service.verify_totp_code_with_step(secret, request.code)
+    if step is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid code")
+    if not claim_totp_step(session, user.id, step):
+        # T15.2.12-fix/DA-15-B2-2: `step` matching means this code IS correct for this
+        # secret -- it was only refused because it (or a later one) was already claimed.
+        # Safe to say so distinctly on this route only because this branch is reachable
+        # only for an ALREADY-AUTHENTICATED session with a code that matched a real TOTP
+        # window; an attacker who does not know the secret essentially never lands here
+        # (step is None instead), so this adds no guessing signal over "invalid code".
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "code already used")
     record.enabled = True
     record.confirmed_at = dt.datetime.now(dt.UTC)
     session.execute(delete(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user.id))
     codes = mfa_service.generate_recovery_codes()
     for code in codes:
         session.add(MfaRecoveryCode(user_id=user.id, code_hash=hash_recovery_code(code)))
+    audit.record_event(session, audit.EVENT_MFA_CONFIRM, user_id=user.id, result="success")
     session.commit()
     return MfaConfirmResponse(recovery_codes=codes)
 
@@ -1074,22 +1571,38 @@ def mfa_step_up(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
 
     secret = unwrap_key(record.secret_encrypted).decode()
-    verified = mfa_service.verify_totp_code(secret, request.code)
+    # T15.2.12/DEBT-052: claim_totp_step is the SAME atomic anti-replay UPDATE as
+    # mfa_confirm/mfa_enroll use -- a code already accepted (here or on either of those two
+    # routes, since they share one `last_totp_step` column) cannot step up a second time.
+    step = mfa_service.verify_totp_code_with_step(secret, request.code)
+    verified = step is not None and claim_totp_step(session, user.id, step)
     if not verified:
         # X10 (no TOCTOU, docs/security/THREAT_MODEL.md "X10"): claim_recovery_code is ONE
         # atomic UPDATE -- two concurrent attempts with the same code can never both succeed.
         verified = claim_recovery_code(session, user.id, request.code)
 
     if not verified:
+        audit.record_event(
+            session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
+        )
         session.commit()  # persist the (non-)claim attempt either way
         metrics.MFA_STEP_UP_TOTAL.labels(result="failure").inc()
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid code")
+        # T15.2.12-fix/DA-15-B2-2: `step is not None` here means the code WAS correct for
+        # this secret (verify_totp_code_with_step matched a real window) but claim_totp_step
+        # already refused it, and the recovery-code fallback above also failed (a TOTP-shaped
+        # code never equals a recovery-code hash). Distinguishing this from a genuinely wrong
+        # code adds no guessing signal for an attacker who does not know the secret -- only a
+        # correct code reaches this branch at all -- and this route already requires an
+        # authenticated session.
+        detail = "code already used" if step is not None else "invalid code"
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail)
 
     new_raw = session_service.rotate(session, cookie_raw)
     if new_raw is None:
         session.commit()
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session no longer valid")
     session_service.set_mfa_verified(session, new_raw)
+    audit.record_event(session, audit.EVENT_MFA_STEPUP_SUCCESS, user_id=user.id, result="success")
     session.commit()
     set_session_cookie(response, new_raw)
     set_csrf_cookie(response, new_raw)

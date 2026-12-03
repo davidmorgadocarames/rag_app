@@ -31,17 +31,21 @@ test("register, one streamed chat turn, logout, then login again", async ({ page
   const email = uniqueEmail();
   const password = "correct-horse-battery-staple";
 
+  // T15.9.1/T15.9.5 (DEC-072): closed signup removed LoginPanel's open, always-visible
+  // register form -- the real UI path now needs an admin-generated invite link (its own
+  // coverage: access-modes.spec.ts). This test's own point is the LOGIN/chat/logout/
+  // re-login path through the real browser, so it registers the one fresh account it needs
+  // with a direct BFF call (same fix as helpers.ts's registerAndReachChat) and continues
+  // with the real UI exactly as before. ENV=dev (REQUIRE_EMAIL_VERIFICATION defaults off)
+  // lets an unverified account log in -- the dedicated Mailpit verify flow is its own test
+  // below, not every register here.
+  const registerResponse = await page.request.post("/api/auth/register", {
+    data: { email, password },
+  });
+  expect(registerResponse.ok()).toBe(true);
+
   await page.goto("/login");
   await openVaultDoor(page);
-  await page.getByText("Need access? Register").click();
-  await page.getByPlaceholder("email").fill(email);
-  await page.getByPlaceholder(/password/).fill(password);
-  await page.getByRole("button", { name: "REGISTER" }).click();
-  // T12.4.4: no session on register any more -- the panel shows the generic response and
-  // switches back to the login form (same email already filled); sign in explicitly. ENV=dev
-  // (REQUIRE_EMAIL_VERIFICATION defaults off) lets an unverified account log in -- the
-  // dedicated Mailpit verify flow is its own test below, not every register here.
-  await expect(page.getByText(/you'll receive an email/i)).toBeVisible();
   await page.getByPlaceholder("email").fill(email);
   await page.getByPlaceholder(/password/).fill(password);
   await page.getByRole("button", { name: "ENTER" }).click();
@@ -95,13 +99,12 @@ test("register, verify via Mailpit, then login reaches chat", async ({ page }) =
   const apiBase = process.env.MAILPIT_API_URL;
   if (!apiBase) throw new Error("MAILPIT_API_URL not set (scripts/gate.sh's step_e2e)");
 
-  await page.goto("/login");
-  await openVaultDoor(page);
-  await page.getByText("Need access? Register").click();
-  await page.getByPlaceholder("email").fill(email);
-  await page.getByPlaceholder(/password/).fill(password);
-  await page.getByRole("button", { name: "REGISTER" }).click();
-  await expect(page.getByText(/you'll receive an email/i)).toBeVisible();
+  // T15.9.1/T15.9.5: same direct-registration fix as the test above -- this test's own point
+  // is the verification-email round trip, unaffected by how the account was created.
+  const registerResponse = await page.request.post("/api/auth/register", {
+    data: { email, password },
+  });
+  expect(registerResponse.ok()).toBe(true);
 
   const body = await waitForEmailBody(apiBase, email);
   const token = extractToken(body);

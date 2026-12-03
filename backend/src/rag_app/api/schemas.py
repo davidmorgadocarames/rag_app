@@ -49,6 +49,11 @@ class RegisterRequest(StrictModel):
     # email local part) is `rag_app.password_policy.validate_password`, below -- this Field's
     # own bound is only a cheap backstop against an absurdly long body.
     password: str = Field(min_length=1, max_length=256)
+    # T15.9.4 (DEC-072 = D1): AUTH_MODE=demo's only way to register -- a one-time invite
+    # token (rag_app.invites). Ignored entirely in enterprise mode and when
+    # AUTH_ALLOW_OPEN_SIGNUP is set (changes-since-plan item (b)/(d)). Same length bound as
+    # every other raw-token field in this module (VerifyEmailRequest.token, etc.).
+    invite: str | None = Field(default=None, min_length=1, max_length=512)
 
     @model_validator(mode="after")
     def _check_password_policy(self) -> RegisterRequest:
@@ -101,6 +106,25 @@ class ResetPasswordRequest(StrictModel):
         return self
 
 
+class ChangePasswordRequest(StrictModel):
+    """T15.9.2: an AUTHENTICATED route (unlike ``ResetPasswordRequest``, which consumes an
+    unauthenticated token) -- no old password is asked for: the forced-change gate
+    (``rag_app.api.auth.get_current_user``) already proves the caller holds a live,
+    cookie-authenticated session, the same proof ``/account/mfa/enroll``'s first-time path
+    already accepts as sufficient."""
+
+    password: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def _check_password_length_and_denylist(self) -> ChangePasswordRequest:
+        # Same reasoning as ResetPasswordRequest: the email-substring half of the policy is
+        # re-checked server-side once the caller's own email is known.
+        problems = validate_password(self.password, "")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+
 class UserOut(BaseModel):
     id: str
     email: str | None  # None once erasure scrubbed it (0005)
@@ -116,6 +140,29 @@ class UserOut(BaseModel):
 
 class MessageResponse(BaseModel):
     detail: str
+
+
+class AccountSessionOut(BaseModel):
+    """One row of ``GET /account/sessions`` (T15.2.1): ``id`` is the session's own hashed
+    primary key (``rag_app.sessions``'s ``hash_token(raw)`` — a one-way SHA-256 digest of a
+    256-bit random value, not a secret itself; it never yields a usable session on its own,
+    same reasoning the table's own docstring already applies to a stolen row) so the
+    frontend has a stable key for the list and "log out everywhere" has something to point
+    at. Never a raw IP (the Done-when's own wording) — ``device_hint`` is the only
+    client-recognisable field, and it is coarse by construction
+    (``rag_app.sessions.device_hint_from_user_agent``)."""
+
+    id: str
+    device_hint: str | None
+    created_at: dt.datetime
+    last_seen_at: dt.datetime
+    # True for the session the CURRENT request authenticated with -- computed server-side
+    # from the request's own cookie (the frontend can never read an HttpOnly cookie itself).
+    current: bool
+
+
+class AccountSessionsResponse(BaseModel):
+    sessions: list[AccountSessionOut]
 
 
 class ResendVerificationResponse(BaseModel):
@@ -341,6 +388,30 @@ class AdminErasureResponse(BaseModel):
     last_purger_run: LastPurgerRunOut | None
 
 
+class AuditEventOut(BaseModel):
+    """T15.3.6: one row of the security audit log (``rag_app.audit``) -- ``target`` is
+    always the SAME opaque value the emitter wrote (never raw PII); ``user_id``/``ip_hmac``
+    are already-opaque identifiers (an account id, a keyed digest), never a raw address.
+    ``actor_role`` (15-C-fix, the audit panel): a LEFT JOIN against the live ``users`` table,
+    done once per response, never stored on ``audit_events`` itself -- null whenever
+    ``user_id`` is null (``lockout``/``csp_report`` never carry one by design, see
+    ``rag_app/api/auth.py``'s own comment) or once the actor's account no longer exists
+    (erasure already nulls ``user_id`` first)."""
+
+    id: str
+    event_type: str
+    user_id: str | None
+    actor_role: str | None
+    target: str | None
+    result: str
+    ip_hmac: str | None
+    created_at: dt.datetime
+
+
+class AdminAuditEventsResponse(BaseModel):
+    events: list[AuditEventOut]
+
+
 class ErasureActionResponse(BaseModel):
     detail: str
     request_id: str
@@ -361,6 +432,69 @@ class AdminEraseUserRequest(StrictModel):
 class AdminEraseUserResponse(BaseModel):
     detail: str
     request_id: str
+
+
+# --- T15.9.2: admin-created accounts (DEC-072 = E1) ----------------------------------------
+
+
+class AdminCreateUserRequest(StrictModel):
+    """T12.3.3: ``role`` is deliberately NOT a field here -- no request schema anywhere in
+    this codebase has one (``test_admin_cli.py::test_no_api_route_ever_sets_role``), so a
+    new, always-``role='user'`` account is the only thing this route can ever create. A
+    SEPARATE admin account (DEBT-055c, runbook guidance) is still provisioned only through
+    the offline CLI (``rag_app.admin``)."""
+
+    email: str = Field(min_length=3, max_length=255)
+
+
+class AdminCreateUserResponse(BaseModel):
+    detail: str
+    # Populated ONLY when the e-mail could not be sent (SMTP not configured) -- the no-mail
+    # case the task names explicitly; otherwise None (the link only ever travels by email,
+    # same T12.1.11 discipline as every other token link in this codebase).
+    set_password_link: str | None = None
+
+
+# --- T15.9.4: one-time expiring invite links (DEC-072 = D1) --------------------------------
+
+
+class AdminCreateInviteRequest(StrictModel):
+    """Changes-since-plan item (a): default 72h, max 7 days (168h) -- bounded here so an
+    out-of-range value is rejected with a plain 422, never reaching
+    ``rag_app.invites.create_invite``."""
+
+    ttl_hours: int = Field(default=72, ge=1, le=24 * 7)
+
+
+class AdminCreateInviteResponse(BaseModel):
+    detail: str
+    invite_id: str
+    # Shown exactly ONCE, here -- never emailed (changes-since-plan item (f): no new e-mail
+    # type), never logged, audited or metric-labelled (the audit row below carries only the
+    # invite's own opaque id).
+    register_link: str
+    expires_at: dt.datetime
+
+
+class AdminInviteOut(BaseModel):
+    """No token, no hash -- an opaque id only (T15.9.4's own "list endpoint shows no token or
+    hash" requirement). ``status`` is derived server-side from the three timestamps, never
+    computed client-side."""
+
+    id: str
+    created_at: dt.datetime
+    expires_at: dt.datetime
+    redeemed_at: dt.datetime | None
+    revoked_at: dt.datetime | None
+    status: str
+
+
+class AdminInvitesResponse(BaseModel):
+    invites: list[AdminInviteOut]
+
+
+class AdminRevokeInviteResponse(BaseModel):
+    detail: str
 
 
 # --- T13.3.5: defence lab (local only, DEC-028) --------------------------------------------

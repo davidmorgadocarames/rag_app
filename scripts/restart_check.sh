@@ -8,9 +8,11 @@
 #   1. `compose -p P up db`; the BACKEND IMAGE ALONE is started once without migrate: it must
 #      exit and leave no `alembic_version` (it never migrates, T11.2.5)
 #   2. `compose -p P up backend`: db → db-roles → migrate (one-shot, exit 0, head) → backend
-#   3. register a dedicated throwaway account → verify it via Mailpit (T12.4.10: the real
-#      SMTP/token flow, not a direct SQL UPDATE) → login (cookie, no Bearer) → one chat turn
-#      ("hello", answered without the LLM) → note the conversation id
+#   3. bootstrap a dedicated throwaway account via the EXISTING `rag_app.admin demo-account`
+#      CLI (T12.4.11/DEC-007, run inside the backend container with `compose exec` -- 15-G1-fix:
+#      AUTH_MODE closed signup refuses POST /auth/register unconditionally now, with no
+#      ENV=prod-safe escape hatch) → login (cookie, no Bearer) → one chat turn ("hello",
+#      answered without the LLM) → note the conversation id
 #   4. restart: `down` WITHOUT -v, then `up` as project Q (default Q = P) → login → the
 #      conversation's first message must decrypt to "hello"
 #   5. --restart-master-key (DA-D-2): `down`, `up` with a NEW random DATA_MASTER_KEY → the
@@ -26,11 +28,10 @@
 #
 # Safety: runs the REAL docker-compose.yml plus scripts/restart_check.compose.yml, which swaps
 # the external dev volume for a throwaway one (created here, removed at the end) and publishes
-# only the API on 127.0.0.1:$RESTART_CHECK_API_PORT (default 18000; no DB port) and this
-# project's OWN Mailpit HTTP API on 127.0.0.1:$RESTART_CHECK_MAILPIT_API_PORT (default 18025),
-# so it can run while the development stack is up. Refuses the development projects (rag_ia,
-# rag_app), any resolved development volume, an existing throwaway volume and a busy API/
-# Mailpit port. Fresh random JWT_SECRET / CSRF_SECRET / DATA_MASTER_KEY per run unless set.
+# only the API on 127.0.0.1:$RESTART_CHECK_API_PORT (default 18000; no DB port), so it can run
+# while the development stack is up. Refuses the development projects (rag_ia, rag_app), any
+# resolved development volume, an existing throwaway volume and a busy API port. Fresh random
+# CSRF_SECRET / DATA_MASTER_KEY per run unless set.
 # Removes both projects (containers, network, locally built images) and the throwaway volume
 # at the end unless --keep.
 set -euo pipefail
@@ -40,11 +41,6 @@ COMPOSE_FILE="${RESTART_CHECK_COMPOSE_FILE:-$ROOT/docker-compose.yml}"
 OVERRIDE_FILE="$ROOT/scripts/restart_check.compose.yml"
 export RESTART_CHECK_API_PORT="${RESTART_CHECK_API_PORT:-18000}"
 API="http://127.0.0.1:$RESTART_CHECK_API_PORT"
-# T12.4.10: this project's OWN Mailpit (restart_check.compose.yml publishes its API/web-UI
-# port here) -- distinct from the development stack's Mailpit (127.0.0.1:8025) so both can
-# run at once.
-export RESTART_CHECK_MAILPIT_API_PORT="${RESTART_CHECK_MAILPIT_API_PORT:-18025}"
-MAILPIT_API="http://127.0.0.1:$RESTART_CHECK_MAILPIT_API_PORT"
 DEV_PROJECTS=" rag_ia rag_app "
 DEV_VOLUMES=" rag_ia_pgdata rag_app_pgdata "
 UP_TIMEOUT="${RESTART_CHECK_UP_TIMEOUT:-300}"
@@ -74,13 +70,6 @@ done
 case "$RESTART_CHECK_API_PORT" in
   5432 | 8000 | 3000 | 11434) refuse "port $RESTART_CHECK_API_PORT belongs to the development stack" ;;
 esac
-[[ "${RESTART_CHECK_MAILPIT_API_PORT:-}" =~ ^[0-9]+$ ]] \
-  || refuse "RESTART_CHECK_MAILPIT_API_PORT must be a number"
-case "$RESTART_CHECK_MAILPIT_API_PORT" in
-  5432 | 8000 | 3000 | 11434 | 8025 | 1025) refuse "port $RESTART_CHECK_MAILPIT_API_PORT belongs to the development stack" ;;
-esac
-[ "$RESTART_CHECK_API_PORT" != "$RESTART_CHECK_MAILPIT_API_PORT" ] \
-  || refuse "RESTART_CHECK_API_PORT and RESTART_CHECK_MAILPIT_API_PORT must differ"
 command -v docker >/dev/null || refuse "docker not found"
 command -v curl >/dev/null || refuse "curl not found"
 docker info >/dev/null 2>&1 || refuse "docker is not reachable (start Docker Desktop)"
@@ -92,26 +81,38 @@ new_master_key() { python3 -c 'import base64,os; print(base64.urlsafe_b64encode(
 
 RESTART_CHECK_VOLUME="${project}-pgdata-$(rand 4)"
 export RESTART_CHECK_VOLUME
-export JWT_SECRET="${JWT_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
-# CSRF_SECRET (T12.1.4): required by docker-compose.yml like JWT_SECRET/DATA_MASTER_KEY --
+# CSRF_SECRET (T12.1.4): required by docker-compose.yml like DATA_MASTER_KEY --
 # a fresh random one per run unless set, so `docker compose config` never refuses here.
 export CSRF_SECRET="${CSRF_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
-# CLIENT_IP_HMAC_KEYS (T12.1.6, DEBT-033/DA-12aC-1): required with ENV=prod (this script's
-# default below) since 12a-C's validate_api_settings change -- same throwaway-value pattern
-# as CSRF_SECRET/JWT_SECRET, else the backend refuses to start and every `up` step here fails.
+# CLIENT_IP_HMAC_KEYS (T12.1.6, DEBT-033/DA-12aC-1, 15-F-fix2): required with ENV=prod (this
+# script's default below) since 12a-C's validate_api_settings change, AND unconditionally
+# required by docker-compose.yml itself since 15-F-fix2 (both the backend and frontend
+# services now use `:?`, like CSRF_SECRET) -- `docker compose config`/`up` interpolates every
+# service's variables up front, so an unset value here would fail even though this script
+# never starts the `frontend` service. Same throwaway-value pattern as CSRF_SECRET.
 export CLIENT_IP_HMAC_KEYS="${CLIENT_IP_HMAC_KEYS:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')}"
-# LOCKOUT_HMAC_SECRET (T12.4.2): required like CSRF_SECRET/JWT_SECRET, else the backend
+# LOCKOUT_HMAC_SECRET (T12.4.2): required like CSRF_SECRET, else the backend
 # refuses to start and every `up` step here fails.
 export LOCKOUT_HMAC_SECRET="${LOCKOUT_HMAC_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')}"
+# SECRAG_APP_PASSWORD (T15.3.7/15-C2): required by docker-compose.yml's db-roles AND backend
+# services since the backend now connects as secrag_app (least privilege), not the DB
+# owner -- same throwaway-value-unless-set pattern as every secret above.
+export SECRAG_APP_PASSWORD="${SECRAG_APP_PASSWORD:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')}"
 export DATA_MASTER_KEY="${DATA_MASTER_KEY:-$(new_master_key)}"
 export ENV="${ENV:-prod}"
-# T12.4.4: with this script's own ENV=prod default, REQUIRE_EMAIL_VERIFICATION also
-# defaults to true (config.py) -- but docker-compose.yml never maps that bool through from
-# the host shell (unlike the string secrets above: an unset bool there would arrive as an
-# explicit empty string, which fails pydantic's bool parsing and crashes the backend). This
-# script tests data persistence across a restart, not the email flow (no Mailpit here), so
-# its dedicated throwaway account is marked verified directly in the database (step 3,
-# below) right after registering, instead.
+# T15.9.1/15-G1-fix: AUTH_ALLOW_OPEN_SIGNUP is a dev-only flag (`dev_only_flag()`) that the
+# backend's own start-up guard (`check_dev_only_flags`) REFUSES to start on at all with
+# ENV=prod -- docker-compose.yml's own default (`${AUTH_ALLOW_OPEN_SIGNUP:-true}`, for the
+# ordinary local dev flow) would otherwise apply here too and break step 2 ("up") outright,
+# before step 3 ever runs. This script no longer needs open registration at all (step 3
+# bootstraps through the admin CLI instead) -- explicitly false, never left to the
+# dev-friendly default, so this is not a production bypass either.
+export AUTH_ALLOW_OPEN_SIGNUP="${AUTH_ALLOW_OPEN_SIGNUP:-false}"
+# T12.4.4: with this script's own ENV=prod default, REQUIRE_EMAIL_VERIFICATION also defaults
+# to true (config.py). That no longer matters for step 3's account either way: the admin CLI
+# (`rag_app.admin demo-account`, T12.4.11/DEC-007) creates it already `email_verified=True`,
+# the same as the direct-SQL-update approach this comment used to describe before T12.4.10
+# added the real-SMTP verify flow this fix now removes again (15-G1-fix).
 original_key="$DATA_MASTER_KEY"
 
 # resolved_volumes <project> [key]: the volume names compose resolves for that project (all,
@@ -276,35 +277,7 @@ status_of() { tail -n1 <<<"$1"; }
 body_of() { sed '$d' <<<"$1"; }
 json_get() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 
-# --- Mailpit (T12.4.10): read the verification/reset link out of the project's OWN Mailpit --
-mailpit_wait_for_body() {  # <to-email> → the message's plain-text/HTML body
-  local to="$1" deadline id query
-  deadline=$((SECONDS + 20))
-  query="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))' "to:$to")"
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    id="$( (curl -sS "$MAILPIT_API/api/v1/search?query=$query" \
-      | python3 -c 'import json,sys; m=json.load(sys.stdin).get("messages") or []; print(m[0]["ID"] if m else "")') 2>/dev/null || true)"
-    if [ -n "$id" ]; then
-      curl -sS "$MAILPIT_API/api/v1/message/$id" \
-        | python3 -c 'import json,sys; b=json.load(sys.stdin); print(b.get("Text") or b.get("HTML") or "")'
-      return 0
-    fi
-    sleep 0.5
-  done
-  return 1
-}
-mailpit_extract_token() {  # <email body> → the token= query value
-  python3 -c '
-import re, sys
-match = re.search(r"token=([^\s&\"\x27<]+)", sys.argv[1])
-if not match:
-    sys.exit(1)
-print(match.group(1))' "$1"
-}
-
 email="restart-check-$(rand 6)@example.com"
-password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
-creds="{\"email\": \"$email\", \"password\": \"$password\"}"
 
 # --- 1. the backend image alone never migrates (T11.2.5) ---------------------------------
 say "compose -p $project up db; backend image alone, without migrate"
@@ -330,25 +303,26 @@ migrate_state="$(compose "$project" ps -a --format '{{.State}} {{.ExitCode}}' mi
 head="$(db_sql "$project" "SELECT version_num FROM alembic_version")"
 say "migrate one-shot: exited 0, alembic $head"
 
-# --- 3. account + one encrypted message -----------------------------------------------------
-res="$(http POST /auth/register "$creds")"
-[ "$(status_of "$res")" = 202 ] || fail "register" "HTTP $(status_of "$res") on /auth/register"
-say "registered a dedicated throwaway account"
-# T12.4.10: verify via the REAL Mailpit flow (register -> Mailpit API -> extract the token
-# from the real email -> POST /auth/verify) -- this script's ENV=prod default makes
-# REQUIRE_EMAIL_VERIFICATION default to true, like a real deployment, so login would
-# otherwise 403. No more direct `UPDATE users SET email_verified = true`.
-verify_body="$(mailpit_wait_for_body "$email")" \
-  || fail "verify" "no verification email arrived at Mailpit ($MAILPIT_API) for the throwaway account"
-verify_token="$(mailpit_extract_token "$verify_body")" \
-  || fail "verify" "the verification email's body had no 'token=' link"
-res="$(http POST /auth/verify "{\"token\": \"$verify_token\"}")"
-[ "$(status_of "$res")" = 200 ] || fail "verify" "HTTP $(status_of "$res") on /auth/verify"
-say "verified via Mailpit (real SMTP send, real token)"
-# T12.4.10 ("no Bearer anywhere"): login now sets the session/CSRF cookies http() tracks --
+# --- 3. account (admin-bootstrap CLI, T15.9.2/15-G1-fix) + one encrypted message -----------
+# AUTH_MODE closed signup (15-G1) refuses POST /auth/register unconditionally, in every
+# mode, with no ENV=prod-safe escape hatch (AUTH_ALLOW_OPEN_SIGNUP is a dev-only flag --
+# refused outright above). This dedicated throwaway account is instead bootstrapped with the
+# SAME CLI built for the interview/demo-account need (`rag_app.admin demo-account`,
+# T12.4.11/DEC-007), run inside the backend container (`compose exec`) -- already
+# `email_verified=True`, so this also drops the old register → Mailpit-verify dance
+# entirely (that real-SMTP coverage lives in the security-suite's own email tests, not here;
+# this step only checks that data survives a restart).
+bootstrap_out="$(compose "$project" exec -T backend python -m rag_app.admin demo-account --email "$email")" \
+  || fail "bootstrap account" "rag_app.admin demo-account exited non-zero: $bootstrap_out"
+say "bootstrapped a dedicated throwaway account via rag_app.admin demo-account"
+password="$(sed -n 's/^password (shown once, never logged -- copy it now): //p' <<<"$bootstrap_out")"
+[ -n "$password" ] \
+  || fail "bootstrap account" "could not read the generated password from: $bootstrap_out"
+creds="{\"email\": \"$email\", \"password\": \"$password\"}"
+# T12.4.10 ("no Bearer anywhere"): login sets the session/CSRF cookies http() tracks --
 # every later call authenticates with them, never an Authorization header.
 res="$(http POST /auth/login "$creds")"
-[ "$(status_of "$res")" = 200 ] || fail "register" "HTTP $(status_of "$res") on /auth/login right after verify"
+[ "$(status_of "$res")" = 200 ] || fail "register" "HTTP $(status_of "$res") on /auth/login right after bootstrap"
 [ -s "$SESSION_COOKIE_FILE" ] || fail "register" "login did not set the session cookie"
 
 session="$(cat "$SESSION_COOKIE_FILE")"

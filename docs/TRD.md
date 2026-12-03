@@ -797,6 +797,95 @@ catalogue analysis; this is the implementation summary.
   missing/forged/stale signature falls back to the connection address and emits a
   `result`-labelled security event (`client_ip_signature_total{result="verified|fallback|
   stale|forged"}`, no IP label — `rag_app.metrics.CLIENT_IP_SIGNATURE_TOTAL`).
+  **BFF-side production fail-fast (DA-15-F-1, 2026-11-30):** the backend's own
+  `validate_api_settings` (`config.py`) already refuses to start with `ENV=prod` and an empty
+  `CLIENT_IP_HMAC_KEYS` — but that only checked the backend's OWN setting, not whether the BFF
+  was actually signing. Once DEBT-074 made `register()`'s per-client velocity limit depend on
+  signing too, a frontend secretRef gone empty after initial setup (rotation mistake, a
+  redeploy missing `--set-env-vars`, a manual portal edit) silently reverted EVERY per-client
+  control to the shared-bucket bug, with no crash and no alert — only a
+  `client_ip_signature_total{result="fallback"}` counter tick. `frontend/lib/bffConfig.ts`
+  mirrors the backend's style (throw at config load, like its existing `BACKEND_URL` check):
+  with `NODE_ENV=production` (the only production signal that already exists anywhere in the
+  BFF — `frontend/Dockerfile` bakes it into every built image, including the one CD deploys to
+  Azure; the frontend has no `ENV=dev/prod` variable of its own to mirror) and an
+  empty/missing/whitespace-only `CLIENT_IP_HMAC_KEYS`, `bffConfig()` refuses the config rather
+  than silently falling back. The thrown message names the variable only, never a key value.
+  Dev (`next dev`) and `node --test` never set `NODE_ENV=production`, so today's
+  unsigned/fallback behaviour there is unchanged (`bffConfig.test.ts`'s negative controls).
+  **A real boot-time crash, not a per-request 500 (15-F-fix3, correcting 15-F-fix's own
+  claim):** 15-F-fix originally called `bffConfig()` only lazily, inside each route handler's
+  own function body (`api/health`, `api/wake`, `api/[...path]`, `admin/page.tsx`) — the
+  standalone server (`node server.js`) started fine, the port opened, and every real request
+  (including `/api/health`) came back as a 500 from an otherwise `Running`/`Healthy` replica;
+  `/admin` additionally mapped the thrown config error into the SAME misleading "waking, reload
+  this page" banner a genuine cold start shows (`app/admin/page.tsx`'s old inline
+  `loadFeatures()` caught `bffConfig()`'s throw in the same catch-all as the backend fetch —
+  fixed by extracting the decision into `lib/adminLoadFeatures.ts`, which calls the config
+  loader OUTSIDE the try/catch so a config error always propagates). Neither of those is a
+  "crash-loop". 15-F-fix3 adds `frontend/instrumentation.ts` (Next's own server-boot hook,
+  stable since Next 15, no config flag needed) so the SAME check now runs once at boot. Its
+  `register()` does not just let the thrown error propagate, though: measured directly on this
+  repo's built standalone server (`next build` then `node .next/standalone/server.js`), a plain
+  throw from `register()` is only logged ("Failed to prepare server") by an eager,
+  fire-and-forget `prepare()` call inside Next's own server code — the process stays up and a
+  lazily-initialized render path keeps answering every request with its own 500, which is the
+  SAME non-crash signature as before, just with one extra log line. `register()` therefore logs
+  the error and calls `process.exit(1)` itself. Re-measured with that fix in place: the process
+  exits non-zero in well under a second, before any request can be served — a real, observable
+  crash Container Apps restarts (a genuine crash-loop) and CD's own post-deploy
+  `scripts/cd/health_check.sh` correctly never sees a healthy response to roll forward on.
+  `next build` never calls `register()` at all (Next skips it during
+  `NEXT_PHASE=phase-production-build`), so this is a boot-time-only check, same as
+  `BACKEND_URL`'s own pre-existing unconditional throw in `bffConfig.ts` never having broken a
+  build either.
+  **The boot-time exit is scoped to `NODE_ENV=production` only (15-F-fix4, DA re-check on
+  e8c4390/medium).** 15-F-fix3's `register()` exited(1) on ANY `bffConfig()` error in every
+  `NODE_ENV`, not just production — `bffConfig()`'s pre-existing `BACKEND_URL` check is
+  unconditional (always throws if unset, regardless of `NODE_ENV`), and before 15-F-fix3 that
+  only ever ran lazily per request, so `next dev` without `BACKEND_URL` set started fine and
+  only failed on the first page that hit the BFF. Once `register()` ran at boot with no
+  `NODE_ENV` guard of its own, the same unconditional check became a boot-time exit for a
+  contributor who had not yet created `frontend/.env.local` — a materially worse first-run
+  failure, undisclosed by 15-F-fix3's own scope. Fixed: `register()` now only calls
+  `exitProcess` when `env.NODE_ENV === "production"`; in production any `bffConfig()` error
+  (missing `BACKEND_URL` or empty `CLIENT_IP_HMAC_KEYS`) still exits before serving (kept —
+  both are equally fatal there, and Azure's built image always sets `NODE_ENV=production`),
+  but in dev/test a `bffConfig()` boot error is only logged as a warning, restoring the
+  pre-15-F-fix3 "starts, fails lazily on first use" behaviour for anything short of a
+  production boot. See `README.md`'s "Run the frontend" section for the corrected
+  `BACKEND_URL`/`frontend/.env.local` guidance (it previously claimed a
+  `http://localhost:8000` default that does not exist in `bffConfig.ts`).
+  **Local `docker compose up` is no longer a self-reported boundary (closed by 15-F-fix2,
+  2026-11-30):** this paragraph used to flag that the local full-stack `docker compose up`
+  workflow built the SAME image (`NODE_ENV=production` baked in) as Azure, with
+  `CLIENT_IP_HMAC_KEYS` defaulting to empty in `.env.example` — so the documented local flow
+  would hit the same guard Azure does. 15-F-fix2 fixed this (not just documented it):
+  `docker-compose.yml` now requires `CLIENT_IP_HMAC_KEYS` (the same `${VAR:?...}` pattern
+  already used for `CSRF_SECRET`/`LOCKOUT_HMAC_SECRET`) on BOTH the `backend` and `frontend`
+  services, and `README.md`/`.env.example` were updated to generate it alongside the other
+  three secrets. `docker compose config`/`up` now fails immediately with one clear message if
+  it is unset, never a container that starts and then fails on its first request.
+  **`CLIENT_IP_TRUSTED_HOPS` semantics (T15.8.1, DEBT-063):** `X-Forwarded-For` is a
+  comma-separated list that each hop (proxy/ingress) APPENDS to on its way in; the entry at
+  `trustedHops` positions in from the RIGHT is the one the BFF trusts as "the real client" —
+  `frontend/lib/clientIp.ts::extractClientIp` (tested fixture-by-fixture in
+  `frontend/lib/clientIp.test.ts`). `0` (the default) trusts the right-most entry outright —
+  correct when Azure's own ingress is the only thing that ever appends to the header before
+  the BFF reads it. **Too LOW** (e.g. `0` when the BFF's own runtime also appends a local
+  hop) picks up that extra, usually-identical local/socket address instead of the real
+  client — not a spoofing risk by itself, but it quietly re-creates the exact "one shared
+  bucket" problem signing exists to fix (measured once per environment at the T12.6a.5 Azure
+  smoke, not re-measured automatically). **Too HIGH is a real spoofing risk, not just a
+  degradation:** `X-Forwarded-For` is client-settable on the way IN — a caller can prepend
+  arbitrary fake entries of its own before any trusted hop ever appends anything; trusting
+  more hops in from the right than your own infrastructure actually adds walks back into
+  that attacker-controlled prefix, letting a single attacker claim a fresh IP on every
+  request and defeat the rate limit entirely (`extractClientIp` clamps an excessive
+  `trustedHops` to the FIRST entry rather than erroring, so a misconfiguration this far wrong
+  is silent, not a crash — `frontend/lib/clientIp.test.ts::"extractClientIp never goes
+  negative: too many trusted hops clamps to the first entry"`). Set it to the exact number of
+  hops your own infrastructure adds between the real client and the BFF, no more.
   **Caveat (DA-12aC-2, DEBT-034, accepted until 12b):** this only protects callers that
   actually go through the BFF — a request reaching the still-public backend directly in 12a
   falls back to the shared address, so `login:<email>:<ip>` collapses to `login:<email>`

@@ -21,9 +21,32 @@ import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useState } from "react";
 
 import QrCode from "@/components/QrCode";
-import { ApiError, adminPing, me, mfaConfirm, mfaEnroll, mfaStepUp } from "@/lib/api";
+import {
+  ApiError,
+  adminPing,
+  isForcedPasswordChangeError,
+  me,
+  mfaConfirm,
+  mfaEnroll,
+  mfaStepUp,
+} from "@/lib/api";
 
 type Stage = "loading" | "firstEnroll" | "returning" | "enrolling" | "confirmed";
+
+// DA-15-B2-2: on this page a just-used TOTP code can plausibly be re-entered moments later
+// into the NEXT form down (confirm -> step-up right after enrolling, or step-up -> re-enrol
+// in the "returning" stage) -- same session, same still-displayed authenticator digits,
+// well within the 30s TOTP window. The backend's anti-replay correctly refuses it every
+// time; only this hint changes, never the refusal.
+const REUSED_CODE_HINT =
+  "This code was just used -- wait for the next code in your authenticator app, then try again.";
+// Matches the distinct detail api/admin.py's mfa_confirm/mfa_step_up return for exactly
+// this case (a code that WAS correct but already claimed) -- safe there because only an
+// already-authenticated session with an actually-correct code ever reaches that branch, so
+// it adds no guessing signal for an attacker. /account/mfa/enroll's re-enrolment proof keeps
+// the generic "invalid code" message on purpose, so onReenroll below shows the same hint
+// without needing the backend to tell the cases apart.
+const REPLAYED_CODE_DETAIL = "code already used";
 
 export default function AccountSecurityPage() {
   const router = useRouter();
@@ -43,6 +66,12 @@ export default function AccountSecurityPage() {
   const [error, setError] = useState<string | null>(null);
 
   function handleError(err: unknown) {
+    // T15.9.5: a forced-change session goes to /change-password, never /login (it IS
+    // authenticated -- it is just blocked everywhere else until it changes its password).
+    if (isForcedPasswordChangeError(err)) {
+      router.replace("/change-password");
+      return;
+    }
     if (err instanceof ApiError && err.status === 401) {
       router.replace("/login");
       return;
@@ -93,9 +122,12 @@ export default function AccountSecurityPage() {
       setStage("enrolling");
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
-        // The backend's own message ("invalid code") is already generic/safe to show --
-        // nothing here distinguishes "wrong TOTP" from "reused recovery code" either.
-        setError("That code didn't match. Nothing was changed.");
+        // DA-15-B2-2: /account/mfa/enroll's re-enrolment proof keeps the generic "invalid
+        // code" detail on purpose (no distinct backend signal here) -- this hint covers
+        // BOTH "that was wrong" and "that was already used elsewhere (e.g. on the step-up
+        // form above)" without creating a guessing oracle.
+        setReenrollCode("");
+        setError(`That code didn't match, or it was already used. ${REUSED_CODE_HINT}`);
       } else {
         handleError(err);
       }
@@ -110,7 +142,12 @@ export default function AccountSecurityPage() {
       setRecoveryCodes(res.recovery_codes);
       setStage("confirmed");
     } catch (err) {
-      handleError(err);
+      if (err instanceof ApiError && err.message === REPLAYED_CODE_DETAIL) {
+        setConfirmCode("");
+        setError(REUSED_CODE_HINT);
+      } else {
+        handleError(err);
+      }
     }
   }
 
@@ -123,7 +160,12 @@ export default function AccountSecurityPage() {
       setStepUpMessage(res.detail);
       await probeAdmin();
     } catch (err) {
-      handleError(err);
+      if (err instanceof ApiError && err.message === REPLAYED_CODE_DETAIL) {
+        setStepUpCode("");
+        setError(REUSED_CODE_HINT);
+      } else {
+        handleError(err);
+      }
     }
   }
 

@@ -1,0 +1,77 @@
+"""``rag_app.purger.run_one_in_background`` (T13.1.5; DEBT-048/T15.3.8 least-privilege fix):
+admin purge-now/retry must run the purger's batch-delete SQL through a secrag_purger-scoped
+connection (``Settings.purger_database_url``), never through the API's own ``database_url`` --
+and must fail CLOSED (do nothing, log a warning) when that setting is unset, rather than
+silently falling back to the wider credential."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+
+import pytest
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session
+
+from rag_app.config import get_settings
+from rag_app.db.models import DeletionRequest, UserKey
+from rag_app.erasure import request_erasure
+from rag_app.purger import run_one_in_background
+
+pytestmark = pytest.mark.db
+
+
+def _open_tombstone(engine: Engine) -> uuid.UUID:
+    user_id = uuid.uuid4()
+    with Session(engine) as session:
+        session.execute(
+            text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+            {"u": user_id, "e": f"{user_id.hex}@example.test"},
+        )
+        session.add(UserKey(user_id=user_id, wrapped_key=b"wrapped"))
+        session.commit()
+        assert request_erasure(session, user_id) is True
+        request_id = session.scalar(
+            select(DeletionRequest.id).where(DeletionRequest.user_id == user_id)
+        )
+    assert request_id is not None
+    return request_id
+
+
+def test_run_one_in_background_is_a_noop_without_purger_database_url(
+    db_engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    """DEBT-048: fails CLOSED -- never falls back to database_url (the API's own, wider
+    credential)."""
+    assert get_settings().purger_database_url is None
+    request_id = _open_tombstone(db_engine)
+    with caplog.at_level(logging.WARNING, logger="rag_app.purger"):
+        run_one_in_background(request_id)
+    assert any("PURGER_DATABASE_URL is not set" in r.message for r in caplog.records)
+    with db_engine.connect() as conn:
+        status = conn.execute(
+            text("SELECT status FROM deletion_requests WHERE id = :i"), {"i": request_id}
+        ).scalar_one()
+    assert status == "pending"  # untouched -- nothing ran
+
+
+def test_run_one_in_background_uses_the_purger_scoped_url_when_set(
+    db_engine: Engine, db_url: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Positive control: once ``PURGER_DATABASE_URL`` is set, the purge actually runs --
+    through that URL, not the default engine. The harness database's OWNER url stands in
+    for a real secrag_purger URL here (the harness never grants secrag_purger a LOGIN
+    password, see backend/tests/security/test_db_roles.py's own docstring on that gap) --
+    the point of this test is the CODE PATH (which URL `Purger` is built from), not the
+    role's own grants (covered separately by test_startup_db.py's grants test)."""
+    purger_url = db_url.render_as_string(hide_password=False)  # type: ignore[attr-defined]
+    monkeypatch.setenv("PURGER_DATABASE_URL", purger_url)
+    assert get_settings().purger_database_url == purger_url  # Settings() reads env live, no cache
+
+    request_id = _open_tombstone(db_engine)
+    run_one_in_background(request_id)
+    with db_engine.connect() as conn:
+        status = conn.execute(
+            text("SELECT status FROM deletion_requests WHERE id = :i"), {"i": request_id}
+        ).scalar_one()
+    assert status == "done"

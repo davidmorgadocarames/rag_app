@@ -247,3 +247,39 @@ downgrade **refuses** while any conversation holds a non-null `summary_encrypted
 them is a rollback path once that data exists (roll images back
 instead — [ADR phase 11, Rollback](adr/adr_phase11_stability.md#rollback); 0006/0007/0008/
 0009 stay in place after a rollback).
+
+## 6. Migrations 0012-0013 (Phase 15.9, DEC-072 = E1 + D1)
+
+**Pre-existing gap, not fixed here (scoped to this row's own "(0012/0013)" instruction):**
+migrations 0010 (`audit_events`, `sessions.device_hint`, the daily token-budget table) and
+0011 (`user_mfa.last_totp_step`, TOTP anti-replay) were never added to this file by the
+blocks that shipped them (15-C/15-B2) — `backend/src/rag_app/db/models.py` and
+`backend/migrations/versions/` are the source of truth for those two until a follow-up
+closes that gap. This section documents only the two migrations T15.9.6 names.
+
+| Table / column | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `users.must_change_password` (0012) | bool, `NOT NULL DEFAULT false` | Forces a password change before any other authenticated route: `rag_app.api.auth.get_current_user` refuses (403) every route outside `FORCED_CHANGE_ALLOWED_ROUTES` (`/auth/logout`, `/auth/change-password`, `/account/mfa/enroll`, `/account/mfa/confirm`) while this is set. Set `true` by `POST /admin/users` (admin-created accounts, E1); cleared by `POST /auth/reset` or `POST /auth/change-password`'s own successful consume (the same statement that first makes the account usable, 15-G1's self-reported boundary — see the ADR). No `PURGE_STEPS` entry needed (rides on the existing `users` row); no new grant either — a new column on an already-granted table needs none (same precedent as 0009's `summary_encrypted`). |
+| `new_accounts_daily` (0012) | `day` date PK · `created_count` int `NOT NULL DEFAULT 0` | The global daily new-account cap counter (`rag_app.signup_cap`), the SAME shape as `usage_daily` (0005) — no personal data, no FK, one row per UTC day. No explicit grant (covered by `db/roles.sql`'s existing `ALTER DEFAULT PRIVILEGES`, same precedent as `usage_daily`); no `PURGE_STEPS` entry (same reasoning as `usage_daily`). |
+| `signup_invites` (0013) | `id` uuid PK (`gen_random_uuid()`) · `token_hash` varchar unique (SHA-256 — only the hash is stored, same discipline as `password_reset_tokens`/`email_verification_tokens`) · `created_by` uuid → `users` (**`ON DELETE SET NULL`**, indexed) · `expires_at` timestamptz (default 72 h, max 7 days) · `redeemed_at` timestamptz null · `revoked_at` timestamptz null · `created_at` timestamptz default `now()` | One-time, expiring invite links for demo mode (D1). Redeemed atomically (`UPDATE … WHERE redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING`, X10) by `POST /auth/register`'s own `invite` field; `created_by` is nulled leaf-first by `rag_app.erasure.PURGE_STEPS` when the creating admin is later erased (X3 — caught by the FK-target scan, not the name-based one, since the column is neither `user_id`/`admin_id`/`*_hmac`); an age-based retention sweep for long-closed (redeemed/revoked/expired beyond `INVITE_RETENTION_DAYS`) rows rides the EXISTING `secrag_purger` loop (`rag_app.purger.Purger._run_locked`, alongside the pre-existing `purge_expired_lockouts` call), no new Job. `GET /admin/invites` never returns `token_hash`; `status` (`pending`/`redeemed`/`revoked`/`expired`) is derived server-side from the three timestamps, never stored. |
+
+**Grants (0013, extending the table in §5 above).** `secrag_app`'s default-privilege
+`DELETE` on `signup_invites` is explicitly **revoked** (narrowed — the app itself only
+creates/reads/updates an invite row via `POST`/`GET /admin/invites*`, it never deletes one,
+same narrowing shape 0010 already applied to `secrag_app` on `audit_events`/
+`master_key_fingerprint`). `secrag_purger` gets `SELECT, DELETE, UPDATE (created_by)` on
+`signup_invites` — two distinct jobs on the SAME role/connection: the X3 purge step (nulls
+`created_by` when the creating admin is erased) and the age-based retention sweep (deletes
+a whole closed row once past `INVITE_RETENTION_DAYS`). `secrag_backup` needs nothing new
+(already covered by its own `ALTER DEFAULT PRIVILEGES`). 0013 checks that `secrag_purger`
+exists first (same existence-check precedent as 0005 onward); 0012 makes no new grant at
+all (see the table above).
+
+**Downgrade.** 0012's `must_change_password` column **refuses** to downgrade while any user
+still has it set `true` — losing the column silently would let that account skip its forced
+change entirely, a real security regression, same "no rollback path once such data exists"
+rule as 0007/0008/0009/0011 (§5); `new_accounts_daily` has no such refusal (a pure,
+re-derivable daily counter, same as `usage_daily`). 0013's `signup_invites` downgrade is
+**always safe** (unconditional `DROP TABLE`) — unlike `must_change_password`, an invite link
+carries nothing that must outlive the table. Roll back images instead where a refusal
+applies (ADR phase 11, Rollback).

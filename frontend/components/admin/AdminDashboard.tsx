@@ -18,17 +18,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
+  adminAuditEvents,
   adminErasure,
   adminEval,
   adminFeatures,
   adminLatency,
   type AdminAlertOut,
+  type AdminAuditEventsResponse,
   type AdminErasureResponse,
   type AdminEvalResponse,
   type AdminFeaturesResponse,
   type AdminLatencyResponse,
   type FeatureHealthOut,
 } from "@/lib/api";
+import { auditNavTag } from "@/lib/adminAudit";
 import {
   alertSeverityCounts,
   chatLatencySummary,
@@ -43,6 +46,8 @@ import { useWakeState } from "@/lib/useWakeState";
 import { WakeUpError } from "@/lib/wakeUp";
 
 import WakeBanner from "../WakeBanner";
+import AccountsPanel from "./AccountsPanel";
+import AuditPanel from "./AuditPanel";
 import DefenceLabPanel from "./DefenceLabPanel";
 import ErasurePanel from "./ErasurePanel";
 import FeatureDrawer from "./FeatureDrawer";
@@ -59,13 +64,19 @@ interface AdminDashboardProps {
   initial: AdminFeaturesResponse;
 }
 
-type Section = "triage" | "pipeline" | "quality" | "erasure" | "lab";
+type Section = "triage" | "pipeline" | "quality" | "erasure" | "audit" | "accounts" | "lab";
 
 const SECTION_DEFS: { key: Section; label: string }[] = [
   { key: "triage", label: "Triage" },
   { key: "pipeline", label: "Pipeline" },
   { key: "quality", label: "Quality" },
   { key: "erasure", label: "Erasure" },
+  // T15.3.6 (15-C-fix): not in the approved mockup (no "Audit" section exists in it) --
+  // appended after the mockup's own five sections, never inserted between them.
+  { key: "audit", label: "Audit" },
+  // T15.9.5 (DEC-072 = E1 + D1): same "no mockup, append after the existing sections"
+  // precedent as Audit above -- admin-created accounts + one-time invite links.
+  { key: "accounts", label: "Accounts" },
   { key: "lab", label: "Defence lab" },
 ];
 
@@ -226,6 +237,12 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
   const [erasure, setErasure] = useState<AdminErasureResponse | null>(null);
   const [latency, setLatency] = useState<AdminLatencyResponse | null>(null);
   const [evalResult, setEvalResult] = useState<AdminEvalResponse | null>(null);
+  // T15.3.6 (15-C-fix): lazily fetched -- unlike every other section's data, this never
+  // rides the hot poll/SSE path (fetched once the "audit" nav item is actually opened, via
+  // the effect below, same "fetch when needed" shape as refreshErasure's own manual re-fetch
+  // after an action, not the eager initial-load effect every other section uses).
+  const [auditEvents, setAuditEvents] = useState<AdminAuditEventsResponse | null>(null);
+  const [auditLoading, setAuditLoading] = useState(false);
   const [alerts, setAlerts] = useState<AdminAlertOut[]>(initial.alerts ?? []);
   const [banner, setBanner] = useState<string | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -302,6 +319,28 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
     setErasure(await adminErasure());
     setLastSync(Date.now());
   }, []);
+
+  // T15.3.6 (15-C-fix): no `onWaking`/`onRecovered` wiring here on purpose -- this section
+  // is opened occasionally, never part of the page-load wake-up race the trio below guards
+  // (deliberately NOT using the shared `wake` banner for a section nobody is staring at on
+  // first paint); a failure here just leaves the panel's own "Refreshing..." state cleared,
+  // with nothing new rendered, same as any other ordinary fetch failure.
+  const refreshAudit = useCallback(async () => {
+    setAuditLoading(true);
+    try {
+      setAuditEvents(await adminAuditEvents());
+    } finally {
+      setAuditLoading(false);
+    }
+  }, []);
+
+  // Lazy load: the FIRST time the Audit nav item is opened, never before (and never again
+  // automatically after that -- the panel's own "Refresh" button covers a manual re-fetch).
+  useEffect(() => {
+    if (section === "audit" && auditEvents === null && !auditLoading) {
+      void refreshAudit();
+    }
+  }, [section, auditEvents, auditLoading, refreshAudit]);
 
   // First client-side load (SSR only fetched /admin/features) -- regardless of live mode.
   // T13.9.1: wired to the same wake hooks as refreshAll, so a cold-start-shaped failure
@@ -412,6 +451,12 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
     pipeline: `${latency?.stages.length ?? 0} stages`,
     quality: qualityNavTag(evalResult),
     erasure: `${queueSummary.pending} pending`,
+    // T15.3.6 (15-C-fix): lazily fetched, so "n/a" until the section has been opened at
+    // least once -- never a fabricated 0 before the real count is actually known.
+    audit: auditNavTag(auditEvents?.events ?? null),
+    // T15.9.5: never fetched on the hot poll/SSE path (same lazy-load precedent as "audit"
+    // above) -- the panel loads its own invite list the first time it is opened.
+    accounts: "manage",
     lab: "local",
   };
 
@@ -569,6 +614,10 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
           {section === "erasure" && (
             <ErasurePanel erasure={erasure} onChanged={refreshErasure} />
           )}
+          {section === "audit" && (
+            <AuditPanel events={auditEvents} loading={auditLoading} onRefresh={refreshAudit} />
+          )}
+          {section === "accounts" && <AccountsPanel />}
           {section === "lab" && <DefenceLabPanel features={features} />}
         </div>
       </div>

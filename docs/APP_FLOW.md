@@ -12,7 +12,7 @@ comes next.
 
 ```
 Landing (/)  — static vault-door hero + "Inside the vault" corpus explainer
-  ├─▶ Sign up (/signup) ─▶ Verify email (/verify) ─▶ Login (/login)
+  ├─▶ Register (/register?invite=…) ─▶ Login (/login)   [DEC-072 = D1, demo mode only — §2.1]
   ├─▶ Login (/login) ─────────────────────────────────▶ Chat (/chat)
   ├─▶ Login (/login) ─▶ Forgot password (/forgot-password) ─▶ Reset (/reset) ─▶ Login (/login)
   └─▶ (public) About / docs links
@@ -22,32 +22,57 @@ Chat (/chat)              [authenticated]
   ├─▶ History (/history)
   └─▶ Account (/account) ─▶ Delete my data (confirm) ─▶ Landing
 
+Change password (/change-password)  [authenticated, must_change_password set — T15.9.5]
+  └─ every other authenticated page redirects here until a new password is set, or
+     "Sign out instead"
+
 Admin dashboard (/admin)  [authenticated, role=admin, MFA set on the session]
   ├─ overview + feature cards + banner alerts (erasure/lockout/probe/email/daily-cap)
   ├─▶ Latency / Security / Quality panels (read-only, "now" on Azure — R6-4)
   ├─▶ Erasure panel ─▶ Purge now / Retry / Erase an account (DEBT-002)
+  ├─▶ Audit panel (read-only security audit log, T15.3.6)
+  ├─▶ Accounts panel ─▶ Create user / Create, copy, revoke invite (DEC-072, T15.9.5)
   └─▶ Defence lab tab (local only, LAB_ENABLED — absent, not just hidden, elsewhere)
 ```
 
 ## 2. Flows
 
-### 2.1 Sign up
+### 2.1 Sign up — closed, by invitation or admin-created only (DEC-072 = E1 + D1, T15.9.1-6)
 
-1. User opens **`/signup`**, enters email + password.
-2. On **Create account** (T12.4.3/T12.4.4):
-   - Client validates format; server enforces the password policy (>= 12 chars, NCSC/
-     SecLists breach-list check, must not contain the email's local part).
-   - Server runs **risk scoring** (IP velocity, disposable-email check). High risk → 403,
-     no account created.
-   - **Generic 202** either way — a brand-new account, an address that already has one, or
-     a race between two sign-ups of the same address — never a 409 (F3/F11, user
-     enumeration): "If that address can be used to register, you'll receive an email."
-     A new account's row is created (`email_verified = false`) and a verification email is
-     sent to it; an already-registered address instead gets a "you already have an account"
-     notice — the caller cannot tell which happened. **No session is opened** (not even for
-     a brand-new account): the UI shows the generic message and stays on the sign-in form.
-3. The scrubbed email of an ERASED account is free again at once: re-registering it right
-   after an erasure creates a genuinely new account (D-ER).
+There is **no open public sign-up page any more** — `POST /auth/register` always refuses
+unless it carries a valid, unredeemed, unrevoked, unexpired `invite` token AND the
+deployment's `AUTH_MODE` is `demo`. Both `enterprise` (E1) and `demo` without a usable
+invite give the SAME generic 403, never distinguishing the two modes or a real address from
+a fake one by response or timing (F3/F11, user enumeration — DEC-072's own extension of it).
+There are exactly two ways into the app:
+
+**(a) Enterprise mode (E1) — an administrator creates the account.** The admin opens
+**`/admin`**'s **Accounts** panel, enters an email under **Create a user**, and submits. The
+backend creates the row with no usable password and `must_change_password = true`, and
+e-mails a one-time set-password link (reusing the password-reset token machinery, 72 h
+TTL) — or, if no SMTP server is configured at all, shows the raw link once in the admin's
+own browser instead, with a copy button and a "you will not be able to see this link again"
+note (never stored client-side). The new user opens that link → **`/reset?token=…`** (the
+SAME page `/forgot-password` already uses) → sets a password → **`/login`**. Who may be
+given an account is entirely the deploying organisation's own decision — there is no
+built-in domain allow-list.
+
+**(b) Demo mode (D1) — a one-time invite link.** The admin's Accounts panel also offers
+**Create an invite** (default 72 h, max 7 days); the raw register link
+(`/register?invite=<token>`) is shown once, the same way, and is never e-mailed (it is
+handed to the intended visitor however the operator chooses). Opening that link renders
+**`/register`** with a real sign-up form (email + password); with no `invite` in the URL at
+all, the SAME page shows a neutral "Registration is by invitation. Ask an administrator for
+an invite link." message instead, with **no form** — a visitor cannot tell "enterprise
+mode" from "demo mode, no link issued yet" from this screen either. On submit, the token is
+redeemed exactly once (a reused/expired/revoked one gets the same generic 403 as closed
+signup); a brand-new account's row is created (`email_verified = false`) and a verification
+email is sent to it — **no session is opened**, same as every registration outcome always
+behaved; the UI shows the generic response and a link back to `/login`.
+
+The scrubbed email of an ERASED account is free again at once: re-registering (either way
+above) it right after an erasure creates a genuinely new account (D-ER). The global daily
+new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from both paths.
 
 ### 2.2 Verify email
 
@@ -69,8 +94,9 @@ Admin dashboard (/admin)  [authenticated, role=admin, MFA set on the session]
 1. User opens **`/login`**: the **vault door** fills the screen (idles with a periodic "clic"). This is
    a purely visual layer — the auth logic below is unchanged.
 2. User presses **ABRIR** → the wheel spins, the bolts retract, the view zooms into the vault, and a
-   minimal **access panel** (email + password, ENTER, and a sign in / register toggle) fades in. With
-   `prefers-reduced-motion`, ABRIR reveals the panel immediately (no spin/zoom).
+   minimal **access panel** (email + password, ENTER) fades in, plus a plain "Need access?" link to
+   **`/register`** (§2.1 — DEC-072: no inline open-registration form here any more) and "Forgot
+   password?". With `prefers-reduced-motion`, ABRIR reveals the panel immediately (no spin/zoom).
 3. User enters credentials. On **ENTER**:
    - Server checks **login rate limit** (token bucket) for the IP/account.
    - Verifies argon2 hash; requires `email_verified = true`.
@@ -101,6 +127,24 @@ Admin dashboard (/admin)  [authenticated, role=admin, MFA set on the session]
 5. A link to **`/login`** appears on success. Invalid/expired/already-used token → an error
    message; the token is NOT consumed by a rejected password (the user can retry with the
    same link).
+
+### 2.3c Forced password change (T15.9.2/T15.9.5)
+
+1. While an account's `must_change_password` flag is set, every authenticated route except
+   `/auth/logout`/`/auth/change-password`/the MFA-enrol routes refuses with a 403 — every
+   protected page redirects to **`/change-password`** instead of showing that error: the
+   one true server-rendered page (`/admin`) redirects server-side, every client-rendered
+   page (`/chat`, `/account*`) redirects on the next API call that hits the same 403.
+2. **`/change-password`** needs no token — the session cookie + CSRF header are the proof.
+   On **Set new password**: `POST /auth/change-password` sets the new hash, clears the
+   flag, and (same "logout everywhere" discipline as `/reset`) revokes every session
+   including this one → the page shows the server's own confirmation and a link to
+   `/login`. "Sign out instead" is always available too.
+3. **Self-reported boundary:** today's only account-creation path that sets this flag (an
+   admin-created account, §2.1(a)) already clears it in the SAME step that first makes the
+   account usable (`/reset`'s own consume) — so this screen is reachable, generic,
+   defence-in-depth infrastructure, not yet exercised end to end by any real flow in this
+   phase. See `docs/adr/adr_phase15_security_advanced.md`'s 15-G1/15-G3 sections.
 
 ### 2.4 Ask a question (core loop)
 
@@ -341,15 +385,15 @@ Admin dashboard (/admin)  [authenticated, role=admin, MFA set on the session]
 | Route | Auth required | Notes |
 |-------|---------------|-------|
 | `/` | no | Landing |
-| `/signup`, `/login`, `/verify`, `/reset`, `/forgot-password` | no | `/verify`/`/reset` (T12.4.5/T12.4.6): a GET only renders the page; its own button POSTs the token |
-| `/chat`, `/account` | yes | Redirect to `/login` if not authenticated |
+| `/register`, `/login`, `/verify`, `/reset`, `/forgot-password` | no | `/register` (T15.9.5, DEC-072): shows a form only with a valid-looking `?invite=` in the URL, else a neutral "by invitation" message; `/verify`/`/reset` (T12.4.5/T12.4.6): a GET only renders the page, its own button POSTs the token |
+| `/chat`, `/account`, `/change-password` | yes | Redirect to `/login` if not authenticated; `/change-password` (T15.9.5) also requires `must_change_password` to make any sense, but the cookie-presence guard is the same |
 | `POST /chat/stream`, `POST /chat`, `GET/PATCH/DELETE /conversations…` | yes | Chat is rate-limited (cost-aware) and counted against the global daily answer cap |
-| `POST /auth/register`, `POST /auth/resend-verification`, `POST /auth/verify`, `POST /auth/forgot-password`, `POST /auth/reset` | no | T12.4.4/T12.4.6: register/resend-verification/forgot-password never confirm whether an address already has an account (generic response either way); resend/forgot-password are reached by email, not a session; each is rate-limited per real IP, per recipient and globally (T12.4.8) |
+| `POST /auth/register`, `POST /auth/resend-verification`, `POST /auth/verify`, `POST /auth/forgot-password`, `POST /auth/reset`, `POST /auth/change-password` | no (register: closed, see §2.1); change-password: yes | T12.4.4/T12.4.6/T15.9.1-2: register always refuses without a valid `demo`-mode invite (DEC-072); resend-verification/forgot-password never confirm whether an address already has an account (generic response either way); resend/forgot-password are reached by email, not a session; `change-password` is the one authenticated route a forced-change session can always reach; each is rate-limited per real IP, per recipient and globally (T12.4.8) |
 | `DELETE /account` | yes | |
 | `POST /api/csp-report` | no | Unauthenticated, rate-limited by real IP, CSRF-exempt (no session to protect) — the browser's CSP violation reports (Phase 12a, TRD §8.1) |
-| `/admin` | yes + role=admin + MFA set on the session | SSR shell proves this server-side before any admin content renders (T13.2.1); an ordinary user or a non-stepped-up admin sees a plain denied placeholder |
-| `GET /admin/features`, `GET /admin/metrics`, `GET /admin/latency`, `GET /admin/eval`, `GET /admin/erasure`, `GET /admin/alerts`, `GET /admin/stream` (local only) | yes + role=admin + MFA set | `admin:read`; read-only, no PII in any response (T13.1.7) |
-| `POST /admin/erasure/{id}/purge-now`, `POST /admin/erasure/{id}/retry`, `POST /admin/users/erase` | yes + role=admin + MFA set | `admin:users`; audited in `admin_actions` (migration 0008) |
+| `/admin` | yes + role=admin + MFA set on the session | SSR shell proves this server-side before any admin content renders (T13.2.1); an ordinary user or a non-stepped-up admin sees a plain denied placeholder; a forced-change session (T15.9.5) is redirected to `/change-password` instead |
+| `GET /admin/features`, `GET /admin/metrics`, `GET /admin/latency`, `GET /admin/eval`, `GET /admin/erasure`, `GET /admin/alerts`, `GET /admin/stream` (local only), `GET /admin/audit/events` | yes + role=admin + MFA set | `admin:read`; read-only, no PII in any response (T13.1.7) |
+| `POST /admin/erasure/{id}/purge-now`, `POST /admin/erasure/{id}/retry`, `POST /admin/users/erase`, `POST /admin/users`, `POST /admin/invites`, `GET /admin/invites`, `POST /admin/invites/{id}/revoke` | yes + role=admin + MFA set | `admin:users`; audited (`admin_actions`/`audit_events`); the invite routes are DEC-072 = D1 (T15.9.4/T15.9.5) |
 | `GET /admin/lab/runs`, `POST /admin/lab/run` | yes + role=admin + MFA set, **local only** | Absent (404) with `LAB_ENABLED` off or `ENV=prod` — never a 403 (DEC-028) |
 | any other page route | no | T13.10.1/T13.10.2 (DEBT-057): Next's App Router renders `app/not-found.tsx` with a real HTTP 404 — never a soft-404 200; `/admin` for a non-admin and any real `/api/...` path are unaffected (they are real routes, see below) |
 

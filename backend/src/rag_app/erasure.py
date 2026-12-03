@@ -52,9 +52,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from rag_app import audit
 from rag_app.config import get_settings
 from rag_app.db.models import DeletionRequest, User, UserKey, UserSession
-from rag_app.lockout import delete_lockout_for_email
+from rag_app.lockout import delete_lockout_for_email, lockout_key
 from rag_app.retention import BACKUP_RETENTION_DAYS, TOMBSTONE_EXPORT_RETENTION_DAYS
 
 _metrics: ModuleType | None
@@ -223,6 +224,54 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM admin_actions WHERE admin_user_id = :uid)",
         remaining_count="SELECT count(*) FROM admin_actions WHERE admin_user_id = :uid",
     ),
+    # signup_invites (0013, T15.9.4): NOT a delete -- same "pseudonymise, keep the row" shape
+    # as the admin_actions step above. created_by is a real FK to users.id (caught by the
+    # FK-TARGET scan below, not the name-based one -- "created_by" matches neither
+    # user_id/admin_id/*_hmac): severing it here, leaf-first before the admin's own users
+    # row, is the PRIMARY mechanism (defence in depth with the column's own
+    # ON DELETE SET NULL). The age-based retention sweep that deletes a WHOLE closed invite
+    # row (rag_app.invites.purge_expired_invites) is a SEPARATE, non-per-user concern -- see
+    # that module, wired into rag_app.purger.Purger._run_locked, same shape as
+    # rag_app.lockout.purge_expired_lockouts.
+    PurgeStep(
+        name="signup_invites",
+        table="signup_invites",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM signup_invites WHERE created_by = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            UPDATE signup_invites SET created_by = NULL WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM signup_invites WHERE created_by = :uid)",
+        remaining_count="SELECT count(*) FROM signup_invites WHERE created_by = :uid",
+    ),
+    # audit_events (0010, T15.3.1/T15.3.5): NOT a delete -- same "pseudonymise, keep the row"
+    # shape as the admin_actions step above (the audit log must outlive the account it is
+    # about). secrag_purger's grant here is UPDATE (user_id) only, never DELETE.
+    PurgeStep(
+        name="audit_events",
+        table="audit_events",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM audit_events WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            UPDATE audit_events SET user_id = NULL WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM audit_events WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM audit_events WHERE user_id = :uid",
+    ),
+    # daily_token_budget (0010, T15.3.1/T15.3.5): a pure usage counter, never a security
+    # record -- deleted outright (leaf-first, before users), unlike audit_events above.
+    PurgeStep(
+        name="daily_token_budget",
+        table="daily_token_budget",
+        delete_batch="""
+            WITH victim AS (
+                SELECT user_id, day FROM daily_token_budget WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM daily_token_budget WHERE (user_id, day) IN (
+                SELECT user_id, day FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM daily_token_budget WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM daily_token_budget WHERE user_id = :uid",
+    ),
     # Lockout rows join here when 12b-B adds its table.
     PurgeStep(
         name="users",
@@ -258,6 +307,28 @@ X3_SCAN_SQL = r"""
             OR column_name LIKE '%\_hmac' ESCAPE '\')
      ORDER BY 1, 2"""
 
+# Columns carrying user-linked content that structurally evade BOTH scans above (not named
+# like user_id/*_hmac, no FK to users/conversations/messages) -- curated by hand, since no
+# query can find them. ``uncovered_user_columns`` checks every member UNCONDITIONALLY, never
+# excused merely because its own TABLE happens to have an unrelated PURGE_STEPS entry (that
+# table-level shortcut is exactly how ``audit_events.target`` went undetected in the first
+# place: the audit_events/user_id purge step made the scan treat the WHOLE table as covered,
+# hiding this completely different, email-derived column -- DA-15-C-fix2-1). Each member
+# needs an entry in ``X3_NONOBVIOUS_COVERED`` (its real, non-generic purge mechanism) or in
+# ``X3_EXEMPTIONS``; ``test_x3_nonobvious_registry_is_enforced_not_just_declared`` (negative
+# control) proves removing the covering entry makes the scan flag it again.
+X3_NONOBVIOUS_USER_LINKED_COLUMNS: frozenset[tuple[str, str]] = frozenset(
+    {("audit_events", "target")}
+)
+
+# (table, column) -> how a X3_NONOBVIOUS_USER_LINKED_COLUMNS member is actually purged.
+X3_NONOBVIOUS_COVERED: dict[tuple[str, str], str] = {
+    ("audit_events", "target"): "lockout.lockout_key(secret, email) for login_failure/lockout"
+    " rows (auth.py's login()) -- scrubbed by erasure._short_step while the live email is"
+    " still known, in the SAME transaction as delete_lockout_for_email (DA-15-C-fix2-1); the"
+    " audit_events PURGE_STEPS entry above only nulls user_id, never target",
+}
+
 # DEBT-017 / DA-G1-6 (13-B): the scan above only ever catches a COLUMN NAME that happens to
 # look user-linked -- a real foreign key to users/conversations/messages with a differently
 # named column (e.g. a future ``owner_id``) sailed straight through it. This second scan
@@ -280,18 +351,24 @@ X3_FK_SCAN_SQL = """
 def uncovered_user_columns(session: Session) -> list[str]:
     """``table.column`` of every user-linked column with neither a purge step nor an
     exemption (X3) -- found by the column-NAME scan, the FK-TARGET scan (DEBT-017/DA-G1-6),
-    or both. Empty = covered."""
+    or ``X3_NONOBVIOUS_USER_LINKED_COLUMNS`` (DA-15-C-fix2-1 -- columns neither scan can ever
+    find at all). The manual registry is checked unconditionally, never excused by a table's
+    own, unrelated ``PURGE_STEPS`` membership alone -- see its docstring. Empty = covered."""
     covered = {step.table for step in PURGE_STEPS}
     hits: set[tuple[str, str]] = set()
     for table, column in session.execute(text(X3_SCAN_SQL)).all():
         hits.add((table, column))
     for table, column in session.execute(text(X3_FK_SCAN_SQL)).all():
         hits.add((table, column))
-    return [
+    uncovered = [
         f"{table}.{column}"
         for table, column in sorted(hits)
         if table not in covered and (table, column) not in X3_EXEMPTIONS
     ]
+    for table, column in sorted(X3_NONOBVIOUS_USER_LINKED_COLUMNS):
+        if (table, column) not in X3_NONOBVIOUS_COVERED and (table, column) not in X3_EXEMPTIONS:
+            uncovered.append(f"{table}.{column}")
+    return sorted(set(uncovered))
 
 
 _ERASURE_STATE_SQL = """
@@ -354,6 +431,18 @@ def _enqueue(session: Session, user_id: uuid.UUID, now: dt.datetime) -> None:
     )
 
 
+# DA-15-C-fix2-1: audit_events.target carries lockout.lockout_key(secret, email) for exactly
+# these two event types (auth.py's login() -- EVENT_LOCKOUT always, EVENT_LOGIN_FAILURE
+# always since 15-C-fix2's per-address fix). Kept as an explicit tuple, not re-derived, so a
+# future emitter change is a conscious edit here too.
+_AUDIT_EMAIL_KEYED_EVENT_TYPES = (audit.EVENT_LOGIN_FAILURE, audit.EVENT_LOCKOUT)
+
+_SCRUB_AUDIT_TARGET_SQL = """
+    UPDATE audit_events SET target = NULL
+     WHERE target = :target AND event_type = ANY(:event_types)
+"""
+
+
 def _short_step(session: Session, user_id: uuid.UUID, now: dt.datetime) -> bool:
     """Crypto-shred + PII scrub + ``deleted_at`` + tombstone ``pending`` (no commit).
     False when the user row does not exist."""
@@ -364,7 +453,23 @@ def _short_step(session: Session, user_id: uuid.UUID, now: dt.datetime) -> bool:
     # actually commits the erasure.
     live_email = session.scalar(select(User.email).where(User.id == user_id))
     if live_email is not None:
-        delete_lockout_for_email(session, get_settings().lockout_hmac_secret, live_email)
+        secret = get_settings().lockout_hmac_secret
+        delete_lockout_for_email(session, secret, live_email)
+        # DA-15-C-fix2-1: the SAME key lives in audit_events.target for login_failure/lockout
+        # rows (X3_NONOBVIOUS_USER_LINKED_COLUMNS) -- scrub it now too, same transaction,
+        # same "while the email is still known" reasoning as the lockout delete above. The
+        # audit_events PURGE_STEPS entry (later, batched by uid, by the purger) only nulls
+        # user_id; target is keyed by email, not uid, so it can only be recomputed HERE.
+        # Pseudonymise (NULL target, keep the row), not delete -- same convention as every
+        # other audit_events/admin_actions purge step (the audit log must outlive the
+        # account it is about).
+        session.execute(
+            text(_SCRUB_AUDIT_TARGET_SQL),
+            {
+                "target": lockout_key(secret, live_email),
+                "event_types": list(_AUDIT_EMAIL_KEYED_EVENT_TYPES),
+            },
+        )
     marked = session.execute(
         update(User)
         .where(User.id == user_id)
@@ -381,6 +486,10 @@ def _short_step(session: Session, user_id: uuid.UUID, now: dt.datetime) -> bool:
     # only once the purger's "sessions" step above gets to it.
     session.execute(delete(UserSession).where(UserSession.user_id == user_id))
     _enqueue(session, user_id, now)
+    # T15.3.2: the generic security audit log, in the SAME short transaction -- covers both
+    # self-service (DELETE /account) and admin-triggered (admin_erase_user, which ALSO logs
+    # its own, distinct "admin_action" event) erasure requests.
+    audit.record_event(session, audit.EVENT_ERASURE_REQUESTED, user_id=user_id, result="accepted")
     return True
 
 

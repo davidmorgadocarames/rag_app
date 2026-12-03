@@ -14,10 +14,12 @@ project's Postgres on 127.0.0.1:15432 by default, or the CI service). The harnes
 
 5. points the **app's own configuration** at that database for every ``db`` test:
    ``DATABASE_URL`` (the only setting the app builds its engine from) is set to the harness
-   database for the session, the app's cached session factories are reset around each test,
-   and a test aborts the run (rc 4) if app code would still resolve anything else — so a DB
-   test calling ``get_settings()``, ``make_engine()`` or the API can never reach the
-   development database on 5432 / ``rag`` (DA-B-3).
+   database for the session, as the restricted ``secrag_app`` role (T15.3.7/15-C2 — see
+   ``conftest.py``'s ``db_url`` fixture; direct-SQL test setup/teardown keeps using the
+   OWNER role this module creates/migrates with), the app's cached session factories are
+   reset around each test, and a test aborts the run (rc 4) if app code would still resolve
+   anything else — so a DB test calling ``get_settings()``, ``make_engine()`` or the API can
+   never reach the development database on 5432 / ``rag`` (DA-B-3).
 
 Selection (see ``conftest.py``): tests marked ``db`` are skipped when ``TEST_DATABASE_URL``
 is unset (``gate.sh --fast``), and that skip becomes an error when

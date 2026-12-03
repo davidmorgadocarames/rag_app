@@ -877,6 +877,17 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         expected_here=lambda s: s.lab_enabled and s.env != "prod",
         docs="docs/adr/adr_phase13_dashboard.md",
     ),
+    # --- Access modes (T15.9.1/T15.9.2, DEC-072 = E1 + D1) ------------------------------
+    FeatureEntry(
+        id="auth-closed-signup",
+        name="AUTH_MODE closed signup + admin-created accounts",
+        phase="15",
+        status="enabled",
+        health_probe=route_probe("POST", "/admin/users"),
+        metrics=("secrag_signup_blocked_total",),
+        router_tags=("admin", "identity"),
+        docs="docs/security/THREAT_MODEL.md",
+    ),
 )
 
 
@@ -1485,6 +1496,31 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         # file also enrols/erases real accounts elsewhere -- DA-HB-2 marks the whole feature
         # "mutating" since verify.sh runs the entire covering spec file, not just this
         # feature's own test block within it.
+        mode="mutating",
+    ),
+    "auth-closed-signup": FeatureDoc(
+        page="/admin -> Accounts section (15-G3; backend-only today, no page yet)",
+        prerequisites="auth; role=admin; MFA step-up; CSRF",
+        steps="POST /admin/users {email, role}; the new account's own set-password link"
+        " (emailed, or shown once if SMTP is not configured) completes POST /auth/reset."
+        " T15.9.4 (DEC-072 = D1): POST /admin/invites {ttl_hours} returns a one-time"
+        " register link once; GET /admin/invites lists them (no token/hash); POST"
+        " /admin/invites/{id}/revoke closes one early; POST /auth/register {invite} is the"
+        " only way a visitor registers in AUTH_MODE=demo",
+        observable="account created with no usable password, forced to set one before"
+        " any other route works; POST /auth/register refuses with AUTH_MODE on (both"
+        " modes) unless AUTH_ALLOW_OPEN_SIGNUP (dev/test only) or (demo mode only) a valid,"
+        " unexpired, unredeemed, unrevoked invite token",
+        key_files=(
+            "backend/src/rag_app/api/admin.py",
+            "backend/src/rag_app/api/auth.py",
+            "backend/src/rag_app/invites.py",
+            "backend/src/rag_app/config.py",
+        ),
+        # No e2e yet -- the admin "Accounts" UI and its spec are 15-G3's job (PHASE_TASKS
+        # T15.9.5-6); covered today by backend/tests/security/test_auth_modes.py and
+        # backend/tests/security/test_invites.py only.
+        e2e=(),
         mode="mutating",
     ),
 }

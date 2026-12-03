@@ -1,0 +1,123 @@
+"""``rag_app.audit`` (0010, T15.3.1-5, DEBT-007): the single writer every emitter call site
+uses, the event-type vocabulary, the IP digest helper and the retention sweep."""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session
+
+from rag_app import audit
+from rag_app.db.models import AuditEvent
+
+pytestmark = pytest.mark.db
+
+# T13.16.1-style pin (same spirit as test_features.py's DoD-grandfathered-ids count): a
+# future PR adding a new event type must touch this number deliberately, not silently widen
+# the vocabulary a test never checks.
+EXPECTED_EVENT_TYPE_COUNT = 20  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
+
+
+def test_event_types_count_is_pinned() -> None:
+    assert len(audit.EVENT_TYPES) == EXPECTED_EVENT_TYPE_COUNT
+
+
+def test_record_event_rejects_an_unknown_event_type(db_engine: Engine) -> None:
+    with Session(db_engine) as session:
+        with pytest.raises(ValueError, match="unknown audit event type"):
+            audit.record_event(session, "not_a_real_event", result="n/a")
+
+
+def test_record_event_writes_the_row(db_engine: Engine) -> None:
+    user_id = uuid.uuid4()
+    with Session(db_engine) as session:
+        session.execute(
+            text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+            {"u": user_id, "e": f"{user_id.hex}@example.test"},
+        )
+        audit.record_event(
+            session,
+            audit.EVENT_LOGIN_SUCCESS,
+            user_id=user_id,
+            target="t",
+            result="success",
+            ip_hmac_value="deadbeef",
+        )
+        session.commit()
+        row = session.scalar(
+            select(AuditEvent).where(AuditEvent.event_type == audit.EVENT_LOGIN_SUCCESS)
+        )
+        assert row is not None
+        assert row.user_id == user_id
+        assert row.target == "t"
+        assert row.result == "success"
+        assert row.ip_hmac == "deadbeef"
+
+
+def test_ip_hmac_is_deterministic_and_never_the_raw_ip() -> None:
+    digest = audit.ip_hmac("secret", "203.0.113.7")
+    assert digest == audit.ip_hmac("secret", "203.0.113.7")
+    assert "203.0.113.7" not in digest
+    assert digest != audit.ip_hmac("other-secret", "203.0.113.7")
+
+
+def test_retention_sweep_deletes_only_rows_older_than_the_cutoff(db_engine: Engine) -> None:
+    old_id, fresh_id = uuid.uuid4(), uuid.uuid4()
+    with db_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO audit_events (id, event_type, result, created_at)"
+                " VALUES (:i, 'login_success', 'success', now() - interval '100 days')"
+            ),
+            {"i": old_id},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO audit_events (id, event_type, result, created_at)"
+                " VALUES (:i, 'login_success', 'success', now())"
+            ),
+            {"i": fresh_id},
+        )
+    deleted = audit.retention_sweep(db_engine, retention_days=90, batch_size=1000)
+    assert deleted >= 1
+    with db_engine.connect() as conn:
+        remaining = set(
+            conn.execute(
+                text("SELECT id FROM audit_events WHERE id = ANY(:ids)"),
+                {"ids": [old_id, fresh_id]},
+            ).scalars()
+        )
+    assert old_id not in remaining
+    assert fresh_id in remaining
+
+
+def test_retention_sweep_default_is_at_least_a_month() -> None:
+    """A documentation-level floor, not a precise figure: GDPR retention periods are a
+    product/legal decision (PHASE_PLANNING 15.3), this only guards against an accidental
+    near-zero default that would silently wipe recent, still-useful audit history."""
+    assert audit.AUDIT_RETENTION_DAYS >= 30
+
+
+def test_anomaly_event_types_are_a_subset_of_event_types() -> None:
+    assert audit.ANOMALY_EVENT_TYPES <= audit.EVENT_TYPES
+
+
+def test_csp_report_background_task_writes_an_audit_event(db_engine: Engine) -> None:
+    """``rag_app.csp_report``'s ``_record_csp_report_events`` (T15.3.2): a ``BackgroundTask``
+    with its own engine (``make_engine()``, which reads the SAME ``DATABASE_URL`` the ``db``
+    harness already points at the test database for the duration of this test), never a
+    request-scoped session (the route itself must keep working with no live DB at all --
+    see that module's docstring)."""
+    from rag_app.csp_report import _record_csp_report_events
+
+    _record_csp_report_events([("style-src", "https://evil.example")])
+    with db_engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT target, result FROM audit_events"
+                " WHERE event_type = 'csp_report' ORDER BY created_at DESC LIMIT 1"
+            )
+        ).one()
+    assert row == ("style-src:https://evil.example", "reported")

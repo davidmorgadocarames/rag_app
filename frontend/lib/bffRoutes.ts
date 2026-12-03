@@ -21,6 +21,9 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   // T12.4.6 (12b-C): forgot-password request + the reset page's token+password submit.
   { method: "POST", pattern: /^\/auth\/forgot-password$/ },
   { method: "POST", pattern: /^\/auth\/reset$/ },
+  // T15.9.2/T15.9.5: the authenticated counterpart of /auth/reset -- a forced-change session
+  // uses this to unblock itself.
+  { method: "POST", pattern: /^\/auth\/change-password$/ },
   { method: "DELETE", pattern: /^\/account$/ },
   { method: "POST", pattern: /^\/chat\/stream$/ },
   { method: "GET", pattern: /^\/conversations$/ },
@@ -36,6 +39,13 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "POST", pattern: /^\/account\/mfa\/enroll$/ },
   { method: "POST", pattern: /^\/account\/mfa\/confirm$/ },
   { method: "POST", pattern: /^\/account\/mfa\/step-up$/ },
+  // T15.2.1/T15.2.2/T15.2.10 (DEBT-073): the session-lifecycle + role-probe routes 15-B
+  // added on the backend never made it into this allow-list -- the same class of gap this
+  // file's own header comment warns about ("anything not listed here is a 404, by
+  // construction").
+  { method: "GET", pattern: /^\/account\/sessions$/ },
+  { method: "POST", pattern: /^\/account\/sessions\/logout-everywhere$/ },
+  { method: "GET", pattern: /^\/account\/is-admin$/ },
   { method: "GET", pattern: /^\/admin\/ping$/ },
   // T13.2.9: the admin dashboard -- `/admin/*` ONLY (never a wider prefix; each route is
   // still its own explicit entry here, matching this file's own rule that nothing reaches
@@ -48,13 +58,26 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "GET", pattern: /^\/admin\/eval$/ },
   { method: "GET", pattern: /^\/admin\/erasure$/ },
   { method: "GET", pattern: /^\/admin\/stream$/ },
+  // T15.3.6 (15-C-fix): the audit panel's own read.
+  { method: "GET", pattern: /^\/admin\/audit\/events$/ },
   { method: "POST", pattern: /^\/admin\/erasure\/[^/]+\/purge-now$/ },
   { method: "POST", pattern: /^\/admin\/erasure\/[^/]+\/retry$/ },
   { method: "POST", pattern: /^\/admin\/users\/erase$/ },
+  // T15.9.2/T15.9.4/T15.9.5 (DEC-072 = E1 + D1): admin-created accounts + one-time invite
+  // links -- each still its own explicit entry here, same discipline as every other admin
+  // route (the backend gates every one of these with admin:users + step-up + CSRF; this
+  // allow-list only decides what reaches it at all).
+  { method: "POST", pattern: /^\/admin\/users$/ },
+  { method: "POST", pattern: /^\/admin\/invites$/ },
+  { method: "GET", pattern: /^\/admin\/invites$/ },
+  { method: "POST", pattern: /^\/admin\/invites\/[^/]+\/revoke$/ },
   // T13.3.5 (13-D, local only -- DEC-028): the defence lab's routes exist on the backend
   // only when LAB_ENABLED is on; this allow-list entry just decides what COULD reach the
   // backend -- the backend itself is a 404 when the lab is off, same as everything else.
   { method: "POST", pattern: /^\/admin\/lab\/run$/ },
+  // DEBT-073: the per-probe "Run probe" button (adminLabRunProbe) calls this -- missing
+  // before, 404 in local (the lab is off in Azure, LAB_ENABLED, so this never surfaced there).
+  { method: "POST", pattern: /^\/admin\/lab\/run\/[^/]+$/ },
   { method: "GET", pattern: /^\/admin\/lab\/runs$/ },
 ];
 

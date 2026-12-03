@@ -269,41 +269,99 @@ def test_forgot_password_timing_does_not_distinguish_an_existing_account_from_an
 ) -> None:
     """T12.4.6 (changes-since-plan item 2): forgot-password must cost roughly the same
     whether the address has a live, verified account or not -- both branches always do one
-    SELECT and send exactly one email via the same ``_send`` call; the real-account branch
-    additionally does one small INSERT+commit, well inside the tolerance used elsewhere in
-    this suite (login/register timing tests)."""
+    SELECT, one INSERT+commit and send exactly one email via the same ``_send`` call (see
+    ``rag_app.api.auth.forgot_password``'s own docstring for the 15-FP equalisation).
+
+    Hardened (DEBT-050, 15-C-fix7): this test's first recorded shape -- two SEQUENTIAL
+    blocks of ``repeats=6`` calls each, compared by a raw mean ratio -- failed in real CI
+    (``44060512656``, ratio 2.28) and reproduced locally while writing this fix in THREE
+    successively-hardened shapes before this one stabilised: (a) the original sequential-
+    blocks-by-mean shape (22.2 vs 5.5 ms/call, ratio 4.0); (b) interleaved-but-fixed-order
+    samples compared by median (26.6 vs 6.2 ms/call, ratio 4.3 -- a *systematic* drift
+    across the whole run still landed on whichever branch was always measured first); (c)
+    ABBA-alternated samples compared by median, still occasionally caught by a genuine,
+    transient I/O stall on the real-account branch's extra INSERT+commit (observed once in
+    20 local runs on a freshly-migrated gate DB: 23.5 vs 5.4 ms/call, ratio 4.4) -- the
+    known branch's extra write really can pay a disproportionate, non-systematic fsync tax
+    under disk contention (worse on Docker Desktop/WSL2 than on a native-Linux CI runner,
+    where DEBT-050's own recorded failures are much closer to the floor: 2.28, 2.something).
+    Final shape -- **3 independent trials, median of the 3 trial ratios**: each trial
+    redoes the full ABBA-alternated ``samples=25`` measurement (with its own 5-pair warm-up)
+    and produces one ratio; a transient stall confined to ONE trial (the realistic shape of
+    the I/O-contention case above) no longer fails the test, because the MEDIAN of 3 trial
+    ratios only reflects a bad trial if at least 2 of the 3 are bad -- which is what a REAL,
+    persistent regression (e.g. skipping the SELECT, or not sending the email, on one
+    branch) would actually produce (every trial bad), not what one noisy disk I/O spike
+    produces (one trial bad, two clean).
+
+    **Floor tightened (15-FP, DA-15-C-fix7-1):** before 15-FP, the known-account branch paid
+    one extra INSERT+commit the unknown branch did not -- a real, consistent asymmetry, NOT
+    scheduler jitter: a 20-run/60-trial local loop measured it at a tight 1.35-1.46x every
+    single time, comfortably under the then-2.0x floor but a real, measurable
+    account-existence signal the floor was silently tolerating rather than catching. 15-FP
+    made both branches pay one INSERT+commit (the real token, or an opaque audit-log row on
+    the unknown branch); the SAME 20-run/60-trial measurement after the fix now reads
+    1.07-1.15x -- essentially the DB-roundtrip noise floor this suite's already-symmetric
+    `test_register_timing.py` sits in (1.06-1.12x). The floor is tightened from 2.0x to
+    **1.3x**: comfortably above the new measured band (room for a slower/busier machine)
+    but strictly below the old asymmetry's lower bound (1.34x), so a reintroduced version of
+    this exact regression still fails every trial and the test. Verified with matching
+    20-run/60-trial local loops before and after the fix
+    (``~/secrag-agent-logs/15-FP/before-*.log``, ``after-*.log``) -- see the 15-FP block
+    report for the full ratio lists."""
+    import statistics
     import time
 
     client = _client()
     verified_email, _ = _register(client)
     _verify_via_db(api_env, verified_email)
 
-    repeats = 6
+    samples = 25
+    trials = 3
 
-    def _measure_known() -> float:
+    def _call_known() -> float:
         start = time.perf_counter()
-        for _ in range(repeats):
-            response = client.post("/auth/forgot-password", json={"email": verified_email})
-            assert response.status_code == 200
-        return (time.perf_counter() - start) / repeats
+        response = client.post("/auth/forgot-password", json={"email": verified_email})
+        elapsed = time.perf_counter() - start
+        assert response.status_code == 200
+        return elapsed
 
-    def _measure_unknown() -> float:
+    def _call_unknown() -> float:
         start = time.perf_counter()
-        for _ in range(repeats):
-            response = client.post("/auth/forgot-password", json={"email": _new_email()})
-            assert response.status_code == 200
-        return (time.perf_counter() - start) / repeats
+        response = client.post("/auth/forgot-password", json={"email": _new_email()})
+        elapsed = time.perf_counter() - start
+        assert response.status_code == 200
+        return elapsed
 
-    # Warm-up (first call sometimes pays a one-off cost).
-    client.post("/auth/forgot-password", json={"email": _new_email()})
-    client.post("/auth/forgot-password", json={"email": verified_email})
+    def _one_trial() -> float:
+        # Warm-up: 5 alternating pairs, not 1 -- lets a cold connection pool / first-query
+        # cache fill settle before any measured sample.
+        for _ in range(5):
+            _call_unknown()
+            _call_known()
 
-    known_avg = _measure_known()
-    unknown_avg = _measure_unknown()
-    ratio = max(known_avg, unknown_avg) / min(known_avg, unknown_avg)
-    assert ratio < 2.0, (
-        f"timing differs too much between a known account ({known_avg * 1000:.1f} ms/call) "
-        f"and an unknown one ({unknown_avg * 1000:.1f} ms/call)"
+        known_samples: list[float] = []
+        unknown_samples: list[float] = []
+        for i in range(samples):
+            # ABBA alternation, not a fixed order -- cancels a systematic drift across the
+            # trial (see the docstring above).
+            if i % 2 == 0:
+                known_samples.append(_call_known())
+                unknown_samples.append(_call_unknown())
+            else:
+                unknown_samples.append(_call_unknown())
+                known_samples.append(_call_known())
+
+        known_med = statistics.median(known_samples)
+        unknown_med = statistics.median(unknown_samples)
+        return max(known_med, unknown_med) / min(known_med, unknown_med)
+
+    trial_ratios = [_one_trial() for _ in range(trials)]
+    ratio = statistics.median(trial_ratios)
+    assert ratio < 1.3, (
+        f"timing differs too much between a known account and an unknown one across "
+        f"{trials} trials: per-trial ratios {[round(r, 2) for r in trial_ratios]}, "
+        f"median {ratio:.2f} >= 1.3"
     )
 
 

@@ -193,3 +193,93 @@ def test_erasure_revokes_every_session(api_env: Engine) -> None:
             text("SELECT count(*) FROM sessions WHERE user_id = :uid"), {"uid": user_id}
         ).scalar_one()
     assert remaining == 0
+
+
+# --- T15.2.1: /account/sessions ------------------------------------------------------------
+
+
+def test_login_stores_a_coarse_device_hint_from_the_user_agent(api_env: Engine) -> None:
+    client = _client()
+    creds = _credentials()
+    client.post("/auth/register", json=creds)
+    login = client.post(
+        "/auth/login",
+        json=creds,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"},
+    )
+    assert login.status_code == 200
+
+    sessions_resp = client.get("/account/sessions")
+    assert sessions_resp.status_code == 200
+    rows = sessions_resp.json()["sessions"]
+    assert len(rows) == 1
+    assert rows[0]["device_hint"] == "Chrome on Windows"
+
+
+def test_account_sessions_marks_the_current_one_and_lists_every_device_no_raw_ip(
+    api_env: Engine,
+) -> None:
+    client = _client()
+    creds, login = _register_and_login(client)
+    first_cookie = login.cookies.get(SESSION_COOKIE_NAME)
+    assert first_cookie
+
+    second_login = client.post("/auth/login", json=creds)
+    assert second_login.status_code == 200
+    second_cookie = second_login.cookies.get(SESSION_COOKIE_NAME)
+    assert second_cookie and second_cookie != first_cookie
+
+    # The client jar now carries the SECOND session's cookie -- that one is "current".
+    resp = client.get("/account/sessions")
+    assert resp.status_code == 200
+    body = resp.text
+    assert first_cookie not in body and second_cookie not in body  # never the raw token
+    rows = resp.json()["sessions"]
+    assert len(rows) == 2
+    assert sum(1 for r in rows if r["current"]) == 1
+    current_row = next(r for r in rows if r["current"])
+    other_row = next(r for r in rows if not r["current"])
+    assert current_row["id"] != other_row["id"]
+    for row in rows:
+        assert "created_at" in row and "last_seen_at" in row
+        assert "ip" not in row and "raw" not in row  # no raw-IP/raw-token field at all
+
+
+def test_account_sessions_only_lists_this_users_own_rows(api_env: Engine) -> None:
+    client_a = _client()
+    _creds_a, login_a = _register_and_login(client_a)
+    client_b = _client()
+    _register_and_login(client_b)
+
+    resp = client_a.get("/account/sessions")
+    assert resp.status_code == 200
+    assert len(resp.json()["sessions"]) == 1  # not 2 -- never another account's session
+
+
+def test_logout_everywhere_revokes_every_session_including_the_current_one(
+    api_env: Engine,
+) -> None:
+    client = _client()
+    creds, login = _register_and_login(client)
+    first_cookie = login.cookies.get(SESSION_COOKIE_NAME)
+    second_login = client.post("/auth/login", json=creds)
+    second_cookie = second_login.cookies.get(SESSION_COOKIE_NAME)
+    assert first_cookie and second_cookie and first_cookie != second_cookie
+
+    # The jar now holds the SECOND session's cookie -- "log out everywhere" from here must
+    # still kill the FIRST one too, not just itself.
+    resp = client.post("/account/sessions/logout-everywhere", headers=_csrf_header(second_login))
+    assert resp.status_code == 200
+
+    for stale_cookie in (first_cookie, second_cookie):
+        stale = client.get("/auth/me", cookies={SESSION_COOKIE_NAME: stale_cookie})
+        assert stale.status_code == 401
+    # The calling response's own cookies are cleared too (same discipline as /auth/logout).
+    assert resp.cookies.get(SESSION_COOKIE_NAME) in (None, "")
+
+
+def test_logout_everywhere_needs_csrf(api_env: Engine) -> None:
+    client = _client()
+    _register_and_login(client)
+    resp = client.post("/account/sessions/logout-everywhere")  # no X-CSRF-Token header
+    assert resp.status_code == 403

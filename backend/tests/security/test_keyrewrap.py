@@ -1,0 +1,310 @@
+"""``rag_app.keyrewrap`` (T15.2.11, DEBT-041): ``DATA_MASTER_KEY`` rotation.
+
+"Test on a restored backup" (Changes-since-plan note, 15-B2): a local harness database
+seeded with data wrapped under key A, the tool run A -> B, then proof that the OLD key is
+refused (exactly as ``rag_app.keycheck`` would refuse it at the next API start-up) and the
+data reads back correctly with the NEW key -- no Azure, no real backup blob.
+
+Every test here uses its OWN, freshly created and migrated database (``rewrap_engine``
+below) -- never the shared session ``db_engine``/``db_url`` from ``conftest.py``: this
+tool's own target rows (``master_key_fingerprint``'s single row, every ``user_keys``/
+``user_mfa`` row) would otherwise collide with whatever every OTHER test file in the same
+pytest session has already seeded into that one shared database. Connects as the OWNER role
+-- what this tool itself is meant to run as, per its own module docstring's "Role" note."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Iterator
+
+import pytest
+from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.engine import URL
+
+from db_harness import apply_roles, create_database, drop_database, migrate
+from rag_app.keycheck import MasterKeyMismatchError, check_master_key_fingerprint, fingerprint
+from rag_app.keyrewrap import (
+    DATABASE_URL_ENV,
+    NEW_KEY_ENV,
+    OLD_KEY_ENV,
+    RewrapRefusal,
+    rewrap,
+)
+
+pytestmark = [pytest.mark.db, pytest.mark.security]
+
+
+@pytest.fixture()
+def rewrap_engine(admin_url: URL) -> Iterator[Engine]:
+    """A fresh, isolated, fully migrated database -- see the module docstring for why this
+    is never the shared session ``db_engine``."""
+    url = create_database(admin_url)
+    engine = create_engine(url, future=True)
+    try:
+        apply_roles(engine)
+        migrate(url)
+        yield engine
+    finally:
+        engine.dispose()
+        drop_database(admin_url, url)
+
+
+def _wrap(master_key: str, plaintext: bytes) -> bytes:
+    return Fernet(master_key.encode()).encrypt(plaintext)
+
+
+def _unwrap(master_key: str, token: bytes) -> bytes:
+    return Fernet(master_key.encode()).decrypt(token)
+
+
+def _seed_user(
+    engine: Engine, *, key_wrap_master: str, mfa_wrap_master: str | None = None
+) -> tuple[uuid.UUID, bytes, bytes]:
+    """A user with BOTH a ``user_keys`` row and a ``user_mfa`` row, each wrapped under
+    ``key_wrap_master`` (or, if given, a DIFFERENT key for the MFA row -- used by the
+    all-or-nothing test below). Returns ``(user_id, data_key_plaintext, totp_secret_plaintext)``
+    so the caller can assert the real plaintext round-trips, not just that SOME bytes come
+    back."""
+    user_id = uuid.uuid4()
+    data_key = Fernet.generate_key()
+    totp_secret = b"ABCDEFGHIJKLMNOPQRST"
+    with engine.begin() as conn:
+        conn.execute(
+            text("INSERT INTO users (id, email, password_hash) VALUES (:id, :e, 'h')"),
+            {"id": user_id, "e": f"{user_id.hex}@example.test"},
+        )
+        conn.execute(
+            text("INSERT INTO user_keys (user_id, wrapped_key) VALUES (:id, :w)"),
+            {"id": user_id, "w": _wrap(key_wrap_master, data_key)},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO user_mfa (user_id, secret_encrypted, enabled) VALUES (:id, :s, true)"
+            ),
+            {"id": user_id, "s": _wrap(mfa_wrap_master or key_wrap_master, totp_secret)},
+        )
+    return user_id, data_key, totp_secret
+
+
+def _set_env(monkeypatch: pytest.MonkeyPatch, engine: Engine, old_key: str, new_key: str) -> None:
+    monkeypatch.setenv(DATABASE_URL_ENV, engine.url.render_as_string(hide_password=False))
+    monkeypatch.setenv(OLD_KEY_ENV, old_key)
+    monkeypatch.setenv(NEW_KEY_ENV, new_key)
+
+
+def test_rewrap_end_to_end_old_key_refused_new_key_readable(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The DEBT-041 "restored backup" drill: seed with key A, run A -> B, prove the old key
+    is refused and the data (a data key AND an MFA secret) is readable with the new one."""
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+
+    user_id, data_key, totp_secret = _seed_user(rewrap_engine, key_wrap_master=key_a)
+    assert check_master_key_fingerprint(rewrap_engine, key_a) == "stored"
+
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    assert rewrap(dry_run=False) == 0
+
+    # (a) the OLD key is refused -- exactly what the API's own start-up check would do.
+    with pytest.raises(MasterKeyMismatchError):
+        check_master_key_fingerprint(rewrap_engine, key_a)
+    assert check_master_key_fingerprint(rewrap_engine, key_b) == "match"
+
+    # (b) the data reads back correctly under the NEW key, and no longer under the old one.
+    with rewrap_engine.connect() as conn:
+        wrapped_key, mfa_secret = conn.execute(
+            text(
+                "SELECT uk.wrapped_key, um.secret_encrypted FROM user_keys uk"
+                " JOIN user_mfa um ON um.user_id = uk.user_id WHERE uk.user_id = :u"
+            ),
+            {"u": user_id},
+        ).one()
+    assert _unwrap(key_b, bytes(wrapped_key)) == data_key
+    assert _unwrap(key_b, bytes(mfa_secret)) == totp_secret
+    with pytest.raises(InvalidToken):
+        _unwrap(key_a, bytes(wrapped_key))
+    with pytest.raises(InvalidToken):
+        _unwrap(key_a, bytes(mfa_secret))
+
+
+def test_rewrap_is_idempotent_after_a_successful_run(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-run after the rotation already committed (e.g. the operator's own connection
+    dropped before they saw the confirmation) reports success and changes nothing further."""
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    user_id, data_key, _ = _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    assert rewrap(dry_run=False) == 0
+    assert rewrap(dry_run=False) == 0  # idempotent re-run, not a refusal
+
+    with rewrap_engine.connect() as conn:
+        wrapped_key = conn.execute(
+            text("SELECT wrapped_key FROM user_keys WHERE user_id = :u"), {"u": user_id}
+        ).scalar_one()
+    assert _unwrap(key_b, bytes(wrapped_key)) == data_key
+
+
+def test_rewrap_refuses_when_the_old_key_fingerprint_does_not_match(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    wrong_old = Fernet.generate_key().decode()
+    user_id, data_key, _ = _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+
+    _set_env(monkeypatch, rewrap_engine, wrong_old, key_b)
+    with pytest.raises(RewrapRefusal, match="does not match"):
+        rewrap(dry_run=False)
+
+    # Nothing changed: the row still unwraps with the ORIGINAL key A, not key_b or wrong_old.
+    with rewrap_engine.connect() as conn:
+        wrapped_key = conn.execute(
+            text("SELECT wrapped_key FROM user_keys WHERE user_id = :u"), {"u": user_id}
+        ).scalar_one()
+    assert _unwrap(key_a, bytes(wrapped_key)) == data_key
+
+
+def test_rewrap_refuses_when_no_fingerprint_is_stored_yet(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing to rotate FROM if the API has never started under the old key (no row in
+    master_key_fingerprint yet)."""
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    _seed_user(rewrap_engine, key_wrap_master=key_a)
+
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    with pytest.raises(RewrapRefusal, match="nothing to rotate"):
+        rewrap(dry_run=False)
+
+
+def test_rewrap_is_all_or_nothing_when_one_row_fails_to_unwrap(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second account whose row is (for whatever reason -- corruption, a half-finished
+    manual fix) wrapped under a DIFFERENT key than the one the fingerprint says is current
+    makes the WHOLE run abort -- including the FIRST account's otherwise-valid row, which
+    must still read back under the ORIGINAL key afterwards, never half-migrated."""
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    stray_key = Fernet.generate_key().decode()
+
+    # The fingerprint is stored while only the GOOD account exists (the real sequencing: a
+    # row gets corrupted/mis-wrapped some time AFTER the API already started once under
+    # key_a, never before -- `check_master_key_fingerprint`'s own first-boot scan would
+    # otherwise refuse to store a fingerprint over an already-unreadable row, which is a
+    # different, earlier-stage refusal than the one this test is about).
+    good_id, good_data_key, _ = _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+    bad_id, _, _ = _seed_user(rewrap_engine, key_wrap_master=stray_key)  # wrong wrap, on purpose
+
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    with pytest.raises(RewrapRefusal, match="failed to unwrap"):
+        rewrap(dry_run=False)
+
+    with rewrap_engine.connect() as conn:
+        good_wrapped, bad_wrapped = (
+            conn.execute(
+                text("SELECT wrapped_key FROM user_keys WHERE user_id = :u"), {"u": uid}
+            ).scalar_one()
+            for uid in (good_id, bad_id)
+        )
+    # Nothing committed: the FIRST (valid) row is still under key_a, not key_b.
+    assert _unwrap(key_a, bytes(good_wrapped)) == good_data_key
+    assert _unwrap(stray_key, bytes(bad_wrapped))  # still the stray key, untouched
+    assert check_master_key_fingerprint(rewrap_engine, key_a) == "match"  # untouched
+
+
+def test_rewrap_dry_run_changes_nothing(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    user_id, data_key, _ = _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    assert rewrap(dry_run=True) == 0
+
+    with rewrap_engine.connect() as conn:
+        wrapped_key = conn.execute(
+            text("SELECT wrapped_key FROM user_keys WHERE user_id = :u"), {"u": user_id}
+        ).scalar_one()
+    assert _unwrap(key_a, bytes(wrapped_key)) == data_key  # still the OLD key
+    assert check_master_key_fingerprint(rewrap_engine, key_a) == "match"  # untouched
+
+
+@pytest.mark.parametrize("missing", [DATABASE_URL_ENV, OLD_KEY_ENV, NEW_KEY_ENV])
+def test_rewrap_refuses_without_a_required_env_var(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    _seed_user(rewrap_engine, key_wrap_master=key_a)
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    monkeypatch.delenv(missing)
+    with pytest.raises(RewrapRefusal, match=missing):
+        rewrap(dry_run=False)
+
+
+def test_rewrap_never_prints_key_material_or_the_fingerprint(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    _seed_user(rewrap_engine, key_wrap_master=key_a)
+    assert check_master_key_fingerprint(rewrap_engine, key_a) == "stored"
+    fingerprint_hex = fingerprint(key_a)
+
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    assert rewrap(dry_run=False) == 0
+
+    captured = capsys.readouterr()
+    for secret in (key_a, key_b, fingerprint_hex):
+        assert secret not in captured.out
+        assert secret not in captured.err
+
+
+def test_rewrap_says_which_role_it_connects_as(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    assert rewrap(dry_run=False) == 0
+    out = capsys.readouterr().out
+    assert "connected as role:" in out
+
+
+def test_rewrap_refuses_when_connected_as_secrag_app(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changes-since-plan note (15-B2): never widen ``secrag_app``'s grants to make this
+    tool work -- it must refuse outright if, by misconfiguration, it finds itself connected
+    as the app's own restricted role instead of the database owner."""
+    app_password = os.environ.get("SECRAG_APP_PASSWORD")
+    if not app_password:
+        pytest.skip("SECRAG_APP_PASSWORD not set (ad-hoc run outside gate.sh/CI)")
+
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+
+    app_url = rewrap_engine.url.set(username="secrag_app", password=app_password)
+    monkeypatch.setenv(DATABASE_URL_ENV, app_url.render_as_string(hide_password=False))
+    monkeypatch.setenv(OLD_KEY_ENV, key_a)
+    monkeypatch.setenv(NEW_KEY_ENV, key_b)
+    with pytest.raises(RewrapRefusal, match="secrag_app"):
+        rewrap(dry_run=False)

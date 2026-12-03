@@ -181,8 +181,19 @@ async function request<T>(
 
 // T12.4.4: a generic 202, no session/token any more -- the caller never learns whether the
 // address was new or already registered (only the real owner, by email, does).
-export function register(email: string, password: string): Promise<{ detail: string }> {
-  return request("/auth/register", { method: "POST", body: JSON.stringify({ email, password }) });
+// T15.9.4/T15.9.5 (DEC-072 = D1): `invite` is the one-time token from a `/register?invite=…`
+// link (omitted entirely when there is none -- the register page never sends an empty
+// string, see RegisterPanel.tsx); the backend treats a missing/invalid/expired/reused one
+// exactly like closed signup, the same generic response either way (no oracle).
+export function register(
+  email: string,
+  password: string,
+  invite?: string,
+): Promise<{ detail: string }> {
+  return request("/auth/register", {
+    method: "POST",
+    body: JSON.stringify(invite ? { email, password, invite } : { email, password }),
+  });
 }
 
 // T13.9.1 (reworded, DA-13-H-2): `idempotent: true` -- unlike a chat question, repeating a
@@ -241,6 +252,59 @@ export function forgotPassword(email: string): Promise<{ detail: string }> {
 
 export function deleteAccount(): Promise<{ detail: string }> {
   return request("/account", { method: "DELETE" });
+}
+
+// --- forced password change (T15.9.2/T15.9.5, DEC-072 = E1) -------------------------------
+
+// The EXACT 403 detail `rag_app.api.auth.get_current_user` raises for any authenticated
+// route outside `FORCED_CHANGE_ALLOWED_ROUTES` while `must_change_password` is set -- the
+// one signal every protected page (SSR or CSR) shares to decide "redirect to
+// /change-password instead of /login" (same `err.message ===` precedent as
+// account/security/page.tsx's own `REPLAYED_CODE_DETAIL`).
+export const FORCED_PASSWORD_CHANGE_DETAIL = "password change required";
+
+export function isForcedPasswordChangeError(err: unknown): boolean {
+  return (
+    err instanceof ApiError && err.status === 403 && err.message === FORCED_PASSWORD_CHANGE_DETAIL
+  );
+}
+
+// T15.9.2: the authenticated counterpart of `confirmPasswordReset` -- no token, the session
+// cookie + CSRF header are the proof. Ends every session including this one on success (same
+// "logout everywhere" semantics as the backend route), so the caller always ends up back at
+// /login afterwards.
+export function changePassword(password: string): Promise<{ detail: string }> {
+  return request("/auth/change-password", { method: "POST", body: JSON.stringify({ password }) });
+}
+
+// --- active sessions (T15.2.1/T15.2.2) -----------------------------------------------------
+
+export interface AccountSession {
+  id: string;
+  device_hint: string | null;
+  created_at: string;
+  last_seen_at: string;
+  current: boolean;
+}
+
+export interface AccountSessionsResponse {
+  sessions: AccountSession[];
+}
+
+export function listSessions(wake: WakeHooks = {}): Promise<AccountSessionsResponse> {
+  return request("/account/sessions", {}, wake);
+}
+
+export function logoutEverywhere(): Promise<{ detail: string }> {
+  return request("/account/sessions/logout-everywhere", { method: "POST" });
+}
+
+// T15.2.10 (DEBT-055e): role-only probe, no MFA step-up required -- resolves (200) for an
+// admin, rejects (403/401) for anyone else. `/chat` uses the resolved/rejected shape alone
+// (never the response body) to decide whether to render the "Admin" button, same "reuse an
+// admin-permissioned route's pass/fail" discipline `adminPing` already established.
+export function isAdmin(): Promise<{ detail: string }> {
+  return request("/account/is-admin");
 }
 
 // --- admin MFA (T12.3.4/T12.3.5; written in 12b-A, frontend verification is Phase 2) ------
@@ -405,8 +469,27 @@ export interface AdminAlertOut {
   feature_ids?: string[];
 }
 
-export interface AdminAlertsResponse {
-  alerts: AdminAlertOut[];
+// T15.3.6 (15-C-fix): one row of the security audit log (backend `rag_app.audit`) -- every
+// field is already opaque by construction on the wire (the backend's own "no PII" rule):
+// `user_id`/`ip_hmac` are an account id / a keyed digest, never a raw address, and `target`
+// is whatever opaque value the emitter wrote (e.g. a rate-limit action name, a CSP
+// directive:origin pair) -- never an email. `actor_role` is a LEFT JOIN against the live
+// `users` table, so it is null once an actor's account no longer exists (erasure/
+// pseudonymisation already nulls `user_id` itself first) or for events that never carry an
+// actor (`lockout`, `csp_report` -- "the event itself is the signal", `rag_app/api/auth.py`).
+export interface AuditEventOut {
+  id: string;
+  event_type: string;
+  user_id: string | null;
+  actor_role: string | null;
+  target: string | null;
+  result: string;
+  ip_hmac: string | null;
+  created_at: string;
+}
+
+export interface AdminAuditEventsResponse {
+  events: AuditEventOut[];
 }
 
 export interface ErasureActionResponse {
@@ -439,8 +522,11 @@ export function adminErasure(wake: WakeHooks = {}): Promise<AdminErasureResponse
   return request("/admin/erasure", {}, wake);
 }
 
-export function adminAlerts(): Promise<AdminAlertsResponse> {
-  return request("/admin/alerts");
+// T15.3.6 (15-C-fix): the audit panel's own read -- fetched lazily (AdminDashboard only
+// calls this once the Audit nav section is actually opened), never on the hot poll/SSE path
+// every other section's data rides.
+export function adminAuditEvents(wake: WakeHooks = {}): Promise<AdminAuditEventsResponse> {
+  return request("/admin/audit/events", {}, wake);
 }
 
 export function adminErasurePurgeNow(requestId: string): Promise<ErasureActionResponse> {
@@ -459,6 +545,58 @@ export function adminEraseUser(
     method: "POST",
     body: JSON.stringify({ email, confirmation }),
   });
+}
+
+// --- admin-created accounts + one-time invite links (T15.9.2/T15.9.4/T15.9.5, DEC-072 = E1 + D1) --
+
+export interface AdminCreateUserResponse {
+  detail: string;
+  // Populated ONLY when the e-mail could not be sent (no SMTP configured) -- the same
+  // "shown once, never stored" discipline as `register_link` below.
+  set_password_link: string | null;
+}
+
+export function adminCreateUser(email: string): Promise<AdminCreateUserResponse> {
+  return request("/admin/users", { method: "POST", body: JSON.stringify({ email }) });
+}
+
+export interface AdminCreateInviteResponse {
+  detail: string;
+  invite_id: string;
+  // Shown exactly ONCE here -- the backend never stores the raw token, so this value cannot
+  // be recovered later; the panel must never put it in localStorage/sessionStorage or log it.
+  register_link: string;
+  expires_at: string;
+}
+
+export function adminCreateInvite(ttlHours?: number): Promise<AdminCreateInviteResponse> {
+  return request("/admin/invites", {
+    method: "POST",
+    body: ttlHours ? JSON.stringify({ ttl_hours: ttlHours }) : JSON.stringify({}),
+  });
+}
+
+export type AdminInviteStatus = "pending" | "redeemed" | "revoked" | "expired";
+
+export interface AdminInviteOut {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  redeemed_at: string | null;
+  revoked_at: string | null;
+  status: AdminInviteStatus;
+}
+
+export interface AdminInvitesResponse {
+  invites: AdminInviteOut[];
+}
+
+export function adminListInvites(): Promise<AdminInvitesResponse> {
+  return request("/admin/invites");
+}
+
+export function adminRevokeInvite(inviteId: string): Promise<{ detail: string }> {
+  return request(`/admin/invites/${inviteId}/revoke`, { method: "POST" });
 }
 
 // --- defence lab (T13.3.5, local only -- DEC-028) -------------------------

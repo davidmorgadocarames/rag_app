@@ -32,6 +32,7 @@ def _settings(**overrides: Any) -> Settings:
         "lockout_hmac_secret": "l" * 32,
         "client_ip_hmac_keys": "k" * 32,
         "data_master_key": Fernet.generate_key().decode(),
+        "auth_mode": "enterprise",  # T15.9.1: no default with ENV=prod
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)

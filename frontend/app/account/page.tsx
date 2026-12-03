@@ -1,9 +1,18 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
-import { ApiError, deleteAccount, logout, me, resendVerification, type UserInfo } from "@/lib/api";
+import {
+  ApiError,
+  deleteAccount,
+  isForcedPasswordChangeError,
+  logout,
+  me,
+  resendVerification,
+  type UserInfo,
+} from "@/lib/api";
 
 export default function AccountPage() {
   const router = useRouter();
@@ -31,8 +40,9 @@ export default function AccountPage() {
     // passes the middleware's UX-only guard) -- the backend's own 401 is the real check.
     me()
       .then(setUser)
-      .catch(() => {
-        router.replace("/login");
+      .catch((err) => {
+        // T15.9.5: a forced-change session goes to /change-password, never /login.
+        router.replace(isForcedPasswordChangeError(err) ? "/change-password" : "/login");
       });
   }, [router]);
 
@@ -114,6 +124,15 @@ export default function AccountPage() {
       >
         Sign out
       </button>
+
+      {/* T15.2.1: no mockup exists for this screen -- kept in the existing account-page
+          style (plain link, same border/tracking convention as the buttons around it). */}
+      <Link
+        href="/account/sessions"
+        className="w-fit text-sm text-vault-steel transition-colors hover:text-vault-steel-light"
+      >
+        Active sessions →
+      </Link>
 
       <div className="mt-4 border border-vault-danger p-4">
         <p className="font-medium tracking-[0.06em] text-vault-danger-text">Delete my data</p>

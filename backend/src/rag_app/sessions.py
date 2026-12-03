@@ -19,12 +19,14 @@ style: no information disclosure through the rejection reason).
 from __future__ import annotations
 
 import datetime as dt
+import re
 import secrets
 import uuid
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
+from rag_app import audit
 from rag_app.db.models import User, UserSession
 from rag_app.security import hash_token
 
@@ -36,19 +38,68 @@ SESSION_COOKIE_NAME = "__Host-secrag_session"
 # secrets.token_urlsafe(n) draws n random bytes: 32 = 256 bits (B6).
 SESSION_ID_BYTES = 32
 
-# P12-D3: ordinary users idle out after 30 min / 12 h absolute; admins (shorter-lived
-# elevated sessions) 15 min / 8 h.
-IDLE_TIMEOUT_MINUTES = 30
+# P12-D3 (T15.2.9/DEBT-055d unified the idle figure, 2026-11-29: was 30 min for ordinary
+# users, 15 for admins -- a short idle window is now the SAME for everyone; the absolute
+# ceiling still differs, admins keep the shorter one). 15 min idle / 12 h absolute for
+# ordinary users; admins 15 min / 8 h.
+IDLE_TIMEOUT_MINUTES = 15
 ABSOLUTE_TIMEOUT_HOURS = 12
 ADMIN_IDLE_TIMEOUT_MINUTES = 15
 ADMIN_ABSOLUTE_TIMEOUT_HOURS = 8
 ADMIN_ROLE = "admin"
+
+# T15.2.7 (DEBT-055b, DA-13-C-5): a step-up decays on its own after this many minutes, not
+# only on logout/rotation/a fresh session -- the low end of the plan's 15-30 min range
+# (value fixed at T15.0's scoping step). `mfa_verified_at` below applies this to EVERY
+# reader (require_permission_and_mfa, the admin SSE stream's recheck) in one place.
+MFA_STEP_UP_TTL_MINUTES = 15
 
 # last_seen_at (and the idle timeout it drives) is only written this often — never on every
 # authenticated request — to keep the common path a read-only lookup.
 LAST_SEEN_THROTTLE_SECONDS = 60
 
 COOKIE_PATH = "/"
+
+# T15.2.1: a short, coarse device/browser hint from `User-Agent`, never the raw header or
+# an IP. Deliberately coarse (a handful of named browsers/OSes, "Unknown device" otherwise)
+# -- this is a recognition aid for the account owner on /account/sessions, not a
+# fingerprinting feature; it must never grow precise enough to narrow down a real device
+# among many (same spirit as rag_app.client_ip's "signed, never raw" IP handling).
+_BROWSER_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"Edg/", "Edge"),
+    (r"OPR/|Opera", "Opera"),
+    (r"Firefox/", "Firefox"),
+    (r"Chrome/", "Chrome"),
+    (r"Version/.*Safari/", "Safari"),  # checked after Chrome: Chrome's UA also says "Safari"
+)
+_OS_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"Windows", "Windows"),
+    # Checked BEFORE "Mac OS X": iOS's own UA literally contains the substring "like Mac OS
+    # X" (Apple's historical compatibility quirk), so the narrower iPhone/iPad check must
+    # win first or every iOS session would be mislabelled "macOS".
+    (r"iPhone|iPad", "iOS"),
+    (r"Mac OS X", "macOS"),
+    (r"Android", "Android"),
+    (r"Linux", "Linux"),
+)
+
+
+def device_hint_from_user_agent(user_agent: str | None) -> str | None:
+    """A ``None``/blank header hints nothing (``None``, not a placeholder string -- the
+    caller/UI decides how to render that). Otherwise ``"<Browser> on <OS>"``, falling back
+    to whichever half actually matched (just the browser, just the OS, or the fixed string
+    below when neither pattern matched at all)."""
+    if not user_agent or not user_agent.strip():
+        return None
+    browser = next((name for pat, name in _BROWSER_PATTERNS if re.search(pat, user_agent)), None)
+    os_name = next((name for pat, name in _OS_PATTERNS if re.search(pat, user_agent)), None)
+    if browser and os_name:
+        return f"{browser} on {os_name}"
+    if browser:
+        return browser
+    if os_name:
+        return os_name
+    return "Unknown device"
 
 
 def _idle_timeout(role: str) -> dt.timedelta:
@@ -65,9 +116,17 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
-def create_session(session: Session, user: User, *, now: dt.datetime | None = None) -> str:
+def create_session(
+    session: Session,
+    user: User,
+    *,
+    now: dt.datetime | None = None,
+    device_hint: str | None = None,
+) -> str:
     """Insert a new session row for ``user``; return the RAW token (never stored — only its
-    hash is). Caller commits."""
+    hash is). ``device_hint`` (T15.2.1) is the caller's already-derived, coarse label (see
+    ``device_hint_from_user_agent``) -- this function never looks at a request itself, to
+    stay testable without one. Caller commits."""
     moment = now if now is not None else _now()
     raw = secrets.token_urlsafe(SESSION_ID_BYTES)
     role = user.role or "user"
@@ -79,6 +138,7 @@ def create_session(session: Session, user: User, *, now: dt.datetime | None = No
             last_seen_at=moment,
             idle_expires_at=moment + _idle_timeout(role),
             absolute_expires_at=moment + _absolute_timeout(role),
+            device_hint=device_hint,
         )
     )
     return raw
@@ -131,14 +191,26 @@ def check_still_valid(session: Session, raw: str, *, now: dt.datetime | None = N
     return session.scalar(select(User).where(User.id == row.user_id, User.deleted_at.is_(None)))
 
 
-def mfa_verified_at(session: Session, raw: str) -> dt.datetime | None:
+def mfa_verified_at(
+    session: Session, raw: str, *, now: dt.datetime | None = None
+) -> dt.datetime | None:
     """The live session's ``mfa_verified_at`` (T12.3.5): ``None`` when the session never
-    stepped up, or does not name a live row. A read-only lookup -- ``get_current_user``
-    exposes the result on ``request.state`` for ``rag_app.authz.require_permission_and_mfa``;
-    it does not throttle/touch ``last_seen_at`` (``authenticate`` already does that for the
-    same request)."""
+    stepped up, does not name a live row, OR the step-up has DECAYED past
+    ``MFA_STEP_UP_TTL_MINUTES`` (T15.2.7/DEBT-055b, DA-13-C-5's gap) -- the caller cannot
+    tell which, by design, same reasoning as ``authenticate``'s own collapsed ``None``. The
+    underlying row/column is left untouched either way (a decayed step-up does not revoke
+    the session itself, only the elevated privilege it granted); a fresh step-up
+    (``set_mfa_verified``) is the only way to clear it. A read-only lookup -- ``get_current_
+    user`` exposes the result on ``request.state`` for ``rag_app.authz.
+    require_permission_and_mfa``; it does not throttle/touch ``last_seen_at`` (``authenticate``
+    already does that for the same request)."""
+    moment = now if now is not None else _now()
     row = _row(session, raw)
-    return row.mfa_verified_at if row is not None else None
+    if row is None or row.mfa_verified_at is None:
+        return None
+    if moment - row.mfa_verified_at >= dt.timedelta(minutes=MFA_STEP_UP_TTL_MINUTES):
+        return None
+    return row.mfa_verified_at
 
 
 def set_mfa_verified(session: Session, raw: str, *, now: dt.datetime | None = None) -> None:
@@ -160,20 +232,58 @@ def revoke(session: Session, raw: str) -> None:
 
 
 def revoke_all(session: Session, user_id: uuid.UUID) -> None:
-    """Delete every session of ``user_id`` (logout-everywhere, erasure). Caller commits."""
+    """Delete every session of ``user_id`` (logout-everywhere, erasure, password reset).
+    Caller commits. T15.3.2: logs a single ``session_revoked`` audit event per call, not one
+    per deleted row -- the trust-change event is what matters, not the row count."""
     session.execute(delete(UserSession).where(UserSession.user_id == user_id))
+    audit.record_event(session, audit.EVENT_SESSION_REVOKED, user_id=user_id, result="all")
+
+
+def revoke_all_except(session: Session, user_id: uuid.UUID, keep_raw: str) -> None:
+    """T15.2.3 (DEBT-055 bundle's "revoke on trust change", the MFA-reset case): delete
+    every OTHER session of ``user_id`` -- ``keep_raw``'s own row survives. Used by
+    ``rag_app.api.admin.mfa_enroll``'s re-enrolment branch: swapping the second factor is a
+    strong-enough trust change to end every other device, but the CURRENT request is mid-
+    flow (it still needs its session alive to reach ``/account/mfa/confirm`` next) -- unlike
+    a password reset (``revoke_all``, no session context at that point) there IS a "this
+    one" to keep. Caller commits. T15.3.2: same single audit event per call as ``revoke_all``."""
+    session.execute(
+        delete(UserSession).where(
+            UserSession.user_id == user_id, UserSession.id != hash_token(keep_raw)
+        )
+    )
+    audit.record_event(
+        session, audit.EVENT_SESSION_REVOKED, user_id=user_id, result="all_except_current"
+    )
+
+
+def list_sessions(session: Session, user_id: uuid.UUID) -> list[UserSession]:
+    """T15.2.1: every live row for ``user_id``, most-recently-active first --
+    ``/account/sessions``'s own data. Read-only; a purely informational list (``device_hint``,
+    ``created_at``, ``last_seen_at`` — never a raw IP, T15.2.1's own Done-when)."""
+    return list(
+        session.scalars(
+            select(UserSession)
+            .where(UserSession.user_id == user_id)
+            .order_by(UserSession.last_seen_at.desc())
+        )
+    )
 
 
 def rotate(session: Session, raw: str, *, now: dt.datetime | None = None) -> str | None:
     """Delete the session named by ``raw`` and create a fresh one (new ID) for the same
     user; ``None`` when ``raw`` does not name a live session (the old ID is still gone,
-    whatever the reason — never silently kept). Caller commits."""
+    whatever the reason — never silently kept). The new row keeps the OLD one's
+    ``device_hint`` (T15.2.1) -- a step-up rotation is the same physical device, not a new
+    one to re-derive a hint for (no ``Request`` is threaded through rotate at all). Caller
+    commits."""
     moment = now if now is not None else _now()
     row = _row(session, raw)
     if row is None:
         return None
     user = session.scalar(select(User).where(User.id == row.user_id))
+    device_hint = row.device_hint
     _delete_row(session, row.id)
     if user is None:
         return None
-    return create_session(session, user, now=moment)
+    return create_session(session, user, now=moment, device_hint=device_hint)

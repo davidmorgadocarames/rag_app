@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
+import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Iterator
 from typing import Annotated, Any
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from rag_app import metrics
+from rag_app import audit, metrics
 from rag_app.assistant.fast_path import match_fast_path
 from rag_app.client_ip import CLIENT_IP_HEADER, classify_client_ip_header
 from rag_app.config import get_settings
-from rag_app.db.session import make_session_factory
+from rag_app.db.session import make_engine, make_session_factory
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.generation import Answer, answer_question
 from rag_app.metrics_backend import MetricsBackend
@@ -135,8 +139,133 @@ def _client_ip(request: Request) -> str:
     return _connection_ip(request)
 
 
+# 15-C-fix3: the ``rate_limit_block`` action string `rate_limit_wake_narrow` passes to
+# `_record_rate_limit_block` below -- named here (not just inline) so
+# `rag_app.api.admin`'s audit_anomaly aggregate can exclude it by reference instead of
+# duplicating the literal (see that module's own comment for why). 15-C-fix5: this
+# exclusion is now load-bearing for real (see the fix5 note below), not just defensive.
+RATE_LIMIT_BLOCK_ACTION_WAKE = "wake"
+
+# 15-C-fix5 (DA-15-C-fix4-1): every one of the 7 call sites below used to queue
+# `_record_rate_limit_block` via `background_tasks.add_task(...)` immediately before
+# raising `HTTPException(429, ...)`. FastAPI's exception handling builds a brand-new
+# `Response` for a dependency-raised `HTTPException` without ever reattaching that
+# request's `BackgroundTasks` (confirmed against a real `uvicorn` worker, not just
+# `TestClient`: a real `GET /wake` 429 and a real flooded `/csp-report` 429 both produced
+# ZERO `audit_events` rows against a throwaway local Postgres) -- so the event this ADR
+# and 8b729dc's own (unverified, see the ADR's 15-C-fix5 section) wake-exclusion reasoned
+# about never actually fired on its only wired path. Fix: every call site now calls this
+# helper DIRECTLY (synchronously, before raising), never through `add_task`. To keep the
+# 429 path cheap and fail-closed under a flood of requests against an already-exhausted
+# bucket (the realistic shape once a limiter starts blocking -- every further request
+# would otherwise open a fresh DB engine), a short in-memory cooldown coalesces repeat
+# writes for the SAME (action, user_id, client_ip) key: at most one real DB write per key
+# per `_RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS`, however many requests arrive in that
+# window. The audit trail becomes "at least one row per sustained block episode", not
+# "one row per blocked request" -- a deliberate, documented trade (DEBT candidate if a
+# future consumer needs exact per-request counts; `metrics.RATE_LIMIT_HITS_TOTAL` already
+# gives the exact count via Prometheus, uncoalesced, for that need).
+_RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS = 5.0
+# DA-15-C-fix5-1 / DA-15-C-fix6-1 (15-C-fix7): an attacker (or just organic traffic) rotating
+# `(action, user_id, client_ip)` keys would otherwise grow this dict forever (process
+# lifetime, no eviction) -- a slow memory-DoS vector, same shape as the pre-existing
+# `RateLimiter._buckets` (`ratelimit.py`). Bounded with a HARD cap, amortised O(1) per call:
+# the map is an `OrderedDict` kept in last-write order (every write moves its key to the
+# end, so the FRONT is always the single least-recently-written entry); `_prune_...` below
+# pops expired entries only from the front, and once popping stops (the front entry is not
+# yet expired) it also evicts that one front entry if the map is still at the cap, giving a
+# true `len(map) <= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS` bound at all times, not just "usually".
+# Residual limit, same class as `RateLimiter._buckets`, documented in the ADR (15-C-fix5/
+# fix6/fix7 sections): the ONE key evicted purely to enforce the hard cap (not because its
+# cooldown expired) pays one extra audit row on its very next 429 instead of continuing to
+# coalesce for the rest of its original window -- never a SKIPPED row, just one written
+# slightly earlier than the cooldown would otherwise have allowed. This is a per-replica,
+# in-memory structure too (each Azure replica keeps its own independent map).
+_RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS = 1000
+_rate_limit_block_audit_lock = threading.Lock()
+_rate_limit_block_audit_last_write: OrderedDict[str, float] = OrderedDict()
+
+
+def _prune_rate_limit_block_audit_last_write(now: float) -> None:
+    """Called under ``_rate_limit_block_audit_lock``, right before a new key is written.
+    Amortised O(1): ``_rate_limit_block_audit_last_write`` is kept in last-write order (every
+    write below moves its key to the end), so the FRONT of the map is always the single
+    oldest (least recently written) entry -- once it is not expired, nothing behind it can be
+    either, so the while-loop below never scans the whole map. Each ``popitem(last=False)``
+    removes one entry that was inserted exactly once, so the total number of pops across the
+    process' lifetime can never exceed the total number of inserts -- O(1) amortised per
+    call, not O(n) per call under a sustained flood (DA-15-C-fix6-1).
+
+    Hard bound: after sweeping every already-expired front entry, if the map is STILL at or
+    over the cap (a single-window flood of more than the cap's worth of distinct keys, none
+    expired yet), evict the one remaining oldest entry anyway -- a true
+    ``len(map) <= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS`` at all times, never "briefly above it".
+    That evicted key's own cooldown is simply forgotten early; its next 429 writes one extra
+    audit row instead of coalescing for the rest of its original window -- acceptable and
+    documented, never a skipped row for anyone."""
+    m = _rate_limit_block_audit_last_write
+    while m:
+        oldest_key = next(iter(m))
+        if now - m[oldest_key] < _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS:
+            break
+        m.popitem(last=False)
+    if len(m) >= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS:
+        m.popitem(last=False)
+
+
+def _record_rate_limit_block(action: str, user_id: uuid.UUID | None, client_ip: str) -> None:
+    """T15.3.2/15-C-fix5: a ``rate_limit_block`` audit event, written SYNCHRONOUSLY by the
+    caller right before it raises its own 429 (never via ``BackgroundTasks`` -- see the
+    comment above this function for why that never worked) -- same "own short-lived
+    engine, never raises" contract as ``rag_app.purger.run_one_in_background``. Coalesced
+    per ``(action, user_id, client_ip)`` key (module-level cooldown, see above) so a
+    sustained flood past an already-exhausted bucket writes at most one row per cooldown
+    window, never one per request; an audit-write failure is always best-effort (logged,
+    swallowed) and must never turn the caller's 429 into a 500."""
+    key = f"{action}:{user_id}:{client_ip}"
+    now = time.monotonic()
+    with _rate_limit_block_audit_lock:
+        last = _rate_limit_block_audit_last_write.get(key)
+        if last is not None and now - last < _RATE_LIMIT_BLOCK_AUDIT_COOLDOWN_SECONDS:
+            return
+        _prune_rate_limit_block_audit_last_write(now)
+        # Explicit pop + re-insert (not a plain `m[key] = now`): `OrderedDict.__setitem__`
+        # on an ALREADY-PRESENT key updates the value in place but does NOT move it to the
+        # end -- the prune loop above relies on the front of the map always being the
+        # single oldest (least recently written) entry, which only holds if every write,
+        # including a re-write of an existing-but-expired key, lands at the end.
+        _rate_limit_block_audit_last_write.pop(key, None)
+        _rate_limit_block_audit_last_write[key] = now
+    engine = None
+    try:
+        from sqlalchemy.orm import Session as _Session
+
+        # 15-C-fix5: `make_engine()` itself is now INSIDE the try -- this call is on the
+        # live, synchronous 429 path (it never was before this fix, when it only ran via a
+        # dropped `BackgroundTask`), and an engine-creation failure (bad URL, DB outage)
+        # must degrade exactly like a write failure, never propagate and turn the 429 into
+        # a 500 (caught for real by this module's own failure-injection test).
+        engine = make_engine()
+        with _Session(engine) as session:
+            audit.record_event(
+                session,
+                audit.EVENT_RATE_LIMIT_BLOCK,
+                user_id=user_id,
+                target=action,
+                result="blocked",
+                ip_hmac_value=audit.ip_hmac(get_settings().lockout_hmac_secret, client_ip),
+            )
+            session.commit()
+    except Exception:  # noqa: BLE001 - best-effort audit write, never fails the 429 itself
+        logger.exception("rate-limit audit write failed for action=%s", action)
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
 def rate_limit_chat(
-    request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+    request: Request,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
     """Keyed by user + real IP (T12.1.6): the authenticated user's id (set by
     ``get_current_user`` on ``request.state.user_id`` -- it always runs before this
@@ -147,6 +276,7 @@ def rate_limit_chat(
     key = f"chat:{user_id}:{_client_ip(request)}" if user_id else f"chat:{_client_ip(request)}"
     if not limiter.allow(key, cost=cost):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="chat").inc()
+        _record_rate_limit_block("chat", user_id, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -163,12 +293,14 @@ def rate_limit_account(action: str) -> Callable[..., None]:
     (``get_rate_limiter``); ``action`` only separates one route's bucket from another's."""
 
     def _dependency(
-        request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+        request: Request,
+        limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     ) -> None:
         user_id = getattr(request.state, "user_id", None)
         key = f"{action}:{user_id}:{_client_ip(request)}"
         if not limiter.allow(key, cost=1.0):
             metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="account").inc()
+            _record_rate_limit_block(action, user_id, _client_ip(request))
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
     RATE_LIMIT_DEPENDENCIES.add(_dependency)
@@ -218,13 +350,15 @@ def get_answer_reserver() -> ReserveFn:
 
 
 def rate_limit_csp_report(
-    request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+    request: Request,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
     """``/csp-report`` (T12.2.2, E5): no account to key by (unauthenticated, no session) --
     the real client IP (T12.1.6) alone, so one noisy/hostile reporter cannot drown out
     everyone else's genuine reports either."""
     if not limiter.allow(f"csp-report:{_client_ip(request)}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="csp_report").inc()
+        _record_rate_limit_block("csp_report", None, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -255,7 +389,8 @@ def get_wake_rate_limiter() -> RateLimiter:
 
 
 def rate_limit_wake_narrow(
-    request: Request, limiter: Annotated[RateLimiter, Depends(get_wake_rate_limiter)]
+    request: Request,
+    limiter: Annotated[RateLimiter, Depends(get_wake_rate_limiter)],
 ) -> None:
     """``GET /wake`` (DEC-050, T13.J4-fix): same shape as ``rate_limit_csp_report`` -- no
     account to key by (unauthenticated by design, no session), the real client IP alone --
@@ -263,6 +398,7 @@ def rate_limit_wake_narrow(
     shared one every other unauthenticated route uses."""
     if not limiter.allow(f"wake:{_client_ip(request)}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="wake").inc()
+        _record_rate_limit_block(RATE_LIMIT_BLOCK_ACTION_WAKE, None, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -270,7 +406,8 @@ RATE_LIMIT_DEPENDENCIES.add(rate_limit_wake_narrow)
 
 
 async def rate_limit_login(
-    request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+    request: Request,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
 ) -> None:
     """Keyed by account + real IP (T12.1.6): the submitted email (read from the raw body here
     -- NOT a typed ``LoginRequest`` parameter, which would make FastAPI treat this as a
@@ -285,6 +422,9 @@ async def rate_limit_login(
         pass
     if not limiter.allow(f"login:{email}:{_client_ip(request)}", cost=1.0):
         metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="login").inc()
+        # T15.3.2: never the submitted email itself (target) -- same enumeration-safe
+        # collapse as the rest of the login path; the event alone is the signal.
+        _record_rate_limit_block("login", None, _client_ip(request))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
 
@@ -300,7 +440,8 @@ def rate_limit_email(action: str) -> Callable[..., Coroutine[Any, Any, None]]:
     degrades to IP+global limiting only, and the route's own 422 still covers it."""
 
     async def _dependency(
-        request: Request, limiter: Annotated[EmailAbuseLimiter, Depends(get_email_abuse_limiter)]
+        request: Request,
+        limiter: Annotated[EmailAbuseLimiter, Depends(get_email_abuse_limiter)],
     ) -> None:
         email = "unknown"
         try:
@@ -311,6 +452,7 @@ def rate_limit_email(action: str) -> Callable[..., Coroutine[Any, Any, None]]:
             pass
         if not limiter.allow(action, _client_ip(request), email):
             metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="email").inc()
+            _record_rate_limit_block(action, None, _client_ip(request))
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
 
     RATE_LIMIT_DEPENDENCIES.add(_dependency)

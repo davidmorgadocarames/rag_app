@@ -62,10 +62,27 @@ def test_register_timing_does_not_distinguish_an_existing_account_from_a_new_one
     api_env: Engine,
 ) -> None:
     """DA-12bB-1: the existing-email branch (``IntegrityError`` on the unique index) must
-    pay the same argon2-hash + DB-write cost as the brand-new-account branch. Repeats several
-    times and compares averages (same tolerance approach as the login timing test): a
-    regression to "no hash, no DB write on the existing branch" would make that branch's
-    average close to instant -- a ratio nothing like the ~1x this test allows."""
+    pay the same argon2-hash + DB-write cost as the brand-new-account branch. A regression to
+    "no hash, no DB write on the existing branch" would make that branch's typical cost close
+    to instant -- a ratio nothing like the ~1x this test allows.
+
+    Hardened (DEBT-050 same-file-family sweep, 15-C-fix7): same final shape as
+    ``test_password_reset.py``'s
+    ``test_forgot_password_timing_does_not_distinguish_an_existing_account_from_an_unknown_one``
+    (DEBT-050, see that test's own docstring for the full reproduction history across three
+    successively-hardened shapes) -- **3 independent trials, median of the 3 trial ratios**,
+    each trial a 5-pair warm-up + ABBA-alternated ``samples=25`` measurement compared by
+    MEDIAN. A sequential block (the original shape) is vulnerable to a shared-CI-runner
+    hiccup landing entirely inside ONE block; a fixed measurement order is vulnerable to a
+    systematic drift across the whole run; and even ABBA-alternated single-trial medians
+    were shown locally to occasionally catch a genuine, transient I/O stall on the
+    existing-account branch's extra DB write (one bad trial in ~20). Taking the median OF 3
+    trial ratios tolerates exactly one such bad trial while still catching a REAL,
+    persistent regression (which would make every trial bad, not just one). The ``2.0x``
+    floor per trial is unchanged -- loose enough for normal jitter on a handful of samples,
+    tight enough that a real regression (many-x, not borderline) still fails it."""
+    import statistics
+
     client = _client()
     existing_email = _new_email()
     register = client.post(
@@ -73,37 +90,55 @@ def test_register_timing_does_not_distinguish_an_existing_account_from_a_new_one
     )
     assert register.status_code == 202, register.text
 
-    repeats = 6
+    samples = 25
+    trials = 3
 
-    def _measure_existing() -> float:
+    def _call_existing() -> float:
         start = time.perf_counter()
-        for _ in range(repeats):
-            response = client.post(
-                "/auth/register", json={"email": existing_email, "password": _password()}
-            )
-            assert response.status_code == 202, response.text
-        return (time.perf_counter() - start) / repeats
+        response = client.post(
+            "/auth/register", json={"email": existing_email, "password": _password()}
+        )
+        elapsed = time.perf_counter() - start
+        assert response.status_code == 202, response.text
+        return elapsed
 
-    def _measure_new() -> float:
+    def _call_new() -> float:
         start = time.perf_counter()
-        for _ in range(repeats):
-            response = client.post(
-                "/auth/register", json={"email": _new_email(), "password": _password()}
-            )
-            assert response.status_code == 202, response.text
-        return (time.perf_counter() - start) / repeats
+        response = client.post(
+            "/auth/register", json={"email": _new_email(), "password": _password()}
+        )
+        elapsed = time.perf_counter() - start
+        assert response.status_code == 202, response.text
+        return elapsed
 
-    # Warm up (first argon2 call sometimes pays a one-off cost, e.g. CPU feature detection)
-    # so neither measured loop below is skewed by whichever branch happens to run first.
-    client.post("/auth/register", json={"email": _new_email(), "password": _password()})
-    client.post("/auth/register", json={"email": existing_email, "password": _password()})
+    def _one_trial() -> float:
+        # Warm-up: 5 alternating pairs, not 1 -- lets a cold connection pool / first-query
+        # cache fill settle before any measured sample.
+        for _ in range(5):
+            _call_new()
+            _call_existing()
 
-    existing_avg = _measure_existing()
-    new_avg = _measure_new()
-    ratio = max(existing_avg, new_avg) / min(existing_avg, new_avg)
+        existing_samples: list[float] = []
+        new_samples: list[float] = []
+        for i in range(samples):
+            # ABBA alternation, not a fixed order -- cancels a systematic drift across the
+            # trial (see the docstring above).
+            if i % 2 == 0:
+                existing_samples.append(_call_existing())
+                new_samples.append(_call_new())
+            else:
+                new_samples.append(_call_new())
+                existing_samples.append(_call_existing())
+
+        existing_med = statistics.median(existing_samples)
+        new_med = statistics.median(new_samples)
+        return max(existing_med, new_med) / min(existing_med, new_med)
+
+    trial_ratios = [_one_trial() for _ in range(trials)]
+    ratio = statistics.median(trial_ratios)
     assert ratio < 2.0, (
-        f"timing differs too much between an existing account ({existing_avg * 1000:.1f}"
-        f" ms/call) and a new one ({new_avg * 1000:.1f} ms/call) -- an attacker could"
-        " time-distinguish them (tolerance documented above: both must pay the same real"
-        " argon2 + DB-write cost)"
+        f"timing differs too much between an existing account and a new one across "
+        f"{trials} trials: per-trial ratios {[round(r, 2) for r in trial_ratios]}, "
+        f"median {ratio:.2f} >= 2.0 -- an attacker could time-distinguish them (tolerance "
+        "documented above: both must pay the same real argon2 + DB-write cost)"
     )

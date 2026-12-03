@@ -12,16 +12,20 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from rag_app import lockout, metrics, warmup
+from rag_app import audit, lockout, metrics, warmup
 from rag_app import sessions as session_service
 from rag_app.api.deps import (
     SessionDep,
     SignupTrackerDep,
+    _client_ip,
     rate_limit_account,
     rate_limit_email,
     rate_limit_login,
 )
 from rag_app.api.schemas import (
+    AccountSessionOut,
+    AccountSessionsResponse,
+    ChangePasswordRequest,
     ForgotPasswordRequest,
     LoginRequest,
     MessageResponse,
@@ -48,6 +52,7 @@ from rag_app.erasure import (
     ERASURE_RETRYABLE_SQLSTATES,
     request_erasure,
 )
+from rag_app.invites import redeem_invite
 from rag_app.password_policy import validate_password
 from rag_app.risk import is_disposable, is_high_risk, signup_risk_score
 from rag_app.security import (
@@ -57,6 +62,7 @@ from rag_app.security import (
     hash_token,
     verify_password,
 )
+from rag_app.signup_cap import release_new_account, reserve_new_account
 
 logger = logging.getLogger("rag_app.api.auth")
 
@@ -153,16 +159,36 @@ def _clear_csrf_cookie(response: Response) -> None:
     )
 
 
+# T15.9.2 (DEC-072 = E1): while an account's `must_change_password` is set, every
+# authenticated route is refused EXCEPT this short, closed allow-list -- a route-walker
+# style test (backend/tests/security/test_auth_modes.py) proves it over every registered
+# route. "MFA-enrol" covers both the start and the confirm step (enrolment is useless
+# without confirming); `/auth/logout` stays reachable so a forced-change session is never
+# unable to sign out.
+FORCED_CHANGE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("POST", "/auth/logout"),
+        ("POST", "/auth/change-password"),
+        ("POST", "/account/mfa/enroll"),
+        ("POST", "/account/mfa/confirm"),
+    }
+)
+
+
 def get_current_user(session: SessionDep, http: Request) -> User:
     """T12.1.3 + T12.5.3: the ``__Host-secrag_session`` cookie is the ONLY way to
     authenticate -- the legacy Bearer JWT path (the pre-BFF frontend's 12a rollback, TF10)
-    is gone; ``/auth/login`` no longer issues or returns a token at all (``create_token``/
-    ``decode_token`` stay in ``rag_app.security`` as plain, independently-tested utility
-    functions -- full removal is T15.2.5, see the module they live in).
+    is gone; ``/auth/login`` no longer issues or returns a token at all, and the JWT
+    infrastructure itself (``create_token``/``decode_token``, ``JWT_SECRET``) is fully
+    removed (T15.2.5).
 
     No cookie at all, or one that does not resolve (unknown, idle-expired, absolute-expired
     or revoked -- ``rag_app.sessions.authenticate`` does not distinguish which, by design) —
-    both are rejected the same way, a plain 401."""
+    both are rejected the same way, a plain 401.
+
+    T15.9.2: a session whose account still has ``must_change_password`` set is refused on
+    every route outside ``FORCED_CHANGE_ALLOWED_ROUTES`` -- a plain 403 (the caller IS
+    authenticated; it is simply not allowed to do anything else yet)."""
     cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
     if cookie_raw is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
@@ -170,6 +196,11 @@ def get_current_user(session: SessionDep, http: Request) -> User:
     session.commit()
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or expired session")
+    if (
+        user.must_change_password
+        and (http.method, http.url.path) not in FORCED_CHANGE_ALLOWED_ROUTES
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "password change required")
     http.state.user_id = user.id  # T12.1.6: rate_limit_chat keys on this, not just the IP
     # T12.3.5: admin-grade routes (rag_app.authz.require_permission_and_mfa) read this.
     http.state.mfa_verified_at = session_service.mfa_verified_at(session, cookie_raw)
@@ -208,8 +239,71 @@ def register(
     outcomes are now the literal same code path up to that point, never a cheaper one for an
     attacker to time against (``test_register_timing_does_not_distinguish_an_existing_account_
     from_a_new_one``)."""
-    ip = http.client.host if http.client else "unknown"
+    # T15.9.1 (DEC-072 = E1 + D1): no open public signup in either mode -- checked BEFORE
+    # the risk check below, and with the SAME generic 202 the risk check already returns as
+    # a 403 (no enumeration -- there is nothing to distinguish; every caller is refused
+    # identically regardless of whether the email is real). `auth_allow_open_signup` is the
+    # dev/test-only escape hatch (changes-since-plan item (d)) the pre-existing test suite,
+    # scripts/gate.sh's e2e native backend and docker-compose.yml's dev stack set while
+    # 15-G3 builds the real admin "Accounts" UI -- `dev_only_flag()` makes it impossible to
+    # set with ENV=prod (rag_app.config.check_dev_only_flags).
+    #
+    # T15.9.4 (DEC-072 = D1, changes-since-plan item (b)): in `demo` mode ONLY, a request that
+    # carries an `invite` field is the one and only other way in -- enterprise mode refuses
+    # even with a token (never even attempts to redeem it: no DB round trip, no timing
+    # difference to leak between the two modes a single deployment can never be both of
+    # anyway). Every closed-signup outcome (no token, an unknown/expired/revoked/already-
+    # redeemed token, wrong mode, or the daily cap) reuses the exact SAME atomic-consume
+    # shape every other X10 token in this codebase already relies on for parity
+    # (`_consume_password_reset_token` etc. never special-case "expired" vs "unknown" either)
+    # and the SAME generic 403 wording -- reusing 15-FP's timing-parity principle: whatever
+    # the exact reason a demo-mode caller is refused, it must look and cost the same.
+    settings = get_settings()
+    invite_claimed = False
+    invite_id: uuid.UUID | None = None
+    if not settings.auth_allow_open_signup:
+        if settings.auth_mode == "demo" and request.invite:
+            if not reserve_new_account(session, settings.new_account_daily_cap):
+                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
+                audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+                session.commit()
+                raise HTTPException(
+                    status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached"
+                )
+            invite_id = redeem_invite(session, request.invite)
+            if invite_id is None:
+                # Not yet committed (X10: the redeem attempt matched zero rows, nothing to
+                # undo) -- only the ALREADY-COMMITTED cap reservation above needs giving back.
+                release_new_account(session, settings.new_account_daily_cap)
+                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="auth_mode_demo").inc()
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
+            invite_claimed = True
+        else:
+            reason = "auth_mode_demo" if settings.auth_mode == "demo" else "auth_mode_enterprise"
+            metrics.SIGNUP_BLOCKED_TOTAL.labels(reason=reason).inc()
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
+
+    # DEBT-074 (fix block 15-F): the raw connection address used to be scored here directly
+    # (``http.client.host``), which on Azure is the BFF's own single internal address for
+    # EVERY caller (internal ingress only) -- any 5 sign-ups in an hour, by anyone, blocked
+    # ALL registrations for up to an hour, making the per-IP anti-Sybil check meaningless.
+    # ``_client_ip`` (``api/deps.py``, T12.1.6) resolves the signed, BFF-derived real client
+    # address when ``CLIENT_IP_HMAC_KEYS`` is configured, and only falls back to the raw
+    # connection address (recorded as a security event) when the signature is missing, stale
+    # or forged -- the same resolution every other unauthenticated rate limit in this module
+    # already uses (``rate_limit_login``, ``rate_limit_email``).
+    ip = _client_ip(http)
     if is_high_risk(signup_risk_score(request.email, tracker.count(ip))):
+        if invite_claimed:
+            # DA-15-G2-1: the redeem above is an UNCOMMITTED UPDATE on this SAME session --
+            # it is NOT rolled back for free by the request ending, because
+            # release_new_account below ends with its own session.commit() on that same
+            # session, which would also commit the pending redeem. Explicit rollback first
+            # (mirroring the IntegrityError branch below) so a refused registration never
+            # burns the invite; only the ALREADY-COMMITTED cap reservation then needs giving
+            # back explicitly.
+            session.rollback()
+            release_new_account(session, settings.new_account_daily_cap)
         # T13.0.6: "reason" is a 2-value bounded vocabulary, never the address/IP itself
         # (log hygiene) -- disposable-domain is checked first since it alone is enough to
         # block regardless of velocity.
@@ -237,6 +331,12 @@ def register(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
+        if invite_claimed:
+            # T15.9.4 (changes-since-plan item (d)): the rollback above already undid the
+            # UNCOMMITTED invite redeem in the SAME transaction as the failed insert -- a
+            # failed user insert never burns the invite. Only the cap reservation (its own,
+            # already-committed transaction) needs giving back explicitly.
+            release_new_account(session, settings.new_account_daily_cap)
         if not _is_duplicate_email_conflict(exc):
             # T12.4.6 DA re-check: anything OTHER than the users.email unique-constraint
             # violation (e.g. a NOT NULL/FK problem on user_keys or
@@ -257,6 +357,20 @@ def register(
         tracker.record(ip)
         send_already_registered_email(request.email)
         return MessageResponse(detail=GENERIC_REGISTER_MESSAGE)
+
+    if invite_claimed:
+        # T15.9.4: the redeem (above, in the SAME now-committed transaction as the new user
+        # row) and this audit write are deliberately not the same statement -- recorded only
+        # once the account is known to exist for real, keyed by the NEW account's own
+        # user_id (never the admin who created the invite, never the token).
+        audit.record_event(
+            session,
+            audit.EVENT_INVITE_REDEEMED,
+            user_id=user.id,
+            target=str(invite_id),
+            result="success",
+        )
+        session.commit()
 
     send_verification_email(request.email, raw_token)
     tracker.record(ip)
@@ -376,13 +490,23 @@ def forgot_password(request: ForgotPasswordRequest, session: SessionDep) -> Mess
     account, or a fresh reset token actually issued) -- the SAME enumeration-safe discipline
     as register (F3/F11, GENERIC_FORGOT_PASSWORD_MESSAGE). Unlike register, there is no
     unique-index trick to make the DB write itself unconditional (a reset token needs a
-    REAL user_id to satisfy its foreign key) -- cost parity instead comes from ALWAYS
-    sending exactly one email via the same ``_send`` call either way: the real reset link to
-    the real owner, or a harmless "no account uses this address" notice to whoever
-    submitted an address with no live, verified account. The only remaining difference is
-    one small extra INSERT+commit on the real-account branch, well inside the timing test's
-    tolerance (see test_forgot_password_timing_does_not_distinguish_an_existing_account_
-    from_an_unknown_one)."""
+    REAL user_id to satisfy its foreign key) -- cost parity instead comes from BOTH branches
+    paying one INSERT + commit, not just a shared email call: the real-account branch
+    inserts the actual ``PasswordResetToken``; the unknown/unverified branch instead writes
+    an audit event (``audit.EVENT_PASSWORD_RESET``, ``result="unknown_account"``, no
+    ``user_id`` and deliberately no ``target`` either -- unlike ``login()``'s
+    ``EVENT_LOGIN_FAILURE``, this event carries nothing keyed by the submitted email, so it
+    needs no entry in ``erasure._AUDIT_EMAIL_KEYED_EVENT_TYPES``/``X3_NONOBVIOUS_COVERED``;
+    it is a plain count signal, not a per-address correlation). Both branches then send
+    exactly one email via the same ``_send`` call: the real reset link to the real owner, or
+    a harmless "no account uses this address" notice otherwise.
+
+    (15-FP, DA-15-C-fix7-1: before this fix, the real-account branch paid one extra
+    INSERT+commit the unknown branch did not, a real and consistent ~1.3-1.46x timing
+    asymmetry (confirmed over 20 runs, tolerated but not removed by the then-2.0x test
+    floor). This fix equalises the DB work itself instead of relying on a loose floor; see
+    test_forgot_password_timing_does_not_distinguish_an_existing_account_from_an_unknown_one
+    for the before/after measurement and the new, tighter floor.)"""
     user = session.scalar(
         select(User).where(User.email == request.email, User.deleted_at.is_(None))
     )
@@ -398,6 +522,8 @@ def forgot_password(request: ForgotPasswordRequest, session: SessionDep) -> Mess
         session.commit()
         send_password_reset_email(user.email, raw_token)
     else:
+        audit.record_event(session, audit.EVENT_PASSWORD_RESET, result="unknown_account")
+        session.commit()
         send_password_reset_unknown_account_email(request.email)
     return MessageResponse(detail=GENERIC_FORGOT_PASSWORD_MESSAGE)
 
@@ -449,9 +575,15 @@ def reset_password(request: ResetPasswordRequest, session: SessionDep) -> Messag
         session.rollback()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid token")
     user.password_hash = hash_password(request.password)
+    # T15.9.2: setting a real, user-chosen password here IS "changing the password" --
+    # clears must_change_password whether or not it was set (a no-op otherwise). Lets an
+    # admin-created account (no usable password until this consume) reach a normal,
+    # unblocked session the first time it logs in.
+    user.must_change_password = False
     session_service.revoke_all(session, user.id)
     if user.email is not None:
         lockout.clear_lockout(session, get_settings().lockout_hmac_secret, user.email)
+    audit.record_event(session, audit.EVENT_PASSWORD_RESET, user_id=user.id, result="success")
     session.commit()
     return MessageResponse(detail="Password has been reset. Please log in again.")
 
@@ -462,7 +594,9 @@ def reset_password(request: ResetPasswordRequest, session: SessionDep) -> Messag
     tags=["identity"],
     dependencies=[Depends(require_origin), Depends(rate_limit_login)],
 )
-def login(request: LoginRequest, session: SessionDep, response: Response) -> MessageResponse:
+def login(
+    request: LoginRequest, http: Request, session: SessionDep, response: Response
+) -> MessageResponse:
     """T12.4.1 (constant-time, F3 user enumeration via timing) + T12.4.2 (lockout, F5/API-6).
 
     A dummy argon2 verify runs on EVERY failing path (no such email, no password hash, or a
@@ -476,6 +610,22 @@ def login(request: LoginRequest, session: SessionDep, response: Response) -> Mes
     if lock is not None and lock > dt.datetime.now(dt.UTC):
         retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
         metrics.LOCKOUT_HITS_TOTAL.inc()
+        # T15.3.2 (redesigned 15-C-fix2, DA-15-C-fix-1): no user LOOKUP here on purpose --
+        # the lock is keyed by email HMAC, not a user id, and adding a user_id would cost an
+        # extra query on every blocked attempt plus a new enumeration surface this route does
+        # not have today. But `lockout.lockout_key` (the SAME deterministic, one-way HMAC the
+        # lock itself is already keyed by) is free -- no extra query, no new information
+        # (it reveals only "repeat activity against the same address", exactly what the lock
+        # mechanism already signals by existing at all) -- and gives this event a REAL
+        # identity key instead of collapsing every locked-out address into one shared
+        # 'unscoped' bucket (_AUDIT_ANOMALY_COUNT_SQL's COALESCE fallback).
+        audit.record_event(
+            session,
+            audit.EVENT_LOCKOUT,
+            target=lockout.lockout_key(settings.lockout_hmac_secret, request.email),
+            result="blocked",
+        )
+        session.commit()
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "too many failed attempts; account temporarily locked",
@@ -493,6 +643,32 @@ def login(request: LoginRequest, session: SessionDep, response: Response) -> Mes
     valid = verify_password(request.password, password_hash)
     if user is None or user.password_hash is None or not valid:
         lockout.record_failed_login(session, settings.lockout_hmac_secret, request.email)
+        # T15.3.2 (redesigned 15-C-fix2, DA-15-C-fix-1): user_id only when a real account
+        # exists (never guessed from the email) -- an unknown email still logs the failure,
+        # with no user_id (same enumeration-safe collapse as the rest of this route).
+        # `target` is ALWAYS set to `lockout.lockout_key(email)` -- the SAME free,
+        # deterministic, one-way per-address HMAC the lockout counter itself is already keyed
+        # by (no extra query, no new enumeration surface: see the EVENT_LOCKOUT comment
+        # above). `_AUDIT_ANOMALY_COUNT_SQL`'s COALESCE picks `user_id` over `target` when
+        # both are present, so this only changes anything for the unknown-email branch, which
+        # is exactly DA-15-C-fix-1's gap: previously EVERY unknown-email failure collapsed
+        # into the single, literal 'unscoped' bucket together with EVERY OTHER unrelated
+        # unknown-email failure from any other source; now each distinct GUESSED address gets
+        # its own bucket -- deliberately NOT the submitter's IP (`audit.ip_hmac`): grouping by
+        # the TARGETED address catches a credential-stuffing burst against one account/address
+        # regardless of how many source IPs it comes from (the realistic botnet shape), which
+        # an IP-keyed bucket would instead split up and under-count. It also happens to be the
+        # key that is actually source-distinguishing inside this repo's own test harness
+        # (`scripts/gate.sh`'s pytest/e2e clients all share one fixed connection identity, so
+        # an IP-keyed bucket would still have collapsed every unrelated test's unknown-email
+        # failures together -- see the ADR's "Dashboard" section).
+        audit.record_event(
+            session,
+            audit.EVENT_LOGIN_FAILURE,
+            user_id=user.id if user is not None else None,
+            target=lockout.lockout_key(settings.lockout_hmac_secret, request.email),
+            result="invalid_credentials",
+        )
         session.commit()
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
     if settings.require_email_verification and not user.email_verified:
@@ -500,7 +676,11 @@ def login(request: LoginRequest, session: SessionDep, response: Response) -> Mes
 
     lockout.clear_lockout(session, settings.lockout_hmac_secret, request.email)
     # T12.5.3: login no longer returns a JWT -- only the session + CSRF cookies.
-    raw_session = session_service.create_session(session, user)
+    # T15.2.1: a coarse device hint for /account/sessions, derived once at creation (never
+    # re-derived or updated later -- the hint is a label for THIS session's own lifetime).
+    device_hint = session_service.device_hint_from_user_agent(http.headers.get("user-agent"))
+    raw_session = session_service.create_session(session, user, device_hint=device_hint)
+    audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user.id, result="success")
     session.commit()
     set_session_cookie(response, raw_session)
     set_csrf_cookie(response, raw_session)
@@ -531,6 +711,87 @@ def logout(http: Request, session: SessionDep, response: Response) -> MessageRes
     _clear_session_cookie(response)
     _clear_csrf_cookie(response)
     return MessageResponse(detail="Logged out.")
+
+
+@router.post(
+    "/auth/change-password",
+    response_model=MessageResponse,
+    tags=["identity"],
+    dependencies=[Depends(require_csrf), Depends(rate_limit_account("change_password"))],
+)
+def change_password(
+    request: ChangePasswordRequest, user: CurrentUserDep, response: Response, session: SessionDep
+) -> MessageResponse:
+    """T15.9.2: the authenticated counterpart of ``reset_password`` -- no token to consume
+    (the session cookie + CSRF token together are the proof, same standard as every other
+    CSRF-protected account route), but the SAME effect: a new password, EVERY session
+    revoked including this one (same "logout everywhere" semantics as ``logout_everywhere``
+    -- a deliberate password change is as strong a signal as a reset), and
+    ``must_change_password`` cleared. The one route a forced-change session can always reach
+    (``FORCED_CHANGE_ALLOWED_ROUTES``) to get itself unblocked."""
+    problems = validate_password(request.password, user.email or "")
+    if problems:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "; ".join(problems))
+    user.password_hash = hash_password(request.password)
+    user.must_change_password = False
+    session_service.revoke_all(session, user.id)
+    audit.record_event(session, audit.EVENT_PASSWORD_RESET, user_id=user.id, result="success")
+    session.commit()
+    _clear_session_cookie(response)
+    _clear_csrf_cookie(response)
+    return MessageResponse(detail="Password changed. Please log in again.")
+
+
+@router.get(
+    "/account/sessions",
+    response_model=AccountSessionsResponse,
+    tags=["identity"],
+    dependencies=[Depends(rate_limit_account("account_sessions"))],
+)
+def account_sessions(
+    user: CurrentUserDep, http: Request, session: SessionDep
+) -> AccountSessionsResponse:
+    """T15.2.1: the caller's OWN live sessions only (``CurrentUserDep`` already scopes
+    everything to ``user.id`` -- there is no "list someone else's sessions" code path to
+    even guard against). ``current`` is computed from the CURRENT request's own cookie
+    (the frontend can never read it itself, HttpOnly) so the UI can mark "this device"
+    without the backend ever handing back anything the raw cookie value could be
+    reconstructed from -- the row's own hashed ``id`` is already a one-way digest."""
+    cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
+    current_id = hash_token(cookie_raw) if cookie_raw else None
+    rows = session_service.list_sessions(session, user.id)
+    return AccountSessionsResponse(
+        sessions=[
+            AccountSessionOut(
+                id=row.id,
+                device_hint=row.device_hint,
+                created_at=row.created_at,
+                last_seen_at=row.last_seen_at,
+                current=row.id == current_id,
+            )
+            for row in rows
+        ]
+    )
+
+
+@router.post(
+    "/account/sessions/logout-everywhere",
+    response_model=MessageResponse,
+    tags=["identity"],
+    dependencies=[Depends(require_csrf), Depends(rate_limit_account("logout_everywhere"))],
+)
+def logout_everywhere(
+    user: CurrentUserDep, response: Response, session: SessionDep
+) -> MessageResponse:
+    """T15.2.2: revokes EVERY session of the account, including the one making this call
+    (same "you are signed out everywhere, including here" semantics as a password reset's
+    own ``revoke_all`` -- unlike the MFA-reset trust change, T15.2.3, there is no follow-up
+    call on THIS session that still needs to work afterwards)."""
+    session_service.revoke_all(session, user.id)
+    session.commit()
+    _clear_session_cookie(response)
+    _clear_csrf_cookie(response)
+    return MessageResponse(detail="Logged out everywhere.")
 
 
 @router.get(

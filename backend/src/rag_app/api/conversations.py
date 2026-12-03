@@ -63,7 +63,7 @@ from rag_app.api.schemas import (
 )
 from rag_app.assistant.fast_path import match_fast_path
 from rag_app.assistant.memory import previous_intent_from_summary, select_last_turn, summarize_turn
-from rag_app.authz import require_permission
+from rag_app.authz import declare_owned_route, require_permission
 from rag_app.config import get_settings
 from rag_app.cost import estimate_cost
 from rag_app.crypto import decrypt, encrypt, unwrap_key
@@ -884,6 +884,12 @@ def get_conversation(
     return ConversationDetailOut(id=str(conv.id), title=title, messages=out_messages)
 
 
+# T15.1.1: registers this route for the generated ownership suite (see
+# rag_app.authz.declare_owned_route / OWNED_OBJECT_ROUTES) -- the real 404 check is still
+# `_get_owned_conversation` above, this is discovery-only.
+declare_owned_route("GET", "/conversations/{conversation_id}", "conversation_id")
+
+
 @router.patch(
     "/conversations/{conversation_id}",
     response_model=MessageResponse,
@@ -912,6 +918,9 @@ def rename_conversation(
     return MessageResponse(detail="renamed")
 
 
+declare_owned_route("PATCH", "/conversations/{conversation_id}", "conversation_id")
+
+
 @router.delete(
     "/conversations/{conversation_id}",
     response_model=MessageResponse,
@@ -933,3 +942,6 @@ def delete_conversation(
     session.delete(conv)
     session.commit()
     return MessageResponse(detail="deleted")
+
+
+declare_owned_route("DELETE", "/conversations/{conversation_id}", "conversation_id")

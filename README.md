@@ -11,6 +11,49 @@ product: authentication, rate limiting, GDPR-grade data erasure, an evaluation g
 blocks regressions, containers, CI/CD and a cloud deployment on Azure. It is built to show
 how a RAG system is engineered for production, not just prototyped.
 
+## Status
+
+**Live on Azure today:** a conversational assistant with an intent router (chit-chat,
+security questions, follow-ups, off-topic redirects), short-term conversation memory, a
+dialogue-level golden set (v2) as the regression gate, and Azure OpenAI `gpt-4.1-mini` as
+the generation model — on top of the full security baseline (sessions, CSRF, admin RBAC +
+MFA, rate limiting) and the admin dashboard from earlier phases. **In progress:** advanced
+security hardening (object/function-level authorization, session-lifecycle management,
+a security audit log, LLM-specific defences, supply-chain checks) and Kubernetes (a local
+cluster with manifests, autoscaling and cluster security). See the
+[Roadmap](#roadmap) below for the full phase list.
+
+## Roadmap
+
+One line per phase, in the order it was (or will be) executed. ✅ live in production ·
+🚧 in progress · ⏳ planned.
+
+| Phase | Delivers | Status |
+|---|---|---|
+| 0 | Foundation: docs, monorepo skeleton, CI | ✅ |
+| 1 | Corpus & ingestion (OWASP PDFs/Markdown → versioned, metadata-tagged chunks) | ✅ |
+| 2 | Embeddings + hybrid retrieval (pgvector + full-text) + cross-encoder rerank | ✅ |
+| 3 | Grounded generation with citations + abstention on unsupported questions | ✅ |
+| 4 | Evaluation golden set + a regression gate that blocks a bad deploy | ✅ |
+| 5 | Agentic retrieval router — benchmarked and explicitly **not** adopted | ✅ |
+| 6 | Auth & abuse defense (sessions, argon2, rate limiting, signup risk scoring) | ✅ |
+| 7 | Frontend screens (chat, history, account) wired to the backend | ✅ |
+| 8 | GDPR-grade compliance: per-user encryption, crypto-shred account erasure | ✅ |
+| 9 | Containerization and CI/CD to a free tier | ✅ |
+| 10 | Cloud deployment on Azure (Container Apps, managed Postgres, Azure OpenAI) | ✅ |
+| 11 | Stability: data persistence, backups, rerank latency, demo mode | ✅ |
+| 12 | Security baseline: server-side sessions, CSRF, CSP, admin RBAC + MFA | ✅ |
+| 13 | Admin dashboard (health, latency, quality, erasure) + a local defence lab | ✅ |
+| 14 | Conversational assistant: intent router, memory, golden set v2, Azure OpenAI | ✅ |
+| 15 | Advanced security: authorization hardening, session lifecycle, audit log, LLM security, supply chain | 🚧 |
+| 16 | Kubernetes: a local cluster, manifests, autoscaling, cluster security | 🚧 |
+| 17 | Agentic task orchestration: corpus expansion, async job workers, an MCP server | ⏳ |
+| 19 | Data engineering: bronze/silver/gold layers over structured data | ⏳ |
+| 20 | An autonomous code-fix agent with sandboxed static verification | ⏳ |
+| 21 | An enterprise multi-tenant agent: department RBAC, per-document authorization, simulated MCP tools, a prompt-injection evaluation suite | ⏳ |
+| 22 | Offensive security evaluation: authenticated DAST/pentest tooling, triaged fixes, a light pass against Azure | ⏳ |
+| 18 | Demo video and project close-out | ⏳ |
+
 ## Why this project
 
 Most RAG demos stop at "retrieve, then generate". The hard problems start after that, and
@@ -243,11 +286,12 @@ $env:PYTHONPATH = "src"
 Copy-Item ..\.env.example .env
 ```
 
-Fill in three required secrets in `backend/.env` (it is git-ignored and must never be committed):
+Fill in three required secrets in `backend/.env` (it is git-ignored and must never be
+committed):
 
 ```bash
-python -c "import secrets; print('JWT_SECRET=' + secrets.token_urlsafe(64))"
 python -c "import secrets; print('CSRF_SECRET=' + secrets.token_urlsafe(64))"   # T12.1.4
+python -c "import secrets; print('LOCKOUT_HMAC_SECRET=' + secrets.token_urlsafe(64))"   # T12.4.2
 python -c "from cryptography.fernet import Fernet; print('DATA_MASTER_KEY=' + Fernet.generate_key().decode())"
 chmod 600 .env                                 # secrets: owner-only (scripts/prereqs/check.sh checks it)
 ```
@@ -255,12 +299,51 @@ chmod 600 .env                                 # secrets: owner-only (scripts/pr
 Keep **one** `DATA_MASTER_KEY` per database, and keep a copy in your password manager: every
 user's data key is wrapped with it. Native runs read `backend/.env`; compose reads the shell or
 a root `.env` — use the same key in both. The API checks this at start-up: it validates
-`DATABASE_URL`, `JWT_SECRET` (≥ 32 characters), `CSRF_SECRET` (same length rule) and
-`DATA_MASTER_KEY` (a Fernet key), and it refuses to start when the key is not the one the
-database was initialised with (a stored key fingerprint) — see
+`DATABASE_URL`, `CSRF_SECRET` (≥ 32 characters), `LOCKOUT_HMAC_SECRET` (same length rule,
+T12.4.2, login lockout) and `DATA_MASTER_KEY` (a Fernet key), and it refuses to start when the
+key is not the one the database was initialised with (a stored key fingerprint) — see
 [Recovering from a changed master key](#recovering-from-a-changed-master-key).
 `CLIENT_IP_HMAC_KEYS` (T12.1.6, signed client IP) is required only with `ENV=prod` — leave it
 unset locally.
+
+**If your `backend/.env` predates 15-G1 (access modes):** add the new settings from
+`.env.example` — `AUTH_MODE` (defaults to `enterprise` if unset, so this one is optional
+locally), `AUTH_ALLOW_OPEN_SIGNUP=true` (local-dev-only; without it `POST /auth/register`
+always refuses) and `NEW_ACCOUNT_DAILY_CAP`. **A generic 403 on `/auth/register` locally
+means `AUTH_ALLOW_OPEN_SIGNUP` is missing from your `backend/.env`** — accounts are
+admin-created in both modes once this flag is off (`POST /admin/users`, or the bootstrap CLI
+below).
+
+#### Access modes: who can sign in (DEC-072 = E1 + D1, T15.9.1-6)
+
+There is no open, self-service sign-up — **one** setting, `AUTH_MODE` (`enterprise` or
+`demo`), decides how the small number of accounts a deployment actually needs get created.
+Both targets this project ships to use it the same way, with a different value:
+
+- **Self-hosted install (`AUTH_MODE=enterprise`, the default if unset).** Accounts exist
+  only because an administrator created them: sign in to `/admin` → **Accounts** → **Create
+  a user** with the person's email. The backend e-mails a one-time set-password link (72 h
+  TTL) — or, if `SMTP_HOST` is left unset entirely (no mail server wired up yet), the admin's
+  own browser shows the raw link once instead, to copy and hand over however they choose.
+  **Who may be given an account is entirely the operator's own decision** — there is no
+  built-in allow-list limiting it to any e-mail domain; an admin can create an account for
+  any address they choose to. The very first admin account (and any SEPARATE admin account,
+  DEBT-055c) is still provisioned only through the offline `rag_app.admin` CLI with direct
+  server access (see "Operator guidance — a separate admin account" under Security below),
+  never over the network — no API route can ever set `role='admin'`.
+- **Azure demo deployment (`AUTH_MODE=demo`, set on `secrag-backend`, T15.6.3).** The same
+  Accounts panel also offers **Create an invite** (default 72 h, max 7 days): the raw
+  register link (`https://<frontend>/register?invite=<token>`) is shown once, to send
+  however the operator chooses (never e-mailed by the backend itself) — handing it to
+  someone lets them open `/register`, set an email + password, and use the app once.
+  Opening `/register` with no invite in the URL — or one that was already used, revoked or
+  has expired — shows the same neutral "Registration is by invitation" message either way,
+  never a form.
+
+`NEW_ACCOUNT_DAILY_CAP` (both modes, 0 = off, dev-only) caps total new accounts per day
+regardless of which path created them. `AUTH_ALLOW_OPEN_SIGNUP` (above) is a `dev_only_flag`
+escape hatch for local development/the gate's own e2e suite — it is refused outright with
+`ENV=prod` and must never be set on either real target.
 
 #### Email setup
 
@@ -311,6 +394,18 @@ alembic upgrade head                           # schema (needs the db-roles step
 python -m rag_app.indexing                     # embed chunks with bge-m3 → pgvector
 ```
 
+**If your local Postgres already ran `alembic upgrade head` before 2026-11-30** (DA-15-C-2):
+revision `0010_session_device_hint` was extended IN PLACE for block 15-C (the security audit
+log) rather than given a new revision — a long-lived local database that already recorded
+`alembic_version = 0010_session_device_hint` from the OLD content (just the `sessions.
+device_hint` column) will silently skip `upgrade()` on the next `alembic upgrade head` — no
+error, just a missing `audit_events`/`daily_token_budget`/`secrag_app` grant set, until the
+app crashes on the first `record_event()` call with "relation audit_events does not exist".
+Recreate the local database (`docker compose down -v db` then redo steps 2-4 above) rather
+than relying on the upgrade — `alembic downgrade 0009` from this state does not cleanly
+reach the old content either (the `REVOKE`/`DROP` statements 15-C added still assume the
+tables/roles it created actually exist).
+
 Try it from the command line:
 
 ```bash
@@ -332,12 +427,18 @@ In a second terminal:
 ```bash
 cd frontend
 npm install
+echo "BACKEND_URL=http://localhost:8000" > .env.local   # required -- see note below
 npm run dev                                    # http://localhost:3000
 ```
 
 The frontend calls the backend only through its own BFF route handlers (`/api/...`), using
-the server-side `BACKEND_URL` (default `http://localhost:8000`, never built into the
-browser bundle).
+the server-side `BACKEND_URL` (never built into the browser bundle). `bffConfig.ts` has no
+built-in default for it -- `BACKEND_URL` must be set (e.g. via `frontend/.env.local`, which
+Next.js loads automatically and which is already in `.gitignore`) before running `npm run
+dev`: since 15-F-fix3/15-F-fix4, `next dev` calls `bffConfig()` once at server boot
+(`frontend/instrumentation.ts`), so a missing `BACKEND_URL` is now reported immediately as a
+boot-time warning (dev never exits over it, only production does) rather than only failing
+the first page that calls the BFF.
 
 ### 7. Tests, quality checks and the eval gate
 
@@ -390,25 +491,56 @@ the script's own re-entrant calls never write a log file; nothing prunes the dir
 
 ### Run everything with Docker
 
-The containers use a **native** Ollama (GPU, `ollama serve` in WSL2) by default:
+The containers use a **native** Ollama (GPU, `ollama serve` in WSL2) by default. Compose
+requires five secrets up front — `DATA_MASTER_KEY`, `CSRF_SECRET`, `LOCKOUT_HMAC_SECRET`,
+`CLIENT_IP_HMAC_KEYS` (15-F-fix2) and `SECRAG_APP_PASSWORD` (15-C2/T15.3.7: the backend
+connects as the least-privilege `secrag_app` role, never the DB owner; any value works, a
+throwaway local one is fine) — either in the shell or in an optional repository-root `.env`
+(not `backend/.env`, which compose does not read; keys in `.env.example`); a root `.env` is
+the least error-prone way to run `up` repeatedly without retyping them every time:
 
 ```bash
 OLLAMA_NUM_PARALLEL=1 ollama serve &             # listens on 127.0.0.1:11434 only
 ollama pull bge-m3 && ollama pull qwen2.5:7b-instruct-q4_K_M
 scripts/dev/create_dev_volume.sh                 # once
-JWT_SECRET=... DATA_MASTER_KEY=... docker compose up -d --build   # db → roles → migrate → backend :8000, frontend :3000
+
+# Generate the five required secrets into a root .env (git-ignored); CSRF_SECRET/
+# LOCKOUT_HMAC_SECRET/CLIENT_IP_HMAC_KEYS/SECRAG_APP_PASSWORD share the same value on every
+# run only if you keep this file -- a fresh value each time still works, it just forces a
+# re-login/re-signing (SECRAG_APP_PASSWORD: just a fresh db-roles grant on next `up`).
+{
+  echo "DATA_MASTER_KEY=$(python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")"
+  echo "CSRF_SECRET=$(openssl rand -hex 32)"
+  echo "LOCKOUT_HMAC_SECRET=$(openssl rand -hex 32)"
+  echo "CLIENT_IP_HMAC_KEYS=$(openssl rand -hex 32)"
+  echo "SECRAG_APP_PASSWORD=$(openssl rand -hex 32)"
+} > .env
+chmod 600 .env
+
+docker compose up -d --build                     # db → roles → migrate → backend :8000, frontend :3000
 ```
 
-The backend container reaches it as `host.docker.internal:11434`: Docker Desktop forwards
+Leaving any of the five unset makes `docker compose config`/`up` refuse immediately with a
+clear "set `<NAME>` — see .env.example" message — never a container that starts and then fails
+partway through boot (15-F-fix2: before it, an empty `CLIENT_IP_HMAC_KEYS` let the frontend
+container build and start, then exit non-zero at boot, before serving anything, because its
+built image bakes `NODE_ENV=production`, which makes `frontend/instrumentation.ts` +
+`frontend/lib/bffConfig.ts` refuse an empty key, DA-15-F-1/15-F-fix3 — locally that is one
+container exit, not a loop (no `restart:` policy on these services); on Azure Container Apps
+the equivalent is a genuine, repeating crash-loop). `CLIENT_IP_HMAC_KEYS` must be the SAME
+value on both the `backend` and `frontend` services (compose passes one shell variable to both)
+for the BFF's signed client
+IP to verify end to end; `CLIENT_IP_TRUSTED_HOPS` stays `0` for this topology (no reverse
+proxy sits in front of either container locally).
+
+The backend container reaches Ollama as `host.docker.internal:11434`: Docker Desktop forwards
 that to Windows' loopback, and WSL2's localhost forwarding relays it to Ollama's loopback
 port inside WSL, so Ollama (which has no authentication) is never exposed on the network.
 Every published port is bound to `127.0.0.1`. To use the containerised Ollama instead:
 `docker compose --profile ci up -d` with `CONTAINER_OLLAMA_HOST=http://ollama:11434`.
 A one-shot `db-roles` service applies `db/roles.sql` before the backend starts.
-Compose reads its variables from the shell or from an optional repository-root `.env` (not
-`backend/.env`, which compose does not read; keys in `.env.example`). The backend container
-runs with `ENV=prod` unless `ENV=dev` is set there, so development-only features stay off
-by default.
+The backend container runs with `ENV=prod` unless `ENV=dev` is set in the shell or the root
+`.env`, so development-only features stay off by default.
 
 Migrations run **once per `up`** in the one-shot `migrate` service (the slim `jobs` image,
 `backend/Dockerfile.jobs`: no torch, PostgreSQL 16 client, `age`), after `db-roles` and before
@@ -566,8 +698,8 @@ count, because an old key still opens the accounts wrapped under it), re-checks 
 key and every candidate on that account, and uses the app's own erasure path (tombstone).
 When no recovery is attempted (no candidate file), `check` and `erase` take `--no-candidates`
 and there is nothing to shred. It needs migration 0005 and never runs against Azure — there
-the owner deletes the account in the app. Locally, compose needs `JWT_SECRET=unused
-DATA_MASTER_KEY=unused` **inline** (interpolation only) to start `db`, `db-roles` and
+the owner deletes the account in the app. Locally, compose needs `DATA_MASTER_KEY=unused`
+**inline** (interpolation only) to start `db`, `db-roles` and
 `migrate`; a stale container on the same volume is removed first; the plaintext pre-erase
 `pg_dump` goes to `~/secrag-backups` and is deleted within 14 days; and the first API start
 after the erase is the **native** one (it reads `backend/.env`, with no `DATA_MASTER_KEY` in
@@ -728,6 +860,20 @@ bound, so the worst-case cost of a day at the cap is known in advance
   facing summary: scope, method (threat model, the catalogue, automated tests, OWASP ZAP,
   devil's-advocate reviews) and every finding with its severity and how it was closed
   (fix/commit/test) or accepted as a risk, with the debt ID.
+- **Session lifecycle (T15.2):** every session idle-expires after 15 minutes, whatever the
+  role (`rag_app.sessions.IDLE_TIMEOUT_MINUTES`); an admin's MFA step-up ("fresh" elevated
+  privilege on top of a normal session) decays on its own after another 15 minutes
+  (`MFA_STEP_UP_TTL_MINUTES`) and must be repeated — it is never good for the rest of a long
+  session. `GET /account/sessions` lists an account's own live sessions (device/browser
+  hint, created/last-seen, never a raw IP) with a "log out everywhere" action; a password
+  reset, an erasure or a proven MFA re-enrolment all revoke every other session.
+- **Operator guidance — a separate admin account (T15.2.8, no code enforces this):** create
+  the admin account used to sign in to `/admin` with its OWN email address and password via
+  `python -m rag_app.admin create`, never by promoting (there is no "promote" — `role` is
+  never writable through any route, see `rag_app.admin`'s own module docstring) or reusing a
+  personal/demo account. Keeping the two separate means an admin's day-to-day browsing (the
+  personal account) is never itself a stepped-up admin session, and losing one account's
+  credentials never also hands over the other.
 
 ## Architecture decision records
 

@@ -1,0 +1,1108 @@
+# ADR phase 15 — Security tiers 2–3
+
+- **Status:** **In progress.** Created at block **15-A** (object/function-level
+  authorisation, BOLA/BFLA — see that block's own report for its design); session lifecycle
+  (15-B) and the security audit log (15-C) sections are below. LLM security, software-
+  supply-chain and the Phase-15 promotion decisions (blocks 15-D, 15-E1/E2, 15-B2, 15-P) are
+  added as those blocks land. Do not read this file as a complete phase-15 ADR until the
+  promotion block (15-P) closes it out.
+- **Branch:** `phase-15-security-advanced`.
+- **Related:** `docs/security/THREAT_MODEL.md` §5.5 (REC-14/15/16, the Elevation-of-
+  privilege/API-5 rows); `docs/TRD.md` §(admin MFA); `README.md` "Security"; DEBT-055 (the
+  2026-11-20 identity + session UX bundle this block closes); DA-13-C-5 (step-up TTL gap,
+  closed here).
+
+## Context (block 15-B)
+
+Session lifecycle had three real gaps by the start of Phase 15, all previously recorded:
+
+1. **No step-up TTL (DA-13-C-5).** `rag_app.authz.require_permission_and_mfa` only checked
+   whether `sessions.mfa_verified_at` was set at all — once stepped up, an admin session
+   stayed elevated for as long as the session itself lived (up to its 8 h absolute ceiling),
+   never re-challenged.
+2. **Asymmetric idle timeouts + no self-service session visibility.** Ordinary users idled
+   out after 30 minutes, admins after 15; nobody could see or end their own other sessions
+   without the admin CLI.
+3. **DEBT-055 (user, 2026-11-20, after the 13-F+13-G smoke):** a bundle of five concrete
+   asks layered on top of the above — mandatory admin MFA, a short step-up TTL, a separate
+   admin account (process, not code), a unified 15-minute idle timeout with a non-silent
+   client-side modal, and an admin-only "Admin" button on `/chat`.
+
+## Decision — step-up TTL lives inside `sessions.mfa_verified_at` itself (T15.2.7)
+
+Rather than add a second check at every call site of `require_permission_and_mfa`, the TTL
+(`MFA_STEP_UP_TTL_MINUTES = 15`, the low end of the plan's 15–30 minute range) is enforced
+inside `rag_app.sessions.mfa_verified_at` — the ONE function every reader (`get_current_user`
+onto `request.state`, and the admin SSE stream's own re-check in `rag_app.api.admin`) already
+calls. A decayed step-up returns `None`, collapsed into the exact same "not stepped up"
+outcome `require_permission_and_mfa` already produced for "never stepped up" — no new error
+shape, no information disclosure about WHY access was denied. The underlying session row and
+its `mfa_verified_at` column are left untouched by the decay; only a FRESH `/account/mfa/
+step-up` call (`set_mfa_verified`) ever clears it. This closes DA-13-C-5 without touching
+`authz.py`'s own logic at all.
+
+## Decision — idle timeout unification + self-service sessions (T15.2.1/2/9)
+
+`IDLE_TIMEOUT_MINUTES` becomes 15 for every role (ordinary users were 30; admins already 15)
+— one constant the frontend's idle-timer module can hard-code, no per-role UI logic needed.
+`GET /account/sessions` / `POST /account/sessions/logout-everywhere` reuse the existing
+`sessions` table and its `hash_token`-keyed primary key (never expose the raw token; the
+row's own hash doubles as a stable, opaque id); `current` is computed server-side from the
+calling request's own cookie, since the frontend can never read an `HttpOnly` cookie itself.
+A short, coarse device/browser label (`device_hint_from_user_agent`) is derived once, at
+session-creation time, from `User-Agent` — never stored or shown as the raw header (a
+fingerprinting/precision concern, not just a privacy nicety): a handful of named browsers ×
+named OSes, "Unknown device" otherwise. A step-up `rotate()` carries the OLD session's hint
+to the new row (same physical device), never re-derives it.
+
+**Frontend self-reported boundary:** the idle-timeout modal (`components/IdleGuard.tsx`,
+`lib/idleTimer.ts`) is a CLIENT-SIDE UX convenience layered on top of the server's own
+`idle_expires_at` — the real security boundary. A client that never fires its own timer
+(clock skew, a backgrounded/throttled tab, JavaScript disabled) is still rejected by the
+backend on its very next call, exactly like any other idle-expired session; it just never
+sees the friendly modal, only a plain 401 the next time it tries something. This is the same
+"UX convenience, not the boundary" relationship the wake-up banner (`lib/wakeUp.ts`) already
+has to the backend's real cold-start behaviour.
+
+## Decision — MFA re-enrolment revokes other sessions (T15.2.3)
+
+Of the plan's four listed "revoke on trust change" triggers (password, role, MFA reset,
+erasure), password reset (`revoke_all`, pre-existing) and erasure (pre-existing, direct
+delete in `rag_app.erasure`) were already covered. **Role change has no code path at all** —
+`role` is written exactly once, by the admin bootstrap CLI, at account creation, and never
+again by anything (checked by grep across the whole backend, see `rag_app.admin`'s own
+module docstring); there is nothing to hook a revoke onto, and inventing a "role change"
+mutation that does not otherwise exist would be scope creep outside this block's own rows.
+This is recorded here as a **self-reported boundary**, not silently dropped: if Phase 21's
+department-role work (`rag_app.authz`'s own module docstring already anticipates this) ever
+adds a real role-change mutation, THAT block must add the revoke alongside it.
+
+MFA re-enrolment (`rag_app.api.admin.mfa_enroll`'s "replace an already-enabled record" branch,
+already proof-gated since 13.7/REC-13) now also calls a new `revoke_all_except` — every OTHER
+live session of the account is ended, but the CURRENT one survives, because the SAME request
+still needs it to reach `/account/mfa/confirm` next. This is deliberately NOT the same shape
+as `revoke_all` (password reset): there, no session context exists at that point in the flow
+at all, so a full wipe is correct; here, one very much does.
+
+## Decision — a role-only "is admin" probe for the `/chat` button (T15.2.10)
+
+T13.7.4 deliberately never returns a role string from any response body, reusing instead "the
+pass/fail of an admin-permissioned route" as the only signal the frontend gets. DEBT-055(e)
+needs that signal BEFORE any step-up has happened (to decide whether to show the button that
+leads to one), which the existing `/admin/ping` (role **and** MFA) cannot give — an unstepped-
+up real admin would see no button at all, defeating the point. `GET /account/is-admin` is the
+SAME pattern with only the role half of the gate (`require_permission("admin:read")`, no MFA
+dependency) — still never a role string in the body, still a plain 403/401 for anyone else,
+just a route built for exactly this one UI decision rather than reusing one built for a
+different purpose.
+
+## Self-reported boundaries not fixed in this block
+
+- **`JWT_SECRET` fully removed from code (T15.2.5)**, but the Azure *secret itself* is kept
+  until this promotion is confirmed (TF28 — a rollback to the previous image still reads it).
+  Roughly twenty existing test fixtures across `backend/tests/` still call
+  `monkeypatch.setenv("JWT_SECRET", "t" * 48)` defensively; this is now a harmless no-op
+  (`Settings`'s `extra="ignore"` silently drops it) rather than a bug — left as-is rather than
+  touching twenty files for a purely cosmetic sweep, flagged for a future "test hygiene" pass
+  (same bucket as DEBT-050).
+- **The idle-timeout e2e spec (`frontend/e2e/sessions.spec.ts`) and the whole frontend
+  (`node --test lib/idleTimer.test.ts` aside) were not run this block** — PC-busy signal,
+  no Playwright, no `npm install` (no `node_modules` existed in this worktree at all; `tsc`/
+  `eslint` could not be run either). Needs a real `gate.sh --full`/e2e pass before promotion.
+
+## Context (block 15-C) — the security audit log (DEBT-007)
+
+`F15.3`/DEBT-007: no server-side record of security-relevant events (who logged in or failed
+to, who got locked out, who stepped up MFA, who did what as an admin, when an erasure fired,
+when a password reset or a logout-everywhere happened, which rate-limit bucket or CSP
+directive got hit). `admin_actions` (0008) already covered the narrow "admin dashboard
+mutating action" case; nothing covered the rest.
+
+## Decision — one new table, append-only for the restricted app role (T15.3.1-3)
+
+`audit_events` (migration 0010, appended to 15-B's own file rather than a new revision —
+Phase 15 authors exactly one migration, a precedent 15-B documented first): opaque, nullable
+`user_id` with **no FK at all**, stronger than `admin_actions.admin_user_id`'s `ON DELETE
+SET NULL` — the restricted app role must never be able to make an erasure fail on this
+table, and the row must outlive the account it is about. `rag_app.audit.record_event` is the
+single writer every call site uses (`admin_audit.record_admin_action` now writes BOTH
+tables; `api/auth.py`; `api/admin.py`'s MFA routes; `api/deps.py`'s rate-limit dependencies,
+via a `BackgroundTask` so the hot allow-path never opens a DB session just to cover the rare
+blocked case; `csp_report.py`; `erasure.py`; `sessions.py`'s `revoke_all`/`revoke_all_except`;
+the offline admin-bootstrap CLI for `role_change`) — never a direct `session.add(AuditEvent
+(...))` anywhere else, so `EVENT_TYPES` stays a single, test-pinned vocabulary.
+
+**This migration also introduces `secrag_app`, the first-ever grant for a restricted
+application DB role** (every earlier migration ran the app as the DB owner). It gets broad
+CRUD on every existing table via a blanket `GRANT ... ON ALL TABLES` (covers an in-place
+upgrade), narrowed right back down for `audit_events` (INSERT/SELECT only — T15.3.3's own
+append-only requirement, proven with a REAL connection in `test_db_roles.py`, not only
+`has_table_privilege`), `master_key_fingerprint` (INSERT/SELECT only — never UPDATE/DELETE,
+or the mismatch check it exists for could itself be defeated) and `purger_runs` (no access —
+purger/Job bookkeeping only). `db/roles.sql`'s matching `ALTER DEFAULT PRIVILEGES` covers
+whatever a LATER migration creates on a fresh database.
+
+## Decision — DEBT-007's remaining pieces (T15.3.4/5)
+
+`daily_token_budget` (15-D's own future per-user LLM cap) is created in the SAME migration
+for the same "author exactly one Phase-15 migration" reason, with a real FK (`ON DELETE
+CASCADE`, unlike `audit_events`) since it is a pure usage counter, never a security record.
+Both new tables get an `X3` purge-step entry (`rag_app.erasure.PURGE_STEPS`): `audit_events`
+is pseudonymised (user_id nulled, row kept, leaf-first) under `secrag_purger`'s `UPDATE
+(user_id)`-only grant; `daily_token_budget` is deleted outright under `DELETE`. A new
+`secrag_retention` role (`SELECT, DELETE` on `audit_events` only) runs the daily retention
+sweep (`rag_app.audit.retention_sweep`, `python -m rag_app.audit loop`, a new compose
+service `audit-retention` mirroring the existing `purger` service) — age-based, same shape
+as `rag_app.lockout.purge_expired_lockouts`, no DB-level age constraint.
+
+## Decision — DEBT-048 fixed alongside (purger least privilege, T15.3.8)
+
+`rag_app.purger.run_one_in_background` (admin purge-now/retry) used to run the purger's own
+batch-delete SQL through `make_engine()`'s default — the API's own, wider `database_url` —
+rather than `secrag_purger`'s narrower one (DA-13-B-4/DEC-034, pre-existing, functionally
+harmless but not least-privilege). It now reads a SEPARATE, OPTIONAL `Settings.
+purger_database_url`; unset is a NO-OP (logs a warning, touches nothing) rather than a
+fallback to the wider credential — fails CLOSED, not open. `backend/tests/test_purger.py`
+proves both directions (no-op when unset; actually runs, through that URL, when set).
+
+## Dashboard (T15.3.6) — banner alert + audit panel (completed, 15-C-fix)
+
+A new `audit_anomaly` alert (`rag_app.api.admin._banner_alerts`) fires on a windowed spike of
+`ANOMALY_EVENT_TYPES` (failed logins, lockouts, MFA step-up failures, rate-limit blocks, CSP
+reports) — it rides the EXISTING, already-generic banner mechanism (`AdminAlertOut`), so the
+dashboard renders it with no frontend change at all. `GET /admin/audit/events` is the data
+layer; 15-C-fix (below) adds a real React panel (`components/admin/AuditPanel.tsx`) that
+consumes it, and a `User.role` LEFT JOIN (`actor_role` on the wire) so the panel can show who
+each event belongs to without a second lookup round trip.
+
+### 15-C-fix — the anomaly rule was system-wide, not per-source (root cause of a gate failure)
+
+`gate.sh --full`'s `e2e` step (`gate-20261130T035948Z-1274000.log`) failed
+`frontend/e2e/admin-dashboard.spec.ts:57` ("a freshly seeded e2e stack has nothing to alert
+on") for real: `_banner_alerts`' first cut of the anomaly check summed every qualifying event
+SYSTEM-WIDE in the 15-minute window, with no notion of "from where" or "against whom". That
+is correct when a single account/IP is genuinely under attack, but it equally counts N
+UNRELATED, low-level failures from N DIFFERENT people as if they were one incident — exactly
+what 10 parallel Playwright workers, each independently exercising its OWN seeded account's
+negative controls (a wrong password, a rejected re-enrolment, a rate-limit probe) against the
+SAME shared gate database, legitimately produces. A fixed threshold over an UNGROUPED
+aggregate structurally cannot distinguish "one attacker, many attempts" from "many unrelated
+people, one attempt each" — the second is background noise in both this test suite and real
+production traffic, not an anomaly.
+
+**Fix (root cause, not the test):** `_AUDIT_ANOMALY_COUNT_SQL` now groups by `event_type` +
+a best-available identity key (`user_id` when authenticated, else the hashed `ip_hmac`, else
+the CSP report's own `target` — a (directive, origin) pair, so repeated reports about the
+SAME page/directive still group together — else a shared `'unscoped'` bucket for
+`EVENT_LOCKOUT`, which deliberately records neither key by design, `api/auth.py`'s own
+comment) and alerts on the LARGEST single group, never the grand total. A real brute-force/
+credential-stuffing burst (concentrated on one account or from one IP) still crosses the
+threshold on its own group; independently-below-threshold noise from many different sources
+never sums into a false positive. `test_admin_api.py`'s
+`test_admin_alerts_stays_clean_below_the_audit_anomaly_threshold` (below → no alert),
+`test_admin_alerts_audit_anomaly_many_distinct_actors_never_sums_to_a_false_positive` (the
+exact regression this fixes — many actors, each below threshold, never trips it even though
+their system-wide total would) and
+`test_admin_alerts_audit_anomaly_fires_for_one_concentrated_source_amid_noise` (a negative
+control: a real single-source burst still fires, even surrounded by the same kind of
+harmless noise) cover all three directions.
+
+**Self-reported boundary, closed in 15-C-fix2 (DA-15-C-fix-1):** the first cut above was
+undocumented-wider than it claimed — `EVENT_LOGIN_FAILURE` against an unknown/non-existent
+email ALSO fell into the literal `'unscoped'` bucket (no `user_id`, since no account exists;
+`api/auth.py:520` passed no `target`/`ip_hmac` either), not just `EVENT_LOCKOUT`/
+`EVENT_CSP_REPORT` as first written here. The single most common brute-force/
+credential-stuffing shape (guessing many emails, most of which don't exist) therefore shared
+ONE bucket with every OTHER unrelated unknown-email failure from any other source — the exact
+class of false positive this whole fix exists to close, just left open for this one path.
+
+**Fix (15-C-fix2):** both `EVENT_LOCKOUT` and the unknown-email branch of
+`EVENT_LOGIN_FAILURE` now carry `target = rag_app.lockout.lockout_key(secret, email)` — the
+SAME deterministic, one-way, per-address HMAC the lockout counter itself is already keyed by
+(free: no extra query, no new enumeration surface — it reveals only "repeat activity against
+the same address", exactly what the lock mechanism already signals by existing at all). This
+makes `'unscoped'` **unreachable today** for every event type `ANOMALY_EVENT_TYPES` currently
+lists: `mfa_stepup_failure` always has `user_id` (only reachable once authenticated),
+`rate_limit_block` always has `user_id` or `ip_hmac`, `csp_report` always has `target`, and
+`lockout`/`login_failure` now always have `user_id` or `target`. The `'unscoped'` branch of
+`_AUDIT_ANOMALY_COUNT_SQL`'s `COALESCE` is kept as a defensive fallback for a future
+`ANOMALY_EVENT_TYPES` addition that genuinely carries no identity key, not because any current
+event type still reaches it.
+
+**Deliberately `target` (the address), not `ip_hmac` (the source), for this pair of events:**
+DA-15-C-fix-1 suggested `audit.ip_hmac(client_ip)` (the same key `rate_limit_block` already
+uses) as one option. Rejected in favour of the per-address key for two reasons, not just
+gate-harness convenience: (1) grouping by the TARGETED address catches a credential-stuffing
+burst against one account regardless of how many source IPs it comes from (the realistic
+botnet shape) — an IP-keyed bucket would instead SPLIT that same attack across many buckets
+and under-count it, the opposite of what this alert is for; (2) empirically, this repo's own
+test/CI harness has no source-distinguishing IP at all — every `pytest`/`TestClient` call
+shares one fixed connection identity, and every `e2e` Playwright worker's traffic reaches the
+backend through the one BFF/reverse-proxy hop, so an `ip_hmac`-keyed bucket would still have
+collapsed every unrelated test's unknown-email failures into one group, the SAME failure mode
+`gate.sh --full` hit, just renamed. `CLIENT_IP_HMAC_KEYS`-signed `ip_hmac` remains the right
+key for `rate_limit_block` (an IP-sourced-abuse signal, not an account-targeting one) and
+`csp_report` keeps its own `target` (directive:origin) — neither changed here. Consistent
+with `rag_app.lockout`'s own pre-existing DEBT-034 design note: keying the LOCK ITSELF by
+email rather than IP is deliberate, because an IP axis cannot stop one source flooding MANY
+different accounts/addresses from a shared address — the exact shape this alert must also
+catch.
+
+### 15-C-fix3 (a) — `/wake`'s rate-limit blocks: a real, disclosed noise source, but NOT the cause of the observed failure (correction below)
+
+**Self-correction (same block, after the fix below was verified): this section's own
+original title claimed `/wake` was "the real `--full` failure" — re-running the full-order
+repro WITH this fix applied still FAILED, with the identical `audit_anomaly`/count 12
+message, proving that claim wrong.** A temporary debug probe (added and reverted during
+this investigation, never committed) printed the actual top group at the exact moment
+`admin-dashboard.spec.ts`'s assertion ran: `('csp_report', 'script-src-elem:https://
+evil.example.com', 12)` — not any `rate_limit_block` group at all, `/wake` included. The
+REAL cause is documented in the next section, 15-C-fix3 (b). The fix below is kept
+regardless: `/wake` genuinely does return 57× 429 in one real `--full` run (confirmed from
+`.gate/e2e/backend.log`), and the reasoning for excluding it from `audit_anomaly`'s
+aggregate — a shared-IP test harness (and, in production, any shared-IP caller population)
+cannot ever give `/wake` a real per-source signal — holds on its own merits as a genuine,
+disclosed improvement; it was just never the proximate cause of the two observed failures.
+
+**The two fixes above (per-group counting, then per-address `target` for login_failure/
+lockout) were real but did not fix the actual `gate --full` failure.** Reproduced with
+every `scripts/gate.sh` `STEP_TABLE` step before `e2e` in order, in one invocation
+(`--only environment,...,restart-check,eval,latency,e2e`): `e2e` FAILED again
+(`gate-20261130T062309Z-1789244.log`) on the SAME assertion, now reporting its own alert
+text (the companion spec fix below): `audit_anomaly`, count 12. The `e2e` backend's own log
+(`.gate/e2e/backend.log`) showed the real cause directly: `GET /wake` returned **57× 429, 1×
+204** in that one run — `POST /auth/login` had **zero** 429s. `/wake`'s rate limiter
+(`rag_app.api.deps.rate_limit_wake_narrow`/`get_wake_rate_limiter`, DEC-050/T13.13.2, this
+ADR's own earlier section) is a single, GLOBAL 1-request-per-60-seconds bucket keyed ONLY by
+client IP — correct, unchanged, and pre-dating 15-C entirely. `sendWakePing`
+(`frontend/lib/wakePing.ts`) fires once per `/login`/`/chat` mount; with ~36 `e2e` tests
+across 10 parallel Playwright workers all reaching the backend through the SAME BFF/
+reverse-proxy hop (the "no source-distinguishing IP in this harness" property this ADR's own
+"Deliberately `target`, not `ip_hmac`" paragraph above already names — just never checked
+against THIS unrelated, pre-existing route), nearly every ping after the very first loses the
+bucket's single token and gets blocked. Every blocked call writes its own `rate_limit_block`
+row, and because `wake` has no account at all, `_AUDIT_ANOMALY_COUNT_SQL`'s `COALESCE`
+resolves ALL of them to the SAME `ip_hmac` group regardless of which of the ~36 unrelated
+tests triggered the ping — the exact "many unrelated sources, one apparent IP" false-positive
+shape the per-group fix above was meant to close, just for a route that per-group grouping
+alone cannot help (it has no OTHER key to fall back to; `wake` genuinely has none).
+
+**Fix:** `_AUDIT_ANOMALY_COUNT_SQL` excludes `rate_limit_block` rows whose `target =
+'wake'` from the aggregate entirely (a new `AND NOT (...)` clause, a literal shared between
+`rag_app.api.deps.RATE_LIMIT_BLOCK_ACTION_WAKE` and the query's `:wake_action` bind
+parameter, never duplicated). The audit row itself, the Prometheus counter
+(`secrag_rate_limit_hits_total{route_group="wake"}`) and the rate limiter are all UNCHANGED —
+only this one alert's aggregate stops counting it. **Why this loses no real detection:** the
+429 is already the full mitigation for `/wake` (DEC-050 — a blocked call touches nothing,
+costs nothing, never even reaches the handler); the alert's own job is surfacing a genuine
+single-SOURCE security event, and `wake` is structurally unable to ever provide one beyond
+"one IP" (unauthenticated by design, no email to hash the way `login`/`lockout` do) — in ANY
+environment where more than one real caller shares an apparent IP (this test harness's one
+BFF hop, or a production CGNAT/shared-office IP), a `wake`-only alert would be guaranteed
+noise, not signal. Every OTHER `rate_limit_block` action (`login`, `chat`, `account`,
+`csp_report`) is unaffected and still aggregates exactly as before.
+
+**Tests** (`backend/tests/security/test_admin_api.py`):
+`test_admin_alerts_audit_anomaly_many_wake_rate_limit_blocks_never_sums_to_a_false_positive`
+(3× the threshold of `wake` blocks sharing one `ip_hmac` → no alert; fails on the pre-fix
+code) and its negative control,
+`test_admin_alerts_audit_anomaly_fires_for_a_concentrated_non_wake_rate_limit_source` (the
+SAME threshold of `login`-action blocks sharing one `ip_hmac` → still fires, proving the
+exclusion is scoped to `wake` alone).
+
+**Spec self-diagnosis (companion fix, no root-cause change):**
+`frontend/e2e/admin-dashboard.spec.ts`'s "nothing to alert on" assertion now catches a
+`toHaveCount` failure and re-throws with every visible `admin-alert-<code>` element's text,
+so a future regression of this kind names its own alert code and count directly from the
+gate log — this is what surfaced `audit_anomaly`/12 for the run above, instead of a guess.
+
+**This fix alone did NOT make the full-order repro pass** — see 15-C-fix3 (b) immediately
+below for what actually did, and why re-running the same ordering after only this commit
+still failed with the identical count.
+
+### 15-C-fix3 (b) — the REAL cause: a "No DB needed" backend test silently writing into the shared gate database
+
+**Found by adding a temporary debug probe** (reverted, never committed — see (a) above) to
+`_banner_alerts`: right before appending the `audit_anomaly` alert, it logged the full
+`GROUP BY event_type, COALESCE(...)` breakdown. Re-running the exact failing order
+(`gate-20261130T070147Z`-shaped run) showed the backend's log contained, at the moment the
+alert fired, EXACTLY ONE group in the whole 15-minute window: `('csp_report',
+'script-src-elem:https://evil.example.com', 12)`. No `login_failure`/`lockout` row, no
+`wake` row (those only accumulate LATER in the `e2e` run — the admin-dashboard test that
+checks "nothing to alert on" happens to be one of the FIRST to finish, well before most of
+`e2e`'s own 36 tests have even started) — this single, fixed, literal CSP report target was
+already sitting in `audit_events` from BEFORE `e2e` ever started.
+
+**Root cause:** `backend/tests/test_csp_report.py`'s own module docstring has promised "No
+DB needed" since T12.2.2 (plain `pytest` step, no `@pytest.mark.db`). T15.3.2 (this block)
+added a `BackgroundTask` to the `/csp-report` route (`_record_csp_report_events`) that opens
+its OWN engine from `DATABASE_URL` at call time to write the `csp_report` audit event —
+`test_accepts_legacy_content_type` posts a real report with `blocked-uri:
+https://evil.example.com/x.js` and `violated-directive: script-src-elem` through a real
+`TestClient`, triggering this background write for real. Because the file carries no `db`
+marker, NEITHER of the two existing isolation guards apply to it:
+`backend/tests/conftest.py`'s `_db_tests_use_the_harness_database` autouse fixture
+explicitly `yield; return`s for any test without the `db` marker, and
+`test_db_isolation.py`'s own `DA-B-3` `check_app_url` guard (which would literally REFUSE a
+URL naming `secrag_gate`) is only ever invoked by `@pytest.mark.db` tests. Plain `pytest`
+never sets `DATABASE_URL` itself, but `scripts/gate.sh` exports it GLOBALLY, once, the
+moment the gate stack comes up for ANY earlier `db`/`seed`-mode step in the SAME `--only`
+invocation (`db-tests`, `security-suite`, ... all need it) — and that export stays live for
+every LATER step in the same process tree, `pytest` included. So this one test's background
+write, which has silently FAILED CLOSED (connection refused, logged, swallowed) in every
+"plain `pytest` alone" run since T12.2.2 — exactly what
+`test_a_crlf_injection_in_the_directive_stays_a_single_log_line`'s own pre-existing comment
+already documents as the expected "DB-less" path — SUCCEEDS instead the moment `pytest`
+runs as one step among several in a combined invocation, writing a real row into the
+SHARED `secrag_gate` database that every later `seed`-mode step (`eval`, `latency`, `e2e`,
+...) also reads from.
+
+**Fix:** a new `_no_live_database` autouse fixture in `test_csp_report.py` pins
+`DATABASE_URL` to a deliberately unreachable, well-formed address
+(`postgresql+psycopg://x:x@127.0.0.1:1/x` — the SAME connect-refused convention already
+used elsewhere in this suite) for every test in the file, restoring the module's own
+documented guarantee regardless of what else happens to be live when it runs. Deliberately
+NOT an unset/deleted env var: `Settings`/`JobSettings.database_url`'s own class default is
+the LOCAL DEV Postgres URL — removing the variable entirely would silently fall back to
+that, and if a developer's own dev stack happens to be up on its usual port, this exact bug
+would instead write into their REAL local database, a worse outcome than the one being
+fixed. Two new tests: `test_database_url_is_pinned_unreachable_for_every_test_in_this_file`
+(fails outright without the fixture — confirmed directly by temporarily disabling it and
+re-running with an ambient gate-shaped `DATABASE_URL` set, which produced the write this
+fix prevents) and
+`test_the_audit_write_background_task_cannot_reach_a_live_database` (proves the real,
+end-to-end consequence: the background task's own "csp-report audit write failed" log line
+fires through a real request).
+
+**Residual, disclosed limit (corrected 15-C-fix4, DA-15-C-fix3-1; file count corrected
+again 15-C-fix5, see below):** the "confirmed by reading every `background_tasks.add_task`
+call site" claim above was itself wrong, not just incomplete. That check used a
+single-line grep pattern (`add_task(_record`), which silently skips any call site written
+across more than one line; two of the 7 `_record_rate_limit_block` call sites (6 in
+`rag_app.api.deps`, 1 in `rag_app.api.admin` — **not "`deps.py`'s seven"**, a nit DA-15-C-
+fix4-1 flagged and this section corrects) ARE written that way
+(`rate_limit_account`/`_dependency` at `deps.py:211-213`, and `rate_limit_wake_narrow` at
+`deps.py:313-315`). Re-grepped with a multi-line-aware search
+(`grep -rn -A3 "add_task(" backend/src | grep -n _record`, cross-checked with `rg -U`) and
+every one of the 7 call sites' own test coverage checked by hand (not just grepped) for
+a `db` marker or an unreachable-`DATABASE_URL` pin: a SECOND instance of the exact same gap
+already existed, in `backend/tests/test_wake.py` (`rate_limit_wake_narrow`'s own
+`BackgroundTask`), found and fixed in 15-C-fix4 — not a future, hypothetical risk, a
+CURRENT one at the time this ADR was first written. This fix now covers TWO files:
+`backend/tests/test_csp_report.py` (`1df2ada`, 15-C-fix3) and `backend/tests/test_wake.py`
+(15-C-fix4) — both the only non-`db`-marked tests in the suite that drive a route with a
+DB-writing audit emitter, confirmed by the multi-line-aware re-grep above (no third
+instance found). Nothing structurally prevents a FUTURE non-`db` test from making the same
+mistake again; `test_db_isolation.py`'s own `DA-B-3` guard could in principle be widened to
+also run for non-`db` tests specifically when `scripts/gate.sh`'s own stack happens to be
+up, but that is a broader test-harness change out of this fix block's scope — noted as a
+fair follow-up, not fixed here.
+
+### 15-C-fix5 — the dead-path finding resolved: `_record_rate_limit_block` is now synchronous, not queued
+
+15-C-fix4 found (see the paragraph just above, as it stood before this correction) that
+`_record_rate_limit_block` was queued via `background_tasks.add_task(...)` immediately
+before its calling dependency raised `HTTPException`, and that FastAPI's exception
+handling builds a brand-new `Response` for that path without ever carrying over the
+request's queued `BackgroundTasks` — so the write never executed through any of the 7 call
+sites (6 in `deps.py`, 1 in `admin.py`) when a rate limit actually tripped.
+
+**DA-15-C-fix4-1 then flagged a real contradiction:** `8b729dc` (15-C-fix3)'s own commit
+message/ADR text claimed a REAL `scripts/gate.sh --full` run observed `GET /wake` return
+57× 429 and `audit_anomaly` fire at count 12, attributed to real `rate_limit_block`/
+`target='wake'` rows — which should be impossible if the write genuinely never executes.
+**Settled with real evidence, not more reading:** reproduced against a real `uvicorn`
+worker (never `TestClient`, per DA-15-C-fix4-1's own recommended check) on a throwaway
+local `secrag-gate` Postgres stack (never Azure, never a real `.env`) — a real `GET /wake`
+429 and a real flooded `POST /csp-report` 429 (65 rapid requests past its 60-capacity
+bucket) both wrote **ZERO** rows to `audit_events`, confirming the mechanism claim exactly.
+`8b729dc`'s own attribution was itself unverified (same "confirmed by reading" pattern
+DA-15-C-fix3-1 already caught once): the block's own later text (15-C-fix3 (b), this ADR,
+above) already shows the REAL cause of that run's `audit_anomaly` count-12 firing was
+`test_csp_report.py`'s pre-`1df2ada` DB-isolation leak (`('csp_report', 'script-src-elem:
+https://evil.example.com', 12)`), not any real `wake` block — re-running immediately after
+`8b729dc`'s own wake-exclusion landed reproduced the SAME failure, proving the exclusion
+had zero observable effect at the time. The wake exclusion itself is kept (still correct
+defensively, and — see below — now genuinely load-bearing).
+
+**Fix:** every one of the 7 call sites now calls `_record_rate_limit_block` DIRECTLY,
+synchronously, immediately before raising its `HTTPException` — never via
+`background_tasks.add_task`. To keep the 429 path cheap and fail-closed under a flood past
+an already-exhausted bucket (the realistic shape once a limiter starts blocking — every
+further request would otherwise open a fresh DB engine), an in-memory cooldown
+(`_rate_limit_block_audit_last_write`, keyed by `action:user_id:client_ip`, 5s default)
+coalesces repeat writes: at most one real DB write per key per cooldown window, however
+many requests arrive. The audit trail becomes "at least one row per sustained block
+episode", not "one row per blocked request" — `metrics.RATE_LIMIT_HITS_TOTAL` remains the
+exact, uncoalesced count for any future consumer that needs it. A second, independent bug
+surfaced by this fix's own failure-injection test: `make_engine()` was called OUTSIDE the
+existing `try/except`, so an engine-creation failure (not just a write failure) would have
+propagated and turned the 429 into a 500 the moment this path became reachable — moved
+inside the `try` alongside the write.
+
+**This makes the wake exclusion genuinely load-bearing for the first time:** now that a
+sustained `/wake` flood really does write coalesced-but-real `rate_limit_block`/`target=
+'wake'` rows, `_AUDIT_ANOMALY_COUNT_SQL`'s exclusion of them is what stops a future
+`--full` run's 10 parallel Playwright workers (sharing one apparent IP through the BFF,
+DEC-050) from re-tripping `audit_anomaly` for real, rather than being defensively correct
+but practically inert as it was between 15-C-fix3 and this fix.
+
+Tests (real-request shape per distinct call site, `backend/tests/security/
+test_client_ip.py`, `backend/tests/test_wake.py`, `backend/tests/test_csp_report.py`):
+a sync dependency (`rate_limit_chat`) and an async one (`rate_limit_login`) each writing a
+real row through a direct call against the harness database; a 50-call flood against the
+same key writing exactly one row (the coalescing bound); a DB-outage failure injection
+(`make_engine` raising) still returning 429, logged, never a 500; and, through REAL 429s
+via `TestClient` (not a direct call bypassing the route), `/wake` and `/csp-report` each
+failing closed against their files' own pinned-unreachable `DATABASE_URL` — all fail on
+the pre-fix code (no write ever reached these assertions at all).
+
+**Full-order repro, now genuinely fixed:** `scripts/gate.sh --only environment,secrets,
+git-modes,pinned-deps,venv,ruff-lint,ruff-format,mypy,pytest,gitleaks,shellcheck,
+schema-check,adr-links,private-names,threat-catalogue,registry,frontend,dependency-audit,
+db-tests,security-suite,defence-suite,migrations-roundtrip,backup-drill,erasure-scale,
+restart-check,eval,latency,e2e` — the exact ordering that failed twice above — re-run after
+this fix: see the 15-C-fix3 block report for the PASS log.
+
+### 15-C-fix6 — `_rate_limit_block_audit_last_write` bounded (DA-15-C-fix5-1); `test_admin_audit.py`'s ambient `.env` leak fixed (DA-15-C-fix5-2)
+
+**DA-15-C-fix5-1 (unbounded cooldown map):** `_rate_limit_block_audit_last_write` had no
+eviction at all — every distinct `action:user_id:client_ip` key that ever triggered a 429
+stayed in the dict for the process' lifetime, a slow memory-DoS vector under many distinct
+source IPs. Fixed with a small cap (`_RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS = 1000`): once the map
+exceeds it, every entry whose cooldown has already elapsed is swept before the new key is
+added (`_prune_rate_limit_block_audit_last_write`). **Residual limits, not fixed here, same
+class as the pre-existing `RateLimiter._buckets` (`ratelimit.py`):** (1) entries added
+*within* the same cooldown window are never eligible for the sweep yet, so a single-window
+flood of more than the cap's worth of distinct keys can still push the map briefly above it;
+(2) this is an in-memory, per-replica structure — each Azure Container Apps replica keeps
+its own independent map (and its own independent "at most one row per key per cooldown
+window" guarantee), not a global one. `test_the_audit_cooldown_map_stays_bounded_under_
+many_distinct_keys` (`backend/tests/security/test_client_ip.py`) proves the sweep keeps the
+map at or below the cap across many times the cap's worth of distinct keys.
+
+**DA-15-C-fix5-2 (CI red since `d909ae8`, 15-C's own first push):** `backend/tests/
+test_admin_audit.py`'s `_make_admin` calls `wrap_key(generate_user_key())`, which needs a
+real 32-byte `DATA_MASTER_KEY` — every other file in the suite that touches this path sets
+its own throwaway key first (`monkeypatch.setenv("DATA_MASTER_KEY",
+Fernet.generate_key().decode())`, e.g. `test_erasure.py`/`test_crypto.py`); this file never
+did. It passed locally only because the worktree's `backend/.env` (never read, printed or
+edited) supplies a real key, which pydantic-settings auto-loads — CI has no such file, so
+`data_master_key` defaults to `""` and `Fernet(...)` raises. The same "ambient `.env` masks
+a missing-isolation bug" shape `1df2ada`/15-C-fix4 already diagnosed twice for
+`DATABASE_URL`, now a third instance for `DATA_MASTER_KEY`. **Fix:** an autouse
+`_master_key` fixture in `test_admin_audit.py`, same convention as the rest of the suite —
+no CI workflow/secrets change (that would have been the wrong fix: it would special-case a
+real secret into CI for one file instead of the codebase's own one-line throwaway-key
+convention every other test already follows). **Swept for other instances:** ran the
+backend unit + DB + security suites from a copy of the tree with `backend/.env` absent
+(never the real file moved/edited — a separate copy with the `.env` symlink removed) against
+a throwaway Postgres container, matching CI's own fresh-checkout shape; all three suites
+pass with no other ambient-`.env`-reliant test found.
+
+### 15-C-fix7 — `_rate_limit_block_audit_last_write` is now a TRUE hard bound (DA-15-C-fix6-1); DEBT-050 timing-test flake family hardened
+
+**DA-15-C-fix6-1 (medium, not a blocker):** fix6's cap only swept entries whose cooldown had
+already elapsed, so a single-window flood of more than the cap's worth of distinct keys
+(faster than `cap / cooldown_seconds` ≈ 200 keys/s, realistic under organic traffic or a
+rotating-IP attacker) left the map **transiently above the cap** and made `_prune_...`'s own
+full-map-scan list comprehension run on **every** call for as long as the flood continued —
+`O(n)` per call, not the amortised `O(1)` the mitigation's purpose implied. Fixed:
+`_rate_limit_block_audit_last_write` is now a plain `collections.OrderedDict` kept in
+last-write order (every real write pops then re-inserts its key, moving it to the end, so the
+FRONT is always the single oldest entry); `_prune_rate_limit_block_audit_last_write` pops
+expired entries only from the front (amortised `O(1)` — the total pops across the process'
+lifetime can never exceed the total inserts) and, if the map is still at/over the cap once
+popping stops, evicts that one remaining front entry regardless of expiry. This gives a
+**true** `len(map) <= _RATE_LIMIT_BLOCK_AUDIT_MAX_KEYS` at every point, not "briefly above
+it". **Residual, accepted trade (same class as fix6's own, now precise):** a key evicted
+purely to enforce the cap (its own cooldown had not actually elapsed) writes one EXTRA audit
+row on its next 429 instead of continuing to coalesce for the rest of its original window —
+never a SKIPPED row, for that key or any other. **Still a per-replica, in-memory structure**
+(each Azure Container Apps replica keeps its own independent map) and **the pre-existing
+`RateLimiter._buckets` (`ratelimit.py`) stays unbounded** — a separate, already-tracked debt,
+not touched by this fix. `test_the_audit_cooldown_map_is_a_hard_bound_under_a_realistic_
+sustained_flood` (`backend/tests/security/test_client_ip.py`) exercises the REAL `5.0`s
+cooldown (no monkeypatch) with `cap + 50` distinct keys inside one window and asserts all
+three properties DA-15-C-fix6-1 asked for: the map never exceeds the cap, a still-live key
+writes no duplicate row, and a key evicted only to enforce the cap writes again rather than
+being silently and permanently skipped.
+
+**DEBT-050 (timing-test flake family hardened):** `test_password_reset.py`'s
+`test_forgot_password_timing_does_not_distinguish_an_existing_account_from_an_unknown_one`
+had failed once in real CI (`44060512656`, ratio 2.28) on a shared-runner jitter DEBT-050
+flagged as "not yet a known flake". Reproducing it locally while fixing it took three
+successively-hardened shapes before a stable one was found — each attempt's own failure is
+left in the test's docstring as the record of why the final shape needs every one of its
+three parts: (a) the original two-sequential-blocks-by-mean shape reproduced the flake
+(ratio ~4.0); (b) interleaving one known/one unknown call per iteration but comparing
+MEDIANS still failed (ratio ~4.3) because a *systematic* drift across the whole run (not a
+one-off blip) lands on whichever branch is always measured first; (c) ABBA-alternating which
+branch goes first every other iteration fixed the systematic-drift case but still caught a
+genuine, transient disk-I/O stall on the known-account branch's extra INSERT+commit once in
+20 local runs (ratio ~4.4) — Docker Desktop/WSL2's fsync latency is noisier than a native-
+Linux CI runner, which is consistent with DEBT-050's own CI failure sitting much closer to
+the floor (2.28) than these local reproductions. **Final shape:** 3 independent trials (each
+its own 5-pair warm-up + ABBA-alternated `samples=25` measurement), take the MEDIAN of the 3
+trial ratios — a transient stall confined to one trial no longer fails the test (the median
+of 3 only reflects a bad trial if at least 2 of 3 are bad, which is what a REAL, persistent
+regression would produce), while a genuine regression still fails every trial and so still
+fails the test. The `2.0x` floor per trial is unchanged. Verified with a 20-run local loop
+(`~/secrag-agent-logs/15-C-fix7/`): **20/20 passed**, per-trial ratios ~1.34-1.46x.
+
+**Same shape found and fixed in two more files (swept, same file-family):**
+`test_register_timing.py::test_register_timing_does_not_distinguish_an_existing_account_from_a_new_one`
+(same 3-trial/ABBA/median shape; 20/20 local, ratios ~1.06-1.12x — never seen failing, hardened
+pre-emptively) and `test_security.py::test_login_timing_does_not_distinguish_a_real_account_
+from_a_missing_one` (ABBA + median only, no DB round trip to pick up runner jitter from, so
+no 3-trial wrapper needed; never seen failing either, hardened for consistency with the
+family — note this test is NOT under pytest's `security` marker, so it is exercised by
+`gate.sh`'s `--full`/CI run, never by the `-m security`-scoped loop below). The product
+code's own timing-equalisation logic (constant-time argon2 verify against a real-or-dummy
+hash) was untouched here — only the tests' statistical robustness changed. **Correction
+(15-FP, DA-15-C-fix7-1):** this section originally also claimed "identical SELECT+write
+shape on both forgot-password branches" — that was never true: the real-account branch did
+one SELECT + one extra INSERT+commit (the `PasswordResetToken`) the unknown-account branch
+did not, a real, consistent ~1.3-1.46x asymmetry confirmed over 20 local runs (60 trial
+measurements, see 15-FP below), tolerated but not removed by the then-2.0x floor. See the
+15-FP section for the actual fix.
+
+### 15-FP — equalise `/auth/forgot-password` timing (DA-15-C-fix7-1)
+
+**Design:** both branches of `forgot_password()` now pay exactly one INSERT + one commit,
+not just a shared email call. The known-account branch is unchanged (it inserts the real
+`PasswordResetToken`). The unknown/unverified branch now writes an `audit.EVENT_PASSWORD_
+RESET` row with `result="unknown_account"` and deliberately **no** `user_id` and **no**
+`target` — unlike `login()`'s `EVENT_LOGIN_FAILURE`/`EVENT_LOCKOUT`, which key `target` by
+`lockout.lockout_key(email)` for per-address correlation, this event carries nothing derived
+from the submitted address. That was a deliberate scope decision, not an oversight: a
+`target` keyed the same way would need a new entry in `erasure._AUDIT_EMAIL_KEYED_EVENT_
+TYPES` and `erasure.X3_NONOBVIOUS_COVERED` (the registry `test_x3_nonobvious_registry_is_
+enforced_not_just_declared` enforces) to stay erasable — adding a correlatable key for a
+small, speculative defensive upside was not worth the extra erasure surface for this fix's
+actual goal (timing parity). The audit row is still a genuine, if modest, new signal: it is
+the first time an enumeration probe against forgot-password (an address with no live
+account) is recorded at all, as a plain count, in the same append-only, retained,
+pseudonymisation-exempt (`user_id` is already `NULL`) log every other security event uses.
+
+**Why not a different shape:** moving the token write + email off the request path for
+*both* branches equally (so the response returns before either happens) was considered and
+rejected — 15-C-fix5 already established that a dropped `BackgroundTask` silently loses the
+rate-limit audit write under the test client; the SAME risk applies here, but worse, because
+dropping the known branch's token write would silently break the real password-reset flow
+for the user, not just an audit row. Equalising the DB work actually done is the shape kept.
+
+**Measurement (20 runs × 3 trials = 60 trial-ratio measurements each, before and after, same
+method as 15-C-fix7's loop, `~/secrag-agent-logs/15-FP/before-*.log` / `after-*.log`):**
+- **Before** (unmodified `4be65f3`): every run's 3 trial ratios fell in **1.35–1.46x**
+  (e.g. run 1 `[1.40, 1.37, 1.39]`, run 13 `[1.45, 1.42, 1.41]`) — matches DA-15-C-fix7-1's
+  independently-measured 1.34–1.46x exactly.
+- **After:** every run's 3 trial ratios fell in **1.07–1.15x** (e.g. run 1
+  `[1.09, 1.11, 1.10]`, run 20 `[1.15, 1.12, 1.07]`) — essentially the same noise floor as
+  `test_register_timing.py`'s already-symmetric endpoint (1.06–1.12x measured in 15-C-fix7).
+- **New floor:** `test_forgot_password_timing_does_not_distinguish_an_existing_account_
+  from_an_unknown_one`'s per-trial-median floor is tightened from `2.0x` to **`1.3x`** —
+  comfortably above the measured 1.07–1.15x band (room for a slower/busier machine) and
+  strictly below the old asymmetry's lower bound (1.34x).
+- **Mutation-reintroduction proof (not committed):** temporarily commented out the new
+  unknown-branch `audit.record_event`/`commit()` call (reintroducing the exact pre-fix
+  asymmetry) and re-ran the test once: **failed** as expected — `per-trial ratios
+  [1.39, 1.41, 1.43], median 1.41 >= 1.3` — then reverted the mutation and re-ran: **passed**
+  clean. Confirms the new floor actually catches this regression, not just a hypothetical
+  one.
+- **DA-15-FP-1 (medium, open watch item):** the new `1.3x` floor sits only ~18% above the
+  measured post-fix band (1.07–1.15x), a thinner noise margin than the old floor's ~43%
+  margin over its own 1.34–1.46x band — watch for a repeat of DEBT-050's shape (a real CI run
+  once measured ratio 2.28 against a true 1.4x asymmetry, 15-C-fix7) over the next few CI
+  runs on this branch; if it recurs, reopen the hardening path (more trials, or a
+  CI-measured floor) rather than assuming one green run settles it. 15-C2's own CI run on
+  this branch (`gh run view`, `Backend` job) is one more data point: **success**, consistent
+  with every post-15-FP run so far. Confirmed by `gh run view` (read-only) on 2026-12-02:
+  run `46807542935` (commit `b12f16d`) — `Backend` job success. A second run, `46810648712`
+  (commit `ed31565`, the 15-C2 resume's README-only follow-up), was still in progress as this
+  section was written — not cited as a data point here; whoever checks it next should add
+  its result the same way.
+
+**Docs corrected:** this ADR's own 15-C-fix7 section above ("identical SELECT+write shape")
+and `status/blocks/15-C.md`'s "20-run loop ... on all three tests together" claim (DA-15-C-
+fix7-2: `test_security.py`'s login-timing test is NOT under pytest's `security` marker, so
+the loop only ever exercised `forgot_password` + `register`) — see both files' own
+corrections. `docs/security/THREAT_MODEL.md`'s OWASP-A07 row gained a short note.
+
+### 15-C-fix — the audit panel (T15.3.6 completed)
+
+`components/admin/AuditPanel.tsx`: a new "Audit" nav section, appended AFTER the approved
+mockup's own five sections — the mockup (`status/mockups/admin-dashboard_Main.dc.html`) has
+no audit section at all, so this reuses the EXISTING `ErasurePanel.tsx`/`LatencyPanel.tsx`
+card/table pattern rather than inventing a new one. Columns: event type, time, actor (the
+LEFT-JOINed live role, or "system" for an event with no actor by design, or "unknown" for an
+actor whose account no longer resolves), result, and the emitter's own opaque `target` —
+`ip_hmac` (already a keyed digest, never a raw address) is deliberately not rendered at all,
+on top of never being raw PII in the first place. Fetched lazily (only once the section is
+actually opened), never on the hot poll/SSE path every other section's data rides — a
+deliberate scope choice, not an oversight: this section is viewed occasionally, not a KPI
+the dashboard needs live.
+
+### 15-C-fix3 — erasure now also scrubs `audit_events.target` (DA-15-C-fix2-1)
+
+**Finding:** 15-C-fix2 gave `login_failure`/`lockout` rows a real per-address `target` —
+`rag_app.lockout.lockout_key(secret, email)`, the SAME keyed HMAC `login_lockouts.email_hmac`
+already uses — but erasure never cleared it. `erasure.PURGE_STEPS`' `audit_events` step only
+nulls `user_id` (batched by uid, run later by the purger); `target` is keyed by EMAIL, not
+uid, so a batched-by-uid step can never reach it. The identical key is already deleted from
+`login_lockouts` at request time, while the email is still known (`delete_lockout_for_email`,
+inside `_short_step`) — nothing distinguishes the two columns as personal data once the same
+bytes live in `audit_events.target` instead.
+
+**Fix:** `_short_step` now also runs `UPDATE audit_events SET target = NULL WHERE target =
+:target AND event_type = ANY(:event_types)` (only `login_failure`/`lockout`, the only two
+event types that ever carry this key) in the SAME transaction, using the SAME still-live
+email, immediately after `delete_lockout_for_email`. Pseudonymise, keep the row — the same
+convention as the `audit_events`/`admin_actions` PURGE_STEPS entries, not a delete (the audit
+log must outlive the account it is about).
+
+**X3 detection gap, closed too:** `uncovered_user_columns`'s two automated scans (column-NAME
+pattern, FK-target) structurally cannot find `audit_events.target` — it is not named
+`user_id`/`*_hmac` and has no FK at all (by design). Worse, the function's own
+table-level `covered` check (`{step.table for step in PURGE_STEPS}`) would have EXCUSED it
+even if a scan had found it, purely because `audit_events` already has an unrelated step for
+`user_id` — exactly how this went unnoticed. Fixed with a manually curated registry,
+`X3_NONOBVIOUS_USER_LINKED_COLUMNS` (today: `{("audit_events", "target")}`), checked
+UNCONDITIONALLY, never excused by table-level `PURGE_STEPS` membership; each entry needs a
+covering note in `X3_NONOBVIOUS_COVERED` or an `X3_EXEMPTIONS` entry, or the scan flags it.
+`test_x3_nonobvious_registry_is_enforced_not_just_declared` is the negative control: removing
+the covering note makes the scan flag `audit_events.target` again.
+
+**Residual, disclosed limit:** this registry is still a manually curated list, not a
+structural detector — a FUTURE column that is equally non-obvious (no `*_hmac`/`user_id`
+name, no FK) needs a human to notice it and add an entry here; nothing automatically proves
+the registry itself is exhaustive. Separately: the scrub above runs through whatever
+connection `_short_step`'s caller uses — at the time of this fix that was the backend's own
+DB-owner connection (`secrag_app` was not yet the backend's runtime role). **Resolved in
+15-C2** (see its own ADR section below): `secrag_app` now has exactly the `UPDATE (target)`
+grant this scrub needs, column-level, and the backend's own runtime connection (compose, the
+gate, CI's pytest path) is `secrag_app`.
+
+## Self-reported boundary (15-C)
+
+**`secrag_app`'s grants were created and proven correct, but compose/CI/the gate still ran
+the backend as the DB owner, not as `secrag_app`, in this phase.** See the 15-C block report
+for the original reasoning. **Resolved in 15-C2** — see its own ADR section below.
+
+## 15-C2 (2026-12-02) — the restricted role everywhere locally (T15.3.7 cutover)
+
+**Design.** Two separate connections now exist, deliberately kept apart:
+
+1. **Test setup/teardown and migrations** (`db_harness.py`'s `create_database`/`migrate`/
+   `apply_roles`, `db_engine`, every direct-SQL fixture across the whole suite) keep using
+   the OWNER role (`admin_url`'s credentials) — unchanged, because hundreds of pre-existing
+   tests' own direct-SQL setup legitimately needs DDL/broad CRUD and auditing every one of
+   them individually to retrofit a narrower default would be a materially larger, separately
+   risked piece of work than this block's own scope (the same reasoning 15-C's own deviation
+   already gave, now resolved by NOT touching that fixture at all).
+2. **The app's own runtime connection** — `DATABASE_URL`, what `get_settings()`,
+   `make_engine()` and every real request resolve — is `secrag_app` (least privilege):
+   - **compose** (`docker-compose.yml`): the `backend` service's `DATABASE_URL` now
+     requires `SECRAG_APP_PASSWORD` (same `${VAR:?set VAR}` pattern as `CSRF_SECRET`); the
+     `migrate` service is untouched (still the owner — migrations need DDL).
+   - **the gate** (`scripts/gate.sh`): `ensure_roles_env` now also generates
+     `SECRAG_APP_PASSWORD`; a new `APP_DATABASE_URL` (built in `gate_urls`, alongside the
+     existing owner `DATABASE_URL`) is what the THREE native-backend steps
+     (`e2e`/`security-headers`/`zap-baseline`, all through `e2e_start_backend`, plus
+     `email-e2e`) hand to the `uvicorn` process; `alembic upgrade head` in `stack_up`
+     keeps using the owner `DATABASE_URL`.
+   - **CI and every local pytest run (`db-tests`, `security-suite`)**: no workflow/script
+     change needed at all — `conftest.py`'s own `db_url` fixture grants `secrag_app` a
+     throwaway, SESSION-scoped LOGIN password (once, not per-test — see its own docstring
+     for why per-test grant+revoke, `security/test_db_roles.py`'s OLD shape, was actually
+     unsafe: it silently revoked LOGIN out from under any later test in the same session)
+     and points `DATABASE_URL` at it; `db_url`'s own return value (used by `db_engine`/every
+     direct-SQL fixture) stays the owner. Every `db` test's `TestClient`-driven request
+     therefore already exercises the real app code as `secrag_app`, proving the cutover for
+     the pytest path the exact same way compose/the gate prove it for a real process.
+
+**Proof.** `security/test_db_roles.py`'s existing real-connection tests (permission denied on
+`UPDATE`/`DELETE` of `audit_events` except the new `target` column, no DDL rights at all —
+`secrag_app` has no `CREATE`/`ALTER TABLE` grant anywhere) now run against the SAME
+connection the app itself uses all session, not a separately-granted one; a new test
+(`test_secrag_app_can_update_only_the_target_column_on_audit_events`) proves the 15-C-fix3
+grant below is genuinely column-scoped, not a re-widening of the whole table.
+
+**Grant (0010, appended — 0010 has not shipped/promoted outside this phase branch yet, same
+"append, do not renumber" precedent the migration's own module docstring already
+documents):** `GRANT UPDATE (target) ON audit_events TO secrag_app` — exactly what
+15-C-fix3's own residual note above said the cutover would need. Nothing else in the app's
+own code path writes to `audit_events`/`master_key_fingerprint`/`purger_runs` beyond
+`secrag_app`'s existing grants (checked directly: the purger's leaf-first batch UPDATE and
+the retention sweep's DELETE both run through their OWN dedicated roles/URLs —
+`PURGER_DATABASE_URL`/the `audit-retention` service — never the app's own `DATABASE_URL`).
+
+**DA-B-3, widened (DEBT-076/F52).** `conftest.py` gained a second, global autouse fixture:
+every test WITHOUT the `db` marker is now covered by a SQLAlchemy `connect`-event listener
+that fails the test loudly the instant it opens any real (non-SQLite) database connection,
+instead of relying on each test file remembering its own unreachable-`DATABASE_URL` pinning
+fixture (the exact pattern that silently failed to get added twice — `test_csp_report.py`,
+`test_wake.py`). See that fixture's own docstring for why a blanket `DATABASE_URL` override
+was rejected (it would have broken config-default unit tests that legitimately assert
+behaviour tied to the var being genuinely absent).
+
+**Residual, disclosed limits:**
+
+- The owner/`secrag_app` split above is specific to the backend API service. Azure's own
+  Container App still runs as the DB owner today — T15.6.3 (15-P) is the block that switches
+  the Azure secret/connection string, not this one; this ADR section and 15-C2's own report
+  list what 15-P needs to know (the `SECRAG_APP_PASSWORD` env var shape, the owner-still-runs
+  -migrations split).
+- The global DA-B-3 `connect`-event guard (above) catches a REAL Postgres (or any
+  non-SQLite) connection; it cannot catch a test that reaches a live database through some
+  OTHER mechanism entirely (e.g. a raw socket, an `httpx` call to a server that itself holds
+  the connection) — no such path exists in this codebase today, but a future one would need
+  its own guard.
+
+## 15-B2 (2026-12-02) — DATA_MASTER_KEY re-wrap tool (T15.2.11/DEBT-041) + TOTP anti-replay (T15.2.12/DEBT-052)
+
+### TOTP anti-replay (DEBT-052)
+
+**Design.** Migration 0011 adds `user_mfa.last_totp_step` (nullable `bigint`, expand-only).
+`rag_app.mfa.verify_totp_code_with_step` reimplements pyotp's own `TOTP.verify` window loop
+(`timecode`/`generate_otp`/`strings_equal` — never a parallel HMAC) so it can hand back WHICH
+absolute time-step a code matched, not just true/false. `rag_app.api.admin.claim_totp_step`
+is the X10 atomic `UPDATE user_mfa SET last_totp_step = :step WHERE user_id = :uid AND
+(last_totp_step IS NULL OR last_totp_step < :step)` — same no-TOCTOU shape as
+`claim_recovery_code` (REC-04) — wired into all three places this codebase ever accepts a
+TOTP code: `/account/mfa/confirm`, `/account/mfa/step-up`, and `/account/mfa/enroll`'s
+re-enrolment proof. A fresh secret (new enrolment or a proven re-enrolment) resets
+`last_totp_step` to `NULL` — a new secret's time-steps carry no security meaning from the
+old one. Recovery codes are untouched (their own, pre-existing `claim_recovery_code` path).
+
+**Proof.** Sequential and concurrent (8-thread `threading.Barrier`, same template as REC-04)
+negative controls that the exact same code is refused a second time; a deterministic
+single-atomic-statement structural check; a positive control that the very next time-step's
+code still works; recovery codes proven unaffected; `test_startup_db.py`'s round-trip trio
+for 0011 (empty-DB round trip, downgrade refuses while a step is recorded, downgrade
+succeeds when none is). Catalogued as REC-17 (`docs/security/THREAT_MODEL.md`).
+
+**UX follow-up (15-B2-fix, DA-15-B2-2).** A real user can plausibly re-type the SAME
+still-displayed code into the NEXT form down on `/account/security` (confirm -> step-up,
+step-up -> re-enrol) within the same 30s window; `/account/mfa/confirm`/`/account/mfa/step-up`
+now return a distinct `"code already used"` detail (safe — only a code that genuinely
+matched a TOTP window ever reaches that branch, and both routes already require an
+authenticated session) so the page can show a "wait for the next code" hint and clear the
+field, instead of a bare "invalid code" — the refusal itself is unchanged.
+
+**Found and fixed, two rounds, same root cause -- confirmed for real by `gate.sh --full`,
+not just reasoned about.** Two pre-existing BACKEND test helpers (`test_mfa.py`,
+`test_client_tampering.py`) called `pyotp.TOTP(secret).now()` twice in a row for the same
+secret (confirm, then immediately step-up) — convenient test shorthand that is now itself
+the exact replay DEBT-052 closes — fixed to use a genuinely different time-step (never the
+literal same code; these two are isolated per test, so a future-step offset carries no risk
+for them, see below).
+
+The equivalent FRONTEND e2e pattern (`frontend/e2e/helpers.ts`'s `enrolAndStepUpMfa`, shared
+by `admin-dashboard.spec.ts` and `security-headers.spec.ts`, and `frontend/e2e/mfa.spec.ts`'s
+own inline copy) called `totpCode(secret)` twice in a row too — both calls land inside the
+SAME 30s step under headless automation (no real human typing delay). **Round 1** advanced
+the SECOND (step-up) call to the NEXT step (`nextTotpCode`) — this fixed the immediate pair,
+but broke a THIRD, independent test: `admin-dashboard.spec.ts`'s `stepUpOnlyMfa` re-uses
+`enrolAndStepUpMfa`'s secret in a LATER, separate `test()` block, computes the genuinely
+CURRENT code at that later point, and the backend correctly refused it — because
+`nextTotpCode` had already claimed a step real wall-clock time had not reached yet, so the
+later, genuinely-current code was still numerically behind the already-claimed one. **Round
+2** (the actual fix kept) renamed the helper to `previousTotpCode` and moved the offset onto
+the EARLIER call (confirm) instead: confirm claims step N-1, step-up claims the genuinely
+current step N — both always at or behind real time, so ANY later, independent caller's
+own "current" code is always >= the last claim, never blocked by an artificial future
+overhang. This is why the backend fix (isolated per test, no third caller ever reuses the
+secret) did not need the same correction, while the frontend one — which deliberately reuses
+a secret across tests, by design, T13.7.5/DEBT-051 — did.
+
+### DATA_MASTER_KEY re-wrap tool (DEBT-041)
+
+**Design.** `rag_app.keyrewrap` (`python -m rag_app.keyrewrap rewrap`) is an operator CLI —
+never an HTTP route, never imported by the API — that re-wraps every `user_keys.wrapped_key`
+and `user_mfa.secret_encrypted` row from an OLD `DATA_MASTER_KEY` to a NEW one and updates
+`master_key_fingerprint` to match, all inside ONE database transaction (`engine.connect()` +
+an explicit `Connection.begin()`, never `engine.begin()`'s own context manager, so a
+dry-run's own `rollback()` and the real commit share one code path). All-or-nothing by
+construction: a crash or Ctrl-C before `COMMIT` leaves Postgres to roll the whole
+transaction back on its own, so the database is never left half-rewrapped — a re-run after
+an interruption simply redoes the identical, still-valid rotation. Idempotent: if
+`master_key_fingerprint` already matches the NEW key (e.g. a previous run committed but the
+operator's own connection dropped before they saw the confirmation), the tool reports
+success and touches nothing further, rather than refusing.
+
+**Role (Changes-since-plan).** This tool needs `UPDATE` on `master_key_fingerprint`, which
+`secrag_app` (the API's own restricted role since T15.3.7/15-C2) deliberately cannot do —
+`INSERT`/`SELECT` only (0010's own narrowing), so the fingerprint check `rag_app.keycheck`
+relies on at every API start-up can never be defeated by the app's own, narrower
+credential. The tool therefore takes its connection from a SEPARATE, explicit
+`KEY_REWRAP_DATABASE_URL` env var the operator sets to the database OWNER (same precedent as
+`scripts/db/restore.sh`'s own `RESTORE_DATABASE_URL`) — it never falls back to `DATABASE_URL`
+and never widens `secrag_app`'s grants to work around this. It prints which role it
+connected as, and refuses outright if that role is `secrag_app` (belt and braces against a
+misconfigured operator run).
+
+**Safety.** Never prints key material or the fingerprint itself (same discipline as
+`rag_app.keycheck`'s own error messages). Refuses unless the OLD key's fingerprint matches
+the one already stored — never rewraps under an unexpected key. A row that fails to unwrap
+under the OLD key aborts the WHOLE run (all-or-nothing, proved by a test that seeds a
+second, differently-wrapped account and checks the FIRST account's otherwise-valid row is
+still unchanged afterwards).
+
+**Proof ("test on a restored backup", Changes-since-plan note).** A local test
+(`backend/tests/security/test_keyrewrap.py`) seeds a harness database with data wrapped
+under key A — a `user_keys` row AND a `user_mfa` row, both real Fernet ciphertext of real
+plaintext, not placeholder bytes — stores the fingerprint (the same first-boot path
+`rag_app.keycheck` uses), runs the tool A→B, then proves (a) `rag_app.keycheck`'s own
+fingerprint check now refuses key A exactly as the API would refuse it at the next
+start-up, (b) both rows decrypt correctly under key B, and (c) decrypting either row with
+key A now raises `InvalidToken`. No Azure, no real backup blob — the seeded database stands
+in for a backup restore, which is exactly the shape the rotation runbook step below
+describes. Every test uses its OWN freshly created and migrated database, never the suite's
+shared session database, so this tool's own singleton row (`master_key_fingerprint`,
+`id = 1`) cannot collide with every other test file's accounts.
+
+**Self-reported boundary.** The row lock the tool takes (`SELECT ... FOR UPDATE` on
+`master_key_fingerprint`) serialises two concurrent rewrap attempts against each other, but
+takes no lock against the live API inserting a NEW `user_keys`/`user_mfa` row mid-rotation.
+The runbook step (below, for 15-P to transcribe into the private Azure runbook) therefore
+says to run rotation with the app scaled to zero, or to accept re-running the tool once more
+immediately afterwards (idempotent, see above) to pick up anything created meanwhile.
+
+**Runbook step (orchestrator note for 15-P — not written into Azure or the private runbook
+by this block):**
+
+1. Scale the backend Container App to 0 (or otherwise stop write traffic) for the duration.
+2. From the Windows CLI (per the `azure-write` skill), open a `containerapp exec` session or
+   a `db-tunnel.sh` session as the database OWNER.
+3. `KEY_REWRAP_DATABASE_URL=<owner connection string> OLD_DATA_MASTER_KEY=<current>
+   NEW_DATA_MASTER_KEY=<new> python -m rag_app.keyrewrap rewrap --dry-run` first, read the
+   counts, then re-run without `--dry-run`.
+4. Swap the `DATA_MASTER_KEY` Azure secret to the NEW value, scale the backend back up, and
+   confirm the API starts (its own `rag_app.keycheck` check will now match the new key).
+5. Keep the OLD key escrowed per DEBT-041's own note (backups made under it still need it)
+   until every such backup has aged out past the retention window (X9, 14 days).
+
+## 15-G1 (2026-12-02) — access modes: AUTH_MODE closed signup + admin-created accounts (DEC-072 = E1 + D1)
+
+**Design.** One setting, `AUTH_MODE` (`enterprise`/`demo`, Literal, no production default —
+`ENV=prod` must set it explicitly, same `model_fields_set` pattern as `DATABASE_URL`/
+`REQUIRE_EMAIL_VERIFICATION`; an unknown value is rejected by pydantic itself, in every
+environment, the instant `Settings()` is constructed). With it, `POST /auth/register`
+refuses unconditionally: `enterprise` because accounts are admin-created only (E1); `demo`
+because the only legitimate bypass — a one-time invite link — does not exist yet (15-G2
+ships it; until then `demo` is, correctly, as closed as `enterprise`). Both branches reuse
+the SAME generic 403 wording and pay no extra, mode-dependent work, so there is no way to
+distinguish the two modes, or a real address from a fake one, by response or timing.
+
+`POST /admin/users` (`admin:users` + MFA step-up + CSRF) is the only way to create an
+account today. It inserts the row with `password_hash = NULL` (login always fails the same
+way an unknown/erased account does — no new code path) and `must_change_password = True`,
+then issues a one-time token through the EXISTING `password_reset_tokens` table/consume
+function (`rag_app.api.auth._consume_password_reset_token`, X10, single-use, hashed,
+expiring) rather than inventing a parallel mechanism — only the expiry (72 h,
+`ACCOUNT_SETUP_TOKEN_TTL`, vs. the self-service reset's 30 min) and the email wording
+differ. The link travels by email (`rag_app.emailer.send_account_created_email`); the task's
+own "no-mail case" is handled by also returning the raw link once in the response body, but
+ONLY when `SMTP_HOST` is unset — exactly the signal `rag_app.emailer._send` already uses to
+mean "nothing was actually sent" (T12.1.11 is otherwise unchanged: a configured SMTP server
+never leaks the link into a response). `POST /auth/reset` now also clears
+`must_change_password` on success — setting a real, user-chosen password through that route
+IS "changing the password".
+
+The global daily new-account cap (`NEW_ACCOUNT_DAILY_CAP`, `rag_app.signup_cap`) is the
+EXACT same reserve-before/release-on-failure shape as `rag_app.usage_cap`'s answer cap
+(X10: one atomic `INSERT … ON CONFLICT … DO UPDATE … WHERE … RETURNING`), on its own new
+table (`new_accounts_daily`) rather than overloading `usage_daily` with an unrelated
+counter. A refusal increments `SIGNUP_BLOCKED_TOTAL{reason="new_account_cap"}` and writes
+`audit_events` row `new_account_cap_hit` — both the metric and the audit row the task asked
+for, in the same request.
+
+**Deviation from the row's literal wording, disclosed:** `AdminCreateUserRequest` has no
+`role` field. T15.9.2's own text did not actually require one, and `rag_app.api.admin`'s
+first draft added one anyway ("let the admin provision a second admin account through the
+API") — `backend/tests/security/test_admin_cli.py::test_no_api_route_ever_sets_role` caught
+it immediately: an established, deliberate invariant (T12.3.2b/T12.3.3) is that NO request
+schema anywhere in this codebase may have a `role` field, so that no handler can ever accept
+one even by a future bug. Removed before this block closed, not after. A separate admin
+account (DEBT-055c) is still provisioned only through the offline `rag_app.admin` CLI, with
+direct server access — never over the network, by design.
+
+**Self-reported boundary.** `must_change_password`'s enforcement (`get_current_user`,
+`FORCED_CHANGE_ALLOWED_ROUTES` — every authenticated route 403s except
+`/auth/change-password`, `/auth/logout`, `/account/mfa/enroll` and `/account/mfa/confirm`)
+is implemented and proven as a GENERIC primitive
+(`test_forced_password_change_blocks_every_route_except_the_allowlist`, a route-walker style
+test over every `DECLARED_PERMISSION_ROUTES` entry, driven by a session created directly at
+the DB level) — but it is **not actually reachable** through today's admin-create flow by
+itself. An admin-created account's `password_hash` stays `NULL` (login impossible) until the
+set-password link is consumed via `POST /auth/reset`, and that SAME consume clears
+`must_change_password` in the same statement — so a real account is never simultaneously
+"holding a live session" and "still forced to change its password" under this block's own
+code paths. `POST /auth/change-password` (the one authenticated route the gate lets through)
+is therefore, today, dead code from the admin-create flow's point of view; it exists so the
+gate is a complete, generically reusable primitive — e.g. a future "admin forces a password
+rotation on an already-active account" action (not built in this block) would set the flag
+on a row that already HAS a usable password, and the gate's 403 would bite immediately, with
+no new code needed. Options for 15-G2/P or a later block, not decided here: (a) leave it as
+pure defence-in-depth/future-proofing (no user-facing effect today, documented here) —
+recommended, since nothing currently needs it to bite and inventing a reason would be
+scope creep; (b) add a temporary, admin-chosen password alongside the link so the forced
+path IS exercised at first login too — more realistic enterprise UX (a shared/rotated temp
+password handed over verbally), but a bigger change than this row asked for.
+
+**Changes-since-plan item (d) — keeping the existing suite registering real accounts.** With
+public signup closed by default, every pre-existing test/script that calls
+`POST /auth/register` needed either an individual rewrite (large blast radius, ~17 files) or
+a scoped escape hatch. Chose the latter: `AUTH_ALLOW_OPEN_SIGNUP`, a `dev_only_flag()` (so
+`ENV=prod` refuses it outright, structurally — never a production bypass, same mechanism as
+`LAB_ENABLED`). `docker-compose.yml`'s backend service and `scripts/gate.sh`'s shared e2e
+native-backend starter both default/set it `true`, so local `docker compose up` and the
+e2e/security-headers/zap-baseline gate steps keep registering real accounts unchanged while
+15-G2/15-G3 build the real invite-link/admin-UI paths those will eventually use instead. The
+backend security-test suite gets the SAME default through a new, narrowly-scoped
+`backend/tests/security/conftest.py` autouse fixture — deliberately NOT the root
+`backend/tests/conftest.py`: an earlier attempt at a root-level autouse default broke several
+UNRELATED tests (`test_env_guard.py`, `test_daily_cap.py`, `test_embed_timeout.py`) that
+construct a bare, `ENV=prod` `Settings()` for their own purposes — pydantic-settings reads
+the (now ambient) env var for any field those tests never explicitly override, tripping
+`check_dev_only_flags`'s `ENV=prod` refusal on a flag they never meant to touch. Fixed by
+scoping the fixture to `backend/tests/security/` only, with three small, explicit local
+overrides for the few root-level files (`test_log_hygiene.py`, `test_risk.py`,
+`test_erasure.py`) that also call `/auth/register`.
+
+**Known gap, not fixed in this block:** `scripts/restart_check.sh` (the `restart-check` gate
+step, `--full`/Docker-stack only — not exercised by this block's own gate run) runs its
+compose stack with `ENV` unset — i.e. the real production default — specifically to test
+production defaults end to end (`REQUIRE_EMAIL_VERIFICATION` among them); `AUTH_ALLOW_OPEN_SIGNUP`
+cannot be used there (refused under `ENV=prod`, by design), so its step 3
+(`POST /auth/register` → Mailpit verify → login) will now fail at the register call once this
+block merges. The clean fix is to swap that step for the EXISTING `rag_app.admin
+demo-account` CLI bootstrap (already built for exactly this "give me one throwaway,
+already-verified test account" need, T12.4.11/DEC-007) via `docker compose exec`, dropping
+the register/Mailpit-verify dance entirely for this script. Not implemented in 15-G1 (needs
+a live run to verify the exec/CLI wiring, outside this block's own `--fast`/named-steps
+scope) — recommended as the very next small fix, before the next `--full` that includes
+`restart-check`.
+
+## 15-G2 (2026-12-02) — one-time expiring invite links (DEC-072 = D1)
+
+**Added retroactively by 15-G3 (gap found, filled before writing 15-G3's own section
+below):** 15-G2 extended THREAT_MODEL's REC-18 and regenerated `docs/FEATURE_MAP.md`, but
+never added its own ADR section — this phase's own rule (block-close's "Docs/ADR content",
+DA-13-J2-1) is that a block documents its design AND self-reported boundaries in the ADR,
+not only in its `status/blocks/<block>.md` report. Summarised here from that report,
+attributed to the 15-G2 senior, not re-derived.
+
+**Design.** Migration `0013_signup_invites`: `signup_invites` (`token_hash` — only the
+SHA-256 is stored, same discipline as `password_reset_tokens`/`email_verification_tokens` —
+`created_by` FK `users.id` ON DELETE SET NULL, `expires_at`, `redeemed_at`, `revoked_at`).
+`rag_app.invites.create_invite`/`redeem_invite` (X10: one atomic
+`UPDATE … WHERE redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > now() RETURNING`)
+/`revoke_invite`/`list_invites`/`purge_expired_invites` (an age-based retention sweep wired
+into the EXISTING `secrag_purger` loop, right alongside `purge_expired_lockouts` — no new
+Job or schedule). `POST /admin/invites` (`admin:users` + step-up + CSRF, `ttl_hours`
+1–168, default 72) returns the raw link exactly once; `GET /admin/invites` carries only each
+invite's own opaque id + timestamps + a derived `status` — no token/hash ever reaches a
+response body. `POST /auth/register` gained an optional `invite` field: in `demo` mode a
+request without a valid one gets the identical generic 403 every other closed-signup case
+already uses (`enterprise` never even attempts the redeem — no DB round trip, no timing
+tell between the two modes). The daily new-account cap applies to invite redemptions too,
+reserved before the redeem attempt and released if the redeem or the insert fails. The
+redeem and the new `User`/`UserKey`/`EmailVerificationToken` rows share the SAME transaction
+as `register`'s own try/except, so a duplicate-email `IntegrityError`'s rollback undoes the
+uncommitted redeem too — a failed insert never burns the invite.
+
+**Self-reported boundary, disclosed by 15-G2's own report, not previously in this ADR:**
+none beyond 15-G1's own `must_change_password` boundary above — invites are a fully
+reachable, end-to-end path in demo mode (unlike the admin-create flow's forced-change gate).
+
+**DA-15-G2-1 (fix block 15-G2-fix, same day):** the risk-check branch (disposable email /
+signup velocity) called `release_new_account` — which ends with its own `session.commit()`
+— on the SAME session as the still-uncommitted invite redeem, before raising the 403. That
+commit also committed the pending redeem: a disposable-email or bursty-IP attempt carrying a
+syntactically valid invite burned the admin's one-time link and never created an account.
+Fixed with an explicit `session.rollback()` before `release_new_account(...)` in that
+branch, mirroring the existing `IntegrityError` branch; proved by two new tests feeding the
+SAME raw token through a refused attempt and then a clean one.
+
+## 15-G3 (2026-12-02) — admin "Accounts" UI, invite register page, forced-change guard (T15.9.5/T15.9.6)
+
+**Design.** No mockup exists for this UI (the mockup rule's standing exception: a screen
+with no mockup follows the EXISTING app style) — the admin "Accounts" dashboard section
+(`components/admin/AccountsPanel.tsx`) reuses `ErasurePanel.tsx`'s own card/table/
+two-click-confirm shapes exactly (create user, create/revoke invite, the invite list), the
+same no-mockup precedent `AuditPanel.tsx` already set for its own section. Pure display
+logic (status tone/label, the one-time-link note's exact wording, expiry formatting) lives
+in `lib/adminAccounts.ts`, unit-tested with `node --test` the same way every other panel's
+logic already is (`adminKpi.ts`/`adminTriage.ts`/`adminAudit.ts`) — this repo has no
+component-test runner (no jsdom/testing-library dependency), so "component tests for the
+one-time link display" means this pure-logic suite plus a real-browser proof in
+`e2e/access-modes.spec.ts` (never a DOM-mocking unit test that would just restate the JSX).
+
+The one-time invite/set-password link is held in React state only, for the one render right
+after creation, with a visible copy button and the exact `ONE_TIME_LINK_NOTE` warning next
+to it — never written to `localStorage`/`sessionStorage`, never passed to `console.*`
+anywhere in `AccountsPanel.tsx` (changes-since-plan item (b)); `e2e/access-modes.spec.ts`
+proves this with a `page.evaluate` storage snapshot after the link is shown, not just an
+absence-of-code-path argument.
+
+`/register?invite=…` (`RegisterPanel.tsx`) reads the token from its own URL (never typed by
+hand) and sends it straight through; with no invite in the URL it renders a neutral
+"Registration is by invitation. Ask an administrator for an invite link." message and NO
+form at all (changes-since-plan item (c)) — there is nothing on this screen for a visitor to
+distinguish "enterprise mode" from "demo mode with no link issued yet" (no oracle about
+modes, same discipline `register()`'s own generic 403 already keeps server-side).
+`LoginPanel.tsx`'s old, always-visible inline register toggle is removed entirely (closed
+signup in both `AUTH_MODE` values) and replaced with a plain link to `/register`.
+
+**Forced-change guard (SSR + CSR, changes-since-plan item (d)).** `app/admin/page.tsx` is
+the one true Server Component among the protected pages — `lib/adminLoadFeatures.ts`'s
+`AdminLoadResult` gained its own `forcedChangeRequired` case (distinct from `waking`/a
+generic "no access"), detected from the EXACT `"password change required"` 403 detail
+`get_current_user` already raises (`rag_app.api.auth`, 15-G1), and the page calls Next's own
+`redirect("/change-password")` server-side on it. Every other protected page is CSR-only
+(`account`, `account/sessions`, `account/security`, `chat`) and already has its own
+`handleError`/`.catch` branch for a 401 → `/login`; each gained one more branch, the SAME
+`isForcedPasswordChangeError(err)` check (`lib/api.ts`, a shared classifier over the
+SAME detail string, same `err.message ===` precedent `account/security/page.tsx`'s own
+`REPLAYED_CODE_DETAIL` already set) → `/change-password` instead. `/change-password`
+(`ChangePasswordPanel.tsx`) needs no token (the session cookie + CSRF header are the proof,
+same discipline `/account/mfa/enroll`'s first-time path already accepts) and offers "Sign
+out instead" so a forced-change session is never trapped (changes-since-plan item (d)'s
+"logout still works").
+
+**Self-reported boundary (reaffirms 15-G1's own, from the frontend's side).** This guard is
+real, generic infrastructure — proven by `lib/adminLoadFeatures.test.ts`'s new case and by
+every CSR page's updated branch compiling/type-checking against the real `ApiError` shape —
+but, exactly as 15-G1 already disclosed, there is still no code path in this phase that
+actually PUTS a live, cookie-holding session into the `must_change_password=true` state (the
+admin-create flow's set-password link clears the flag in the same statement that first makes
+the account usable). `e2e/access-modes.spec.ts` therefore proves the REALISTIC admin-create
+flow end to end (create → Mailpit email → `/reset` → login → chat), not this specific guard
+firing live; the guard's own correctness is proven at the unit level
+(`adminLoadFeatures.test.ts`'s `forcedChangeRequired` case) instead.
+
+**Self-reported e2e scope boundary (disclosed, also in THREAT_MODEL REC-18 and in
+`access-modes.spec.ts`'s own header comment).** The gate's `e2e` step runs ONE shared native
+backend for every spec in it, with `AUTH_ALLOW_OPEN_SIGNUP=true` (needed so
+`auth.spec.ts`/`admin.spec.ts`/`mfa.spec.ts` keep registering real accounts) — this flag
+makes `register()` skip its entire `AUTH_MODE`/invite-validity branch (`api/auth.py`), so
+"enterprise mode refuses signup" and "a reused/expired invite is refused" cannot be
+exercised through THIS shared backend without a second, closed-mode process (judged
+disproportionate new gate.sh/CI infrastructure for this block's own scope). Those two
+behaviours are proven at the backend level instead
+(`backend/tests/security/test_auth_modes.py`/`test_invites.py`, already required by
+`security-suite`); `access-modes.spec.ts` proves the FRONTEND's own invite-passing wiring
+end to end (the backend happens to accept it here regardless of the token's real validity).
+Recommendation: leave as is — a dedicated closed-mode e2e backend is a reasonable future
+block if the orchestrator/user wants true cross-mode browser coverage, not a defect in this
+one.
+
+**Living-graph note.** This block's `touches` list needed several additions found while
+implementing (frontend account/chat pages' forced-change branch, `adminLoadFeatures.ts`,
+`authGuard.ts`, the new `adminAccounts.ts`, `e2e/helpers.ts`/`auth.spec.ts`'s own break from
+removing LoginPanel's inline register form, `e2eSignupBudget.test.ts`, `scripts/gate.sh`'s
+explicit e2e spec-file list and its own new seeded admin account, `README.md`) — each added
+to `PARALLEL_PLAN.md` and `dag.py validate`d BEFORE the file was created/edited, per the
+living-graph rule; see `status/blocks/15-G3.md` for the full list and reasoning.

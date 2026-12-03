@@ -33,7 +33,8 @@ ReserverDep = Annotated[ReserveFn, Depends(get_answer_reserver)]
 def startup_checks(settings: Settings) -> None:
     """Fail closed before serving anything, in this order (API only — never a Job):
 
-    1. settings: DATABASE_URL, JWT_SECRET length, DATA_MASTER_KEY is Fernet, ENV (T11.2.2);
+    1. settings: DATABASE_URL, CSRF_SECRET/LOCKOUT_HMAC_SECRET length, DATA_MASTER_KEY is
+       Fernet, ENV (T11.2.2; JWT_SECRET removed from this check entirely, T15.2.5);
     2. no development-only flag with ENV=prod (T11.0.10);
     3. the master key matches the database's fingerprint, stored on the first start only
        when every existing user key unwraps (T11.2.4, R5-5).
@@ -132,6 +133,13 @@ def create_app() -> FastAPI:
     # permission for the walker, there is nothing left to decide at request time.
     authz.declare_permission("GET", "/auth/me", "user:base")
     authz.declare_permission("DELETE", "/account", "user:base")
+    # T15.2.1/T15.2.2: same reasoning -- CurrentUserDep alone already authenticates both;
+    # this only registers them for the walker.
+    authz.declare_permission("GET", "/account/sessions", "user:base")
+    authz.declare_permission("POST", "/account/sessions/logout-everywhere", "user:base")
+    # T15.9.2: same reasoning -- CurrentUserDep (+ require_csrf) already authenticates it;
+    # this only registers it for the walker.
+    authz.declare_permission("POST", "/auth/change-password", "user:base")
     app.include_router(conversations.router)
     app.include_router(csp_report.router)
     app.include_router(wake.router)

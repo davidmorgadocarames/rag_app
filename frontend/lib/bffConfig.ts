@@ -21,6 +21,22 @@ export function bffConfig(env: Record<string, string | undefined> = process.env)
     .split(",")
     .map((key) => key.trim())
     .filter((key) => key.length > 0);
+  // DA-15-F-1 (DEBT-074 raised the stakes: register() now also depends on signing being
+  // live). Mirrors the backend's validate_api_settings (config.py, `ENV=prod` requires a
+  // non-empty CLIENT_IP_HMAC_KEYS) -- but the BFF has no equivalent `ENV` variable of its
+  // own, so this reuses the ONLY production signal that already exists anywhere in the BFF:
+  // `NODE_ENV`, which `frontend/Dockerfile` bakes to "production" for every built image
+  // (the one CD deploys to Azure). Dev (`next dev`) and `node --test` never set it, so
+  // today's unsigned/fallback behaviour is unchanged there (negative control test below).
+  // Never log/echo the key itself -- only its absence is reported.
+  if (env.NODE_ENV === "production" && clientIpKeys.length === 0) {
+    throw new Error(
+      "CLIENT_IP_HMAC_KEYS is not set (or empty/whitespace-only) with NODE_ENV=production -- " +
+        "the BFF must sign the client IP in production (see backend's ENV=prod check in " +
+        "rag_app.config.validate_api_settings); refusing to start rather than silently " +
+        "falling back to the unsigned connection-IP bucket.",
+    );
+  }
   const trustedHops = Number(env.CLIENT_IP_TRUSTED_HOPS ?? "0");
   return {
     backendUrl,

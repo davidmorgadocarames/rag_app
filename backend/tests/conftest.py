@@ -4,7 +4,8 @@ See ``db_harness.py``. ``TEST_DATABASE_URL`` unset → ``db`` tests are skipped,
 ``SECRAG_REQUIRE_DB_TESTS=1`` (gate ``--full`` / CI), which turns the skip into an error.
 A ``TEST_DATABASE_URL`` that could be the development database aborts the whole run before
 any test executes or any connection is made. During ``db`` tests the app's own
-``DATABASE_URL`` points at the harness database (DA-B-3).
+``DATABASE_URL`` points at the harness database (DA-B-3), as the restricted ``secrag_app``
+role (T15.3.7/15-C2) — see ``db_url``'s own docstring below.
 """
 
 from __future__ import annotations
@@ -12,10 +13,12 @@ from __future__ import annotations
 import os
 import sys
 import uuid
+import warnings
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
@@ -49,6 +52,16 @@ def pytest_configure(config: pytest.Config) -> None:
     # (`security-suite`), excluded from the plain `db-tests` step/job so nothing runs twice.
     config.addinivalue_line(
         "markers", "security: backend/tests/security/ — the security-suite gate step"
+    )
+    # DA-B-3 exemption (15-C2): a RARE, explicitly-marked non-db test whose own design
+    # already tolerates a live database being reachable or not (e.g.
+    # test_features.py::test_every_health_probe_answers_within_budget's probes, read-only,
+    # "ok"/"degraded"/"down" all pass) -- never for a test that could WRITE. See
+    # `_non_db_tests_never_reach_a_live_database`'s own docstring.
+    config.addinivalue_line(
+        "markers",
+        "live_db_optional: DA-B-3 exemption -- this non-db test's own probes are read-only"
+        " and already pass whether a live database happens to be reachable or not",
     )
     raw = os.environ.get("TEST_DATABASE_URL", "")
     if raw:
@@ -86,22 +99,87 @@ def admin_url() -> URL:
     return check_admin_url(os.environ["TEST_DATABASE_URL"])
 
 
+#: T15.3.7/15-C2. Same name/convention as ``SECRAG_PURGER_PASSWORD``/``SECRAG_BACKUP_
+#: PASSWORD`` (``scripts/db/apply_roles.sh``, ``db/roles.sql``'s own header comment): an
+#: EXTERNALLY-supplied, STABLE password for the whole gate/CI run (gate.sh's ``stack_up``
+#: exports it to every step; CI's job-level ``env:``), never generated fresh per pytest
+#: session. That stability matters here specifically: ``test_db_isolation.py``'s own
+#: ``test_a_dev_database_url_in_the_environment_is_overridden`` spawns a NESTED pytest
+#: subprocess that creates its OWN harness database and would otherwise ALSO grant/revoke
+#: secrag_app's LOGIN with its OWN random password -- since the role is cluster-wide, a
+#: fresh-random-password-per-session design breaks the OUTER (still-running) session the
+#: moment the inner one's teardown reverts to NOLOGIN (found running this exact nesting for
+#: real: "password authentication failed for secrag_app" cascading through the rest of that
+#: outer session). A single, externally-fixed password makes every ALTER ROLE statement
+#: idempotent across any number of nested/sequential sessions -- never revoked at teardown
+#: either (same lifecycle as secrag_purger/secrag_backup: dropped with the whole throwaway
+#: cluster, never individually revoked by a test).
+APP_PASSWORD_ENV = "SECRAG_APP_PASSWORD"
+
+
+def _app_login_sql(password: str) -> str:
+    # secrets.token_urlsafe only ever produces [A-Za-z0-9_-] -- safe to interpolate directly
+    # into a SQL literal (never attacker-controlled: gate.sh/CI generate it, never a user
+    # input), same precedent as security/test_db_roles.py's own earlier throwaway password.
+    return f"ALTER ROLE secrag_app LOGIN PASSWORD '{password}'"
+
+
+_APP_PASSWORD_FALLBACK_WARNING = (
+    "SECRAG_APP_PASSWORD is not set: db tests fall back to the OWNER connection -- the"
+    " least-privilege secrag_app cutover (T15.3.7) is NOT being exercised this session."
+    " Set SECRAG_APP_PASSWORD (as gate.sh/CI do) to exercise it."
+)
+
+
+def _warn_app_password_fallback_if_needed(app_password: str | None) -> None:
+    """DA-15-C2-2. Called unconditionally from ``db_url`` with whatever
+    ``APP_PASSWORD_ENV`` resolved to; a no-op when a password is present. Never includes the
+    password or any connection URL in the message -- only names the fact that the fallback
+    happened, so this is safe to surface in a pytest warning/terminal summary line."""
+    if not app_password:
+        warnings.warn(_APP_PASSWORD_FALLBACK_WARNING, stacklevel=2)
+
+
 @pytest.fixture(scope="session")
 def db_url(admin_url: URL) -> Iterator[URL]:
-    """A fresh, migrated database created by the harness for this session. While it exists,
-    ``DATABASE_URL`` — what the app's settings, ``make_engine()`` and the API read — is the
-    harness database, whatever the shell or ``backend/.env`` say."""
+    """A fresh, migrated database created by the harness for this session, as the OWNER
+    (``admin_url``'s role) — THIS fixture's own return value, and what ``db_engine``/every
+    direct-SQL test setup across the whole suite connects as, is unchanged: still the owner
+    (T15.3.7/15-C2: "migrations, roles.sql and test setup/teardown that legitimately need
+    DDL/owner rights run as the owner" — never silently widen ``secrag_app`` just because
+    some test's own setup/teardown finds it convenient).
+
+    The APP's own runtime connection is different: ``DATABASE_URL`` — what the app's
+    settings, ``make_engine()`` and the API actually read for every request a ``db`` test's
+    ``TestClient`` makes — points at the restricted ``secrag_app`` role (least privilege) on
+    this SAME database, using ``APP_PASSWORD_ENV``'s externally-supplied, stable password
+    (see its own module-level comment for why it must be stable, not random-per-session).
+    When that env var is absent (a developer running plain ``pytest -m db`` against a
+    harness they stood up by hand, without gate.sh/CI ever setting it), this fixture leaves
+    ``DATABASE_URL`` as the owner connection instead — the exact pre-15-C2 behaviour,
+    silently preserved rather than failing, so an ad-hoc local run still works; it simply
+    does not exercise the least-privilege cutover in that one case.
+    """
     url = create_database(admin_url)
     previous = os.environ.get("DATABASE_URL")
+    app_password = os.environ.get(APP_PASSWORD_ENV)
+    _warn_app_password_fallback_if_needed(app_password)
     try:
         engine = create_engine(url, future=True)
         try:
             assert_harness_database(engine)
             apply_roles(engine)  # before migrate, as everywhere else (T11.0.13)
             migrate(url)
+            if app_password:
+                with engine.begin() as conn:
+                    conn.execute(text(_app_login_sql(app_password)))
         finally:
             engine.dispose()
-        os.environ["DATABASE_URL"] = url.render_as_string(hide_password=False)
+        if app_password:
+            app_url = url.set(username="secrag_app", password=app_password)
+            os.environ["DATABASE_URL"] = app_url.render_as_string(hide_password=False)
+        else:
+            os.environ["DATABASE_URL"] = url.render_as_string(hide_password=False)
         yield url
     finally:
         if previous is None:
@@ -130,6 +208,88 @@ def _db_tests_use_the_harness_database(request: pytest.FixtureRequest) -> Iterat
         yield
     finally:
         reset_app_engine_caches()
+
+
+# DBAPI module(s) a non-``db`` test may use freely (an in-memory/throwaway SQLite engine, a
+# couple of genuinely DB-less unit tests build one — never a risk to any real data).
+# Anything else reaching a real "connect" is exactly the DA-B-3 violation this guard exists
+# to catch. Checked via the DBAPI connection object's own module (not
+# ``connection_record.engine``, which SQLAlchemy's pool-level ``_ConnectionRecord`` does not
+# expose) -- robust to which SQLAlchemy dialect/driver actually produced the connection.
+_LIVE_DB_GUARD_ALLOWED_DBAPI_MODULES = frozenset({"sqlite3"})
+
+
+def _non_db_tests_never_reach_a_live_database_body(
+    db_marker: object | None, live_db_optional_marker: object | None
+) -> Iterator[None]:
+    """DA-B-3, widened beyond ``@pytest.mark.db`` (DEBT-076/F52, 15-C2). The fixture above
+    routes a ``db``-marked test to the harness database; a test WITHOUT that marker must
+    never reach a live database AT ALL -- found twice already
+    (``test_csp_report.py``'s/``test_wake.py``'s own ``BackgroundTask`` audit writes), both
+    only because an EARLIER ``--only`` step (``db-tests``, ...) had left ``DATABASE_URL``
+    exported for the rest of that run and neither file carries the ``db`` marker (by design
+    -- both genuinely need no harness for their OWN tests). Asking every future test file to
+    remember its own ``_no_live_database``-shaped pinning fixture is exactly what already
+    failed twice; this is the single, global, automated backstop instead: a SQLAlchemy
+    ``connect`` event listener on every ``Engine`` fires the instant any non-``db`` test
+    opens a REAL (non-SQLite) connection, and the test fails loudly in teardown instead of
+    silently writing into whatever live database happens to be reachable. Deliberately an
+    event on ``connect`` (fired only once a DBAPI connection actually succeeds), never a
+    blanket override of ``DATABASE_URL`` itself: several non-``db`` unit tests
+    (``test_startup.py``'s own config-default tests, ``test_embed_timeout.py``'s explicit
+    ``monkeypatch.delenv``) legitimately assert behaviour tied to ``DATABASE_URL`` being
+    genuinely ABSENT or a specific literal value, never actually connecting -- overriding
+    the env var itself would have broken them for no safety gain.
+
+    ``live_db_optional`` (rare, explicit opt-out): a test whose own probes are read-only and
+    ALREADY pass whether a live database happens to be reachable or not (found running this
+    guard for real against a `--only` invocation with the stack genuinely up:
+    ``test_features.py``'s health-probe sweep is exactly this -- its own docstring says "no
+    live stack assumed", meaning EITHER outcome is a legitimate pass, not a DA-B-3 violation
+    at all).
+
+    Factored out of the autouse fixture below (DA-15-C2-1) so a direct unit test -- no
+    pytest internals, no live database -- can drive this EXACT code (not a reimplementation)
+    with the two markers it actually depends on, and a fake, non-sqlite DBAPI connection
+    object, and assert it fails exactly as pytest would see it; see
+    ``test_db_isolation.py``'s "guard self-test" section.
+    """
+    if db_marker is not None:
+        yield
+        return
+    if live_db_optional_marker is not None:
+        yield
+        return
+    violations: list[str] = []
+
+    def _on_connect(dbapi_connection: object, connection_record: Any) -> None:
+        module = type(dbapi_connection).__module__.split(".")[0]
+        if module not in _LIVE_DB_GUARD_ALLOWED_DBAPI_MODULES:
+            violations.append(f"{module}.{type(dbapi_connection).__name__}")
+
+    event.listen(Engine, "connect", _on_connect)
+    try:
+        yield
+    finally:
+        event.remove(Engine, "connect", _on_connect)
+    if violations:
+        pytest.fail(
+            "DA-B-3 (DEBT-076): a test without @pytest.mark.db opened a real database"
+            f" connection: {violations[0]}. Mark it `db` (routed to the harness database) or"
+            " fix the code path that reached ambient DATABASE_URL settings instead."
+        )
+
+
+@pytest.fixture(autouse=True)
+def _non_db_tests_never_reach_a_live_database(
+    request: pytest.FixtureRequest,
+) -> Iterator[None]:
+    """Thin pytest wrapper around ``_non_db_tests_never_reach_a_live_database_body`` --
+    see that function's docstring for the actual guard logic and rationale."""
+    yield from _non_db_tests_never_reach_a_live_database_body(
+        request.node.get_closest_marker("db"),
+        request.node.get_closest_marker("live_db_optional"),
+    )
 
 
 @pytest.fixture()

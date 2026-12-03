@@ -9,8 +9,12 @@ test("chat, account and admin (and their sub-paths) are protected; everything el
   assert.equal(isProtectedPath("/account"), true);
   assert.equal(isProtectedPath("/account/security"), true);
   assert.equal(isProtectedPath("/admin"), true);
+  // T15.9.5: a forced-change session is still authenticated.
+  assert.equal(isProtectedPath("/change-password"), true);
   assert.equal(isProtectedPath("/"), false);
   assert.equal(isProtectedPath("/login"), false);
+  // T15.9.5: reached by an unauthenticated invite-link visitor -- never gated on a cookie.
+  assert.equal(isProtectedPath("/register"), false);
   // a path that merely starts with the same letters is NOT protected (no false positive)
   assert.equal(isProtectedPath("/chatbot"), false);
   assert.equal(isProtectedPath("/accounting"), false);

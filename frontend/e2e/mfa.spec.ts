@@ -6,9 +6,9 @@
 import { expect, test } from "@playwright/test";
 
 import { registerAndReachChat, uniqueEmail } from "./helpers.ts";
-import { totpCode } from "./totp.ts";
+import { previousTotpCode, totpCode } from "./totp.ts";
 
-test("starting MFA enrolment renders a QR code, and Enter submits the confirm/step-up codes", async ({
+test("starting MFA enrolment renders a QR code, Enter submits the confirm/step-up codes, and re-entering the just-confirmed code into step-up shows a reuse hint (DA-15-B2-2)", async ({
   page,
 }) => {
   const email = uniqueEmail("mfa");
@@ -38,12 +38,36 @@ test("starting MFA enrolment renders a QR code, and Enter submits the confirm/st
 
   // T13.7.4: the code input sits inside a real <form onSubmit> on both the enrol-confirm
   // and the step-up form -- pressing Enter submits it, no button click needed.
+  // T15.2.12/DEBT-052: the backend's anti-replay refuses the SAME time-step twice, so
+  // confirm uses the PREVIOUS step and step-up uses the genuinely current one -- never the
+  // same code twice, and never a step ahead of real time either (see
+  // `previousTotpCode`'s own docstring for why the offset lives on confirm, not step-up).
   const confirmInput = page.getByLabel(/6-digit code your app shows/);
-  await confirmInput.fill(totpCode(secret));
+  const justUsedCode = previousTotpCode(secret);
+  await confirmInput.fill(justUsedCode);
   await confirmInput.press("Enter");
   await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();
 
+  // DA-15-B2-2: a real first-time user can plausibly type the SAME still-displayed
+  // authenticator code into the step-up field right below the confirm form, moments later.
+  // Reuses THIS test's own account/secret rather than registering a second one --
+  // `rag_app.risk.SignupTracker`'s 5/hour/IP budget is shared across every spec in one
+  // `step_e2e` run (DA-14-D2-2/`lib/e2eSignupBudget.test.ts`); a second
+  // `registerAndReachChat` here would silently spend more of it for every OTHER spec that
+  // also registers. The backend's anti-replay must keep refusing it (never weakened), but
+  // the page must say something more useful than a bare "invalid code".
   const stepUpInput = page.getByLabel(/Step up this session now/);
+  await stepUpInput.fill(justUsedCode);
+  await stepUpInput.press("Enter");
+  await expect(
+    page.getByText(/wait for the next code in your authenticator app/i),
+  ).toBeVisible();
+  await expect(stepUpInput).toHaveValue("");
+  // DA-15-B2-2 verify-feature evidence: the reuse-hint state against the real running app.
+  await page.screenshot({ path: "test-results/mfa-evidence/reuse-hint.png", fullPage: true });
+
+  // The anti-replay itself is never weakened: a genuinely fresh code still works right
+  // after the hint was shown.
   await stepUpInput.fill(totpCode(secret));
   await stepUpInput.press("Enter");
   await expect(page.getByText("MFA verified.")).toBeVisible();

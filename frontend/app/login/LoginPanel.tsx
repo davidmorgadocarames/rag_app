@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 
 import VaultDoor from "@/components/VaultDoor";
 import WakeBanner from "@/components/WakeBanner";
-import { login, register, resendVerification } from "@/lib/api";
+import { login, resendVerification } from "@/lib/api";
 import { createRetryGuard } from "@/lib/retryGuard";
 import { useWakeState } from "@/lib/useWakeState";
 import { WakeUpError } from "@/lib/wakeUp";
@@ -14,12 +14,9 @@ import { sendWakePing } from "@/lib/wakePing";
 export default function LoginPanel() {
   const router = useRouter();
   const [opened, setOpened] = useState(false);
-  const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
-  // T12.4.4: register no longer opens a session -- its generic response is shown here
-  // instead, and the panel switches back to the login form.
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // T12.4.4: with ENV=prod (REQUIRE_EMAIL_VERIFICATION defaults on), an unverified account
@@ -56,29 +53,21 @@ export default function LoginPanel() {
     setMessage(null);
     setShowResend(false);
     try {
-      if (mode === "login") {
-        // T13.11.5 (DEBT-060): purely visual -- shows the SAME banner if this call is still
-        // pending ~3s later, even when the Container Apps activator just HOLDS the request
-        // (no error, no retry signal at all) during a scale-from-zero. clearPending() runs
-        // whatever the outcome, so a fast login never shows it at all.
-        wake.startPending();
-        try {
-          await login(email, password, { onWaking: wake.onWaking, onRecovered: wake.onRecovered });
-        } finally {
-          wake.clearPending();
-        }
-        wake.reset();
-        // The session is a cookie the BFF/backend just set (T12.1.3/T12.1.7) -- nothing to
-        // store client-side; /chat's own guard (middleware + a real API call) takes it from
-        // here.
-        router.push("/chat");
-        return;
+      // T13.11.5 (DEBT-060): purely visual -- shows the SAME banner if this call is still
+      // pending ~3s later, even when the Container Apps activator just HOLDS the request
+      // (no error, no retry signal at all) during a scale-from-zero. clearPending() runs
+      // whatever the outcome, so a fast login never shows it at all.
+      wake.startPending();
+      try {
+        await login(email, password, { onWaking: wake.onWaking, onRecovered: wake.onRecovered });
+      } finally {
+        wake.clearPending();
       }
-      const res = await register(email, password);
       wake.reset();
-      setMessage(res.detail);
-      setMode("login");
-      setPassword("");
+      // The session is a cookie the BFF/backend just set (T12.1.3/T12.1.7) -- nothing to
+      // store client-side; /chat's own guard (middleware + a real API call) takes it from
+      // here, incl. redirecting a forced-change session on to /change-password (T15.9.5).
+      router.push("/chat");
     } catch (err) {
       if (err instanceof WakeUpError) {
         wake.onFailed();
@@ -86,7 +75,7 @@ export default function LoginPanel() {
       }
       const detail = err instanceof Error ? err.message : "Something went wrong";
       setError(detail);
-      if (mode === "login" && detail === "email not verified") setShowResend(true);
+      if (detail === "email not verified") setShowResend(true);
     } finally {
       setBusy(false);
     }
@@ -133,7 +122,7 @@ export default function LoginPanel() {
       >
         <form onSubmit={onSubmit} className="flex w-[min(320px,84vw)] flex-col gap-4">
           <h1 className="mb-1 text-sm font-normal tracking-[0.28em] text-vault-amber">
-            {mode === "login" ? "IDENTIFY YOURSELF" : "CREATE ACCESS"}
+            IDENTIFY YOURSELF
           </h1>
           <input
             type="email"
@@ -149,7 +138,7 @@ export default function LoginPanel() {
             required
             minLength={12}
             placeholder="password (min 12 characters)"
-            autoComplete={mode === "login" ? "current-password" : "new-password"}
+            autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             className="border-0 border-b border-vault-steel-dark bg-transparent px-0.5 py-2 text-vault-steel-light outline-none placeholder:text-vault-steel-dark focus:border-vault-amber"
@@ -171,24 +160,25 @@ export default function LoginPanel() {
             disabled={busy}
             className="mt-2 cursor-pointer border border-vault-amber bg-transparent px-4 py-2.5 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright disabled:opacity-40"
           >
-            {busy ? "…" : mode === "login" ? "ENTER" : "REGISTER"}
+            {busy ? "…" : "ENTER"}
           </button>
-          <button
-            type="button"
-            onClick={() => setMode(mode === "login" ? "register" : "login")}
+          {/* T15.9.1/T15.9.5 (DEC-072): no open, always-visible self-service signup any more
+              (closed signup in both AUTH_MODE values) -- this links to /register, which itself
+              shows a neutral "by invitation" message with no form unless the URL carries a
+              real invite token (an admin-generated link, never typed in by hand here). */}
+          <a
+            href="/register"
             className="text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
           >
-            {mode === "login" ? "Need access? Register" : "Have access? Sign in"}
-          </button>
-          {mode === "login" && (
-            // T12.4.6: the forgot-password request form lives on its own page.
-            <a
-              href="/forgot-password"
-              className="text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
-            >
-              Forgot password?
-            </a>
-          )}
+            Need access?
+          </a>
+          {/* T12.4.6: the forgot-password request form lives on its own page. */}
+          <a
+            href="/forgot-password"
+            className="text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
+          >
+            Forgot password?
+          </a>
         </form>
       </div>
     </>

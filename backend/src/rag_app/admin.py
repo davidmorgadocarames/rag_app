@@ -31,6 +31,7 @@ import sys
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from rag_app import audit
 from rag_app.crypto import generate_user_key, wrap_key
 from rag_app.db.models import User, UserKey
 from rag_app.password_policy import validate_password
@@ -66,6 +67,11 @@ def create_verified_user(session: Session, email: str, password: str, *, role: s
     session.add(user)
     session.flush()
     session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
+    if role == ADMIN_ROLE:
+        # T15.3.2 ("role change"): the admin bootstrap CLI is the ONLY code path that ever
+        # writes role='admin' (see the module docstring) -- this is that event. Not fired for
+        # a plain role='user' demo account.
+        audit.record_event(session, audit.EVENT_ROLE_CHANGE, user_id=user.id, result="admin")
     session.commit()
     return user
 

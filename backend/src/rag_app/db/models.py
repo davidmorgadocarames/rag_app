@@ -89,6 +89,15 @@ class User(Base):
     )
     # Set by the erasure request path (0005); login and token checks ignore such users.
     deleted_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # 0012 (T15.9.2): set True by an admin-created account (rag_app.api.admin's
+    # POST /admin/users) until the account's own password-reset-token consume
+    # (rag_app.api.auth.reset_password) sets a real, user-chosen password -- which also
+    # clears this flag (that IS "changing the password"). While True, every authenticated
+    # route except /auth/change-password, /auth/logout, /account/mfa/enroll and
+    # /account/mfa/confirm is refused (rag_app.api.auth.get_current_user).
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, server_default="false", default=False
+    )
 
     key: Mapped[UserKey | None] = relationship(
         back_populates="user", cascade="all, delete-orphan", uselist=False
@@ -211,6 +220,20 @@ class UsageDaily(Base):
     tokens: Mapped[int] = mapped_column(BigInteger, server_default="0")
 
 
+class NewAccountDaily(Base):
+    """Global daily new-account counter (0012, T15.9.1): one row per UTC day with
+    ``created_count`` -- no personal data, same shape as ``UsageDaily``. Counted by
+    ``rag_app.signup_cap`` (reserve/release, the same atomic UPSERT-with-WHERE pattern as
+    ``rag_app.usage_cap.reserve_answer``) BEFORE an admin-create insert is attempted, and
+    released if that insert then fails for an unrelated reason (e.g. a duplicate email) --
+    net effect: the counter only ever reflects SUCCESSFUL creations."""
+
+    __tablename__ = "new_accounts_daily"
+
+    day: Mapped[dt.date] = mapped_column(Date, primary_key=True)
+    created_count: Mapped[int] = mapped_column(Integer, server_default="0")
+
+
 class MasterKeyFingerprint(Base):
     """The one row identifying the DATA_MASTER_KEY this database was initialised with
     (0005; see rag_app.keycheck)."""
@@ -230,7 +253,11 @@ class UserSession(Base):
     only its SHA-256 hash is the primary key here (``rag_app.security.hash_token``), so a
     stolen row of this table never yields a working session. ``idle_expires_at`` is pushed
     forward on every throttled touch; ``absolute_expires_at`` is fixed at creation (P12-D3).
-    ``mfa_verified_at`` arrives empty in 12a, set by the 12b step-up flow."""
+    ``mfa_verified_at`` arrives empty in 12a, set by the 12b step-up flow. ``device_hint``
+    (0010, T15.2.1) is a short, coarse browser/OS label derived from ``User-Agent`` at
+    creation time — never the raw header, never an IP (``rag_app.sessions.device_hint_
+    from_user_agent``) — shown on ``/account/sessions`` so an owner can recognise which
+    device is which; ``NULL`` for a session created before this column existed."""
 
     __tablename__ = "sessions"
 
@@ -245,6 +272,7 @@ class UserSession(Base):
     mfa_verified_at: Mapped[dt.datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    device_hint: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class UserMfa(Base):
@@ -264,6 +292,10 @@ class UserMfa(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     confirmed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # T15.2.12 (0011, DEBT-052): the last TOTP time-step this account's code was accepted
+    # at -- anti-replay (see rag_app.api.admin.claim_totp_step). NULL until the first code
+    # is ever accepted (fresh enrolment, or after a re-enrolment resets it).
+    last_totp_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class MfaRecoveryCode(Base):
@@ -315,6 +347,87 @@ class EmailVerificationToken(Base):
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class SignupInvite(Base):
+    """One-time, expiring admin-generated invite link (0013, T15.9.4, DEC-072 = D1) --
+    ``AUTH_MODE=demo``'s ONLY way to register without an admin creating the account directly
+    (T15.9.2). Only the SHA-256 hash of the raw token is ever stored (same discipline as
+    ``PasswordResetToken``/``EmailVerificationToken``) -- see ``rag_app.invites``.
+
+    ``created_by`` survives the creating admin's own later erasure: ``ON DELETE SET NULL``
+    here is defence in depth, and ``rag_app.erasure.PURGE_STEPS`` carries the primary, batched
+    pseudonymisation step (nulls it leaf-first, before the admin's own ``users`` row is
+    removed) -- same split as ``AdminAction.admin_user_id``. ``redeemed_at``/``revoked_at``
+    are each set by their own single atomic ``UPDATE ... WHERE ... RETURNING`` (X10, see
+    ``rag_app.invites.redeem_invite``/``revoke_invite``) -- never a SELECT-then-UPDATE."""
+
+    __tablename__ = "signup_invites"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    token_hash: Mapped[str] = mapped_column(String, unique=True, index=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    redeemed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class AuditEvent(Base):
+    """The security audit log (0010, T15.3.1, DEBT-007): one row per security-relevant
+    event (login, lockout, MFA, role change, admin action, erasure, password reset, session
+    revocation, rate-limit block, CSP report, defence-lab run -- see ``rag_app.audit`` for
+    the event-type constants and the emitter functions every call site uses).
+
+    ``user_id`` is deliberately OPAQUE and carries **no FK at all** -- not even
+    ``ON DELETE SET NULL`` (``AdminAction.admin_user_id``'s shape): the restricted app role
+    (``secrag_app``) must never be able to make an erasure fail on this table, and the row
+    must outlive the referenced account. ``rag_app.erasure.PURGE_STEPS``' own
+    ``audit_events`` step is what nulls it, leaf-first, before the ``users`` row goes.
+    ``target`` is always an opaque identifier, never raw PII (same "no PII in the audit
+    trail" rule ``AdminAction.target`` already follows). ``ip_hmac`` is
+    ``HMAC(LOCKOUT_HMAC_SECRET, ip)`` where an IP is available at all -- never the raw
+    address (same "signed/hashed, never raw" convention as ``rag_app.client_ip``).
+
+    Append-only for the real app role (T15.3.3, X4): ``secrag_app`` has ``INSERT, SELECT``
+    only -- the 0010 migration ``REVOKE``s ``UPDATE``/``DELETE`` right after the broad grant
+    every other table gets. ``secrag_purger`` has ``UPDATE (user_id)`` only (pseudonymise);
+    ``secrag_retention`` has ``SELECT, DELETE`` only (the daily retention Job, T15.3.4)."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+    )
+    event_type: Mapped[str] = mapped_column(String, index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    target: Mapped[str | None] = mapped_column(String, nullable=True)
+    result: Mapped[str] = mapped_column(String)
+    ip_hmac: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class DailyTokenBudget(Base):
+    """Per-user, per-day LLM token counter (0010, T15.3.1): created here so Phase 15 authors
+    exactly one migration; 15-D (T15.4.6) adds the code that reads/writes it for the daily
+    per-user cap. Unlike ``AuditEvent``, this HAS a real FK (``ON DELETE CASCADE``) -- it is
+    a pure usage counter, never a security record, so there is no reason to keep it once the
+    account is erased; the cascade is defence in depth, and ``rag_app.erasure.PURGE_STEPS``'
+    own leaf-first batched delete (before ``users``) is the primary, resumable mechanism."""
+
+    __tablename__ = "daily_token_budget"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    day: Mapped[dt.date] = mapped_column(Date, primary_key=True)
+    tokens_used: Mapped[int] = mapped_column(BigInteger, server_default="0")
 
 
 class AdminAction(Base):

@@ -13,6 +13,8 @@ import {
   deleteConversation as apiDeleteConversation,
   ApiError,
   getConversation,
+  isAdmin as checkIsAdmin,
+  isForcedPasswordChangeError,
   listConversations,
   renameConversation as apiRenameConversation,
   streamChat,
@@ -78,6 +80,10 @@ export default function ChatPage() {
   const [lastUsage, setLastUsage] = useState<TurnUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // T15.2.10 (DEBT-055e): role-only probe, no role string ever read from any response body
+  // (same discipline as /account/security's own `adminPing`-based `isAdmin` flag) -- false
+  // by default, flips true only on a genuine 200 from `/account/is-admin`.
+  const [isAdmin, setIsAdmin] = useState(false);
   const threadRef = useRef<HTMLDivElement>(null);
   // T13.9.1 (DEBT-056): the shared wake-up state. A cold-start-shaped failure retries
   // automatically (wake.state "waking") WITHOUT resubmitting the question a second time --
@@ -115,6 +121,11 @@ export default function ChatPage() {
         router.replace("/login");
         return;
       }
+      // T15.9.5: a forced-change session goes to /change-password instead.
+      if (isForcedPasswordChangeError(err)) {
+        router.replace("/change-password");
+        return;
+      }
       // other list errors are ignored; the thread still works
     }
   }, [router]);
@@ -130,6 +141,16 @@ export default function ChatPage() {
   // ping.
   useEffect(() => {
     sendWakePing();
+  }, []);
+
+  // T15.2.10 (DEBT-055e): shows the "Admin" button only for an actual admin -- a 403/401
+  // (ordinary user, or the probe racing a cold start) leaves it hidden, never shown
+  // optimistically and never retried as a wake signal (a missing button is not a user-
+  // visible failure the way a chat answer would be).
+  useEffect(() => {
+    checkIsAdmin()
+      .then(() => setIsAdmin(true))
+      .catch(() => setIsAdmin(false));
   }, []);
 
   useEffect(() => {
@@ -385,6 +406,14 @@ export default function ChatPage() {
           </div>
           <div className="flex items-center gap-4">
             <span className="text-xs text-vault-steel-dark">{convTotal} tokens</span>
+            {isAdmin && (
+              <Link
+                href="/account/security"
+                className="text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright"
+              >
+                Admin
+              </Link>
+            )}
             <Link
               href="/account"
               className="text-sm text-vault-steel transition-colors hover:text-vault-steel-light"

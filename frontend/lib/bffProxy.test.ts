@@ -184,6 +184,41 @@ test("a signed X-SecRAG-Client-IP is attached once CLIENT_IP_HMAC_KEYS is config
   assert.ok(header?.startsWith("203.0.113.5|1700000000|"));
 });
 
+test("T15.8.2: two simulated clients behind the BFF get two DIFFERENT signed client IPs (BFF-level proof that per-client rate-limit buckets on the backend are even possible)", async () => {
+  const sentHeadersByClient: Record<string, Headers> = {};
+  const fetchImpl = (async (_url, init) => {
+    const headers = new Headers(init?.headers as HeadersInit);
+    // Tag which simulated client this upstream call came from via its own XFF-derived IP,
+    // recovered from the signed header itself (the proxy never leaks XFF upstream directly).
+    const signed = headers.get("x-secrag-client-ip") ?? "";
+    sentHeadersByClient[signed.split("|")[0]] = headers;
+    return new Response(JSON.stringify({ detail: "ok" }));
+  }) as typeof fetch;
+
+  const config = baseConfig({ fetchImpl, clientIpKeys: ["a-shared-secret-key"], now: () => 1_700_000_000 });
+
+  await proxyToBackend(
+    baseRequest({ path: "/conversations", headers: new Headers({ "x-forwarded-for": "203.0.113.5" }) }),
+    config,
+  );
+  await proxyToBackend(
+    baseRequest({ path: "/conversations", headers: new Headers({ "x-forwarded-for": "198.51.100.9" }) }),
+    config,
+  );
+
+  const headerA = sentHeadersByClient["203.0.113.5"]?.get("x-secrag-client-ip");
+  const headerB = sentHeadersByClient["198.51.100.9"]?.get("x-secrag-client-ip");
+  assert.ok(headerA, "client A's signed header was sent upstream");
+  assert.ok(headerB, "client B's signed header was sent upstream");
+  assert.notEqual(headerA, headerB);
+  // The backend keys its rate limiter on exactly this resolved IP
+  // (rag_app.api.deps._client_ip -> rate_limit_chat/rate_limit_account/etc.), proven
+  // separately at the backend level by
+  // backend/tests/security/test_client_ip.py::test_rate_limit_chat_buckets_two_signed_clients_separately
+  // and backend/tests/security/test_register_client_ip.py::test_two_signed_client_ips_get_separate_signup_buckets
+  // -- together these two levels prove the full BFF-signs / backend-verifies chain end to end.
+});
+
 test("no X-SecRAG-Client-IP is sent when signing is disabled (no keys configured)", async () => {
   let sentHeaders: Headers | undefined;
   const fetchImpl = (async (_url, init) => {
@@ -199,6 +234,49 @@ test("no X-SecRAG-Client-IP is sent when signing is disabled (no keys configured
     }),
     baseConfig({ fetchImpl }),
   );
+  assert.equal(sentHeaders?.has("x-secrag-client-ip"), false);
+});
+
+test("User-Agent is forwarded upstream (15-B-fix4: device_hint_from_user_agent needs it)", async () => {
+  let sentHeaders: Headers | undefined;
+  const fetchImpl = (async (_url, init) => {
+    sentHeaders = new Headers(init?.headers as HeadersInit);
+    return new Response(JSON.stringify({ detail: "ok" }), { status: 200 });
+  }) as typeof fetch;
+
+  await proxyToBackend(
+    baseRequest({
+      method: "POST",
+      path: "/auth/login",
+      headers: new Headers({ "user-agent": "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0" }),
+    }),
+    baseConfig({ fetchImpl }),
+  );
+
+  assert.equal(sentHeaders?.get("user-agent"), "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0");
+});
+
+test("a client-supplied X-SecRAG-Client-IP is never forwarded (negative control: only the allow-listed headers above, plus the BFF's own signed value, ever reach the upstream call)", async () => {
+  let sentHeaders: Headers | undefined;
+  const fetchImpl = (async (_url, init) => {
+    sentHeaders = new Headers(init?.headers as HeadersInit);
+    return new Response(JSON.stringify({ detail: "ok" }), { status: 200 });
+  }) as typeof fetch;
+
+  await proxyToBackend(
+    baseRequest({
+      method: "GET",
+      path: "/conversations",
+      headers: new Headers({
+        "user-agent": "Mozilla/5.0",
+        "x-secrag-client-ip": "9.9.9.9|0|forged-by-the-client",
+      }),
+    }),
+    // No clientIpKeys configured, same as production's default-off path -- proves the BFF
+    // never simply passes a client-supplied value through under its own name.
+    baseConfig({ fetchImpl }),
+  );
+
   assert.equal(sentHeaders?.has("x-secrag-client-ip"), false);
 });
 

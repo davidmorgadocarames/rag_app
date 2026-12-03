@@ -1,25 +1,21 @@
-"""Password hashing (argon2) and JWT tokens.
+"""Password hashing (argon2) and token/hash helpers.
 
-``create_token``/``decode_token`` are no longer called anywhere in the API since T12.5.3
-removed the legacy Bearer path (``rag_app.api.auth.get_current_user`` is cookie-only now,
-and ``/auth/login`` no longer issues a token) -- kept here as plain, independently-tested
-utility functions until T15.2.5's full JWT-infrastructure cleanup (``JWT_SECRET`` stays a
-required setting until then too)."""
+T15.2.5: ``create_token``/``decode_token`` (JWT) are REMOVED -- they had not been called
+anywhere in the API since T12.5.3 removed the legacy Bearer path
+(``rag_app.api.auth.get_current_user`` is cookie-only), and ``JWT_SECRET`` is no longer a
+setting at all (``rag_app.config``). The Azure secret itself is left in place until the
+promotion that ships this change is confirmed (TF28 — removing it from the environment
+would break a rollback to the previous image, which still reads it)."""
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import secrets
 
-import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 
-from rag_app.config import get_settings
-
 _hasher = PasswordHasher()
-_ALGORITHM = "HS256"
 
 _dummy_password_hash: str | None = None
 
@@ -56,22 +52,3 @@ def verify_password(password: str, password_hash: str) -> bool:
         return _hasher.verify(password_hash, password)
     except VerifyMismatchError:
         return False
-
-
-def create_token(subject: str, *, expires_minutes: int | None = None) -> str:
-    settings = get_settings()
-    minutes = expires_minutes if expires_minutes is not None else settings.jwt_expires_minutes
-    expires = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=minutes)
-    payload = {"sub": subject, "exp": expires}
-    return jwt.encode(payload, settings.jwt_secret, algorithm=_ALGORITHM)
-
-
-def decode_token(token: str) -> str | None:
-    """Return the subject if the token is valid and unexpired, else None."""
-    settings = get_settings()
-    try:
-        payload = jwt.decode(token, settings.jwt_secret, algorithms=[_ALGORITHM])
-    except jwt.PyJWTError:
-        return None
-    subject = payload.get("sub")
-    return subject if isinstance(subject, str) else None

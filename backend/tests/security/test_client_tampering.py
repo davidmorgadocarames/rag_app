@@ -16,6 +16,7 @@ bypassed frontend sent exactly the same requests)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 
 import pyotp
@@ -114,9 +115,13 @@ def _stepped_up_admin(db_engine: Engine, client: TestClient) -> dict[str, str]:
     enroll = client.post("/account/mfa/enroll", headers=csrf)
     secret = enroll.json()["secret"]
     client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
-    step_up = client.post(
-        "/account/mfa/step-up", json={"code": pyotp.TOTP(secret).now()}, headers=csrf
-    )
+    # T15.2.12/DEBT-052: confirm and step-up now both go through the SAME TOTP anti-replay
+    # claim, so the SECOND code for the same secret must come from a DIFFERENT time-step
+    # than confirm's -- never the literal `.now()` called twice (see
+    # test_mfa.py::_next_code for the full rationale).
+    totp = pyotp.TOTP(secret)
+    next_code = totp.at(dt.datetime.now() + dt.timedelta(seconds=totp.interval))
+    step_up = client.post("/account/mfa/step-up", json={"code": next_code}, headers=csrf)
     assert step_up.status_code == 200
     return _csrf_header(step_up)
 

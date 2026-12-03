@@ -375,14 +375,16 @@ def test_0008_grants_follow_the_migration_map(db_engine: Engine) -> None:
 
 
 def test_0009_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Targets 0009 directly (not "head", now 0010, T15.2.1): isolates 0009's own round trip
+    from 0010's (see the 0010 tests below)."""
     cfg = _alembic(fresh_db)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0009_conversation_summary")
     engine = _engine(fresh_db)
     try:
         assert _version(engine) == "0009_conversation_summary"
         command.downgrade(cfg, "-1")
         assert _version(engine) == "0008_admin_dashboard"
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, "0009_conversation_summary")
         assert _version(engine) == "0009_conversation_summary"
     finally:
         engine.dispose()
@@ -390,7 +392,7 @@ def test_0009_round_trip_on_an_empty_database(fresh_db: URL) -> None:
 
 def test_0009_downgrade_refuses_while_a_conversation_holds_a_summary(fresh_db: URL) -> None:
     cfg = _alembic(fresh_db)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0009_conversation_summary")
     engine = _engine(fresh_db)
     try:
         user_id, conv_id = uuid.uuid4(), uuid.uuid4()
@@ -417,7 +419,7 @@ def test_0009_downgrade_succeeds_when_no_summary_exists(fresh_db: URL) -> None:
     """Negative control: the SAME conversation with a NULL summary (the normal case for most
     conversations) does not block the downgrade — only a real, non-null summary does."""
     cfg = _alembic(fresh_db)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0009_conversation_summary")
     engine = _engine(fresh_db)
     try:
         user_id = uuid.uuid4()
@@ -454,6 +456,413 @@ def test_0009_summary_encrypted_follows_the_conversations_table_grants(
 
     assert can_column("secrag_purger", "summary_encrypted", "SELECT")
     assert can_column("secrag_backup", "summary_encrypted", "SELECT")
+
+
+# --- 0010 (T15.2.1: sessions.device_hint, block 15-B) ------------------------------------
+
+
+def test_0010_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Targets 0010 directly (not "head"): the next migration to land stacks on top of this
+    one and gets its own test here, not a rewrite of this one (see the 0009 comment above for
+    why "head" is never used in these per-migration round-trip tests)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        assert _version(engine) == "0010_session_device_hint"
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0009_conversation_summary"
+        command.upgrade(cfg, "0010_session_device_hint")
+        assert _version(engine) == "0010_session_device_hint"
+    finally:
+        engine.dispose()
+
+
+def test_0010_downgrade_refuses_while_a_session_holds_a_device_hint(fresh_db: URL) -> None:
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO sessions (id, user_id, created_at, last_seen_at,"
+                    " idle_expires_at, absolute_expires_at, device_hint)"
+                    " VALUES (:s, :u, now(), now(), now(), now(), 'Chrome on Windows')"
+                ),
+                {"s": uuid.uuid4().hex, "u": user_id},
+            )
+        with pytest.raises(RuntimeError, match="refusing to downgrade 0010"):
+            command.downgrade(cfg, "-1")
+        assert _version(engine) == "0010_session_device_hint"  # nothing was changed
+    finally:
+        engine.dispose()
+
+
+def test_0010_downgrade_succeeds_when_no_device_hint_exists(fresh_db: URL) -> None:
+    """Negative control: the SAME session with a NULL device_hint (the normal case before
+    this migration's own upgrade sets one) does not block the downgrade — only a real,
+    non-null hint does."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO sessions (id, user_id, created_at, last_seen_at,"
+                    " idle_expires_at, absolute_expires_at)"
+                    " VALUES (:s, :u, now(), now(), now(), now())"
+                ),
+                {"s": uuid.uuid4().hex, "u": user_id},
+            )
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0009_conversation_summary"
+    finally:
+        engine.dispose()
+
+
+# --- 0010, part 2 (T15.3.1: audit_events + daily_token_budget, block 15-C) ----------------
+
+
+def test_0010_copies_admin_actions_into_audit_events(fresh_db: URL) -> None:
+    """T15.3.1: an admin_actions row that exists BEFORE 0010 runs is copied into
+    audit_events (writes switch from here on; admin_actions itself is kept)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0009_conversation_summary")
+    engine = _engine(fresh_db)
+    try:
+        # 0008 (admin_actions) is already on this DB -- insert one row before 0010 runs.
+        admin_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": admin_id, "e": f"{admin_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO admin_actions (admin_user_id, action, target, result)"
+                    " VALUES (:a, 'erase_user', 'req-1', 'accepted')"
+                ),
+                {"a": admin_id},
+            )
+        command.upgrade(cfg, "0010_session_device_hint")
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT event_type, user_id, target, result FROM audit_events"
+                    " WHERE event_type = 'admin_action'"
+                )
+            ).one()
+        assert row == ("admin_action", admin_id, "erase_user:req-1", "accepted")
+        # admin_actions itself is KEPT (expand-only; a later contract release drops it).
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM admin_actions")).scalar_one() == 1
+    finally:
+        engine.dispose()
+
+
+def test_0010_downgrade_refuses_while_an_audit_event_has_a_user_id(fresh_db: URL) -> None:
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO audit_events (event_type, user_id, result)"
+                    " VALUES ('login_success', :u, 'success')"
+                ),
+                {"u": user_id},
+            )
+        with pytest.raises(RuntimeError, match="refusing to downgrade 0010"):
+            command.downgrade(cfg, "-1")
+        assert _version(engine) == "0010_session_device_hint"  # nothing was changed
+    finally:
+        engine.dispose()
+
+
+def test_0010_downgrade_succeeds_when_every_audit_event_user_id_is_null(fresh_db: URL) -> None:
+    """Negative control: a pseudonymised (user_id NULL) audit row does not block the
+    downgrade -- only a row still carrying a real user_id does."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0010_session_device_hint")
+    engine = _engine(fresh_db)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO audit_events (event_type, user_id, result)"
+                    " VALUES ('login_success', NULL, 'success')"
+                )
+            )
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0009_conversation_summary"
+    finally:
+        engine.dispose()
+
+
+def test_0010_grants_follow_the_migration_map(db_engine: Engine) -> None:
+    def can(role: str, table: str, privilege: str) -> bool:
+        with db_engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_table_privilege(:r, :t, :p)"),
+                    {"r": role, "t": f"public.{table}", "p": privilege},
+                ).scalar_one()
+            )
+
+    def can_column(role: str, table: str, column: str, privilege: str) -> bool:
+        with db_engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_column_privilege(:r, :t, :c, :p)"),
+                    {"r": role, "t": f"public.{table}", "c": column, "p": privilege},
+                ).scalar_one()
+            )
+
+    # secrag_app (T15.3.3/T15.3.7): append-only on audit_events -- INSERT/SELECT, never
+    # UPDATE/DELETE, EXCEPT the one column T15.3.7/15-C2 added (the erasure scrub's own
+    # UPDATE (target) -- `has_table_privilege(..., 'UPDATE')` is true the moment ANY column
+    # has it, so the table-level check below moved to `can_column` for the column that
+    # actually matters: `target` is grantable, every other column (here: `result`) is not.
+    assert can("secrag_app", "audit_events", "SELECT")
+    assert can("secrag_app", "audit_events", "INSERT")
+    assert not can("secrag_app", "audit_events", "DELETE")
+    assert can_column("secrag_app", "audit_events", "target", "UPDATE")
+    assert not can_column("secrag_app", "audit_events", "result", "UPDATE")
+    # secrag_app: broad CRUD elsewhere (the blanket grant every other table gets).
+    assert can("secrag_app", "conversations", "SELECT")
+    assert can("secrag_app", "conversations", "INSERT")
+    assert can("secrag_app", "conversations", "UPDATE")
+    assert can("secrag_app", "conversations", "DELETE")
+    assert can("secrag_app", "daily_token_budget", "INSERT")
+    # secrag_app: write-once first-boot table -- never UPDATE/DELETE the fingerprint.
+    assert can("secrag_app", "master_key_fingerprint", "SELECT")
+    assert can("secrag_app", "master_key_fingerprint", "INSERT")
+    assert not can("secrag_app", "master_key_fingerprint", "UPDATE")
+    assert not can("secrag_app", "master_key_fingerprint", "DELETE")
+    # secrag_app: purger/Job bookkeeping -- read-only (T15.3.7/15-C2: the admin dashboard's
+    # own erasure panel reads the latest run through the API's own session).
+    assert can("secrag_app", "purger_runs", "SELECT")
+    assert not can("secrag_app", "purger_runs", "INSERT")
+    assert not can("secrag_app", "purger_runs", "UPDATE")
+    assert not can("secrag_app", "purger_runs", "DELETE")
+
+    # secrag_purger (X4, T15.3.5): pseudonymise audit_events (column UPDATE only, never
+    # DELETE -- the row is kept); delete daily_token_budget outright.
+    assert can_column("secrag_purger", "audit_events", "user_id", "UPDATE")
+    assert not can_column("secrag_purger", "audit_events", "event_type", "UPDATE")
+    assert not can("secrag_purger", "audit_events", "DELETE")
+    assert can("secrag_purger", "daily_token_budget", "DELETE")
+
+    # secrag_retention (T15.3.4): DELETE on audit_events only, nothing else.
+    assert can("secrag_retention", "audit_events", "SELECT")
+    assert can("secrag_retention", "audit_events", "DELETE")
+    assert not can("secrag_retention", "audit_events", "UPDATE")
+    assert not can("secrag_retention", "sessions", "SELECT")
+
+
+# --- 0011 (T15.2.12: user_mfa.last_totp_step, block 15-B2) --------------------------------
+
+
+def test_0011_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Targets 0011 directly (not "head"): the next migration to land stacks on top of this
+    one and gets its own test here, not a rewrite of this one (see the 0009 comment above
+    for why "head" is never used in these per-migration round-trip tests)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0011_totp_replay")
+    engine = _engine(fresh_db)
+    try:
+        assert _version(engine) == "0011_totp_replay"
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0010_session_device_hint"
+        command.upgrade(cfg, "0011_totp_replay")
+        assert _version(engine) == "0011_totp_replay"
+    finally:
+        engine.dispose()
+
+
+def test_0011_downgrade_refuses_while_a_user_has_an_accepted_totp_step(fresh_db: URL) -> None:
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0011_totp_replay")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO user_mfa (user_id, secret_encrypted, enabled, last_totp_step)"
+                    " VALUES (:u, :s, true, 123456789)"
+                ),
+                {"u": user_id, "s": b"not-really-encrypted-in-this-test"},
+            )
+        with pytest.raises(RuntimeError, match="refusing to downgrade 0011"):
+            command.downgrade(cfg, "-1")
+        assert _version(engine) == "0011_totp_replay"  # nothing was changed
+    finally:
+        engine.dispose()
+
+
+def test_0011_downgrade_succeeds_when_no_totp_step_is_recorded(fresh_db: URL) -> None:
+    """Negative control: the SAME account with a NULL last_totp_step (the normal case
+    before any code is ever accepted) does not block the downgrade -- only a real,
+    non-null step does."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0011_totp_replay")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO user_mfa (user_id, secret_encrypted, enabled)"
+                    " VALUES (:u, :s, false)"
+                ),
+                {"u": user_id, "s": b"not-really-encrypted-in-this-test"},
+            )
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0010_session_device_hint"
+    finally:
+        engine.dispose()
+
+
+# --- 0012 (T15.9.1/T15.9.2: users.must_change_password + new_accounts_daily, block 15-G1) --
+
+
+def test_0012_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Targets 0012 directly (not "head"): the next migration to land stacks on top of this
+    one and gets its own test here, not a rewrite of this one (see the 0009 comment above
+    for why "head" is never used in these per-migration round-trip tests)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0012_must_change_password")
+    engine = _engine(fresh_db)
+    try:
+        assert _version(engine) == "0012_must_change_password"
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0011_totp_replay"
+        command.upgrade(cfg, "0012_must_change_password")
+        assert _version(engine) == "0012_must_change_password"
+    finally:
+        engine.dispose()
+
+
+def test_0012_downgrade_refuses_while_a_user_must_change_password(fresh_db: URL) -> None:
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0012_must_change_password")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, must_change_password)"
+                    " VALUES (:u, :e, NULL, true)"
+                ),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+        with pytest.raises(RuntimeError, match="refusing to downgrade 0012"):
+            command.downgrade(cfg, "-1")
+        assert _version(engine) == "0012_must_change_password"  # nothing was changed
+    finally:
+        engine.dispose()
+
+
+def test_0012_downgrade_succeeds_when_no_user_must_change_password(fresh_db: URL) -> None:
+    """Negative control: the SAME account with the normal, default ``false`` value does not
+    block the downgrade -- only a real ``true`` does."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0012_must_change_password")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0011_totp_replay"
+    finally:
+        engine.dispose()
+
+
+# --- 0013 (T15.9.4: signup_invites, block 15-G2) -------------------------------------------
+
+
+def test_0013_round_trip_on_an_empty_database(fresh_db: URL) -> None:
+    """Always safe to drop (no "silently resurrects a security gap" risk, unlike 0012's
+    ``must_change_password``) -- a plain round trip is the whole trio here."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0013_signup_invites")
+    engine = _engine(fresh_db)
+    try:
+        assert _version(engine) == "0013_signup_invites"
+        command.downgrade(cfg, "-1")
+        assert _version(engine) == "0012_must_change_password"
+        command.upgrade(cfg, "0013_signup_invites")
+        assert _version(engine) == "0013_signup_invites"
+    finally:
+        engine.dispose()
+
+
+def test_0013_grants_follow_the_migration_map(db_engine: Engine) -> None:
+    def can(role: str, privilege: str) -> bool:
+        with db_engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_table_privilege(:r, 'public.signup_invites', :p)"),
+                    {"r": role, "p": privilege},
+                ).scalar_one()
+            )
+
+    def can_column(role: str, column: str, privilege: str) -> bool:
+        with db_engine.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_column_privilege(:r, 'public.signup_invites', :c, :p)"),
+                    {"r": role, "c": column, "p": privilege},
+                ).scalar_one()
+            )
+
+    # secrag_app: narrowed -- SELECT/INSERT/UPDATE but never DELETE (changes-since-plan
+    # item (a): only the purger's retention sweep deletes a closed invite).
+    assert can("secrag_app", "SELECT")
+    assert can("secrag_app", "INSERT")
+    assert can("secrag_app", "UPDATE")
+    assert not can("secrag_app", "DELETE")
+    # secrag_purger: both jobs it runs on this table -- the X3 created_by pseudonymisation
+    # step and the age-based retention sweep (rag_app.invites.purge_expired_invites).
+    assert can("secrag_purger", "SELECT")
+    assert can("secrag_purger", "DELETE")
+    assert can_column("secrag_purger", "created_by", "UPDATE")
+    assert not can("secrag_purger", "INSERT")
+    # secrag_backup: covered by its own ALTER DEFAULT PRIVILEGES (no explicit grant needed).
+    assert can("secrag_backup", "SELECT")
+    assert not can("secrag_backup", "UPDATE")
 
 
 def test_0006_grants_follow_the_migration_map(db_engine: Engine) -> None:
@@ -635,6 +1044,7 @@ def test_api_lifespan_end_to_end(migrated: Engine, monkeypatch: pytest.MonkeyPat
             lockout_hmac_secret="l" * 40,
             client_ip_hmac_keys="k" * 32,
             data_master_key=master,
+            auth_mode="enterprise",  # T15.9.1: no default with ENV=prod
         )
 
     # T11.4.1: the lifespan now also warms up the real (heavy, downloaded) cross-encoder —

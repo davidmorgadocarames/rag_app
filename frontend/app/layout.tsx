@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import "./globals.css";
 
+import IdleGuard from "@/components/IdleGuard";
+
 // D12.2 (T12.2.2/T12.2.3): every page under this layout renders dynamically (SSR), never
 // statically pre-rendered -- middleware.ts generates a FRESH nonce per request and the CSP
 // header carries it; a statically-generated page would bake in one build-time nonce and
@@ -29,7 +31,7 @@ export default function RootLayout({
         suppressHydrationWarning
         className="min-h-screen bg-vault-bg text-vault-steel-light antialiased"
       >
-        {children}
+        <IdleGuard>{children}</IdleGuard>
       </body>
     </html>
   );

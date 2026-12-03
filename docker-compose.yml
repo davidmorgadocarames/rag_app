@@ -19,7 +19,11 @@
 # Every published port is bound to 127.0.0.1 only. Compose reads its variables from the shell
 # or from an OPTIONAL repository-root .env (git-ignored; not created by the setup steps, and
 # not the same file as backend/.env, which compose does not read; keys: .env.example).
-# JWT_SECRET and DATA_MASTER_KEY must be set. ENV defaults to prod (fail-closed): with no
+# DATA_MASTER_KEY, CSRF_SECRET, LOCKOUT_HMAC_SECRET, CLIENT_IP_HMAC_KEYS and
+# SECRAG_APP_PASSWORD must all be set (15-F-fix2: CLIENT_IP_HMAC_KEYS joined the first
+# three; 15-C2/T15.3.7 added SECRAG_APP_PASSWORD -- the backend now connects as secrag_app,
+# least privilege, not the DB owner -- generate one the same way, see .env.example). ENV
+# defaults to prod (fail-closed): with no
 # ENV in the shell or a root .env, dev-only features stay off — export ENV=dev (or add it
 # to a root .env) for local development.
 services:
@@ -51,6 +55,12 @@ services:
       DATABASE_URL: postgresql://rag:rag@db:5432/rag
       SECRAG_PURGER_PASSWORD: ${SECRAG_PURGER_PASSWORD:-}
       SECRAG_BACKUP_PASSWORD: ${SECRAG_BACKUP_PASSWORD:-}
+      # T15.3.4: the daily audit-retention Job's role.
+      SECRAG_RETENTION_PASSWORD: ${SECRAG_RETENTION_PASSWORD:-}
+      # T15.3.7/15-C2: the backend service below now connects as secrag_app (least
+      # privilege), not the DB owner -- required (unlike the three above), set with the
+      # SAME `:?` pattern the backend service itself uses for its other secrets.
+      SECRAG_APP_PASSWORD: ${SECRAG_APP_PASSWORD:?set SECRAG_APP_PASSWORD}
     volumes:
       - ./db:/secrag/db:ro
       - ./scripts/db:/secrag/scripts/db:ro
@@ -116,6 +126,37 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  # The audit-retention sweep (T15.3.4): the local runner of the Azure daily retention Job —
+  # same slim jobs image, least-privilege role `secrag_retention` (DELETE on audit_events
+  # only, LOGIN only when SECRAG_RETENTION_PASSWORD is set). One run every
+  # AUDIT_RETENTION_INTERVAL_SECONDS (default 86400): old audit_events rows age out without
+  # manual action.
+  audit-retention:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.jobs
+      additional_contexts:
+        dbscripts: ./scripts/db
+    command:
+      - python
+      - -m
+      - rag_app.audit
+      - loop
+      - --interval
+      - "${AUDIT_RETENTION_INTERVAL_SECONDS:-86400}"
+    environment:
+      DATABASE_URL: >-
+        postgresql+psycopg://secrag_retention:${SECRAG_RETENTION_PASSWORD:-}@db:5432/rag
+      ENV: ${ENV:-prod}
+    depends_on:
+      db:
+        condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
   ollama:
     image: ollama/ollama:latest
     profiles: ["ci"]
@@ -149,22 +190,49 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      DATABASE_URL: postgresql+psycopg://rag:rag@db:5432/rag
+      # T15.3.7/15-C2: secrag_app, not the DB owner (migrations still run as the owner --
+      # see the `migrate` service above, unchanged). Proven least-privilege by
+      # security/test_db_roles.py's real-connection tests; see the ADR's 15-C2 section.
+      DATABASE_URL: postgresql+psycopg://secrag_app:${SECRAG_APP_PASSWORD}@db:5432/rag
       # Native Ollama through host.docker.internal (see the header); override with CONTAINER_OLLAMA_HOST.
       OLLAMA_HOST: ${CONTAINER_OLLAMA_HOST:-http://host.docker.internal:11434}
-      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
       CSRF_SECRET: ${CSRF_SECRET:?set CSRF_SECRET}
-      # Login lockout (T12.4.2): required like JWT_SECRET/CSRF_SECRET (always, not only with
+      # Login lockout (T12.4.2): required like CSRF_SECRET (always, not only with
       # ENV=prod) -- a throwaway dev value is fine, never a real secret.
       LOCKOUT_HMAC_SECRET: ${LOCKOUT_HMAC_SECRET:?set LOCKOUT_HMAC_SECRET}
-      # Signed client IP (T12.1.6): empty is fine locally (the feature degrades to the
-      # connection address, no event) -- set the SAME value as the frontend's below to adopt
-      # it end to end.
-      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:-}
+      # Signed client IP (T12.1.6, 15-F-fix2): ALWAYS required here now, like CSRF_SECRET/
+      # LOCKOUT_HMAC_SECRET above -- not only with ENV=prod (the backend's own
+      # validate_api_settings check). Reason: the frontend's own image bakes
+      # NODE_ENV=production and refuses to boot on an empty key (frontend/instrumentation.ts
+      # + frontend/lib/bffConfig.ts, DA-15-F-1/15-F-fix3: the frontend process calls
+      # `process.exit(1)` itself before serving anything), so a `docker compose up` with this
+      # unset would otherwise leave the frontend container exited (no `restart:` policy here
+      # -- a one-time crash locally, not a loop; Azure's Container Apps replica IS what
+      # actually loops/restarts) while the backend starts fine with an unsigned fallback --
+      # requiring it here too keeps both sides consistent and fails fast with one clear
+      # compose error instead of a container that builds, starts, then exits. Set the SAME
+      # value as the frontend's below to sign/verify end to end.
+      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS — see .env.example}
       DATA_MASTER_KEY: ${DATA_MASTER_KEY:?set DATA_MASTER_KEY}
+      # DEBT-048 (T15.3.8): admin purge-now/retry (rag_app.purger.run_one_in_background) runs
+      # the purger's own batch-delete SQL through THIS secrag_purger-scoped connection, never
+      # through the backend's own DATABASE_URL above. Optional on purpose: unset = the
+      # feature fails closed (logs a warning, runs nothing inline) rather than falling back
+      # to the wider credential; the hourly `purger` service above still finishes the
+      # tombstone within the 24 h promise either way.
+      PURGER_DATABASE_URL: >-
+        postgresql+psycopg://secrag_purger:${SECRAG_PURGER_PASSWORD:-}@db:5432/rag
       ENV: ${ENV:-prod}
       # Global daily answer cap (R6-1): high locally; must stay positive with ENV=prod.
       DAILY_ANSWER_CAP: ${DAILY_ANSWER_CAP:-1000}
+      # T15.9.1 (DEC-072 = E1 + D1): AUTH_MODE has no production default -- set explicitly
+      # here (like ENV/DAILY_ANSWER_CAP above) so this stack always starts regardless of
+      # ENV. AUTH_ALLOW_OPEN_SIGNUP keeps the local dev flow registering real accounts
+      # through the public endpoint while 15-G2/15-G3 build the real invite link / admin
+      # "Accounts" UI; never set it true with ENV=prod (refused outright, dev-only flag).
+      AUTH_MODE: ${AUTH_MODE:-enterprise}
+      AUTH_ALLOW_OPEN_SIGNUP: ${AUTH_ALLOW_OPEN_SIGNUP:-true}
+      NEW_ACCOUNT_DAILY_CAP: ${NEW_ACCOUNT_DAILY_CAP:-20}
       FRONTEND_ORIGIN: http://localhost:3000
       # Per-stage latency histograms + the in-flight gauge (T11.3.2, TF4): a SEPARATE
       # internal port, never published to the host and never the API port. Only the
@@ -215,9 +283,24 @@ services:
       # client bundle. Since T12.1.7 the UI calls only relative /api/... paths (no build-time
       # backend URL at all -- NEXT_PUBLIC_API_URL is gone).
       BACKEND_URL: http://backend:8000
-      # Signed client IP (T12.1.6): same value as the backend's above to adopt it end to
-      # end; empty disables signing (the backend then just uses the connection address).
-      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:-}
+      # Signed client IP (T12.1.6, 15-F-fix2): ALWAYS required here, same value as the
+      # backend's above, to sign/verify end to end. `frontend/instrumentation.ts` (Next's
+      # own boot hook) already calls `bffConfig()` and exits the process non-zero BEFORE it
+      # ever serves anything on an empty key with NODE_ENV=production (baked into this built
+      # image, DA-15-F-1/15-F-fix3) -- requiring it at the compose level too turns that into
+      # one clear `docker compose config`/`up` error instead of a container that exits right
+      # after it starts (locally a one-time exit, no `restart:` policy on this service; on
+      # Azure Container Apps the equivalent is a genuine, repeating crash-loop).
+      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS — see .env.example}
+      # Number of X-Forwarded-For entries (from the right) added by something OTHER than
+      # the ingress whose client-IP entry we want. 0 (the default) is correct for this
+      # local topology: no reverse proxy sits in front of this container either (the host
+      # browser connects straight to 127.0.0.1:3000, same as `next dev`), so a real
+      # X-Forwarded-For header is normally absent locally and signing has nothing to sign --
+      # the key being mandatory above only guarantees BOTH sides are ready to sign/verify
+      # the moment something upstream (a future local reverse proxy, or a curl/e2e caller
+      # that sets X-Forwarded-For itself) starts appending one hop (docs/TRD.md's CLIENT_IP
+      # section).
       CLIENT_IP_TRUSTED_HOPS: ${CLIENT_IP_TRUSTED_HOPS:-0}
     depends_on:
       - backend

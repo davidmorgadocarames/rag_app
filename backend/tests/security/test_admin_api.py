@@ -306,6 +306,386 @@ def test_admin_erasure_exposes_completed_at_for_done_rows(api_env: Engine) -> No
     assert row["completed_at"] is not None
 
 
+# --- T15.3.6: GET /admin/audit/events + the audit_anomaly banner alert --------------------
+
+
+def test_admin_audit_events_lists_recent_events_newest_first(api_env: Engine) -> None:
+    from rag_app import audit
+
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    user_id = _make_live_user(api_env, f"audit-{uuid.uuid4().hex[:8]}@example.test")
+    with Session(api_env) as session:
+        audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user_id, result="success")
+        session.commit()
+
+    response = client.get("/admin/audit/events", headers=headers)
+    assert response.status_code == 200, response.text
+    events = response.json()["events"]
+    mine = [e for e in events if e["user_id"] == str(user_id)]
+    assert mine, events
+    assert mine[0]["event_type"] == "login_success"
+    assert mine[0]["result"] == "success"
+    assert "@" not in (mine[0]["target"] or "")  # opaque only, never an email
+    # 15-C-fix (the audit panel's own "actor role" column): a plain, never-erased user.
+    assert mine[0]["actor_role"] == "user"
+
+
+def test_admin_audit_events_actor_role_reflects_the_real_live_role(api_env: Engine) -> None:
+    """15-C-fix: ``actor_role`` is a LEFT JOIN against the live `users` table, not a value
+    copied onto the row at write time -- an admin account's own events show "admin", and an
+    event with no actor at all (``lockout``, by design, ``rag_app/api/auth.py``) shows
+    ``None``, never a crash or a silently wrong default."""
+    from rag_app import audit
+
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    creds = _creds()
+    with Session(api_env) as session:
+        admin_user_id = create_admin(session, creds["email"], creds["password"]).id
+        session.commit()
+    with Session(api_env) as session:
+        audit.record_event(session, audit.EVENT_ROLE_CHANGE, user_id=admin_user_id, result="admin")
+        audit.record_event(session, audit.EVENT_LOCKOUT, result="blocked")
+        session.commit()
+
+    response = client.get("/admin/audit/events", headers=headers)
+    assert response.status_code == 200, response.text
+    events = response.json()["events"]
+    admin_events = [e for e in events if e["user_id"] == str(admin_user_id)]
+    assert admin_events, events
+    assert admin_events[0]["actor_role"] == "admin"
+    lockout_events = [e for e in events if e["event_type"] == "lockout"]
+    assert lockout_events, events
+    assert lockout_events[0]["user_id"] is None
+    assert lockout_events[0]["actor_role"] is None
+
+
+def test_admin_audit_events_requires_admin_mfa(api_env: Engine) -> None:
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=False)
+    response = client.get("/admin/audit/events", headers=headers)
+    assert response.status_code == 403
+
+
+def test_admin_alerts_fires_audit_anomaly_above_the_threshold(api_env: Engine) -> None:
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    with Session(api_env) as session:
+        for _ in range(AUDIT_ANOMALY_THRESHOLD):
+            audit.record_event(session, audit.EVENT_LOGIN_FAILURE, result="invalid_credentials")
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" in codes
+
+
+def test_admin_alerts_stays_clean_below_the_audit_anomaly_threshold(api_env: Engine) -> None:
+    """Below-threshold half of the Done-when: one source, one fewer event than
+    ``AUDIT_ANOMALY_THRESHOLD`` -> no ``audit_anomaly`` alert at all."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    with Session(api_env) as session:
+        for _ in range(AUDIT_ANOMALY_THRESHOLD - 1):
+            audit.record_event(session, audit.EVENT_LOGIN_FAILURE, result="invalid_credentials")
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_admin_alerts_audit_anomaly_many_distinct_actors_never_sums_to_a_false_positive(
+    api_env: Engine,
+) -> None:
+    """15-C-fix (DA-15-C/gate-20261130T035948Z, root cause of the e2e failure): the FIRST
+    version of this rule summed every qualifying event SYSTEM-WIDE, so N UNRELATED people/
+    tests each contributing one or two low-level failures (e.g. `scripts/gate.sh --full`'s
+    `e2e` step: 10 parallel Playwright workers, each with its own seeded account, each
+    producing its own one-off negative control) could sum past the threshold even though no
+    single account/IP ever did anything resembling an attack. Reproduces exactly that shape
+    -- many distinct ``user_id``s, each safely BELOW the threshold on its own, whose total
+    is a multiple of it -- and proves it no longer fires."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    per_actor = AUDIT_ANOMALY_THRESHOLD - 1
+    actor_count = 5
+    assert per_actor * actor_count > AUDIT_ANOMALY_THRESHOLD  # the old, buggy total
+    with Session(api_env) as session:
+        for _ in range(actor_count):
+            actor = uuid.uuid4()  # a distinct "account" each time -- no FK, never created
+            for _ in range(per_actor):
+                audit.record_event(
+                    session, audit.EVENT_LOGIN_FAILURE, user_id=actor, result="invalid_credentials"
+                )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_admin_alerts_audit_anomaly_many_unknown_emails_never_sums_to_a_false_positive(
+    api_env: Engine,
+) -> None:
+    """15-C-fix2 (DA-15-C-fix-1): the SAME false-positive shape as the ``user_id`` test
+    above, but for the branch that test did not cover -- ``EVENT_LOGIN_FAILURE`` with NO
+    ``user_id`` (an unknown/non-existent email), which used to collapse into the single,
+    literal ``'unscoped'`` bucket together with every OTHER unrelated unknown-email failure
+    from any other source. Many DIFFERENT guessed addresses, each hit below the threshold on
+    its own, must never sum into one false positive now that each carries its own
+    ``target = lockout.lockout_key(email)``."""
+    from rag_app import audit, lockout
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    per_address = AUDIT_ANOMALY_THRESHOLD - 1
+    address_count = 5
+    assert per_address * address_count > AUDIT_ANOMALY_THRESHOLD  # the old, buggy total
+    with Session(api_env) as session:
+        for i in range(address_count):
+            email = f"guessed-{i}-{uuid.uuid4().hex[:8]}@example.test"  # never created
+            target = lockout.lockout_key(secret, email)
+            for _ in range(per_address):
+                audit.record_event(
+                    session,
+                    audit.EVENT_LOGIN_FAILURE,
+                    target=target,
+                    result="invalid_credentials",
+                )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_admin_alerts_audit_anomaly_fires_for_one_concentrated_unknown_email(
+    api_env: Engine,
+) -> None:
+    """Negative control for the test above: many attempts against the SAME guessed address
+    (one target, repeated -- the real credential-stuffing-against-one-account shape) still
+    fires, even surrounded by the same kind of harmless many-distinct-addresses noise."""
+    from rag_app import audit, lockout
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    with Session(api_env) as session:
+        for i in range(4):  # unrelated noise, each address well below the threshold
+            email = f"noise-{i}-{uuid.uuid4().hex[:8]}@example.test"
+            audit.record_event(
+                session,
+                audit.EVENT_LOGIN_FAILURE,
+                target=lockout.lockout_key(secret, email),
+                result="invalid_credentials",
+            )
+        victim_target = lockout.lockout_key(secret, "victim@example.test")
+        for _ in range(AUDIT_ANOMALY_THRESHOLD):  # one address, hit repeatedly
+            audit.record_event(
+                session,
+                audit.EVENT_LOGIN_FAILURE,
+                target=victim_target,
+                result="invalid_credentials",
+            )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" in codes
+
+
+def test_admin_alerts_audit_anomaly_many_distinct_lockouts_never_sum_to_a_false_positive(
+    api_env: Engine,
+) -> None:
+    """15-C-fix2: ``EVENT_LOCKOUT`` gained the same ``target`` identity key as
+    ``EVENT_LOGIN_FAILURE`` above -- many DIFFERENT locked-out addresses must not sum into
+    one false positive either, now that each carries its own
+    ``target = lockout.lockout_key(email)`` instead of the shared ``'unscoped'`` bucket."""
+    from rag_app import audit, lockout
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    per_address = AUDIT_ANOMALY_THRESHOLD - 1
+    address_count = 5
+    assert per_address * address_count > AUDIT_ANOMALY_THRESHOLD  # the old, buggy total
+    with Session(api_env) as session:
+        for i in range(address_count):
+            email = f"locked-{i}-{uuid.uuid4().hex[:8]}@example.test"
+            target = lockout.lockout_key(secret, email)
+            for _ in range(per_address):
+                audit.record_event(session, audit.EVENT_LOCKOUT, target=target, result="blocked")
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_login_failure_for_an_unknown_email_carries_a_real_per_address_target(
+    api_env: Engine,
+) -> None:
+    """15-C-fix2 (DA-15-C-fix-1), end-to-end through the real ``POST /auth/login`` route --
+    not just the unit-level ``record_event`` calls above: a wrong-password attempt against an
+    email with no account writes a ``login_failure`` row with NO ``user_id`` but a real,
+    non-null ``target``, and two DIFFERENT unknown emails get two DIFFERENT targets (never the
+    literal ``'unscoped'`` string)."""
+    from rag_app import lockout
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    email_a = f"unknown-a-{uuid.uuid4().hex[:8]}@example.test"
+    email_b = f"unknown-b-{uuid.uuid4().hex[:8]}@example.test"
+    for email in (email_a, email_b):
+        response = client.post("/auth/login", json={"email": email, "password": "whatever"})
+        assert response.status_code == 401
+
+    with api_env.begin() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT user_id, target FROM audit_events WHERE event_type = 'login_failure'"
+                " ORDER BY created_at"
+            )
+        ).all()
+    assert len(rows) == 2
+    for row in rows:
+        assert row.user_id is None
+        assert row.target is not None
+        assert row.target != "unscoped"
+    assert rows[0].target == lockout.lockout_key(secret, email_a)
+    assert rows[1].target == lockout.lockout_key(secret, email_b)
+    assert rows[0].target != rows[1].target
+
+
+def test_admin_alerts_audit_anomaly_fires_for_one_concentrated_source_amid_noise(
+    api_env: Engine,
+) -> None:
+    """Negative control for the fix above: a REAL anomaly -- one single account hit at/above
+    the threshold -- still fires the banner even surrounded by the SAME kind of harmless,
+    many-distinct-actors noise the previous test proves is never enough on its own."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    with Session(api_env) as session:
+        for _ in range(4):  # unrelated noise, each actor well below the threshold
+            actor = uuid.uuid4()
+            audit.record_event(
+                session, audit.EVENT_LOGIN_FAILURE, user_id=actor, result="invalid_credentials"
+            )
+        victim = uuid.uuid4()
+        for _ in range(AUDIT_ANOMALY_THRESHOLD):  # one account, hit repeatedly -- the real signal
+            audit.record_event(
+                session, audit.EVENT_LOGIN_FAILURE, user_id=victim, result="invalid_credentials"
+            )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" in codes
+
+
+def test_admin_alerts_audit_anomaly_many_wake_rate_limit_blocks_never_sums_to_a_false_positive(
+    api_env: Engine,
+) -> None:
+    """15-C-fix3 (gate-20261130T062309Z): the real `gate.sh --full` failure was never
+    login_failure/lockout -- the e2e backend log showed `GET /wake` returning 57x 429 (1x
+    204) in one run, all sharing the SAME `ip_hmac` (every Playwright worker reaches the
+    backend through one BFF hop, DEC-050's rate_limit_wake_narrow bucket is global-by-IP,
+    unauthenticated by design). Many wake rate-limit blocks from the SAME apparent source --
+    harmless test-harness noise, the 429 itself is already the full mitigation -- must never
+    sum into a false `audit_anomaly`. Fails on the pre-fix code (which summed every
+    `rate_limit_block` row into one ip_hmac-keyed group regardless of `target`)."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+    from rag_app.config import get_settings
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    shared_ip_hmac = audit.ip_hmac(secret, "203.0.113.9")  # one apparent source, like e2e's BFF
+    with Session(api_env) as session:
+        for _ in range(AUDIT_ANOMALY_THRESHOLD * 3):  # far above threshold, same as the real run
+            audit.record_event(
+                session,
+                audit.EVENT_RATE_LIMIT_BLOCK,
+                target="wake",
+                result="blocked",
+                ip_hmac_value=shared_ip_hmac,
+            )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" not in codes
+
+
+def test_admin_alerts_audit_anomaly_fires_for_a_concentrated_non_wake_rate_limit_source(
+    api_env: Engine,
+) -> None:
+    """Negative control for the fix above: the `wake` exclusion is scoped to that ONE action
+    -- a real single-source burst of a DIFFERENT `rate_limit_block` action (e.g. repeated
+    `login` rate-limit hits from one IP, a genuine credential-stuffing-adjacent shape) still
+    fires, even though it shares the SAME `ip_hmac`-only grouping key `wake` does."""
+    from rag_app import audit
+    from rag_app.api.admin import AUDIT_ANOMALY_THRESHOLD
+    from rag_app.config import get_settings
+
+    secret = get_settings().lockout_hmac_secret
+    _clear_audit_events(api_env)
+    client = _client()
+    headers = _admin_headers(api_env, stepped_up=True)
+    shared_ip_hmac = audit.ip_hmac(secret, "203.0.113.10")
+    with Session(api_env) as session:
+        for _ in range(AUDIT_ANOMALY_THRESHOLD):
+            audit.record_event(
+                session,
+                audit.EVENT_RATE_LIMIT_BLOCK,
+                target="login",
+                result="blocked",
+                ip_hmac_value=shared_ip_hmac,
+            )
+        session.commit()
+
+    response = client.get("/admin/alerts", headers=headers)
+    assert response.status_code == 200, response.text
+    codes = {a["code"] for a in response.json()["alerts"]}
+    assert "audit_anomaly" in codes
+
+
 def test_admin_features_carries_the_alerts_from_a_single_probe_sweep(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -376,6 +756,16 @@ def _close_every_open_erasure_request(engine: Engine) -> None:
         conn.execute(text("UPDATE deletion_requests SET status = 'done' WHERE status != 'done'"))
 
 
+def _clear_audit_events(engine: Engine) -> None:
+    """Same reasoning as ``_close_every_open_erasure_request`` above, for T15.3.6's
+    ``audit_anomaly`` banner alert (``rag_app.api.admin.AUDIT_ANOMALY_THRESHOLD``): the
+    shared ``db_engine`` accumulates `login_failure`/`lockout`/MFA-failure/rate-limit/CSP
+    audit events from every OTHER test in this session, which would otherwise leak into a
+    "clean dashboard" test's windowed count. Defensive baseline, not a behaviour under test."""
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM audit_events"))
+
+
 def test_admin_alerts_is_empty_with_a_clean_stack(api_env: Engine) -> None:
     """Done-when (T13.5.2): nothing wrong -> no banner at all. ``start_metrics_server`` is
     idempotent (``rag_app.metrics`` docstring) -- the real app's own lifespan calls it too;
@@ -385,6 +775,7 @@ def test_admin_alerts_is_empty_with_a_clean_stack(api_env: Engine) -> None:
 
     real_metrics.start_metrics_server(0, addr="127.0.0.1")
     _close_every_open_erasure_request(api_env)
+    _clear_audit_events(api_env)
     client = _client()
     headers = _admin_headers(api_env, stepped_up=True)
     response = client.get("/admin/alerts", headers=headers)
@@ -451,6 +842,7 @@ def test_admin_alerts_stays_empty_below_the_daily_answer_cap(
 
     real_metrics.start_metrics_server(0, addr="127.0.0.1")
     _close_every_open_erasure_request(api_env)
+    _clear_audit_events(api_env)
     monkeypatch.setenv("DAILY_ANSWER_CAP", "5")
     with Session(api_env) as session:
         assert reserve_answer(session, 5) is True

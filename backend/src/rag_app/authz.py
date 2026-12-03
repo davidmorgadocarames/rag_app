@@ -61,9 +61,21 @@ PROTECTED_ROUTES: list[ProtectedRoute] = []
 # membership here, never ``PROTECTED_ROUTES`` (kept narrower, see above).
 DECLARED_PERMISSION_ROUTES: dict[tuple[str, str], str] = {}
 
+# T15.1.2: whether a declared route needs MFA step-up, kept EVERY time (matrix=True or
+# False) -- unlike ``PROTECTED_ROUTES`` (populated only for matrix=True) this also covers a
+# ``matrix=False`` route (path-parametrised and/or CSRF-needing, e.g. the admin erasure/lab
+# actions), which the T12.3.6 bare-probe matrix cannot reach but a generated test can still
+# probe once its own path/CSRF needs are built (see
+# backend/tests/security/test_ownership_function_level.py). Kept as its OWN dict rather than
+# widening ``DECLARED_PERMISSION_ROUTES``'s value type, since ``test_route_walker.py``'s own
+# self-test writes a bare permission string into that dict directly -- adding this tracking
+# must never risk that file.
+DECLARED_ROUTE_REQUIRES_MFA: dict[tuple[str, str], bool] = {}
+
 
 def _register(method: str, path: str, permission: str, *, requires_mfa: bool, matrix: bool) -> None:
     DECLARED_PERMISSION_ROUTES[(method, path)] = permission
+    DECLARED_ROUTE_REQUIRES_MFA[(method, path)] = requires_mfa
     if matrix:
         PROTECTED_ROUTES.append(ProtectedRoute(method, path, permission, requires_mfa))
 
@@ -87,6 +99,7 @@ def declare_permission(method: str, path: str, permission: str) -> None:
             "declare_permission(%r): not in ROLE_PERMISSIONS -- every role is denied", permission
         )
     DECLARED_PERMISSION_ROUTES[(method, path)] = permission
+    DECLARED_ROUTE_REQUIRES_MFA[(method, path)] = False
 
 
 # Role -> the permissions it is granted. "user:base" / "admin:read" double as each role's
@@ -155,12 +168,15 @@ def require_role(
 def require_permission_and_mfa(
     permission: str, *, route: tuple[str, str] | None = None, matrix: bool = True
 ) -> Callable[..., User]:
-    """Admin-grade routes (T12.3.5): ``permission`` AND MFA set, not recent, on THIS session
-    (``sessions.mfa_verified_at`` is just set/not-set -- DA-13-C-5: there is no step-up TTL,
-    only logout/rotation/a fresh session ever clears it; ``rag_app.api.auth.get_current_user``
-    reads it onto ``request.state.mfa_verified_at``). Cookie authentication is the only path
-    (T12.5.3) -- no session cookie means no server-side session, so there is nothing to have
-    stepped up.
+    """Admin-grade routes (T12.3.5): ``permission`` AND MFA set AND still fresh on THIS
+    session (``sessions.mfa_verified_at`` now decays on its own after
+    ``MFA_STEP_UP_TTL_MINUTES``, T15.2.7/DEBT-055b -- DA-13-C-5's original gap, "there is no
+    step-up TTL, only logout/rotation/a fresh session ever clears it", is closed: the TTL
+    check lives inside ``sessions.mfa_verified_at`` itself, so every reader of it, including
+    ``rag_app.api.auth.get_current_user`` (which puts the result on
+    ``request.state.mfa_verified_at``) benefits without a separate check here). Cookie
+    authentication is the only path (T12.5.3) -- no session cookie means no server-side
+    session, so there is nothing to have stepped up.
 
     ``base`` is called EXPLICITLY in the body (not composed via a nested ``Depends``) so the
     permission check and the MFA check are both exercised by a single, direct call to the
@@ -180,3 +196,35 @@ def require_permission_and_mfa(
         return checked
 
     return _dependency
+
+
+@dataclass(frozen=True)
+class OwnedRoute:
+    """One route that loads a user-owned object by a path-parameter id and must 404 (never
+    403 -- no existence leak, API-1/OWASP-A01) for anyone but the owner. The input to the
+    T15.1.1 generated ownership suite (``backend/tests/security/test_ownership_suite.py``).
+    Populated by ``declare_owned_route``, called next to the route's OWN
+    ``require_permission(..., route=...)`` declaration -- e.g.
+    ``rag_app.api.conversations`` -- so a future owned-object route on an already-supported
+    object kind is picked up automatically (T15.1.1's literal Done-when), the same pattern
+    ``PROTECTED_ROUTES``/``DECLARED_PERMISSION_ROUTES`` already use. A genuinely NEW object
+    KIND still needs its own object-factory entry in the test suite -- synthesising an
+    arbitrary future model's valid row generically is out of scope (documented boundary,
+    see that file's module docstring)."""
+
+    method: str
+    path: str
+    id_param: str
+
+
+OWNED_OBJECT_ROUTES: list[OwnedRoute] = []
+
+
+def declare_owned_route(method: str, path: str, id_param: str) -> None:
+    """Register ``method path`` as loading a user-owned object keyed by the path parameter
+    named ``id_param`` -- called once, at route-definition time (module import), next to
+    that route's own ``require_permission(..., route=(method, path))`` call. Registration
+    only: this performs no check itself (the route's own ownership-lookup helper, e.g.
+    ``rag_app.api.conversations._get_owned_conversation``, still does the real 404), it only
+    makes the route visible to the generated T15.1.1 suite."""
+    OWNED_OBJECT_ROUTES.append(OwnedRoute(method, path, id_param))
