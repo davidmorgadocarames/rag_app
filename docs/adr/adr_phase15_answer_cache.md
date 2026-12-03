@@ -7,9 +7,10 @@
   through the real pipeline is a follow-up of the same wiring.
 - **Branch:** `blk/cache-A` (worktree-policy-v2, from `next`).
 - **Related:** `docs/adr/adr_phase14_assistant.md` (the shared understanding step whose
-  `Understanding.intent`/memory flags feed this cache's bypass rules); PHASE_TASKS.md §15.7;
-  DEC-068 (the 14.7 ADR recorded that cheap/strong model routing was discarded and this cache
-  moved here instead); `docs/security/THREAT_MODEL.md` (permission isolation, Phase 21 ACLs).
+  `Understanding.intent`/memory flags feed this cache's bypass rules); the Phase 15 permission-
+  safe answer cache section of the project's internal task plan; DEC-068 (the 14.7 ADR recorded
+  that cheap/strong model routing was discarded and this cache moved here instead);
+  `docs/security/THREAT_MODEL.md` (permission isolation, Phase 21 ACLs).
 
 ## Context
 
