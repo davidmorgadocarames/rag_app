@@ -12,7 +12,7 @@
 #
 # Env (same defaults/semantics as scripts/gate.sh):
 #   GATE_LOCK_FILE     lock file path (must match gate.sh's own for the two to serialize
-#                       against each other; default: ${XDG_RUNTIME_DIR:-$HOME/.cache}/secrag/gate.lock)
+#                       against each other; default: $HOME/.cache/secrag/gate.lock)
 #   GATE_LOCK_TIMEOUT   seconds to wait before failing (default 3600 = 60 min)
 #   GATE_LOCK_LABEL     name recorded in the holder info (default: this shell's cwd)
 set -uo pipefail
@@ -24,7 +24,9 @@ fi
 
 # Only GATE_LOCK_FILE's own directory is ever created (never a separately-defaulted
 # GATE_LOCK_DIR), so an explicit override never touches $HOME -- same as gate.sh's own lock.
-GATE_LOCK_FILE="${GATE_LOCK_FILE:-${XDG_RUNTIME_DIR:-$HOME/.cache}/secrag/gate.lock}"
+# Fixed to $HOME/.cache/secrag/gate.lock -- no XDG_RUNTIME_DIR fallback (T13.20.8): see
+# gate.sh's own lock-default comment for why an ambient, per-session value is unsafe here.
+GATE_LOCK_FILE="${GATE_LOCK_FILE:-$HOME/.cache/secrag/gate.lock}"
 GATE_LOCK_HOLDER_FILE="$GATE_LOCK_FILE.holder"
 GATE_LOCK_TIMEOUT="${GATE_LOCK_TIMEOUT:-3600}"
 

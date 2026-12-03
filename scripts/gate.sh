@@ -128,7 +128,7 @@ GATE_MAILPIT_API_PORT="${GATE_MAILPIT_API_PORT:-18026}"
 export GATE_MAILPIT_SMTP_PORT GATE_MAILPIT_API_PORT
 FULL_TARGET_SECONDS=1800   # X5: --full target in Phase 11
 
-# --- global gate lock (T13.14.4, Paralelo-B problem #2) --------------------------------
+# --- global gate lock (T13.14.4, Paralelo-B problem #2; fixed path T13.20.8/Par-C-app) --
 # One scripts/gate.sh run at a time, any mode, incl. the pre-push path: concurrent gates
 # share the same fixed compose project/ports/volume (COMPOSE_PROJECT, GATE_DB_PORT, ...)
 # and the same native Ollama, and would corrupt each other (down -v races, port clashes).
@@ -138,7 +138,14 @@ FULL_TARGET_SECONDS=1800   # X5: --full target in Phase 11
 # never need this lock. GATE_LOCK_TEST_SLEEP is a test-only hook (default 0 = no-op): the
 # real code path never sets it. Only GATE_LOCK_FILE's own directory is ever created (never
 # a separately-defaulted GATE_LOCK_DIR) so an explicit override never touches $HOME.
-GATE_LOCK_FILE="${GATE_LOCK_FILE:-${XDG_RUNTIME_DIR:-$HOME/.cache}/secrag/gate.lock}"
+# Fixed to $HOME/.cache/secrag/gate.lock -- no XDG_RUNTIME_DIR fallback (T13.20.8,
+# Concurrency C5, review-r4 #9/minimal-subset item 5): XDG_RUNTIME_DIR is an ambient,
+# per-session value that need not be identical across the invocation contexts of two
+# worktrees (an interactive shell vs a VS Code task vs a cron-like agent run), which could
+# silently point two worktrees' gates at two DIFFERENT lock files instead of making them
+# queue on the one lock every worktree (and the pre-push hook, which never sets
+# GATE_LOCK_FILE) must share.
+GATE_LOCK_FILE="${GATE_LOCK_FILE:-$HOME/.cache/secrag/gate.lock}"
 GATE_LOCK_HOLDER_FILE="$GATE_LOCK_FILE.holder"
 GATE_LOCK_TIMEOUT="${GATE_LOCK_TIMEOUT:-3600}"   # seconds; 60 min default, configurable
 GATE_LOCK_TEST_SLEEP="${GATE_LOCK_TEST_SLEEP:-0}"
@@ -1371,20 +1378,42 @@ db_alembic_head() {
   compose exec -T db psql -U "$GATE_DB_USER" -d "$GATE_DB_NAME" -tAc 'SELECT version_num FROM alembic_version'
 }
 
-# seed_dir_for_head <head>: this alembic head's own seed directory (F31). Never shared
-# with any other head, so two branches/worktrees on different heads never collide.
-seed_dir_for_head() { echo "$SEEDS_DIR/$1"; }
+# migrations_chain12 (T13.20.8/Par-C-app, F56 follow-up): first 12 hex chars of a sha256
+# over every backend/migrations/versions/*.py file's RELATIVE name + content, sorted by
+# name. Independent of the worktree's absolute path (two worktrees with an identical chain
+# must hash the same), but changes if any file in the chain is added, removed, renamed OR
+# just edited in place without changing its revision id -- the alembic head string alone
+# (F31's key) cannot see that last case. "no-versions" is a stable placeholder for a tree
+# that has no versions directory at all (a throwaway test repo; never a real app tree).
+migrations_chain12() {
+  local dir="$REPO_ROOT/backend/migrations/versions"
+  if [ ! -d "$dir" ]; then
+    echo "no-versions"
+    return
+  fi
+  (cd "$dir" && find . -maxdepth 1 -type f -name '*.py' -printf '%f\n' | sort | xargs -r sha256sum) \
+    | sha256sum | cut -c1-12
+}
+
+# seed_dir_for_head <head> <chain12>: this alembic head + migration-chain's own seed
+# directory (F31, chain-keyed since T13.20.8). Never shared with any other head or chain,
+# so two branches/worktrees on different heads, or the same head with a differently-edited
+# chain, never collide or load each other's seed (F56).
+seed_dir_for_head() { echo "$SEEDS_DIR/${1}-${2}"; }
 
 # resolve_seed_files <head>: sets SEED_FILE/SEED_META_FILE to whichever of (a) the
-# per-head directory (seed_dir_for_head) or (b) the legacy top-level SEED/SEED_META (only
-# when its own recorded alembic_head still matches, i.e. a tree that predates F31 whose
-# head happens to equal the legacy seed's) has a real seed for this head. Clears both and
-# returns 1 (SEED_ERROR already set, naming --make-seed) when neither does.
+# per-head-and-chain directory (seed_dir_for_head, chain12 computed from THIS tree's own
+# backend/migrations/versions) or (b) the legacy top-level SEED/SEED_META (only when its
+# own recorded alembic_head still matches, i.e. a tree that predates F31/chain-keying whose
+# head happens to equal the legacy seed's -- the legacy fallback was never chain-aware and
+# stays that way) has a real seed for this head. Clears both and returns 1 (SEED_ERROR
+# already set, naming --make-seed) when neither does.
 SEED_FILE=""
 SEED_META_FILE=""
 resolve_seed_files() {
-  local head="$1" dir legacy_head
-  dir="$(seed_dir_for_head "$head")"
+  local head="$1" chain dir legacy_head
+  chain="$(migrations_chain12)"
+  dir="$(seed_dir_for_head "$head" "$chain")"
   if [ -f "$dir/seed.dump" ] && [ -f "$dir/seed.meta" ]; then
     SEED_FILE="$dir/seed.dump"
     SEED_META_FILE="$dir/seed.meta"
@@ -1401,9 +1430,9 @@ resolve_seed_files() {
   SEED_FILE=""
   SEED_META_FILE=""
   if [ -f "$SEED_META" ]; then
-    SEED_ERROR="no gate seed for alembic head $head (checked $dir/seed.dump; the legacy seed at $SEED is for head ${legacy_head:-?}) — run: scripts/gate.sh --make-seed"
+    SEED_ERROR="no gate seed for alembic head $head (chain $chain; checked $dir/seed.dump; the legacy seed at $SEED is for head ${legacy_head:-?}) — run: scripts/gate.sh --make-seed"
   else
-    SEED_ERROR="no gate seed for alembic head $head (checked $dir/seed.dump) — run: scripts/gate.sh --make-seed (needs Ollama)"
+    SEED_ERROR="no gate seed for alembic head $head (chain $chain; checked $dir/seed.dump) — run: scripts/gate.sh --make-seed (needs Ollama)"
   fi
   return 1
 }
@@ -1567,11 +1596,12 @@ make_seed() {
   (cd backend && "$PY" -m rag_app.indexing --chunks "$CHUNKS") || { echo "  FAIL: indexing"; return 1; }
   [ "$(embed_model_digest)" = "$model" ] \
     || { echo "  FAIL: the embedding model changed while indexing — run --make-seed again"; return 1; }
-  # F31: writes ONLY this tree's own current head's directory -- never the shared
+  # F31: writes ONLY this tree's own current head+chain directory -- never the shared
   # top-level legacy seed.dump/seed.meta another worktree/branch may be relying on.
-  local chunks head seed_dir
+  local chunks head chain seed_dir
   head="$(db_alembic_head)"
-  seed_dir="$(seed_dir_for_head "$head")"
+  chain="$(migrations_chain12)"
+  seed_dir="$(seed_dir_for_head "$head" "$chain")"
   mkdir -p "$seed_dir"
   chmod 700 "$GATE_STATE" "$SEEDS_DIR" "$seed_dir" 2>/dev/null
   compose exec -T db pg_dump -U "$GATE_DB_USER" -d "$GATE_DB_NAME" -Fc --data-only \
@@ -1584,9 +1614,10 @@ make_seed() {
     echo "corpus_sha256=$(sha256sum "$CHUNKS" | cut -d' ' -f1)"
     echo "embed_model=$model"
     echo "alembic_head=$head"
+    echo "chain12=$chain"
     echo "chunks=$chunks"
   } >"$seed_dir/seed.meta"
-  echo "seed written: $seed_dir/seed.dump ($chunks chunks, $model, alembic $head) in $((SECONDS - t0))s"
+  echo "seed written: $seed_dir/seed.dump ($chunks chunks, $model, alembic $head, chain $chain) in $((SECONDS - t0))s"
 }
 
 # --- global gate lock (T13.14.4, Paralelo-B problem #2) --------------------------------
@@ -1858,6 +1889,12 @@ case "${1:-}" in
     shift
     resolve_seed_files_cli "$1"
     exit $?
+    ;;
+  --migrations-chain12)
+    # Test-only re-entrant entry point (T13.20.8), same shape as --resolve-seed-files:
+    # exercises migrations_chain12() directly, no Docker/DB/lock/log needed.
+    migrations_chain12
+    exit 0
     ;;
 esac
 

@@ -11,6 +11,15 @@
 #   docker compose --profile ci up -d ...          # containerised Ollama instead; then set
 #                                                  # CONTAINER_OLLAMA_HOST=http://ollama:11434
 #
+# Linked git worktree (T13.20.8/Par-C-app, docs/DEVELOPMENT.md "Per-worktree dev stack"):
+#   eval "$(scripts/dev/worktree_env.sh)"          # derives COMPOSE_PROJECT_NAME,
+#                                                  # DEV_PGDATA_VOLUME and the DEV_*_PORT
+#                                                  # vars below for THIS worktree; no-op in
+#                                                  # the main checkout. Run BEFORE
+#                                                  # create_dev_volume.sh/up so a second
+#                                                  # worktree's stack never touches
+#                                                  # rag_ia_pgdata or the first stack's ports.
+#
 # How the backend container reaches the native Ollama without exposing it: the container calls
 # host.docker.internal:11434 (Docker Desktop → Windows loopback); WSL2's localhost forwarding
 # relays Windows 127.0.0.1:11434 to Ollama's 127.0.0.1:11434 inside WSL. Ollama stays on
@@ -37,7 +46,7 @@ services:
       POSTGRES_PASSWORD: rag
       POSTGRES_DB: rag
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${DEV_DB_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -182,13 +191,13 @@ services:
   mailpit:
     image: axllent/mailpit@sha256:23fe39e81bde596a918000b3135c0f85dc8bb4c9ea6be274b051143f3e300387
     ports:
-      - "127.0.0.1:8025:8025"  # web UI
-      - "127.0.0.1:1025:1025"  # SMTP
+      - "127.0.0.1:${DEV_MAILPIT_WEB_PORT:-8025}:8025"  # web UI
+      - "127.0.0.1:${DEV_MAILPIT_SMTP_PORT:-1025}:1025"  # SMTP
 
   backend:
     build: ./backend
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${DEV_BACKEND_PORT:-8000}:8000"
     environment:
       # T15.3.7/15-C2: secrag_app, not the DB owner (migrations still run as the owner --
       # see the `migrate` service above, unchanged). Proven least-privilege by
@@ -233,7 +242,7 @@ services:
       AUTH_MODE: ${AUTH_MODE:-enterprise}
       AUTH_ALLOW_OPEN_SIGNUP: ${AUTH_ALLOW_OPEN_SIGNUP:-true}
       NEW_ACCOUNT_DAILY_CAP: ${NEW_ACCOUNT_DAILY_CAP:-20}
-      FRONTEND_ORIGIN: http://localhost:3000
+      FRONTEND_ORIGIN: http://localhost:${DEV_FRONTEND_PORT:-3000}
       # Per-stage latency histograms + the in-flight gauge (T11.3.2, TF4): a SEPARATE
       # internal port, never published to the host and never the API port. Only the
       # `prometheus` service (same compose network) reads it.
@@ -254,7 +263,7 @@ services:
       SMTP_PORT: 1025
       # T12.4.5: verification/reset links point at the FRONTEND's own pages (never the
       # backend directly) -- see rag_app.emailer / app/verify, app/reset.
-      PUBLIC_APP_URL: http://localhost:3000
+      PUBLIC_APP_URL: http://localhost:${DEV_FRONTEND_PORT:-3000}
     # Built in on Docker Desktop; needed on a plain Linux engine.
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -277,7 +286,7 @@ services:
     build:
       context: ./frontend
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${DEV_FRONTEND_PORT:-3000}:3000"
     environment:
       # The BFF's route handlers (T12.1.5, P12-D1): server-side only, never built into the
       # client bundle. Since T12.1.7 the UI calls only relative /api/... paths (no build-time
@@ -318,7 +327,7 @@ services:
       - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${DEV_PROMETHEUS_PORT:-9090}:9090"
     depends_on:
       - backend
 
@@ -329,8 +338,11 @@ volumes:
   # Diagnosis). `external: true`: compose never creates, recreates or removes it (`down -v`
   # included) — create it once with scripts/dev/create_dev_volume.sh; `up` fails clearly if
   # it is missing. The gate never references it (compose.gate.yml, restart_check.sh).
+  # DEV_PGDATA_VOLUME (T13.20.8/Par-C-app): overridable so a linked worktree gets its OWN
+  # volume (scripts/dev/worktree_env.sh derives one) instead of sharing this one -- the main
+  # checkout leaves it unset and keeps using exactly `rag_ia_pgdata` as before.
   pgdata:
-    name: rag_ia_pgdata
+    name: ${DEV_PGDATA_VOLUME:-rag_ia_pgdata}
     external: true
   ollama:
   # Prometheus's own TSDB (7-day retention, T11.3.3): throwaway monitoring data, not the

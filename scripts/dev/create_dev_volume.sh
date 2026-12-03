@@ -11,9 +11,14 @@
 #   - volume missing → creates an empty one (a fresh clone on a new machine).
 # It also reports a stray `rag_app_pgdata` (the pre-T11.2.1 project-derived volume) without
 # touching it: removing it is a manual, verified step (see the ADR phase 11, T11.2.1).
+#
+# DEV_PGDATA_VOLUME (T13.20.8/Par-C-app): the SAME override docker-compose.yml's `pgdata`
+# volume reads, so a linked worktree's own volume (`eval "$(scripts/dev/worktree_env.sh)"`)
+# is created here too, never the main checkout's `rag_ia_pgdata`. SECRAG_DEV_VOLUME is kept
+# as a legacy override (predates DEV_PGDATA_VOLUME; this script's own tests still use it).
 set -euo pipefail
 
-VOLUME="${SECRAG_DEV_VOLUME:-rag_ia_pgdata}"   # override for tests only
+VOLUME="${DEV_PGDATA_VOLUME:-${SECRAG_DEV_VOLUME:-rag_ia_pgdata}}"
 STRAY="${SECRAG_STRAY_VOLUME:-rag_app_pgdata}"
 
 command -v docker >/dev/null || { echo "docker not found" >&2; exit 2; }
