@@ -160,7 +160,11 @@ async function doRequest<T>(path: string, options: RequestInit, method: string):
   return (await response.json()) as T;
 }
 
-async function request<T>(
+// T15.10.1 (DEC-076): exported so a future feature's OWN API-client file (a NEW file, e.g.
+// `lib/dummyFeatureApi.ts`) can build its typed wrapper functions on the same CSRF/wake-
+// retry/same-origin-cookie machinery as every call in THIS file, without api.ts itself
+// needing another edit for that feature's routes.
+export async function request<T>(
   path: string,
   options: RequestInit = {},
   wake: WakeHooks = {},

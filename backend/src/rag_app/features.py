@@ -36,6 +36,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from rag_app.stage import Stage, is_mounted
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from prometheus_client import CollectorRegistry
@@ -115,6 +117,23 @@ class FeatureEntry:
     # no health probe at all, so the distinction never matters for it in practice) -- not an
     # oversight, since the DoD rule only requires a probe/metric, not this field.
     expected_here: Callable[[Settings], bool] | None = None
+    # T15.10.1 (DEC-076): the dormant-code mechanism's own layer-1 gate -- see
+    # ``rag_app.stage``/``docs/DORMANT_FEATURES.md``. Defaults to ``"launched"`` so every
+    # EXISTING entry above is unaffected by this field's addition (no behaviour change for
+    # already-shipped features); a feature that ships dormant sets this explicitly, and
+    # ``is_live(entry, preview_all=...)`` below is what the dashboard/probes should read
+    # instead of assuming "listed in REGISTRY" already means "actually live".
+    stage: Stage = "launched"
+
+
+def is_live(entry: FeatureEntry, *, preview_all: bool = False) -> bool:
+    """Whether ``entry`` is actually mounted/running right now, in the given test shape --
+    the registry-entry-level counterpart of ``rag_app.api.registry.mounted_routers``/
+    ``rag_app.purger.active_job_steps`` (same ``stage`` field, same ``is_mounted`` rule).
+    Being listed in :data:`REGISTRY` at all never implies this on its own -- a dormant
+    feature is documented (so the dashboard/gate can show/warn about it) without being live.
+    """
+    return is_mounted(entry.stage, preview_all=preview_all)
 
 
 # --- generic probe factories (most entries below just plug one of these in) ----------------

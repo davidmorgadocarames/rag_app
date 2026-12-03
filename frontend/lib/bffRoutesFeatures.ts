@@ -1,0 +1,33 @@
+// Per-feature BFF route fragments (T15.10.1, DEC-076): a future feature's NEW allow-list
+// entries are added HERE, as their own small, explicit array (never a wildcard/prefix --
+// same discipline as `bffRoutes.ts`'s own `ALLOWED_ROUTES`) -- `bffRoutes.ts` itself never
+// needs another edit for a feature's own routes.
+//
+// **Known boundary (self-reported):** unlike the backend's `rag_app.api.features` package
+// (auto-discovered via `pkgutil`), there is no equivalent zero-edit filesystem discovery for
+// a Next.js/bundler-built frontend without extra build tooling -- a new fragment is still
+// ONE new array literal added to `FEATURE_ROUTES` below (not scattered across `bffRoutes.ts`/
+// `api.ts`/`AdminDashboard.tsx` the way it was before this block). A manifest-generation
+// step that removes even this one-line edit is a reasonable follow-up, not built here (see
+// this block's ADR section).
+//
+// Plain TypeScript, no Next.js imports, so `node --test` can exercise it directly.
+
+import { type FeatureRoute } from "./bffRoutes.ts";
+import { isMounted } from "./stage.ts";
+
+// T15.10.1: the dummy feature's own fragment -- `stage: "dormant"` forever (see
+// `backend/src/rag_app/api/features/dummy_feature.py`'s docstring; this is its frontend/BFF
+// counterpart, never actually called by any real UI). Proves a feature's BFF fragment is
+// filtered the same way its backend router is.
+const DUMMY_FEATURE_ROUTES: readonly FeatureRoute[] = [
+  { method: "GET", pattern: /^\/dummy-feature\/ping$/, stage: "dormant" },
+];
+
+const FEATURE_ROUTES: readonly FeatureRoute[] = [...DUMMY_FEATURE_ROUTES];
+
+/** Every feature-route fragment that should be allowed right now, in the given shape --
+ * same ``previewAll``/``stage`` contract as the backend's ``mounted_routers``. */
+export function allowedFeatureRoutes(previewAll = false): readonly FeatureRoute[] {
+  return FEATURE_ROUTES.filter((route) => isMounted(route.stage, previewAll));
+}

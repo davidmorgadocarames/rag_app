@@ -94,6 +94,17 @@ test("an unknown path is a 404 by construction, not a special case", () => {
   assert.equal(isAllowedUpstreamPath("GET", "/anything/else"), false);
 });
 
+// T15.10.1 (DEC-076): the dummy feature's own BFF fragment (bffRoutesFeatures.ts), stage
+// "dormant" -- refused in the normal (previewAll=false) shape, allowed in preview-all.
+test("a dormant feature-route fragment is refused in the normal shape", () => {
+  assert.equal(isAllowedUpstreamPath("GET", "/dummy-feature/ping"), false);
+  assert.equal(isAllowedUpstreamPath("GET", "/dummy-feature/ping", false), false);
+});
+
+test("a dormant feature-route fragment is allowed in the preview-all shape", () => {
+  assert.equal(isAllowedUpstreamPath("GET", "/dummy-feature/ping", true), true);
+});
+
 // --- DEBT-073: a GENERATED guard tying lib/api.ts to this allow-list ----------------------
 //
 // The gap DEBT-073 recorded (twice: the lab per-probe route, then 15-B's own three new
@@ -195,6 +206,10 @@ const NON_ROUTE_EXPORTS = new Set([
   "CSRF_COOKIE_NAME",
   // T15.9.5: a pure classifier over an already-thrown ApiError -- never itself calls fetch.
   "isForcedPasswordChangeError",
+  // T15.10.1 (DEC-076): the generic, parameterised primitive every call above actually goes
+  // through -- exported so a future feature's OWN API-client file can reuse it, never
+  // itself a "route" with a single representative call this guard could capture.
+  "request",
 ]);
 
 test("DEBT-073 guard, part 1: every callable api.ts export is accounted for (fail-closed)", () => {

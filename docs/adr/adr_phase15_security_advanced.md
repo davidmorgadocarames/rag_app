@@ -1106,3 +1106,92 @@ removing LoginPanel's inline register form, `e2eSignupBudget.test.ts`, `scripts/
 explicit e2e spec-file list and its own new seeded admin account, `README.md`) — each added
 to `PARALLEL_PLAN.md` and `dag.py validate`d BEFORE the file was created/edited, per the
 living-graph rule; see `status/blocks/15-G3.md` for the full list and reasoning.
+
+## 15-modular (2026-12-03) — per-feature registration points + dormant-code mechanism core (T15.10.1, DEC-076)
+
+**Design.** Before this block, a new backend route/background task/purge-adjacent job meant
+editing `api/app.py` (`include_router`), `purger.py`/`erasure.py`, `config.py` and
+`features.py` directly — the exact set of hot files almost every Phase-15/16b feature block
+would otherwise collide on in parallel worktrees (`PARALLEL_PLAN`'s "req A2"). Two,
+deliberately separate, idempotent registries now own that:
+
+- `rag_app.api.registry` — `register_router`/`register_lifespan_task`, filtered by
+  `mounted_routers`/`active_lifespan_tasks` through `rag_app.stage.is_mounted`.
+  `rag_app.api.app.create_app()` calls `discover_feature_modules()`, which `pkgutil`-scans
+  `rag_app.api.features` and imports every module there once — a brand-new feature is a
+  NEW FILE under that package, self-registering at import time, no edit to `app.py`.
+  `create_app(preview_all=True)` is the second required test shape (the `app.state.
+  preview_all` flag `lifespan()` also reads for lifespan tasks).
+- `rag_app.purger` gained the SAME shape (`register_job_step`/`active_job_steps`/
+  `run_feature_job_steps`/`discover_job_feature_modules`, scanning `rag_app.job_features`)
+  for a feature's own background job work — kept as a genuinely SEPARATE package/registry
+  from the router one, **not** merely a second entry point into the same file, because the
+  Jobs image (`requirements-jobs.txt`) has no FastAPI at all: a module the job-step scan
+  imports must never pull it in. A feature needing both a route and a job step therefore
+  has two files, one per package (`rag_app.api.features.<x>` / `rag_app.job_features.<x>`),
+  not one — see the committed `dummy_feature.py` pair for the worked example.
+- Both registries are **idempotent for an identical re-registration** (same `feature_id`,
+  same router/task/callable, same `stage`/`security_control`) because `create_app()` runs
+  many times per pytest session, re-registering the five core routers every time; a
+  genuinely conflicting re-registration (same id, different object/stage) still raises
+  `FeatureRegistrationConflict`/`JobStepRegistrationConflict` — this is the actual bug class
+  the idempotency carve-out exists to still catch.
+- `rag_app.features.FeatureEntry` gained a `stage` field (default `"launched"`, so every
+  pre-existing entry is unaffected) and `is_live(entry, preview_all=)` — the product feature
+  registry's own read of the same `stage` value, for the dashboard/probes to use instead of
+  assuming "listed in `REGISTRY`" already means "actually live".
+- **Dormant means "does not exist"**, proven, not asserted: `backend/tests/
+  test_registry_dummy_feature.py` shows a dormant route is a plain 404 (never reaching a
+  permission check) in the normal shape, and a proper 401 (route exists, auth still
+  required) in the `preview_all=True` shape; the matching job step/lifespan task never runs
+  in the normal shape either.
+- **Security controls are never dormant** (`docs/DORMANT_FEATURES.md`): `security_control=
+  True` bypasses `stage` entirely in both registries — proven by a toy registration marked
+  `stage="dormant", security_control=True` still being mounted/run on the prod shape
+  (`test_registry.py`/`test_registry_purger.py`).
+- **Frontend.** `frontend/lib/stage.ts` mirrors the backend's `Stage`/`is_mounted` exactly.
+  `frontend/lib/bffRoutesFeatures.ts` holds per-feature BFF-route fragments (`FeatureRoute`,
+  carrying its own `stage`), checked by `bffRoutes.ts`'s `isAllowedUpstreamPath(method,
+  path, previewAll)` after the existing, unchanged `ALLOWED_ROUTES`. `AdminDashboard.tsx`'s
+  `SECTION_DEFS` gained a `stage` per entry, filtered into the nav the SAME way the existing
+  `labAvailable` filter already worked (`SECTION_DEFS.filter(... ).filter((s) =>
+  isMounted(s.stage, previewAll))`) — `AdminDashboardProps.previewAll` defaults to `false`
+  and no real caller passes it yet.
+- A permanent `dummy-feature` fixture (never on any `launch_target`, `stage: "dormant"`
+  forever) spans both backend packages and both frontend extension points — the literal
+  T15.10.1 done-when test (`test_registry_dummy_feature.py`) added the fixture's OWN files
+  only, with no edit to any pre-existing file needed to wire it in on the backend.
+
+**Self-reported boundary (frontend auto-discovery gap, written at design time per the
+DA-13-J2-1 rule).** The backend's `pkgutil` scan has no frontend equivalent without extra
+build tooling: `bffRoutesFeatures.ts`'s `FEATURE_ROUTES` array and `AdminDashboard.tsx`'s
+`SECTION_DEFS` array each still need ONE new entry per feature (a one-line array literal,
+not scattered across three files the way it was before this block, but not a zero-edit
+"new file only" discovery either). A manifest-generation build step closing that last gap is
+a reasonable follow-up, not built here — the far larger win (no edit to `app.py`/
+`purger.py`/`config.py`/`features.py` for a new backend feature) is real and proven.
+
+**Self-reported boundary (lifespan-task robustness).** `lifespan()` wraps each feature's
+task in its own `try`/`except` (logged, never raised) so one feature's start-up bug cannot
+abort the whole API's start — proven by construction, not by a live DB-backed test: the only
+test exercising a REAL lifespan task failure would need `test_startup_db.py`'s `db`-marked
+harness (a live Postgres + the master-key fingerprint check `startup_checks` performs
+first); this block's own coverage stays at the unit level (`active_lifespan_tasks`
+filtering + calling `.task()` directly), the same boundary `test_startup.py`'s header
+comment already draws between itself and `test_startup_db.py`.
+
+**Self-reported boundary (purger job-step dispatch not yet wired into the CLI).**
+`run_feature_job_steps()`/`discover_job_feature_modules()` are built and tested as a
+library-level mechanism; no change was made to `purger.py`'s own `main()`/`loop()` CLI to
+call them automatically, since no real feature needs a job step yet (only the dormant-
+forever dummy fixture does, and it must never actually run from the real CLI). The first
+block that needs a real per-feature job step wires its own Job entry point (or extends
+`loop()`) to call `run_feature_job_steps()` — documented here rather than discovered later.
+
+**Living-graph note.** `backend/src/rag_app/api/features/*.py`, `backend/src/rag_app/
+job_features/*.py`, `frontend/lib/bffRoutesFeatures.ts`, `frontend/lib/stage.ts` (+ its
+test), `frontend/lib/bffRoutes.test.ts`/`api.test.ts` (paired test files for `bffRoutes.ts`/
+`api.ts`'s own edits — the existing DEBT-073 generated guard needed the newly-exported
+`request` added to its `NON_ROUTE_EXPORTS`) and this ADR file were added to
+`PARALLEL_PLAN.md`'s `touches` and `dag.py validate`d BEFORE being created/edited, per the
+living-graph rule; see `status/blocks/15-modular.md` for the full list.
