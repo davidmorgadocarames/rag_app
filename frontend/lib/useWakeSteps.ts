@@ -52,6 +52,10 @@ export function useWakeSteps(): WakeStepsHandle {
   const currentSince = state.currentSince;
   useEffect(() => {
     if (currentSince === null) {
+      // T15.5.2 (Next 16 upgrade, eslint-plugin-react-hooks v7): deliberate reset of the
+      // ticking counter when there is no current step -- re-armed on every `currentSince`
+      // change by this effect's own dependency array, so it cannot loop. Accepted pattern.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setElapsedSeconds(0);
       return;
     }

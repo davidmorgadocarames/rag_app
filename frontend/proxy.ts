@@ -1,11 +1,16 @@
-// T12.1.8 (D8) + T12.2.2/T12.2.3 (E3): two independent jobs on every HTML route.
+// T12.1.8 (D8) + T12.2.2/T12.2.3 (E3) + T15.5.2 (Next 16 upgrade): two independent jobs on
+// every HTML route. Renamed from `middleware.ts` to `proxy.ts` (Next 16 deprecated the
+// `middleware` file convention/export name in favour of `proxy`, same `nodejs`-runtime
+// behaviour -- this file never used the `edge` runtime). Not to be confused with the BFF
+// forwarder (`app/api/[...path]/route.ts`), which this repo's comments call "the BFF proxy":
+// that is a different, pre-existing concept with the same English word.
 //
-// 1. A UX-ONLY redirect for the protected paths, run at the edge before a protected page's
-//    shell is ever sent. Authorisation lives entirely in the backend: every /api/... call
-//    still goes through the BFF to it, which is the only place a session (or a forged/
-//    expired/revoked cookie) is actually verified -- this middleware only avoids flashing
-//    the app shell to a visitor who plainly has no session cookie at all. The real logic
-//    (lib/authGuard.ts) is Next.js-import-free and tested directly with `node --test`.
+// 1. A UX-ONLY redirect for the protected paths, run before a protected page's shell is ever
+//    sent. Authorisation lives entirely in the backend: every /api/... call still goes
+//    through the BFF to it, which is the only place a session (or a forged/expired/revoked
+//    cookie) is actually verified -- this file only avoids flashing the app shell to a
+//    visitor who plainly has no session cookie at all. The real logic (lib/authGuard.ts) is
+//    Next.js-import-free and tested directly with `node --test`.
 // 2. A fresh per-request CSP nonce (lib/csp.ts, also Next.js-import-free/tested): set on
 //    BOTH the outgoing request headers (so the App Router can apply it to the scripts it
 //    injects itself -- Next's documented nonce mechanism, see
@@ -21,7 +26,7 @@ import type { NextRequest } from "next/server";
 import { shouldRedirectToLogin } from "@/lib/authGuard";
 import { CSP_HEADER_NAME, REPORTING_ENDPOINTS_HEADER, buildCsp, generateNonce } from "@/lib/csp";
 
-export function middleware(request: NextRequest): NextResponse {
+export function proxy(request: NextRequest): NextResponse {
   const { pathname } = request.nextUrl;
 
   const nonceBytes = new Uint8Array(16);
@@ -47,6 +52,6 @@ export const config = {
   // matcher must not force every asset byte through this function), the favicon, and
   // /api/... (the BFF proxy -- a nonce/CSP header on a JSON response is meaningless and
   // T12.2.2's `report-uri`/`report-to` target, /api/csp-report, must stay reachable
-  // unconditionally rather than depend on this same middleware running first).
+  // unconditionally rather than depend on this same `proxy.ts` running first).
   matcher: ["/((?!_next/static|_next/image|favicon.ico|api/).*)"],
 };

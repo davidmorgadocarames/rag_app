@@ -1,0 +1,21 @@
+// T15.5.2 (Next 16 upgrade): `next lint` was removed in Next 16 -- the ESLint CLI now reads
+// this flat config directly (`npm run lint` -> `eslint .`). `eslint-config-next@16` ships its
+// `core-web-vitals` preset as a ready flat-config array (no FlatCompat/legacy-shim needed, since
+// we never used anything beyond that single preset in the old `.eslintrc.json`).
+import nextCoreWebVitals from "eslint-config-next/core-web-vitals";
+
+/** @type {import('eslint').Linter.Config[]} */
+const eslintConfig = [
+  {
+    ignores: [
+      ".next/**",
+      "node_modules/**",
+      "playwright-report/**",
+      "test-results/**",
+      "next-env.d.ts",
+    ],
+  },
+  ...nextCoreWebVitals,
+];
+
+export default eslintConfig;

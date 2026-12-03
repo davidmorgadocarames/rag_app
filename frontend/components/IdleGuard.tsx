@@ -1,7 +1,7 @@
 "use client";
 
 // T15.2.9 (DEBT-055d): 15-minute idle timeout for EVERY account (matches the backend's now-
-// unified `rag_app.sessions.IDLE_TIMEOUT_MINUTES`). Thin wrapper only (middleware.ts's own
+// unified `rag_app.sessions.IDLE_TIMEOUT_MINUTES`). Thin wrapper only (proxy.ts's own
 // convention): the real logic is the Next.js-import-free `lib/idleTimer.ts`, tested there --
 // this file is wiring (DOM activity listeners, the `logout()` call, the modal), never unit-
 // tested directly.
@@ -32,6 +32,12 @@ export default function IdleGuard({ children }: { children: React.ReactNode }) {
   const watchRef = useRef<IdleWatch | null>(null);
 
   useEffect(() => {
+    // T15.5.2 (Next 16 upgrade, eslint-plugin-react-hooks v7): deliberate reset of the expired
+    // modal whenever the path changes (new protected page after a redirect) -- the new
+    // `set-state-in-effect` rule prefers deriving this via a `key` prop, but `pathname` already
+    // drives the rest of this effect's own watcher re-arm below; splitting the reset into a
+    // second effect would not change behaviour, only add an extra render. Accepted pattern.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setExpired(false);
     if (!isProtectedPath(pathname)) return;
 

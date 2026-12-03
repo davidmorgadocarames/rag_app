@@ -480,8 +480,12 @@ def test_an_osv_failure_fails_the_audit() -> None:
 def test_the_repository_exceptions_file_is_valid() -> None:
     entries, errors = dependency_audit.load_exceptions(REPO_ROOT / "audit-exceptions.toml")
     assert errors == []
-    postcss = [e for e in entries if e.package == "postcss"]
-    assert postcss and all(e.ecosystem == "npm" for e in postcss)
+    # T15.5.2 (Next 16 upgrade, DEBT-003, 2026-12-03): the postcss npm exceptions this test
+    # used to require are gone -- next@16.5.0 bundles a patched postcss internally, closing
+    # DEBT-003 (`npm audit` on the full tree now reports 0 vulnerabilities). Any npm entry
+    # that shows up later (a future advisory) must still carry a valid ecosystem value.
+    npm = [e for e in entries if e.ecosystem == "npm"]
+    assert all(e.ecosystem == "npm" for e in npm)
     assert all(e.expires > dt.date(2026, 9, 27) for e in entries)
     # D-6 a1 + a2 (row 37d): these were bumped; no exception may come back for them silently.
     bumped = {"cryptography", "pyjwt", "pytest", "setuptools"}

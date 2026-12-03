@@ -1,7 +1,7 @@
 "use client";
 
 // Admin MFA enrolment + step-up (T12.3.5). CSR only (T12.1.9 "SSR shell + CSR form"
-// convention, like /login): the real guard is `middleware.ts` (has-a-cookie, UX only) +
+// convention, like /login): the real guard is `proxy.ts` (has-a-cookie, UX only) +
 // this page's own 401 handling below, and ultimately the backend (`rag_app.authz`) on
 // every call.
 //
