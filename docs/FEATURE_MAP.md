@@ -108,6 +108,7 @@
 | `rag-chitchat` | Chit-chat (incl. typo-tolerant small talk) | 12b | enabled | /chat | `rag_app.generation` importable | — | read-only |
 | `rag-sse-token-usage` | Streaming answers (SSE) + token usage | 11a | enabled | /chat | `POST /chat/stream` registered | `auth.spec.ts` | mutating |
 | `rag-agentic-router` | Agentic router (query-rewrite retry, CRAG-lite) | 11b | retained-not-adopted | N/A -- retained-not-adopted, not wired into /chat | `rag_app.agentic` importable | — | read-only |
+| `rag-answer-cache` | Permission-safe answer cache (exact-match, keyed after retrieval) | 15 | enabled | N/A today -- no UI/route of its own; dormant (X13), not yet called from generation.answer_question/answer_question_stream (15-D's follow-up, see rag_app.cache's own module docstring) | `rag_app.cache` importable | — | read-only |
 
 **`rag-hybrid-retrieval`** -- Hybrid retrieval (pgvector + BM25, RRF fusion)
 
@@ -171,6 +172,15 @@
 - Key source files: `backend/src/rag_app/agentic.py`
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase11_stability.md`
+
+**`rag-answer-cache`** -- Permission-safe answer cache (exact-match, keyed after retrieval)
+
+- Prerequisites: none observable today -- see 'steps' below
+- User steps: none exercisable end-to-end yet; backend/tests/test_cache*.py and backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly (build_cache_key, check_eligibility, AnswerCache.get/put, answer_cache_lookup/answer_cache_store, extract_provider_cache_usage)
+- Observable result: unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat traffic until 15-D wires the module into generation.py
+- Key source files: `backend/src/rag_app/cache.py`, `backend/src/rag_app/assistant/core.py`
+- Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
+- Docs: `docs/adr/adr_phase15_answer_cache.md`
 
 ### Assistant
 
@@ -479,7 +489,7 @@
 
 ## Coverage: features with no e2e spec
 
-**24 of 41** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
+**25 of 42** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
 
 - `stack-health-endpoint` -- Liveness endpoint (/health)
 - `stack-postgres` -- Postgres
@@ -491,6 +501,7 @@
 - `rag-abstention` -- Abstention (no reliable source)
 - `rag-chitchat` -- Chit-chat (incl. typo-tolerant small talk)
 - `rag-agentic-router` -- Agentic router (query-rewrite retry, CRAG-lite)
+- `rag-answer-cache` -- Permission-safe answer cache (exact-match, keyed after retrieval)
 - `quality-eval-vs-baseline` -- Eval vs baseline (golden set)
 - `quality-judge-kappa` -- Correctness judge (Cohen's kappa validated)
 - `quality-misspelling-probe` -- Misspelling tolerance (query typo robustness)

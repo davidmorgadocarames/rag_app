@@ -45,7 +45,16 @@ from dataclasses import dataclass
 from rag_app import metrics
 from rag_app.assistant.fast_path import match_fast_path
 from rag_app.assistant.router import route
+from rag_app.cache import answer_cache_lookup, answer_cache_store
 from rag_app.llm import ChatClient
+
+# T15.7.1 (block cache-A, DEC-068 = options 4+7): re-exported here, not only importable from
+# `rag_app.cache` directly, so the eventual production call site (`generation.py`'s
+# `answer_question`/`answer_question_stream`, once 15-D wires this in -- see `rag_app.cache`'s
+# own module docstring for why that wiring is not done in this block) has one obvious import
+# next to `understand`/`retrieval_query` rather than two separate modules to know about.
+__all__ = ["Understanding", "understand", "retrieval_query", "named_owasp_version"]
+__all__ += ["answer_cache_lookup", "answer_cache_store"]
 
 
 @dataclass
