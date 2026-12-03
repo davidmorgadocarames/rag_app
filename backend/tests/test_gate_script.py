@@ -428,6 +428,8 @@ def test_k8s_chaos_fails_cleanly_without_a_reachable_cluster(tmp_path: Path) -> 
     proc = _gate(_make_repo(tmp_path), "--k8s")
     assert "no k3d cluster reachable" in proc.stdout
     assert proc.returncode != 0
+
+
 # --- F24 guard: refuse a manual-background launch (DA-13-HI-2, 2026-11-25) -------------
 #
 # A shell backgrounds a command non-interactively (`cmd &`, `nohup cmd &`, `( cmd & )`) by
