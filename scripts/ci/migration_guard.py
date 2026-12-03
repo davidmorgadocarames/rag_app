@@ -179,16 +179,6 @@ def _resolve_execute_argument(
     raise UnresolvedExecuteArgument()
 
 
-def _is_op_call(node: ast.Call, name: str) -> bool:
-    func = node.func
-    return (
-        isinstance(func, ast.Attribute)
-        and isinstance(func.value, ast.Name)
-        and func.value.id == "op"
-        and func.attr == name
-    )
-
-
 def _alter_column_findings(node: ast.Call) -> list[Finding]:
     findings: list[Finding] = []
     for kw in node.keywords:
