@@ -39,7 +39,15 @@ jobs:
       # see that fixture's own docstring for why).
       SECRAG_APP_PASSWORD: ci-throwaway-app
     steps:
+      # Full history (T15.10.5): backend/tests/test_prev_image_new_db.py's find_base_sha()
+      # walks real migration-add commits with `git log --follow` + `rev-parse <sha>^` to
+      # build the "previous image" expand-only proof -- a shallow checkout (the default,
+      # fetch-depth: 1) leaves the add commit with no resolvable parent and fails with
+      # `git rev-parse <sha>^` exit 128. Same precedent as cd.yml's own-revision checkout
+      # and this file's gitleaks job below.
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
