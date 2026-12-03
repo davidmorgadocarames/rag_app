@@ -7,6 +7,11 @@
 #   scripts/gate.sh --full            fast + stack steps, in the isolated gate project
 #                                     (compose.gate.yml): up → seed → steps → down -v.
 #                                     A missing tool or an unreachable stack FAILS.
+#   scripts/gate.sh --final           T15.10.6 (DEC-076): same steps as --full, PLUS the
+#                                     `dormant` step fails if ANY registry entry is still
+#                                     `stage == "dormant"` -- the pre-Phase-22-freeze,
+#                                     zero-dormant-features promotion gate. Never publishes
+#                                     `secrag/gate-full` (that is --full's own job only).
 #   scripts/gate.sh --only a,b        just these steps (stack started only if one needs it);
 #                                     a missing tool FAILS, as in --full
 #   scripts/gate.sh --make-seed       (re)build the gate seed dump from data/chunks with
@@ -170,6 +175,7 @@ adr-links        - 30
 private-names    - 30
 threat-catalogue - 30
 registry         - 60
+dormant          - 20
 manifests        - 90
 frontend         - 600
 dependency-audit - 240
@@ -398,6 +404,16 @@ step_threat-catalogue() { need_venv && "$PY" -m rag_app.devtools.threat_catalogu
 # the stack up) and the probe itself comes back "failed" (a genuine regression); the harder
 # `misspelling-tolerance-variants` probe stays a tracked, non-blocking gap (DEBT-049).
 step_registry() { need_venv && "$PY" -m rag_app.devtools.registry_check --root "$REPO_ROOT"; }
+
+# T15.10.6 (DEC-076): overdue launch_target warnings on every run (never fails on their own);
+# `--final` additionally requires ZERO `stage == "dormant"` registry entries (GATE_FINAL=1,
+# set by main() below) -- the promotion gate before Phase 22's freeze.
+step_dormant() {
+  need_venv || return 1
+  local check_mode=--warn
+  [ "${GATE_FINAL:-0}" = 1 ] && check_mode=--final
+  bash "$REPO_ROOT/scripts/gate/dormant_check.sh" "$check_mode"
+}
 
 # T16.1.7: kustomize build both overlays + kubeconform + kube-linter (deploy/k8s/.kube-linter.yaml
 # -- the project-wide exceptions, see that file's own header) + the T16.1.2 "aks has no dev-only
@@ -911,6 +927,11 @@ E2E_SESSIONS_EMAIL="e2e-sessions@example.test"
 # steps up (never re-enrols) in its later ones, never sharing an account another spec's own
 # real MFA enrolment already touched.
 E2E_ACCESS_MODES_ADMIN_EMAIL="e2e-access-modes-admin@example.test"
+# T15.10.6 (DEC-076, block 15-dormant): dormant.spec.ts's own admin -- separate from
+# E2E_ADMIN_EMAIL/E2E_ADMIN2_EMAIL/E2E_ACCESS_MODES_ADMIN_EMAIL above for the SAME
+# DEBT-051/DEC-041 reason: this spec enrols MFA for real to reach the Triage section's
+# "Dormant" badge, never sharing an account another spec's own real MFA enrolment touched.
+E2E_DORMANT_ADMIN_EMAIL="e2e-dormant-admin@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -1075,7 +1096,10 @@ e2e_seed_admin() {
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_EMAIL" --role user) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ACCESS_MODES_ADMIN_EMAIL" --role admin)
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ACCESS_MODES_ADMIN_EMAIL" --role admin) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_DORMANT_ADMIN_EMAIL" --role admin)
 }
 
 step_e2e() {
@@ -1136,6 +1160,9 @@ step_e2e() {
   # MAILPIT_API_URL (T12.4.4): auth.spec.ts's register -> Mailpit -> verify test reads the
   # verification email through the gate's own Mailpit (e2e_ensure_mailpit, above); also used
   # by access-modes.spec.ts's own admin-created-account set-password-link e-mail.
+  # dormant.spec.ts (T15.10.6, block 15-dormant): added to this explicit list for the SAME
+  # "a spec not named here simply never executes" reason -- /me/features (plain user) and
+  # the admin Triage "Dormant" badge, through its own seeded E2E_DORMANT_ADMIN_EMAIL admin.
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -1146,10 +1173,11 @@ step_e2e() {
     E2E_PLAN_PANEL_EMAIL="$E2E_PLAN_PANEL_EMAIL" \
     E2E_SESSIONS_EMAIL="$E2E_SESSIONS_EMAIL" \
     E2E_ACCESS_MODES_ADMIN_EMAIL="$E2E_ACCESS_MODES_ADMIN_EMAIL" \
+    E2E_DORMANT_ADMIN_EMAIL="$E2E_DORMANT_ADMIN_EMAIL" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
-      e2e/access-modes.spec.ts)
+      e2e/access-modes.spec.ts e2e/dormant.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
@@ -1751,6 +1779,7 @@ main() {
       --build-venv) shift; build_venv "$1"; return ;;
       --fast) mode=fast ;;
       --full) mode=full ;;
+      --final) mode=final ;;
       --only) shift; mode=only; only="$only,${1:-}" ;;
       --only=*) mode=only; only="$only,${arg#--only=}" ;;
       --make-seed) mode=seed ;;
@@ -1783,7 +1812,7 @@ main() {
   local steps=() name
   case "$mode" in
     fast) mapfile -t steps < <(awk 'NF==3 && $2=="-" {print $1}' <<<"$STEP_TABLE") ;;
-    full) mapfile -t steps < <(step_names) ;;
+    full | final) mapfile -t steps < <(step_names) ;;
     only)
       IFS=, read -ra steps <<<"${only#,}"
       for name in "${steps[@]}"; do
@@ -1792,9 +1821,12 @@ main() {
     k8s) mapfile -t steps < <(k8s_step_names) ;;
   esac
   case "$mode" in
-    full | only | k8s) export GATE_MODE="$mode" ;;
+    full | only | k8s | final) export GATE_MODE="$mode" ;;
     *) export GATE_MODE=fast ;;
   esac
+  # T15.10.6 (DEC-076): read by step_dormant -- --final is the only mode where "still
+  # dormant" is a hard failure rather than a warning.
+  if [ "$mode" = final ]; then export GATE_FINAL=1; else export GATE_FINAL=0; fi
 
   echo "gate: mode=$mode, tree=$REPO_ROOT${REPO_ROOT:+ @ $(git rev-parse --short HEAD 2>/dev/null)}"
   check_ollama_num_parallel
