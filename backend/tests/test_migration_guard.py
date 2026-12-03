@@ -54,13 +54,11 @@ def _write(tmp_path: Path, name: str, body: str) -> Path:
 
 def _body(upgrade_call: str, tag: str = "") -> str:
     """One statement in ``upgrade()``, an empty ``downgrade()``, an optional
-    ``# contract: DEC-xxx`` line -- the shape most of this file's cases need."""
-    prefix = f"\n{tag}\n" if tag else "\n"
-    return (
-        f"{prefix}\ndef upgrade() -> None:\n"
-        f"    {upgrade_call}\n\n\n"
-        "def downgrade() -> None:\n    pass\n"
-    )
+    ``# contract: DEC-xxx`` line immediately above the call -- the tag only excuses a
+    finding on the same line or the line immediately above it (DA-15-migr-guard-static
+    blocker 2), so it must sit right next to the call, not just "somewhere in the file"."""
+    call_line = f"    {tag}\n    {upgrade_call}\n" if tag else f"    {upgrade_call}\n"
+    return "\n\ndef upgrade() -> None:\n" f"{call_line}\n\n" "def downgrade() -> None:\n    pass\n"
 
 
 # --- drop_* / rename_table calls -------------------------------------------------------
@@ -140,11 +138,38 @@ def test_alter_column_widening_nullable_true_is_not_flagged(guard, tmp_path: Pat
 
 def test_alter_column_narrowing_passes_with_contract_tag(guard, tmp_path: Path) -> None:
     body = (
-        "\n# contract: DEC-123\n\ndef upgrade() -> None:\n"
+        "\n\ndef upgrade() -> None:\n"
+        "    # contract: DEC-123\n"
         '    op.alter_column("widgets", "name", nullable=False)\n\n\n'
         "def downgrade() -> None:\n    pass\n"
     )
     path = _write(tmp_path, "0006_narrow_tagged.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+
+
+def test_alter_column_server_default_none_fails_without_tag(guard, tmp_path: Path) -> None:
+    """Dropping a default (``server_default=None``) is destructive-adjacent: old app code
+    that relies on the DB default when inserting without that column can start hitting
+    NOT-NULL violations."""
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    op.alter_column("widgets", "name", server_default=None)\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0006b_drop_default.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+def test_alter_column_server_default_none_passes_with_tag(guard, tmp_path: Path) -> None:
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        "    # contract: DEC-55\n"
+        '    op.alter_column("widgets", "name", server_default=None)\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0006c_drop_default_tagged.py", body)
     result = guard.check_file(path)
     assert result.ok
 
@@ -171,7 +196,8 @@ def test_raw_destructive_sql_in_execute_fails_without_tag(guard, tmp_path: Path,
 
 def test_raw_destructive_sql_in_execute_passes_with_tag(guard, tmp_path: Path) -> None:
     body = (
-        '\n# contract: DEC-42\n\ndef upgrade() -> None:\n    op.execute("DROP TABLE widgets")\n\n\n'
+        "\n\ndef upgrade() -> None:\n"
+        '    # contract: DEC-42\n    op.execute("DROP TABLE widgets")\n\n\n'
         "def downgrade() -> None:\n    pass\n"
     )
     path = _write(tmp_path, "0008_raw_tagged.py", body)
@@ -292,8 +318,9 @@ def test_unresolved_execute_argument_fails_closed(guard, tmp_path: Path) -> None
 
 def test_unresolved_execute_argument_passes_with_tag(guard, tmp_path: Path) -> None:
     body = (
-        "\n# contract: DEC-7\n\ndef upgrade() -> None:\n"
+        "\n\ndef upgrade() -> None:\n"
         '    stmt = "CREATE TABLE " + "widgets"\n'
+        "    # contract: DEC-7\n"
         "    op.execute(stmt)\n\n\n"
         "def downgrade() -> None:\n    pass\n"
     )
@@ -326,3 +353,201 @@ def test_cli_exit_code_nonzero_without_tag_zero_with_tag(guard, tmp_path: Path, 
     out = capsys.readouterr().out
     assert rc == 0
     assert "OK (contract tag present)" in out
+
+
+# --- op alias resolution (DA-15-migr-guard-static blocker 1) ------------------------------
+
+
+def test_op_import_alias_is_resolved(guard, tmp_path: Path) -> None:
+    """``from alembic import op as o`` -- ``o.drop_table(...)`` must be caught exactly like
+    ``op.drop_table(...)``, not silently skipped because the receiver isn't the literal
+    name ``"op"``."""
+    body = (
+        '"""synthetic"""\nfrom __future__ import annotations\n\n'
+        "from alembic import op as o\n\n"
+        'revision = "test"\ndown_revision = None\n\n\n'
+        "def upgrade() -> None:\n"
+        '    o.drop_table("widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = tmp_path / "0017_alias.py"
+    path.write_text(body, encoding="utf-8")
+    result = guard.check_file(path)
+    assert not result.ok
+    assert result.findings
+
+
+def test_op_module_import_alias_is_resolved(guard, tmp_path: Path) -> None:
+    """``import alembic.op as x`` -- ``x.drop_column(...)`` must also be caught."""
+    body = (
+        '"""synthetic"""\nfrom __future__ import annotations\n\n'
+        "import alembic.op as x\n\n"
+        'revision = "test"\ndown_revision = None\n\n\n'
+        "def upgrade() -> None:\n"
+        '    x.drop_column("widgets", "name")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = tmp_path / "0018_alias_module.py"
+    path.write_text(body, encoding="utf-8")
+    result = guard.check_file(path)
+    assert not result.ok
+    assert result.findings
+
+
+def test_op_import_alias_passes_with_contract_tag(guard, tmp_path: Path) -> None:
+    body = (
+        '"""synthetic"""\nfrom __future__ import annotations\n\n'
+        "from alembic import op as o\n\n"
+        'revision = "test"\ndown_revision = None\n\n\n'
+        "def upgrade() -> None:\n"
+        "    # contract: DEC-321\n"
+        '    o.drop_table("widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = tmp_path / "0019_alias_tagged.py"
+    path.write_text(body, encoding="utf-8")
+    result = guard.check_file(path)
+    assert result.ok
+
+
+# --- `with op.batch_alter_table(...) as batch_op:` target (DA-15-migr-guard-static blocker 1)
+
+
+def test_batch_alter_table_drop_column_is_caught(guard, tmp_path: Path) -> None:
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    with op.batch_alter_table("widgets") as batch_op:\n'
+        '        batch_op.drop_column("name")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0020_batch_drop.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+    assert result.findings
+
+
+def test_batch_alter_table_alter_column_narrowing_is_caught(guard, tmp_path: Path) -> None:
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    with op.batch_alter_table("widgets") as batch_op:\n'
+        '        batch_op.alter_column("name", nullable=False)\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0021_batch_narrow.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+def test_batch_alter_table_passes_with_contract_tag(guard, tmp_path: Path) -> None:
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    with op.batch_alter_table("widgets") as batch_op:\n'
+        "        # contract: DEC-11\n"
+        '        batch_op.drop_column("name")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0022_batch_tagged.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+
+
+# --- `.execute(...)`/`.exec_driver_sql(...)` on an unresolved receiver --------------------
+# (op.get_bind().execute(...), `conn = op.get_bind(); conn.exec_driver_sql(...)`)
+
+
+def test_get_bind_execute_destructive_sql_is_caught(guard, tmp_path: Path) -> None:
+    """``op.get_bind().execute(...)`` -- the receiver is a Call, not ``Name("op")``; must
+    still fail closed on destructive SQL, not be skipped entirely."""
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    op.get_bind().execute("DROP TABLE widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0023_get_bind.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+def test_conn_exec_driver_sql_destructive_is_caught(guard, tmp_path: Path) -> None:
+    """``conn = op.get_bind(); conn.exec_driver_sql(...)`` -- the receiver ``conn`` is not a
+    resolved op alias at all; must still fail closed on destructive SQL."""
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        "    conn = op.get_bind()\n"
+        '    conn.exec_driver_sql("DROP TABLE widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0024_conn_exec.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+def test_conn_exec_driver_sql_safe_sql_is_not_flagged(guard, tmp_path: Path) -> None:
+    """An unresolved receiver with SQL that resolves to non-destructive text is never
+    flagged -- the exception explicitly carved out by the blocker fix ("...unless the SQL
+    resolves to non-destructive text")."""
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        "    conn = op.get_bind()\n"
+        '    conn.exec_driver_sql("CREATE INDEX ix_widgets_name ON widgets (name)")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0025_conn_exec_safe.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+    assert not result.findings
+
+
+def test_conn_exec_driver_sql_unresolved_argument_fails_closed(guard, tmp_path: Path) -> None:
+    """An unresolved receiver AND an unresolved argument must still fail closed (never
+    silently skipped just because the receiver isn't a known op alias)."""
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        "    conn = op.get_bind()\n"
+        '    stmt = "CREATE TABLE " + "widgets"\n'
+        "    conn.exec_driver_sql(stmt)\n\n\n"
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0026_conn_exec_unresolved.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+# --- contract tag scoping (DA-15-migr-guard-static blocker 2) -----------------------------
+
+
+def test_docstring_mention_does_not_excuse(guard, tmp_path: Path) -> None:
+    """A ``# contract: DEC-xxx``-shaped STRING inside the module docstring is not a real
+    comment token and must never excuse anything."""
+    body = (
+        '"""synthetic migration.\n\n# contract: DEC-999\n"""\n'
+        "from __future__ import annotations\n\n"
+        "from alembic import op\n\n"
+        'revision = "test"\ndown_revision = None\n\n\n'
+        "def upgrade() -> None:\n"
+        '    op.drop_table("widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = tmp_path / "0027_docstring_only.py"
+    path.write_text(body, encoding="utf-8")
+    result = guard.check_file(path)
+    assert not result.ok
+    assert not result.has_contract_tag
+
+
+def test_one_tag_does_not_cover_a_second_finding(guard, tmp_path: Path) -> None:
+    """A contract tag immediately above the FIRST destructive call must not blanket-excuse
+    a SECOND, unrelated destructive call elsewhere in the same file."""
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        "    # contract: DEC-1\n"
+        '    op.drop_table("widgets")\n'
+        '    op.drop_table("gadgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0028_two_findings.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+    assert len(result.findings) == 2
+    excused = {f.excused for f in result.findings}
+    assert excused == {True, False}

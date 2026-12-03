@@ -96,6 +96,76 @@ def test_find_base_sha_predates_the_two_newest_migrations() -> None:
     )
 
 
+def test_follow_rename_detection_survives_wt_merge_style_renumber(tmp_path: Path) -> None:
+    """``find_base_sha`` relies on ``git log --follow --diff-filter=A`` pairing an old
+    migration path to its new one purely through git's content-similarity rename heuristic
+    (DA-15-migr-guard-static finding 4) -- ``tools/ops/wt_merge.sh``'s own
+    ``migrations_renumber`` never uses ``git mv``: it WRITES the new-name file and
+    ``os.remove()``s the old one, both staged and committed together in one commit
+    (``renumber_if_needed``: ``git add -A`` then a single ``git commit``). This builds a
+    throwaway temp git repo, reproduces that exact shape (small header-line diff, otherwise
+    unchanged body -- the realistic case for this repo's migrations) and proves ``--follow``
+    still resolves the renumbered path back to the ORIGINAL add commit, not the renumber
+    commit. No database needed."""
+
+    def run(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+        )
+        return result.stdout.strip()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run("init", "-q")
+    run("config", "user.email", "test@example.com")
+    run("config", "user.name", "Test")
+
+    versions = repo / "versions"
+    versions.mkdir()
+    old_path = versions / "0001_widgets.py"
+    old_body = (
+        '"""widgets\n\nRevision ID: 0001_widgets\nRevises: \n"""\n'
+        'revision: str = "0001_widgets"\n'
+        "down_revision: str | None = None\n\n"
+        "from alembic import op\n\n\n"
+        "def upgrade() -> None:\n"
+        '    op.execute("CREATE TABLE widgets (id serial PRIMARY KEY)")\n\n\n'
+        "def downgrade() -> None:\n"
+        '    op.execute("DROP TABLE widgets")\n'
+    )
+    old_path.write_text(old_body, encoding="utf-8")
+    run("add", "-A")
+    run("commit", "-q", "-m", "add 0001_widgets")
+    add_commit = run("rev-parse", "HEAD")
+
+    # Unrelated intervening history, same as a real repo between a migration's addition and
+    # a later merge/renumber.
+    (versions / "NOTES.md").write_text("notes\n", encoding="utf-8")
+    run("add", "-A")
+    run("commit", "-q", "-m", "unrelated change")
+
+    # Simulate migrations_renumber(): write the new-name file (only the header lines
+    # change), os.remove the old one, stage + commit BOTH in one commit -- never `git mv`.
+    new_path = versions / "0002_widgets.py"
+    new_body = old_body.replace("Revision ID: 0001_widgets", "Revision ID: 0002_widgets").replace(
+        'revision: str = "0001_widgets"', 'revision: str = "0002_widgets"'
+    )
+    new_path.write_text(new_body, encoding="utf-8")
+    old_path.unlink()
+    run("add", "-A")
+    run("commit", "-q", "-m", "chore(migrations): renumber onto next's head (wt_merge.sh)")
+
+    log = run("log", "--follow", "--diff-filter=A", "--format=%H", "--", "versions/0002_widgets.py")
+    add_commits = log.splitlines()
+    assert add_commits, "git --follow lost the rename across the renumber commit"
+    oldest = add_commits[-1]
+    assert oldest == add_commit, (
+        f"--follow resolved the renumbered file's add-commit to {oldest}, expected the"
+        f" original add commit {add_commit} -- git's rename-similarity heuristic did not"
+        " survive the write-new+remove-old renumber shape wt_merge.sh actually uses"
+    )
+
+
 def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> None:
     """Not a vacuous check: the old model genuinely does not know about the columns/tables
     the two newest migrations add, so the INSERT/SELECT test below is a real proof, not a

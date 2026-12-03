@@ -3,13 +3,29 @@
 
 A migration's ``upgrade()`` may not contain destructive SQL/ops -- ``op.drop_table``,
 ``op.drop_column``, ``op.drop_index``, ``op.drop_constraint``, ``op.rename_table``, a
-narrowing ``op.alter_column`` (``nullable=False``, an explicit ``type_=``, or
-``new_column_name=``), or raw ``DROP TABLE/COLUMN/INDEX/CONSTRAINT``, ``ALTER TABLE ...
-RENAME``, ``RENAME TO`` or ``TRUNCATE`` inside ``op.execute(...)`` -- unless the migration
-file also carries a ``# contract: DEC-xxx`` comment, documenting an owner-approved breaking
-change (DEC-075/076, dormant-code cascade: a destructive migration ships on the single
-integration branch `next` as soon as it is reviewed, so the static check runs BEFORE merge,
-not only at promotion time).
+narrowing ``op.alter_column`` (``nullable=False``, an explicit ``type_=``,
+``new_column_name=``, or ``server_default=None``), or raw ``DROP TABLE/COLUMN/INDEX/
+CONSTRAINT``, ``ALTER TABLE ... RENAME``, ``RENAME TO`` or ``TRUNCATE`` inside
+``op.execute(...)``/``op.exec_driver_sql(...)`` -- unless the destructive line (or the line
+immediately above it) also carries a real ``# contract: DEC-xxx`` comment TOKEN (via
+``tokenize``, never a bare substring match over the whole file -- a docstring or string
+literal that happens to contain the same text never excuses anything, and a tag only ever
+excuses the one finding it is attached to, never every finding in the file), documenting an
+owner-approved breaking change (DEC-075/076, dormant-code cascade: a destructive migration
+ships on the single integration branch `next` as soon as it is reviewed, so the static check
+runs BEFORE merge, not only at promotion time).
+
+Receiver resolution (DA-15-migr-guard-static blocker 1): the literal name ``"op"`` is never
+hardcoded as the only valid receiver. ``from alembic import op as o`` / ``import alembic.op
+as x`` are resolved as aliases of ``op`` itself; the target of
+``with op.batch_alter_table(...) as batch_op:`` is resolved too -- its ``drop_column``/
+``alter_column``/``drop_constraint``/etc. calls are exactly as destructive as the equivalent
+top-level ``op.*`` call, the standard Alembic idiom for column drops/renames. Any
+``.execute(...)``/``.exec_driver_sql(...)`` call is checked regardless of its receiver --
+``op.get_bind().execute(...)``, a batch handle's, or ``conn.exec_driver_sql(...)`` via
+``conn = op.get_bind()`` are all routed through the same fail-closed SQL resolution as a
+direct ``op.execute(...)`` call: the receiver does not change whether the SQL text itself is
+destructive.
 
 Scope, deliberately narrow (see docs/DORMANT_FEATURES.md, "Migrations of dormant features
 are still expand-only"): only ``upgrade()`` is scanned. ``downgrade()`` legitimately reverses
@@ -39,7 +55,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import re
+import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,9 +89,11 @@ class UnresolvedExecuteArgument(Exception):
 class Finding:
     line: int
     description: str
+    excused: bool = False
 
     def __str__(self) -> str:  # pragma: no cover - trivial
-        return f"line {self.line}: {self.description}"
+        tag = " [excused by a `# contract: DEC-xxx` comment]" if self.excused else ""
+        return f"line {self.line}: {self.description}{tag}"
 
 
 @dataclass
@@ -84,7 +104,9 @@ class CheckResult:
 
     @property
     def ok(self) -> bool:
-        return not self.findings or self.has_contract_tag
+        """Every finding must be individually excused -- a contract tag that excuses one
+        finding never covers a different one (DA-15-migr-guard-static blocker 2)."""
+        return all(f.excused for f in self.findings)
 
 
 def _literal_strings(node: ast.AST) -> list[str]:
@@ -183,6 +205,7 @@ def _alter_column_findings(node: ast.Call) -> list[Finding]:
     findings: list[Finding] = []
     for kw in node.keywords:
         is_false = isinstance(kw.value, ast.Constant) and kw.value.value is False
+        is_none = isinstance(kw.value, ast.Constant) and kw.value.value is None
         if kw.arg == "nullable" and is_false:
             findings.append(
                 Finding(
@@ -192,13 +215,90 @@ def _alter_column_findings(node: ast.Call) -> list[Finding]:
             )
         elif kw.arg == "type_":
             findings.append(
-                Finding(node.lineno, "op.alter_column(..., type_=...) changes a column's type")
+                Finding(
+                    node.lineno,
+                    "op.alter_column(..., type_=...) changes a column's type",
+                )
             )
         elif kw.arg == "new_column_name":
             findings.append(
-                Finding(node.lineno, "op.alter_column(..., new_column_name=...) renames a column")
+                Finding(
+                    node.lineno,
+                    "op.alter_column(..., new_column_name=...) renames a column",
+                )
+            )
+        elif kw.arg == "server_default" and is_none:
+            findings.append(
+                Finding(
+                    node.lineno,
+                    "op.alter_column(..., server_default=None) drops an existing default"
+                    " -- old app code relying on the DB default can start hitting NOT-NULL"
+                    " violations",
+                )
             )
     return findings
+
+
+def _collect_op_aliases(tree: ast.Module) -> set[str]:
+    """Names bound to the alembic ``op`` module in this file: the literal ``op`` import
+    (always included), ``from alembic import op as <alias>``, and ``import alembic.op as
+    <alias>``. Anything bound to one of these aliases is treated exactly like a literal
+    ``op.*`` call -- the receiver name ``"op"`` is never hardcoded as the only valid one
+    (DA-15-migr-guard-static blocker 1)."""
+    aliases = {"op"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "alembic":
+            for alias in node.names:
+                if alias.name == "op" and alias.asname:
+                    aliases.add(alias.asname)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "alembic.op" and alias.asname:
+                    aliases.add(alias.asname)
+    return aliases
+
+
+def _collect_batch_aliases(func: ast.FunctionDef, op_aliases: set[str]) -> set[str]:
+    """``with op.batch_alter_table(...) as <name>:`` -- ``<name>`` is a batch-operations
+    handle whose ``drop_column``/``alter_column``/``drop_constraint``/etc. calls are exactly
+    as destructive as the equivalent top-level ``op.*`` call: the standard Alembic idiom for
+    column drops/renames, previously invisible to this guard (DA-15-migr-guard-static
+    blocker 1)."""
+    aliases: set[str] = set()
+    for node in ast.walk(func):
+        if not isinstance(node, ast.With):
+            continue
+        for item in node.items:
+            call = item.context_expr
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "batch_alter_table"
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id in op_aliases
+                and isinstance(item.optional_vars, ast.Name)
+            ):
+                aliases.add(item.optional_vars.id)
+    return aliases
+
+
+def _contract_tag_lines(source: str) -> set[int]:
+    """Line numbers carrying a real ``# contract: DEC-xxx`` comment TOKEN -- via
+    ``tokenize``, never a bare substring match over the raw source text, so a docstring or
+    any other string literal that happens to contain the same text never counts
+    (DA-15-migr-guard-static blocker 2)."""
+    lines: set[int] = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT and CONTRACT_RE.search(tok.string):
+                lines.add(tok.start[0])
+    except (
+        tokenize.TokenError,
+        SyntaxError,
+        IndentationError,
+    ):  # pragma: no cover - defensive
+        pass
+    return lines
 
 
 def _execute_findings(
@@ -236,6 +336,7 @@ def destructive_findings(path: Path) -> list[Finding]:
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
     symbols = _collect_module_symbols(tree)
+    op_aliases = _collect_op_aliases(tree)
     upgrade_func = next(
         (
             node
@@ -247,29 +348,51 @@ def destructive_findings(path: Path) -> list[Finding]:
     if upgrade_func is None:
         return [Finding(1, "no upgrade() function found in this migration")]
     loop_vars = _collect_loop_var_strings(upgrade_func, symbols)
+    batch_aliases = _collect_batch_aliases(upgrade_func, op_aliases)
+    op_like = op_aliases | batch_aliases
     findings: list[Finding] = []
     for node in ast.walk(upgrade_func):
         if not isinstance(node, ast.Call):
             continue
-        if not (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)):
-            continue
-        if node.func.value.id != "op":
+        if not isinstance(node.func, ast.Attribute):
             continue
         name = node.func.attr
+        receiver = node.func.value
+
+        if name in ("execute", "exec_driver_sql"):
+            # Checked regardless of receiver: op.execute(...), an alias's, a batch handle's,
+            # op.get_bind().execute(...) (receiver is a Call), or conn.exec_driver_sql(...)
+            # via `conn = op.get_bind()` (receiver is an unresolved Name) -- the receiver
+            # does not change whether the SQL text itself is destructive (DA-15-migr-guard-
+            # static blocker 1).
+            findings.extend(_execute_findings(node, symbols, loop_vars))
+            continue
+
+        if not (isinstance(receiver, ast.Name) and receiver.id in op_like):
+            continue
+
         if name in DESTRUCTIVE_OP_CALLS:
             findings.append(Finding(node.lineno, f"op.{name}(...) is destructive"))
         elif name == "alter_column":
             findings.extend(_alter_column_findings(node))
-        elif name == "execute":
-            findings.extend(_execute_findings(node, symbols, loop_vars))
     return findings
 
 
 def check_file(path: Path) -> CheckResult:
     source = path.read_text(encoding="utf-8")
-    findings = destructive_findings(path)
-    has_tag = bool(CONTRACT_RE.search(source))
-    return CheckResult(path=path, findings=findings, has_contract_tag=has_tag)
+    raw_findings = destructive_findings(path)
+    contract_lines = _contract_tag_lines(source)
+    findings = [
+        Finding(
+            f.line,
+            f.description,
+            excused=f.line in contract_lines or (f.line - 1) in contract_lines,
+        )
+        for f in raw_findings
+    ]
+    return CheckResult(
+        path=path, findings=findings, has_contract_tag=bool(contract_lines)
+    )
 
 
 def check_directory(versions_dir: Path) -> list[CheckResult]:
@@ -291,13 +414,18 @@ def main(argv: list[str] | None = None) -> int:
     for result in results:
         if not result.findings:
             continue
-        status = (
-            "OK (contract tag present)" if result.has_contract_tag else "FAIL (no contract tag)"
-        )
+        if result.ok:
+            status = "OK (contract tag present)"
+        elif result.has_contract_tag:
+            status = "FAIL (contract tag present but does not cover this finding)"
+        else:
+            status = "FAIL (no contract tag)"
         print(f"{result.path.name}: {status}")
         for finding in result.findings:
             print(f"  {finding}")
-    print(f"migration_guard: {len(results)} migration(s) checked, {len(failed)} failing")
+    print(
+        f"migration_guard: {len(results)} migration(s) checked, {len(failed)} failing"
+    )
     if failed:
         print(
             "Add a `# contract: DEC-xxx` comment to the migration file to acknowledge an"
