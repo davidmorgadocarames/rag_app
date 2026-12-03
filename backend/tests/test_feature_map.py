@@ -72,11 +72,12 @@ def test_coverage_numbers_match_what_the_report_quotes() -> None:
     real registry, so a future registry change that silently shifts them is caught here
     instead of only in a hand-typed report. Block 14-B2 added "assistant-conversational-core"
     (covered by auth.spec.ts, so `without_e2e` is unchanged). Block 15-G1 added
-    "auth-closed-signup" (no e2e yet -- the admin "Accounts" UI is 15-G3's job)."""
+    "auth-closed-signup" (no e2e yet -- the admin "Accounts" UI is 15-G3's job). Block
+    cache-A added "rag-answer-cache" (dormant, no UI/route yet -- no e2e either)."""
     total = len(REGISTRY)
     without_e2e = len([entry for entry in REGISTRY if not FEATURE_DOCS[entry.id].e2e])
-    assert total == 41
-    assert without_e2e == 24
+    assert total == 42
+    assert without_e2e == 25
 
 
 def test_generate_feature_map_is_deterministic() -> None:
