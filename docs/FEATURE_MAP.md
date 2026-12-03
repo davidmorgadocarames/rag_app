@@ -172,6 +172,21 @@
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase11_stability.md`
 
+### Assistant
+
+| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|
+| `assistant-conversational-core` | Shared conversational core (fast path + LLM router) | 14-B2 | enabled | /chat | `rag_app.assistant.core` importable | `auth.spec.ts` | mutating |
+
+**`assistant-conversational-core`** -- Shared conversational core (fast path + LLM router)
+
+- Prerequisites: auth; a question not an exact greeting/thanks/farewell
+- User steps: send a message that is NOT an exact greeting (e.g. a misspelled 'hol', a follow-up, an off-topic question)
+- Observable result: the message is classified (chitchat/security/followup/ambiguous/off_topic) by the LLM router instead of the old binary classifier -- a security question still retrieves+cites as before; a misclassified/invalid router reply degrades to the same grounded security path (never bypasses retrieval/citation). T14.2.5/T14.2.6 (block 14-C1): a follow-up in the SAME conversation (``/chat/stream`` only -- `POST /chat` has no conversation) now has the previous turn and a bounded structured summary available to the router, written back after every answered turn except an exact fast-path greeting/thanks/farewell (14-C1-fix: that case is already exempt from the daily cap and must not cost a second LLM call; best-effort otherwise: a dropped/unreachable update never breaks the turn). T14.2.7 (block 14-C2): retrieval now searches with the router's resolved, English standalone_query instead of the raw message -- a follow-up like 'where does it rank?' now retrieves the actual document, not just the right intent label; the streamed/returned answer still addresses the original message, in the user's own language. T14.3.1/T14.3.3/T14.3.4 (block 14-D1): an 'ambiguous' message gets the router's own clarifying question (no extra LLM call, asks instead of guessing); an 'off_topic' message gets a polite, LLM-phrased redirect; neither retrieves. Every abstention (no matching chunks, or an ungrounded answer) is now an LLM-phrased conversational reply, in the user's own language, instead of a fixed English sentence -- it may rephrase or point at a related topic retrieval actually found, but never invents a claim about the original question.
+- Key source files: `backend/src/rag_app/assistant/core.py`, `backend/src/rag_app/assistant/router.py`, `backend/src/rag_app/assistant/fast_path.py`, `backend/src/rag_app/assistant/memory.py`, `backend/src/rag_app/assistant/replies.py`
+- Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
+- Docs: `docs/adr/adr_phase14_assistant.md`
+
 ### Quality
 
 | id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
@@ -449,7 +464,7 @@
 
 ## Coverage: features with no e2e spec
 
-**23 of 39** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
+**23 of 40** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
 
 - `stack-health-endpoint` -- Liveness endpoint (/health)
 - `stack-postgres` -- Postgres

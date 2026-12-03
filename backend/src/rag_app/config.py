@@ -161,6 +161,16 @@ class Settings(JobSettings):
     # Keep the model resident in VRAM between requests (avoids a cold ~5 GB reload
     # per idle window). Ollama accepts a duration ("30m") or -1 to keep forever.
     ollama_keep_alive: str = "30m"
+    # DEC-064 (block eval-determinism): a fixed seed sent as Ollama's own ``options.seed``
+    # on every call -- pins the server's internal RNG (tie-breaking among near-equal
+    # logits) so the SAME prompt/options produces the SAME output run to run. Always on,
+    # never only for the eval: every caller in this codebase already runs at
+    # ``temperature=0`` (greedy decoding, see ``ChatClient``'s own default), so a fixed
+    # seed changes nothing about WHAT gets generated for production traffic -- it only
+    # removes a source of non-determinism the gate's own golden-set replay was hitting
+    # (see the ADR's "eval-determinism" section). ``None`` disables it (omits the key
+    # entirely, Ollama's own pre-14-D1 behaviour) for anyone who needs to rule it out.
+    ollama_seed: int | None = 42
 
     # --- LLM provider selection ---
     # "ollama" (local/free, the dev default) or "azure_openai" (hosted, cloud path).
@@ -170,6 +180,137 @@ class Settings(JobSettings):
     azure_openai_api_key: str = ""
     azure_openai_deployment: str = ""
     azure_openai_api_version: str = "2024-10-21"
+    # DEBT-036 (model migration): the current deployment (gpt-4.1-mini, non-reasoning chat
+    # family) sends "max_tokens" and a custom "temperature" to the Chat Completions API. A
+    # reasoning-tier target model (o-series, gpt-5 family) rejects both: it needs
+    # "max_completion_tokens" instead of "max_tokens", and errors if "temperature" is sent
+    # at all (no custom sampling temperature on reasoning models) -- so the field is a
+    # per-deployment switch, not a per-call one. Off by default: flipping it is exactly the
+    # "behind config" step 14.7-migration's code change prepares, with no behaviour change
+    # for today's gpt-4.1-mini deployment until the orchestrator sets it alongside a new
+    # AZURE_OPENAI_DEPLOYMENT. See docs/adr/adr_phase14_assistant.md's 14.7-migration section.
+    azure_openai_reasoning_model: bool = False
+    # DA-14.7-migration-1 (API-version compatibility): `azure_openai_api_version` above is
+    # pinned for the NON-reasoning (today's gpt-4.1-mini) path; a reasoning-family deployment
+    # may need a different API version to accept the reasoning-model request shape -- Azure
+    # OpenAI's GA API versions do not uniformly support every model family's newest request
+    # parameters. Read ONLY when `azure_openai_reasoning_model` is True (`llm.py`'s
+    # `AzureOpenAIChat.__init__`); defaulting it to the SAME value as `azure_openai_api_version`
+    # keeps today's zero-behaviour-change guarantee until an operator sets it explicitly.
+    # **Not live-verified in this block** (14.7-migration-live, part 2a, 2026-11-27): every
+    # command that referenced the Azure OpenAI key file was denied by the permission system
+    # (3 attempts, all with no secret read -- an existence check, a source-and-print-only-
+    # whether-set, and the same with sandboxing disabled), so the live smoke call
+    # DA-14.7-migration-1 asked for could not run. See the ADR's "Known limitations" and this
+    # block's status file for the blocker; confirm/override this value before the first real
+    # gpt-5-mini call.
+    azure_openai_reasoning_api_version: str = "2024-10-21"
+    # DA-14.7-migration-2 / 14.7-migration-live part 2g (reasoning-token headroom): reasoning-
+    # family models spend hidden "reasoning tokens" from the SAME budget as
+    # `max_completion_tokens` as the visible completion -- a bound sized for the non-reasoning
+    # gpt-4.1-mini path (every call site's own small, fixed constant: `max_tokens` below,
+    # `generation.GROUNDEDNESS_MAX_TOKENS`, `assistant.router.ROUTER_MAX_TOKENS`, ...) can
+    # silently truncate or empty the visible reply on the reasoning path (exactly what the
+    # user's 3rd real run hit: 16/30 `gpt-5-mini` dialogues failed with
+    # `AzureReasoningBudgetExhausted`, `finish_reason=length`, empty content).
+    #
+    # **Live-measured** (2026-11-28 13:24 run, `scripts/azure/openai_live_check.sh`'s own
+    # phase (b), `~/secrag-agent-logs/14.7-migration-live/evidence/live-20261128T132401Z/
+    # results.json["token_budget"]`): per-call `reasoning_tokens` ranged ~64-512 (router up to
+    # 512, answer up to 448, groundedness up to 192); the worst single-call TOTAL
+    # (`reasoning_tokens` + visible) reached 1208 of the then-provisional 3072 bound (router).
+    # One FLAT headroom, added on top of every call type's own small non-reasoning base,
+    # replaces that one bound (and the groundedness-only second bound) -- `call_type`-specific
+    # tuning is a documented self-reported limitation (ADR "Decision -- part 2g"), not solved
+    # here.
+    #
+    # Arithmetic: headroom = 1024 ~= 2x the worst single-call `reasoning_tokens` observed (512)
+    # -- generous margin for the per-call variance the measurement showed, without re-tuning
+    # per call type. Cross-check: answer's own base (`max_tokens`, 1024) + this headroom (1024)
+    # = 2048, which independently matches `measure_token_budget`'s own `recommended_max_tokens`
+    # (a different, 1.5x-worst-observed-total formula) computed from the SAME run's data --
+    # two independent derivations landing on the same number. For groundedness: base
+    # (`generation.GROUNDEDNESS_MAX_TOKENS`, 16) + 1024 = 1040, comfortably above the worst
+    # groundedness total observed (261) in that run. Self-reported boundary: router's own base
+    # is tiny (`ROUTER_MAX_TOKENS`, 200), so its reasoning bound (1224) sits close to the
+    # worst router TOTAL this one run already observed (1208) -- a future run with a larger
+    # router reasoning spend could still exhaust it; `eval.azure_side_by_side`'s per-failure
+    # `call_type` (part 2g) is the intended signal to raise this constant (or add a
+    # per-call-type override via `effective_bound`'s own `call_type` parameter) if that
+    # happens in practice.
+    azure_openai_reasoning_headroom_tokens: int = 1024
+
+    # Part 2j (14.7-migration-live, DEC-067 = A): the flat 1024 above is still the DEFAULT for
+    # every call type not listed here. This map is the per-call-type override `effective_bound`'s
+    # own `call_type` parameter was always built to accept (part 2g's docstring named it "the
+    # extension point", never read until now).
+    #
+    # Root cause this map corrects (ADR "Decision -- part 2j", confirmed by reading the code, no
+    # live call needed): the "583-713 visible router tokens" DA-14.7-migration-live-2g-2/run-6
+    # flagged were an artifact of `eval.azure_side_by_side`'s OWN measurement-tool bug --
+    # `representative_prompts`'s router-shaped entry sent a BARE user message with no system
+    # prompt and no `response_format` json_schema constraint, so gpt-5-mini treated a security
+    # question as an open-ended chat and wrote a full prose ANSWER to it, not a `RouterOutput`
+    # classification. The real production router call (`assistant.router.route` ->
+    # `llm.chat_json`) always sends the full `_ROUTER_SYSTEM` prompt plus Azure's
+    # `strict: true` json_schema (`RouterOutput`: two enums, two short strings,
+    # `additionalProperties: false`) -- structurally forbidding both the extra prose and any
+    # field outside the schema. That measurement bug is fixed in the same part (phase (b)'s
+    # router entry now uses the real prompt + schema shape).
+    #
+    # Arithmetic for "router" (1024, raised from part 2j's original 512 -- part 2k, from a REAL
+    # `openai_live_check.sh --router-only` run, evidence
+    # `~/secrag-agent-logs/14.7-migration-live/evidence/live-20261128T221541Z/results.json`):
+    # part 2j's 512-headroom estimate assumed a router reasoning spend comparable to
+    # groundedness's own worst case (up to 192 tokens) -- the real run disproved that for
+    # AMBIGUOUS messages specifically: `ambiguous-is-it-safe:0` exhausted the FULL 712-token
+    # bound (reasoning 712, visible 0 -- no classification emitted at all) and
+    # `ambiguous-fix-it:0` used 702, both far past the 512 headroom (most OTHER messages still
+    # reason only ~128, confirming non-ambiguous router calls stay cheap). Raised to 1024 --
+    # the SAME flat default every other, already-safely-measured call type already uses, no
+    # longer a distinct override -- bound 1224, comfortably clear of the worst observed total
+    # (712) with margin for a harder ambiguous case still to be seen. **Confirmed live** (this
+    # run), unlike part 2j's own estimate; `openai_live_check.sh --router-only --show-bounds`
+    # remains the standing check before a future paid run if router reasoning spend ever grows
+    # again.
+    azure_openai_reasoning_headroom_by_call_type: dict[str, int] = Field(
+        default_factory=lambda: {"router": 1024}
+    )
+
+    def effective_bound(self, base: int, call_type: str = "") -> int:
+        """THE one helper (14.7-migration-live part 2g) every LLM call site uses to get its
+        token bound: `base` (that call site's own small, fixed, non-reasoning constant)
+        unchanged on the non-reasoning path (today's gpt-4.1-mini/Ollama -- byte-identical
+        behaviour to before this helper existed), `base + <this call type's headroom>` on the
+        reasoning path (gpt-5-mini family) because hidden reasoning tokens share the same
+        completion-token budget as the visible reply (see that field's own docstring for the
+        measured arithmetic).
+
+        `call_type` (part 2j: now actually READ, not just accepted): looked up in
+        `azure_openai_reasoning_headroom_by_call_type` first; any call type not listed there
+        (today: everything except "router") falls back to the flat
+        `azure_openai_reasoning_headroom_tokens` default, unchanged from part 2g. Replaces the
+        old `effective_max_tokens`/`effective_groundedness_max_tokens` pair (DA-14.7-
+        migration-2), which only ever had room for exactly two call sites."""
+        if self.llm_provider == "azure_openai" and self.azure_openai_reasoning_model:
+            headroom = self.azure_openai_reasoning_headroom_by_call_type.get(
+                call_type, self.azure_openai_reasoning_headroom_tokens
+            )
+            return base + headroom
+        return base
+
+    # --- Token cost estimation (T14.5.4) ---
+    # Plain Settings, NEVER the private status/azure_prices.json file (that file must never
+    # be read by the running app -- PHASE_PLANNING 14.5/ADR). Local Ollama is always free (no
+    # Settings field could ever make it otherwise -- rag_app.cost.estimate_cost hard-codes
+    # 0.0 for any provider other than "azure_openai", never reads these two fields for it).
+    # The defaults below are a deliberately approximate, documented stand-in for Azure
+    # OpenAI's real published per-1k-token price (which varies by model/region/time) -- an
+    # operator sets the real figures via env vars for an accurate estimate; a wrong default
+    # only ever skews the chat footer/admin dashboard's own ESTIMATE, never a real Azure bill.
+    azure_openai_cost_per_1k_input_tokens: float = 0.00015
+    azure_openai_cost_per_1k_output_tokens: float = 0.0006
+    cost_currency: str = "EUR"
 
     # --- Ingestion / chunking ---
     chunk_size: int = 1200

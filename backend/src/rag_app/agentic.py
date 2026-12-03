@@ -65,11 +65,12 @@ def reformulate(chat: ChatClient, query: str) -> str:
         {"role": "system", "content": _REWRITE_SYSTEM},
         {"role": "user", "content": query},
     ]
+    settings = get_settings()
     return chat.chat(
         messages,
         temperature=0.0,
-        max_tokens=REWRITE_MAX_TOKENS,
-        num_ctx=get_settings().num_ctx_answer,
+        max_tokens=settings.effective_bound(REWRITE_MAX_TOKENS, "rewrite"),
+        num_ctx=settings.num_ctx_answer,
         call_type="rewrite",
     ).strip()
 

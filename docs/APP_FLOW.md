@@ -122,11 +122,34 @@ Admin dashboard (/admin)  [authenticated, role=admin, MFA set on the session]
      cap is reached the stream sends the `conversation` event and one `error` event
      (`daily_cap_reached`, "SecRAG has reached its daily answer limit … come back after
      midnight UTC") and stores nothing; the one-shot `POST /chat` answers **429** with
-     `Retry-After` (seconds to UTC midnight). A greeting (fast path, no LLM call) is never
-     counted or refused.
-   - **Classifies intent.** Small talk / greetings ("hello", "thanks", "who are you") take a **fast-path**:
-     an instant, honest, non-sourced reply — no retrieval, no citations, no abstention.
-   - Security questions run the grounded RAG pipeline: retrieve → rerank → generate → groundedness check.
+     `Retry-After` (seconds to UTC midnight). An EXACT greeting/thanks/farewell (fast path) is
+     exempt from the cap on BOTH endpoints (14-B2-fix, TRD §6.2) — a typo'd greeting or any
+     router-classified chit-chat turn still counts, since T14.2.2 even a chit-chat reply is a
+     small real LLM call, not a free canned one.
+   - **Understands the message** (TRD §6.2): an EXACT greeting/thanks/farewell (en/es —
+     "hello", "hola", "thanks") takes the **fast path** and skips the router only; a typo'd
+     greeting ("hol"), a follow-up, an ambiguous or off-topic message all go through the **LLM
+     router** instead, which classifies intent/language and rewrites an English standalone
+     query. Every reply is in the user's own detected language (D14.1): a chit-chat-classified
+     message gets a brief, honest, LLM-generated reply (template fallback on failure) — no
+     retrieval, no citations, no abstention. An **ambiguous** message gets the router's own
+     clarifying question instead — asks, rather than guessing. An **off-topic** message gets
+     a polite, LLM-phrased redirect, never an uncited answer (TRD §6.5). A misclassified or
+     adversarial router reply can never bypass retrieval/citation: any failure degrades to the
+     conservative "security" fallback carrying the user's raw message.
+   - **Remembers the conversation** (TRD §6.3, block 14-C1 — `/chat/stream` only; the one-shot
+     `POST /chat` has no conversation at all, so it never reads or writes memory). Before the
+     router runs, the server reads this conversation's own bounded summary (topics/entities/
+     OWASP edition/open questions) and its last clean turn — never another conversation's,
+     even for the same account. After the turn is answered and stored, the summary is updated
+     (one more small LLM call) **before** the `done`/`error` event below — best-effort: if that
+     update fails or comes back invalid, the OLD summary is kept untouched and the turn is
+     unaffected either way.
+   - Security and follow-up questions run the grounded RAG pipeline: retrieve → rerank →
+     generate → groundedness check. An abstention from that pipeline (no matching source, or
+     an ungrounded answer) is now an LLM-phrased, honest reply in the user's own language —
+     never the same fixed English sentence for everyone — that may suggest rephrasing or a
+     related topic retrieval actually found, but never invents a fact (TRD §6.5).
    - Streams **Server-Sent Events** back. The **first** event is `conversation` with the
      `conversation_id` (the conversation and the user message are stored first, in one
      transaction); then `stage` (classifying/retrieving/reranking/generating/checking) and `token`
@@ -137,6 +160,14 @@ Admin dashboard (/admin)  [authenticated, role=admin, MFA set on the session]
      (the one that wakes Ollama's own scaled-to-zero `bge-m3` replica on a cold start) starts
      and ends. Additive to the contract above: an older/other client simply ignores an
      unrecognised event type.
+   - **Visible plan (T14.4.1/T14.4.2, block 14-D2):** the SAME `step` event also carries four
+     more steps, each with an optional, human-readable `detail` built only from already-
+     classified/derived values (never a prompt): `understood` (every turn — the detected
+     intent/language), `searching`/`found_sources` (security/follow-up turns only — the
+     English standalone query + detected OWASP edition, then the retrieved chunk count),
+     `writing_answer` (right before generation). The chat UI's collapsed-by-default "plan"
+     panel renders these as a short, expandable transcript of what the assistant is doing —
+     never the system prompt, never raw retrieved text.
    - **Every failure** — data key cannot be unwrapped, storage, embeddings/retrieval, reranking, LLM —
      ends the stream with an `error` event (`code` + user-facing `detail`), never a cut stream. The
      failed turn is stored as an **assistant error marker**, so no conversation holds a user message

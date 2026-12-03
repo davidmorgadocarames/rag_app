@@ -13,6 +13,7 @@ from collections.abc import Iterator
 import pytest
 
 from rag_app import generation, reranking, timing
+from rag_app.assistant.router import RouterOutput
 from rag_app.generation import (
     INSUFFICIENT,
     StreamResult,
@@ -167,7 +168,14 @@ def test_token_stream_step_is_recorded_even_on_a_mid_stream_disconnect() -> None
 
 
 class _FakeChatSync:
-    """Non-streaming ``chat()``: first call answers, second call is the groundedness verdict."""
+    """Non-streaming ``chat()``: first call answers, second call is the groundedness verdict.
+
+    ``chat_json`` (T14.2.3's router call, block 14-B2): always returns the caller's
+    ``fallback`` -- same minimal fake as ``test_llm_bounds.py::_RecordingChat``. Every
+    security-path query in this file is plain English security text, so the router's
+    conservative fallback (intent "security", the raw query) IS the behaviour under test;
+    it never touches ``self.calls`` (a separate counter from the real `chat()` calls below).
+    """
 
     def __init__(self, answer_text: str, verdict: str = "GROUNDED") -> None:
         self._answer_text = answer_text
@@ -178,9 +186,17 @@ class _FakeChatSync:
         self.calls += 1
         return self._answer_text if self.calls == 1 else self._verdict
 
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
+
 
 class _FakeChatStreamSeq:
-    """Streaming ``chat_stream()``: one fixed delta sequence per call, in order."""
+    """Streaming ``chat_stream()``: one fixed delta sequence per call, in order.
+
+    ``chat_json``: see ``_FakeChatSync`` above -- same reasoning, same always-fallback fake.
+    """
 
     def __init__(self, sequences: list[list[str]]) -> None:
         self._sequences = sequences
@@ -192,6 +208,11 @@ class _FakeChatStreamSeq:
         yield from seq
         if usage is not None:
             usage.add(Usage(prompt_tokens=10, completion_tokens=len(seq)))
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
 
 
 def _timing_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -318,6 +339,32 @@ def test_answer_question_emits_the_expected_atomic_steps(
     assert steps_delta == pytest.approx(stage_delta, abs=0.02)
 
 
+def test_answer_question_chitchat_returns_an_llm_reply_without_retrieval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-14-B2 finding 3 (14-B2-fix): ``answer_question`` (``POST /chat``, non-streaming)
+    gained the SAME chit-chat branch the stream path already has (T14.2.1) -- an exact
+    greeting gets a grounded, non-abstained reply with NO retrieval call at all, the
+    non-streaming mirror of
+    ``test_answer_question_stream_chitchat_emits_classify_and_canned_reply_steps``. Fails on
+    pre-14-B2 code: ``answer_question`` had no chit-chat branch at all, so "hi" would have
+    run full RAG straight into the deliberately-broken ``hybrid_search`` below."""
+
+    def _boom(*_a: object, **_k: object) -> object:
+        raise AssertionError("retrieval must never run for a chit-chat turn")
+
+    monkeypatch.setattr(generation, "hybrid_search", _boom)
+    chat = _FakeChatSync("")  # empty reply -> falls back to the safe bilingual template
+
+    answer = generation.answer_question(None, "hi", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert answer.grounded is True
+    assert answer.text  # the non-empty template fallback (empty fake LLM reply)
+    assert answer.citations == []
+    assert chat.calls == 1, "only the chit-chat reply call should run (no groundedness verdict)"
+
+
 def test_answer_question_stream_emits_the_expected_atomic_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -328,6 +375,7 @@ def test_answer_question_stream_emits_the_expected_atomic_steps(
     )
     chat = _FakeChatStreamSeq([["Use prepared statements ", "[1]."], ["GROUNDED"]])
     before = _step_counts()
+    classify_stage_before = _stage_sum("classify")
 
     list(
         generation.answer_question_stream(
@@ -339,7 +387,6 @@ def test_answer_question_stream_emits_the_expected_atomic_steps(
 
     after = _step_counts()
     for pair in (
-        ("classifying", "classify_intent"),
         ("generating", "build_prompt"),
         ("generating", "llm_first_token"),
         ("generating", "token_stream"),
@@ -349,22 +396,432 @@ def test_answer_question_stream_emits_the_expected_atomic_steps(
         ("checking", "parse_verdict"),
     ):
         assert after.get(pair, 0.0) > before.get(pair, 0.0), pair
+    # T14.2.1/T14.2.3 (block 14-B2): classify_intent's own step is gone from the live
+    # pipeline (replaced by the shared `understand()` -- fast path, then the LLM router);
+    # the coarse "classify" STAGE total is still recorded around that call.
+    assert _stage_sum("classify") > classify_stage_before
 
 
 def test_answer_question_stream_chitchat_emits_classify_and_canned_reply_steps() -> None:
-    """The chit-chat fast path never calls the LLM -- only classify_intent and
-    stream_canned_reply are observed, nothing from retrieving/reranking/generating/checking."""
+    """T14.2.1/T14.2.2 (block 14-B2): the fast path matches "hi" and skips the router --
+    only the coarse "classify"/"responding" stage totals and the "stream_canned_reply" step
+    are observed, nothing from retrieving/reranking/generating/checking. The reply is now
+    LLM-generated (``_FakeChatSync("")``'s empty ``chat()`` reply falls back to the safe
+    template, P14-D1), not a hard-coded canned string, but the step/stage NAMES recording the
+    word-by-word streaming are unchanged."""
     before = _step_counts()
+    classify_stage_before = _stage_sum("classify")
+    responding_stage_before = _stage_sum("responding")
 
     list(generation.answer_question_stream(None, "hi", chat=_FakeChatSync("")))  # type: ignore[arg-type]
 
     after = _step_counts()
-    classify = ("classifying", "classify_intent")
     canned = ("responding", "stream_canned_reply")
-    assert after.get(classify, 0.0) > before.get(classify, 0.0)
     assert after.get(canned, 0.0) > before.get(canned, 0.0)
+    assert _stage_sum("classify") > classify_stage_before
+    assert _stage_sum("responding") > responding_stage_before
     build_prompt = ("generating", "build_prompt")
     assert after.get(build_prompt, 0.0) == before.get(build_prompt, 0.0)
+
+
+# --- T14.2.5 (block 14-C1): memory forwarded into understand() -----------------------------
+
+
+def test_answer_question_stream_forwards_summary_and_last_turn_into_understand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``api.conversations`` reads memory on its own session and passes it here as plain
+    ``summary``/``last_turn`` kwargs -- this test proves they reach ``understand()``
+    unchanged, without needing a real conversation/DB. Fails on the pre-14-C1 code with a
+    ``TypeError`` (``answer_question_stream`` took no such kwargs at all)."""
+    calls: list[tuple[str, str | None, str | None, str | None]] = []
+    real_understand = generation.understand
+
+    def spy(
+        chat: object,
+        query: str,
+        *,
+        summary: str | None = None,
+        last_turn: str | None = None,
+        previous_intent: str | None = None,
+    ) -> object:
+        calls.append((query, summary, last_turn, previous_intent))
+        return real_understand(  # type: ignore[arg-type]
+            chat, query, summary=summary, last_turn=last_turn, previous_intent=previous_intent
+        )
+
+    monkeypatch.setattr(generation, "understand", spy)
+
+    list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "hi",
+            chat=_FakeChatSync(""),
+            summary='{"topics": ["sqli"]}',
+            last_turn="User: hello\nAssistant: hi there",
+            previous_intent="ambiguous",
+        )
+    )
+
+    assert calls == [
+        ("hi", '{"topics": ["sqli"]}', "User: hello\nAssistant: hi there", "ambiguous")
+    ]
+
+
+def test_answer_question_stream_defaults_memory_to_none() -> None:
+    """``POST /chat`` (``answer_question``) never passes memory at all (TF24, no
+    conversation); the stream path must still work with the defaults, same as before 14-C1."""
+    events = list(generation.answer_question_stream(None, "hi", chat=_FakeChatSync("")))  # type: ignore[arg-type]
+    assert any(isinstance(e, StreamResult) for e in events)
+
+
+# --- T14.2.7 (block 14-C2): retrieval searches with the router's standalone_query -----------
+
+
+class _FakeChatSyncWithRouterOutput:
+    """Like ``_FakeChatSync``, but ``chat_json`` returns a CALLER-SUPPLIED ``RouterOutput``
+    instead of always echoing ``fallback`` -- needed to prove retrieval sees a REWRITTEN
+    ``standalone_query``, which ``_FakeChatSync``'s always-fallback ``chat_json`` can never
+    exercise (its fallback's ``standalone_query`` is always the raw query, by the router's
+    own conservative-fallback construction)."""
+
+    def __init__(
+        self, router_output: RouterOutput, answer_text: str, verdict: str = "GROUNDED"
+    ) -> None:
+        self._router_output = router_output
+        self._answer_text = answer_text
+        self._verdict = verdict
+        self.calls = 0
+
+    def chat(self, *_a: object, **_kw: object) -> str:
+        self.calls += 1
+        return self._answer_text if self.calls == 1 else self._verdict
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return self._router_output
+
+
+class _FakeChatStreamSeqWithRouterOutput:
+    """Streaming twin of ``_FakeChatSyncWithRouterOutput`` above (mirrors
+    ``_FakeChatStreamSeq``'s own ``chat_stream`` shape)."""
+
+    def __init__(self, router_output: RouterOutput, sequences: list[list[str]]) -> None:
+        self._router_output = router_output
+        self._sequences = sequences
+        self.calls = 0
+
+    def chat_stream(self, *_a: object, usage: Usage | None = None, **_kw: object) -> Iterator[str]:
+        seq = self._sequences[self.calls]
+        self.calls += 1
+        yield from seq
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=10, completion_tokens=len(seq)))
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return self._router_output
+
+
+def test_answer_question_retrieves_with_the_standalone_query_not_the_original(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T14.2.7: a follow-up's raw message means nothing to hybrid search on its own --
+    retrieval must search with the router's resolved, self-contained English
+    ``standalone_query``. Fails on pre-14-C2 code: ``hybrid_search`` would be called with the
+    ORIGINAL message, never the rewrite.
+
+    ``intent="security"`` here (not ``"followup"``): ``answer_question`` has no conversation
+    memory at all (TF24/DEC-059), so DA-router-reliability-2's guard would otherwise untrust
+    a context-free raw ``"followup"`` -- ``retrieval_query`` uses ``standalone_query`` the
+    SAME way for both intents, so this test's own mechanism is unaffected."""
+    router_output = RouterOutput(
+        intent="security",
+        language="en",
+        standalone_query="How does SQL injection rank in the OWASP Top 10 2021?",
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "It ranks #3 [1].")
+    seen_queries: list[str] = []
+
+    def fake_hybrid_search(_session: object, query: str, **_kw: object) -> list[object]:
+        seen_queries.append(query)
+        return [_chunk()]
+
+    monkeypatch.setattr(generation, "hybrid_search", fake_hybrid_search)
+
+    generation.answer_question(None, "where does it rank?", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert seen_queries == ["How does SQL injection rank in the OWASP Top 10 2021?"]
+
+
+def test_answer_question_still_generates_with_the_original_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Generation must still address what the user actually typed, in their own language
+    (D14.1) -- the ``standalone_query`` is for retrieval only (T14.2.7)."""
+    router_output = RouterOutput(
+        intent="security", language="es", standalone_query="REWRITTEN ENGLISH QUERY"
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "Queda en el puesto 3 [1].")
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    seen_generation_queries: list[str] = []
+    real_build_messages = generation.build_messages
+
+    def spy_build_messages(query: str, chunks: object) -> object:
+        seen_generation_queries.append(query)
+        return real_build_messages(query, chunks)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(generation, "build_messages", spy_build_messages)
+
+    generation.answer_question(None, "¿y eso, en qué puesto queda?", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert seen_generation_queries == ["¿y eso, en qué puesto queda?"]
+
+
+def test_answer_question_retrieval_falls_back_to_the_original_query_on_router_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The router's own conservative fallback (any failure -> security intent, raw query)
+    means retrieval still searches with the ORIGINAL message when the router is
+    unreachable -- T14.2.7 introduces no new, less-safe behaviour."""
+
+    class _RaisingRouterChat:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat_json(self, *_a: object, **_kw: object) -> object:
+            raise TimeoutError("boom")
+
+        def chat(self, *_a: object, **_kw: object) -> str:
+            self.calls += 1
+            return "Use prepared statements [1]." if self.calls == 1 else "GROUNDED"
+
+    chat = _RaisingRouterChat()
+    seen_queries: list[str] = []
+
+    def fake_hybrid_search(_session: object, query: str, **_kw: object) -> list[object]:
+        seen_queries.append(query)
+        return [_chunk()]
+
+    monkeypatch.setattr(generation, "hybrid_search", fake_hybrid_search)
+
+    generation.answer_question(
+        None,
+        "how do I prevent SQL injection?",
+        chat=chat,
+        use_rerank=False,  # type: ignore[arg-type]
+    )
+
+    assert seen_queries == ["how do I prevent SQL injection?"]
+
+
+def test_answer_question_stream_retrieves_with_the_standalone_query_not_the_original(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming twin of
+    ``test_answer_question_retrieves_with_the_standalone_query_not_the_original`` -- the
+    embed call, the hybrid search and the rerank call must all search with the rewritten
+    English ``standalone_query``, not the original message."""
+    router_output = RouterOutput(
+        intent="security",
+        language="en",
+        standalone_query="How does the OS command injection ranking compare?",
+    )
+    chat = _FakeChatStreamSeqWithRouterOutput(router_output, [["Use ", "[1]."], ["GROUNDED"]])
+    seen_queries: list[str] = []
+
+    monkeypatch.setattr(
+        generation,
+        "embed_query",
+        lambda _embedder, query: (seen_queries.append(("embed", query)) or [0.0]),
+    )
+
+    def fake_hybrid_search(_session: object, query: str, **_kw: object) -> list[object]:
+        seen_queries.append(("hybrid_search", query))
+        return [_chunk()]
+
+    monkeypatch.setattr(generation, "hybrid_search", fake_hybrid_search)
+
+    def fake_rerank(_self: object, query: str, chunks: list[object], _top_n: int) -> list[object]:
+        seen_queries.append(("rerank", query))
+        return chunks
+
+    monkeypatch.setattr(reranking.CrossEncoderReranker, "rerank", fake_rerank)
+
+    list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "what about that one, which rank is it?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    expected = "How does the OS command injection ranking compare?"
+    assert seen_queries == [
+        ("embed", expected),
+        ("hybrid_search", expected),
+        ("rerank", expected),
+    ]
+
+
+# --- T14.2.9 (block 14-C3, DEC-062): named-edition version filter ---------------------------
+
+
+def test_answer_question_scopes_retrieval_to_a_named_owasp_edition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEC-062 option A: when the resolved query names a corpus OWASP edition, retrieval is
+    scoped to it. Fails on pre-14-C3 code: ``version`` would always be ``None`` here (the
+    caller passed none explicitly)."""
+    router_output = RouterOutput(
+        intent="security",
+        language="en",
+        standalone_query="What rank does SQL injection have in the 2021 OWASP Top 10?",
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "It's A03 [1].")
+    seen_versions: list[str | None] = []
+
+    def fake_hybrid_search(
+        _session: object, _query: str, *, version: str | None = None, **_kw: object
+    ) -> list[object]:
+        seen_versions.append(version)
+        return [_chunk()]
+
+    monkeypatch.setattr(generation, "hybrid_search", fake_hybrid_search)
+
+    generation.answer_question(None, "where does it rank?", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert seen_versions == ["2021"]
+
+
+def test_answer_question_never_scopes_retrieval_when_no_edition_is_named(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEC-062's own wording: 'never when not named' -- a plain security question (no
+    edition mentioned anywhere) must retrieve across every corpus version."""
+    router_output = RouterOutput(
+        intent="security", language="en", standalone_query="How do I prevent SQL injection?"
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "Use prepared statements [1].")
+    seen_versions: list[str | None] = []
+
+    def fake_hybrid_search(
+        _session: object, _query: str, *, version: str | None = None, **_kw: object
+    ) -> list[object]:
+        seen_versions.append(version)
+        return [_chunk()]
+
+    monkeypatch.setattr(generation, "hybrid_search", fake_hybrid_search)
+
+    generation.answer_question(None, "how do I prevent SQL injection?", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert seen_versions == [None]
+
+
+def test_answer_question_an_explicit_version_wins_over_the_named_edition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller-supplied ``version`` (e.g. the CLI's ``--version``) is an explicit, deliberate
+    choice -- it must never be silently overridden by the auto-detected named edition."""
+    router_output = RouterOutput(
+        intent="security",
+        language="en",
+        standalone_query="What rank does SQL injection have in the 2021 OWASP Top 10?",
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "It's A03 [1].")
+    seen_versions: list[str | None] = []
+
+    def fake_hybrid_search(
+        _session: object, _query: str, *, version: str | None = None, **_kw: object
+    ) -> list[object]:
+        seen_versions.append(version)
+        return [_chunk()]
+
+    monkeypatch.setattr(generation, "hybrid_search", fake_hybrid_search)
+
+    generation.answer_question(
+        None,
+        "where does it rank?",
+        chat=chat,
+        use_rerank=False,
+        version="2025",  # type: ignore[arg-type]
+    )
+
+    assert seen_versions == ["2025"]
+
+
+def test_answer_question_stream_scopes_retrieval_to_a_named_owasp_edition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming twin of ``test_answer_question_scopes_retrieval_to_a_named_owasp_edition``."""
+    router_output = RouterOutput(
+        intent="security",
+        language="en",
+        standalone_query="What rank does injection have in the 2025 OWASP Top 10?",
+    )
+    chat = _FakeChatStreamSeqWithRouterOutput(router_output, [["Use ", "[1]."], ["GROUNDED"]])
+    seen_versions: list[str | None] = []
+
+    monkeypatch.setattr(generation, "embed_query", lambda _embedder, _query: [0.0])
+
+    def fake_hybrid_search(
+        _session: object, _query: str, *, version: str | None = None, **_kw: object
+    ) -> list[object]:
+        seen_versions.append(version)
+        return [_chunk()]
+
+    monkeypatch.setattr(generation, "hybrid_search", fake_hybrid_search)
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+
+    list(
+        generation.answer_question_stream(
+            None,
+            "what rank does it have now?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    assert seen_versions == ["2025"]
+
+
+def test_answer_question_stream_still_generates_with_the_original_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The streamed reply must still address what the user actually typed, in their own
+    language (D14.1) -- T14.2.7 only changes what retrieval searches with."""
+    router_output = RouterOutput(
+        intent="security", language="es", standalone_query="REWRITTEN ENGLISH QUERY"
+    )
+    chat = _FakeChatStreamSeqWithRouterOutput(router_output, [["Use ", "[1]."], ["GROUNDED"]])
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+    seen_generation_queries: list[str] = []
+    real_stream_answer_tokens = generation._stream_answer_tokens
+
+    def spy_stream_answer_tokens(
+        chat_arg: object, query: str, chunks: object, usage: object
+    ) -> object:
+        seen_generation_queries.append(query)
+        return real_stream_answer_tokens(chat_arg, query, chunks, usage)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(generation, "_stream_answer_tokens", spy_stream_answer_tokens)
+
+    list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "¿y eso, en qué puesto queda?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    assert seen_generation_queries == ["¿y eso, en qué puesto queda?"]
 
 
 # --- T13.12.5 (DEBT-062): StreamStep sub-step events (embed_query start/end) ----------------
@@ -375,7 +832,11 @@ def test_answer_question_stream_emits_embed_query_start_and_end_exactly_once_in_
 ) -> None:
     """The security path brackets the (potentially slow, cold-start) embed call with
     exactly one start and one end ``StreamStep``, in the right place: after the
-    "retrieving" stage, before any further stage event."""
+    "retrieving" stage, before any further stage event. T14.4.1 (block 14-D2) now also
+    emits plan-panel steps (``understood``/``searching``/``found_sources``/
+    ``writing_answer``) around this SAME pipeline -- this test narrows its own filter to
+    ``embed_query`` specifically, its original and only target (see the new
+    ``test_assistant_plan_events.py`` for the new steps' own coverage)."""
     monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
     monkeypatch.setattr(
@@ -391,17 +852,22 @@ def test_answer_question_stream_emits_embed_query_start_and_end_exactly_once_in_
         )
     )
 
-    steps = [e for e in events if isinstance(e, StreamStep)]
-    assert [(s.stage, s.step, s.phase) for s in steps] == [
+    embed_steps = [e for e in events if isinstance(e, StreamStep) and e.step == "embed_query"]
+    assert [(s.stage, s.step, s.phase) for s in embed_steps] == [
         ("retrieving", "embed_query", "start"),
         ("retrieving", "embed_query", "end"),
     ]
     # The embed step sits strictly between the "retrieving" stage event and the next
-    # ("reranking") stage event -- never before/after the wrong stage.
-    kinds = [
-        ("stage", e.stage) if isinstance(e, StreamStage) else ("step", e.phase)
+    # ("reranking") stage event -- never before/after the wrong stage. Filtered to
+    # stage events + embed_query steps ONLY, ignoring the new interleaved "searching" step
+    # (T14.4.1), which this test is not about.
+    relevant = [
+        e
         for e in events
-        if isinstance(e, StreamStage | StreamStep)
+        if isinstance(e, StreamStage) or (isinstance(e, StreamStep) and e.step == "embed_query")
+    ]
+    kinds = [
+        ("stage", e.stage) if isinstance(e, StreamStage) else ("step", e.phase) for e in relevant
     ]
     retrieving_idx = kinds.index(("stage", "retrieving"))
     reranking_idx = kinds.index(("stage", "reranking"))
@@ -410,12 +876,16 @@ def test_answer_question_stream_emits_embed_query_start_and_end_exactly_once_in_
     assert retrieving_idx + 2 < reranking_idx
 
 
-def test_answer_question_stream_chitchat_never_emits_a_step_event() -> None:
-    """The chit-chat fast path never touches retrieval/embedding at all -- no StreamStep,
-    ever (DA-less regression guard: a future refactor that accidentally always embeds would
-    fail this)."""
+def test_answer_question_stream_chitchat_never_touches_retrieval_or_embedding() -> None:
+    """The chit-chat fast path never touches retrieval/embedding at all. T14.4.1 (block
+    14-D2): it NOW emits the plan panel's own "understood" step (every turn gets exactly
+    one, by design, including chit-chat) -- this test narrows to confirm no embedding/
+    retrieval-specific step ever fires for chit-chat (DA-less regression guard: a future
+    refactor that accidentally always embeds would fail this)."""
     events = list(generation.answer_question_stream(None, "hi", chat=_FakeChatSync("")))  # type: ignore[arg-type]
-    assert not [e for e in events if isinstance(e, StreamStep)]
+    steps = [e for e in events if isinstance(e, StreamStep)]
+    assert [(s.stage, s.step, s.phase) for s in steps] == [("classifying", "understood", "end")]
+    assert steps[0].detail == "chitchat/en"
 
 
 def test_answer_question_emits_one_timing_record_with_no_pii(
@@ -542,4 +1012,236 @@ def test_answer_question_stream_chitchat_still_emits_one_timing_record(
     assert payload["streaming"] is True
     assert payload["ttft_ms"] is None
     assert "classify_ms" in payload
-    assert "generate_ms" not in payload
+
+
+# --- T14.3.1/T14.3.3/T14.3.4 (block 14-D1): conversational ambiguous/off_topic/abstention ---
+# Every test below fails on pre-14-D1 code: `ambiguous`/`off_topic` fell through to the SAME
+# retrieve-and-answer path as `security` (no clarifying question/redirect branch existed),
+# and every abstention was the fixed English `_ABSTENTION_TEXT`, never this fake's own text.
+
+
+def test_answer_question_ambiguous_returns_the_clarifying_question_without_retrieval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(*_a: object, **_k: object) -> object:
+        raise AssertionError("ambiguous must never retrieve")
+
+    monkeypatch.setattr(generation, "hybrid_search", _boom)
+    router_output = RouterOutput(
+        intent="ambiguous",
+        language="en",
+        standalone_query="How do I fix this?",
+        clarification="What exactly would you like help fixing?",
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "unused")
+
+    answer = generation.answer_question(None, "How do I fix this?", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert answer.text == "What exactly would you like help fixing?"
+    assert chat.calls == 0, "no extra LLM call -- the router's own clarification is reused"
+
+
+def test_answer_question_off_topic_returns_the_llm_redirect_without_retrieval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(*_a: object, **_k: object) -> object:
+        raise AssertionError("off_topic must never retrieve")
+
+    monkeypatch.setattr(generation, "hybrid_search", _boom)
+    router_output = RouterOutput(
+        intent="off_topic", language="en", standalone_query="what's the weather like today?"
+    )
+    chat = _FakeChatSyncWithRouterOutput(
+        router_output, "That's outside what I can help with -- ask me about security!"
+    )
+
+    answer = generation.answer_question(
+        None, "what's the weather like today?", chat=chat, use_rerank=False
+    )  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert answer.text == "That's outside what I can help with -- ask me about security!"
+    assert chat.calls == 1, "exactly one LLM call -- the redirect itself"
+
+
+def test_answer_question_stream_ambiguous_emits_responding_without_retrieval() -> None:
+    router_output = RouterOutput(
+        intent="ambiguous",
+        language="es",
+        standalone_query="¿Cómo lo arreglo?",
+        clarification="¿Qué exactamente te gustaría arreglar?",
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "unused")
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "¿Cómo lo arreglo?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.text == "¿Qué exactamente te gustaría arreglar?"
+    assert result.answer.abstained is False
+    tokens = "".join(e.text for e in events if isinstance(e, StreamToken))
+    assert tokens.strip() == "¿Qué exactamente te gustaría arreglar?"
+    assert chat.calls == 0
+
+
+def test_answer_question_stream_off_topic_emits_responding_without_retrieval() -> None:
+    router_output = RouterOutput(
+        intent="off_topic", language="en", standalone_query="can you write me a poem?"
+    )
+    chat = _FakeChatSyncWithRouterOutput(router_output, "I can only help with security topics.")
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "can you write me a poem?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.text == "I can only help with security topics."
+    assert result.answer.abstained is False
+    assert chat.calls == 1
+
+
+def test_answer_question_abstention_is_conversational_when_no_chunks_are_retrieved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T14.3.4: the conversational abstention (LLM-phrased) replaces the literal
+    `_ABSTENTION_TEXT`. Fails on pre-14-D1 code: `answer.text` would be the fixed English
+    sentence, never this fake's own reply."""
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [])
+    chat = _FakeChatSync("I don't have a reliable source for that specific question.")
+
+    answer = generation.answer_question(
+        None, "How do I prevent SQL injection?", chat=chat, use_rerank=False
+    )  # type: ignore[arg-type]
+
+    assert answer.abstained is True
+    assert answer.text == "I don't have a reliable source for that specific question."
+    assert answer.text != generation._ABSTENTION_TEXT
+
+
+def test_answer_question_abstention_passes_the_detected_language_and_related_topics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PHASE_PLANNING.md 14.3's own wording: "related topics only if retrieval found them" --
+    a NOT_GROUNDED verdict (retrieval found something, just not enough to ground an answer)
+    passes the found chunks' headings through; the message's own language (detected by
+    `guess_language` on the router's conservative fallback) reaches the abstention call."""
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _FakeChatSync("Use parameterized queries [1].", verdict="NOT_GROUNDED")
+    captured: dict[str, object] = {}
+    real_generate_abstention_reply = generation.generate_abstention_reply
+
+    def spy(chat_: object, query: str, language: str, **kw: object) -> str:
+        captured["language"] = language
+        captured["related_topics"] = kw.get("related_topics")
+        return real_generate_abstention_reply(chat_, query, language, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(generation, "generate_abstention_reply", spy)
+
+    answer = generation.answer_question(
+        None, "¿Cómo prevengo la inyección SQL?", chat=chat, use_rerank=False
+    )  # type: ignore[arg-type]
+
+    assert answer.abstained is True
+    assert captured["language"] == "es"
+    assert captured["related_topics"] == ["h"]  # _chunk()'s own heading
+
+
+class _FakeChatStreamWithRouterAndAbstention:
+    """Combines a fixed ``chat_json`` router output, a ``chat_stream`` sequence (generate,
+    then groundedness) and a single ``chat()`` reply for the abstention call that follows a
+    NOT_GROUNDED verdict -- no existing fake in this file covers all three."""
+
+    def __init__(
+        self, router_output: RouterOutput, sequences: list[list[str]], abstention_reply: str
+    ) -> None:
+        self._router_output = router_output
+        self._sequences = sequences
+        self._abstention_reply = abstention_reply
+        self.stream_calls = 0
+        self.chat_calls = 0
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return self._router_output
+
+    def chat_stream(self, *_a: object, usage: Usage | None = None, **_kw: object) -> Iterator[str]:
+        seq = self._sequences[self.stream_calls]
+        self.stream_calls += 1
+        yield from seq
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=10, completion_tokens=len(seq)))
+
+    def chat(self, *_a: object, **_kw: object) -> str:
+        self.chat_calls += 1
+        return self._abstention_reply
+
+
+def test_answer_question_stream_abstention_is_conversational_when_no_chunks_are_retrieved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [])
+    router_output = RouterOutput(
+        intent="security", language="en", standalone_query="How do I prevent SQL injection?"
+    )
+    chat = _FakeChatStreamWithRouterAndAbstention(
+        router_output, [], "I don't have a reliable source for that specific question."
+    )
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "How do I prevent SQL injection?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.abstained is True
+    assert result.answer.text == "I don't have a reliable source for that specific question."
+    assert result.answer.text != generation._ABSTENTION_TEXT
+    assert chat.chat_calls == 1
+
+
+def test_answer_question_stream_abstention_is_conversational_when_not_grounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    router_output = RouterOutput(
+        intent="security", language="en", standalone_query="How do I prevent SQL injection?"
+    )
+    chat = _FakeChatStreamWithRouterAndAbstention(
+        router_output,
+        [["Use parameterized queries ", "[1]."], ["NOT_GROUNDED"]],
+        "I don't have a reliable source for that specific question.",
+    )
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "How do I prevent SQL injection?",
+            chat=chat,  # type: ignore[arg-type]
+            use_rerank=False,
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.abstained is True
+    assert result.answer.text == "I don't have a reliable source for that specific question."
+    assert chat.chat_calls == 1

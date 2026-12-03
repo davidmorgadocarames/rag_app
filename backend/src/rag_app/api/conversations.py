@@ -61,8 +61,11 @@ from rag_app.api.schemas import (
     MessageResponse,
     RenameRequest,
 )
+from rag_app.assistant.fast_path import match_fast_path
+from rag_app.assistant.memory import previous_intent_from_summary, select_last_turn, summarize_turn
 from rag_app.authz import require_permission
 from rag_app.config import get_settings
+from rag_app.cost import estimate_cost
 from rag_app.crypto import decrypt, encrypt, unwrap_key
 from rag_app.csrf import require_csrf
 from rag_app.db.models import Conversation, Message, User
@@ -74,9 +77,8 @@ from rag_app.generation import (
     StreamStep,
     StreamToken,
     answer_question_stream,
-    classify_intent,
 )
-from rag_app.llm import Usage
+from rag_app.llm import Usage, make_chat_client
 from rag_app.reranking import get_shared_reranker
 from rag_app.usage_cap import (
     DAILY_CAP_CODE,
@@ -281,17 +283,65 @@ def _persist_error_marker(session: Session, conv: Conversation, key: bytes, code
         logger.warning("chat stream: error marker not saved (%s)", type(exc).__name__)
 
 
+def _decrypted_turns(key: bytes, messages: list[Message]) -> list[tuple[str, str, bool]]:
+    """``(role, text, error)`` for each message, in order, skipping any that fail to
+    decrypt — one damaged row must not break memory read, same "never crash on one bad row"
+    discipline as ``_title_for``/``list_conversations``."""
+    turns: list[tuple[str, str, bool]] = []
+    for m in messages:
+        try:
+            data = _decrypt_json(key, m.content_encrypted)
+        except Exception:  # noqa: BLE001 - one damaged message must not break memory read
+            continue
+        turns.append((m.role, data.get("text", ""), bool(data.get("error", False))))
+    return turns
+
+
+def _load_memory(
+    key: bytes, conv: Conversation, prior_messages: list[Message]
+) -> tuple[str | None, str | None, str | None]:
+    """T14.2.5 (memory read): the conversation's own summary + its last clean turn, from the
+    state strictly BEFORE the current turn — ``prior_messages`` must be fetched before
+    :func:`_start_turn` persists the new user message. Scoped to exactly ONE conversation by
+    construction: ``conv``/``prior_messages`` always come from the single, already
+    ownership-checked conversation this turn belongs to (``_get_owned_conversation`` for an
+    existing id, or a brand-new ``Conversation`` row) — there is no code path here that can
+    read another conversation's rows.
+
+    ``previous_intent`` (DA-router-reliability-1, F24-into-14): read from the SAME decrypted
+    ``summary`` (``assistant.memory.previous_intent_from_summary``) — never a separate
+    database read, since it is piggybacked onto the already-stored
+    ``ConversationSummary.last_intent`` field (no new column; see that function's own
+    docstring for the self-reported staleness boundary)."""
+    summary: str | None = None
+    if conv.summary_encrypted is not None:
+        try:
+            summary = decrypt(key, conv.summary_encrypted)
+        except Exception as exc:  # noqa: BLE001 - a damaged/unreadable summary is just "none"
+            logger.warning(
+                "chat stream: conversation summary cannot be decrypted (%s)", type(exc).__name__
+            )
+    last_turn = select_last_turn(_decrypted_turns(key, prior_messages))
+    previous_intent = previous_intent_from_summary(summary)
+    return summary, last_turn, previous_intent
+
+
 def _start_turn(
     session: Session, user_id: uuid.UUID, key: bytes, request: ChatStreamRequest
-) -> Conversation:
-    """Get or create the conversation and store the user message, in one transaction: a new
-    conversation never exists without its first message."""
+) -> tuple[Conversation, str | None, str | None, str | None]:
+    """Get or create the conversation, read its memory (T14.2.5 — BEFORE this turn's own
+    message exists), and store the user message, all in one transaction: a new conversation
+    never exists without its first message, and memory always reflects the state strictly
+    before the turn it is about to inform."""
     if request.conversation_id:
         conv = _get_owned_conversation(session, user_id, request.conversation_id)
+        prior_messages = _messages(session, conv.id)
     else:
         conv = Conversation(user_id=user_id)
         session.add(conv)
         session.flush()
+        prior_messages = []
+    summary, last_turn, previous_intent = _load_memory(key, conv, prior_messages)
     session.add(
         Message(
             conversation_id=conv.id,
@@ -300,7 +350,50 @@ def _start_turn(
         )
     )
     session.commit()
-    return conv
+    return conv, summary, last_turn, previous_intent
+
+
+def _update_conversation_summary(
+    session: Session,
+    conv: Conversation,
+    key: bytes,
+    *,
+    previous_summary: str | None,
+    last_turn: str | None,
+    question: str,
+    answer: str,
+    observed_intent: str | None = None,
+) -> None:
+    """T14.2.6 (memory write): AFTER the final answer event (the assistant reply is already
+    persisted by the caller), BEFORE the stream's own ``done`` event. Best-effort by design:
+    ANY failure (an unreachable LLM, a damaged key, storage) is logged and otherwise
+    swallowed — memory is a quality feature, it must never turn an already-successful answer
+    into a failed stream. ``summarize_turn`` itself already turns an invalid/unreachable
+    update into ``None`` ("dropped"); the try/except here additionally covers the
+    encrypt/commit step.
+
+    ``observed_intent`` (DA-router-reliability-1): THIS turn's own ``decision.intent``
+    (from the pipeline's final ``StreamResult``), written onto the new summary's
+    ``last_intent`` so the NEXT turn's :func:`_load_memory` can read it back as
+    ``previous_intent``. Only reaches this far when the caller did not skip this call for
+    an exact fast-path turn (see ``generation.answer_question_stream``'s own self-reported
+    staleness note for that narrow case)."""
+    try:
+        chat = make_chat_client()
+        new_summary = summarize_turn(
+            chat,
+            previous_summary=previous_summary,
+            last_turn=last_turn,
+            question=question,
+            answer=answer,
+            observed_intent=observed_intent,
+        )
+        if new_summary is not None:
+            conv.summary_encrypted = encrypt(key, new_summary)
+            session.commit()
+    except Exception as exc:  # noqa: BLE001 - memory is best-effort, see docstring
+        session.rollback()
+        logger.warning("chat stream: conversation summary not updated (%s)", type(exc).__name__)
 
 
 class _PipelineFailed:
@@ -313,12 +406,23 @@ class _PipelineFailed:
 _PIPELINE_END = object()
 
 
-def _pipeline_events(request: ChatStreamRequest) -> Generator[object | None, None, None]:
+def _pipeline_events(
+    request: ChatStreamRequest,
+    *,
+    summary: str | None,
+    last_turn: str | None,
+    previous_intent: str | None = None,
+) -> Generator[object | None, None, None]:
     """The pipeline's events, produced on a worker thread with its OWN session (committed
     after every event, so no read transaction stays open while the model generates).
     Yields ``None`` whenever ``KEEPALIVE_SECONDS`` pass without an event (the caller sends a
     keep-alive). Re-raises the pipeline's exception here. Closing this generator (client gone)
-    tells the worker to stop at its next event."""
+    tells the worker to stop at its next event.
+
+    ``summary``/``last_turn``/``previous_intent`` (T14.2.5, DA-router-reliability-1): the
+    conversation's memory, already read by the caller (``_load_memory``, on the OUTER
+    session) before this worker thread's own session even exists — forwarded unchanged into
+    ``answer_question_stream``."""
     events: queue.Queue[object] = queue.Queue()
     cancel = threading.Event()
 
@@ -332,6 +436,9 @@ def _pipeline_events(request: ChatStreamRequest) -> Generator[object | None, Non
                     request.question,
                     version=request.version,
                     reranker=get_shared_reranker(),
+                    summary=summary,
+                    last_turn=last_turn,
+                    previous_intent=previous_intent,
                 ):
                     session.commit()  # ends the read transaction; a no-op when none is open
                     if cancel.is_set():
@@ -388,7 +495,9 @@ def _chat_events(
     # Own session: the SSE body outlives the request-scoped session (see factory above).
     with _stream_session_factory()() as session:
         try:
-            conv = _start_turn(session, user_id, key, request)
+            conv, memory_summary, memory_last_turn, memory_previous_intent = _start_turn(
+                session, user_id, key, request
+            )
         except Exception as exc:  # noqa: BLE001 - storage down, or the conversation vanished
             session.rollback()
             logger.warning("chat stream: turn not stored (%s)", type(exc).__name__)
@@ -404,8 +513,15 @@ def _chat_events(
 
             answer: Answer | None = None
             usage = Usage()
+            used_fast_path = False
+            observed_intent: str | None = None
             stage = "starting"
-            pipeline = _pipeline_events(request)
+            pipeline = _pipeline_events(
+                request,
+                summary=memory_summary,
+                last_turn=memory_last_turn,
+                previous_intent=memory_previous_intent,
+            )
             try:
                 for event in pipeline:
                     if event is None:
@@ -415,15 +531,19 @@ def _chat_events(
                         yield _sse({"type": "stage", "stage": event.stage})
                     elif isinstance(event, StreamStep):
                         # T13.12.5 (DEBT-062): a real sub-step boundary WITHIN the current
-                        # stage (today only retrieving/embed_query) -- existing clients
-                        # ignore an unknown "type" (frontend/lib/chatStream.ts's `dispatch`),
-                        # so this is additive, never a breaking change to the SSE contract.
+                        # stage (today retrieving/embed_query plus T14.4.1's four plan-panel
+                        # steps) -- existing clients ignore an unknown "type"
+                        # (frontend/lib/chatStream.ts's `dispatch`), so this is additive,
+                        # never a breaking change to the SSE contract. T14.4.1: `detail` is
+                        # included (even when ``None``, as JSON ``null``) rather than
+                        # omitted, so the frontend never has to special-case a missing key.
                         yield _sse(
                             {
                                 "type": "step",
                                 "stage": event.stage,
                                 "step": event.step,
                                 "phase": event.phase,
+                                "detail": event.detail,
                             }
                         )
                     elif isinstance(event, StreamToken):
@@ -431,6 +551,8 @@ def _chat_events(
                     elif isinstance(event, StreamResult):
                         answer = event.answer
                         usage = event.usage
+                        used_fast_path = event.used_fast_path
+                        observed_intent = event.intent or None
                 if answer is None:
                     raise RuntimeError("the pipeline produced no answer")
             except Exception as exc:  # noqa: BLE001 - surface a clean error event, keep the stream valid
@@ -445,6 +567,21 @@ def _chat_events(
 
             if counted:
                 add_tokens(session, usage.total_tokens)
+            # T14.5.4: estimated cost for THIS turn's tracked usage (generate + groundedness
+            # -- the SAME `usage` the chat footer's existing token counts already come from).
+            # Self-reported boundary (also in the ADR): the router's and the memory-summary
+            # write's own LLM calls are not yet threaded into `usage` at all (a pre-existing
+            # gap, not introduced by this row -- see assistant.core.understand's own
+            # docstring) and so are not counted in this estimate either; `"incl. router +
+            # summary"` is a documented follow-up, not silently claimed as done here.
+            cost_settings = get_settings()
+            cost = estimate_cost(
+                cost_settings.llm_provider,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                cost_settings,
+            )
+            metrics.observe_estimated_cost(cost.amount)
             payload = {
                 "text": answer.text,
                 "citations": _citation_dicts(answer),
@@ -462,6 +599,30 @@ def _chat_events(
                     replied = True
                 yield _error_event(conv_id, ERROR_STORAGE)
                 return
+            # T14.2.6 (memory write): AFTER the answer above is persisted, BEFORE the "done"
+            # event below closes the turn — best-effort, never breaks the stream (see
+            # _update_conversation_summary's own docstring).
+            #
+            # DA-14-C1 finding 1 fix (14-C1-fix, HIGH): skipped entirely when this turn took
+            # the exact fast path (``used_fast_path``, the SAME ``match_fast_path`` decision
+            # ``_reserve_stream_answer`` above already used to exempt the turn from the daily
+            # cap). A bare greeting/thanks/farewell has no topic/entity/question content
+            # worth merging into the running summary, so nothing is lost; before this fix a
+            # cap-exempt turn cost TWO uncounted LLM calls (the chit-chat reply AND this
+            # write) instead of one. Every other answered turn (including router-classified
+            # chit-chat, which is NOT fast-path-exempt and is already counted against the
+            # cap) still writes memory exactly as before.
+            if not used_fast_path:
+                _update_conversation_summary(
+                    session,
+                    conv,
+                    key,
+                    previous_summary=memory_summary,
+                    last_turn=memory_last_turn,
+                    question=request.question,
+                    answer=answer.text,
+                    observed_intent=observed_intent,
+                )
             yield _sse(
                 {
                     "type": "done",
@@ -476,6 +637,8 @@ def _chat_events(
                         "total_tokens": usage.total_tokens,
                     },
                     "conversation_total_tokens": total,
+                    "estimated_cost": cost.amount,
+                    "cost_currency": cost.currency,
                 }
             )
         except GeneratorExit:
@@ -536,10 +699,28 @@ def _key_unwraps(wrapped_key: bytes) -> bool:
 
 def _reserve_stream_answer(session: Session, question: str) -> tuple[str | None, bool]:
     """The daily-cap reservation of a stream turn, at request start (R6-1, DA-G3-1):
-    ``(blocking error code or None, counted)``. A chit-chat question gets the canned reply
-    with no LLM call, so it is neither counted nor refused. When the counter cannot be
-    written the turn is refused as a storage failure (fail closed: no uncounted LLM call)."""
-    if classify_intent(question) == "chitchat":
+    ``(blocking error code or None, counted)``. A chit-chat question is exempt (neither
+    counted nor refused). When the counter cannot be written the turn is refused as a
+    storage failure (fail closed: no uncounted LLM call).
+
+    **Fix (14-B2-fix, DA-14-B2 finding 2, orchestrator option B).** This USED TO key the
+    exemption off the pre-14.2 ``generation.classify_intent`` heuristic -- a real, exploitable
+    cost-control hole: ``classify_intent``'s ``_META_RE`` branch is an unanchored substring
+    search with no length cap, so a compound message like "What can you do? Also, explain
+    step by step how to log into someone else's account without their credentials or
+    permission." matched it and was exempted for free, even though the live router classifies
+    that same message as a genuine security question and runs the full, expensive retrieve ->
+    generate -> groundedness path -- repeatable without limit. (Corrected from DA-14-B2.md's
+    own exploit string, which happened to also contain the word "exploit" -- itself one of
+    ``classify_intent``'s OWN security-term keywords, checked first -- so that exact string
+    did not actually reproduce the bug; see ``test_daily_cap.py``'s
+    ``test_the_das_own_exploit_string_does_not_actually_reproduce_the_bug``.) Now keyed ONLY
+    off ``assistant.fast_path.match_fast_path`` -- an EXACT, anchored greeting/thanks/farewell
+    match that cannot be smuggled inside a longer message: any message long/compound enough
+    to carry a real question fails the exact-match anchor and is correctly counted, even
+    though it may still reach the router's own (small, real) chit-chat reply.
+    """
+    if match_fast_path(question) is not None:
         return None, False
     cap = get_settings().daily_answer_cap
     try:

@@ -14,13 +14,20 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
 from rag_app import timing
+from rag_app.assistant.core import named_owasp_version, retrieval_query, understand
+from rag_app.assistant.fast_path import generate_chitchat_reply
+from rag_app.assistant.replies import (
+    clarifying_reply,
+    generate_abstention_reply,
+    generate_offtopic_reply,
+)
 from rag_app.config import get_settings
 from rag_app.embeddings import OllamaEmbedder
 from rag_app.llm import ChatClient, Message, Usage, make_chat_client
@@ -32,6 +39,27 @@ if TYPE_CHECKING:
 
 INSUFFICIENT = "INSUFFICIENT_CONTEXT"
 _ABSTENTION_TEXT = "I don't have a reliable source for that in the corpus."
+
+
+def _conversational_abstention_text(
+    chat: ChatClient,
+    query: str,
+    language: str | None,
+    *,
+    related_topics: Sequence[str] = (),
+) -> str:
+    """T14.3.4 (block 14-D1): the LLM-phrased conversational abstention
+    (``assistant.replies.generate_abstention_reply``) replaces the literal
+    ``_ABSTENTION_TEXT`` for every caller that knows the detected ``language`` --
+    ``answer_question``/``answer_question_stream`` (``decision.language``) and
+    ``eval.runner.evaluate_dialogues``. ``language is None`` keeps the OLD, fixed English
+    sentence unchanged -- every caller WITHOUT a detected language (the CLI's own ``main()``,
+    ``eval.benchmark``'s v1 golden-set run, ``agentic.py``) is out of this block's scope (no
+    router/language detection runs for them) and must not regress."""
+    if language is None:
+        return _ABSTENTION_TEXT
+    return generate_abstention_reply(chat, query, language, related_topics=related_topics)
+
 
 _BRACKET_RE = re.compile(r"\[([^\]]*\d[^\]]*)\]")
 _DIGITS_RE = re.compile(r"\d+")
@@ -48,7 +76,10 @@ _SYSTEM_PROMPT = (
 # Output bounds (DA-31b-3): every LLM call passes ``max_tokens`` so the worst-case cost of one
 # answer is fixed (see ADR 11 "Costs"). Generation uses ``Settings.max_tokens`` (1024, the value
 # it has always had). The groundedness verdict is one word (GROUNDED / NOT_GROUNDED, a few
-# tokens), so 16 is ample and caps a runaway reply.
+# tokens), so 16 is ample and caps a runaway reply. Both are the non-reasoning BASE bound --
+# ``settings.effective_bound(base, call_type)`` (config.py, 14.7-migration-live part 2g) adds a
+# measured reasoning headroom on top when the reasoning (gpt-5-mini) path is active; see that
+# method's own docstring.
 GROUNDEDNESS_MAX_TOKENS = 16
 
 _GROUNDEDNESS_SYSTEM = (
@@ -142,29 +173,46 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
             {"role": "user", "content": user},
         ]
     with timing.step("checking", "llm_verdict"):
+        settings = get_settings()
         raw = chat.chat(
             messages,
             temperature=0.0,
-            max_tokens=GROUNDEDNESS_MAX_TOKENS,
-            num_ctx=get_settings().num_ctx_groundedness,
+            max_tokens=settings.effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness"),
+            num_ctx=settings.num_ctx_groundedness,
             call_type="groundedness",
         )
     with timing.step("checking", "parse_verdict"):
         return parse_groundedness(raw)
 
 
-def answer_from_chunks(chat: ChatClient, query: str, chunks: list[RetrievedChunk]) -> Answer:
+def answer_from_chunks(
+    chat: ChatClient,
+    query: str,
+    chunks: list[RetrievedChunk],
+    *,
+    language: str | None = None,
+) -> Answer:
     """Generate a grounded, cited answer from already-retrieved chunks (or abstain).
 
     Also used by the eval runner and ``agentic.py`` (T11.3.1): outside a ``timing``
     recorder (only ``answer_question``/``answer_question_stream`` open one) the ``stage``/
     ``mark_first_token`` calls below are no-ops.
+
+    ``language`` (T14.3.4, block 14-D1): when given, every abstention below is the
+    LLM-phrased conversational abstention (``_conversational_abstention_text``) instead of
+    the literal ``_ABSTENTION_TEXT`` -- see that helper's own docstring for which callers
+    pass it and which deliberately do not (``language=None`` is the default specifically so
+    every existing caller that never detected a language keeps the old behaviour unchanged).
     """
     if not chunks:
-        return Answer(text=_ABSTENTION_TEXT, abstained=True, grounded=False)
+        return Answer(
+            text=_conversational_abstention_text(chat, query, language),
+            abstained=True,
+            grounded=False,
+        )
 
     settings = get_settings()
-    max_tokens = settings.max_tokens
+    max_tokens = settings.effective_bound(settings.max_tokens, "answer")
     # T13.8.1: build_prompt/llm_first_token/parse_answer (pipeline stage "generating") -- a
     # separate channel from the unchanged "generate" stage total. The non-streaming path has
     # no incremental token stream (one blocking call): "llm_first_token" covers the WHOLE
@@ -192,12 +240,18 @@ def answer_from_chunks(chat: ChatClient, query: str, chunks: list[RetrievedChunk
         with timing.step("generating", "parse_answer"):
             answer = parse_answer(raw, chunks)
     if answer.abstained:
+        answer.text = _conversational_abstention_text(chat, query, language)
         return answer
 
     with timing.stage("groundedness"):
         answer.grounded = check_groundedness(chat, answer.text, chunks)
     if not answer.grounded:
-        return Answer(text=_ABSTENTION_TEXT, abstained=True, grounded=False)
+        topics = [c.heading for c in chunks[:3]]
+        return Answer(
+            text=_conversational_abstention_text(chat, query, language, related_topics=topics),
+            abstained=True,
+            grounded=False,
+        )
     return answer
 
 
@@ -210,44 +264,102 @@ def answer_question(
     top_n: int | None = None,
     use_rerank: bool = True,
     version: str | None = None,
+    previous_intent: str | None = None,
 ) -> Answer:
-    """Full RAG: retrieve -> generate -> groundedness check -> cited answer or abstention.
+    """Full RAG: understand -> retrieve -> generate -> groundedness check -> cited answer,
+    small-talk reply, or abstention.
 
-    T11.3.1: one JSON timing record per answer (classify is streaming-only — this path
-    never has a chit-chat fast path) plus the same durations into the Prometheus
+    T14.2.1/T14.2.2 (block 14-B2): now starts with the shared understanding step
+    (``rag_app.assistant.core.understand`` -- fast path, then the LLM router) instead of
+    running full RAG unconditionally. Before this block ``answer_question`` had NO chit-chat
+    branch at all -- every ``POST /chat`` ran full RAG even for "hi" (closed here, F14.2-
+    adjacent gap): a bare "hi" now gets the same LLM-generated small-talk reply the stream
+    does (P14-D1), never a RAG abstention.
+
+    T14.3.1/T14.3.3/T14.3.4 (block 14-D1): ``ambiguous`` now asks the router's own clarifying
+    question (``assistant.replies.clarifying_reply``) instead of retrieving; ``off_topic`` now
+    gets a polite, LLM-phrased redirect (``assistant.replies.generate_offtopic_reply``)
+    instead of retrieving; only ``security``/``followup`` (and, as a conservative fallback, a
+    router error carrying the raw query as ``"security"``) still run the grounded
+    retrieve -> generate -> groundedness-check path, whose own abstention
+    (``answer_from_chunks``) is now the LLM-phrased conversational abstention too
+    (``language=decision.language``), replacing the literal English ``_ABSTENTION_TEXT``.
+
+    T11.3.1: one JSON timing record per answer plus the same durations into the Prometheus
     histograms (T11.3.2, never on the API port).
 
     ``reranker`` (T11.4.1): defaults to the ONE process-wide shared instance
     (``reranking.get_shared_reranker()``) — never a fresh ``CrossEncoderReranker()`` per
     call, which reloaded the ~2.2 GB cross-encoder on every answer before this fix. Pass an
     explicit instance (e.g. a throwaway one in a test) to override it.
+
+    T14.2.7 (block 14-C2): retrieval below searches with ``retrieval_query(decision, query)``
+    -- the router's English ``standalone_query`` when present and safe, else the original
+    ``query`` -- instead of always the original message. Generation (``answer_from_chunks``)
+    still receives the ORIGINAL ``query``, so the reply still addresses what the user typed,
+    in their own language (D14.1).
+
+    ``previous_intent`` (DA-router-reliability-1, F24-into-14): forwarded unchanged into
+    ``understand()``, same parameter ``answer_question_stream`` below also carries --
+    ``None`` by default. ``POST /chat`` (``api.deps.get_answerer``) remains stateless by
+    design (TF24/DEC-059: no conversation at all here, same scope boundary that already
+    excludes ``summary``/``last_turn`` from this function), so no live caller supplies a
+    real value today; the parameter exists for symmetry with ``understand()``'s own
+    signature, not as a new capability for this entry point.
     """
     settings = get_settings()
     top_n = top_n or settings.rerank_top_n
     chat = chat or make_chat_client()
 
     with timing.recorder(streaming=False, on_stage=observe_stage, on_step=observe_step):
+        with timing.stage("classify"):
+            decision = understand(chat, query, previous_intent=previous_intent)
+        if decision.intent == "chitchat":
+            reply = generate_chitchat_reply(chat, query, decision.language)
+            return Answer(text=reply, abstained=False, grounded=True)
+        if decision.intent == "ambiguous":
+            reply = clarifying_reply(decision.clarification, decision.language)
+            return Answer(text=reply, abstained=False, grounded=True)
+        if decision.intent == "off_topic":
+            reply = generate_offtopic_reply(chat, query, decision.language)
+            return Answer(text=reply, abstained=False, grounded=True)
+
+        search_query = retrieval_query(decision, query)
+        # T14.2.9 (DEC-062): an explicit caller-supplied `version` always wins; otherwise
+        # scope retrieval to the OWASP edition the resolved query itself names (never
+        # inferred when nothing in it names one -- see `named_owasp_version`'s own
+        # docstring).
+        search_version = version if version is not None else named_owasp_version(search_query)
         if use_rerank:
             from rag_app.reranking import get_shared_reranker, retrieve
 
             chunks = retrieve(
                 session,
-                query,
+                search_query,
                 reranker=reranker or get_shared_reranker(),
                 top_n=top_n,
-                version=version,
+                version=search_version,
             )
         else:
-            chunks = hybrid_search(session, query, top_k=top_n, version=version)
+            chunks = hybrid_search(session, search_query, top_k=top_n, version=search_version)
 
-        return answer_from_chunks(chat, query, chunks)
+        return answer_from_chunks(chat, query, chunks, language=decision.language)
 
 
 # ---------------------------------------------------------------------------
-# Chit-chat fast-path: greetings/thanks/meta get an instant, honest, non-sourced
-# reply instead of running the full RAG pipeline (and abstaining). Security
-# questions always go through grounded retrieval — the classifier is conservative
-# and defaults to "security" whenever it is unsure.
+# Chit-chat classifier (pre-14.2): greetings/thanks/meta vs. security, with typo
+# tolerance. T14.2.1/T14.2.2 (block 14-B2) replaced this as the LIVE pipeline's
+# understanding step with ``rag_app.assistant.fast_path``/``.router`` (an EXACT
+# fast path + an LLM router).
+#
+# **14-B2-fix:** ``classify_intent`` is NO LONGER used by the daily-cap exemption
+# (``api.deps.reserve_daily_answer`` / ``api.conversations._reserve_stream_answer``) --
+# its unanchored, no-length-cap ``_META_RE`` branch let a long compound message smuggle
+# a real security question past the cap exemption for free (DA-14-B2 finding 2). Both
+# cap checks now key the exemption off ``assistant.fast_path.match_fast_path`` instead
+# (exact, anchored, cannot be smuggled). ``classify_intent`` has no remaining live call
+# site; it stays here, unchanged and still unit-tested, only as a standalone, documented
+# typo-tolerant classifier in case a future caller needs that specific behaviour again.
 # ---------------------------------------------------------------------------
 
 _CHITCHAT_REPLY = (
@@ -389,11 +501,25 @@ class StreamStep:
     ``("retrieving", "embed_query")``, the dominant cold-start cost (Ollama waking
     ``bge-m3``). Reuses the SAME (stage, step) vocabulary as the latency metrics
     (``metrics.py``'s ``secrag_chat_step_seconds`` histogram) -- no separate naming, no
-    timing guesses: these are the real moments the pipeline enters/leaves the step."""
+    timing guesses: these are the real moments the pipeline enters/leaves the step.
+
+    ``detail`` (T14.4.1, block 14-D2): an OPTIONAL short, human-readable string for the
+    chat UI's visible-plan panel -- used only by the four NEW steps this block adds
+    (``understood``/``searching``/``found_sources``/``writing_answer``), ``None`` for the
+    pre-existing ``embed_query`` start/end pair (unchanged, the wake banner never reads this
+    field). Built EXCLUSIVELY from already-derived, already-safe values the UI is allowed to
+    see -- the detected ``{intent}/{language}``, the retrieval ``standalone_query`` (+ the
+    detected OWASP edition, if any) and the retrieved chunk count -- NEVER the system prompt,
+    a raw/few-shot prompt, a delimiter marker or any conversation-summary content (see this
+    module's own canary test, ``test_generation.py``, and ``test_assistant_plan_events.py``).
+    The ``standalone_query`` is user-derived text: the frontend renders it as a plain text
+    node (React's default escaping), never as HTML -- see ``frontend/components/
+    PlanPanel.tsx``."""
 
     stage: str
     step: str
     phase: str  # "start" | "end"
+    detail: str | None = None
 
 
 @dataclass
@@ -405,10 +531,29 @@ class StreamToken:
 
 @dataclass
 class StreamResult:
-    """The authoritative final answer plus token accounting."""
+    """The authoritative final answer plus token accounting.
+
+    ``used_fast_path`` (DA-14-C1 finding 1 fix): mirrors ``Understanding.used_fast_path`` --
+    True only when ``understand()`` matched the exact, anchored greeting/thanks/farewell
+    fast path (the SAME decision ``api.conversations._reserve_stream_answer``/
+    ``api.deps.reserve_daily_answer`` already use to exempt the turn from the daily cap).
+    The caller (``api.conversations._chat_events``) uses this to skip the memory-write call
+    too -- a cap-exempt turn must not cost a second, uncounted LLM call. Defaults to False
+    so every pre-existing test/fake pipeline that does not pass it keeps the old
+    ("always write memory") behaviour, which is correct for them: none of them are the
+    fast-path branch.
+
+    ``intent`` (DA-router-reliability-1, F24-into-14): the turn's own
+    ``Understanding.intent`` -- the caller (``api.conversations._chat_events``) persists it
+    as the NEXT turn's ``previous_intent`` (``assistant.memory.ConversationSummary
+    .last_intent``). Defaults to ``""`` for the same backward-compatibility reason as
+    ``used_fast_path`` above (every pre-existing test/fake pipeline that builds a
+    ``StreamResult`` directly, without this field)."""
 
     answer: Answer
     usage: Usage
+    used_fast_path: bool = False
+    intent: str = ""
 
 
 StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
@@ -437,7 +582,7 @@ def _stream_answer_tokens(
     emitting = False
     full = ""
     settings = get_settings()
-    max_tokens = settings.max_tokens
+    max_tokens = settings.effective_bound(settings.max_tokens, "answer")
     with timing.step("generating", "build_prompt"):
         messages = build_messages(query, chunks)
     stream = chat.chat_stream(
@@ -491,11 +636,75 @@ def answer_question_stream(
     top_n: int | None = None,
     use_rerank: bool = True,
     version: str | None = None,
+    summary: str | None = None,
+    last_turn: str | None = None,
+    previous_intent: str | None = None,
 ) -> Iterator[StreamEvent]:
     """Streaming RAG: emit stage/token events, then a final grounded (or abstained) result.
 
     Mirrors ``answer_question`` but yields progress so the UI can show what is happening
-    and stream the answer. ``answer_question`` itself is left untouched (eval gate).
+    and stream the answer. ``answer_question`` itself is left untouched (eval gate) and
+    stays memory-less — it has no conversation at all (TF24, 14-B2's own scope note);
+    nothing to read or write there.
+
+    T14.2.1/T14.2.2 (block 14-B2): the old inline ``classify_intent`` check is replaced by
+    the shared understanding step (``rag_app.assistant.core.understand`` -- fast path, then
+    the LLM router); a chit-chat reply is now LLM-generated (P14-D1) instead of a fixed
+    canned template.
+
+    T14.4.1 (block 14-D2): four ``StreamStep`` events carry the chat UI's visible "plan"
+    panel -- ``understood`` (every turn), ``searching``/``found_sources`` (retrieval path
+    only), ``writing_answer`` (right before generation). Each ``detail`` string is built
+    exclusively from already-classified/derived values (intent, language, the standalone
+    query, the detected edition, the chunk count) -- NEVER the system prompt, a raw/
+    few-shot prompt or a delimiter marker (see the canary test,
+    ``test_assistant_plan_events.py``). Reuses the SAME ``StreamStep``/SSE contract 13-J3b
+    shipped for the wake banner's ``embed_query`` sub-step (DEBT-062, 14-0 re-check #3) --
+    an unrecognised ``step`` name is a forward-compatible no-op for any OLDER consumer
+    (``frontend/lib/wakeSteps.ts``'s own reducer already treats any step other than
+    ``embed_query`` this way).
+
+    T14.3.1/T14.3.3/T14.3.4 (block 14-D1): ``ambiguous``/``off_topic`` now get their own
+    conversational reply (a clarifying question / a polite redirect, see
+    ``assistant.replies``) instead of falling through to retrieval; every abstention from
+    this point on (no chunks, the model says ``INSUFFICIENT_CONTEXT``, or the groundedness
+    check fails) is the LLM-phrased conversational abstention
+    (``_conversational_abstention_text``, ``language=decision.language``) instead of the
+    literal English ``_ABSTENTION_TEXT``. Everything from "retrieving" onward is otherwise
+    UNCHANGED.
+
+    DA-14-C1 finding 1 fix (14-C1-fix): the ``StreamResult``'s ``used_fast_path`` flag lets
+    ``api.conversations._chat_events`` skip the memory-write call on the exact fast-path
+    chit-chat turn -- the same ``match_fast_path`` decision that already exempts the turn
+    from the daily cap, so a cap-exempt turn costs exactly one bounded LLM call (this reply),
+    never a second, uncounted one for ``summarize_turn``.
+
+    T14.2.5 (block 14-C1): ``summary``/``last_turn`` -- the conversation's own memory, read
+    by the caller (``api.conversations._load_memory``, scoped to ONE already-ownership-
+    checked conversation) BEFORE this turn -- are forwarded unchanged into ``understand()``,
+    which already accepted them as of 14-B2 (always ``None`` until this block).
+
+    ``previous_intent`` (DA-router-reliability-1, F24-into-14): the PREVIOUS turn's own
+    ``Understanding.intent``, read by the caller from the SAME stored summary
+    (``assistant.memory.previous_intent_from_summary``, piggybacked onto
+    ``ConversationSummary.last_intent`` -- no new database column) and forwarded unchanged
+    into ``understand()``/``route()``. Every ``StreamResult`` below now also carries
+    ``intent=decision.intent`` so the caller can persist THIS turn's own intent as the
+    NEXT turn's ``previous_intent`` in turn. **Self-reported boundary:** the write only
+    happens when ``_update_conversation_summary`` runs, which (14-C1-fix) is skipped on an
+    exact fast-path chit-chat turn -- so a fast-pathed turn sandwiched between an
+    ``ambiguous`` turn and the user's reply to it leaves ``last_intent`` one turn stale
+    (still ``"ambiguous"`` from before the fast-pathed turn). This never produces an unsafe
+    result (change 4's tie-breaker only ever moves an intent TOWARDS ``security``, see
+    ``assistant.router``'s own security framing), only a label/retrieval-target mismatch in
+    this narrow, rare case.
+
+    T14.2.7 (block 14-C2): retrieval (embed + hybrid search + rerank) below searches with
+    ``retrieval_query(decision, query)`` -- the router's English ``standalone_query`` when
+    present and safe, else the original ``query`` -- so a follow-up resolves to its real
+    subject instead of a bare pronoun. Generation (``_stream_answer_tokens``) still receives
+    the ORIGINAL ``query``, so the streamed reply still addresses what the user actually
+    typed, in their own language (D14.1, unchanged by this block).
 
     T11.3.1: one JSON timing record per answer (classify, embed, hybrid search, rerank
     load/inference, time to first token, total) plus the same durations into the
@@ -513,15 +722,54 @@ def answer_question_stream(
 
     with timing.recorder(streaming=True, on_stage=observe_stage, on_step=observe_step):
         yield StreamStage(stage="classifying")
-        with timing.stage("classify"), timing.step("classifying", "classify_intent"):
-            intent = classify_intent(query)
-        if intent == "chitchat":
+        with timing.stage("classify"):
+            decision = understand(
+                chat, query, summary=summary, last_turn=last_turn, previous_intent=previous_intent
+            )
+        # T14.4.1 (block 14-D2): the chat UI's visible-plan panel reuses this SAME StreamStep
+        # contract (14-0 re-check #3, DEBT-062) -- "Understood: <intent>/<language>" is
+        # emitted for EVERY turn, regardless of intent (chitchat/ambiguous/off_topic included
+        # -- the panel's own first, and sometimes only, line). `detail` carries only the
+        # already-classified intent/language pair, never the router's prompt or the message.
+        yield StreamStep(
+            stage="classifying",
+            step="understood",
+            phase="end",
+            detail=f"{decision.intent}/{decision.language}",
+        )
+        if decision.intent == "chitchat":
             yield StreamStage(stage="responding")
-            with timing.step("responding", "stream_canned_reply"):
-                for word in _CHITCHAT_REPLY.split(" "):
-                    yield StreamToken(text=word + " ")
+            with timing.stage("responding"):
+                reply = generate_chitchat_reply(chat, query, decision.language)
+                with timing.step("responding", "stream_canned_reply"):
+                    for word in reply.split(" "):
+                        yield StreamToken(text=word + " ")
             yield StreamResult(
-                answer=Answer(text=_CHITCHAT_REPLY, abstained=False, grounded=True), usage=usage
+                answer=Answer(text=reply, abstained=False, grounded=True),
+                usage=usage,
+                used_fast_path=decision.used_fast_path,
+                intent=decision.intent,
+            )
+            return
+        if decision.intent in ("ambiguous", "off_topic"):
+            # T14.3.1/T14.3.3 (block 14-D1): a clarifying question (ambiguous) or a polite
+            # redirect (off_topic) -- never retrieval, never an uncited answer
+            # (PHASE_PLANNING.md 14.3). Reuses the SAME "responding"/"stream_canned_reply"
+            # stage/step pair the chit-chat branch above already emits -- no new mechanism.
+            yield StreamStage(stage="responding")
+            with timing.stage("responding"):
+                if decision.intent == "ambiguous":
+                    reply = clarifying_reply(decision.clarification, decision.language)
+                else:
+                    reply = generate_offtopic_reply(chat, query, decision.language)
+                with timing.step("responding", "stream_canned_reply"):
+                    for word in reply.split(" "):
+                        yield StreamToken(text=word + " ")
+            yield StreamResult(
+                answer=Answer(text=reply, abstained=False, grounded=True),
+                usage=usage,
+                used_fast_path=decision.used_fast_path,  # always False here (router-only)
+                intent=decision.intent,
             )
             return
 
@@ -532,29 +780,62 @@ def answer_question_stream(
         # right around the actual Ollama call, not after the whole (fast) rest of
         # hybrid_search runs too -- a plain callback passed into hybrid_search could not do
         # this (only the generator's own `yield` can suspend it mid-call).
+        search_query = retrieval_query(decision, query)
+        # T14.2.9 (DEC-062): see `answer_question`'s identical comment -- an explicit
+        # caller-supplied `version` always wins over the auto-detected named edition.
+        search_version = version if version is not None else named_owasp_version(search_query)
+        # T14.4.1: "Searching: <standalone query> (edition)" -- `search_query` is the
+        # ENGLISH standalone query (or the raw query, see `retrieval_query`), never the
+        # system prompt; `search_version` is the detected/explicit OWASP edition, if any.
+        yield StreamStep(
+            stage="retrieving",
+            step="searching",
+            phase="start",
+            detail=f"{search_query} ({search_version})" if search_version else search_query,
+        )
         embedder = OllamaEmbedder()
         yield StreamStep(stage="retrieving", step="embed_query", phase="start")
-        query_vector = embed_query(embedder, query)
+        query_vector = embed_query(embedder, search_query)
         yield StreamStep(stage="retrieving", step="embed_query", phase="end")
         chunks = hybrid_search(
-            session, query, top_k=settings.top_k, version=version, query_vector=query_vector
+            session,
+            search_query,
+            top_k=settings.top_k,
+            version=search_version,
+            query_vector=query_vector,
         )
 
         if use_rerank and chunks:
             from rag_app.reranking import get_shared_reranker
 
             yield StreamStage(stage="reranking")
-            chunks = (reranker or get_shared_reranker()).rerank(query, chunks, top_n)
+            chunks = (reranker or get_shared_reranker()).rerank(search_query, chunks, top_n)
         else:
             chunks = chunks[:top_n]
 
+        # T14.4.1: "Found N sources" -- the final retrieved chunk count, AFTER rerank (or
+        # the plain top_n slice) settles it; emitted even when N is 0 (the abstention
+        # branch right below), so the plan panel always reports a real outcome.
+        yield StreamStep(
+            stage="retrieving", step="found_sources", phase="end", detail=str(len(chunks))
+        )
+
         if not chunks:
             yield StreamResult(
-                answer=Answer(text=_ABSTENTION_TEXT, abstained=True, grounded=False), usage=usage
+                answer=Answer(
+                    text=_conversational_abstention_text(chat, query, decision.language),
+                    abstained=True,
+                    grounded=False,
+                ),
+                usage=usage,
+                intent=decision.intent,
             )
             return
 
         yield StreamStage(stage="generating")
+        # T14.4.1: "Writing answer" -- no dynamic content, just the plan panel's own fixed
+        # label for this stage.
+        yield StreamStep(stage="generating", step="writing_answer", phase="start")
         raw = ""
         first_token = True
         generate_start = time.perf_counter()
@@ -576,15 +857,23 @@ def answer_question_stream(
             answer = parse_answer(raw, chunks)
         timing.record("generate", time.perf_counter() - generate_start)
         if answer.abstained:
-            yield StreamResult(answer=answer, usage=usage)
+            answer.text = _conversational_abstention_text(chat, query, decision.language)
+            yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
 
         yield StreamStage(stage="checking")
         with timing.stage("groundedness"):
             answer.grounded = _check_groundedness_counted(chat, answer.text, chunks, usage)
         if not answer.grounded:
-            answer = Answer(text=_ABSTENTION_TEXT, abstained=True, grounded=False)
-        yield StreamResult(answer=answer, usage=usage)
+            topics = [c.heading for c in chunks[:3]]
+            answer = Answer(
+                text=_conversational_abstention_text(
+                    chat, query, decision.language, related_topics=topics
+                ),
+                abstained=True,
+                grounded=False,
+            )
+        yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
 
 
 def _check_groundedness_counted(
@@ -608,13 +897,14 @@ def _check_groundedness_counted(
             {"role": "user", "content": user},
         ]
     with timing.step("checking", "llm_verdict"):
+        settings = get_settings()
         verdict = "".join(
             chat.chat_stream(
                 messages,
                 temperature=0.0,
-                max_tokens=GROUNDEDNESS_MAX_TOKENS,
+                max_tokens=settings.effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness"),
                 usage=usage,
-                num_ctx=get_settings().num_ctx_groundedness,
+                num_ctx=settings.num_ctx_groundedness,
                 call_type="groundedness",
             )
         )

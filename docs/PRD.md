@@ -55,6 +55,15 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
 - **F3 — Honest abstention**: if the corpus does not contain the answer, the system says so.
   - *Acceptance*: on the negative golden set, the system abstains (does not fabricate) ≥ 95% of the time.
 - **F4 — Conversation history**: a signed-in user can see their past questions and answers.
+- **F8 — Conversational assistant (Phase 14)**: the streaming chat classifies each message's
+  intent (chitchat/security/followup/ambiguous/off_topic) and language before answering, so a
+  greeting gets a brief honest reply (no retrieval), an ambiguous message gets a clarifying
+  question instead of a guess, and an off-topic message gets a polite redirect — never an
+  uncited answer. A bounded, per-conversation memory (topics/entities/OWASP edition/open
+  questions, encrypted) lets a follow-up question be understood without the user repeating
+  context. Security/follow-up questions still run the full cited RAG pipeline unchanged.
+  - *Acceptance*: measured on the dialogue-based golden set v2 (`eval/golden_set_v2.jsonl`) —
+    intent accuracy, conversational reply rate and router latency floors, see TRD §6.
 - **F5 — Authentication**: email/password sign-up, email verification, login, logout.
   - The verification link reaches the user only by email; the API hands it to the UI only in
     local development (`ENV=dev` without SMTP), never in production.
@@ -83,9 +92,15 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
 
 ### 5.2 Later / optional
 
-- Agentic router (query reformulation + retry) — only if evaluation shows it beats the simple pipeline.
+- Agentic query decomposition/multi-hop retrieval — only if evaluation shows it beats the simple
+  pipeline (not built; distinct from the Phase 14 conversational router in F8, which classifies
+  intent rather than decomposing a query).
+- Difficulty-based model routing to a stronger Azure OpenAI reasoning model — evaluated and
+  discarded (DEC-068, 2026-11-28): a 30-dialogue side-by-side showed a quality tie between
+  `gpt-4.1-mini` and `gpt-5-mini` at ~3.2× the cost; revisit only if a future model shows a real
+  quality gain.
 - Figure/diagram captioning during ingestion (vision model).
-- Semantic caching for cost/latency.
+- Semantic caching for cost/latency — moved to Phase 15 (block cache-A).
 
 ## 6. Non-goals
 

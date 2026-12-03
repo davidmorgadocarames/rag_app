@@ -205,7 +205,7 @@ are a human/agent checklist.
 | `--fast` (default) | pre-push on phase branches | every step marked `-` below; no stack needed |
 | `--full` | pre-push to `main` (promotion), before a PR is ready | fast + stack steps in the gate project: up → roles → migrate → seed → steps → `down -v`. A missing tool or an unreachable stack **fails** (never skips). A PASS on a clean tree publishes `secrag/gate-full` for the SHA (see above) |
 | `--only a,b` | closing a sub-phase, debugging, CI `cheap-checks` | just the named steps (the gate project is started only if one needs it). A missing tool **fails**, as in `--full` — a step that was asked for never passes without running |
-| `--make-seed` | once, and whenever the corpus (`data/chunks/chunks.jsonl`), the embedding model build (Ollama digest) or the migrations head changes | builds the git-ignored seed `.gate/seed.dump` (documents + chunks, embedded with Ollama) in the gate project; `seed.meta` records corpus hash, `embed_model` digest and `alembic_head`, and `eval` fails on any mismatch |
+| `--make-seed` | once per alembic head, and whenever the corpus (`data/chunks/chunks.jsonl`) or the embedding model build (Ollama digest) changes | builds the git-ignored seed in the gate project, under **its own alembic head's directory** `.gate/seeds/<alembic_head>/seed.dump` (documents + chunks, embedded with Ollama); `seed.meta` alongside it records corpus hash, `embed_model` digest and `alembic_head`, and `eval`/`latency`/`e2e` fail on any mismatch. `.gate/` is shared across every worktree of the repo (F31, 2026-11-25): one seed PER HEAD means a branch on migration head A never sees — or clobbers — another worktree's seed for head B; the DB-up/migrate step always resolves the seed by its OWN current head, never a hardcoded path. A pre-F31 tree's legacy top-level `.gate/seed.dump`/`seed.meta` is still used as a fallback as long as its recorded `alembic_head` matches; `--make-seed` never writes there again |
 | `--k8s` (T16.1.8) | local-only, after `deploy/k8s/**`/probe/scaling changes, before pushing them | `k8s-chaos`, `k8s-autoscale`, `k8s-policies`, `k8s-restart-check`, `k8s-eval` against an **already-running** k3d cluster (`scripts/k8s/cluster-up.sh`) — this mode never brings one up or tears one down itself. A step whose real prerequisite does not exist yet in this codebase (KEDA/16-D, Kyverno/16-E, no scripted app-image build+push step yet) is an explicit **SKIP with a named reason**, never a fake PASS. A PASS writes `.gate/k8s-pass` (exact SHA) — see "pre-push `--k8s` scoping" below. **`.gate/k8s-pass` is a self-attested, non-cryptographic local marker** (DA-16-C-2), the same trust model as every other git-ignored `.gate/` state file in this repo — nothing stops a developer from hand-writing a false PASS for the SHA they are about to push. The exact-SHA match (`scripts/gate.sh`, `.githooks/pre-push`) only prevents *stale* reuse across commits, not forgery. Accepted as a residual risk for this solo-dev workflow, backstopped by CI's own `k8s-manifests-kind` job (a real kind cluster + Kyverno Audit, independent of this marker) and by 16-F's exact-SHA `--k8s` run at the promotion SHA |
 | `--list` | — | step names, stack needs and budgets (plus the separate `--k8s` step table) |
 
@@ -477,7 +477,11 @@ the gate checks the resolved configuration (`rag_app.devtools.gate_compose`): pr
 ports (5432, 8000, 3000, 11434). Every native step gets the gate's `DATABASE_URL` and
 `OLLAMA_HOST` exported (in `--fast` the URL points at the stopped gate port, so nothing can
 reach the development database). `OLLAMA_HOST` = `GATE_OLLAMA_HOST`, else `OLLAMA_HOST`,
-else the main tree's `.env`, else `http://127.0.0.1:11434` (native `ollama serve`).
+else the main tree's `.env`, else `http://127.0.0.1:11434` (native `ollama serve`). Start
+the native server with `OLLAMA_NUM_PARALLEL=1 ollama serve`: the dialogue `eval` step's
+determinism (DEC-064, seed 42) only holds when Ollama is not also serving concurrent
+requests from another process. The gate warns (never fails) at start-up if it finds the
+native server running without it (DEC-066 change 6, F24-into-14).
 Teardown is `docker compose -p secrag-gate down -v` — it only removes that project.
 
 **Test DB harness** (`backend/tests/db_harness.py`, marker `db`). `TEST_DATABASE_URL` is a

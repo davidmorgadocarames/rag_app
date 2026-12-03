@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import ChatSidebar from "@/components/ChatSidebar";
+import PlanPanel from "@/components/PlanPanel";
 import WakeBanner from "@/components/WakeBanner";
 import {
   type Citation,
@@ -16,8 +17,10 @@ import {
   renameConversation as apiRenameConversation,
   streamChat,
 } from "@/lib/api";
+import { formatCostFooter, type TurnUsage } from "@/lib/chatCost";
 import { conversationLoadError } from "@/lib/chatStream";
 import { createRetryGuard } from "@/lib/retryGuard";
+import { usePlanSteps } from "@/lib/usePlanSteps";
 import { useWakeState } from "@/lib/useWakeState";
 import { useWakeSteps } from "@/lib/useWakeSteps";
 import { sendWakePing } from "@/lib/wakePing";
@@ -69,6 +72,10 @@ export default function ChatPage() {
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<string | null>(null);
   const [convTotal, setConvTotal] = useState(0);
+  // T14.5.4: the LAST answer's own tokens in/out + estimated cost (never a historical/
+  // persisted aggregate -- "token cost per answer", per-turn by design); null before the
+  // first turn in this session.
+  const [lastUsage, setLastUsage] = useState<TurnUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -82,6 +89,10 @@ export default function ChatPage() {
   // T13.12.6 (DEBT-062): the real pipeline sub-steps shown INSIDE the wake banner above, once
   // it is actually visible (`wake.state !== "idle"`) -- chat only, see lib/useWakeSteps.ts.
   const wakeSteps = useWakeSteps();
+  // T14.4.1/T14.4.2 (block 14-D2): the visible "plan" panel -- a SEPARATE transcript from
+  // the wake banner above (different purpose: "what is the assistant doing", not "is the
+  // server still cold"), fed by the SAME `onStep` SSE events, see lib/usePlanSteps.ts.
+  const planSteps = usePlanSteps();
   const lastQuestionRef = useRef<{ question: string; conversationId: string | null } | null>(
     null,
   );
@@ -147,6 +158,9 @@ export default function ChatPage() {
           0,
         ),
       );
+      // T14.5.4: a stored message carries no persisted cost (per-answer, live-only display)
+      // -- switching to another conversation starts with no "last answer" to show.
+      setLastUsage(null);
     } catch (err) {
       const status = err instanceof ApiError ? err.status : undefined;
       if (status === 401) {
@@ -161,6 +175,7 @@ export default function ChatPage() {
         setActiveId(null);
         setMessages([]);
         setConvTotal(0);
+        setLastUsage(null);
         if (status === 404) void refreshConversations();
       }
       setError(outcome.message);
@@ -171,6 +186,7 @@ export default function ChatPage() {
     setActiveId(null);
     setMessages([]);
     setConvTotal(0);
+    setLastUsage(null);
     setError(null);
     setSidebarOpen(false);
   }
@@ -205,6 +221,7 @@ export default function ChatPage() {
     setStage("classifying");
     wake.reset();
     wakeSteps.reset();
+    planSteps.reset();
     // T13.11.5 (DEBT-060): purely visual -- pending "until the first byte/token arrives"
     // (never until the full answer: a real cold start is exactly as likely to HOLD the
     // request, with no error at all, as to refuse it -- see lib/pendingWake.ts's header).
@@ -227,8 +244,9 @@ export default function ChatPage() {
           wakeSteps.onStage(s);
           setStage(s);
         },
-        onStep: (stage, step, phase) => {
+        onStep: (stage, step, phase, detail) => {
           wakeSteps.onStep(stage, step, phase);
+          planSteps.onStep(step, detail);
         },
         onToken: (t) => {
           wake.clearPending();
@@ -247,6 +265,13 @@ export default function ChatPage() {
             streaming: false,
           });
           setConvTotal(d.conversation_total_tokens);
+          // T14.5.4: this turn's own tokens in/out + estimated cost for the chat footer.
+          setLastUsage({
+            prompt_tokens: d.usage.prompt_tokens,
+            completion_tokens: d.usage.completion_tokens,
+            estimated_cost: d.estimated_cost,
+            cost_currency: d.cost_currency,
+          });
           setActiveId(d.conversation_id);
           void refreshConversations();
           wake.reset();
@@ -407,6 +432,7 @@ export default function ChatPage() {
             {busy && stage && wake.state === "idle" && (
               <p className="text-xs tracking-[0.1em] text-vault-amber">{STAGE_LABELS[stage] ?? stage}</p>
             )}
+            {wake.state === "idle" && <PlanPanel state={planSteps.state} />}
             <WakeBanner
               state={wake.state}
               onRetry={() => void onRetryWake()}
@@ -419,6 +445,18 @@ export default function ChatPage() {
         </div>
 
         <form onSubmit={onSubmit} className="border-t border-vault-steel-dark px-4 py-3">
+          {lastUsage && (
+            // T14.5.4: "token cost per answer" -- the LAST answer's own tokens in/out +
+            // estimated cost for the active provider (local Ollama always shows €0), same
+            // small, muted text style the header's own `{convTotal} tokens` already uses (no
+            // mockup for this footer -- existing chat style, exactly).
+            <p
+              data-testid="chat-cost-footer"
+              className="mx-auto mb-2 max-w-2xl text-xs text-vault-steel-dark"
+            >
+              {formatCostFooter(lastUsage)}
+            </p>
+          )}
           <div className="mx-auto flex max-w-2xl items-end gap-3">
             <textarea
               rows={2}

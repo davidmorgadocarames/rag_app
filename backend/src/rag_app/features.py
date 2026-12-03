@@ -95,6 +95,13 @@ class FeatureEntry:
     metrics: tuple[str, ...] = ()
     defence_probes: tuple[str, ...] = ()
     quality_probes: tuple[str, ...] = ()
+    # T14.5.3 (DEBT-049): the subset of `quality_probes` above that must PASS whenever a live
+    # DB makes it runnable -- a regression here fails the `registry` gate step, not merely a
+    # printed line. Deliberately a SEPARATE, narrower list from `quality_probes` itself: a
+    # probe can be listed there (reported, documented) without being must-pass (e.g.
+    # `misspelling-tolerance-variants` stays a tracked, honestly-reported partial gap per
+    # DEBT-049, never a registry-blocking failure -- see that probe's own docstring).
+    must_pass_quality_probes: tuple[str, ...] = ()
     router_tags: tuple[str, ...] = ()
     modules: tuple[str, ...] = ()
     dev_only: bool = False
@@ -564,6 +571,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         phase="11a",
         status="enabled",
         health_probe=route_probe("POST", "/chat/stream"),
+        # T14.5.4: the aggregate estimated token cost counter -- unlabelled, process-wide,
+        # never per-user/per-conversation (see metrics.ESTIMATED_COST_TOTAL's own docstring).
+        metrics=("secrag_estimated_cost_total",),
         docs="docs/TRD.md",
     ),
     FeatureEntry(
@@ -573,6 +583,30 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="retained-not-adopted",
         health_probe=module_probe("rag_app.agentic", "answer_agentic"),
         docs="docs/adr/adr_phase11_stability.md",
+    ),
+    FeatureEntry(
+        id="assistant-conversational-core",
+        name="Shared conversational core (fast path + LLM router)",
+        phase="14-B2",
+        status="enabled",
+        health_probe=module_probe("rag_app.assistant.core", "understand"),
+        # T13.5.1 DoD rule (this entry is NOT in the frozen `_DOD_GRANDFATHERED_IDS`, DEC-039):
+        # the understanding step's own timing is recorded under the pre-existing "classify"/
+        # "responding" stage labels (``generation.answer_question``/``answer_question_stream``'s
+        # own `timing.stage(...)` calls around `understand()`) rather than a new metric name --
+        # see `assistant/core.py`'s own self-reported limitation on why no new fine-grained
+        # step metric was added in this block. T14.5.2 adds the four telemetry counters below
+        # (intent distribution, rewrite rate, clarification rate, router fallback rate) --
+        # every one labelled ONLY `intent` (the bounded, 5-value Intent vocabulary), never
+        # user text (see metrics.py's own module docstring).
+        metrics=(
+            "secrag_chat_stage_seconds",
+            "secrag_understanding_intent_total",
+            "secrag_understanding_rewrite_total",
+            "secrag_understanding_clarification_total",
+            "secrag_router_fallback_total",
+        ),
+        docs="docs/adr/adr_phase14_assistant.md",
     ),
     # --- Quality ---------------------------------------------------------------------
     FeatureEntry(
@@ -618,6 +652,14 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=None,
         quality_probes=("misspelling-tolerance", "misspelling-tolerance-variants"),
+        # T14.5.3 (DEBT-049): the single-item probe becomes MUST-PASS -- it has genuinely
+        # passed on every `--full` run since 13-E (13-E, 14-D2, 14-D2-fix); a future
+        # regression now fails the `registry` gate step, not merely a printed line.
+        # Deliberately does NOT include `misspelling-tolerance-variants`: that probe's own
+        # docstring already documents some (item, typo-strategy) combinations as a KNOWN,
+        # tracked gap (DEBT-049) -- making it must-pass would turn an honestly-reported
+        # partial result into a gate failure for a gap that was never meant to block.
+        must_pass_quality_probes=("misspelling-tolerance",),
         docs="docs/adr/adr_phase13_dashboard.md",
     ),
     # --- Identity ------------------------------------------------------------------------
@@ -1191,6 +1233,43 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         steps="n/a",
         observable="module importable; not reachable through the product",
         key_files=("backend/src/rag_app/agentic.py",),
+    ),
+    "assistant-conversational-core": FeatureDoc(
+        page="/chat",
+        prerequisites="auth; a question not an exact greeting/thanks/farewell",
+        steps="send a message that is NOT an exact greeting (e.g. a misspelled 'hol', a"
+        " follow-up, an off-topic question)",
+        observable="the message is classified (chitchat/security/followup/ambiguous/"
+        "off_topic) by the LLM router instead of the old binary classifier -- a security"
+        " question still retrieves+cites as before; a misclassified/invalid router reply"
+        " degrades to the same grounded security path (never bypasses retrieval/citation)."
+        " T14.2.5/T14.2.6 (block 14-C1): a follow-up in the SAME conversation (``/chat/"
+        "stream`` only -- `POST /chat` has no conversation) now has the previous turn and a"
+        " bounded structured summary available to the router, written back after every"
+        " answered turn except an exact fast-path greeting/thanks/farewell (14-C1-fix: that"
+        " case is already exempt from the daily cap and must not cost a second LLM call;"
+        " best-effort otherwise: a dropped/unreachable update never breaks the turn)."
+        " T14.2.7 (block 14-C2): retrieval now searches with the router's resolved, English"
+        " standalone_query instead of the raw message -- a follow-up like 'where does it"
+        " rank?' now retrieves the actual document, not just the right intent label; the"
+        " streamed/returned answer still addresses the original message, in the user's own"
+        " language. T14.3.1/T14.3.3/T14.3.4 (block 14-D1): an 'ambiguous' message gets the"
+        " router's own clarifying question (no extra LLM call, asks instead of guessing); an"
+        " 'off_topic' message gets a polite, LLM-phrased redirect; neither retrieves. Every"
+        " abstention (no matching chunks, or an ungrounded answer) is now an LLM-phrased"
+        " conversational reply, in the user's own language, instead of a fixed English"
+        " sentence -- it may rephrase or point at a related topic retrieval actually found,"
+        " but never invents a claim about the original question.",
+        key_files=(
+            "backend/src/rag_app/assistant/core.py",
+            "backend/src/rag_app/assistant/router.py",
+            "backend/src/rag_app/assistant/fast_path.py",
+            "backend/src/rag_app/assistant/memory.py",
+            "backend/src/rag_app/assistant/replies.py",
+        ),
+        e2e=("auth.spec.ts",),
+        # auth.spec.ts registers a brand-new account to reach /chat (DA-HB-2).
+        mode="mutating",
     ),
     # --- Quality ---------------------------------------------------------------------------
     "quality-eval-vs-baseline": FeatureDoc(

@@ -39,6 +39,44 @@
 # under the git common dir (built with uv). GATE_VENV=<dir> overrides the choice.
 set -uo pipefail
 
+# --- F24 guard: refuse a manual-background launch (DA-13-HI-2, 2026-11-25) -------------
+# `cmd &`, `nohup cmd &` and `( cmd & )` in a non-interactive, non-job-control shell make
+# bash set BOTH SIGINT and SIGQUIT to ignored for that backgrounded command (POSIX
+# "asynchronous list" semantics) -- and once ignored, that disposition survives every
+# exec() this process or its children do (an exec() only resets signals that are *caught*
+# back to default; SIG_IGN is preserved), which is exactly what broke the
+# test_db_tunnel.py signal tests three times on 2026-11-25 (F24). A plain foreground
+# invocation (incl. this script's own `bash "$SELF" --run-step ...` re-entrant children,
+# the pre-push hook, CI's `gate.sh --only ...`, and the Bash-tool's own
+# run_in_background mechanism -- verified empirically: it does not set SIGINT to
+# ignored, only this environment's own baseline SIGQUIT-ignored quirk, which alone never
+# trips this check) never has SIGINT ignored, so checking SIGINT *and* SIGQUIT together
+# (not either alone) tells a real manual background apart from every sanctioned launch.
+# Read from /proc instead of `trap -p` so the check is independent of anything this
+# script traps later and survives even if bash's own trap bookkeeping doesn't surface an
+# inherited (pre-exec) ignore. Escape hatch for a deliberate, understood use:
+# GATE_BACKGROUND_OK=1 (named in the F24 failures.md note).
+check_not_backgrounded() {
+  [ -n "${GATE_BACKGROUND_OK:-}" ] && return 0
+  local sigign status_file="/proc/$$/status" hexval
+  [ -r "$status_file" ] || return 0   # no /proc (non-Linux) -- cannot check, don't block
+  sigign="$(awk '/^SigIgn:/{print $2}' "$status_file" 2>/dev/null)"
+  [ -n "$sigign" ] || return 0
+  hexval=$((16#$sigign)) 2>/dev/null || return 0
+  # SIGINT=2 -> bit 0x2, SIGQUIT=3 -> bit 0x4; manual backgrounding sets BOTH.
+  if [ $((hexval & 0x6)) -eq 6 ]; then
+    echo "FAIL (F24): scripts/gate.sh refuses to start — SIGINT and SIGQUIT are both" >&2
+    echo "  ignored, which means this shell launched it as a manual background job" >&2
+    echo "  (\`cmd &\`, \`nohup cmd &\`, or \`( cmd & )\`). That changes signal disposition" >&2
+    echo "  for every child process (incl. psql) and breaks test_db_tunnel.py's signal" >&2
+    echo "  tests (DA-13-HI-2). Run it in the foreground, via the pre-push hook, via CI," >&2
+    echo "  or via the sanctioned tool's own background-run mechanism instead." >&2
+    echo "  Deliberate override: GATE_BACKGROUND_OK=1 scripts/gate.sh ..." >&2
+    exit 1
+  fi
+}
+check_not_backgrounded
+
 export PATH="$HOME/.local/bin:$PATH"
 hash -r 2>/dev/null || true
 
@@ -56,6 +94,15 @@ ROLES_ENV="$GATE_STATE/roles.env"   # local role passwords (git-ignored, 0600; T
 # `secrag/gate-full` promotion-evidence pattern) -- git-ignored, same directory as every
 # other gate-local state file above.
 K8S_PASS_MARKER="$GATE_STATE/k8s-pass"
+# F31 (2026-11-25): one seed per alembic head under $GATE_STATE/seeds/<head>/{seed.dump,
+# seed.meta} -- $GATE_STATE is shared across every worktree (MAIN_ROOT), so a single
+# top-level seed.dump/seed.meta broke every branch whose alembic head differed from
+# whichever branch last ran --make-seed (14-C3 rebuilt it at 0009_conversation_summary,
+# failing eval/latency/e2e on every 0008 branch, main included). seed_dir_for_head()
+# below resolves the right directory; SEED/SEED_META (legacy top-level path, pre-F31) are
+# kept only as a read-only fallback for a tree whose head still matches them -- --make-seed
+# never writes there again.
+SEEDS_DIR="$GATE_STATE/seeds"
 SEED="$GATE_STATE/seed.dump"
 SEED_META="$GATE_STATE/seed.meta"
 CHUNKS="$MAIN_ROOT/data/chunks/chunks.jsonl"
@@ -312,9 +359,11 @@ step_private-names() { need_venv && "$PY" -m rag_app.devtools.private_names --ro
 step_threat-catalogue() { need_venv && "$PY" -m rag_app.devtools.threat_catalogue --root "$REPO_ROOT"; }
 
 # T13.0.5: router tags/metrics/modules match rag_app.features.REGISTRY; every health probe
-# answers <= 2s; the misspelling quality probe (expected-fail) still fails whenever a live
-# DB happens to be reachable (the gate's own DATABASE_URL -- a stopped port in --fast, the
-# real gate DB once --full/--only has brought the stack up).
+# answers <= 2s. T14.5.3 (DEBT-049): the single-item misspelling quality probe is now
+# must-pass -- it FAILS the step whenever a live DB is reachable (the gate's own
+# DATABASE_URL -- a stopped port in --fast, the real gate DB once --full/--only has brought
+# the stack up) and the probe itself comes back "failed" (a genuine regression); the harder
+# `misspelling-tolerance-variants` probe stays a tracked, non-blocking gap (DEBT-049).
 step_registry() { need_venv && "$PY" -m rag_app.devtools.registry_check --root "$REPO_ROOT"; }
 
 # T16.1.7: kustomize build both overlays + kubeconform + kube-linter (deploy/k8s/.kube-linter.yaml
@@ -800,6 +849,19 @@ E2E_PLAIN_USER_EMAIL="e2e-plain-user@example.test"
 # enrols/step-ups MFA on that exact account) can never interleave with wakeup.spec.ts's own
 # chat/login traffic on the one account.
 E2E_WAKEUP_EMAIL="e2e-wakeup@example.test"
+# T14.4.1-fix (block 14-D2-fix): plan-panel.spec.ts's own plain user, seeded directly for the
+# SAME signup-velocity reason as E2E_PLAIN_USER_EMAIL/E2E_WAKEUP_EMAIL above. 14-D2 itself
+# wired this spec through `registerAndReachChat` (a real `/auth/register` call) -- the 5th
+# real UI registration sharing this step's one backend process (admin.spec.ts, mfa.spec.ts,
+# auth.spec.ts's two inline registrations already used 4), which tipped `rag_app.risk.
+# SignupTracker`'s already-documented 5-signups/hour/IP budget (see E2E_PLAIN_USER_EMAIL's
+# own comment -- "a 6th registration in one run tripped it") and deterministically 403-ed
+# whichever registration happened to land 6th in THIS run's own worker scheduling: auth.spec
+# .ts's unrelated Mailpit-verify test (`auth.spec.ts:92:5`, reproduced 4/4 times, root-caused
+# running `gate.sh --only e2e` and reading `test-results/.../error-context.md`: "signup
+# blocked by risk check"). Never shares E2E_WAKEUP_EMAIL itself so a parallel wakeup*.spec.ts
+# run's own chat/login traffic can never interleave with this one account's.
+E2E_PLAN_PANEL_EMAIL="e2e-plan-panel@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -952,7 +1014,10 @@ e2e_seed_admin() {
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAIN_USER_EMAIL" --role user) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_EMAIL" --role user)
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_EMAIL" --role user) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAN_PANEL_EMAIL" --role user)
 }
 
 step_e2e() {
@@ -991,6 +1056,14 @@ step_e2e() {
   # plus its own negative control.
   # not-found.spec.ts (T13.10.3/DEBT-057): the custom 404 page -- real HTTP 404 status, single
   # "Back to login" link, no path echo, /api/... negative control, phone width, no extra env.
+  # plan-panel.spec.ts (T14.4.1-3, block 14-D2): the chat UI's visible-plan panel, through a
+  # real chat turn. Added to this explicit list because this step never runs the whole
+  # `e2e/` directory -- a spec not named here simply never executes in `gate.sh --full`/CI
+  # (found running this block's own first `--full` attempt: the spec was committed and in
+  # `touches`, but never appeared in the 29-test run until added here). **Fixed (14-D2-fix):**
+  # originally registered through the UI (`registerAndReachChat`) -- see E2E_PLAN_PANEL_EMAIL's
+  # own comment above for why that tipped the signup-velocity budget and 403-ed an unrelated
+  # test; now logs in with its own seeded account instead, same pattern as E2E_WAKEUP_EMAIL.
   # MAILPIT_API_URL (T12.4.4): auth.spec.ts's register -> Mailpit -> verify test reads the
   # verification email through the gate's own Mailpit (e2e_ensure_mailpit, above).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
@@ -1000,9 +1073,10 @@ step_e2e() {
     E2E_ERASE_TARGET_EMAIL="$E2E_ERASE_TARGET_EMAIL" \
     E2E_PLAIN_USER_EMAIL="$E2E_PLAIN_USER_EMAIL" \
     E2E_WAKEUP_EMAIL="$E2E_WAKEUP_EMAIL" \
+    E2E_PLAN_PANEL_EMAIL="$E2E_PLAN_PANEL_EMAIL" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
-      e2e/not-found.spec.ts)
+      e2e/not-found.spec.ts e2e/plan-panel.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
@@ -1193,6 +1267,35 @@ resolve_ollama_host() {
 
 ollama_reachable() { curl -4 -fsS -m 5 -o /dev/null "${OLLAMA_HOST%/}/api/tags" 2>/dev/null; }
 
+# DEC-066 change 6 (F24-into-14): the deterministic eval (DEC-064, seed 42) is only
+# byte-reproducible when the native `ollama serve` runs with OLLAMA_NUM_PARALLEL=1 --
+# concurrent requests otherwise race inside Ollama's own runner. tools/ops/resume.sh
+# already exports it before starting the server; this is a safety net for anyone who
+# started `ollama serve` another way. Informational only (never fails the gate): a
+# remote/other Ollama (GATE_OLLAMA_HOST pointing elsewhere) has no local process to
+# inspect, and that is a legitimate, un-checkable setup, not a problem to report.
+check_ollama_num_parallel() {
+  local pid val
+  # Test-only override (same convention as GATE_LOCK_TEST_SLEEP): lets a test point at its
+  # own throwaway process deterministically instead of racing the real pgrep against
+  # whatever "ollama serve" may already be running on the host. The real code path never
+  # sets this.
+  if [ -n "${GATE_OLLAMA_PID_FOR_TEST:-}" ]; then
+    pid="$GATE_OLLAMA_PID_FOR_TEST"
+  else
+    pid="$(pgrep -f '[o]llama serve' 2>/dev/null | head -1)" || true
+  fi
+  [ -n "$pid" ] || return 0   # no native server here -- nothing to warn about
+  [ -r "/proc/$pid/environ" ] || return 0
+  val="$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^OLLAMA_NUM_PARALLEL=//p' | tail -1)"
+  if [ "$val" != "1" ]; then
+    echo "WARNING: the native 'ollama serve' (pid $pid) was started without" >&2
+    echo "  OLLAMA_NUM_PARALLEL=1 (current value: '${val:-unset}') -- the dialogue eval" >&2
+    echo "  (DEC-064 seed 42) is NOT guaranteed reproducible under concurrent requests." >&2
+    echo "  Restart it with: OLLAMA_NUM_PARALLEL=1 ~/.local/bin/ollama serve" >&2
+  fi
+}
+
 # "<model> <digest>" of the embedding model Ollama serves now (DA-B-9); empty on error.
 embed_model_digest() {
   (cd "$REPO_ROOT/backend" && "$PY" -m rag_app.devtools.ollama_digest --host "$OLLAMA_HOST" 2>/dev/null)
@@ -1200,6 +1303,57 @@ embed_model_digest() {
 
 db_alembic_head() {
   compose exec -T db psql -U "$GATE_DB_USER" -d "$GATE_DB_NAME" -tAc 'SELECT version_num FROM alembic_version'
+}
+
+# seed_dir_for_head <head>: this alembic head's own seed directory (F31). Never shared
+# with any other head, so two branches/worktrees on different heads never collide.
+seed_dir_for_head() { echo "$SEEDS_DIR/$1"; }
+
+# resolve_seed_files <head>: sets SEED_FILE/SEED_META_FILE to whichever of (a) the
+# per-head directory (seed_dir_for_head) or (b) the legacy top-level SEED/SEED_META (only
+# when its own recorded alembic_head still matches, i.e. a tree that predates F31 whose
+# head happens to equal the legacy seed's) has a real seed for this head. Clears both and
+# returns 1 (SEED_ERROR already set, naming --make-seed) when neither does.
+SEED_FILE=""
+SEED_META_FILE=""
+resolve_seed_files() {
+  local head="$1" dir legacy_head
+  dir="$(seed_dir_for_head "$head")"
+  if [ -f "$dir/seed.dump" ] && [ -f "$dir/seed.meta" ]; then
+    SEED_FILE="$dir/seed.dump"
+    SEED_META_FILE="$dir/seed.meta"
+    return 0
+  fi
+  if [ -f "$SEED" ] && [ -f "$SEED_META" ]; then
+    legacy_head="$(sed -n 's/^alembic_head=//p' "$SEED_META" 2>/dev/null)"
+    if [ "$legacy_head" = "$head" ]; then
+      SEED_FILE="$SEED"
+      SEED_META_FILE="$SEED_META"
+      return 0
+    fi
+  fi
+  SEED_FILE=""
+  SEED_META_FILE=""
+  if [ -f "$SEED_META" ]; then
+    SEED_ERROR="no gate seed for alembic head $head (checked $dir/seed.dump; the legacy seed at $SEED is for head ${legacy_head:-?}) — run: scripts/gate.sh --make-seed"
+  else
+    SEED_ERROR="no gate seed for alembic head $head (checked $dir/seed.dump) — run: scripts/gate.sh --make-seed (needs Ollama)"
+  fi
+  return 1
+}
+
+# resolve_seed_files_cli <head>: test-only re-entrant entry point (like --run-step /
+# --build-venv below) so backend/tests/test_gate_script.py can exercise resolve_seed_files'
+# head-selection / legacy-fallback / mismatch-message logic directly, with plain files on
+# disk -- no Docker, no DB, no lock, no log file.
+resolve_seed_files_cli() {
+  if resolve_seed_files "$1"; then
+    echo "SEED_FILE=$SEED_FILE"
+    echo "SEED_META_FILE=$SEED_META_FILE"
+    return 0
+  fi
+  echo "SEED_ERROR=$SEED_ERROR"
+  return 1
 }
 
 # Local passwords of the database roles (git-ignored gate state, never printed). Created once;
@@ -1275,13 +1429,15 @@ stack_up() {
     return 1
   fi
   [ "$want_seed" = 1 ] || return 0
-  if [ ! -f "$SEED" ]; then
-    SEED_ERROR="no gate seed at $SEED — run: scripts/gate.sh --make-seed (needs Ollama)"
-    return 2
-  fi
-  # Staleness (DA-B-9): corpus, embedding model build and schema must match the seed.
-  local seeded_hash current_hash seeded_model current_model seeded_head current_head
-  seeded_hash="$(sed -n 's/^corpus_sha256=//p' "$SEED_META" 2>/dev/null)"
+  # F31: this tree's OWN current alembic head picks the seed directory -- never the
+  # single shared top-level file another branch/worktree may have just rebuilt.
+  local current_head
+  current_head="$(db_alembic_head)"
+  resolve_seed_files "$current_head" || return 2   # SEED_ERROR already set
+  # Staleness (DA-B-9): corpus and embedding model build must match the seed too (the
+  # alembic head match is already guaranteed by resolve_seed_files's directory choice).
+  local seeded_hash current_hash seeded_model current_model
+  seeded_hash="$(sed -n 's/^corpus_sha256=//p' "$SEED_META_FILE" 2>/dev/null)"
   if [ -f "$CHUNKS" ]; then
     current_hash="$(sha256sum "$CHUNKS" | cut -d' ' -f1)"
     if [ "$seeded_hash" != "$current_hash" ]; then
@@ -1289,7 +1445,7 @@ stack_up() {
       return 2
     fi
   fi
-  seeded_model="$(sed -n 's/^embed_model=//p' "$SEED_META" 2>/dev/null)"
+  seeded_model="$(sed -n 's/^embed_model=//p' "$SEED_META_FILE" 2>/dev/null)"
   if [ -z "$seeded_model" ]; then
     SEED_ERROR="the seed does not record its embedding model digest (older seed) — run: scripts/gate.sh --make-seed"
     return 2
@@ -1301,18 +1457,12 @@ stack_up() {
       return 2
     fi
   fi
-  seeded_head="$(sed -n 's/^alembic_head=//p' "$SEED_META" 2>/dev/null)"
-  current_head="$(db_alembic_head)"
-  if [ "$seeded_head" != "$current_head" ]; then
-    SEED_ERROR="migrations changed since the seed was made (seed at ${seeded_head:-?}, head ${current_head:-?}) — run: scripts/gate.sh --make-seed"
-    return 2
-  fi
   if ! compose exec -T db pg_restore -U "$GATE_DB_USER" -d "$GATE_DB_NAME" \
-         --data-only --disable-triggers --no-owner <"$SEED"; then
+         --data-only --disable-triggers --no-owner <"$SEED_FILE"; then
     SEED_ERROR="seed restore failed"
     return 2
   fi
-  echo "  seed restored: $(sed -n 's/^chunks=//p' "$SEED_META") chunks ($(sed -n 's/^created=//p' "$SEED_META"); $seeded_model; alembic $seeded_head)"
+  echo "  seed restored: $(sed -n 's/^chunks=//p' "$SEED_META_FILE") chunks ($(sed -n 's/^created=//p' "$SEED_META_FILE"); $seeded_model; alembic $current_head)"
 }
 
 make_seed() {
@@ -1335,22 +1485,26 @@ make_seed() {
   (cd backend && "$PY" -m rag_app.indexing --chunks "$CHUNKS") || { echo "  FAIL: indexing"; return 1; }
   [ "$(embed_model_digest)" = "$model" ] \
     || { echo "  FAIL: the embedding model changed while indexing — run --make-seed again"; return 1; }
-  mkdir -p "$GATE_STATE"
-  chmod 700 "$GATE_STATE"
-  compose exec -T db pg_dump -U "$GATE_DB_USER" -d "$GATE_DB_NAME" -Fc --data-only \
-    -t documents -t chunks >"$SEED.tmp" || { echo "  FAIL: pg_dump"; rm -f "$SEED.tmp"; return 1; }
-  local chunks head
-  chunks="$(compose exec -T db psql -U "$GATE_DB_USER" -d "$GATE_DB_NAME" -tAc 'SELECT count(*) FROM chunks')"
+  # F31: writes ONLY this tree's own current head's directory -- never the shared
+  # top-level legacy seed.dump/seed.meta another worktree/branch may be relying on.
+  local chunks head seed_dir
   head="$(db_alembic_head)"
-  mv -f "$SEED.tmp" "$SEED"
+  seed_dir="$(seed_dir_for_head "$head")"
+  mkdir -p "$seed_dir"
+  chmod 700 "$GATE_STATE" "$SEEDS_DIR" "$seed_dir" 2>/dev/null
+  compose exec -T db pg_dump -U "$GATE_DB_USER" -d "$GATE_DB_NAME" -Fc --data-only \
+    -t documents -t chunks >"$seed_dir/seed.dump.tmp" \
+    || { echo "  FAIL: pg_dump"; rm -f "$seed_dir/seed.dump.tmp"; return 1; }
+  chunks="$(compose exec -T db psql -U "$GATE_DB_USER" -d "$GATE_DB_NAME" -tAc 'SELECT count(*) FROM chunks')"
+  mv -f "$seed_dir/seed.dump.tmp" "$seed_dir/seed.dump"
   {
     echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "corpus_sha256=$(sha256sum "$CHUNKS" | cut -d' ' -f1)"
     echo "embed_model=$model"
     echo "alembic_head=$head"
     echo "chunks=$chunks"
-  } >"$SEED_META"
-  echo "seed written: $SEED ($chunks chunks, $model, alembic $head) in $((SECONDS - t0))s"
+  } >"$seed_dir/seed.meta"
+  echo "seed written: $seed_dir/seed.dump ($chunks chunks, $model, alembic $head) in $((SECONDS - t0))s"
 }
 
 # --- global gate lock (T13.14.4, Paralelo-B problem #2) --------------------------------
@@ -1525,6 +1679,7 @@ main() {
   esac
 
   echo "gate: mode=$mode, tree=$REPO_ROOT${REPO_ROOT:+ @ $(git rev-parse --short HEAD 2>/dev/null)}"
+  check_ollama_num_parallel
   # The commit a --full PASS may vouch for: fixed now, re-checked before publishing.
   GATE_START_SHA="$(git rev-parse HEAD 2>/dev/null)"
   GATE_START_DIRTY=1
@@ -1603,12 +1758,18 @@ main() {
 
 # --- gate log (C8c, T11c.E1) -------------------------------------------------------------
 
-# Re-entrant self-invocations (a step, the cached-venv builder) and purely informational
-# flags never open their own log file: their output already lands in the top-level run's
-# log (steps) or there is no run to record (--list/-h/--help).
+# Re-entrant self-invocations (a step, the cached-venv builder, the F31 seed-file
+# resolver) and purely informational flags never open their own log file: their output
+# already lands in the top-level run's log (steps) or there is no run to record
+# (--list/-h/--help).
 case "${1:-}" in
   --run-step | --build-venv | --list | -h | --help)
     main "$@"
+    exit $?
+    ;;
+  --resolve-seed-files)
+    shift
+    resolve_seed_files_cli "$1"
     exit $?
     ;;
 esac

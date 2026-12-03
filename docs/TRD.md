@@ -9,10 +9,10 @@ Next.js (React/TS)  ──REST/JSON──▶  FastAPI backend
                                         │
    ┌────────────────────────────────────┼───────────────────────────────┐
    │ Auth & abuse            RAG pipeline                 Data/infra       │
-   │  - email/password        router → retrieve → rerank   - PostgreSQL    │
-   │  - argon2, JWT           → generate → groundedness     + pgvector     │
-   │  - email verification     → cite / abstain            - Ollama (LLM)  │
-   │  - rate limit (bucket)                                                │
+   │  - email/password        understand (intent, lang,    - PostgreSQL    │
+   │  - argon2, JWT             memory, Phase 14) → retrieve  + pgvector     │
+   │  - email verification     → rerank → generate          - Ollama (LLM)  │
+   │  - rate limit (bucket)    → groundedness → cite/abstain               │
    └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -59,7 +59,11 @@ truncated (the LLM still sees the full chunk once selected), but a chunk whose o
 sentence sits near the end can be scored on a prefix that omits it and never reach the LLM —
 a silent recall loss the current 14-item golden set cannot detect. Golden-set items that
 specifically exercise this ("late sentence in a long chunk") are **deferred to Phase 14.0**
-(golden-set expansion), not added now (user decision, 2026-10-05).
+(golden-set expansion), not added now (user decision, 2026-10-05). **14-A1 adds one probe item**
+(`trunc-sqli-error-messages` in `eval/golden_set_v2.jsonl`, §6.1) targeting a detail that
+typically sits late in a long cheat-sheet section; full confirmation (does it actually miss
+retrieval under the real reranker) happens when 14-A2 runs the eval against it, not in this
+schema-only block.
 
 ## 4. Ingestion pipeline
 
@@ -86,6 +90,18 @@ kept under `data/markdown/` for human inspection of chunk quality **before** it 
 Agentic behavior (steps 1 and 4) is added **only if** evaluation shows it beats the simple pipeline on
 correctness without unacceptable cost/latency (see §7 benchmark).
 
+**Phase 14 note:** step 1's "router" above was the *retrieval*-routing idea from this original plan
+(no-retrieval / single-hop / multi-hop / reformulate+retry); Phase 14 instead built a
+*conversational-understanding* router in front of this whole pipeline — intent classification
+(chitchat/security/followup/ambiguous/off_topic), language detection and query rewriting, with
+bounded conversation memory — see §6.2 "Understanding step" and §6.3 "Conversation memory" below.
+Steps 2–6 (hybrid retrieval → rerank → grade/retry → generate → groundedness check) are unchanged
+and still run for every `security`/`followup`-routed turn. Query decomposition/multi-hop retrieval
+itself was never built — no evaluation showed a need for it — and difficulty-based model routing
+(a candidate "agentic" extension once Azure OpenAI was available) was evaluated and discarded
+(DEC-068): the 2026-11-28 side-by-side showed a quality tie between `gpt-4.1-mini` and
+`gpt-5-mini` at ~3.2× the cost, so no "strong" model is measurably stronger on our set today.
+
 ## 6. Evaluation (the deploy gate)
 
 Retrieval and generation are measured **separately**, plus correctness against an **independent**
@@ -100,6 +116,438 @@ ground truth (the key defense against *faithful-but-stale* answers).
   metric falls below its threshold (PRD §4).
 
 Rerun triggers: change to prompts, LLM model, embedding model, chunking, retrieval pipeline, or corpus.
+
+### 6.1 Golden set v2 (dialogue schema, Phase 14.0)
+
+`eval/golden_set.jsonl` (v1, 14 flat English security questions) is still read unchanged by the
+pipeline through `rag_app.eval.dataset.GoldenItem`/`load_golden_set`. **Golden set v2**
+(`eval/golden_set_v2.jsonl`, `rag_app.eval.dataset.Turn`/`Dialogue`/`load_dialogues`) replays
+whole **dialogues** instead of single questions, so the conversational assistant's router,
+rewriting and memory (Phase 14.2–14.3) can be measured alongside retrieval and generation:
+
+- A dialogue (`{"id", "turns": [...]}`) is a list of **turns**, each with `message`,
+  `expected_intent` (`security | chitchat | followup | ambiguous | off_topic`), `language`
+  (`en | es`) and, for turns the pipeline is expected to retrieve/answer, `expected_doc` /
+  `answerable` / `ground_truth`.
+- **A single-turn item is just a one-turn dialogue.** `load_dialogues()` is a strict superset of
+  the v1 loader: it also accepts a bare v1 record (no `"turns"` key) and wraps it into a one-turn
+  `Dialogue` on the fly (`expected_intent="security"`, `language="en"`, matching what every v1
+  item actually is) — v1 files load through either loader without being rewritten.
+- The 48-item `eval/golden_set_v2.jsonl` fixture (38 single-turn + 10 dialogues) covers
+  misspellings (`"hol"`/`"hell"` as a lone greeting vs. `"hell"` inside a real sentence,
+  `"injecion"`, `"preparde statements"`), Spanish questions, chit-chat (en/es), follow-ups
+  resolved 1 turn back and 3+ turns back (en/es), ambiguous turns, off-topic turns, abstention in
+  both languages, and one DEBT-006 probe (a late-chunk-detail question).
+- **Known limitation (self-reported):** the fixture is a first draft (Claude drafts, user
+  reviews — P14-D4) over a narrow single-topic corpus (OWASP injection + broken-access-control
+  cheat sheets and Top-10 pages only, §3) — it cannot exercise every retrieval edge the full
+  corpus eventually will, and its Spanish items are hand-written, not sourced from the corpus
+  (the corpus itself is English-only).
+- **Not yet wired into the pipeline:** this block (14-A1) only adds the schema + fixture; the
+  runner's migration to replay `Dialogue` objects, plus metrics (intent accuracy, noisy recall,
+  follow-up resolution, clarification rate, conversational-reply check), is T14.0.4 (block 14-A2).
+
+**14-A2 (T14.0.4/T14.0.5) adds the runner, the metrics and the "before" baseline.**
+`rag_app.eval.runner.evaluate_dialogues` replays every dialogue turn through TODAY's
+placeholder core — `classify_intent` (chit-chat canned reply) or retrieve + `answer_from_chunks`
+— standalone per turn: **no memory is carried between turns yet** (the live stream handler has
+the same limitation, F14.2), so a follow-up like *"What about OS commands?"* is retrieved with no
+idea what "it" refers to. This is deliberate: it is the measurement the floors below are compared
+against BEFORE the router/memory land (T14.2.1, block 14-B2), not a simulation of them.
+`rag_app.eval.metrics.compute_dialogue_metrics` aggregates: `intent_accuracy`, `noisy_recall`
+(turns from a `typo-*` dialogue id), `follow_up_resolution`, `clarification_rate` (a heuristic —
+no clarification code path exists before 14.3, so this is 0 by construction, not hard-coded),
+`conversational_reply_rate`, `abstention_no_claims_rate` (`rag_app.eval.judge.judge_no_claims`,
+the validated-judge mechanism), `greeting_reply_p95_s` (measurable today) and `router_p95_s`
+(always `None` — there is no router call to time yet).
+
+**Floors (the Phase 14.0 plan).** §14.2's own Gate line reads "floors from 14.0", i.e.
+enforcement starts once the router/memory/retrieval they measure exist. `eval
+/golden_set_v2_floors.json` recorded every floor without enforcing any of them (14-A2/14-B2/
+14-C1, `enforce_now: false`) while they were genuinely unmet; **block 14-C2 turns enforcement
+on PER METRIC** (`enforce.<metric>`, §6.4) once a given floor is actually cleared by the
+measured numbers — a floor this block's own numbers do not yet meet stays recorded, not
+silently lowered. See the golden-set-v2 table in `docs/adr/adr_phase14_assistant.md` for the
+measured numbers and which floors are enforced as of this block.
+
+### 6.2 Understanding step: fast path + LLM router (T14.2.1–T14.2.3, block 14-B2)
+
+The 14-A2 placeholder above (`classify_intent`, a binary chit-chat/security regex) is now
+replaced on the LIVE pipeline (`generation.answer_question`/`answer_question_stream`) and the
+eval runner alike by ONE shared understanding step, `rag_app.assistant.core.understand`:
+
+1. **Regex fast path** (`rag_app.assistant.fast_path.match_fast_path`, T14.2.2): an EXACT
+   greeting/thanks/farewell (en/es — e.g. `"hi"`, `"hola"`, `"thanks"`) skips the LLM router
+   only; the reply is itself LLM-generated (`generate_chitchat_reply`, ≤ 80 tokens, P14-D1)
+   with a bilingual template fallback on any failure (timeout, HTTP error, empty reply) —
+   never a hard failure of the chat turn. **Updated (router-reliability, DEC-066 change 1):**
+   a LONE word within one edit of a greeting root ("hello"/"hola" — "hol", "hell", "helo",
+   "holaa") ALSO fast-paths now (superseding the plan's original "a lone typo is NOT exact"
+   phrasing) — never inside a sentence/compound message (§6.4d).
+2. **LLM router** (`rag_app.assistant.router.route`, T14.2.3): `chat_json` against
+   `RouterOutput {intent: chitchat|security|followup|ambiguous|off_topic, language, standalone_query,
+   clarification?}`. The user's message (and, from 14-C1, the conversation summary/last turn)
+   is passed as DELIMITED (`<<<MESSAGE>>> ... <<<END MESSAGE>>>`) data in the USER turn, never
+   concatenated into the system prompt — the same "untrusted data, never instructions"
+   discipline `generation.py` already applies to retrieved corpus chunks. ANY failure — a
+   timeout/network/HTTP error (not caught by `chat_json`'s own retry, which only covers
+   invalid JSON/schema violations, T14.1.2), or a structurally VALID but suspicious reply
+   (`standalone_query`/`clarification` echoing a `<<<`/`>>>` delimiter or a `system:`/
+   `assistant:` role prefix — a sign the model partially obeyed injected instructions) —
+   degrades to the SAME conservative fallback: intent `"security"` carrying the user's RAW,
+   unmodified message. A misrouted or adversarial message can therefore never do worse than
+   re-enter the existing, already-reviewed retrieve → generate → groundedness-check →
+   cite-or-abstain path; it can never bypass citation/groundedness.
+3. Non-chitchat intents (`followup`/`ambiguous`/`off_topic`, besides `security`) fall through
+   to the SAME retrieve-and-answer path as `security` today — their own dedicated replies
+   (a clarifying question, a polite redirect) are T14.3/14-D1, not built yet.
+
+**Self-reported scope boundaries (not asked for beyond what is listed, DA-13-J2-1 discipline):**
+
+- Memory (`summary`/`last_turn`) is accepted as an optional parameter everywhere in THIS
+  block (14-B2) but is always `None` from every 14-B2 call site — the router sees only the
+  current message, same F14.2 limitation as before, just with a real router call now. **Wired
+  for real in block 14-C1 — see §6.3.**
+- Retrieval used the ORIGINAL message, never `standalone_query`, until block 14-C2 wired it
+  in — see §6.4.
+- The retrieve/generate/groundedness-check code itself was NOT relocated into the `assistant`
+  package: it stays in `generation.py`'s own functions (and the eval runner's own direct
+  calls), because several existing tests monkeypatch module-qualified names
+  (`generation.hybrid_search`/`generation.embed_query`) that only work when the calling code
+  is textually inside `generation.py`. Collapsing stream/non-stream/eval into one literal
+  generator end-to-end remains a larger refactor than T14.2.1-3's rows ask for.
+- No new Prometheus step metric was added for the understanding step itself (it would need a
+  `metrics.STEP_ALLOWLIST` entry, outside this block's named touches) — only the pre-existing
+  coarse `secrag_chat_stage_seconds{stage="classify"|"responding"}` total grows to include it;
+  per-step latency instrumentation is deferred to 14.5 (Latency, cost, dashboard).
+- **(14-B2-fix)** The daily-answer-cap exemption (`api.deps.reserve_daily_answer`,
+  `api.conversations._reserve_stream_answer`, both endpoints now) is keyed ONLY off
+  `assistant.fast_path.match_fast_path` (exact, anchored) — NOT `classify_intent`, which had
+  no remaining live call site after this fix. `classify_intent`'s unanchored `_META_RE`
+  branch (no length cap) could be smuggled inside a long compound message to get a free
+  answer from the full retrieve → generate → groundedness path (DA-14-B2 finding 2); the
+  exact fast path cannot be smuggled the same way. Net effect: "chit-chat is (usually)
+  cheap, and a typo'd/router-detected chit-chat turn correctly counts against the cap" —
+  "chit-chat is free" stopped being literally true at T14.2.2 and this fix makes the
+  accounting match that everywhere, not just on the stream path.
+- **(14-B2-fix)** `assistant.fast_path.escape_delimiter_markers` neutralises a literal
+  `<<<`/`>>>` marker run already present inside untrusted text (message/summary/last turn)
+  before it is wrapped in a real delimited block (`_delimited_message`/
+  `build_router_messages`) — otherwise a message carrying a fake `<<<END MESSAGE>>>` could
+  forge a closing tag (DA-14-B2 finding 4). Input-side mitigation, layered onto the existing
+  output-side screen (`_looks_suspicious`), not a replacement for it.
+
+### 6.3 Conversation memory: read + write (T14.2.5/T14.2.6, block 14-C1)
+
+**Scope (DEC-059, user 2026-11-25 = A).** T14.2.1 literally asks for one shared core that
+also unifies retrieve/generate; 14-B2 shared only the UNDERSTAND step (§6.2's own
+self-reported boundary) for concrete, documented reasons (monkeypatch targets). Rather than
+block on that larger refactor, memory is wired directly into the TWO real call sites that
+have a conversation at all:
+
+1. **`/chat/stream`** (`generation.answer_question_stream`) — `api.conversations._load_memory`
+   reads the conversation's own `Conversation.summary_encrypted` (decrypted with the user's
+   per-user key — `rag_app.crypto`, the SAME Fernet scheme `title_encrypted` already uses,
+   no new primitive) and its last clean user+assistant turn, **before** the current turn's
+   own user message is persisted (`_start_turn` fetches `prior_messages` first). Both are
+   forwarded, unchanged, into `understand()` → `router.build_router_messages`, which already
+   wraps them as delimited, escaped untrusted data (§6.2, DA-14-B2 finding 4) exactly like the
+   user's own message — no new escaping mechanism.
+2. **The eval runner** (`eval.runner.evaluate_dialogues`) — the third entry point DEC-059
+   names: `summary`/`last_turn` are carried **in memory** across one replayed dialogue's own
+   turns (reset per dialogue; no DB, no encryption — a golden-set dialogue is not a real
+   account).
+
+`generation.answer_question` (`POST /chat`) stays memory-less by design — it genuinely has no
+conversation (TF24) — nothing to read or write; this is a documented boundary, not a gap.
+
+**Write** (`assistant.memory.summarize_turn`, T14.2.6): one bounded `chat_json` call against
+`ConversationSummary {topics, entities, owasp_version, open_questions}` (≤
+`MEMORY_SUMMARY_MAX_TOKENS` ≈ 300 tokens, `num_ctx=settings.num_ctx_answer` — same reused
+pattern as the router/chit-chat calls, §6.2's own "no new num_ctx setting" decision), merging
+the PREVIOUS summary + the last turn + the turn just answered. Runs **after** the final
+answer is already persisted (`_persist_message`), **before** the stream's own `done`/`error`
+event closes the turn (T14.2.6's own ordering requirement) — so a memory-write failure can
+never turn an already-successful answer into a failed stream.
+
+**Skipped on an exact fast-path turn (14-C1-fix, DA-14-C1 finding 1).** Both call sites
+(`api.conversations._chat_events`/`eval.runner.evaluate_dialogues`) skip this call entirely
+when the turn took the exact, anchored greeting/thanks/farewell fast path — the same
+`match_fast_path` decision §6.2 already uses to exempt the turn from the daily answer cap.
+A bare greeting has nothing worth merging into the running summary, so a cap-exempt turn
+now costs exactly the one bounded LLM call its reply always did, never a second, uncounted
+one. Every other answered turn, including one the LLM router itself classifies as
+chit-chat, still writes memory.
+
+**Fail-safe/drop discipline (mirrors the router exactly).** `summarize_turn` returns `None`
+("dropped — leave the old summary exactly as it was") on EITHER of two failure classes, never
+raises:
+- a timeout/network/HTTP error reaching the LLM (not just an invalid reply) — caught the same
+  way `router.route` catches a chat-client exception;
+- `chat_json`'s own bounded retry (T14.1.2) exhausting itself on an invalid/schema-violating
+  reply — detected by **identity**: `summarize_turn` passes its own fresh, empty
+  `ConversationSummary()` as the `fallback`, and `_chat_json_with_retry` (`rag_app.llm`)
+  returns that exact object, never a new one, on failure — so `result is fallback` reliably
+  means "this was invalid", never confused with a genuinely empty but VALID reply (a
+  different object, same content — `test_summarize_turn_accepts_a_genuinely_empty_but_valid_
+  reply`). No prompt/response content is ever logged, only the call type and error class
+  (same discipline as every other LLM call in this app).
+
+**Isolation (authorization, T14.2.5).** `_load_memory` takes the already-ownership-checked
+`Conversation`/its own `prior_messages` as plain arguments — there is no user-id lookup
+inside it at all, so there is no code path by which it could read a different conversation's
+rows; `test_load_memory_never_crosses_conversations` and the DB-backed
+`test_stream_reads_this_conversations_own_memory_and_never_another_one`
+(`tests/test_memory_stream.py`) exercise two conversations of the SAME user and confirm
+neither's memory ever appears in the other's router call.
+
+**Purge (migration 0009, X3).** `conversations.summary_encrypted` needs no new
+`PURGE_STEPS` entry: it is plain content on the already-covered `conversations` table (no
+`user_id`/`*_hmac`-shaped name, no FK to users/conversations/messages), and the existing
+"conversations" purge step already `DELETE`s the whole row — the summary disappears with it,
+same as `title_encrypted` already does. No new grant (table-level grants from 0005 already
+cover the column). Downgrade refuses while any conversation holds a non-null summary (same
+"never a rollback path once such data exists" rule as 0008).
+
+### 6.4 Retrieval with the standalone query (T14.2.7, block 14-C2)
+
+**What changed.** The three entry points that call `understand()` — `generation
+.answer_question` (`POST /chat`), `generation.answer_question_stream` (`/chat/stream`) and
+`eval.runner.evaluate_dialogues` — now search with `rag_app.assistant.core.retrieval_query
+(decision, query)` instead of always the original message: the router's own English
+`standalone_query` when it is a genuine, non-empty rewrite, else the original `query`
+unchanged. This is the fix for the gap §6.2/§6.3 both self-reported ("retrieval still uses
+the original message, never `standalone_query`") — a follow-up like "Where does it rank?"
+means nothing to hybrid search on its own; the router already resolves it into a
+self-contained English question (e.g. "How does SQL injection rank in the OWASP Top 10
+2021?"), and now retrieval actually searches with that resolved query.
+
+**Generation is unchanged — still the original message.** `answer_from_chunks`/
+`_stream_answer_tokens` still receive the ORIGINAL `query`, never the rewrite: the reply must
+address what the user actually typed, in the language they typed it in (D14.1), which the
+English `standalone_query` would silently break if it reached generation too (an explicit
+reply-language decision belongs to T14.3.1/14-D1, not this block). Reranking is retrieval,
+not generation, so it also searches with the resolved query (`CrossEncoderReranker.rerank
+(search_query, chunks, top_n)`) — the same single-query convention `reranking.retrieve()`
+already used internally before this block existed.
+
+**Why this is a no-op on the security-fallback path, by construction, not by a special
+case.** `router._security_fallback` (any router failure: timeout, network error, invalid
+reply after retry, suspicious output) already sets `standalone_query = query` verbatim — the
+exact fast path does the same. `retrieval_query` therefore returns the untouched original
+message on every path that is not a genuine router rewrite; there is no second, separate
+"fallback" branch inside `retrieval_query` itself beyond a defensive guard against an empty
+string (no live caller produces one today).
+
+**Expected effect on the golden-set v2 floors.** `follow_up_resolution` (§6.1) is a pure
+function of what `retrieve()` searched for — this is the ONE metric this block's own change
+can move; `intent_accuracy`/`conversational_reply_rate` depend on the ROUTER's classification
+and the CHIT-CHAT reply respectively, neither of which this block touches, so they are not
+expected to move. See the ADR's "14-C2 decision" section for the measured before/after table
+and which floors are enforced from this block onward.
+
+### 6.4a Chunk dominance, named-edition filter, router few-shots (T14.2.9, block 14-C3)
+
+**What changed.** Three retrieval-time fixes, layered under `retrieval_query` (§6.4) rather
+than replacing it: (1) `retrieval._bm25_uids` now matches ANY of a query's terms (OR), not ALL
+of them (the previous `plainto_tsquery` AND semantics silently emptied BM25 for longer
+questions); (2) `retrieval.hybrid_search` fetches a wider raw candidate pool per list and caps
+how many of the final fused candidates one document may occupy
+(`diversify_candidates`) — stops a generic, multi-topic document (a slide-deck PDF, a full
+PDF's own front matter) from crowding out the one relevant document's chunk; (3)
+`reranking.CrossEncoderReranker.rerank` down-weights a chunk whose heading is a bare
+reference/citation list or presentation/front-matter breadcrumb (`is_low_value_heading`) AFTER
+the real cross-encoder score, so it stops out-ranking a lower-scored chunk that actually states
+the answer. A fourth change, `assistant.core.named_owasp_version`, scopes retrieval to the
+OWASP edition the RESOLVED query names (never the conversation summary directly, never when
+nothing names one) — wired into the same three `retrieval_query` call sites as §6.4, an
+explicit caller-supplied `version` always winning over the auto-detected one.
+
+**Why layered, not merged into `retrieval_query`.** `retrieval_query` answers "what text does
+retrieval search with"; `named_owasp_version` answers the orthogonal "which corpus version, if
+any, should that search be scoped to" — kept as two separate, independently testable pure
+functions rather than one that does both.
+
+**Measured effect.** `follow_up_resolution` 0.500 → 0.900 (two real `--only eval` runs on the
+final code, `n` raised from 6 to 10 follow-up turns) — now enforced. `intent_accuracy` stays
+below its floor (a narrower router ambiguous-vs-followup boundary confusion on terse follow-ups
+that does not affect `follow_up_resolution`). See the ADR's "14-C3 decision" section for the
+full live-diagnosis evidence, the before/after ranking tables, and the "Known limitations"
+section.
+
+### 6.4b Ambiguous-vs-followup tie-breaker (T14.2.9-fix, block 14-C4, DEC-063)
+
+**What changed.** §6.4a's own `intent_accuracy` gap is fixed in `assistant.router.route`, after
+the existing suspicious-output screen: when the model returns `intent="ambiguous"` but (a)
+conversation context (`summary`/`last_turn`) existed to consult AND (b) its own
+`standalone_query` names a substantive word absent from the raw message (`router
+._resolves_a_reference` — a deliberately crude, language-agnostic ≥3-letter-token diff, not
+semantic verification), the verdict is corrected to `"followup"` (`clarification` reset to
+`None`). This is a deterministic, code-level enforcement of the router's own stated rule ("if
+you CAN write a resolved standalone_query … the intent is followup, never ambiguous") rather
+than relying on prose alone — §6.4a's own two prompt-only attempts did not reliably close the
+gap. Paired with one more contrasting few-shot (a genuinely-ambiguous, no-context example) in
+`_ROUTER_SYSTEM`. Every golden-set `ambiguous` item is a first turn with no prior context, so
+condition (a) alone already guards every known genuinely-ambiguous case from being overridden.
+
+**Measured effect.** `intent_accuracy` 0.840 → 0.907 (two real `--only eval` runs, identical
+both times) — now enforced; `follow_up_resolution` unchanged at 0.900 (this fix only touches
+the intent LABEL, never `standalone_query`'s resolution quality, which `follow_up_resolution`
+actually measures). See the ADR's "14-C4 decision" section for the live-diagnosis evidence,
+the full measured-effect table and the "Known limitations" section.
+
+### 6.4c Tie-breaker context-grounding fix (DA-14-C4-1, block 14-D1)
+
+**What changed.** §6.4b's own `_resolves_a_reference` condition (b) — "`standalone_query`
+names a substantive word absent from the raw `query`" — is corrected to ALSO require that
+word to appear in the real `context` (`summary`/`last_turn`, concatenated), which the
+function now takes as a third argument. §6.4b's ADR claimed a plain textual difference could
+not be satisfied by translation alone ("a Spanish message translated to English always
+'differs' ... translation alone never satisfies it on its own") — DA-14-C4.md's review proved
+this wrong, empirically: `_resolves_a_reference("¿Cómo lo arreglo?", "How do I fix this?")`
+returned `True` under the original (pre-14-D1) code, because a translation shares almost no
+tokens with the original message in ANY language pair, so "absent from query" is satisfied by
+translation alone every time, with zero real grounding in context.
+
+**Why this matters.** Not a live bypass today (§6.4b's own `route()` call never reaches a
+dedicated reply for `"ambiguous"` vs `"followup"` before this block — both fell through to the
+same retrieve-and-answer path) but it would have become a real, systematic Spanish-language UX
+regression the moment §6.5 below shipped a dedicated clarifying-question reply: a genuinely
+ambiguous Spanish message with ANY prior context, however unrelated, would always have been
+wrongly flipped to `"followup"` and silently answered instead of asked about.
+
+**Why it still works for a genuine resolution.** The added word in a REAL resolution comes
+FROM the context by construction (that is the whole point of pulling a topic out of the
+conversation's own summary/last turn to resolve a terse reference) — requiring it to also
+appear there costs nothing in the cases condition (b) was ever meant to catch, and closes
+exactly the translation-only gap. Verified both ways, in Spanish, at the `route()` level:
+`test_route_overrides_ambiguous_to_followup_for_a_spanish_followup_grounded_in_context` (a
+real follow-up still flips) and
+`test_route_leaves_a_genuinely_ambiguous_spanish_message_with_unrelated_context_alone` (a
+translation-only "resolution" with unrelated context no longer does).
+
+### 6.4d Router reliability: 5 deterministic fixes for the 10 misses (DEC-066, block
+router-reliability), closing 14-D1 + eval-determinism
+
+**What changed.** Block eval-determinism (ADR-only — fixed a non-determinism bug in the eval
+harness itself, `config.Settings.ollama_seed`, no router/prompt change; see the ADR's own
+"eval-determinism" section) proved the router's remaining 10/75 deterministic misses are
+real, not noise. Five fixes close them:
+1. `assistant.fast_path.match_fast_path` also fast-paths a LONE word within one edit of a
+   greeting root ("hello"/"hola") — never inside a sentence. No router/model call at all for
+   these messages, so this fix is 100% deterministic by construction.
+2. `router._ROUTER_SYSTEM`'s `security` bullet now names security infrastructure (firewalls,
+   proxies, TLS, WAF) as in-scope even when our corpus does not cover the specific vendor
+   product (the ANSWER step's abstention handles that, not routing); `off_topic` is reserved
+   for subjects not about security at all.
+3. `router._names_a_security_term`: a deterministic tie-breaker overriding `ambiguous` to
+   `security` when the message itself already names a security term (en/es), independent of
+   context.
+4. `router._previous_turn_asked_the_clarification` + a new `previous_intent` parameter on
+   `understand()`/`route()`: the reply to a clarifying question is a NEW security question,
+   never a followup to the old topic. Caller-tracked (never inferred from reply text — an
+   `off_topic` redirect can also end in "?").
+5. `router._is_bare_reference_query` + `_memory_subject`: a bare pronoun/reference question
+   ("what rank does it have...") with a real subject in the conversation summary's own
+   `topics`/`entities` is always a followup, resolved from memory directly rather than
+   trusting the model's own (sometimes unresolved) rewrite.
+
+**Order preserved.** All three new tie-breakers (3/4/5) run strictly after the existing
+delimited-untrusted-data → schema validation → security fallback → suspicious-output-screen
+sequence (§6.2/§6.3) — none adds a new attacker-reachable path; each only relabels an output
+the already-screened router produced. None can ever produce `chitchat` (the only
+cap-exempt/fast-path intent) — only `security`/`followup`, both still running the full
+retrieve → generate → groundedness-check → cite-or-abstain path.
+
+**Measured effect.** 10/75 → 2/75 deterministic misses, on 2 byte-identical `--only eval` runs
+(`intent_accuracy` 0.867 → 0.973, `follow_up_resolution` 0.700 → 1.0, `conversational_reply_rate`
+0.833 → 1.0, now also enforced). See the ADR's "router-reliability" decision section for the
+full table, the 2 new misses change 2's prompt wording introduced (a self-reported, accepted
+trade-off — fixing them cleanly re-opened a different deterministic miss instead, not a net
+improvement), and the greeting-typo fast path's own known false-positive risk.
+
+### 6.5 Conversational answers (T14.3.1–T14.3.5, block 14-D1)
+
+**What changed.** The THREE entry points that already call `understand()`/dispatch on
+`decision.intent` — `generation.answer_question`, `generation.answer_question_stream`,
+`eval.runner.evaluate_dialogues` — gain two more dedicated branches (`chitchat` already had
+one since 14-B2), and every abstention changes:
+
+- **`ambiguous`** (T14.3.3) now replies with the router's OWN clarifying question
+  (`assistant.replies.clarifying_reply`) instead of falling through to retrieval — asks,
+  rather than guessing what the user meant. No extra LLM call: the router
+  already writes a short clarifying question, in the user's own language, whenever it decides
+  `"ambiguous"` (`router._ROUTER_SYSTEM`'s rule, §6.2). A bilingual fallback question
+  (`CLARIFYING_FALLBACK_EN`/`_ES`) covers the one case the router can still contradict its own
+  rule on (an `"ambiguous"` verdict with `clarification=None` — §6.4b/§6.4c narrowed but did
+  not eliminate this).
+- **`off_topic`** (T14.3.3) now gets a polite, LLM-phrased redirect
+  (`assistant.replies.generate_offtopic_reply`) — never an uncited answer. Same
+  delimited-untrusted-data/bounded-tokens/template-fallback discipline as
+  `fast_path.generate_chitchat_reply` (§6.2): the message is wrapped in `<<<MESSAGE>>>...`
+  markers in the user turn, never the system prompt; ANY call failure degrades to a bilingual
+  template.
+- **Every abstention is now the conversational abstention** (T14.3.4,
+  `assistant.replies.generate_abstention_reply`), replacing the literal, fixed English
+  `generation._ABSTENTION_TEXT` as the PRIMARY path — at all three abstention points
+  (`answer_from_chunks`'s "no chunks" and "ungrounded" cases, and the equivalent inline
+  "no chunks" case in `answer_question_stream`). LLM-phrased, in the user's detected
+  language; may rephrase or apologise, and may point at `related_topics` — the HEADINGS of
+  chunks retrieval actually found but did not ground an answer in (`chunks[:3]`), passed
+  through, never invented by the reply generator itself; the system prompt explicitly
+  forbids stating any fact, number or recommendation that would answer the original
+  question. `answer_from_chunks` gains an optional `language: str | None = None` parameter
+  (default preserves the OLD, fixed English text for every caller that never detected a
+  language — the CLI's `main()`, `eval.benchmark`'s v1 golden-set run, `agentic.py` — out of
+  this block's scope, must not regress); the three conversational entry points now pass
+  `language=decision.language`.
+- **Reply language (T14.3.1, D14.1).** Every function above replies in
+  `Understanding.language` (the router's own detected language, or the fast path's exact
+  match) — never a fixed English default — closing the gap self-reported since 14-B2/14-C2
+  ("an explicit reply-language decision belongs to T14.3.1/14-D1", §6.4).
+
+**Security/groundedness unchanged.** `security`/`followup` (and, as a conservative fallback,
+a router error carrying the raw query as `"security"`) are the ONLY intents that still
+retrieve, generate and run the groundedness check — citations and the groundedness check
+themselves are byte-identical to before this block; `ambiguous`/`off_topic` never retrieve at
+all, so they can never produce an uncited claim.
+
+**Judge "no claims" on the conversational abstention (T14.3.5).** `eval.judge.judge_no_claims`
+(validated since 14-A2) is unchanged; it is applied to whatever text ends up in
+`DialogueTurnResult.reply_text` when `answer.abstained`, so it now judges the LLM-phrased
+conversational abstention instead of the old fixed sentence — a stronger, more realistic test
+of "no claims" than judging a hand-written string that can never accidentally drift into
+making one.
+
+**Expected effect on the golden-set v2 floors.** `conversational_reply_rate` (chit-chat
+classified as chit-chat) is unaffected in definition — this block does not touch `chitchat`'s
+own branch or the metric's own computation; see the ADR's "14-D1 decision" section for
+whether it is enforced from this block based on the measured runs. `clarification_rate`
+(ambiguous turns whose reply looks like a clarifying question,
+`metrics.looks_like_clarifying_question`) is expected to move toward 1.0 for the first time
+— no code path producing a real clarifying reply existed before this block.
+
+**`noisy_recall` side effect, found and fixed in the resume (§6.2's `_ROUTER_SYSTEM`).**
+Making `ambiguous` never retrieve has a real cost: any noisy (misspelled) query the router
+mislabels `"ambiguous"` now scores a genuine `noisy_recall` miss, where before this block the
+retrieve-anyway `else` branch happened to still hit the expected doc despite the wrong label.
+Golden-set item `typo-injecion-what` ("What is injecion in security?", no prior context) is
+exactly this case — confirmed PRE-EXISTING at the `bf548f0` baseline too (same misclassification,
+replayed in a throwaway worktree), not something this block's dispatch code introduced; the
+dispatch change only made it visible in `noisy_recall` (1.0 → 0.75, deterministic across 2
+live eval runs). Fixed with one contrastive few-shot added to `router._ROUTER_SYSTEM`: a
+misspelling alone is not an unresolved reference. A code-level tie-breaker keyed on
+`clarification is None` (the same self-contradiction §6.4b/§6.4c already narrowed for the
+followup case) was considered and rejected: live-verified, 2 of the 5 genuine golden-set
+`ambiguous` items ("Can you help me?", "¿Cómo lo arreglo?") ALSO produce `clarification=None`
+— that signal does not distinguish a genuine ambiguity from this one. **Verified solid across
+7 `--only eval`/`--full` runs: `noisy_recall` measured 1.000 every single time** — see the
+ADR's "Eval table" (7 runs) for the full picture, including 2 reworded-few-shot attempts that
+were tried to ALSO fix an unrelated, pre-existing greeting-typo noise item and were reverted
+after they caused new regressions on other items (a literal-word-naming few-shot is not safe
+to generalize without re-testing the whole golden set). `intent_accuracy`/
+`follow_up_resolution` turned out noisier at the margin than first assumed from 2 runs alone —
+documented as pre-existing, not caused by this fix, in the ADR's "Known limitations".
 
 ## 7. Cost & latency
 
@@ -179,6 +627,24 @@ Rerun triggers: change to prompts, LLM model, embedding model, chunking, retriev
   (`eval/latency_adopted_baseline.json`, distinct from the frozen "before" baseline) with a
   documented tolerance, plus a hard absolute `rerank_inference` floor (≤ 1.5 s) that is never
   loosened by the baseline. Full rule and rationale: ADR 11 decision 8, "Landed in 11.6b".
+- **Router stage in the `latency` gate step (T14.5.1, block 14-D3):** the SAME `"classify"`
+  stage name `generation.py`'s own `timing.stage("classify")` call around `understand()`
+  already uses (not a new stage) now ALSO gets an absolute floor, `ROUTER_FLOOR_ABSOLUTE_MS`
+  (1.5 s local — the SAME number `eval/golden_set_v2_floors.json`'s `router_p95_s_local`
+  already enforces in the dialogue-eval gate, a separate enforcement point measuring the
+  same cost a different way), unconditionally checked like `rerank_inference`'s own floor.
+- **Token cost per answer (T14.5.4, block 14-D3):** `rag_app.cost.estimate_cost` is `0.0` for
+  any provider other than `azure_openai` (local Ollama can never cost anything); Azure
+  OpenAI's per-1,000-token prices are plain `Settings` fields with a deliberately
+  approximate documented default — **never** read from the private `status/
+  azure_prices.json` file. Surfaced per-turn in `/chat/stream`'s "done" SSE event and the
+  chat UI's own small footer (tokens in/out + estimate; local Ollama shows `€0`), and as an
+  aggregate, unlabelled, process-wide `secrag_estimated_cost_total` counter on the admin
+  Pipeline panel ("aggregate, no per-user data, no message content"). Self-reported
+  boundary: the router's and the memory-summary write's own LLM calls are not yet metered at
+  all (`chat_json`'s `ChatClient` protocol has no `usage` parameter, unlike `chat_stream`) —
+  the displayed cost is a lower bound on the real Azure OpenAI cost, never an overstatement
+  (see the ADR's 14-D3 "Known limitations" section).
 
 ## 8. Security & abuse
 
@@ -275,6 +741,24 @@ catalogue analysis; this is the implementation summary.
   abstention/failure paths) — the banner now stays up for the whole slow pipeline instead of
   disappearing just as the real wait begins. Login/the admin dashboard are untouched (the
   plain banner, no steps).
+- **Visible "plan" panel in the chat UI** (T14.4.1/T14.4.2/T14.4.3, block 14-D2): reuses the
+  SAME `step` SSE event above rather than a new mechanism — `generation.StreamStep` gains an
+  optional `detail: str | None` field, carried for four NEW steps: `understood` (every turn,
+  incl. chitchat/ambiguous/off_topic — "Understood: `<intent>/<language>`"), `searching`/
+  `found_sources` (retrieval path only — "Searching: `<standalone_query>` (`<edition>`)" /
+  "Found `<N>` sources"), `writing_answer` (right before generation — fixed label, no
+  dynamic content). `detail` is built EXCLUSIVELY from already-classified/derived values —
+  never the system prompt, a raw/few-shot prompt or a `<<<`/`>>>` delimiter marker (a canary
+  test, `backend/tests/test_assistant_plan_events.py`, asserts this across every branch).
+  `frontend/lib/planSteps.ts` is a SEPARATE pure reducer from `wakeSteps.ts` (a growing
+  transcript — each recognised step appends one entry — rather than a fixed small set of
+  rows); `frontend/components/PlanPanel.tsx` renders it collapsed by default with a live
+  one-line status (the latest entry), a plain `<button>` (`aria-expanded`/`aria-controls`)
+  expands the full transcript. No approved mockup exists for this panel — it reuses the
+  existing chat/app style exactly (WakeBanner.tsx's own design tokens, the app's single
+  monospace typeface). The `standalone_query` text inside a `searching` entry is
+  user-derived and rendered as a plain JSX text child only (React's own escaping) — never
+  `dangerouslySetInnerHTML`, never a markdown/HTML renderer.
 - **Custom 404 page** (`frontend/app/not-found.tsx`, T13.10.1/T13.10.2/DEBT-057): Next's App
   Router renders it automatically, with a real HTTP 404 status, for any request matching no
   route — never a soft-404 200; `/api/*`'s own catch-all route (`app/api/[...path]/route.ts`)
@@ -505,7 +989,7 @@ catalogue analysis; this is the implementation summary.
   .../purge-now` / `.../retry`, `POST
   /admin/users/erase` (DEBT-002, last-admin guard, DEC-033/DEC-035), and `GET
   /admin/alerts` (T13.5.2, below; `feature_ids` per alert — T13.8.3). Every mutating call is audited in `admin_actions`
-  (migration 0008, [BACKEND_SCHEMA §5](BACKEND_SCHEMA.md#5-as-implemented-migrations-0001-0008)).
+  (migration 0008, [BACKEND_SCHEMA §5](BACKEND_SCHEMA.md#5-as-implemented-migrations-0001-0009)).
   `FeatureHealthOut.docs` (T13.8.6, 13-G2) passes the registry's own `docs` reference straight
   through, so the dashboard's feature drawer shows a docs/ADR pointer without a second,
   possibly-drifting lookup table.
