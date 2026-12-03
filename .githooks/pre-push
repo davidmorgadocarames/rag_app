@@ -25,6 +25,12 @@
 # if not. Scoped by the PUSHED DIFF, never the branch name, so a push on an unrelated branch
 # that happens to touch none of these paths is never blocked by this (K8S_TOUCH_PATTERNS
 # below is the one place both this check and its own test read from).
+#
+# T16.1.b1: when the pushed diff has to fall back to a merge-base (see fallback_base_ref()
+# below), a `blk/*` branch or `next` itself diffs against `origin/next` -- the shared
+# integration branch (DEC-074) -- not `main`, so a block's own push is never flagged for
+# deploy/k8s changes that `next` already carries but `main` doesn't have yet. Everything else
+# (including a push to `main`) keeps diffing against `main`.
 set -euo pipefail
 
 K8S_TOUCH_PATTERNS=(
@@ -34,17 +40,44 @@ K8S_TOUCH_PATTERNS=(
   "^backend/src/rag_app/rate_limit\.py$"
 )
 
-# k8s_touch_required <main_root> <old_sha> <new_sha>: 0 (required) if the diff between the two
-# refs touches K8S_TOUCH_PATTERNS, 1 (not required) otherwise. Falls back to the merge-base
-# with main, then to the single commit's own diff, when <old_sha> does not resolve (a new
-# branch's remote_sha is all-zero, or the remote is unknown to this clone yet).
+# fallback_base_ref <main_root> <remote_ref>: the ref used as the merge-base fallback below
+# when <old_sha> does not resolve (a new branch's remote_sha is all-zero, a force-push after
+# rebase, or a remote unknown to this clone yet). `origin/next` for a push to a `blk/*` branch
+# or to `next` itself -- the shared integration branch every block branches from and merges
+# with (DEC-074) -- so the fallback diff is scoped to THIS branch's own unmerged commits,
+# never to everything `next` already carries that `main` does not have yet (every `blk/*`
+# branch and `next` itself carry deploy/k8s changes not on `main`, which made every such push
+# need a fresh `--k8s` run regardless of what the block itself touched). Falls back to `main`
+# when `origin/next` is unknown to this clone (no origin configured, or not fetched yet).
+# `main` for `refs/heads/main` (promotions keep diffing against main) and for any other branch.
+fallback_base_ref() {
+  local root="$1" remote_ref="$2"
+  case "$remote_ref" in
+    refs/heads/blk/*|refs/heads/next)
+      if git -C "$root" rev-parse --verify --quiet origin/next >/dev/null 2>&1; then
+        echo "origin/next"
+        return 0
+      fi
+      ;;
+  esac
+  echo "main"
+}
+
+# k8s_touch_required <main_root> <old_sha> <new_sha> <remote_ref>: 0 (required) if the diff
+# between the two refs touches K8S_TOUCH_PATTERNS, 1 (not required) otherwise. Falls back to
+# the merge-base with fallback_base_ref() (then to main, then to the single commit's own
+# diff) when <old_sha> does not resolve.
 k8s_touch_required() {
-  local root="$1" old="$2" new="$3" files pattern
+  local root="$1" old="$2" new="$3" remote_ref="${4:-}" files pattern
   if [ -n "$old" ] && [ -n "${old//0/}" ] && git -C "$root" cat-file -e "$old" 2>/dev/null; then
     files="$(git -C "$root" diff --name-only "$old" "$new" 2>/dev/null || true)"
   else
-    local base
-    base="$(git -C "$root" merge-base main "$new" 2>/dev/null || true)"
+    local base_ref base
+    base_ref="$(fallback_base_ref "$root" "$remote_ref")"
+    base="$(git -C "$root" merge-base "$base_ref" "$new" 2>/dev/null || true)"
+    if [ -z "$base" ] && [ "$base_ref" != "main" ]; then
+      base="$(git -C "$root" merge-base main "$new" 2>/dev/null || true)"
+    fi
     if [ -n "$base" ]; then
       files="$(git -C "$root" diff --name-only "$base" "$new" 2>/dev/null || true)"
     else
@@ -71,6 +104,7 @@ MAIN_ROOT="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
 mode="--fast"
 shas=()
 declare -A remote_sha_of=()
+declare -A remote_ref_of=()
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ -n "${local_ref:-}" ] || continue
   if [ -z "${local_sha//0/}" ]; then
@@ -78,7 +112,14 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
   [ "$remote_ref" = "refs/heads/main" ] && mode="--full"
-  case " ${shas[*]:-} " in *" $local_sha "*) ;; *) shas+=("$local_sha"); remote_sha_of["$local_sha"]="$remote_sha" ;; esac
+  case " ${shas[*]:-} " in
+    *" $local_sha "*) ;;
+    *)
+      shas+=("$local_sha")
+      remote_sha_of["$local_sha"]="$remote_sha"
+      remote_ref_of["$local_sha"]="$remote_ref"
+      ;;
+  esac
 done
 
 if [ "${#shas[@]}" -eq 0 ]; then
@@ -89,7 +130,7 @@ fi
 if [ "${SECRAG_PREPUSH_DRY_RUN:-0}" = 1 ]; then
   echo "[pre-push] plan: gate $mode on ${shas[*]}"
   for sha in "${shas[@]}"; do
-    if k8s_touch_required "$MAIN_ROOT" "${remote_sha_of[$sha]:-}" "$sha"; then
+    if k8s_touch_required "$MAIN_ROOT" "${remote_sha_of[$sha]:-}" "$sha" "${remote_ref_of[$sha]:-}"; then
       echo "[pre-push] plan: $sha touches deploy/k8s scope — a recorded --k8s PASS will be required"
     fi
   done
@@ -98,7 +139,7 @@ if [ "${SECRAG_PREPUSH_DRY_RUN:-0}" = 1 ]; then
 fi
 
 for sha in "${shas[@]}"; do
-  if k8s_touch_required "$MAIN_ROOT" "${remote_sha_of[$sha]:-}" "$sha"; then
+  if k8s_touch_required "$MAIN_ROOT" "${remote_sha_of[$sha]:-}" "$sha" "${remote_ref_of[$sha]:-}"; then
     if k8s_pass_recorded "$MAIN_ROOT" "$sha"; then
       echo "[pre-push] ${sha:0:12} touches deploy/k8s scope — recorded --k8s PASS found"
     else
