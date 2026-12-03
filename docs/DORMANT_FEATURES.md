@@ -51,7 +51,7 @@ A feature in development ships **dormant**:
   are just as inert as the routes.
 - **The ADR rule applies here too** (`block-close` skill): a block that ships a feature
   dormant documents that fact — and any known rough edge of shipping it dormant — in its own
-  ADR section, not only in `PHASE_STATUS.md`.
+  ADR section, not only in its internal progress notes.
 
 ## What this page is not (yet)
 

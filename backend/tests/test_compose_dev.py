@@ -164,12 +164,16 @@ def test_create_dev_volume_honours_dev_pgdata_volume_over_the_legacy_override() 
         assert proc.returncode == 0 and "created" in proc.stdout, proc.stderr
         assert name in proc.stdout
         assert legacy_name not in proc.stdout
-        assert subprocess.run(
-            ["docker", "volume", "inspect", name], capture_output=True
-        ).returncode == 0
-        assert subprocess.run(
-            ["docker", "volume", "inspect", legacy_name], capture_output=True
-        ).returncode != 0
+        assert (
+            subprocess.run(["docker", "volume", "inspect", name], capture_output=True).returncode
+            == 0
+        )
+        assert (
+            subprocess.run(
+                ["docker", "volume", "inspect", legacy_name], capture_output=True
+            ).returncode
+            != 0
+        )
     finally:
         subprocess.run(["docker", "volume", "rm", "-f", name], capture_output=True)
 
@@ -216,7 +220,17 @@ def test_worktree_env_derives_a_different_volume_and_project_for_a_linked_worktr
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
     subprocess.run(
-        ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "blk/example", str(tmp_path / "example")],
+        [
+            "git",
+            "-C",
+            str(repo),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "blk/example",
+            str(tmp_path / "example"),
+        ],
         check=True,
     )
 
@@ -253,7 +267,17 @@ def test_worktree_env_is_deterministic_and_differs_for_a_different_worktree_name
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
     for name in ("worktree-alpha", "worktree-beta"):
         subprocess.run(
-            ["git", "-C", str(repo), "worktree", "add", "-q", "-b", f"blk/{name}", str(tmp_path / name)],
+            [
+                "git",
+                "-C",
+                str(repo),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                f"blk/{name}",
+                str(tmp_path / name),
+            ],
             check=True,
         )
 
