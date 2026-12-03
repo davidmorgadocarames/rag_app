@@ -15,6 +15,12 @@ with its OWN fixed, reviewed allow-list (``STEP_ALLOWLIST``) of atomic steps wit
 UI-facing pipeline stages (classifying/retrieving/reranking/generating/checking/
 responding) -- same no-PII discipline, enforced at write time by :func:`observe_step`.
 
+T15.7.5 (block cache-A) adds the answer-cache counters below: ``outcome`` (hit/miss, a
+closed 2-value vocabulary) and ``reason`` (``ANSWER_CACHE_BYPASS_REASONS``, T15.7.2's own
+bypass list) -- never a question, an answer, a chunk id or a user id. See
+``rag_app.cache``'s module docstring for the cache itself; as of this block it is built and
+tested but not yet called from the live request path (X13, dormant -- 15-D's follow-up).
+
 T14.5.2 adds the assistant/router telemetry counters below, all labelled ONLY ``intent`` --
 the closed, reviewed, 5-value ``rag_app.assistant.router.Intent`` vocabulary (chitchat/
 security/followup/ambiguous/off_topic), never a user id, question text or answer text.
@@ -253,6 +259,95 @@ def observe_router_fallback(intent: str) -> None:
     ROUTER_FALLBACK_TOTAL.labels(intent=_checked_intent(intent)).inc()
 
 
+# --- Answer cache (T15.7.5, block cache-A) -------------------------------------------------
+#
+# Same closed-vocabulary discipline as the understanding counters above: a cache lookup can
+# only ever be a "hit" or a "miss" (``ANSWER_CACHE_OUTCOMES``), and a bypass can only ever be
+# one of T15.7.2's own five reasons (``ANSWER_CACHE_BYPASS_REASONS``) -- both enforced at
+# write time, never a question/answer/chunk-id/user-id label.
+
+ANSWER_CACHE_OUTCOMES: frozenset[str] = frozenset({"hit", "miss"})
+
+ANSWER_CACHE_BYPASS_REASONS: frozenset[str] = frozenset(
+    {
+        "follow_up_or_memory",
+        "non_security_intent",
+        "personal_data",
+        "abstention",
+        "streaming_error",
+    }
+)
+
+
+class UnknownCacheOutcomeError(ValueError):
+    """Raised for a cache outcome/bypass-reason value outside the closed vocabularies above."""
+
+
+ANSWER_CACHE_OUTCOME_TOTAL = Counter(
+    "secrag_answer_cache_outcome_total",
+    "Permission-safe answer cache lookups, by outcome (T15.7.1/T15.7.5) -- 'hit' or 'miss'"
+    " only, never the turn's own text or a chunk id.",
+    ["outcome"],
+    registry=REGISTRY,
+)
+
+ANSWER_CACHE_BYPASS_TOTAL = Counter(
+    "secrag_answer_cache_bypass_total",
+    "Turns that never touched the answer cache at all (T15.7.2), by bypass reason -- a"
+    " follow-up/memory turn, a non-security intent, a turn flagged as containing personal"
+    " data, an abstention, or a streaming error.",
+    ["reason"],
+    registry=REGISTRY,
+)
+
+ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL = Counter(
+    "secrag_answer_cache_provider_cached_tokens_total",
+    "Sum of usage.prompt_tokens_details.cached_tokens reported by the LLM provider"
+    " (T15.7.4, Azure OpenAI's own prompt caching) -- 0 for every Ollama answer, and 0 for"
+    " an Azure answer the provider did not serve from its own cache.",
+    registry=REGISTRY,
+)
+
+ANSWER_CACHE_PROVIDER_PROMPT_TOKENS_TOTAL = Counter(
+    "secrag_answer_cache_provider_prompt_tokens_total",
+    "Sum of usage.prompt_tokens over the same calls as"
+    " secrag_answer_cache_provider_cached_tokens_total (T15.7.4) -- the denominator for a"
+    " provider-side cache-hit ratio.",
+    registry=REGISTRY,
+)
+
+
+def observe_answer_cache_outcome(outcome: str) -> None:
+    """Record one cache lookup's outcome (T15.7.1/T15.7.5)."""
+    if outcome not in ANSWER_CACHE_OUTCOMES:
+        raise UnknownCacheOutcomeError(
+            f"{outcome!r} is not in metrics.ANSWER_CACHE_OUTCOMES -- refusing to emit it"
+        )
+    ANSWER_CACHE_OUTCOME_TOTAL.labels(outcome=outcome).inc()
+
+
+def observe_answer_cache_bypass(reason: str) -> None:
+    """Record one turn that bypassed the cache entirely (T15.7.2)."""
+    if reason not in ANSWER_CACHE_BYPASS_REASONS:
+        raise UnknownCacheOutcomeError(
+            f"{reason!r} is not in metrics.ANSWER_CACHE_BYPASS_REASONS -- refusing to emit it"
+        )
+    ANSWER_CACHE_BYPASS_TOTAL.labels(reason=reason).inc()
+
+
+def observe_answer_cache_provider_usage(cached_tokens: int, prompt_tokens: int) -> None:
+    """Record one LLM call's provider-side prompt-caching usage (T15.7.4) -- the
+    measurement part of option 7; NOT yet called from ``rag_app.llm``'s real response
+    handling (that module is out of this block's touches) -- see
+    ``rag_app.cache.extract_provider_cache_usage``'s own docstring for the deferred wiring."""
+    if cached_tokens < 0 or prompt_tokens < 0:
+        raise ValueError("token counts must be >= 0")
+    if cached_tokens > 0:
+        ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL.inc(cached_tokens)
+    if prompt_tokens > 0:
+        ANSWER_CACHE_PROVIDER_PROMPT_TOKENS_TOTAL.inc(prompt_tokens)
+
+
 # T14.5.4: the aggregate estimated token cost for every answered turn (chat footer + admin
 # dashboard), unlabelled by design -- an aggregate, process-wide total, never per-user/
 # per-conversation (PHASE_PLANNING 14.5's own "aggregate, no per-user data" rule). Local
@@ -356,7 +451,7 @@ STEP_SECONDS = Histogram(
 # automatically, the moment a new ``Counter``/``Gauge``/``Histogram`` module-level object
 # declares a label name that was never reviewed, without anyone having to add a new test.
 SAFE_METRIC_LABELS: frozenset[str] = frozenset(
-    {"stage", "step", "result", "kind", "route_group", "reason", "intent"}
+    {"stage", "step", "result", "kind", "route_group", "reason", "intent", "outcome"}
 )
 
 

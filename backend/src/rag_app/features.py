@@ -627,6 +627,32 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         ),
         docs="docs/adr/adr_phase14_assistant.md",
     ),
+    FeatureEntry(
+        id="rag-answer-cache",
+        name="Permission-safe answer cache (exact-match, keyed after retrieval)",
+        phase="15",
+        status="enabled",
+        health_probe=module_probe("rag_app.cache", "AnswerCache"),
+        metrics=(
+            "secrag_answer_cache_outcome_total",
+            "secrag_answer_cache_bypass_total",
+            "secrag_answer_cache_provider_cached_tokens_total",
+            "secrag_answer_cache_provider_prompt_tokens_total",
+        ),
+        modules=("rag_app.cache", "rag_app.assistant.core"),
+        docs="docs/adr/adr_phase15_answer_cache.md",
+        # X13 (DEC-076): fully built and tested (cache-A), but NOT yet called from
+        # `generation.answer_question`/`answer_question_stream` -- that wiring needs
+        # `generation.py`, owned by block 15-D (not done this phase). A correctness/
+        # security control (never serving an answer across a permission boundary) stays
+        # inert rather than partially wired. `stage="dormant"` here is about THIS plain-
+        # Python feature having no live call site yet, not about a route/job being
+        # unmounted (there is no route of its own to unmount) -- see rag_app.stage's own
+        # docstring: `is_mounted` only governs routes/lifespan tasks/job steps, so this
+        # entry's dormancy is documentation or the admin panel to read, not something
+        # `api.registry`/`purger` act on for a module with no route.
+        stage="dormant",
+    ),
     # --- Quality ---------------------------------------------------------------------
     FeatureEntry(
         id="quality-eval-vs-baseline",
@@ -1300,6 +1326,23 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         e2e=("auth.spec.ts",),
         # auth.spec.ts registers a brand-new account to reach /chat (DA-HB-2).
         mode="mutating",
+    ),
+    "rag-answer-cache": FeatureDoc(
+        page="N/A today -- no UI/route of its own; dormant (X13), not yet called from"
+        " generation.answer_question/answer_question_stream (15-D's follow-up, see"
+        " rag_app.cache's own module docstring)",
+        prerequisites="none observable today -- see 'steps' below",
+        steps="none exercisable end-to-end yet; backend/tests/test_cache*.py and"
+        " backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly"
+        " (build_cache_key, check_eligibility, AnswerCache.get/put,"
+        " answer_cache_lookup/answer_cache_store, extract_provider_cache_usage)",
+        observable="unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/"
+        "ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat"
+        " traffic until 15-D wires the module into generation.py",
+        key_files=(
+            "backend/src/rag_app/cache.py",
+            "backend/src/rag_app/assistant/core.py",
+        ),
     ),
     # --- Quality ---------------------------------------------------------------------------
     "quality-eval-vs-baseline": FeatureDoc(

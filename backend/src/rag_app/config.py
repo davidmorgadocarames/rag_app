@@ -315,6 +315,22 @@ class Settings(JobSettings):
     azure_openai_cost_per_1k_output_tokens: float = 0.0006
     cost_currency: str = "EUR"
 
+    # --- Answer cache (T15.7.3, block cache-A, DEC-068 = options 4+7) ---
+    # Plain runtime toggle, NOT a `dev_only_flag`: the cache is permission-safe by
+    # construction (keyed AFTER the asker's own permission-filtered retrieval, T15.7.1/
+    # T15.7.5) so it is never refused under ENV=prod the way `lab_enabled` is -- it is only
+    # off in Azure until 15-P's own smoke proves the behaviour there too (T15.7.3's own
+    # wording). Default True so local dev/the gate exercise it without extra setup; the
+    # Azure Container App env sets it to false until that smoke runs (runbook note, folded
+    # into the promotion's pre-merge list by the orchestrator). X13: as of this block the
+    # module this flag gates (`rag_app.cache`) is not yet called from
+    # `generation.answer_question`/`answer_question_stream` at all (that wiring is 15-D's
+    # follow-up, owner of `generation.py`) -- so today this flag has no observable effect
+    # either way; it exists so the eventual call site has a single place to read.
+    answer_cache_enabled: bool = True
+    answer_cache_max_entries: int = 512
+    answer_cache_ttl_seconds: float = 3600.0
+
     # --- Ingestion / chunking ---
     chunk_size: int = 1200
     chunk_overlap: int = 150
