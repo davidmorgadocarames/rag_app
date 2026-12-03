@@ -16,6 +16,10 @@ from rag_app.assistant.core import answer_cache_lookup, answer_cache_store
 from rag_app.cache import AnswerCache, CacheKeyInputs, build_cache_key
 
 _QUESTION = "What is our HR disciplinary policy?"
+# DA-cache-A-1: the chunk TEXT a hit must match, now that build_cache_key hashes it too --
+# a second user's lookup must pass this SAME text for the shared-access hit test to pass,
+# and anything else (an empty retrieval, a different document) must differ from it.
+_HR_CHUNK_TEXT = "A first offence under the HR disciplinary policy triggers a verbal warning."
 
 
 def _store_hr_admin_answer(cache: AnswerCache) -> None:
@@ -31,6 +35,7 @@ def _store_hr_admin_answer(cache: AnswerCache) -> None:
         question=_QUESTION,
         retrieved_chunk_ids=("hr-disciplinary-policy::0",),
         chunk_versions=("v1",),
+        chunk_texts=(_HR_CHUNK_TEXT,),
         model="gpt-4.1-mini",
         prompt_version="p1",
         answer="Per the HR disciplinary policy, a first offence triggers a verbal warning.",
@@ -56,6 +61,7 @@ def test_a_different_users_retrieval_set_never_hits_the_hr_users_cache_entry() -
         question=_QUESTION,
         retrieved_chunk_ids=(),  # this asker's retrieval returned nothing for this query
         chunk_versions=(),
+        chunk_texts=(),
         model="gpt-4.1-mini",
         prompt_version="p1",
     )
@@ -78,6 +84,7 @@ def test_a_different_users_retrieval_of_a_public_document_also_never_hits() -> N
         question=_QUESTION,
         retrieved_chunk_ids=("public-handbook::2",),
         chunk_versions=("v1",),
+        chunk_texts=("the public handbook's own chunk text",),
         model="gpt-4.1-mini",
         prompt_version="p1",
     )
@@ -102,6 +109,7 @@ def test_two_users_with_the_identical_permission_filtered_retrieval_share_a_hit(
         question=_QUESTION,
         retrieved_chunk_ids=("hr-disciplinary-policy::0",),
         chunk_versions=("v1",),
+        chunk_texts=(_HR_CHUNK_TEXT,),  # identical retrieved TEXT, same as the first user's
         model="gpt-4.1-mini",
         prompt_version="p1",
     )
@@ -127,6 +135,7 @@ def test_a_later_permission_change_narrowing_retrieval_also_misses() -> None:
         question=_QUESTION,
         retrieved_chunk_ids=(),  # the document no longer comes back for this user
         chunk_versions=(),
+        chunk_texts=(),
         model="gpt-4.1-mini",
         prompt_version="p1",
     )
@@ -147,6 +156,7 @@ def test_the_question_text_is_never_stored_at_rest() -> None:
             question=_QUESTION,
             retrieved_chunk_ids=("hr-disciplinary-policy::0",),
             chunk_versions=("v1",),
+            chunk_texts=(_HR_CHUNK_TEXT,),
             model="gpt-4.1-mini",
             prompt_version="p1",
         )
@@ -171,6 +181,7 @@ def test_a_bypassed_turn_is_counted_and_never_cached_even_across_users() -> None
         question="what is my own leave balance?",
         retrieved_chunk_ids=("hr-leave-policy::1",),
         chunk_versions=("v1",),
+        chunk_texts=("hr leave policy chunk text",),
         model="gpt-4.1-mini",
         prompt_version="p1",
         answer="should never be cached",

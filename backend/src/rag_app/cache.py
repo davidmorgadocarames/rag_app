@@ -2,17 +2,25 @@
 
 **Why keying AFTER retrieval makes a cross-permission leak structurally impossible
 (T15.7.5):** the cache key is built from the asking user's own, already permission-filtered
-*retrieved* chunk ids (plus their content versions, the model/deployment and the prompt
+*retrieved* chunk ids (plus their content versions, a hash of each chunk's own retrieved
+TEXT -- DA-cache-A-1, see :func:`_content_hash` -- the model/deployment and the prompt
 version) -- never from the raw question alone and never from the user's identity or role.
 Two users who type the exact same question but whose permission-filtered retrieval returns
 different chunks (e.g. one can see an HR document the other cannot) get different cache
 keys by construction, so the second user's lookup can never hit the first user's cached
 answer. The one way two different users DO share a cache entry is the one way that is
-actually safe: their retrieval returned the *same* chunk ids (and versions) for the same
+actually safe: their retrieval returned the *same* chunk ids/versions/TEXT for the same
 question -- i.e. they are both entitled to see exactly the same material. This holds today
 (a single, flat permission set) and keeps holding after Phase 21's department ACLs without
 any redesign, because retrieval already does the filtering; this module only reads its
 output, never the permission model itself (T15.7.5's own "no redesign needed" claim).
+
+**Call-site contract (DA-cache-A-1):** the caller (the future ``generation.py`` call site,
+15-D's follow-up) must pass each retrieved chunk's raw ``text`` field
+(``retrieval.RetrievedChunk.text`` -- already available at the "AFTER retrieval" call site
+T15.7.1 names) as ``chunk_texts``, positionally aligned with ``retrieved_chunk_ids``/
+``chunk_versions``. This module hashes that text itself (:func:`_content_hash`); callers
+never need to hash it themselves or agree on an algorithm.
 
 **What this module stores:** the answer text + its citations, keyed by a SHA-256 hash.
 **What it never stores:** the question text itself (only ever hashed into the key,
@@ -69,27 +77,38 @@ class CacheKeyInputs:
     """Every fact the cache key depends on (T15.7.1).
 
     ``question`` is normalised and hashed, never stored verbatim anywhere (T15.7.2).
-    ``retrieved_chunk_ids``/``chunk_versions`` must be the EXACT set the asking user's own
-    permission-filtered retrieval returned for this turn -- same length, same order
-    (sorted inside :func:`build_cache_key`, so callers need not pre-sort). ``model`` is the
-    LLM model/Azure deployment name actually used to generate the answer. ``prompt_version``
-    is a caller-supplied tag bumped whenever the system prompt/instructions change
-    (T15.7.3's invalidation-through-the-key rule) -- this module does not try to compute it
-    from ``generation.py``'s own system prompt constant, to stay decoupled from a file this
-    block does not own.
+    ``retrieved_chunk_ids``/``chunk_versions``/``chunk_texts`` must be the EXACT set the
+    asking user's own permission-filtered retrieval returned for this turn -- same length,
+    same order (sorted inside :func:`build_cache_key`, so callers need not pre-sort).
+    ``chunk_texts`` is each chunk's raw retrieved TEXT (DA-cache-A-1): the document-level
+    ``version`` frontmatter tag alone is an editorial tag a content author can forget to
+    bump on a full re-ingest edit, which would otherwise leave chunk_uid AND version
+    unchanged while the TEXT differs; hashing the text itself (:func:`_content_hash`,
+    inside :func:`build_cache_key`) means the key still changes in that case. ``model`` is
+    the LLM model/Azure deployment name actually used to generate the answer.
+    ``prompt_version`` is a caller-supplied tag bumped whenever the system prompt/
+    instructions change (T15.7.3's invalidation-through-the-key rule) -- this module does
+    not try to compute it from ``generation.py``'s own system prompt constant, to stay
+    decoupled from a file this block does not own.
     """
 
     question: str
     retrieved_chunk_ids: tuple[str, ...]
     chunk_versions: tuple[str, ...]
+    chunk_texts: tuple[str, ...]
     model: str
     prompt_version: str
 
     def __post_init__(self) -> None:
-        if len(self.retrieved_chunk_ids) != len(self.chunk_versions):
+        lengths = {
+            "retrieved_chunk_ids": len(self.retrieved_chunk_ids),
+            "chunk_versions": len(self.chunk_versions),
+            "chunk_texts": len(self.chunk_texts),
+        }
+        if len(set(lengths.values())) > 1:
             raise ValueError(
-                "retrieved_chunk_ids and chunk_versions must have the same length"
-                f" ({len(self.retrieved_chunk_ids)} != {len(self.chunk_versions)})"
+                "retrieved_chunk_ids, chunk_versions and chunk_texts must all have the"
+                f" same length (got {lengths})"
             )
 
 
@@ -100,22 +119,50 @@ def normalise_question(question: str) -> str:
     return " ".join(question.strip().lower().split())
 
 
+def _content_hash(text: str) -> str:
+    """DA-cache-A-1: a SHA-256 hex digest of one retrieved chunk's own TEXT, independent of
+    the document-level editorial ``version`` frontmatter tag
+    (``retrieval.RetrievedChunk.version``, set from ``indexing.py``/``ingestion/pipeline.py``
+    at ingest time). A content author can edit a document and re-ingest it without bumping
+    that tag -- ``chunk_uid`` AND ``version`` then stay identical before/after the edit even
+    though the text differs. Folding this hash into :func:`build_cache_key` as well means a
+    stale pre-edit answer can never be served from the cache after such an edit, independent
+    of whether the version tag was remembered."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def build_cache_key(inputs: CacheKeyInputs) -> str:
-    """SHA-256 hex digest of the normalised question + the exact SORTED chunk ids/versions
-    retrieved + model/deployment + prompt version (T15.7.1). Sorting the chunk ids makes the
-    key independent of whatever order retrieval happened to return them in, while still
-    depending on exactly WHICH chunks were retrieved -- the property T15.7.5 relies on."""
-    ordered = sorted(zip(inputs.retrieved_chunk_ids, inputs.chunk_versions, strict=True))
-    chunk_part = "|".join(f"{chunk_id}:{version}" for chunk_id, version in ordered)
-    # \x1e (ASCII "record separator") keeps fields from ever colliding across a boundary --
-    # none of these fields can themselves contain it, but there is no reason to rely on that.
+    """SHA-256 hex digest of the normalised question + the exact SORTED chunk
+    ids/versions/content-hashes retrieved + model/deployment + prompt version (T15.7.1,
+    hardened per DA-cache-A-1). Sorting makes the key independent of whatever order
+    retrieval happened to return the chunks in, while still depending on exactly WHICH
+    chunks (id, version AND text) were retrieved -- the property T15.7.5 relies on.
+
+    **DA-cache-A-2 fix:** every field this hashes -- the top-level ones AND each chunk's own
+    id/version/content-hash triple -- joins on the SAME ``\\x1e`` (ASCII "record separator")
+    byte, never an ad hoc character like ``:``/``|`` that a field's own value could itself
+    contain. The previous code joined pairs with ``"|".join(f"{chunk_id}:{version}")``:
+    unescaped ``:``/``|`` inside ``chunk_id``/``version`` let two structurally DIFFERENT
+    pairs serialise to the IDENTICAL string (e.g. ``chunk_id="doc::0", version="x"`` and
+    ``chunk_id="doc", version=":0:x"`` both produced ``"doc::0:x"``). Using one separator
+    uniformly, as a flat sequence of positional fields (never string-concatenating two
+    fields together before joining), removes that whole class of collision -- the one
+    remaining assumption, that no field value literally contains ``\\x1e``, is the same one
+    the top-level join already relied on, now applied consistently rather than only there.
+    """
+    ordered = sorted(
+        zip(inputs.retrieved_chunk_ids, inputs.chunk_versions, inputs.chunk_texts, strict=True)
+    )
+    chunk_fields: list[str] = []
+    for chunk_id, version, text in ordered:
+        chunk_fields.extend((chunk_id, version, _content_hash(text)))
     material = "\x1e".join(
-        (
+        [
             normalise_question(inputs.question),
-            chunk_part,
+            *chunk_fields,
             inputs.model,
             inputs.prompt_version,
-        )
+        ]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
@@ -236,9 +283,13 @@ class AnswerCache:
 
     def invalidate_all(self) -> None:
         """Full flush (T15.7.3) -- corpus re-index, a model switch (14.7-switch) and an
-        admin purge all call this. Wiring those three call sites to actually call it is a
-        follow-up (none of ``ingestion``/``purger``/the model-switch admin action are in
-        this block's touches); tracked in ``status/blocks/cache-A.md``."""
+        admin purge all call this **unconditionally** (DA-cache-A-1): every re-index must
+        flush the whole cache regardless of whether a human remembered to bump the
+        document's ``version`` frontmatter tag, since the content-hash hardening in
+        :func:`build_cache_key` is a defence-in-depth measure, not a reason to skip the
+        flush. Wiring those three call sites to actually call it is a follow-up (none of
+        ``ingestion``/``purger``/the model-switch admin action are in this block's
+        touches); tracked in ``status/blocks/cache-A.md``."""
         self._entries.clear()
 
     def __len__(self) -> int:
@@ -264,13 +315,18 @@ def answer_cache_lookup(
     question: str,
     retrieved_chunk_ids: Sequence[str],
     chunk_versions: Sequence[str],
+    chunk_texts: Sequence[str],
     model: str,
     prompt_version: str,
 ) -> CachedAnswer | None:
     """Checks T15.7.2's bypass rules first (a bypassed turn never builds a key at all), then
     looks up. Returns ``None`` for both "bypassed" and "genuine miss" -- the caller does not
     need to tell them apart (either way it must retrieve+generate for real); the metrics
-    (hit/miss/bypass-by-reason) are the place that distinction is actually recorded."""
+    (hit/miss/bypass-by-reason) are the place that distinction is actually recorded.
+
+    ``chunk_texts`` (DA-cache-A-1): each retrieved chunk's raw TEXT, positionally aligned
+    with ``retrieved_chunk_ids``/``chunk_versions`` -- see ``CacheKeyInputs``'s own
+    docstring and this module's "Call-site contract" note for why/where it comes from."""
     eligibility = check_eligibility(
         intent=intent,
         used_memory=used_memory,
@@ -286,6 +342,7 @@ def answer_cache_lookup(
             question=question,
             retrieved_chunk_ids=tuple(retrieved_chunk_ids),
             chunk_versions=tuple(chunk_versions),
+            chunk_texts=tuple(chunk_texts),
             model=model,
             prompt_version=prompt_version,
         )
@@ -304,6 +361,7 @@ def answer_cache_store(
     question: str,
     retrieved_chunk_ids: Sequence[str],
     chunk_versions: Sequence[str],
+    chunk_texts: Sequence[str],
     model: str,
     prompt_version: str,
     answer: str,
@@ -311,7 +369,10 @@ def answer_cache_store(
 ) -> bool:
     """Stores a freshly generated answer, re-checking eligibility (defence in depth -- a
     caller that already skipped the lookup above for an ineligible turn must still never
-    manage to write one). Returns whether it actually stored (``False`` on a bypass)."""
+    manage to write one). Returns whether it actually stored (``False`` on a bypass).
+
+    ``chunk_texts`` (DA-cache-A-1): see :func:`answer_cache_lookup`'s own docstring -- must
+    be the SAME texts passed to the matching lookup for a later hit to be possible."""
     eligibility = check_eligibility(
         intent=intent,
         used_memory=used_memory,
@@ -327,6 +388,7 @@ def answer_cache_store(
             question=question,
             retrieved_chunk_ids=tuple(retrieved_chunk_ids),
             chunk_versions=tuple(chunk_versions),
+            chunk_texts=tuple(chunk_texts),
             model=model,
             prompt_version=prompt_version,
         )

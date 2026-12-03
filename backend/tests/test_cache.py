@@ -45,6 +45,7 @@ def test_build_cache_key_is_order_independent_in_chunk_ids() -> None:
         question="what is owasp a01?",
         retrieved_chunk_ids=("doc-1::0", "doc-2::3"),
         chunk_versions=("v1", "v1"),
+        chunk_texts=("chunk one text", "chunk two text"),
         model="gpt-4.1-mini",
         prompt_version="p1",
     )
@@ -52,6 +53,7 @@ def test_build_cache_key_is_order_independent_in_chunk_ids() -> None:
         question="what is owasp a01?",
         retrieved_chunk_ids=("doc-2::3", "doc-1::0"),
         chunk_versions=("v1", "v1"),
+        chunk_texts=("chunk two text", "chunk one text"),
         model="gpt-4.1-mini",
         prompt_version="p1",
     )
@@ -64,6 +66,7 @@ def test_build_cache_key_is_a_sha256_hex_digest() -> None:
             question="hi",
             retrieved_chunk_ids=(),
             chunk_versions=(),
+            chunk_texts=(),
             model="m",
             prompt_version="p1",
         )
@@ -80,6 +83,7 @@ def test_build_cache_key_differs_when_retrieved_chunks_differ() -> None:
         question="what is our HR policy?",
         retrieved_chunk_ids=("hr-doc::0",),
         chunk_versions=("v1",),
+        chunk_texts=("HR policy chunk text",),
         model="m",
         prompt_version="p1",
     )
@@ -87,6 +91,7 @@ def test_build_cache_key_differs_when_retrieved_chunks_differ() -> None:
         question="what is our HR policy?",
         retrieved_chunk_ids=("public-doc::0",),
         chunk_versions=("v1",),
+        chunk_texts=("public policy chunk text",),
         model="m",
         prompt_version="p1",
     )
@@ -95,13 +100,28 @@ def test_build_cache_key_differs_when_retrieved_chunks_differ() -> None:
 
 def test_build_cache_key_differs_on_model_or_prompt_version() -> None:
     base = CacheKeyInputs(
-        question="hi", retrieved_chunk_ids=(), chunk_versions=(), model="m1", prompt_version="p1"
+        question="hi",
+        retrieved_chunk_ids=(),
+        chunk_versions=(),
+        chunk_texts=(),
+        model="m1",
+        prompt_version="p1",
     )
     other_model = CacheKeyInputs(
-        question="hi", retrieved_chunk_ids=(), chunk_versions=(), model="m2", prompt_version="p1"
+        question="hi",
+        retrieved_chunk_ids=(),
+        chunk_versions=(),
+        chunk_texts=(),
+        model="m2",
+        prompt_version="p1",
     )
     other_prompt = CacheKeyInputs(
-        question="hi", retrieved_chunk_ids=(), chunk_versions=(), model="m1", prompt_version="p2"
+        question="hi",
+        retrieved_chunk_ids=(),
+        chunk_versions=(),
+        chunk_texts=(),
+        model="m1",
+        prompt_version="p2",
     )
     assert build_cache_key(base) != build_cache_key(other_model)
     assert build_cache_key(base) != build_cache_key(other_prompt)
@@ -113,12 +133,86 @@ def test_cache_key_inputs_rejects_mismatched_lengths() -> None:
             question="hi",
             retrieved_chunk_ids=("a",),
             chunk_versions=(),
+            chunk_texts=(),
             model="m",
             prompt_version="p1",
         )
     except ValueError:
         return
     raise AssertionError("expected a ValueError for mismatched chunk id/version lengths")
+
+
+def test_cache_key_inputs_rejects_mismatched_chunk_text_length() -> None:
+    """``chunk_texts`` (DA-cache-A-1) must line up 1:1 with ``retrieved_chunk_ids``/
+    ``chunk_versions`` too, not only the other two with each other."""
+    try:
+        CacheKeyInputs(
+            question="hi",
+            retrieved_chunk_ids=("a",),
+            chunk_versions=("v1",),
+            chunk_texts=(),
+            model="m",
+            prompt_version="p1",
+        )
+    except ValueError:
+        return
+    raise AssertionError("expected a ValueError for mismatched chunk id/text lengths")
+
+
+# --- DA-cache-A-1 / DA-cache-A-2 regression tests -----------------------------------------
+
+
+def test_build_cache_key_changes_when_chunk_text_is_edited_without_a_version_bump() -> None:
+    """DA-cache-A-1: a content author can re-ingest an edited document without bumping the
+    frontmatter ``version`` tag (``retrieval.RetrievedChunk.version``) -- ``chunk_uid`` AND
+    ``version`` are then IDENTICAL before/after the edit, but the TEXT differs. Hashing the
+    chunk's own text into the key (on top of the version tag) means the key still changes,
+    so a stale pre-edit answer can never be served from the cache after such an edit."""
+    before_edit = CacheKeyInputs(
+        question="what is our leave policy?",
+        retrieved_chunk_ids=("leave-policy::0",),
+        chunk_versions=("v1",),  # unchanged -- the human never bumped it
+        chunk_texts=("Employees get 25 days of annual leave.",),
+        model="m",
+        prompt_version="p1",
+    )
+    after_edit = CacheKeyInputs(
+        question="what is our leave policy?",
+        retrieved_chunk_ids=("leave-policy::0",),  # same chunk_uid
+        chunk_versions=("v1",),  # same version -- not bumped by the editor
+        chunk_texts=("Employees get 28 days of annual leave.",),  # the actual content edit
+        model="m",
+        prompt_version="p1",
+    )
+    assert build_cache_key(before_edit) != build_cache_key(after_edit)
+
+
+def test_build_cache_key_no_longer_collides_on_the_documented_separator_ambiguity() -> None:
+    """DA-cache-A-2 regression: the OLD ``"|".join(f"{chunk_id}:{version}")`` serialisation
+    let ``chunk_id="doc::0", version="x"`` and ``chunk_id="doc", version=":0:x"`` both
+    collapse to the literal string ``"doc::0:x"``, so two structurally DIFFERENT retrieved
+    sets produced the SAME cache key. Both pairs now serialise as separate, positional
+    ``\\x1e``-joined fields (never concatenated together first), which this test proves no
+    longer collide -- same question/model/prompt/chunk-text, the ONLY difference is how
+    (chunk_id, version) is split."""
+    shared_text = "irrelevant -- only the id/version split differs"
+    ambiguous_a = CacheKeyInputs(
+        question="q",
+        retrieved_chunk_ids=("doc::0",),
+        chunk_versions=("x",),
+        chunk_texts=(shared_text,),
+        model="m",
+        prompt_version="p1",
+    )
+    ambiguous_b = CacheKeyInputs(
+        question="q",
+        retrieved_chunk_ids=("doc",),
+        chunk_versions=(":0:x",),
+        chunk_texts=(shared_text,),
+        model="m",
+        prompt_version="p1",
+    )
+    assert build_cache_key(ambiguous_a) != build_cache_key(ambiguous_b)
 
 
 # --- T15.7.2: bypass rules -------------------------------------------------------------
@@ -279,6 +373,7 @@ def test_answer_cache_lookup_is_none_on_a_bypassed_turn_and_records_the_reason()
         question="hi",
         retrieved_chunk_ids=(),
         chunk_versions=(),
+        chunk_texts=(),
         model="m",
         prompt_version="p1",
     )
@@ -297,6 +392,7 @@ def test_answer_cache_store_then_lookup_round_trips_for_an_eligible_turn() -> No
         "question": "what is OWASP A01?",
         "retrieved_chunk_ids": ("doc-1::0",),
         "chunk_versions": ("v1",),
+        "chunk_texts": ("Broken Access Control is OWASP A01.",),
         "model": "gpt-4.1-mini",
         "prompt_version": "p1",
     }
@@ -324,6 +420,7 @@ def test_answer_cache_store_refuses_to_write_a_bypassed_turn() -> None:
         question="what about that?",
         retrieved_chunk_ids=("doc-1::0",),
         chunk_versions=("v1",),
+        chunk_texts=("some chunk text",),
         model="m",
         prompt_version="p1",
         answer="should never be cached",
@@ -382,6 +479,7 @@ def test_repeated_question_replay_returns_the_identical_answer_from_cache() -> N
             "question": "What is OWASP A01:2021?",
             "retrieved_chunk_ids": ("owasp-a01::0",),
             "chunk_versions": ("2021",),
+            "chunk_texts": ("A01 is Broken Access Control.",),
             "answer": "Broken Access Control.",
             "citations": ("owasp-a01::0",),
         },
@@ -389,6 +487,7 @@ def test_repeated_question_replay_returns_the_identical_answer_from_cache() -> N
             "question": "What is OWASP A02:2021?",
             "retrieved_chunk_ids": ("owasp-a02::0",),
             "chunk_versions": ("2021",),
+            "chunk_texts": ("A02 is Cryptographic Failures.",),
             "answer": "Cryptographic Failures.",
             "citations": ("owasp-a02::0",),
         },
@@ -403,7 +502,7 @@ def test_repeated_question_replay_returns_the_identical_answer_from_cache() -> N
         "prompt_version": "p1",
     }
 
-    retrieval_keys = ("question", "retrieved_chunk_ids", "chunk_versions")
+    retrieval_keys = ("question", "retrieved_chunk_ids", "chunk_versions", "chunk_texts")
 
     # First pass: every question is a fresh miss, then the "generated" answer is stored.
     for item in golden_set:
@@ -416,6 +515,7 @@ def test_repeated_question_replay_returns_the_identical_answer_from_cache() -> N
             question=item["question"],
             retrieved_chunk_ids=item["retrieved_chunk_ids"],
             chunk_versions=item["chunk_versions"],
+            chunk_texts=item["chunk_texts"],
             answer=item["answer"],
             citations=item["citations"],
         )
