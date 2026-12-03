@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -11,6 +12,7 @@ from sqlalchemy import text
 
 from rag_app import __version__, authz, csp_report, metrics, reranking, timing, wake, warmup
 from rag_app.api import admin, auth, conversations
+from rag_app.api import registry as feature_registry
 from rag_app.api.deps import (
     AnswerFn,
     ReserveFn,
@@ -29,6 +31,8 @@ from rag_app.logsafe import install_log_redaction
 
 AnswererDep = Annotated[AnswerFn, Depends(get_answerer)]
 ReserverDep = Annotated[ReserveFn, Depends(get_answer_reserver)]
+
+logger = logging.getLogger("rag_app.api.app")
 
 
 def startup_checks(settings: Settings) -> None:
@@ -50,7 +54,7 @@ def startup_checks(settings: Settings) -> None:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Start-up checks (``startup_checks``): any failure aborts the start.
 
     Starts the Prometheus metrics server on its own internal port (T11.3.2) — never on
@@ -72,12 +76,25 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     overlap window this buys is exactly the reranker warm-up's own duration. This call
     returns immediately either way (it only starts a background thread): readiness/
     ``/health`` never waits on it, and a failure there is only logged, never raised here.
+
+    T15.10.1 (DEC-076): every ``stage``-gated feature lifespan task
+    (``rag_app.api.registry.active_lifespan_tasks``) runs last, AFTER the stack's own
+    start-up above -- a dormant/retired feature's task never runs at all (the "no task" half
+    of the dormant-code guarantee; its router is the other half, see ``create_app`` below).
+    One feature's task failing is logged, never raised: a bug in one feature's own start-up
+    work must not take the whole API down.
     """
     settings = get_settings()
     startup_checks(settings)
     metrics.start_metrics_server(settings.metrics_port, addr=settings.metrics_bind_addr)
     warmup.trigger_warm_up()
     reranking.get_shared_reranker().warm_up()
+    preview_all = bool(getattr(app.state, "preview_all", False))
+    for reg in feature_registry.active_lifespan_tasks(preview_all=preview_all):
+        try:
+            reg.task()
+        except Exception:  # noqa: BLE001 - one feature's task must never abort the API start
+            logger.exception("lifespan task failed for feature_id=%s", reg.feature_id)
     yield
 
 
@@ -105,7 +122,20 @@ def _add_security_headers(app: FastAPI) -> None:
         return response
 
 
-def create_app() -> FastAPI:
+def create_app(*, preview_all: bool = False) -> FastAPI:
+    """Builds the FastAPI app. ``preview_all`` (T15.10.1, DEC-076) selects the test shape:
+
+    - ``False`` (default, every production/CI call) -- **prod-shape**: a feature registered
+      ``stage="dormant"`` contributes no route at all (a request gets a plain 404, never a
+      403 -- the route was never mounted); a ``stage="retired"`` one never does either.
+    - ``True`` -- **preview-all**: every registered feature is mounted regardless of
+      ``stage``, for the walkers/probes/e2e that must see the whole surface for review
+      (``docs/DORMANT_FEATURES.md``'s "two test shapes"). Never set from live settings or
+      exposed to a caller -- only tests and explicit review tooling pass it.
+
+    A registration with ``security_control=True`` (``rag_app.api.registry``) is mounted on
+    BOTH shapes unconditionally -- "security controls are never dormant".
+    """
     # Query strings (the e-mail verification token) never reach the access log (T11.2.15).
     install_log_redaction()
     # Per-answer timing JSON lines actually reach stdout (T11.3.1; see install_timing_log).
@@ -122,11 +152,18 @@ def create_app() -> FastAPI:
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
+    app.state.preview_all = preview_all
     _add_security_headers(app)
     # T12.5.3: CORS removed entirely (the BFF-based frontend is the only caller, same-origin
     # server-to-server, never a browser preflight) -- the legacy Bearer-only frontend that
     # needed cross-origin access is gone (see `get_current_user` in `rag_app.api.auth`).
-    app.include_router(auth.router)
+    #
+    # T15.10.1 (DEC-076): every core router is registered through `feature_registry` --
+    # exactly like a new feature would be -- rather than a plain `app.include_router(...)`.
+    # All five are `stage="launched"` (always mounted, on both shapes): nothing about their
+    # own behaviour changes here, this only routes them through the same mount point a
+    # dormant feature's router is filtered at.
+    feature_registry.register_router("auth", auth.router, stage="launched")
     # T12.5.2 (route walker): `/auth/me` and `DELETE /account` live in `rag_app.api.auth`,
     # which cannot import `rag_app.authz` itself (a module cycle -- `authz.require_permission`
     # needs `auth.CurrentUserDep`; see `authz.declare_permission`'s docstring). Both routes
@@ -141,20 +178,35 @@ def create_app() -> FastAPI:
     # T15.9.2: same reasoning -- CurrentUserDep (+ require_csrf) already authenticates it;
     # this only registers it for the walker.
     authz.declare_permission("POST", "/auth/change-password", "user:base")
-    app.include_router(conversations.router)
-    app.include_router(csp_report.router)
-    app.include_router(wake.router)
-    app.include_router(admin.router)
+    feature_registry.register_router("conversations", conversations.router, stage="launched")
+    feature_registry.register_router("csp-report", csp_report.router, stage="launched")
+    feature_registry.register_router("wake", wake.router, stage="launched")
+    feature_registry.register_router("admin", admin.router, stage="launched")
     # T13.3.1: the defence lab's routes are registered ONLY when LAB_ENABLED is on -- the
     # default is off, and the start-up guard (check_dev_only_flags, called from `lifespan`
     # below) refuses to serve AT ALL with ENV=prod whatever this setting says, so a
     # production/Azure deployment never reaches a request against `/admin/lab/*` either way.
     # Conditional registration (rather than a permission check inside the route) means the
-    # routes are genuinely ABSENT with the lab off -- a 404, not a 403.
+    # routes are genuinely ABSENT with the lab off -- a 404, not a 403. This is a SEPARATE,
+    # dev-only layer from `stage` (X13: "dormant" vs "dev-only" are different mechanisms) --
+    # left as a direct `app.include_router` deliberately, not routed through the feature
+    # registry's `stage`.
     if settings.lab_enabled:
         from rag_app.api import lab as lab_routes
 
         app.include_router(lab_routes.router)
+
+    # T15.10.1 (DEC-076): every module under `rag_app.api.features` self-registers its own
+    # router(s)/lifespan task(s) as a side effect of being imported -- a brand-new feature is
+    # a NEW FILE in that package, nothing here changes for it.
+    feature_registry.discover_feature_modules()
+    # One mount loop for everything registered (the five core routers above, imported in
+    # that fixed order, plus whatever `rag_app.api.features` modules just self-registered,
+    # in their import order) -- `mounted_routers` preserves registration order, so the five
+    # core routers keep their original, pre-registry mount order unchanged; a dormant/
+    # retired feature's router is simply absent from this list (never 403 -- never mounted).
+    for reg in feature_registry.mounted_routers(preview_all=preview_all):
+        app.include_router(reg.router)
 
     # T13.0.5: a consistent `tags=` on every route (not just the ones with an explicit
     # security dependency) — the `registry` gate step cross-checks every tag that shows up

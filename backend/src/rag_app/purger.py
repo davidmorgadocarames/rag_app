@@ -43,8 +43,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib
 import logging
 import os
+import pkgutil
 import sys
 import tempfile
 import time
@@ -60,6 +62,7 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from rag_app.erasure import OPEN_STATUSES, PURGE_DEADLINE_HOURS, PURGE_STEPS
+from rag_app.stage import Stage, is_mounted
 
 logger = logging.getLogger("rag_app.purger")
 
@@ -84,6 +87,108 @@ DEFAULT_MAX_SECONDS = 1500
 DEFAULT_LOOP_INTERVAL = 3600
 
 _TRANSIENT_SQLSTATES = frozenset({"55P03", "57014", "40P01", "40001"})  # lock, cancel, deadlock
+
+
+# --- per-feature job-step registry (T15.10.1, DEC-076) -----------------------------------
+#
+# A SEPARATE mechanism from the GDPR ``PURGE_STEPS`` above (never conflate the two): those
+# steps cover every user-linked table unconditionally (X3) -- a dormant feature's own tables
+# still need their PURGE_STEPS entry the moment they exist, erasure correctness does not
+# wait for a feature to launch. This registry is for a feature's OWN scheduled background
+# work (e.g. a future feature's periodic cleanup) that genuinely should not run at all while
+# the feature is dormant/retired -- the "job dispatch" half of T15.10.1's "`stage` ... drives
+# ... job dispatch". See ``rag_app.api.registry`` for the router/lifespan-task half; the two
+# are independent because the Jobs image has no FastAPI (see this module's own docstring).
+
+JOB_FEATURES_PACKAGE = "rag_app.job_features"
+
+
+class JobStepRegistrationConflict(RuntimeError):
+    """The same ``feature_id`` was registered twice with a different step/stage."""
+
+
+@dataclass(frozen=True)
+class JobStepRegistration:
+    feature_id: str
+    run: Callable[[], None]
+    stage: Stage = "launched"
+    security_control: bool = False
+
+
+_JOB_STEP_REGISTRATIONS: list[JobStepRegistration] = []
+
+
+def register_job_step(
+    feature_id: str,
+    run: Callable[[], None],
+    *,
+    stage: Stage = "launched",
+    security_control: bool = False,
+) -> None:
+    """Idempotent for an identical re-registration (same ``feature_id``, same callable,
+    stage, security_control) -- same contract and reasoning as
+    ``rag_app.api.registry.register_router``."""
+    for existing in _JOB_STEP_REGISTRATIONS:
+        if existing.feature_id == feature_id:
+            if (
+                existing.run is run
+                and existing.stage == stage
+                and existing.security_control == security_control
+            ):
+                return
+            raise JobStepRegistrationConflict(
+                f"job step feature_id {feature_id!r} already registered with a different"
+                " callable/stage/security_control"
+            )
+    _JOB_STEP_REGISTRATIONS.append(JobStepRegistration(feature_id, run, stage, security_control))
+
+
+def active_job_steps(*, preview_all: bool = False) -> tuple[JobStepRegistration, ...]:
+    """Every registered job step that should actually run right now -- same ``stage``/
+    ``security_control`` filtering as ``rag_app.api.registry.mounted_routers``."""
+    return tuple(
+        reg
+        for reg in _JOB_STEP_REGISTRATIONS
+        if reg.security_control or is_mounted(reg.stage, preview_all=preview_all)
+    )
+
+
+def run_feature_job_steps(*, preview_all: bool = False) -> tuple[str, ...]:
+    """Runs every :func:`active_job_steps` entry once; returns the ``feature_id``s actually
+    run. A dormant or retired feature's step never runs -- this is the "no task" half of the
+    dormant-code guarantee (the route-mounting half lives in ``rag_app.api.registry``)."""
+    ran: list[str] = []
+    for reg in active_job_steps(preview_all=preview_all):
+        reg.run()
+        ran.append(reg.feature_id)
+    return tuple(ran)
+
+
+def discover_job_feature_modules(package: str = JOB_FEATURES_PACKAGE) -> tuple[str, ...]:
+    """Imports every module directly under ``package`` once -- each self-registers its own
+    job step(s) (if any) via :func:`register_job_step` as a side effect. See
+    ``rag_app.job_features``'s own docstring for why these modules must never import
+    ``fastapi``. Returns the imported module names (tests only)."""
+    pkg = importlib.import_module(package)
+    imported: list[str] = []
+    for module_info in pkgutil.iter_modules(pkg.__path__, prefix=f"{package}."):
+        importlib.import_module(module_info.name)
+        imported.append(module_info.name)
+    return tuple(imported)
+
+
+def all_job_step_registrations() -> tuple[JobStepRegistration, ...]:
+    """Every job-step registration regardless of stage -- for tests/introspection only;
+    never used to decide what to run (use :func:`active_job_steps` for that)."""
+    return tuple(_JOB_STEP_REGISTRATIONS)
+
+
+def reset_job_step_registry_for_tests() -> None:
+    """Test-only: clears the registry. A test that calls this must re-run
+    :func:`discover_job_feature_modules` (or re-import the relevant module) afterwards if it
+    needs the real registrations back -- never leave the process-global registry empty for a
+    later, unrelated test."""
+    _JOB_STEP_REGISTRATIONS.clear()
 
 
 @dataclass

@@ -60,3 +60,36 @@ panel renders "dormant" vs "down" — that is `15-modular`'s per-feature registr
 and `15-dormant`'s full two-shape testing, sign-off and `rollout` machinery. Until those
 land, a block that would otherwise ship something half-finished either finishes it, or
 defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dormancy scheme.
+
+## Mechanism core, built in `15-modular` (T15.10.1)
+
+`stage` (`rag_app.stage.Stage`: `"dormant" | "launched" | "retired"`) is read by:
+
+- **Backend routers + lifespan tasks** — `rag_app.api.registry.register_router`/
+  `register_lifespan_task`, filtered by `mounted_routers`/`active_lifespan_tasks`
+  (`is_mounted`, `preview_all=`). `rag_app.api.app.create_app()` discovers every module
+  under `rag_app.api.features` (new file = new feature, no edit to `app.py`) and mounts
+  them accordingly; `security_control=True` bypasses `stage` entirely.
+- **Backend job steps** — a SEPARATE registry, `rag_app.purger.register_job_step`/
+  `active_job_steps`/`run_feature_job_steps`, discovered from `rag_app.job_features` (kept
+  apart from `rag_app.api.features` because the Jobs image has no FastAPI).
+- **The feature registry** — `rag_app.features.FeatureEntry.stage` (default `"launched"`,
+  so every pre-existing entry is unaffected) + `rag_app.features.is_live(entry, preview_all=)`.
+- **Frontend** — `frontend/lib/stage.ts` (the same `Stage`/`isMounted` as the backend);
+  `frontend/lib/bffRoutesFeatures.ts` holds per-feature BFF-route fragments filtered the
+  same way; `AdminDashboard.tsx`'s `SECTION_DEFS` carries a `stage` per entry, filtered into
+  the nav. **Self-reported boundary:** the frontend has no filesystem-based auto-discovery
+  equivalent to the backend's `pkgutil` scan (no extra build tooling was added for it in
+  this block) — a new BFF-route fragment is one new array literal in
+  `bffRoutesFeatures.ts`, and a new admin section is still one new `SECTION_DEFS` entry +
+  one new render line in `AdminDashboard.tsx` (not a new file alone). A manifest-generation
+  step closing that gap is a reasonable follow-up, not built here.
+- A permanent `dummy-feature` fixture (`rag_app.api.features.dummy_feature` +
+  `rag_app.job_features.dummy_feature` + their BFF/admin-section counterparts), `stage:
+  "dormant"` forever, is the living proof `backend/tests/test_registry_dummy_feature.py`
+  exercises — adding it needed no edit to any pre-existing file.
+
+Still `15-dormant`'s scope: the two-shape walkers/probes/e2e running as the gate's own
+check (this block only added the `preview_all` hook they will use), the reviewed sign-off
+field, `launch_target` + the gate warning, the authenticated `/me/features` endpoint, the
+admin panel's own "dormant" (vs "down") state, and `rollout` for launched ids.

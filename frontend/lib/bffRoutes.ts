@@ -3,10 +3,23 @@
 // construction (there is no catch-all "forward everything" branch).
 //
 // Plain TypeScript, no Next.js imports, so `node --test` can exercise it directly.
+//
+// T15.10.1 (DEC-076): `ALLOWED_ROUTES` below stays the fixed, always-on list of every
+// CURRENTLY LAUNCHED route (unchanged by this block -- no behaviour change). A future
+// feature's OWN BFF route fragment is a NEW entry in `./bffRoutesFeatures.ts` (imported
+// once, below, for its registration side effect) rather than an edit here -- see that
+// file's own header comment.
+
+import { allowedFeatureRoutes } from "./bffRoutesFeatures.ts";
+import { type Stage } from "./stage.ts";
 
 export interface AllowedRoute {
   method: string;
   pattern: RegExp;
+}
+
+export interface FeatureRoute extends AllowedRoute {
+  stage: Stage;
 }
 
 export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
@@ -81,7 +94,17 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "GET", pattern: /^\/admin\/lab\/runs$/ },
 ];
 
-/** Whether ``method path`` (upstream path, no "/api" prefix) is on the allow-list. */
-export function isAllowedUpstreamPath(method: string, path: string): boolean {
-  return ALLOWED_ROUTES.some((route) => route.method === method && route.pattern.test(path));
+/** Whether ``method path`` (upstream path, no "/api" prefix) is on the allow-list.
+ *
+ * T15.10.1: `previewAll` (review/testing only, never read from a real request) also admits
+ * a `stage: "dormant"` feature-route fragment -- in the normal (`previewAll=false`) shape, a
+ * dormant feature's path is refused exactly like any other unlisted one (a 404, never
+ * forwarded), matching the backend's own "does not exist" guarantee for the same feature. */
+export function isAllowedUpstreamPath(method: string, path: string, previewAll = false): boolean {
+  if (ALLOWED_ROUTES.some((route) => route.method === method && route.pattern.test(path))) {
+    return true;
+  }
+  return allowedFeatureRoutes(previewAll).some(
+    (route) => route.method === method && route.pattern.test(path),
+  );
 }

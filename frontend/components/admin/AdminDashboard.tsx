@@ -42,6 +42,7 @@ import {
 import { closedReasonMessage, parseAdminStreamData, sortAlertsBySeverity } from "@/lib/adminStream";
 import { resolveAlertJump, sortFeaturesWorstFirst, type TriageFilterKey } from "@/lib/adminTriage";
 import { createRetryGuard } from "@/lib/retryGuard";
+import { isMounted, type Stage } from "@/lib/stage";
 import { useWakeState } from "@/lib/useWakeState";
 import { WakeUpError } from "@/lib/wakeUp";
 
@@ -62,22 +63,39 @@ const POLL_INTERVAL_MS = 60_000;
 
 interface AdminDashboardProps {
   initial: AdminFeaturesResponse;
+  // T15.10.1 (DEC-076): review/testing only, never read from live state -- see
+  // `docs/DORMANT_FEATURES.md`'s "two test shapes". No real caller passes this yet
+  // (`app/admin/page.tsx` does not); plumbed through now so the filter below has something
+  // real to key on once a reviewer needs the preview-all shape.
+  previewAll?: boolean;
 }
 
-type Section = "triage" | "pipeline" | "quality" | "erasure" | "audit" | "accounts" | "lab";
+type Section =
+  | "triage"
+  | "pipeline"
+  | "quality"
+  | "erasure"
+  | "audit"
+  | "accounts"
+  | "lab"
+  // T15.10.1: the dummy feature's own admin-section fixture (stage "dormant" below) --
+  // proves SECTION_DEFS filters a dormant entry out of the nav exactly like a dormant
+  // backend route/BFF fragment, never rendered in the normal (previewAll=false) shape.
+  | "dummy-feature";
 
-const SECTION_DEFS: { key: Section; label: string }[] = [
-  { key: "triage", label: "Triage" },
-  { key: "pipeline", label: "Pipeline" },
-  { key: "quality", label: "Quality" },
-  { key: "erasure", label: "Erasure" },
+const SECTION_DEFS: { key: Section; label: string; stage: Stage }[] = [
+  { key: "triage", label: "Triage", stage: "launched" },
+  { key: "pipeline", label: "Pipeline", stage: "launched" },
+  { key: "quality", label: "Quality", stage: "launched" },
+  { key: "erasure", label: "Erasure", stage: "launched" },
   // T15.3.6 (15-C-fix): not in the approved mockup (no "Audit" section exists in it) --
   // appended after the mockup's own five sections, never inserted between them.
-  { key: "audit", label: "Audit" },
+  { key: "audit", label: "Audit", stage: "launched" },
   // T15.9.5 (DEC-072 = E1 + D1): same "no mockup, append after the existing sections"
   // precedent as Audit above -- admin-created accounts + one-time invite links.
-  { key: "accounts", label: "Accounts" },
-  { key: "lab", label: "Defence lab" },
+  { key: "accounts", label: "Accounts", stage: "launched" },
+  { key: "lab", label: "Defence lab", stage: "launched" },
+  { key: "dummy-feature", label: "Dummy feature", stage: "dormant" },
 ];
 
 // T13.8.4/T13.8.7: a severity badge (icon + text, never colour alone) plus a jump action to
@@ -231,7 +249,7 @@ function KpiTiles({
   );
 }
 
-export default function AdminDashboard({ initial }: AdminDashboardProps) {
+export default function AdminDashboard({ initial, previewAll = false }: AdminDashboardProps) {
   const [features, setFeatures] = useState<FeatureHealthOut[]>(initial.features);
   const [liveMode] = useState(initial.live_mode);
   const [erasure, setErasure] = useState<AdminErasureResponse | null>(null);
@@ -458,6 +476,9 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
     // above) -- the panel loads its own invite list the first time it is opened.
     accounts: "manage",
     lab: "local",
+    // T15.10.1: never shown in the normal shape (filtered out below) -- only reachable with
+    // previewAll.
+    "dummy-feature": "dormant",
   };
 
   const elapsedSeconds = Math.max(0, Math.round((now - lastSync) / 1000));
@@ -559,7 +580,9 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
           aria-label="Dashboard sections"
           className="flex w-full flex-col gap-1 rounded-admin-card border border-vault-line bg-vault-surface p-2 lg:w-56 lg:flex-shrink-0"
         >
-          {SECTION_DEFS.filter((s) => s.key !== "lab" || labAvailable).map((s) => (
+          {SECTION_DEFS.filter((s) => s.key !== "lab" || labAvailable)
+            .filter((s) => isMounted(s.stage, previewAll))
+            .map((s) => (
             <button
               key={s.key}
               type="button"
@@ -619,6 +642,14 @@ export default function AdminDashboard({ initial }: AdminDashboardProps) {
           )}
           {section === "accounts" && <AccountsPanel />}
           {section === "lab" && <DefenceLabPanel features={features} />}
+          {/* T15.10.1: the dummy feature's fixture panel -- stage "dormant", never reachable
+              (and never in the nav) outside previewAll; proves the section filter above has
+              teeth without needing a real backend call. */}
+          {section === "dummy-feature" && (
+            <p className="text-sm text-vault-steel-light">
+              Dummy feature (dormant) -- preview-all only, not a real admin section.
+            </p>
+          )}
         </div>
       </div>
     </main>
