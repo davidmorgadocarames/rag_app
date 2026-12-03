@@ -51,10 +51,10 @@ def _make_repo(tmp_path: Path, hooks_path: str | None = ".githooks") -> Path:
 def _gate_env(repo: Path, **env: str) -> dict[str, str]:
     # Drop what an enclosing gate run exports (GATE_MAIN_ROOT, GATE_VENV, GATE_MODE, …) so
     # the copy checks only the throwaway repository. XDG_RUNTIME_DIR is dropped too
-    # (T13.14.4): gate.sh's global lock defaults to ${XDG_RUNTIME_DIR:-$HOME/.cache}/secrag
-    # -- if the real ambient session value leaked through, every test below would share
-    # ONE real, per-login-session lock directory regardless of the scratch HOME used for
-    # everything else, and could even queue behind a real gate.sh run on the dev machine.
+    # (T13.14.4): gate.sh's global lock default is now fixed at $HOME/.cache/secrag/gate.lock
+    # (T13.20.8, no XDG_RUNTIME_DIR fallback), but the scratch HOME below already isolates
+    # that -- this drop is kept as defence in depth against a future reintroduction of an
+    # XDG_RUNTIME_DIR-based default leaking the real ambient session value into a test.
     base = {
         k: v
         for k, v in os.environ.items()
@@ -576,6 +576,12 @@ def test_no_warning_and_no_crash_when_no_server_is_found(tmp_path: Path) -> None
 # (14-C3 rebuilt it at 0009_conversation_summary; every 0008 branch, including main, failed).
 # These tests exercise resolve_seed_files() directly (no Docker/DB needed) via gate.sh's own
 # --resolve-seed-files test-only entry point.
+#
+# Chain-keying (T13.20.8/Par-C-app, F56 follow-up): the per-head directory's real name is
+# "<head>-<chain12>", chain12 a hash of backend/migrations/versions/*.py. These throwaway
+# repos never create that directory, so migrations_chain12() falls back to the stable
+# placeholder "no-versions" -- every directory name below carries that exact suffix.
+CHAIN12_NO_VERSIONS = "no-versions"
 
 
 @needs_tools
@@ -590,7 +596,7 @@ def test_no_seed_anywhere_names_make_seed(tmp_path: Path) -> None:
 @needs_tools
 def test_the_per_head_directory_is_used_when_present(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
-    seed_dir = repo / ".gate" / "seeds" / "0009_conversation_summary"
+    seed_dir = repo / ".gate" / "seeds" / f"0009_conversation_summary-{CHAIN12_NO_VERSIONS}"
     seed_dir.mkdir(parents=True)
     (seed_dir / "seed.dump").write_bytes(b"dump")
     (seed_dir / "seed.meta").write_text("alembic_head=0009_conversation_summary\n")
@@ -606,14 +612,75 @@ def test_a_different_heads_directory_is_never_picked(tmp_path: Path) -> None:
     see each other's seed."""
     repo = _make_repo(tmp_path)
     for head in ("0008_admin_dashboard", "0009_conversation_summary"):
-        d = repo / ".gate" / "seeds" / head
+        d = repo / ".gate" / "seeds" / f"{head}-{CHAIN12_NO_VERSIONS}"
         d.mkdir(parents=True)
         (d / "seed.dump").write_bytes(f"dump-{head}".encode())
         (d / "seed.meta").write_text(f"alembic_head={head}\n")
     proc = _resolve_seed_files(repo, "0008_admin_dashboard")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "seeds/0008_admin_dashboard/seed.dump" in proc.stdout
+    assert f"seeds/0008_admin_dashboard-{CHAIN12_NO_VERSIONS}/seed.dump" in proc.stdout
     assert "0009_conversation_summary" not in proc.stdout
+
+
+@needs_tools
+def test_a_changed_chain_is_never_mistaken_for_the_cached_one(tmp_path: Path) -> None:
+    """F56: a seed cached for one migration chain must never be loaded for a DIFFERENT
+    chain that happens to produce the same head id (e.g. a migration edited in place,
+    without renaming it) -- it must fail with the --make-seed message instead, never load
+    stale/wrong data. Simulated here via two distinct real chain12 values (a real
+    backend/migrations/versions directory, not the "no-versions" placeholder), since that
+    is what makes two chains with the same head actually hash differently."""
+    repo = _make_repo(tmp_path)
+    versions = repo / "backend" / "migrations" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "0001_initial.py").write_text("revision = '0001_initial'\n")
+    chain_a = subprocess.run(
+        ["bash", str(repo / "scripts" / "gate.sh"), "--migrations-chain12"],
+        cwd=repo,
+        env=_gate_env(repo),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    ).stdout.strip()
+    seed_dir = repo / ".gate" / "seeds" / f"0001_initial-{chain_a}"
+    seed_dir.mkdir(parents=True)
+    (seed_dir / "seed.dump").write_bytes(b"dump-for-chain-a")
+    (seed_dir / "seed.meta").write_text("alembic_head=0001_initial\n")
+
+    # Edit the SAME migration file's content without renaming it (revision id unchanged):
+    # a real worktree reaches this by amending a migration mid-development.
+    (versions / "0001_initial.py").write_text("revision = '0001_initial'  # edited\n")
+    proc = _resolve_seed_files(repo, "0001_initial")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "SEED_ERROR=no gate seed for alembic head 0001_initial" in proc.stdout
+    assert "scripts/gate.sh --make-seed" in proc.stdout
+    assert chain_a not in proc.stdout  # the stale chain_a directory was correctly skipped
+
+
+@needs_tools
+def test_migrations_chain12_is_stable_across_different_absolute_paths(tmp_path: Path) -> None:
+    """Two worktrees with byte-identical migration files must compute the SAME chain12,
+    even though their absolute REPO_ROOT differs -- otherwise two worktrees on an identical
+    chain would never share a gate seed."""
+    repo_a = _make_repo(tmp_path / "wt-a")
+    repo_b = _make_repo(tmp_path / "a-very-differently-named-worktree-b")
+    for repo in (repo_a, repo_b):
+        versions = repo / "backend" / "migrations" / "versions"
+        versions.mkdir(parents=True)
+        (versions / "0001_initial.py").write_text("revision = '0001_initial'\n")
+    chains = [
+        subprocess.run(
+            ["bash", str(repo / "scripts" / "gate.sh"), "--migrations-chain12"],
+            cwd=repo,
+            env=_gate_env(repo),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        ).stdout.strip()
+        for repo in (repo_a, repo_b)
+    ]
+    assert chains[0] == chains[1] != CHAIN12_NO_VERSIONS
+    assert len(chains[0]) == 12
 
 
 @needs_tools
@@ -664,7 +731,7 @@ def test_the_per_head_directory_wins_over_a_stale_legacy_seed_for_the_same_head(
     gate_dir.mkdir()
     (gate_dir / "seed.dump").write_bytes(b"legacy-dump")
     (gate_dir / "seed.meta").write_text("alembic_head=0008_admin_dashboard\n")
-    seed_dir = gate_dir / "seeds" / "0008_admin_dashboard"
+    seed_dir = gate_dir / "seeds" / f"0008_admin_dashboard-{CHAIN12_NO_VERSIONS}"
     seed_dir.mkdir(parents=True)
     (seed_dir / "seed.dump").write_bytes(b"modern-dump")
     (seed_dir / "seed.meta").write_text("alembic_head=0008_admin_dashboard\n")
@@ -680,7 +747,7 @@ def test_a_per_head_directory_missing_its_meta_file_falls_through_to_legacy(
     """A half-written per-head directory (e.g. an interrupted --make-seed) must not be
     treated as usable -- both files are required."""
     repo = _make_repo(tmp_path)
-    seed_dir = repo / ".gate" / "seeds" / "0008_admin_dashboard"
+    seed_dir = repo / ".gate" / "seeds" / f"0008_admin_dashboard-{CHAIN12_NO_VERSIONS}"
     seed_dir.mkdir(parents=True)
     (seed_dir / "seed.dump").write_bytes(b"half-written")
     # no seed.meta written

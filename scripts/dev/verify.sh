@@ -42,7 +42,7 @@
 # `secrag-gate` compose project, generated DB password, seeded admin/MFA accounts, Mailpit;
 # never the developer's real `rag_ia_pgdata` volume) -- rather than a second, hand-rolled,
 # secrets-handling copy of it here. `gate.sh` already takes the SAME lock file internally
-# (confirmed: both default to `${XDG_RUNTIME_DIR:-$HOME/.cache}/secrag/gate.lock`), so this
+# (confirmed: both default to the fixed `$HOME/.cache/secrag/gate.lock`, T13.20.8), so this
 # script does NOT ALSO wrap that call in with-lock.sh -- doing so would flock the same file
 # from the same process tree twice and self-deadlock. The trade-off: `gate.sh --only e2e`
 # runs its whole fixed e2e bundle (every spec, not just this feature's), so this path is

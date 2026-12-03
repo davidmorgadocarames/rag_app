@@ -76,7 +76,7 @@
 # uses, F31 -- never a second, hand-rolled head-selection copy), and tears it down (`down -v`,
 # this project only) on exit, always (a bash `trap ... EXIT`), success or failure. It takes
 # the SAME global gate lock `scripts/gate.sh`/`scripts/dev/with-lock.sh` use
-# (${XDG_RUNTIME_DIR:-$HOME/.cache}/secrag/gate.lock) NON-BLOCKING: if a real `gate.sh` run (or
+# ($HOME/.cache/secrag/gate.lock, fixed -- T13.20.8) NON-BLOCKING: if a real `gate.sh` run (or
 # another `--gate-db` run) already holds it, this refuses immediately rather than queueing
 # behind it (a one-off ad-hoc check should never silently wait up to an hour). If the gate
 # seed is missing or stale for this tree's alembic head, the error names the exact fix:
@@ -167,7 +167,7 @@ PY="$VENV/bin/python"
 # bring-up/teardown SEQUENCING (compose up, roles, migrate, restore, compose down) is written
 # here, mirroring scripts/gate.sh's own stack_up()/stack_down() at a glance, for a single `db`
 # service brought up for the lifetime of ONE run of this script.
-GATE_LOCK_FILE="${GATE_LOCK_FILE:-${XDG_RUNTIME_DIR:-$HOME/.cache}/secrag/gate.lock}"
+GATE_LOCK_FILE="${GATE_LOCK_FILE:-$HOME/.cache/secrag/gate.lock}"
 GATE_LOCK_HOLDER_FILE="$GATE_LOCK_FILE.holder"
 GATE_DB_COMPOSE_PROJECT="secrag-gate"
 GATE_DB_COMPOSE_FILE="$REPO_ROOT/compose.gate.yml"

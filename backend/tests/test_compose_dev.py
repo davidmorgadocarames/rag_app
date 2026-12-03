@@ -23,10 +23,13 @@ def services() -> dict:
 
 def test_every_published_port_is_loopback_only(services: dict) -> None:
     published = {name: s.get("ports", []) for name, s in services.items()}
-    assert published["db"] == ["127.0.0.1:5432:5432"]
-    assert published["backend"] == ["127.0.0.1:8000:8000"]
-    assert published["frontend"] == ["127.0.0.1:3000:3000"]
-    assert published["ollama"] == ["127.0.0.1:11434:11434"]
+    # T13.20.8/Par-C-app: every dev-stack host port is now overridable (DEV_*_PORT, default
+    # unchanged) so a linked worktree can pick its own block (scripts/dev/worktree_env.sh) --
+    # the literal string still carries the SAME default value as before.
+    assert published["db"] == ["127.0.0.1:${DEV_DB_PORT:-5432}:5432"]
+    assert published["backend"] == ["127.0.0.1:${DEV_BACKEND_PORT:-8000}:8000"]
+    assert published["frontend"] == ["127.0.0.1:${DEV_FRONTEND_PORT:-3000}:3000"]
+    assert published["ollama"] == ["127.0.0.1:11434:11434"]  # ci profile only, shared native
     for ports in published.values():
         assert all(str(p).startswith("127.0.0.1:") for p in ports)
 
@@ -35,7 +38,7 @@ def test_metrics_port_is_never_published_to_the_host(services: dict) -> None:
     """T11.3.2/TF4: the backend's metrics port is compose-network-internal only (reachable
     by `prometheus`), never published to 127.0.0.1 like the API port is."""
     backend = services["backend"]
-    assert backend["ports"] == ["127.0.0.1:8000:8000"]  # the API port only
+    assert backend["ports"] == ["127.0.0.1:${DEV_BACKEND_PORT:-8000}:8000"]  # the API port only
     assert backend["expose"] == ["${METRICS_PORT:-9100}"]
     assert backend["environment"]["METRICS_PORT"] == "${METRICS_PORT:-9100}"
 
@@ -48,7 +51,7 @@ def test_prometheus_scrapes_the_metrics_port_with_7_day_retention_on_loopback(
     assert prom["image"].split("@", 1)[0] == "prom/prometheus"
     assert prom["image"].split("@", 1)[1].startswith("sha256:")
     assert "--storage.tsdb.retention.time=7d" in prom["command"]
-    assert prom["ports"] == ["127.0.0.1:9090:9090"]
+    assert prom["ports"] == ["127.0.0.1:${DEV_PROMETHEUS_PORT:-9090}:9090"]
     config = yaml.safe_load(
         (COMPOSE.parent / "deploy" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
     )
@@ -79,9 +82,14 @@ def test_roles_run_before_the_backend(services: dict) -> None:
 
 
 def test_the_dev_volume_is_the_fixed_external_one() -> None:
-    """T11.2.1: never a project-derived name again; compose never creates/removes it."""
+    """T11.2.1: never a project-derived name again; compose never creates/removes it. The
+    DEV_PGDATA_VOLUME override (T13.20.8) still defaults to EXACTLY the old fixed name, so
+    the main checkout (which never sets it) is unaffected."""
     volumes = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["volumes"]
-    assert volumes["pgdata"] == {"name": "rag_ia_pgdata", "external": True}
+    assert volumes["pgdata"] == {
+        "name": "${DEV_PGDATA_VOLUME:-rag_ia_pgdata}",
+        "external": True,
+    }
 
 
 def test_migrate_one_shot_runs_after_the_roles_and_before_the_backend(services: dict) -> None:
@@ -135,6 +143,126 @@ def test_create_dev_volume_creates_once_and_never_recreates() -> None:
         assert created_at() == before
     finally:
         subprocess.run(["docker", "volume", "rm", "-f", name], capture_output=True)
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
+def test_create_dev_volume_honours_dev_pgdata_volume_over_the_legacy_override() -> None:
+    """T13.20.8: DEV_PGDATA_VOLUME (the SAME var docker-compose.yml's `pgdata` reads) wins
+    over the legacy SECRAG_DEV_VOLUME when both are set -- proves the two scripts/compose
+    actually share one name, not two independently-overridable ones."""
+    script = COMPOSE.parent / "scripts" / "dev" / "create_dev_volume.sh"
+    name = f"secrag-cdv-devpv-{uuid.uuid4().hex[:8]}"
+    legacy_name = f"secrag-cdv-legacy-{uuid.uuid4().hex[:8]}"
+    env = {
+        **os.environ,
+        "DEV_PGDATA_VOLUME": name,
+        "SECRAG_DEV_VOLUME": legacy_name,
+        "SECRAG_STRAY_VOLUME": f"{name}-none",
+    }
+    try:
+        proc = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
+        assert proc.returncode == 0 and "created" in proc.stdout, proc.stderr
+        assert name in proc.stdout
+        assert legacy_name not in proc.stdout
+        assert subprocess.run(
+            ["docker", "volume", "inspect", name], capture_output=True
+        ).returncode == 0
+        assert subprocess.run(
+            ["docker", "volume", "inspect", legacy_name], capture_output=True
+        ).returncode != 0
+    finally:
+        subprocess.run(["docker", "volume", "rm", "-f", name], capture_output=True)
+
+
+# --- scripts/dev/worktree_env.sh (T13.20.8/Par-C-app) ------------------------------------
+
+
+def _worktree_env(repo: Path) -> subprocess.CompletedProcess[str]:
+    """Copies the REAL script into `repo` first: worktree_env.sh resolves its own repo root
+    from its OWN file location (the same BASH_SOURCE convention scripts/gate.sh uses), so a
+    synthetic test repo needs its own copy of the file -- exactly like a real worktree,
+    which is a tracked file present in every linked worktree's own tree after a merge."""
+    real_script = COMPOSE.parent / "scripts" / "dev" / "worktree_env.sh"
+    script_dir = repo / "scripts" / "dev"
+    script_dir.mkdir(parents=True, exist_ok=True)
+    script = script_dir / "worktree_env.sh"
+    shutil.copy(real_script, script)
+    script.chmod(0o755)
+    return subprocess.run(
+        ["bash", str(script)], cwd=repo, capture_output=True, text=True, timeout=15
+    )
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_worktree_env_prints_nothing_for_the_main_checkout(tmp_path: Path) -> None:
+    repo = tmp_path / "main"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    proc = _worktree_env(repo)
+    assert proc.returncode == 0
+    assert proc.stdout.strip() == ""
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_worktree_env_derives_a_different_volume_and_project_for_a_linked_worktree(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "main"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    (repo / "f.txt").write_text("x")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "blk/example", str(tmp_path / "example")],
+        check=True,
+    )
+
+    out_main = _worktree_env(repo).stdout
+    out_wt = _worktree_env(tmp_path / "example").stdout
+    assert out_main.strip() == ""
+    assert "DEV_PGDATA_VOLUME=rag_ia_pgdata_example" in out_wt
+    assert "COMPOSE_PROJECT_NAME=rag_ia_example" in out_wt
+    assert "rag_ia_pgdata" not in out_main  # never prints the shared name for a worktree
+    for var in (
+        "DEV_DB_PORT",
+        "DEV_BACKEND_PORT",
+        "DEV_FRONTEND_PORT",
+        "DEV_MAILPIT_WEB_PORT",
+        "DEV_MAILPIT_SMTP_PORT",
+        "DEV_PROMETHEUS_PORT",
+    ):
+        assert f"export {var}=" in out_wt
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_worktree_env_is_deterministic_and_differs_for_a_different_worktree_name(
+    tmp_path: Path,
+) -> None:
+    """Re-running for the SAME worktree yields the same vars (determinism); a worktree
+    with a DIFFERENT name yields a different volume -- the two never collide."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    (repo / "f.txt").write_text("x")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    for name in ("worktree-alpha", "worktree-beta"):
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-q", "-b", f"blk/{name}", str(tmp_path / name)],
+            check=True,
+        )
+
+    first = _worktree_env(tmp_path / "worktree-alpha").stdout
+    second = _worktree_env(tmp_path / "worktree-alpha").stdout
+    assert first == second  # deterministic for the same worktree
+
+    other = _worktree_env(tmp_path / "worktree-beta").stdout
+    assert first != other
 
 
 def _cmd(dockerfile: str) -> str:
