@@ -1463,7 +1463,7 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         prerequisites="none",
         steps="load any page",
         observable="CSP/nosniff/referrer-policy/no-store headers present, zero CSP violations",
-        key_files=("backend/src/rag_app/api/app.py", "frontend/middleware.ts"),
+        key_files=("backend/src/rag_app/api/app.py", "frontend/proxy.ts"),
         e2e=("security-headers.spec.ts",),
         # security-headers.spec.ts registers a real account as part of its logged-in walk.
         mode="mutating",

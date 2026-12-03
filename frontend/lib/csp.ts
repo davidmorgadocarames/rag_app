@@ -1,5 +1,5 @@
 // Nonce-based CSP (D12.2, T12.2.2/T12.2.3, E3): pure, Next.js-import-free so `node --test`
-// can exercise it directly (C5 pattern) -- middleware.ts is the thin wrapper that supplies
+// can exercise it directly (C5 pattern) -- proxy.ts is the thin wrapper that supplies
 // real randomness (the Edge runtime's Web Crypto API) and attaches the result to the
 // response.
 //

@@ -356,6 +356,12 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
   // automatically after that -- the panel's own "Refresh" button covers a manual re-fetch).
   useEffect(() => {
     if (section === "audit" && auditEvents === null && !auditLoading) {
+      // T15.5.2 (Next 16 upgrade, eslint-plugin-react-hooks v7): deliberate lazy-load-once
+      // effect (see the comment above) -- `refreshAudit` sets `auditLoading` synchronously as
+      // its own in-flight guard, which the new `set-state-in-effect` rule's static analysis
+      // flags; the `auditLoading` guard in this effect's own condition already prevents a
+      // render loop. Accepted pattern, not a behaviour change.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       void refreshAudit();
     }
   }, [section, auditEvents, auditLoading, refreshAudit]);

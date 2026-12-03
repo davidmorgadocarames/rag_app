@@ -239,7 +239,7 @@ def test_the_session_cookie_value_never_literally_encodes_the_role(
 
 def test_a_user_session_calling_admin_ping_directly_gets_403(api_env: Engine) -> None:
     """Simulates a curl call straight at the backend with a stolen/valid USER session --
-    no UI, no middleware.ts involved on this side of the wire at all."""
+    no UI, no frontend proxy.ts involved on this side of the wire at all."""
     client = _client()
     login = _register_and_login(client)
     response = client.get(

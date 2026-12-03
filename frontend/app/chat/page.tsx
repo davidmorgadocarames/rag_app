@@ -131,6 +131,12 @@ export default function ChatPage() {
   }, [router]);
 
   useEffect(() => {
+    // T15.5.2 (Next 16 upgrade, eslint-plugin-react-hooks v7): deliberate data-load-on-mount
+    // effect, re-run only if `refreshConversations` itself changes identity (router change) --
+    // the new `set-state-in-effect` rule's static call-graph analysis cannot see that the
+    // actual `setConversations` call inside it happens after an `await`, so it flags this as
+    // a synchronous setState even though it is not. Accepted pattern, not a behaviour change.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     void refreshConversations();
   }, [refreshConversations]);
 

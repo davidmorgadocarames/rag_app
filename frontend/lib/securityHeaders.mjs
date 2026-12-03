@@ -1,5 +1,5 @@
 // Static response headers (T12.2.1): applied to EVERY route including `_next/static` assets
-// via `next.config.mjs`'s `headers()` -- unlike the per-request CSP (middleware.ts/lib/csp.ts),
+// via `next.config.mjs`'s `headers()` -- unlike the per-request CSP (proxy.ts/lib/csp.ts),
 // these never need a nonce and are identical on every response. Plain `.mjs` (not `.ts`): it
 // is imported directly by `next.config.mjs`, which Next.js loads with Node's own ESM loader
 // BEFORE any TypeScript/SWC pipeline exists -- a `.ts` import there is not reliable.

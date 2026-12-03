@@ -774,7 +774,7 @@ catalogue analysis; this is the implementation summary.
   back even by accident (user: an error page's extra links/path echo are attack surface).
   `prefers-reduced-motion`: drawn once, no interval; the art is `aria-hidden`, the heading is
   a real `<h1>`, and it holds at a ~390px phone width with no horizontal scroll. Served
-  through the same `middleware.ts` as every other route, so it gets the identical per-request
+  through the same `proxy.ts` as every other route, so it gets the identical per-request
   CSP nonce and security headers (proven by `e2e/security-headers.spec.ts`'s walk, which now
   also visits an unknown path).
 - **CSRF** (`rag_app.csrf`, P12-D2): double-submit, `csrf_token = HMAC-SHA256(CSRF_SECRET,
@@ -973,7 +973,7 @@ catalogue analysis; this is the implementation summary.
   by `backend/tests/security/test_mfa.py::
   test_reenrolling_an_enabled_account_without_proof_is_rejected_and_nothing_changes`
   (THREAT_MODEL REC-13). First-time enrolment is unchanged.
-- **Security headers + CSP** (T12.2.1/T12.2.2/T12.2.3, `frontend/middleware.ts` +
+- **Security headers + CSP** (T12.2.1/T12.2.2/T12.2.3, `frontend/proxy.ts` +
   `lib/csp.ts`/`lib/securityHeaders.mjs`; backend `rag_app.api.app._add_security_headers`):
   HSTS (no `preload` — shared `*.azurecontainerapps.io` domain, E7), `X-Content-Type-Options:
   nosniff`, `Referrer-Policy`, `Permissions-Policy`, `poweredByHeader: false` on every

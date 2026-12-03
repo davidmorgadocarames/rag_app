@@ -1,4 +1,4 @@
-// Pure logic behind middleware.ts's UX-only redirect (T12.1.8, D8): the session cookie's
+// Pure logic behind proxy.ts's UX-only redirect (T12.1.8, D8): the session cookie's
 // mere PRESENCE decides whether to show the login page or the app shell before the page
 // even renders. This is explicitly NOT an authorization check -- a present-but-invalid,
 // expired or forged cookie still passes this guard; the backend is the only place that

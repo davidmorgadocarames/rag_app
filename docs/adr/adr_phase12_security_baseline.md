@@ -100,7 +100,7 @@ connection address and emits a security event.
 
 ### Security headers + CSP (12.2) + surface reduction
 
-- **Frontend** (`frontend/middleware.ts`, `lib/csp.ts`, `lib/securityHeaders.mjs`,
+- **Frontend** (`frontend/proxy.ts`, `lib/csp.ts`, `lib/securityHeaders.mjs`,
   `next.config.mjs`): HSTS (**no `preload`**, E7 — the deployed hostname is a shared
   `*.azurecontainerapps.io` domain this project does not own outright, so permanently
   asserting HTTPS for every sibling subdomain under that suffix is not this project's call to

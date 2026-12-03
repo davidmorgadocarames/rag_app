@@ -418,7 +418,7 @@ own catch-all route handler, never the HTML page above.
   `aria-hidden` (decorative), the real content is a plain `<h1>` + paragraph + link, and it
   works down to a ~390px phone width with no horizontal scroll.
 - Security headers (CSP etc., §8.1 of the TRD) are present on this response exactly like every
-  other page — the per-request CSP nonce comes from the same `middleware.ts` every route goes
+  other page — the per-request CSP nonce comes from the same `proxy.ts` every route goes
   through.
 
 ## 4. Key states to design for

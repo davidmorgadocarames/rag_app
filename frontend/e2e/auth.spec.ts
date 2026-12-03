@@ -65,7 +65,9 @@ test("register, one streamed chat turn, logout, then login again", async ({ page
   await expect(page.getByRole("button", { name: "SEND" })).toBeEnabled({ timeout: 45_000 });
   // DEBT-035 proof: a real, multi-second, Ollama-backed chat turn (not the sub-second
   // chitchat reply) actually survived the whole cookie + CSRF + BFF + Next.js path.
-  // eslint-disable-next-line no-console -- deliberately visible in the gate step's own log.
+  // T15.5.2 (Next 16 upgrade): `eslint .` now also lints `e2e/` (the old `next lint` scope
+  // did not), which exposed this directive as unused -- `no-console` was never enabled for
+  // this directory; removed rather than left as a stale, now-flagged disable comment.
   console.log(`[e2e] real security-question chat turn took ${Date.now() - turnStarted}ms`);
   // A real, chunk-grounded answer carries at least one citation (Citations component,
   // ChatPage) -- the hardcoded chitchat reply never has any. This is the actual proof that
