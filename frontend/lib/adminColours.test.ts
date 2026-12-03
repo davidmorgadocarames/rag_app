@@ -48,6 +48,22 @@ test("TONE_TEXT_CLASS mirrors TONE_CLASS's text colour for plain (non-pill) text
   }
 });
 
+// T15.10.6 (DEC-076): "dormant" is DELIBERATELY excluded from the generic `TONES` loop above
+// (its "every tone has a distinct class" check would otherwise fail by design) -- no mockup
+// exists for a dormant badge, so it reuses the "off" tone's classes/palette VERBATIM rather
+// than inventing a new colour. These three tests pin that choice explicitly.
+test("dormant reuses off's badge class verbatim (no new colour invented, no mockup exists)", () => {
+  assert.equal(TONE_CLASS.dormant, TONE_CLASS.off);
+});
+
+test("dormant reuses off's plain text class verbatim", () => {
+  assert.equal(TONE_TEXT_CLASS.dormant, TONE_TEXT_CLASS.off);
+});
+
+test("dormant reuses off's palette entry verbatim (same WCAG AA proof applies)", () => {
+  assert.deepEqual(TONE_PALETTE.dormant, TONE_PALETTE.off);
+});
+
 // --- WCAG AA contrast maths itself -----------------------------------------------------------
 
 test("contrastRatio is symmetric and 1:1 for identical colours", () => {
