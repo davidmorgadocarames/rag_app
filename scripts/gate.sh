@@ -176,6 +176,7 @@ private-names    - 30
 threat-catalogue - 30
 registry         - 60
 dormant          - 20
+parity           - 30
 manifests        - 90
 frontend         - 600
 dependency-audit - 240
@@ -414,6 +415,14 @@ step_dormant() {
   local check_mode=--warn
   [ "${GATE_FINAL:-0}" = 1 ] && check_mode=--final
   bash "$REPO_ROOT/scripts/gate/dormant_check.sh" "$check_mode"
+}
+
+# T15.10.2 (X12 dual/three-target parity rule, DEC-073): registry vs docs/DEPLOYMENT_TARGETS.md
+# exceptions, the settings matrix, and an overlays/compose render smoke -- see that script's
+# own header for the three checks. Stack-free (safe for --fast), unlike the heavier `manifests`
+# step below (which also runs kubeconform/kube-linter on the same k8s overlay).
+step_parity() {
+  need_venv && bash "$REPO_ROOT/scripts/gate/parity.sh"
 }
 
 # T16.1.7: kustomize build both overlays + kubeconform + kube-linter (deploy/k8s/.kube-linter.yaml
