@@ -368,6 +368,71 @@ def observe_estimated_cost(amount: float) -> None:
         ESTIMATED_COST_TOTAL.inc(amount)
 
 
+# --- T15.4.x (block 15-D): LLM security controls (OWASP LLM Top 10 2025) -------------------
+
+CANARY_LEAK_TOTAL = Counter(
+    "secrag_canary_leak_total",
+    "Replies blocked because they leaked the per-process canary token (T15.4.2) -- never"
+    " the token value or the reply text, only the count.",
+    registry=REGISTRY,
+)
+
+JAILBREAK_BLOCKED_TOTAL = Counter(
+    "secrag_jailbreak_blocked_total",
+    "Turns refused because the input matched the jailbreak classifier's imperative"
+    " 'override instructions' shape (DEC-023) -- labelled by the matched pattern name only,"
+    " never the user's text.",
+    ["pattern"],
+    registry=REGISTRY,
+)
+
+PII_REDACTED_TOTAL = Counter(
+    "secrag_pii_redacted_total",
+    "Personal-data patterns redacted from an answer before it was returned (DEC-023) --"
+    " labelled by pattern kind (email/iban/card_or_id_number/phone) only, never the matched"
+    " value.",
+    ["kind"],
+    registry=REGISTRY,
+)
+
+DAILY_TOKEN_BUDGET_BLOCKED_TOTAL = Counter(
+    "secrag_daily_token_budget_blocked_total",
+    "Turns refused because the asking user already reached their per-day token budget"
+    " (T15.4.6) -- unlabelled (no per-user label, same 'aggregate only' discipline as"
+    " ESTIMATED_COST_TOTAL).",
+    registry=REGISTRY,
+)
+
+CORPUS_MANIFEST_VIOLATION_TOTAL = Counter(
+    "secrag_corpus_manifest_violation_total",
+    "Corpus hash-manifest violations found at index time (T15.4.5), by reason"
+    " (missing_from_manifest/hash_mismatch/missing_from_records) -- never the chunk text.",
+    ["reason"],
+    registry=REGISTRY,
+)
+
+
+def observe_canary_leak() -> None:
+    CANARY_LEAK_TOTAL.inc()
+
+
+def observe_jailbreak_blocked(pattern: str) -> None:
+    JAILBREAK_BLOCKED_TOTAL.labels(pattern=pattern).inc()
+
+
+def observe_pii_redacted(kinds: tuple[str, ...]) -> None:
+    for kind in kinds:
+        PII_REDACTED_TOTAL.labels(kind=kind).inc()
+
+
+def observe_daily_token_budget_blocked() -> None:
+    DAILY_TOKEN_BUDGET_BLOCKED_TOTAL.inc()
+
+
+def observe_corpus_manifest_violation(reason: str) -> None:
+    CORPUS_MANIFEST_VIOLATION_TOTAL.labels(reason=reason).inc()
+
+
 def counter_value(name: str, registry: CollectorRegistry = REGISTRY) -> float:
     """The current value of an unlabelled counter/gauge, summed across any label combination
     it might carry -- the SAME in-process computation ``InProcessMetricsBackend.current_value``
@@ -451,7 +516,7 @@ STEP_SECONDS = Histogram(
 # automatically, the moment a new ``Counter``/``Gauge``/``Histogram`` module-level object
 # declares a label name that was never reviewed, without anyone having to add a new test.
 SAFE_METRIC_LABELS: frozenset[str] = frozenset(
-    {"stage", "step", "result", "kind", "route_group", "reason", "intent", "outcome"}
+    {"stage", "step", "result", "kind", "route_group", "reason", "intent", "outcome", "pattern"}
 )
 
 
