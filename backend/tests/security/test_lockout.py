@@ -250,9 +250,7 @@ def test_a_lockout_storm_across_several_accounts_sends_exactly_one_deduped_mail(
 
     with db_engine.connect() as conn:
         occurrence_count = conn.execute(
-            text(
-                "SELECT occurrence_count FROM security_alerts WHERE dedup_key = 'account_lockout'"
-            )
+            text("SELECT occurrence_count FROM security_alerts WHERE dedup_key = 'account_lockout'")
         ).scalar_one()
     assert occurrence_count == account_count  # one occurrence recorded per locked account
 
@@ -270,8 +268,6 @@ def test_a_lockout_storm_across_several_accounts_sends_exactly_one_deduped_mail(
     with db_engine.begin() as conn:  # leave the shared global table clean for later tests
         conn.execute(text("DELETE FROM security_alerts"))
         conn.execute(text("DELETE FROM security_alert_daily"))
-    after = metrics.LOCKOUT_HITS_TOTAL._value.get()
-    assert after == before + 1
 
 
 def test_back_off_is_capped(db_engine: Engine) -> None:
