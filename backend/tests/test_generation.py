@@ -1233,6 +1233,36 @@ def _a01_broken_access_control_2021_chunk() -> RetrievedChunk:
         ),
         ("SQL injection has existed for over 20 years.", []),  # no rank/position claim
         ("Use parameterized queries [1].", []),  # no rank/position claim at all
+        # fix2-1 (DA-eval-flake-2025-fix2-1): RAE-standard digit+superscript-ordinal forms,
+        # with and without the period before the marker, must all resolve the same.
+        (
+            "La Inyección ocupa el 5.º puesto en el Top 10 de 2025 de OWASP.",
+            [(2025, 5)],
+        ),
+        (
+            "La Inyección ocupa el 5º puesto en el Top 10 de 2025 de OWASP.",
+            [(2025, 5)],
+        ),
+        (
+            "El control de acceso roto ocupa la 5ª posición en el ranking 2021 de OWASP.",
+            [(2021, 5)],
+        ),
+        (
+            "Injection is ranked 5° in the 2025 OWASP Top 10 ranking.",
+            [(2025, 5)],
+        ),
+        (
+            "La Inyección ocupa la 5.ª posición en el Top 10 de 2025 de OWASP.",
+            [(2025, 5)],
+        ),
+        # Negative (fix2-1): "5°C" is a temperature, never a rank -- the trailing lookahead
+        # in `_RANK_SUFFIX_RE` already rejects it (next char "C" is a word char, not `\W`/end),
+        # on top of (not instead of) the ranking-context-marker gate below also being present
+        # in this sentence (a year AND the word "ranking" alone must never be enough).
+        (
+            "En el ranking OWASP 2021, la temperatura ambiente era de 5°C.",
+            [],
+        ),
     ],
 )
 def test_extract_rank_claims_english_spanish_and_mixed_forms(
@@ -1405,6 +1435,24 @@ def test_check_groundedness_unchanged_when_the_answer_makes_no_rank_claim(
     assert chat.calls == 1
 
 
+def test_check_groundedness_verified_rank_note_never_forces_true() -> None:
+    """fix2-2 (DA-eval-flake-2025-fix2-2): when the deterministic rank check VERIFIES the
+    claim, `_VERIFIED_RANK_NOTE` is appended to the judge's prompt -- but the LLM's own
+    verdict is still parsed and returned unchanged. A fake judge that returns NOT_GROUNDED
+    unconditionally (even with the note in its own prompt) must still make
+    `check_groundedness` return False: the note never short-circuits to True."""
+    chat = _FixedVerdictJudge("NOT_GROUNDED")
+
+    result = generation.check_groundedness(
+        chat,  # type: ignore[arg-type]
+        "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
+        [_a05_injection_chunk()],
+    )
+
+    assert result is False
+    assert chat.calls == 1
+
+
 def _ollama_reachable() -> bool:
     import urllib.error
     import urllib.request
@@ -1459,7 +1507,10 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
             "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
             [_a01_broken_access_control_2021_chunk()],
         )
-    except httpx.TimeoutException:
+    except httpx.TransportError:
+        # fix2-3 (DA-eval-flake-2025-fix2-3): catches every transport-level failure, not
+        # only a slow-but-reachable timeout -- e.g. a reachable-at-the-check,
+        # refused-at-the-real-call `httpx.ConnectError` must also skip, not fail.
         pytest.skip("live Ollama reachable but unresponsive (host under load)")
     assert wrong is False, "a hallucinated/stale rank must still be rejected by the real model"
 
@@ -1469,7 +1520,7 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
             "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
             [_a05_injection_chunk()],
         )
-    except httpx.TimeoutException:
+    except httpx.TransportError:
         pytest.skip("live Ollama reachable but unresponsive (host under load)")
     assert right is True, "a rank claim verified by the deterministic check must be accepted"
 

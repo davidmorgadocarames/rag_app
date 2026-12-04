@@ -230,9 +230,17 @@ _RANK_WORD_RE = re.compile(
     r"\b(" + "|".join(sorted(_ORDINAL_RANK_WORDS, key=len, reverse=True)) + r")\b",
     re.IGNORECASE,
 )
-# "5th"/"1st"/"3rd" (EN) and "5º"/"5ª"/"5°" (ES) -- a digit directly followed by an ordinal
-# marker, never a bare cardinal (so "5 vulnerabilities" never matches).
-_RANK_SUFFIX_RE = re.compile(r"\b(\d{1,2})\s*(?:st|nd|rd|th|[ºª°])\b", re.IGNORECASE)
+# "5th"/"1st"/"3rd" (EN) and "5º"/"5ª"/"5°"/"5.º"/"5.ª" (ES, with or without the RAE-standard
+# period before the superscript ordinal indicator) -- a digit directly followed by an ordinal
+# marker, never a bare cardinal (so "5 vulnerabilities" never matches). The trailing lookahead
+# (fix2-1, DA-eval-flake-2025-fix2-1) is `(?=\W|$)`, not `\b`: `°`/`º`/`ª` (U+00B0/U+00BA/U+00AA)
+# are categorised `\W` in Python's Unicode regex, so `\b` right after one only fires at a
+# transition to/from a word character -- followed by whitespace or punctuation (the normal
+# case, "... ranks 5° in the ranking.") there is no such transition and `\b` never matches.
+# The lookahead also means "5°C" (a temperature, not a rank) is rejected by this regex alone --
+# "C" is a word character, so `(?=\W|$)` fails right after the degree sign -- on top of (not
+# instead of) the ranking-context-marker gate `_extract_rank_claims` already applies.
+_RANK_SUFFIX_RE = re.compile(r"\b(\d{1,2})\s*\.?\s*(?:st|nd|rd|th|[ºª°])(?=\W|$)", re.IGNORECASE)
 _RANK_HASH_RE = re.compile(r"#\s*(\d{1,2})\b")
 _RANK_WORDMARK_RE = re.compile(
     r"\b(?:number|n[uú]mero|position|posici[oó]n|puesto)\s+(\d{1,2})\b", re.IGNORECASE
