@@ -336,7 +336,7 @@ class LoginLockout(Base):
 
 
 class MfaLockout(Base):
-    """Per-account MFA failure lockout counter (T15.11.1, migration 0015): unlike
+    """Per-account MFA failure lockout counter (T15.11.1, migration 0016): unlike
     ``LoginLockout`` (keyed by an email HMAC, no FK), this one is keyed DIRECTLY by
     ``user_id`` -- every MFA verification route already requires an authenticated session,
     so there is no enumeration-safety reason to hash the key, and the row cascades away

@@ -225,7 +225,7 @@ def test_clear_mfa_lockout_resets_the_counter_to_zero(db_engine: Engine) -> None
         session.commit()
         assert mfa_locked_until(session, user_id) is None
         # The row is UPDATEd, not DELETEd (secrag_app has no DELETE grant on this table --
-        # migration 0015 revokes it, least privilege): the next failure starts fresh at 1.
+        # migration 0016 revokes it, least privilege): the next failure starts fresh at 1.
         state = record_mfa_failure(session, user_id)
         session.commit()
         assert state.failed_count == 1

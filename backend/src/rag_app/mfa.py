@@ -17,7 +17,7 @@ DIRECTLY by ``user_id`` (unlike ``rag_app.lockout``'s email-HMAC key): the calle
 already an AUTHENTICATED session (every MFA verification route requires one), so there is
 no unregistered-address enumeration-safety reason to hash anything, and the row is bounded
 one-per-user (``user_id`` is the primary key) -- it cascades away with the account
-(``ON DELETE CASCADE``, migration 0015) and never needs its own retention sweep, unlike
+(``ON DELETE CASCADE``, migration 0016) and never needs its own retention sweep, unlike
 ``login_lockouts``' unbounded, HMAC-keyed table.
 
 **"Finite MFA request budget" is this SAME mechanism**, not a second, separate budget:
@@ -136,7 +136,7 @@ def mfa_locked_until(session: Session, user_id: uuid.UUID) -> dt.datetime | None
 def clear_mfa_lockout(session: Session, user_id: uuid.UUID) -> None:
     """A successful MFA verification resets the counter to zero (the next failure starts
     fresh at 1) -- an UPDATE, not a DELETE: ``secrag_app`` has no ``DELETE`` grant on
-    ``mfa_lockouts`` (migration 0015 revokes it, least privilege -- the app only ever
+    ``mfa_lockouts`` (migration 0016 revokes it, least privilege -- the app only ever
     records/clears its own counter, it never needs to remove the row entirely)."""
     session.execute(
         text(

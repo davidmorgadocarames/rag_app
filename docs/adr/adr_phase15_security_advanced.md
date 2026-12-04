@@ -1458,7 +1458,9 @@ lockout-counter/audit row, and the session's own commit are all unaffected.
 **Design.** Two independent controls, both from the 12-attack review (req C1):
 
 1. **Per-account MFA failure lockout** (`rag_app.mfa.record_mfa_failure`/
-   `mfa_locked_until`/`clear_mfa_lockout`, migration 0015). Same X10 no-TOCTOU shape as
+   `mfa_locked_until`/`clear_mfa_lockout`, migration 0016 — renumbered from 0015 onto
+   `next`'s head by the 15-H-mfa-update merge, since block 15-stream-be's own migration
+   landed at 0015 first). Same X10 no-TOCTOU shape as
    `rag_app.lockout` (one atomic `INSERT ... ON CONFLICT DO UPDATE`, exponential back-off
    after `MFA_LOCKOUT_THRESHOLD` free failures, a reset window of silence), but keyed
    DIRECTLY by `user_id` rather than an email HMAC: every route this guards
@@ -1469,7 +1471,7 @@ lockout-counter/audit row, and the session's own commit are all unaffected.
    checked BEFORE any code is verified (same fail-fast shape as `rag_app.api.auth.login`),
    so a locked account's attempt — even with a genuinely correct code — never reaches
    `claim_totp_step`/`claim_recovery_code` at all. A success clears the counter with an
-   UPDATE, never a DELETE: migration 0015 revokes `secrag_app`'s default `DELETE` grant on
+   UPDATE, never a DELETE: migration 0016 revokes `secrag_app`'s default `DELETE` grant on
    `mfa_lockouts` (least privilege — the app never needs to remove the row entirely, only
    reset it).
 

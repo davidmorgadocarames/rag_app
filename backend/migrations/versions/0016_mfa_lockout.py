@@ -74,7 +74,7 @@ def _require_roles() -> None:
     missing = [r for r in REQUIRED_ROLES if r not in present]
     if missing:
         raise RuntimeError(
-            "0015 grants to database roles that do not exist: "
+            "0016 grants to database roles that do not exist: "
             + ", ".join(missing)
             + " — run db/roles.sql first (scripts/db/apply_roles.sh; compose db-roles)"
         )

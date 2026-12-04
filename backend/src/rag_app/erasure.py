@@ -208,7 +208,7 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM user_mfa WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM user_mfa WHERE user_id = :uid",
     ),
-    # mfa_lockouts (0015, T15.11.1): same one-row-per-user shape as user_mfa above (also
+    # mfa_lockouts (0016, T15.11.1): same one-row-per-user shape as user_mfa above (also
     # ON DELETE CASCADE, also still an explicit step -- defence in depth, not a reliance on
     # cascade alone).
     PurgeStep(
