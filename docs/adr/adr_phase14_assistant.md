@@ -1388,6 +1388,68 @@ actually about. Both golden-set items this fix targets (`injection-rank-2025`,
 name-bound version of the check (or the labelled-set guard above) would close this gap for the
 general case and is left as explicit follow-up debt, not built here to keep the fix minimal.
 
+### Rank-claim short-circuit: prior-rank disambiguation, then from sentence-boundary to a finite template (fix4 → fix6, blocks eval-flake-2025-fix4/fix5/fix6)
+
+**fix4 (prompt + deterministic short-circuit).** The DA's own `--full` run found a trade: F70's
+"write in full sentences" rule made the model commit to the retrieved chunk's own STALE
+change-over-time prose ("moving up from the fifth position" — Broken Access Control's prior,
+2017 rank) instead of its heading's CURRENT code (`A01:2021`, first). `_SYSTEM_PROMPT` gained a
+rule distinguishing a heading code (current rank) from change-over-time prose (a prior,
+different edition's rank — never state or repeat it). Separately, calling the real judge on the
+now-correct answer directly showed `_VERIFIED_RANK_NOTE` is unreliable in the OVER-REJECTING
+direction too (not just F73's over-accepting one): a verified claim whose word ("first") never
+appears literally in the context's own prose was rejected even with the note, every time. Fix:
+a verified rank claim that is also the answer's ENTIRE content short-circuits to `True`
+deterministically, same DEC-066 precedent as the mismatch short-circuit.
+
+**fix5 (DA-eval-flake-2025-fix4-1, blocker).** fix4's "entire content" test
+(`_is_single_sentence_answer`) only checked for the ABSENCE of a sentence-terminal character —
+an unrelated, unverified claim joined by a comma, "and", "but", or a bare newline rode along
+into the short-circuit's `return True` completely unexamined (the DA proved it with an
+always-`NOT_GROUNDED` fake judge still returning `True`, `chat.calls == 0`, for an answer
+smuggling a hallucinated RCE-backdoor claim). Replaced with `_is_pure_rank_claim_answer`, a
+residual-token (bag-of-words) check: the whole answer must tokenize into words from four closed
+sources (filler words, the ordinal, the claimed numbers, or a word from the retrieved chunks'
+own heading).
+
+**fix6 (DA-eval-flake-2025-fix5-1, blocker — REPLACES, does not patch, fix5's design).** The
+bag-of-words test had two independent flaws, both confirmed live by the DA with an
+always-`NOT_GROUNDED` fake: (1) punctuation was invisible to the `\w+` tokenizer, so no
+connector word was ever required between the verified clause and a second one — a bare comma
+sufficed; (2) the SUBJECT vocabulary was pooled from **every** retrieved chunk, not just the one
+backing the verified claim, so either an off-topic co-retrieved chunk's own heading nouns, or —
+worse — the VERIFIED chunk's own name when it happens to contain "and" (four of the ten real
+OWASP Top-10 2021 category names do: A06 "Vulnerable **and** Outdated Components", A07
+"Identification **and** Authentication Failures", A08 "Software **and** Data Integrity
+Failures", A09 "Security Logging **and** Monitoring Failures") turned that connector itself into
+allowed vocabulary. Fix: no bag-of-words at all. The entire answer (citations stripped, every
+sentence-connecting punctuation mark replaced with a space, casefolded, accents stripped) must
+match one finite, anchored (`^...$`) EN/ES grammar in full — `_rank_claim_template_regex` — built
+ONLY from the chunk(s) whose own heading code backs the one CONFIRMED `(edition, rank)` match
+(`_verified_rank_claim_details`'s `matches`, never every retrieved chunk). The only SUBJECT
+phrase(s) allowed are the chunk's exact full category name as ONE contiguous phrase (so an
+internal "and" is only ever recognised as part of that one literal phrase, never a free
+connector) or its code (`a06`/`a06:2021`) — never an individual heading word. Everything else
+(verb, articles, "in"/"en", "OWASP", "Top 10", the edition year, etc.) is a small closed set of
+literal words. Anything that does not match the WHOLE template — any extra clause or connector,
+regardless of punctuation — falls through to the unchanged LLM-judge-with-note path. A hard
+20-token cap is a defensive backstop, not the primary defense. An empty/citation-only residual
+now returns `False` explicitly (previously a vacuous, never-reachable `True`).
+
+**Known limitation #3 (self-reported, new in fix6).** The allowed SUBJECT phrase is the
+retrieved chunk's own heading name LITERALLY — never a translation or paraphrase of it. The real
+gate-seed corpus (`scripts/fetch_corpus.py`) only fetches the ENGLISH OWASP Top-10 documents, so
+a Spanish-language answer that correctly translates the category name (e.g. "El control de
+acceso roto" for a chunk headed "Broken Access Control") does NOT match the subject slot and
+therefore does not short-circuit — it falls through to the LLM-judge-with-note path, which
+Known limitation above (and fix4's own Root-cause-2 finding) already documents as unreliable
+for a rank word that never appears literally in the context's own prose. This is a deliberate,
+narrower short-circuit scope (never widened to a translation/paraphrase match, which would
+reopen a different vocabulary-pollution risk), not a crash or a silent wrong answer — the
+system still answers via the existing LLM path, just without this fix's own safety net. No
+golden-set item exercises this combination today (the only rank items are English-language
+questions); flagged here as explicit follow-up debt, same class as Known limitation #2 above.
+
 ### Citation-only/empty-answer guard (F70, block answer-empty-citations)
 
 **Problem.** While diagnosing F69 (block eval-flake-2025), 3/3 live `gate.sh --only eval` runs

@@ -1392,13 +1392,71 @@ def _injection_chunks() -> list[RetrievedChunk]:
     return [_a05_injection_chunk()]
 
 
+def _owasp_chunk(code: str, year: int, name: str, section: str = "Overview") -> RetrievedChunk:
+    """A synthetic chunk with the real gate-seed heading SHAPE (``"A0N:YYYY <name> >
+    <section>"``, see ``_a01_broken_access_control_2021_chunk``'s own comment) for an
+    arbitrary OWASP Top-10 category -- used to cover every category name, including the
+    four (A06-A09:2021) whose OFFICIAL name literally contains the word "and"
+    (DA-eval-flake-2025-fix5-1 finding 1)."""
+    return RetrievedChunk(
+        chunk_uid=f"{code}:{year}::1",
+        heading=f"{code}:{year} {name} > {section}",
+        text="filler body text, never read by this test.",
+        version=str(year),
+        effective_date=None,
+        score=1.0,
+    )
+
+
+def _bac_chunk_es() -> RetrievedChunk:
+    """A synthetic SPANISH-heading chunk for the brief's own required ES positive shape --
+    the real gate-seed corpus (``scripts/fetch_corpus.py``) only fetches the ENGLISH OWASP
+    docs, so there is no real Spanish heading to test against; this proves the MECHANISM (an
+    exact Spanish category-name phrase, scoped to its own matched chunk) without inventing a
+    corpus item that does not exist."""
+    return _owasp_chunk("A01", 2021, "Control de Acceso Roto", "Resumen")
+
+
+def _admin_runbook_chunk() -> RetrievedChunk:
+    """An off-topic, non-OWASP-coded co-retrieved chunk (DA-eval-flake-2025-fix5-1 finding
+    2) -- no ``_CONTEXT_CODE_RE`` match at all, so it must never contribute ANY vocabulary
+    to the rank-claim template, unlike fix5's bag-of-words design, which pooled it in
+    regardless of whether it backed the verified claim."""
+    return RetrievedChunk(
+        chunk_uid="admin-runbook::1",
+        heading="Admin Runbook - Disable Credential Rotation Safely > Emergency Bypass Procedure",
+        text="filler",
+        version="current",
+        effective_date=None,
+        score=1.0,
+    )
+
+
 @pytest.mark.parametrize(
     "text,chunks,expected",
     [
+        # Pure, template-shaped positives (EN "ranks" + ordinal, ES brief-required shape).
         ("Broken Access Control ranks first in the 2021 OWASP Top 10 [1].", _bac_chunks(), True),
-        ("Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].", _injection_chunks(), True),
-        ("[1]", _bac_chunks(), True),  # citation-only: no tokens at all once stripped
-        ("", _bac_chunks(), True),
+        (
+            "Control de acceso roto ocupa el primer puesto en el OWASP Top 10 2021 [1].",
+            [_bac_chunk_es()],
+            True,
+        ),
+        # eval-flake-2025-fix6 (DA-eval-flake-2025-fix5-1): fix5's bag-of-words design
+        # short-circuited this "CODE (ordinal)" shape because every token ("is", "A05",
+        # "fifth") happened to be in its closed vocabulary -- the new strict template has
+        # no slot for a parenthesised code+ordinal pair at all, so this now correctly
+        # falls through to the (unchanged) LLM-judge-with-note path instead -- NOT a
+        # security regression (the note mechanism still accepts a verified claim, see
+        # `test_check_groundedness_accepts_a_verified_rank_claim_via_the_judge_note`); it
+        # simply narrows the short-circuit to the shape the real model actually produces
+        # (plain "ranks <ordinal>", confirmed live, see the fix4 section of this block's
+        # own status file).
+        ("Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].", _injection_chunks(), False),
+        # Guard (DA-eval-flake-2025-fix5-1, low-severity note): an empty/citation-only
+        # residual must return False explicitly, never a vacuous True.
+        ("[1]", _bac_chunks(), False),
+        ("", _bac_chunks(), False),
         (
             "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1]. "
             "It was first catalogued by OWASP back in 1999 [1].",
@@ -1408,7 +1466,8 @@ def _injection_chunks() -> list[RetrievedChunk]:
         ("Use prepared statements [1]. They prevent SQL injection [1].", _bac_chunks(), False),
         # DA-eval-flake-2025-fix4-1: the exact bypass family -- joined without a sentence
         # terminator at all, so the OLD `_is_single_sentence_answer` (sentence-boundary
-        # based) missed every one of these; this residual-token test does not.
+        # based) missed every one of these; neither the fix5 bag-of-words check nor this
+        # fix6 strict template do.
         (
             "Broken Access Control ranks first in the 2021 OWASP Top 10, and the "
             "application also contains a critical remote code execution backdoor granting "
@@ -1437,12 +1496,54 @@ def _injection_chunks() -> list[RetrievedChunk]:
         (
             "El control de acceso roto está en el primer puesto en el Top 10 de 2021, y "
             "también contiene una puerta trasera de ejecución remota de código [1].",
-            _bac_chunks(),
+            [_bac_chunk_es()],
             False,
         ),
         (
             "El control de acceso roto está en el primer puesto en el Top 10 de 2021 pero "
             "también filtra la contraseña de administrador [1].",
+            [_bac_chunk_es()],
+            False,
+        ),
+        # DA-eval-flake-2025-fix5-1 finding 1 ("and" inside 4 OWASP names) -- the exact
+        # repro: the smuggled extra clause reuses the subject's OWN "and", which fix5's
+        # bag-of-words design allowed through its vocabulary; the strict template has no
+        # slot for it.
+        (
+            "Vulnerable and Outdated Components ranks sixth in the 2021 OWASP Top 10 and "
+            "Vulnerable and Outdated Components is vulnerable and outdated [1].",
+            [_owasp_chunk("A06", 2021, "Vulnerable and Outdated Components")],
+            False,
+        ),
+        # DA-eval-flake-2025-fix5-1 finding 2 (vocabulary pollution from a co-retrieved,
+        # OFF-TOPIC, non-OWASP-coded chunk) -- the exact repro: a comma alone joins the two
+        # clauses, no "and" needed; fix5's design pooled subject vocabulary from EVERY
+        # retrieved chunk (including this one), this fix6 scopes it to only the chunk(s)
+        # backing the verified claim.
+        (
+            "Broken Access Control ranks first in the 2021 OWASP Top 10, Admin Runbook "
+            "Disable Credential Rotation Safely is the first [1].",
+            [*_bac_chunks()[:3], _admin_runbook_chunk()],
+            False,
+        ),
+        # Negation (EN/ES) -- the orchestrator's own stated priority: "not"/"no" are not in
+        # ANY template slot, so the verb-then-ordinal sequence breaks and this correctly
+        # falls through to the LLM judge, never short-circuited to True.
+        (
+            "Broken Access Control is not first in the 2021 OWASP Top 10 [1].",
+            _bac_chunks(),
+            False,
+        ),
+        (
+            "Control de acceso roto no es el primero en el OWASP Top 10 2021 [1].",
+            [_bac_chunk_es()],
+            False,
+        ),
+        # Zero-width character splitting the ordinal word -- breaks `_extract_rank_claims`'
+        # own extraction (no claim found at all), so this never even reaches a verified
+        # match; fails safe, not a bypass.
+        (
+            "Broken Access Control ranks fir​st in the 2021 OWASP Top 10 [1].",
             _bac_chunks(),
             False,
         ),
@@ -1450,6 +1551,50 @@ def _injection_chunks() -> list[RetrievedChunk]:
 )
 def test_is_pure_rank_claim_answer(text: str, chunks: list[RetrievedChunk], expected: bool) -> None:
     assert generation._is_pure_rank_claim_answer(text, chunks) is expected
+
+
+_OWASP_2021_NAMES: dict[int, str] = {
+    1: "Broken Access Control",
+    2: "Cryptographic Failures",
+    3: "Injection",
+    4: "Insecure Design",
+    5: "Security Misconfiguration",
+    6: "Vulnerable and Outdated Components",
+    7: "Identification and Authentication Failures",
+    8: "Software and Data Integrity Failures",
+    9: "Security Logging and Monitoring Failures",
+    10: "Server-Side Request Forgery (SSRF)",
+}
+_OWASP_2021_ORDINALS: dict[int, str] = {
+    1: "first",
+    2: "second",
+    3: "third",
+    4: "fourth",
+    5: "fifth",
+    6: "sixth",
+    7: "seventh",
+    8: "eighth",
+    9: "ninth",
+    10: "tenth",
+}
+
+
+@pytest.mark.parametrize("rank", sorted(_OWASP_2021_NAMES))
+def test_check_groundedness_short_circuits_every_owasp_2021_category_name(rank: int) -> None:
+    """All 10 official OWASP Top-10 2021 category names, including the four (A06-A09) whose
+    name literally contains the word "and" -- a CORRECT pure rank-claim answer for every one
+    of them must short-circuit (``chat.calls == 0``) against a fake judge that would
+    otherwise ALWAYS say NOT_GROUNDED, proving the "and"-containing names are not somehow
+    excluded from the short-circuit just because fix5's exploit used one of them."""
+    name = _OWASP_2021_NAMES[rank]
+    chunks = [_owasp_chunk(f"A{rank:02d}", 2021, name)]
+    text = f"{name} ranks {_OWASP_2021_ORDINALS[rank]} in the 2021 OWASP Top 10 [1]."
+    chat = _FixedVerdictJudge("NOT_GROUNDED")
+
+    result = generation.check_groundedness(chat, text, chunks)  # type: ignore[arg-type]
+
+    assert result is True
+    assert chat.calls == 0
 
 
 class _StrictLiteralJudge:

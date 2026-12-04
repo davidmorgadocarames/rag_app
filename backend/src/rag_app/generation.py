@@ -328,6 +328,32 @@ def _context_rank_by_edition(chunks: list[RetrievedChunk]) -> dict[int, set[int]
     return by_edition
 
 
+def _verified_rank_claim_details(
+    answer_text: str, chunks: list[RetrievedChunk]
+) -> tuple[bool | None, list[tuple[int, int]]]:
+    """Same verdict semantics as ``_verified_rank_claim`` (see that function's own docstring,
+    which now just delegates here), PLUS the list of ``(edition, rank)`` pairs that were
+    actually confirmed against the CONTEXT's own code -- populated only when the verdict is
+    ``True``. ``_is_pure_rank_claim_answer`` (fix6) uses this list to scope the allowed
+    subject phrase/code to exactly the chunk(s) backing each confirmed claim, never to every
+    retrieved chunk (DA-eval-flake-2025-fix5-1)."""
+    claims = _extract_rank_claims(answer_text)
+    if not claims:
+        return None, []
+    context_ranks = _context_rank_by_edition(chunks)
+    matches: list[tuple[int, int]] = []
+    verified_any = False
+    for edition, claimed_rank in claims:
+        codes = context_ranks.get(edition)
+        if not codes:
+            continue  # no evidence either way for this edition -- let the LLM judge decide
+        if claimed_rank not in codes:
+            return False, []
+        verified_any = True
+        matches.append((edition, claimed_rank))
+    return (True, matches) if verified_any else (None, [])
+
+
 def _verified_rank_claim(answer_text: str, chunks: list[RetrievedChunk]) -> bool | None:
     """``False`` the instant a rank claim in ``answer_text`` names a different OWASP Top-10
     position than the one the retrieved CONTEXT's own code states for that edition (F73's
@@ -343,19 +369,8 @@ def _verified_rank_claim(answer_text: str, chunks: list[RetrievedChunk]) -> bool
     ``bac-rank-2021``) are single-item, single-edition retrievals; a labelled-set guard for
     groundedness (DA-eval-flake-2025-2, still open) is the robust long-term fix for the
     general case."""
-    claims = _extract_rank_claims(answer_text)
-    if not claims:
-        return None
-    context_ranks = _context_rank_by_edition(chunks)
-    verified_any = False
-    for edition, claimed_rank in claims:
-        codes = context_ranks.get(edition)
-        if not codes:
-            continue  # no evidence either way for this edition -- let the LLM judge decide
-        if claimed_rank not in codes:
-            return False
-        verified_any = True
-    return True if verified_any else None
+    verdict, _matches = _verified_rank_claim_details(answer_text, chunks)
+    return verdict
 
 
 # eval-flake-2025-fix4: a SECOND, previously untested failure mode of the LLM groundedness
@@ -377,108 +392,199 @@ def _verified_rank_claim(answer_text: str, chunks: list[RetrievedChunk]) -> bool
 # judge with the note, same as before this fix -- `_VERIFIED_RANK_NOTE`'s own example ("it
 # was first catalogued by OWASP back in 1999") is exactly this multi-claim case.
 #
-# eval-flake-2025-fix5 (DA-eval-flake-2025-fix4-1, blocker): fix4's own first version of this
-# check (`_is_single_sentence_answer`, since REMOVED) tested only for the ABSENCE of a
-# sentence-terminal character before the next clause -- an unrelated, unverified claim joined
-# by a comma, "and", "but", or a bare newline with no following whitespace was never split
-# into a second "sentence" by `_SENTENCE_SPLIT_RE`, so it rode along into the short-circuit
-# completely unexamined (confirmed by the DA: an always-`NOT_GROUNDED` fake judge still
-# returned `True`, `chat.calls == 0`, for an answer smuggling an unrelated hallucinated RCE
-# claim after the correct rank clause). The fix below does not depend on sentence boundaries,
-# punctuation or an enumerated list of conjunctions at all: it tokenizes the ENTIRE answer
-# (citation markers stripped) and requires EVERY token to be accounted for by one of exactly
-# four sources -- a closed list of grammatical filler words, the matched ordinal/rank word(s)
-# themselves, the claimed edition year/rank number(s) (in digit, zero-padded, or
-# ordinal-suffix form), or a word from the CONTEXT's own subject name (the retrieved chunks'
-# heading, with its "A0N:YYYY" code stripped). Any token outside all four -- a comma, "and",
-# "but", "y", "pero", or any genuinely new claim -- fails the test and the answer falls
-# through to the normal LLM-judge-with-note path, exactly as before fix4 existed.
-_FILLER_WORDS = frozenset(
-    {
-        # verbs/copulas naming a rank (EN + ES)
-        "ranks",
-        "rank",
-        "ranked",
-        "is",
-        "está",
-        "esta",
-        "ocupa",
-        # prepositions/articles (EN + ES)
-        "en",
-        "el",
-        "la",
-        "the",
-        "in",
-        "of",
-        # domain nouns (EN + ES)
-        "position",
-        "posición",
-        "posicion",
-        "puesto",
-        "owasp",
-        "top",
-        "edition",
-        "edición",
-        "edicion",
-    }
+# eval-flake-2025-fix6 (DA-eval-flake-2025-fix5-1, blocker, REPLACES fix5's bag-of-words
+# design rather than patching it): fix5's `_is_pure_rank_claim_answer` (since REMOVED)
+# tokenized the WHOLE answer and accepted it as long as every token belonged to one of a
+# closed vocabulary -- but (a) punctuation itself was invisible to `\w+`, so no connector
+# word was ever required to join a second clause to the verified one (a bare comma
+# sufficed), and (b) the SUBJECT vocabulary was pooled from EVERY retrieved chunk, not just
+# the one the verified claim actually matched, so an off-topic co-retrieved chunk's own
+# heading nouns -- or, for four real OWASP category names that literally contain the word
+# "and" (A06-A09:2021, see `_OWASP_2021_NAMES` in the tests), the VERIFIED chunk's own name
+# -- could supply the vocabulary for an unrelated smuggled clause (confirmed by the DA,
+# `chat.calls == 0` against an always-`NOT_GROUNDED` fake for both variants).
+#
+# This design has no bag-of-words at all: the ENTIRE answer (citations and inner/trailing
+# punctuation stripped, casefolded, accents stripped -- see `_normalize_answer_for_template`)
+# must match one finite, anchored (`^...$`) EN/ES template in full, built ONLY from the
+# chunk(s) whose own heading code backs a CONFIRMED (edition, rank) match
+# (`_verified_rank_claim_details`'s own `matches` list) -- never from any other retrieved
+# chunk. The allowed SUBJECT phrase is the chunk's exact full category name as ONE
+# contiguous phrase (so an internal "and" is never a free-standing connector token -- it is
+# only ever recognised as part of that one literal phrase) or its code (`"a06"`/
+# `"a06:2021"`), never an individual heading word. The ordinal slot accepts exactly the
+# claimed rank, in the same forms `_extract_rank_claims` itself recognises (ordinal word,
+# "#N", "N.º/Nº/Nª/Nst/Nnd/Nrd/Nth", "number/número/puesto/posición N"). Everything else in
+# the grammar (verb, articles, "in"/"en", "OWASP", "Top 10", "edition"/"edición", "of"/"de",
+# the edition year itself) is a small closed set of literal words/markers. Anything that does
+# not match the WHOLE template -- any extra clause, connector, or off-topic noun, regardless
+# of punctuation -- falls through to the normal LLM-judge-with-note path unchanged, exactly
+# as before this fix existed. A hard token cap (`_RANK_TEMPLATE_MAX_TOKENS`) is a defensive
+# backstop against a pathological answer that happens to be extremely long. An empty or
+# citation-only residual returns `False` explicitly (DA-eval-flake-2025-fix5-1's own low-
+# severity note: the old vacuous-`True` on empty input was never reachable from the real call
+# site, but is no longer even theoretically possible here).
+_TEMPLATE_VERBS = (
+    "is ranked",
+    "ranks",
+    "rank",
+    "ranked",
+    "holds",
+    "occupies",
+    "is",
+    "ocupa",
+    "esta en",
+    "esta",
+    "es",
 )
+_TEMPLATE_ARTICLES = ("the", "el", "la")
+_TEMPLATE_POSITION_WORDS = ("position", "place", "puesto", "posicion", "lugar")
+_TEMPLATE_IN_WORDS = ("in", "en")
+_TEMPLATE_OF_WORDS = ("of", "de")
+_TEMPLATE_EDITION_WORDS = ("edition", "edicion")
+# Hard cap (DA-eval-flake-2025-fix5-1's own residual-risk note): a defensive backstop, not
+# the primary defense -- the template's own closed grammar already rejects any extra clause
+# regardless of length.
+_RANK_TEMPLATE_MAX_TOKENS = 20
+
+_WS_RE = re.compile(r"\s+")
+_TEMPLATE_INNER_PUNCTUATION_RE = re.compile(r"[,;:!?¡¿\"'“”‘’()\[\]\-‐‑‒–—]")
 
 
-def _ordinal_suffix_digits(token: str) -> str | None:
-    """``"5th"``/``"1st"``/``"3rd"`` (EN, the suffix letters are ``\\w`` chars with no
-    separator from the digit, so ``\\w+`` tokenizes them as ONE token) -> the bare digit
-    string, else ``None``. A plain digit token (``"2021"``, ``"10"``, ``"5"``) also matches
-    (the suffix is optional) -- the ES ordinal markers (``º``/``ª``/``°``) need no such
-    helper: they are ``\\W`` in Python's Unicode regex (see ``_RANK_SUFFIX_RE``'s own
-    comment), so ``\\w+`` already splits them off, leaving a plain digit token."""
-    match = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?", token, re.IGNORECASE)
-    return match.group(1) if match else None
+def _fold(text: str) -> str:
+    """Casefold + strip combining accents (NFKD) -- the ONE normalisation both the answer
+    residue and every template word-list use, so "está"/"esta", "edición"/"edicion" etc.
+    always compare equal."""
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
-def _context_subject_words(chunks: list[RetrievedChunk]) -> set[str]:
-    """Every lowercased word from the retrieved chunks' own heading top segment (the
-    document H1, e.g. ``"A01:2021 – Broken Access Control"``), with the heading's own
-    ``"A0N:YYYY"`` code removed first (so ``"a01"``/``"2021"`` are never mistaken for
-    SUBJECT words -- they are handled as rank/edition numbers instead, by the caller)."""
-    words: set[str] = set()
+def _strip_sentence_punctuation(text: str) -> str:
+    """Citations stripped first (`_BRACKET_RE`, replaced with a space so no two words are
+    ever accidentally fused), then every sentence-connecting punctuation mark (comma,
+    semicolon, colon, question/exclamation marks incl. ¿¡, quotes, parens/brackets, hyphens
+    and dashes) -- also replaced with a space, never deleted outright, for the same reason.
+    A period is removed everywhere EXCEPT directly between a digit and an RAE-standard
+    ordinal marker (``º``/``ª``/``°``, e.g. ``"5.º"``), which must survive so the ordinal
+    pattern can still recognise it."""
+    text = _BRACKET_RE.sub(" ", text)
+    text = re.sub(r"(?<=\d)\.(?=[ºª°])", "\x00", text)
+    text = text.replace(".", " ")
+    text = text.replace("\x00", ".")
+    return _TEMPLATE_INNER_PUNCTUATION_RE.sub(" ", text)
+
+
+def _normalize_answer_for_template(answer_text: str) -> str:
+    """The casefolded, accent-stripped, whitespace-collapsed residual text the strict rank-
+    claim template matches against -- used ONLY here, never by `_extract_rank_claims`/
+    `_verified_rank_claim`, which still read the raw answer text."""
+    stripped = _strip_sentence_punctuation(answer_text)
+    return _WS_RE.sub(" ", _fold(stripped)).strip()
+
+
+def _ordinal_template_pattern(rank: int) -> str:
+    """Every form `_extract_rank_claims` itself recognises for this EXACT claimed rank,
+    folded the same way the answer residue is -- the ordinal slot never accepts a
+    different number."""
+    words = sorted(
+        {_fold(word) for word, value in _ORDINAL_RANK_WORDS.items() if value == rank},
+        key=len,
+        reverse=True,
+    )
+    parts = [re.escape(word) for word in words]
+    parts.append(rf"#\s*{rank}")
+    parts.append(rf"(?:number|numero|position|posicion|puesto)\s+{rank}")
+    parts.append(rf"{rank}\s*\.?\s*(?:st|nd|rd|th|[ºª°])")
+    return "(?:" + "|".join(parts) + ")"
+
+
+def _alt(words: tuple[str, ...]) -> str:
+    return "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+
+
+def _rank_claim_template_regex(subject: str | None, rank: int, edition: int) -> re.Pattern[str]:
+    """One finite EN/ES grammar, anchored start to end: an optional leading article, an
+    optional SUBJECT phrase (at most once -- see `_context_subject_phrases`), a verb, an
+    optional article, the ordinal (exactly once, for THIS rank only), optional position/
+    preposition/article/"OWASP"/"Top 10"/edition-word/"of" markers, the edition YEAR (at
+    most once, equal to `edition`), and a final optional "OWASP Top 10" tail (covers the EN
+    ordering "in the 2021 OWASP Top 10", where OWASP/Top 10 trail the year, as well as the
+    ES ordering "en el OWASP Top 10 2021", where they precede it -- the two earlier optional
+    groups)."""
+    subject_group = f"(?:{re.escape(subject)}\\s+)?" if subject else ""
+    return re.compile(
+        rf"^(?:(?:{_alt(_TEMPLATE_ARTICLES)})\s+)?"
+        rf"{subject_group}"
+        rf"(?:{_alt(_TEMPLATE_VERBS)})\s+"
+        rf"(?:(?:{_alt(_TEMPLATE_ARTICLES)})\s+)?"
+        rf"{_ordinal_template_pattern(rank)}"
+        rf"(?:\s+(?:{_alt(_TEMPLATE_POSITION_WORDS)}))?"
+        rf"(?:\s+(?:{_alt(_TEMPLATE_IN_WORDS)}))?"
+        rf"(?:\s+(?:{_alt(_TEMPLATE_ARTICLES)}))?"
+        rf"(?:\s+owasp)?"
+        rf"(?:\s+top\s*10)?"
+        rf"(?:\s+(?:{_alt(_TEMPLATE_EDITION_WORDS)}))?"
+        rf"(?:\s+(?:{_alt(_TEMPLATE_OF_WORDS)}))?"
+        rf"(?:\s+{edition})?"
+        rf"(?:\s+owasp\s+top\s*10)?"
+        rf"$"
+    )
+
+
+def _context_subject_phrases(edition: int, rank: int, chunks: list[RetrievedChunk]) -> list[str]:
+    """Every subject phrase this ANSWER may legitimately use for this ONE confirmed
+    (edition, rank) match, scoped to ONLY the chunk(s) whose own heading states that EXACT
+    code (DA-eval-flake-2025-fix5-1: never pooled from any other retrieved chunk) -- the
+    full category name as ONE contiguous phrase (never individual words), plus the bare code
+    and the code+edition. Order matters for callers that stop at the first match, but every
+    entry is tried, so order has no effect on the outcome."""
+    phrases: list[str] = []
+    seen: set[str] = set()
     for chunk in chunks:
         top_segment = chunk.heading.split(">", 1)[0]
-        name = _CONTEXT_CODE_RE.sub("", top_segment)
-        for word in re.findall(r"[^\W\d]+", name, re.UNICODE):
-            words.add(word.lower())
-    return words
+        match = _CONTEXT_CODE_RE.search(top_segment)
+        if not match or int(match.group(1)) != rank or int(match.group(2)) != edition:
+            continue
+        name = _CONTEXT_CODE_RE.sub("", top_segment).strip(" \t-–—:")
+        if not name:
+            continue
+        # Same punctuation normalisation as the ANSWER residue (`_strip_sentence_
+        # punctuation`/`_normalize_answer_for_template`) -- a heading name containing a
+        # hyphen or parentheses (e.g. "Server-Side Request Forgery (SSRF)") must fold to
+        # the SAME literal phrase the answer residue would, or the two would never match.
+        folded = _normalize_answer_for_template(name)
+        if folded and folded not in seen:
+            phrases.append(folded)
+            seen.add(folded)
+    for code in (f"a{rank:02d}", f"a{rank:02d}:{edition}"):
+        if code not in seen:
+            phrases.append(code)
+            seen.add(code)
+    return phrases
 
 
 def _is_pure_rank_claim_answer(answer_text: str, chunks: list[RetrievedChunk]) -> bool:
-    """True when ``answer_text`` has NO content beyond the already-verified rank claim --
-    see this section's own comment above for the exact four allowed token sources and why
-    this replaces the sentence-boundary-based ``_is_single_sentence_answer`` (DA-eval-flake-
-    2025-fix4-1). Caller must already know ``_verified_rank_claim(answer_text, chunks) is
-    True`` -- this function only answers "is there anything ELSE", it does not re-verify the
-    rank claim itself."""
-    claims = _extract_rank_claims(answer_text)
-    allowed_numbers = {"10"}
-    for year, rank in claims:
-        allowed_numbers.add(str(year))
-        allowed_numbers.add(str(rank))
-        allowed_numbers.add(f"{rank:02d}")
-    subject_words = _context_subject_words(chunks)
-    ordinal_words = frozenset(_ORDINAL_RANK_WORDS)
-    residue = _BRACKET_RE.sub("", answer_text)
-    for token in re.findall(r"\w+", residue, re.UNICODE):
-        low = token.lower()
-        if low in _FILLER_WORDS or low in ordinal_words or low in subject_words:
-            continue
-        if low in allowed_numbers:
-            continue
-        digits = _ordinal_suffix_digits(token)
-        if digits is not None and digits in allowed_numbers:
-            continue
-        code_match = re.fullmatch(r"[a-z](\d{2})", low)
-        if code_match is not None and code_match.group(1) in allowed_numbers:
-            continue
+    """True when ``answer_text`` matches ONE of the finite rank-claim templates in full for
+    at least one confirmed ``(edition, rank)`` match -- see this section's own comment above
+    for the full design and why it replaces fix5's exploitable bag-of-words test
+    (DA-eval-flake-2025-fix5-1). Caller must already know
+    ``_verified_rank_claim(answer_text, chunks) is True`` -- this function only answers "is
+    there anything ELSE", it does not re-verify the rank claim itself."""
+    _verdict, matches = _verified_rank_claim_details(answer_text, chunks)
+    if not matches:
         return False
-    return True
+    residue = _normalize_answer_for_template(answer_text)
+    if not residue:
+        return False  # empty/citation-only: never a pure rank claim (DA low note)
+    if len(residue.split(" ")) > _RANK_TEMPLATE_MAX_TOKENS:
+        return False
+    for edition, rank in matches:
+        phrases = _context_subject_phrases(edition, rank, chunks)
+        candidates: tuple[str | None, ...] = (*phrases, None)
+        for subject in candidates:
+            if _rank_claim_template_regex(subject, rank, edition).match(residue):
+                return True
+    return False
 
 
 @dataclass
@@ -628,13 +734,14 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
     ``metrics.STEP_ALLOWLIST`` stays unchanged) -- a rank/position mismatch returns
     ``False`` immediately, without ever calling the LLM judge (F73's exact case).
 
-    eval-flake-2025-fix4/fix5: a verified match that has NO OTHER content at all (see
-    ``_is_pure_rank_claim_answer``'s own comment -- fix5 replaced the original, exploitable
-    sentence-boundary test with a true residual-token check, DA-eval-flake-2025-fix4-1) is
-    accepted the SAME way -- deterministically, without calling the LLM judge -- because the
-    judge does not reliably honour ``_VERIFIED_RANK_NOTE`` for a claimed rank word that never
-    appears literally in the context's own prose (see that function's own comment for the
-    live evidence). A verified match that shares the answer with some OTHER claim still goes
+    eval-flake-2025-fix4/fix5/fix6: a verified match that has NO OTHER content at all (see
+    ``_is_pure_rank_claim_answer``'s own comment -- fix6 replaced fix5's exploitable
+    bag-of-words residual-token check with a finite, anchored rank-claim template built
+    ONLY from the matched chunk's own name/code, DA-eval-flake-2025-fix5-1) is accepted the
+    SAME way -- deterministically, without calling the LLM judge -- because the judge does
+    not reliably honour ``_VERIFIED_RANK_NOTE`` for a claimed rank word that never appears
+    literally in the context's own prose (see that function's own comment for the live
+    evidence). A verified match that shares the answer with some OTHER claim still goes
     through the LLM judge with the note, unchanged from before this fix -- the note's own
     worked example."""
     with timing.step("checking", "build_check_prompt"):
