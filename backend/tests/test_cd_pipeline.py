@@ -443,12 +443,15 @@ def test_job_definitions_are_dormant_single_placeholder_image_and_secretless() -
     """T11.2.6 / X1: versioned Job YAML applied by hand, placeholder image (CD sets the
     digest), parallelism 1, timeout + retry limit, no secret values and no API secrets
     (JobSettings). The migration Job is Manual; purge/backup are Schedule Jobs with a dormant
-    cron (D-2026-10-01-5: az cannot change a trigger type later, only the cron)."""
-    assert [p.stem for p in JOB_YAMLS] == ["backup", "migrate", "purge"]
+    cron (D-2026-10-01-5: az cannot change a trigger type later, only the cron). ``alerts``
+    (T15.11.2, block 15-H-alerts) is also Manual -- an operator-triggered, on-demand flush of
+    pending security alerts; the hourly ``purge`` Job already does this automatically every
+    run, so this one is never on a schedule at all, dormant or otherwise."""
+    assert [p.stem for p in JOB_YAMLS] == ["alerts", "backup", "migrate", "purge"]
     for path in JOB_YAMLS:
         job = yaml.safe_load(path.read_text(encoding="utf-8"))
         config = job["properties"]["configuration"]
-        if path.stem == "migrate":
+        if path.stem in ("migrate", "alerts"):
             assert config["triggerType"] == "Manual"
             trigger = config["manualTriggerConfig"]
         else:

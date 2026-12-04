@@ -2,14 +2,18 @@
 
 The app code as it existed BEFORE the two newest migrations landed must still start/query
 against the schema AFTER them: ``rag_app.db.models.User`` at a git revision that predates
-migration 0012 (``must_change_password``) and 0013 (``signup_invites``) is loaded as an
-isolated module (same ``importlib.util`` pattern as ``test_key_recovery.py``, via ``git
-show`` -- never a checkout/worktree/branch switch, which the senior-engineer role may not
-do) and used to INSERT/SELECT a user against a database migrated all the way to the current
-HEAD. If migration 0012/0013 had done anything non-expand (dropped/narrowed a column the old
-model relies on, for instance), the old model's INSERT/SELECT would fail outright -- this is
-a real regression check, not a vacuous one (``test_previous_image_user_model_lacks_the_newest_
-columns`` proves the "previous image" genuinely predates both).
+the two newest migrations (0013 ``signup_invites`` and 0014 ``security_alerts``/
+``security_alert_daily``, as of block 15-H-alerts -- see ``find_base_sha``'s own docstring:
+this window SLIDES forward every time a block adds a new migration, so whichever two are
+newest at any given time are what ``test_previous_image_user_model_lacks_the_newest_columns``
+actually checks for) is loaded as an isolated module (same ``importlib.util`` pattern as
+``test_key_recovery.py``, via ``git show`` -- never a checkout/worktree/branch switch, which
+the senior-engineer role may not do) and used to INSERT/SELECT a user against a database
+migrated all the way to the current HEAD. If either newest migration had done anything
+non-expand (dropped/narrowed a column the old model relies on, for instance), the old
+model's INSERT/SELECT would fail outright -- this is a real regression check, not a vacuous
+one (``test_previous_image_user_model_lacks_the_newest_columns`` proves the "previous image"
+genuinely predates both).
 
 Runs entirely in the gate's own isolated harness database (``db_engine``/``db_url``,
 ``backend/tests/conftest.py`` + ``db_harness.py`` -- a fresh database created, ``roles.sql``
@@ -169,11 +173,18 @@ def test_follow_rename_detection_survives_wt_merge_style_renumber(tmp_path: Path
 def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> None:
     """Not a vacuous check: the old model genuinely does not know about the columns/tables
     the two newest migrations add, so the INSERT/SELECT test below is a real proof, not a
-    no-op that would pass regardless of what those migrations did."""
+    no-op that would pass regardless of what those migrations did.
+
+    As of block 15-H-alerts the two newest migrations are 0013 (``signup_invites``) and 0014
+    (``security_alerts``/``security_alert_daily``) -- this assertion slides forward with
+    ``find_base_sha`` every time a later block adds a new migration (see that function's own
+    docstring); a future block's migration shifts the window again and this test's own
+    assertions need updating to match, same as THIS block just did for 0012/0013."""
     base_sha = find_base_sha()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
-    assert not hasattr(old.User, "must_change_password")
     assert not hasattr(old, "SignupInvite")
+    assert not hasattr(old, "SecurityAlert")
+    assert not hasattr(old, "SecurityAlertDaily")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------
@@ -182,9 +193,10 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
 @pytest.mark.db
 def test_previous_image_queries_the_head_migrated_schema(db_engine: Engine, tmp_path: Path) -> None:
     """``db_engine`` is already migrated all the way to ``head`` (``conftest.db_url``). The
-    OLD ``User`` model -- from before 0012/0013 -- INSERTs and SELECTs a row through that
-    schema: it must succeed exactly as it did before those migrations existed, proving they
-    were expand-only."""
+    OLD ``User`` model -- from before the two newest migrations (0013/0014 as of block
+    15-H-alerts; see ``find_base_sha``) -- INSERTs and SELECTs a row through that schema: it
+    must succeed exactly as it did before those migrations existed, proving they were
+    expand-only."""
     base_sha = find_base_sha()
     old = load_models_module_at(base_sha, "rag_app_prev_models_query", tmp_path)
     old_user = old.User(

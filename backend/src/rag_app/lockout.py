@@ -99,7 +99,27 @@ _RECORD_FAILURE_SQL = """
 
 def record_failed_login(session: Session, secret: str, email: str) -> LockoutState:
     """Atomically count one more failed attempt against ``email`` and return the resulting
-    state (X10 -- see the module docstring). Caller commits."""
+    state (X10 -- see the module docstring). Caller commits.
+
+    T15.11.2-fix (DA-15-H-alerts-3): a failure that results in ``locked_until`` being SET is
+    also recorded as ONE ``rag_app.alerts.record_security_event`` occurrence, under the
+    literal, storm-wide ``dedup_key="account_lockout"`` -- never keyed by the
+    account/email (no PII in the alert table) -- so that many DIFFERENT accounts locked out
+    in the same burst collapse into the SAME deduped alert e-mail, not one per account. This
+    function is only ever reached when the caller's OWN early ``locked_until`` check (e.g.
+    ``rag_app.api.auth.login``) found the account NOT already locked, so every call that
+    returns a non-``None`` ``locked_until`` represents a lock imposed (or extended) by THIS
+    very call, never a repeat of an already-reported one. The import is deferred (not at
+    module level) so ``rag_app.lockout`` stays importable with no ``rag_app.alerts`` ->
+    ``rag_app.emailer`` -> ``rag_app.metrics`` -> ``prometheus_client`` chain -- the slim
+    jobs image (T13.0.6) has no ``prometheus_client`` and only ever calls this module's
+    retention sweep, never this function.
+
+    DA-15-H-alerts-fix-1: ``record_security_event_safe`` (not the raw ``record_security_
+    event``) -- the alert write runs in its own SAVEPOINT and never raises, so a problem
+    on the ``security_alerts`` table can never turn this call's own just-recorded
+    ``failed_count``/``locked_until`` upsert (ABOVE, same session, already executed) into a
+    rolled-back no-op, and never changes the caller's HTTP outcome either."""
     key = lockout_key(secret, email)
     row = session.execute(
         text(_RECORD_FAILURE_SQL),
@@ -111,7 +131,12 @@ def record_failed_login(session: Session, secret: str, email: str) -> LockoutSta
             "base_lock": LOCKOUT_BASE_SECONDS,
         },
     ).one()
-    return LockoutState(failed_count=row[0], locked_until=row[1])
+    state = LockoutState(failed_count=row[0], locked_until=row[1])
+    if state.locked_until is not None:
+        from rag_app.alerts import record_security_event_safe
+
+        record_security_event_safe(session, kind="account_lockout", dedup_key="account_lockout")
+    return state
 
 
 def locked_until(session: Session, secret: str, email: str) -> datetime | None:
