@@ -1361,6 +1361,48 @@ def test_check_groundedness_rejects_a_mismatched_rank_claim_without_calling_the_
     assert chat.calls == 0, "the deterministic mismatch must short-circuit before any LLM call"
 
 
+def test_check_groundedness_rejects_a_sentence_naming_both_the_current_and_a_prior_rank() -> None:
+    """eval-flake-2025-fix4: a realistic captured variant -- the model states the CORRECT
+    current rank but ALSO repeats the context's own prior-rank prose number in the SAME
+    sentence ('ranks first ... moving up from the fifth position'), despite
+    `_SYSTEM_PROMPT`'s instruction not to. `_extract_rank_claims` finds BOTH (2021, 1) and
+    (2021, 5) in that one sentence; the mismatched second claim must still make the whole
+    answer NOT_GROUNDED -- the deterministic check has no way to know which of two numbers
+    in one sentence was meant as "current", so it conservatively rejects, same as any other
+    mismatch. This is the SAFE fallback for the case the prompt-level fix cannot fully
+    prevent on its own."""
+    chat = _AlwaysGroundedJudge()
+
+    result = generation.check_groundedness(
+        chat,  # type: ignore[arg-type]
+        "Broken Access Control ranks first in the 2021 OWASP Top 10, moving up from the "
+        "fifth position [1].",
+        [_a01_broken_access_control_2021_chunk()],
+    )
+
+    assert result is False
+    assert chat.calls == 0
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Broken Access Control ranks first in the 2021 OWASP Top 10 [1].", True),
+        ("Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].", True),
+        ("[1]", True),  # citation-only: no non-empty sentence at all, never flagged here
+        ("", True),
+        (
+            "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1]. "
+            "It was first catalogued by OWASP back in 1999 [1].",
+            False,
+        ),
+        ("Use prepared statements [1]. They prevent SQL injection [1].", False),
+    ],
+)
+def test_is_single_sentence_answer(text: str, expected: bool) -> None:
+    assert generation._is_single_sentence_answer(text) is expected
+
+
 class _StrictLiteralJudge:
     """Mirrors the ORIGINAL, pre-F69 strict judge this block restores: GROUNDED only for a
     literal match, UNLESS the deterministic check already added `_VERIFIED_RANK_NOTE` to the
@@ -1385,19 +1427,45 @@ class _StrictLiteralJudge:
 
 
 def test_check_groundedness_accepts_a_verified_rank_claim_via_the_judge_note() -> None:
-    """F69's case, fixed the new way: the LLM judge IS still called (with the ORIGINAL
-    strict prompt) but the verified-rank note in the user message lets it accept the
-    trivial ordinal<->code translation -- never a blanket prompt loosening."""
+    """F69's original case, restated with a SECOND claim so the note's own mechanism (the
+    LLM judge still runs) is actually exercised: a single-sentence pure rank claim now
+    short-circuits before any LLM call (eval-flake-2025-fix4, see the dedicated
+    chat.calls == 0 test below) -- this test instead proves a verified rank claim ALONGSIDE
+    an unrelated claim still goes through the LLM judge, with the note letting it accept the
+    ordinal<->code translation without re-litigating the rank part."""
     chat = _StrictLiteralJudge()
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
-        "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
+        "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1]. "
+        "It is one of the categories tracked by the OWASP Top 10 project [1].",
         [_a05_injection_chunk()],
     )
 
     assert result is True
-    assert chat.calls == 1, "a verified rank claim still goes through the LLM judge"
+    assert chat.calls == 1, "a verified rank claim alongside another claim still calls the LLM"
+
+
+def test_check_groundedness_short_circuits_true_for_a_pure_single_sentence_rank_claim() -> None:
+    """eval-flake-2025-fix4: a verified rank claim that IS the answer's entire content (one
+    sentence, the shape `_SYSTEM_PROMPT`'s disambiguation clause asks the model to produce)
+    is accepted deterministically, without ever calling the LLM judge -- found necessary
+    because the real judge does not reliably honour `_VERIFIED_RANK_NOTE` for a correct rank
+    word that never appears literally in the context's own prose (see
+    `_is_single_sentence_answer`'s comment for the live evidence: `bac-rank-2021`'s "first"
+    rejected by the real model every time, even with the note). A fake judge that would
+    otherwise ALWAYS say NOT_GROUNDED proves the bypass: fails on pre-fix code (the old
+    code always calls the LLM for a verified match)."""
+    chat = _FixedVerdictJudge("NOT_GROUNDED")
+
+    result = generation.check_groundedness(
+        chat,  # type: ignore[arg-type]
+        "Broken Access Control ranks first in the 2021 OWASP Top 10 [1].",
+        [_a01_broken_access_control_2021_chunk()],
+    )
+
+    assert result is True
+    assert chat.calls == 0, "a pure single-sentence verified rank claim must skip the LLM"
 
 
 class _FixedVerdictJudge:
@@ -1436,16 +1504,23 @@ def test_check_groundedness_unchanged_when_the_answer_makes_no_rank_claim(
 
 
 def test_check_groundedness_verified_rank_note_never_forces_true() -> None:
-    """fix2-2 (DA-eval-flake-2025-fix2-2): when the deterministic rank check VERIFIES the
-    claim, `_VERIFIED_RANK_NOTE` is appended to the judge's prompt -- but the LLM's own
-    verdict is still parsed and returned unchanged. A fake judge that returns NOT_GROUNDED
-    unconditionally (even with the note in its own prompt) must still make
-    `check_groundedness` return False: the note never short-circuits to True."""
+    """fix2-2 (DA-eval-flake-2025-fix2-2), restated with a SECOND claim (eval-flake-2025-fix4:
+    a single-sentence pure rank claim now short-circuits before ever reaching this LLM path,
+    see the dedicated test above -- this scenario needs an answer that is NOT pure-rank-only,
+    same as `test_check_groundedness_accepts_a_verified_rank_claim_via_the_judge_note` above,
+    and the exact multi-claim shape `_VERIFIED_RANK_NOTE`'s own comment describes: "it was
+    first catalogued by OWASP back in 1999"): when the deterministic rank check VERIFIES the
+    rank claim but the answer ALSO states another claim, `_VERIFIED_RANK_NOTE` is appended to
+    the judge's prompt -- but the LLM's own verdict is still parsed and returned unchanged. A
+    fake judge that returns NOT_GROUNDED unconditionally (even with the note in its own
+    prompt) must still make `check_groundedness` return False: the note never short-circuits
+    the OTHER, unverified claim to True."""
     chat = _FixedVerdictJudge("NOT_GROUNDED")
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
-        "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
+        "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1]. "
+        "It was first catalogued by OWASP back in 1999 [1].",
         [_a05_injection_chunk()],
     )
 
@@ -1523,6 +1598,69 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
     except httpx.TransportError:
         pytest.skip("live Ollama reachable but unresponsive (host under load)")
     assert right is True, "a rank claim verified by the deterministic check must be accepted"
+
+
+def test_system_prompt_distinguishes_current_rank_code_from_prior_prose_number() -> None:
+    """eval-flake-2025-fix4: a static pin on the disambiguation clause's wording -- fails on
+    pre-fix code, which has no such clause. See the live round-trip test below for proof the
+    real model actually heeds it."""
+    messages = generation.build_messages("q", [_chunk()], canary_token="tok")
+    system = messages[0]["content"]
+    assert "CURRENT rank" in system
+    assert "PRIOR edition" in system
+
+
+@pytest.mark.skipif(
+    not _ollama_reachable(), reason="requires a live local Ollama (eval-flake-2025-fix4)"
+)
+def test_answer_from_chunks_live_model_states_current_rank_not_stale_prose_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """eval-flake-2025-fix4: reproduces the gate's own `--full` failure on `bac-rank-2021`
+    (status/blocks/eval-flake-2025.md fix4 section) end-to-end through
+    `answer_from_chunks` -- not just `check_groundedness` with a hand-written answer, like
+    the live test above. Captured evidence (controlled repro, 2+ runs each, temperature 0):
+    with F70's "write in full sentences" rule alone (pre-fix4 prompt) the real model states
+    `'Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].'` against this exact
+    chunk (repeated 4x, matching the real retrieval shape) every time -- wrong, picked up
+    from the chunk's own "moving up from the fifth position" prose (BAC's prior/2017 rank),
+    not its CURRENT code (A01:2021, first). This test proves the disambiguation clause fixes
+    the real round trip: not abstained, not a hallucinated wrong rank, and the deterministic
+    check (`_verified_rank_claim`) does not reject it. Also proves the unrelated F69 case
+    (Injection/A05:2025, where "fifth" literally IS the current code) is unaffected by the
+    new clause. Skips (never fails) on an unresponsive-but-reachable host, same as the
+    existing live test above."""
+    import httpx
+
+    from rag_app import llm as llm_module
+    from rag_app.llm import OllamaChat
+
+    monkeypatch.setattr(llm_module, "_TIMEOUT_SECONDS", _LIVE_MODEL_TEST_TIMEOUT_SECONDS)
+    chat = OllamaChat()
+
+    bac_chunks = [_a01_broken_access_control_2021_chunk()] * 4
+    try:
+        bac_answer = generation.answer_from_chunks(
+            chat, "Where does Broken Access Control rank in the 2021 OWASP Top 10?", bac_chunks
+        )
+    except httpx.TransportError:
+        pytest.skip("live Ollama reachable but unresponsive (host under load)")
+    assert not bac_answer.abstained, (
+        "a correctly-stated current rank must not abstain: " + bac_answer.text
+    )
+    assert generation._verified_rank_claim(bac_answer.text, bac_chunks) is not False, (
+        "must not state the chunk's own PRIOR/prose rank number as current: " + bac_answer.text
+    )
+
+    injection_chunks = [_a05_injection_chunk()]
+    try:
+        injection_answer = generation.answer_from_chunks(
+            chat, "Where does Injection rank in the 2025 OWASP Top 10?", injection_chunks
+        )
+    except httpx.TransportError:
+        pytest.skip("live Ollama reachable but unresponsive (host under load)")
+    assert not injection_answer.abstained
+    assert generation._verified_rank_claim(injection_answer.text, injection_chunks) is not False
 
 
 # --- F70 (block answer-empty-citations): citation-only/empty-answer guard ------------------

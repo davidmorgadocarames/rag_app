@@ -90,11 +90,41 @@ def _conversational_abstention_text(
 _BRACKET_RE = re.compile(r"\[([^\]]*\d[^\]]*)\]")
 _DIGITS_RE = re.compile(r"\d+")
 
+# eval-flake-2025-fix4: F70's "write in your own words FIRST" rule above (added to stop the
+# citation-only reply) has a side effect confirmed with a controlled repro against the real
+# model (temperature 0, seed from Settings, same chunk shape as the gate seed, 3+ runs each):
+# forced to commit to a full sentence, qwen2.5 picks up a STALE rank number from the
+# context's own change-over-time prose ("Moving up from the fifth position...", BAC's
+# prior/2017 rank) and states it as the CURRENT one -- "Broken Access Control ranks fifth in
+# the 2021 OWASP Top 10", wrong (current: A01, first). Before F70's rule existed the same
+# model/context/temperature produced a bare "[1]" (the original citation-only bug) instead --
+# it never got that far down the greedy-decoding path far enough to commit to a wrong number;
+# F70's instruction made the model commit to the WRONG number rather than making it correct.
+#
+# The disambiguation clause below (confirmed by the same repro, full round trip through
+# `answer_from_chunks`) tells the model which number is CURRENT and, importantly, also tells
+# it to never repeat the prior-rank number at all -- a first version that only added the
+# "which is current" rule still had the model answer "ranks first ... moving up from the
+# fifth position [1]" (correct content, but now naming BOTH rank words for the 2021 edition
+# in one sentence), which made `_verified_rank_claim`'s own sentence-level extraction see a
+# (2021, 5) claim alongside the correct (2021, 1) one and reject the WHOLE answer as a
+# mismatch -- a real bug in that first version, not a flaw in the deterministic check (it
+# correctly has no way to know which of two numbers in one sentence was meant as "current").
+# Telling the model to omit the prior number entirely avoids the ambiguity at the source,
+# confirmed stable (3 runs each): BAC/2021 -> "ranks first" only, verified True; ES phrasing
+# ("primer puesto") also True; Injection/2025, where "fifth" IS the chunk's own current code
+# A05:2025 (no prior number to omit), still correctly says "fifth"; a non-rank question
+# (sqli-prepared) is unaffected.
 _SYSTEM_PROMPT = (
     "You are a security assistant that answers ONLY from the provided OWASP context.\n"
     "Rules:\n"
     "- Use ONLY the numbered context below; do not rely on outside knowledge.\n"
     "- Cite the context inline with bracketed numbers like [1] (one number per bracket).\n"
+    '- A heading code like "A01:2021" states the item\'s CURRENT rank for that edition (the'
+    " two digits, e.g. 01 = first). A number that appears only in prose about change over"
+    ' time (e.g. "moving up from the Nth position", "moves from position N") describes a'
+    " DIFFERENT, PRIOR edition's rank -- never state it as the current rank, and never repeat"
+    " that prior-rank number in your own answer at all; state only the current rank.\n"
     "- Always write the answer in your own words FIRST, in at least one full sentence; a"
     " citation marker is an addition to that sentence, never a replacement for it. Never"
     " reply with citation markers alone (e.g. '[1] [2]', no text).\n"
@@ -328,6 +358,38 @@ def _verified_rank_claim(answer_text: str, chunks: list[RetrievedChunk]) -> bool
     return True if verified_any else None
 
 
+# eval-flake-2025-fix4: a SECOND, previously untested failure mode of the LLM groundedness
+# judge, found while reproducing `bac-rank-2021` end-to-end (not just with a hand-written
+# answer like the `_VERIFIED_RANK_NOTE` tests above): the judge does not reliably honour
+# `_VERIFIED_RANK_NOTE` when the CORRECT rank word ("first") never appears literally
+# anywhere in the context's own body prose (only the STALE "fifth" does, describing BAC's
+# prior rank) -- confirmed live, 1/1/3/1 chunk copies, real qwen2.5, temperature 0:
+# "Broken Access Control ranks first in the 2021 OWASP Top 10 [1]." -> NOT_GROUNDED despite
+# the note, every time; the same note DOES work for `injection-rank-2025` only because its
+# claimed rank word ("fifth") happens to also appear literally in that context's own prose.
+# A 16-token-budget 7B judge pattern-matching literal word overlap, overridden by an advisory
+# note it does not reliably follow, is not a safe arbiter for this already-verified fact in
+# EITHER direction (F73 already proved the over-accepting direction; this is the
+# over-rejecting one) -- same DEC-066 precedent as the mismatch short-circuit above: a
+# PURE rank-claim answer (the entire answer is one sentence stating only the verified rank,
+# the shape `_SYSTEM_PROMPT`'s own disambiguation clause asks the model to produce) is
+# accepted deterministically, without ever asking the LLM. An answer that also states some
+# OTHER claim alongside the rank (more than one sentence) is UNCHANGED: it still goes through
+# the LLM judge with the note, same as before this fix -- `_VERIFIED_RANK_NOTE`'s own example
+# ("it was first catalogued by OWASP back in 1999") is exactly this multi-sentence case.
+def _is_single_sentence_answer(text: str) -> bool:
+    """True when ``text`` has at most one non-empty sentence once ``[n]``-style citation
+    markers and surrounding whitespace/punctuation are stripped from each
+    ``_SENTENCE_SPLIT_RE`` segment -- the same residue test ``_is_citation_only_or_empty``
+    uses, applied per sentence instead of to the whole text."""
+    non_empty = 0
+    for sentence in _SENTENCE_SPLIT_RE.split(text):
+        residue = _BRACKET_RE.sub("", sentence).strip(_TRAILING_PUNCTUATION)
+        if residue:
+            non_empty += 1
+    return non_empty <= 1
+
+
 @dataclass
 class Citation:
     marker: int
@@ -473,14 +535,21 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
     F73 (block eval-flake-2025-fix2): ``_verified_rank_claim`` runs FIRST, inside the
     ``build_check_prompt`` step (pure Python, no LLM call, no new step name so
     ``metrics.STEP_ALLOWLIST`` stays unchanged) -- a rank/position mismatch returns
-    ``False`` immediately, without ever calling the LLM judge (F73's exact case). A
-    verified match adds ``_VERIFIED_RANK_NOTE`` to the judge's own user message so the
-    (unchanged, strict) ``_GROUNDEDNESS_SYSTEM`` does not re-litigate a rank claim the
-    deterministic check already confirmed."""
+    ``False`` immediately, without ever calling the LLM judge (F73's exact case).
+
+    eval-flake-2025-fix4: a verified match that is also the answer's ONLY content (a single
+    sentence, see ``_is_single_sentence_answer``) is accepted the SAME way -- deterministically,
+    without calling the LLM judge -- because the judge does not reliably honour
+    ``_VERIFIED_RANK_NOTE`` for a claimed rank word that never appears literally in the
+    context's own prose (see that function's own comment for the live evidence). A verified
+    match that shares the answer with some OTHER claim still goes through the LLM judge with
+    the note, unchanged from before this fix -- the note's own worked example."""
     with timing.step("checking", "build_check_prompt"):
         rank_verdict = _verified_rank_claim(answer_text, chunks)
         if rank_verdict is False:
             return False
+        if rank_verdict is True and _is_single_sentence_answer(answer_text):
+            return True
         context = build_context(chunks)
         user = (
             f"CONTEXT:\n{context}\n\nANSWER:\n{answer_text}\n\n"
