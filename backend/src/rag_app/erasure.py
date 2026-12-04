@@ -311,6 +311,20 @@ X3_EXEMPTIONS: dict[tuple[str, str], str] = {
     " transaction while the email is still known (before it is scrubbed, see _short_step)"
     " and by rag_app.lockout.purge_expired_lockouts' age-based retention sweep for rows"
     " whose email was never registered or was already erased",
+    # stream_tasks (0015, T15.13.1, block 15-stream-be): a real FK to conversations.id
+    # (caught by the FK-TARGET scan below, same as signup_invites.created_by), but
+    # ON DELETE CASCADE -- not a batched PurgeStep -- is the actual mechanism: the existing
+    # leaf-first "messages"/"conversations" steps above already delete the owning
+    # conversation once it has no messages left; every stream_tasks row (and, transitively,
+    # its stream_events via ITS OWN cascade -- outside this scan's scope, see
+    # rag_app.db.models.StreamEvent's docstring) is removed by Postgres in the same
+    # statement, with no further PURGE_STEPS entry needed or possible (there is no
+    # :uid-scoped WHERE clause to batch by -- the cascade is unconditional on the parent
+    # row's own deletion).
+    ("stream_tasks", "conversation_id"): "ON DELETE CASCADE from conversations -- removed"
+    " automatically (with its own stream_events via a second cascade) when the owning"
+    " conversation is purged by the existing messages/conversations PURGE_STEPS entries"
+    " above, never a separate batched step",
 }
 
 X3_SCAN_SQL = r"""
