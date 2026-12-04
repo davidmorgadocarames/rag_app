@@ -146,6 +146,7 @@ def clear_mfa_lockout(session: Session, user_id: uuid.UUID) -> None:
         {"user_id": user_id},
     )
 
+
 # Recovery codes: readable-but-not-ambiguous alphabet (no 0/O, 1/I/l) grouped for typing,
 # e.g. "7KPQ-9XRT-4MNB". 10 bytes of entropy per code (comfortably more than a TOTP code).
 _RECOVERY_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"

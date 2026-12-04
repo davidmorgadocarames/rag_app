@@ -1579,9 +1579,7 @@ def mfa_step_up(
     if lock is not None and lock > dt.datetime.now(dt.UTC):
         retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
         metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
-        audit.record_event(
-            session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked"
-        )
+        audit.record_event(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
         session.commit()
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
