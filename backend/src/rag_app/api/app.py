@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from sqlalchemy import text
 
 from rag_app import __version__, authz, csp_report, metrics, reranking, timing, wake, warmup
-from rag_app.api import admin, auth, conversations
+from rag_app.api import admin, auth, conversations, me_features
 from rag_app.api import registry as feature_registry
 from rag_app.api.deps import (
     AnswerFn,
@@ -182,6 +182,14 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     feature_registry.register_router("csp-report", csp_report.router, stage="launched")
     feature_registry.register_router("wake", wake.router, stage="launched")
     feature_registry.register_router("admin", admin.router, stage="launched")
+    # T15.10.6 (DEC-076): always mounted, on every shape -- this is the dormant-code
+    # mechanism's OWN "what can I see" endpoint (/me/features), never itself subject to a
+    # stage. security_control=True (same bypass every real security control uses) rather
+    # than stage="launched" on purpose: it documents the INTENT (this endpoint is never
+    # dormant, by what it IS) rather than relying on nobody ever flipping its stage later.
+    feature_registry.register_router(
+        "me-features", me_features.router, stage="launched", security_control=True
+    )
     # T13.3.1: the defence lab's routes are registered ONLY when LAB_ENABLED is on -- the
     # default is off, and the start-up guard (check_dev_only_flags, called from `lifespan`
     # below) refuses to serve AT ALL with ENV=prod whatever this setting says, so a

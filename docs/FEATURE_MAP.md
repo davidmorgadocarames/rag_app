@@ -14,16 +14,16 @@
 
 ### Stack
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `stack-health-endpoint` | Liveness endpoint (/health) | 11a | enabled | N/A -- infrastructure (no user-facing page) | `GET /health` registered | — | read-only |
-| `stack-coldstart-warmup` | Cold-start warm-up (background Ollama embed, lifespan + GET /wake) | 13-J4 | enabled | /login, /chat (background) + GET /wake (BFF-proxied) | `GET /wake` registered | `wakeup.spec.ts`, `wakeup-slow.spec.ts`, `wakeup-pipeline.spec.ts` | read-only |
-| `stack-postgres` | Postgres | 11a | enabled | N/A -- infrastructure | `probe_postgres` (custom) | — | read-only |
-| `stack-migrations` | Alembic migrations | 11a | enabled | N/A -- infrastructure | `probe_migrations` (custom) | — | read-only |
-| `stack-embeddings` | Embeddings (Ollama bge-m3) | 11a | enabled | N/A -- infrastructure | `probe_embeddings_configured` (custom) | — | read-only |
-| `stack-reranker` | Cross-encoder reranker (shared, quantized) | 11b | enabled | N/A -- infrastructure | `probe_reranker_configured` (custom) | — | read-only |
-| `stack-llm-provider` | LLM provider (Ollama / Azure OpenAI) | 10 | enabled | N/A -- infrastructure | `probe_llm_provider_configured` (custom) | — | read-only |
-| `stack-prometheus` | Prometheus metrics (in-process registry) | 11b | enabled | N/A -- infrastructure (admin Latency panel reads it) | `probe_prometheus` (custom) | — | read-only |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `stack-health-endpoint` | Liveness endpoint (/health) | 11a | enabled | launched | N/A -- infrastructure (no user-facing page) | `GET /health` registered | — | read-only |
+| `stack-coldstart-warmup` | Cold-start warm-up (background Ollama embed, lifespan + GET /wake) | 13-J4 | enabled | launched | /login, /chat (background) + GET /wake (BFF-proxied) | `GET /wake` registered | `wakeup.spec.ts`, `wakeup-slow.spec.ts`, `wakeup-pipeline.spec.ts` | read-only |
+| `stack-postgres` | Postgres | 11a | enabled | launched | N/A -- infrastructure | `probe_postgres` (custom) | — | read-only |
+| `stack-migrations` | Alembic migrations | 11a | enabled | launched | N/A -- infrastructure | `probe_migrations` (custom) | — | read-only |
+| `stack-embeddings` | Embeddings (Ollama bge-m3) | 11a | enabled | launched | N/A -- infrastructure | `probe_embeddings_configured` (custom) | — | read-only |
+| `stack-reranker` | Cross-encoder reranker (shared, quantized) | 11b | enabled | launched | N/A -- infrastructure | `probe_reranker_configured` (custom) | — | read-only |
+| `stack-llm-provider` | LLM provider (Ollama / Azure OpenAI) | 10 | enabled | launched | N/A -- infrastructure | `probe_llm_provider_configured` (custom) | — | read-only |
+| `stack-prometheus` | Prometheus metrics (in-process registry) | 11b | enabled | launched | N/A -- infrastructure (admin Latency panel reads it) | `probe_prometheus` (custom) | — | read-only |
 
 **`stack-health-endpoint`** -- Liveness endpoint (/health)
 
@@ -99,16 +99,16 @@
 
 ### RAG
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `rag-hybrid-retrieval` | Hybrid retrieval (pgvector + BM25, RRF fusion) | 11a | enabled | /chat | `rag_app.retrieval` importable | `auth.spec.ts` | mutating |
-| `rag-rerank` | Cross-encoder rerank | 11b | enabled | /chat | `rag_app.reranking` importable | `auth.spec.ts` | mutating |
-| `rag-generation-groundedness` | Generation + groundedness check | 11a | enabled | /chat | `rag_app.generation` importable | `auth.spec.ts` | mutating |
-| `rag-abstention` | Abstention (no reliable source) | 11a | enabled | /chat | `rag_app.generation` importable | — | read-only |
-| `rag-chitchat` | Chit-chat (incl. typo-tolerant small talk) | 12b | enabled | /chat | `rag_app.generation` importable | — | read-only |
-| `rag-sse-token-usage` | Streaming answers (SSE) + token usage | 11a | enabled | /chat | `POST /chat/stream` registered | `auth.spec.ts` | mutating |
-| `rag-agentic-router` | Agentic router (query-rewrite retry, CRAG-lite) | 11b | retained-not-adopted | N/A -- retained-not-adopted, not wired into /chat | `rag_app.agentic` importable | — | read-only |
-| `rag-answer-cache` | Permission-safe answer cache (exact-match, keyed after retrieval) | 15 | enabled | N/A today -- no UI/route of its own; dormant (X13), not yet called from generation.answer_question/answer_question_stream (15-D's follow-up, see rag_app.cache's own module docstring) | `rag_app.cache` importable | — | read-only |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `rag-hybrid-retrieval` | Hybrid retrieval (pgvector + BM25, RRF fusion) | 11a | enabled | launched | /chat | `rag_app.retrieval` importable | `auth.spec.ts` | mutating |
+| `rag-rerank` | Cross-encoder rerank | 11b | enabled | launched | /chat | `rag_app.reranking` importable | `auth.spec.ts` | mutating |
+| `rag-generation-groundedness` | Generation + groundedness check | 11a | enabled | launched | /chat | `rag_app.generation` importable | `auth.spec.ts` | mutating |
+| `rag-abstention` | Abstention (no reliable source) | 11a | enabled | launched | /chat | `rag_app.generation` importable | — | read-only |
+| `rag-chitchat` | Chit-chat (incl. typo-tolerant small talk) | 12b | enabled | launched | /chat | `rag_app.generation` importable | — | read-only |
+| `rag-sse-token-usage` | Streaming answers (SSE) + token usage | 11a | enabled | launched | /chat | `POST /chat/stream` registered | `auth.spec.ts` | mutating |
+| `rag-agentic-router` | Agentic router (query-rewrite retry, CRAG-lite) | 11b | retained-not-adopted | launched | N/A -- retained-not-adopted, not wired into /chat | `rag_app.agentic` importable | — | read-only |
+| `rag-answer-cache` | Permission-safe answer cache (exact-match, keyed after retrieval) | 15 | enabled | dormant | N/A today -- no UI/route of its own; dormant (X13): wired into generation.answer_question/answer_question_stream, inert (never looks up, never stores) until FeatureEntry('rag-answer-cache').stage is flipped to 'launched' | `rag_app.cache` importable | — | read-only |
 
 **`rag-hybrid-retrieval`** -- Hybrid retrieval (pgvector + BM25, RRF fusion)
 
@@ -175,18 +175,19 @@
 
 **`rag-answer-cache`** -- Permission-safe answer cache (exact-match, keyed after retrieval)
 
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `15-P`
 - Prerequisites: none observable today -- see 'steps' below
-- User steps: none exercisable end-to-end yet; backend/tests/test_cache*.py and backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly (build_cache_key, check_eligibility, AnswerCache.get/put, answer_cache_lookup/answer_cache_store, extract_provider_cache_usage)
-- Observable result: unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat traffic until 15-D wires the module into generation.py
-- Key source files: `backend/src/rag_app/cache.py`, `backend/src/rag_app/assistant/core.py`
+- User steps: inert end-to-end while dormant; backend/tests/test_cache*.py and backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly (build_cache_key, check_eligibility, AnswerCache.get/put, answer_cache_lookup/answer_cache_store, extract_provider_cache_usage); backend/tests/test_generation.py's cache-wiring tests monkeypatch the stage to 'launched' to prove the real pipeline hits/misses correctly
+- Observable result: unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat traffic until the feature is launched
+- Key source files: `backend/src/rag_app/cache.py`, `backend/src/rag_app/assistant/core.py`, `backend/src/rag_app/generation.py`
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase15_answer_cache.md`
 
 ### Assistant
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `assistant-conversational-core` | Shared conversational core (fast path + LLM router) | 14-B2 | enabled | /chat | `rag_app.assistant.core` importable | `auth.spec.ts` | mutating |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `assistant-conversational-core` | Shared conversational core (fast path + LLM router) | 14-B2 | enabled | launched | /chat | `rag_app.assistant.core` importable | `auth.spec.ts` | mutating |
 
 **`assistant-conversational-core`** -- Shared conversational core (fast path + LLM router)
 
@@ -199,12 +200,12 @@
 
 ### Quality
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `quality-eval-vs-baseline` | Eval vs baseline (golden set) | 11a | enabled | N/A -- CI/offline (admin Quality panel shows the last run's aggregate) | `rag_app.eval.benchmark` importable | — | read-only |
-| `quality-judge-kappa` | Correctness judge (Cohen's kappa validated) | 11a | enabled | N/A -- CI/offline | `rag_app.eval.judge` importable | — | read-only |
-| `quality-per-stage-latency` | Per-stage latency benchmark | 11b | enabled | /admin -&gt; Latency panel | `rag_app.eval.latency` importable | `admin-dashboard.spec.ts` | mutating |
-| `quality-misspelling-probe` | Misspelling tolerance (query typo robustness) | 13 | enabled | N/A -- CI/offline (`registry` gate step) | quality probe: misspelling-tolerance, misspelling-tolerance-variants | — | read-only |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `quality-eval-vs-baseline` | Eval vs baseline (golden set) | 11a | enabled | launched | N/A -- CI/offline (admin Quality panel shows the last run's aggregate) | `rag_app.eval.benchmark` importable | — | read-only |
+| `quality-judge-kappa` | Correctness judge (Cohen's kappa validated) | 11a | enabled | launched | N/A -- CI/offline | `rag_app.eval.judge` importable | — | read-only |
+| `quality-per-stage-latency` | Per-stage latency benchmark | 11b | enabled | launched | /admin -&gt; Latency panel | `rag_app.eval.latency` importable | `admin-dashboard.spec.ts` | mutating |
+| `quality-misspelling-probe` | Misspelling tolerance (query typo robustness) | 13 | enabled | launched | N/A -- CI/offline (`registry` gate step) | quality probe: misspelling-tolerance, misspelling-tolerance-variants | — | read-only |
 
 **`quality-eval-vs-baseline`** -- Eval vs baseline (golden set)
 
@@ -244,15 +245,15 @@
 
 ### Identity
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `identity-registration-verification` | Registration + email verification | 11a | enabled | /signup, /verify | `POST /auth/register` registered | `auth.spec.ts` | mutating |
-| `identity-login-sessions` | Login + server-side sessions | 11a | enabled | /login | `POST /auth/login` registered | `auth.spec.ts`, `wakeup.spec.ts` | mutating |
-| `identity-lockout` | Login lockout (exponential back-off) | 12b | enabled | /login | `rag_app.lockout` importable | — | read-only |
-| `identity-mfa` | MFA (TOTP enrol/confirm + step-up, recovery codes) | 12b | enabled | /account/security | `POST /account/mfa/step-up` registered | `mfa.spec.ts`, `admin-dashboard.spec.ts` | mutating |
-| `identity-email-verification-reset` | Email verification/reset links (SMTP; ACS SMTP on Azure) | 11a | enabled | /verify, /forgot-password, /reset | `rag_app.emailer` importable | `auth.spec.ts` | mutating |
-| `identity-password-policy-reset` | Password policy + reset | 12b | enabled | /signup, /reset | `rag_app.password_policy` importable | — | read-only |
-| `identity-permission-map` | Permission map (require_permission_and_mfa) | 12b | enabled | /admin/* (enforced server-side) | `rag_app.authz` importable | `admin.spec.ts` | mutating |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `identity-registration-verification` | Registration + email verification | 11a | enabled | launched | /signup, /verify | `POST /auth/register` registered | `auth.spec.ts` | mutating |
+| `identity-login-sessions` | Login + server-side sessions | 11a | enabled | launched | /login | `POST /auth/login` registered | `auth.spec.ts`, `wakeup.spec.ts` | mutating |
+| `identity-lockout` | Login lockout (exponential back-off) | 12b | enabled | launched | /login | `rag_app.lockout` importable | — | read-only |
+| `identity-mfa` | MFA (TOTP enrol/confirm + step-up, recovery codes) | 12b | enabled | launched | /account/security | `POST /account/mfa/step-up` registered | `mfa.spec.ts`, `admin-dashboard.spec.ts` | mutating |
+| `identity-email-verification-reset` | Email verification/reset links (SMTP; ACS SMTP on Azure) | 11a | enabled | launched | /verify, /forgot-password, /reset | `rag_app.emailer` importable | `auth.spec.ts` | mutating |
+| `identity-password-policy-reset` | Password policy + reset | 12b | enabled | launched | /signup, /reset | `rag_app.password_policy` importable | — | read-only |
+| `identity-permission-map` | Permission map (require_permission_and_mfa) | 12b | enabled | launched | /admin/* (enforced server-side) | `rag_app.authz` importable | `admin.spec.ts` | mutating |
 
 **`identity-registration-verification`** -- Registration + email verification
 
@@ -319,12 +320,12 @@
 
 ### Abuse
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `abuse-rate-limiting` | Rate limiting (token bucket) | 11a | enabled | N/A -- backend middleware | `rag_app.ratelimit` importable | — | read-only |
-| `abuse-signup-risk` | Signup risk scoring (disposable domains + velocity) | 12b | enabled | /signup (server-side decision) | `rag_app.risk` importable | — | read-only |
-| `abuse-signed-client-ip` | Signed client IP (BFF -&gt; backend) | 12a | enabled | N/A -- BFF -&gt; backend internal header | `rag_app.client_ip` importable | — | read-only |
-| `abuse-email-abuse-limits` | Email abuse limits (per-IP/recipient/global) | 12b | enabled | N/A -- backend limiter | `rag_app.email_abuse` importable | — | read-only |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `abuse-rate-limiting` | Rate limiting (token bucket) | 11a | enabled | launched | N/A -- backend middleware | `rag_app.ratelimit` importable | — | read-only |
+| `abuse-signup-risk` | Signup risk scoring (disposable domains + velocity) | 12b | enabled | launched | /signup (server-side decision) | `rag_app.risk` importable | — | read-only |
+| `abuse-signed-client-ip` | Signed client IP (BFF -&gt; backend) | 12a | enabled | launched | N/A -- BFF -&gt; backend internal header | `rag_app.client_ip` importable | — | read-only |
+| `abuse-email-abuse-limits` | Email abuse limits (per-IP/recipient/global) | 12b | enabled | launched | N/A -- backend limiter | `rag_app.email_abuse` importable | — | read-only |
 
 **`abuse-rate-limiting`** -- Rate limiting (token bucket)
 
@@ -364,11 +365,11 @@
 
 ### Privacy
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `privacy-encrypted-conversations` | Encrypted conversations (per-user key) | 6 | enabled | /chat, /history | `rag_app.crypto` importable | — | read-only |
-| `privacy-asynchronous-erasure` | Asynchronous erasure (crypto-shred + batched purge) | 11b | enabled | /account (self) or /admin (an admin erasing another account) | `DELETE /account` registered | `admin-dashboard.spec.ts` | mutating |
-| `privacy-deletion-replay` | Deletion replay (restore safety) | 11b | enabled | N/A -- restore-safety, no direct UI | `rag_app.erasure` importable | — | read-only |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `privacy-encrypted-conversations` | Encrypted conversations (per-user key) | 6 | enabled | launched | /chat, /history | `rag_app.crypto` importable | — | read-only |
+| `privacy-asynchronous-erasure` | Asynchronous erasure (crypto-shred + batched purge) | 11b | enabled | launched | /account (self) or /admin (an admin erasing another account) | `DELETE /account` registered | `admin-dashboard.spec.ts` | mutating |
+| `privacy-deletion-replay` | Deletion replay (restore safety) | 11b | enabled | launched | N/A -- restore-safety, no direct UI | `rag_app.erasure` importable | — | read-only |
 
 **`privacy-encrypted-conversations`** -- Encrypted conversations (per-user key)
 
@@ -399,11 +400,11 @@
 
 ### Browser security
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `browser-security-headers` | Security headers (CSP, nosniff, referrer policy, no-store) | 12a | enabled | every page | `rag_app.api.app` importable | `security-headers.spec.ts` | mutating |
-| `browser-csp-reports` | CSP violation reports (/csp-report) | 12a | enabled | N/A -- browser-sent, no user-facing page | `POST /csp-report` registered | `security-headers.spec.ts` | mutating |
-| `browser-exposed-files` | Exposed-files check (.git/.env/source maps never served) | 12b | enabled | N/A -- infrastructure | `probe_exposed_files` (custom) | — | read-only |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `browser-security-headers` | Security headers (CSP, nosniff, referrer policy, no-store) | 12a | enabled | launched | every page | `rag_app.api.app` importable | `security-headers.spec.ts` | mutating |
+| `browser-csp-reports` | CSP violation reports (/csp-report) | 12a | enabled | launched | N/A -- browser-sent, no user-facing page | `POST /csp-report` registered | `security-headers.spec.ts` | mutating |
+| `browser-exposed-files` | Exposed-files check (.git/.env/source maps never served) | 12b | enabled | launched | N/A -- infrastructure | `probe_exposed_files` (custom) | — | read-only |
 
 **`browser-security-headers`** -- Security headers (CSP, nosniff, referrer policy, no-store)
 
@@ -434,9 +435,9 @@
 
 ### Azure-only
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `azure-internal-ingress` | Internal ingress (backend has no public URL) | 12b | enabled | N/A -- Azure-only property, not observable locally | none | — | read-only |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `azure-internal-ingress` | Internal ingress (backend has no public URL) | 12b | enabled | launched | N/A -- Azure-only property, not observable locally | none | — | read-only |
 
 **`azure-internal-ingress`** -- Internal ingress (backend has no public URL)
 
@@ -449,10 +450,10 @@
 
 ### Admin
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `admin-api` | Admin API (/admin/*, permission + MFA step-up gated) | 12b | enabled | /admin | `GET /admin/ping` registered | `admin.spec.ts`, `admin-dashboard.spec.ts` | mutating |
-| `admin-defence-lab` | Defence lab (THREAT_MODEL-catalogue probes, CLI + admin button) | 13 | enabled | /admin -&gt; Defence lab tab (local only, LAB_ENABLED) | `GET /admin/lab/runs` registered | `admin-dashboard.spec.ts` | mutating |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `admin-api` | Admin API (/admin/*, permission + MFA step-up gated) | 12b | enabled | launched | /admin | `GET /admin/ping` registered | `admin.spec.ts`, `admin-dashboard.spec.ts` | mutating |
+| `admin-defence-lab` | Defence lab (THREAT_MODEL-catalogue probes, CLI + admin button) | 13 | enabled | launched | /admin -&gt; Defence lab tab (local only, LAB_ENABLED) | `GET /admin/lab/runs` registered | `admin-dashboard.spec.ts` | mutating |
 
 **`admin-api`** -- Admin API (/admin/*, permission + MFA step-up gated)
 
@@ -474,9 +475,9 @@
 
 ### Auth
 
-| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |
-|---|---|---|---|---|---|---|---|
-| `auth-closed-signup` | AUTH_MODE closed signup + admin-created accounts | 15 | enabled | /admin -&gt; Accounts section (15-G3; backend-only today, no page yet) | `POST /admin/users` registered | — | mutating |
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `auth-closed-signup` | AUTH_MODE closed signup + admin-created accounts | 15 | enabled | launched | /admin -&gt; Accounts section (15-G3; backend-only today, no page yet) | `POST /admin/users` registered | — | mutating |
 
 **`auth-closed-signup`** -- AUTH_MODE closed signup + admin-created accounts
 

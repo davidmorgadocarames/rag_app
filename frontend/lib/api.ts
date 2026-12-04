@@ -363,6 +363,10 @@ export interface FeatureHealthOut {
   expected_here: boolean;
   // T13.8.6 (13-G2): the registry's own docs/ADR reference, for the feature drawer's docs link.
   docs: string;
+  // T15.10.6 (DEC-076): "dormant" | "launched" | "retired" -- straight from the backend's
+  // `rag_app.features.FeatureEntry.stage`. See `lib/adminTriage.ts::featureStatus` for how
+  // this replaces a mistaken "down" reading for a feature that simply is not mounted yet.
+  stage: string;
 }
 
 // TF14: the server-side decision the dashboard reads to pick SSE vs. polling -- never a

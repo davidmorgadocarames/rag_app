@@ -457,6 +457,15 @@ class Purger:
                     return "failed"
                 self._backoff(attempt, result)
         self._mark(request_id, "done")
+        # cache-A follow-up (T15.7.3, block 15-D): "admin purge" flushes the WHOLE answer
+        # cache UNCONDITIONALLY -- this single call site covers both the admin-triggered
+        # purge-now/retry path (api.admin.admin_erasure_purge_now/_retry ->
+        # run_one_in_background) and the scheduled retention Job's own run, so there is one
+        # place to get this right rather than two. Harmless (cheap, in-process, no I/O) even
+        # while `rag-answer-cache` ships dormant (X13).
+        from rag_app.cache import get_answer_cache
+
+        get_answer_cache().invalidate_all()
         return "done"
 
     # --- one run ----------------------------------------------------------------------

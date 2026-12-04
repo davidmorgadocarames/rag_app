@@ -124,6 +124,15 @@ class FeatureEntry:
     # ``is_live(entry, preview_all=...)`` below is what the dashboard/probes should read
     # instead of assuming "listed in REGISTRY" already means "actually live".
     stage: Stage = "launched"
+    # T15.10.6 (DEC-076, dormant cascade §4 point 6: "each dormant function declares in
+    # which push it will launch"): the promotion id (one of PROMOTION_ORDER below) this
+    # DORMANT feature is expected to launch at. `None` for every non-dormant entry (no
+    # meaning once a feature is launched/retired) and for a feature that is dormant ON
+    # PURPOSE, forever (e.g. the `dummy-feature` fixture, which is not a REGISTRY entry at
+    # all and so never needs one). `overdue_dormant_features` below is the gate's own
+    # WARNING (never a hard failure outside `--final`) the moment `CURRENT_PROMOTION` is at
+    # or past this id and the feature is still dormant.
+    launch_target: str | None = None
 
 
 def is_live(entry: FeatureEntry, *, preview_all: bool = False) -> bool:
@@ -134,6 +143,20 @@ def is_live(entry: FeatureEntry, *, preview_all: bool = False) -> bool:
     feature is documented (so the dashboard/gate can show/warn about it) without being live.
     """
     return is_mounted(entry.stage, preview_all=preview_all)
+
+
+def feature_stage(feature_id: str) -> Stage:
+    """The registered ``stage`` for ``feature_id`` (block 15-D, cache-A follow-up): used by a
+    call site with no route/job of its own to unmount (``is_mounted`` only governs those,
+    see ``rag_app.stage``'s own docstring) but that still must stay INERT while its feature
+    is ``dormant`` -- e.g. ``generation.py``'s own ``rag-answer-cache`` gate. Raises
+    ``KeyError`` for an id not in :data:`REGISTRY` (a typo here must never silently read as
+    ``"dormant"``/``"retired"``, which would be indistinguishable from the feature being
+    deliberately turned off)."""
+    for entry in REGISTRY:
+        if entry.id == feature_id:
+            return entry.stage
+    raise KeyError(f"no such feature id in REGISTRY: {feature_id!r}")
 
 
 # --- generic probe factories (most entries below just plug one of these in) ----------------
@@ -639,19 +662,26 @@ REGISTRY: tuple[FeatureEntry, ...] = (
             "secrag_answer_cache_provider_cached_tokens_total",
             "secrag_answer_cache_provider_prompt_tokens_total",
         ),
-        modules=("rag_app.cache", "rag_app.assistant.core"),
+        modules=("rag_app.cache", "rag_app.assistant.core", "rag_app.generation"),
         docs="docs/adr/adr_phase15_answer_cache.md",
-        # X13 (DEC-076): fully built and tested (cache-A), but NOT yet called from
-        # `generation.answer_question`/`answer_question_stream` -- that wiring needs
-        # `generation.py`, owned by block 15-D (not done this phase). A correctness/
-        # security control (never serving an answer across a permission boundary) stays
-        # inert rather than partially wired. `stage="dormant"` here is about THIS plain-
-        # Python feature having no live call site yet, not about a route/job being
-        # unmounted (there is no route of its own to unmount) -- see rag_app.stage's own
-        # docstring: `is_mounted` only governs routes/lifespan tasks/job steps, so this
-        # entry's dormancy is documentation or the admin panel to read, not something
-        # `api.registry`/`purger` act on for a module with no route.
+        # X13 (DEC-076): 15-D (this block) wired answer_cache_lookup/store into
+        # generation.answer_question/answer_question_stream -- but every call site is
+        # gated by `generation._answer_cache_enabled()`, which reads THIS entry's own
+        # `stage` via `features.feature_stage("rag-answer-cache")` and is a no-op (never
+        # looks up, never stores) unless it reads back `"launched"`. `stage="dormant"`
+        # here is about THIS plain-Python feature having no route/job of its own for
+        # `rag_app.stage.is_mounted` to gate -- see that module's own docstring: it only
+        # governs routes/lifespan tasks/job steps -- so the wiring's own inertness is
+        # enforced by `generation.py`'s explicit stage check, not by `api.registry`/
+        # `purger` acting on this entry automatically. Flipping this to `stage="launched"`
+        # (a reviewed commit, per X13) is therefore the ONLY change needed to turn the
+        # cache on for real traffic.
         stage="dormant",
+        # T15.10.6 (DA-cache-A-3): the cache is expected to actually get called from
+        # `generation.py` by block 15-D, a hard dependency of the `15-P` promotion -- so
+        # `15-P` is the honest `launch_target` (the gate warns, never fails, if `15-P` is
+        # reached and this is still dormant).
+        launch_target="15-P",
     ),
     # --- Quality ---------------------------------------------------------------------
     FeatureEntry(
@@ -1008,6 +1038,62 @@ def entries_by_status(status: FeatureStatus) -> tuple[FeatureEntry, ...]:
     return tuple(entry for entry in REGISTRY if entry.status == status)
 
 
+# --- launch_target / the gate's exceeded-target warning (T15.10.6, DEC-076) -----------------
+#
+# The ordered list of promotion ids `FeatureEntry.launch_target` refers to, and which one is
+# CURRENT (the most recently COMPLETED promotion, as of this commit). Bumped by the
+# orchestrator, as a reviewed commit, the moment a promotion actually ships -- same "only a
+# reviewed commit changes this" discipline as `stage` itself; never bumped by a coding agent,
+# and never inferred automatically (there is no single, generic way to tell "did 15-P ship"
+# from inside this module without an Azure/git call this module deliberately never makes).
+
+PROMOTION_ORDER: tuple[str, ...] = (
+    "14-close",
+    "15-P",
+    "16a-release",
+    "16-F",
+    "16b-P",
+    "17-P",
+    "19-P",
+    "20-P",
+    "21-P",
+    "22-freeze",
+)
+
+# The last promotion that has actually shipped as of this commit -- 15-P has not (see
+# PARALLEL_PLAN.md's own promotion nodes); bump this ONE line forward at each real promotion.
+CURRENT_PROMOTION: str = "14-close"
+
+
+def is_launch_target_exceeded(launch_target: str, current: str = CURRENT_PROMOTION) -> bool:
+    """True once ``current`` is AT OR PAST ``launch_target`` in :data:`PROMOTION_ORDER`. An
+    unknown id (typo, or a promotion genuinely not added to the order yet) is treated as NOT
+    exceeded -- fail safe, never a false warning for a name this list has not learned yet;
+    see ``test_every_launch_target_is_a_known_promotion_id`` for the check that catches a
+    typo structurally instead (a hard failure, not merely a missed warning)."""
+    if launch_target not in PROMOTION_ORDER or current not in PROMOTION_ORDER:
+        return False
+    return PROMOTION_ORDER.index(current) >= PROMOTION_ORDER.index(launch_target)
+
+
+def overdue_dormant_features(
+    entries: tuple[FeatureEntry, ...] = REGISTRY, current: str = CURRENT_PROMOTION
+) -> list[str]:
+    """Every dormant entry whose own ``launch_target`` has been reached (or passed) by
+    ``current`` -- a WARNING line for the gate (``scripts/gate/dormant_check.sh``), never a
+    hard failure on its own (only ``--final``'s separate "zero dormant features" rule fails
+    the gate; a feature slipping past its OWN declared target is a slip worth flagging early,
+    not yet a promotion blocker)."""
+    return [
+        f"{entry.id}: launch_target {entry.launch_target!r} reached (current promotion:"
+        f" {current!r}) but still dormant"
+        for entry in entries
+        if entry.stage == "dormant"
+        and entry.launch_target is not None
+        and is_launch_target_exceeded(entry.launch_target, current)
+    ]
+
+
 def feature_expected_here(entry: FeatureEntry, settings: Settings) -> bool:
     """T13.8.9 (DEBT-053): whether ``entry`` is expected to be running on THIS stack right
     now. ``entry.expected_here`` is ``None`` for every ordinary (unconditional) entry, which
@@ -1328,20 +1414,23 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         mode="mutating",
     ),
     "rag-answer-cache": FeatureDoc(
-        page="N/A today -- no UI/route of its own; dormant (X13), not yet called from"
-        " generation.answer_question/answer_question_stream (15-D's follow-up, see"
-        " rag_app.cache's own module docstring)",
+        page="N/A today -- no UI/route of its own; dormant (X13): wired into"
+        " generation.answer_question/answer_question_stream, inert (never looks up, never"
+        " stores) until FeatureEntry('rag-answer-cache').stage is flipped to 'launched'",
         prerequisites="none observable today -- see 'steps' below",
-        steps="none exercisable end-to-end yet; backend/tests/test_cache*.py and"
+        steps="inert end-to-end while dormant; backend/tests/test_cache*.py and"
         " backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly"
         " (build_cache_key, check_eligibility, AnswerCache.get/put,"
-        " answer_cache_lookup/answer_cache_store, extract_provider_cache_usage)",
+        " answer_cache_lookup/answer_cache_store, extract_provider_cache_usage);"
+        " backend/tests/test_generation.py's cache-wiring tests monkeypatch the stage to"
+        " 'launched' to prove the real pipeline hits/misses correctly",
         observable="unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/"
         "ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat"
-        " traffic until 15-D wires the module into generation.py",
+        " traffic until the feature is launched",
         key_files=(
             "backend/src/rag_app/cache.py",
             "backend/src/rag_app/assistant/core.py",
+            "backend/src/rag_app/generation.py",
         ),
     ),
     # --- Quality ---------------------------------------------------------------------------
@@ -1664,22 +1753,31 @@ def generate_feature_map(
         lines.append(f"### {group}")
         lines.append("")
         lines.append(
-            "| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |"
+            "| id | name | phase | status | stage | page | health/quality probe | e2e spec(s)"
+            " | mode |"
         )
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for entry in groups[group]:
             doc = docs[entry.id]
             e2e = ", ".join(f"`{spec}`" for spec in doc.e2e) if doc.e2e else "—"
             lines.append(
                 f"| `{entry.id}` | {_html_escape(entry.name)} | {entry.phase} | {entry.status}"
-                f" | {_html_escape(doc.page)} | {_probe_description(entry)} | {e2e}"
-                f" | {doc.mode} |"
+                f" | {entry.stage} | {_html_escape(doc.page)} | {_probe_description(entry)}"
+                f" | {e2e} | {doc.mode} |"
             )
         lines.append("")
         for entry in groups[group]:
             doc = docs[entry.id]
             lines.append(f"**`{entry.id}`** -- {entry.name}")
             lines.append("")
+            # T15.10.6 (DEC-076): a dormant entry's launch_target, right under its header --
+            # the one place a human skimming the map sees "this does not exist in prod yet,
+            # and when it is expected to".
+            if entry.stage == "dormant":
+                lines.append(
+                    f"- **Dormant** (X13) -- not mounted/run in the normal shape; only visible"
+                    f" with `preview_all=True`. launch_target: `{entry.launch_target or 'unset'}`"
+                )
             lines.append(f"- Prerequisites: {doc.prerequisites}")
             lines.append(f"- User steps: {doc.steps}")
             lines.append(f"- Observable result: {doc.observable}")

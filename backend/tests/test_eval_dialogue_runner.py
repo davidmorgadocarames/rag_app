@@ -679,9 +679,9 @@ def test_evaluate_dialogues_still_generates_the_answer_from_the_raw_message(
     seen_generation_queries: list[str] = []
     real_build_messages = generation.build_messages
 
-    def spy_build_messages(query: str, chunks: object) -> object:
+    def spy_build_messages(query: str, chunks: object, **kwargs: object) -> object:
         seen_generation_queries.append(query)
-        return real_build_messages(query, chunks)  # type: ignore[arg-type]
+        return real_build_messages(query, chunks, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(generation, "build_messages", spy_build_messages)
 

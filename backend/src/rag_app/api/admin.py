@@ -329,6 +329,7 @@ def _features_payload(metrics_backend: MetricsBackend) -> list[FeatureHealthOut]
                 azure_only=entry.azure_only,
                 expected_here=feature_expected_here(entry, settings),
                 docs=entry.docs,
+                stage=entry.stage,
             )
         )
     return out

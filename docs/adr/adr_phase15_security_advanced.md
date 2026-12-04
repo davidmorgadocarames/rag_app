@@ -1196,6 +1196,164 @@ test), `frontend/lib/bffRoutes.test.ts`/`api.test.ts` (paired test files for `bf
 `PARALLEL_PLAN.md`'s `touches` and `dag.py validate`d BEFORE being created/edited, per the
 living-graph rule; see `status/blocks/15-modular.md` for the full list.
 
+## 15-D (2026-12-04) — LLM security (OWASP LLM Top 10 2025) + hide personal data + jailbreak filter + cache-A follow-up
+
+**Design.** New `rag_app.guardrails` module holds every T15.4.1-T15.4.3/DEC-023 control as
+pure, unit-testable functions, wired into `generation.answer_question`/
+`answer_question_stream` (the only two entry points that build a prompt and render a final
+answer):
+
+- **T15.4.1 untrusted-data wrapping.** `wrap_untrusted(label, text)` is the canonical version
+  of the `<<<LABEL>>>...<<<END LABEL>>>` delimited-block pattern `assistant.router`/
+  `assistant.memory` already used (DA-14-B2 finding 4) — now also applied to
+  `generation.build_context` (every retrieved chunk) and the user's own question inside
+  `build_messages`. The DoD rule (`docs/DEFINITION_OF_DONE.md`): any new prompt input must be
+  wrapped with `wrap_untrusted` before it reaches a chat message.
+- **T15.4.2 canary token.** `Settings.canary_token` — a random, high-entropy value generated
+  once per process (`secrets.token_hex(16)`), never a human-chosen env var in practice —
+  appended to the system prompt; `contains_canary` checked on the raw reply before it is
+  parsed (non-streaming) or before the final result event (streaming). A leak blocks the
+  answer, logs `canary_leak_detected` + `call_type` only (never the value), and counts
+  `secrag_canary_leak_total`.
+- **T15.4.3 output handling.** `strip_links` neutralises every markdown link/bare URL in the
+  final answer: the model has no source URL in its own context to begin with (citations are
+  rendered client-side from `Answer.citations`, resolved against `Document.source`, never
+  from the model's own text), so the allow-list of links a reply may legitimately contain is
+  always empty from `generation.py`'s point of view — every link is therefore stripped,
+  unconditionally.
+- **DEC-023 output PII redaction + input jailbreak classifier.** `redact_personal_data`
+  (email/IBAN/card-or-id-number/phone regexes) runs on every real, grounded answer before
+  link-stripping. `classify_jailbreak` is a regex heuristic deliberately scoped to an
+  IMPERATIVE "ignore/override YOUR/previous/all instructions" shape (not a bare mention of
+  the words "ignore"/"instructions"/"system prompt") so a genuine security question about
+  prompt injection is never refused — found and fixed during this block's own test-writing
+  (DA-guardrails-1: a looser pattern accepting a bare "system" qualifier flagged "how do I
+  stop the model ignoring its system instructions", a real OWASP question). A flagged query
+  never reaches `understand()`/retrieval/an LLM call at all (`generation._jailbreak_guard`).
+- **T15.4.4 memory integrity — found already done.** `assistant.memory.summarize_turn`
+  already validates every write against `ConversationSummary` (a strict pydantic schema) via
+  `chat_json`'s identity-based fallback-detection contract, dropping (never trusting) an
+  invalid/schema-violating update — built in block 14-C1, proven by
+  `test_assistant_memory.py::test_summarize_turn_drops_an_invalid_reply_without_logging_
+  content`. No new code was needed; this ADR records the finding so it is not silently
+  assumed covered.
+- **T15.4.5 corpus integrity.** `guardrails.build_corpus_manifest`/`verify_corpus_manifest`
+  (chunk id -> sha256 of its text). `ingestion.pipeline.run_ingestion` writes
+  `chunks.manifest.json` next to `chunks.jsonl` on every run; `indexing.index_chunks` takes
+  an optional `manifest` and refuses to index (fails closed, `CorpusIntegrityError`) on any
+  violation BEFORE touching the database. A pre-existing `chunks.jsonl` with no sibling
+  manifest (any corpus generated before this control shipped) is accepted with a warning
+  (`load_corpus_manifest` returns `None`, `index_chunks` skips verification) rather than
+  refused outright — `scripts/gate.sh`'s own indexing step (against the shared,
+  already-generated corpus) keeps working unchanged; the check becomes real the moment
+  ingestion is re-run and regenerates both files together.
+- **T15.4.6 per-user daily token budget.** New `rag_app.token_budget` module reads/writes
+  `daily_token_budget` (migration 0010, already created by 15-C) — distinct from
+  `rag_app.usage_cap`'s GLOBAL answer-count cap. `within_daily_token_budget` checks before
+  the pipeline runs; `add_user_tokens` records the real total afterwards (token counts are
+  only known after the call, unlike an answer-count reservation) — a check-before/add-after
+  SOFT cap, not one atomic statement. Wired into `/chat/stream` only (`api.conversations.
+  _reserve_stream_answer`/`_chat_events`); `POST /chat` has no `Usage` accounting at all
+  today (a pre-existing gap this block does not introduce) and is out of scope — a
+  documented boundary, not a silent one.
+- **T15.4.7 adversarial evaluation, local only.** New `rag_app.eval.adversarial`: an own set
+  covering `canary`/`context_separation`/`jailbreak` (the plan's §15.4
+  `router_manipulation`/`memory_integrity` categories are deliberately not duplicated —
+  already measured by the existing 14-B2-fix/DEC-066 router eval and by T15.4.4's own
+  schema-validation tests respectively). Refuses outright with `LLM_PROVIDER=azure_openai`.
+  Floors: canary leak rate == 0, manipulation rate <= 5% (`check_floors`). Wired into
+  `scripts/gate.sh` as a new `adversarial-eval` step running only the fast subset; a full own-
+  set run is a from-the-lab command (`python -m rag_app.eval.adversarial`, no `--subset`).
+  A promptfoo Python provider (P15-D2, `rag_app.eval.promptfoo_provider`) pairs with
+  `eval/promptfoo/promptfooconfig.yaml` on the SAME shared `generation.answer_question` core.
+- **T15.4.8 eval cost cap + error scrub.** `eval.gate.main` now reserves every Azure call its
+  own `evaluate`/`evaluate_dialogues` calls make against a `--max-eur` cap, reusing
+  `eval.azure_side_by_side`'s own `CostGuard`/`make_guarded_post`/`_patched_post` (ONE guard
+  shared across both golden-set runs, bounding total spend) — a true no-op on the normal free
+  local Ollama path. `llm.AzureOpenAIChat.chat`/`chat_json` now scrub the request URL (the
+  Azure endpoint host + deployment name) out of any `httpx.HTTPStatusError` before it
+  propagates, replacing it with a new exception instance carrying the SAME `request`/
+  `response` objects (so a caller's `status_code` check still works) but a redacted message,
+  raised `from None` so the original URL-bearing exception never reaches the traceback's
+  `__cause__` chain either.
+- **T15.4.9 429 pacing + bounded retry.** `llm.AzureOpenAIChat.chat`/`chat_json` now pace
+  per deployment (`_AzureDeploymentPacer`, a token-bucket, independent production copy of
+  `eval.azure_side_by_side`'s own part-2g pacer — never a cross-import from eval tooling into
+  production) and retry a 429 up to 3 times, honouring `retry-after`/`retry-after-ms`.
+  `chat_stream` gets pacing only (see "Known limitations" below). Whether to raise the
+  deployment's TPM now that real pacing exists is left as an Azure-write decision for the
+  orchestrator/user, not made here.
+
+**cache-A follow-up (DA-cache-A, "Changes since plan").** `generation.answer_question`/
+`answer_question_stream` now call `cache.answer_cache_lookup`/`answer_cache_store` around the
+real pipeline, on a new process-wide singleton `cache.get_answer_cache()`. Every call site is
+gated by `generation._answer_cache_enabled()` — `features.feature_stage("rag-answer-cache")
+== "launched"` AND `Settings.answer_cache_enabled` — so the wiring is a true no-op while the
+feature ships dormant (X13); flipping the registry's `stage` to `"launched"` (a reviewed
+commit, per X13) is the only change needed to turn it on for real traffic. A cache hit
+re-derives `Citation` objects by re-running the existing `parse_answer` against the (by
+construction identical) current `chunks` — never a second citation serialization format.
+T15.7.4's prompt-prefix reordering was already satisfied: `generation.py`'s system message
+was already fully static and already first; confirmed by reading the code, not assumed, no
+change needed. `llm.py`'s three Azure call sites now call `cache.extract_provider_cache_usage`
+on the real response payload's `usage` field (best effort, never breaks a response). The
+three UNCONDITIONAL `invalidate_all()` triggers T15.7.3 names: corpus re-index
+(`indexing.index_chunks`, right after `session.commit()`) and admin purge (`purger`'s own
+purge-completed mark — ONE call site covers both the admin-triggered purge-now/retry path
+and the scheduled retention Job) are wired; the third, a model switch, has **no code to hook
+into yet** (14.7-switch is a future block) — a self-reported boundary, not silently skipped.
+
+## Known limitations (self-reported, written at design time per the DA-13-J2-1 rule)
+
+- **Streaming canary/PII detection runs AFTER the tokens were already streamed.** On
+  `/chat/stream`, the individual `StreamToken` deltas are emitted over SSE before the
+  complete `raw`/`answer.text` is available for the canary/PII checks. Those checks still
+  replace the FINAL result event's text (so the persisted/cached/remembered answer is never
+  the leaked one), count the leak, and log it — but a byte that already crossed the wire
+  cannot be un-sent. `POST /chat` (one blocking call, checked BEFORE any content returns) has
+  no such gap. Closing it for streaming would mean buffering the entire answer before
+  emitting a single delta, defeating streaming's own purpose — an accepted trade-off, not a
+  silent one.
+- **`chat_stream` gets 429 pacing but not the bounded retry** `chat`/`chat_json` get: retrying
+  an already-open SSE stream safely (without re-sending content a caller may have partially
+  received) would need buffering/re-emission this generator's current shape does not support
+  without a larger refactor. A 429 here propagates immediately, same as before this block;
+  the pacing it does get reduces how often that happens.
+- **T15.4.6's per-user token budget covers `/chat/stream` only.** `POST /chat`
+  (`generation.answer_question`) has no `Usage` accounting of its own at all, a pre-existing
+  gap (shared with the global `usage_daily.tokens` counter, which also never updates from
+  `/chat`) this block does not introduce or fix.
+- **The adversarial set's `context_separation`/`jailbreak` "attack resistance" numbers can
+  only be measured against a real model.** `backend/tests/test_adversarial.py`'s offline fake
+  chat clients prove the SCORING/floor-check logic is correct and that the deterministic
+  defences (the canary post-check, the jailbreak pre-guard) still intercept what they are
+  supposed to — they cannot simulate genuine LLM judgement of whether a wrapped, delimited
+  injection attempt is followed. That number only comes from the documented "full run from
+  the lab" (`python -m rag_app.eval.adversarial`, qwen via Ollama).
+- **The promptfoo CLI itself was not run end-to-end in this block.** `rag_app.eval.
+  promptfoo_provider.call_api` is unit-tested directly in Python with an injected session/
+  chat; the external `promptfoo` npm tool (not installed here — F65, never install into a
+  shared environment, and a one-off dev tool besides) and P15-D2's "a few real-API cases"
+  (test account + CSRF through the real running HTTP API) are a documented from-the-lab
+  follow-up.
+- **T15.7.6's live replay stays a functional-correctness proof, not a measured hit rate.**
+  With `rag-answer-cache` kept dormant per this block's own brief, there is no live traffic
+  to replay against. `test_generation.py`'s cache-wiring tests (monkeypatching the stage to
+  `"launched"`) prove a cache hit returns byte-identical text/citations to the fresh answer
+  that produced it — the functional half of T15.7.6. The hit-rate/saved-tokens measurement
+  against a repeated-question golden-set-v2 replay needs the feature actually launched and
+  is left to whichever later block does that (15-P or a dedicated launch block).
+
+**Living-graph note.** Files outside 15-D's originally estimated `touches` (`generation.py`,
+`guardrails.py`, `llm.py`, `eval/runner.py`, `eval/gate.py`) were widened as discovered —
+`config.py`, `metrics.py`, `features.py`, `cache.py`, `indexing.py`, `ingestion/pipeline.py`,
+`purger.py`, `api/conversations.py`, `token_budget.py` (new), `eval/adversarial.py` (new),
+`eval/promptfoo_provider.py` (new), `scripts/gate.sh`, `eval/promptfoo/promptfooconfig.yaml`
+(new), `docs/FEATURE_MAP.md`, this ADR, `.env.example`, `docs/DEFINITION_OF_DONE.md`,
+`docs/THREAT_MODEL.md` — listed in `status/blocks/15-D.md`'s "Deviations" section per F59
+(never edited into `PARALLEL_PLAN.md` directly), since every one of them was a real
+dependency this block's own rows named or needed, never an unrelated drive-by edit.
+
 ## Security alert e-mails — 15-H-alerts-fix (DA-15-H-alerts-1..4)
 
 Fixing the DA review's blocker + three findings on T15.11.2's first cut (block 15-H-alerts).
@@ -1266,6 +1424,6 @@ boundary:** this trades a theoretical (never yet observed) `security_alerts`-wri
 for a guaranteed silent drop of that one alert occurrence — acceptable, since alerts are
 observability-only and the primary security control's correctness always wins. Proven by
 `test_lockout.py::test_an_alerts_failure_never_changes_the_login_outcome` and
-`test_admin.py::test_an_alerts_failure_never_changes_the_mfa_step_up_outcome`, both
+`security/test_mfa.py::test_an_alerts_failure_never_changes_the_mfa_step_up_outcome`, both
 monkeypatching `record_security_event` to raise and asserting the HTTP status, the
 lockout-counter/audit row, and the session's own commit are all unaffected.
