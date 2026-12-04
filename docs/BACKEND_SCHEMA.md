@@ -283,3 +283,29 @@ re-derivable daily counter, same as `usage_daily`). 0013's `signup_invites` down
 **always safe** (unconditional `DROP TABLE`) — unlike `must_change_password`, an invite link
 carries nothing that must outlive the table. Roll back images instead where a refusal
 applies (ADR phase 11, Rollback).
+
+## 7. Migration 0014 (Phase 15.11, T15.11.2, block 15-H-alerts)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `security_alerts` (0014) | `dedup_key` varchar PK (caller-chosen, non-personal — e.g. just the `kind`, never an email/account) · `kind` varchar · `detail` varchar null (short, non-personal summary) · `first_seen_at` / `last_seen_at` timestamptz default `now()` · `occurrence_count` bigint default `1` · `pending_count` int default `1` · `sent_at` timestamptz null | Dedup state for one alert kind. `rag_app.alerts.record_security_event` (any security code path) does ONE atomic `INSERT ... ON CONFLICT DO UPDATE` per occurrence (X10) — a storm of the same `dedup_key` only grows the counters, never a second row. `rag_app.alerts.process_pending_alerts` (wired into the EXISTING `secrag_purger` loop, `Purger._run_locked`, no new Job) sends one e-mail per dedup_key with `pending_count > 0` whose `sent_at` is NULL or older than `ALERT_DEDUP_WINDOW_SECONDS`, then clears `pending_count` and sets `sent_at`. No `PURGE_STEPS` entry (no FK to `users`, nothing matches the X3 name-based scan) — an age-based retention sweep (`purge_old_alerts`, 30 days, only rows with `pending_count = 0`) rides the same purger loop instead. |
+| `security_alert_daily` (0014) | `day` date PK · `sent` int default `0` | Global daily cap counter for alert e-mails SENT (not occurrences recorded), same shape as `usage_daily`/`new_accounts_daily`: `INSERT ... ON CONFLICT (day) DO UPDATE SET sent = sent + 1 WHERE sent < :cap RETURNING sent` (X10) — once the day's cap (`ALERT_DAILY_CAP`, default 20) is reserved out, the run stops; the remaining pending alerts are retried on the next run. No FK, no personal data, no `PURGE_STEPS` entry needed. |
+
+**Grants (0014, extending the table in §5 above).** `secrag_app`'s default-privilege
+`DELETE` on `security_alerts` is explicitly **revoked** (same narrowing shape as 0013's
+`signup_invites`) — the app only ever records an occurrence, it never deletes a row.
+`secrag_purger` gets `SELECT, UPDATE, DELETE` on `security_alerts` (find/mark pending rows,
+retention sweep) and `INSERT, UPDATE` on `security_alert_daily` (the atomic cap reserve) —
+`secrag_app` gets no grant at all on `security_alert_daily` (it never touches that table;
+only the purger, which actually sends the e-mails, does). `secrag_backup` needs nothing new
+(covered by its own `ALTER DEFAULT PRIVILEGES`). 0014 checks that `secrag_purger` exists
+first (same existence-check precedent as 0005 onward).
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`, both tables) — a security-alert
+dedup row or a daily-cap counter is operational noise, not an audit record that must outlive
+the migration (same reasoning as `signup_invites`'s own downgrade).
+
+**Settings split (DEBT-077).** This block also introduced the `rag_app.settings` package
+(`settings/alerts.py`'s `AlertsSettings` mixed into `rag_app.config.Settings`) — see that
+package's own docstring for the migration path a later block's own settings follow. Not a
+schema change; noted here only because it shares this block's commit.

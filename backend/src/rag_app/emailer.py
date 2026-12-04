@@ -125,6 +125,15 @@ def send_account_created_email(to_email: str, token: str) -> None:
     )
 
 
+def send_security_alert_email(to_email: str, subject: str, body: str) -> None:
+    """T15.11.2 (block 15-H-alerts): one deduped security-alert e-mail, sent by
+    ``rag_app.alerts.service.process_pending_alerts`` from the hourly purge Job. Reuses the
+    SAME best-effort ``_send`` every other transactional e-mail uses — a send failure counts
+    on ``EMAIL_FAILED_TOTAL{kind="security_alert"}`` (the "send-failure counter" that block
+    owns), never a new metric, and never raises back into the purger's run."""
+    _send(to_email, subject, body, kind="security_alert")
+
+
 def send_password_reset_unknown_account_email(to_email: str) -> None:
     """T12.4.6: the enumeration-safe forgot-password contract sends THIS instead of the
     real reset link when ``to_email`` has no (live, verified) account -- the CALLER always

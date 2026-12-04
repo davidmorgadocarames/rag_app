@@ -14,6 +14,8 @@ from typing import Annotated, Any, Literal, Union, get_args, get_origin
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from rag_app.settings.alerts import AlertsSettings
+
 # Development-only features (PHASE_PLANNING §1 rule 2, "fail-closed flags"): fake LLM
 # provider (Phase 16), defence lab (13), data explorer (19), code-fix (20). Each one is a
 # boolean Settings field declared with `dev_only_flag(...)`; the registry is DERIVED from that
@@ -98,11 +100,15 @@ class JobSettings(BaseSettings):
         return v
 
 
-class Settings(JobSettings):
+class Settings(JobSettings, AlertsSettings):
     """Application (API) settings, populated from the environment / `.env`.
 
     Constructing them never fails on a missing secret; the API validates them in its
     lifespan (``validate_api_settings``) and refuses to start. Jobs use ``JobSettings``.
+
+    ``AlertsSettings`` (DEBT-077, block 15-H-alerts) is the first per-feature settings
+    mixin from the ``rag_app.settings`` package — see that package's docstring for how a
+    later block adds its own without editing this class body at all beyond its own base.
     """
 
     # --- Ollama / models (only 3 models across the whole system) ---

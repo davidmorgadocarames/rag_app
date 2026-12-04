@@ -27,6 +27,11 @@ One run:
    202 promise): any **overdue** one is a WARNING and exit 1, so a purge Job that never runs
    on schedule, keeps failing or keeps being skipped fails visibly (DA-G1-1).
 
+Also runs, in the SAME locked section as step 3: ``login_lockouts``/``signup_invites``
+age-based retention sweeps, and (T15.11.2) ``rag_app.alerts.process_pending_alerts`` +
+``purge_old_alerts`` — sends deduped security-alert e-mails (daily-capped) and purges
+resolved ones. None of these are new Azure Jobs; they all ride the SAME hourly schedule.
+
 Output is counts only (never an id or an email). Exit 1 when a tombstone failed, the export
 failed, an export name needs a look, or an erasure is overdue (the WARNING line says which);
 with ``--until-done`` (``restore.sh``) also when ANY tombstone is still open after the run —
@@ -37,6 +42,7 @@ lock and nothing is overdue).
                                     [--export-dir DIR | --no-export] [--until-done]
     python -m rag_app.erasure purge-now <request-id> [...]   # one tombstone, now
     python -m rag_app.erasure loop [--interval S] [...]      # compose runner (hourly)
+    python -m rag_app.erasure alerts-now                     # flush pending alerts now (T15.11.2)
 """
 
 from __future__ import annotations
@@ -214,6 +220,12 @@ class RunResult:
     # more than rag_app.invites.INVITE_RETENTION_DAYS -- same age-based-sweep shape as
     # lockouts_purged above, not a per-tombstone PURGE_STEPS entry.
     invites_purged: int = 0
+    # T15.11.2 (block 15-H-alerts): security alert e-mails actually SENT this run (dedup +
+    # daily cap already applied -- see rag_app.alerts.service.process_pending_alerts), and
+    # resolved security_alerts rows purged by the SAME age-based retention shape as
+    # lockouts_purged/invites_purged above.
+    alerts_sent: int = 0
+    alerts_purged: int = 0
     # After the run (DA-G1-1, DA-G1-8): tombstones still open, and those open for more than
     # PURGE_DEADLINE_HOURS; None when they could not be counted (that is an error).
     open_left: int | None = None
@@ -255,6 +267,8 @@ class RunResult:
             f" {self.backoffs} back-off(s)",
             f"login lockouts purged (retention): {self.lockouts_purged}",
             f"signup invites purged (retention): {self.invites_purged}",
+            f"security alert e-mails sent: {self.alerts_sent}; alerts purged (retention):"
+            f" {self.alerts_purged}",
             f"export: {self.export or 'none'}; pruned {len(self.pruned)} old export(s)",
             still_open,
         ]
@@ -551,6 +565,16 @@ class Purger:
             except SQLAlchemyError as exc:
                 result.errors += 1
                 result.last_error = f"invite retention purge: {_error_class(exc)}"
+            try:
+                # T15.11.2 (block 15-H-alerts): same Job/compose loop, no new Azure Job --
+                # dedup + daily cap already applied inside process_pending_alerts.
+                from rag_app.alerts import process_pending_alerts, purge_old_alerts
+
+                result.alerts_sent = process_pending_alerts(self.engine)
+                result.alerts_purged = purge_old_alerts(self.engine)
+            except SQLAlchemyError as exc:
+                result.errors += 1
+                result.last_error = f"security alert processing: {_error_class(exc)}"
             if self.export is not None:
                 try:
                     result.export, result.pruned, result.problems = self.export.publish(self.engine)
@@ -661,6 +685,13 @@ def main(argv: list[str] | None = None) -> int:
         "purge-now": sub.add_parser("purge-now", help="purge one tombstone now"),
         "loop": sub.add_parser("loop", help="run the purger every --interval seconds"),
     }
+    # T15.11.2 (block 15-H-alerts): a manual, on-demand flush of pending security alerts
+    # (dedup + daily cap still apply) -- the hourly "purge" command above already does this
+    # every run; this is only for an operator who wants it sooner, outside argparse's shared
+    # purge-only options below (no batch-size/export-dir/etc. apply to it).
+    sub.add_parser(
+        "alerts-now", help="process pending security alerts now, without a full purge run"
+    )
     commands["purge-now"].add_argument("request_id", type=uuid.UUID)
     commands["loop"].add_argument("--interval", type=int, default=DEFAULT_LOOP_INTERVAL)
     for p in commands.values():
@@ -678,6 +709,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     from rag_app.db.session import make_engine
+
+    if args.cmd == "alerts-now":
+        from rag_app.alerts import process_pending_alerts, purge_old_alerts
+
+        engine = make_engine()
+        try:
+            sent = process_pending_alerts(engine)
+            purged = purge_old_alerts(engine)
+            print(f"alerts-now: {sent} e-mail(s) sent, {purged} resolved alert(s) purged")
+            return 0
+        finally:
+            engine.dispose()
 
     try:
         target = export_target(args)
