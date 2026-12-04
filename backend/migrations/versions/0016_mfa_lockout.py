@@ -1,8 +1,8 @@
 """mfa_lockouts: per-account MFA failure lockout counter (T15.11.1, block 15-H-mfa,
 12-attack review req C1)
 
-Revision ID: 0015_mfa_lockout
-Revises: 0014_security_alerts
+Revision ID: 0016_mfa_lockout
+Revises: 0015_stream_events
 Create Date: 2026-12-04
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new table; the
@@ -47,8 +47,8 @@ from collections.abc import Sequence
 from alembic import op
 from sqlalchemy import text
 
-revision: str = "0015_mfa_lockout"
-down_revision: str | None = "0014_security_alerts"
+revision: str = "0016_mfa_lockout"
+down_revision: str | None = "0015_stream_events"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
