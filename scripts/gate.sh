@@ -828,6 +828,7 @@ step_restart-check() {
 }
 
 step_eval() {
+  require_ollama_num_parallel || return 1
   need_venv || return 1
   local extra=()
   # shellcheck disable=SC2206 # our own space-separated flag list (one-off runs only, e.g.
@@ -865,6 +866,7 @@ step_adversarial-eval() {
 # warm-single "before, warm" reference, --warm-vs-cold, --concurrency N, or T11.6b.1's
 # --update-adopted-baseline), never used by a routine `--fast`/`--full`/CI run.
 step_latency() {
+  require_ollama_num_parallel || return 1
   need_venv || return 1
   local extra=()
   # shellcheck disable=SC2206 # our own space-separated flag list (ad-hoc one-off runs only)
@@ -1396,7 +1398,11 @@ ollama_reachable() { curl -4 -fsS -m 5 -o /dev/null "${OLLAMA_HOST%/}/api/tags" 
 # started `ollama serve` another way. Informational only (never fails the gate): a
 # remote/other Ollama (GATE_OLLAMA_HOST pointing elsewhere) has no local process to
 # inspect, and that is a legitimate, un-checkable setup, not a problem to report.
-check_ollama_num_parallel() {
+#  "<pid> <value>" of the native ollama server's OLLAMA_NUM_PARALLEL env var, or empty if no
+#  native server is found / its environ is unreadable -- the one pid-lookup + /proc read both
+#  check_ollama_num_parallel (global warning) and require_ollama_num_parallel (DEC-089 A hard
+#  fail, eval/latency steps only) build on, so the detection itself never drifts between them.
+_native_ollama_num_parallel() {
   local pid val
   # Test-only override (same convention as GATE_LOCK_TEST_SLEEP): lets a test point at its
   # own throwaway process deterministically instead of racing the real pgrep against
@@ -1407,15 +1413,42 @@ check_ollama_num_parallel() {
   else
     pid="$(pgrep -f '[o]llama serve' 2>/dev/null | head -1)" || true
   fi
-  [ -n "$pid" ] || return 0   # no native server here -- nothing to warn about
+  [ -n "$pid" ] || return 0   # no native server here -- nothing to check
   [ -r "/proc/$pid/environ" ] || return 0
   val="$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^OLLAMA_NUM_PARALLEL=//p' | tail -1)"
+  echo "$pid $val"
+}
+
+check_ollama_num_parallel() {
+  local pid val
+  read -r pid val < <(_native_ollama_num_parallel) || true
+  [ -n "$pid" ] || return 0   # no native server here -- nothing to warn about
   if [ "$val" != "1" ]; then
     echo "WARNING: the native 'ollama serve' (pid $pid) was started without" >&2
     echo "  OLLAMA_NUM_PARALLEL=1 (current value: '${val:-unset}') -- the dialogue eval" >&2
     echo "  (DEC-064 seed 42) is NOT guaranteed reproducible under concurrent requests." >&2
     echo "  Restart it with: OLLAMA_NUM_PARALLEL=1 ~/.local/bin/ollama serve" >&2
   fi
+}
+
+# DEC-089 A (2026-12-04, exam-quarantine): same detection as check_ollama_num_parallel above,
+# but a HARD FAIL -- called only from step_eval/step_latency (not globally: OLLAMA_NUM_PARALLEL
+# only matters for the two steps that actually run the deterministic, seeded dialogue eval).
+# A remote/other Ollama (GATE_OLLAMA_HOST pointing elsewhere, no local process to inspect) is a
+# legitimate, un-checkable setup -- not a failure.
+require_ollama_num_parallel() {
+  local pid val
+  read -r pid val < <(_native_ollama_num_parallel) || true
+  [ -n "$pid" ] || return 0   # no native server here -- nothing to check (remote Ollama)
+  if [ "$val" != "1" ]; then
+    echo "  FAIL: the native 'ollama serve' (pid $pid) was started without" >&2
+    echo "    OLLAMA_NUM_PARALLEL=1 (current value: '${val:-unset}')." >&2
+    echo "    DEC-089 A: this is a hard fail for eval/latency -- the deterministic eval" >&2
+    echo "    (DEC-064 seed 42) is not reproducible under concurrent requests otherwise." >&2
+    echo "    Fix: restart Ollama via tools/ops/resume.sh (never a bare 'ollama serve')." >&2
+    return 1
+  fi
+  return 0
 }
 
 # "<model> <digest>" of the embedding model Ollama serves now (DA-B-9); empty on error.

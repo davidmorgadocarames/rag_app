@@ -22,8 +22,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime as dt
 import json
+import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +48,14 @@ from rag_app.eval.dataset import (
     load_dialogues,
     load_golden_set,
 )
-from rag_app.eval.metrics import DialogueMetrics, Metrics, compute_dialogue_metrics, compute_metrics
+from rag_app.eval.metrics import (
+    DialogueMetrics,
+    DialogueTurnResult,
+    ItemResult,
+    Metrics,
+    compute_dialogue_metrics,
+    compute_metrics,
+)
 from rag_app.eval.runner import evaluate, evaluate_dialogues
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -54,6 +64,7 @@ THRESHOLDS_PATH = EVAL_DIR / "thresholds.json"
 BASELINE_PATH = EVAL_DIR / "baseline_metrics.json"
 JUDGE_VALIDATION_PATH = EVAL_DIR / "judge_validation.json"
 RESULTS_PATH = EVAL_DIR / "results.json"
+QUARANTINE_PATH = EVAL_DIR / "quarantine.json"
 
 V2_BASELINE_PATH = EVAL_DIR / "golden_set_v2_baseline.json"
 V2_FLOORS_PATH = EVAL_DIR / "golden_set_v2_floors.json"
@@ -75,6 +86,210 @@ _V2_LATENCY_KEYS = ("greeting_reply_p95_s",)
 # (P14-D3, the Azure subset is a later block's own eval run) but this gate only ever runs
 # against the local stack, so only the local floor applies here.
 _V2_ROUTER_LATENCY_FLOOR_KEY = "router_p95_s_local"
+
+# --- Quarantine of unstable judged items (T15.17.1, DEC-090 D1 = A) -------------------------
+#
+# ``eval/quarantine.json`` (committed, a plain JSON array, empty by default) lets the
+# **orchestrator only** (never an agent, per the plan) exclude ONE named judged metric on ONE
+# named item/turn from the blocking computation, for at most 7 days, with evidence and its own
+# DEBT row -- never to hide a defect. The item itself is still run and its raw result still
+# printed every time (attribution stays visible); only the specific metric named in the entry
+# is recomputed with that item removed from BOTH its numerator and its denominator (never from
+# any OTHER metric the same item also feeds).
+#
+# Deterministic checks can never be quarantined: whether the right document was retrieved
+# (``retrieval_recall``/``noisy_recall``), whether a negative question was abstained on
+# (``correct_abstention``), the adversarial-eval probe set, the latency floors
+# (``greeting_reply_p95_s``/``router_p95_s``), and -- once ``exam-v2-gate`` (T15.17.3) builds
+# them -- the rule-based rank/citation/empty-answer checks. An entry naming any of those, or any
+# metric this gate does not know at all, fails the gate with the exact token
+# ``quarantine-not-allowed`` (gate-run skill 1.6.0).
+QUARANTINABLE_METRICS = frozenset(
+    {
+        "correctness",  # v1, LLM judge (rag_app.eval.judge.judge_correctness)
+        "faithfulness",  # v1, LLM judge (groundedness)
+        "intent_accuracy",  # v2, depends on the router's live LLM call
+        "follow_up_resolution",  # v2, depends on the router's live intent call
+        "conversational_reply_rate",  # v2, depends on the router's live intent call
+        "clarification_rate",  # v2, depends on the model's own reply text
+        "abstention_no_claims_rate",  # v2, LLM judge (judge_no_claims)
+    }
+)
+# Named explicitly (not just "absent from QUARANTINABLE_METRICS") so a rejection message can
+# say *why* -- these are deterministic checks by design, not merely metrics nobody asked to
+# quarantine yet; `load_quarantine` rejects both sets the same way.
+NEVER_QUARANTINABLE_METRICS = frozenset(
+    {
+        "retrieval_recall",
+        "correct_abstention",
+        "noisy_recall",
+        "greeting_reply_p95_s",
+        "router_p95_s",
+        "adversarial_eval",
+    }
+)
+
+_MAX_QUARANTINE_DAYS = 7
+_DEBT_ROW_RE = re.compile(r"^DEBT-\d+$")
+
+
+class QuarantineError(ValueError):
+    """A structurally or semantically invalid ``eval/quarantine.json`` -- the caller turns
+    this into a clean gate FAIL (never a crash, never a silently-ignored file)."""
+
+
+@dataclass(frozen=True)
+class QuarantineEntry:
+    id: str
+    metric: str
+    evidence: tuple[str, ...]
+    debt_row: str
+    added_by: str
+    added_at: dt.datetime
+    expires_at: dt.datetime
+
+
+def _parse_iso(raw: Any, field: str, entry_id: str) -> dt.datetime:
+    if not isinstance(raw, str):
+        raise QuarantineError(
+            f"quarantine-malformed: entry {entry_id!r} field {field!r} must be an ISO-8601 string"
+        )
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise QuarantineError(
+            f"quarantine-malformed: entry {entry_id!r} field {field!r}={raw!r} is not ISO-8601"
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed
+
+
+def _parse_quarantine_entry(raw: Any) -> QuarantineEntry:
+    if not isinstance(raw, dict):
+        raise QuarantineError(
+            f"quarantine-malformed: entry must be a JSON object, got {type(raw).__name__}"
+        )
+    required = ("id", "metric", "evidence", "debt_row", "added_by", "added_at", "expires_at")
+    missing = [key for key in required if key not in raw]
+    if missing:
+        raise QuarantineError(f"quarantine-malformed: entry missing field(s): {', '.join(missing)}")
+    entry_id = raw["id"]
+    if not isinstance(entry_id, str) or not entry_id:
+        raise QuarantineError("quarantine-malformed: entry 'id' must be a non-empty string")
+    metric = raw["metric"]
+    if not isinstance(metric, str) or not metric:
+        raise QuarantineError(f"quarantine-malformed: entry {entry_id!r}: 'metric' must be a non-empty string")
+    evidence = raw["evidence"]
+    if not isinstance(evidence, list) or not evidence or not all(
+        isinstance(item, str) and item for item in evidence
+    ):
+        raise QuarantineError(
+            f"quarantine-malformed: entry {entry_id!r}: 'evidence' must be a non-empty list of strings"
+        )
+    debt_row = raw["debt_row"]
+    if not isinstance(debt_row, str) or not _DEBT_ROW_RE.match(debt_row):
+        raise QuarantineError(
+            f"quarantine-malformed: entry {entry_id!r}: 'debt_row' must look like 'DEBT-NNN'"
+        )
+    added_by = raw["added_by"]
+    if not isinstance(added_by, str) or not added_by:
+        raise QuarantineError(f"quarantine-malformed: entry {entry_id!r}: 'added_by' must be a non-empty string")
+    added_at = _parse_iso(raw["added_at"], "added_at", entry_id)
+    expires_at = _parse_iso(raw["expires_at"], "expires_at", entry_id)
+    if expires_at <= added_at:
+        raise QuarantineError(
+            f"quarantine-malformed: entry {entry_id!r}: 'expires_at' must be after 'added_at'"
+        )
+    if expires_at - added_at > dt.timedelta(days=_MAX_QUARANTINE_DAYS):
+        raise QuarantineError(
+            f"quarantine-malformed: entry {entry_id!r}: 'expires_at' is more than "
+            f"{_MAX_QUARANTINE_DAYS} days after 'added_at'"
+        )
+    return QuarantineEntry(
+        id=entry_id,
+        metric=metric,
+        evidence=tuple(evidence),
+        debt_row=debt_row,
+        added_by=added_by,
+        added_at=added_at,
+        expires_at=expires_at,
+    )
+
+
+def load_quarantine(path: Path = QUARANTINE_PATH) -> list[QuarantineEntry]:
+    """Load + schema-validate ``eval/quarantine.json``. Raises :class:`QuarantineError` on any
+    malformed file/entry, INCLUDING an entry naming a metric outside
+    :data:`QUARANTINABLE_METRICS` (``quarantine-not-allowed``) -- a missing file is simply an
+    empty quarantine (ship-empty default), never an error."""
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise QuarantineError(f"quarantine-malformed: quarantine.json is not valid JSON: {exc}") from exc
+    if not isinstance(raw, list):
+        raise QuarantineError(
+            "quarantine-malformed: quarantine.json must be a JSON array (empty list by default)"
+        )
+    entries = [_parse_quarantine_entry(item) for item in raw]
+    for entry in entries:
+        if entry.metric not in QUARANTINABLE_METRICS:
+            reason = (
+                "a deterministic check, never quarantinable"
+                if entry.metric in NEVER_QUARANTINABLE_METRICS
+                else "not a metric this gate recognises"
+            )
+            raise QuarantineError(
+                f"quarantine-not-allowed: entry {entry.id!r} names metric {entry.metric!r} ({reason})"
+            )
+    return entries
+
+
+def _split_quarantine(
+    entries: list[QuarantineEntry], now: dt.datetime
+) -> tuple[list[QuarantineEntry], list[QuarantineEntry]]:
+    """Split into (active, expired) as of ``now`` -- a purely structural check against
+    ``expires_at``, independent of :func:`load_quarantine`'s schema validation."""
+    active = [e for e in entries if e.expires_at > now]
+    expired = [e for e in entries if e.expires_at <= now]
+    return active, expired
+
+
+def _quarantined_ids_by_metric(active: list[QuarantineEntry]) -> dict[str, set[str]]:
+    by_metric: dict[str, set[str]] = {}
+    for entry in active:
+        by_metric.setdefault(entry.metric, set()).add(entry.id)
+    return by_metric
+
+
+def _v2_turn_id(result: DialogueTurnResult) -> str:
+    """The id a quarantine entry uses to name a golden-set v2 turn: no single turn id exists
+    in the dataset itself, so this is ``"<dialogue id>#<turn index>"`` (0-based, the same
+    index :attr:`DialogueTurnResult.turn_index` already uses). Documented in
+    ``docs/DEFINITION_OF_DONE.md`` since this is the only place the convention is defined."""
+    return f"{result.dialogue_id}#{result.turn_index}"
+
+
+def _print_quarantine_status(
+    entries: list[QuarantineEntry], expired: list[QuarantineEntry], now: dt.datetime
+) -> None:
+    if not entries:
+        return
+    expired_ids = {(e.id, e.metric) for e in expired}
+    print("\nquarantine:")
+    for entry in entries:
+        days_left = (entry.expires_at - now).total_seconds() / 86400
+        if (entry.id, entry.metric) in expired_ids:
+            print(
+                f"  QUARANTINED {entry.id} metric={entry.metric} debt={entry.debt_row} -- "
+                f"EXPIRED {abs(days_left):.1f} day(s) ago"
+            )
+        else:
+            print(
+                f"  QUARANTINED {entry.id} metric={entry.metric} debt={entry.debt_row} -- "
+                f"expires in {days_left:.1f} day(s)"
+            )
 
 
 def _azure_cost_guard_or_none(max_eur: float) -> CostGuard | None:
@@ -143,13 +358,32 @@ def _judge_validation_failure() -> str | None:
     return None
 
 
-def _check(metrics: Metrics) -> list[str]:
+def _check(
+    metrics: Metrics,
+    results: list[ItemResult] | None = None,
+    quarantine_by_metric: dict[str, set[str]] | None = None,
+) -> list[str]:
+    """``results``/``quarantine_by_metric`` (T15.17.1, both optional for pre-existing callers
+    that only ever check metrics with no quarantine involved): for a key present in
+    ``quarantine_by_metric``, the item ids named are removed from BOTH the numerator and the
+    denominator of THAT metric alone (recomputed from ``results`` with those items filtered
+    out) before it is compared to its threshold/baseline -- every other metric still sees the
+    full ``results`` list, including those same items. Since :func:`load_quarantine` only ever
+    admits metrics in :data:`QUARANTINABLE_METRICS`, a deterministic key like
+    ``retrieval_recall``/``correct_abstention`` never appears in ``quarantine_by_metric``."""
+    results = results or []
+    quarantine_by_metric = quarantine_by_metric or {}
     failures: list[str] = []
     thresholds = _load_json(THRESHOLDS_PATH)
     baseline = _load_json(BASELINE_PATH)
     values = metrics.as_dict()
     for key in _METRIC_KEYS:
-        value = float(values[key])
+        quarantined_ids = quarantine_by_metric.get(key, set())
+        if quarantined_ids:
+            filtered = [r for r in results if r.id not in quarantined_ids]
+            value = float(compute_metrics(filtered).as_dict()[key])
+        else:
+            value = float(values[key])
         floor = thresholds.get(key)
         if floor is not None and value < floor:
             failures.append(f"{key}={value:.3f} < threshold {floor:.3f}")
@@ -169,7 +403,11 @@ def _load_json_any(path: Path) -> dict[str, Any]:
     return data
 
 
-def _check_v2(metrics: DialogueMetrics) -> tuple[list[str], list[str]]:
+def _check_v2(
+    metrics: DialogueMetrics,
+    results: list[DialogueTurnResult] | None = None,
+    quarantine_by_metric: dict[str, set[str]] | None = None,
+) -> tuple[list[str], list[str]]:
     """Compare golden-set v2 metrics to the plan's floors (``golden_set_v2_floors.json``).
 
     Returns ``(info_lines, failures)``. **T14.2.8 (block 14-C2): enforcement is PER METRIC**,
@@ -182,16 +420,27 @@ def _check_v2(metrics: DialogueMetrics) -> tuple[list[str], list[str]]:
     14.2" stay literally true (every floor IS being checked, right now) while a floor this
     block's own measured numbers do not yet meet is recorded, not silently lowered — see the
     ADR's "14-C2 decision" for which floors that is this run.
+
+    ``quarantine_by_metric`` (T15.17.1): same convention as :func:`_check` -- a key present
+    there names golden-set v2 TURN ids (:func:`_v2_turn_id`) to remove from both the
+    numerator and the denominator of that one rate metric, recomputed from ``results``.
     """
     floors = _load_json_any(V2_FLOORS_PATH)
     enforce_map: dict[str, Any] = floors.get("enforce", {})
+    results = results or []
+    quarantine_by_metric = quarantine_by_metric or {}
     values = metrics.as_dict()
     info: list[str] = []
     failures: list[str] = []
 
     def _compare(key: str, floor_key: str | None = None, *, higher_is_better: bool) -> None:
         floor_key = floor_key or key
-        value = values.get(key)
+        quarantined_ids = quarantine_by_metric.get(key, set())
+        if quarantined_ids:
+            filtered = [r for r in results if _v2_turn_id(r) not in quarantined_ids]
+            value = compute_dialogue_metrics(filtered).as_dict().get(key)
+        else:
+            value = values.get(key)
         floor = floors.get(floor_key)
         if value is None or floor is None:
             return
@@ -244,6 +493,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+
+    # T15.17.1 (DEC-090 D1 = A): validated before anything else -- cheap, needs no stack, and
+    # a malformed/disallowed quarantine file must never silently pass the gate just because
+    # the stack happened to be unreachable.
+    try:
+        # Reads the module-level name (not a bound default) so a test can monkeypatch
+        # ``gate.QUARANTINE_PATH`` and have this call see it.
+        quarantine_entries = load_quarantine(QUARANTINE_PATH)
+    except QuarantineError as exc:
+        print(f"eval gate: FAIL — {exc}")
+        return 1
 
     if not _stack_available():
         if args.require_stack:
@@ -300,7 +560,17 @@ def main(argv: list[str] | None = None) -> int:
     print("\ngolden set v2 metrics (per-metric floor enforcement -- see the ADR):")
     for key, value in v2_metrics.as_dict().items():
         print(f"  {key}: {value}")
-    v2_info, v2_failures = _check_v2(v2_metrics)
+
+    # T15.17.1 (DEC-090 D1 = A): quarantine status is printed (attribution stays visible —
+    # the item was run and its raw result is already in the metrics/JSON above) and applied
+    # BEFORE the floor comparison below, so "vs floors" already reflects the quarantine-
+    # adjusted value for any metric that has an active entry.
+    now = dt.datetime.now(dt.UTC)
+    active_quarantine, expired_quarantine = _split_quarantine(quarantine_entries, now)
+    _print_quarantine_status(quarantine_entries, expired_quarantine, now)
+    quarantine_by_metric = _quarantined_ids_by_metric(active_quarantine)
+
+    v2_info, v2_failures = _check_v2(v2_metrics, v2_results, quarantine_by_metric)
     if v2_info:
         print("vs floors:")
         for line in v2_info:
@@ -318,7 +588,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"baseline updated -> {BASELINE_PATH}")
         return 0
 
-    failures = _check(metrics) + v2_failures
+    failures = _check(metrics, results, quarantine_by_metric) + v2_failures
+    for entry in expired_quarantine:
+        age = now - entry.expires_at
+        failures.append(
+            f"quarantine-expired: {entry.id} (metric {entry.metric}, {entry.debt_row}) "
+            f"expired {age.total_seconds() / 86400:.1f} day(s) ago"
+        )
     if failures:
         print("\nEVAL GATE: FAIL")
         for failure in failures:

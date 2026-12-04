@@ -568,6 +568,70 @@ def test_no_warning_and_no_crash_when_no_server_is_found(tmp_path: Path) -> None
     assert "WARNING" not in out
 
 
+# --- DEC-089 A (2026-12-04, block exam-quarantine): OLLAMA_NUM_PARALLEL is a HARD FAIL in
+# the eval/latency steps specifically (the global check above stays a warning everywhere
+# else). `--run-step eval`/`--run-step latency` call the step function directly (same
+# re-entrant path `test_the_three_native_steps_...` below already uses for `environment`),
+# so these never need a real backend venv or stack -- the ollama check runs BEFORE
+# `need_venv`, so a mismatch is caught (and the step correctly never reaches `need_venv`'s
+# own, unrelated FAIL).
+
+
+@needs_tools
+@pytest.mark.parametrize("step", ["eval", "latency"])
+def test_eval_and_latency_steps_hard_fail_without_num_parallel_one(
+    tmp_path: Path, step: str
+) -> None:
+    """Fails on pre-exam-quarantine code: this was only ever a WARNING (never a non-zero
+    exit), so `--run-step eval`/`--run-step latency` would proceed (and FAIL later, for the
+    unrelated missing-venv reason) regardless of OLLAMA_NUM_PARALLEL."""
+    repo = _make_repo(tmp_path)
+    fake = subprocess.Popen(["sleep", "30"], env={**os.environ, "OLLAMA_NUM_PARALLEL": "4"})
+    try:
+        proc = _gate(repo, "--run-step", step, GATE_OLLAMA_PID_FOR_TEST=str(fake.pid))
+    finally:
+        fake.terminate()
+        fake.wait(timeout=10)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "FAIL" in out
+    assert "OLLAMA_NUM_PARALLEL=1" in out
+    assert "resume.sh" in out
+    # Never reached need_venv's own, unrelated FAIL -- proves the ollama check ran first.
+    assert "venv missing" not in out
+
+
+@needs_tools
+@pytest.mark.parametrize("step", ["eval", "latency"])
+def test_eval_and_latency_steps_proceed_past_the_check_with_num_parallel_one(
+    tmp_path: Path, step: str
+) -> None:
+    """Negative control: the SAME step, with a matching value, passes the ollama check and
+    falls through to the step's own (unrelated) missing-venv FAIL -- proving the hard fail
+    above is genuinely conditional, not a blanket failure of the step."""
+    repo = _make_repo(tmp_path)
+    fake = subprocess.Popen(["sleep", "30"], env={**os.environ, "OLLAMA_NUM_PARALLEL": "1"})
+    try:
+        proc = _gate(repo, "--run-step", step, GATE_OLLAMA_PID_FOR_TEST=str(fake.pid))
+    finally:
+        fake.terminate()
+        fake.wait(timeout=10)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "OLLAMA_NUM_PARALLEL=1" not in out
+    assert "venv missing" in out
+
+
+@needs_tools
+def test_eval_step_is_unaffected_when_no_native_server_is_found(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    proc = _gate(repo, "--run-step", "eval", GATE_OLLAMA_PID_FOR_TEST="999999999")
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "OLLAMA_NUM_PARALLEL" not in out
+    assert "venv missing" in out
+
+
 # --- F31: one gate seed per alembic head (2026-11-25) -----------------------------------
 #
 # $GATE_STATE (.gate/) is shared across every worktree of this repo (it lives under
