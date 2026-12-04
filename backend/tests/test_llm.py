@@ -461,6 +461,9 @@ def test_azure_chat_tags_a_raised_exception_with_call_type(
         raise httpx.HTTPStatusError("429", request=request, response=response)
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
+    # T15.4.9: a 429 is now bounded-retried before it propagates (see the dedicated pacer/
+    # retry tests below) -- never sleep for real in a unit test.
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
     client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
         client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="groundedness")
@@ -484,6 +487,7 @@ def test_azure_chat_json_tags_a_raised_exception_with_call_type(
         raise httpx.HTTPStatusError("429", request=request, response=response)
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
     client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
         client.chat_json(
