@@ -39,7 +39,7 @@ def password_reset_link(token: str) -> str:
     return f"{base}/reset?token={token}"
 
 
-def _send(to_email: str, subject: str, body: str, *, kind: str) -> None:
+def _send(to_email: str, subject: str, body: str, *, kind: str) -> bool:
     """Shared best-effort send (T12.1.11): a transient SMTP failure (e.g. Mailpit's
     container not accepting connections yet right after `docker compose up` -- its
     `depends_on` only waits for "started", not healthy, since Mailpit has no healthcheck)
@@ -47,7 +47,16 @@ def _send(to_email: str, subject: str, body: str, *, kind: str) -> None:
     address and the exception text never share a log record (T11.2.15, R6-5) -- only the
     exception's type name is logged, never str(exc), which could otherwise echo the
     recipient back (some SMTP errors include it). ``kind`` is a small fixed vocabulary (the
-    EMAIL_SENT_TOTAL/EMAIL_FAILED_TOTAL label, T12.4.7) -- never the address itself."""
+    EMAIL_SENT_TOTAL/EMAIL_FAILED_TOTAL label, T12.4.7) -- never the address itself.
+
+    Returns ``True`` iff the message was actually handed to the SMTP server without
+    raising, ``False`` on any failure (not configured, or a transport error) -- a `False`
+    has already incremented ``EMAIL_FAILED_TOTAL{kind=...}`` before returning. A caller
+    that must react to failure (DA-15-H-alerts-1:
+    ``rag_app.alerts.service.process_pending_alerts`` only marks its row "sent" on a
+    confirmed ``True``, leaving it pending for retry otherwise) checks the return value;
+    every pre-existing fire-and-forget caller below simply ignores it -- the "never a 500"
+    contract is unchanged."""
     settings = get_settings()
     if not settings.smtp_host:
         logger.warning(
@@ -55,7 +64,7 @@ def _send(to_email: str, subject: str, body: str, *, kind: str) -> None:
             " (no SMTP configured -- set SMTP_HOST, e.g. Mailpit locally)"
         )
         metrics.EMAIL_FAILED_TOTAL.labels(kind=kind).inc()
-        return
+        return False
     message = EmailMessage()
     message["From"] = settings.smtp_from
     message["To"] = to_email
@@ -70,8 +79,9 @@ def _send(to_email: str, subject: str, body: str, *, kind: str) -> None:
     except OSError as exc:
         logger.warning("email not sent: SMTP error (%s)", type(exc).__name__)
         metrics.EMAIL_FAILED_TOTAL.labels(kind=kind).inc()
-        return
+        return False
     metrics.EMAIL_SENT_TOTAL.labels(kind=kind).inc()
+    return True
 
 
 def send_verification_email(to_email: str, token: str) -> None:
@@ -123,6 +133,21 @@ def send_account_created_email(to_email: str, token: str) -> None:
         f"An administrator created a SecRAG account for you. Set your password: {link}",
         kind="account_created",
     )
+
+
+def send_security_alert_email(to_email: str, subject: str, body: str) -> bool:
+    """T15.11.2 (block 15-H-alerts): one deduped security-alert e-mail, sent by
+    ``rag_app.alerts.service.process_pending_alerts`` from the hourly purge Job. Reuses the
+    SAME best-effort ``_send`` every other transactional e-mail uses — a send failure counts
+    on ``EMAIL_FAILED_TOTAL{kind="security_alert"}`` (the "send-failure counter" that block
+    owns), never a new metric, and never raises back into the purger's run.
+
+    DA-15-H-alerts-1 (blocker, fixed in 15-H-alerts-fix): returns the real outcome -- unlike
+    every other caller of ``_send`` here, THIS caller cannot be fire-and-forget: a
+    ``security_alerts`` row must only be marked "sent" on a confirmed success, or an SMTP
+    outage would silently and permanently lose the alert (the daily-cap-deferral path
+    already retries correctly; a swallowed send failure did not)."""
+    return _send(to_email, subject, body, kind="security_alert")
 
 
 def send_password_reset_unknown_account_email(to_email: str) -> None:

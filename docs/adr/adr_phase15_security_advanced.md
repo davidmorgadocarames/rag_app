@@ -1353,3 +1353,77 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
 `docs/THREAT_MODEL.md` — listed in `status/blocks/15-D.md`'s "Deviations" section per F59
 (never edited into `PARALLEL_PLAN.md` directly), since every one of them was a real
 dependency this block's own rows named or needed, never an unrelated drive-by edit.
+
+## Security alert e-mails — 15-H-alerts-fix (DA-15-H-alerts-1..4)
+
+Fixing the DA review's blocker + three findings on T15.11.2's first cut (block 15-H-alerts).
+
+**Root cause of the real-Postgres "5 mails instead of 1" db-tests failure.**
+`rag_app.alerts.service.process_pending_alerts`'s `_SELECT_PENDING_SQL` sweeps the ENTIRE
+`security_alerts` table by design — correctly: a real purge run must never silently skip an
+old, never-sent alert, so unlike `rag_app.lockout.purge_expired_lockouts` there is no age
+filter to protect a fresh, unrelated row. Against the REAL harness database (`db_engine` is
+function-scoped, no per-test transaction rollback) `test_alerts_events.py`'s three tests
+and `test_alerts_service.py`'s own `test_no_recipient_is_a_noop` each deliberately leave one
+row permanently pending (`sent_at IS NULL`) and, before this fix, never cleaned up — so by
+the time the storm test ran (alphabetically right after `test_alerts_events.py`), those 4
+leftover rows plus its own 1 = 5 were all swept into the SAME run. Fixed with the identical
+autouse-cleanup-fixture shape `test_client_ip.py` already established for this exact class
+of shared-table pollution (15-C-fix5) — the production `SELECT` itself was correct and is
+untouched.
+
+**DA-15-H-alerts-1 (blocker, fixed).** `rag_app.emailer._send`/`send_security_alert_email`
+now return `bool`; `process_pending_alerts` only marks a row "sent" on a confirmed success,
+leaving a failed send pending for retry (same "deferred, never lost" contract the daily-cap
+branch already had).
+
+**DA-15-H-alerts-2 (fixed).** `kind`/`detail` are sanitised (CR/LF and other control chars
+stripped, length capped) at the `record_security_event` boundary; `Purger._run_locked`'s
+alerts call site now catches `Exception` generically (matching the `export.publish` block
+right below it), so a bug in the e-mail layer can never abort the rest of the hourly purge
+run.
+
+**DA-15-H-alerts-3 (fixed, with a disclosed substitution).** `record_security_event` is now
+wired into the REAL `rag_app.lockout.record_failed_login` (storm-wide
+`dedup_key="account_lockout"`, fired when a failure sets `locked_until`) and proven end to
+end in `security/test_lockout.py` (three real accounts locked through `/auth/login`, one
+deduped mail). **Self-reported boundary:** the brief named `mfa.py` as the second real path
+to wire, but `mfa.py` is pure stateless TOTP crypto with no database/session access, and the
+per-account MFA failure-lockout counter that would give it one (T15.11.1, block 15-H-mfa) is
+still `status: todo` in `PARALLEL_PLAN.md` as of this fix. The closest REAL existing MFA
+failure path is `rag_app.api.admin.mfa_step_up`'s `EVENT_MFA_STEPUP_FAILURE` branch — wired
+there instead (`dedup_key="mfa_failure"`), unit-covered by the existing MFA test suite
+continuing to pass unchanged. When 15-H-mfa ships its own per-account counter, that block
+should move this wiring to its own real lockout call site instead.
+
+**DA-15-H-alerts-4 (fixed).** A new `test_erasure.py` case forces `process_pending_alerts`
+to raise and asserts the run still completes (the erasure request still finishes, and
+`purger_runs.finished_at` is still set) — the same "a bug here must not be fatal to
+everything else" proof the export/lockout/invite steps already needed.
+
+**Living-graph note.** `backend/src/rag_app/api/admin.py`, `backend/src/rag_app/
+lockout.py`, `backend/tests/security/test_lockout.py` and `backend/tests/test_erasure.py`
+were touched outside `15-H-alerts`'s declared `touches` (confirmed via `dag.py
+check-touches`) — listed in `status/blocks/15-H-alerts-fix.md` for the orchestrator to fold
+into the graph, per the living-graph rule (no `15-H-alerts-fix` node exists yet to attach
+`touches` to).
+
+**DA-15-H-alerts-fix-1 (fixed).** The two hot-path `record_security_event` call sites
+(`rag_app.lockout.record_failed_login`, `rag_app.api.admin.mfa_step_up`) shared the SAME
+session/transaction as the write they must never affect — the lockout-counter upsert and
+the MFA-failure audit row, respectively. Under Postgres, ANY error on the `security_alerts`
+INSERT (lock contention with the hourly purger's own UPDATE/DELETE on the same rows, a
+future migration issue, disk pressure on just that table) marks the WHOLE transaction for
+rollback, not just that one statement — so an alerts-table problem could have silently lost
+the lockout counter's own just-recorded increment, or turned a routine 401/429/403 into an
+unhandled 500. Fixed with `rag_app.alerts.events.record_security_event_safe`: the alert
+write runs inside its own SAVEPOINT (`session.begin_nested()`), and any exception is caught
+and logged (one fixed, PII-free line — the caller's literal `kind` constant and the
+exception class name only, never free-text) rather than propagated. **Self-reported
+boundary:** this trades a theoretical (never yet observed) `security_alerts`-write failure
+for a guaranteed silent drop of that one alert occurrence — acceptable, since alerts are
+observability-only and the primary security control's correctness always wins. Proven by
+`test_lockout.py::test_an_alerts_failure_never_changes_the_login_outcome` and
+`security/test_mfa.py::test_an_alerts_failure_never_changes_the_mfa_step_up_outcome`, both
+monkeypatching `record_security_event` to raise and asserting the HTTP status, the
+lockout-counter/audit row, and the session's own commit are all unaffected.

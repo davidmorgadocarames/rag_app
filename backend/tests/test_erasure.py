@@ -659,6 +659,46 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
 
 
 @pytest.mark.db
+def test_an_alerts_processing_failure_does_not_abort_the_purge_run(
+    db_engine: Engine,
+    purger_engine: Engine,
+    master_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-15-H-alerts-2/4: ``process_pending_alerts`` can raise something other than
+    ``SQLAlchemyError`` (a malformed header used to be a real example, DA-15-H-alerts-2) --
+    ``Purger._run_locked``'s alerts call site now catches ``Exception`` generically (same
+    discipline as the ``export.publish`` block right below it), so a bug in the e-mail layer
+    never aborts the rest of the hourly purge run: the erasure deletion still completes, and
+    the run is still recorded in ``purger_runs`` with ``finished_at`` set."""
+    from rag_app.purger import Purger
+
+    user_id, _ = _make_user(db_engine, conversations=1, messages=1)
+    request_id = _request(db_engine, user_id)
+
+    def _boom(engine: Engine, **kwargs: object) -> int:
+        raise ValueError("forced failure (DA-15-H-alerts-2/4)")
+
+    monkeypatch.setattr("rag_app.alerts.process_pending_alerts", _boom)
+
+    result = Purger(purger_engine, sleep=_no_sleep).run(only=request_id)
+
+    assert result.done == 1  # the actual erasure request still completed, despite the alert bug
+    assert result.errors == 1
+    assert not result.ok
+    assert result.last_error is not None and "security alert" in result.last_error
+
+    with db_engine.connect() as conn:
+        finished = conn.execute(
+            text(
+                "SELECT finished_at IS NOT NULL FROM purger_runs"
+                " ORDER BY started_at DESC LIMIT 1"
+            )
+        ).scalar_one()
+    assert finished is True
+
+
+@pytest.mark.db
 def test_the_purger_removes_the_conversation_summary_too(
     db_engine: Engine, purger_engine: Engine, master_key: str
 ) -> None:
