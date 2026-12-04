@@ -8,9 +8,11 @@ often only probabilistically reproduced by a threaded test alone.
 
 from __future__ import annotations
 
+import datetime as dt
 import inspect
 import threading
 import uuid
+from email.message import EmailMessage
 
 import pytest
 from cryptography.fernet import Fernet
@@ -168,6 +170,106 @@ def test_login_lockout_increments_the_metric_through_the_real_route(
     before = metrics.LOCKOUT_HITS_TOTAL._value.get()
     locked_attempt = client.post("/auth/login", json=wrong)
     assert locked_attempt.status_code == 429
+    after = metrics.LOCKOUT_HITS_TOTAL._value.get()
+    assert after == before + 1
+
+
+# --- DA-15-H-alerts-3: a REAL lockout storm sends one deduped mail (end to end) ------------
+
+
+class _FakeSMTP:
+    """Duplicated from ``test_alerts_service.py`` rather than imported -- that module is not
+    a shared fixture library (same convention as ``_clear_audit_events``/``test_admin_api.py``
+    above)."""
+
+    sent: list[EmailMessage] = []
+
+    def __init__(self, host: str, port: int) -> None:
+        self.host, self.port = host, port
+
+    def __enter__(self) -> _FakeSMTP:
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
+
+    def starttls(self) -> None:
+        pass
+
+    def login(self, user: str, password: str) -> None:
+        pass
+
+    def send_message(self, message: EmailMessage) -> None:
+        type(self).sent.append(message)
+
+
+def test_a_lockout_storm_across_several_accounts_sends_exactly_one_deduped_mail(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-15-H-alerts-3 (the actual blocker: ``record_security_event`` was never called
+    from any REAL security code path -- only from this block's own unit tests). Proven here
+    end to end through the REAL ``/auth/login`` route, with a fake SMTP sink: locking out
+    SEVERAL DIFFERENT accounts in the same window (the realistic "lockout storm", not one
+    account failing repeatedly) collapses into exactly ONE deduped alert e-mail, keyed by
+    the literal, storm-wide ``dedup_key="account_lockout"`` (never per-account -- no PII in
+    the alert table)."""
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("JWT_SECRET", "t" * 48)
+    monkeypatch.setenv("CSRF_SECRET", "c" * 48)
+    monkeypatch.setenv("LOCKOUT_HMAC_SECRET", SECRET)
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("SMTP_HOST", "fake-smtp.test")
+    monkeypatch.setenv("SMTP_USER", "")
+    _FakeSMTP.sent = []
+    monkeypatch.setattr("rag_app.emailer.smtplib.SMTP", _FakeSMTP)
+
+    app = create_app()
+    app.dependency_overrides[get_signup_tracker] = SignupTracker
+    app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
+    client = TestClient(app, base_url="https://testserver")
+
+    account_count = 3
+    for _ in range(account_count):
+        email = _email()
+        register = client.post(
+            "/auth/register",
+            json={
+                "email": email,
+                "password": "correct horse battery staple " + uuid.uuid4().hex[:6],
+            },
+        )
+        assert register.status_code == 202, register.text
+        wrong = {"email": email, "password": "definitely-the-wrong-password"}
+        # LOCKOUT_THRESHOLD free failures, plus one more that SETS the lock for THIS account.
+        for _ in range(LOCKOUT_THRESHOLD + 1):
+            client.post("/auth/login", json=wrong)
+
+    # Registration/verification mail (unrelated `kind`) already went through the same fake
+    # sink above -- clear it so only the security-alert send is asserted on below.
+    _FakeSMTP.sent = []
+
+    with db_engine.connect() as conn:
+        occurrence_count = conn.execute(
+            text(
+                "SELECT occurrence_count FROM security_alerts WHERE dedup_key = 'account_lockout'"
+            )
+        ).scalar_one()
+    assert occurrence_count == account_count  # one occurrence recorded per locked account
+
+    monkeypatch.setenv("ALERT_RECIPIENT", "ops@example.test")
+    from rag_app.alerts.service import process_pending_alerts
+
+    sent = process_pending_alerts(db_engine, today=dt.date(2101, 3, 17))
+
+    assert sent == 1
+    assert len(_FakeSMTP.sent) == 1
+    assert "account_lockout" in str(_FakeSMTP.sent[0]["Subject"])
+    body = _FakeSMTP.sent[0].get_content()
+    assert str(account_count) in body  # occurrence_count surfaced in the body
+
+    with db_engine.begin() as conn:  # leave the shared global table clean for later tests
+        conn.execute(text("DELETE FROM security_alerts"))
+        conn.execute(text("DELETE FROM security_alert_daily"))
     after = metrics.LOCKOUT_HITS_TOTAL._value.get()
     assert after == before + 1
 

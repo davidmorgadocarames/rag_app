@@ -114,9 +114,16 @@ def process_pending_alerts(engine: Engine, *, today: dt.date | None = None) -> i
                 settings.alert_daily_cap,
             )
             break
-        emailer.send_security_alert_email(
+        ok = emailer.send_security_alert_email(
             recipient, _subject(kind), _body(kind, detail, occurrence_count)
         )
+        if not ok:
+            # DA-15-H-alerts-1 (blocker): an SMTP failure must never be recorded as sent --
+            # EMAIL_FAILED_TOTAL{kind="security_alert"} is already incremented inside
+            # emailer._send; leave the row exactly as it was (pending_count/sent_at
+            # untouched) so the NEXT purge run retries it, same "deferred, never lost"
+            # contract the daily-cap branch above already has.
+            continue
         with engine.begin() as conn:
             conn.execute(text(_MARK_SENT_SQL), {"key": dedup_key})
         sent += 1

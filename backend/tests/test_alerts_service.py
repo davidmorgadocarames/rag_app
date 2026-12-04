@@ -9,16 +9,32 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import uuid
+from collections.abc import Iterator
 from email.message import EmailMessage
 
 import pytest
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
+from rag_app import metrics
 from rag_app.alerts.events import record_security_event
 from rag_app.alerts.service import process_pending_alerts, purge_old_alerts
 
 pytestmark = pytest.mark.db
+
+
+@pytest.fixture(autouse=True)
+def _clean_security_alerts_after_every_test(db_engine: Engine) -> Iterator[None]:
+    """Same fixture, same reasoning, as ``test_alerts_events.py``'s own -- see that file's
+    docstring for the full root-cause account of the real-Postgres "5 mails instead of 1"
+    failure this fixes. Needed in BOTH files: ``test_no_recipient_is_a_noop`` below
+    deliberately leaves its own row pending too (``ALERT_RECIPIENT`` unset = untouched), and
+    without this cleanup it would pollute the NEXT test in this file just as surely as
+    ``test_alerts_events.py``'s rows polluted this file before this fix."""
+    yield
+    with db_engine.begin() as conn:
+        conn.execute(text("DELETE FROM security_alerts"))
+        conn.execute(text("DELETE FROM security_alert_daily"))
 
 
 class _FakeSMTP:
@@ -121,6 +137,89 @@ def test_a_storm_of_the_same_key_sends_exactly_one_mail(
     # Running again right away (same dedup window): nothing new to send, no second mail.
     assert process_pending_alerts(db_engine, today=_unique_day()) == 0
     assert len(fake_smtp) == 1
+
+
+# --- DA-15-H-alerts-1 (blocker): an SMTP failure must never be recorded as sent ------------
+
+
+def test_an_smtp_failure_leaves_the_alert_pending_for_retry(
+    db_engine: Engine, fake_smtp: list[EmailMessage], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-15-H-alerts-1: before this fix, ``process_pending_alerts`` ran ``_MARK_SENT_SQL``
+    unconditionally -- an SMTP failure during the very SMTP/infra trouble a security
+    incident causes silently and PERMANENTLY lost the alert (unlike the daily-cap
+    deferral, which correctly retries). Force the fake sink to raise and assert: (1) no
+    mail actually recorded as sent, (2) the row stays pending (not marked sent), (3) the
+    EXISTING ``EMAIL_FAILED_TOTAL{kind="security_alert"}`` counter is incremented (no new
+    metric), (4) a later run (SMTP recovered) still sends it -- nothing is lost."""
+    key = _key()
+    with Session(db_engine) as session:
+        record_security_event(session, kind="account_lockout", dedup_key=key)
+        session.commit()
+
+    before = metrics.EMAIL_FAILED_TOTAL.labels(kind="security_alert")._value.get()
+
+    original_send_message = _FakeSMTP.send_message
+
+    def _boom(self: _FakeSMTP, message: EmailMessage) -> None:
+        raise OSError("fake SMTP outage (forced by test)")
+
+    monkeypatch.setattr(_FakeSMTP, "send_message", _boom)
+
+    sent = process_pending_alerts(db_engine, today=_unique_day())
+
+    assert sent == 0
+    assert len(fake_smtp) == 0  # nothing actually delivered
+
+    after = metrics.EMAIL_FAILED_TOTAL.labels(kind="security_alert")._value.get()
+    assert after == before + 1
+
+    with Session(db_engine) as session:
+        row = session.execute(
+            text("SELECT pending_count, sent_at FROM security_alerts WHERE dedup_key = :k"),
+            {"k": key},
+        ).one()
+    assert row.pending_count == 1 and row.sent_at is None  # still pending, never marked sent
+
+    # SMTP recovers: the next run retries it and actually sends it -- nothing was lost.
+    monkeypatch.setattr(_FakeSMTP, "send_message", original_send_message)
+    sent_after_recovery = process_pending_alerts(db_engine, today=_unique_day())
+    assert sent_after_recovery == 1
+    assert len(fake_smtp) == 1
+    with Session(db_engine) as session:
+        row = session.execute(
+            text("SELECT pending_count, sent_at FROM security_alerts WHERE dedup_key = :k"),
+            {"k": key},
+        ).one()
+    assert row.pending_count == 0 and row.sent_at is not None
+
+
+# --- DA-15-H-alerts-2: a sanitised kind/detail never breaks the actual send ----------------
+
+
+def test_a_crlf_detail_is_sanitised_before_it_ever_reaches_the_email_headers(
+    db_engine: Engine, fake_smtp: list[EmailMessage]
+) -> None:
+    """DA-15-H-alerts-2: before this fix, a ``detail`` containing CR/LF raised an unhandled
+    ``ValueError`` inside ``emailer._send`` (``EmailMessage.__setitem__``) that escaped
+    ``process_pending_alerts`` entirely. Sanitised now at the ``record_security_event``
+    boundary (``test_alerts_events.py`` proves the stored row itself is clean) -- this test
+    proves the WHOLE pipeline, end to end, actually sends without raising."""
+    key = _key()
+    with Session(db_engine) as session:
+        record_security_event(
+            session,
+            kind="account_lockout",
+            dedup_key=key,
+            detail="evil\r\nBcc: attacker@evil.test",
+        )
+        session.commit()
+
+    sent = process_pending_alerts(db_engine, today=_unique_day())
+
+    assert sent == 1
+    assert len(fake_smtp) == 1
+    assert "\r" not in str(fake_smtp[0]["Subject"]) and "\n" not in str(fake_smtp[0]["Subject"])
 
 
 def test_a_second_storm_within_the_dedup_window_does_not_resend(

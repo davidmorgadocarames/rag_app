@@ -572,7 +572,11 @@ class Purger:
 
                 result.alerts_sent = process_pending_alerts(self.engine)
                 result.alerts_purged = purge_old_alerts(self.engine)
-            except SQLAlchemyError as exc:
+            except Exception as exc:  # noqa: BLE001 - DA-15-H-alerts-2: the e-mail layer
+                # (rag_app.emailer/smtplib) can raise non-SQLAlchemy errors (e.g. a
+                # malformed header) -- a bug here must NEVER abort the rest of this run
+                # (the export.publish block right below, and the purger_runs bookkeeping in
+                # `finally`), same discipline as that block's own `except Exception`.
                 result.errors += 1
                 result.last_error = f"security alert processing: {_error_class(exc)}"
             if self.export is not None:
