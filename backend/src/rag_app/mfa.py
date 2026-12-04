@@ -6,19 +6,146 @@ builds (the secret itself never needs to touch a third-party service).
 The TOTP secret is encrypted at rest with the master key (``rag_app.crypto.wrap_key`` /
 ``unwrap_key`` -- the SAME wrapping as a user's data key) before it is ever written to
 ``user_mfa.secret_encrypted``; it is never logged.
-"""
+
+**Per-account lockout (T15.11.1, 12-attack review req C1).** The one exception to "no
+network call" above: :func:`record_mfa_failure`/:func:`mfa_locked_until`/
+:func:`clear_mfa_lockout` are a Postgres-backed counter, the SAME role for
+``rag_app.api.admin``'s MFA verification routes that ``rag_app.lockout`` already plays for
+``rag_app.api.auth.login`` -- X10 no-TOCTOU (one atomic ``INSERT ... ON CONFLICT DO
+UPDATE``, never a SELECT then a separate UPDATE), same exponential back-off shape. Keyed
+DIRECTLY by ``user_id`` (unlike ``rag_app.lockout``'s email-HMAC key): the caller is
+already an AUTHENTICATED session (every MFA verification route requires one), so there is
+no unregistered-address enumeration-safety reason to hash anything, and the row is bounded
+one-per-user (``user_id`` is the primary key) -- it cascades away with the account
+(``ON DELETE CASCADE``, migration 0016) and never needs its own retention sweep, unlike
+``login_lockouts``' unbounded, HMAC-keyed table.
+
+**"Finite MFA request budget" is this SAME mechanism**, not a second, separate budget:
+the first ``MFA_LOCKOUT_THRESHOLD`` failures cost nothing (the account's finite free
+budget, same wording as ``rag_app.lockout``'s own ``LOCKOUT_THRESHOLD`` docstring); the
+next one locks, growing exponentially. Wired only into ``/account/mfa/step-up`` today
+(``rag_app.api.admin.mfa_step_up``) -- ``/account/mfa/confirm`` and ``/account/mfa/
+enroll``'s re-enrolment proof stay on the existing time-windowed ``_rate_limit_mfa`` token
+bucket only (self-reported boundary, unchanged from before this block -- see the ADR)."""
 
 from __future__ import annotations
 
 import datetime as dt
 import secrets
+import uuid
+from dataclasses import dataclass
 
 import pyotp
 from pyotp import utils as _pyotp_utils
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from rag_app.security import hash_token
 
 ISSUER = "SecRAG"
+
+# --- per-account MFA lockout (T15.11.1) ----------------------------------------------------
+
+MFA_LOCKOUT_THRESHOLD = 5  # free attempts before any lock is applied (the "budget")
+MFA_LOCKOUT_BASE_SECONDS = 30
+MFA_LOCKOUT_MAX_SECONDS = 900  # 15 minutes, same cap as rag_app.lockout
+MFA_LOCKOUT_RESET_AFTER_SECONDS = 3600  # an hour of silence resets the counter to zero
+
+
+@dataclass(frozen=True)
+class MfaLockoutState:
+    failed_count: int
+    locked_until: dt.datetime | None
+
+
+# The atomic upsert (X10): every branch is a CASE inside the SAME statement, keyed on the
+# CURRENT row's own `updated_at`/`failed_count` -- no SELECT anywhere in this function.
+# Same template as `rag_app.lockout._RECORD_FAILURE_SQL`, keyed by `user_id` directly
+# instead of an email HMAC (see the module docstring for why that is safe here).
+_RECORD_MFA_FAILURE_SQL = """
+    INSERT INTO mfa_lockouts (user_id, failed_count, locked_until, updated_at)
+    VALUES (:user_id, 1, NULL, now())
+    ON CONFLICT (user_id) DO UPDATE SET
+        failed_count = CASE
+            WHEN mfa_lockouts.updated_at < now() - make_interval(secs => :reset_after)
+                THEN 1
+            ELSE mfa_lockouts.failed_count + 1
+        END,
+        locked_until = CASE
+            WHEN mfa_lockouts.updated_at < now() - make_interval(secs => :reset_after)
+                THEN NULL
+            WHEN mfa_lockouts.failed_count + 1 > :threshold THEN
+                now() + make_interval(secs => LEAST(
+                    :max_lock,
+                    :base_lock * (2.0 ^ (mfa_lockouts.failed_count + 1 - :threshold))
+                ))
+            ELSE mfa_lockouts.locked_until
+        END,
+        updated_at = now()
+    RETURNING failed_count, locked_until
+"""
+
+
+def record_mfa_failure(session: Session, user_id: uuid.UUID) -> MfaLockoutState:
+    """Atomically count one more failed MFA-verification attempt against ``user_id`` and
+    return the resulting state (X10 -- see the module docstring). Caller commits.
+
+    Same alert-on-lock-only shape as ``rag_app.lockout.record_failed_login``: when this
+    call is the one that SETS ``locked_until`` (never on every mere failure), it also
+    records ONE ``rag_app.alerts.record_security_event_safe`` occurrence under the
+    literal, storm-wide ``dedup_key="mfa_lockout"`` (never per-account -- no PII in the
+    alert table) -- many different accounts' MFA lockouts in the same burst collapse into
+    one deduped mail. The import is deferred (not at module level) for the same reason
+    ``rag_app.lockout`` defers it: this module stays importable with no
+    ``rag_app.alerts`` -> ``rag_app.emailer`` -> ``rag_app.metrics`` -> ``prometheus_client``
+    chain for any caller that only needs the pure TOTP helpers above.
+
+    ``record_security_event_safe`` (not the raw ``record_security_event``): the alert
+    write runs in its own SAVEPOINT and never raises, so a problem on the
+    ``security_alerts`` table can never roll back this call's own just-recorded counter
+    upsert (ABOVE, same session, already executed) or turn the caller's own HTTP outcome
+    into an unhandled 500."""
+    row = session.execute(
+        text(_RECORD_MFA_FAILURE_SQL),
+        {
+            "user_id": user_id,
+            "reset_after": MFA_LOCKOUT_RESET_AFTER_SECONDS,
+            "threshold": MFA_LOCKOUT_THRESHOLD,
+            "max_lock": MFA_LOCKOUT_MAX_SECONDS,
+            "base_lock": MFA_LOCKOUT_BASE_SECONDS,
+        },
+    ).one()
+    state = MfaLockoutState(failed_count=row[0], locked_until=row[1])
+    if state.locked_until is not None:
+        from rag_app.alerts import record_security_event_safe
+
+        record_security_event_safe(session, kind="mfa_lockout", dedup_key="mfa_lockout")
+    return state
+
+
+def mfa_locked_until(session: Session, user_id: uuid.UUID) -> dt.datetime | None:
+    """A cheap read: is ``user_id`` currently MFA-locked? Not itself TOCTOU-sensitive --
+    nothing here is mutated based on this read; same reasoning as ``rag_app.lockout.
+    locked_until``."""
+    return session.execute(
+        text("SELECT locked_until FROM mfa_lockouts WHERE user_id = :user_id"),
+        {"user_id": user_id},
+    ).scalar()
+
+
+def clear_mfa_lockout(session: Session, user_id: uuid.UUID) -> None:
+    """A successful MFA verification resets the counter to zero (the next failure starts
+    fresh at 1) -- an UPDATE, not a DELETE: ``secrag_app`` has no ``DELETE`` grant on
+    ``mfa_lockouts`` (migration 0016 revokes it, least privilege -- the app only ever
+    records/clears its own counter, it never needs to remove the row entirely)."""
+    session.execute(
+        text(
+            "UPDATE mfa_lockouts SET failed_count = 0, locked_until = NULL, updated_at = now()"
+            " WHERE user_id = :user_id"
+        ),
+        {"user_id": user_id},
+    )
+
 
 # Recovery codes: readable-but-not-ambiguous alphabet (no 0/O, 1/I/l) grouped for typing,
 # e.g. "7KPQ-9XRT-4MNB". 10 bytes of entropy per code (comfortably more than a TOTP code).

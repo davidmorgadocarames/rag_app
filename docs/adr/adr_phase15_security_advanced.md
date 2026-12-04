@@ -1452,3 +1452,86 @@ observability-only and the primary security control's correctness always wins. P
 `security/test_mfa.py::test_an_alerts_failure_never_changes_the_mfa_step_up_outcome`, both
 monkeypatching `record_security_event` to raise and asserting the HTTP status, the
 lockout-counter/audit row, and the session's own commit are all unaffected.
+
+## 15-H-mfa — per-account MFA lockout + finite budget + per-IP spraying guard (T15.11.1)
+
+**Design.** Two independent controls, both from the 12-attack review (req C1):
+
+1. **Per-account MFA failure lockout** (`rag_app.mfa.record_mfa_failure`/
+   `mfa_locked_until`/`clear_mfa_lockout`, migration 0016 — renumbered from 0015 onto
+   `next`'s head by the 15-H-mfa-update merge, since block 15-stream-be's own migration
+   landed at 0015 first). Same X10 no-TOCTOU shape as
+   `rag_app.lockout` (one atomic `INSERT ... ON CONFLICT DO UPDATE`, exponential back-off
+   after `MFA_LOCKOUT_THRESHOLD` free failures, a reset window of silence), but keyed
+   DIRECTLY by `user_id` rather than an email HMAC: every route this guards
+   (`rag_app.api.admin.mfa_step_up`) already requires an authenticated session, so there
+   is no enumeration-safety reason to hash the key, and the table is bounded one row per
+   user (`user_id` is the primary key with `ON DELETE CASCADE`) — it never needs its own
+   retention sweep, unlike `login_lockouts`' open-ended, HMAC-keyed table. The lock is
+   checked BEFORE any code is verified (same fail-fast shape as `rag_app.api.auth.login`),
+   so a locked account's attempt — even with a genuinely correct code — never reaches
+   `claim_totp_step`/`claim_recovery_code` at all. A success clears the counter with an
+   UPDATE, never a DELETE: migration 0016 revokes `secrag_app`'s default `DELETE` grant on
+   `mfa_lockouts` (least privilege — the app never needs to remove the row entirely, only
+   reset it).
+
+   **"Finite MFA request budget" (T15.11.1's own wording) is this SAME mechanism**, not a
+   second, separate budget: the first `MFA_LOCKOUT_THRESHOLD` failures cost nothing (the
+   account's finite free budget, identical wording to `rag_app.lockout`'s own
+   `LOCKOUT_THRESHOLD` docstring). Documented explicitly here because the plan's wording
+   could be read as two distinct controls — it is deliberately one.
+
+   **Self-reported boundary:** wired into `/account/mfa/step-up` only — where the
+   15-H-alerts block's temporary alert substitution already lived (see the carry-over
+   note below). `/account/mfa/confirm` and `/account/mfa/enroll`'s re-enrolment proof
+   check stay on the existing time-windowed `_rate_limit_mfa` token bucket only; this is
+   unchanged from before this block, not a new gap this block introduced.
+
+2. **Per-IP login/MFA spraying guard** (`rag_app.spray_guard.record_spray_failure`). Every
+   existing login/MFA guessing limit in this codebase (`rate_limit_login`, keyed by
+   `email:ip`; `_rate_limit_mfa`, keyed by `user_id`; the two lockout counters above, keyed
+   by email/`user_id`) buckets by the TARGET ACCOUNT — an attacker who spreads guesses
+   across many DIFFERENT accounts from the SAME address never exhausts any single one of
+   those buckets. `spray_guard` adds ONE bucket keyed by the real client IP alone, shared
+   across both `rag_app.api.auth.login`'s and `rag_app.api.admin.mfa_step_up`'s failure
+   branches — never on a success, so a legitimate shared-IP office or NAT is never
+   penalised by its own ordinary traffic. In-memory (`rag_app.ratelimit.RateLimiter`, same
+   primitive the rest of the codebase's rate limiters already use), same precedent as
+   `rag_app.risk.SignupTracker`: a security SIGNAL layered on top of the per-account
+   controls above, never a replacement for them.
+
+   **Self-reported boundary:** in-memory, single-process — it resets on a restart and does
+   not share state across multiple backend replicas, the same constraint
+   `rag_app.risk.SignupTracker`/the reranker concurrency cap already document (RISK-03/
+   DEBT-010, THREAT_MODEL §5.4). Multi-replica support (16.3, KEDA autoscaling) needs a
+   shared store (e.g. Redis) behind this whole family before the backend can run more than
+   one replica — not a new gap, the same one restated for a third subsystem.
+
+**Carry-over (PARALLEL_PLAN note, 15-H-mfa).** Replaces the 15-H-alerts block's temporary
+`rag_app.api.admin.mfa_step_up` alert substitution (`record_security_event_safe(kind=
+"mfa_failure", dedup_key="mfa_failure")`, T15.11.2-fix/DA-15-H-alerts-3) with the real
+per-account counter event: `record_mfa_failure` now fires its own
+`record_security_event_safe(kind="mfa_lockout", dedup_key="mfa_lockout")` call, and only on
+the ONE attempt that actually sets the lock (same conditional shape as
+`rag_app.lockout.record_failed_login`'s own `account_lockout` alert) — never on every mere
+failure. The OTHER carry-over (an ADR reference to `test_admin.py` that should have said
+`test_mfa.py`) was already fixed before `15-H-alerts` merged into `next` — verified at this
+block's base SHA: the only `test_admin*.py` hits in this file are `test_admin_api.py`/
+`test_admin_audit.py`/`test_admin_cli.py`, never a bare `test_admin.py`; no action needed.
+
+**Test isolation (living-graph note, `backend/tests/conftest.py`).** `spray_guard`'s bucket
+is keyed by IP alone, by design — but under `TestClient` every test in the same pytest
+worker shares the SAME simulated connection address, so without a reset, one test's login/
+MFA failure would silently consume budget a LATER, unrelated test then finds exhausted.
+`reset_app_engine_caches()` (called autouse before AND after every `db`-marked test) now
+also resets `rag_app.spray_guard._spray_limiter` to `None`, alongside its existing engine/
+session-factory resets — not itself an engine/session factory, but the same "nothing from
+a previous test survives" contract.
+
+**Living-graph note.** `backend/src/rag_app/api/admin.py`, `backend/src/rag_app/audit.py`,
+`backend/src/rag_app/metrics.py`, `backend/src/rag_app/db/models.py`,
+`backend/tests/conftest.py`, `backend/tests/security/test_mfa.py` (one existing test
+updated to still exercise the alerts-failure SAVEPOINT path now that the alert only fires
+on the locking attempt), `docs/security/THREAT_MODEL.md` and this ADR file itself were
+touched outside `15-H-mfa`'s declared `touches` — listed in `status/blocks/15-H-mfa.md` for
+the orchestrator to fold into the graph (never self-edited into `PARALLEL_PLAN.md`, F59).

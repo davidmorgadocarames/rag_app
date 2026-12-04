@@ -94,6 +94,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         "sessions",
         "mfa_recovery_codes",
         "user_mfa",
+        # T15.11.1 (0016, block 15-H-mfa): the per-account MFA lockout counter, same
+        # one-row-per-user shape as user_mfa above.
+        "mfa_lockouts",
         "admin_actions",
         # T15.9.4 (0013, block 15-G2): created_by's pseudonymisation step, before users.
         "signup_invites",
@@ -607,6 +610,8 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "sessions": 0,
         "mfa_recovery_codes": 0,
         "user_mfa": 0,
+        # T15.11.1 (0016): this user never had an MFA lockout row.
+        "mfa_lockouts": 0,
         "admin_actions": 0,
         # T15.9.4 (0013, block 15-G2): this user never created any invites as an admin.
         "signup_invites": 0,
@@ -630,6 +635,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "sessions",
         "mfa_recovery_codes",
         "user_mfa",
+        "mfa_lockouts",
         "admin_actions",
         "signup_invites",
         "audit_events",

@@ -335,6 +335,26 @@ class LoginLockout(Base):
     )
 
 
+class MfaLockout(Base):
+    """Per-account MFA failure lockout counter (T15.11.1, migration 0016): unlike
+    ``LoginLockout`` (keyed by an email HMAC, no FK), this one is keyed DIRECTLY by
+    ``user_id`` -- every MFA verification route already requires an authenticated session,
+    so there is no enumeration-safety reason to hash the key, and the row cascades away
+    with the account (one row per user, never unbounded). See ``rag_app.mfa``'s module
+    docstring for the atomic counter/back-off."""
+
+    __tablename__ = "mfa_lockouts"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    failed_count: Mapped[int] = mapped_column(Integer, server_default="0")
+    locked_until: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class EmailVerificationToken(Base):
     __tablename__ = "email_verification_tokens"
 

@@ -52,6 +52,9 @@ EVENT_MFA_CONFIRM = "mfa_confirm"
 EVENT_MFA_STEPUP_SUCCESS = "mfa_stepup_success"
 EVENT_MFA_STEPUP_FAILURE = "mfa_stepup_failure"
 EVENT_MFA_REENROLL = "mfa_reenroll"
+# T15.11.1 (12-attack review req C1): the account is currently MFA-locked -- a request that
+# never even reaches a code check (same split as EVENT_LOCKOUT vs EVENT_LOGIN_FAILURE).
+EVENT_MFA_LOCKOUT = "mfa_lockout"
 EVENT_ROLE_CHANGE = "role_change"
 EVENT_ADMIN_ACTION = "admin_action"
 EVENT_ERASURE_REQUESTED = "erasure_requested"
@@ -86,6 +89,7 @@ EVENT_TYPES = frozenset(
         EVENT_MFA_STEPUP_SUCCESS,
         EVENT_MFA_STEPUP_FAILURE,
         EVENT_MFA_REENROLL,
+        EVENT_MFA_LOCKOUT,
         EVENT_ROLE_CHANGE,
         EVENT_ADMIN_ACTION,
         EVENT_ERASURE_REQUESTED,
@@ -109,6 +113,7 @@ ANOMALY_EVENT_TYPES = frozenset(
         EVENT_LOGIN_FAILURE,
         EVENT_LOCKOUT,
         EVENT_MFA_STEPUP_FAILURE,
+        EVENT_MFA_LOCKOUT,
         EVENT_RATE_LIMIT_BLOCK,
         EVENT_CSP_REPORT,
         EVENT_NEW_ACCOUNT_CAP_HIT,

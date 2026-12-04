@@ -342,3 +342,29 @@ replay state, not an audit record.
 /stream/v2/{task_id}`, `POST /stream/v2/{task_id}/stop`) exist in the normal (prod) shape;
 the existing `POST /chat/stream` (T11.2.16) is unchanged and keeps working. See
 `docs/adr/adr_phase15_streaming_v2.md` for the full design and known limitations.
+
+## 9. Migration 0016 (Phase 15.11, T15.11.1, block 15-H-mfa) — renumbered 0015 -> 0016 onto
+next's head by the 15-H-mfa-update merge (`tools/ops/wt_merge.sh`'s renumbering rule: a
+block's own added migrations are renumbered onto `next`'s current head when `next` already
+has a different migration at the same number)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `mfa_lockouts` (0016) | `user_id` uuid PK → `users` (cascade) · `failed_count` int default `0` · `locked_until` timestamptz null · `updated_at` timestamptz default `now()` | Per-account TOTP/recovery-code failure lockout — same shape as `login_lockouts` (§5), but keyed DIRECTLY by `user_id` instead of an email HMAC: every route this guards (`POST /account/mfa/step-up`) already requires an authenticated session, so there is no enumeration-safety reason to hash the key. The counter/back-off is one atomic `INSERT ... ON CONFLICT DO UPDATE` (X10, REC-19), exponential after `MFA_LOCKOUT_THRESHOLD` free failures — the "finite MFA request budget" in T15.11.1's own wording is this SAME mechanism, not a second one. Checked BEFORE any code is verified (fail-fast). A success clears the counter with an UPDATE, not a DELETE (`secrag_app` has no `DELETE` grant — least privilege). Has its own `PURGE_STEPS` entry (same one-row-per-user shape as `user_mfa`, also `ON DELETE CASCADE` yet still explicit — defence in depth, X3). |
+
+**Grants (0016, extending the table in §5 above).** `secrag_app`'s default-privilege
+`DELETE` on `mfa_lockouts` is explicitly **revoked** (same narrowing shape as 0013's
+`signup_invites`/0014's `security_alerts`) — the app only ever inserts/updates its own
+counter row; the X3 purge step is the only deleter. `secrag_purger` gets
+`SELECT, DELETE, UPDATE (user_id)` — same triple as `user_mfa`'s own 0007 grant (the
+`UPDATE (user_id)` is for the row lock the purge step's `FOR UPDATE SKIP LOCKED` takes).
+`secrag_backup` needs nothing new (covered by its own `ALTER DEFAULT PRIVILEGES`). 0016
+checks that `secrag_purger` exists first (same existence-check precedent as 0005 onward).
+
+**Per-IP spraying guard (`rag_app.spray_guard`, T15.11.1): not a schema change.** An
+in-memory, IP-only-keyed token bucket (no new table) shared by `rag_app.api.auth.login`'s
+and `rag_app.api.admin.mfa_step_up`'s failure branches — see the ADR's "15-H-mfa" section
+for the design and its self-reported single-process boundary.
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — a lockout counter is operational
+state, not data that must outlive the table (same reasoning as 0014's two tables).

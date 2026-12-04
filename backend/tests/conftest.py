@@ -92,6 +92,16 @@ def reset_app_engine_caches() -> None:
         module = sys.modules.get(module_name)
         if module is not None:
             setattr(module, attr, None)
+    # T15.11.1: rag_app.spray_guard's per-IP bucket is keyed by the client IP ALONE (by
+    # design -- it must catch a spraying run across many DIFFERENT accounts from one
+    # address). Under TestClient every test shares the SAME simulated connection address,
+    # so without a reset here one test's login/MFA failure would silently consume budget
+    # a LATER, unrelated test then finds exhausted. Reset alongside the engine caches above
+    # (same "nothing from a previous test survives" contract), even though this singleton
+    # is not itself an engine/session factory.
+    spray_guard_module = sys.modules.get("rag_app.spray_guard")
+    if spray_guard_module is not None:
+        spray_guard_module._spray_limiter = None
 
 
 @pytest.fixture(scope="session")
