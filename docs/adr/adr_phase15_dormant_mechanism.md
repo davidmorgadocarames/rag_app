@@ -49,6 +49,16 @@ grandfathered (same pattern as `_DOD_GRANDFATHERED_IDS`, DEC-039) — retroactiv
 off 36 historical features would prove nothing; the check only bites a FUTURE
 dormant-to-launched transition.
 
+**`check_signoffs` is wired into the gate step itself, not just a library function
+(DA-15-dormant-1 fix).** `scripts/gate/dormant_check.sh`'s own python heredoc now delegates
+entirely to `rag_app.security_signoff.dormant_gate_report(mode)`, which calls
+`check_signoffs(REGISTRY)` alongside the pre-existing overdue-warning/dormant-count checks;
+a non-empty result FAILS the step in EVERY mode (`--warn` included, not only `--final`) —
+this protects a security control, so it cannot wait for the pre-promotion gate. Before this
+fix (initial 15-dormant commit `6db63c8`), `check_signoffs` was exercised only by its own
+unit test against synthetic fixture entries and never invoked from any production/gate
+path — see "Self-reported boundaries" below for the disclosure of that original gap.
+
 **`launch_target` is a string naming a promotion id from a small, hand-maintained
 `PROMOTION_ORDER` tuple** (`rag_app.features`), not a date or a derived value — there is no
 reliable, generic way to tell "has 15-P actually shipped" from inside this module without an
@@ -93,6 +103,16 @@ before Phase 22's freeze), not a replacement for the regular `--full` CI gate.
 
 ## Self-reported boundaries (not hidden)
 
+- **(found and fixed in the 15-dormant-fix block, DA-15-dormant-1):** the original
+  `6db63c8` commit built `check_signoffs` as a correct, tested library function but never
+  called it from `scripts/gate/dormant_check.sh` or any other automated path — a launched
+  feature could in principle ship with a missing/stale sign-off and nothing in
+  `--fast`/`--full`/`--final` would have caught it (zero LIVE risk at the time, since
+  `SIGNOFFS` was empty and every `stage == "launched"` entry was grandfathered either way,
+  but exactly the enforcement T15.10.6/DEC-076 point 5 asked for). Fixed by
+  `dormant_gate_report` above; `test_dormant_gate_report_fails_warn_mode_on_a_launched_entry_with_no_signoff`
+  / `..._on_a_stale_signoff` prove the fix, `test_dormant_gate_report_passes_today_s_real_grandfathered_registry`
+  proves today's registry still passes.
 - `feature_code_hash` falls back to a stable identity string (id/name/phase) for a
   route-only feature with no `modules` declared — a code change to such a feature does not
   invalidate its sign-off automatically today. Giving every route-backed feature a `modules`

@@ -31,6 +31,11 @@ def api_env(db_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Engine:
     monkeypatch.setenv("CSRF_SECRET", "c" * 48)
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("SMTP_HOST", "")
+    # This file lives at backend/tests/ (root), not backend/tests/security/, so the
+    # AUTH_ALLOW_OPEN_SIGNUP=true autouse fixture scoped to security/ does not apply here.
+    # Same convention as test_log_hygiene.py / test_risk.py / test_erasure.py: a root-level
+    # file that calls /auth/register sets its own override (DA-15-dormant-0).
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")
     return db_engine
 
 

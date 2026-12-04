@@ -4,8 +4,13 @@
 #
 #   scripts/gate/dormant_check.sh --warn    print overdue launch_target warnings, exit 0
 #                                           regardless (the normal --fast/--full/--only case)
-#   scripts/gate/dormant_check.sh --final   same warnings, PLUS: exit 1 if any REGISTRY
-#                                           entry is still `stage == "dormant"` (the
+#                                           -- UNLESS a launched, non-grandfathered feature
+#                                           has a missing/stale security sign-off
+#                                           (DA-15-dormant-1): that fails EVERY mode, --warn
+#                                           included, because it is a security control, not
+#                                           a process reminder.
+#   scripts/gate/dormant_check.sh --final   same warnings/sign-off check, PLUS: exit 1 if any
+#                                           REGISTRY entry is still `stage == "dormant"` (the
 #                                           "zero dormant features" promotion gate, T15.10.6's
 #                                           own done-when)
 #
@@ -26,21 +31,10 @@ import sys
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "--warn"
 
-from rag_app.features import REGISTRY, overdue_dormant_features
+from rag_app.security_signoff import dormant_gate_report
 
-dormant = sorted(e.id for e in REGISTRY if e.stage == "dormant")
-
-for message in overdue_dormant_features():
-    print(f"WARNING: {message}")
-
-print(f"dormant features in REGISTRY: {len(dormant)} ({', '.join(dormant) or 'none'})")
-
-if mode == "--final" and dormant:
-    print(
-        "FAIL: --final requires zero dormant features (T15.10.6) -- still dormant: "
-        + ", ".join(dormant)
-    )
-    sys.exit(1)
-
-sys.exit(0)
+exit_code, messages = dormant_gate_report(mode)
+for message in messages:
+    print(message)
+sys.exit(exit_code)
 PYEOF

@@ -9,6 +9,7 @@ from rag_app.features import REGISTRY
 from rag_app.security_signoff import (
     SIGNOFFS,
     check_signoffs,
+    dormant_gate_report,
     feature_code_hash,
     is_signed_off,
 )
@@ -99,3 +100,54 @@ def test_check_signoffs_passes_a_fresh_non_grandfathered_launched_entry() -> Non
 def test_check_signoffs_never_requires_a_signoff_for_a_dormant_entry() -> None:
     entry = replace(REGISTRY[0], id="__test_new_dormant_no_signoff__", stage="dormant")
     assert check_signoffs(entries=(entry,)) == []
+
+
+# DA-15-dormant-1: `dormant_gate_report` is what `scripts/gate/dormant_check.sh` actually
+# calls -- these tests prove the STEP itself (not just the library function) fails on a
+# missing/stale sign-off, in EVERY mode, and that today's real, fully-grandfathered
+# REGISTRY passes.
+
+
+def test_dormant_gate_report_fails_warn_mode_on_a_launched_entry_with_no_signoff() -> None:
+    entry = replace(REGISTRY[0], id="__test_gate_report_no_signoff__", stage="launched")
+    exit_code, messages = dormant_gate_report("--warn", entries=(entry,))
+    assert exit_code == 1
+    assert any("no security sign-off" in m for m in messages)
+
+
+def test_dormant_gate_report_fails_warn_mode_on_a_stale_signoff() -> None:
+    entry = replace(REGISTRY[0], id="__test_gate_report_stale_signoff__", stage="launched")
+    SIGNOFFS[entry.id] = "deliberately-wrong-hash"
+    try:
+        exit_code, messages = dormant_gate_report("--warn", entries=(entry,))
+        assert exit_code == 1
+        assert any("STALE" in m for m in messages)
+    finally:
+        del SIGNOFFS[entry.id]
+
+
+def test_dormant_gate_report_passes_a_fresh_signoff() -> None:
+    entry = replace(REGISTRY[0], id="__test_gate_report_fresh_signoff__", stage="launched")
+    SIGNOFFS[entry.id] = feature_code_hash(entry)
+    try:
+        exit_code, messages = dormant_gate_report("--warn", entries=(entry,))
+        assert exit_code == 0
+        assert not any("FAIL" in m for m in messages)
+    finally:
+        del SIGNOFFS[entry.id]
+
+
+def test_dormant_gate_report_passes_today_s_real_grandfathered_registry() -> None:
+    """The real REGISTRY, both modes -- every `stage == "launched"` entry today predates the
+    sign-off mechanism (grandfathered), so the step must not fail on sign-offs. `--warn`
+    never fails on dormant count either; `--final` only fails if a dormant entry remains,
+    which is a separate, already-covered concern (test_dormant_check_sh.py)."""
+    exit_code, _ = dormant_gate_report("--warn")
+    assert exit_code == 0
+
+
+def test_dormant_gate_report_does_not_mix_up_dormant_entries_with_signoff_requirement() -> None:
+    entry = replace(REGISTRY[0], id="__test_gate_report_dormant__", stage="dormant")
+    exit_code, messages = dormant_gate_report("--warn", entries=(entry,))
+    assert exit_code == 0
+    assert not any("FAIL" in m for m in messages)

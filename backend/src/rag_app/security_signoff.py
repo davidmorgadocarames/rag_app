@@ -30,7 +30,7 @@ import hashlib
 import importlib
 import inspect
 
-from rag_app.features import REGISTRY, FeatureEntry
+from rag_app.features import REGISTRY, FeatureEntry, overdue_dormant_features
 
 # feature_id -> sha256 hex digest of `feature_code_hash(entry)` AT THE TIME OF THE SIGN-OFF.
 # Empty today: every entry currently `stage == "launched"` predates this mechanism (see
@@ -99,3 +99,45 @@ def check_signoffs(entries: tuple[FeatureEntry, ...] = REGISTRY) -> list[str]:
                 " hash was recorded) -- re-review and update SIGNOFFS"
             )
     return problems
+
+
+def dormant_gate_report(
+    mode: str, entries: tuple[FeatureEntry, ...] = REGISTRY
+) -> tuple[int, list[str]]:
+    """The single source of truth for `scripts/gate/dormant_check.sh` (DA-15-dormant-1): the
+    gate step's own output lines plus the exit code it should use, factored out of the
+    shell heredoc so it is directly unit-testable (`entries` is overridable, same convention
+    as `check_signoffs`/`overdue_dormant_features` above).
+
+    Three independent checks, combined:
+
+    1. overdue `launch_target` warnings -- printed in every mode, never fail on their own.
+    2. "--final" only: zero `stage == "dormant"` entries (T15.10.6's own promotion gate).
+    3. :func:`check_signoffs` -- a launched, non-grandfathered entry with a missing or stale
+       security sign-off fails the step in EVERY mode (``--warn`` included), not only
+       ``--final``: this protects a security control (DEC-076 cascade point 5), not merely a
+       process reminder that can wait for the promotion gate."""
+    messages: list[str] = []
+    exit_code = 0
+
+    for warning in overdue_dormant_features(entries):
+        messages.append(f"WARNING: {warning}")
+
+    dormant_ids = sorted(e.id for e in entries if e.stage == "dormant")
+    messages.append(
+        f"dormant features in REGISTRY: {len(dormant_ids)} ({', '.join(dormant_ids) or 'none'})"
+    )
+    if mode == "--final" and dormant_ids:
+        messages.append(
+            "FAIL: --final requires zero dormant features (T15.10.6) -- still dormant: "
+            + ", ".join(dormant_ids)
+        )
+        exit_code = 1
+
+    signoff_problems = check_signoffs(entries)
+    for problem in signoff_problems:
+        messages.append(f"FAIL: security sign-off -- {problem}")
+    if signoff_problems:
+        exit_code = 1
+
+    return exit_code, messages

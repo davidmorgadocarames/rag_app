@@ -100,7 +100,12 @@ defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dorman
 - **Per-feature security sign-off** (`backend/src/rag_app/security_signoff.py`): a
   `feature_id -> code hash` dict the orchestrator alone edits (a reviewed commit; CODEOWNERS
   enforcement is 15-OSS-gh's own follow-up), checked against the feature's own current code
-  so a sign-off goes stale automatically the moment the code changes.
+  so a sign-off goes stale automatically the moment the code changes. **Enforced by the gate
+  itself, not just a library function** (`dormant_gate_report`, called from
+  `scripts/gate/dormant_check.sh`): a launched, non-grandfathered entry with a
+  missing/stale sign-off fails the `dormant` step in every mode, `--warn` included (fixed in
+  `15-dormant-fix`, DA-15-dormant-1 — see that ADR section's "Self-reported boundaries" for
+  the original gap).
 - **`launch_target` + the gate's exceeded-target warning**
   (`rag_app.features.PROMOTION_ORDER`/`overdue_dormant_features`,
   `scripts/gate/dormant_check.sh`): `rag-answer-cache` declares `launch_target="15-P"`
