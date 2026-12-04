@@ -25,6 +25,7 @@ from rag_app import metrics
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
+from rag_app.db.models import User
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.mfa import (
     _RECORD_MFA_FAILURE_SQL,
@@ -36,10 +37,26 @@ from rag_app.mfa import (
     record_mfa_failure,
 )
 from rag_app.risk import SignupTracker
+from rag_app.security import hash_password
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
 BASE_URL = "https://testserver"
+
+
+def _make_user_id(db_engine: Engine) -> uuid.UUID:
+    """``mfa_lockouts.user_id`` is a real FK to ``users.id`` (``ON DELETE CASCADE``, unlike
+    ``login_lockouts``' email-HMAC key, see ``rag_app.mfa``'s module docstring) -- every
+    direct-DB test below needs a genuine row to point at, same pattern as
+    ``test_mfa.py::test_claim_totp_step_lets_exactly_one_concurrent_attempt_through``."""
+    with Session(db_engine) as session:
+        user = User(
+            email=f"mfalock-direct-{uuid.uuid4().hex[:10]}@example.test",
+            password_hash=hash_password("correct horse battery staple"),
+        )
+        session.add(user)
+        session.commit()
+        return user.id
 
 
 def _next_code(secret: str) -> str:
@@ -128,7 +145,7 @@ def test_concurrent_mfa_failures_against_the_same_account_lose_no_updates(
     shape would instead let two concurrent readers both see the same ``failed_count`` and
     both write ``+1``, losing updates (the final count would be < N). This is the race test
     for T15.11.1's Done-when ("N bad codes lock atomically")."""
-    user_id = uuid.uuid4()
+    user_id = _make_user_id(db_engine)
     thread_count = 8
     barrier = threading.Barrier(thread_count)
 
@@ -171,7 +188,7 @@ def test_record_mfa_failure_is_a_single_atomic_statement() -> None:
 
 
 def test_the_first_free_attempts_never_lock(db_engine: Engine) -> None:
-    user_id = uuid.uuid4()
+    user_id = _make_user_id(db_engine)
     with Session(db_engine) as session:
         for _ in range(MFA_LOCKOUT_THRESHOLD):
             state = record_mfa_failure(session, user_id)
@@ -181,7 +198,7 @@ def test_the_first_free_attempts_never_lock(db_engine: Engine) -> None:
 
 
 def test_the_next_failure_past_the_threshold_locks_and_back_off_grows(db_engine: Engine) -> None:
-    user_id = uuid.uuid4()
+    user_id = _make_user_id(db_engine)
     with Session(db_engine) as session:
         for _ in range(MFA_LOCKOUT_THRESHOLD):
             record_mfa_failure(session, user_id)
@@ -198,7 +215,7 @@ def test_the_next_failure_past_the_threshold_locks_and_back_off_grows(db_engine:
 
 
 def test_clear_mfa_lockout_resets_the_counter_to_zero(db_engine: Engine) -> None:
-    user_id = uuid.uuid4()
+    user_id = _make_user_id(db_engine)
     with Session(db_engine) as session:
         for _ in range(MFA_LOCKOUT_THRESHOLD + 1):
             record_mfa_failure(session, user_id)
@@ -215,7 +232,7 @@ def test_clear_mfa_lockout_resets_the_counter_to_zero(db_engine: Engine) -> None
 
 
 def test_back_off_is_capped(db_engine: Engine) -> None:
-    user_id = uuid.uuid4()
+    user_id = _make_user_id(db_engine)
     with Session(db_engine) as session:
         state = None
         # Enough failures to blow well past the cap -- the lock must never exceed it.
@@ -230,7 +247,7 @@ def test_back_off_is_capped(db_engine: Engine) -> None:
 def test_a_reset_gap_starts_the_counter_fresh(db_engine: Engine) -> None:
     """A failure recorded long after ``MFA_LOCKOUT_RESET_AFTER_SECONDS`` of silence starts
     counting from 1 again, same reset shape as ``rag_app.lockout``."""
-    user_id = uuid.uuid4()
+    user_id = _make_user_id(db_engine)
     with Session(db_engine) as session:
         for _ in range(MFA_LOCKOUT_THRESHOLD):
             record_mfa_failure(session, user_id)
@@ -310,15 +327,22 @@ def test_step_up_success_clears_the_lockout_counter(api_env: Engine) -> None:
 
 def test_a_different_accounts_mfa_failures_never_lock_this_one(api_env: Engine) -> None:
     """Keyed by ``user_id``, never shared: another account racking up MFA failures must
-    never affect this one's own counter."""
+    never affect this one's own counter.
+
+    TWO SEPARATE ``TestClient`` instances on purpose: one shared client's cookie jar is
+    overwritten by whichever account logged in LAST (the attacker here), so a later
+    request using the victim's own explicit CSRF header would still carry the attacker's
+    session cookie from the jar and fail CSRF validation -- not the scenario this test
+    means to drive."""
     client = _client()
     victim_login, _ = _register_and_login(client)
     victim_secret = _enrol_and_confirm_mfa(client, victim_login)
 
-    attacker_login, _ = _register_and_login(client)
-    _enrol_and_confirm_mfa(client, attacker_login)
+    attacker_client = _client()
+    attacker_login, _ = _register_and_login(attacker_client)
+    _enrol_and_confirm_mfa(attacker_client, attacker_login)
     for _ in range(MFA_LOCKOUT_THRESHOLD + 5):
-        client.post(
+        attacker_client.post(
             "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(attacker_login)
         )
 
