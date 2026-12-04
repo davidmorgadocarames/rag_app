@@ -24,7 +24,16 @@ const DUMMY_FEATURE_ROUTES: readonly FeatureRoute[] = [
   { method: "GET", pattern: /^\/dummy-feature\/ping$/, stage: "dormant" },
 ];
 
-const FEATURE_ROUTES: readonly FeatureRoute[] = [...DUMMY_FEATURE_ROUTES];
+// T15.10.6 (DEC-076): `/me/features` -- always `stage: "launched"` (this endpoint is the
+// dormant-code mechanism's own "what can I see" surface, never itself dormant; the backend
+// mounts it with `security_control=True`, bypassing `stage` entirely -- "launched" here is
+// just the honest, always-true value for the frontend's own filter, same reasoning as the
+// backend side's own comment).
+const ME_FEATURES_ROUTES: readonly FeatureRoute[] = [
+  { method: "GET", pattern: /^\/me\/features$/, stage: "launched" },
+];
+
+const FEATURE_ROUTES: readonly FeatureRoute[] = [...DUMMY_FEATURE_ROUTES, ...ME_FEATURES_ROUTES];
 
 /** Every feature-route fragment that should be allowed right now, in the given shape --
  * same ``previewAll``/``stage`` contract as the backend's ``mounted_routers``. */

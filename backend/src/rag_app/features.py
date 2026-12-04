@@ -124,6 +124,15 @@ class FeatureEntry:
     # ``is_live(entry, preview_all=...)`` below is what the dashboard/probes should read
     # instead of assuming "listed in REGISTRY" already means "actually live".
     stage: Stage = "launched"
+    # T15.10.6 (DEC-076, dormant cascade §4 point 6: "each dormant function declares in
+    # which push it will launch"): the promotion id (one of PROMOTION_ORDER below) this
+    # DORMANT feature is expected to launch at. `None` for every non-dormant entry (no
+    # meaning once a feature is launched/retired) and for a feature that is dormant ON
+    # PURPOSE, forever (e.g. the `dummy-feature` fixture, which is not a REGISTRY entry at
+    # all and so never needs one). `overdue_dormant_features` below is the gate's own
+    # WARNING (never a hard failure outside `--final`) the moment `CURRENT_PROMOTION` is at
+    # or past this id and the feature is still dormant.
+    launch_target: str | None = None
 
 
 def is_live(entry: FeatureEntry, *, preview_all: bool = False) -> bool:
@@ -668,6 +677,11 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # (a reviewed commit, per X13) is therefore the ONLY change needed to turn the
         # cache on for real traffic.
         stage="dormant",
+        # T15.10.6 (DA-cache-A-3): the cache is expected to actually get called from
+        # `generation.py` by block 15-D, a hard dependency of the `15-P` promotion -- so
+        # `15-P` is the honest `launch_target` (the gate warns, never fails, if `15-P` is
+        # reached and this is still dormant).
+        launch_target="15-P",
     ),
     # --- Quality ---------------------------------------------------------------------
     FeatureEntry(
@@ -1022,6 +1036,62 @@ def check_dod_compliance(entries: tuple[FeatureEntry, ...] = REGISTRY) -> list[s
 
 def entries_by_status(status: FeatureStatus) -> tuple[FeatureEntry, ...]:
     return tuple(entry for entry in REGISTRY if entry.status == status)
+
+
+# --- launch_target / the gate's exceeded-target warning (T15.10.6, DEC-076) -----------------
+#
+# The ordered list of promotion ids `FeatureEntry.launch_target` refers to, and which one is
+# CURRENT (the most recently COMPLETED promotion, as of this commit). Bumped by the
+# orchestrator, as a reviewed commit, the moment a promotion actually ships -- same "only a
+# reviewed commit changes this" discipline as `stage` itself; never bumped by a coding agent,
+# and never inferred automatically (there is no single, generic way to tell "did 15-P ship"
+# from inside this module without an Azure/git call this module deliberately never makes).
+
+PROMOTION_ORDER: tuple[str, ...] = (
+    "14-close",
+    "15-P",
+    "16a-release",
+    "16-F",
+    "16b-P",
+    "17-P",
+    "19-P",
+    "20-P",
+    "21-P",
+    "22-freeze",
+)
+
+# The last promotion that has actually shipped as of this commit -- 15-P has not (see
+# PARALLEL_PLAN.md's own promotion nodes); bump this ONE line forward at each real promotion.
+CURRENT_PROMOTION: str = "14-close"
+
+
+def is_launch_target_exceeded(launch_target: str, current: str = CURRENT_PROMOTION) -> bool:
+    """True once ``current`` is AT OR PAST ``launch_target`` in :data:`PROMOTION_ORDER`. An
+    unknown id (typo, or a promotion genuinely not added to the order yet) is treated as NOT
+    exceeded -- fail safe, never a false warning for a name this list has not learned yet;
+    see ``test_every_launch_target_is_a_known_promotion_id`` for the check that catches a
+    typo structurally instead (a hard failure, not merely a missed warning)."""
+    if launch_target not in PROMOTION_ORDER or current not in PROMOTION_ORDER:
+        return False
+    return PROMOTION_ORDER.index(current) >= PROMOTION_ORDER.index(launch_target)
+
+
+def overdue_dormant_features(
+    entries: tuple[FeatureEntry, ...] = REGISTRY, current: str = CURRENT_PROMOTION
+) -> list[str]:
+    """Every dormant entry whose own ``launch_target`` has been reached (or passed) by
+    ``current`` -- a WARNING line for the gate (``scripts/gate/dormant_check.sh``), never a
+    hard failure on its own (only ``--final``'s separate "zero dormant features" rule fails
+    the gate; a feature slipping past its OWN declared target is a slip worth flagging early,
+    not yet a promotion blocker)."""
+    return [
+        f"{entry.id}: launch_target {entry.launch_target!r} reached (current promotion:"
+        f" {current!r}) but still dormant"
+        for entry in entries
+        if entry.stage == "dormant"
+        and entry.launch_target is not None
+        and is_launch_target_exceeded(entry.launch_target, current)
+    ]
 
 
 def feature_expected_here(entry: FeatureEntry, settings: Settings) -> bool:
@@ -1683,22 +1753,31 @@ def generate_feature_map(
         lines.append(f"### {group}")
         lines.append("")
         lines.append(
-            "| id | name | phase | status | page | health/quality probe | e2e spec(s) | mode |"
+            "| id | name | phase | status | stage | page | health/quality probe | e2e spec(s)"
+            " | mode |"
         )
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for entry in groups[group]:
             doc = docs[entry.id]
             e2e = ", ".join(f"`{spec}`" for spec in doc.e2e) if doc.e2e else "—"
             lines.append(
                 f"| `{entry.id}` | {_html_escape(entry.name)} | {entry.phase} | {entry.status}"
-                f" | {_html_escape(doc.page)} | {_probe_description(entry)} | {e2e}"
-                f" | {doc.mode} |"
+                f" | {entry.stage} | {_html_escape(doc.page)} | {_probe_description(entry)}"
+                f" | {e2e} | {doc.mode} |"
             )
         lines.append("")
         for entry in groups[group]:
             doc = docs[entry.id]
             lines.append(f"**`{entry.id}`** -- {entry.name}")
             lines.append("")
+            # T15.10.6 (DEC-076): a dormant entry's launch_target, right under its header --
+            # the one place a human skimming the map sees "this does not exist in prod yet,
+            # and when it is expected to".
+            if entry.stage == "dormant":
+                lines.append(
+                    f"- **Dormant** (X13) -- not mounted/run in the normal shape; only visible"
+                    f" with `preview_all=True`. launch_target: `{entry.launch_target or 'unset'}`"
+                )
             lines.append(f"- Prerequisites: {doc.prerequisites}")
             lines.append(f"- User steps: {doc.steps}")
             lines.append(f"- Observable result: {doc.observable}")

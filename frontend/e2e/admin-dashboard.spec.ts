@@ -292,6 +292,7 @@ test("the seeded dashboard matches the mockup's palette across every section (vi
         azure_only: false,
         expected_here: true,
         docs: "docs/TRD.md#admin-api",
+        stage: "launched",
       },
       {
         id: "identity-email-verification-reset",
@@ -305,6 +306,7 @@ test("the seeded dashboard matches the mockup's palette across every section (vi
         azure_only: false,
         expected_here: true,
         docs: "docs/RUNBOOK_AZURE.md#email",
+        stage: "launched",
       },
       {
         id: "rag-rerank",
@@ -318,6 +320,7 @@ test("the seeded dashboard matches the mockup's palette across every section (vi
         azure_only: false,
         expected_here: true,
         docs: "docs/adr/adr_phase9_rerank.md",
+        stage: "launched",
       },
       {
         // T13.12 fix (13-J3, user 2026-11-22): "ok" here (not "off") so the Defence lab tab
@@ -337,6 +340,7 @@ test("the seeded dashboard matches the mockup's palette across every section (vi
         azure_only: false,
         expected_here: true,
         docs: "docs/security/DEFENCE_LAB.md",
+        stage: "launched",
       },
       {
         id: "azure-internal-ingress",
@@ -350,6 +354,7 @@ test("the seeded dashboard matches the mockup's palette across every section (vi
         azure_only: true,
         expected_here: false,
         docs: "docs/TRD.md",
+        stage: "launched",
       },
     ];
     const seededAlerts = [

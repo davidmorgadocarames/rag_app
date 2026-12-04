@@ -19,6 +19,9 @@ function feature(partial: Partial<TriageFeature> & { id: string }): TriageFeatur
     dev_only: false,
     azure_only: false,
     expected_here: false,
+    // T15.10.6 (DEC-076): "launched" by default -- same reasoning as adminTriage.test.ts's
+    // own fixture helper.
+    stage: "launched",
     ...partial,
   };
 }
