@@ -14,7 +14,18 @@ from typing import Annotated, Any, Literal, Union, get_args, get_origin
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from rag_app.settings.alerts import AlertsSettings
+# DEBT-077 (block 15-H-alerts): this file deliberately imports NOTHING ELSE from `rag_app`
+# (see `test_backend_image.py::test_config_module_does_not_import_other_rag_app_modules`) --
+# the Dockerfile's narrow COPY only ever stages `rag_app/__init__.py` + this file before the
+# reranker-download layer, so `from rag_app.config import get_settings` must keep working
+# with NOTHING else under `rag_app/` present on disk yet. This is exactly why the
+# `rag_app.settings` package's mixins (see its own docstring for the intended migration
+# path) CANNOT be imported here and mixed into `Settings` via inheritance, despite that
+# being the obviously nicer shape -- `rag_app.settings.alerts.AlertsSettings` mirrors the
+# three fields declared directly below instead, as a same-shape "target contract" a later
+# block's Dockerfile/test-allow-list fix can switch this class to actually inherit from
+# (`test_settings_alerts.py::test_alert_fields_match_the_alertssettings_contract` keeps the
+# two in sync meanwhile -- see that file and `status/blocks/15-H-alerts.md` for the follow-up).
 
 # Development-only features (PHASE_PLANNING §1 rule 2, "fail-closed flags"): fake LLM
 # provider (Phase 16), defence lab (13), data explorer (19), code-fix (20). Each one is a
@@ -100,15 +111,11 @@ class JobSettings(BaseSettings):
         return v
 
 
-class Settings(JobSettings, AlertsSettings):
+class Settings(JobSettings):
     """Application (API) settings, populated from the environment / `.env`.
 
     Constructing them never fails on a missing secret; the API validates them in its
     lifespan (``validate_api_settings``) and refuses to start. Jobs use ``JobSettings``.
-
-    ``AlertsSettings`` (DEBT-077, block 15-H-alerts) is the first per-feature settings
-    mixin from the ``rag_app.settings`` package — see that package's docstring for how a
-    later block adds its own without editing this class body at all beyond its own base.
     """
 
     # --- Ollama / models (only 3 models across the whole system) ---
@@ -567,6 +574,16 @@ class Settings(JobSettings, AlertsSettings):
     # DAILY_ANSWER_CAP/rag_app.usage_cap above). 0 = off (ENV=dev only); ENV=prod requires a
     # positive cap -- see validate_api_settings.
     new_account_daily_cap: int = 20
+
+    # --- Security alerts (T15.11.2, block 15-H-alerts) ---
+    # These three mirror `rag_app.settings.alerts.AlertsSettings` field-for-field (see that
+    # module's docstring, and this file's own top-of-file DEBT-077 note, for why they are
+    # declared directly here instead of inherited from it). Empty recipient = the whole
+    # mechanism is a no-op (rag_app.alerts.process_pending_alerts), same "empty = no-op"
+    # contract SMTP_HOST already uses.
+    alert_recipient: str = ""
+    alert_daily_cap: int = Field(default=20, ge=1)
+    alert_dedup_window_seconds: int = Field(default=3600, ge=0)
 
     @model_validator(mode="after")
     def _default_require_email_verification_with_prod(self) -> Settings:

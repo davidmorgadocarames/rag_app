@@ -97,7 +97,9 @@ def test_a_storm_of_the_same_key_sends_exactly_one_mail(
     key = _key()
     with Session(db_engine) as session:
         for _ in range(9):  # the storm
-            record_security_event(session, kind="account_lockout", dedup_key=key, detail="9 accounts")
+            record_security_event(
+                session, kind="account_lockout", dedup_key=key, detail="9 accounts"
+            )
             session.commit()
 
     sent = process_pending_alerts(db_engine, today=_unique_day())

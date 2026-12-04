@@ -349,6 +349,39 @@ class EmailVerificationToken(Base):
     )
 
 
+class SecurityAlert(Base):
+    """Security-alert dedup state (0014, T15.11.2, block 15-H-alerts) -- see
+    ``rag_app.alerts`` for the actual read/write SQL (all raw ``text()``, X10 atomic
+    upserts; this class exists for schema completeness/introspection only, never queried
+    through the ORM). ``dedup_key`` carries no personal data -- callers choose it (e.g. just
+    the alert ``kind`` for a storm-wide dedup), never an email/account."""
+
+    __tablename__ = "security_alerts"
+
+    dedup_key: Mapped[str] = mapped_column(String, primary_key=True)
+    kind: Mapped[str] = mapped_column(String)
+    detail: Mapped[str | None] = mapped_column(String, nullable=True)
+    first_seen_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    last_seen_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    occurrence_count: Mapped[int] = mapped_column(BigInteger, server_default="1")
+    pending_count: Mapped[int] = mapped_column(Integer, server_default="1")
+    sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SecurityAlertDaily(Base):
+    """Global daily cap counter for alert e-mails SENT (0014, T15.11.2) -- same shape as
+    ``UsageDaily``/``NewAccountDaily``. No personal data."""
+
+    __tablename__ = "security_alert_daily"
+
+    day: Mapped[dt.date] = mapped_column(Date, primary_key=True)
+    sent: Mapped[int] = mapped_column(Integer, server_default="0")
+
+
 class SignupInvite(Base):
     """One-time, expiring admin-generated invite link (0013, T15.9.4, DEC-072 = D1) --
     ``AUTH_MODE=demo``'s ONLY way to register without an admin creating the account directly

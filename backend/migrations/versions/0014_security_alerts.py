@@ -98,8 +98,10 @@ def _require_roles() -> None:
 def upgrade() -> None:
     _require_roles()
     op.execute(SECURITY_ALERTS_TABLE)
-    op.execute("CREATE INDEX ix_security_alerts_pending ON security_alerts (last_seen_at)"
-               " WHERE pending_count > 0")
+    op.execute(
+        "CREATE INDEX ix_security_alerts_pending ON security_alerts (last_seen_at)"
+        " WHERE pending_count > 0"
+    )
     op.execute(SECURITY_ALERT_DAILY_TABLE)
     # Narrow secrag_app's default-privilege grant (see the module docstring): the app only
     # records occurrences — only the purger's retention sweep deletes a row.

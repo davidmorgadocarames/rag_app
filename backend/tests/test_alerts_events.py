@@ -61,7 +61,9 @@ def test_repeated_occurrences_of_the_same_key_accumulate(db_engine: Engine) -> N
             record_security_event(session, kind="account_lockout", dedup_key=key)
             session.commit()
         row = session.execute(
-            text("SELECT occurrence_count, pending_count FROM security_alerts WHERE dedup_key = :k"),
+            text(
+                "SELECT occurrence_count, pending_count FROM security_alerts WHERE dedup_key = :k"
+            ),
             {"k": key},
         ).one()
     assert row.occurrence_count == 7

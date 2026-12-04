@@ -31,6 +31,9 @@ properties:
   environmentId: /subscriptions/<subscription-id>/resourceGroups/rg-secrag/providers/Microsoft.App/managedEnvironments/<environment-name>
   configuration:
     triggerType: Manual
+    manualTriggerConfig:
+      parallelism: 1
+      replicaCompletionCount: 1
     replicaTimeout: 300
     replicaRetryLimit: 1
     secrets:

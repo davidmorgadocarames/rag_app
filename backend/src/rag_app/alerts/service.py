@@ -49,7 +49,9 @@ _RESERVE_CAP_SQL = """
     RETURNING d.sent
 """
 
-_MARK_SENT_SQL = "UPDATE security_alerts SET sent_at = now(), pending_count = 0 WHERE dedup_key = :key"
+_MARK_SENT_SQL = (
+    "UPDATE security_alerts SET sent_at = now(), pending_count = 0 WHERE dedup_key = :key"
+)
 
 _PURGE_OLD_SQL = """
     WITH victim AS (
@@ -66,7 +68,10 @@ def _subject(kind: str) -> str:
 
 
 def _body(kind: str, detail: str | None, occurrence_count: int) -> str:
-    lines = [f"Security alert: {kind}", f"Occurrences recorded since the last alert: {occurrence_count}"]
+    lines = [
+        f"Security alert: {kind}",
+        f"Occurrences recorded since the last alert: {occurrence_count}",
+    ]
     if detail:
         lines.append(detail)
     return "\n".join(lines)
