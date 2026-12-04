@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from rag_app import audit, lockout, metrics, warmup
+from rag_app import audit, lockout, metrics, spray_guard, warmup
 from rag_app import sessions as session_service
 from rag_app.api.deps import (
     SessionDep,
@@ -670,6 +670,13 @@ def login(
             result="invalid_credentials",
         )
         session.commit()
+        # T15.11.1 (12-attack review req C1): per-IP spraying guard -- bucketed by the
+        # client IP ALONE, across every DIFFERENT account this address has tried, never by
+        # email+ip like `rate_limit_login` above (which a spraying attacker defeats simply
+        # by rotating the target email). Raises its OWN 429 once this IP's shared failure
+        # budget is exhausted; the ordinary 401 below is reached only while it still has
+        # budget left.
+        spray_guard.record_spray_failure(http, "login")
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
     if settings.require_email_verification and not user.email_verified:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "email not verified")

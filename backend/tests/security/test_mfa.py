@@ -236,11 +236,21 @@ def test_step_up_with_an_invalid_code_is_rejected(api_env: Engine) -> None:
 def test_an_alerts_failure_never_changes_the_mfa_step_up_outcome(
     api_env: Engine, db_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DA-15-H-alerts-fix-1: ``rag_app.api.admin.mfa_step_up``'s ``record_security_event_safe``
-    call shares the SAME session/transaction as the ``EVENT_MFA_STEPUP_FAILURE`` audit row
-    written immediately before it. Forcing the underlying ``record_security_event`` to raise
-    must NOT turn this routine 403 into an unhandled 500, and must NOT roll back the audit
-    row or the session's own commit -- the SAVEPOINT isolates the alert write alone."""
+    """DA-15-H-alerts-fix-1, updated for T15.11.1 (block 15-H-mfa): the
+    ``record_security_event_safe`` call this test exercises now lives inside
+    ``rag_app.mfa.record_mfa_failure``, called by ``rag_app.api.admin.mfa_step_up``'s
+    failure branch, and -- same conditional shape as ``rag_app.lockout.record_failed_
+    login``'s own ``account_lockout`` alert -- it only fires on the ONE attempt that
+    actually SETS the lockout, never on every mere failure. Drives
+    ``MFA_LOCKOUT_THRESHOLD`` harmless failures first (none of which reach the alert call
+    at all), then the locking attempt, which is the only one that reaches the
+    (monkeypatched, raising) alert and shares the SAME session/transaction as the
+    ``EVENT_MFA_STEPUP_FAILURE`` audit row written immediately before it. Forcing the
+    underlying ``record_security_event`` to raise must NOT turn this routine 403 into an
+    unhandled 500, and must NOT roll back the audit row or the session's own commit --
+    the SAVEPOINT isolates the alert write alone."""
+    from rag_app.mfa import MFA_LOCKOUT_THRESHOLD
+
     monkeypatch.setattr(
         "rag_app.alerts.events.record_security_event",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom: simulated alerts failure")),
@@ -255,6 +265,12 @@ def test_an_alerts_failure_never_changes_the_mfa_step_up_outcome(
         headers=_csrf_header(register),
     )
 
+    for _ in range(MFA_LOCKOUT_THRESHOLD):
+        free_attempt = client.post(
+            "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(register)
+        )
+        assert free_attempt.status_code == 403
+
     with db_engine.connect() as conn:
         before_audit = conn.execute(
             text("SELECT count(*) FROM audit_events WHERE event_type = 'mfa_stepup_failure'")
@@ -263,7 +279,8 @@ def test_an_alerts_failure_never_changes_the_mfa_step_up_outcome(
     step_up = client.post(
         "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(register)
     )
-    # Outcome unchanged: still a routine 403, never an unhandled 500.
+    # Outcome unchanged: still a routine 403, never an unhandled 500 -- this IS the
+    # locking attempt, the only one that reaches record_security_event_safe.
     assert step_up.status_code == 403
 
     with db_engine.connect() as conn:

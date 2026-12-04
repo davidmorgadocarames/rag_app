@@ -42,11 +42,10 @@ from sqlalchemy import Engine, delete, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from rag_app import audit, metrics
+from rag_app import audit, metrics, spray_guard
 from rag_app import mfa as mfa_service
 from rag_app import sessions as session_service
 from rag_app.admin_audit import record_admin_action
-from rag_app.alerts import record_security_event_safe
 from rag_app.api.auth import CurrentUserDep, set_csrf_cookie, set_session_cookie
 from rag_app.api.deps import (
     RATE_LIMIT_BLOCK_ACTION_WAKE,
@@ -1572,6 +1571,24 @@ def mfa_step_up(
     if not cookie_raw:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
 
+    # T15.11.1 (12-attack review req C1): per-account MFA lockout -- checked BEFORE any
+    # code is verified (same "fail fast, do not even try" shape as
+    # rag_app.api.auth.login's own lockout check), so a locked account's guess costs no
+    # TOTP comparison at all.
+    lock = mfa_service.mfa_locked_until(session, user.id)
+    if lock is not None and lock > dt.datetime.now(dt.UTC):
+        retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
+        metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
+        audit.record_event(
+            session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked"
+        )
+        session.commit()
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "too many failed attempts; MFA temporarily locked",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     secret = unwrap_key(record.secret_encrypted).decode()
     # T15.2.12/DEBT-052: claim_totp_step is the SAME atomic anti-replay UPDATE as
     # mfa_confirm/mfa_enroll use -- a code already accepted (here or on either of those two
@@ -1587,18 +1604,21 @@ def mfa_step_up(
         audit.record_event(
             session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
         )
-        # T15.11.2-fix (DA-15-H-alerts-3): the closest REAL "MFA failure path" today -- the
-        # per-account TOTP failure-lockout counter T15.11.1 (block 15-H-mfa) would add has
-        # not shipped yet (status `todo` as of this fix). Literal, storm-wide
-        # dedup_key="mfa_failure" (never per-account, no PII in the alert table), same
-        # reasoning as rag_app.lockout.record_failed_login's account_lockout wiring: many
-        # accounts' MFA step-up failures in the same burst collapse into ONE deduped mail.
-        # DA-15-H-alerts-fix-1: record_security_event_safe (SAVEPOINT + never raises) so a
-        # security_alerts problem can never roll back the audit row just written above or
-        # turn this 403 into an unhandled 500.
-        record_security_event_safe(session, kind="mfa_failure", dedup_key="mfa_failure")
+        # T15.11.1 (block 15-H-mfa): the REAL per-account MFA failure-lockout counter --
+        # replaces the 15-H-alerts temporary storm-wide `dedup_key="mfa_failure"`
+        # substitution (T15.11.2-fix/DA-15-H-alerts-3), which existed only because this
+        # counter had not shipped yet. `record_mfa_failure` is one atomic upsert (X10) and
+        # only fires its OWN `record_security_event_safe(kind="mfa_lockout", ...)` when
+        # THIS call is the one that actually sets `locked_until` -- same conditional shape
+        # as `rag_app.lockout.record_failed_login`'s own `account_lockout` alert, never on
+        # every mere failure.
+        mfa_service.record_mfa_failure(session, user.id)
         session.commit()  # persist the (non-)claim attempt either way
         metrics.MFA_STEP_UP_TOTAL.labels(result="failure").inc()
+        # T15.11.1: per-IP spraying guard -- bucketed by the client IP ALONE, across every
+        # DIFFERENT account this address has tried, never by the per-account counter
+        # above. Raises its OWN 429 once this IP's shared failure budget is exhausted.
+        spray_guard.record_spray_failure(http, "mfa")
         # T15.2.12-fix/DA-15-B2-2: `step is not None` here means the code WAS correct for
         # this secret (verify_totp_code_with_step matched a real window) but claim_totp_step
         # already refused it, and the recovery-code fallback above also failed (a TOTP-shaped
@@ -1615,6 +1635,10 @@ def mfa_step_up(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session no longer valid")
     session_service.set_mfa_verified(session, new_raw)
     audit.record_event(session, audit.EVENT_MFA_STEPUP_SUCCESS, user_id=user.id, result="success")
+    # T15.11.1: a successful step-up clears the account's own MFA-lockout counter (the next
+    # failure starts fresh), same "success clears the counter" shape as
+    # rag_app.lockout.clear_lockout after a successful login.
+    mfa_service.clear_mfa_lockout(session, user.id)
     session.commit()
     set_session_cookie(response, new_raw)
     set_csrf_cookie(response, new_raw)
