@@ -42,10 +42,12 @@ def _item(
     grounded: bool = True,
     correct: bool | None = True,
 ) -> ItemResult:
+    if retrieved_docs is None:
+        retrieved_docs = [expected_doc] if expected_doc else []
     return ItemResult(
         id=id,
         answerable=answerable,
-        retrieved_docs=retrieved_docs if retrieved_docs is not None else ([expected_doc] if expected_doc else []),
+        retrieved_docs=retrieved_docs,
         expected_doc=expected_doc,
         abstained=abstained,
         grounded=grounded,
@@ -330,10 +332,13 @@ def test_v2_turn_id_is_dialogue_id_hash_turn_index() -> None:
 # --- gate._check: quarantine affects ONLY its own named metric ----------------------------
 
 
+_V1_THRESHOLDS = {"correctness": 0.85, "retrieval_recall": 0.85}
+
+
 def test_check_without_quarantine_fails_on_the_flaky_items_metric(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(gate, "_load_json", lambda _path: {"correctness": 0.85, "retrieval_recall": 0.85})
+    monkeypatch.setattr(gate, "_load_json", lambda _path: _V1_THRESHOLDS)
     monkeypatch.setattr(gate, "_judge_validation_failure", lambda: None)
     results = [
         _item(id="flaky", correct=False, retrieved_docs=["docA"], expected_doc="docA"),
@@ -351,7 +356,7 @@ def test_check_quarantine_removes_the_item_from_its_metrics_numerator_and_denomi
 ) -> None:
     """Fails on pre-exam-quarantine code: ``_check`` took no ``results``/quarantine argument
     at all, so a quarantined item could never be excluded from anything."""
-    monkeypatch.setattr(gate, "_load_json", lambda _path: {"correctness": 0.85, "retrieval_recall": 0.85})
+    monkeypatch.setattr(gate, "_load_json", lambda _path: _V1_THRESHOLDS)
     monkeypatch.setattr(gate, "_judge_validation_failure", lambda: None)
     results = [
         _item(id="flaky", correct=False, retrieved_docs=["docA"], expected_doc="docA"),
@@ -368,7 +373,9 @@ def test_check_quarantine_removes_the_item_from_its_metrics_numerator_and_denomi
     assert any("retrieval_recall" in f for f in failures)
 
 
-def test_check_quarantine_for_an_unmeasured_item_id_is_a_no_op(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_check_quarantine_for_an_unmeasured_item_id_is_a_no_op(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(gate, "_load_json", lambda _path: {"correctness": 0.85})
     monkeypatch.setattr(gate, "_judge_validation_failure", lambda: None)
     results = [_item(id="flaky", correct=False)]
@@ -380,14 +387,17 @@ def test_check_quarantine_for_an_unmeasured_item_id_is_a_no_op(monkeypatch: pyte
 
 # --- gate._check_v2: golden-set v2 turn quarantine (numerator AND denominator) ------------
 
+_V2_FLOORS_CRR_ENFORCED = {
+    "conversational_reply_rate": 1.0,
+    "enforce": {"conversational_reply_rate": True},
+}
 
-def test_check_v2_without_quarantine_fails_on_the_flaky_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+
+def test_check_v2_without_quarantine_fails_on_the_flaky_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Reproduces F78 (``conversational_reply_rate`` flipped 0.944 < 1.000 floor)."""
-    monkeypatch.setattr(
-        gate,
-        "_load_json_any",
-        lambda _path: {"conversational_reply_rate": 1.0, "enforce": {"conversational_reply_rate": True}},
-    )
+    monkeypatch.setattr(gate, "_load_json_any", lambda _path: _V2_FLOORS_CRR_ENFORCED)
     turns = [
         _turn(dialogue_id="greeting-01", expected_intent="chitchat", observed_intent="chitchat"),
         _turn(dialogue_id="greeting-02", expected_intent="chitchat", observed_intent="chitchat"),
@@ -404,11 +414,7 @@ def test_check_v2_quarantine_removes_the_turn_from_numerator_and_denominator(
 ) -> None:
     """Fails on pre-exam-quarantine code: ``_check_v2`` took no ``results``/quarantine
     argument, so a flaky turn could never be excluded."""
-    monkeypatch.setattr(
-        gate,
-        "_load_json_any",
-        lambda _path: {"conversational_reply_rate": 1.0, "enforce": {"conversational_reply_rate": True}},
-    )
+    monkeypatch.setattr(gate, "_load_json_any", lambda _path: _V2_FLOORS_CRR_ENFORCED)
     turns = [
         _turn(dialogue_id="greeting-01", expected_intent="chitchat", observed_intent="chitchat"),
         _turn(dialogue_id="greeting-02", expected_intent="chitchat", observed_intent="chitchat"),
@@ -447,14 +453,13 @@ def _patch_eval_paths(monkeypatch: pytest.MonkeyPatch, eval_dir: Path) -> None:
     (eval_dir / "judge_validation.json").write_text(
         json.dumps({"cohen_kappa": 0.9, "threshold": 0.6}), encoding="utf-8"
     )
-    (eval_dir / "v2_floors.json").write_text(
-        json.dumps({"conversational_reply_rate": 1.0, "enforce": {"conversational_reply_rate": True}}),
-        encoding="utf-8",
-    )
+    (eval_dir / "v2_floors.json").write_text(json.dumps(_V2_FLOORS_CRR_ENFORCED), encoding="utf-8")
 
 
 def _patch_pipeline(
-    monkeypatch: pytest.MonkeyPatch, v1_results: list[ItemResult], v2_results: list[DialogueTurnResult]
+    monkeypatch: pytest.MonkeyPatch,
+    v1_results: list[ItemResult],
+    v2_results: list[DialogueTurnResult],
 ) -> None:
     monkeypatch.setattr(gate, "_stack_available", lambda: True)
     monkeypatch.setattr(gate, "load_golden_set", lambda _path: [])
@@ -536,7 +541,14 @@ def test_main_fails_on_an_expired_quarantine_entry_even_if_the_metric_itself_pas
     expires_at = added_at + dt.timedelta(days=7)  # 3 days in the past
     _write(
         eval_dir / "quarantine.json",
-        [_valid_entry(id="bac-rank-2021", metric="correctness", added_at=added_at, expires_at=expires_at)],
+        [
+            _valid_entry(
+                id="bac-rank-2021",
+                metric="correctness",
+                added_at=added_at,
+                expires_at=expires_at,
+            )
+        ],
     )
     # Every item is correct -- the metric itself would PASS on its own.
     v1_results = [
@@ -581,7 +593,8 @@ def test_main_fails_when_a_deterministic_metric_is_named_in_quarantine_json(
 ) -> None:
     eval_dir = tmp_path / "eval"
     eval_dir.mkdir()
-    _write(eval_dir / "quarantine.json", [_valid_entry(id="bac-rank-2021", metric="retrieval_recall")])
+    entry = _valid_entry(id="bac-rank-2021", metric="retrieval_recall")
+    _write(eval_dir / "quarantine.json", [entry])
     monkeypatch.setattr(gate, "QUARANTINE_PATH", eval_dir / "quarantine.json")
 
     def _must_not_be_called() -> bool:

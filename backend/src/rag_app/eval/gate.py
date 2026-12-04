@@ -179,13 +179,18 @@ def _parse_quarantine_entry(raw: Any) -> QuarantineEntry:
         raise QuarantineError("quarantine-malformed: entry 'id' must be a non-empty string")
     metric = raw["metric"]
     if not isinstance(metric, str) or not metric:
-        raise QuarantineError(f"quarantine-malformed: entry {entry_id!r}: 'metric' must be a non-empty string")
+        raise QuarantineError(
+            f"quarantine-malformed: entry {entry_id!r}: 'metric' must be a non-empty string"
+        )
     evidence = raw["evidence"]
-    if not isinstance(evidence, list) or not evidence or not all(
-        isinstance(item, str) and item for item in evidence
+    if (
+        not isinstance(evidence, list)
+        or not evidence
+        or not all(isinstance(item, str) and item for item in evidence)
     ):
         raise QuarantineError(
-            f"quarantine-malformed: entry {entry_id!r}: 'evidence' must be a non-empty list of strings"
+            f"quarantine-malformed: entry {entry_id!r}: "
+            "'evidence' must be a non-empty list of strings"
         )
     debt_row = raw["debt_row"]
     if not isinstance(debt_row, str) or not _DEBT_ROW_RE.match(debt_row):
@@ -194,7 +199,9 @@ def _parse_quarantine_entry(raw: Any) -> QuarantineEntry:
         )
     added_by = raw["added_by"]
     if not isinstance(added_by, str) or not added_by:
-        raise QuarantineError(f"quarantine-malformed: entry {entry_id!r}: 'added_by' must be a non-empty string")
+        raise QuarantineError(
+            f"quarantine-malformed: entry {entry_id!r}: 'added_by' must be a non-empty string"
+        )
     added_at = _parse_iso(raw["added_at"], "added_at", entry_id)
     expires_at = _parse_iso(raw["expires_at"], "expires_at", entry_id)
     if expires_at <= added_at:
@@ -227,7 +234,9 @@ def load_quarantine(path: Path = QUARANTINE_PATH) -> list[QuarantineEntry]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise QuarantineError(f"quarantine-malformed: quarantine.json is not valid JSON: {exc}") from exc
+        raise QuarantineError(
+            f"quarantine-malformed: quarantine.json is not valid JSON: {exc}"
+        ) from exc
     if not isinstance(raw, list):
         raise QuarantineError(
             "quarantine-malformed: quarantine.json must be a JSON array (empty list by default)"
@@ -241,7 +250,8 @@ def load_quarantine(path: Path = QUARANTINE_PATH) -> list[QuarantineEntry]:
                 else "not a metric this gate recognises"
             )
             raise QuarantineError(
-                f"quarantine-not-allowed: entry {entry.id!r} names metric {entry.metric!r} ({reason})"
+                f"quarantine-not-allowed: entry {entry.id!r} names metric "
+                f"{entry.metric!r} ({reason})"
             )
     return entries
 
