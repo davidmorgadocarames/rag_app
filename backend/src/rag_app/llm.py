@@ -19,9 +19,11 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
+import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
-from typing import Any, Protocol, TypeVar
+from dataclasses import dataclass, field
+from typing import Any, NoReturn, Protocol, TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -182,6 +184,40 @@ def _tag_call_type(exc: BaseException, call_type: str) -> None:
     ``call_type``."""
     if "call_type" not in exc.__dict__:
         exc.__dict__["call_type"] = call_type
+
+
+_URL_IN_HTTP_ERROR_MESSAGE_RE = re.compile(r"for url '[^']*'")
+
+
+def _scrub_request_url(exc: httpx.HTTPStatusError) -> httpx.HTTPStatusError:
+    """T15.4.8 (DEBT-070): ``httpx.HTTPStatusError``'s own auto-generated message
+    (``Response.raise_for_status()``) embeds the FULL request URL -- for
+    :class:`AzureOpenAIChat` that is ``{endpoint}/openai/deployments/{deployment}/...``, i.e.
+    the Azure endpoint HOST and the DEPLOYMENT NAME, both sensitive (a deployment name can be
+    specific enough to identify the environment). Returns a NEW ``HTTPStatusError`` with the
+    SAME ``request``/``response`` objects (so a caller's ``exc.response.status_code`` check,
+    e.g. :func:`_call_with_bounded_retries`, keeps working unchanged) but a message with the
+    URL replaced -- so ``str(exc)``/an unhandled traceback never shows it, even for a future
+    caller that does not follow this codebase's own established discipline of logging only
+    ``type(exc).__name__`` for a caught exception, never its text (see e.g.
+    ``eval.azure_side_by_side._diagnostic_info``'s identical reasoning)."""
+    scrubbed_message = _URL_IN_HTTP_ERROR_MESSAGE_RE.sub("for url [redacted]", str(exc))
+    return httpx.HTTPStatusError(scrubbed_message, request=exc.request, response=exc.response)
+
+
+def _reraise_scrubbed(exc: Exception, call_type: str) -> NoReturn:
+    """Shared by ``chat``/``chat_json``'s ``except`` blocks: tags ``call_type`` (part 2g) and
+    re-raises -- an ``httpx.HTTPStatusError`` is first replaced with a URL-scrubbed copy
+    (:func:`_scrub_request_url`), raised with ``from None`` so the ORIGINAL (URL-bearing)
+    exception never appears in the traceback's ``__cause__`` chain either. Any other
+    exception type is re-raised completely unchanged (never scrubbed -- only this one type is
+    known to embed the URL, see :func:`_scrub_request_url`'s own docstring)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        scrubbed = _scrub_request_url(exc)
+        _tag_call_type(scrubbed, call_type)
+        raise scrubbed from None
+    _tag_call_type(exc, call_type)
+    raise exc
 
 
 def _validate_json_content(content: str, schema: type[SchemaT]) -> SchemaT:
@@ -413,6 +449,23 @@ class AzureReasoningBudgetExhausted(ValueError):
     anything, so it is no longer mislabeled with this reasoning-specific exception."""
 
 
+def _record_provider_cache_usage(usage_payload: object) -> None:
+    """T15.7.4 (cache-A follow-up, option 7): measures Azure's own prompt-caching usage
+    (``usage.prompt_tokens_details.cached_tokens``) on the REAL response payload via
+    ``rag_app.cache.extract_provider_cache_usage`` -- telemetry only, best effort: a
+    missing/malformed ``usage`` field (Ollama never has this field at all; an older Azure
+    OpenAI API version) or any failure inside the metric call itself must never break a
+    chat response that otherwise succeeded."""
+    if not isinstance(usage_payload, dict):
+        return
+    from rag_app.cache import extract_provider_cache_usage
+
+    try:
+        extract_provider_cache_usage(usage_payload)
+    except Exception:  # noqa: BLE001 - telemetry only, see this function's own docstring
+        logger.warning("provider cache usage not recorded (malformed usage payload)")
+
+
 def parse_azure_chat_response(data: dict[str, Any], *, reasoning_model: bool = False) -> str:
     """Extract the assistant message content from an Azure OpenAI chat response.
 
@@ -437,6 +490,150 @@ def parse_azure_chat_response(data: dict[str, Any], *, reasoning_model: bool = F
             "content (finish_reason=length, content empty) -- raise max_completion_tokens"
         )
     return content
+
+
+# --- T15.4.9 (block 15-D, DEBT-071): per-deployment pacing + bounded 429 retry -------------
+#
+# Reuses the SHAPE of ``eval.azure_side_by_side``'s own ``_DeploymentPacer``/
+# ``_call_with_bounded_retries`` (part 2g) -- that module is eval-only tooling, never
+# imported FROM production code (the dependency must only ever point eval -> production,
+# never the reverse), so this is an independent, production copy rather than a shared
+# import; both are intentionally kept parallel, not merged, until a real third caller would
+# justify extracting a shared module (not done here, see DEBT_REGISTER for the dedup
+# follow-up). Unlike the eval tool's version, there is no cost-guard reservation here -- just
+# pacing and retry, around the SAME ``httpx.post``/``httpx.stream`` calls ``chat``/
+# ``chat_json``/``chat_stream`` already made.
+
+_AZURE_TOKENS_PER_MINUTE_DEFAULT = 10_000.0
+_AZURE_RATE_WINDOW_SECONDS = 60.0
+_AZURE_MAX_RETRIES_ON_429 = 3
+_AZURE_DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
+# A defensive fallback only -- every real call site in this codebase always passes an
+# explicit `max_tokens`/`max_completion_tokens` bound (DA-31b-3).
+_AZURE_DEFAULT_WORST_CASE_TOKENS = 2048.0
+
+_RATELIMIT_REMAINING_REQUESTS_HEADER = "x-ratelimit-remaining-requests"
+_RATELIMIT_REMAINING_TOKENS_HEADER = "x-ratelimit-remaining-tokens"
+_RETRY_AFTER_HEADER = "retry-after"
+_RETRY_AFTER_MS_HEADER = "retry-after-ms"
+
+
+def _header_float(response: httpx.Response, header: str) -> float | None:
+    """Never raises -- a lightweight test double (or any response-like object with no
+    ``.headers`` at all) is treated the same as a real response carrying neither rate-limit
+    header."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    value = headers.get(header)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def _retry_after_seconds(response: httpx.Response, *, default: float) -> float:
+    """``retry-after-ms`` (higher precision) wins over ``retry-after`` (whole seconds);
+    falls back to ``default`` when the response carries neither. Never negative."""
+    ms = _header_float(response, _RETRY_AFTER_MS_HEADER)
+    if ms is not None:
+        return max(0.0, ms / 1000.0)
+    seconds = _header_float(response, _RETRY_AFTER_HEADER)
+    if seconds is not None:
+        return max(0.0, seconds)
+    return default
+
+
+@dataclass
+class _AzureDeploymentPacer:
+    """Per-deployment token-bucket pacing: BEFORE a call, if this deployment's estimated
+    remaining per-minute token budget would not cover this call's own worst-case bound,
+    sleep until the next minute window instead of firing and hoping. Budget defaults to
+    :data:`_AZURE_TOKENS_PER_MINUTE_DEFAULT` until a REAL response reports
+    ``x-ratelimit-remaining-tokens``/``x-ratelimit-remaining-requests``, which then replaces
+    the estimate with Azure's own number for the rest of that window."""
+
+    tokens_per_minute: float = _AZURE_TOKENS_PER_MINUTE_DEFAULT
+    _window_start: float = field(default_factory=time.monotonic, repr=False)
+    _tokens_used: float = field(default=0.0, repr=False)
+    _last_remaining_tokens: float | None = field(default=None, repr=False)
+    _last_remaining_requests: float | None = field(default=None, repr=False)
+
+    def wait_before_call(self, worst_case_tokens: float, *, sleep: Callable[[float], None]) -> None:
+        now = time.monotonic()
+        elapsed = now - self._window_start
+        if elapsed >= _AZURE_RATE_WINDOW_SECONDS:
+            self._reset_window(now)
+            elapsed = 0.0
+        tokens_budget_left = (
+            self._last_remaining_tokens
+            if self._last_remaining_tokens is not None
+            else self.tokens_per_minute - self._tokens_used
+        )
+        out_of_requests = (
+            self._last_remaining_requests is not None and self._last_remaining_requests <= 0
+        )
+        if worst_case_tokens > tokens_budget_left or out_of_requests:
+            wait_s = _AZURE_RATE_WINDOW_SECONDS - elapsed
+            if wait_s > 0:
+                sleep(wait_s)
+            self._reset_window(time.monotonic())
+        self._tokens_used += worst_case_tokens
+
+    def observe_response(self, response: httpx.Response) -> None:
+        remaining_tokens = _header_float(response, _RATELIMIT_REMAINING_TOKENS_HEADER)
+        if remaining_tokens is not None:
+            self._last_remaining_tokens = remaining_tokens
+        remaining_requests = _header_float(response, _RATELIMIT_REMAINING_REQUESTS_HEADER)
+        if remaining_requests is not None:
+            self._last_remaining_requests = remaining_requests
+
+    def _reset_window(self, now: float) -> None:
+        self._window_start = now
+        self._tokens_used = 0.0
+        self._last_remaining_tokens = None
+        self._last_remaining_requests = None
+
+
+_AZURE_PACERS: dict[str, _AzureDeploymentPacer] = {}
+
+
+def _pacer_for_deployment(deployment: str) -> _AzureDeploymentPacer:
+    return _AZURE_PACERS.setdefault(deployment, _AzureDeploymentPacer())
+
+
+def reset_azure_pacers_for_tests() -> None:
+    """Clears the module-level pacer registry -- tests only (a real process keeps one pacer
+    per deployment for its whole life; a test that asserts pacing behaviour needs a FRESH
+    window, same reasoning as any other module-level-state reset helper in this codebase)."""
+    _AZURE_PACERS.clear()
+
+
+def _call_with_bounded_retries(
+    fn: Callable[[], httpx.Response], *, max_retries: int = _AZURE_MAX_RETRIES_ON_429
+) -> httpx.Response:
+    """Up to ``max_retries`` retries, only on HTTP 429. Waits the time Azure's own
+    ``retry-after``/``retry-after-ms`` header indicates before each retry, falling back to a
+    short growing backoff when neither header is present. A 429 past ``max_retries`` (or any
+    other error) propagates -- never a silent infinite loop (T15.4.9's "the router/answer
+    degrade gracefully when retries run out": the caller sees the SAME ``httpx.HTTPStatusError``
+    it always would have, now only after genuinely exhausting the bounded retry budget)."""
+    attempt = 0
+    while True:
+        try:
+            response = fn()
+            response.raise_for_status()
+            return response
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 429 or attempt >= max_retries:
+                raise
+            wait_s = _retry_after_seconds(
+                exc.response, default=_AZURE_DEFAULT_RETRY_BACKOFF_SECONDS * (attempt + 1)
+            )
+            time.sleep(wait_s)
+            attempt += 1
 
 
 class AzureOpenAIChat:
@@ -477,6 +674,31 @@ class AzureOpenAIChat:
             f"{self.endpoint}/openai/deployments/{self.deployment}"
             f"/chat/completions?api-version={self.api_version}"
         )
+
+    def _paced_post(self, body: dict[str, Any], max_tokens: int | None) -> httpx.Response:
+        """T15.4.9 (DEBT-071): paces this deployment's calls (proactive, before firing) and
+        retries a 429 up to :data:`_AZURE_MAX_RETRIES_ON_429` times honouring
+        ``retry-after``/``retry-after-ms``. ``max_tokens`` (``None`` falls back to
+        :data:`_AZURE_DEFAULT_WORST_CASE_TOKENS`, a defensive default -- every real call site
+        in this codebase always passes an explicit bound) is the worst-case output size the
+        pacer reserves against; the real usage, once known, has no bearing on THIS call's own
+        pacing (the NEXT call on this deployment benefits from Azure's own
+        ``x-ratelimit-remaining-*`` headers via :meth:`_AzureDeploymentPacer.observe_response`
+        instead)."""
+        pacer = _pacer_for_deployment(self.deployment)
+        worst_case = (
+            float(max_tokens) if max_tokens is not None else _AZURE_DEFAULT_WORST_CASE_TOKENS
+        )
+        pacer.wait_before_call(worst_case, sleep=time.sleep)
+
+        def _attempt() -> httpx.Response:
+            return httpx.post(
+                self._url(), headers=self._headers(), json=body, timeout=_TIMEOUT_SECONDS
+            )
+
+        response = _call_with_bounded_retries(_attempt)
+        pacer.observe_response(response)
+        return response
 
     def _headers(self) -> dict[str, str]:
         return {"api-key": self.api_key, "Content-Type": "application/json"}
@@ -545,19 +767,19 @@ class AzureOpenAIChat:
         (T11.3.4 — see config.py's ``num_ctx_answer`` note). ``call_type`` is used to tag any
         exception this call raises (part 2g, :func:`_tag_call_type`) for a caller several
         layers up to report which call type failed.
+
+        T15.4.9 (DEBT-071): paced per deployment and 429-retried (bounded) via
+        :meth:`_paced_post` -- see that method's own docstring.
         """
         try:
-            response = httpx.post(
-                self._url(),
-                headers=self._headers(),
-                json=self._body(messages, temperature, max_tokens, stream=False),
-                timeout=_TIMEOUT_SECONDS,
+            response = self._paced_post(
+                self._body(messages, temperature, max_tokens, stream=False), max_tokens
             )
-            response.raise_for_status()
-            return parse_azure_chat_response(response.json(), reasoning_model=self.reasoning_model)
+            body = response.json()
+            _record_provider_cache_usage(body.get("usage"))
+            return parse_azure_chat_response(body, reasoning_model=self.reasoning_model)
         except Exception as exc:
-            _tag_call_type(exc, call_type)
-            raise
+            _reraise_scrubbed(exc, call_type)
 
     def chat_stream(
         self,
@@ -575,7 +797,23 @@ class AzureOpenAIChat:
         the token counts from the final ``usage`` chunk are added to it (Azure emits
         them because ``stream_options.include_usage`` is set). ``num_ctx``/``call_type``:
         see ``chat``.
+
+        T15.4.9 (DEBT-071): proactively PACED per deployment (same
+        :class:`_AzureDeploymentPacer` ``chat``/``chat_json`` use), but **not bounded-429-
+        retried** here -- a self-reported boundary (also in the ADR): retrying a
+        Server-Sent-Events stream safely would need buffering/re-emitting whatever partial
+        content a failed attempt already yielded, or guaranteeing the caller never saw any
+        of it, which this generator's current shape (``yield`` straight from the open
+        connection) does not support without a larger refactor. A 429 here propagates
+        immediately as ``httpx.HTTPStatusError``, same as before this block, and the pacing
+        this call DOES get still reduces how often that happens in the first place. ``chat``/
+        ``chat_json`` (never user-facing mid-stream) get the full bounded retry.
         """
+        pacer = _pacer_for_deployment(self.deployment)
+        worst_case = (
+            float(max_tokens) if max_tokens is not None else _AZURE_DEFAULT_WORST_CASE_TOKENS
+        )
+        pacer.wait_before_call(worst_case, sleep=time.sleep)
         with httpx.stream(
             "POST",
             self._url(),
@@ -584,6 +822,7 @@ class AzureOpenAIChat:
             timeout=_TIMEOUT_SECONDS,
         ) as response:
             response.raise_for_status()
+            pacer.observe_response(response)
             for line in response.iter_lines():
                 if not line or not line.startswith("data:"):
                     continue
@@ -604,6 +843,8 @@ class AzureOpenAIChat:
                             completion_tokens=int(chunk_usage.get("completion_tokens", 0)),
                         )
                     )
+                if chunk_usage:
+                    _record_provider_cache_usage(chunk_usage)
 
     def chat_json(
         self,
@@ -624,23 +865,23 @@ class AzureOpenAIChat:
         ``_chat_json_with_retry`` for the validate/retry/fallback contract (T14.1.2, extended
         by DEBT-069 (2)/part 2g to also cover :class:`AzureReasoningBudgetExhausted`). Any
         exception that still escapes that contract (e.g. an HTTP error) is tagged with
-        ``call_type`` (:func:`_tag_call_type`) before propagating."""
+        ``call_type`` (:func:`_tag_call_type`) before propagating.
+
+        T15.4.9 (DEBT-071): paced per deployment and 429-retried (bounded) via
+        :meth:`_paced_post`, same as ``chat`` -- each of ``_chat_json_with_retry``'s own
+        (separate, schema-validation) retries makes its OWN fresh paced/429-retried attempt.
+        """
 
         def _call() -> str:
             try:
-                response = httpx.post(
-                    self._url(),
-                    headers=self._headers(),
-                    json=self._json_body(messages, temperature, max_tokens, schema),
-                    timeout=_TIMEOUT_SECONDS,
+                response = self._paced_post(
+                    self._json_body(messages, temperature, max_tokens, schema), max_tokens
                 )
-                response.raise_for_status()
-                return parse_azure_chat_response(
-                    response.json(), reasoning_model=self.reasoning_model
-                )
+                body = response.json()
+                _record_provider_cache_usage(body.get("usage"))
+                return parse_azure_chat_response(body, reasoning_model=self.reasoning_model)
             except Exception as exc:
-                _tag_call_type(exc, call_type)
-                raise
+                _reraise_scrubbed(exc, call_type)
 
         return _chat_json_with_retry(_call, schema, fallback, call_type=call_type)
 

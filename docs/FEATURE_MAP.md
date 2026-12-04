@@ -108,7 +108,7 @@
 | `rag-chitchat` | Chit-chat (incl. typo-tolerant small talk) | 12b | enabled | launched | /chat | `rag_app.generation` importable | — | read-only |
 | `rag-sse-token-usage` | Streaming answers (SSE) + token usage | 11a | enabled | launched | /chat | `POST /chat/stream` registered | `auth.spec.ts` | mutating |
 | `rag-agentic-router` | Agentic router (query-rewrite retry, CRAG-lite) | 11b | retained-not-adopted | launched | N/A -- retained-not-adopted, not wired into /chat | `rag_app.agentic` importable | — | read-only |
-| `rag-answer-cache` | Permission-safe answer cache (exact-match, keyed after retrieval) | 15 | enabled | dormant | N/A today -- no UI/route of its own; dormant (X13), not yet called from generation.answer_question/answer_question_stream (15-D's follow-up, see rag_app.cache's own module docstring) | `rag_app.cache` importable | — | read-only |
+| `rag-answer-cache` | Permission-safe answer cache (exact-match, keyed after retrieval) | 15 | enabled | dormant | N/A today -- no UI/route of its own; dormant (X13): wired into generation.answer_question/answer_question_stream, inert (never looks up, never stores) until FeatureEntry('rag-answer-cache').stage is flipped to 'launched' | `rag_app.cache` importable | — | read-only |
 
 **`rag-hybrid-retrieval`** -- Hybrid retrieval (pgvector + BM25, RRF fusion)
 
@@ -177,9 +177,9 @@
 
 - **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `15-P`
 - Prerequisites: none observable today -- see 'steps' below
-- User steps: none exercisable end-to-end yet; backend/tests/test_cache*.py and backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly (build_cache_key, check_eligibility, AnswerCache.get/put, answer_cache_lookup/answer_cache_store, extract_provider_cache_usage)
-- Observable result: unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat traffic until 15-D wires the module into generation.py
-- Key source files: `backend/src/rag_app/cache.py`, `backend/src/rag_app/assistant/core.py`
+- User steps: inert end-to-end while dormant; backend/tests/test_cache*.py and backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly (build_cache_key, check_eligibility, AnswerCache.get/put, answer_cache_lookup/answer_cache_store, extract_provider_cache_usage); backend/tests/test_generation.py's cache-wiring tests monkeypatch the stage to 'launched' to prove the real pipeline hits/misses correctly
+- Observable result: unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat traffic until the feature is launched
+- Key source files: `backend/src/rag_app/cache.py`, `backend/src/rag_app/assistant/core.py`, `backend/src/rag_app/generation.py`
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase15_answer_cache.md`
 

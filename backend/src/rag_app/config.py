@@ -7,6 +7,7 @@ Nothing sensitive is hardcoded; see `.env.example` for the full list of keys.
 from __future__ import annotations
 
 import re
+import secrets
 from collections.abc import Iterable
 from types import UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
@@ -562,6 +563,31 @@ class Settings(JobSettings):
     # positive cap -- see validate_api_settings.
     new_account_daily_cap: int = 20
 
+    # --- T15.4.x (block 15-D): LLM security controls (OWASP LLM Top 10 2025) ---
+    # T15.4.2: a random, high-entropy, per-process marker -- generated here, never a
+    # human-chosen secret (a chosen value would defeat `rag_app.guardrails.contains_canary`'s
+    # "cannot appear by coincidence" property). Settable via env only for a test/diagnostic
+    # that needs a KNOWN value; the default is what every real process gets.
+    canary_token: str = Field(default_factory=lambda: secrets.token_hex(16))
+
+    # T15.4.6: per-user, per-day LLM token budget (Postgres `daily_token_budget`, 0010) --
+    # distinct from `daily_answer_cap` (a GLOBAL answer-count cap, rag_app.usage_cap) and from
+    # `adversarial_eval_max_eur` below (a per-eval-run EUR cap): this one is per ACCOUNT,
+    # counted in real tokens, shared with Phase 17's future background workers (same table,
+    # same day key). Default 200_000 -- generous headroom (roughly 100 worst-case 2048-token
+    # answers/day, see `effective_bound`'s own per-call-type bounds) so an ordinary user never
+    # notices it, same "positive by default, same pattern as DAILY_ANSWER_CAP/
+    # NEW_ACCOUNT_DAILY_CAP" shape; 0 = unlimited (ENV=dev convenience override only) -- ENV=prod
+    # requires a positive value, see validate_api_settings.
+    daily_token_budget_per_user: int = 200_000
+
+    # T15.4.8 (DEBT-070): the DEFAULT `--max-eur` cap `rag_app.eval.gate`/`eval.runner` fall
+    # back to for an Azure-provider eval run when the caller does not pass one explicitly --
+    # reuses the same CostGuard shape `eval.azure_side_by_side.py` already proved. Local
+    # Ollama runs never spend anything (rag_app.cost.estimate_cost), so this cap is only ever
+    # consulted when `llm_provider == "azure_openai"`.
+    adversarial_eval_max_eur: float = 0.20
+
     @model_validator(mode="after")
     def _default_require_email_verification_with_prod(self) -> Settings:
         """T12.4.4: ``require_email_verification`` defaults to ``True`` with ``ENV=prod`` and
@@ -664,6 +690,14 @@ def validate_api_settings(settings: Settings) -> None:
     elif settings.env == "prod" and settings.new_account_daily_cap == 0:
         problems.append(
             "NEW_ACCOUNT_DAILY_CAP must be positive with ENV=prod (0 = off is dev only)"
+        )
+    if settings.daily_token_budget_per_user < 0:
+        problems.append(
+            "DAILY_TOKEN_BUDGET_PER_USER must be 0 (off, ENV=dev only) or a positive number"
+        )
+    elif settings.env == "prod" and settings.daily_token_budget_per_user == 0:
+        problems.append(
+            "DAILY_TOKEN_BUDGET_PER_USER must be positive with ENV=prod (0 = off is dev only)"
         )
     if problems:
         raise SettingsValidationError(

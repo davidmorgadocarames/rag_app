@@ -14,11 +14,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rag_app.guardrails import build_corpus_manifest
 from rag_app.ingestion.chunking import chunk_markdown, normalize_markdown
 from rag_app.ingestion.convert import pdf_to_markdown, read_markdown
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_DATA_DIR = REPO_ROOT / "data"
+
+# T15.4.5 (block 15-D): written alongside `chunks.jsonl`, verified again right before
+# indexing (`rag_app.indexing.index_chunks`) -- see that module's own docstring for how a
+# PRE-EXISTING `chunks.jsonl` without a sibling manifest (any corpus generated before this
+# control shipped) is handled.
+MANIFEST_FILENAME = "chunks.manifest.json"
 
 
 @dataclass
@@ -103,5 +110,15 @@ def run_ingestion(
     with chunks_path.open("w", encoding="utf-8") as handle:
         for record in records:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    # T15.4.5: a hash manifest written in the SAME run, next to `chunks.jsonl` -- verified
+    # again right before indexing (`rag_app.indexing.index_chunks`) so a chunk file modified
+    # on disk between ingestion and indexing (tampering, corruption, or a stale partial
+    # write) is detected rather than silently loaded.
+    manifest_path = chunks_dir / MANIFEST_FILENAME
+    manifest_path.write_text(
+        json.dumps(build_corpus_manifest(records), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
     return stats

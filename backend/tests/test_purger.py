@@ -75,3 +75,27 @@ def test_run_one_in_background_uses_the_purger_scoped_url_when_set(
             text("SELECT status FROM deletion_requests WHERE id = :i"), {"i": request_id}
         ).scalar_one()
     assert status == "done"
+
+
+def test_a_completed_purge_invalidates_the_answer_cache_unconditionally(
+    db_engine: Engine, db_url: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T15.7.3/cache-A follow-up (block 15-D): "admin purge" is one of the three
+    UNCONDITIONAL answer-cache flush triggers. Fails on pre-15-D code: nothing called
+    invalidate_all() here at all."""
+    from rag_app import cache as cache_module
+
+    purger_url = db_url.render_as_string(hide_password=False)  # type: ignore[attr-defined]
+    monkeypatch.setenv("PURGER_DATABASE_URL", purger_url)
+
+    calls: list[bool] = []
+    real_cache = cache_module.get_answer_cache()
+    original_invalidate_all = real_cache.invalidate_all
+    monkeypatch.setattr(
+        real_cache, "invalidate_all", lambda: (calls.append(True), original_invalidate_all())
+    )
+
+    request_id = _open_tombstone(db_engine)
+    run_one_in_background(request_id)
+
+    assert calls == [True]

@@ -54,6 +54,7 @@ worse than none.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -426,3 +427,44 @@ def extract_provider_cache_usage(usage_payload: Mapping[str, object]) -> tuple[i
         cached_tokens = int(cached_raw) if isinstance(cached_raw, int | float) else 0
     metrics.observe_answer_cache_provider_usage(cached_tokens, prompt_tokens)
     return cached_tokens, prompt_tokens
+
+
+# --- process-wide singleton (block 15-D, cache-A follow-up) --------------------------------
+#
+# `generation.py`'s own call site and the three UNCONDITIONAL invalidate_all() hooks (corpus
+# re-index, admin purge; model switch has no code yet to hook into, see
+# status/blocks/15-D.md) all need to reach the SAME cache instance -- a process-wide
+# singleton, built lazily from Settings on first use, same "module-level, built once"
+# pattern as api.conversations._stream_session_factory.
+
+_answer_cache: AnswerCache | None = None
+_answer_cache_lock = threading.Lock()
+
+
+def get_answer_cache() -> AnswerCache:
+    """The one process-wide :class:`AnswerCache`, sized from ``Settings.answer_cache_max_
+    entries``/``answer_cache_ttl_seconds`` on first call. Thread-safe double-checked lock --
+    cheap enough since this is called at most a few times per process lifetime (every other
+    call sees ``_answer_cache`` already set)."""
+    global _answer_cache
+    cache = _answer_cache
+    if cache is None:
+        with _answer_cache_lock:
+            cache = _answer_cache
+            if cache is None:
+                from rag_app.config import get_settings
+
+                settings = get_settings()
+                cache = _answer_cache = AnswerCache(
+                    max_entries=settings.answer_cache_max_entries,
+                    ttl_seconds=settings.answer_cache_ttl_seconds,
+                )
+    return cache
+
+
+def reset_answer_cache_for_tests() -> None:
+    """Clears the singleton so the next :func:`get_answer_cache` call rebuilds it from
+    (possibly test-overridden) current settings -- tests only, same precedent as
+    ``rag_app.llm.reset_azure_pacers_for_tests``."""
+    global _answer_cache
+    _answer_cache = None

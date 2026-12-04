@@ -80,6 +80,12 @@ from rag_app.generation import (
 )
 from rag_app.llm import Usage, make_chat_client
 from rag_app.reranking import get_shared_reranker
+from rag_app.token_budget import (
+    DAILY_TOKEN_BUDGET_CODE,
+    DAILY_TOKEN_BUDGET_MESSAGE,
+    add_user_tokens,
+    within_daily_token_budget,
+)
 from rag_app.usage_cap import (
     DAILY_CAP_CODE,
     DAILY_CAP_MESSAGE,
@@ -124,6 +130,9 @@ ERROR_MESSAGES = {
         " ask again."
     ),
     DAILY_CAP_CODE: DAILY_CAP_MESSAGE,
+    # T15.4.6 (block 15-D): per-user daily token budget, distinct from DAILY_CAP_CODE above
+    # (a global, per-UTC-day answer-COUNT cap shared by every user together).
+    DAILY_TOKEN_BUDGET_CODE: DAILY_TOKEN_BUDGET_MESSAGE,
 }
 # An SSE comment line: keeps the connection busy while a stage takes long (DA-G2-3; the Azure
 # ingress cuts a connection idle for ~240 s). EventSource and lib/chatStream.ts skip it.
@@ -567,6 +576,12 @@ def _chat_events(
 
             if counted:
                 add_tokens(session, usage.total_tokens)
+            # T15.4.6: the per-user budget is a SEPARATE cap from the global one above (its
+            # own on/off via `daily_token_budget_per_user`) -- recorded unconditionally,
+            # regardless of `counted` (a chit-chat/fast-path turn's own `usage` is always 0
+            # here anyway, see `generation.answer_question_stream`'s chitchat/ambiguous/
+            # off_topic branches, which never thread a real token count into it).
+            add_user_tokens(session, user_id, usage.total_tokens)
             # T14.5.4: estimated cost for THIS turn's tracked usage (generate + groundedness
             # -- the SAME `usage` the chat footer's existing token counts already come from).
             # Self-reported boundary (also in the ADR): the router's and the memory-summary
@@ -697,7 +712,9 @@ def _key_unwraps(wrapped_key: bytes) -> bool:
     return True
 
 
-def _reserve_stream_answer(session: Session, question: str) -> tuple[str | None, bool]:
+def _reserve_stream_answer(
+    session: Session, user_id: uuid.UUID, question: str
+) -> tuple[str | None, bool]:
     """The daily-cap reservation of a stream turn, at request start (R6-1, DA-G3-1):
     ``(blocking error code or None, counted)``. A chit-chat question is exempt (neither
     counted nor refused). When the counter cannot be written the turn is refused as a
@@ -719,9 +736,25 @@ def _reserve_stream_answer(session: Session, question: str) -> tuple[str | None,
     match that cannot be smuggled inside a longer message: any message long/compound enough
     to carry a real question fails the exact-match anchor and is correctly counted, even
     though it may still reach the router's own (small, real) chit-chat reply.
+
+    **T15.4.6 (block 15-D):** the PER-USER daily token budget is checked FIRST (a cheap read,
+    no side effect) -- before the GLOBAL answer-count cap below reserves a slot a refused
+    request would waste. ``rag_app.token_budget.within_daily_token_budget``'s own ``cap <= 0``
+    convention means this is a no-op query when the per-user budget is off.
     """
     if match_fast_path(question) is not None:
         return None, False
+    try:
+        if not within_daily_token_budget(
+            session, user_id, get_settings().daily_token_budget_per_user
+        ):
+            metrics.observe_daily_token_budget_blocked()
+            logger.warning("chat stream: per-user daily token budget reached")
+            return DAILY_TOKEN_BUDGET_CODE, False
+    except Exception as exc:  # noqa: BLE001 - database down: the stream reports it
+        session.rollback()
+        logger.warning("chat stream: daily token budget unavailable (%s)", type(exc).__name__)
+        return ERROR_STORAGE, False
     cap = get_settings().daily_answer_cap
     try:
         allowed = reserve_answer(session, cap)
@@ -758,7 +791,7 @@ def chat_stream(
     # change) ends the turn with the key error BEFORE the reservation — the turn can never reach
     # the pipeline, so it must not use up an answer of the daily cap.
     if _key_unwraps(wrapped_key):
-        blocked, counted = _reserve_stream_answer(session, request.question)
+        blocked, counted = _reserve_stream_answer(session, user_id, request.question)
     else:
         blocked, counted = ERROR_KEY, False
     # DA-G2-2: the dependency's session would otherwise stay checked out, idle in

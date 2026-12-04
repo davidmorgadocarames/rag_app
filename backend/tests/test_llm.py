@@ -461,6 +461,9 @@ def test_azure_chat_tags_a_raised_exception_with_call_type(
         raise httpx.HTTPStatusError("429", request=request, response=response)
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
+    # T15.4.9: a 429 is now bounded-retried before it propagates (see the dedicated pacer/
+    # retry tests below) -- never sleep for real in a unit test.
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
     client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
         client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="groundedness")
@@ -484,6 +487,7 @@ def test_azure_chat_json_tags_a_raised_exception_with_call_type(
         raise httpx.HTTPStatusError("429", request=request, response=response)
 
     monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
     client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
         client.chat_json(
@@ -494,3 +498,187 @@ def test_azure_chat_json_tags_a_raised_exception_with_call_type(
             call_type="router",
         )
     assert excinfo.value.__dict__["call_type"] == "router"
+
+
+# --- T15.4.8 (DEBT-070, block 15-D): HTTP errors re-raised without the request URL ----------
+
+
+def test_azure_chat_http_error_never_shows_the_endpoint_or_deployment_in_its_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-15-D code: ``str(exc)`` on the raised error contained the full request
+    URL, i.e. the Azure endpoint host AND the deployment name."""
+    import httpx
+
+    secret_endpoint = "https://my-secret-tenant.openai.azure.com"
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        request = httpx.Request("POST", _url)
+        response = httpx.Response(429, request=request)
+        raise httpx.HTTPStatusError("429", request=request, response=response)
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(
+        endpoint=secret_endpoint, api_key="k", deployment="my-secret-deployment", api_version="v"
+    )
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="answer")
+    message = str(excinfo.value)
+    assert "my-secret-tenant" not in message
+    assert "my-secret-deployment" not in message
+    assert excinfo.value.response.status_code == 429  # status still usable by callers
+    assert excinfo.value.__dict__["call_type"] == "answer"
+
+
+def test_azure_chat_json_http_error_never_shows_the_endpoint_or_deployment_in_its_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from pydantic import BaseModel
+
+    class _Schema(BaseModel):
+        ok: bool
+
+    secret_endpoint = "https://my-secret-tenant.openai.azure.com"
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        request = httpx.Request("POST", _url)
+        response = httpx.Response(429, request=request)
+        raise httpx.HTTPStatusError("429", request=request, response=response)
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(
+        endpoint=secret_endpoint, api_key="k", deployment="my-secret-deployment", api_version="v"
+    )
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        client.chat_json(
+            [{"role": "user", "content": "hi"}],
+            _Schema,
+            fallback=_Schema(ok=False),
+            max_tokens=16,
+            call_type="router",
+        )
+    message = str(excinfo.value)
+    assert "my-secret-tenant" not in message
+    assert "my-secret-deployment" not in message
+
+
+def test_scrub_request_url_replaces_the_url_but_keeps_the_rest_of_the_message() -> None:
+    import httpx
+
+    request = httpx.Request("POST", "https://endpoint.example/openai/deployments/d/x")
+    response = httpx.Response(429, request=request)
+    exc = httpx.HTTPStatusError(
+        "Client error '429 Too Many Requests' for url"
+        " 'https://endpoint.example/openai/deployments/d/x'",
+        request=request,
+        response=response,
+    )
+    scrubbed = llm._scrub_request_url(exc)
+    assert "endpoint.example" not in str(scrubbed)
+    assert "429 Too Many Requests" in str(scrubbed)
+    assert scrubbed.response is response
+    assert scrubbed.request is request
+
+
+def test_scrub_request_url_does_not_affect_a_non_http_status_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A different exception class (e.g. a malformed-body ValueError) must never be touched
+    by the URL-scrubbing path -- only httpx.HTTPStatusError is known to embed the URL."""
+    import httpx
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        return _FakeHttpResponse({"choices": [{"message": {"content": None}}]})
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    with pytest.raises(ValueError, match="azure") as excinfo:
+        client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="answer")
+    assert not isinstance(excinfo.value, httpx.HTTPStatusError)
+    assert excinfo.value.__dict__["call_type"] == "answer"
+
+
+# --- T15.7.4 (cache-A follow-up, block 15-D): provider prompt-caching usage on the real ------
+# --- Azure payload ----------------------------------------------------------------------------
+
+
+def test_azure_chat_records_provider_cache_usage_from_the_real_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-15-D code: ``extract_provider_cache_usage`` existed (cache-A) but was
+    never called from here -- the two new Prometheus counters would never move on a real
+    Azure response."""
+    from rag_app import metrics
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        return _FakeHttpResponse(
+            {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 10,
+                    "prompt_tokens_details": {"cached_tokens": 320},
+                },
+            }
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    before_cached = metrics.ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL._value.get()
+    before_prompt = metrics.ANSWER_CACHE_PROVIDER_PROMPT_TOKENS_TOTAL._value.get()
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    content = client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="answer")
+    assert content == "ok"
+    assert metrics.ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL._value.get() == before_cached + 320
+    assert metrics.ANSWER_CACHE_PROVIDER_PROMPT_TOKENS_TOTAL._value.get() == before_prompt + 500
+
+
+def test_azure_chat_json_records_provider_cache_usage_from_the_real_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import BaseModel
+
+    from rag_app import metrics
+
+    class _Schema(BaseModel):
+        ok: bool
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        return _FakeHttpResponse(
+            {
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 5,
+                    "prompt_tokens_details": {"cached_tokens": 128},
+                },
+            }
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    before_cached = metrics.ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL._value.get()
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    result = client.chat_json(
+        [{"role": "user", "content": "hi"}], _Schema, fallback=_Schema(ok=False), max_tokens=16
+    )
+    assert result.ok is True
+    assert metrics.ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL._value.get() == before_cached + 128
+
+
+def test_azure_chat_never_raises_on_a_malformed_usage_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Telemetry only -- a malformed ``usage`` field must never break an otherwise
+    successful chat response."""
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        return _FakeHttpResponse(
+            {"choices": [{"message": {"content": "ok"}}], "usage": "not-a-dict"}
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    content = client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="answer")
+    assert content == "ok"

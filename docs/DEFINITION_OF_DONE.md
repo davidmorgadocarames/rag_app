@@ -197,6 +197,18 @@ are a human/agent checklist.
   gate output) → CD refuses. By hand, after a `--full` PASS on a pushed SHA:
   `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted without
   running the gate — that is a deliberate act, not an accident (accepted in D-7).
+- **Phase 15+ (untrusted-data wrapping, T15.4.1)** — any new piece of text a prompt sends to
+  an LLM that did not come from our own fixed system-prompt constants (a retrieved chunk, a
+  conversation summary/last turn, the user's own message, a corpus-derived hint) is wrapped
+  with `rag_app.guardrails.wrap_untrusted(label, text)` (or the equivalent delimited,
+  escaped pattern it formalises — `assistant.router`/`assistant.memory` predate this helper
+  and already follow the same shape) before it reaches a chat message, never concatenated
+  into the system prompt or left bare in the user turn. Enforced by review (no automated
+  check scans for a missing wrap — a generic AST check would need to tell "our own text" from
+  "untrusted text" which this rule itself defines); every existing call site is covered by a
+  test asserting the wrapped shape (`test_guardrails.py`, `test_build_messages_wraps_the_
+  context_and_question_as_untrusted_data`, `test_assistant_router.py`, `test_assistant_
+  memory.py`).
 
 ## Gate modes
 

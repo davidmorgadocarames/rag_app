@@ -187,6 +187,7 @@ backup-drill     db 300
 erasure-scale    db 600
 restart-check    docker 900
 eval             seed 1200
+adversarial-eval seed 120
 latency          seed 900
 e2e              seed 600
 security-headers db 300
@@ -825,6 +826,17 @@ step_eval() {
   [ -n "${EVAL_EXTRA_ARGS:-}" ] && extra=($EVAL_EXTRA_ARGS)
   # The reranker must come from the local cache at its pinned revision (row 37d): offline.
   (cd backend && HF_HUB_OFFLINE=1 "$PY" -m rag_app.eval.gate --require-stack "${extra[@]}")
+}
+
+# T15.4.7 (block 15-D): LOCAL ONLY (qwen via Ollama) -- rag_app.eval.adversarial itself
+# refuses with exit 1 if LLM_PROVIDER=azure_openai, never falling back silently. Only the
+# FAST SUBSET runs here (gate --full); the full own adversarial set is a from-the-lab run
+# (`python -m rag_app.eval.adversarial`, no --subset). No DB/seed needed (synthetic,
+# per-case corpus) -- grouped under the `seed` stack category only because this step runs
+# alongside `eval`/`latency` against the same already-up gate stack, for Ollama.
+step_adversarial-eval() {
+  need_venv || return 1
+  (cd backend && "$PY" -m rag_app.eval.adversarial --subset --require-stack)
 }
 
 # T11.3.5/T11.4.4/T11.6b.1: records p50/p95 latency per stage over the golden set and compares
