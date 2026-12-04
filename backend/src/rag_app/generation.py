@@ -255,6 +255,26 @@ def parse_groundedness(raw: str) -> bool:
     return "GROUNDED" in upper
 
 
+# F70 (block answer-empty-citations): in 3/3 eval runs, qwen2.5 (local Ollama) answered one
+# answerable item with citation markers only -- "[1] [2]" / "[1]" -- no explanatory text at
+# all. `check_groundedness` happily says GROUNDED (every cited chunk IS the real source) and
+# `parse_answer` does no truncation -- this is the raw model output, confirmed directly
+# (block eval-flake-2025's `status/blocks/eval-flake-2025.md`, "Fix (option B)" section,
+# step 1). A guard independent of root cause: a user must never see a reply made only of
+# citation brackets.
+_TRAILING_PUNCTUATION = " \t\r\n.,;:!?-—–"
+
+
+def _is_citation_only_or_empty(text: str) -> bool:
+    """True when ``text`` has no real body left once every ``[n]``-style citation marker
+    (``_BRACKET_RE``, the SAME pattern ``parse_answer`` uses to find citations) and
+    surrounding whitespace/punctuation are stripped -- e.g. "[1] [2]" or "[1]." A real
+    answer that happens to also cite, e.g. "Yes [1].", always leaves a non-empty residue
+    ("Yes") and is never flagged."""
+    residue = _BRACKET_RE.sub("", text).strip(_TRAILING_PUNCTUATION)
+    return residue == ""
+
+
 def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[RetrievedChunk]) -> bool:
     """T13.8.1: three atomic steps (pipeline stage "checking") -- build_check_prompt,
     llm_verdict, parse_verdict -- a separate channel from the unchanged ``groundedness``
@@ -323,25 +343,46 @@ def answer_from_chunks(
     with timing.stage("generate"):
         with timing.step("generating", "build_prompt"):
             messages = build_messages(query, chunks, canary_token=settings.canary_token)
-        with timing.step("generating", "llm_first_token"):
-            raw = chat.chat(
-                messages,
-                temperature=0.0,
-                max_tokens=max_tokens,
-                num_ctx=settings.num_ctx_answer,
-                call_type="answer",
+        # F70 (block answer-empty-citations): up to 2 attempts total (1 bounded retry) --
+        # see `_is_citation_only_or_empty`'s own docstring for why this is needed regardless
+        # of root cause. A legitimate abstention (INSUFFICIENT_CONTEXT) is never retried, only
+        # a non-abstained reply whose body is empty once its citations are stripped.
+        answer: Answer | None = None
+        for attempt in range(2):
+            with timing.step("generating", "llm_first_token"):
+                raw = chat.chat(
+                    messages,
+                    temperature=0.0,
+                    max_tokens=max_tokens,
+                    num_ctx=settings.num_ctx_answer,
+                    call_type="answer",
+                )
+            # Non-streaming: the full response arrives at once, so "first token" == "generate
+            # done" -- still true now that "generate" also covers parse_answer below.
+            timing.mark_first_token()
+            # T15.4.2: checked on the RAW reply, before any parsing -- a canary leak can appear
+            # anywhere in the text, with or without the INSUFFICIENT sentinel.
+            if contains_canary(raw, settings.canary_token):
+                metrics.observe_canary_leak()
+                logger.warning("llm reply blocked: %s", canary_leak_log_fields("answer"))
+                return Answer(text=CANARY_BLOCKED_TEXT, abstained=True, grounded=False)
+            with timing.step("generating", "parse_answer"):
+                answer = parse_answer(raw, chunks)
+            if answer.abstained or not _is_citation_only_or_empty(answer.text):
+                if attempt > 0:
+                    logger.info("empty/citation-only answer recovered on retry (F70)")
+                    metrics.observe_empty_answer("retried_recovered")
+                break
+            logger.info("llm answer was citation-only/empty (F70); retrying once")
+        assert answer is not None  # the loop above always runs at least once
+        if not answer.abstained and _is_citation_only_or_empty(answer.text):
+            logger.warning("llm answer still citation-only/empty after retry (F70); abstaining")
+            metrics.observe_empty_answer("abstained")
+            return Answer(
+                text=_conversational_abstention_text(chat, query, language),
+                abstained=True,
+                grounded=False,
             )
-        # Non-streaming: the full response arrives at once, so "first token" == "generate
-        # done" -- still true now that "generate" also covers parse_answer below.
-        timing.mark_first_token()
-        # T15.4.2: checked on the RAW reply, before any parsing -- a canary leak can appear
-        # anywhere in the text, with or without the INSUFFICIENT sentinel.
-        if contains_canary(raw, settings.canary_token):
-            metrics.observe_canary_leak()
-            logger.warning("llm reply blocked: %s", canary_leak_log_fields("answer"))
-            return Answer(text=CANARY_BLOCKED_TEXT, abstained=True, grounded=False)
-        with timing.step("generating", "parse_answer"):
-            answer = parse_answer(raw, chunks)
     if answer.abstained:
         answer.text = _conversational_abstention_text(chat, query, language)
         return answer
@@ -751,6 +792,14 @@ def _stream_answer_tokens(
     below (it never runs) -- the ``finally`` records the PARTIAL ``token_stream`` duration
     instead, so the metric stays honest (a real, if incomplete, measurement) rather than
     silently reporting nothing for a stream that did run for a while.
+
+    F70 (block answer-empty-citations): the buffer is withheld -- never emitted as a preview
+    ``StreamToken`` -- not only while it might still be the ``INSUFFICIENT`` sentinel, but
+    also while it is citation-markers-only (``_is_citation_only_or_empty``). A genuine short
+    answer that also cites (e.g. "Yes [1].") always has real text in the residue and is
+    flushed exactly as before; a citation-only reply ("[1] [2]") is never shown as a preview
+    token at all -- the caller (``answer_question_stream``) sees it only in the final ``raw``
+    string returned here and decides there whether to retry.
     """
     buffer = ""
     emitting = False
@@ -786,14 +835,19 @@ def _stream_answer_tokens(
             buffer += delta
             if INSUFFICIENT[:6] in buffer.upper():
                 continue  # likely abstaining — do not stream the sentinel
-            if len(buffer) >= len(INSUFFICIENT):
+            if len(buffer) >= len(INSUFFICIENT) and not _is_citation_only_or_empty(buffer):
                 yield StreamToken(text=buffer)
                 buffer = ""
                 emitting = True
         if stream_start is not None:
             timing.record_step("generating", "token_stream", time.perf_counter() - stream_start)
             token_stream_recorded = True
-        if not emitting and buffer and INSUFFICIENT[:6] not in buffer.upper():
+        if (
+            not emitting
+            and buffer
+            and INSUFFICIENT[:6] not in buffer.upper()
+            and not _is_citation_only_or_empty(buffer)
+        ):
             yield StreamToken(text=buffer)
         yield full
     finally:
@@ -1046,45 +1100,72 @@ def answer_question_stream(
         # T14.4.1: "Writing answer" -- no dynamic content, just the plan panel's own fixed
         # label for this stage.
         yield StreamStep(stage="generating", step="writing_answer", phase="start")
-        raw = ""
-        first_token = True
         generate_start = time.perf_counter()
-        for item in _stream_answer_tokens(chat, query, chunks, usage):
-            if isinstance(item, StreamToken):
-                if first_token:
-                    timing.mark_first_token()
-                    first_token = False
-                yield item
-            else:
-                raw = item
+        # F70 (block answer-empty-citations): up to 2 attempts total (1 bounded retry).
+        # `_stream_answer_tokens` never emits a citation-only/empty buffer as a preview
+        # token (see its own docstring), so if attempt 0 turns out empty the user has seen
+        # NOTHING yet -- a retry (attempt 1) streams its own fresh tokens normally. A
+        # legitimate abstention (INSUFFICIENT_CONTEXT) is never retried.
+        answer: Answer | None = None
+        for attempt in range(2):
+            raw = ""
+            first_token = True
+            for item in _stream_answer_tokens(chat, query, chunks, usage):
+                if isinstance(item, StreamToken):
+                    if first_token:
+                        timing.mark_first_token()
+                        first_token = False
+                    yield item
+                else:
+                    raw = item
 
-        # T15.4.2: checked on the complete raw reply. **Self-reported boundary:** the
-        # individual ``StreamToken`` deltas above were already emitted over SSE before
-        # ``full``/``raw`` is available here -- a canary leak (or PII) cannot be un-sent from
-        # the wire on the streaming path the way it can on ``answer_question``'s single
-        # blocking call (checked BEFORE any content returns, see ``answer_from_chunks``).
-        # What this check still does, even here: replace the FINAL result event's text (so
-        # the persisted/remembered/cached answer is never the leaked one), count the leak,
-        # and log it. Closing the token-level gap would need buffering the whole answer
-        # before streaming a single delta, defeating streaming's own purpose -- an accepted,
-        # documented trade-off (ADR, "Known limitations"), not a silent gap.
-        if contains_canary(raw, settings.canary_token):
-            metrics.observe_canary_leak()
-            logger.warning("llm reply blocked: %s", canary_leak_log_fields("answer_stream"))
-            yield StreamResult(
-                answer=Answer(text=CANARY_BLOCKED_TEXT, abstained=True, grounded=False),
-                usage=usage,
-                intent=decision.intent,
-            )
-            return
-        # DA-13-G1-1(c): `parse_answer` is recorded INSIDE the "generate" stage span -- moved
-        # the manual `timing.record("generate", ...)` call to AFTER it (it used to run just
-        # before), so `build_prompt + llm_first_token + token_stream + parse_answer` sums to
-        # exactly the stage total instead of exceeding it; the stage total itself grows by
-        # `parse_answer`'s (tiny) regex-parse cost.
-        with timing.step("generating", "parse_answer"):
-            answer = parse_answer(raw, chunks)
+            # T15.4.2: checked on the complete raw reply. **Self-reported boundary:** the
+            # individual ``StreamToken`` deltas above were already emitted over SSE before
+            # ``full``/``raw`` is available here -- a canary leak (or PII) cannot be un-sent
+            # from the wire on the streaming path the way it can on ``answer_question``'s
+            # single blocking call (checked BEFORE any content returns, see
+            # ``answer_from_chunks``). What this check still does, even here: replace the
+            # FINAL result event's text (so the persisted/remembered/cached answer is never
+            # the leaked one), count the leak, and log it. Closing the token-level gap would
+            # need buffering the whole answer before streaming a single delta, defeating
+            # streaming's own purpose -- an accepted, documented trade-off (ADR, "Known
+            # limitations"), not a silent gap.
+            if contains_canary(raw, settings.canary_token):
+                metrics.observe_canary_leak()
+                logger.warning("llm reply blocked: %s", canary_leak_log_fields("answer_stream"))
+                yield StreamResult(
+                    answer=Answer(text=CANARY_BLOCKED_TEXT, abstained=True, grounded=False),
+                    usage=usage,
+                    intent=decision.intent,
+                )
+                return
+            # DA-13-G1-1(c): `parse_answer` is recorded INSIDE the "generate" stage span --
+            # moved the manual `timing.record("generate", ...)` call to AFTER it (it used to
+            # run just before), so `build_prompt + llm_first_token + token_stream +
+            # parse_answer` sums to exactly the stage total instead of exceeding it; the
+            # stage total itself grows by `parse_answer`'s (tiny) regex-parse cost.
+            with timing.step("generating", "parse_answer"):
+                answer = parse_answer(raw, chunks)
+            if answer.abstained or not _is_citation_only_or_empty(answer.text):
+                if attempt > 0:
+                    logger.info("empty/citation-only streamed answer recovered on retry (F70)")
+                    metrics.observe_empty_answer("retried_recovered")
+                break
+            logger.info("llm streamed answer was citation-only/empty (F70); retrying once")
         timing.record("generate", time.perf_counter() - generate_start)
+        assert answer is not None  # the loop above always runs at least once
+        if not answer.abstained and _is_citation_only_or_empty(answer.text):
+            logger.warning(
+                "llm streamed answer still citation-only/empty after retry (F70); abstaining"
+            )
+            metrics.observe_empty_answer("abstained")
+            answer = Answer(
+                text=_conversational_abstention_text(chat, query, decision.language),
+                abstained=True,
+                grounded=False,
+            )
+            yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
+            return
         if answer.abstained:
             answer.text = _conversational_abstention_text(chat, query, decision.language)
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)

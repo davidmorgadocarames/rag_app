@@ -1239,6 +1239,224 @@ def test_check_groundedness_still_rejects_an_unsupported_rank_claim() -> None:
     assert result is False
 
 
+# --- F70 (block answer-empty-citations): citation-only/empty-answer guard ------------------
+
+
+def test_is_citation_only_or_empty_detects_markers_only() -> None:
+    assert generation._is_citation_only_or_empty("[1] [2]") is True
+    assert generation._is_citation_only_or_empty("[1]") is True
+    assert generation._is_citation_only_or_empty("  [1] [2].  ") is True
+    assert generation._is_citation_only_or_empty("") is True
+
+
+def test_is_citation_only_or_empty_false_for_a_real_answer() -> None:
+    assert generation._is_citation_only_or_empty("Yes [1].") is False
+    assert generation._is_citation_only_or_empty("Use prepared statements [1].") is False
+
+
+class _FakeChatSyncAnswerSeq:
+    """Non-streaming ``chat()``: returns each of ``answer_texts`` in order (one per
+    generation attempt -- e.g. a citation-only reply, then a recovered one), then
+    ``verdict`` for every call after they are exhausted (the groundedness check). Same
+    ``chat_json`` always-fallback as ``_FakeChatSync``."""
+
+    def __init__(self, answer_texts: list[str], verdict: str = "GROUNDED") -> None:
+        self._answer_texts = answer_texts
+        self._verdict = verdict
+        self.calls = 0
+
+    def chat(self, *_a: object, **_kw: object) -> str:
+        self.calls += 1
+        if self.calls <= len(self._answer_texts):
+            return self._answer_texts[self.calls - 1]
+        return self._verdict
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
+
+
+def test_answer_question_retries_once_on_a_citation_only_reply_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F70: a reply made only of citation markers ('[1] [2]', no body text) is never
+    returned to the user -- a bounded retry (1) gets a real answer here. Fails on pre-fix
+    code: the old ``answer_from_chunks`` returned '[1] [2]' straight through (``chat.calls``
+    would stop at 2 -- generate once, then groundedness -- never reaching 3)."""
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _FakeChatSyncAnswerSeq(["[1] [2]", "Use prepared statements [1]."])
+
+    answer = generation.answer_question(None, "q", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert answer.text == "Use prepared statements [1]."
+    assert chat.calls == 3  # attempt 1 (empty), attempt 2 (recovered), groundedness verdict
+
+
+def test_answer_question_abstains_after_two_citation_only_replies(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F70: the retry itself is ALSO citation-only -- abstain, never show either empty
+    reply.
+
+    **Why this asserts on the log line, not just the final ``answer``:** with a trivial
+    substring-matching fake judge, a citation-only string never contains the literal word
+    "GROUNDED" -- so if this same 2-reply sequence were fed through the OLD (pre-fix) code,
+    its UNRELATED, pre-existing groundedness check would ALSO end up abstaining, by sheer
+    coincidence, for a completely different reason (it would misread the second reply as a
+    NOT_GROUNDED verdict). The REAL F70 incident needed a judge that actually said GROUNDED
+    for empty text (see ``test_answer_question_retries_once_on_a_citation_only_reply_then_
+    succeeds`` above, which DOES diverge from old code on that exact shape). What old code
+    can NEVER do, because the guard/log line does not exist there at all, is log this
+    specific F70 warning -- that is the one assertion below guaranteed to fail on old code.
+    """
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _FakeChatSyncAnswerSeq(["[1] [2]", "[1]"])
+
+    with caplog.at_level(logging.WARNING, logger="rag_app.generation"):
+        answer = generation.answer_question(None, "q", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is True
+    assert answer.text not in ("[1] [2]", "[1]")
+    assert any(
+        "citation-only/empty after retry" in r.message
+        for r in caplog.records
+        if r.name == "rag_app.generation"
+    )
+
+
+def test_answer_question_normal_answer_is_never_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression guard: a normal, non-empty answer must cost exactly ONE generation call
+    (plus the groundedness verdict) -- the retry guard must never fire on real content."""
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _FakeChatSyncAnswerSeq(["Use prepared statements [1]."])
+
+    answer = generation.answer_question(None, "q", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert answer.text == "Use prepared statements [1]."
+    assert chat.calls == 2  # one generate call + one groundedness call, no retry
+
+
+def test_stream_answer_tokens_withholds_a_citation_only_reply_entirely() -> None:
+    """F70: unlike a normal short answer, a fully citation-only reply is never emitted as a
+    preview ``StreamToken`` -- only the final raw string, same treatment the INSUFFICIENT
+    sentinel already gets. Fails on pre-fix code: the trailing flush unconditionally yielded
+    the leftover buffer as a ``StreamToken`` once the stream ended."""
+    chat = _FakeChat(["[1] ", "[2]"])  # 7 chars total, never reaches the 20-char threshold
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+    assert tokens == []  # nothing ever shown to the user
+    assert items[-1] == "[1] [2]"  # the raw text is still returned for the caller to parse
+
+
+def test_stream_answer_tokens_still_emits_a_short_real_answer() -> None:
+    """Negative control: a short answer that ALSO cites ('Yes [1].') is not citation-only
+    (it has real body text) and is still flushed as a preview token exactly as before."""
+    chat = _FakeChat(["Yes ", "[1]."])
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert tokens == "Yes [1]."
+
+
+class _FakeChatStreamAnswerSeq:
+    """Streaming twin of ``_FakeChatSyncAnswerSeq``: each entry of ``answer_sequences`` is one
+    full ``chat_stream()`` delta list for one generation attempt (in order); every
+    ``chat_stream()`` call AFTER they are exhausted returns ``verdict_sequence`` (the
+    groundedness check). ``chat_json`` always returns the caller's fallback (router)."""
+
+    def __init__(
+        self, answer_sequences: list[list[str]], verdict_sequence: list[str]
+    ) -> None:
+        self._answer_sequences = answer_sequences
+        self._verdict_sequence = verdict_sequence
+        self.calls = 0
+
+    def chat_stream(self, *_a: object, usage: Usage | None = None, **_kw: object) -> Iterator[str]:
+        self.calls += 1
+        seq = (
+            self._answer_sequences[self.calls - 1]
+            if self.calls <= len(self._answer_sequences)
+            else self._verdict_sequence
+        )
+        yield from seq
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=10, completion_tokens=len(seq)))
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
+
+
+def test_answer_question_stream_retries_once_on_a_citation_only_reply_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming twin of the non-streaming retry test above: the first attempt's
+    citation-only reply is never shown (see ``_stream_answer_tokens`` test above); the retry's
+    real tokens ARE streamed. Fails on pre-fix code: only one ``chat_stream`` generation call
+    was ever made (``chat.calls`` would stop at 2 total -- generate once, then groundedness)."""
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+    chat = _FakeChatStreamAnswerSeq(
+        [["[1] ", "[2]"], ["Use prepared ", "statements [1]."]], ["GROUNDED"]
+    )
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "How do I prevent SQL injection?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    streamed_text = "".join(e.text for e in events if isinstance(e, StreamToken))
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.abstained is False
+    assert result.answer.text == "Use prepared statements [1]."
+    assert streamed_text == "Use prepared statements [1]."  # the empty attempt never leaked
+    assert chat.calls == 3  # attempt 1 (empty), attempt 2 (recovered), groundedness verdict
+
+
+def test_answer_question_stream_abstains_after_two_citation_only_replies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming twin of the non-streaming abstention test: both attempts are citation-only
+    -- abstain, and NOTHING was ever streamed as a preview token."""
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+    chat = _FakeChatStreamAnswerSeq([["[1] ", "[2]"], ["[1]"]], ["GROUNDED"])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "How do I prevent SQL injection?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    streamed_text = "".join(e.text for e in events if isinstance(e, StreamToken))
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.abstained is True
+    assert streamed_text == ""  # neither empty attempt ever leaked a preview token
+    assert chat.calls == 2  # both generation attempts spent, groundedness never called
+
+
 class _FakeChatStreamWithRouterAndAbstention:
     """Combines a fixed ``chat_json`` router output, a ``chat_stream`` sequence (generate,
     then groundedness) and a single ``chat()`` reply for the abstention call that follows a

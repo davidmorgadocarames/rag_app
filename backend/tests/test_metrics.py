@@ -94,6 +94,34 @@ def test_erasure_gauges_and_counter_have_no_labels() -> None:
     assert metrics.ERASURE_FAILURES_TOTAL._labelnames == ()
 
 
+# --- F70 (block answer-empty-citations): citation-only/empty-answer guard outcome --------
+
+
+def test_empty_answer_total_has_only_an_outcome_label() -> None:
+    assert metrics.EMPTY_ANSWER_TOTAL._labelnames == ("outcome",)
+
+
+def _empty_answer_abstained_count() -> float:
+    for metric in metrics.REGISTRY.collect():
+        if metric.name != "secrag_empty_answer":
+            continue
+        for sample in metric.samples:
+            if sample.name.endswith("_total") and sample.labels.get("outcome") == "abstained":
+                return sample.value
+    return 0.0
+
+
+def test_observe_empty_answer_increments_the_counter() -> None:
+    before = _empty_answer_abstained_count()
+    metrics.observe_empty_answer("abstained")
+    assert _empty_answer_abstained_count() == before + 1
+
+
+def test_observe_empty_answer_rejects_an_outcome_outside_the_closed_vocabulary() -> None:
+    with pytest.raises(metrics.UnknownEmptyAnswerOutcomeError):
+        metrics.observe_empty_answer("something_else")
+
+
 # --- T13.5.1: registry-wide no-PII-label check (catches metric N+1 automatically) --------
 
 

@@ -1330,6 +1330,80 @@ groundedness (same shape as `judge_labels.jsonl`) is tracked as future debt, not
 block (DEC-088/DEC-089 are the open, separate decisions on hardening `OLLAMA_NUM_PARALLEL` to a
 hard gate failure and on a rerun-on-flip policy — this limitation is independent of both).
 
+### Citation-only/empty-answer guard (F70, block answer-empty-citations)
+
+**Problem.** While diagnosing F69 (block eval-flake-2025), 3/3 live `gate.sh --only eval` runs
+against the real gate DB/seed + the real local Ollama model (qwen2.5 7B, temperature 0,
+`ollama_seed=42` per DEC-064) showed one answerable golden-set item (`sqli-prepared` or
+`bac-rank-2021`, varying by run) answered with citation markers only — `"[1] [2]"` / `"[1]"` —
+no explanatory text at all. `parse_answer` does no truncation; the model itself emitted the
+degenerate reply. `check_groundedness` reported `GROUNDED` (every cited chunk IS a real source,
+nothing in the text contradicts the context), so the failure was never the groundedness/
+abstention path — it was `judge_correctness` rejecting a literally empty answer. A user could
+see this exact empty reply with no warning.
+
+**Root cause.** Reviewed every `OllamaChat` request option (`llm.py`'s `_options`):
+`temperature=0.0`, `seed=42` (DEC-064), `num_predict=max_tokens` (1024 for the answer call --
+ample, never hit for a 1-2 word reply), `num_ctx=8192` (also ample for these short
+retrieval contexts) — no `stop` sequence is ever sent. The eval runner (`eval/runner.py`) calls
+only the non-streaming `answer_from_chunks`/`chat.chat()` path, never `chat_stream()`, so this is
+not a streaming-vs-blocking difference either. No fixable request option was found: the model
+occasionally chooses to reply with citations only, for prompts the system message's own
+"Cite the context inline with bracketed numbers" instruction may make it over-literal about on a
+simple yes/no or one-fact question. This is evidence for the SAME class DEC-064's ADR already
+documented for `injection-rank-2025` (GPU-serving non-determinism on a local model, "invisible on
+an easy prompt" -- here producing a degenerate ANSWER, not just a classification flip) -- not
+100% certain down to the raw token, and not fixable by a request-option change. `OLLAMA_NUM_PARALLEL`
+was still unset on the native `ollama serve` process at the time of this investigation (DEC-089
+open, not touched by this block); see "Needs the user's decision" in this block's handback for
+whether it changed the picture once restarted the `resume.sh` way.
+
+**Fix — a guard independent of root cause (`generation.py`).** `_is_citation_only_or_empty(text)`
+strips every `[n]`-style citation marker (the same `_BRACKET_RE` `parse_answer` already uses) plus
+surrounding whitespace/punctuation; an empty residue means the reply has no real body. Applied on
+BOTH paths:
+- **Blocking (`answer_from_chunks`):** up to 2 attempts total (1 bounded retry) before any content
+  is returned. A legitimate abstention (`INSUFFICIENT_CONTEXT`) is never retried — only a
+  non-abstained reply whose body is empty once citations are stripped. If the retry also comes back
+  empty, abstain with the SAME LLM-phrased conversational abstention (`_conversational_abstention_
+  text`) every other abstention branch already uses, never the raw empty text.
+- **Streaming (`_stream_answer_tokens`/`answer_question_stream`):** `_stream_answer_tokens` now
+  withholds a buffer from the preview `StreamToken` stream not only while it might still be the
+  `INSUFFICIENT` sentinel (pre-existing behaviour) but ALSO while it is citation-only — so a
+  citation-only reply is never shown as a preview token, exactly like the sentinel case. The
+  orchestrator (`answer_question_stream`) then applies the SAME 2-attempt retry/abstain logic at the
+  generator level: since nothing was ever streamed for an empty first attempt, a retry's real tokens
+  stream normally to the user, the first content they actually see.
+- **Metric (`metrics.py`):** `secrag_empty_answer_total{outcome}` — closed vocabulary
+  (`retried_recovered` / `abstained`), no PII, same discipline as the existing answer-cache
+  counters; logged via `logger.warning`/`.info` with a fixed F70-tagged message, no question/
+  answer text.
+
+**Tests.** `backend/tests/test_generation.py`: `_is_citation_only_or_empty` unit tests (positive/
+negative); `_FakeChatSyncAnswerSeq`/`_FakeChatStreamAnswerSeq` (sequenced fakes, one reply per
+generation attempt) drive: a citation-only reply recovered by the retry (non-streaming AND
+streaming); two citation-only replies in a row leading to abstention (non-streaming AND
+streaming, the streaming version additionally proving NOTHING was ever streamed as a preview
+token); a normal answer costs exactly one generation call (no spurious retry). Every one of these
+7 tests was confirmed, by stashing `generation.py`/`metrics.py` alone and rerunning, to fail on
+the pre-fix code — 6 with a clear behavioural difference (the empty reply leaking to the stream,
+or the new helper function not existing at all), 1 (the non-streaming double-failure case) via a
+log-line assertion instead of the final `Answer`, because a trivial substring-matching fake judge
+happens to also reject a citation-only string as a verdict for an unrelated reason on old code —
+documented in that test's own docstring as a known limitation of the test harness, not of the fix.
+`backend/tests/test_metrics.py`: 3 new tests for the closed-vocabulary counter (label shape,
+increments, rejects an outside-vocabulary value).
+
+**Known limitation (self-reported).** The streaming guard changes WHEN a short, real,
+non-citation-only answer flushes (it must clear the citation-only check, not just the length
+threshold) — this delays the very first preview token by at most the time for enough real text to
+accumulate; never changes the final content. The guard also cannot distinguish "the model always
+answers this exact question with citations only" (a pathological, unlikely case) from genuine
+transient noise — after 2 failed attempts it always abstains, by design (bounded retry, not an
+infinite loop), so a user asking that exact question would consistently see an abstention rather
+than ever getting the real answer; this is the accepted, documented trade-off of "never show an
+empty answer" over "never over-abstain" for this narrow case.
+
 ## Decision — F24/F31 merge + DA-router-reliability follow-ups (block F24-into-14)
 
 Merged `f24-check` (F24: `scripts/gate.sh` refuses a manual-background launch; F31: one
