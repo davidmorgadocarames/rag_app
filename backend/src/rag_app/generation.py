@@ -432,15 +432,19 @@ def parse_groundedness(raw: str) -> bool:
 _TRAILING_PUNCTUATION = " \t\r\n.,;:!?-—–"
 
 
-# F70 follow-up: live gate evidence (this block's own `--only eval` run, see the handback)
-# showed the bounded retry below calling `chat.chat`/`chat_stream` AGAIN with the exact same
-# messages at the SAME `temperature=0.0` + fixed `seed` (DEC-064) is very likely to reproduce
-# the IDENTICAL degenerate output, not a fresh roll -- determinism is the whole point of
-# DEC-064 for a NORMAL answer, but it defeats a retry whose entire purpose is to escape a
-# degenerate one. The retry attempt ONLY (never the first, deterministic attempt) uses this
-# small nonzero temperature instead -- still bounded (one retry, same max_tokens/num_ctx),
-# never applied to a normal first answer.
-_RETRY_TEMPERATURE = 0.3
+# F70 follow-up (eval-flake-2025-fix2 revision, orchestrator rule 2026-12-04: temperature is
+# ALWAYS 0, including every retry -- a nonzero retry temperature is never acceptable). The
+# first fix used a small nonzero retry temperature to escape a byte-identical degenerate
+# reply (DEC-064's fixed seed + temperature=0.0 would otherwise very likely reproduce the
+# SAME citation-only output). Reproducing the SAME output is now avoided a different way:
+# the retry keeps temperature=0.0 but is a DIFFERENT prompt -- the model's own citation-only
+# reply is added back as an assistant turn, followed by this corrective user instruction, so
+# the retry call's messages are not byte-identical to the first attempt's even at temperature
+# 0. Never applied to a normal first answer; a legitimate abstention is never retried.
+_CITATION_ONLY_RETRY_INSTRUCTION = (
+    "Your previous reply contained only citation markers, with no explanation at all. "
+    "Write the answer again, in full sentences this time, still citing sources with [n]."
+)
 
 
 def _is_citation_only_or_empty(text: str) -> bool:
@@ -539,14 +543,21 @@ def answer_from_chunks(
         # of root cause. A legitimate abstention (INSUFFICIENT_CONTEXT) is never retried, only
         # a non-abstained reply whose body is empty once its citations are stripped.
         answer: Answer | None = None
+        call_messages = messages
+        raw = ""  # set for real on attempt 0, below; only read back on attempt 1's re-prompt
         for attempt in range(2):
-            # F70 follow-up: only the retry (attempt > 0) departs from temperature=0.0 --
-            # see `_RETRY_TEMPERATURE`'s own comment for why.
-            temperature = 0.0 if attempt == 0 else _RETRY_TEMPERATURE
+            # eval-flake-2025-fix2: temperature is ALWAYS 0.0 -- see
+            # `_CITATION_ONLY_RETRY_INSTRUCTION`'s own comment for why the retry is still not
+            # byte-identical to the first attempt.
+            if attempt > 0:
+                call_messages = messages + [
+                    {"role": "assistant", "content": raw},
+                    {"role": "user", "content": _CITATION_ONLY_RETRY_INSTRUCTION},
+                ]
             with timing.step("generating", "llm_first_token"):
                 raw = chat.chat(
-                    messages,
-                    temperature=temperature,
+                    call_messages,
+                    temperature=0.0,
                     max_tokens=max_tokens,
                     num_ctx=settings.num_ctx_answer,
                     call_type="answer",
@@ -974,7 +985,7 @@ def _stream_answer_tokens(
     chunks: list[RetrievedChunk],
     usage: Usage,
     *,
-    temperature: float = 0.0,
+    previous_raw: str | None = None,
 ) -> Iterator[StreamToken | str]:
     """Stream generation deltas, hiding the abstention sentinel; yield the full text last.
 
@@ -1000,10 +1011,11 @@ def _stream_answer_tokens(
     token at all -- the caller (``answer_question_stream``) sees it only in the final ``raw``
     string returned here and decides there whether to retry.
 
-    ``temperature`` (F70 follow-up): the caller passes ``_RETRY_TEMPERATURE`` on a retry
-    attempt instead of the default 0.0 -- see that constant's own comment for why a
-    byte-identical deterministic retry would very likely reproduce the SAME degenerate
-    output.
+    ``previous_raw`` (eval-flake-2025-fix2, F70 follow-up): on a retry, the caller passes the
+    PREVIOUS (citation-only) raw reply here -- appended as an assistant turn followed by
+    ``_CITATION_ONLY_RETRY_INSTRUCTION``, so the retry call is a DIFFERENT prompt, never a
+    byte-identical one, even though ``temperature`` stays 0.0 on every call (orchestrator
+    rule, 2026-12-04: temperature is always 0, including retries).
     """
     buffer = ""
     emitting = False
@@ -1012,9 +1024,14 @@ def _stream_answer_tokens(
     max_tokens = settings.effective_bound(settings.max_tokens, "answer")
     with timing.step("generating", "build_prompt"):
         messages = build_messages(query, chunks, canary_token=settings.canary_token)
+        if previous_raw is not None:
+            messages = messages + [
+                {"role": "assistant", "content": previous_raw},
+                {"role": "user", "content": _CITATION_ONLY_RETRY_INSTRUCTION},
+            ]
     stream = chat.chat_stream(
         messages,
-        temperature=temperature,
+        temperature=0.0,
         max_tokens=max_tokens,
         usage=usage,
         num_ctx=settings.num_ctx_answer,
@@ -1311,14 +1328,15 @@ def answer_question_stream(
         # NOTHING yet -- a retry (attempt 1) streams its own fresh tokens normally. A
         # legitimate abstention (INSUFFICIENT_CONTEXT) is never retried.
         answer: Answer | None = None
+        previous_raw: str | None = None
         for attempt in range(2):
             raw = ""
             first_token = True
-            # F70 follow-up: only the retry (attempt > 0) departs from temperature=0.0 --
-            # see `_RETRY_TEMPERATURE`'s own comment for why.
-            retry_temperature = 0.0 if attempt == 0 else _RETRY_TEMPERATURE
+            # eval-flake-2025-fix2: temperature stays 0.0 on every attempt -- see
+            # `_CITATION_ONLY_RETRY_INSTRUCTION`'s own comment for why the retry is still not
+            # byte-identical to the first attempt.
             for item in _stream_answer_tokens(
-                chat, query, chunks, usage, temperature=retry_temperature
+                chat, query, chunks, usage, previous_raw=previous_raw
             ):
                 if isinstance(item, StreamToken):
                     if first_token:
@@ -1361,6 +1379,7 @@ def answer_question_stream(
                     metrics.observe_empty_answer("retried_recovered")
                 break
             logger.info("llm streamed answer was citation-only/empty (F70); retrying once")
+            previous_raw = raw
         timing.record("generate", time.perf_counter() - generate_start)
         assert answer is not None  # the loop above always runs at least once
         if not answer.abstained and _is_citation_only_or_empty(answer.text):

@@ -1437,6 +1437,18 @@ BOTH paths:
   counters; logged via `logger.warning`/`.info` with a fixed F70-tagged message, no question/
   answer text.
 
+**Retry revision (block eval-flake-2025-fix2, orchestrator rule 2026-12-04): temperature is
+ALWAYS 0, including the retry.** The retry originally used a small nonzero temperature (0.3,
+never applied to the first, deterministic attempt) to avoid reproducing the exact same
+degenerate output a byte-identical temperature-0.0 retry was very likely to repeat. This is
+replaced with a DIFFERENT re-prompt at temperature 0.0: the retry's messages are the original
+ones PLUS the model's own citation-only reply (as an assistant turn) PLUS one corrective user
+instruction ("Your previous reply contained only citation markers... write the answer again,
+in full sentences this time..."), on both the blocking (`answer_from_chunks`) and streaming
+(`_stream_answer_tokens`/`answer_question_stream`) paths. This keeps every call in the whole
+answer path at a single, consistent temperature (0), while still giving the retry a materially
+different prompt to escape the degenerate output's own local optimum.
+
 **Tests.** `backend/tests/test_generation.py`: `_is_citation_only_or_empty` unit tests (positive/
 negative); `_FakeChatSyncAnswerSeq`/`_FakeChatStreamAnswerSeq` (sequenced fakes, one reply per
 generation attempt) drive: a citation-only reply recovered by the retry (non-streaming AND
