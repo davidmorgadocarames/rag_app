@@ -12,9 +12,11 @@ from __future__ import annotations
 import datetime as dt
 import json
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
@@ -56,6 +58,31 @@ def test_utc_today_uses_utc_not_the_local_date() -> None:
 
 
 # --- db: real table round-trip ---------------------------------------------------------------
+#
+# DATA_MASTER_KEY is deliberately UNSET in CI's "Pytest (DB tests)" step (DEBT-076/F52 --
+# catches a test relying on the ambient local backend/.env instead of its own fixture); every
+# test below that creates a real user (``_make_user``, which wraps a data key) needs its OWN
+# valid Fernet key, same shape as ``tests/test_daily_cap.py``'s own ``env``/``client`` pair.
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:9")  # any real LLM call would fail
+
+
+@pytest.fixture()
+def client(env: None, db_engine: Engine) -> Iterator[Any]:
+    from fastapi.testclient import TestClient
+
+    from rag_app.api.app import create_app
+    from rag_app.api.deps import get_rate_limiter
+    from rag_app.ratelimit import RateLimiter
+
+    app = create_app()
+    app.dependency_overrides[get_rate_limiter] = lambda: RateLimiter(100_000, 1_000.0)
+    yield TestClient(app)
 
 
 def _set_user_tokens(engine: Engine, user_id: uuid.UUID, tokens: int) -> None:
