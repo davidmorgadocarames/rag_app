@@ -16,9 +16,7 @@ def test_stream_v2_routes_are_404_in_prod_shape() -> None:
     client = TestClient(create_app())
     assert client.post(stream_v2.CHAT_PATH, json={"question": "q"}).status_code == 404
     assert client.get("/stream/v2/00000000-0000-0000-0000-000000000000").status_code == 404
-    assert (
-        client.post("/stream/v2/00000000-0000-0000-0000-000000000000/stop").status_code == 404
-    )
+    assert client.post("/stream/v2/00000000-0000-0000-0000-000000000000/stop").status_code == 404
 
 
 def test_stream_v2_chat_route_exists_in_preview_all_shape_but_needs_auth() -> None:

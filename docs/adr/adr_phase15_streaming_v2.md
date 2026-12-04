@@ -132,7 +132,7 @@ launches.
   only via the `conversations` erasure cascade (see "Decision" above) or never, while a
   conversation stays open — a long-lived conversation with many v2 turns accumulates rows
   with no independent TTL. Low risk while the feature is dormant (unreachable from any live
-  request); a documented follow-up (see `DEBT_REGISTER.md`) before launch, same shape as
+  request); a documented follow-up before launch, same shape as
   `login_lockouts`/`signup_invites`'s own age-based sweeps.
 - **TTFT is recorded on the event, not yet a Prometheus metric.** `ttft_ms` is a real,
   measured value on every `done` event (`backend/tests/test_stream_runner.py` asserts it),

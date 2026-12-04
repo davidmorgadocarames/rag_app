@@ -329,10 +329,10 @@ conversation is purged. `stream_events.task_id` targets `stream_tasks`, not
 `DELETE` is revoked on both tables (same narrowing shape as 0013/0014) — the app only
 creates a task, appends events, and sets its status/cancel flag; removal is only ever the
 `ON DELETE CASCADE` from `conversations`. No grant to `secrag_purger` yet — this block ships
-no dedicated age-based retention sweep for these two tables (a documented follow-up; see the
-block report / `DEBT_REGISTER.md`), relying on the erasure cascade and the feature's own
-dormant stage (not reachable from any live request) in the meantime. `secrag_backup` needs
-nothing new (covered by its own `ALTER DEFAULT PRIVILEGES`).
+no dedicated age-based retention sweep for these two tables (a documented follow-up),
+relying on the erasure cascade and the feature's own dormant stage (not reachable from any
+live request) in the meantime. `secrag_backup` needs nothing new (covered by its own `ALTER
+DEFAULT PRIVILEGES`).
 
 **Downgrade.** Always safe (unconditional `DROP TABLE`, events first) — ephemeral SSE
 replay state, not an audit record.
