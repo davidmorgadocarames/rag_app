@@ -420,6 +420,27 @@ CORPUS_MANIFEST_VIOLATION_TOTAL = Counter(
     registry=REGISTRY,
 )
 
+# F70 (block answer-empty-citations): the local model occasionally answers with citation
+# markers only (e.g. "[1] [2]"), no body text -- a real reply the user must never see as-is.
+# Same closed-vocabulary discipline as the answer-cache counters above: the guard either
+# recovers on its one bounded retry, or abstains -- nothing else, never the question/answer
+# text.
+EMPTY_ANSWER_OUTCOMES: frozenset[str] = frozenset({"retried_recovered", "abstained"})
+
+
+class UnknownEmptyAnswerOutcomeError(ValueError):
+    """Raised for an empty-answer outcome value outside ``EMPTY_ANSWER_OUTCOMES``."""
+
+
+EMPTY_ANSWER_TOTAL = Counter(
+    "secrag_empty_answer_total",
+    "Citation-only/empty model replies caught by the guard (F70), by outcome -- "
+    "'retried_recovered' (the one bounded retry produced real text) or 'abstained' (it"
+    " was still empty after the retry) -- never the reply content, count only.",
+    ["outcome"],
+    registry=REGISTRY,
+)
+
 
 def observe_canary_leak() -> None:
     CANARY_LEAK_TOTAL.inc()
@@ -436,6 +457,15 @@ def observe_pii_redacted(kinds: tuple[str, ...]) -> None:
 
 def observe_daily_token_budget_blocked() -> None:
     DAILY_TOKEN_BUDGET_BLOCKED_TOTAL.inc()
+
+
+def observe_empty_answer(outcome: str) -> None:
+    """Record one empty/citation-only-answer guard outcome (F70)."""
+    if outcome not in EMPTY_ANSWER_OUTCOMES:
+        raise UnknownEmptyAnswerOutcomeError(
+            f"{outcome!r} is not in metrics.EMPTY_ANSWER_OUTCOMES -- refusing to emit it"
+        )
+    EMPTY_ANSWER_TOTAL.labels(outcome=outcome).inc()
 
 
 def observe_corpus_manifest_violation(reason: str) -> None:

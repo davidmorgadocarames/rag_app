@@ -1285,6 +1285,257 @@ zero-regression prompt that 14-D1's own report already warned is a real risk ("t
 few-shot attempts, both reverted after causing new regressions elsewhere" — the same
 whack-a-mole this block avoids repeating). Tracked as a known, accepted trade-off, not hidden.
 
+### Groundedness rank/position check: from a prose judge clause to deterministic Python (F69 → F73, blocks eval-flake-2025 / eval-flake-2025-fix2)
+
+**Problem (F69, first attempt).** Since ~04:40 2026-12-04 the gate's `eval` step started
+failing on every branch with `correctness=0.900 regressed below baseline 1.000`: golden-set item
+`injection-rank-2025` (retrieval correct) got `check_groundedness` → `NOT_GROUNDED` →
+abstention → `correct=False`. The generated answer paraphrases the retrieved chunk's "falls...
+to **#5** in the ranking" / "**A05**:2025 Injection" heading into the ordinal word "**fifth**" —
+a trivial cardinal↔ordinal translation of a number the CONTEXT already states, but a strict
+literal-match judge read "fifth" as unsupported.
+
+**First fix, option B (REVERTED — unsafe).** `_GROUNDEDNESS_SYSTEM` was given a prose clause:
+an ordinal rank word naming the same list position the CONTEXT already gives as a code or
+number is supported. This shipped with a passing fake-judge regression test, but the fake only
+checked whether the system prompt TEXT contained the words "ordinal"/"code" — it never ran the
+real model. A DA review (`DA-eval-flake-2025.md`) ran a controlled, reproducible A/B directly
+against the live local model (qwen2.5:7b-instruct-q4_K_M, temperature=0, seed=42 — identical
+settings to the gate) and found the clause genuinely unsafe (**F73**): the real retrieved chunk
+for `top10-2021-a01-broken-access-control` (`data/markdown/.../Overview`) reads *"Moving up
+from the fifth position..."* — Broken Access Control's PRIOR/2017 rank, not its CURRENT one
+(A01:2021 = first). The model answered *"Broken Access Control ranks fifth in the 2021 OWASP
+Top 10"* — factually wrong — and with the clause active, `check_groundedness` said `GROUNDED`
+(byte-identical in 2 reruns); with the ORIGINAL pre-clause prompt, the SAME answer/chunk gave
+`NOT_GROUNDED` (also byte-identical in 2 reruns). A 7B model asked for a ONE-WORD verdict in a
+16-token budget cannot reliably perform the actual cross-check the prose clause asked of it
+(does the number named by the ordinal match what the context states for the CURRENT, not a
+prior, ranking?) — in practice it pattern-matched "ordinal word in the answer + some number
+somewhere in the context" regardless of whether they referred to the same thing or era. This is
+worse than the original F69 symptom: a confident, fluent, WRONG security claim waved through by
+the one control (`check_groundedness`) that exists specifically to make the system abstain
+instead of misinform, with no golden answer in production to catch it.
+
+**Second fix, deterministic Python (block eval-flake-2025-fix2, current).**
+`_GROUNDEDNESS_SYSTEM` is reverted to its ORIGINAL strict wording, unchanged since before F69
+(asserted by `test_groundedness_system_prompt_is_the_original_strict_wording`). The ordinal↔code
+equivalence F69 tried to express in prose is now a deterministic check in Python
+(`_verified_rank_claim`, `generation.py`), run from `check_groundedness`/
+`_check_groundedness_counted` BEFORE any LLM call — same DEC-066 precedent (a near-tied
+judgement made deterministic in code, never trusted to a few-token LLM verdict), but anchored on
+the CONTEXT's OWN stated code, never on prose that may describe an older/different ranking:
+
+1. `_extract_rank_claims(answer_text)` parses every `(edition, claimed_rank)` pair the ANSWER
+   states about an OWASP Top-10 item's list position — ordinal words (English `first`…`tenth`,
+   Spanish `primero`…`décimo` and apocopated/feminine forms), `#N`, `number N`/`número N`,
+   `position N`/`posición N`/`puesto N`, and `Nth`/`Nº`/`Nª` digit-suffix forms — each required
+   to share its sentence with a 4-digit `20xx` edition year AND a ranking-context marker word
+   (`top 10`, `owasp`, `rank`, `posición`, `puesto`, `lugar`, `clasificación`) so a stray
+   "fifth"/"5th" with no ranking context at all is never mistaken for a claim.
+2. `_context_rank_by_edition(chunks)` maps each edition to the rank numbers the retrieved
+   chunks' OWN heading states a code for — only the heading's first breadcrumb segment (the
+   document's H1, e.g. `"A01:2021 – Broken Access Control"`; `ingestion.chunking`'s section
+   breadcrumb always puts the OWASP code there) is read, NEVER the body text — so F73's own
+   trap ("moving up from the fifth position" in the body prose) can never be read as the
+   current rank.
+3. `_verified_rank_claim` compares every claim's rank against its edition's context codes:
+   **mismatch → `False`**, `check_groundedness` returns `NOT_GROUNDED` immediately, without
+   ever calling the LLM (F73's exact case, and proven by a fake judge that would otherwise
+   ALWAYS say `GROUNDED` — `chat.calls == 0` after the call); **match → `True`**, and the LLM
+   judge still runs, with the unchanged strict system prompt, but the user message gets one
+   appended `_VERIFIED_RANK_NOTE` line telling it the rank claim is already confirmed so it does
+   not re-litigate a translation the deterministic check already verified — the rest of the
+   answer is judged exactly as before; **no claim for that edition's context, or no claim at
+   all → `None`**, unchanged behaviour (the LLM judge decides, same as pre-F69 code).
+   `_VERIFIED_RANK_NOTE`'s wording was itself tuned against the LIVE model (not assumed): a
+   softer "treat it as supported, judge the rest as usual" phrasing was tried first and the real
+   qwen2.5 model STILL said `NOT_GROUNDED` for a rank-only answer even with that note present —
+   it does not reliably follow an advisory note in a 16-token verdict budget. The shipped
+   wording ("Override: the rank/position claim is CONFIRMED CORRECT. Reply GROUNDED unless the
+   ANSWER contains some OTHER unsupported claim.") was verified live to (a) accept the verified
+   rank claim alone, and (b) still reject a DIFFERENT, unverified claim appended to the same
+   answer ("it was first catalogued by OWASP back in 1999") — confirmed not a blanket loosening.
+
+**Tests.** Unit tests for `_extract_rank_claims` (English ordinals, Spanish ordinals and
+apocopated forms, `#N`, `Nth`, mixed forms in one sentence, no-claim negative controls) and for
+`_verified_rank_claim`/`check_groundedness` covering: F73's own case (`bac-rank-2021` shape) →
+`False`, never calling the LLM; F69's own case (`injection-rank-2025` shape) → `True`, the LLM
+IS still called (with the note) and accepts it; no rank claim → fully unchanged (`chat.calls`
+unaffected, same verdict a fixed-verdict fake would have returned before this fix); an edition
+the context states no code for → `None` (unchanged). PLUS a live-model test
+(`test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one`, skipped
+automatically where Ollama is unreachable, e.g. CI) that reproduces the DA's own A/B against
+the real local model with the real chunk text for both items — confirmed passing (wrong rank
+rejected, right rank accepted) directly against the live `qwen2.5:7b-instruct-q4_K_M`.
+
+**Known limitation #1 (self-reported, carried over from F69, still open).**
+`check_groundedness` has **no labelled-set validation guard** — unlike `judge_correctness`,
+which `validate_judge.py` scores against `eval/judge_labels.jsonl` and the gate's own
+`_judge_validation_failure` check enforces (`eval/judge_validation.json`'s `cohen_kappa`). This
+fix2 block does not build that guard (DA-eval-flake-2025-2, still open future debt) — but it
+does remove the specific failure mode (an LLM judge silently loosened by an unvalidated prose
+clause) that made the gap urgent: the LLM judge's own prompt is now back to its ORIGINAL,
+unchanged wording, and the new equivalence logic is deterministic Python with its own direct
+unit tests plus a live-model check, not a prompt change relying on model behaviour alone.
+
+**Known limitation #2 (self-reported, new in this design).** `_verified_rank_claim` checks a
+claim's rank against EVERY code the CONTEXT states for its edition, not bound to a specific
+named item — if the retrieved context ever mixes codes from more than one item for the SAME
+edition (e.g. a query that retrieves two different Top-10 categories from the same year), a
+claim could in principle match a different item's correct rank rather than the one it is
+actually about. Both golden-set items this fix targets (`injection-rank-2025`,
+`bac-rank-2021`) are single-item, single-edition retrievals, so this does not affect them; a
+name-bound version of the check (or the labelled-set guard above) would close this gap for the
+general case and is left as explicit follow-up debt, not built here to keep the fix minimal.
+
+### Rank-claim short-circuit: prior-rank disambiguation, then from sentence-boundary to a finite template (fix4 → fix6, blocks eval-flake-2025-fix4/fix5/fix6)
+
+**fix4 (prompt + deterministic short-circuit).** The DA's own `--full` run found a trade: F70's
+"write in full sentences" rule made the model commit to the retrieved chunk's own STALE
+change-over-time prose ("moving up from the fifth position" — Broken Access Control's prior,
+2017 rank) instead of its heading's CURRENT code (`A01:2021`, first). `_SYSTEM_PROMPT` gained a
+rule distinguishing a heading code (current rank) from change-over-time prose (a prior,
+different edition's rank — never state or repeat it). Separately, calling the real judge on the
+now-correct answer directly showed `_VERIFIED_RANK_NOTE` is unreliable in the OVER-REJECTING
+direction too (not just F73's over-accepting one): a verified claim whose word ("first") never
+appears literally in the context's own prose was rejected even with the note, every time. Fix:
+a verified rank claim that is also the answer's ENTIRE content short-circuits to `True`
+deterministically, same DEC-066 precedent as the mismatch short-circuit.
+
+**fix5 (DA-eval-flake-2025-fix4-1, blocker).** fix4's "entire content" test
+(`_is_single_sentence_answer`) only checked for the ABSENCE of a sentence-terminal character —
+an unrelated, unverified claim joined by a comma, "and", "but", or a bare newline rode along
+into the short-circuit's `return True` completely unexamined (the DA proved it with an
+always-`NOT_GROUNDED` fake judge still returning `True`, `chat.calls == 0`, for an answer
+smuggling a hallucinated RCE-backdoor claim). Replaced with `_is_pure_rank_claim_answer`, a
+residual-token (bag-of-words) check: the whole answer must tokenize into words from four closed
+sources (filler words, the ordinal, the claimed numbers, or a word from the retrieved chunks'
+own heading).
+
+**fix6 (DA-eval-flake-2025-fix5-1, blocker — REPLACES, does not patch, fix5's design).** The
+bag-of-words test had two independent flaws, both confirmed live by the DA with an
+always-`NOT_GROUNDED` fake: (1) punctuation was invisible to the `\w+` tokenizer, so no
+connector word was ever required between the verified clause and a second one — a bare comma
+sufficed; (2) the SUBJECT vocabulary was pooled from **every** retrieved chunk, not just the one
+backing the verified claim, so either an off-topic co-retrieved chunk's own heading nouns, or —
+worse — the VERIFIED chunk's own name when it happens to contain "and" (four of the ten real
+OWASP Top-10 2021 category names do: A06 "Vulnerable **and** Outdated Components", A07
+"Identification **and** Authentication Failures", A08 "Software **and** Data Integrity
+Failures", A09 "Security Logging **and** Monitoring Failures") turned that connector itself into
+allowed vocabulary. Fix: no bag-of-words at all. The entire answer (citations stripped, every
+sentence-connecting punctuation mark replaced with a space, casefolded, accents stripped) must
+match one finite, anchored (`^...$`) EN/ES grammar in full — `_rank_claim_template_regex` — built
+ONLY from the chunk(s) whose own heading code backs the one CONFIRMED `(edition, rank)` match
+(`_verified_rank_claim_details`'s `matches`, never every retrieved chunk). The only SUBJECT
+phrase(s) allowed are the chunk's exact full category name as ONE contiguous phrase (so an
+internal "and" is only ever recognised as part of that one literal phrase, never a free
+connector) or its code (`a06`/`a06:2021`) — never an individual heading word. Everything else
+(verb, articles, "in"/"en", "OWASP", "Top 10", the edition year, etc.) is a small closed set of
+literal words. Anything that does not match the WHOLE template — any extra clause or connector,
+regardless of punctuation — falls through to the unchanged LLM-judge-with-note path. A hard
+20-token cap is a defensive backstop, not the primary defense. An empty/citation-only residual
+now returns `False` explicitly (previously a vacuous, never-reachable `True`).
+
+**Known limitation #3 (self-reported, new in fix6).** The allowed SUBJECT phrase is the
+retrieved chunk's own heading name LITERALLY — never a translation or paraphrase of it. The real
+gate-seed corpus (`scripts/fetch_corpus.py`) only fetches the ENGLISH OWASP Top-10 documents, so
+a Spanish-language answer that correctly translates the category name (e.g. "El control de
+acceso roto" for a chunk headed "Broken Access Control") does NOT match the subject slot and
+therefore does not short-circuit — it falls through to the LLM-judge-with-note path, which
+Known limitation above (and fix4's own Root-cause-2 finding) already documents as unreliable
+for a rank word that never appears literally in the context's own prose. This is a deliberate,
+narrower short-circuit scope (never widened to a translation/paraphrase match, which would
+reopen a different vocabulary-pollution risk), not a crash or a silent wrong answer — the
+system still answers via the existing LLM path, just without this fix's own safety net. No
+golden-set item exercises this combination today (the only rank items are English-language
+questions); flagged here as explicit follow-up debt, same class as Known limitation #2 above.
+
+### Citation-only/empty-answer guard (F70, block answer-empty-citations)
+
+**Problem.** While diagnosing F69 (block eval-flake-2025), 3/3 live `gate.sh --only eval` runs
+against the real gate DB/seed + the real local Ollama model (qwen2.5 7B, temperature 0,
+`ollama_seed=42` per DEC-064) showed one answerable golden-set item (`sqli-prepared` or
+`bac-rank-2021`, varying by run) answered with citation markers only — `"[1] [2]"` / `"[1]"` —
+no explanatory text at all. `parse_answer` does no truncation; the model itself emitted the
+degenerate reply. `check_groundedness` reported `GROUNDED` (every cited chunk IS a real source,
+nothing in the text contradicts the context), so the failure was never the groundedness/
+abstention path — it was `judge_correctness` rejecting a literally empty answer. A user could
+see this exact empty reply with no warning.
+
+**Root cause.** Reviewed every `OllamaChat` request option (`llm.py`'s `_options`):
+`temperature=0.0`, `seed=42` (DEC-064), `num_predict=max_tokens` (1024 for the answer call --
+ample, never hit for a 1-2 word reply), `num_ctx=8192` (also ample for these short
+retrieval contexts) — no `stop` sequence is ever sent. The eval runner (`eval/runner.py`) calls
+only the non-streaming `answer_from_chunks`/`chat.chat()` path, never `chat_stream()`, so this is
+not a streaming-vs-blocking difference either. No fixable request option was found: the model
+occasionally chooses to reply with citations only, for prompts the system message's own
+"Cite the context inline with bracketed numbers" instruction may make it over-literal about on a
+simple yes/no or one-fact question. This is evidence for the SAME class DEC-064's ADR already
+documented for `injection-rank-2025` (GPU-serving non-determinism on a local model, "invisible on
+an easy prompt" -- here producing a degenerate ANSWER, not just a classification flip) -- not
+100% certain down to the raw token, and not fixable by a request-option change. `OLLAMA_NUM_PARALLEL`
+was still unset on the native `ollama serve` process at the time of this investigation (DEC-089
+open, not touched by this block); see "Needs the user's decision" in this block's handback for
+whether it changed the picture once restarted the `resume.sh` way.
+
+**Fix — a guard independent of root cause (`generation.py`).** `_is_citation_only_or_empty(text)`
+strips every `[n]`-style citation marker (the same `_BRACKET_RE` `parse_answer` already uses) plus
+surrounding whitespace/punctuation; an empty residue means the reply has no real body. Applied on
+BOTH paths:
+- **Blocking (`answer_from_chunks`):** up to 2 attempts total (1 bounded retry) before any content
+  is returned. A legitimate abstention (`INSUFFICIENT_CONTEXT`) is never retried — only a
+  non-abstained reply whose body is empty once citations are stripped. If the retry also comes back
+  empty, abstain with the SAME LLM-phrased conversational abstention (`_conversational_abstention_
+  text`) every other abstention branch already uses, never the raw empty text.
+- **Streaming (`_stream_answer_tokens`/`answer_question_stream`):** `_stream_answer_tokens` now
+  withholds a buffer from the preview `StreamToken` stream not only while it might still be the
+  `INSUFFICIENT` sentinel (pre-existing behaviour) but ALSO while it is citation-only — so a
+  citation-only reply is never shown as a preview token, exactly like the sentinel case. The
+  orchestrator (`answer_question_stream`) then applies the SAME 2-attempt retry/abstain logic at the
+  generator level: since nothing was ever streamed for an empty first attempt, a retry's real tokens
+  stream normally to the user, the first content they actually see.
+- **Metric (`metrics.py`):** `secrag_empty_answer_total{outcome}` — closed vocabulary
+  (`retried_recovered` / `abstained`), no PII, same discipline as the existing answer-cache
+  counters; logged via `logger.warning`/`.info` with a fixed F70-tagged message, no question/
+  answer text.
+
+**Retry revision (block eval-flake-2025-fix2, orchestrator rule 2026-12-04): temperature is
+ALWAYS 0, including the retry.** The retry originally used a small nonzero temperature (0.3,
+never applied to the first, deterministic attempt) to avoid reproducing the exact same
+degenerate output a byte-identical temperature-0.0 retry was very likely to repeat. This is
+replaced with a DIFFERENT re-prompt at temperature 0.0: the retry's messages are the original
+ones PLUS the model's own citation-only reply (as an assistant turn) PLUS one corrective user
+instruction ("Your previous reply contained only citation markers... write the answer again,
+in full sentences this time..."), on both the blocking (`answer_from_chunks`) and streaming
+(`_stream_answer_tokens`/`answer_question_stream`) paths. This keeps every call in the whole
+answer path at a single, consistent temperature (0), while still giving the retry a materially
+different prompt to escape the degenerate output's own local optimum.
+
+**Tests.** `backend/tests/test_generation.py`: `_is_citation_only_or_empty` unit tests (positive/
+negative); `_FakeChatSyncAnswerSeq`/`_FakeChatStreamAnswerSeq` (sequenced fakes, one reply per
+generation attempt) drive: a citation-only reply recovered by the retry (non-streaming AND
+streaming); two citation-only replies in a row leading to abstention (non-streaming AND
+streaming, the streaming version additionally proving NOTHING was ever streamed as a preview
+token); a normal answer costs exactly one generation call (no spurious retry). Every one of these
+7 tests was confirmed, by stashing `generation.py`/`metrics.py` alone and rerunning, to fail on
+the pre-fix code — 6 with a clear behavioural difference (the empty reply leaking to the stream,
+or the new helper function not existing at all), 1 (the non-streaming double-failure case) via a
+log-line assertion instead of the final `Answer`, because a trivial substring-matching fake judge
+happens to also reject a citation-only string as a verdict for an unrelated reason on old code —
+documented in that test's own docstring as a known limitation of the test harness, not of the fix.
+`backend/tests/test_metrics.py`: 3 new tests for the closed-vocabulary counter (label shape,
+increments, rejects an outside-vocabulary value).
+
+**Known limitation (self-reported).** The streaming guard changes WHEN a short, real,
+non-citation-only answer flushes (it must clear the citation-only check, not just the length
+threshold) — this delays the very first preview token by at most the time for enough real text to
+accumulate; never changes the final content. The guard also cannot distinguish "the model always
+answers this exact question with citations only" (a pathological, unlikely case) from genuine
+transient noise — after 2 failed attempts it always abstains, by design (bounded retry, not an
+infinite loop), so a user asking that exact question would consistently see an abstention rather
+than ever getting the real answer; this is the accepted, documented trade-off of "never show an
+empty answer" over "never over-abstain" for this narrow case.
+
 ## Decision — F24/F31 merge + DA-router-reliability follow-ups (block F24-into-14)
 
 Merged `f24-check` (F24: `scripts/gate.sh` refuses a manual-background launch; F31: one
