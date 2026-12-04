@@ -219,6 +219,7 @@ are a human/agent checklist.
 | `--only a,b` | closing a sub-phase, debugging, CI `cheap-checks` | just the named steps (the gate project is started only if one needs it). A missing tool **fails**, as in `--full` — a step that was asked for never passes without running |
 | `--make-seed` | once per alembic head, and whenever the corpus (`data/chunks/chunks.jsonl`) or the embedding model build (Ollama digest) changes | builds the git-ignored seed in the gate project, under **its own alembic head's directory** `.gate/seeds/<alembic_head>/seed.dump` (documents + chunks, embedded with Ollama); `seed.meta` alongside it records corpus hash, `embed_model` digest and `alembic_head`, and `eval`/`latency`/`e2e` fail on any mismatch. `.gate/` is shared across every worktree of the repo (F31, 2026-11-25): one seed PER HEAD means a branch on migration head A never sees — or clobbers — another worktree's seed for head B; the DB-up/migrate step always resolves the seed by its OWN current head, never a hardcoded path. A pre-F31 tree's legacy top-level `.gate/seed.dump`/`seed.meta` is still used as a fallback as long as its recorded `alembic_head` matches; `--make-seed` never writes there again |
 | `--k8s` (T16.1.8) | local-only, after `deploy/k8s/**`/probe/scaling changes, before pushing them | `k8s-chaos`, `k8s-autoscale`, `k8s-policies`, `k8s-restart-check`, `k8s-eval` against an **already-running** k3d cluster (`scripts/k8s/cluster-up.sh`) — this mode never brings one up or tears one down itself. A step whose real prerequisite does not exist yet in this codebase (KEDA/16-D, Kyverno/16-E, no scripted app-image build+push step yet) is an explicit **SKIP with a named reason**, never a fake PASS. A PASS writes `.gate/k8s-pass` (exact SHA) — see "pre-push `--k8s` scoping" below. **`.gate/k8s-pass` is a self-attested, non-cryptographic local marker** (DA-16-C-2), the same trust model as every other git-ignored `.gate/` state file in this repo — nothing stops a developer from hand-writing a false PASS for the SHA they are about to push. The exact-SHA match (`scripts/gate.sh`, `.githooks/pre-push`) only prevents *stale* reuse across commits, not forgery. Accepted as a residual risk for this solo-dev workflow, backstopped by CI's own `k8s-manifests-kind` job (a real kind cluster + Kyverno Audit, independent of this marker) and by 16-F's exact-SHA `--k8s` run at the promotion SHA |
+| `--final` (T15.10.6, DEC-076) | before Phase 22's freeze only | same steps as `--full`, PLUS: the `dormant` step additionally requires **zero** `rag_app.features.REGISTRY` entries with `stage == "dormant"` — the "every feature has actually launched" promotion gate. Sets `GATE_FINAL=1` for `step_dormant`'s own `--final` check (`scripts/gate/dormant_check.sh --final`); every other step is unaffected. A dormant feature still on the branch fails this mode (never `--full`, which only warns on an overdue `launch_target`) |
 | `--list` | — | step names, stack needs and budgets (plus the separate `--k8s` step table) |
 
 Steps and time budgets (a step that exceeds its budget is killed and fails):
@@ -238,7 +239,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | `threat-catalogue` | - | 30 s | `erasure-scale` | gate DB | 600 s |
 | `registry` | - | 60 s | `security-suite` | gate DB | 180 s |
 | `manifests` | - | 90 s | `restart-check` | own throwaway projects | 900 s |
-| | | | `latency` | gate DB + seed + Ollama | 900 s |
+| `parity` | - | 30 s | `latency` | gate DB + seed + Ollama | 900 s |
 | | | | `e2e` | gate DB + seed + Ollama | 600 s |
 | | | | `security-headers` | gate DB | 300 s |
 | | | | `zap-baseline` | gate DB | 600 s |
@@ -280,6 +281,18 @@ ClusterPolicy` type entirely (pinned to 3.9.2 instead; the CEL-based
 this row's scope), and `validationFailureAction: Audit` itself requires `mutateDigest:
 false` on the `verifyImages` rule or Kyverno's own policy-validating webhook rejects the
 policy before it is ever active.
+
+`parity` (T15.10.2, X12 dual/three-target parity rule, DEC-073; fast tier): the gate's own X12
+check, `scripts/gate/parity.sh`, in three parts — (1) every `FeatureEntry` setting
+`azure_only`/`local_only`/`k8s_only` (`backend/src/rag_app/features.py`) has a matching row in
+`docs/DEPLOYMENT_TARGETS.md`'s "Justified exceptions" table (`rag_app.features.
+check_target_exceptions_documented`; FAILS on an unlisted flag — this part's own Done-when);
+(2) every setting named in that doc's "Settings matrix" table is a real setting (found in
+`.env.example`, `docker-compose.yml` or the k8s `ConfigMap`s) and no row is left `TBD`; (3) a
+lightweight render smoke for `docker-compose.yml` (`docker compose config`, throwaway secrets —
+same pattern as `scripts/restart_check.sh`) and the local k8s overlay (`kustomize build`,
+same `--load-restrictor` flag as `manifests` above) — cheaper than `manifests`' own
+kubeconform/kube-linter pass, not a replacement for it.
 
 `--k8s` steps (T16.1.8): `k8s-chaos` is the one implemented check today — applies the local
 overlay via `scripts/k8s/deploy-local.sh` with short per-stage timeouts (`APPLY_FOUNDATION`,
