@@ -1313,6 +1313,7 @@ def test_answer_question_stream_blocks_a_reply_that_leaks_the_canary_token(
             return fallback
 
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
 
     events = list(
         generation.answer_question_stream(
@@ -1512,6 +1513,7 @@ def test_answer_question_stream_uses_the_cache_once_launched(
     cache_module.reset_answer_cache_for_tests()
     monkeypatch.setattr("rag_app.features.feature_stage", lambda _id: "launched")
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
 
     chat = _FakeChatStreamSeq([["Use ", "prepared ", "statements [1]."], ["GROUNDED"]])
     list(
