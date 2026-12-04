@@ -1,0 +1,58 @@
+# Azure Container Apps Job: on-demand security-alert flush (T15.11.2, block 15-H-alerts).
+# AUTHORED HERE, NEVER APPLIED BY THIS BLOCK (X1 -- the orchestrator/user decides if/when to
+# create it, same discipline as deploy/azure/jobs/purge.yaml's own header note).
+#
+# This Job is OPTIONAL: the existing hourly purge.yaml Job already runs
+# `python -m rag_app.erasure purge`, which -- since this block -- processes pending security
+# alerts (dedup + daily cap) as part of the SAME run (rag_app.purger.Purger._run_locked).
+# This Job exists only so an operator can flush a pending alert sooner than the next hourly
+# purge run, without waiting -- e.g. right after fixing a misconfigured SMTP relay. It is a
+# Manual-trigger Job (never a Schedule), started on demand:
+#
+#   az containerapp job create -g rg-secrag -n <AZURE_ALERTS_JOB> --yaml deploy/azure/jobs/alerts.yaml
+#   az containerapp job secret set ...   # by the OWNER, URL read with `read -rs` (runbook)
+#   az containerapp job update -g rg-secrag -n <AZURE_ALERTS_JOB> --image <deployed jobs digest>
+#   az containerapp job start -g rg-secrag -n <AZURE_ALERTS_JOB>
+#
+# - Image: PLACEHOLDER (CD updates it to the deployed jobs digest after the apps, X1) -- the
+#   SAME jobs image purge.yaml uses; no separate build.
+# - Runs as the least-privilege role `secrag_purger` (grants from migration 0014), never the
+#   owner: `python -m rag_app.erasure alerts-now` (dedup + daily cap still apply; never sends
+#   more than ALERT_DAILY_CAP e-mails in one run).
+# - No Blob/export access needed (unlike purge.yaml) -- this command never touches
+#   TOMBSTONE_STORAGE_ACCOUNT.
+# - Secret value: placeholder, set with `job secret set`; never re-apply to an existing Job.
+location: <region-of-the-container-apps-environment>
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    /subscriptions/<subscription-id>/resourceGroups/rg-secrag/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<jobs-identity>: {}
+properties:
+  environmentId: /subscriptions/<subscription-id>/resourceGroups/rg-secrag/providers/Microsoft.App/managedEnvironments/<environment-name>
+  configuration:
+    triggerType: Manual
+    manualTriggerConfig:
+      parallelism: 1
+      replicaCompletionCount: 1
+    replicaTimeout: 300
+    replicaRetryLimit: 1
+    secrets:
+      - name: database-url
+        value: <set-with-az-containerapp-job-secret-set>
+  template:
+    containers:
+      - name: alerts-now
+        image: mcr.microsoft.com/k8se/quickstart-jobs:latest   # placeholder; CD sets the digest
+        command: ["python", "-m", "rag_app.erasure", "alerts-now"]
+        env:
+          - name: DATABASE_URL
+            secretRef: database-url
+          - name: ENV
+            value: prod
+          - name: AZURE_CLIENT_ID
+            value: <client-id-of-the-jobs-identity>
+          - name: ALERT_RECIPIENT
+            value: <operator-mailbox>
+        resources:
+          cpu: 0.25
+          memory: 0.5Gi

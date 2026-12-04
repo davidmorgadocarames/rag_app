@@ -91,7 +91,9 @@ EMAIL_FAILED_TOTAL = Counter(
 # the five metrics above did. Every label below is a small, fixed, developer-chosen
 # vocabulary -- never a user id, e-mail address or IP (log hygiene, same reasoning as
 # CLIENT_IP_SIGNATURE_TOTAL's ``result`` label):
-#   route_group  chat / login / email / csp_report / account / mfa / wake (RATE_LIMIT_HITS_TOTAL)
+#   route_group  chat / login / email / csp_report / account / mfa / wake / spray
+#                (RATE_LIMIT_HITS_TOTAL; "spray" = rag_app.spray_guard's per-IP-only
+#                bucket, T15.11.1 -- never the account/email-keyed buckets above)
 #   reason       disposable_email / signup_velocity / auth_mode_enterprise / auth_mode_demo /
 #                new_account_cap (SIGNUP_BLOCKED_TOTAL; the last three added T15.9.1, DEC-072)
 #   result       success / failure (MFA_STEP_UP_TOTAL, MFA_REENROLL_TOTAL)
@@ -105,6 +107,13 @@ RATE_LIMIT_HITS_TOTAL = Counter(
 LOCKOUT_HITS_TOTAL = Counter(
     "secrag_lockout_hits_total",
     "Login attempts rejected (429) because the account is currently locked out (T12.4.2).",
+    registry=REGISTRY,
+)
+
+MFA_LOCKOUT_HITS_TOTAL = Counter(
+    "secrag_mfa_lockout_hits_total",
+    "MFA step-up attempts rejected (429) because the account is currently MFA-locked "
+    "(T15.11.1), mirroring LOCKOUT_HITS_TOTAL for the login path.",
     registry=REGISTRY,
 )
 

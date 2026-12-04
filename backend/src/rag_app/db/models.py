@@ -22,6 +22,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -334,6 +335,26 @@ class LoginLockout(Base):
     )
 
 
+class MfaLockout(Base):
+    """Per-account MFA failure lockout counter (T15.11.1, migration 0016): unlike
+    ``LoginLockout`` (keyed by an email HMAC, no FK), this one is keyed DIRECTLY by
+    ``user_id`` -- every MFA verification route already requires an authenticated session,
+    so there is no enumeration-safety reason to hash the key, and the row cascades away
+    with the account (one row per user, never unbounded). See ``rag_app.mfa``'s module
+    docstring for the atomic counter/back-off."""
+
+    __tablename__ = "mfa_lockouts"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    failed_count: Mapped[int] = mapped_column(Integer, server_default="0")
+    locked_until: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class EmailVerificationToken(Base):
     __tablename__ = "email_verification_tokens"
 
@@ -347,6 +368,122 @@ class EmailVerificationToken(Base):
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+STREAM_TASK_STATUSES = ("running", "done", "stopped", "error")
+
+
+class StreamTask(Base):
+    """Streaming v2's durable task (0015, T15.13.1, block 15-stream-be, dormant/X13): one row
+    per chat turn run through ``rag_app.streaming``, resumable and idempotent -- a crashed
+    worker's ``lease_owner``/``lease_expires_at`` simply expires and a new worker may claim
+    the SAME task again (``rag_app.streaming.events.EventStore.try_acquire_lease``), never a
+    second, duplicate turn.
+
+    ``conversation_id`` (not ``user_id``, same shape as ``Message`` above): ownership is
+    always resolved by joining ``conversations`` -- X3's FK-TARGET scan
+    (``erasure.X3_FK_SCAN_SQL``) catches this FK regardless of the column name;
+    ``ON DELETE CASCADE`` means a purged conversation (``erasure.PURGE_STEPS``'s
+    leaf-first ``messages``/``conversations`` steps) takes every one of its own stream tasks
+    (and, transitively, their events) with it automatically -- see
+    ``erasure.X3_EXEMPTIONS``'s entry for this table for the reasoning ``uncovered_user_
+    columns`` is told about explicitly.
+
+    ``cancel_requested`` (T15.13.1's "Stop = its own POST that sets a cancel flag"): set by
+    ``POST /stream/v2/{task_id}/stop``, read by the running worker BETWEEN pipeline events
+    (``rag_app.streaming.runner.run_stream_chat_task``) -- never mid-delta, the same
+    granularity ``api.conversations._pipeline_events`` already uses for a client disconnect.
+
+    ``next_seq`` is the per-task monotonic SSE sequence counter: ``EventStore.append_event``
+    allocates one via a single atomic ``UPDATE ... RETURNING`` (X10 atomic-counter shape,
+    same as ``usage_daily``/``daily_token_budget``), never a SELECT then a separate UPDATE --
+    so two concurrent appenders (there should only ever be one worker per task, by
+    construction of the lease, but this is also correct if that were ever violated) can never
+    allocate the same ``seq`` twice.
+
+    ``v`` (16b-0, req F): the envelope format version carried on every event this task
+    produces (``rag_app.streaming.events.ENVELOPE_VERSION``) -- a FUTURE format change ships
+    an N/N-1 decoder in the client, never a breaking rename of this column."""
+
+    __tablename__ = "stream_tasks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String, server_default="chat")
+    status: Mapped[str] = mapped_column(String, server_default="running")
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    lease_owner: Mapped[str | None] = mapped_column(String, nullable=True)
+    lease_expires_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_seq: Mapped[int] = mapped_column(Integer, server_default="1")
+    v: Mapped[int] = mapped_column(SmallInteger, server_default="1")
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class StreamEvent(Base):
+    """One SSE event of a :class:`StreamTask` (0015, T15.13.1) -- replayable by ``seq``
+    (``UNIQUE (task_id, seq)``, enforced in the migration): ``Last-Event-ID`` reconnect reads
+    ``WHERE task_id = :tid AND seq > :since ORDER BY seq``, which can never repeat or skip a
+    row. ``task_id`` targets ``stream_tasks`` (not ``users``/``conversations``/``messages``),
+    so it is OUTSIDE ``erasure.X3_FK_SCAN_SQL``'s scope by design -- erased transitively, the
+    moment its own task's ``ON DELETE CASCADE`` fires (see ``StreamTask`` above), never a
+    separate ``PURGE_STEPS`` entry of its own."""
+
+    __tablename__ = "stream_events"
+    __table_args__ = (UniqueConstraint("task_id", "seq", name="uq_stream_events_task_seq"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("stream_tasks.id", ondelete="CASCADE"), index=True
+    )
+    seq: Mapped[int] = mapped_column(Integer)
+    v: Mapped[int] = mapped_column(SmallInteger, server_default="1")
+    event_type: Mapped[str] = mapped_column(String)
+    data: Mapped[dict[str, object]] = mapped_column(JSONB, server_default="{}")
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class SecurityAlert(Base):
+    """Security-alert dedup state (0014, T15.11.2, block 15-H-alerts) -- see
+    ``rag_app.alerts`` for the actual read/write SQL (all raw ``text()``, X10 atomic
+    upserts; this class exists for schema completeness/introspection only, never queried
+    through the ORM). ``dedup_key`` carries no personal data -- callers choose it (e.g. just
+    the alert ``kind`` for a storm-wide dedup), never an email/account."""
+
+    __tablename__ = "security_alerts"
+
+    dedup_key: Mapped[str] = mapped_column(String, primary_key=True)
+    kind: Mapped[str] = mapped_column(String)
+    detail: Mapped[str | None] = mapped_column(String, nullable=True)
+    first_seen_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    last_seen_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    occurrence_count: Mapped[int] = mapped_column(BigInteger, server_default="1")
+    pending_count: Mapped[int] = mapped_column(Integer, server_default="1")
+    sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SecurityAlertDaily(Base):
+    """Global daily cap counter for alert e-mails SENT (0014, T15.11.2) -- same shape as
+    ``UsageDaily``/``NewAccountDaily``. No personal data."""
+
+    __tablename__ = "security_alert_daily"
+
+    day: Mapped[dt.date] = mapped_column(Date, primary_key=True)
+    sent: Mapped[int] = mapped_column(Integer, server_default="0")
 
 
 class SignupInvite(Base):

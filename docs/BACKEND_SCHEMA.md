@@ -283,3 +283,88 @@ re-derivable daily counter, same as `usage_daily`). 0013's `signup_invites` down
 **always safe** (unconditional `DROP TABLE`) — unlike `must_change_password`, an invite link
 carries nothing that must outlive the table. Roll back images instead where a refusal
 applies (ADR phase 11, Rollback).
+
+## 7. Migration 0014 (Phase 15.11, T15.11.2, block 15-H-alerts)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `security_alerts` (0014) | `dedup_key` varchar PK (caller-chosen, non-personal — e.g. just the `kind`, never an email/account) · `kind` varchar · `detail` varchar null (short, non-personal summary) · `first_seen_at` / `last_seen_at` timestamptz default `now()` · `occurrence_count` bigint default `1` · `pending_count` int default `1` · `sent_at` timestamptz null | Dedup state for one alert kind. `rag_app.alerts.record_security_event` (any security code path) does ONE atomic `INSERT ... ON CONFLICT DO UPDATE` per occurrence (X10) — a storm of the same `dedup_key` only grows the counters, never a second row. `rag_app.alerts.process_pending_alerts` (wired into the EXISTING `secrag_purger` loop, `Purger._run_locked`, no new Job) sends one e-mail per dedup_key with `pending_count > 0` whose `sent_at` is NULL or older than `ALERT_DEDUP_WINDOW_SECONDS`, then clears `pending_count` and sets `sent_at`. No `PURGE_STEPS` entry (no FK to `users`, nothing matches the X3 name-based scan) — an age-based retention sweep (`purge_old_alerts`, 30 days, only rows with `pending_count = 0`) rides the same purger loop instead. |
+| `security_alert_daily` (0014) | `day` date PK · `sent` int default `0` | Global daily cap counter for alert e-mails SENT (not occurrences recorded), same shape as `usage_daily`/`new_accounts_daily`: `INSERT ... ON CONFLICT (day) DO UPDATE SET sent = sent + 1 WHERE sent < :cap RETURNING sent` (X10) — once the day's cap (`ALERT_DAILY_CAP`, default 20) is reserved out, the run stops; the remaining pending alerts are retried on the next run. No FK, no personal data, no `PURGE_STEPS` entry needed. |
+
+**Grants (0014, extending the table in §5 above).** `secrag_app`'s default-privilege
+`DELETE` on `security_alerts` is explicitly **revoked** (same narrowing shape as 0013's
+`signup_invites`) — the app only ever records an occurrence, it never deletes a row.
+`secrag_purger` gets `SELECT, UPDATE, DELETE` on `security_alerts` (find/mark pending rows,
+retention sweep) and `INSERT, UPDATE` on `security_alert_daily` (the atomic cap reserve) —
+`secrag_app` gets no grant at all on `security_alert_daily` (it never touches that table;
+only the purger, which actually sends the e-mails, does). `secrag_backup` needs nothing new
+(covered by its own `ALTER DEFAULT PRIVILEGES`). 0014 checks that `secrag_purger` exists
+first (same existence-check precedent as 0005 onward).
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`, both tables) — a security-alert
+dedup row or a daily-cap counter is operational noise, not an audit record that must outlive
+the migration (same reasoning as `signup_invites`'s own downgrade).
+
+**Settings split (DEBT-077).** This block also introduced the `rag_app.settings` package
+(`settings/alerts.py`'s `AlertsSettings` mixed into `rag_app.config.Settings`) — see that
+package's own docstring for the migration path a later block's own settings follow. Not a
+schema change; noted here only because it shares this block's commit.
+
+## 8. Migration 0015 (Phase 15.13, T15.13.1, block 15-stream-be) — Streaming v2, dormant (X13)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `stream_tasks` (0015) | `id` uuid PK · `conversation_id` uuid NOT NULL → `conversations.id` ON DELETE CASCADE · `kind` varchar default `'chat'` · `status` varchar default `'running'` (`running`/`done`/`stopped`/`error`) · `cancel_requested` boolean default `false` · `lease_owner` varchar null · `lease_expires_at` timestamptz null · `next_seq` integer default `1` · `v` smallint default `1` · `created_at`/`updated_at` timestamptz default `now()` | One durable task per chat turn run through `rag_app.streaming` (EventStore interface + this Postgres implementation; Valkey comes in 16b-valkey-events against the SAME contract, X12). `cancel_requested` is the Stop flag (its own `POST /stream/v2/{task_id}/stop`), read by the worker BETWEEN pipeline events. `lease_owner`/`lease_expires_at` make the task resumable/idempotent: a crashed worker's lease expires and another may claim it. `next_seq` is the per-task monotonic SSE sequence counter, allocated by one atomic `UPDATE ... RETURNING` (X10). |
+| `stream_events` (0015) | `id` bigserial PK (internal only) · `task_id` uuid NOT NULL → `stream_tasks.id` ON DELETE CASCADE · `seq` integer NOT NULL · `v` smallint default `1` · `event_type` varchar · `data` jsonb default `{}` · `created_at` timestamptz default `now()` · `UNIQUE (task_id, seq)` | One SSE event, replayable by `seq` — `Last-Event-ID` reconnect reads `WHERE task_id = :tid AND seq > :since ORDER BY seq`, duplicate-free by the unique constraint. `v` is the envelope format version (16b-0, req F) carried from day one. |
+
+**Erasure (X3).** `stream_tasks.conversation_id` is a real FK to `conversations.id` (caught
+by the FK-TARGET scan, same as `signup_invites.created_by`) — covered by
+`erasure.X3_EXEMPTIONS`, not a batched `PurgeStep`: `ON DELETE CASCADE` means the existing
+leaf-first `messages`/`conversations` steps already remove every `stream_tasks` row (and,
+transitively, its own `stream_events` via a second cascade) the moment the owning
+conversation is purged. `stream_events.task_id` targets `stream_tasks`, not
+`users`/`conversations`/`messages` — outside the FK-TARGET scan's scope by design.
+
+**Grants (0015, extending the table in §5 above).** `secrag_app`'s default-privilege
+`DELETE` is revoked on both tables (same narrowing shape as 0013/0014) — the app only
+creates a task, appends events, and sets its status/cancel flag; removal is only ever the
+`ON DELETE CASCADE` from `conversations`. No grant to `secrag_purger` yet — this block ships
+no dedicated age-based retention sweep for these two tables (a documented follow-up),
+relying on the erasure cascade and the feature's own dormant stage (not reachable from any
+live request) in the meantime. `secrag_backup` needs nothing new (covered by its own `ALTER
+DEFAULT PRIVILEGES`).
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`, events first) — ephemeral SSE
+replay state, not an audit record.
+
+**Dormant (X13).** `rag_app.api.features.stream_v2`'s router is registered
+`stage="dormant"` — none of its three routes (`POST /stream/v2/chat`, `GET
+/stream/v2/{task_id}`, `POST /stream/v2/{task_id}/stop`) exist in the normal (prod) shape;
+the existing `POST /chat/stream` (T11.2.16) is unchanged and keeps working. See
+`docs/adr/adr_phase15_streaming_v2.md` for the full design and known limitations.
+
+## 9. Migration 0016 (Phase 15.11, T15.11.1, block 15-H-mfa) — renumbered 0015 -> 0016 onto
+next's head by the 15-H-mfa-update merge (`tools/ops/wt_merge.sh`'s renumbering rule: a
+block's own added migrations are renumbered onto `next`'s current head when `next` already
+has a different migration at the same number)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `mfa_lockouts` (0016) | `user_id` uuid PK → `users` (cascade) · `failed_count` int default `0` · `locked_until` timestamptz null · `updated_at` timestamptz default `now()` | Per-account TOTP/recovery-code failure lockout — same shape as `login_lockouts` (§5), but keyed DIRECTLY by `user_id` instead of an email HMAC: every route this guards (`POST /account/mfa/step-up`) already requires an authenticated session, so there is no enumeration-safety reason to hash the key. The counter/back-off is one atomic `INSERT ... ON CONFLICT DO UPDATE` (X10, REC-19), exponential after `MFA_LOCKOUT_THRESHOLD` free failures — the "finite MFA request budget" in T15.11.1's own wording is this SAME mechanism, not a second one. Checked BEFORE any code is verified (fail-fast). A success clears the counter with an UPDATE, not a DELETE (`secrag_app` has no `DELETE` grant — least privilege). Has its own `PURGE_STEPS` entry (same one-row-per-user shape as `user_mfa`, also `ON DELETE CASCADE` yet still explicit — defence in depth, X3). |
+
+**Grants (0016, extending the table in §5 above).** `secrag_app`'s default-privilege
+`DELETE` on `mfa_lockouts` is explicitly **revoked** (same narrowing shape as 0013's
+`signup_invites`/0014's `security_alerts`) — the app only ever inserts/updates its own
+counter row; the X3 purge step is the only deleter. `secrag_purger` gets
+`SELECT, DELETE, UPDATE (user_id)` — same triple as `user_mfa`'s own 0007 grant (the
+`UPDATE (user_id)` is for the row lock the purge step's `FOR UPDATE SKIP LOCKED` takes).
+`secrag_backup` needs nothing new (covered by its own `ALTER DEFAULT PRIVILEGES`). 0016
+checks that `secrag_purger` exists first (same existence-check precedent as 0005 onward).
+
+**Per-IP spraying guard (`rag_app.spray_guard`, T15.11.1): not a schema change.** An
+in-memory, IP-only-keyed token bucket (no new table) shared by `rag_app.api.auth.login`'s
+and `rag_app.api.admin.mfa_step_up`'s failure branches — see the ADR's "15-H-mfa" section
+for the design and its self-reported single-process boundary.
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — a lockout counter is operational
+state, not data that must outlive the table (same reasoning as 0014's two tables).

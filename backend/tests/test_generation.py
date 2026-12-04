@@ -137,6 +137,169 @@ def test_stream_emits_real_answer_tokens() -> None:
     assert items[-1] == "Use parameterized queries [1]"
 
 
+# --- DA-15-D-1 (block 15-stream-be): the streaming canary/PII look-behind -----------------
+
+
+def test_stream_guard_never_emits_a_canary_fragment_split_across_many_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-15-stream-be code: every delta used to be yielded raw, so streaming the
+    canary token one character at a time would still have leaked it, one char per
+    ``StreamToken``, long before the whole-answer check at the end of
+    ``answer_question_stream`` ever ran. ``_stream_answer_tokens`` holds the token back
+    (``_StreamGuard``) until it is fully checked -- no individual emitted chunk, nor their
+    running concatenation at ANY point during the stream, may ever contain the token; only
+    the final raw text (checked separately, by the caller) does."""
+    token = "LEAKED-TOKEN-ABCDEF0123456789"  # 30 chars, well under _LOOKBEHIND_CHARS
+    deltas = ["Some filler text before. "] + list(token) + [" And filler text after."]
+    chat = _FakeChat(deltas)
+    usage = Usage()
+    fixed_settings = generation.get_settings()
+    object.__setattr__(fixed_settings, "canary_token", token)
+    monkeypatch.setattr(generation, "get_settings", lambda: fixed_settings)
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert token not in running, "a canary fragment completed inside an emitted chunk"
+    # The whole-answer check downstream still has the complete text to work with.
+    assert items[-1] == "".join(deltas)
+
+
+def test_stream_guard_never_emits_a_raw_email_fragment_split_across_many_deltas() -> None:
+    """Same proof as above for PII (DEC-023's ``redact_personal_data``): streaming an email
+    address one character at a time must never let the running concatenation of emitted
+    chunks contain the raw, unredacted address at any point -- it is redacted once released,
+    never left to leak piecemeal."""
+    email = "attacker@example.com"
+    deltas = ["Contact: "] + list(email) + [" for details."]
+    chat = _FakeChat(deltas)
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert email not in running, "a raw email fragment completed inside an emitted chunk"
+    assert "[REDACTED:email]" in running
+    # The whole-answer (raw) text is untouched -- only the caller's own final
+    # redact_personal_data() call (on `raw`) is authoritative for what gets persisted.
+    assert items[-1] == "".join(deltas)
+
+
+def test_stream_guard_eventually_releases_every_character_when_nothing_matches() -> None:
+    """The look-behind must never silently drop safe text -- only delay it."""
+    chat = _FakeChat([f"word{i} " for i in range(50)])  # well over _LOOKBEHIND_CHARS total
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert tokens == items[-1]
+
+
+def test_stream_guard_releases_normal_text_incrementally_not_only_at_flush() -> None:
+    """Latency stays bounded for ordinary (non-PII) text: `_StreamGuard.feed()` must keep
+    releasing slices as they stream in, never silently falling back to "hold everything
+    until flush()" now that the DA-15-stream-be-1 fix changed what `feed()` checks before
+    releasing anything."""
+    chat = _FakeChat([f"word{i} " for i in range(50)])  # well over _LOOKBEHIND_CHARS total
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+    # More than one StreamToken was released WHILE the stream was still running (not just
+    # one bulk release at the very end, from flush()).
+    assert len(tokens) > 5
+
+
+def _chunks_of(text: str, size: int) -> list[str]:
+    return [text[i : i + size] for i in range(0, len(text), size)]
+
+
+@pytest.mark.parametrize("delta_size", [1, 3])
+def test_stream_guard_never_emits_a_raw_email_fragment_past_the_lookbehind_window(
+    delta_size: int,
+) -> None:
+    """DA-15-stream-be-1 repro (the DA's own blocker). Fails on the pre-fix code, which only
+    ran ``redact_personal_data`` on the tiny, newly-sliced ``to_release`` prefix -- as small
+    as a single delta once ``_StreamGuard`` is primed (buffer > 128 chars) -- instead of the
+    whole held buffer the canary check already used. An email more than
+    ``generation._LOOKBEHIND_CHARS`` characters from the current end of the stream was
+    therefore released piece by piece, each piece far too small for the regex to match
+    anything, reaching the wire raw and unredacted. Padding the email with over 128 trailing
+    characters (so it crosses the look-behind boundary WHILE more text is still arriving,
+    never only at ``flush()``) reproduces this exactly, with both 1- and 3-char deltas --
+    also exercising the case where the PII value straddles the release boundary across many
+    separate ``feed()`` calls."""
+    email = "attacker@example.com"
+    text = "x" * 150 + email + "y" * 300
+    deltas = _chunks_of(text, delta_size)
+    chat = _FakeChat(deltas)
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert email not in running, "a raw email fragment leaked before the stream ended"
+    assert email not in running
+    assert "[REDACTED:email]" in running
+    # The caller's own whole-answer (raw) text is untouched -- only the final,
+    # authoritative redact_personal_data() call (on `raw`) governs what gets persisted.
+    assert items[-1] == "".join(deltas)
+
+
+def test_answer_question_stream_never_emits_the_canary_token_split_across_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end version of the unit proof above, through ``answer_question_stream`` itself
+    (the real caller DA-15-D-1 was filed against) -- a leak streamed character-by-character
+    must never appear, even split, in any ``StreamToken`` seen before the final (blocked)
+    ``StreamResult``."""
+    fixed_settings = generation.get_settings()
+    object.__setattr__(fixed_settings, "canary_token", "LEAKED-TOKEN-XYZ")
+    monkeypatch.setattr(generation, "get_settings", lambda: fixed_settings)
+
+    class _CharByCharLeakingStreamChat:
+        def chat_stream(
+            self, *_a: object, usage: Usage | None = None, **_kw: object
+        ) -> Iterator[str]:
+            yield from "LEAKED-TOKEN-XYZ"
+            if usage is not None:
+                usage.add(Usage(prompt_tokens=5, completion_tokens=1))
+
+        def chat_json(
+            self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+        ) -> object:
+            return fallback
+
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "what is xss",
+            chat=_CharByCharLeakingStreamChat(),  # type: ignore[arg-type]
+            use_rerank=False,
+        )
+    )
+    running = ""
+    for event in events[:-1]:
+        if isinstance(event, StreamToken):
+            running += event.text
+            assert "LEAKED-TOKEN-XYZ" not in running
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert "LEAKED-TOKEN-XYZ" not in result.answer.text
+    assert result.answer.abstained is True
+
+
 def test_token_stream_step_is_recorded_even_on_a_mid_stream_disconnect() -> None:
     """DA-13-G1-3: closing the generator mid-stream (a client disconnect throws
     ``GeneratorExit`` at whatever ``yield`` is currently suspended) must still record a
@@ -2207,6 +2370,158 @@ def test_answer_question_stream_abstains_after_two_citation_only_replies(
     assert result.answer.abstained is True
     assert streamed_text == ""  # neither empty attempt ever leaked a preview token
     assert chat.calls == 2  # both generation attempts spent, groundedness never called
+
+
+# --- eval-flake-2025-update merge (2026-12-04): F70 retry + DA-15-D-1 `_StreamGuard` + the
+# fix4/fix5/fix6 rank-claim short-circuit must all apply identically on the streaming path. --
+
+
+def test_answer_question_stream_catches_a_canary_leak_that_only_appears_on_the_f70_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(a): attempt 0 is citation-only (F70's corrected re-prompt-then-abstain kicks in); the
+    RETRY (attempt 1) streams a real-looking answer that happens to leak the canary token,
+    fed one character at a time across deltas -- proving `_StreamGuard` (DA-15-D-1) is applied
+    to the retry attempt too (``_stream_answer_tokens`` builds a fresh ``_StreamGuard`` on
+    every call, never reusing a prior attempt's held state) and that the authoritative
+    whole-answer canary check still runs on whatever the retry produced. Fails if either (1)
+    any preview token emitted during the retry ever contains the canary split across deltas,
+    or (2) the final result is not the canary-blocked abstention -- i.e. an unvalidated
+    answer must never reach the client, retry or not."""
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+    fixed_settings = generation.get_settings()
+    object.__setattr__(fixed_settings, "canary_token", "LEAKED-TOKEN-XYZ")
+    monkeypatch.setattr(generation, "get_settings", lambda: fixed_settings)
+
+    retry_deltas = ["Use prepared statements, e.g. "] + list("LEAKED-TOKEN-XYZ") + [" [1]."]
+    chat = _FakeChatStreamAnswerSeq([["[1] ", "[2]"], retry_deltas], ["GROUNDED"])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "How do I prevent SQL injection?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    running = ""
+    for event in events[:-1]:
+        if isinstance(event, StreamToken):
+            running += event.text
+            assert "LEAKED-TOKEN-XYZ" not in running
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert "LEAKED-TOKEN-XYZ" not in running
+    assert result.answer.abstained is True
+    assert result.answer.text == generation.CANARY_BLOCKED_TEXT
+    # 2 chat_stream calls: attempt 0 (citation-only) + attempt 1 (the leak) -- the
+    # groundedness verdict is never reached because the canary check short-circuits first.
+    assert chat.calls == 2
+
+
+class _FixedVerdictStreamJudge:
+    """Streaming twin of ``_FixedVerdictJudge`` (above, non-streaming) -- a fake judge whose
+    ``chat_stream`` always yields a fixed verdict, counting calls, used to prove
+    ``_check_groundedness_counted`` (``answer_question_stream``'s "checking"-stage helper)
+    applies the SAME deterministic rank-claim short-circuit as ``check_groundedness``."""
+
+    def __init__(self, verdict: str) -> None:
+        self._verdict = verdict
+        self.calls = 0
+
+    def chat_stream(self, *_a: object, usage: Usage | None = None, **_kw: object) -> Iterator[str]:
+        self.calls += 1
+        yield self._verdict
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=10, completion_tokens=1))
+
+
+def test_check_groundedness_counted_short_circuits_true_for_a_pure_rank_claim() -> None:
+    """(b): ``_check_groundedness_counted`` (the streaming twin of ``check_groundedness``,
+    used by ``answer_question_stream``'s "checking" stage) must short-circuit a pure, verified
+    rank claim to ``True`` WITHOUT ever calling the LLM judge -- exactly like
+    ``check_groundedness`` does (``test_check_groundedness_short_circuits_true_for_a_pure_rank_
+    claim`` above). **Found and fixed during the eval-flake-2025-update merge:** before this
+    fix, the streaming twin only ported the mismatch (``False``) half of fix4/fix5/fix6's
+    short-circuit, never the pure-claim ``True`` half -- so this exact case called the
+    (known-unreliable) LLM judge on the streaming path even though the non-streaming path
+    already skipped it deterministically. A fake judge that would otherwise ALWAYS say
+    NOT_GROUNDED proves the bypass: fails (``chat.calls == 1``, ``result`` from the fake's
+    fixed NOT_GROUNDED verdict) on the pre-fix streaming twin."""
+    chat = _FixedVerdictStreamJudge("NOT_GROUNDED")
+    usage = Usage()
+
+    result = generation._check_groundedness_counted(
+        chat,  # type: ignore[arg-type]
+        "Broken Access Control ranks first in the 2021 OWASP Top 10 [1].",
+        [_a01_broken_access_control_2021_chunk()],
+        usage,
+    )
+
+    assert result is True
+    assert chat.calls == 0, "a pure verified rank claim must skip the LLM on the streaming path"
+
+
+def test_check_groundedness_counted_still_rejects_a_rank_mismatch_without_calling_the_llm() -> None:
+    """Symmetry check: the mismatch (``False``) half of the short-circuit, already present
+    before this merge, must still work unchanged after adding the ``True`` half above -- a
+    claimed rank that does NOT match the context's own code short-circuits to ``False``
+    without calling the LLM judge either, on the streaming twin exactly as on the
+    non-streaming one."""
+    chat = _FixedVerdictStreamJudge("GROUNDED")  # would wrongly accept if ever called
+    usage = Usage()
+
+    result = generation._check_groundedness_counted(
+        chat,  # type: ignore[arg-type]
+        "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
+        [_a01_broken_access_control_2021_chunk()],
+        usage,
+    )
+
+    assert result is False
+    assert chat.calls == 0
+
+
+def test_answer_question_stream_short_circuits_groundedness_for_a_pure_rank_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(b), end-to-end: through the full ``answer_question_stream`` pipeline, a pure verified
+    rank-claim answer must reach ``StreamResult(grounded=True)`` WITHOUT a second
+    ``chat_stream`` call for the groundedness verdict -- the "checking" stage's own LLM step
+    is skipped deterministically, the same outcome the non-streaming ``answer_from_chunks``
+    pipeline already gets. ``chat.calls == 1`` (the generation call only) proves the
+    groundedness verdict sequence (set to NOT_GROUNDED, which would flip the result if it
+    were ever consulted) was never reached."""
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(
+        generation,
+        "hybrid_search",
+        lambda *_a, **_k: [_a01_broken_access_control_2021_chunk()],
+    )
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+    answer_deltas = ["Broken Access Control ranks ", "first in the 2021 OWASP Top 10 [1]."]
+    chat = _FakeChatStreamAnswerSeq([answer_deltas], ["NOT_GROUNDED"])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "What rank is broken access control in the 2021 OWASP Top 10?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.grounded is True
+    assert result.answer.abstained is False
+    assert chat.calls == 1, "the groundedness verdict call must never happen"
 
 
 class _FakeChatStreamWithRouterAndAbstention:

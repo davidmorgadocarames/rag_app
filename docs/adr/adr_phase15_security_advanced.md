@@ -1305,15 +1305,40 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
 
 ## Known limitations (self-reported, written at design time per the DA-13-J2-1 rule)
 
-- **Streaming canary/PII detection runs AFTER the tokens were already streamed.** On
-  `/chat/stream`, the individual `StreamToken` deltas are emitted over SSE before the
-  complete `raw`/`answer.text` is available for the canary/PII checks. Those checks still
-  replace the FINAL result event's text (so the persisted/cached/remembered answer is never
-  the leaked one), count the leak, and log it — but a byte that already crossed the wire
-  cannot be un-sent. `POST /chat` (one blocking call, checked BEFORE any content returns) has
-  no such gap. Closing it for streaming would mean buffering the entire answer before
-  emitting a single delta, defeating streaming's own purpose — an accepted trade-off, not a
-  silent one.
+- **Streaming canary/PII detection used to run AFTER the tokens were already streamed —
+  fixed in 15-stream-be (DA-15-D-1, 2026-12-04) for the canary; the first pass's PII half of
+  that same fix had its own bug, fixed in 15-stream-be-fix (DA-15-stream-be-1, 2026-12-04),
+  narrowed to a smaller, now genuinely-proven residual gap.**
+  `generation._stream_answer_tokens` now routes every `StreamToken` delta through
+  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128`, chosen to
+  cover the canary token — 32 hex chars — and the longest BOUNDED
+  `guardrails.redact_personal_data` pattern, IBAN/card-or-id ~34-37 chars, with margin) is
+  always held back and re-checked (`contains_canary`/`redact_personal_data`) before any text
+  is released as a `StreamToken` — so a canary token or a bounded PII pattern split across
+  adjacent deltas (even one character per delta, see
+  `test_generation.py::test_stream_guard_never_emits_a_canary_fragment_split_across_many_deltas`)
+  is caught before any of its characters reach the browser, not just before the FINAL result
+  event. **DA-15-stream-be-1 (fixed, not just narrower):** the first pass only ran
+  `redact_personal_data` on the tiny, newly-sliced prefix about to leave the buffer (as small
+  as one delta once `_StreamGuard` is primed), not the FULL held buffer the canary check
+  already used — so a realistic, properly-BOUNDED PII pattern more than
+  `_LOOKBEHIND_CHARS` characters from the stream's current end still leaked raw, one small
+  piece at a time, confirmed by a live repro (a padded email fed in 1- and 3-char deltas:
+  `test_generation.py::test_stream_guard_never_emits_a_raw_email_fragment_past_the_lookbehind_window`).
+  `_StreamGuard.feed()` now redacts the FULL held buffer BEFORE slicing anything off it, and
+  recomputes the safe length against the REDACTED string (a `[REDACTED:<kind>]` marker can be
+  shorter or longer than the text it replaced) — closing the realistic/bounded case for real,
+  not just in intent. **Residual, narrower limitation (by construction, not an oversight):** a
+  PII-shaped run LONGER than the look-behind window could still leak its earliest characters
+  before the match is recognised — the phone pattern's `{7,}` repetition and an email's
+  local-part/domain have no hard upper bound in the regex itself, only the realistic/bounded
+  case is closed. Closing that residual gap exhaustively would mean buffering the entire
+  answer before emitting a single delta, defeating streaming's own purpose — still an accepted
+  trade-off, just a much smaller one than before. The whole-answer `contains_canary`/
+  `redact_personal_data` check on the complete `raw` text is unchanged and remains the
+  authoritative backstop (it still replaces the FINAL result event's text, counts the leak,
+  and logs it). `POST /chat` (one blocking call, checked BEFORE any content returns) never
+  had this gap at all.
 - **`chat_stream` gets 429 pacing but not the bounded retry** `chat`/`chat_json` get: retrying
   an already-open SSE stream safely (without re-sending content a caller may have partially
   received) would need buffering/re-emission this generator's current shape does not support
@@ -1353,3 +1378,160 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
 `docs/THREAT_MODEL.md` — listed in `status/blocks/15-D.md`'s "Deviations" section per F59
 (never edited into `PARALLEL_PLAN.md` directly), since every one of them was a real
 dependency this block's own rows named or needed, never an unrelated drive-by edit.
+
+## Security alert e-mails — 15-H-alerts-fix (DA-15-H-alerts-1..4)
+
+Fixing the DA review's blocker + three findings on T15.11.2's first cut (block 15-H-alerts).
+
+**Root cause of the real-Postgres "5 mails instead of 1" db-tests failure.**
+`rag_app.alerts.service.process_pending_alerts`'s `_SELECT_PENDING_SQL` sweeps the ENTIRE
+`security_alerts` table by design — correctly: a real purge run must never silently skip an
+old, never-sent alert, so unlike `rag_app.lockout.purge_expired_lockouts` there is no age
+filter to protect a fresh, unrelated row. Against the REAL harness database (`db_engine` is
+function-scoped, no per-test transaction rollback) `test_alerts_events.py`'s three tests
+and `test_alerts_service.py`'s own `test_no_recipient_is_a_noop` each deliberately leave one
+row permanently pending (`sent_at IS NULL`) and, before this fix, never cleaned up — so by
+the time the storm test ran (alphabetically right after `test_alerts_events.py`), those 4
+leftover rows plus its own 1 = 5 were all swept into the SAME run. Fixed with the identical
+autouse-cleanup-fixture shape `test_client_ip.py` already established for this exact class
+of shared-table pollution (15-C-fix5) — the production `SELECT` itself was correct and is
+untouched.
+
+**DA-15-H-alerts-1 (blocker, fixed).** `rag_app.emailer._send`/`send_security_alert_email`
+now return `bool`; `process_pending_alerts` only marks a row "sent" on a confirmed success,
+leaving a failed send pending for retry (same "deferred, never lost" contract the daily-cap
+branch already had).
+
+**DA-15-H-alerts-2 (fixed).** `kind`/`detail` are sanitised (CR/LF and other control chars
+stripped, length capped) at the `record_security_event` boundary; `Purger._run_locked`'s
+alerts call site now catches `Exception` generically (matching the `export.publish` block
+right below it), so a bug in the e-mail layer can never abort the rest of the hourly purge
+run.
+
+**DA-15-H-alerts-3 (fixed, with a disclosed substitution).** `record_security_event` is now
+wired into the REAL `rag_app.lockout.record_failed_login` (storm-wide
+`dedup_key="account_lockout"`, fired when a failure sets `locked_until`) and proven end to
+end in `security/test_lockout.py` (three real accounts locked through `/auth/login`, one
+deduped mail). **Self-reported boundary:** the brief named `mfa.py` as the second real path
+to wire, but `mfa.py` is pure stateless TOTP crypto with no database/session access, and the
+per-account MFA failure-lockout counter that would give it one (T15.11.1, block 15-H-mfa) is
+still `status: todo` in `PARALLEL_PLAN.md` as of this fix. The closest REAL existing MFA
+failure path is `rag_app.api.admin.mfa_step_up`'s `EVENT_MFA_STEPUP_FAILURE` branch — wired
+there instead (`dedup_key="mfa_failure"`), unit-covered by the existing MFA test suite
+continuing to pass unchanged. When 15-H-mfa ships its own per-account counter, that block
+should move this wiring to its own real lockout call site instead.
+
+**DA-15-H-alerts-4 (fixed).** A new `test_erasure.py` case forces `process_pending_alerts`
+to raise and asserts the run still completes (the erasure request still finishes, and
+`purger_runs.finished_at` is still set) — the same "a bug here must not be fatal to
+everything else" proof the export/lockout/invite steps already needed.
+
+**Living-graph note.** `backend/src/rag_app/api/admin.py`, `backend/src/rag_app/
+lockout.py`, `backend/tests/security/test_lockout.py` and `backend/tests/test_erasure.py`
+were touched outside `15-H-alerts`'s declared `touches` (confirmed via `dag.py
+check-touches`) — listed in `status/blocks/15-H-alerts-fix.md` for the orchestrator to fold
+into the graph, per the living-graph rule (no `15-H-alerts-fix` node exists yet to attach
+`touches` to).
+
+**DA-15-H-alerts-fix-1 (fixed).** The two hot-path `record_security_event` call sites
+(`rag_app.lockout.record_failed_login`, `rag_app.api.admin.mfa_step_up`) shared the SAME
+session/transaction as the write they must never affect — the lockout-counter upsert and
+the MFA-failure audit row, respectively. Under Postgres, ANY error on the `security_alerts`
+INSERT (lock contention with the hourly purger's own UPDATE/DELETE on the same rows, a
+future migration issue, disk pressure on just that table) marks the WHOLE transaction for
+rollback, not just that one statement — so an alerts-table problem could have silently lost
+the lockout counter's own just-recorded increment, or turned a routine 401/429/403 into an
+unhandled 500. Fixed with `rag_app.alerts.events.record_security_event_safe`: the alert
+write runs inside its own SAVEPOINT (`session.begin_nested()`), and any exception is caught
+and logged (one fixed, PII-free line — the caller's literal `kind` constant and the
+exception class name only, never free-text) rather than propagated. **Self-reported
+boundary:** this trades a theoretical (never yet observed) `security_alerts`-write failure
+for a guaranteed silent drop of that one alert occurrence — acceptable, since alerts are
+observability-only and the primary security control's correctness always wins. Proven by
+`test_lockout.py::test_an_alerts_failure_never_changes_the_login_outcome` and
+`security/test_mfa.py::test_an_alerts_failure_never_changes_the_mfa_step_up_outcome`, both
+monkeypatching `record_security_event` to raise and asserting the HTTP status, the
+lockout-counter/audit row, and the session's own commit are all unaffected.
+
+## 15-H-mfa — per-account MFA lockout + finite budget + per-IP spraying guard (T15.11.1)
+
+**Design.** Two independent controls, both from the 12-attack review (req C1):
+
+1. **Per-account MFA failure lockout** (`rag_app.mfa.record_mfa_failure`/
+   `mfa_locked_until`/`clear_mfa_lockout`, migration 0016 — renumbered from 0015 onto
+   `next`'s head by the 15-H-mfa-update merge, since block 15-stream-be's own migration
+   landed at 0015 first). Same X10 no-TOCTOU shape as
+   `rag_app.lockout` (one atomic `INSERT ... ON CONFLICT DO UPDATE`, exponential back-off
+   after `MFA_LOCKOUT_THRESHOLD` free failures, a reset window of silence), but keyed
+   DIRECTLY by `user_id` rather than an email HMAC: every route this guards
+   (`rag_app.api.admin.mfa_step_up`) already requires an authenticated session, so there
+   is no enumeration-safety reason to hash the key, and the table is bounded one row per
+   user (`user_id` is the primary key with `ON DELETE CASCADE`) — it never needs its own
+   retention sweep, unlike `login_lockouts`' open-ended, HMAC-keyed table. The lock is
+   checked BEFORE any code is verified (same fail-fast shape as `rag_app.api.auth.login`),
+   so a locked account's attempt — even with a genuinely correct code — never reaches
+   `claim_totp_step`/`claim_recovery_code` at all. A success clears the counter with an
+   UPDATE, never a DELETE: migration 0016 revokes `secrag_app`'s default `DELETE` grant on
+   `mfa_lockouts` (least privilege — the app never needs to remove the row entirely, only
+   reset it).
+
+   **"Finite MFA request budget" (T15.11.1's own wording) is this SAME mechanism**, not a
+   second, separate budget: the first `MFA_LOCKOUT_THRESHOLD` failures cost nothing (the
+   account's finite free budget, identical wording to `rag_app.lockout`'s own
+   `LOCKOUT_THRESHOLD` docstring). Documented explicitly here because the plan's wording
+   could be read as two distinct controls — it is deliberately one.
+
+   **Self-reported boundary:** wired into `/account/mfa/step-up` only — where the
+   15-H-alerts block's temporary alert substitution already lived (see the carry-over
+   note below). `/account/mfa/confirm` and `/account/mfa/enroll`'s re-enrolment proof
+   check stay on the existing time-windowed `_rate_limit_mfa` token bucket only; this is
+   unchanged from before this block, not a new gap this block introduced.
+
+2. **Per-IP login/MFA spraying guard** (`rag_app.spray_guard.record_spray_failure`). Every
+   existing login/MFA guessing limit in this codebase (`rate_limit_login`, keyed by
+   `email:ip`; `_rate_limit_mfa`, keyed by `user_id`; the two lockout counters above, keyed
+   by email/`user_id`) buckets by the TARGET ACCOUNT — an attacker who spreads guesses
+   across many DIFFERENT accounts from the SAME address never exhausts any single one of
+   those buckets. `spray_guard` adds ONE bucket keyed by the real client IP alone, shared
+   across both `rag_app.api.auth.login`'s and `rag_app.api.admin.mfa_step_up`'s failure
+   branches — never on a success, so a legitimate shared-IP office or NAT is never
+   penalised by its own ordinary traffic. In-memory (`rag_app.ratelimit.RateLimiter`, same
+   primitive the rest of the codebase's rate limiters already use), same precedent as
+   `rag_app.risk.SignupTracker`: a security SIGNAL layered on top of the per-account
+   controls above, never a replacement for them.
+
+   **Self-reported boundary:** in-memory, single-process — it resets on a restart and does
+   not share state across multiple backend replicas, the same constraint
+   `rag_app.risk.SignupTracker`/the reranker concurrency cap already document (RISK-03/
+   DEBT-010, THREAT_MODEL §5.4). Multi-replica support (16.3, KEDA autoscaling) needs a
+   shared store (e.g. Redis) behind this whole family before the backend can run more than
+   one replica — not a new gap, the same one restated for a third subsystem.
+
+**Carry-over (PARALLEL_PLAN note, 15-H-mfa).** Replaces the 15-H-alerts block's temporary
+`rag_app.api.admin.mfa_step_up` alert substitution (`record_security_event_safe(kind=
+"mfa_failure", dedup_key="mfa_failure")`, T15.11.2-fix/DA-15-H-alerts-3) with the real
+per-account counter event: `record_mfa_failure` now fires its own
+`record_security_event_safe(kind="mfa_lockout", dedup_key="mfa_lockout")` call, and only on
+the ONE attempt that actually sets the lock (same conditional shape as
+`rag_app.lockout.record_failed_login`'s own `account_lockout` alert) — never on every mere
+failure. The OTHER carry-over (an ADR reference to `test_admin.py` that should have said
+`test_mfa.py`) was already fixed before `15-H-alerts` merged into `next` — verified at this
+block's base SHA: the only `test_admin*.py` hits in this file are `test_admin_api.py`/
+`test_admin_audit.py`/`test_admin_cli.py`, never a bare `test_admin.py`; no action needed.
+
+**Test isolation (living-graph note, `backend/tests/conftest.py`).** `spray_guard`'s bucket
+is keyed by IP alone, by design — but under `TestClient` every test in the same pytest
+worker shares the SAME simulated connection address, so without a reset, one test's login/
+MFA failure would silently consume budget a LATER, unrelated test then finds exhausted.
+`reset_app_engine_caches()` (called autouse before AND after every `db`-marked test) now
+also resets `rag_app.spray_guard._spray_limiter` to `None`, alongside its existing engine/
+session-factory resets — not itself an engine/session factory, but the same "nothing from
+a previous test survives" contract.
+
+**Living-graph note.** `backend/src/rag_app/api/admin.py`, `backend/src/rag_app/audit.py`,
+`backend/src/rag_app/metrics.py`, `backend/src/rag_app/db/models.py`,
+`backend/tests/conftest.py`, `backend/tests/security/test_mfa.py` (one existing test
+updated to still exercise the alerts-failure SAVEPOINT path now that the alert only fires
+on the locking attempt), `docs/security/THREAT_MODEL.md` and this ADR file itself were
+touched outside `15-H-mfa`'s declared `touches` — listed in `status/blocks/15-H-mfa.md` for
+the orchestrator to fold into the graph (never self-edited into `PARALLEL_PLAN.md`, F59).

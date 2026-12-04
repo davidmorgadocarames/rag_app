@@ -208,6 +208,20 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM user_mfa WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM user_mfa WHERE user_id = :uid",
     ),
+    # mfa_lockouts (0016, T15.11.1): same one-row-per-user shape as user_mfa above (also
+    # ON DELETE CASCADE, also still an explicit step -- defence in depth, not a reliance on
+    # cascade alone).
+    PurgeStep(
+        name="mfa_lockouts",
+        table="mfa_lockouts",
+        delete_batch="""
+            WITH victim AS (
+                SELECT user_id FROM mfa_lockouts WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM mfa_lockouts WHERE user_id IN (SELECT user_id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM mfa_lockouts WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM mfa_lockouts WHERE user_id = :uid",
+    ),
     # admin_actions (0008, T13.1.6): NOT a delete -- the audit row is KEPT, only the link to
     # the (now erased) acting admin is severed (set NULL), leaf-first like every other step
     # here, before the admin's own "users" row below. Matches ``AdminAction.admin_user_id``'s
@@ -297,6 +311,20 @@ X3_EXEMPTIONS: dict[tuple[str, str], str] = {
     " transaction while the email is still known (before it is scrubbed, see _short_step)"
     " and by rag_app.lockout.purge_expired_lockouts' age-based retention sweep for rows"
     " whose email was never registered or was already erased",
+    # stream_tasks (0015, T15.13.1, block 15-stream-be): a real FK to conversations.id
+    # (caught by the FK-TARGET scan below, same as signup_invites.created_by), but
+    # ON DELETE CASCADE -- not a batched PurgeStep -- is the actual mechanism: the existing
+    # leaf-first "messages"/"conversations" steps above already delete the owning
+    # conversation once it has no messages left; every stream_tasks row (and, transitively,
+    # its stream_events via ITS OWN cascade -- outside this scan's scope, see
+    # rag_app.db.models.StreamEvent's docstring) is removed by Postgres in the same
+    # statement, with no further PURGE_STEPS entry needed or possible (there is no
+    # :uid-scoped WHERE clause to batch by -- the cascade is unconditional on the parent
+    # row's own deletion).
+    ("stream_tasks", "conversation_id"): "ON DELETE CASCADE from conversations -- removed"
+    " automatically (with its own stream_events via a second cascade) when the owning"
+    " conversation is purged by the existing messages/conversations PURGE_STEPS entries"
+    " above, never a separate batched step",
 }
 
 X3_SCAN_SQL = r"""
