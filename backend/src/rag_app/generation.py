@@ -140,20 +140,184 @@ def _answer_cache_enabled() -> bool:
 # method's own docstring.
 GROUNDEDNESS_MAX_TOKENS = 16
 
+# F73 (block eval-flake-2025-fix2): F69's prose "ordinal rank word <-> context code" clause
+# was reverted (the DA's live-model A/B proved it is NOT safe -- a 7B model with a 16-token
+# verdict budget pattern-matches "an ordinal word in the answer + some number in the
+# context" regardless of whether they name the SAME list position, and waves through a
+# hallucinated rank, e.g. "Broken Access Control ranks fifth" against a context chunk whose
+# OWN code is A01:2021 -- the chunk's "fifth" is BAC's prior/2017 rank, stated in its own
+# "Overview" prose, not its current one). `_GROUNDEDNESS_SYSTEM` is back to the ORIGINAL
+# strict wording; the ordinal<->code equivalence this was trying to express is now a
+# DETERMINISTIC Python check (`_verified_rank_claim`, run from `check_groundedness`/
+# `_check_groundedness_counted` BEFORE any LLM call) -- same DEC-066 precedent (make a
+# near-tied judgement deterministic in code, never trust a few-token LLM verdict to do
+# arithmetic), but anchored on the CONTEXT's own stated code, never on prose that may
+# describe an older ranking.
 _GROUNDEDNESS_SYSTEM = (
     "You check whether an ANSWER is fully supported by the CONTEXT. "
-    # F69 (block eval-flake-2025), same router-reliability precedent as DEC-066: a near-tied
-    # judgement is made deterministic in the prompt/code, never by loosening a floor. The
-    # golden-set item injection-rank-2025 answers "A05 (fifth)" from a context chunk that
-    # states the move to "#5"/"A05" without literally spelling the word "fifth" -- a trivial
-    # cardinal<->ordinal translation of a number the CONTEXT already gives, not outside
-    # knowledge, but a strict literal-match judge was flipping it to NOT_GROUNDED.
-    "An ordinal rank word in the ANSWER (such as 'fifth') that names the same list position "
-    "the CONTEXT already states as a code or number (such as 'A05' or '#5') is supported. "
-    "A claim the CONTEXT does not state in any form -- a different rank, a different code, "
-    "or any other fact -- is still NOT_GROUNDED. "
     "Reply with exactly one word: GROUNDED or NOT_GROUNDED."
 )
+
+# F73 follow-up: appended to the groundedness USER message (never to the system prompt
+# above, which stays untouched) only when `_verified_rank_claim` has already confirmed every
+# rank/position claim in the ANSWER matches the CONTEXT's own stated code for that edition --
+# tells the (still strict) judge not to re-litigate a cardinal<->ordinal translation of a
+# number the deterministic check already verified, while leaving every other fact in the
+# ANSWER to the judge as before. Wording matters here: a softer "treat it as supported, judge
+# the rest as usual" phrasing was tried first and the REAL model (qwen2.5:7b, 16-token
+# verdict budget) still said NOT_GROUNDED for a rank-only answer -- it does not reliably
+# follow an advisory note under that budget. This "Override ... unless ... some OTHER
+# unsupported claim" phrasing was verified live (same A/B this block documents) to both (a)
+# accept the verified rank claim alone, and (b) still reject a DIFFERENT, unverified claim
+# added to the same answer ("it was first catalogued by OWASP back in 1999") -- confirmed
+# NOT a blanket loosening.
+_VERIFIED_RANK_NOTE = (
+    "\n\nOverride: the rank/position claim is CONFIRMED CORRECT. Reply GROUNDED unless the "
+    "ANSWER contains some OTHER unsupported claim."
+)
+
+# --- Deterministic OWASP Top-10 rank/position check (F73) -----------------------------------
+#
+# Runs BEFORE the LLM groundedness judge (both call sites). Parses a rank/position claim out
+# of the ANSWER (ordinal word, "#N", "number N"/"position N", Spanish equivalents), parses the
+# CURRENT code the CONTEXT itself states for that edition (its own "A0N:EDITION" heading --
+# never a prose sentence that may describe an older/different ranking), and compares them:
+#   - mismatch  -> False (NOT_GROUNDED immediately, no LLM call: F73's exact case)
+#   - match     -> True (the LLM judge still runs, with the _VERIFIED_RANK_NOTE above)
+#   - no claim, or a claim whose edition the CONTEXT never states a code for -> None
+#     (unchanged behaviour: the LLM groundedness judge decides, same as before this fix)
+_ORDINAL_RANK_WORDS: dict[str, int] = {
+    # English
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+    "fifth": 5,
+    "sixth": 6,
+    "seventh": 7,
+    "eighth": 8,
+    "ninth": 9,
+    "tenth": 10,
+    # Spanish (masculine/feminine/apocopated forms, with and without accents)
+    "primero": 1,
+    "primera": 1,
+    "primer": 1,
+    "segundo": 2,
+    "segunda": 2,
+    "tercero": 3,
+    "tercera": 3,
+    "tercer": 3,
+    "cuarto": 4,
+    "cuarta": 4,
+    "quinto": 5,
+    "quinta": 5,
+    "sexto": 6,
+    "sexta": 6,
+    "septimo": 7,
+    "séptimo": 7,
+    "septima": 7,
+    "séptima": 7,
+    "octavo": 8,
+    "octava": 8,
+    "noveno": 9,
+    "novena": 9,
+    "decimo": 10,
+    "décimo": 10,
+    "decima": 10,
+    "décima": 10,
+}
+_RANK_WORD_RE = re.compile(
+    r"\b(" + "|".join(sorted(_ORDINAL_RANK_WORDS, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+# "5th"/"1st"/"3rd" (EN) and "5º"/"5ª"/"5°" (ES) -- a digit directly followed by an ordinal
+# marker, never a bare cardinal (so "5 vulnerabilities" never matches).
+_RANK_SUFFIX_RE = re.compile(r"\b(\d{1,2})\s*(?:st|nd|rd|th|[ºª°])\b", re.IGNORECASE)
+_RANK_HASH_RE = re.compile(r"#\s*(\d{1,2})\b")
+_RANK_WORDMARK_RE = re.compile(
+    r"\b(?:number|n[uú]mero|position|posici[oó]n|puesto)\s+(\d{1,2})\b", re.IGNORECASE
+)
+_EDITION_YEAR_RE = re.compile(r"\b(20\d{2})\b")
+# A rank claim must share its sentence with one of these -- otherwise a stray "fifth"/"5th"
+# with no ranking context at all (e.g. "the fifth request") is never mistaken for one.
+_RANK_CONTEXT_MARKER_RE = re.compile(
+    r"top\s*10|top\s*ten|owasp|rank|posici[oó]n|puesto|lugar|clasificaci[oó]n",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;\n])\s+")
+# The CONTEXT's own "A0N:EDITION" code, e.g. "A01:2021", "A05:2025" -- every corpus doc's H1
+# (``ingestion.chunking.split_into_sections``'s breadcrumb puts it first in ``chunk.heading``).
+_CONTEXT_CODE_RE = re.compile(r"\bA(\d{2})\s*:\s*(20\d{2})\b")
+
+
+def _extract_rank_claims(text: str) -> list[tuple[int, int]]:
+    """Every ``(edition, claimed_rank)`` pair ``text`` states about an OWASP Top-10 item's
+    list position -- one per sentence that names BOTH a rank/position word and a 20xx
+    edition year, alongside one of ``_RANK_CONTEXT_MARKER_RE``'s marker words."""
+    claims: list[tuple[int, int]] = []
+    for sentence in _SENTENCE_SPLIT_RE.split(text):
+        if not _RANK_CONTEXT_MARKER_RE.search(sentence):
+            continue
+        years = [int(y) for y in _EDITION_YEAR_RE.findall(sentence)]
+        if not years:
+            continue
+        ranks: list[int] = []
+        for match in _RANK_WORD_RE.finditer(sentence):
+            ranks.append(_ORDINAL_RANK_WORDS[match.group(1).lower()])
+        for pattern in (_RANK_SUFFIX_RE, _RANK_HASH_RE, _RANK_WORDMARK_RE):
+            ranks.extend(int(m.group(1)) for m in pattern.finditer(sentence))
+        for year in years:
+            for rank in ranks:
+                claims.append((year, rank))
+    return claims
+
+
+def _context_rank_by_edition(chunks: list[RetrievedChunk]) -> dict[int, set[int]]:
+    """Maps each OWASP edition year the retrieved chunks' OWN heading states a code for to
+    the set of rank numbers (the code's digits) the CONTEXT states for that edition -- only
+    the heading's first breadcrumb segment (the document's H1, e.g. ``"A01:2021 - Broken
+    Access Control"``) is read, never the body text, so a prose sentence describing an
+    older/different ranking elsewhere in the same document (F73's "moving up from the fifth
+    position") is never mistaken for the CURRENT one."""
+    by_edition: dict[int, set[int]] = {}
+    for chunk in chunks:
+        top_segment = chunk.heading.split(">", 1)[0]
+        match = _CONTEXT_CODE_RE.search(top_segment)
+        if not match:
+            continue
+        code, year = int(match.group(1)), int(match.group(2))
+        by_edition.setdefault(year, set()).add(code)
+    return by_edition
+
+
+def _verified_rank_claim(answer_text: str, chunks: list[RetrievedChunk]) -> bool | None:
+    """``False`` the instant a rank claim in ``answer_text`` names a different OWASP Top-10
+    position than the one the retrieved CONTEXT's own code states for that edition (F73's
+    exact case) -- the caller must abstain immediately, without ever calling the LLM judge.
+    ``True`` when every rank claim found matches. ``None`` when there is no rank claim, or a
+    claim for an edition the CONTEXT never states a code for -- the LLM judge decides,
+    unchanged.
+
+    Limitation (self-reported, see the ADR): a claim is checked against every code the
+    CONTEXT states for its edition, not bound to a specific named item -- if the retrieved
+    context mixes codes from more than one item for the SAME edition, a claim could match a
+    different item's correct rank. Both golden-set items this closes (``injection-rank-2025``,
+    ``bac-rank-2021``) are single-item, single-edition retrievals; a labelled-set guard for
+    groundedness (DA-eval-flake-2025-2, still open) is the robust long-term fix for the
+    general case."""
+    claims = _extract_rank_claims(answer_text)
+    if not claims:
+        return None
+    context_ranks = _context_rank_by_edition(chunks)
+    verified_any = False
+    for edition, claimed_rank in claims:
+        codes = context_ranks.get(edition)
+        if not codes:
+            continue  # no evidence either way for this edition -- let the LLM judge decide
+        if claimed_rank not in codes:
+            return False
+        verified_any = True
+    return True if verified_any else None
 
 
 @dataclass
@@ -292,13 +456,26 @@ def _is_citation_only_or_empty(text: str) -> bool:
 def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[RetrievedChunk]) -> bool:
     """T13.8.1: three atomic steps (pipeline stage "checking") -- build_check_prompt,
     llm_verdict, parse_verdict -- a separate channel from the unchanged ``groundedness``
-    stage total (``answer_from_chunks``'s own ``timing.stage("groundedness")``)."""
+    stage total (``answer_from_chunks``'s own ``timing.stage("groundedness")``).
+
+    F73 (block eval-flake-2025-fix2): ``_verified_rank_claim`` runs FIRST, inside the
+    ``build_check_prompt`` step (pure Python, no LLM call, no new step name so
+    ``metrics.STEP_ALLOWLIST`` stays unchanged) -- a rank/position mismatch returns
+    ``False`` immediately, without ever calling the LLM judge (F73's exact case). A
+    verified match adds ``_VERIFIED_RANK_NOTE`` to the judge's own user message so the
+    (unchanged, strict) ``_GROUNDEDNESS_SYSTEM`` does not re-litigate a rank claim the
+    deterministic check already confirmed."""
     with timing.step("checking", "build_check_prompt"):
+        rank_verdict = _verified_rank_claim(answer_text, chunks)
+        if rank_verdict is False:
+            return False
         context = build_context(chunks)
         user = (
             f"CONTEXT:\n{context}\n\nANSWER:\n{answer_text}\n\n"
             "Is the ANSWER fully supported by the CONTEXT? GROUNDED or NOT_GROUNDED?"
         )
+        if rank_verdict is True:
+            user += _VERIFIED_RANK_NOTE
         messages: list[Message] = [
             {"role": "system", "content": _GROUNDEDNESS_SYSTEM},
             {"role": "user", "content": user},
@@ -1253,13 +1430,21 @@ def _check_groundedness_counted(
     three steps as ``check_groundedness``'s non-streaming twin. The stream is consumed in
     full here (``"".join(...)``, never shown to the user), so "llm_verdict" times the whole
     call, same nearest-real-boundary choice as the non-streaming answer path.
+
+    F73 (block eval-flake-2025-fix2): same deterministic rank/position short-circuit as
+    ``check_groundedness`` -- see that function's own docstring.
     """
     with timing.step("checking", "build_check_prompt"):
+        rank_verdict = _verified_rank_claim(answer_text, chunks)
+        if rank_verdict is False:
+            return False
         context = build_context(chunks)
         user = (
             f"CONTEXT:\n{context}\n\nANSWER:\n{answer_text}\n\n"
             "Is the ANSWER fully supported by the CONTEXT? GROUNDED or NOT_GROUNDED?"
         )
+        if rank_verdict is True:
+            user += _VERIFIED_RANK_NOTE
         messages: list[Message] = [
             {"role": "system", "content": _GROUNDEDNESS_SYSTEM},
             {"role": "user", "content": user},

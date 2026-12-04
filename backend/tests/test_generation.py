@@ -1158,48 +1158,32 @@ def test_answer_question_abstention_passes_the_detected_language_and_related_top
     assert captured["related_topics"] == ["h"]  # _chunk()'s own heading
 
 
-# --- F69 (block eval-flake-2025): rank/ordinal <-> code equivalence in check_groundedness ---
+# --- F73 (block eval-flake-2025-fix2): deterministic rank/position check ------------------
+#
+# F69's prose "ordinal <-> code" clause in `_GROUNDEDNESS_SYSTEM` is GONE (reverted to the
+# original strict wording, asserted below) -- the live-model A/B in DA-eval-flake-2025.md
+# proved a 7B model given only 16 tokens cannot reliably tell a STALE number in the
+# context's own prose (BAC's prior/2017 rank, "moving up from the fifth position") apart
+# from the CURRENT one. The equivalence is now `_verified_rank_claim`, pure Python, anchored
+# on the CONTEXT's own stated code (never its prose).
 
 
-class _OrdinalEquivalenceJudge:
-    """Simulates a strict-but-rule-following groundedness judge, inspecting the REAL
-    ``messages`` ``check_groundedness`` builds (same wiring as the real ``OllamaChat`` call,
-    only the model is faked) -- same precedent as DEC-066's router fixes: a near-tied
-    judgement is made deterministic via the PROMPT, so this fake only returns GROUNDED for
-    the rank/code-equivalent answer when the system prompt it received actually permits that
-    equivalence. **Fails on the pre-fix ``_GROUNDEDNESS_SYSTEM``** (no equivalence clause ->
-    this fake falls back to NOT_GROUNDED, reproducing the exact F69 regression on
-    ``injection-rank-2025``); passes once the clause ships. ``unsupported_markers`` is the
-    negative control: any of these strings in the ANSWER are NEVER grounded, prompt or no
-    prompt -- confirms the clause is not a blanket loosening.
-    """
-
-    def __init__(self, unsupported_markers: tuple[str, ...] = ()) -> None:
-        self._unsupported_markers = unsupported_markers
-
-    def chat(self, messages: list[dict[str, str]], *_a: object, **_kw: object) -> str:
-        system = messages[0]["content"]
-        user = messages[1]["content"]
-        if any(marker in user for marker in self._unsupported_markers):
-            return "NOT_GROUNDED"
-        permits_ordinal_code_equivalence = "ordinal" in system.lower() and (
-            "code" in system.lower() or "number" in system.lower()
-        )
-        return "GROUNDED" if permits_ordinal_code_equivalence else "NOT_GROUNDED"
-
-    def chat_json(
-        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
-    ) -> object:
-        return fallback
+def test_groundedness_system_prompt_is_the_original_strict_wording() -> None:
+    """The F69 ordinal<->code clause must be gone -- the whole point of this fix (F73)."""
+    assert "ordinal" not in generation._GROUNDEDNESS_SYSTEM.lower()
+    assert generation._GROUNDEDNESS_SYSTEM == (
+        "You check whether an ANSWER is fully supported by the CONTEXT. "
+        "Reply with exactly one word: GROUNDED or NOT_GROUNDED."
+    )
 
 
 def _a05_injection_chunk() -> RetrievedChunk:
     """The real gate-seed chunk shape for ``top10-2025-a05-injection`` (``data/raw_md/
-    owasp_top10_2025_A05_injection.md``): states the rank move as '#5'/the 'A05' heading,
-    never spells the ordinal word 'fifth'."""
+    owasp_top10_2025_A05_injection.md``): heading states the CURRENT code 'A05:2025'; the
+    body never spells the ordinal word 'fifth'."""
     return RetrievedChunk(
         chunk_uid="top10-2025-a05-injection::1",
-        heading="A05:2025 Injection",
+        heading="A05:2025 Injection > Background.",
         text=(
             "Injection falls two spots from #3 to #5 in the ranking, maintaining its "
             "position relative to A04:2025-Cryptographic Failures and "
@@ -1211,10 +1195,170 @@ def _a05_injection_chunk() -> RetrievedChunk:
     )
 
 
-def test_check_groundedness_accepts_an_ordinal_rank_the_context_states_as_a_code() -> None:
-    """F69: ``injection-rank-2025``'s answer "A05 (fifth)" must be GROUNDED against a context
-    chunk that only states the code/number form ('A05', '#5'), never the word 'fifth'."""
-    chat = _OrdinalEquivalenceJudge()
+def _a01_broken_access_control_2021_chunk() -> RetrievedChunk:
+    """The real gate-seed chunk shape for ``top10-2021-a01-broken-access-control``
+    (``data/markdown/top10-2021-a01-broken-access-control.md``, "Overview" section):
+    heading states the CURRENT code 'A01:2021'; the body's OWN prose states a DIFFERENT,
+    STALE number -- "moving up from the fifth position" is BAC's prior/2017 rank, the
+    exact F73 trap (a judge that reads this literally could mistake 'fifth' for current)."""
+    return RetrievedChunk(
+        chunk_uid="top10-2021-a01-broken-access-control::1",
+        heading="A01:2021 – Broken Access Control > Overview",
+        text=(
+            "Moving up from the fifth position, 94% of applications were tested for "
+            "some form of broken access control with the average incidence rate of "
+            "3.81%, and has the most occurrences in the contributed dataset with over "
+            "318k."
+        ),
+        version="2021",
+        effective_date="2021-09-24",
+        score=1.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "answer_text,expected_claims",
+    [
+        ("Broken Access Control ranks fifth in the 2021 OWASP Top 10.", [(2021, 5)]),
+        ("Injection is A05 (fifth) in the 2025 OWASP Top 10.", [(2025, 5)]),
+        ("Injection is #5 in the 2025 OWASP Top 10 ranking.", [(2025, 5)]),
+        ("Injection is ranked 5th in the 2025 OWASP Top 10.", [(2025, 5)]),
+        (
+            "La Inyección ocupa el quinto puesto en el Top 10 de 2025 de OWASP.",
+            [(2025, 5)],
+        ),
+        (
+            "El control de acceso roto ocupa la posición 1 en el ranking 2021 de OWASP.",
+            [(2021, 1)],
+        ),
+        ("SQL injection has existed for over 20 years.", []),  # no rank/position claim
+        ("Use parameterized queries [1].", []),  # no rank/position claim at all
+    ],
+)
+def test_extract_rank_claims_english_spanish_and_mixed_forms(
+    answer_text: str, expected_claims: list[tuple[int, int]]
+) -> None:
+    assert generation._extract_rank_claims(answer_text) == expected_claims
+
+
+def test_extract_rank_claims_mixed_ordinal_and_hash_in_one_sentence() -> None:
+    """'Mixed' forms (ordinal word AND '#N') in the SAME sentence both resolve to the SAME
+    (edition, rank) pair -- duplicates are harmless to the caller's set-membership check."""
+    claims = generation._extract_rank_claims("Injection ranks #5 (fifth) in the 2025 OWASP Top 10.")
+    assert (2025, 5) in claims
+
+
+def test_verified_rank_claim_none_when_the_answer_makes_no_rank_claim() -> None:
+    """No rank claim -> unchanged behaviour: the caller must consult the LLM judge as before."""
+    assert (
+        generation._verified_rank_claim(
+            "Use prepared statements to prevent SQL injection [1].",
+            [_a05_injection_chunk()],
+        )
+        is None
+    )
+
+
+def test_verified_rank_claim_none_when_context_has_no_code_for_that_edition() -> None:
+    """A rank claim for an edition the CONTEXT never states a code for: no evidence either
+    way -- the LLM judge decides, same as before this fix."""
+    assert (
+        generation._verified_rank_claim(
+            "Injection was #1 in the 2017 OWASP Top 10.",
+            [_a05_injection_chunk()],  # only states a 2025 code
+        )
+        is None
+    )
+
+
+def test_verified_rank_claim_true_for_injection_rank_2025() -> None:
+    """F69's own case: 'A05 (fifth)' against a context whose code IS A05:2025."""
+    assert (
+        generation._verified_rank_claim(
+            "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
+            [_a05_injection_chunk()],
+        )
+        is True
+    )
+
+
+def test_verified_rank_claim_false_for_bac_rank_2021() -> None:
+    """F73's own case: BAC is A01:2021 (rank 1) -- claiming 'fifth' is a mismatch, even
+    though the context's OWN prose contains the word 'fifth' (describing its prior rank)."""
+    assert (
+        generation._verified_rank_claim(
+            "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
+            [_a01_broken_access_control_2021_chunk()],
+        )
+        is False
+    )
+
+
+class _AlwaysGroundedJudge:
+    """A maximally lenient fake LLM judge -- ALWAYS says GROUNDED, no matter what. Used to
+    prove the deterministic rank mismatch in `check_groundedness` is applied BEFORE any LLM
+    call: if the fake's `chat()` were ever invoked for a mismatched rank claim, this fake
+    would make the test pass for the WRONG reason (exactly DA-eval-flake-2025's reproduced
+    regression) -- `calls` must stay 0 for the real fix to be proven."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def chat(self, *_a: object, **_kw: object) -> str:
+        self.calls += 1
+        return "GROUNDED"
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
+
+
+def test_check_groundedness_rejects_a_mismatched_rank_claim_without_calling_the_llm() -> None:
+    """F73: the exact DA-reproduced regression -- 'Broken Access Control ranks fifth'
+    against a retrieved A01:2021 chunk must be NOT_GROUNDED, even against a judge that
+    would otherwise ALWAYS say GROUNDED. Fails on pre-fix code (no deterministic check at
+    all): `check_groundedness` would call the lenient fake and get True."""
+    chat = _AlwaysGroundedJudge()
+
+    result = generation.check_groundedness(
+        chat,  # type: ignore[arg-type]
+        "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
+        [_a01_broken_access_control_2021_chunk()],
+    )
+
+    assert result is False
+    assert chat.calls == 0, "the deterministic mismatch must short-circuit before any LLM call"
+
+
+class _StrictLiteralJudge:
+    """Mirrors the ORIGINAL, pre-F69 strict judge this block restores: GROUNDED only for a
+    literal match, UNLESS the deterministic check already added `_VERIFIED_RANK_NOTE` to the
+    user message -- reproduces exactly what F69 originally reported (a strict judge
+    rejecting 'A05 (fifth)' against a context that never spells 'fifth') and shows the note
+    is what fixes it, not a prompt change."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def chat(self, messages: list[dict[str, str]], *_a: object, **_kw: object) -> str:
+        self.calls += 1
+        user = messages[1]["content"]
+        if generation._VERIFIED_RANK_NOTE in user:
+            return "GROUNDED"
+        return "NOT_GROUNDED"
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
+
+
+def test_check_groundedness_accepts_a_verified_rank_claim_via_the_judge_note() -> None:
+    """F69's case, fixed the new way: the LLM judge IS still called (with the ORIGINAL
+    strict prompt) but the verified-rank note in the user message lets it accept the
+    trivial ordinal<->code translation -- never a blanket prompt loosening."""
+    chat = _StrictLiteralJudge()
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
@@ -1223,20 +1367,79 @@ def test_check_groundedness_accepts_an_ordinal_rank_the_context_states_as_a_code
     )
 
     assert result is True
+    assert chat.calls == 1, "a verified rank claim still goes through the LLM judge"
 
 
-def test_check_groundedness_still_rejects_an_unsupported_rank_claim() -> None:
-    """Negative control: a DIFFERENT rank/code the CONTEXT never states (here 'A10 (tenth)')
-    is still NOT_GROUNDED -- the equivalence clause above is not a blanket loosening."""
-    chat = _OrdinalEquivalenceJudge(unsupported_markers=("tenth", "A10"))
+class _FixedVerdictJudge:
+    """Plain fake judge returning a fixed verdict -- used to prove an answer with NO rank
+    claim is completely unaffected by this block's change (never short-circuited, LLM
+    always called, same verdict it would have returned before this fix)."""
+
+    def __init__(self, verdict: str) -> None:
+        self._verdict = verdict
+        self.calls = 0
+
+    def chat(self, *_a: object, **_kw: object) -> str:
+        self.calls += 1
+        return self._verdict
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
+
+
+@pytest.mark.parametrize("verdict,expected", [("GROUNDED", True), ("NOT_GROUNDED", False)])
+def test_check_groundedness_unchanged_when_the_answer_makes_no_rank_claim(
+    verdict: str, expected: bool
+) -> None:
+    chat = _FixedVerdictJudge(verdict)
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
-        "Injection is A10 (tenth) in the 2025 OWASP Top 10 [1].",
-        [_a05_injection_chunk()],
+        "Use parameterized queries [1].",
+        [_chunk()],
     )
 
-    assert result is False
+    assert result is expected
+    assert chat.calls == 1
+
+
+def _ollama_reachable() -> bool:
+    import urllib.error
+    import urllib.request
+
+    try:
+        urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1)
+    except (urllib.error.URLError, OSError):
+        return False
+    return True
+
+
+@pytest.mark.skipif(
+    not _ollama_reachable(), reason="requires a live local Ollama (DA-eval-flake-2025 A/B)"
+)
+def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one() -> None:
+    """Reproduces DA-eval-flake-2025.md's own controlled A/B directly against the real
+    local model (qwen2.5, temperature=0, seed=42 via Settings), with the REAL retrieved
+    chunk text for both items. Skipped automatically where Ollama is not reachable (CI)."""
+    from rag_app.llm import OllamaChat
+
+    chat = OllamaChat()
+
+    wrong = generation.check_groundedness(
+        chat,
+        "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
+        [_a01_broken_access_control_2021_chunk()],
+    )
+    assert wrong is False, "a hallucinated/stale rank must still be rejected by the real model"
+
+    right = generation.check_groundedness(
+        chat,
+        "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
+        [_a05_injection_chunk()],
+    )
+    assert right is True, "a rank claim verified by the deterministic check must be accepted"
 
 
 # --- F70 (block answer-empty-citations): citation-only/empty-answer guard ------------------
