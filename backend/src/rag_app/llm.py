@@ -19,10 +19,11 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Protocol, TypeVar
+from typing import Any, NoReturn, Protocol, TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -183,6 +184,40 @@ def _tag_call_type(exc: BaseException, call_type: str) -> None:
     ``call_type``."""
     if "call_type" not in exc.__dict__:
         exc.__dict__["call_type"] = call_type
+
+
+_URL_IN_HTTP_ERROR_MESSAGE_RE = re.compile(r"for url '[^']*'")
+
+
+def _scrub_request_url(exc: httpx.HTTPStatusError) -> httpx.HTTPStatusError:
+    """T15.4.8 (DEBT-070): ``httpx.HTTPStatusError``'s own auto-generated message
+    (``Response.raise_for_status()``) embeds the FULL request URL -- for
+    :class:`AzureOpenAIChat` that is ``{endpoint}/openai/deployments/{deployment}/...``, i.e.
+    the Azure endpoint HOST and the DEPLOYMENT NAME, both sensitive (a deployment name can be
+    specific enough to identify the environment). Returns a NEW ``HTTPStatusError`` with the
+    SAME ``request``/``response`` objects (so a caller's ``exc.response.status_code`` check,
+    e.g. :func:`_call_with_bounded_retries`, keeps working unchanged) but a message with the
+    URL replaced -- so ``str(exc)``/an unhandled traceback never shows it, even for a future
+    caller that does not follow this codebase's own established discipline of logging only
+    ``type(exc).__name__`` for a caught exception, never its text (see e.g.
+    ``eval.azure_side_by_side._diagnostic_info``'s identical reasoning)."""
+    scrubbed_message = _URL_IN_HTTP_ERROR_MESSAGE_RE.sub("for url [redacted]", str(exc))
+    return httpx.HTTPStatusError(scrubbed_message, request=exc.request, response=exc.response)
+
+
+def _reraise_scrubbed(exc: Exception, call_type: str) -> NoReturn:
+    """Shared by ``chat``/``chat_json``'s ``except`` blocks: tags ``call_type`` (part 2g) and
+    re-raises -- an ``httpx.HTTPStatusError`` is first replaced with a URL-scrubbed copy
+    (:func:`_scrub_request_url`), raised with ``from None`` so the ORIGINAL (URL-bearing)
+    exception never appears in the traceback's ``__cause__`` chain either. Any other
+    exception type is re-raised completely unchanged (never scrubbed -- only this one type is
+    known to embed the URL, see :func:`_scrub_request_url`'s own docstring)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        scrubbed = _scrub_request_url(exc)
+        _tag_call_type(scrubbed, call_type)
+        raise scrubbed from None
+    _tag_call_type(exc, call_type)
+    raise exc
 
 
 def _validate_json_content(content: str, schema: type[SchemaT]) -> SchemaT:
@@ -725,8 +760,7 @@ class AzureOpenAIChat:
             )
             return parse_azure_chat_response(response.json(), reasoning_model=self.reasoning_model)
         except Exception as exc:
-            _tag_call_type(exc, call_type)
-            raise
+            _reraise_scrubbed(exc, call_type)
 
     def chat_stream(
         self,
@@ -826,8 +860,7 @@ class AzureOpenAIChat:
                     response.json(), reasoning_model=self.reasoning_model
                 )
             except Exception as exc:
-                _tag_call_type(exc, call_type)
-                raise
+                _reraise_scrubbed(exc, call_type)
 
         return _chat_json_with_retry(_call, schema, fallback, call_type=call_type)
 
