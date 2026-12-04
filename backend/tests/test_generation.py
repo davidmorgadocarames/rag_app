@@ -194,7 +194,7 @@ def test_stream_guard_never_emits_a_raw_email_fragment_split_across_many_deltas(
 
 def test_stream_guard_eventually_releases_every_character_when_nothing_matches() -> None:
     """The look-behind must never silently drop safe text -- only delay it."""
-    chat = _FakeChat(["word%d " % i for i in range(50)])  # well over _LOOKBEHIND_CHARS total
+    chat = _FakeChat([f"word{i} " for i in range(50)])  # well over _LOOKBEHIND_CHARS total
     usage = Usage()
     items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
     tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
