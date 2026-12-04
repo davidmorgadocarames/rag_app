@@ -160,7 +160,9 @@ class PostgresEventStore:
     ``stream_events`` tables) -- see this module's own docstring for why a Protocol exists
     at all with only one real implementation today."""
 
-    def __init__(self, session: Session, *, now_fn: Callable[[], dt.datetime] | None = None) -> None:
+    def __init__(
+        self, session: Session, *, now_fn: Callable[[], dt.datetime] | None = None
+    ) -> None:
         self._session = session
         # Injectable clock (test-only use): the contract test uses this to make a lease
         # GENUINELY expire by advancing a fake clock, instead of smuggling staleness through
