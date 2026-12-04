@@ -1305,15 +1305,40 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
 
 ## Known limitations (self-reported, written at design time per the DA-13-J2-1 rule)
 
-- **Streaming canary/PII detection runs AFTER the tokens were already streamed.** On
-  `/chat/stream`, the individual `StreamToken` deltas are emitted over SSE before the
-  complete `raw`/`answer.text` is available for the canary/PII checks. Those checks still
-  replace the FINAL result event's text (so the persisted/cached/remembered answer is never
-  the leaked one), count the leak, and log it — but a byte that already crossed the wire
-  cannot be un-sent. `POST /chat` (one blocking call, checked BEFORE any content returns) has
-  no such gap. Closing it for streaming would mean buffering the entire answer before
-  emitting a single delta, defeating streaming's own purpose — an accepted trade-off, not a
-  silent one.
+- **Streaming canary/PII detection used to run AFTER the tokens were already streamed —
+  fixed in 15-stream-be (DA-15-D-1, 2026-12-04) for the canary; the first pass's PII half of
+  that same fix had its own bug, fixed in 15-stream-be-fix (DA-15-stream-be-1, 2026-12-04),
+  narrowed to a smaller, now genuinely-proven residual gap.**
+  `generation._stream_answer_tokens` now routes every `StreamToken` delta through
+  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128`, chosen to
+  cover the canary token — 32 hex chars — and the longest BOUNDED
+  `guardrails.redact_personal_data` pattern, IBAN/card-or-id ~34-37 chars, with margin) is
+  always held back and re-checked (`contains_canary`/`redact_personal_data`) before any text
+  is released as a `StreamToken` — so a canary token or a bounded PII pattern split across
+  adjacent deltas (even one character per delta, see
+  `test_generation.py::test_stream_guard_never_emits_a_canary_fragment_split_across_many_deltas`)
+  is caught before any of its characters reach the browser, not just before the FINAL result
+  event. **DA-15-stream-be-1 (fixed, not just narrower):** the first pass only ran
+  `redact_personal_data` on the tiny, newly-sliced prefix about to leave the buffer (as small
+  as one delta once `_StreamGuard` is primed), not the FULL held buffer the canary check
+  already used — so a realistic, properly-BOUNDED PII pattern more than
+  `_LOOKBEHIND_CHARS` characters from the stream's current end still leaked raw, one small
+  piece at a time, confirmed by a live repro (a padded email fed in 1- and 3-char deltas:
+  `test_generation.py::test_stream_guard_never_emits_a_raw_email_fragment_past_the_lookbehind_window`).
+  `_StreamGuard.feed()` now redacts the FULL held buffer BEFORE slicing anything off it, and
+  recomputes the safe length against the REDACTED string (a `[REDACTED:<kind>]` marker can be
+  shorter or longer than the text it replaced) — closing the realistic/bounded case for real,
+  not just in intent. **Residual, narrower limitation (by construction, not an oversight):** a
+  PII-shaped run LONGER than the look-behind window could still leak its earliest characters
+  before the match is recognised — the phone pattern's `{7,}` repetition and an email's
+  local-part/domain have no hard upper bound in the regex itself, only the realistic/bounded
+  case is closed. Closing that residual gap exhaustively would mean buffering the entire
+  answer before emitting a single delta, defeating streaming's own purpose — still an accepted
+  trade-off, just a much smaller one than before. The whole-answer `contains_canary`/
+  `redact_personal_data` check on the complete `raw` text is unchanged and remains the
+  authoritative backstop (it still replaces the FINAL result event's text, counts the leak,
+  and logs it). `POST /chat` (one blocking call, checked BEFORE any content returns) never
+  had this gap at all.
 - **`chat_stream` gets 429 pacing but not the bounded retry** `chat`/`chat_json` get: retrying
   an already-open SSE stream safely (without re-sending content a caller may have partially
   received) would need buffering/re-emission this generator's current shape does not support

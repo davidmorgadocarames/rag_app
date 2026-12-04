@@ -109,6 +109,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         ("deletion_requests", "user_id"),
         ("user_keys", "user_id"),
         ("login_lockouts", "email_hmac"),
+        # stream_tasks (0015, T15.13.1, block 15-stream-be): ON DELETE CASCADE from
+        # conversations, not a batched PurgeStep -- see erasure.py's own comment.
+        ("stream_tasks", "conversation_id"),
     }
     assert set(erasure.X3_EXEMPTIONS) == exempt
 

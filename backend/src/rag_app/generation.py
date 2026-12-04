@@ -723,13 +723,115 @@ class StreamResult:
 StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 
 
+# DA-15-D-1 (2026-12-04, block 15-stream-be): how many trailing characters
+# ``_StreamGuard`` always holds back before releasing anything as a ``StreamToken``. Must
+# cover the canary token (``secrets.token_hex(16)`` = 32 hex chars, ``config.py``) and the
+# longest BOUNDED ``guardrails.redact_personal_data`` pattern (IBAN ~34, card-or-id ~37) with
+# margin -- derived (not guessed): 128 is more than 3x the longest bounded pattern (37), so a
+# bounded pattern can never be more than one delta's width into the released prefix once
+# ``feed`` checks the whole held buffer (see DA-15-stream-be-1 below) before slicing anything
+# off it. **Residual, documented limitation:** the phone pattern's ``{7,}`` repetition and an
+# email's local-part/domain have no hard upper bound in the regex itself -- a pathological
+# reply with a single PII-shaped run longer than this window could still have its EARLIEST
+# characters released before the full match is recognised. This is accepted as a bounded,
+# realistic-case fix (see the ADR's "Known limitations"), not a claim of a mathematically
+# exhaustive one; the existing whole-answer check below is the backstop either way.
+_LOOKBEHIND_CHARS = 128
+
+
+class _StreamGuard:
+    """Holds back the trailing ``_LOOKBEHIND_CHARS`` of the raw stream so a canary token or a
+    PII pattern that straddles two (or many) adjacent deltas is always still fully inside the
+    held-back tail at the moment it would be checked -- never already released on the wire
+    (DA-15-D-1). Closes the gap this module's own ``answer_question_stream`` used to document
+    as an accepted trade-off: individual ``StreamToken`` deltas no longer reach the SSE wire
+    before a canary/PII fragment they complete has been checked.
+
+    Correctness argument: ``feed`` only ever releases ``redacted[:len(redacted) -
+    _LOOKBEHIND_CHARS]`` -- the front of the buffer -- AFTER running BOTH ``contains_canary``
+    AND ``redact_personal_data`` against the WHOLE held buffer (previous tail + the new
+    delta), never just the newly-sliced prefix (DA-15-stream-be-1: the first pass only
+    checked the tiny slice about to be released, which -- once primed -- is as small as a
+    single delta, far too small for any PII regex to match, so a bounded PII pattern more
+    than ``_LOOKBEHIND_CHARS`` characters from the stream's current end was released raw, one
+    fragment at a time; fixed here). Since the canary token (32 chars) and every bounded PII
+    pattern are shorter than ``_LOOKBEHIND_CHARS``, a pattern that has just finished forming
+    is always still entirely within the held buffer at the moment it is checked -- nothing
+    has left the buffer yet -- so it is always caught and replaced with its
+    ``[REDACTED:<kind>]`` marker (or blocks the stream, for the canary) before any of its
+    characters could be sliced into the released prefix -- see ``test_generation.py``'s own
+    proofs (the canary fed one character at a time, and an email padded with over
+    ``_LOOKBEHIND_CHARS`` trailing characters, fed in both 1- and 3-char deltas).
+
+    This is a NARROWER, defence-in-depth control, not a replacement for the whole-answer
+    ``contains_canary``/``redact_personal_data`` check the caller still runs on the complete
+    ``raw`` text: that check is what actually blocks/redacts the FINAL persisted/cached
+    answer; this class only stops the partial leak from reaching the browser before the
+    final check even runs.
+    """
+
+    def __init__(self, canary_token: str) -> None:
+        self._canary_token = canary_token
+        self._held = ""
+        self.blocked = False
+
+    def feed(self, delta: str) -> str:
+        """Returns the text now safe to emit for this delta (``""`` when nothing is safe
+        yet, or once ``blocked``)."""
+        if self.blocked:
+            return ""
+        self._held += delta
+        if contains_canary(self._held, self._canary_token):
+            self.blocked = True
+            self._held = ""
+            return ""
+        # DA-15-stream-be-1: redact the FULL held buffer BEFORE slicing -- same pattern as
+        # the canary check above, and for the same reason: once this buffer is primed
+        # (longer than ``_LOOKBEHIND_CHARS``), the OLD code's ``redact_personal_data(
+        # to_release)`` call ran on a slice as small as a single delta, which can never match
+        # a multi-character PII pattern on its own. Checking the whole buffer first means any
+        # PII pattern short enough to be fully contained in it (see the module-level
+        # derivation above) is replaced by its marker before any of its characters can be
+        # sliced off into the released prefix.
+        redacted_held, _kinds = redact_personal_data(self._held)
+        # The redacted string's length can differ from the raw one (a ``[REDACTED:<kind>]``
+        # marker is a fixed string, shorter or longer than the text it replaced) -- the safe
+        # length is always recomputed against the REDACTED string, never against the raw
+        # buffer's length computed before redaction ran.
+        safe_len = len(redacted_held) - _LOOKBEHIND_CHARS
+        if safe_len <= 0:
+            self._held = redacted_held
+            return ""
+        to_release, self._held = redacted_held[:safe_len], redacted_held[safe_len:]
+        return to_release
+
+    def flush(self) -> str:
+        """The remaining held-back tail, released once the caller knows no MORE text is
+        coming (the generator's own loop just ended) -- there is no longer a "could still be
+        completing" risk, so the same checks run once more on what's left and it is safe to
+        release in full."""
+        if self.blocked or not self._held:
+            self._held = ""
+            return ""
+        if contains_canary(self._held, self._canary_token):
+            self.blocked = True
+            self._held = ""
+            return ""
+        redacted, _kinds = redact_personal_data(self._held)
+        self._held = ""
+        return redacted
+
+
 def _stream_answer_tokens(
     chat: ChatClient, query: str, chunks: list[RetrievedChunk], usage: Usage
 ) -> Iterator[StreamToken | str]:
     """Stream generation deltas, hiding the abstention sentinel; yield the full text last.
 
-    Deltas are emitted as ``StreamToken`` for preview; the accumulated raw string is
-    yielded as the final item so the caller can parse it authoritatively.
+    Deltas are emitted as ``StreamToken`` for preview, THROUGH ``_StreamGuard`` (DA-15-D-1,
+    above) -- so a canary/PII fragment straddling two deltas is held back long enough to be
+    checked before it reaches the wire. The accumulated raw string (``full``, never passed
+    through the guard) is yielded as the final item so the caller can parse it and run its
+    own whole-answer check authoritatively, unaffected by the guard's delay.
 
     T13.8.1: three atomic steps (pipeline stage "generating") -- ``build_prompt`` (before the
     call), ``llm_first_token`` (request start to the first delta) and ``token_stream`` (first
@@ -746,6 +848,7 @@ def _stream_answer_tokens(
     emitting = False
     full = ""
     settings = get_settings()
+    guard = _StreamGuard(settings.canary_token)
     max_tokens = settings.effective_bound(settings.max_tokens, "answer")
     with timing.step("generating", "build_prompt"):
         messages = build_messages(query, chunks, canary_token=settings.canary_token)
@@ -771,20 +874,32 @@ def _stream_answer_tokens(
                 first_delta = False
             full += delta
             if emitting:
-                yield StreamToken(text=delta)
+                released = guard.feed(delta)
+                if released:
+                    yield StreamToken(text=released)
                 continue
             buffer += delta
             if INSUFFICIENT[:6] in buffer.upper():
                 continue  # likely abstaining — do not stream the sentinel
             if len(buffer) >= len(INSUFFICIENT):
-                yield StreamToken(text=buffer)
+                released = guard.feed(buffer)
                 buffer = ""
                 emitting = True
+                if released:
+                    yield StreamToken(text=released)
         if stream_start is not None:
             timing.record_step("generating", "token_stream", time.perf_counter() - stream_start)
             token_stream_recorded = True
         if not emitting and buffer and INSUFFICIENT[:6] not in buffer.upper():
-            yield StreamToken(text=buffer)
+            released = guard.feed(buffer)
+            if released:
+                yield StreamToken(text=released)
+        # DA-15-D-1: the guard's own trailing tail -- safe to release in full now that the
+        # LLM stream itself is known to be finished (no more text could still be completing
+        # a split match). Checked by `flush()` itself, same as every other release.
+        tail = guard.flush()
+        if tail:
+            yield StreamToken(text=tail)
         yield full
     finally:
         if stream_start is not None and not token_stream_recorded:
@@ -1048,16 +1163,20 @@ def answer_question_stream(
             else:
                 raw = item
 
-        # T15.4.2: checked on the complete raw reply. **Self-reported boundary:** the
-        # individual ``StreamToken`` deltas above were already emitted over SSE before
-        # ``full``/``raw`` is available here -- a canary leak (or PII) cannot be un-sent from
-        # the wire on the streaming path the way it can on ``answer_question``'s single
-        # blocking call (checked BEFORE any content returns, see ``answer_from_chunks``).
-        # What this check still does, even here: replace the FINAL result event's text (so
-        # the persisted/remembered/cached answer is never the leaked one), count the leak,
-        # and log it. Closing the token-level gap would need buffering the whole answer
-        # before streaming a single delta, defeating streaming's own purpose -- an accepted,
-        # documented trade-off (ADR, "Known limitations"), not a silent gap.
+        # T15.4.2: checked on the complete raw reply -- the AUTHORITATIVE, whole-answer
+        # check, unchanged. **Narrowed self-reported boundary (DA-15-D-1, block
+        # 15-stream-be; the PII half of this fix had its own bug, fixed in
+        # DA-15-stream-be-1, block 15-stream-be-fix):** ``_stream_answer_tokens`` now holds
+        # every ``StreamToken`` delta behind a bounded look-behind buffer (``_StreamGuard``,
+        # ``_LOOKBEHIND_CHARS``) before it is ever yielded here/emitted over SSE, so a canary
+        # token or a bounded PII pattern split across adjacent deltas is caught BEFORE any of
+        # its characters reach the wire -- this used to be a documented gap (every delta was
+        # emitted raw, this check only cleaned up the FINAL result event afterwards); it no
+        # longer is, for the realistic, bounded case. What THIS check still does, even now: it
+        # is the backstop for the residual, narrower gap ``_StreamGuard``'s own docstring
+        # names (an unbounded-length PII-shaped run longer than the look-behind window) and
+        # the thing that replaces the FINAL result event's text (so the persisted/
+        # remembered/cached answer is never the leaked one), counts the leak, and logs it.
         if contains_canary(raw, settings.canary_token):
             metrics.observe_canary_leak()
             logger.warning("llm reply blocked: %s", canary_leak_log_fields("answer_stream"))

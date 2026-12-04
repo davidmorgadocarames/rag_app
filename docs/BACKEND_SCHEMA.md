@@ -309,3 +309,36 @@ the migration (same reasoning as `signup_invites`'s own downgrade).
 (`settings/alerts.py`'s `AlertsSettings` mixed into `rag_app.config.Settings`) — see that
 package's own docstring for the migration path a later block's own settings follow. Not a
 schema change; noted here only because it shares this block's commit.
+
+## 8. Migration 0015 (Phase 15.13, T15.13.1, block 15-stream-be) — Streaming v2, dormant (X13)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `stream_tasks` (0015) | `id` uuid PK · `conversation_id` uuid NOT NULL → `conversations.id` ON DELETE CASCADE · `kind` varchar default `'chat'` · `status` varchar default `'running'` (`running`/`done`/`stopped`/`error`) · `cancel_requested` boolean default `false` · `lease_owner` varchar null · `lease_expires_at` timestamptz null · `next_seq` integer default `1` · `v` smallint default `1` · `created_at`/`updated_at` timestamptz default `now()` | One durable task per chat turn run through `rag_app.streaming` (EventStore interface + this Postgres implementation; Valkey comes in 16b-valkey-events against the SAME contract, X12). `cancel_requested` is the Stop flag (its own `POST /stream/v2/{task_id}/stop`), read by the worker BETWEEN pipeline events. `lease_owner`/`lease_expires_at` make the task resumable/idempotent: a crashed worker's lease expires and another may claim it. `next_seq` is the per-task monotonic SSE sequence counter, allocated by one atomic `UPDATE ... RETURNING` (X10). |
+| `stream_events` (0015) | `id` bigserial PK (internal only) · `task_id` uuid NOT NULL → `stream_tasks.id` ON DELETE CASCADE · `seq` integer NOT NULL · `v` smallint default `1` · `event_type` varchar · `data` jsonb default `{}` · `created_at` timestamptz default `now()` · `UNIQUE (task_id, seq)` | One SSE event, replayable by `seq` — `Last-Event-ID` reconnect reads `WHERE task_id = :tid AND seq > :since ORDER BY seq`, duplicate-free by the unique constraint. `v` is the envelope format version (16b-0, req F) carried from day one. |
+
+**Erasure (X3).** `stream_tasks.conversation_id` is a real FK to `conversations.id` (caught
+by the FK-TARGET scan, same as `signup_invites.created_by`) — covered by
+`erasure.X3_EXEMPTIONS`, not a batched `PurgeStep`: `ON DELETE CASCADE` means the existing
+leaf-first `messages`/`conversations` steps already remove every `stream_tasks` row (and,
+transitively, its own `stream_events` via a second cascade) the moment the owning
+conversation is purged. `stream_events.task_id` targets `stream_tasks`, not
+`users`/`conversations`/`messages` — outside the FK-TARGET scan's scope by design.
+
+**Grants (0015, extending the table in §5 above).** `secrag_app`'s default-privilege
+`DELETE` is revoked on both tables (same narrowing shape as 0013/0014) — the app only
+creates a task, appends events, and sets its status/cancel flag; removal is only ever the
+`ON DELETE CASCADE` from `conversations`. No grant to `secrag_purger` yet — this block ships
+no dedicated age-based retention sweep for these two tables (a documented follow-up),
+relying on the erasure cascade and the feature's own dormant stage (not reachable from any
+live request) in the meantime. `secrag_backup` needs nothing new (covered by its own `ALTER
+DEFAULT PRIVILEGES`).
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`, events first) — ephemeral SSE
+replay state, not an audit record.
+
+**Dormant (X13).** `rag_app.api.features.stream_v2`'s router is registered
+`stage="dormant"` — none of its three routes (`POST /stream/v2/chat`, `GET
+/stream/v2/{task_id}`, `POST /stream/v2/{task_id}/stop`) exist in the normal (prod) shape;
+the existing `POST /chat/stream` (T11.2.16) is unchanged and keeps working. See
+`docs/adr/adr_phase15_streaming_v2.md` for the full design and known limitations.

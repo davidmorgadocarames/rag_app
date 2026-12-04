@@ -2,11 +2,12 @@
 
 The app code as it existed BEFORE the two newest migrations landed must still start/query
 against the schema AFTER them: ``rag_app.db.models.User`` at a git revision that predates
-the two newest migrations (0013 ``signup_invites`` and 0014 ``security_alerts``/
-``security_alert_daily``, as of block 15-H-alerts -- see ``find_base_sha``'s own docstring:
-this window SLIDES forward every time a block adds a new migration, so whichever two are
-newest at any given time are what ``test_previous_image_user_model_lacks_the_newest_columns``
-actually checks for) is loaded as an isolated module (same ``importlib.util`` pattern as
+the two newest migrations (0014 ``security_alerts``/``security_alert_daily`` and 0015
+``stream_tasks``/``stream_events``, as of block 15-stream-be -- see ``find_base_sha``'s own
+docstring: this window SLIDES forward every time a block adds a new migration, so whichever
+two are newest at any given time are what
+``test_previous_image_user_model_lacks_the_newest_columns`` actually checks for) is loaded
+as an isolated module (same ``importlib.util`` pattern as
 ``test_key_recovery.py``, via ``git show`` -- never a checkout/worktree/branch switch, which
 the senior-engineer role may not do) and used to INSERT/SELECT a user against a database
 migrated all the way to the current HEAD. If either newest migration had done anything
@@ -175,16 +176,18 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     the two newest migrations add, so the INSERT/SELECT test below is a real proof, not a
     no-op that would pass regardless of what those migrations did.
 
-    As of block 15-H-alerts the two newest migrations are 0013 (``signup_invites``) and 0014
-    (``security_alerts``/``security_alert_daily``) -- this assertion slides forward with
-    ``find_base_sha`` every time a later block adds a new migration (see that function's own
-    docstring); a future block's migration shifts the window again and this test's own
-    assertions need updating to match, same as THIS block just did for 0012/0013."""
+    As of block 15-stream-be the two newest migrations are 0014 (``security_alerts``/
+    ``security_alert_daily``) and 0015 (``stream_tasks``/``stream_events``) -- this assertion
+    slides forward with ``find_base_sha`` every time a later block adds a new migration (see
+    that function's own docstring); a future block's migration shifts the window again and
+    this test's own assertions need updating to match, same as THIS block just did for
+    0013/0014."""
     base_sha = find_base_sha()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
-    assert not hasattr(old, "SignupInvite")
     assert not hasattr(old, "SecurityAlert")
     assert not hasattr(old, "SecurityAlertDaily")
+    assert not hasattr(old, "StreamTask")
+    assert not hasattr(old, "StreamEvent")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------
@@ -193,8 +196,8 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
 @pytest.mark.db
 def test_previous_image_queries_the_head_migrated_schema(db_engine: Engine, tmp_path: Path) -> None:
     """``db_engine`` is already migrated all the way to ``head`` (``conftest.db_url``). The
-    OLD ``User`` model -- from before the two newest migrations (0013/0014 as of block
-    15-H-alerts; see ``find_base_sha``) -- INSERTs and SELECTs a row through that schema: it
+    OLD ``User`` model -- from before the two newest migrations (0014/0015 as of block
+    15-stream-be; see ``find_base_sha``) -- INSERTs and SELECTs a row through that schema: it
     must succeed exactly as it did before those migrations existed, proving they were
     expand-only."""
     base_sha = find_base_sha()
