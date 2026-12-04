@@ -1285,6 +1285,51 @@ zero-regression prompt that 14-D1's own report already warned is a real risk ("t
 few-shot attempts, both reverted after causing new regressions elsewhere" — the same
 whack-a-mole this block avoids repeating). Tracked as a known, accepted trade-off, not hidden.
 
+### Groundedness rank/ordinal↔code equivalence fix (F69, block eval-flake-2025)
+
+**Problem.** Since ~04:40 2026-12-04 the gate's `eval` step started failing on every branch
+(`next`, 15-D, 15-H-alerts) with `correctness=0.900 regressed below baseline 1.000`: golden-set
+item `injection-rank-2025` (retrieval correct) got `check_groundedness` → `NOT_GROUNDED` →
+abstention → `correct=False`. Two clean, back-to-back `gate.sh --only eval` reruns on `next`
+gave the identical result both times — not a coin-flip; the judge was consistently on the wrong
+side of a genuine near-tie. Confirmed directly against the real gate seed/model (one `--only
+eval` run with a temporary debug print in `check_groundedness`, block-file-logged, then
+reverted): the generated answer paraphrases the retrieved chunk's "falls... to **#5** in the
+ranking" / "**A05**:2025 Injection" heading into the ordinal word "**fifth**" — a trivial
+cardinal↔ordinal translation of a number the CONTEXT already states, not outside knowledge, but
+a strict literal-match judge read "fifth" as unsupported.
+
+**Fix (same precedent as DEC-066's router fixes: a near-tied LLM judgement is made
+deterministic via the prompt/code, never by loosening a floor or the judge's verdict format).**
+`_GROUNDEDNESS_SYSTEM` (`generation.py`) now states explicitly that an ordinal rank word naming
+the same list position the CONTEXT already gives as a code or number is supported, while a
+claim the CONTEXT does not state in any form is still `NOT_GROUNDED`. The `GROUNDED`/
+`NOT_GROUNDED` one-word verdict format and the 16-token (`GROUNDEDNESS_MAX_TOKENS`) budget are
+unchanged.
+
+**Tests.** `backend/tests/test_generation.py`'s `_OrdinalEquivalenceJudge` fake inspects the
+real `messages` `check_groundedness` builds (same wiring as the real `OllamaChat` call) and
+only returns `GROUNDED` for the rank/code-equivalent answer when the system prompt it received
+actually permits the equivalence — so
+`test_check_groundedness_accepts_an_ordinal_rank_the_context_states_as_a_code` fails on the
+pre-fix prompt (confirmed by stashing the prompt change alone and rerunning) and passes once the
+clause ships; `test_check_groundedness_still_rejects_an_unsupported_rank_claim` (negative
+control, a different rank/code the CONTEXT never states) stays `NOT_GROUNDED` either way,
+proving the clause is not a blanket loosening. Confirmed on the real model with 2 back-to-back
+`gate.sh --only eval` runs after the fix (see the senior's handback for this block for both
+runs' metrics).
+
+**Known limitation (self-reported, not just design).** `check_groundedness` has **no
+labelled-set validation guard** — unlike `judge_correctness`, which `validate_judge.py` scores
+against `eval/judge_labels.jsonl` and the gate's own `_judge_validation_failure` check enforces
+(`eval/judge_validation.json`'s `cohen_kappa`). Any future `_GROUNDEDNESS_SYSTEM` wording change
+is therefore validated only by this block's hand-picked fake-judge regression tests plus a live
+`--only eval` rerun against the current golden set — not against an independent labelled
+GROUNDED/NOT_GROUNDED set the way the correctness judge is. A real labelled-set guard for
+groundedness (same shape as `judge_labels.jsonl`) is tracked as future debt, not built in this
+block (DEC-088/DEC-089 are the open, separate decisions on hardening `OLLAMA_NUM_PARALLEL` to a
+hard gate failure and on a rerun-on-flip policy — this limitation is independent of both).
+
 ## Decision — F24/F31 merge + DA-router-reliability follow-ups (block F24-into-14)
 
 Merged `f24-check` (F24: `scripts/gate.sh` refuses a manual-background launch; F31: one

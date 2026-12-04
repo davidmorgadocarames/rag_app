@@ -139,6 +139,16 @@ GROUNDEDNESS_MAX_TOKENS = 16
 
 _GROUNDEDNESS_SYSTEM = (
     "You check whether an ANSWER is fully supported by the CONTEXT. "
+    # F69 (block eval-flake-2025), same router-reliability precedent as DEC-066: a near-tied
+    # judgement is made deterministic in the prompt/code, never by loosening a floor. The
+    # golden-set item injection-rank-2025 answers "A05 (fifth)" from a context chunk that
+    # states the move to "#5"/"A05" without literally spelling the word "fifth" -- a trivial
+    # cardinal<->ordinal translation of a number the CONTEXT already gives, not outside
+    # knowledge, but a strict literal-match judge was flipping it to NOT_GROUNDED.
+    "An ordinal rank word in the ANSWER (such as 'fifth') that names the same list position "
+    "the CONTEXT already states as a code or number (such as 'A05' or '#5') is supported. "
+    "A claim the CONTEXT does not state in any form -- a different rank, a different code, "
+    "or any other fact -- is still NOT_GROUNDED. "
     "Reply with exactly one word: GROUNDED or NOT_GROUNDED."
 )
 

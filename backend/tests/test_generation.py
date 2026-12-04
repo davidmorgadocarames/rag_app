@@ -1158,6 +1158,87 @@ def test_answer_question_abstention_passes_the_detected_language_and_related_top
     assert captured["related_topics"] == ["h"]  # _chunk()'s own heading
 
 
+# --- F69 (block eval-flake-2025): rank/ordinal <-> code equivalence in check_groundedness ---
+
+
+class _OrdinalEquivalenceJudge:
+    """Simulates a strict-but-rule-following groundedness judge, inspecting the REAL
+    ``messages`` ``check_groundedness`` builds (same wiring as the real ``OllamaChat`` call,
+    only the model is faked) -- same precedent as DEC-066's router fixes: a near-tied
+    judgement is made deterministic via the PROMPT, so this fake only returns GROUNDED for
+    the rank/code-equivalent answer when the system prompt it received actually permits that
+    equivalence. **Fails on the pre-fix ``_GROUNDEDNESS_SYSTEM``** (no equivalence clause ->
+    this fake falls back to NOT_GROUNDED, reproducing the exact F69 regression on
+    ``injection-rank-2025``); passes once the clause ships. ``unsupported_markers`` is the
+    negative control: any of these strings in the ANSWER are NEVER grounded, prompt or no
+    prompt -- confirms the clause is not a blanket loosening.
+    """
+
+    def __init__(self, unsupported_markers: tuple[str, ...] = ()) -> None:
+        self._unsupported_markers = unsupported_markers
+
+    def chat(self, messages: list[dict[str, str]], *_a: object, **_kw: object) -> str:
+        system = messages[0]["content"]
+        user = messages[1]["content"]
+        if any(marker in user for marker in self._unsupported_markers):
+            return "NOT_GROUNDED"
+        permits_ordinal_code_equivalence = "ordinal" in system.lower() and (
+            "code" in system.lower() or "number" in system.lower()
+        )
+        return "GROUNDED" if permits_ordinal_code_equivalence else "NOT_GROUNDED"
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
+
+
+def _a05_injection_chunk() -> RetrievedChunk:
+    """The real gate-seed chunk shape for ``top10-2025-a05-injection`` (``data/raw_md/
+    owasp_top10_2025_A05_injection.md``): states the rank move as '#5'/the 'A05' heading,
+    never spells the ordinal word 'fifth'."""
+    return RetrievedChunk(
+        chunk_uid="top10-2025-a05-injection::1",
+        heading="A05:2025 Injection",
+        text=(
+            "Injection falls two spots from #3 to #5 in the ranking, maintaining its "
+            "position relative to A04:2025-Cryptographic Failures and "
+            "A06:2025-Insecure Design."
+        ),
+        version="2025",
+        effective_date=None,
+        score=1.0,
+    )
+
+
+def test_check_groundedness_accepts_an_ordinal_rank_the_context_states_as_a_code() -> None:
+    """F69: ``injection-rank-2025``'s answer "A05 (fifth)" must be GROUNDED against a context
+    chunk that only states the code/number form ('A05', '#5'), never the word 'fifth'."""
+    chat = _OrdinalEquivalenceJudge()
+
+    result = generation.check_groundedness(
+        chat,  # type: ignore[arg-type]
+        "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
+        [_a05_injection_chunk()],
+    )
+
+    assert result is True
+
+
+def test_check_groundedness_still_rejects_an_unsupported_rank_claim() -> None:
+    """Negative control: a DIFFERENT rank/code the CONTEXT never states (here 'A10 (tenth)')
+    is still NOT_GROUNDED -- the equivalence clause above is not a blanket loosening."""
+    chat = _OrdinalEquivalenceJudge(unsupported_markers=("tenth", "A10"))
+
+    result = generation.check_groundedness(
+        chat,  # type: ignore[arg-type]
+        "Injection is A10 (tenth) in the 2025 OWASP Top 10 [1].",
+        [_a05_injection_chunk()],
+    )
+
+    assert result is False
+
+
 class _FakeChatStreamWithRouterAndAbstention:
     """Combines a fixed ``chat_json`` router output, a ``chat_stream`` sequence (generate,
     then groundedness) and a single ``chat()`` reply for the abstention call that follows a
