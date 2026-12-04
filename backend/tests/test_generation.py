@@ -137,6 +137,116 @@ def test_stream_emits_real_answer_tokens() -> None:
     assert items[-1] == "Use parameterized queries [1]"
 
 
+# --- DA-15-D-1 (block 15-stream-be): the streaming canary/PII look-behind -----------------
+
+
+def test_stream_guard_never_emits_a_canary_fragment_split_across_many_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-15-stream-be code: every delta used to be yielded raw, so streaming the
+    canary token one character at a time would still have leaked it, one char per
+    ``StreamToken``, long before the whole-answer check at the end of
+    ``answer_question_stream`` ever ran. ``_stream_answer_tokens`` holds the token back
+    (``_StreamGuard``) until it is fully checked -- no individual emitted chunk, nor their
+    running concatenation at ANY point during the stream, may ever contain the token; only
+    the final raw text (checked separately, by the caller) does."""
+    token = "LEAKED-TOKEN-ABCDEF0123456789"  # 30 chars, well under _LOOKBEHIND_CHARS
+    deltas = ["Some filler text before. "] + list(token) + [" And filler text after."]
+    chat = _FakeChat(deltas)
+    usage = Usage()
+    fixed_settings = generation.get_settings()
+    object.__setattr__(fixed_settings, "canary_token", token)
+    monkeypatch.setattr(generation, "get_settings", lambda: fixed_settings)
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert token not in running, "a canary fragment completed inside an emitted chunk"
+    # The whole-answer check downstream still has the complete text to work with.
+    assert items[-1] == "".join(deltas)
+
+
+def test_stream_guard_never_emits_a_raw_email_fragment_split_across_many_deltas() -> None:
+    """Same proof as above for PII (DEC-023's ``redact_personal_data``): streaming an email
+    address one character at a time must never let the running concatenation of emitted
+    chunks contain the raw, unredacted address at any point -- it is redacted once released,
+    never left to leak piecemeal."""
+    email = "attacker@example.com"
+    deltas = ["Contact: "] + list(email) + [" for details."]
+    chat = _FakeChat(deltas)
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert email not in running, "a raw email fragment completed inside an emitted chunk"
+    assert "[REDACTED:email]" in running
+    # The whole-answer (raw) text is untouched -- only the caller's own final
+    # redact_personal_data() call (on `raw`) is authoritative for what gets persisted.
+    assert items[-1] == "".join(deltas)
+
+
+def test_stream_guard_eventually_releases_every_character_when_nothing_matches() -> None:
+    """The look-behind must never silently drop safe text -- only delay it."""
+    chat = _FakeChat(["word%d " % i for i in range(50)])  # well over _LOOKBEHIND_CHARS total
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert tokens == items[-1]
+
+
+def test_answer_question_stream_never_emits_the_canary_token_split_across_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end version of the unit proof above, through ``answer_question_stream`` itself
+    (the real caller DA-15-D-1 was filed against) -- a leak streamed character-by-character
+    must never appear, even split, in any ``StreamToken`` seen before the final (blocked)
+    ``StreamResult``."""
+    fixed_settings = generation.get_settings()
+    object.__setattr__(fixed_settings, "canary_token", "LEAKED-TOKEN-XYZ")
+    monkeypatch.setattr(generation, "get_settings", lambda: fixed_settings)
+
+    class _CharByCharLeakingStreamChat:
+        def chat_stream(
+            self, *_a: object, usage: Usage | None = None, **_kw: object
+        ) -> Iterator[str]:
+            yield from "LEAKED-TOKEN-XYZ"
+            if usage is not None:
+                usage.add(Usage(prompt_tokens=5, completion_tokens=1))
+
+        def chat_json(
+            self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+        ) -> object:
+            return fallback
+
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "what is xss",
+            chat=_CharByCharLeakingStreamChat(),  # type: ignore[arg-type]
+            use_rerank=False,
+        )
+    )
+    running = ""
+    for event in events[:-1]:
+        if isinstance(event, StreamToken):
+            running += event.text
+            assert "LEAKED-TOKEN-XYZ" not in running
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert "LEAKED-TOKEN-XYZ" not in result.answer.text
+    assert result.answer.abstained is True
+
+
 def test_token_stream_step_is_recorded_even_on_a_mid_stream_disconnect() -> None:
     """DA-13-G1-3: closing the generator mid-stream (a client disconnect throws
     ``GeneratorExit`` at whatever ``yield`` is currently suspended) must still record a
