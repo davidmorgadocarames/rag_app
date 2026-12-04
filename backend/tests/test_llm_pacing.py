@@ -34,9 +34,7 @@ def _fresh_pacers() -> None:
 
 def _ok_response() -> httpx.Response:
     request = httpx.Request("POST", "http://fake")
-    return httpx.Response(
-        200, request=request, json={"choices": [{"message": {"content": "ok"}}]}
-    )
+    return httpx.Response(200, request=request, json={"choices": [{"message": {"content": "ok"}}]})
 
 
 def _rate_limited_response(**headers: str) -> httpx.Response:
