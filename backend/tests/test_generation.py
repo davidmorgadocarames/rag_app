@@ -806,10 +806,10 @@ def test_answer_question_stream_still_generates_with_the_original_message(
     real_stream_answer_tokens = generation._stream_answer_tokens
 
     def spy_stream_answer_tokens(
-        chat_arg: object, query: str, chunks: object, usage: object
+        chat_arg: object, query: str, chunks: object, usage: object, **kwargs: object
     ) -> object:
         seen_generation_queries.append(query)
-        return real_stream_answer_tokens(chat_arg, query, chunks, usage)  # type: ignore[arg-type]
+        return real_stream_answer_tokens(chat_arg, query, chunks, usage, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(generation, "_stream_answer_tokens", spy_stream_answer_tokens)
 
@@ -1254,6 +1254,18 @@ def test_is_citation_only_or_empty_false_for_a_real_answer() -> None:
     assert generation._is_citation_only_or_empty("Use prepared statements [1].") is False
 
 
+def test_system_prompt_forbids_a_citation_only_reply() -> None:
+    """F70: the prompt-level mitigation (same "fix it at the source, not just the symptom"
+    discipline as the F69 groundedness-prompt fix) -- the model is told explicitly to write
+    real text before any citation and never reply with citation markers alone. Fails on
+    pre-fix code: the old prompt only said HOW to cite, never that a citation cannot stand
+    alone."""
+    messages = generation.build_messages("q", [_chunk()], canary_token="tok")
+    system = messages[0]["content"]
+    assert "own words" in system
+    assert "Never reply with citation markers alone" in system
+
+
 class _FakeChatSyncAnswerSeq:
     """Non-streaming ``chat()``: returns each of ``answer_texts`` in order (one per
     generation attempt -- e.g. a citation-only reply, then a recovered one), then
@@ -1264,9 +1276,11 @@ class _FakeChatSyncAnswerSeq:
         self._answer_texts = answer_texts
         self._verdict = verdict
         self.calls = 0
+        self.temperatures: list[float] = []
 
-    def chat(self, *_a: object, **_kw: object) -> str:
+    def chat(self, *_a: object, temperature: float = 0.0, **_kw: object) -> str:
         self.calls += 1
+        self.temperatures.append(temperature)
         if self.calls <= len(self._answer_texts):
             return self._answer_texts[self.calls - 1]
         return self._verdict
@@ -1292,6 +1306,11 @@ def test_answer_question_retries_once_on_a_citation_only_reply_then_succeeds(
     assert answer.abstained is False
     assert answer.text == "Use prepared statements [1]."
     assert chat.calls == 3  # attempt 1 (empty), attempt 2 (recovered), groundedness verdict
+    # F70 follow-up: the retry (call 2) must NOT reuse temperature=0.0 -- a byte-identical
+    # deterministic retry would very likely reproduce the same degenerate reply.
+    assert chat.temperatures[0] == 0.0
+    assert chat.temperatures[1] == generation._RETRY_TEMPERATURE
+    assert chat.temperatures[1] != 0.0
 
 
 def test_answer_question_abstains_after_two_citation_only_replies(
@@ -1376,9 +1395,13 @@ class _FakeChatStreamAnswerSeq:
         self._answer_sequences = answer_sequences
         self._verdict_sequence = verdict_sequence
         self.calls = 0
+        self.temperatures: list[float] = []
 
-    def chat_stream(self, *_a: object, usage: Usage | None = None, **_kw: object) -> Iterator[str]:
+    def chat_stream(
+        self, *_a: object, usage: Usage | None = None, temperature: float = 0.0, **_kw: object
+    ) -> Iterator[str]:
         self.calls += 1
+        self.temperatures.append(temperature)
         seq = (
             self._answer_sequences[self.calls - 1]
             if self.calls <= len(self._answer_sequences)
@@ -1425,6 +1448,8 @@ def test_answer_question_stream_retries_once_on_a_citation_only_reply_then_succe
     assert result.answer.text == "Use prepared statements [1]."
     assert streamed_text == "Use prepared statements [1]."  # the empty attempt never leaked
     assert chat.calls == 3  # attempt 1 (empty), attempt 2 (recovered), groundedness verdict
+    assert chat.temperatures[0] == 0.0
+    assert chat.temperatures[1] == generation._RETRY_TEMPERATURE
 
 
 def test_answer_question_stream_abstains_after_two_citation_only_replies(
