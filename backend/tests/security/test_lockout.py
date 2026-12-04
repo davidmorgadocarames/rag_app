@@ -12,6 +12,7 @@ import datetime as dt
 import inspect
 import threading
 import uuid
+from collections.abc import Iterator
 from email.message import EmailMessage
 
 import pytest
@@ -42,6 +43,24 @@ from rag_app.risk import SignupTracker
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
 SECRET = "lockout-test-secret-" + "s" * 20
+
+
+@pytest.fixture(autouse=True)
+def _clean_security_alerts_after_every_test(db_engine: Engine) -> Iterator[None]:
+    """T15.11.2-fix (DA-15-H-alerts-3): ``record_failed_login`` now ALSO writes into the
+    GLOBAL, shared ``security_alerts`` row keyed by the literal ``dedup_key="account_lockout"``
+    (see ``rag_app.lockout``'s own docstring) whenever a call sets ``locked_until`` -- which
+    several tests in THIS file do deliberately (``test_back_off_is_capped`` alone drives it
+    dozens of times). Without cleanup, those occurrences would accumulate across tests and
+    be swept into the NEXT test (in this file or any other sharing the same gate database)
+    that calls ``process_pending_alerts`` -- exactly the class of bug this fix block's own
+    ``test_alerts_events.py``/``test_alerts_service.py`` fixtures already guard against
+    (15-C-fix5's established shape, reused here). Clean AFTER every test, same as
+    ``test_client_ip.py``'s own ``_clear_audit_events_after_every_test``."""
+    yield
+    with db_engine.begin() as conn:
+        conn.execute(text("DELETE FROM security_alerts"))
+        conn.execute(text("DELETE FROM security_alert_daily"))
 
 
 def _email() -> str:
@@ -228,6 +247,25 @@ def test_a_lockout_storm_across_several_accounts_sends_exactly_one_deduped_mail(
     app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
     client = TestClient(app, base_url="https://testserver")
 
+    # Scoped by a before/after DELTA, never an absolute count: the harness database is
+    # shared across the whole module (same reasoning as
+    # test_purge_expired_lockouts_removes_only_old_unlocked_rows's own "a bare 'every row'
+    # query would also see other tests' still-live rows" comment above) -- an earlier test
+    # in THIS file that also drives a real lock (e.g. test_back_off_is_capped, dozens of
+    # times) writes into the SAME GLOBAL dedup_key="account_lockout" row. The autouse
+    # cleanup fixture above already wipes it after every test, but the delta makes this
+    # assertion correct even if that ordering assumption ever changes.
+    with db_engine.connect() as conn:
+        before_occurrences = (
+            conn.execute(
+                text(
+                    "SELECT occurrence_count FROM security_alerts"
+                    " WHERE dedup_key = 'account_lockout'"
+                )
+            ).scalar_one_or_none()
+            or 0
+        )
+
     account_count = 3
     for _ in range(account_count):
         email = _email()
@@ -249,10 +287,14 @@ def test_a_lockout_storm_across_several_accounts_sends_exactly_one_deduped_mail(
     _FakeSMTP.sent = []
 
     with db_engine.connect() as conn:
-        occurrence_count = conn.execute(
-            text("SELECT occurrence_count FROM security_alerts WHERE dedup_key = 'account_lockout'")
+        after_occurrences = conn.execute(
+            text(
+                "SELECT occurrence_count FROM security_alerts"
+                " WHERE dedup_key = 'account_lockout'"
+            )
         ).scalar_one()
-    assert occurrence_count == account_count  # one occurrence recorded per locked account
+    # One occurrence recorded per locked account -- never per-account dedup_keys.
+    assert after_occurrences - before_occurrences == account_count
 
     monkeypatch.setenv("ALERT_RECIPIENT", "ops@example.test")
     from rag_app.alerts.service import process_pending_alerts
