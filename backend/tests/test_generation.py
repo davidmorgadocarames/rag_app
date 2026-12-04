@@ -1372,9 +1372,7 @@ class _FakeChatStreamAnswerSeq:
     ``chat_stream()`` call AFTER they are exhausted returns ``verdict_sequence`` (the
     groundedness check). ``chat_json`` always returns the caller's fallback (router)."""
 
-    def __init__(
-        self, answer_sequences: list[list[str]], verdict_sequence: list[str]
-    ) -> None:
+    def __init__(self, answer_sequences: list[list[str]], verdict_sequence: list[str]) -> None:
         self._answer_sequences = answer_sequences
         self._verdict_sequence = verdict_sequence
         self.calls = 0
