@@ -13,9 +13,12 @@ export interface TriageFeature {
   // T13.8.9 (DEBT-053, DA-13-G2-2): whether THIS stack is expected to be running the
   // feature right now (server-computed from the live settings) -- see featureStatus below.
   expected_here: boolean;
+  // T15.10.6 (DEC-076): "dormant" | "launched" | "retired" -- see featureStatus below for
+  // why a dormant feature is reported as its OWN status, never mistaken for "down".
+  stage: string;
 }
 
-export type FeatureStatusKey = "crit" | "warn" | "off" | "ok";
+export type FeatureStatusKey = "crit" | "warn" | "off" | "dormant" | "ok";
 
 export interface FeatureStatusInfo {
   key: FeatureStatusKey;
@@ -30,11 +33,18 @@ const STATUS_LABEL: Record<FeatureStatusKey, string> = {
   crit: "Critical",
   warn: "Warning",
   off: "Off here",
+  dormant: "Dormant",
   ok: "OK",
 };
 
-// Worst first: Critical, then Warning, then Off here (neutral-by-design), then OK.
-const STATUS_RANK: Record<FeatureStatusKey, number> = { crit: 0, warn: 1, off: 2, ok: 3 };
+// Worst first: Critical, then Warning, then Off here/Dormant (both neutral-by-design), then OK.
+const STATUS_RANK: Record<FeatureStatusKey, number> = {
+  crit: 0,
+  warn: 1,
+  off: 2,
+  dormant: 2,
+  ok: 3,
+};
 
 function offHereWhy(feature: TriageFeature): string {
   if (feature.dev_only) {
@@ -63,6 +73,22 @@ function offHereWhy(feature: TriageFeature): string {
  * tell the two cases apart. */
 export function featureStatus(feature: TriageFeature): FeatureStatusInfo {
   const { probe_status, probe_detail } = feature;
+  // T15.10.6 (DEC-076): checked FIRST, before any probe-based reading -- a dormant feature's
+  // routes/tasks are not mounted at all, so its probe (if it even has one) is naturally
+  // "down" or has nothing real to answer. That is EXPECTED, not a failure -- the same
+  // "truthful, not scary" treatment the "Off here" branch below already gives a
+  // dev_only/azure_only feature that is off by design, never conflated with it (a dormant
+  // feature is still in development, not merely off on THIS stack).
+  if (feature.stage === "dormant") {
+    return {
+      key: "dormant",
+      label: STATUS_LABEL.dormant,
+      detail: probe_detail ?? "Still in development (dormant) -- not mounted on any stack yet.",
+      why:
+        "Expected: this feature is dormant (X13) -- its routes/tasks do not exist on any " +
+        "deployment target yet. Not a failure.",
+    };
+  }
   if (probe_status === null) {
     return {
       key: "ok",
@@ -102,20 +128,27 @@ export function sortFeaturesWorstFirst<T extends TriageFeature>(features: T[]): 
   );
 }
 
-export type TriageFilterKey = "all" | "crit" | "warn" | "off" | "ok";
+export type TriageFilterKey = "all" | "crit" | "warn" | "off" | "dormant" | "ok";
 
 export const TRIAGE_FILTERS: { key: TriageFilterKey; label: string }[] = [
   { key: "all", label: "All" },
   { key: "crit", label: "Critical" },
   { key: "warn", label: "Warning" },
   { key: "off", label: "Off here" },
+  { key: "dormant", label: "Dormant" },
   { key: "ok", label: "OK" },
 ];
 
 export function countFeaturesByStatus<T extends TriageFeature>(
   features: T[],
 ): Record<FeatureStatusKey, number> {
-  const counts: Record<FeatureStatusKey, number> = { crit: 0, warn: 0, off: 0, ok: 0 };
+  const counts: Record<FeatureStatusKey, number> = {
+    crit: 0,
+    warn: 0,
+    off: 0,
+    dormant: 0,
+    ok: 0,
+  };
   for (const feature of features) counts[featureStatus(feature).key] += 1;
   return counts;
 }

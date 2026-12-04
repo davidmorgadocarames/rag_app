@@ -13,11 +13,16 @@ import type { FeatureStatusKey } from "./adminTriage";
 /** Tailwind utility classes for one status tone's badge/pill: tinted background + border,
  * matching text/icon colour -- never colour alone (every pill also renders an icon + label,
  * see StatusBadge.tsx). */
+// T15.10.6 (DEC-076): "dormant" reuses the "off" tone's classes/colours VERBATIM -- no
+// mockup exists for a dormant badge, and the instruction is to follow the existing admin
+// panel style exactly rather than invent a new colour. Only the LABEL differs ("Dormant" vs
+// "Off here", see adminTriage.ts's STATUS_LABEL) -- the visual treatment is identical.
 export const TONE_CLASS: Record<FeatureStatusKey, string> = {
   ok: "bg-vault-ok-bg border-vault-ok-border text-vault-ok",
   warn: "bg-vault-warn-bg border-vault-warn-border text-vault-warn",
   crit: "bg-vault-crit-bg border-vault-crit-border text-vault-crit",
   off: "bg-vault-off-bg border-vault-off-border text-vault-off",
+  dormant: "bg-vault-off-bg border-vault-off-border text-vault-off",
 };
 
 /** Plain (non-tinted) text colour for a tone, for places that colour TEXT without a pill
@@ -27,6 +32,7 @@ export const TONE_TEXT_CLASS: Record<FeatureStatusKey, string> = {
   warn: "text-vault-warn",
   crit: "text-vault-crit",
   off: "text-vault-off",
+  dormant: "text-vault-off",
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -85,11 +91,15 @@ export const SURFACE_RAISED_BG = "#16181d";
 
 /** Each tone's text colour + its own tinted-pill background (opaque tint colour + alpha),
  * mirroring --ok/--warn/--crit/--off(-bg) in globals.css exactly. */
-export const TONE_PALETTE: Record<FeatureStatusKey, { text: string; tintHex: string; alpha: number }> = {
+export const TONE_PALETTE: Record<
+  FeatureStatusKey,
+  { text: string; tintHex: string; alpha: number }
+> = {
   ok: { text: "#8fd6b0", tintHex: "#6cc597", alpha: 0.12 },
   warn: { text: "#f0b968", tintHex: "#f0b968", alpha: 0.12 },
   crit: { text: "#f29a85", tintHex: "#ef8a73", alpha: 0.14 },
   off: { text: "#b4bcc6", tintHex: "#9aa3ae", alpha: 0.1 },
+  dormant: { text: "#b4bcc6", tintHex: "#9aa3ae", alpha: 0.1 },
 };
 
 /** The two surfaces a tinted pill is actually painted on in this dashboard (a bare card, or the

@@ -947,6 +947,10 @@ def test_banner_alerts_probe_failures_exclude_dev_only_and_azure_only(api_env: E
             azure_only=azure_only,
             expected_here=expected_here,
             docs="docs/TRD.md",
+            # T15.10.6 (DEC-076): "launched" -- this fixture's own `probe_status="down"` is
+            # already covering the "expected_here" true-failure/off-by-design split; none of
+            # these synthetic features are meant to exercise the dormant branch.
+            stage="launched",
         )
 
     with Session(api_env) as session:

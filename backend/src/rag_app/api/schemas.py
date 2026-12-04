@@ -270,6 +270,26 @@ class FeatureHealthOut(BaseModel):
     # T13.8.6 (13-G2): the registry's own docs/ADR reference, straight through -- lets the
     # dashboard's feature drawer show a docs link without a second, possibly-drifting lookup.
     docs: str
+    # T15.10.6 (DEC-076): "dormant" | "launched" | "retired" -- straight from
+    # `rag_app.features.FeatureEntry.stage`. Lets the admin panel show "Dormant" instead of
+    # mistaking a dormant feature's (expected) `down` probe for a real failure.
+    stage: str
+
+
+class MeFeatureOut(BaseModel):
+    """T15.10.6 (DEC-076): one row of the AUTHENTICATED `/me/features` response -- only ever
+    a LAUNCHED feature (a dormant/retired one is never listed at all, "no public feature
+    list" rule), with its current rollout state for UI gating (`frontend/lib/features.ts`).
+    Never conversation content or anything the caller submitted (same privacy rule as the
+    admin dashboard's own response models)."""
+
+    id: str
+    name: str
+    rollout: str  # "off" | "percentage" | "groups" | "on" (rag_app.rollout.RolloutMode)
+
+
+class MeFeaturesResponse(BaseModel):
+    features: list[MeFeatureOut]
 
 
 class AdminAlertOut(BaseModel):

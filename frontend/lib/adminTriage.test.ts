@@ -22,6 +22,9 @@ function feature(partial: Partial<TriageFeature> & { id: string }): TriageFeatur
     // Default false: the dev_only/azure_only fixtures below model the common "correctly off
     // by design" case unless a test explicitly says otherwise (DEBT-053's negative control).
     expected_here: false,
+    // T15.10.6 (DEC-076): "launched" by default -- the dormant-specific tests below override
+    // this explicitly.
+    stage: "launched",
     ...partial,
   };
 }
@@ -87,6 +90,23 @@ test("featureStatus: down + azure_only BUT expected_here -> Critical too", () =>
   assert.equal(info.key, "crit");
 });
 
+test("featureStatus: stage dormant -> Dormant, checked before any probe-based reading", () => {
+  const info = featureStatus(feature({ id: "d", probe_status: "down", stage: "dormant" }));
+  assert.equal(info.key, "dormant");
+  assert.equal(info.label, "Dormant");
+  assert.ok(info.why?.includes("dormant"));
+});
+
+test("featureStatus: stage dormant wins even with no probe at all (null probe_status)", () => {
+  const info = featureStatus(feature({ id: "d2", probe_status: null, stage: "dormant" }));
+  assert.equal(info.key, "dormant");
+});
+
+test("featureStatus: stage launched with a down probe is still Critical (negative control)", () => {
+  const info = featureStatus(feature({ id: "l", probe_status: "down", stage: "launched" }));
+  assert.equal(info.key, "crit");
+});
+
 test("sortFeaturesWorstFirst: Critical, then Warning, then Off here, then OK", () => {
   const ok = feature({ id: "ok-1", probe_status: "ok" });
   const warn = feature({ id: "warn-1", probe_status: "degraded" });
@@ -109,7 +129,7 @@ test("countFeaturesByStatus counts every status key, including zero", () => {
     feature({ id: "b", probe_status: "down" }),
     feature({ id: "c", probe_status: "down" }),
   ]);
-  assert.deepEqual(counts, { crit: 2, warn: 0, off: 0, ok: 1 });
+  assert.deepEqual(counts, { crit: 2, warn: 0, off: 0, dormant: 0, ok: 1 });
 });
 
 test("filterFeaturesByStatus 'all' returns every feature untouched", () => {
@@ -133,10 +153,10 @@ test("filterFeaturesByStatus narrows to exactly the matching status", () => {
   );
 });
 
-test("TRIAGE_FILTERS covers all/crit/warn/off/ok, each exactly once", () => {
+test("TRIAGE_FILTERS covers all/crit/warn/off/dormant/ok, each exactly once", () => {
   assert.deepEqual(
     TRIAGE_FILTERS.map((f) => f.key),
-    ["all", "crit", "warn", "off", "ok"],
+    ["all", "crit", "warn", "off", "dormant", "ok"],
   );
 });
 
