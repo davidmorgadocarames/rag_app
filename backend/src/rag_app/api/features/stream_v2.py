@@ -38,6 +38,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import iterate_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 from rag_app.api import registry
 from rag_app.api.auth import CurrentUserDep
@@ -190,6 +191,22 @@ async def _closing_body(events: Generator[str, None, None]) -> AsyncIterator[str
             await anyio.to_thread.run_sync(events.close)
 
 
+class _ClosingStreamingResponse(StreamingResponse):
+    """Same shape as ``api.conversations._ClosingStreamingResponse``: closes the body
+    iterator even when the client disconnects while a chunk is being sent (Starlette leaves
+    it suspended then, same DB-session-leak risk ``_closing_body`` above already closes for
+    the "finished normally" / "disconnected between chunks" cases)."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if aclose is not None:
+                with anyio.CancelScope(shield=True):
+                    await aclose()
+
+
 @router.get(
     EVENTS_PATH,
     tags=[FEATURE_ID],
@@ -207,7 +224,7 @@ def stream_task_events(
         since_seq = int(last_event_id)
     except ValueError:
         since_seq = 0
-    return StreamingResponse(
+    return _ClosingStreamingResponse(
         _closing_body(_replay_and_follow(task.id, since_seq)),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
