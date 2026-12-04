@@ -449,6 +449,23 @@ class AzureReasoningBudgetExhausted(ValueError):
     anything, so it is no longer mislabeled with this reasoning-specific exception."""
 
 
+def _record_provider_cache_usage(usage_payload: object) -> None:
+    """T15.7.4 (cache-A follow-up, option 7): measures Azure's own prompt-caching usage
+    (``usage.prompt_tokens_details.cached_tokens``) on the REAL response payload via
+    ``rag_app.cache.extract_provider_cache_usage`` -- telemetry only, best effort: a
+    missing/malformed ``usage`` field (Ollama never has this field at all; an older Azure
+    OpenAI API version) or any failure inside the metric call itself must never break a
+    chat response that otherwise succeeded."""
+    if not isinstance(usage_payload, dict):
+        return
+    from rag_app.cache import extract_provider_cache_usage
+
+    try:
+        extract_provider_cache_usage(usage_payload)
+    except Exception:  # noqa: BLE001 - telemetry only, see this function's own docstring
+        logger.warning("provider cache usage not recorded (malformed usage payload)")
+
+
 def parse_azure_chat_response(data: dict[str, Any], *, reasoning_model: bool = False) -> str:
     """Extract the assistant message content from an Azure OpenAI chat response.
 
@@ -758,7 +775,9 @@ class AzureOpenAIChat:
             response = self._paced_post(
                 self._body(messages, temperature, max_tokens, stream=False), max_tokens
             )
-            return parse_azure_chat_response(response.json(), reasoning_model=self.reasoning_model)
+            body = response.json()
+            _record_provider_cache_usage(body.get("usage"))
+            return parse_azure_chat_response(body, reasoning_model=self.reasoning_model)
         except Exception as exc:
             _reraise_scrubbed(exc, call_type)
 
@@ -824,6 +843,8 @@ class AzureOpenAIChat:
                             completion_tokens=int(chunk_usage.get("completion_tokens", 0)),
                         )
                     )
+                if chunk_usage:
+                    _record_provider_cache_usage(chunk_usage)
 
     def chat_json(
         self,
@@ -856,9 +877,9 @@ class AzureOpenAIChat:
                 response = self._paced_post(
                     self._json_body(messages, temperature, max_tokens, schema), max_tokens
                 )
-                return parse_azure_chat_response(
-                    response.json(), reasoning_model=self.reasoning_model
-                )
+                body = response.json()
+                _record_provider_cache_usage(body.get("usage"))
+                return parse_azure_chat_response(body, reasoning_model=self.reasoning_model)
             except Exception as exc:
                 _reraise_scrubbed(exc, call_type)
 

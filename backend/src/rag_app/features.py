@@ -136,6 +136,20 @@ def is_live(entry: FeatureEntry, *, preview_all: bool = False) -> bool:
     return is_mounted(entry.stage, preview_all=preview_all)
 
 
+def feature_stage(feature_id: str) -> Stage:
+    """The registered ``stage`` for ``feature_id`` (block 15-D, cache-A follow-up): used by a
+    call site with no route/job of its own to unmount (``is_mounted`` only governs those,
+    see ``rag_app.stage``'s own docstring) but that still must stay INERT while its feature
+    is ``dormant`` -- e.g. ``generation.py``'s own ``rag-answer-cache`` gate. Raises
+    ``KeyError`` for an id not in :data:`REGISTRY` (a typo here must never silently read as
+    ``"dormant"``/``"retired"``, which would be indistinguishable from the feature being
+    deliberately turned off)."""
+    for entry in REGISTRY:
+        if entry.id == feature_id:
+            return entry.stage
+    raise KeyError(f"no such feature id in REGISTRY: {feature_id!r}")
+
+
 # --- generic probe factories (most entries below just plug one of these in) ----------------
 
 
@@ -639,18 +653,20 @@ REGISTRY: tuple[FeatureEntry, ...] = (
             "secrag_answer_cache_provider_cached_tokens_total",
             "secrag_answer_cache_provider_prompt_tokens_total",
         ),
-        modules=("rag_app.cache", "rag_app.assistant.core"),
+        modules=("rag_app.cache", "rag_app.assistant.core", "rag_app.generation"),
         docs="docs/adr/adr_phase15_answer_cache.md",
-        # X13 (DEC-076): fully built and tested (cache-A), but NOT yet called from
-        # `generation.answer_question`/`answer_question_stream` -- that wiring needs
-        # `generation.py`, owned by block 15-D (not done this phase). A correctness/
-        # security control (never serving an answer across a permission boundary) stays
-        # inert rather than partially wired. `stage="dormant"` here is about THIS plain-
-        # Python feature having no live call site yet, not about a route/job being
-        # unmounted (there is no route of its own to unmount) -- see rag_app.stage's own
-        # docstring: `is_mounted` only governs routes/lifespan tasks/job steps, so this
-        # entry's dormancy is documentation or the admin panel to read, not something
-        # `api.registry`/`purger` act on for a module with no route.
+        # X13 (DEC-076): 15-D (this block) wired answer_cache_lookup/store into
+        # generation.answer_question/answer_question_stream -- but every call site is
+        # gated by `generation._answer_cache_enabled()`, which reads THIS entry's own
+        # `stage` via `features.feature_stage("rag-answer-cache")` and is a no-op (never
+        # looks up, never stores) unless it reads back `"launched"`. `stage="dormant"`
+        # here is about THIS plain-Python feature having no route/job of its own for
+        # `rag_app.stage.is_mounted` to gate -- see that module's own docstring: it only
+        # governs routes/lifespan tasks/job steps -- so the wiring's own inertness is
+        # enforced by `generation.py`'s explicit stage check, not by `api.registry`/
+        # `purger` acting on this entry automatically. Flipping this to `stage="launched"`
+        # (a reviewed commit, per X13) is therefore the ONLY change needed to turn the
+        # cache on for real traffic.
         stage="dormant",
     ),
     # --- Quality ---------------------------------------------------------------------
@@ -1328,20 +1344,23 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         mode="mutating",
     ),
     "rag-answer-cache": FeatureDoc(
-        page="N/A today -- no UI/route of its own; dormant (X13), not yet called from"
-        " generation.answer_question/answer_question_stream (15-D's follow-up, see"
-        " rag_app.cache's own module docstring)",
+        page="N/A today -- no UI/route of its own; dormant (X13): wired into"
+        " generation.answer_question/answer_question_stream, inert (never looks up, never"
+        " stores) until FeatureEntry('rag-answer-cache').stage is flipped to 'launched'",
         prerequisites="none observable today -- see 'steps' below",
-        steps="none exercisable end-to-end yet; backend/tests/test_cache*.py and"
+        steps="inert end-to-end while dormant; backend/tests/test_cache*.py and"
         " backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly"
         " (build_cache_key, check_eligibility, AnswerCache.get/put,"
-        " answer_cache_lookup/answer_cache_store, extract_provider_cache_usage)",
+        " answer_cache_lookup/answer_cache_store, extract_provider_cache_usage);"
+        " backend/tests/test_generation.py's cache-wiring tests monkeypatch the stage to"
+        " 'launched' to prove the real pipeline hits/misses correctly",
         observable="unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/"
         "ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat"
-        " traffic until 15-D wires the module into generation.py",
+        " traffic until the feature is launched",
         key_files=(
             "backend/src/rag_app/cache.py",
             "backend/src/rag_app/assistant/core.py",
+            "backend/src/rag_app/generation.py",
         ),
     ),
     # --- Quality ---------------------------------------------------------------------------

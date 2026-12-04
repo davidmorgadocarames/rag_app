@@ -1433,3 +1433,113 @@ def test_answer_question_redacts_personal_data_from_the_final_answer(
 
     assert "security@example.com" not in answer.text
     assert "[REDACTED:email]" in answer.text
+
+
+# --- cache-A follow-up (block 15-D): wiring stays inert while dormant (X13) -----------------
+
+
+class _CountingChat:
+    def __init__(self, answer_text: str, verdict: str = "GROUNDED") -> None:
+        self.answer_text = answer_text
+        self.verdict = verdict
+        self.calls = 0
+
+    def chat(self, *_a: object, **_kw: object) -> str:
+        self.calls += 1
+        return self.answer_text if self.calls % 2 == 1 else self.verdict
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return fallback
+
+
+def test_answer_question_cache_stays_inert_while_the_feature_is_dormant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default, real registry stage (``rag-answer-cache`` ships dormant, X13): two
+    identical questions must each make their own real LLM call -- no caching at all."""
+    from rag_app import cache as cache_module
+
+    cache_module.reset_answer_cache_for_tests()
+    chat = _CountingChat("Use prepared statements [1].")
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+
+    generation.answer_question(None, "how do I prevent sql injection", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+    generation.answer_question(None, "how do I prevent sql injection", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert chat.calls == 4  # 2 calls (answer + groundedness) PER question, no cache hit
+
+
+def test_answer_question_uses_the_cache_once_the_feature_is_launched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails if the wiring were broken: once ``rag-answer-cache`` is ``launched``, the SAME
+    question with the SAME retrieved chunks must hit the cache on the second call -- no
+    second LLM call at all."""
+    from rag_app import cache as cache_module
+
+    cache_module.reset_answer_cache_for_tests()
+    monkeypatch.setattr("rag_app.features.feature_stage", lambda _id: "launched")
+    chat = _CountingChat("Use prepared statements [1].")
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+
+    first = generation.answer_question(
+        None,
+        "how do I prevent sql injection",
+        chat=chat,
+        use_rerank=False,  # type: ignore[arg-type]
+    )
+    calls_after_first = chat.calls
+    second = generation.answer_question(
+        None,
+        "how do I prevent sql injection",
+        chat=chat,
+        use_rerank=False,  # type: ignore[arg-type]
+    )
+
+    assert calls_after_first == 2  # answer + groundedness, the first time
+    assert chat.calls == calls_after_first  # no NEW call on the second, cached question
+    assert second.text == first.text
+    assert [c.chunk_uid for c in second.citations] == [c.chunk_uid for c in first.citations]
+
+
+def test_answer_question_stream_uses_the_cache_once_launched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_app import cache as cache_module
+
+    cache_module.reset_answer_cache_for_tests()
+    monkeypatch.setattr("rag_app.features.feature_stage", lambda _id: "launched")
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+
+    chat = _FakeChatStreamSeq([["Use ", "prepared ", "statements [1]."], ["GROUNDED"]])
+    list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "how do I prevent sql injection",
+            chat=chat,
+            use_rerank=False,
+        )
+    )
+
+    class _ExplodingStreamChat:
+        def chat_stream(self, *_a: object, **_kw: object) -> Iterator[str]:
+            raise AssertionError("a cache hit must never call chat_stream() again")
+
+        def chat_json(
+            self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+        ) -> object:
+            return fallback
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "how do I prevent sql injection",
+            chat=_ExplodingStreamChat(),  # type: ignore[arg-type]
+            use_rerank=False,
+        )
+    )
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.text == "Use prepared statements [1]."

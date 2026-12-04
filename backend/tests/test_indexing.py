@@ -58,3 +58,30 @@ def test_index_chunks_skips_verification_when_manifest_is_none(
     records = [{"id": "doc::0", "doc_slug": "doc", "text": "anything", "ordinal": 0}]
     with pytest.raises(RuntimeError, match="session touched"):
         index_chunks(_ExplodingSession(), records, None, manifest=None)  # type: ignore[arg-type]
+
+
+def test_index_chunks_invalidates_the_answer_cache_unconditionally_after_indexing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T15.7.3/cache-A follow-up (block 15-D): "corpus re-index" is one of the three
+    UNCONDITIONAL answer-cache flush triggers. Fails on pre-15-D code: nothing called
+    invalidate_all() here at all. No real database -- a MagicMock session stands in (this
+    function's own DB round-trip is covered elsewhere, by the db-marked tests)."""
+    from unittest.mock import MagicMock
+
+    from rag_app import cache as cache_module
+
+    cache_module.reset_answer_cache_for_tests()
+    real_cache = cache_module.get_answer_cache()
+    calls: list[bool] = []
+    monkeypatch.setattr(real_cache, "invalidate_all", lambda: calls.append(True))
+
+    session = MagicMock()
+    embedder = MagicMock()
+    embedder.embed.return_value = [[0.0]]
+    records = [{"id": "doc::0", "doc_slug": "doc", "text": "hello", "ordinal": 0, "version": "v1"}]
+
+    index_chunks(session, records, embedder)
+
+    assert calls == [True]
+    session.commit.assert_called_once()

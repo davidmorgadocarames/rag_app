@@ -11,6 +11,7 @@ prompt-injection defense).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -29,6 +30,7 @@ from rag_app.assistant.replies import (
     generate_abstention_reply,
     generate_offtopic_reply,
 )
+from rag_app.cache import answer_cache_lookup, answer_cache_store, get_answer_cache
 from rag_app.config import get_settings
 from rag_app.embeddings import OllamaEmbedder
 from rag_app.guardrails import (
@@ -38,6 +40,7 @@ from rag_app.guardrails import (
     canary_system_suffix,
     classify_jailbreak,
     contains_canary,
+    detect_personal_data,
     redact_personal_data,
     strip_links,
     wrap_untrusted,
@@ -96,6 +99,34 @@ _SYSTEM_PROMPT = (
     f"- If the context does not contain the answer, reply with exactly: {INSUFFICIENT}\n"
     f"- {INSTRUCTION_HIERARCHY_RULE}\n"
 )
+
+# cache-A follow-up (T15.7.3's invalidation-through-the-key rule): a caller-supplied tag
+# bumped whenever the system prompt/instructions change -- derived from _SYSTEM_PROMPT's own
+# text (never hand-maintained) so editing the prompt automatically invalidates every cached
+# answer keyed on the OLD prompt's version, with nobody needing to remember to bump a
+# separate constant.
+_CACHE_PROMPT_VERSION = hashlib.sha256(_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:12]
+
+
+def _cache_model_identifier(chat: ChatClient) -> str:
+    """The model/deployment name T15.7.1's cache key needs -- ``OllamaChat.model`` or
+    ``AzureOpenAIChat.deployment``, neither part of the structural ``ChatClient`` Protocol
+    (deliberately: nothing else in this codebase needs either client to expose one)."""
+    return str(getattr(chat, "model", None) or getattr(chat, "deployment", None) or "unknown")
+
+
+def _answer_cache_enabled() -> bool:
+    """X13 (DEC-076): ``rag-answer-cache`` has no route/job of its own for
+    ``rag_app.stage.is_mounted`` to gate (see that feature's own ``FeatureEntry`` note in
+    ``features.py``) -- this is the plain-Python equivalent for a call site like this one:
+    inert while the feature's registered ``stage`` is ``"dormant"``, live once a reviewed
+    commit flips it to ``"launched"``. ``Settings.answer_cache_enabled`` is a SEPARATE,
+    narrower on/off switch on top (e.g. disabled in Azure until 15-P's own smoke) -- both
+    must agree for the cache to actually run."""
+    from rag_app.features import feature_stage
+
+    return feature_stage("rag-answer-cache") == "launched" and get_settings().answer_cache_enabled
+
 
 # Output bounds (DA-31b-3): every LLM call passes ``max_tokens`` so the worst-case cost of one
 # answer is fixed (see ADR 11 "Costs"). Generation uses ``Settings.max_tokens`` (1024, the value
@@ -432,7 +463,51 @@ def answer_question(
         else:
             chunks = hybrid_search(session, search_query, top_k=top_n, version=search_version)
 
-        return answer_from_chunks(chat, query, chunks, language=decision.language)
+        # cache-A follow-up (X13: inert while `rag-answer-cache` is dormant). `used_memory`
+        # is always False here -- `answer_question` has no conversation at all (TF24).
+        cache_active = _answer_cache_enabled()
+        personal_data = detect_personal_data(query) if cache_active else False
+        if cache_active:
+            cached = answer_cache_lookup(
+                get_answer_cache(),
+                intent=decision.intent,
+                used_memory=False,
+                contains_personal_data=personal_data,
+                is_abstention=False,
+                streaming_error=False,
+                question=query,
+                retrieved_chunk_ids=[c.chunk_uid for c in chunks],
+                chunk_versions=[c.version for c in chunks],
+                chunk_texts=[c.text for c in chunks],
+                model=_cache_model_identifier(chat),
+                prompt_version=_CACHE_PROMPT_VERSION,
+            )
+            if cached is not None:
+                # The cache key already guarantees `chunks` is byte-identical (ids,
+                # versions, content) to what produced `cached.answer` -- re-deriving
+                # citations with the EXISTING parser (never a second citation format) is
+                # always exact, never a guess.
+                return parse_answer(cached.answer, chunks)
+
+        answer = answer_from_chunks(chat, query, chunks, language=decision.language)
+        if cache_active:
+            answer_cache_store(
+                get_answer_cache(),
+                intent=decision.intent,
+                used_memory=False,
+                contains_personal_data=personal_data,
+                is_abstention=answer.abstained,
+                streaming_error=False,
+                question=query,
+                retrieved_chunk_ids=[c.chunk_uid for c in chunks],
+                chunk_versions=[c.version for c in chunks],
+                chunk_texts=[c.text for c in chunks],
+                model=_cache_model_identifier(chat),
+                prompt_version=_CACHE_PROMPT_VERSION,
+                answer=answer.text,
+                citations=[str(c.marker) for c in answer.citations],
+            )
+        return answer
 
 
 # ---------------------------------------------------------------------------
@@ -926,6 +1001,37 @@ def answer_question_stream(
             )
             return
 
+        # cache-A follow-up (X13: inert while `rag-answer-cache` is dormant). `used_memory`
+        # mirrors T15.7.2's own rule: any turn given a (non-empty) summary/last_turn is a
+        # follow-up/memory turn, never cacheable.
+        cache_active = _answer_cache_enabled()
+        used_memory = bool(summary) or bool(last_turn)
+        personal_data = detect_personal_data(query) if cache_active else False
+        if cache_active:
+            cached = answer_cache_lookup(
+                get_answer_cache(),
+                intent=decision.intent,
+                used_memory=used_memory,
+                contains_personal_data=personal_data,
+                is_abstention=False,
+                streaming_error=False,
+                question=query,
+                retrieved_chunk_ids=[c.chunk_uid for c in chunks],
+                chunk_versions=[c.version for c in chunks],
+                chunk_texts=[c.text for c in chunks],
+                model=_cache_model_identifier(chat),
+                prompt_version=_CACHE_PROMPT_VERSION,
+            )
+            if cached is not None:
+                # A cache hit skips the LLM call entirely -- emitted as one StreamToken
+                # (the full text) rather than token-by-token, same simplification
+                # `answer_question`'s own non-streaming return already makes.
+                cached_answer = parse_answer(cached.answer, chunks)
+                timing.mark_first_token()
+                yield StreamToken(text=cached_answer.text)
+                yield StreamResult(answer=cached_answer, usage=usage, intent=decision.intent)
+                return
+
         yield StreamStage(stage="generating")
         # T14.4.1: "Writing answer" -- no dynamic content, just the plan panel's own fixed
         # label for this stage.
@@ -995,6 +1101,23 @@ def answer_question_stream(
             if pii_kinds:
                 metrics.observe_pii_redacted(pii_kinds)
             answer.text = strip_links(redacted_text)
+            if cache_active:
+                answer_cache_store(
+                    get_answer_cache(),
+                    intent=decision.intent,
+                    used_memory=used_memory,
+                    contains_personal_data=personal_data,
+                    is_abstention=False,
+                    streaming_error=False,
+                    question=query,
+                    retrieved_chunk_ids=[c.chunk_uid for c in chunks],
+                    chunk_versions=[c.version for c in chunks],
+                    chunk_texts=[c.text for c in chunks],
+                    model=_cache_model_identifier(chat),
+                    prompt_version=_CACHE_PROMPT_VERSION,
+                    answer=answer.text,
+                    citations=[str(c.marker) for c in answer.citations],
+                )
         yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
 
 

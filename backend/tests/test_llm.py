@@ -599,3 +599,86 @@ def test_scrub_request_url_does_not_affect_a_non_http_status_exception(
         client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="answer")
     assert not isinstance(excinfo.value, httpx.HTTPStatusError)
     assert excinfo.value.__dict__["call_type"] == "answer"
+
+
+# --- T15.7.4 (cache-A follow-up, block 15-D): provider prompt-caching usage on the real ------
+# --- Azure payload ----------------------------------------------------------------------------
+
+
+def test_azure_chat_records_provider_cache_usage_from_the_real_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-15-D code: ``extract_provider_cache_usage`` existed (cache-A) but was
+    never called from here -- the two new Prometheus counters would never move on a real
+    Azure response."""
+    from rag_app import metrics
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        return _FakeHttpResponse(
+            {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 10,
+                    "prompt_tokens_details": {"cached_tokens": 320},
+                },
+            }
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    before_cached = metrics.ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL._value.get()
+    before_prompt = metrics.ANSWER_CACHE_PROVIDER_PROMPT_TOKENS_TOTAL._value.get()
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    content = client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="answer")
+    assert content == "ok"
+    assert metrics.ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL._value.get() == before_cached + 320
+    assert metrics.ANSWER_CACHE_PROVIDER_PROMPT_TOKENS_TOTAL._value.get() == before_prompt + 500
+
+
+def test_azure_chat_json_records_provider_cache_usage_from_the_real_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import BaseModel
+
+    from rag_app import metrics
+
+    class _Schema(BaseModel):
+        ok: bool
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        return _FakeHttpResponse(
+            {
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 5,
+                    "prompt_tokens_details": {"cached_tokens": 128},
+                },
+            }
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    before_cached = metrics.ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL._value.get()
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    result = client.chat_json(
+        [{"role": "user", "content": "hi"}], _Schema, fallback=_Schema(ok=False), max_tokens=16
+    )
+    assert result.ok is True
+    assert metrics.ANSWER_CACHE_PROVIDER_CACHED_TOKENS_TOTAL._value.get() == before_cached + 128
+
+
+def test_azure_chat_never_raises_on_a_malformed_usage_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Telemetry only -- a malformed ``usage`` field must never break an otherwise
+    successful chat response."""
+
+    def fake_post(_url: str, **_kw: Any) -> Any:
+        return _FakeHttpResponse(
+            {"choices": [{"message": {"content": "ok"}}], "usage": "not-a-dict"}
+        )
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    client = AzureOpenAIChat(endpoint="http://fake", api_key="k", deployment="d", api_version="v")
+    content = client.chat([{"role": "user", "content": "hi"}], max_tokens=16, call_type="answer")
+    assert content == "ok"

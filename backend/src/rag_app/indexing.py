@@ -127,6 +127,17 @@ def index_chunks(
             )
         )
     session.commit()
+
+    # cache-A follow-up (T15.7.3, block 15-D): a corpus re-index flushes the WHOLE answer
+    # cache UNCONDITIONALLY -- every re-index must invalidate it regardless of whether a
+    # human remembered to bump a document's `version` frontmatter tag (the content-hash
+    # hardening in `cache.build_cache_key` is defence in depth, not a reason to skip this).
+    # Harmless (cheap, in-process, no I/O) even while `rag-answer-cache` ships dormant
+    # (X13) -- nothing has ever been stored in it yet either way.
+    from rag_app.cache import get_answer_cache
+
+    get_answer_cache().invalidate_all()
+
     return len(records)
 
 
