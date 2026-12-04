@@ -1416,10 +1416,20 @@ def _ollama_reachable() -> bool:
     return True
 
 
+# A short, TEST-ONLY request timeout for the live-model check below -- never the production
+# `llm._TIMEOUT_SECONDS` (180s), which stays untouched for real traffic. A normal answer on
+# this corpus takes a few seconds; 20s is ample when the model is actually responsive and
+# short enough that an overloaded host fails (and skips) fast instead of eating most of the
+# gate's own `pytest` step budget (300s).
+_LIVE_MODEL_TEST_TIMEOUT_SECONDS = 20
+
+
 @pytest.mark.skipif(
     not _ollama_reachable(), reason="requires a live local Ollama (DA-eval-flake-2025 A/B)"
 )
-def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one() -> None:
+def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Reproduces DA-eval-flake-2025.md's own controlled A/B directly against the real
     local model (qwen2.5, temperature=0, seed=42 via Settings), with the REAL retrieved
     chunk text for both items. Skipped automatically where Ollama is not reachable (CI).
@@ -1429,11 +1439,18 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one() ->
     runs share the one native Ollama instance) SKIPS rather than FAILS: this test's intent
     is to verify behaviour against a live, RESPONSIVE model, not to assert on host
     contention outside its own scope -- the same spirit as the reachability pre-check
-    above, just covering "reachable but too slow right now" too."""
+    above, just covering "reachable but too slow right now" too. The request timeout is
+    shortened to ``_LIVE_MODEL_TEST_TIMEOUT_SECONDS`` here (never touching
+    ``llm._TIMEOUT_SECONDS`` itself, a real production value) -- the production default
+    (180s) would let ONE overloaded call eat most of the gate's own ``pytest`` step budget
+    (300s) before this test's own skip logic even runs (confirmed: that is exactly what
+    made `pytest`/`ci-parity` FAIL at the 300s budget wall on this host, not a logic bug)."""
     import httpx
 
+    from rag_app import llm as llm_module
     from rag_app.llm import OllamaChat
 
+    monkeypatch.setattr(llm_module, "_TIMEOUT_SECONDS", _LIVE_MODEL_TEST_TIMEOUT_SECONDS)
     chat = OllamaChat()
 
     try:
