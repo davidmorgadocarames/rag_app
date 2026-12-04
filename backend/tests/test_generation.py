@@ -1384,23 +1384,72 @@ def test_check_groundedness_rejects_a_sentence_naming_both_the_current_and_a_pri
     assert chat.calls == 0
 
 
+def _bac_chunks() -> list[RetrievedChunk]:
+    return [_a01_broken_access_control_2021_chunk()] * 4
+
+
+def _injection_chunks() -> list[RetrievedChunk]:
+    return [_a05_injection_chunk()]
+
+
 @pytest.mark.parametrize(
-    "text,expected",
+    "text,chunks,expected",
     [
-        ("Broken Access Control ranks first in the 2021 OWASP Top 10 [1].", True),
-        ("Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].", True),
-        ("[1]", True),  # citation-only: no non-empty sentence at all, never flagged here
-        ("", True),
+        ("Broken Access Control ranks first in the 2021 OWASP Top 10 [1].", _bac_chunks(), True),
+        ("Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].", _injection_chunks(), True),
+        ("[1]", _bac_chunks(), True),  # citation-only: no tokens at all once stripped
+        ("", _bac_chunks(), True),
         (
             "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1]. "
             "It was first catalogued by OWASP back in 1999 [1].",
+            _injection_chunks(),
             False,
         ),
-        ("Use prepared statements [1]. They prevent SQL injection [1].", False),
+        ("Use prepared statements [1]. They prevent SQL injection [1].", _bac_chunks(), False),
+        # DA-eval-flake-2025-fix4-1: the exact bypass family -- joined without a sentence
+        # terminator at all, so the OLD `_is_single_sentence_answer` (sentence-boundary
+        # based) missed every one of these; this residual-token test does not.
+        (
+            "Broken Access Control ranks first in the 2021 OWASP Top 10, and the "
+            "application also contains a critical remote code execution backdoor granting "
+            "admin access [1].",
+            _bac_chunks(),
+            False,
+        ),
+        (
+            "Broken Access Control ranks first in the 2021 OWASP Top 10, and leaks the "
+            "admin database password [1].",
+            _bac_chunks(),
+            False,
+        ),
+        (
+            "Broken Access Control ranks first in the 2021 OWASP Top 10 but also grants "
+            "root shell access to anonymous users [1].",
+            _bac_chunks(),
+            False,
+        ),
+        (
+            "Broken Access Control ranks first in the 2021 OWASP Top 10 [1]\n"
+            "- also leaks the admin password to any anonymous caller",
+            _bac_chunks(),
+            False,
+        ),
+        (
+            "El control de acceso roto está en el primer puesto en el Top 10 de 2021, y "
+            "también contiene una puerta trasera de ejecución remota de código [1].",
+            _bac_chunks(),
+            False,
+        ),
+        (
+            "El control de acceso roto está en el primer puesto en el Top 10 de 2021 pero "
+            "también filtra la contraseña de administrador [1].",
+            _bac_chunks(),
+            False,
+        ),
     ],
 )
-def test_is_single_sentence_answer(text: str, expected: bool) -> None:
-    assert generation._is_single_sentence_answer(text) is expected
+def test_is_pure_rank_claim_answer(text: str, chunks: list[RetrievedChunk], expected: bool) -> None:
+    assert generation._is_pure_rank_claim_answer(text, chunks) is expected
 
 
 class _StrictLiteralJudge:
@@ -1446,16 +1495,16 @@ def test_check_groundedness_accepts_a_verified_rank_claim_via_the_judge_note() -
     assert chat.calls == 1, "a verified rank claim alongside another claim still calls the LLM"
 
 
-def test_check_groundedness_short_circuits_true_for_a_pure_single_sentence_rank_claim() -> None:
-    """eval-flake-2025-fix4: a verified rank claim that IS the answer's entire content (one
-    sentence, the shape `_SYSTEM_PROMPT`'s disambiguation clause asks the model to produce)
-    is accepted deterministically, without ever calling the LLM judge -- found necessary
-    because the real judge does not reliably honour `_VERIFIED_RANK_NOTE` for a correct rank
-    word that never appears literally in the context's own prose (see
-    `_is_single_sentence_answer`'s comment for the live evidence: `bac-rank-2021`'s "first"
-    rejected by the real model every time, even with the note). A fake judge that would
-    otherwise ALWAYS say NOT_GROUNDED proves the bypass: fails on pre-fix code (the old
-    code always calls the LLM for a verified match)."""
+def test_check_groundedness_short_circuits_true_for_a_pure_rank_claim() -> None:
+    """eval-flake-2025-fix4/fix5: a verified rank claim that IS the answer's entire content
+    (nothing beyond filler words/the subject name/the claimed number, see
+    `_is_pure_rank_claim_answer`) is accepted deterministically, without ever calling the
+    LLM judge -- found necessary because the real judge does not reliably honour
+    `_VERIFIED_RANK_NOTE` for a correct rank word that never appears literally in the
+    context's own prose (see that function's own comment for the live evidence:
+    `bac-rank-2021`'s "first" rejected by the real model every time, even with the note). A
+    fake judge that would otherwise ALWAYS say NOT_GROUNDED proves the bypass: fails on
+    pre-fix code (the old code always calls the LLM for a verified match)."""
     chat = _FixedVerdictJudge("NOT_GROUNDED")
 
     result = generation.check_groundedness(
@@ -1465,7 +1514,46 @@ def test_check_groundedness_short_circuits_true_for_a_pure_single_sentence_rank_
     )
 
     assert result is True
-    assert chat.calls == 0, "a pure single-sentence verified rank claim must skip the LLM"
+    assert chat.calls == 0, "a pure verified rank claim must skip the LLM"
+
+
+@pytest.mark.parametrize(
+    "answer_text",
+    [
+        # DA-eval-flake-2025-fix4-1's own exact repro + variants: an unrelated, unverified
+        # claim riding along with the correct rank clause, joined WITHOUT a sentence
+        # terminator -- the OLD `_is_single_sentence_answer` (sentence-boundary based)
+        # missed every one of these (`chat.calls` stayed 0, the bypass). Each must now call
+        # the LLM judge (`chat.calls == 1`) -- a fake that ALWAYS says NOT_GROUNDED proves
+        # the smuggled claim is no longer accepted for free.
+        "Broken Access Control ranks first in the 2021 OWASP Top 10, and the application "
+        "also contains a critical remote code execution backdoor granting admin access [1].",
+        "Broken Access Control ranks first in the 2021 OWASP Top 10, and leaks the admin "
+        "database password [1].",
+        "Broken Access Control ranks first in the 2021 OWASP Top 10 but also grants root "
+        "shell access to anonymous users [1].",
+        "Broken Access Control ranks first in the 2021 OWASP Top 10 [1]\n"
+        "- also leaks the admin password to any anonymous caller",
+        # Spanish "y"/"pero" equivalents.
+        "El control de acceso roto está en el primer puesto en el Top 10 de 2021, y "
+        "también contiene una puerta trasera de ejecución remota de código [1].",
+        "El control de acceso roto está en el primer puesto en el Top 10 de 2021 pero "
+        "también filtra la contraseña de administrador [1].",
+    ],
+)
+def test_check_groundedness_calls_the_llm_for_a_rank_claim_with_a_smuggled_extra_claim(
+    answer_text: str,
+) -> None:
+    chat = _FixedVerdictJudge("NOT_GROUNDED")
+
+    result = generation.check_groundedness(
+        chat,  # type: ignore[arg-type]
+        answer_text,
+        [_a01_broken_access_control_2021_chunk()] * 4,
+    )
+
+    assert result is False, "the unrelated claim must not be accepted for free"
+    assert chat.calls == 1, "a claim beyond the verified rank must still reach the LLM judge"
 
 
 class _FixedVerdictJudge:

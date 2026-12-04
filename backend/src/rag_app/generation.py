@@ -371,23 +371,114 @@ def _verified_rank_claim(answer_text: str, chunks: list[RetrievedChunk]) -> bool
 # note it does not reliably follow, is not a safe arbiter for this already-verified fact in
 # EITHER direction (F73 already proved the over-accepting direction; this is the
 # over-rejecting one) -- same DEC-066 precedent as the mismatch short-circuit above: a
-# PURE rank-claim answer (the entire answer is one sentence stating only the verified rank,
-# the shape `_SYSTEM_PROMPT`'s own disambiguation clause asks the model to produce) is
-# accepted deterministically, without ever asking the LLM. An answer that also states some
-# OTHER claim alongside the rank (more than one sentence) is UNCHANGED: it still goes through
-# the LLM judge with the note, same as before this fix -- `_VERIFIED_RANK_NOTE`'s own example
-# ("it was first catalogued by OWASP back in 1999") is exactly this multi-sentence case.
-def _is_single_sentence_answer(text: str) -> bool:
-    """True when ``text`` has at most one non-empty sentence once ``[n]``-style citation
-    markers and surrounding whitespace/punctuation are stripped from each
-    ``_SENTENCE_SPLIT_RE`` segment -- the same residue test ``_is_citation_only_or_empty``
-    uses, applied per sentence instead of to the whole text."""
-    non_empty = 0
-    for sentence in _SENTENCE_SPLIT_RE.split(text):
-        residue = _BRACKET_RE.sub("", sentence).strip(_TRAILING_PUNCTUATION)
-        if residue:
-            non_empty += 1
-    return non_empty <= 1
+# PURE rank-claim answer (the answer's entire content IS the verified rank claim, nothing
+# else) is accepted deterministically, without ever asking the LLM. An answer that also
+# states some OTHER claim alongside the rank is UNCHANGED: it still goes through the LLM
+# judge with the note, same as before this fix -- `_VERIFIED_RANK_NOTE`'s own example ("it
+# was first catalogued by OWASP back in 1999") is exactly this multi-claim case.
+#
+# eval-flake-2025-fix5 (DA-eval-flake-2025-fix4-1, blocker): fix4's own first version of this
+# check (`_is_single_sentence_answer`, since REMOVED) tested only for the ABSENCE of a
+# sentence-terminal character before the next clause -- an unrelated, unverified claim joined
+# by a comma, "and", "but", or a bare newline with no following whitespace was never split
+# into a second "sentence" by `_SENTENCE_SPLIT_RE`, so it rode along into the short-circuit
+# completely unexamined (confirmed by the DA: an always-`NOT_GROUNDED` fake judge still
+# returned `True`, `chat.calls == 0`, for an answer smuggling an unrelated hallucinated RCE
+# claim after the correct rank clause). The fix below does not depend on sentence boundaries,
+# punctuation or an enumerated list of conjunctions at all: it tokenizes the ENTIRE answer
+# (citation markers stripped) and requires EVERY token to be accounted for by one of exactly
+# four sources -- a closed list of grammatical filler words, the matched ordinal/rank word(s)
+# themselves, the claimed edition year/rank number(s) (in digit, zero-padded, or
+# ordinal-suffix form), or a word from the CONTEXT's own subject name (the retrieved chunks'
+# heading, with its "A0N:YYYY" code stripped). Any token outside all four -- a comma, "and",
+# "but", "y", "pero", or any genuinely new claim -- fails the test and the answer falls
+# through to the normal LLM-judge-with-note path, exactly as before fix4 existed.
+_FILLER_WORDS = frozenset(
+    {
+        # verbs/copulas naming a rank (EN + ES)
+        "ranks",
+        "rank",
+        "ranked",
+        "is",
+        "está",
+        "esta",
+        "ocupa",
+        # prepositions/articles (EN + ES)
+        "en",
+        "el",
+        "la",
+        "the",
+        "in",
+        "of",
+        # domain nouns (EN + ES)
+        "position",
+        "posición",
+        "posicion",
+        "puesto",
+        "owasp",
+        "top",
+        "edition",
+        "edición",
+        "edicion",
+    }
+)
+
+
+def _ordinal_suffix_digits(token: str) -> str | None:
+    """``"5th"``/``"1st"``/``"3rd"`` (EN, the suffix letters are ``\\w`` chars with no
+    separator from the digit, so ``\\w+`` tokenizes them as ONE token) -> the bare digit
+    string, else ``None``. A plain digit token (``"2021"``, ``"10"``, ``"5"``) also matches
+    (the suffix is optional) -- the ES ordinal markers (``º``/``ª``/``°``) need no such
+    helper: they are ``\\W`` in Python's Unicode regex (see ``_RANK_SUFFIX_RE``'s own
+    comment), so ``\\w+`` already splits them off, leaving a plain digit token."""
+    match = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?", token, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _context_subject_words(chunks: list[RetrievedChunk]) -> set[str]:
+    """Every lowercased word from the retrieved chunks' own heading top segment (the
+    document H1, e.g. ``"A01:2021 – Broken Access Control"``), with the heading's own
+    ``"A0N:YYYY"`` code removed first (so ``"a01"``/``"2021"`` are never mistaken for
+    SUBJECT words -- they are handled as rank/edition numbers instead, by the caller)."""
+    words: set[str] = set()
+    for chunk in chunks:
+        top_segment = chunk.heading.split(">", 1)[0]
+        name = _CONTEXT_CODE_RE.sub("", top_segment)
+        for word in re.findall(r"[^\W\d]+", name, re.UNICODE):
+            words.add(word.lower())
+    return words
+
+
+def _is_pure_rank_claim_answer(answer_text: str, chunks: list[RetrievedChunk]) -> bool:
+    """True when ``answer_text`` has NO content beyond the already-verified rank claim --
+    see this section's own comment above for the exact four allowed token sources and why
+    this replaces the sentence-boundary-based ``_is_single_sentence_answer`` (DA-eval-flake-
+    2025-fix4-1). Caller must already know ``_verified_rank_claim(answer_text, chunks) is
+    True`` -- this function only answers "is there anything ELSE", it does not re-verify the
+    rank claim itself."""
+    claims = _extract_rank_claims(answer_text)
+    allowed_numbers = {"10"}
+    for year, rank in claims:
+        allowed_numbers.add(str(year))
+        allowed_numbers.add(str(rank))
+        allowed_numbers.add(f"{rank:02d}")
+    subject_words = _context_subject_words(chunks)
+    ordinal_words = frozenset(_ORDINAL_RANK_WORDS)
+    residue = _BRACKET_RE.sub("", answer_text)
+    for token in re.findall(r"\w+", residue, re.UNICODE):
+        low = token.lower()
+        if low in _FILLER_WORDS or low in ordinal_words or low in subject_words:
+            continue
+        if low in allowed_numbers:
+            continue
+        digits = _ordinal_suffix_digits(token)
+        if digits is not None and digits in allowed_numbers:
+            continue
+        code_match = re.fullmatch(r"[a-z](\d{2})", low)
+        if code_match is not None and code_match.group(1) in allowed_numbers:
+            continue
+        return False
+    return True
 
 
 @dataclass
@@ -537,18 +628,20 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
     ``metrics.STEP_ALLOWLIST`` stays unchanged) -- a rank/position mismatch returns
     ``False`` immediately, without ever calling the LLM judge (F73's exact case).
 
-    eval-flake-2025-fix4: a verified match that is also the answer's ONLY content (a single
-    sentence, see ``_is_single_sentence_answer``) is accepted the SAME way -- deterministically,
-    without calling the LLM judge -- because the judge does not reliably honour
-    ``_VERIFIED_RANK_NOTE`` for a claimed rank word that never appears literally in the
-    context's own prose (see that function's own comment for the live evidence). A verified
-    match that shares the answer with some OTHER claim still goes through the LLM judge with
-    the note, unchanged from before this fix -- the note's own worked example."""
+    eval-flake-2025-fix4/fix5: a verified match that has NO OTHER content at all (see
+    ``_is_pure_rank_claim_answer``'s own comment -- fix5 replaced the original, exploitable
+    sentence-boundary test with a true residual-token check, DA-eval-flake-2025-fix4-1) is
+    accepted the SAME way -- deterministically, without calling the LLM judge -- because the
+    judge does not reliably honour ``_VERIFIED_RANK_NOTE`` for a claimed rank word that never
+    appears literally in the context's own prose (see that function's own comment for the
+    live evidence). A verified match that shares the answer with some OTHER claim still goes
+    through the LLM judge with the note, unchanged from before this fix -- the note's own
+    worked example."""
     with timing.step("checking", "build_check_prompt"):
         rank_verdict = _verified_rank_claim(answer_text, chunks)
         if rank_verdict is False:
             return False
-        if rank_verdict is True and _is_single_sentence_answer(answer_text):
+        if rank_verdict is True and _is_pure_rank_claim_answer(answer_text, chunks):
             return True
         context = build_context(chunks)
         user = (
