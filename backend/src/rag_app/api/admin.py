@@ -46,7 +46,7 @@ from rag_app import audit, metrics
 from rag_app import mfa as mfa_service
 from rag_app import sessions as session_service
 from rag_app.admin_audit import record_admin_action
-from rag_app.alerts import record_security_event
+from rag_app.alerts import record_security_event_safe
 from rag_app.api.auth import CurrentUserDep, set_csrf_cookie, set_session_cookie
 from rag_app.api.deps import (
     RATE_LIMIT_BLOCK_ACTION_WAKE,
@@ -1592,7 +1592,10 @@ def mfa_step_up(
         # dedup_key="mfa_failure" (never per-account, no PII in the alert table), same
         # reasoning as rag_app.lockout.record_failed_login's account_lockout wiring: many
         # accounts' MFA step-up failures in the same burst collapse into ONE deduped mail.
-        record_security_event(session, kind="mfa_failure", dedup_key="mfa_failure")
+        # DA-15-H-alerts-fix-1: record_security_event_safe (SAVEPOINT + never raises) so a
+        # security_alerts problem can never roll back the audit row just written above or
+        # turn this 403 into an unhandled 500.
+        record_security_event_safe(session, kind="mfa_failure", dedup_key="mfa_failure")
         session.commit()  # persist the (non-)claim attempt either way
         metrics.MFA_STEP_UP_TOTAL.labels(result="failure").inc()
         # T15.2.12-fix/DA-15-B2-2: `step is not None` here means the code WAS correct for

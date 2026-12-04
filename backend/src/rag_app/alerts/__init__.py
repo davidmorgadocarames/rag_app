@@ -28,7 +28,7 @@ PII" contract ``SMTP_HOST`` already uses).
 
 from __future__ import annotations
 
-from rag_app.alerts.events import record_security_event
+from rag_app.alerts.events import record_security_event, record_security_event_safe
 from rag_app.alerts.service import ALERT_RETENTION_DAYS, process_pending_alerts, purge_old_alerts
 
 __all__ = [
@@ -36,4 +36,5 @@ __all__ = [
     "process_pending_alerts",
     "purge_old_alerts",
     "record_security_event",
+    "record_security_event_safe",
 ]

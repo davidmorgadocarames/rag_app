@@ -16,14 +16,30 @@ CR/LF, which would otherwise escape ``rag_app.emailer._send``'s own ``except OSE
 propagate out of the hourly purge run entirely. Every value is cleaned at THIS boundary --
 the one point every caller (today's literal constants, a future free-text ``detail``) must
 pass through -- so nothing downstream ever has to re-check it.
+
+**Transaction isolation (DA-15-H-alerts-fix-1).** ``record_security_event`` itself commits
+nothing -- same "caller commits" contract as ``rag_app.lockout.record_failed_login`` -- so a
+caller that writes it in the SAME session as its own uncommitted work (the lockout-counter
+upsert, an audit row) can have that write aborted by ANY error on the ``security_alerts``
+INSERT (lock contention with the hourly purger, a future migration issue, ...), because
+Postgres marks the whole transaction for rollback on a failed statement, not just the one
+statement. ``record_security_event_safe`` below is the hot-path wrapper for exactly those
+callers (``rag_app.lockout.record_failed_login``, ``rag_app.api.admin.mfa_step_up``): a
+SAVEPOINT (``session.begin_nested()``) scopes the damage to the alert row alone, and
+``except Exception`` means an alerts-table problem can never turn a routine 401/429/400 into
+an unhandled 500. Alerts are observability-only -- never worth the primary security
+control's own correctness.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger("rag_app.alerts.events")
 
 # Strip CR/LF and other C0 control characters (never allowed in a mail header or a sane log
 # line); cap length so one caller's pathological input can never bloat a row or an e-mail body
@@ -75,3 +91,28 @@ def record_security_event(
             "detail": clean_detail,
         },
     )
+
+
+def record_security_event_safe(
+    session: Session, *, kind: str, dedup_key: str, detail: str | None = None
+) -> None:
+    """Best-effort wrapper around :func:`record_security_event` for a hot-path caller that
+    shares ITS OWN uncommitted work in the same ``session`` (DA-15-H-alerts-fix-1) --
+    ``rag_app.lockout.record_failed_login`` (the lockout-counter upsert) and
+    ``rag_app.api.admin.mfa_step_up`` (the audit row). Runs the write inside a SAVEPOINT
+    (``session.begin_nested()``) so a failure here rolls back ONLY the alert row -- never the
+    caller's own pending write -- and never raises: any exception is caught, one fixed,
+    PII-free line is logged (the caller-chosen ``kind`` literal, never free-text/exception
+    args that could echo user input), and the function returns normally. The caller's HTTP
+    outcome (401/429/400) and its own DB write are therefore always unaffected by an
+    alerts-table problem."""
+    try:
+        with session.begin_nested():
+            record_security_event(session, kind=kind, dedup_key=dedup_key, detail=detail)
+    except Exception as exc:  # noqa: BLE001 - alerts are observability-only; must never
+        # change the primary security control's outcome or roll back its own write.
+        logger.warning(
+            "record_security_event failed (kind=%s); continuing without an alert: %s",
+            kind,
+            type(exc).__name__,
+        )

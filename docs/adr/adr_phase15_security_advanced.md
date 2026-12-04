@@ -1250,4 +1250,22 @@ check-touches`) — listed in `status/blocks/15-H-alerts-fix.md` for the orchest
 into the graph, per the living-graph rule (no `15-H-alerts-fix` node exists yet to attach
 `touches` to).
 
-living-graph rule; see `status/blocks/15-modular.md` for the full list.
+**DA-15-H-alerts-fix-1 (fixed).** The two hot-path `record_security_event` call sites
+(`rag_app.lockout.record_failed_login`, `rag_app.api.admin.mfa_step_up`) shared the SAME
+session/transaction as the write they must never affect — the lockout-counter upsert and
+the MFA-failure audit row, respectively. Under Postgres, ANY error on the `security_alerts`
+INSERT (lock contention with the hourly purger's own UPDATE/DELETE on the same rows, a
+future migration issue, disk pressure on just that table) marks the WHOLE transaction for
+rollback, not just that one statement — so an alerts-table problem could have silently lost
+the lockout counter's own just-recorded increment, or turned a routine 401/429/403 into an
+unhandled 500. Fixed with `rag_app.alerts.events.record_security_event_safe`: the alert
+write runs inside its own SAVEPOINT (`session.begin_nested()`), and any exception is caught
+and logged (one fixed, PII-free line — the caller's literal `kind` constant and the
+exception class name only, never free-text) rather than propagated. **Self-reported
+boundary:** this trades a theoretical (never yet observed) `security_alerts`-write failure
+for a guaranteed silent drop of that one alert occurrence — acceptable, since alerts are
+observability-only and the primary security control's correctness always wins. Proven by
+`test_lockout.py::test_an_alerts_failure_never_changes_the_login_outcome` and
+`test_admin.py::test_an_alerts_failure_never_changes_the_mfa_step_up_outcome`, both
+monkeypatching `record_security_event` to raise and asserting the HTTP status, the
+lockout-counter/audit row, and the session's own commit are all unaffected.

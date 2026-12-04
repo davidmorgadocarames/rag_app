@@ -113,7 +113,13 @@ def record_failed_login(session: Session, secret: str, email: str) -> LockoutSta
     module level) so ``rag_app.lockout`` stays importable with no ``rag_app.alerts`` ->
     ``rag_app.emailer`` -> ``rag_app.metrics`` -> ``prometheus_client`` chain -- the slim
     jobs image (T13.0.6) has no ``prometheus_client`` and only ever calls this module's
-    retention sweep, never this function."""
+    retention sweep, never this function.
+
+    DA-15-H-alerts-fix-1: ``record_security_event_safe`` (not the raw ``record_security_
+    event``) -- the alert write runs in its own SAVEPOINT and never raises, so a problem
+    on the ``security_alerts`` table can never turn this call's own just-recorded
+    ``failed_count``/``locked_until`` upsert (ABOVE, same session, already executed) into a
+    rolled-back no-op, and never changes the caller's HTTP outcome either."""
     key = lockout_key(secret, email)
     row = session.execute(
         text(_RECORD_FAILURE_SQL),
@@ -127,9 +133,9 @@ def record_failed_login(session: Session, secret: str, email: str) -> LockoutSta
     ).one()
     state = LockoutState(failed_count=row[0], locked_until=row[1])
     if state.locked_until is not None:
-        from rag_app.alerts import record_security_event
+        from rag_app.alerts import record_security_event_safe
 
-        record_security_event(session, kind="account_lockout", dedup_key="account_lockout")
+        record_security_event_safe(session, kind="account_lockout", dedup_key="account_lockout")
     return state
 
 

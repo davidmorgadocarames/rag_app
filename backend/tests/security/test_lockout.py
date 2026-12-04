@@ -193,6 +193,77 @@ def test_login_lockout_increments_the_metric_through_the_real_route(
     assert after == before + 1
 
 
+def test_an_alerts_failure_never_changes_the_login_outcome(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-15-H-alerts-fix-1: ``record_failed_login`` calls ``record_security_event_safe``
+    in the SAME session as the lockout-counter upsert it just performed above, BEFORE
+    ``rag_app.api.auth.login`` writes its own ``EVENT_LOGIN_FAILURE`` audit row and commits.
+    Forcing the underlying ``record_security_event`` to raise must NOT turn the routine 401
+    into an unhandled 500, must NOT roll back the lockout counter's own increment, and must
+    NOT roll back the audit row -- the SAVEPOINT isolates the alert write alone."""
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("JWT_SECRET", "t" * 48)
+    monkeypatch.setenv("CSRF_SECRET", "c" * 48)
+    monkeypatch.setenv("LOCKOUT_HMAC_SECRET", SECRET)
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("SMTP_HOST", "")
+    monkeypatch.setattr(
+        "rag_app.alerts.events.record_security_event",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom: simulated alerts failure")),
+    )
+
+    app = create_app()
+    app.dependency_overrides[get_signup_tracker] = SignupTracker
+    app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
+    client = TestClient(app, base_url="https://testserver")
+
+    email = _email()
+    register = client.post(
+        "/auth/register",
+        json={"email": email, "password": "correct horse battery staple " + uuid.uuid4().hex[:6]},
+    )
+    assert register.status_code == 202, register.text
+
+    wrong = {"email": email, "password": "definitely-the-wrong-password"}
+    # The LOCKOUT_THRESHOLD'th failure past the free attempts is the one that SETS
+    # locked_until -- the one that reaches record_security_event_safe (and, here, the
+    # forced raise) -- yet must still return 401, exactly like the un-patched run.
+    for _ in range(LOCKOUT_THRESHOLD):
+        attempt = client.post("/auth/login", json=wrong)
+        assert attempt.status_code == 401, attempt.text
+
+    with db_engine.connect() as conn:
+        before_audit = conn.execute(
+            text("SELECT count(*) FROM audit_events WHERE event_type = 'login_failure'")
+        ).scalar_one()
+
+    locking_attempt = client.post("/auth/login", json=wrong)
+    # Outcome unchanged: still a routine 401, never an unhandled 500.
+    assert locking_attempt.status_code == 401, locking_attempt.text
+
+    with db_engine.connect() as conn:
+        failed_count, locked_until_value = conn.execute(
+            text("SELECT failed_count, locked_until FROM login_lockouts WHERE email_hmac = :k"),
+            {"k": lockout_key(SECRET, email)},
+        ).one()
+        after_audit = conn.execute(
+            text("SELECT count(*) FROM audit_events WHERE event_type = 'login_failure'")
+        ).scalar_one()
+
+    # The lockout counter's own upsert (BEFORE the failing alert call, same session) still
+    # committed: the lock was set despite the alerts failure.
+    assert failed_count == LOCKOUT_THRESHOLD + 1
+    assert locked_until_value is not None
+    # The audit row (written AFTER the failing alert call, same session) still committed too.
+    assert after_audit - before_audit == 1
+
+    # The NEXT attempt sees the real lock (429), proving the counter/lock were not silently
+    # dropped by the alerts failure.
+    the_next_attempt = client.post("/auth/login", json=wrong)
+    assert the_next_attempt.status_code == 429, the_next_attempt.text
+
+
 # --- DA-15-H-alerts-3: a REAL lockout storm sends one deduped mail (end to end) ------------
 
 
