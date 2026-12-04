@@ -1,0 +1,19 @@
+fix(15-H-mfa): X3 purge step for mfa_lockouts + TOTP anti-replay in tests
+
+mfa_lockouts.user_id is a real FK (ON DELETE CASCADE) -- same shape as user_mfa/
+mfa_recovery_codes, which also still get an explicit rag_app.erasure.PURGE_STEPS
+entry despite the cascade (defence in depth, caught by the X3 scanner). Added the
+step + the purger grant (SELECT, DELETE, UPDATE (user_id), same triple as user_mfa's
+0007 grant), and updated the three tests that pin PURGE_STEPS' exact order/dict
+(test_erasure.py) and the audit event-type count pin (test_audit.py).
+
+test_mfa_lockout.py: two tests reused pyotp .now() immediately after confirm's own
+.now() claim within the same 30s step, which claim_totp_step's anti-replay would
+have refused as "already used" -- fixed with the same _next_code helper test_mfa.py
+already uses for this exact reason.
+
+docs/BACKEND_SCHEMA.md: new section 8 for migration 0015, following the existing
+per-migration convention (sections 6/7).
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XNbmwhiNvfqqJbE7gW57Me

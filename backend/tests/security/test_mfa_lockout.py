@@ -42,6 +42,15 @@ pytestmark = [pytest.mark.db, pytest.mark.security]
 BASE_URL = "https://testserver"
 
 
+def _next_code(secret: str) -> str:
+    """T15.2.12/DEBT-052 anti-replay: a code for the step AFTER confirm's own `.now()` one
+    -- same helper as ``test_mfa.py``'s, needed whenever a test calls step-up with a
+    GENUINELY correct code shortly after confirm (both calls would otherwise land in the
+    SAME 30s step and claim_totp_step would refuse the second as already used)."""
+    totp = pyotp.TOTP(secret)
+    return str(totp.at(dt.datetime.now() + dt.timedelta(seconds=totp.interval)))
+
+
 @pytest.fixture(autouse=True)
 def _clean_security_alerts_after_every_test(db_engine: Engine) -> Iterator[None]:
     """Same reasoning as ``test_lockout.py``'s own fixture: ``record_mfa_failure`` writes
@@ -285,7 +294,7 @@ def test_step_up_success_clears_the_lockout_counter(api_env: Engine) -> None:
 
     step_up = client.post(
         "/account/mfa/step-up",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"code": _next_code(secret)},  # confirm already claimed .now()'s step
         headers=_csrf_header(login),
     )
     assert step_up.status_code == 200, step_up.text
@@ -315,7 +324,7 @@ def test_a_different_accounts_mfa_failures_never_lock_this_one(api_env: Engine) 
 
     step_up = client.post(
         "/account/mfa/step-up",
-        json={"code": pyotp.TOTP(victim_secret).now()},
+        json={"code": _next_code(victim_secret)},  # confirm already claimed .now()'s step
         headers=_csrf_header(victim_login),
     )
     assert step_up.status_code == 200, step_up.text

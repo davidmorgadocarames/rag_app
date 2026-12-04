@@ -208,6 +208,20 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM user_mfa WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM user_mfa WHERE user_id = :uid",
     ),
+    # mfa_lockouts (0015, T15.11.1): same one-row-per-user shape as user_mfa above (also
+    # ON DELETE CASCADE, also still an explicit step -- defence in depth, not a reliance on
+    # cascade alone).
+    PurgeStep(
+        name="mfa_lockouts",
+        table="mfa_lockouts",
+        delete_batch="""
+            WITH victim AS (
+                SELECT user_id FROM mfa_lockouts WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM mfa_lockouts WHERE user_id IN (SELECT user_id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM mfa_lockouts WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM mfa_lockouts WHERE user_id = :uid",
+    ),
     # admin_actions (0008, T13.1.6): NOT a delete -- the audit row is KEPT, only the link to
     # the (now erased) acting admin is severed (set NULL), leaf-first like every other step
     # here, before the admin's own "users" row below. Matches ``AdminAction.admin_user_id``'s
