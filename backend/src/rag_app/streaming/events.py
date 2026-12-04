@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -116,17 +117,19 @@ class EventStore(Protocol):
 
     def try_acquire_lease(self, task_id: uuid.UUID, owner: str, ttl_seconds: float) -> bool:
         """``True`` iff ``owner`` now holds the lease -- granted when nobody holds it, the
-        previous holder's lease already expired, ``owner`` already held it (idempotent
-        re-acquisition, e.g. a renewal), or the REQUESTED lease is itself already expired
-        (``ttl_seconds <= 0``, so the new ``lease_expires_at`` is at/before now): that last
-        case is granted unconditionally, regardless of who currently holds a live lease --
-        a lease that is stale the instant it is written claims no real exclusivity over
-        anyone, so denying it would protect nothing (DA-15-stream-be-2; this is also how the
-        EventStore contract test simulates a stale lease without a real clock wait). ``False``
-        means a DIFFERENT owner's lease is still live: the caller must not run the task."""
+        previous holder's lease already expired, or ``owner`` already held it (idempotent
+        re-acquisition, e.g. a renewal). ``False`` means a DIFFERENT owner's lease is still
+        live: the caller must not run the task. Staleness is ALWAYS decided by the row's own
+        ``lease_expires_at``, never by what the caller requests: ``ttl_seconds`` only sizes
+        the NEW lease if one is granted, and is never a way for the caller to declare the
+        EXISTING lease stale (DA-15-stream-be-fix-1 -- a prior version of this method had a
+        branch that granted a non-positive ``ttl_seconds`` request unconditionally, which let
+        any caller dispossess a different owner's genuinely live lease). Raises
+        :class:`ValueError` if ``ttl_seconds <= 0``."""
 
     def renew_lease(self, task_id: uuid.UUID, owner: str, ttl_seconds: float) -> bool:
-        """``True`` iff ``owner`` still held the lease and it was extended."""
+        """``True`` iff ``owner`` still held the lease and it was extended. Raises
+        :class:`ValueError` if ``ttl_seconds <= 0``."""
 
 
 def _rowcount(result: Result[Any]) -> int:
@@ -157,8 +160,12 @@ class PostgresEventStore:
     ``stream_events`` tables) -- see this module's own docstring for why a Protocol exists
     at all with only one real implementation today."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, *, now_fn: Callable[[], dt.datetime] | None = None) -> None:
         self._session = session
+        # Injectable clock (test-only use): the contract test uses this to make a lease
+        # GENUINELY expire by advancing a fake clock, instead of smuggling staleness through
+        # ttl_seconds (DA-15-stream-be-fix-1). Production code never passes ``now_fn``.
+        self._now = now_fn or (lambda: dt.datetime.now(dt.UTC))
 
     def create_task(self, *, conversation_id: uuid.UUID, kind: str) -> StreamTaskRecord:
         task = StreamTask(conversation_id=conversation_id, kind=kind, v=ENVELOPE_VERSION)
@@ -237,20 +244,19 @@ class PostgresEventStore:
         self._session.commit()
 
     def try_acquire_lease(self, task_id: uuid.UUID, owner: str, ttl_seconds: float) -> bool:
-        now = dt.datetime.now(dt.UTC)
+        if ttl_seconds <= 0:
+            raise ValueError(f"ttl_seconds must be positive, got {ttl_seconds!r}")
+        now = self._now()
         expires = now + dt.timedelta(seconds=ttl_seconds)
-        # DA-15-stream-be-2 (2026-12-04): the ``:expires <= :now`` branch grants a
-        # ``ttl_seconds <= 0`` request unconditionally -- see the Protocol docstring above.
-        # Without it, a request for an already-expired lease was wrongly subject to the SAME
-        # live-lease exclusivity check as a real (positive-ttl) acquisition, so it failed
-        # whenever a DIFFERENT owner still held a genuinely live lease (confirmed against
-        # real Postgres: `test_stream_events.py`'s contract test, line
-        # ``try_acquire_lease(task_id, "worker-c", ttl_seconds=-1)``).
+        # Exclusivity is decided ONLY by the row's own lease_expires_at (DA-15-stream-be-fix-1):
+        # granted when nobody holds the lease, the EXISTING lease already expired, or ``owner``
+        # already held it (idempotent re-acquire/renew). The caller's own ``ttl_seconds`` never
+        # feeds into this WHERE clause -- it only sizes the lease being written, if granted.
         result = self._session.execute(
             text(
                 "UPDATE stream_tasks SET lease_owner = :owner, lease_expires_at = :expires,"
                 " updated_at = :now WHERE id = :tid AND (lease_owner IS NULL"
-                " OR lease_expires_at < :now OR lease_owner = :owner OR :expires <= :now)"
+                " OR lease_expires_at < :now OR lease_owner = :owner)"
             ),
             {"tid": task_id, "owner": owner, "expires": expires, "now": now},
         )
@@ -258,7 +264,9 @@ class PostgresEventStore:
         return _rowcount(result) == 1
 
     def renew_lease(self, task_id: uuid.UUID, owner: str, ttl_seconds: float) -> bool:
-        now = dt.datetime.now(dt.UTC)
+        if ttl_seconds <= 0:
+            raise ValueError(f"ttl_seconds must be positive, got {ttl_seconds!r}")
+        now = self._now()
         expires = now + dt.timedelta(seconds=ttl_seconds)
         result = self._session.execute(
             text(

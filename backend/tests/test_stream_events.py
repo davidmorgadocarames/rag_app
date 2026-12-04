@@ -8,6 +8,8 @@ implementation does (X12): "is this a correct EventStore" is defined ONCE, here.
 
 from __future__ import annotations
 
+import datetime as dt
+import time
 import uuid
 from collections.abc import Callable
 
@@ -22,6 +24,22 @@ from rag_app.streaming.events import (
 )
 
 pytestmark = pytest.mark.db
+
+
+class _FakeClock:
+    """A controllable clock injected into :class:`PostgresEventStore` so the contract test
+    can make a lease GENUINELY expire (by advancing time), instead of smuggling staleness
+    through the caller's own ``ttl_seconds`` -- the exact bug this fix-block corrects
+    (DA-15-stream-be-fix-1)."""
+
+    def __init__(self) -> None:
+        self._now = dt.datetime.now(dt.UTC)
+
+    def __call__(self) -> dt.datetime:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += dt.timedelta(seconds=seconds)
 
 
 def _make_conversation(engine: Engine) -> uuid.UUID:
@@ -42,11 +60,20 @@ def _make_conversation(engine: Engine) -> uuid.UUID:
 
 
 def run_event_store_contract_tests(
-    make_store: Callable[[], EventStore], conversation_id: uuid.UUID
+    make_store: Callable[[], EventStore],
+    conversation_id: uuid.UUID,
+    *,
+    advance_clock: Callable[[float], None] | None = None,
 ) -> None:
     """Exercises the full :class:`EventStore` contract against a FRESH store each call
     (``make_store``) -- a caller passes a zero-arg factory rather than one shared instance so
-    this can be re-run for several scenarios without state leaking between them."""
+    this can be re-run for several scenarios without state leaking between them.
+
+    ``advance_clock``, if given, advances the store's OWN injected clock by N seconds so a
+    lease can be made to genuinely expire without a real wait (the Postgres test passes
+    ``_FakeClock.advance``). A future implementation without clock injection (e.g.
+    ``ValkeyEventStore``) may omit it -- the contract test then falls back to a short real
+    ``time.sleep``."""
     store = make_store()
 
     # --- create_task / get_task ---
@@ -91,24 +118,48 @@ def run_event_store_contract_tests(
     assert store.get_task(task.id).status == "done"
     assert store.get_task(task.id).is_terminal is True
 
-    # --- lease: resumable, idempotent ---
+    # --- lease: resumable, idempotent, mutual exclusion ---
     second_task = store.create_task(conversation_id=conversation_id, kind="chat")
     assert store.try_acquire_lease(second_task.id, "worker-a", ttl_seconds=30) is True
-    # A second owner cannot steal a live lease.
+    # A second owner cannot steal a LIVE lease -- whatever ttl_seconds IT requests; ttl is
+    # never a way to declare someone else's lease stale (DA-15-stream-be-fix-1).
     assert store.try_acquire_lease(second_task.id, "worker-b", ttl_seconds=30) is False
+    assert store.try_acquire_lease(second_task.id, "worker-b", ttl_seconds=0.001) is False
     # The SAME owner may re-acquire (idempotent) and renew.
     assert store.try_acquire_lease(second_task.id, "worker-a", ttl_seconds=30) is True
-    assert store.renew_lease(second_task.id, "worker-a", ttl_seconds=30) is True
+    assert store.renew_lease(second_task.id, "worker-a", ttl_seconds=0.2) is True
     # A non-owner cannot renew.
     assert store.renew_lease(second_task.id, "worker-b", ttl_seconds=30) is False
-    # An expired lease (ttl<=0 -- already in the past) can be taken over by anyone.
-    assert store.try_acquire_lease(second_task.id, "worker-c", ttl_seconds=-1) is True
-    assert store.try_acquire_lease(second_task.id, "worker-b", ttl_seconds=30) is True
+    # Mutual exclusion, re-confirmed right before the lease is about to expire: worker-c is
+    # STILL denied while worker-a's (short) lease is live.
+    assert store.try_acquire_lease(second_task.id, "worker-c", ttl_seconds=30) is False
+    # A non-positive ttl_seconds is rejected outright -- never treated as "already expired".
+    with pytest.raises(ValueError):
+        store.try_acquire_lease(second_task.id, "worker-c", ttl_seconds=0)
+    with pytest.raises(ValueError):
+        store.try_acquire_lease(second_task.id, "worker-c", ttl_seconds=-1)
+    with pytest.raises(ValueError):
+        store.renew_lease(second_task.id, "worker-a", ttl_seconds=-1)
+    # Let worker-a's lease genuinely expire (fake clock if available, else a short real wait)
+    # -- NEVER by smuggling staleness through ttl_seconds.
+    if advance_clock is not None:
+        advance_clock(0.3)
+    else:
+        time.sleep(0.3)
+    # NOW worker-c can take over the genuinely-expired lease.
+    assert store.try_acquire_lease(second_task.id, "worker-c", ttl_seconds=30) is True
+    # And worker-c's own new (live) lease is itself protected the same way.
+    assert store.try_acquire_lease(second_task.id, "worker-b", ttl_seconds=30) is False
 
 
 def test_postgres_event_store_satisfies_the_contract(db_engine: Engine) -> None:
     conversation_id = _make_conversation(db_engine)
-    run_event_store_contract_tests(lambda: PostgresEventStore(Session(db_engine)), conversation_id)
+    clock = _FakeClock()
+    run_event_store_contract_tests(
+        lambda: PostgresEventStore(Session(db_engine), now_fn=clock),
+        conversation_id,
+        advance_clock=clock.advance,
+    )
 
 
 def test_a_second_task_never_collides_with_the_firsts_sequence(db_engine: Engine) -> None:
