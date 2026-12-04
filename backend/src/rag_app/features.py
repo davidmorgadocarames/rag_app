@@ -7,7 +7,9 @@ intentionally off, kept-but-not-adopted, or known-to-still-fail); an optional **
 probe** (``≤ 2 s``, status + a short, PII-free detail — T13.0.4); the Prometheus metric
 names it claims; defence-catalogue IDs (``docs/security/THREAT_MODEL.md``, may be empty
 before 13-D's defence lab exists); quality-probe ids (may be empty); a docs/ADR link;
-``dev_only``/``azure_only`` flags.
+``dev_only``/``azure_only``/``local_only``/``k8s_only`` flags (the last three are the X12
+dual/three-target parity rule's own target-only flags, T15.10.2 -- see
+``docs/DEPLOYMENT_TARGETS.md``).
 
 **Two probe kinds, two different budgets.** A *health* probe (``health_probe``) answers
 ``≤ 2 s`` always, including with no live stack at all (the fast gate's normal case) --
@@ -28,8 +30,10 @@ from __future__ import annotations
 
 import concurrent.futures as _cf
 import importlib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import text
@@ -108,6 +112,15 @@ class FeatureEntry:
     modules: tuple[str, ...] = ()
     dev_only: bool = False
     azure_only: bool = False
+    # T15.10.2 (X12 dual/three-target parity rule, DEC-073): the OTHER two target-only flags,
+    # alongside the pre-existing `azure_only` above -- a PERMANENT property of a feature that
+    # genuinely cannot run (or makes no sense) on the other targets, never a stand-in for "not
+    # wired up everywhere yet" (that is `dev_only` + a dormant `stage`, X13). Every entry that
+    # sets any of the three flags needs a matching row in docs/DEPLOYMENT_TARGETS.md's
+    # "Justified exceptions" table -- see `check_target_exceptions_documented` below, the
+    # registry half of the gate's own `parity` step.
+    local_only: bool = False
+    k8s_only: bool = False
     # T13.8.9 (DEBT-053, DA-13-G2-2): whether this feature is expected to be RUNNING on the
     # CURRENT stack, computed from the live settings -- a DIFFERENT, more specific fact than
     # the static `dev_only`/`azure_only` flags above, which only say the feature is EVER
@@ -1184,6 +1197,71 @@ def check_registry(
                 if probe_id not in QUALITY_PROBES:
                     problems.append(f"{entry.id}: quality probe id '{probe_id}' not registered")
     return problems
+
+
+# --- T15.10.2 (X12 dual/three-target parity rule, DEC-073): the registry's own half of the --
+# --- gate's `parity` step (scripts/gate/parity.sh) -------------------------------------------
+#
+# A `FeatureEntry` setting `azure_only`/`local_only`/`k8s_only` is a PLAN DECISION (X12: "same
+# images and code everywhere; differences only in configuration ... no 'am I on Azure' branches
+# -- capability settings instead") -- never a silent code branch. `docs/DEPLOYMENT_TARGETS.md`
+# is where that decision is written down and justified; the two must agree, or the gate fails.
+# Deliberately NO grandfather list here (unlike `check_dod_compliance`'s 27 pre-existing
+# entries): an undocumented exception is cheap to fix immediately (one doc row), not a backlog
+# of historical entries to work through.
+
+TARGET_ONLY_FLAGS: tuple[str, ...] = ("azure_only", "local_only", "k8s_only")
+
+
+def target_only_flags(entry: FeatureEntry) -> tuple[str, ...]:
+    """Which of the three target-only flags `entry` sets, by attribute name -- empty for an
+    ordinary, every-target entry."""
+    return tuple(flag for flag in TARGET_ONLY_FLAGS if getattr(entry, flag))
+
+
+_EXCEPTION_ROW_RE = re.compile(r"^\|\s*`([a-z0-9][a-z0-9-]*)`\s*\|")
+
+
+def _documented_exception_ids(deployment_targets_text: str) -> set[str]:
+    """Every feature id listed in docs/DEPLOYMENT_TARGETS.md's "Justified exceptions" table --
+    the first backtick-quoted cell of any Markdown table row (``| `id` | ... |``). Deliberately
+    tolerant of the exact column layout (and of every OTHER table in the document, which never
+    starts its first cell with a backtick-quoted lowercase-id-shaped token) so the doc can grow
+    without this parser needing a matching change."""
+    return {
+        match.group(1)
+        for line in deployment_targets_text.splitlines()
+        if (match := _EXCEPTION_ROW_RE.match(line.strip()))
+    }
+
+
+def check_target_exceptions_documented(
+    entries: tuple[FeatureEntry, ...] = REGISTRY,
+    deployment_targets_text: str | None = None,
+) -> list[str]:
+    """T15.10.2: every entry that sets `azure_only`/`local_only`/`k8s_only` must have a row
+    (by its exact id) in docs/DEPLOYMENT_TARGETS.md's exceptions table. ``deployment_targets_
+    text=None`` reads the real, committed doc off disk (the normal case, every caller outside
+    this module's own tests); a test passes a throwaway string to exercise the check without
+    touching the real file -- see ``test_parity_registry.py``, which proves this FAILS on an
+    unlisted `local_only`/`k8s_only` flag (T15.10.2's own Done-when)."""
+    if deployment_targets_text is None:
+        deployment_targets_text = _deployment_targets_path().read_text(encoding="utf-8")
+    documented = _documented_exception_ids(deployment_targets_text)
+    problems: list[str] = []
+    for entry in entries:
+        flags = target_only_flags(entry)
+        if flags and entry.id not in documented:
+            problems.append(
+                f"{entry.id}: sets {', '.join(flags)} but has no row in"
+                " docs/DEPLOYMENT_TARGETS.md's 'Justified exceptions' table"
+            )
+    return problems
+
+
+def _deployment_targets_path() -> Path:
+    """``backend/src/rag_app/features.py`` -> repo root -> ``docs/DEPLOYMENT_TARGETS.md``."""
+    return Path(__file__).resolve().parents[3] / "docs" / "DEPLOYMENT_TARGETS.md"
 
 
 # --- T13.17.1 (Harness-B): the generated feature map -----------------------------------------
