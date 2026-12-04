@@ -1220,17 +1220,36 @@ def target_only_flags(entry: FeatureEntry) -> tuple[str, ...]:
 
 
 _EXCEPTION_ROW_RE = re.compile(r"^\|\s*`([a-z0-9][a-z0-9-]*)`\s*\|")
+_EXCEPTIONS_HEADING = "## Justified exceptions"
+
+
+def _justified_exceptions_section(deployment_targets_text: str) -> list[str]:
+    """The line range between ``## Justified exceptions`` (exclusive) and the next ``## ``
+    heading (exclusive) -- same scoping ``scripts/gate/parity.sh``'s own [2/3] check uses for
+    the "Settings matrix" section (``awk '/^## Settings matrix$/{flag=1; next} /^## /{flag=0}
+    flag'``). A doc with no such heading yields an empty section (DA-X12-intro-2)."""
+    section: list[str] = []
+    in_section = False
+    for line in deployment_targets_text.splitlines():
+        if line.strip() == _EXCEPTIONS_HEADING:
+            in_section = True
+            continue
+        if in_section and line.startswith("## "):
+            break
+        if in_section:
+            section.append(line)
+    return section
 
 
 def _documented_exception_ids(deployment_targets_text: str) -> set[str]:
     """Every feature id listed in docs/DEPLOYMENT_TARGETS.md's "Justified exceptions" table --
-    the first backtick-quoted cell of any Markdown table row (``| `id` | ... |``). Deliberately
-    tolerant of the exact column layout (and of every OTHER table in the document, which never
-    starts its first cell with a backtick-quoted lowercase-id-shaped token) so the doc can grow
-    without this parser needing a matching change."""
+    the first backtick-quoted cell of any Markdown table row (``| `id` | ... |``) WITHIN that
+    section only (DA-X12-intro-2: a lowercase backticked id in some OTHER table must never
+    count as documented). Deliberately tolerant of the exact column layout within the section
+    so the doc can grow without this parser needing a matching change."""
     return {
         match.group(1)
-        for line in deployment_targets_text.splitlines()
+        for line in _justified_exceptions_section(deployment_targets_text)
         if (match := _EXCEPTION_ROW_RE.match(line.strip()))
     }
 

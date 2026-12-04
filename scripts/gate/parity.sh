@@ -79,6 +79,7 @@ else
     "$REPO_ROOT/.env.example"
     "$REPO_ROOT/docker-compose.yml"
     "$REPO_ROOT/deploy/k8s/base/backend/configmap.yaml"
+    "$REPO_ROOT/deploy/k8s/base/frontend/configmap.yaml"
     "$REPO_ROOT/deploy/k8s/base/jobs/configmap.yaml"
   )
   # Every backtick-quoted NAME in the table's first (Setting) column -- a cell can name more

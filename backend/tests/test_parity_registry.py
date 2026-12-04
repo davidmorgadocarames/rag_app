@@ -116,3 +116,39 @@ def test_at_least_one_real_entry_already_exercises_the_documented_path() -> None
     check above is actually exercising the "documented" branch, not merely "nothing to check"."""
     target_only_entries = [entry for entry in REGISTRY if target_only_flags(entry)]
     assert any(entry.id == "azure-internal-ingress" for entry in target_only_entries)
+
+
+# --- DA-X12-intro-2: a lowercase backticked id in ANOTHER table must not count as documented --
+
+
+def test_a_lowercase_backticked_id_in_another_table_does_not_count_as_documented() -> None:
+    """Before DA-X12-intro-2, `_documented_exception_ids` matched ANY Markdown table row whose
+    first cell is a lowercase backtick-quoted id, anywhere in the document -- not only rows
+    under '## Justified exceptions'. A doc with no exceptions section at all, but some OTHER
+    table that happens to start a row with a lowercase-id-shaped backtick cell, must still
+    report the entry as undocumented."""
+    entry = _dummy_entry(local_only=True)
+    doc_text = (
+        "## Some other table\n\n"
+        "| Feature id | Note |\n"
+        "|---|---|\n"
+        "| `dummy-parity-feature` | this row is NOT in the Justified exceptions section |\n"
+    )
+    problems = check_target_exceptions_documented((entry,), deployment_targets_text=doc_text)
+    assert len(problems) == 1
+    assert "dummy-parity-feature" in problems[0]
+
+
+def test_the_same_id_in_the_justified_exceptions_section_does_count() -> None:
+    """Control for the test above: the identical row, moved under '## Justified exceptions',
+    DOES document the entry -- proving the scoping change above isn't simply "never match
+    anything"."""
+    entry = _dummy_entry(local_only=True)
+    doc_text = (
+        "## Justified exceptions\n\n"
+        "| Feature id | Note |\n"
+        "|---|---|\n"
+        "| `dummy-parity-feature` | this row IS in the Justified exceptions section |\n"
+    )
+    problems = check_target_exceptions_documented((entry,), deployment_targets_text=doc_text)
+    assert problems == []
