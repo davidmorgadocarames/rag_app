@@ -116,9 +116,14 @@ class EventStore(Protocol):
 
     def try_acquire_lease(self, task_id: uuid.UUID, owner: str, ttl_seconds: float) -> bool:
         """``True`` iff ``owner`` now holds the lease -- granted when nobody holds it, the
-        previous holder's lease already expired, or ``owner`` already held it (idempotent
-        re-acquisition, e.g. a renewal). ``False`` means a DIFFERENT owner's lease is still
-        live: the caller must not run the task."""
+        previous holder's lease already expired, ``owner`` already held it (idempotent
+        re-acquisition, e.g. a renewal), or the REQUESTED lease is itself already expired
+        (``ttl_seconds <= 0``, so the new ``lease_expires_at`` is at/before now): that last
+        case is granted unconditionally, regardless of who currently holds a live lease --
+        a lease that is stale the instant it is written claims no real exclusivity over
+        anyone, so denying it would protect nothing (DA-15-stream-be-2; this is also how the
+        EventStore contract test simulates a stale lease without a real clock wait). ``False``
+        means a DIFFERENT owner's lease is still live: the caller must not run the task."""
 
     def renew_lease(self, task_id: uuid.UUID, owner: str, ttl_seconds: float) -> bool:
         """``True`` iff ``owner`` still held the lease and it was extended."""
@@ -234,11 +239,18 @@ class PostgresEventStore:
     def try_acquire_lease(self, task_id: uuid.UUID, owner: str, ttl_seconds: float) -> bool:
         now = dt.datetime.now(dt.UTC)
         expires = now + dt.timedelta(seconds=ttl_seconds)
+        # DA-15-stream-be-2 (2026-12-04): the ``:expires <= :now`` branch grants a
+        # ``ttl_seconds <= 0`` request unconditionally -- see the Protocol docstring above.
+        # Without it, a request for an already-expired lease was wrongly subject to the SAME
+        # live-lease exclusivity check as a real (positive-ttl) acquisition, so it failed
+        # whenever a DIFFERENT owner still held a genuinely live lease (confirmed against
+        # real Postgres: `test_stream_events.py`'s contract test, line
+        # ``try_acquire_lease(task_id, "worker-c", ttl_seconds=-1)``).
         result = self._session.execute(
             text(
                 "UPDATE stream_tasks SET lease_owner = :owner, lease_expires_at = :expires,"
                 " updated_at = :now WHERE id = :tid AND (lease_owner IS NULL"
-                " OR lease_expires_at < :now OR lease_owner = :owner)"
+                " OR lease_expires_at < :now OR lease_owner = :owner OR :expires <= :now)"
             ),
             {"tid": task_id, "owner": owner, "expires": expires, "now": now},
         )

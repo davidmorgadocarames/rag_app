@@ -201,6 +201,59 @@ def test_stream_guard_eventually_releases_every_character_when_nothing_matches()
     assert tokens == items[-1]
 
 
+def test_stream_guard_releases_normal_text_incrementally_not_only_at_flush() -> None:
+    """Latency stays bounded for ordinary (non-PII) text: `_StreamGuard.feed()` must keep
+    releasing slices as they stream in, never silently falling back to "hold everything
+    until flush()" now that the DA-15-stream-be-1 fix changed what `feed()` checks before
+    releasing anything."""
+    chat = _FakeChat([f"word{i} " for i in range(50)])  # well over _LOOKBEHIND_CHARS total
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+    # More than one StreamToken was released WHILE the stream was still running (not just
+    # one bulk release at the very end, from flush()).
+    assert len(tokens) > 5
+
+
+def _chunks_of(text: str, size: int) -> list[str]:
+    return [text[i : i + size] for i in range(0, len(text), size)]
+
+
+@pytest.mark.parametrize("delta_size", [1, 3])
+def test_stream_guard_never_emits_a_raw_email_fragment_past_the_lookbehind_window(
+    delta_size: int,
+) -> None:
+    """DA-15-stream-be-1 repro (the DA's own blocker). Fails on the pre-fix code, which only
+    ran ``redact_personal_data`` on the tiny, newly-sliced ``to_release`` prefix -- as small
+    as a single delta once ``_StreamGuard`` is primed (buffer > 128 chars) -- instead of the
+    whole held buffer the canary check already used. An email more than
+    ``generation._LOOKBEHIND_CHARS`` characters from the current end of the stream was
+    therefore released piece by piece, each piece far too small for the regex to match
+    anything, reaching the wire raw and unredacted. Padding the email with over 128 trailing
+    characters (so it crosses the look-behind boundary WHILE more text is still arriving,
+    never only at ``flush()``) reproduces this exactly, with both 1- and 3-char deltas --
+    also exercising the case where the PII value straddles the release boundary across many
+    separate ``feed()`` calls."""
+    email = "attacker@example.com"
+    text = "x" * 150 + email + "y" * 300
+    deltas = _chunks_of(text, delta_size)
+    chat = _FakeChat(deltas)
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert email not in running, "a raw email fragment leaked before the stream ended"
+    assert email not in running
+    assert "[REDACTED:email]" in running
+    # The caller's own whole-answer (raw) text is untouched -- only the final,
+    # authoritative redact_personal_data() call (on `raw`) governs what gets persisted.
+    assert items[-1] == "".join(deltas)
+
+
 def test_answer_question_stream_never_emits_the_canary_token_split_across_deltas(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
