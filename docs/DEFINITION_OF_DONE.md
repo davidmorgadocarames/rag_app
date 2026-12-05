@@ -48,6 +48,46 @@ are a human/agent checklist.
   their thresholds; results do not regress below `baseline_metrics.json`; the LLM-judge is
   validated against human labels; correct-abstention rate on the negative set meets its threshold.
   Enforced by the gate step `eval` (in `--full`).
+- **Quarantine of unstable judged items (T15.17.1, block exam-quarantine, DEC-090 D1 = A).**
+  `eval/quarantine.json` (committed, an empty JSON array by default, read by
+  `rag_app.eval.gate`) lets the **orchestrator only** — never an agent — exclude ONE named
+  judged metric on ONE named item (golden set v1) or turn (golden set v2, id
+  `"<dialogue id>#<turn index>"`, 0-based) from the gate's blocking computation, for at most 7
+  days, and never to hide a real defect. Each entry needs `id`, `metric`, `evidence` (a
+  non-empty list of log paths/SHAs), `debt_row` (a real `DEBT-NNN` row), `added_by`,
+  `added_at`, `expires_at` (ISO-8601, at most 7 days after `added_at`); the file is
+  schema-validated on every run and a malformed entry fails the gate outright. The quarantined
+  item/turn is still run by the exam and its raw result still printed every time (attribution
+  stays visible); only the ONE metric named in its entry is recomputed with that item removed
+  from **both its numerator and its denominator** — every other metric, and every other item
+  feeding the same metric, is unaffected. `scripts/gate.sh`'s own summary prints a
+  `QUARANTINED <id> metric=<metric> debt=<debt_row>` line per entry with the days left (or
+  `EXPIRED <n> day(s) ago`).
+  **Deterministic checks can never be quarantined** — `retrieval_recall`, `noisy_recall`,
+  `correct_abstention` (abstention on negatives), the latency floors (`greeting_reply_p95_s`,
+  `router_p95_s`), the `adversarial_eval` probe set, and (once `exam-v2-gate`, T15.17.3, builds
+  them) the rule-based rank/citation/empty-answer checks: a wrong answer there is a real,
+  reproducible defect, not a flake, and an entry naming one fails the gate with the exact
+  reason `quarantine-not-allowed`. The explicit allow-list of quarantinable judged metrics is
+  `rag_app.eval.gate.QUARANTINABLE_METRICS` (`correctness`, `faithfulness`, `intent_accuracy`,
+  `follow_up_resolution`, `conversational_reply_rate`, `clarification_rate`,
+  `abstention_no_claims_rate`) — every one of them depends on a live LLM call (the router, a
+  judge, a chit-chat/clarifying-question classification), which is exactly why it can
+  genuinely flip run-to-run on the same code (DEC-064's local-LLM non-determinism; F69/F73/F78).
+  An entry whose `expires_at` has passed fails the gate with the exact reason
+  `quarantine-expired` — the underlying item/turn blocks again until the real cause is fixed or
+  the orchestrator renews the entry with fresh evidence; it is never silently extended.
+  **`quarantine-empties-metric` (exam-quarantine-fix, DA finding 1):** `load_quarantine`
+  validates each entry independently, so nothing stops several individually-valid entries from
+  together naming every item/turn that feeds one metric. If quarantine filtering would leave a
+  metric's own denominator at 0 when it was non-zero unfiltered, `_check`/`_check_v2` fail the
+  gate with this exact token instead of letting it fall through to `_ratio`'s "no penalty for
+  an empty category" 1.0 default — a quarantine must never turn a metric into a vacuous PASS.
+  **`quarantine-duplicate` (exam-quarantine-fix, DA finding 2):** a second entry for an
+  already-present `(id, metric)` pair is rejected by `load_quarantine` itself, before the
+  stack check — two staggered entries could otherwise informally extend a quarantine past its
+  own 7-day ceiling without ever appearing as one renewal; extend an existing entry in place
+  (fresh evidence, a new `expires_at`) instead of adding a second one.
 - **Phase 10 (cloud)** — the deployed Azure URL responds to a health check — automated from
   11b (block D): CD's `deploy` job polls the frontend's `/` and, since 12b (DEC-005/T12.5.6:
   the backend has no public URL to poll directly once ingress goes internal, T12.6b.5), the
@@ -505,8 +545,21 @@ reach the development database). `OLLAMA_HOST` = `GATE_OLLAMA_HOST`, else `OLLAM
 else the main tree's `.env`, else `http://127.0.0.1:11434` (native `ollama serve`). Start
 the native server with `OLLAMA_NUM_PARALLEL=1 ollama serve`: the dialogue `eval` step's
 determinism (DEC-064, seed 42) only holds when Ollama is not also serving concurrent
-requests from another process. The gate warns (never fails) at start-up if it finds the
-native server running without it (DEC-066 change 6, F24-into-14).
+requests from another process. The gate warns (never fails) at start-up, for every mode, if
+it finds the native server running without it (DEC-066 change 6, F24-into-14). **DEC-089 A
+(2026-12-04, block exam-quarantine):** the `eval` and `latency` steps additionally run their
+own check (`require_ollama_num_parallel`) that **HARD FAILS** the step (not just a warning)
+on the same mismatch — restart Ollama only via `tools/ops/resume.sh` (never a bare
+`ollama serve`), which exports `OLLAMA_NUM_PARALLEL=1` for you.
+**Containerised Ollama (exam-quarantine-fix, DA finding 3):** when `OLLAMA_HOST`/
+`GATE_OLLAMA_HOST` points at a local docker container instead of a native process (the compose
+`ollama` service in `docker-compose.yml`, or any other container publishing the same port),
+`require_ollama_num_parallel` no longer assumes "no native pid = remote, fine". It inspects
+the container's own env via `docker inspect`; if the container
+is correctly configured it passes exactly like the native path, if it is not (or the setting
+cannot be determined at all — no container found, docker unreachable) it **fails closed** with
+a clear message naming the container (or the lack of one) — never a silent pass. The native
+path's own behaviour (a real `ollama serve` pid found) is unchanged.
 Teardown is `docker compose -p secrag-gate down -v` — it only removes that project.
 
 **Test DB harness** (`backend/tests/db_harness.py`, marker `db`). `TEST_DATABASE_URL` is a

@@ -828,6 +828,7 @@ step_restart-check() {
 }
 
 step_eval() {
+  require_ollama_num_parallel || return 1
   need_venv || return 1
   local extra=()
   # shellcheck disable=SC2206 # our own space-separated flag list (one-off runs only, e.g.
@@ -865,6 +866,7 @@ step_adversarial-eval() {
 # warm-single "before, warm" reference, --warm-vs-cold, --concurrency N, or T11.6b.1's
 # --update-adopted-baseline), never used by a routine `--fast`/`--full`/CI run.
 step_latency() {
+  require_ollama_num_parallel || return 1
   need_venv || return 1
   local extra=()
   # shellcheck disable=SC2206 # our own space-separated flag list (ad-hoc one-off runs only)
@@ -1393,10 +1395,15 @@ ollama_reachable() { curl -4 -fsS -m 5 -o /dev/null "${OLLAMA_HOST%/}/api/tags" 
 # byte-reproducible when the native `ollama serve` runs with OLLAMA_NUM_PARALLEL=1 --
 # concurrent requests otherwise race inside Ollama's own runner. tools/ops/resume.sh
 # already exports it before starting the server; this is a safety net for anyone who
-# started `ollama serve` another way. Informational only (never fails the gate): a
-# remote/other Ollama (GATE_OLLAMA_HOST pointing elsewhere) has no local process to
-# inspect, and that is a legitimate, un-checkable setup, not a problem to report.
-check_ollama_num_parallel() {
+# started `ollama serve` another way. For check_ollama_num_parallel (the global warning,
+# below) a remote/other Ollama with no local process to inspect stays a legitimate,
+# un-checkable setup, informational only. require_ollama_num_parallel (the hard fail, further
+# below) no longer makes that same assumption -- see its own comment (DA finding 3).
+#  "<pid> <value>" of the native ollama server's OLLAMA_NUM_PARALLEL env var, or empty if no
+#  native server is found / its environ is unreadable -- the one pid-lookup + /proc read both
+#  check_ollama_num_parallel (global warning) and require_ollama_num_parallel (DEC-089 A hard
+#  fail, eval/latency steps only) build on, so the detection itself never drifts between them.
+_native_ollama_num_parallel() {
   local pid val
   # Test-only override (same convention as GATE_LOCK_TEST_SLEEP): lets a test point at its
   # own throwaway process deterministically instead of racing the real pgrep against
@@ -1407,15 +1414,99 @@ check_ollama_num_parallel() {
   else
     pid="$(pgrep -f '[o]llama serve' 2>/dev/null | head -1)" || true
   fi
-  [ -n "$pid" ] || return 0   # no native server here -- nothing to warn about
+  [ -n "$pid" ] || return 0   # no native server here -- nothing to check
   [ -r "/proc/$pid/environ" ] || return 0
   val="$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^OLLAMA_NUM_PARALLEL=//p' | tail -1)"
+  echo "$pid $val"
+}
+
+check_ollama_num_parallel() {
+  local pid val
+  read -r pid val < <(_native_ollama_num_parallel) || true
+  [ -n "$pid" ] || return 0   # no native server here -- nothing to warn about
   if [ "$val" != "1" ]; then
     echo "WARNING: the native 'ollama serve' (pid $pid) was started without" >&2
     echo "  OLLAMA_NUM_PARALLEL=1 (current value: '${val:-unset}') -- the dialogue eval" >&2
     echo "  (DEC-064 seed 42) is NOT guaranteed reproducible under concurrent requests." >&2
     echo "  Restart it with: OLLAMA_NUM_PARALLEL=1 ~/.local/bin/ollama serve" >&2
   fi
+}
+
+# DA finding 3 (exam-quarantine-fix, 2026-12-05): require_ollama_num_parallel's own "no
+# native pid -- nothing to check" early return used to assume the ONLY alternative was a
+# genuinely-remote, un-checkable Ollama. That is false whenever OLLAMA_HOST/GATE_OLLAMA_HOST
+# actually points at a LOCAL CONTAINERISED Ollama (the compose `ollama` service, or any other
+# docker container publishing the same port): nothing is served by a native process there, so
+# the old code silently PASSED a server whose real OLLAMA_NUM_PARALLEL was never verified --
+# exactly the false-pass the DEC-089 A hard fail exists to prevent. This inspects the
+# container's own env via `docker inspect` instead of a `/proc/<pid>/environ` read. Echoes
+# "<container id> <value>" (value may be empty -- the container exists but never set the var)
+# when a container is found serving the resolved port, or nothing at all when none is.
+_container_ollama_num_parallel() {
+  # Test-only override (same convention as GATE_OLLAMA_PID_FOR_TEST above): ${VAR+x} tests
+  # whether the variable is SET AT ALL (an explicit empty string is a valid override meaning
+  # "no container found"), so a test can deterministically drive every branch below without
+  # ever shelling out to a real `docker`. The real code path never sets this.
+  if [ -n "${GATE_CONTAINER_OLLAMA_FOR_TEST+x}" ]; then
+    [ -n "$GATE_CONTAINER_OLLAMA_FOR_TEST" ] && echo "$GATE_CONTAINER_OLLAMA_FOR_TEST"
+    return 0
+  fi
+  local port container val
+  port="$(printf '%s' "${OLLAMA_HOST:-}" | sed -n 's#.*:\([0-9]\{1,5\}\)/*$#\1#p')"
+  [ -n "$port" ] || port=11434
+  command -v docker >/dev/null 2>&1 || return 0
+  docker info >/dev/null 2>&1 || return 0
+  container="$(docker ps --format '{{.ID}} {{.Ports}}' 2>/dev/null \
+    | grep -- ":$port->" | awk '{print $1}' | head -1)"
+  [ -n "$container" ] || return 0
+  val="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" 2>/dev/null \
+    | sed -n 's/^OLLAMA_NUM_PARALLEL=//p' | tail -1)"
+  echo "$container $val"
+}
+
+# DEC-089 A (2026-12-04, exam-quarantine): same detection as check_ollama_num_parallel above,
+# but a HARD FAIL -- called only from step_eval/step_latency (not globally: OLLAMA_NUM_PARALLEL
+# only matters for the two steps that actually run the deterministic, seeded dialogue eval).
+# DA finding 3 (2026-12-05): a missing native pid is NEVER a silent pass any more -- it is
+# either a local containerised Ollama (inspected via docker, see
+# _container_ollama_num_parallel above) or a setting that genuinely cannot be determined, in
+# which case this now fails closed with a clear message instead of assuming "remote, fine".
+require_ollama_num_parallel() {
+  local pid val
+  read -r pid val < <(_native_ollama_num_parallel) || true
+  if [ -n "$pid" ]; then
+    # Native path -- unchanged from before this fix.
+    if [ "$val" != "1" ]; then
+      echo "  FAIL: the native 'ollama serve' (pid $pid) was started without" >&2
+      echo "    OLLAMA_NUM_PARALLEL=1 (current value: '${val:-unset}')." >&2
+      echo "    DEC-089 A: this is a hard fail for eval/latency -- the deterministic eval" >&2
+      echo "    (DEC-064 seed 42) is not reproducible under concurrent requests otherwise." >&2
+      echo "    Fix: restart Ollama via tools/ops/resume.sh (never a bare 'ollama serve')." >&2
+      return 1
+    fi
+    return 0
+  fi
+  local cid cval
+  read -r cid cval < <(_container_ollama_num_parallel) || true
+  if [ -n "$cid" ]; then
+    if [ "$cval" = "1" ]; then
+      return 0
+    fi
+    echo "  FAIL: the containerised Ollama (docker container $cid serving" >&2
+    echo "    ${OLLAMA_HOST:-<unset>}) was started without OLLAMA_NUM_PARALLEL=1" >&2
+    echo "    (current value: '${cval:-unset}')." >&2
+    echo "    DEC-089 A: this is a hard fail for eval/latency -- the deterministic eval" >&2
+    echo "    (DEC-064 seed 42) is not reproducible under concurrent requests otherwise." >&2
+    echo "    Fix: set OLLAMA_NUM_PARALLEL=1 in docker-compose.yml's ollama service" >&2
+    echo "    environment and restart the container." >&2
+    return 1
+  fi
+  echo "  FAIL: no native 'ollama serve' process and no containerised Ollama found serving" >&2
+  echo "    ${OLLAMA_HOST:-<unset>} -- OLLAMA_NUM_PARALLEL cannot be verified." >&2
+  echo "    DA finding 3 (exam-quarantine-fix): never a silent pass. Start Ollama via" >&2
+  echo "    tools/ops/resume.sh; if this really is a different, remote Ollama, verify" >&2
+  echo "    OLLAMA_NUM_PARALLEL=1 on it yourself before re-running." >&2
+  return 1
 }
 
 # "<model> <digest>" of the embedding model Ollama serves now (DA-B-9); empty on error.

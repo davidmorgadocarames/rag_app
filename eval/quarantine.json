@@ -1,0 +1,18 @@
+[
+  {
+    "id": "sqli-prepared",
+    "metric": "correctness",
+    "evidence": [
+      "FAIL gate-20261205T001424Z-969736.log (exam-quarantine 7ca20a6 --full)",
+      "FAIL gate-20261205T003510Z-1067809.log (exam-quarantine 7ca20a6 --only eval)",
+      "FAIL gate-20261205T135236Z-95543.log (exam-quarantine 50f6acf --full)",
+      "PASS gate-20261205T125531Z-7190.log (next b89a855 --only eval)",
+      "PASS gate-20261205T130134Z-10308.log (next b89a855 --only eval)",
+      "Investigation F79: retrieval and grounding correct, judge verdict flips on a near-tie; no generation code change"
+    ],
+    "debt_row": "DEBT-080",
+    "added_by": "orchestrator",
+    "added_at": "2026-12-05T15:20:00+01:00",
+    "expires_at": "2026-12-12T15:20:00+01:00"
+  }
+]
