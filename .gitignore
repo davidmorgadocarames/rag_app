@@ -63,6 +63,9 @@ eval/latency_results.json
 eval/latency_before_warm.json
 eval/latency_warm_vs_cold.json
 eval/latency_concurrency*.json
+# T15.17.4 (exam-v2-gate): per-item exam artefacts, overwritten every run (deviation --
+# noted in status/blocks/exam-v2-gate.md before this edit, per the living-graph rule)
+eval/artefacts/
 
 # --- Vector store / caches / models ---
 *.sqlite

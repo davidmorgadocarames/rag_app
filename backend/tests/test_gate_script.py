@@ -578,13 +578,15 @@ def test_no_warning_and_no_crash_when_no_server_is_found(tmp_path: Path) -> None
 
 
 @needs_tools
-@pytest.mark.parametrize("step", ["eval", "latency"])
+@pytest.mark.parametrize("step", ["eval", "latency", "exam-env"])
 def test_eval_and_latency_steps_hard_fail_without_num_parallel_one(
     tmp_path: Path, step: str
 ) -> None:
     """Fails on pre-exam-quarantine code: this was only ever a WARNING (never a non-zero
     exit), so `--run-step eval`/`--run-step latency` would proceed (and FAIL later, for the
-    unrelated missing-venv reason) regardless of OLLAMA_NUM_PARALLEL."""
+    unrelated missing-venv reason) regardless of OLLAMA_NUM_PARALLEL. `exam-env` (T15.17.2,
+    exam-v2-gate) gets the SAME hard fail -- it "absorbs" DEC-089 A as the first place a bad
+    environment shows up in a --full run's step order."""
     repo = _make_repo(tmp_path)
     fake = subprocess.Popen(["sleep", "30"], env={**os.environ, "OLLAMA_NUM_PARALLEL": "4"})
     try:
@@ -602,7 +604,7 @@ def test_eval_and_latency_steps_hard_fail_without_num_parallel_one(
 
 
 @needs_tools
-@pytest.mark.parametrize("step", ["eval", "latency"])
+@pytest.mark.parametrize("step", ["eval", "latency", "exam-env"])
 def test_eval_and_latency_steps_proceed_past_the_check_with_num_parallel_one(
     tmp_path: Path, step: str
 ) -> None:
@@ -623,8 +625,9 @@ def test_eval_and_latency_steps_proceed_past_the_check_with_num_parallel_one(
 
 
 @needs_tools
+@pytest.mark.parametrize("step", ["eval", "exam-env"])
 def test_eval_step_fails_closed_when_no_native_server_and_no_container_is_found(
-    tmp_path: Path,
+    tmp_path: Path, step: str
 ) -> None:
     """Fails on pre-exam-quarantine-fix code (DA finding 3, status/blocks/exam-quarantine.md):
     the old code treated "no native pid" as unconditionally "remote Ollama, fine" and let the
@@ -636,7 +639,7 @@ def test_eval_step_fails_closed_when_no_native_server_and_no_container_is_found(
     proc = _gate(
         repo,
         "--run-step",
-        "eval",
+        step,
         GATE_OLLAMA_PID_FOR_TEST="999999999",
         GATE_CONTAINER_OLLAMA_FOR_TEST="",
     )
@@ -646,6 +649,76 @@ def test_eval_step_fails_closed_when_no_native_server_and_no_container_is_found(
     assert "cannot be verified" in out
     # Never reached need_venv's own, unrelated FAIL -- proves the ollama check ran first.
     assert "venv missing" not in out
+
+
+# --- DEBT-081(b) (exam-v2-gate): container-Ollama edge cases actually exercised this time
+# (DA-exam-quarantine-fix finding 6 reasoned about these without a real docker available).
+# GATE_CONTAINER_ENV_FOR_TEST feeds raw env-line text through the REAL sed/tail pipeline
+# inside _container_ollama_num_parallel -- unlike GATE_CONTAINER_OLLAMA_FOR_TEST above, which
+# bypasses that parsing entirely by handing back an already-resolved "<cid> <val>" pair.
+
+
+@needs_tools
+@pytest.mark.parametrize("step", ["eval", "latency", "exam-env"])
+def test_container_env_duplicate_line_last_value_wins(tmp_path: Path, step: str) -> None:
+    """A duplicate OLLAMA_NUM_PARALLEL= line in docker inspect's env listing is resolved by
+    `tail -1`, matching Docker's own last-wins semantics for .Config.Env: the LAST line (1)
+    wins over an earlier, wrong one (2), so the step passes the check and falls through to
+    its own unrelated missing-venv FAIL."""
+    repo = _make_repo(tmp_path)
+    proc = _gate(
+        repo,
+        "--run-step",
+        step,
+        GATE_OLLAMA_PID_FOR_TEST="999999999",
+        GATE_CONTAINER_ENV_FOR_TEST="OLLAMA_NUM_PARALLEL=2\nOLLAMA_NUM_PARALLEL=1",
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "containerised Ollama" not in out
+    assert "venv missing" in out
+
+
+@needs_tools
+def test_container_env_duplicate_line_last_value_loses(tmp_path: Path) -> None:
+    """Negative control (proves direction, not just "some value passes"): swap the order so
+    the LAST line is the wrong one (2) -- the step must now hard FAIL, proving `tail -1`
+    really does pick the last line, not the first."""
+    repo = _make_repo(tmp_path)
+    proc = _gate(
+        repo,
+        "--run-step",
+        "eval",
+        GATE_OLLAMA_PID_FOR_TEST="999999999",
+        GATE_CONTAINER_ENV_FOR_TEST="OLLAMA_NUM_PARALLEL=1\nOLLAMA_NUM_PARALLEL=2",
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "FAIL" in out
+    assert "containerised Ollama" in out
+    assert "'2'" in out
+    assert "venv missing" not in out
+
+
+@needs_tools
+def test_container_env_value_with_trailing_whitespace_still_matches(tmp_path: Path) -> None:
+    """Corrects a DA speculation (finding 6, reasoned but never executed): a value with
+    incidental trailing whitespace is NOT a bypass -- bash's own `read` strips trailing IFS
+    whitespace before the comparison, so "1 " still compares equal to "1" and PASSES
+    (confirmed directly: `read -r a b < <(echo "x 1 ")` yields b="1", not "1 "). This is the
+    SAFE direction (the real intent, NUM_PARALLEL=1, is honoured) -- see the ADR."""
+    repo = _make_repo(tmp_path)
+    proc = _gate(
+        repo,
+        "--run-step",
+        "eval",
+        GATE_OLLAMA_PID_FOR_TEST="999999999",
+        GATE_CONTAINER_ENV_FOR_TEST="OLLAMA_NUM_PARALLEL=1 ",
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "containerised Ollama" not in out
+    assert "venv missing" in out
 
 
 # --- DA finding 3 (exam-quarantine-fix, 2026-12-05): a containerised Ollama (the compose
@@ -658,7 +731,7 @@ def test_eval_step_fails_closed_when_no_native_server_and_no_container_is_found(
 
 
 @needs_tools
-@pytest.mark.parametrize("step", ["eval", "latency"])
+@pytest.mark.parametrize("step", ["eval", "latency", "exam-env"])
 def test_eval_and_latency_steps_hard_fail_on_a_containerised_ollama_without_num_parallel_one(
     tmp_path: Path, step: str
 ) -> None:
@@ -705,7 +778,7 @@ def test_eval_step_fails_closed_on_a_containerised_ollama_with_the_env_var_unset
 
 
 @needs_tools
-@pytest.mark.parametrize("step", ["eval", "latency"])
+@pytest.mark.parametrize("step", ["eval", "latency", "exam-env"])
 def test_eval_and_latency_steps_proceed_past_the_check_on_a_good_containerised_ollama(
     tmp_path: Path, step: str
 ) -> None:

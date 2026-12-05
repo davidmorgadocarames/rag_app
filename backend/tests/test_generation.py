@@ -2074,6 +2074,17 @@ def test_is_citation_only_or_empty_false_for_a_real_answer() -> None:
     assert generation._is_citation_only_or_empty("Use prepared statements [1].") is False
 
 
+def test_public_wrapper_matches_the_private_function_exactly() -> None:
+    """T15.17.3 (exam-v2-gate): ``is_citation_only_or_empty`` (no leading underscore) is the
+    public entry point ``rag_app.eval.deterministic.check_item`` uses -- it must be the SAME
+    rule, byte for byte, as the private F70 guard above, never a second, separately
+    maintained copy. Fails on pre-exam-v2-gate code: the public wrapper did not exist."""
+    for text in ("[1] [2]", "[1]", "  [1] [2].  ", "", "Yes [1].", "Use prepared statements [1]."):
+        assert generation.is_citation_only_or_empty(text) == generation._is_citation_only_or_empty(
+            text
+        )
+
+
 def test_system_prompt_forbids_a_citation_only_reply() -> None:
     """F70: the prompt-level mitigation (same "fix it at the source, not just the symptom"
     discipline as the F69 groundedness-prompt fix) -- the model is told explicitly to write
