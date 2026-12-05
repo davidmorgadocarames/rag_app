@@ -88,18 +88,30 @@ exactly as before this block, without requiring `exam-env` to have run first.
 - **`required_facts`/codes checking was infrastructure-ready, not yet wired to real data —
   CLOSED by T15.17.7 (block exam-v2-facts, 2026-12-05).** `check_item`'s `required_facts`
   parameter defaulted to `()`, a genuine no-op on `eval/golden_set.jsonl`/
-  `eval/golden_set_v2.jsonl`. T15.17.7 wires it for the 3 v1 items + 9 v2 turns whose correct
-  answer names a stable, unambiguous OWASP rank code (`A01`/`A03`/`A05`) — conservative by
-  design: every other item (free-form defence descriptions, where correct wording legitimately
-  varies) is deliberately left unset. `check_required_facts` was also changed to match on a
-  normalised form (case-fold + strip diacritics + collapse whitespace) on BOTH sides, not a
-  raw case-sensitive substring — a real answer renders a code/accent slightly differently run
-  to run (e.g. `"a01"` vs `"A01"`, or an EN/ES answer with different surrounding accents) and
-  that must never fail a correct answer; a genuinely missing fact still fails. Verified against
-  two real `--only eval` runs' own per-item artefacts (`eval/artefacts/`) before being added —
-  **still self-reported as a boundary**: a future corpus edit that drops or renumbers an OWASP
-  rank (e.g. the next Top-10 revision) would need its `required_facts` updated by hand; nothing
-  here derives the code from the corpus automatically.
+  `eval/golden_set_v2.jsonl`. **First attempt, found wrong by a real run (kept here as a
+  worked example of the verification step, not a hypothetical):** the obvious candidate —
+  the OWASP rank code itself (`A01`/`A03`/`A05`) on the 3 v1 items + 9 v2 turns that ask
+  "where does X rank" — was tried first, but a real `--only eval` run's own per-item
+  artefacts showed the live model NEVER emits the bare code; it always paraphrases the rank
+  in words ("ranks third", "#5", "first"). That is exactly the "wording legitimately varies"
+  case this task says to skip, so all 12 were reverted before being committed as final. T15.17.7
+  ships with 3 facts actually confirmed present, verbatim, in two independent real runs:
+  `sqli-prepared`/`typo-preparde-statements` → `"prepared statements"` (the question itself
+  is specifically about prepared statements, so a coherent non-abstained answer reliably names
+  them) and `oscmd-defend` → `"built-in library functions"` (the top bullet of its own source
+  document). Every other item (free-form defence descriptions, and the OWASP-rank items,
+  where correct wording legitimately varies) is deliberately left unset.
+  `check_required_facts` was also changed to match on a normalised form (case-fold + strip
+  diacritics + collapse whitespace) on BOTH sides, not a raw case-sensitive substring — a real
+  answer renders a fact's case slightly differently run to run (e.g. `"Prepared Statements"`
+  vs `"prepared statements"`) and that must never fail a correct answer; a genuinely missing
+  fact still fails. **Still self-reported as a boundary**: only 3 facts survived empirical
+  verification out of the corpus's ~14 answerable v1 items — most correct answers in this
+  corpus are genuinely free-form (no single verbatim term is safe to require), so
+  `missing-required-fact` catches a real citation-only/empty-body regression but covers only
+  a minority of items against a specific wording regression; nothing here derives a fact from
+  the corpus automatically, and a future corpus edit needs the same manual verify-before-add
+  step.
 - **`exam-env`'s model-digest check covers the ONE shared `llm_model` only.** The embedding
   model (`Settings.embed_model`) keeps its own, pre-existing staleness check (the gate-seed
   mechanism, DA-B-9) — this block does not duplicate or replace that; the two checks are
@@ -123,15 +135,23 @@ exactly as before this block, without requiring `exam-env` to have run first.
 Two follow-ups from the DA review of `exam-v2-gate` (`status/blocks/exam-v2-gate.md`), both
 closed in the same block:
 
-1. **`required_facts` filled, conservatively.** Only the 3 v1 items + 9 v2 turns whose correct
-   answer names a stable, unambiguous OWASP rank code (`A01`/`A03`/`A05`) got a
-   `required_facts` entry — the item's own fixture names the fact, never a hard-coded
-   OWASP-specific pattern in `rag_app.eval.deterministic`, so the check stays corpus-agnostic.
-   Every free-form defence-description item (e.g. `sqli-prevent`, `bac-prevent`) was left
-   unset: its correct wording legitimately varies between paraphrases, so pinning any
-   substring there would turn a correct, differently-worded answer into a gate FAIL. Verified
-   against two real `--only eval` runs' own per-item artefacts before being committed (see this
-   block's report for the two run logs/timings) — not merely reasoned about.
+1. **`required_facts` filled, conservatively — and corrected by a real run.** The first
+   candidate tried was the OWASP rank code itself (`A01`/`A03`/`A05`) on the 3 v1 items + 9 v2
+   turns that ask "where does X rank". A real `--only eval` run's own per-item artefacts
+   showed this was WRONG: the live model always paraphrases the rank ("ranks third", "#5",
+   "first") and never emits the bare code — exactly the "wording legitimately varies" case
+   this task says to skip. All 12 were reverted before being committed as final. The 3 facts
+   that shipped were each confirmed present, verbatim, in the real artefacts first:
+   `sqli-prepared`/`typo-preparde-statements` → `"prepared statements"` (the question itself
+   is specifically about prepared statements) and `oscmd-defend` → `"built-in library
+   functions"` (the top bullet of its own source document) — the item's own fixture names
+   the fact, never a hard-coded OWASP-specific pattern in `rag_app.eval.deterministic`, so the
+   check stays corpus-agnostic. Every free-form defence-description item (e.g. `sqli-prevent`,
+   `bac-prevent`) and every OWASP-rank item was left unset: its correct wording legitimately
+   varies between paraphrases, so pinning any substring there would turn a correct,
+   differently-worded answer into a gate FAIL. Verified against two real `--only eval` runs'
+   own per-item artefacts before being committed as final (see this block's report for the run
+   logs/timings) — not merely reasoned about.
 2. **`check_required_facts` matching is normalised (DA review follow-up, not in the original
    `exam-v2-gate` findings but surfaced while verifying point 1 against real runs).**
    Case-fold + NFKD-strip-diacritics + collapse-whitespace on BOTH the fact and the answer

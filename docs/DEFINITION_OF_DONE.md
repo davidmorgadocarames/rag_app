@@ -124,13 +124,16 @@ are a human/agent checklist.
   a bare `"[1]"` answer fails 3/3 runs, by construction.
 - **`required_facts` wired into the golden sets (T15.17.7, block exam-v2-facts).**
   `eval/golden_set.jsonl`/`eval/golden_set_v2.jsonl` name, per item/turn, the codes/terms a
-  correct non-abstained answer MUST contain — filled only where a fact is unambiguous and
-  stable (a 2021/2025 OWASP rank code, `A01`/`A03`/`A05`: 3 v1 items + 9 v2 turns), never
-  hard-coded in code, and left unset on every item whose correct wording legitimately varies.
-  `check_required_facts` matches on a normalised form (case-fold + strip diacritics + collapse
-  whitespace) on both sides — robust to how the SAME fact happens to be rendered, never to a
-  genuinely missing one. Verified against two real `--only eval` runs' own per-item artefacts
-  before being added (never a hypothetical check).
+  correct non-abstained answer MUST contain — filled only where a fact is confirmed
+  unambiguous AND stable by a real `--only eval` run's own per-item artefacts, never hard-coded
+  in code, and left unset on every item whose correct wording legitimately varies. The OWASP
+  rank code (`A01`/`A03`/`A05`) was the first candidate tried and was found WRONG by a real
+  run (the model paraphrases the rank in words, never the bare code) — reverted before being
+  committed; the 3 facts that shipped (`sqli-prepared`/`typo-preparde-statements` →
+  `"prepared statements"`, `oscmd-defend` → `"built-in library functions"`) were each
+  confirmed present, verbatim, in two independent real runs. `check_required_facts` matches on
+  a normalised form (case-fold + strip diacritics + collapse whitespace) on both sides —
+  robust to how the SAME fact happens to be rendered, never to a genuinely missing one.
 - **Per-item exam artefacts (T15.17.4, block exam-v2-gate; pruned since T15.17.7,
   block exam-v2-facts).** Every `eval` run writes one self-sufficient JSON file per golden-set
   v1 item / v2 turn under `eval/artefacts/` (git-ignored, overwritten every run): question,
