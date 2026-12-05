@@ -192,6 +192,25 @@ boundaries future blocks should know about:
    is a separate operator install, out of scope here) — flagged for whichever later block
    bumps the CNPG chart past the version that removes native support.
 
+**DEBT-078 follow-up (`k8s-roles-fix`, T16.7.12).** Point 2 above grants `rag` `createrole:
+true` declaratively, but that reconciliation runs on a CNPG controller loop separate from the
+Cluster's `Ready` condition — on a cluster where the roles Job happened to run before CNPG had
+finished applying it, `rag` would create `secrag_purger`/`secrag_backup` without PG16's
+self-granted `ADMIN OPTION`, and `scripts/db/apply_roles.sh`'s later `ALTER ROLE ... LOGIN
+PASSWORD` would fail (`exit 5`, masked by `k8s-chaos`'s tolerance of that code). **Self-reported
+boundary, confirmed live against a real cluster:** once that happens there is no SQL-level
+repair — a non-superuser `CREATEROLE` holder cannot `GRANT`/`ALTER`/`DROP` a role it did not
+itself create and was never granted admin on, even with `CREATEROLE` (PG16 raises
+`insufficient_privilege`/`permission denied`; see `backend/tests/test_roles_createrole_pg16.py`).
+`db/roles.sql`/`scripts/db/apply_roles.sh` stay unmodified (X12: one code path for Azure/Docker/
+k3d) — the fix closes the race itself: `scripts/k8s/deploy-local.sh`'s `stage_cnpg` now also
+waits for CNPG to report `rag` as a reconciled managed role
+(`status.managedRolesStatus.byStatus.reconciled`) before the roles Job is ever applied
+(`check_cnpg_roles_reconciled`, `CNPG_ROLES_TIMEOUT`, default 60s). Verified on a freshly
+recreated k3d cluster (2026-12-05): the roles Job completed with no fix needed for that specific
+run (CNPG reconciled `rag` well within the existing `CNPG_HEALTHY` wait), consistent with the
+race being real but narrow — the new wait makes it impossible rather than merely unlikely.
+
 `cnpg/scheduledbackup.yaml` is this block's answer to T16.1.6's "backup CronJobs": rather than
 re-pointing the Azure-Blob-specific `scripts/db/backup.sh --blob` at a different object store
 (which would duplicate what Barman Cloud/CNPG already does correctly for a cluster it manages —

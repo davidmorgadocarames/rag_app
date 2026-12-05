@@ -8,7 +8,15 @@ healthy.
 This test fails on the pre-fix code: before this block, ``scripts/k8s/deploy-local.sh`` did not
 exist at all (DA-16-B.md's blocker -- the manifests' own comments promised it, but
 ``smoke-16-1-cluster.sh`` did a single flat ``kustomize build | kubectl apply`` with no
-ordering). Wired into the ``pytest`` gate step (no ``db`` marker, no cluster dependency)."""
+ordering). Wired into the ``pytest`` gate step (no ``db`` marker, no cluster dependency).
+
+``CHECK_CNPG_ROLES_RECONCILED`` (DEBT-078, T16.7.12) added between the Cluster being Ready and
+the roles Job being applied: CNPG's `Ready` condition and its `managed.roles` reconciliation run
+on separate loops, so the roles Job could previously run before `rag` actually had CREATEROLE --
+and PG16 has no SQL-level way to repair a role created without the self-granted ADMIN OPTION
+(verified live against a real k3d cluster: a CREATEROLE holder cannot GRANT/ALTER/DROP a role it
+did not itself create, even with CREATEROLE). This test fails on the pre-fix code because that
+keyword is simply absent from the trace."""
 
 from __future__ import annotations
 
@@ -25,6 +33,7 @@ EXPECTED_ORDER = [
     "APPLY_FOUNDATION",
     "APPLY_CNPG",
     "CHECK_CNPG_HEALTHY",
+    "CHECK_CNPG_ROLES_RECONCILED",
     "APPLY_ROLES_JOB",
     "CHECK_ROLES_JOB_COMPLETE",
     "APPLY_MIGRATE_JOB",
@@ -73,6 +82,14 @@ def test_roles_job_is_checked_complete_before_migrate_job_is_applied() -> None:
 def test_cnpg_cluster_is_checked_healthy_before_roles_job_is_applied() -> None:
     trace = _run_trace()
     assert trace.index("CHECK_CNPG_HEALTHY") < trace.index("APPLY_ROLES_JOB")
+
+
+def test_cnpg_roles_are_checked_reconciled_before_roles_job_is_applied() -> None:
+    """DEBT-078: `rag` must be a reconciled managed role (CREATEROLE granted) before the roles
+    Job runs, or PG16 leaves no way to repair the missing ADMIN OPTION afterwards."""
+    trace = _run_trace()
+    assert trace.index("CHECK_CNPG_HEALTHY") < trace.index("CHECK_CNPG_ROLES_RECONCILED")
+    assert trace.index("CHECK_CNPG_ROLES_RECONCILED") < trace.index("APPLY_ROLES_JOB")
 
 
 def test_dry_run_never_touches_a_cluster_or_needs_kustomize() -> None:

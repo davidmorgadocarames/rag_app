@@ -17,7 +17,10 @@
 #      CronJobs, the Gateway/HTTPRoute stack) -- none of these has a correctness dependency on
 #      the stages below, so they are applied together right after the controllers are confirmed
 #      ready
-#   4. apply the CNPG `Cluster` + `ScheduledBackup`; wait for the Cluster to be Ready
+#   4. apply the CNPG `Cluster` + `ScheduledBackup`; wait for the Cluster to be Ready, THEN wait
+#      for CNPG to report its declaratively-managed `rag` role as reconciled (DEBT-078: closes
+#      the race where the roles Job below could otherwise run before `rag` actually has
+#      CREATEROLE, which PG16 cannot repair afterwards -- see check_cnpg_roles_reconciled())
 #   5. apply the `roles` Job; wait for it to Complete (fail-closed: exits non-zero, never
 #      reaches the stages below, if it does not complete in time)
 #   6. apply the `migrate` Job; wait for it to Complete (fail-closed, same as above -- this is
@@ -46,7 +49,7 @@
 #       (backend/tests/test_k8s_deploy_order.py). Always exits 0.
 #
 # Env (all optional, defaults shown):
-#   CONTROLLER_TIMEOUT=60s   CNPG_TIMEOUT=180s   ROLES_TIMEOUT=120s
+#   CONTROLLER_TIMEOUT=60s   CNPG_TIMEOUT=180s   CNPG_ROLES_TIMEOUT=60s   ROLES_TIMEOUT=120s
 #   MIGRATE_TIMEOUT=120s     ROLLOUT_TIMEOUT=180s
 set -euo pipefail
 shopt -s nullglob
@@ -58,6 +61,7 @@ NS="secrag"
 
 CONTROLLER_TIMEOUT="${CONTROLLER_TIMEOUT:-60s}"
 CNPG_TIMEOUT="${CNPG_TIMEOUT:-180s}"
+CNPG_ROLES_TIMEOUT="${CNPG_ROLES_TIMEOUT:-60s}"
 ROLES_TIMEOUT="${ROLES_TIMEOUT:-120s}"
 MIGRATE_TIMEOUT="${MIGRATE_TIMEOUT:-120s}"
 ROLLOUT_TIMEOUT="${ROLLOUT_TIMEOUT:-180s}"
@@ -208,6 +212,37 @@ stage_cnpg() {
   fi
   do_apply CNPG "${files[@]}"
   do_check CNPG_HEALTHY "$EXIT_CNPG_NOT_HEALTHY" wait -n "$NS" --for=condition=Ready cluster/secrag-pg --timeout="$CNPG_TIMEOUT"
+  check_cnpg_roles_reconciled
+}
+
+# DEBT-078: the Cluster's `Ready` condition (pods up, replication caught up) reconciles on a
+# separate CNPG controller loop from `spec.managed.roles` (cluster.yaml grants `rag`
+# CREATEROLE declaratively). If the roles Job below ran before CNPG finished applying
+# CREATEROLE to `rag`, `rag` would either fail to CREATE ROLE outright, or -- confirmed live
+# against a real cluster -- create secrag_purger/secrag_backup a moment too early relative to
+# some other stale state and end up without the ADMIN OPTION PG16 self-grants only to the
+# actual creator of a role. Once that happens there is no SQL-level repair: a CREATEROLE
+# holder cannot GRANT/ALTER/DROP a role it did not itself create and was never granted admin
+# on, even with CREATEROLE (verified live: PG16 raises insufficient_privilege). So this closes
+# the race at its root -- wait for CNPG to report `rag` as a reconciled managed role before the
+# roles Job ever applies -- instead of trying to repair the damage after the fact.
+check_cnpg_roles_reconciled() {
+  log "check: CNPG_ROLES_RECONCILED"
+  trace "CHECK_CNPG_ROLES_RECONCILED"
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  local step=2 waited=0
+  local timeout_s="${CNPG_ROLES_TIMEOUT%s}"
+  while true; do
+    if kubectl -n "$NS" get cluster secrag-pg \
+         -o jsonpath='{.status.managedRolesStatus.byStatus.reconciled}' 2>/dev/null \
+         | grep -q '"rag"'; then
+      return 0
+    fi
+    [ "$waited" -ge "$timeout_s" ] && fail_closed "$EXIT_CNPG_NOT_HEALTHY" \
+      "CNPG_ROLES_RECONCILED did not reach the expected state in time (rag never reconciled)"
+    sleep "$step"
+    waited=$((waited + step))
+  done
 }
 
 stage_roles_job() {
