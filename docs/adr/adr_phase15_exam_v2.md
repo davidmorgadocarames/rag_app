@@ -2,9 +2,14 @@
 
 - **Status:** Done for T15.17.2/T15.17.3/T15.17.4 — exam-environment manifest + `exam-env`
   gate step, P3 rule-based checks, per-item exam artefacts. Builds on `exam-quarantine`
-  (T15.17.1, quarantine mechanism). `exam-v2-quality` (T15.17.5/T15.17.6 — groundedness-label
-  guard, thermometer) is a later block.
-- **Branch:** `blk/exam-v2-gate` (worktree-policy-v2, from `next`).
+  (T15.17.1, quarantine mechanism). **T15.17.7 (block exam-v2-facts, added 2026-12-05) closes
+  the one boundary this ADR self-reported below** — `required_facts` is now wired into the
+  real `eval/golden_set.jsonl`/`eval/golden_set_v2.jsonl` for the items whose correct answer
+  names a stable, unambiguous code, and DA-exam-v2-gate-1 (stale artefact files) is fixed; see
+  the new "exam-v2-facts decision" section near the end. `exam-v2-quality` (T15.17.5/T15.17.6
+  — groundedness-label guard, thermometer) is a later block.
+- **Branch:** `blk/exam-v2-gate` (worktree-policy-v2, from `next`); `blk/exam-v2-facts` for
+  T15.17.7.
 - **Related:** `status/proposals/2026-12-04_examen-e-iac-revision-en-cascada.md` (the
   cascading review this whole exam-v2 sub-phase implements, DEC-090); `docs/adr/` phase 14's
   `adr_phase14_assistant.md` (DEC-064's seed-42/temperature-0 determinism story this block
@@ -80,13 +85,21 @@ exactly as before this block, without requiring `exam-env` to have run first.
   not fixed** — the canary MUST stay random for leak detection to mean anything; pinning it
   would weaken a real security control to chase a determinism guarantee this block never
   promised across processes in the first place. First identified by `F79-investigate`.
-- **`required_facts`/codes checking is infrastructure-ready, not yet wired to real data.**
-  `check_item`'s `required_facts` parameter defaults to `()` — a genuine no-op on
-  `eval/golden_set.jsonl`/`eval/golden_set_v2.jsonl` today. Those two data files sit outside
-  this block's declared `touches` (`eval/exam_env.toml` only, not the golden-set fixtures
-  themselves); wiring real per-item required facts (e.g. an exact OWASP code like
-  `"A01:2021"`) into the actual dataset is deliberately left to a follow-up block, through
-  the living-graph process, rather than expanded here under time pressure.
+- **`required_facts`/codes checking was infrastructure-ready, not yet wired to real data —
+  CLOSED by T15.17.7 (block exam-v2-facts, 2026-12-05).** `check_item`'s `required_facts`
+  parameter defaulted to `()`, a genuine no-op on `eval/golden_set.jsonl`/
+  `eval/golden_set_v2.jsonl`. T15.17.7 wires it for the 3 v1 items + 9 v2 turns whose correct
+  answer names a stable, unambiguous OWASP rank code (`A01`/`A03`/`A05`) — conservative by
+  design: every other item (free-form defence descriptions, where correct wording legitimately
+  varies) is deliberately left unset. `check_required_facts` was also changed to match on a
+  normalised form (case-fold + strip diacritics + collapse whitespace) on BOTH sides, not a
+  raw case-sensitive substring — a real answer renders a code/accent slightly differently run
+  to run (e.g. `"a01"` vs `"A01"`, or an EN/ES answer with different surrounding accents) and
+  that must never fail a correct answer; a genuinely missing fact still fails. Verified against
+  two real `--only eval` runs' own per-item artefacts (`eval/artefacts/`) before being added —
+  **still self-reported as a boundary**: a future corpus edit that drops or renumbers an OWASP
+  rank (e.g. the next Top-10 revision) would need its `required_facts` updated by hand; nothing
+  here derives the code from the corpus automatically.
 - **`exam-env`'s model-digest check covers the ONE shared `llm_model` only.** The embedding
   model (`Settings.embed_model`) keeps its own, pre-existing staleness check (the gate-seed
   mechanism, DA-B-9) — this block does not duplicate or replace that; the two checks are
@@ -104,3 +117,36 @@ exactly as before this block, without requiring `exam-env` to have run first.
   `.Config.Env` — proven directly via a new `GATE_CONTAINER_ENV_FOR_TEST` test-only override
   that feeds raw env-line text through the real `sed`/`tail` pipeline (see
   `backend/tests/test_gate_script.py`).
+
+## exam-v2-facts decision (T15.17.7, block `exam-v2-facts`, 2026-12-05)
+
+Two follow-ups from the DA review of `exam-v2-gate` (`status/blocks/exam-v2-gate.md`), both
+closed in the same block:
+
+1. **`required_facts` filled, conservatively.** Only the 3 v1 items + 9 v2 turns whose correct
+   answer names a stable, unambiguous OWASP rank code (`A01`/`A03`/`A05`) got a
+   `required_facts` entry — the item's own fixture names the fact, never a hard-coded
+   OWASP-specific pattern in `rag_app.eval.deterministic`, so the check stays corpus-agnostic.
+   Every free-form defence-description item (e.g. `sqli-prevent`, `bac-prevent`) was left
+   unset: its correct wording legitimately varies between paraphrases, so pinning any
+   substring there would turn a correct, differently-worded answer into a gate FAIL. Verified
+   against two real `--only eval` runs' own per-item artefacts before being committed (see this
+   block's report for the two run logs/timings) — not merely reasoned about.
+2. **`check_required_facts` matching is normalised (DA review follow-up, not in the original
+   `exam-v2-gate` findings but surfaced while verifying point 1 against real runs).**
+   Case-fold + NFKD-strip-diacritics + collapse-whitespace on BOTH the fact and the answer
+   text, so the SAME fact matches regardless of how it happens to be rendered (`"a01"` vs
+   `"A01"`, an accented neighbour in a Spanish sentence, incidental double spacing) — but a
+   genuinely absent fact still fails, by construction (two different strings never normalise
+   to the same value just because one of them is missing).
+3. **DA-exam-v2-gate-1 (stale `eval/artefacts/` files) fixed.** `gate.main()` now computes the
+   exact set of filenames THIS run is about to write (from `items`/`dialogues`, never from the
+   results) and deletes any other file already in the directory before writing — an id
+   removed/renamed from the golden set is gone from `eval/artefacts/` on the very next run,
+   rather than accumulating forever. Guarded against path mistakes: never recurses into a
+   subdirectory, never removes anything that is not a plain file, and is a silent no-op when
+   the directory does not exist yet (the very first run).
+
+`eval/quarantine.json` (DEBT-080, the `sqli-prepared`/`correctness` judge-flip entry) is
+untouched by this block — a judged-metric quarantine entry is an orchestrator-only concern,
+unrelated to these deterministic, never-quarantinable checks.

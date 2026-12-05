@@ -119,18 +119,31 @@ are a human/agent checklist.
   abstain guard already applies, reused here as an INDEPENDENT gate-level check that never
   trusts the generation pipeline's own abstention decision), citation-invalid (a cited `[n]`
   outside the retrieved context's own range), and missing-required-fact (an item's own
-  `required_facts`, defaulting to none today — infrastructure-ready, not yet wired into the
-  golden-set fixtures). These never call an LLM, so they are never quarantinable
+  `required_facts`). These never call an LLM, so they are never quarantinable
   (`NEVER_QUARANTINABLE_METRICS` names them explicitly) and fail on every run, identically —
   a bare `"[1]"` answer fails 3/3 runs, by construction.
-- **Per-item exam artefacts (T15.17.4, block exam-v2-gate).** Every `eval` run writes one
-  self-sufficient JSON file per golden-set v1 item / v2 turn under `eval/artefacts/`
-  (git-ignored, overwritten every run): question, ground truth, retrieved docs, the raw
-  answer text, every score/judge verdict already computed, the P3 deterministic-check
-  result, and an `env_hash` fingerprint of the exam-environment manifest. A failed item can
-  be diagnosed from its own file alone, without re-running anything. 16-T (Langfuse) is
-  unchanged by this (DEC-090 D4 = A) — `exam_run_id`/`exam_env_hash` are metadata attributes
-  for whenever that lands, not a dependency of this block.
+- **`required_facts` wired into the golden sets (T15.17.7, block exam-v2-facts).**
+  `eval/golden_set.jsonl`/`eval/golden_set_v2.jsonl` name, per item/turn, the codes/terms a
+  correct non-abstained answer MUST contain — filled only where a fact is unambiguous and
+  stable (a 2021/2025 OWASP rank code, `A01`/`A03`/`A05`: 3 v1 items + 9 v2 turns), never
+  hard-coded in code, and left unset on every item whose correct wording legitimately varies.
+  `check_required_facts` matches on a normalised form (case-fold + strip diacritics + collapse
+  whitespace) on both sides — robust to how the SAME fact happens to be rendered, never to a
+  genuinely missing one. Verified against two real `--only eval` runs' own per-item artefacts
+  before being added (never a hypothetical check).
+- **Per-item exam artefacts (T15.17.4, block exam-v2-gate; pruned since T15.17.7,
+  block exam-v2-facts).** Every `eval` run writes one self-sufficient JSON file per golden-set
+  v1 item / v2 turn under `eval/artefacts/` (git-ignored, overwritten every run): question,
+  ground truth, retrieved docs, the raw answer text, every score/judge verdict already
+  computed, the P3 deterministic-check result, and an `env_hash` fingerprint of the
+  exam-environment manifest. A failed item can be diagnosed from its own file alone, without
+  re-running anything. 16-T (Langfuse) is unchanged by this (DEC-090 D4 = A) —
+  `exam_run_id`/`exam_env_hash` are metadata attributes for whenever that lands, not a
+  dependency of this block. **DA-exam-v2-gate-1 (T15.17.7):** before writing this run's own
+  files, `gate.main()` deletes any file in `eval/artefacts/` that is not one of this run's own
+  expected filenames (computed from the golden-set definitions themselves) — a file for an id
+  removed/renamed from the golden set is gone after the very next run, instead of
+  accumulating in the directory forever.
 - **Phase 10 (cloud)** — the deployed Azure URL responds to a health check — automated from
   11b (block D): CD's `deploy` job polls the frontend's `/` and, since 12b (DEC-005/T12.5.6:
   the backend has no public URL to poll directly once ingress goes internal, T12.6b.5), the
