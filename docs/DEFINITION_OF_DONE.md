@@ -77,6 +77,17 @@ are a human/agent checklist.
   An entry whose `expires_at` has passed fails the gate with the exact reason
   `quarantine-expired` — the underlying item/turn blocks again until the real cause is fixed or
   the orchestrator renews the entry with fresh evidence; it is never silently extended.
+  **`quarantine-empties-metric` (exam-quarantine-fix, DA finding 1):** `load_quarantine`
+  validates each entry independently, so nothing stops several individually-valid entries from
+  together naming every item/turn that feeds one metric. If quarantine filtering would leave a
+  metric's own denominator at 0 when it was non-zero unfiltered, `_check`/`_check_v2` fail the
+  gate with this exact token instead of letting it fall through to `_ratio`'s "no penalty for
+  an empty category" 1.0 default — a quarantine must never turn a metric into a vacuous PASS.
+  **`quarantine-duplicate` (exam-quarantine-fix, DA finding 2):** a second entry for an
+  already-present `(id, metric)` pair is rejected by `load_quarantine` itself, before the
+  stack check — two staggered entries could otherwise informally extend a quarantine past its
+  own 7-day ceiling without ever appearing as one renewal; extend an existing entry in place
+  (fresh evidence, a new `expires_at`) instead of adding a second one.
 - **Phase 10 (cloud)** — the deployed Azure URL responds to a health check — automated from
   11b (block D): CD's `deploy` job polls the frontend's `/` and, since 12b (DEC-005/T12.5.6:
   the backend has no public URL to poll directly once ingress goes internal, T12.6b.5), the
@@ -540,6 +551,15 @@ it finds the native server running without it (DEC-066 change 6, F24-into-14). *
 own check (`require_ollama_num_parallel`) that **HARD FAILS** the step (not just a warning)
 on the same mismatch — restart Ollama only via `tools/ops/resume.sh` (never a bare
 `ollama serve`), which exports `OLLAMA_NUM_PARALLEL=1` for you.
+**Containerised Ollama (exam-quarantine-fix, DA finding 3):** when `OLLAMA_HOST`/
+`GATE_OLLAMA_HOST` points at a local docker container instead of a native process (the compose
+`ollama` service in `docker-compose.yml`, or any other container publishing the same port),
+`require_ollama_num_parallel` no longer assumes "no native pid = remote, fine". It inspects
+the container's own env via `docker inspect`; if the container
+is correctly configured it passes exactly like the native path, if it is not (or the setting
+cannot be determined at all — no container found, docker unreachable) it **fails closed** with
+a clear message naming the container (or the lack of one) — never a silent pass. The native
+path's own behaviour (a real `ollama serve` pid found) is unchanged.
 Teardown is `docker compose -p secrag-gate down -v` — it only removes that project.
 
 **Test DB harness** (`backend/tests/db_harness.py`, marker `db`). `TEST_DATABASE_URL` is a

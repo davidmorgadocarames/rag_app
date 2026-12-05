@@ -25,7 +25,7 @@ import contextlib
 import datetime as dt
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -227,8 +227,11 @@ def _parse_quarantine_entry(raw: Any) -> QuarantineEntry:
 def load_quarantine(path: Path = QUARANTINE_PATH) -> list[QuarantineEntry]:
     """Load + schema-validate ``eval/quarantine.json``. Raises :class:`QuarantineError` on any
     malformed file/entry, INCLUDING an entry naming a metric outside
-    :data:`QUARANTINABLE_METRICS` (``quarantine-not-allowed``) -- a missing file is simply an
-    empty quarantine (ship-empty default), never an error."""
+    :data:`QUARANTINABLE_METRICS` (``quarantine-not-allowed``) and a second entry for an
+    ``(id, metric)`` pair that already has one (``quarantine-duplicate`` -- DA finding 2,
+    exam-quarantine-fix: two staggered entries could otherwise informally extend a quarantine
+    past the intended 7-day ceiling without ever showing as a single expired/renewed entry) --
+    a missing file is simply an empty quarantine (ship-empty default), never an error."""
     if not path.exists():
         return []
     try:
@@ -253,6 +256,16 @@ def load_quarantine(path: Path = QUARANTINE_PATH) -> list[QuarantineEntry]:
                 f"quarantine-not-allowed: entry {entry.id!r} names metric "
                 f"{entry.metric!r} ({reason})"
             )
+    seen: set[tuple[str, str]] = set()
+    for entry in entries:
+        key = (entry.id, entry.metric)
+        if key in seen:
+            raise QuarantineError(
+                f"quarantine-duplicate: a second entry for id={entry.id!r} "
+                f"metric={entry.metric!r} is not allowed -- edit the existing entry in "
+                "place (with fresh evidence/expires_at) instead of adding another one"
+            )
+        seen.add(key)
     return entries
 
 
@@ -368,6 +381,32 @@ def _judge_validation_failure() -> str | None:
     return None
 
 
+# --- quarantine-empties-metric guard (DA finding 1, exam-quarantine-fix) -------------------
+#
+# metrics.py's own _ratio(numerator, denominator) returns 1.0 when denominator is 0
+# ("no penalty for a category the fixture doesn't exercise"). load_quarantine validates each
+# entry independently -- nothing caps how many DIFFERENT entries can all name the same
+# metric, so quarantining every item/turn feeding one metric (each entry individually valid)
+# would leave that metric's recomputed denominator at 0 and _ratio would then report a FALSE
+# 1.0 PASS instead of a missing/undefined value -- exactly the "hide a whole metric" outcome
+# this mechanism must never produce. These counters mirror (without changing) metrics.py's
+# own per-metric denominator definition, purely so _check/_check_v2 can detect the empty case
+# BEFORE handing the filtered list to compute_metrics/compute_dialogue_metrics.
+_V1_DENOMINATOR_COUNTERS: dict[str, Callable[[list[ItemResult]], int]] = {
+    "correctness": lambda results: sum(1 for r in results if r.answerable),
+    "faithfulness": lambda results: sum(1 for r in results if r.answerable and not r.abstained),
+}
+_V2_DENOMINATOR_COUNTERS: dict[str, Callable[[list[DialogueTurnResult]], int]] = {
+    "intent_accuracy": lambda results: len(results),
+    "follow_up_resolution": lambda results: sum(
+        1 for r in results if r.expected_intent == "followup"
+    ),
+    "conversational_reply_rate": lambda results: sum(
+        1 for r in results if r.expected_intent == "chitchat"
+    ),
+}
+
+
 def _check(
     metrics: Metrics,
     results: list[ItemResult] | None = None,
@@ -380,7 +419,11 @@ def _check(
     out) before it is compared to its threshold/baseline -- every other metric still sees the
     full ``results`` list, including those same items. Since :func:`load_quarantine` only ever
     admits metrics in :data:`QUARANTINABLE_METRICS`, a deterministic key like
-    ``retrieval_recall``/``correct_abstention`` never appears in ``quarantine_by_metric``."""
+    ``retrieval_recall``/``correct_abstention`` never appears in ``quarantine_by_metric``.
+
+    DA finding 1: if filtering empties a metric's own denominator (it was non-zero before
+    quarantine), this fails with ``quarantine-empties-metric`` instead of letting the
+    recomputed value fall through to ``_ratio``'s vacuous-1.0 default."""
     results = results or []
     quarantine_by_metric = quarantine_by_metric or {}
     failures: list[str] = []
@@ -391,6 +434,16 @@ def _check(
         quarantined_ids = quarantine_by_metric.get(key, set())
         if quarantined_ids:
             filtered = [r for r in results if r.id not in quarantined_ids]
+            denom_counter = _V1_DENOMINATOR_COUNTERS.get(key)
+            if denom_counter is not None:
+                unfiltered_denom = denom_counter(results)
+                filtered_denom = denom_counter(filtered)
+                if unfiltered_denom > 0 and filtered_denom == 0:
+                    failures.append(
+                        f"quarantine-empties-metric: {key} denominator is 0 after quarantine "
+                        f"filtering (was {unfiltered_denom}, removed {sorted(quarantined_ids)})"
+                    )
+                    continue
             value = float(compute_metrics(filtered).as_dict()[key])
         else:
             value = float(values[key])
@@ -434,6 +487,10 @@ def _check_v2(
     ``quarantine_by_metric`` (T15.17.1): same convention as :func:`_check` -- a key present
     there names golden-set v2 TURN ids (:func:`_v2_turn_id`) to remove from both the
     numerator and the denominator of that one rate metric, recomputed from ``results``.
+
+    DA finding 1: same ``quarantine-empties-metric`` guard as :func:`_check` -- if filtering
+    empties a metric's own denominator (it was non-zero before quarantine), this fails
+    instead of letting the recomputed value fall through to ``_ratio``'s vacuous-1.0 default.
     """
     floors = _load_json_any(V2_FLOORS_PATH)
     enforce_map: dict[str, Any] = floors.get("enforce", {})
@@ -448,6 +505,20 @@ def _check_v2(
         quarantined_ids = quarantine_by_metric.get(key, set())
         if quarantined_ids:
             filtered = [r for r in results if _v2_turn_id(r) not in quarantined_ids]
+            denom_counter = _V2_DENOMINATOR_COUNTERS.get(key)
+            if denom_counter is not None:
+                unfiltered_denom = denom_counter(results)
+                filtered_denom = denom_counter(filtered)
+                if unfiltered_denom > 0 and filtered_denom == 0:
+                    failures.append(
+                        f"quarantine-empties-metric: {key} denominator is 0 after quarantine "
+                        f"filtering (was {unfiltered_denom}, removed {sorted(quarantined_ids)})"
+                    )
+                    info.append(
+                        f"  {key}: quarantine emptied the denominator "
+                        f"(was {unfiltered_denom}) -- FAIL"
+                    )
+                    return
             value = compute_dialogue_metrics(filtered).as_dict().get(key)
         else:
             value = values.get(key)

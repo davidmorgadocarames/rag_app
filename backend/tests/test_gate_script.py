@@ -623,12 +623,107 @@ def test_eval_and_latency_steps_proceed_past_the_check_with_num_parallel_one(
 
 
 @needs_tools
-def test_eval_step_is_unaffected_when_no_native_server_is_found(tmp_path: Path) -> None:
+def test_eval_step_fails_closed_when_no_native_server_and_no_container_is_found(
+    tmp_path: Path,
+) -> None:
+    """Fails on pre-exam-quarantine-fix code (DA finding 3, status/blocks/exam-quarantine.md):
+    the old code treated "no native pid" as unconditionally "remote Ollama, fine" and let the
+    step proceed straight to its own unrelated missing-venv FAIL. Nothing here proves
+    OLLAMA_NUM_PARALLEL=1 anywhere any more, so it now fails closed instead -- never a silent
+    pass. GATE_CONTAINER_OLLAMA_FOR_TEST="" is the test-only override for "no containerised
+    Ollama found either" (see gate.sh's _container_ollama_num_parallel)."""
     repo = _make_repo(tmp_path)
-    proc = _gate(repo, "--run-step", "eval", GATE_OLLAMA_PID_FOR_TEST="999999999")
+    proc = _gate(
+        repo,
+        "--run-step",
+        "eval",
+        GATE_OLLAMA_PID_FOR_TEST="999999999",
+        GATE_CONTAINER_OLLAMA_FOR_TEST="",
+    )
     out = proc.stdout + proc.stderr
     assert proc.returncode == 1, out
-    assert "OLLAMA_NUM_PARALLEL" not in out
+    assert "FAIL" in out
+    assert "cannot be verified" in out
+    # Never reached need_venv's own, unrelated FAIL -- proves the ollama check ran first.
+    assert "venv missing" not in out
+
+
+# --- DA finding 3 (exam-quarantine-fix, 2026-12-05): a containerised Ollama (the compose
+# `ollama` service, or any other local docker container serving OLLAMA_HOST/GATE_OLLAMA_HOST)
+# has no native `ollama serve` pid to inspect, but must not false-pass the DEC-089 A hard fail
+# just because of that -- its OWN env is inspected via `docker inspect` instead.
+# GATE_CONTAINER_OLLAMA_FOR_TEST is the test-only override for _container_ollama_num_parallel
+# (same convention as GATE_OLLAMA_PID_FOR_TEST): "<container id> <value>" exactly as the real
+# docker-inspect path would echo it, so these tests never shell out to a real docker.
+
+
+@needs_tools
+@pytest.mark.parametrize("step", ["eval", "latency"])
+def test_eval_and_latency_steps_hard_fail_on_a_containerised_ollama_without_num_parallel_one(
+    tmp_path: Path, step: str
+) -> None:
+    """Fails on pre-exam-quarantine-fix code: no native pid used to always pass regardless of
+    a containerised Ollama's real OLLAMA_NUM_PARALLEL value."""
+    repo = _make_repo(tmp_path)
+    proc = _gate(
+        repo,
+        "--run-step",
+        step,
+        GATE_OLLAMA_PID_FOR_TEST="999999999",
+        GATE_CONTAINER_OLLAMA_FOR_TEST="deadbeef1234 4",
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "FAIL" in out
+    assert "containerised Ollama" in out
+    assert "deadbeef1234" in out
+    assert "OLLAMA_NUM_PARALLEL=1" in out
+    assert "'4'" in out
+    assert "venv missing" not in out
+
+
+@needs_tools
+def test_eval_step_fails_closed_on_a_containerised_ollama_with_the_env_var_unset(
+    tmp_path: Path,
+) -> None:
+    """A container was found, but it never set OLLAMA_NUM_PARALLEL at all (the compose
+    `ollama` service's own current definition, e.g.) -- an absent value is treated the same as
+    a wrong one, never as a pass."""
+    repo = _make_repo(tmp_path)
+    proc = _gate(
+        repo,
+        "--run-step",
+        "eval",
+        GATE_OLLAMA_PID_FOR_TEST="999999999",
+        GATE_CONTAINER_OLLAMA_FOR_TEST="deadbeef1234",
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "FAIL" in out
+    assert "containerised Ollama" in out
+    assert "'unset'" in out
+
+
+@needs_tools
+@pytest.mark.parametrize("step", ["eval", "latency"])
+def test_eval_and_latency_steps_proceed_past_the_check_on_a_good_containerised_ollama(
+    tmp_path: Path, step: str
+) -> None:
+    """Negative control: a containerised Ollama correctly configured passes the check and
+    falls through to the step's own (unrelated) missing-venv FAIL, exactly like the native
+    path's own negative control above."""
+    repo = _make_repo(tmp_path)
+    proc = _gate(
+        repo,
+        "--run-step",
+        step,
+        GATE_OLLAMA_PID_FOR_TEST="999999999",
+        GATE_CONTAINER_OLLAMA_FOR_TEST="deadbeef1234 1",
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1, out
+    assert "containerised Ollama" not in out
+    assert "cannot be verified" not in out
     assert "venv missing" in out
 
 

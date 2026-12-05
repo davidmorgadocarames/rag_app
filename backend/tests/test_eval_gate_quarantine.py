@@ -276,6 +276,49 @@ def test_an_unrecognised_metric_is_also_rejected(tmp_path: Path) -> None:
         gate.load_quarantine(path)
 
 
+# --- DA finding 2 (exam-quarantine-fix): a second entry for an already-present (id, metric)
+# pair is rejected, before the stack check -- staggered entries could otherwise informally
+# extend a quarantine past the intended 7-day ceiling without ever showing as one renewal.
+
+
+def test_a_second_entry_for_the_same_id_and_metric_is_rejected(tmp_path: Path) -> None:
+    """Fails on pre-exam-quarantine-fix code: load_quarantine validated each entry
+    independently and never checked for a duplicate (id, metric) pair at all."""
+    now = dt.datetime.now(dt.UTC)
+    first = _valid_entry(
+        id="sqli-prepared",
+        metric="correctness",
+        added_at=now - dt.timedelta(days=6),
+        expires_at=now + dt.timedelta(days=1),
+    )
+    # A later-added, staggered second entry for the SAME (id, metric) -- each individually
+    # valid (real evidence, <=7 days, allow-listed metric) but together would cover a longer
+    # combined window than any single entry's own 7-day cap.
+    second = _valid_entry(
+        id="sqli-prepared",
+        metric="correctness",
+        added_at=now,
+        expires_at=now + dt.timedelta(days=7),
+    )
+    path = tmp_path / "quarantine.json"
+    _write(path, [first, second])
+    with pytest.raises(gate.QuarantineError, match="quarantine-duplicate"):
+        gate.load_quarantine(path)
+
+
+def test_two_entries_for_the_same_id_but_different_metrics_are_both_allowed(
+    tmp_path: Path,
+) -> None:
+    """Negative control: the duplicate check keys on (id, metric) together, not on id alone --
+    the SAME item can legitimately be quarantined on two different metrics at once."""
+    entry_a = _valid_entry(id="sqli-prepared", metric="correctness")
+    entry_b = _valid_entry(id="sqli-prepared", metric="faithfulness")
+    path = tmp_path / "quarantine.json"
+    _write(path, [entry_a, entry_b])
+    entries = gate.load_quarantine(path)
+    assert len(entries) == 2
+
+
 # --- _split_quarantine / _quarantined_ids_by_metric / _v2_turn_id -------------------------
 
 
@@ -385,6 +428,45 @@ def test_check_quarantine_for_an_unmeasured_item_id_is_a_no_op(
     assert failures_without == failures_with
 
 
+# --- DA finding 1 (exam-quarantine-fix): quarantining EVERY item/turn that feeds a metric
+# must never turn it into a vacuous 1.0 PASS (metrics.py's own _ratio 0/0 default) -- it must
+# fail the gate instead, with the exact token ``quarantine-empties-metric``.
+
+
+def test_check_quarantine_that_empties_a_metrics_denominator_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-exam-quarantine-fix code: quarantining every answerable item left
+    ``_check`` recomputing ``correctness`` over an empty list, which ``_ratio`` silently
+    reports as a perfect 1.0 PASS instead of a missing/undefined value."""
+    monkeypatch.setattr(gate, "_load_json", lambda _path: _V1_THRESHOLDS)
+    monkeypatch.setattr(gate, "_judge_validation_failure", lambda: None)
+    results = [
+        _item(id="a", correct=False, retrieved_docs=["docA"], expected_doc="docA"),
+        _item(id="b", correct=False, retrieved_docs=["docB"], expected_doc="docB"),
+    ]
+    metrics = compute_metrics(results)
+    quarantine_by_metric = {"correctness": {"a", "b"}}
+    failures = gate._check(metrics, results, quarantine_by_metric)
+    assert any("quarantine-empties-metric" in f and "correctness" in f for f in failures)
+
+
+def test_check_quarantine_that_does_not_empty_the_denominator_never_trips_the_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative control: quarantining SOME but not all items feeding a metric is the normal,
+    intended use (already proven to pass elsewhere) and must never trip this guard."""
+    monkeypatch.setattr(gate, "_load_json", lambda _path: _V1_THRESHOLDS)
+    monkeypatch.setattr(gate, "_judge_validation_failure", lambda: None)
+    results = [
+        _item(id="flaky", correct=False, retrieved_docs=["docA"], expected_doc="docA"),
+        _item(id="ok-1", correct=True, retrieved_docs=["docB"], expected_doc="docB"),
+    ]
+    metrics = compute_metrics(results)
+    failures = gate._check(metrics, results, {"correctness": {"flaky"}})
+    assert not any("quarantine-empties-metric" in f for f in failures)
+
+
 # --- gate._check_v2: golden-set v2 turn quarantine (numerator AND denominator) ------------
 
 _V2_FLOORS_CRR_ENFORCED = {
@@ -425,6 +507,59 @@ def test_check_v2_quarantine_removes_the_turn_from_numerator_and_denominator(
     info, failures = gate._check_v2(metrics, turns, quarantine_by_metric)
     assert not any("conversational_reply_rate" in f for f in failures)
     assert any("1.000" in line for line in info if "conversational_reply_rate" in line)
+
+
+_V2_FLOORS_FUR_ENFORCED = {
+    "follow_up_resolution": 1.0,
+    "enforce": {"follow_up_resolution": True},
+}
+
+
+def test_check_v2_quarantine_that_empties_a_metrics_denominator_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA finding 1: quarantining EVERY turn that feeds ``follow_up_resolution`` must never
+    let the metric silently report a vacuous 1.0 PASS instead of failing the gate. Fails on
+    pre-exam-quarantine-fix code."""
+    monkeypatch.setattr(gate, "_load_json_any", lambda _path: _V2_FLOORS_FUR_ENFORCED)
+    turns = [
+        _turn(
+            dialogue_id="fup-01",
+            expected_intent="followup",
+            retrieved_docs=["docA"],
+            expected_doc="docA",
+        ),
+        _turn(
+            dialogue_id="fup-02",
+            expected_intent="followup",
+            retrieved_docs=[],
+            expected_doc="docB",
+        ),
+    ]
+    metrics = compute_dialogue_metrics(turns)
+    quarantine_by_metric = {
+        "follow_up_resolution": {gate._v2_turn_id(turns[0]), gate._v2_turn_id(turns[1])}
+    }
+    info, failures = gate._check_v2(metrics, turns, quarantine_by_metric)
+    assert any("quarantine-empties-metric" in f and "follow_up_resolution" in f for f in failures)
+    assert any("quarantine emptied" in line for line in info)
+
+
+def test_check_v2_quarantine_that_does_not_empty_the_denominator_never_trips_the_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative control: the existing, already-proven-passing quarantine (ONE of two turns)
+    never trips the new guard."""
+    monkeypatch.setattr(gate, "_load_json_any", lambda _path: _V2_FLOORS_CRR_ENFORCED)
+    turns = [
+        _turn(dialogue_id="greeting-01", expected_intent="chitchat", observed_intent="chitchat"),
+        _turn(dialogue_id="greeting-02", expected_intent="chitchat", observed_intent="chitchat"),
+        _turn(dialogue_id="greeting-03", expected_intent="chitchat", observed_intent="security"),
+    ]
+    metrics = compute_dialogue_metrics(turns)
+    quarantine_by_metric = {"conversational_reply_rate": {gate._v2_turn_id(turns[2])}}
+    _info, failures = gate._check_v2(metrics, turns, quarantine_by_metric)
+    assert not any("quarantine-empties-metric" in f for f in failures)
 
 
 # --- main(): end-to-end wiring (no live DB/LLM, same monkeypatch style as cost_cap tests) --
@@ -530,6 +665,32 @@ def test_main_does_not_block_on_quarantined_flaky_items(
     assert "EVAL GATE: PASS" in out
 
 
+def test_main_fails_when_quarantine_empties_a_metrics_denominator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """DA finding 1, end-to-end: quarantining EVERY answerable item that feeds ``correctness``
+    (each entry individually valid) must still FAIL the gate -- never silently PASS with a
+    vacuous 1.0. Fails on pre-exam-quarantine-fix code."""
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    _patch_eval_paths(monkeypatch, eval_dir)
+    _write(
+        eval_dir / "quarantine.json",
+        [
+            _valid_entry(id="sqli-prepared", metric="correctness", debt_row="DEBT-090"),
+            _valid_entry(id="injection-rank-2025", metric="correctness", debt_row="DEBT-091"),
+            _valid_entry(id="bac-rank-2021", metric="correctness", debt_row="DEBT-092"),
+        ],
+    )
+    _patch_pipeline(monkeypatch, _flaky_v1_results(), [])
+
+    rc = gate.main(["--max-eur", "1000"])
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "quarantine-empties-metric" in out
+    assert "correctness" in out
+
+
 def test_main_fails_on_an_expired_quarantine_entry_even_if_the_metric_itself_passes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -606,3 +767,38 @@ def test_main_fails_when_a_deterministic_metric_is_named_in_quarantine_json(
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "quarantine-not-allowed" in out
+
+
+def test_main_fails_before_touching_the_stack_on_a_duplicate_quarantine_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """DA finding 2, end-to-end: a second entry for an already-present (id, metric) pair
+    fails before the stack check -- same discipline as the malformed/not-allowed cases above.
+    Fails on pre-exam-quarantine-fix code."""
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    now = dt.datetime.now(dt.UTC)
+    first = _valid_entry(
+        id="sqli-prepared",
+        metric="correctness",
+        added_at=now - dt.timedelta(days=6),
+        expires_at=now + dt.timedelta(days=1),
+    )
+    second = _valid_entry(
+        id="sqli-prepared",
+        metric="correctness",
+        added_at=now,
+        expires_at=now + dt.timedelta(days=7),
+    )
+    _write(eval_dir / "quarantine.json", [first, second])
+    monkeypatch.setattr(gate, "QUARANTINE_PATH", eval_dir / "quarantine.json")
+
+    def _must_not_be_called() -> bool:
+        raise AssertionError("must not reach the stack check on a duplicate quarantine entry")
+
+    monkeypatch.setattr(gate, "_stack_available", _must_not_be_called)
+
+    rc = gate.main(["--max-eur", "1000"])
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "quarantine-duplicate" in out
