@@ -18,22 +18,39 @@ here calls an LLM at all.
    grading "is this faithful/correct" never notices a citation that points nowhere; this is
    a plain range check, no judgement involved.
 3. **missing-required-fact** -- an item's own fixture MAY name verbatim strings (e.g. an
-   OWASP code like ``"A01:2021"``) that MUST appear in a non-abstained answer. Case-sensitive
-   substring match, by design (a deterministic check must never itself need fuzzy/LLM
-   matching). ``required_facts`` defaults to ``()`` -- infrastructure-ready, not yet wired
-   into ``eval/golden_set.jsonl``/``eval/golden_set_v2.jsonl`` (those two files are outside
-   this block's declared ``touches``; see the ADR's "Self-reported boundaries" and this
-   block's report for the follow-up).
+   OWASP code like ``"A01"``) that MUST appear in a non-abstained answer. The match is
+   normalised (case-fold + strip diacritics + collapse whitespace) on BOTH sides (T15.17.7,
+   exam-v2-facts) -- robust to how the SAME fact happens to be rendered (casing, an accented
+   neighbour elsewhere in the sentence, incidental double spaces) but never to a genuinely
+   MISSING fact: a deterministic check must never itself need fuzzy/LLM matching, only a
+   normalised exact substring one. ``required_facts`` defaults to ``()`` -- a genuine no-op on
+   any fixture row that does not set the key. Wired into the real
+   ``eval/golden_set.jsonl``/``eval/golden_set_v2.jsonl`` for the answerable items where a
+   fact is unambiguous and stable (T15.17.7); every other item is deliberately left unset
+   where wording legitimately varies (see the ADR).
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from rag_app.generation import is_citation_only_or_empty
 
 _BRACKET_RE = re.compile(r"\[([^\]]*\d[^\]]*)\]")
 _DIGITS_RE = re.compile(r"\d+")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _normalize_for_fact_match(text: str) -> str:
+    """Case/diacritic/whitespace-insensitive form used by :func:`check_required_facts` for
+    BOTH the answer text and each required fact -- NFKD-decompose, drop combining marks
+    (accents), casefold, and collapse any run of whitespace to a single space. Two strings
+    that normalise to the same value are the SAME fact as far as this check is concerned; two
+    that do not are genuinely different, so a truly missing fact still fails."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    without_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return _WHITESPACE_RE.sub(" ", without_marks.casefold()).strip()
 
 
 def check_citation_validity(answer_text: str, n_chunks: int) -> bool:
@@ -50,9 +67,14 @@ def check_citation_validity(answer_text: str, n_chunks: int) -> bool:
 
 
 def check_required_facts(answer_text: str, required_facts: tuple[str, ...]) -> list[str]:
-    """Required facts/codes named by the item's own fixture that must appear VERBATIM in a
-    non-abstained answer. Returns the missing ones (empty list = all present)."""
-    return [fact for fact in required_facts if fact not in answer_text]
+    """Required facts/codes named by the item's own fixture that must appear in a
+    non-abstained answer, matched after normalising both sides (case/diacritics/whitespace --
+    see :func:`_normalize_for_fact_match`). Returns the missing ones, in their ORIGINAL form
+    (empty list = all present)."""
+    normalized_answer = _normalize_for_fact_match(answer_text)
+    return [
+        fact for fact in required_facts if _normalize_for_fact_match(fact) not in normalized_answer
+    ]
 
 
 def check_item(

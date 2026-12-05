@@ -42,6 +42,37 @@ def test_no_required_facts_is_always_a_pass() -> None:
     assert check_required_facts("anything at all", ()) == []
 
 
+# --- T15.17.7: normalised matching (case/diacritics/whitespace), never a missing fact ------
+
+
+def test_a_different_case_fact_still_matches() -> None:
+    """ "A01" must match "a01" -- the SAME code, just differently cased."""
+    assert check_required_facts("broken access control is a01 in the top 10.", ("A01",)) == []
+
+
+def test_a_fact_with_an_accented_neighbour_still_matches() -> None:
+    """Diacritics elsewhere in the sentence (Spanish) must never block a match on a fact
+    that itself has no accent."""
+    assert check_required_facts("la inyección es A03 (tercer puesto) en el top 10.", ("A03",)) == []
+
+
+def test_an_accented_fact_matches_its_unaccented_rendering() -> None:
+    """The fact itself may carry an accent (e.g. "Inyección") while the answer renders it
+    without one -- both normalise to the same form."""
+    assert check_required_facts("la inyeccion es A03 en el top 10.", ("Inyección",)) == []
+
+
+def test_incidental_extra_whitespace_still_matches() -> None:
+    """Whitespace amount (single vs double space, or a newline) must never block a match --
+    only a genuinely missing fact may."""
+    assert check_required_facts("A01   (first)\nin the 2021 Top 10.", ("A01 (first)",)) == []
+
+
+def test_a_fact_that_is_genuinely_absent_still_fails_after_normalisation() -> None:
+    """Normalisation must never turn a real miss into a pass."""
+    assert check_required_facts("broken access control is second.", ("A01",)) == ["A01"]
+
+
 # --- check_item: the combined P3 verdict for one answer --------------------------------------
 
 
@@ -76,6 +107,19 @@ def test_a_missing_required_fact_is_reported_by_check_item() -> None:
         required_facts=("A01:2021",),
     )
     assert failures == ["missing-required-fact: ['A01:2021']"]
+
+
+def test_a_planted_answer_missing_its_required_fact_fails_on_every_one_of_three_calls() -> None:
+    """T15.17.7's own Done-when: a planted answer missing its required fact fails
+    deterministically 3/3, nothing here is non-deterministic."""
+    for _ in range(3):
+        failures = check_item(
+            "Broken access control is the first item on the list [1].",
+            abstained=False,
+            n_chunks=1,
+            required_facts=("A01",),
+        )
+        assert failures == ["missing-required-fact: ['A01']"]
 
 
 def test_multiple_failures_are_all_reported_together() -> None:

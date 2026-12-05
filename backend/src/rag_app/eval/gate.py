@@ -595,25 +595,43 @@ def _check_v2(
 # item/turn, independent of the judge-based `_check`/`_check_v2` metrics above. A bare "[1]"
 # answer fails here on every single run (nothing here is non-deterministic), which is this
 # row's own Done-when.
-def _deterministic_failures(results: list[ItemResult]) -> list[str]:
+def _deterministic_failures(results: list[ItemResult], items: list[GoldenItem]) -> list[str]:
+    items_by_id = {item.id: item for item in items}
     failures: list[str] = []
     for result in results:
         if not result.answerable or result.abstained:
             continue
+        item = items_by_id.get(result.id)
+        required_facts = item.required_facts if item else ()
         for issue in check_item(
-            result.answer_text, abstained=False, n_chunks=len(result.retrieved_docs)
+            result.answer_text,
+            abstained=False,
+            n_chunks=len(result.retrieved_docs),
+            required_facts=required_facts,
         ):
             failures.append(f"deterministic[{result.id}]: {issue}")
     return failures
 
 
-def _deterministic_failures_v2(results: list[DialogueTurnResult]) -> list[str]:
+def _deterministic_failures_v2(
+    results: list[DialogueTurnResult], dialogues: list[Dialogue]
+) -> list[str]:
+    turns_by_key = {
+        (dialogue.id, index): turn
+        for dialogue in dialogues
+        for index, turn in enumerate(dialogue.turns)
+    }
     failures: list[str] = []
     for result in results:
         if not result.answerable or result.abstained:
             continue
+        turn = turns_by_key.get((result.dialogue_id, result.turn_index))
+        required_facts = turn.required_facts if turn else ()
         for issue in check_item(
-            result.reply_text, abstained=False, n_chunks=len(result.retrieved_docs)
+            result.reply_text,
+            abstained=False,
+            n_chunks=len(result.retrieved_docs),
+            required_facts=required_facts,
         ):
             failures.append(f"deterministic[{_v2_turn_id(result)}]: {issue}")
     return failures
@@ -635,6 +653,36 @@ def _artefact_filename(item_id: str) -> str:
     contains."""
     safe = _UNSAFE_ARTEFACT_CHARS.sub("_", item_id)
     return f"{safe}.json"
+
+
+def _expected_artefact_filenames(items: list[GoldenItem], dialogues: list[Dialogue]) -> set[str]:
+    """Every filename THIS run is about to write (T15.17.7, DA-exam-v2-gate-1) -- computed
+    from the golden-set definitions themselves (``items``/``dialogues``), never from the
+    results, so an id removed/renamed from ``eval/golden_set.jsonl``/``golden_set_v2.jsonl``
+    is simply absent from this set on the very next run."""
+    names = {_artefact_filename(item.id) for item in items}
+    names.update(
+        _artefact_filename(f"{dialogue.id}#{index}")
+        for dialogue in dialogues
+        for index in range(len(dialogue.turns))
+    )
+    return names
+
+
+def _prune_stale_artefacts(directory: Path, expected_filenames: set[str]) -> None:
+    """Delete any file in ``directory`` that is not one of THIS run's own artefact files (DA-
+    exam-v2-gate-1): without this, a file for an id removed/renamed from the golden set across
+    a later block is never deleted -- ``eval/artefacts/`` (git-ignored, so never caught by a
+    diff) accumulates stale files indefinitely and can mislead a future diagnosis.
+
+    Guarded against path mistakes: never recurses into a subdirectory, never removes anything
+    but a plain file, never removes ``directory`` itself, and is a silent no-op when
+    ``directory`` does not exist yet (nothing to prune on the very first run)."""
+    if not directory.exists():
+        return
+    for entry in directory.iterdir():
+        if entry.is_file() and entry.name not in expected_filenames:
+            entry.unlink()
 
 
 def _env_hash(exam_env: ExamEnv | None) -> str:
@@ -675,7 +723,10 @@ def _write_v1_artefacts(
             []
             if not result.answerable or result.abstained
             else check_item(
-                result.answer_text, abstained=False, n_chunks=len(result.retrieved_docs)
+                result.answer_text,
+                abstained=False,
+                n_chunks=len(result.retrieved_docs),
+                required_facts=item.required_facts if item else (),
             )
         )
         row = {
@@ -719,7 +770,12 @@ def _write_v2_artefacts(
         deterministic = (
             []
             if not result.answerable or result.abstained
-            else check_item(result.reply_text, abstained=False, n_chunks=len(result.retrieved_docs))
+            else check_item(
+                result.reply_text,
+                abstained=False,
+                n_chunks=len(result.retrieved_docs),
+                required_facts=turn.required_facts if turn else (),
+            )
         )
         turn_id = _v2_turn_id(result)
         row = {
@@ -886,6 +942,9 @@ def main(argv: list[str] | None = None) -> int:
     # in test_eval_gate_quarantine.py do) redirects artefact writes too, never the real
     # eval/artefacts/ directory in the repo.
     artefacts_dir = EVAL_DIR / "artefacts"
+    # DA-exam-v2-gate-1 / T15.17.7: clear stale per-item files (an id removed/renamed from the
+    # golden set since the last run) BEFORE writing this run's own files below.
+    _prune_stale_artefacts(artefacts_dir, _expected_artefact_filenames(items, dialogues))
     _write_v1_artefacts(artefacts_dir, items, results, env_hash)
     _write_v2_artefacts(artefacts_dir, dialogues, v2_results, env_hash)
 
@@ -897,8 +956,8 @@ def main(argv: list[str] | None = None) -> int:
     failures = (
         _check(metrics, results, quarantine_by_metric)
         + v2_failures
-        + _deterministic_failures(results)
-        + _deterministic_failures_v2(v2_results)
+        + _deterministic_failures(results, items)
+        + _deterministic_failures_v2(v2_results, dialogues)
     )
     for entry in expired_quarantine:
         age = now - entry.expires_at

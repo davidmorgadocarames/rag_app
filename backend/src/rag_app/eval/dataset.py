@@ -38,6 +38,12 @@ class GoldenItem:
     expected_doc: str | None
     version: str | None
     answerable: bool
+    # T15.17.7 (exam-v2-facts): codes/terms the item's own fixture names as REQUIRED, verbatim
+    # (modulo case/diacritics/whitespace -- `rag_app.eval.deterministic.check_required_facts`),
+    # in a non-abstained answer. Corpus-agnostic: the fact lives in THIS item's own JSON row,
+    # never hard-coded anywhere in code. Defaults to `()` (no-op) so every existing fixture row
+    # without the key keeps loading unchanged.
+    required_facts: tuple[str, ...] = ()
 
 
 def load_golden_set(path: Path = DEFAULT_GOLDEN_SET) -> list[GoldenItem]:
@@ -57,6 +63,7 @@ def load_golden_set(path: Path = DEFAULT_GOLDEN_SET) -> list[GoldenItem]:
                     expected_doc=row.get("expected_doc"),
                     version=row.get("version"),
                     answerable=bool(row["answerable"]),
+                    required_facts=tuple(row.get("required_facts", ())),
                 )
             )
     return items
@@ -80,6 +87,9 @@ class Turn:
     expected_doc: str | None = None
     answerable: bool | None = None
     ground_truth: str | None = None
+    # T15.17.7 (exam-v2-facts): same meaning as `GoldenItem.required_facts` above, for a v2
+    # turn. Defaults to `()`.
+    required_facts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.expected_intent not in ALLOWED_INTENTS:
@@ -119,6 +129,7 @@ def _turn_from_row(row: dict[str, Any]) -> Turn:
         expected_doc=row.get("expected_doc"),
         answerable=row.get("answerable"),
         ground_truth=row.get("ground_truth"),
+        required_facts=tuple(row.get("required_facts", ())),
     )
 
 
@@ -136,6 +147,7 @@ def _wrap_legacy_row(row: dict[str, Any]) -> Dialogue:
         expected_doc=row.get("expected_doc"),
         answerable=bool(row["answerable"]),
         ground_truth=row.get("ground_truth"),
+        required_facts=tuple(row.get("required_facts", ())),
     )
     return Dialogue(id=row["id"], turns=(turn,))
 
