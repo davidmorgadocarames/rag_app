@@ -60,6 +60,7 @@ def evaluate(
                 abstained=answer.abstained,
                 grounded=answer.grounded,
                 correct=correct,
+                answer_text=answer.text,
             )
         )
     return results

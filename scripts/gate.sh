@@ -187,6 +187,7 @@ migrations-roundtrip db 180
 backup-drill     db 300
 erasure-scale    db 600
 restart-check    docker 900
+exam-env         seed 30
 eval             seed 1200
 adversarial-eval seed 120
 latency          seed 900
@@ -827,6 +828,20 @@ step_restart-check() {
   return "${PIPESTATUS[0]}"
 }
 
+# T15.17.2 (exam-v2-gate, DEC-090 D2): verifies eval/exam_env.toml's FIXED fields against the
+# live Ollama -- a changed model digest, or a manifest edited away from its one sane setting,
+# FAILS here before a single exam question is asked. "Absorbs" DEC-089 A's OLLAMA_NUM_PARALLEL
+# hard fail in the sense that this is now the FIRST place a bad environment shows up in a
+# --full run's step order (STEP_TABLE above lists it right before `eval`); step_eval/
+# step_latency below keep their own require_ollama_num_parallel call too, as a
+# belt-and-suspenders safety net for anyone who runs `--only eval`/`--only latency` alone,
+# without `exam-env` -- never removed, so neither step's pre-existing tested behaviour changes.
+step_exam-env() {
+  require_ollama_num_parallel || return 1
+  need_venv || return 1
+  (cd backend && "$PY" -m rag_app.eval.exam_env --require-stack)
+}
+
 step_eval() {
   require_ollama_num_parallel || return 1
   need_venv || return 1
@@ -1443,6 +1458,7 @@ check_ollama_num_parallel() {
 # "<container id> <value>" (value may be empty -- the container exists but never set the var)
 # when a container is found serving the resolved port, or nothing at all when none is.
 _container_ollama_num_parallel() {
+  local port container val
   # Test-only override (same convention as GATE_OLLAMA_PID_FOR_TEST above): ${VAR+x} tests
   # whether the variable is SET AT ALL (an explicit empty string is a valid override meaning
   # "no container found"), so a test can deterministically drive every branch below without
@@ -1451,7 +1467,19 @@ _container_ollama_num_parallel() {
     [ -n "$GATE_CONTAINER_OLLAMA_FOR_TEST" ] && echo "$GATE_CONTAINER_OLLAMA_FOR_TEST"
     return 0
   fi
-  local port container val
+  # DEBT-081(b) (exam-v2-gate): a SECOND, finer-grained test-only override that exercises the
+  # REAL env-parsing pipeline below (duplicate-line "last wins" via `tail -1`, a value with
+  # incidental whitespace) without shelling out to docker at all -- GATE_CONTAINER_OLLAMA_FOR_TEST
+  # above bypasses that parsing entirely (it hands back the already-resolved "<cid> <val>"
+  # pair), so it cannot cover either edge case on its own (DA finding 6, exam-quarantine-fix,
+  # reasoned but never executed -- no docker available in that session). A fixed test
+  # container id is fine here: this override is only ever read in a test.
+  if [ -n "${GATE_CONTAINER_ENV_FOR_TEST+x}" ]; then
+    val="$(printf '%s\n' "$GATE_CONTAINER_ENV_FOR_TEST" \
+      | sed -n 's/^OLLAMA_NUM_PARALLEL=//p' | tail -1)"
+    echo "gate-container-env-for-test $val"
+    return 0
+  fi
   port="$(printf '%s' "${OLLAMA_HOST:-}" | sed -n 's#.*:\([0-9]\{1,5\}\)/*$#\1#p')"
   [ -n "$port" ] || port=11434
   command -v docker >/dev/null 2>&1 || return 0

@@ -20,6 +20,19 @@ from typing import Any
 import httpx
 
 
+def fetch_tags(host: str, *, timeout: float = 10) -> dict[str, Any]:
+    """The raw ``/api/tags`` response from the Ollama server at ``host``. Raises
+    ``httpx.HTTPError``/``ValueError`` on an unreachable host or a non-JSON body -- callers
+    (this module's own ``main`` below, and ``rag_app.eval.exam_env.check_exam_env``, T15.17.2)
+    catch those themselves so each can report the failure in its own idiom (SKIP vs FAIL).
+    Pulled out of ``main`` (exam-v2-gate) so the exam-environment manifest check reuses this
+    exact fetch instead of a second, separately-maintained copy of the same three lines."""
+    response = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=timeout)
+    response.raise_for_status()
+    result: dict[str, Any] = response.json()
+    return result
+
+
 def model_digest(tags: dict[str, Any], model: str) -> str | None:
     """Digest of ``model`` in an ``/api/tags`` response (a bare name means ``:latest``)."""
     wanted = {model} if ":" in model else {model, f"{model}:latest"}
@@ -43,9 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         host = host or settings.ollama_host
         model = model or settings.embed_model
     try:
-        response = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=10)
-        response.raise_for_status()
-        tags = response.json()
+        tags = fetch_tags(host)
     except (httpx.HTTPError, ValueError) as exc:
         print(f"ollama_digest: {host} unreachable: {exc}", file=sys.stderr)
         return 1

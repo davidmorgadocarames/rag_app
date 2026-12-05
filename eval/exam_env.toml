@@ -1,0 +1,66 @@
+# Exam-environment manifest (T15.17.2, DEC-090 D2).
+#
+# FIXED fields below are verified before the blocking exam runs (`exam-env` gate step,
+# scripts/gate.sh, runs right before `eval`/`latency`): a mismatch fails the gate BEFORE a
+# single exam question is asked (T15.17.2's own Done-when). REGISTERED fields are recorded
+# for information only and are NEVER enforced -- red-team finding R2
+# (status/proposals/2026-12-04_examen-e-iac-revision-en-cascada.md §6) warned that pinning a
+# GPU driver/CUDA version would block the whole exam on the next routine Windows Update; this
+# file deliberately keeps that class of fact out of the FIXED set.
+#
+# tools/ops/resume.sh (private, orchestrator-owned) reads [ollama] when (re)starting Ollama
+# (DEC-090 D2) -- the exact keys it needs are `ollama.engine` and `ollama.num_parallel"
+# (see backend/src/rag_app/eval/exam_env.py's module docstring for the full manifest schema
+# consumed by the gate step itself).
+
+[model]
+# FIXED: the exam blocks (`exam-env` gate step) if the live Ollama server's digest for this
+# model differs from the one recorded here -- a silently-upgraded/re-pulled/re-quantised
+# model build would otherwise change every answer without a single line of code changing.
+# This is the ONE model the whole system uses for answer generation, the correctness/
+# no-claims judges and the router (rag_app.config.Settings.llm_model: "only 3 models across
+# the whole system"); the embedding model's own digest is checked separately, by the
+# pre-existing gate-seed staleness check (backend/src/rag_app/devtools/ollama_digest.py's own
+# module docstring, DA-B-9).
+#
+# Refresh after an intentional model change with:
+#   python -m rag_app.devtools.ollama_digest --model <name>
+# (the raw hex digest Ollama's own /api/tags reports -- no "sha256:" prefix, matching
+# ollama_digest.py's own output format exactly so a refresh is a straight copy-paste)
+name = "qwen2.5:7b-instruct-q4_K_M"
+digest = "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e"
+
+[ollama]
+# FIXED: `engine` is "ollama" today; a "vllm" profile is added by 16b-vllm for the
+# termometer run only (vLLM request-batching makes it non-deterministic by default -- the
+# BLOCKING exam stays on Ollama until/unless vLLM's own "batch-invariant" mode is verified,
+# status/proposals/2026-12-04_examen-e-iac-revision-en-cascada.md §4).
+# FIXED: `num_parallel` must be 1 (DEC-089 A) -- concurrent requests race inside Ollama's own
+# runner and break the deterministic, seed-42 exam (DEC-064).
+engine = "ollama"
+num_parallel = 1
+# REGISTERED only: informational, never enforced by `exam-env` -- a real host check (the
+# live model digest above) already proves the exam talks to the right server; recording the
+# expected URL here is for a human reading this file, not for the gate step itself.
+host = "http://localhost:11434"
+
+[sampling]
+# FIXED: temperature is ALWAYS 0 everywhere in the exam path (DEC-090 D3, user rule) -- the
+# answer call, both judges (judge.py) and the router/understand() call. This field is a
+# documented, sanity-checked constant (`exam_env.load_exam_env` fails if it is ever anything
+# but 0.0) rather than something read at runtime: every real call already hard-codes
+# `temperature=0.0` in code (generation.py, judge.py, assistant/router.py) -- this entry
+# exists so a reviewer/the ADR has ONE place that states the rule, and so an accidental typo
+# in this file itself is caught, not so the gate reads this value and threads it through.
+temperature = 0.0
+
+# Self-reported boundary (DEBT-081(c), documented here AND in the ADR, NOT changed -- the
+# canary token MUST stay random for leak detection, F79-investigate): even with
+# num_parallel=1 and temperature=0.0 fixed above, `generation.build_messages` embeds a FRESH,
+# per-process random canary token (Settings.canary_token, guardrails.canary_system_suffix)
+# into the ANSWER system prompt on every process start (`get_settings()` is uncached). Two
+# separate `gate.sh` invocations therefore send a genuinely different system prompt to the
+# answer call even though every FIXED field above is identical between them -- "fixed
+# config => byte-identical answer" only holds WITHIN one process/gate run, never ACROSS two.
+# The judge/no-claims prompts never include the canary suffix and are unaffected. See the
+# ADR's "Self-reported boundaries" section.

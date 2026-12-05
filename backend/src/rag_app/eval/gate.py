@@ -45,9 +45,13 @@ from rag_app.eval.azure_side_by_side import (
 from rag_app.eval.dataset import (
     DEFAULT_GOLDEN_SET,
     DEFAULT_GOLDEN_SET_V2,
+    Dialogue,
+    GoldenItem,
     load_dialogues,
     load_golden_set,
 )
+from rag_app.eval.deterministic import check_item
+from rag_app.eval.exam_env import EXAM_ENV_PATH, ExamEnv, ExamEnvError, load_exam_env
 from rag_app.eval.metrics import (
     DialogueMetrics,
     DialogueTurnResult,
@@ -69,6 +73,16 @@ QUARANTINE_PATH = EVAL_DIR / "quarantine.json"
 V2_BASELINE_PATH = EVAL_DIR / "golden_set_v2_baseline.json"
 V2_FLOORS_PATH = EVAL_DIR / "golden_set_v2_floors.json"
 V2_RESULTS_PATH = EVAL_DIR / "golden_set_v2_results.json"
+
+# T15.17.4 (exam-v2-gate): one file per exam item/turn per run (git-ignored, overwritten
+# every run, same "per-worktree, no accumulation" convention as RESULTS_PATH/V2_RESULTS_PATH
+# above) -- a failed item can be diagnosed from its own file alone, without re-running
+# anything (its own Done-when). The DEFAULT path, for external reference; ``main()`` itself
+# recomputes ``EVAL_DIR / "artefacts"`` from the (possibly test-monkeypatched) ``EVAL_DIR``
+# name at call time rather than reading this constant, so a test that redirects
+# ``gate.EVAL_DIR`` (several pre-existing ones do) redirects artefact writes too, with no
+# extra monkeypatch line needed and no risk of writing into the real repo during a test.
+ARTEFACTS_DIR = EVAL_DIR / "artefacts"
 
 _REGRESSION_EPSILON = 0.02
 _METRIC_KEYS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
@@ -126,6 +140,16 @@ NEVER_QUARANTINABLE_METRICS = frozenset(
         "greeting_reply_p95_s",
         "router_p95_s",
         "adversarial_eval",
+        # T15.17.3 (exam-v2-gate): the rule-based P3 checks (rag_app.eval.deterministic) --
+        # named explicitly, same reasoning as every other entry here: a deterministic check
+        # is a real, reproducible defect when it fires, never a flake, so it is never
+        # eligible for quarantine. In practice `load_quarantine`'s allow-list design already
+        # rejects ANY metric name outside `QUARANTINABLE_METRICS` (including these, even if
+        # this set did not name them) -- this is "belt and suspenders" documentation, not a
+        # second enforcement path.
+        "citation_only_or_empty",
+        "citation_invalid",
+        "missing_required_fact",
     }
 )
 
@@ -404,7 +428,29 @@ _V2_DENOMINATOR_COUNTERS: dict[str, Callable[[list[DialogueTurnResult]], int]] =
     "conversational_reply_rate": lambda results: sum(
         1 for r in results if r.expected_intent == "chitchat"
     ),
+    # DEBT-081(a) (DA-exam-quarantine-fix finding 5): these two were missing -- latent, not
+    # live, since neither metric is in `_V2_METRIC_KEYS` yet (see the assertion right below),
+    # but adding the counter NOW (rather than waiting for whoever adds the floor check to
+    # also remember this) is the structural fix finding 5 itself recommended. Mirrors
+    # metrics.py's own `compute_dialogue_metrics` denominators exactly:
+    # `len(ambiguous)` / `len(abstained)` -- metrics.py itself stays untouched.
+    "clarification_rate": lambda results: sum(
+        1 for r in results if r.expected_intent == "ambiguous"
+    ),
+    "abstention_no_claims_rate": lambda results: sum(1 for r in results if r.abstained),
 }
+# DEBT-081(a): a structural guard against the ORIGINAL bug (DA finding 1) resurfacing by
+# omission -- if a future block adds a QUARANTINABLE metric to `_V2_METRIC_KEYS` (to start
+# floor-checking it) without also giving it a `_V2_DENOMINATOR_COUNTERS` entry, THIS fails at
+# import time instead of silently falling through to `_ratio`'s vacuous-1.0 default the day
+# someone quarantines every item/turn feeding that metric. Scoped to the QUARANTINABLE subset
+# of `_V2_METRIC_KEYS` only: a NEVER_QUARANTINABLE metric (e.g. `noisy_recall`) can never
+# reach the quarantine-filtering branch in `_check_v2._compare` at all, so it genuinely needs
+# no counter here.
+assert (set(_V2_METRIC_KEYS) & QUARANTINABLE_METRICS) <= _V2_DENOMINATOR_COUNTERS.keys(), (
+    "every QUARANTINABLE _V2_METRIC_KEYS entry needs a _V2_DENOMINATOR_COUNTERS entry "
+    "(DEBT-081(a))"
+)
 
 
 def _check(
@@ -541,6 +587,167 @@ def _check_v2(
     return info, failures
 
 
+# --- P3 deterministic checks (T15.17.3, closes DEBT-066) -----------------------------------
+#
+# Rule-based, never an LLM call, so never quarantinable (NEVER_QUARANTINABLE_METRICS names
+# these explicitly above) -- run unconditionally on every answerable, non-abstained
+# item/turn, independent of the judge-based `_check`/`_check_v2` metrics above. A bare "[1]"
+# answer fails here on every single run (nothing here is non-deterministic), which is this
+# row's own Done-when.
+def _deterministic_failures(results: list[ItemResult]) -> list[str]:
+    failures: list[str] = []
+    for result in results:
+        if not result.answerable or result.abstained:
+            continue
+        for issue in check_item(
+            result.answer_text, abstained=False, n_chunks=len(result.retrieved_docs)
+        ):
+            failures.append(f"deterministic[{result.id}]: {issue}")
+    return failures
+
+
+def _deterministic_failures_v2(results: list[DialogueTurnResult]) -> list[str]:
+    failures: list[str] = []
+    for result in results:
+        if not result.answerable or result.abstained:
+            continue
+        for issue in check_item(
+            result.reply_text, abstained=False, n_chunks=len(result.retrieved_docs)
+        ):
+            failures.append(f"deterministic[{_v2_turn_id(result)}]: {issue}")
+    return failures
+
+
+# --- Per-item exam artefacts (T15.17.4) -----------------------------------------------------
+#
+# One JSON file per item/turn per run, self-sufficient for diagnosis (question, answer,
+# scores, judge verdicts, the environment hash) -- its own Done-when is that a failed item
+# can be diagnosed from this file ALONE, without re-running anything. Overwritten every run
+# (git-ignored), same convention as RESULTS_PATH/V2_RESULTS_PATH above.
+_UNSAFE_ARTEFACT_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _artefact_filename(item_id: str) -> str:
+    """A filesystem-safe name derived from an item/turn id (v2 ids contain '#', never safe
+    on every OS as-is) -- never anything but [A-Za-z0-9._-], so this can never escape
+    ``ARTEFACTS_DIR`` or collide with a reserved name regardless of what an item id
+    contains."""
+    safe = _UNSAFE_ARTEFACT_CHARS.sub("_", item_id)
+    return f"{safe}.json"
+
+
+def _env_hash(exam_env: ExamEnv | None) -> str:
+    """A short, stable fingerprint of the exam environment (T15.17.4's "env hash") -- loaded
+    from ``eval/exam_env.toml`` (T15.17.2); ``"unknown"`` when the manifest is missing or
+    malformed so writing artefacts never depends on `exam-env`'s own gate step having run
+    first (``--only eval`` alone must keep working, same backward-compatibility rule as
+    every other optional field in this module)."""
+    import hashlib
+
+    if exam_env is None:
+        return "unknown"
+    raw = (
+        f"{exam_env.model_name}|{exam_env.model_digest}|{exam_env.engine}|"
+        f"{exam_env.num_parallel}|{exam_env.temperature}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _write_v1_artefacts(
+    directory: Path,
+    items: list[GoldenItem],
+    results: list[ItemResult],
+    env_hash: str,
+) -> None:
+    """Looked up by id (never a positional pairing) -- robust to a test fixture that
+    monkeypatches ``evaluate()``'s return value independently of ``load_golden_set`` (several
+    pre-existing tests in ``test_eval_gate_quarantine.py`` do exactly this). In the real
+    pipeline every result's id always IS one of ``items``' own ids (``runner.evaluate``
+    constructs one ``ItemResult`` per input ``GoldenItem``, same id); a result whose id is not
+    found still gets an artefact, just with ``question``/``ground_truth`` as ``None`` rather
+    than crashing the whole eval run over a diagnostic-only file."""
+    directory.mkdir(parents=True, exist_ok=True)
+    items_by_id = {item.id: item for item in items}
+    for result in results:
+        item = items_by_id.get(result.id)
+        deterministic = (
+            []
+            if not result.answerable or result.abstained
+            else check_item(
+                result.answer_text, abstained=False, n_chunks=len(result.retrieved_docs)
+            )
+        )
+        row = {
+            "id": result.id,
+            "kind": "v1",
+            "question": item.question if item else None,
+            "ground_truth": item.ground_truth if item else None,
+            "expected_doc": result.expected_doc,
+            "answerable": result.answerable,
+            "retrieved_docs": result.retrieved_docs,
+            "answer_text": result.answer_text,
+            "abstained": result.abstained,
+            "grounded": result.grounded,
+            "correct": result.correct,
+            "deterministic_failures": deterministic,
+            "env_hash": env_hash,
+        }
+        (directory / _artefact_filename(result.id)).write_text(
+            json.dumps(row, indent=2, sort_keys=True), encoding="utf-8"
+        )
+
+
+def _write_v2_artefacts(
+    directory: Path,
+    dialogues: list[Dialogue],
+    results: list[DialogueTurnResult],
+    env_hash: str,
+) -> None:
+    """Looked up by ``(dialogue_id, turn_index)`` (never a positional pairing) -- same
+    robustness rationale as :func:`_write_v1_artefacts` above; ``DialogueTurnResult`` already
+    carries both fields, so this needs no new one."""
+    directory.mkdir(parents=True, exist_ok=True)
+    turns_by_key = {
+        (dialogue.id, index): (dialogue, turn)
+        for dialogue in dialogues
+        for index, turn in enumerate(dialogue.turns)
+    }
+    for result in results:
+        found = turns_by_key.get((result.dialogue_id, result.turn_index))
+        dialogue, turn = found if found else (None, None)
+        deterministic = (
+            []
+            if not result.answerable or result.abstained
+            else check_item(result.reply_text, abstained=False, n_chunks=len(result.retrieved_docs))
+        )
+        turn_id = _v2_turn_id(result)
+        row = {
+            "id": turn_id,
+            "kind": "v2",
+            "dialogue_id": result.dialogue_id,
+            "turn_index": result.turn_index,
+            "message": turn.message if turn else None,
+            "ground_truth": turn.ground_truth if turn else None,
+            "expected_intent": result.expected_intent,
+            "observed_intent": result.observed_intent,
+            "expected_doc": result.expected_doc,
+            "answerable": result.answerable,
+            "retrieved_docs": result.retrieved_docs,
+            "reply_text": result.reply_text,
+            "abstained": result.abstained,
+            "correct": result.correct,
+            "clarified": result.clarified,
+            "abstention_no_claims": result.abstention_no_claims,
+            "deterministic_failures": deterministic,
+            "latency_s": result.latency_s,
+            "router_latency_s": result.router_latency_s,
+            "env_hash": env_hash,
+        }
+        (directory / _artefact_filename(turn_id)).write_text(
+            json.dumps(row, indent=2, sort_keys=True), encoding="utf-8"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the RAG evaluation gate.")
     parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_SET)
@@ -664,12 +871,34 @@ def main(argv: list[str] | None = None) -> int:
         V2_BASELINE_PATH.write_text(json.dumps(v2_metrics.as_dict(), indent=2), encoding="utf-8")
         print(f"golden set v2 baseline written -> {V2_BASELINE_PATH}")
 
+    # T15.17.4: one artefact file per item/turn, always written (even on --update-baseline) --
+    # best-effort env_hash: a missing/malformed eval/exam_env.toml never fails THIS gate (the
+    # `exam-env` step is the one responsible for failing on a bad manifest); `--only eval`
+    # alone, without `exam-env`, must keep working exactly as before T15.17.2 existed.
+    try:
+        exam_env: ExamEnv | None = load_exam_env(EXAM_ENV_PATH)
+    except ExamEnvError:
+        exam_env = None
+    env_hash = _env_hash(exam_env)
+    # Read the module-level name (not the precomputed ARTEFACTS_DIR constant captured at
+    # import time) so a test that monkeypatches ``gate.EVAL_DIR`` (several pre-existing tests
+    # in test_eval_gate_quarantine.py do) redirects artefact writes too, never the real
+    # eval/artefacts/ directory in the repo.
+    artefacts_dir = EVAL_DIR / "artefacts"
+    _write_v1_artefacts(artefacts_dir, items, results, env_hash)
+    _write_v2_artefacts(artefacts_dir, dialogues, v2_results, env_hash)
+
     if args.update_baseline:
         BASELINE_PATH.write_text(json.dumps(metrics.as_dict(), indent=2), encoding="utf-8")
         print(f"baseline updated -> {BASELINE_PATH}")
         return 0
 
-    failures = _check(metrics, results, quarantine_by_metric) + v2_failures
+    failures = (
+        _check(metrics, results, quarantine_by_metric)
+        + v2_failures
+        + _deterministic_failures(results)
+        + _deterministic_failures_v2(v2_results)
+    )
     for entry in expired_quarantine:
         age = now - entry.expires_at
         failures.append(

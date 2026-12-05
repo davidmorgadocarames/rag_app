@@ -724,6 +724,15 @@ def _is_citation_only_or_empty(text: str) -> bool:
     return residue == ""
 
 
+def is_citation_only_or_empty(text: str) -> bool:
+    """Public wrapper for :func:`_is_citation_only_or_empty` (T15.17.3, exam-v2-gate): the
+    SAME rule the F70 retry/abstain guard already applies, reused as an INDEPENDENT
+    deterministic gate-level check that never trusts this module's own abstention decision
+    (closes DEBT-066 -- a judge once scored a bare "[1]" answer CORRECT). See
+    ``rag_app.eval.deterministic.check_item``, the only caller outside this module."""
+    return _is_citation_only_or_empty(text)
+
+
 def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[RetrievedChunk]) -> bool:
     """T13.8.1: three atomic steps (pipeline stage "checking") -- build_check_prompt,
     llm_verdict, parse_verdict -- a separate channel from the unchanged ``groundedness``

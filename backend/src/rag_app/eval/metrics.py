@@ -20,6 +20,11 @@ class ItemResult:
     abstained: bool
     grounded: bool
     correct: bool | None  # judge verdict for answerable items; None for negatives
+    # T15.17.3/T15.17.4 (exam-v2-gate): the raw answer text -- needed for the deterministic
+    # P3 checks (rag_app.eval.deterministic.check_item) and the per-item exam artefact file.
+    # Default "" (not required) so every pre-existing ItemResult(...) construction site in
+    # the test suite keeps working unchanged; rag_app.eval.runner.evaluate always sets it.
+    answer_text: str = ""
 
 
 @dataclass

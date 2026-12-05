@@ -79,15 +79,58 @@ are a human/agent checklist.
   the orchestrator renews the entry with fresh evidence; it is never silently extended.
   **`quarantine-empties-metric` (exam-quarantine-fix, DA finding 1):** `load_quarantine`
   validates each entry independently, so nothing stops several individually-valid entries from
-  together naming every item/turn that feeds one metric. If quarantine filtering would leave a
-  metric's own denominator at 0 when it was non-zero unfiltered, `_check`/`_check_v2` fail the
-  gate with this exact token instead of letting it fall through to `_ratio`'s "no penalty for
-  an empty category" 1.0 default — a quarantine must never turn a metric into a vacuous PASS.
+  together naming every item/turn that feeds one metric. For every metric **this gate actually
+  floor-checks today** (`rag_app.eval.gate._V1_DENOMINATOR_COUNTERS`/`_V2_DENOMINATOR_COUNTERS`
+  — softened wording, DA-exam-quarantine-fix finding 5/DEBT-081(a): not yet a blanket guarantee
+  over every member of `QUARANTINABLE_METRICS`, only the ones wired into `_METRIC_KEYS`/
+  `_V2_METRIC_KEYS`), if quarantine filtering would leave that metric's own denominator at 0
+  when it was non-zero unfiltered, `_check`/`_check_v2` fail the gate with this exact token
+  instead of letting it fall through to `_ratio`'s "no penalty for an empty category" 1.0
+  default — a quarantine must never turn a metric into a vacuous PASS. A module-level assertion
+  in `gate.py` fails at import time if a future block ever adds a QUARANTINABLE metric to
+  `_V2_METRIC_KEYS` without also giving it a `_V2_DENOMINATOR_COUNTERS` entry, so this gap
+  cannot reopen silently.
   **`quarantine-duplicate` (exam-quarantine-fix, DA finding 2):** a second entry for an
   already-present `(id, metric)` pair is rejected by `load_quarantine` itself, before the
   stack check — two staggered entries could otherwise informally extend a quarantine past its
   own 7-day ceiling without ever appearing as one renewal; extend an existing entry in place
   (fresh evidence, a new `expires_at`) instead of adding a second one.
+- **Exam-environment manifest + `exam-env` gate step (T15.17.2, block exam-v2-gate, DEC-090
+  D2).** `eval/exam_env.toml` names the one model build (`rag_app.config.Settings.llm_model`
+  — answer, judge and router all share it), the Ollama engine/parallelism, and the sampling
+  temperature the blocking exam is FIXED for; `rag_app.eval.exam_env.load_exam_env` sanity-
+  checks the file itself (engine supported, `num_parallel == 1`, `temperature == 0.0`), and
+  `check_exam_env` compares the live Ollama server's digest for that model against the
+  manifest's recorded one. The gate step `exam-env` (`scripts/gate.sh`, runs right before
+  `eval`/`latency` in `--full`) fails the gate on either kind of mismatch **before a single
+  exam question is asked** — a changed model digest or an edited-away-from-1 `num_parallel`
+  never silently reaches the exam itself. `step_eval`/`step_latency` keep their own
+  `require_ollama_num_parallel` call too (belt-and-suspenders for `--only eval`/`--only
+  latency` alone, without `exam-env`). `tools/ops/resume.sh` (private, orchestrator-owned)
+  reads `[ollama].engine`/`[ollama].num_parallel` from this same file when (re)starting
+  Ollama. Self-reported boundary (DEBT-081(c)): the per-process random canary token embedded
+  in the answer system prompt (`guardrails.canary_system_suffix`) means "fixed manifest ⇒
+  byte-identical answer" only holds WITHIN one process, never ACROSS two `gate.sh`
+  invocations — documented, by design NOT fixed (the canary must stay random for leak
+  detection); see the ADR.
+- **Deterministic exam checks, P3 (T15.17.3, block exam-v2-gate, closes DEBT-066).**
+  `rag_app.eval.deterministic.check_item` runs three rule-based, LLM-free checks on every
+  answerable, non-abstained item/turn: citation-only-or-empty (the SAME rule the F70 retry/
+  abstain guard already applies, reused here as an INDEPENDENT gate-level check that never
+  trusts the generation pipeline's own abstention decision), citation-invalid (a cited `[n]`
+  outside the retrieved context's own range), and missing-required-fact (an item's own
+  `required_facts`, defaulting to none today — infrastructure-ready, not yet wired into the
+  golden-set fixtures). These never call an LLM, so they are never quarantinable
+  (`NEVER_QUARANTINABLE_METRICS` names them explicitly) and fail on every run, identically —
+  a bare `"[1]"` answer fails 3/3 runs, by construction.
+- **Per-item exam artefacts (T15.17.4, block exam-v2-gate).** Every `eval` run writes one
+  self-sufficient JSON file per golden-set v1 item / v2 turn under `eval/artefacts/`
+  (git-ignored, overwritten every run): question, ground truth, retrieved docs, the raw
+  answer text, every score/judge verdict already computed, the P3 deterministic-check
+  result, and an `env_hash` fingerprint of the exam-environment manifest. A failed item can
+  be diagnosed from its own file alone, without re-running anything. 16-T (Langfuse) is
+  unchanged by this (DEC-090 D4 = A) — `exam_run_id`/`exam_env_hash` are metadata attributes
+  for whenever that lands, not a dependency of this block.
 - **Phase 10 (cloud)** — the deployed Azure URL responds to a health check — automated from
   11b (block D): CD's `deploy` job polls the frontend's `/` and, since 12b (DEC-005/T12.5.6:
   the backend has no public URL to poll directly once ingress goes internal, T12.6b.5), the

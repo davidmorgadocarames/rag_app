@@ -41,6 +41,11 @@ def _item(
     abstained: bool = False,
     grounded: bool = True,
     correct: bool | None = True,
+    # T15.17.3 (exam-v2-gate): a real, non-empty, validly-cited body by default -- the empty
+    # "" ItemResult.answer_text default (kept for pre-T15.17.3 call sites that never touch
+    # answer text) would otherwise trip the NEW `_deterministic_failures` citation-only-or-
+    # empty check on every pre-existing fixture here that goes through `gate.main()`.
+    answer_text: str = "Confirmed per the cited source [1].",
 ) -> ItemResult:
     if retrieved_docs is None:
         retrieved_docs = [expected_doc] if expected_doc else []
@@ -52,6 +57,7 @@ def _item(
         abstained=abstained,
         grounded=grounded,
         correct=correct,
+        answer_text=answer_text,
     )
 
 
@@ -148,6 +154,10 @@ def test_never_quarantinable_metrics_allow_list_is_pinned() -> None:
             "greeting_reply_p95_s",
             "router_p95_s",
             "adversarial_eval",
+            # T15.17.3 (exam-v2-gate): the rule-based P3 checks (rag_app.eval.deterministic).
+            "citation_only_or_empty",
+            "citation_invalid",
+            "missing_required_fact",
         }
     )
 
