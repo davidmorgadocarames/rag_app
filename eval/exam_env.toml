@@ -9,7 +9,7 @@
 # file deliberately keeps that class of fact out of the FIXED set.
 #
 # tools/ops/resume.sh (private, orchestrator-owned) reads [ollama] when (re)starting Ollama
-# (DEC-090 D2) -- the exact keys it needs are `ollama.engine` and `ollama.num_parallel"
+# (DEC-090 D2) -- the exact keys it needs are `ollama.engine` and `ollama.num_parallel`
 # (see backend/src/rag_app/eval/exam_env.py's module docstring for the full manifest schema
 # consumed by the gate step itself).
 
