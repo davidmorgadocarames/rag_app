@@ -3,7 +3,9 @@
 Checks, without any stack:
 
 - ``eval/golden_set.jsonl`` — one JSON object per line with exactly the keys the loader and the
-  runner use; unique ids; answerable items name an ``expected_doc``, negative ones do not;
+  runner use (plus the OPTIONAL ``required_facts`` key, T15.17.7, block exam-v2-facts: a list
+  of non-empty strings naming codes/terms a correct answer must contain, absent on most rows);
+  unique ids; answerable items name an ``expected_doc``, negative ones do not;
 - ``eval/judge_labels.jsonl`` — the judge-validation labels (keys, unique ids, known buckets);
 - ``eval/thresholds.json`` / ``eval/baseline_metrics.json`` — every gated metric present, a
   number in [0, 1];
@@ -25,6 +27,9 @@ from typing import Any
 
 METRICS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
 GOLDEN_KEYS = {"id", "question", "ground_truth", "expected_doc", "version", "answerable"}
+# T15.17.7 (exam-v2-facts): OPTIONAL -- most rows have no `required_facts` key at all; only
+# the items whose correct answer names a stable, unambiguous code/term set it.
+GOLDEN_OPTIONAL_KEYS = {"required_facts"}
 LABEL_KEYS = {"id", "bucket", "question", "reference", "candidate", "label"}
 LABEL_BUCKETS = {"found", "edge", "abstain"}
 
@@ -67,8 +72,9 @@ def check_golden(path: Path, corpus_docs: set[str] | None, errors: list[str]) ->
     for row in rows:
         where = f"{path.name}:{row['_line']}"
         keys = set(row) - {"_line"}
-        if keys != GOLDEN_KEYS:
-            missing, extra = GOLDEN_KEYS - keys, keys - GOLDEN_KEYS
+        missing = GOLDEN_KEYS - keys
+        extra = keys - GOLDEN_KEYS - GOLDEN_OPTIONAL_KEYS
+        if missing or extra:
             errors.append(
                 f"{where}: keys differ (missing {sorted(missing)}, extra {sorted(extra)})"
             )
@@ -87,6 +93,12 @@ def check_golden(path: Path, corpus_docs: set[str] | None, errors: list[str]) ->
             errors.append(f"{where}: expected_doc {doc!r} is not a document of the corpus")
         if row["version"] is not None and not isinstance(row["version"], str):
             errors.append(f"{where}: version must be a string or null")
+        if "required_facts" in row:
+            facts = row["required_facts"]
+            if not isinstance(facts, list) or not all(
+                isinstance(fact, str) and fact for fact in facts
+            ):
+                errors.append(f"{where}: required_facts must be a list of non-empty strings")
     return len(rows)
 
 

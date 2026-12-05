@@ -523,6 +523,38 @@ def test_schema_check_rejects_an_unknown_corpus_document(tmp_path: Path) -> None
     assert schema_check.main(["--root", str(tmp_path), "--chunks", str(chunks)]) == 1
 
 
+# --- T15.17.7: `required_facts` is an OPTIONAL golden-set key ------------------------------
+
+
+def test_schema_check_accepts_a_row_with_required_facts(tmp_path: Path) -> None:
+    """Fails on pre-exam-v2-facts code: GOLDEN_KEYS required an exact key-set match, so a row
+    naming `required_facts` (even a valid one) was rejected as an 'extra' key."""
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    rows[0]["required_facts"] = ["A01"]
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert schema_check.main(["--root", str(tmp_path)]) == 0
+
+
+def test_schema_check_rejects_a_non_list_required_facts(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    rows[0]["required_facts"] = "A01"  # a string, not a list
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_an_empty_string_fact(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    rows[0]["required_facts"] = [""]
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
 # --- gate project isolation -----------------------------------------------------------
 
 

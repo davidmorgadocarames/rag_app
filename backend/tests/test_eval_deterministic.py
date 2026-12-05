@@ -46,16 +46,14 @@ def test_no_required_facts_is_always_a_pass() -> None:
 
 
 def test_a_different_case_fact_still_matches() -> None:
-    """"A01" must match "a01" -- the SAME code, just differently cased."""
+    """ "A01" must match "a01" -- the SAME code, just differently cased."""
     assert check_required_facts("broken access control is a01 in the top 10.", ("A01",)) == []
 
 
 def test_a_fact_with_an_accented_neighbour_still_matches() -> None:
     """Diacritics elsewhere in the sentence (Spanish) must never block a match on a fact
     that itself has no accent."""
-    assert (
-        check_required_facts("la inyección es A03 (tercer puesto) en el top 10.", ("A03",)) == []
-    )
+    assert check_required_facts("la inyección es A03 (tercer puesto) en el top 10.", ("A03",)) == []
 
 
 def test_an_accented_fact_matches_its_unaccented_rendering() -> None:
