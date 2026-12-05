@@ -65,10 +65,10 @@ are a human/agent checklist.
   `EXPIRED <n> day(s) ago`).
   **Deterministic checks can never be quarantined** — `retrieval_recall`, `noisy_recall`,
   `correct_abstention` (abstention on negatives), the latency floors (`greeting_reply_p95_s`,
-  `router_p95_s`), the `adversarial_eval` probe set, and (once `exam-v2-gate`, T15.17.3, builds
-  them) the rule-based rank/citation/empty-answer checks: a wrong answer there is a real,
-  reproducible defect, not a flake, and an entry naming one fails the gate with the exact
-  reason `quarantine-not-allowed`. The explicit allow-list of quarantinable judged metrics is
+  `router_p95_s`), the `adversarial_eval` probe set, and (block `exam-v2-gate`, T15.17.3) the
+  rule-based citation-only-or-empty/citation-invalid/missing-required-fact checks: a wrong
+  answer there is a real, reproducible defect, not a flake, and an entry naming one fails the
+  gate with the exact reason `quarantine-not-allowed`. The explicit allow-list of quarantinable judged metrics is
   `rag_app.eval.gate.QUARANTINABLE_METRICS` (`correctness`, `faithfulness`, `intent_accuracy`,
   `follow_up_resolution`, `conversational_reply_rate`, `clarification_rate`,
   `abstention_no_claims_rate`) — every one of them depends on a live LLM call (the router, a

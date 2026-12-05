@@ -114,10 +114,11 @@ _V2_ROUTER_LATENCY_FLOOR_KEY = "router_p95_s_local"
 # Deterministic checks can never be quarantined: whether the right document was retrieved
 # (``retrieval_recall``/``noisy_recall``), whether a negative question was abstained on
 # (``correct_abstention``), the adversarial-eval probe set, the latency floors
-# (``greeting_reply_p95_s``/``router_p95_s``), and -- once ``exam-v2-gate`` (T15.17.3) builds
-# them -- the rule-based rank/citation/empty-answer checks. An entry naming any of those, or any
-# metric this gate does not know at all, fails the gate with the exact token
-# ``quarantine-not-allowed`` (gate-run skill 1.6.0).
+# (``greeting_reply_p95_s``/``router_p95_s``), and -- block ``exam-v2-gate`` (T15.17.3) -- the
+# rule-based citation-only-or-empty/citation-invalid/missing-required-fact checks
+# (``rag_app.eval.deterministic``). An entry naming any of those, or any metric this gate does
+# not know at all, fails the gate with the exact token ``quarantine-not-allowed`` (gate-run
+# skill 1.6.0).
 QUARANTINABLE_METRICS = frozenset(
     {
         "correctness",  # v1, LLM judge (rag_app.eval.judge.judge_correctness)
