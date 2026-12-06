@@ -76,7 +76,9 @@ esac
     # drain any piped stdin (e.g. `envsubst ... | kubectl apply -f -`) before exiting, so the
     # writer never gets SIGPIPE under the scripts' own `set -o pipefail`
     _make_stub(
-        bin_dir, "kubectl", f'cat > /dev/null 2>&1 || true\necho "kubectl $*" >> "{log_file}"\nexit 0\n'
+        bin_dir,
+        "kubectl",
+        f'cat > /dev/null 2>&1 || true\necho "kubectl $*" >> "{log_file}"\nexit 0\n',
     )
     _make_stub(
         bin_dir, "helm", f'cat > /dev/null 2>&1 || true\necho "helm $*" >> "{log_file}"\nexit 0\n'
@@ -84,7 +86,9 @@ esac
     return bin_dir, log_file
 
 
-def _run(script: Path, bin_dir: Path, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run(
+    script: Path, bin_dir: Path, env_extra: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     env.update(env_extra or {})
     return subprocess.run(
@@ -101,7 +105,9 @@ def _run(script: Path, bin_dir: Path, env_extra: dict[str, str] | None = None) -
 @pytest.fixture(autouse=True)
 def _require_scripts() -> None:
     assert CLUSTER_UP.exists(), f"{CLUSTER_UP} does not exist"
-    assert CLUSTER_START.exists(), f"{CLUSTER_START} does not exist -- the k3d-reboot fix is missing"
+    assert (
+        CLUSTER_START.exists()
+    ), f"{CLUSTER_START} does not exist -- the k3d-reboot fix is missing"
 
 
 # ---------------------------------------------------------------------------
@@ -141,10 +147,12 @@ def test_create_path_restores_allocatable_via_system_reserved_kubelet_arg(tmp_pa
     log = log_file.read_text(encoding="utf-8")
     create_line = next(line for line in log.splitlines() if line.startswith("k3d cluster create"))
     assert (
-        f"--kubelet-arg=system-reserved=memory={EXPECTED_SERVER_RESERVED_MIB}Mi@server:0" in create_line
+        f"--kubelet-arg=system-reserved=memory={EXPECTED_SERVER_RESERVED_MIB}Mi@server:0"
+        in create_line
     ), create_line
     assert (
-        f"--kubelet-arg=system-reserved=memory={EXPECTED_AGENT_RESERVED_MIB}Mi@agent:0,1" in create_line
+        f"--kubelet-arg=system-reserved=memory={EXPECTED_AGENT_RESERVED_MIB}Mi@agent:0,1"
+        in create_line
     ), create_line
 
 
@@ -171,7 +179,7 @@ _STALE_BIND_MOUNT_ERROR = (
     "Node k3d-secrag-server-0: Failed executing preStartAction 'WriteFileAction': "
     "write file: Error response from daemon: mkdirat proc/meminfo: file exists\n"
     "ERRO Failed Cluster Start: error mounting "
-    "\"/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/deadbeef\" to rootfs at "
+    '"/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/deadbeef" to rootfs at '
     '"/proc/meminfo": not a directory'
 )
 
