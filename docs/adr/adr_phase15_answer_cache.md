@@ -12,7 +12,8 @@
   gap found AFTER that wiring landed — see "cache-A-fix: A-1/M-1/M-3" below. Hardening items the
   audit found but that are not bugs (stampede/singleflight, per-pod cache in k8s, the Phase-21
   e2e test) are **DEBT-085**, not fixed here.
-- **Branch:** `blk/cache-A` (worktree-policy-v2, from `next`).
+- **Branch:** `blk/cache-A` (the original module); this `cache-A-fix` round is `blk/cache-A-fix`
+  (from `next`, worktree-policy-v2/DEC-074).
 - **Related:** `docs/adr/adr_phase14_assistant.md` (the shared understanding step whose
   `Understanding.intent`/memory flags feed this cache's bypass rules); the Phase 15 permission-
   safe answer cache section of the project's internal task plan; DEC-068 (the 14.7 ADR recorded
