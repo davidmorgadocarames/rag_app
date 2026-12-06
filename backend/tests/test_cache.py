@@ -2,13 +2,25 @@
 
 No DB/live LLM: every test here exercises ``rag_app.cache`` directly. Every test fails on
 the pre-cache-A code with an ``ImportError`` (``rag_app.cache`` does not exist yet).
+
+cache-A-fix (2026-12-05 audit, findings A-1/M-1/M-3) adds: the concurrency/fail-open tests
+near the end of this file (A-1), and the ``_CrossProcessGenerationTracker`` tests (M-1) --
+those stay "No DB" too (a fake, session-shaped stand-in only), EXCEPT the one test marked
+``@pytest.mark.db`` near the very end, which proves the real cross-process path through two
+genuinely separate database sessions.
 """
 
 from __future__ import annotations
 
+import random
+import threading
+
 import pytest
 from prometheus_client import Counter
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
 
+import rag_app.cache as cache_module
 from rag_app import metrics
 from rag_app.cache import (
     AnswerCache,
@@ -17,9 +29,11 @@ from rag_app.cache import (
     answer_cache_lookup,
     answer_cache_store,
     build_cache_key,
+    bump_cache_generation,
     check_eligibility,
     extract_provider_cache_usage,
     normalise_question,
+    reset_answer_cache_for_tests,
 )
 
 
@@ -535,3 +549,251 @@ def test_repeated_question_replay_returns_the_identical_answer_from_cache() -> N
         + _value(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="miss")
     )
     assert hit_rate == 0.5  # one fresh miss + one replay hit per golden-set item
+
+
+# --- A-1 (cache-A-fix, 2026-12-05 audit): thread-safety + fail-open ---------------------
+
+
+def test_answer_cache_is_thread_safe_under_concurrent_get_put_invalidate() -> None:
+    """Fails on pre-fix code: ``get``/``put``/``invalidate_all`` shared the same
+    ``OrderedDict`` with no lock, so a concurrent expiry (``del`` on an already-popped
+    key), eviction (``move_to_end``/``popitem`` racing a flush) or flush could raise
+    ``KeyError`` in whichever thread lost the race -- every ``/chat`` request runs its own
+    thread (``api/conversations.py``). 16 threads x 3000 mixed operations over 4 keys, with
+    ``max_entries=4`` (constant eviction pressure) and a 1ms TTL (constant expiry
+    pressure): zero exceptions must escape any thread."""
+    cache = AnswerCache(max_entries=4, ttl_seconds=0.001)
+    keys = [f"k{i}" for i in range(4)]
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def worker(seed: int) -> None:
+        rng = random.Random(seed)
+        try:
+            for _ in range(3000):
+                key = rng.choice(keys)
+                roll = rng.random()
+                if roll < 0.45:
+                    cache.get(key)
+                elif roll < 0.9:
+                    cache.put(key, CachedAnswer(answer="a", citations=()))
+                else:
+                    cache.invalidate_all()
+        except BaseException as exc:  # noqa: BLE001 - captured for the assertion below
+            with errors_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(seed,)) for seed in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+
+
+class _RaisingCache:
+    """Same shape as :class:`AnswerCache` (duck-typed) but every method raises -- proves
+    A-1's fail-open contract in ``answer_cache_lookup``/``answer_cache_store`` without
+    needing to actually win a real thread race."""
+
+    def get(self, key: str) -> CachedAnswer | None:
+        raise RuntimeError("boom")
+
+    def put(self, key: str, value: CachedAnswer) -> None:
+        raise RuntimeError("boom")
+
+    def invalidate_all(self) -> None:
+        raise RuntimeError("boom")
+
+
+_RAISING_CACHE_KWARGS = {
+    "intent": "security",
+    "used_memory": False,
+    "contains_personal_data": False,
+    "is_abstention": False,
+    "streaming_error": False,
+    "question": "what is OWASP A01?",
+    "retrieved_chunk_ids": ("doc-1::0",),
+    "chunk_versions": ("v1",),
+    "chunk_texts": ("text",),
+    "model": "m",
+    "prompt_version": "p1",
+}
+
+
+def test_answer_cache_lookup_fails_open_on_an_internal_cache_error() -> None:
+    """Fails on pre-fix code: an exception from ``cache.get`` propagated straight out of
+    ``answer_cache_lookup`` -- which would have failed the whole ``/chat`` request instead
+    of simply serving without the cache."""
+    _reset(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="error")
+    result = answer_cache_lookup(_RaisingCache(), **_RAISING_CACHE_KWARGS)  # type: ignore[arg-type]
+    assert result is None
+    assert _value(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="error") == 1.0
+
+
+def test_answer_cache_store_fails_open_on_an_internal_cache_error() -> None:
+    """Fails on pre-fix code: an exception from ``cache.put`` propagated straight out of
+    ``answer_cache_store``. In the streaming call site (``generation.py``) this is exactly
+    what used to be able to lose an already-generated, already-redacted answer right before
+    the final ``StreamResult`` was yielded (the 2026-12-05 audit's A-1 finding)."""
+    _reset(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="error")
+    stored = answer_cache_store(
+        _RaisingCache(),  # type: ignore[arg-type]
+        **_RAISING_CACHE_KWARGS,
+        answer="Broken Access Control.",
+        citations=("doc-1::0",),
+    )
+    assert stored is False
+    assert _value(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="error") == 1.0
+
+
+# --- M-1 (cache-A-fix, 2026-12-05 audit): cross-process invalidation --------------------
+
+
+class _FakeGenerationSession:
+    """Session-shaped stand-in for the ONE read ``_read_cache_generation`` issues -- never
+    a real DB connection, keeping this file's "No DB" contract for every test except the
+    one ``@pytest.mark.db`` test at the very end of this section."""
+
+    def __init__(self, generation: int | None) -> None:
+        self.generation = generation
+        self.calls = 0
+
+    def execute(self, *_args: object, **_kwargs: object) -> _FakeGenerationSession:
+        self.calls += 1
+        return self
+
+    def scalar(self) -> int | None:
+        return self.generation
+
+
+class _RaisingGenerationSession:
+    def execute(self, *_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("db unreachable")
+
+
+def test_generation_tracker_is_a_noop_without_a_session() -> None:
+    """M-1: ``session=None`` (every direct call in this file, and ``generation.py``'s own
+    non-db tests that pass ``session=None``) must never attempt a DB read at all."""
+    tracker = cache_module._CrossProcessGenerationTracker()
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    cache.put("k", CachedAnswer(answer="a", citations=()))
+    tracker.maybe_invalidate(cache, None)
+    assert len(cache) == 1  # untouched
+
+
+def test_generation_tracker_establishes_a_baseline_on_the_first_poll_without_flushing() -> None:
+    tracker = cache_module._CrossProcessGenerationTracker()
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    cache.put("k", CachedAnswer(answer="a", citations=()))
+    tracker.maybe_invalidate(cache, _FakeGenerationSession(5))
+    assert len(cache) == 1  # the first poll only ever records the baseline, never flushes
+
+
+def test_generation_tracker_flushes_when_the_counter_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-fix code: there was no tracker/counter at all, so a corpus re-index or
+    a GDPR purge running in a DIFFERENT process never reached this process' cache."""
+    monkeypatch.setattr(cache_module, "_GENERATION_POLL_INTERVAL_SECONDS", 0.0)
+    tracker = cache_module._CrossProcessGenerationTracker()
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    cache.put("k", CachedAnswer(answer="a", citations=()))
+
+    tracker.maybe_invalidate(cache, _FakeGenerationSession(5))  # establishes the baseline
+    assert len(cache) == 1
+    tracker.maybe_invalidate(cache, _FakeGenerationSession(6))  # changed -> flush
+    assert len(cache) == 0
+
+
+def test_generation_tracker_throttles_the_db_round_trip() -> None:
+    """M-1's own "cheap on read" requirement: a fresh poll on EVERY lookup would defeat the
+    point of an in-process cache -- two calls within the same poll interval must only read
+    the counter once."""
+    tracker = cache_module._CrossProcessGenerationTracker()
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    session = _FakeGenerationSession(1)
+    tracker.maybe_invalidate(cache, session)
+    tracker.maybe_invalidate(cache, session)
+    assert session.calls == 1  # the second call was within the poll interval
+
+
+def test_generation_tracker_fails_open_on_a_db_error() -> None:
+    """A-1/M-1: a DB error reading the counter must never raise, nor spuriously flush the
+    cache -- the in-process cache is simply left as-is for this poll."""
+    tracker = cache_module._CrossProcessGenerationTracker()
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    cache.put("k", CachedAnswer(answer="a", citations=()))
+    tracker.maybe_invalidate(cache, _RaisingGenerationSession())  # type: ignore[arg-type]
+    assert len(cache) == 1
+
+
+def test_answer_cache_lookup_wires_its_session_into_the_generation_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end (still no real DB): ``answer_cache_lookup``'s own ``session`` kwarg must
+    actually reach the tracker, not just exist on the signature."""
+    monkeypatch.setattr(cache_module, "_GENERATION_POLL_INTERVAL_SECONDS", 0.0)
+    reset_answer_cache_for_tests()
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    kwargs = {
+        "intent": "security",
+        "used_memory": False,
+        "contains_personal_data": False,
+        "is_abstention": False,
+        "streaming_error": False,
+        "question": "what is OWASP A01?",
+        "retrieved_chunk_ids": ("doc-1::0",),
+        "chunk_versions": ("v1",),
+        "chunk_texts": ("text",),
+        "model": "m",
+        "prompt_version": "p1",
+    }
+    answer_cache_store(cache, **kwargs, answer="Broken Access Control.", citations=())
+
+    first = answer_cache_lookup(cache, session=_FakeGenerationSession(1), **kwargs)
+    assert first is not None  # baseline poll, no flush yet
+
+    second = answer_cache_lookup(cache, session=_FakeGenerationSession(2), **kwargs)
+    assert second is None  # the generation changed between the two lookups -> flushed
+
+
+@pytest.mark.db
+def test_a_cross_process_generation_bump_invalidates_the_backend_cache(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails on pre-fix code: there is no ``answer_cache_generation`` table/
+    ``bump_cache_generation`` function at all. Process A (one ``Session``) stores then hits
+    a cached answer; process B (a SEPARATE ``Session``/connection -- standing in for the
+    indexing CLI's or the purger's OWN OS process) bumps the generation counter; process
+    A's NEXT lookup, through its OWN (third) session, must miss."""
+    monkeypatch.setattr(cache_module, "_GENERATION_POLL_INTERVAL_SECONDS", 0.0)
+    reset_answer_cache_for_tests()
+    cache = AnswerCache(max_entries=8, ttl_seconds=60.0)
+    kwargs = {
+        "intent": "security",
+        "used_memory": False,
+        "contains_personal_data": False,
+        "is_abstention": False,
+        "streaming_error": False,
+        "question": "what is OWASP A01?",
+        "retrieved_chunk_ids": ("doc-1::0",),
+        "chunk_versions": ("v1",),
+        "chunk_texts": ("Broken Access Control is OWASP A01.",),
+        "model": "m",
+        "prompt_version": "p1",
+    }
+    answer_cache_store(cache, **kwargs, answer="Broken Access Control.", citations=("doc-1::0",))
+
+    with Session(db_engine) as session_a:
+        hit = answer_cache_lookup(cache, session=session_a, **kwargs)
+    assert hit is not None  # "process A": a normal hit, and the generation baseline poll
+
+    with Session(db_engine) as session_b:  # "process B": the indexing CLI/the purger
+        bump_cache_generation(session_b)
+        session_b.commit()
+
+    with Session(db_engine) as session_a_again:
+        miss = answer_cache_lookup(cache, session=session_a_again, **kwargs)
+    assert miss is None  # cache-A-fix M-1: process B's bump reached process A's cache

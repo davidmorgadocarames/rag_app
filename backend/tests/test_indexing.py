@@ -66,7 +66,12 @@ def test_index_chunks_invalidates_the_answer_cache_unconditionally_after_indexin
     """T15.7.3/cache-A follow-up (block 15-D): "corpus re-index" is one of the three
     UNCONDITIONAL answer-cache flush triggers. Fails on pre-15-D code: nothing called
     invalidate_all() here at all. No real database -- a MagicMock session stands in (this
-    function's own DB round-trip is covered elsewhere, by the db-marked tests)."""
+    function's own DB round-trip is covered elsewhere, by the db-marked tests).
+
+    cache-A-fix (M-1): a SECOND, separate ``session.commit()`` is now expected -- the
+    chunks/documents commit above, unchanged, plus ``bump_cache_generation``'s own commit
+    for the cross-process generation counter (its own ``try/except``, M-3, so a failure
+    there can never roll back the corpus write already committed first)."""
     from unittest.mock import MagicMock
 
     from rag_app import cache as cache_module
@@ -84,4 +89,49 @@ def test_index_chunks_invalidates_the_answer_cache_unconditionally_after_indexin
     index_chunks(session, records, embedder)
 
     assert calls == [True]
-    session.commit.assert_called_once()
+    assert session.commit.call_count == 2  # the corpus write + the generation-counter bump
+
+
+def test_index_chunks_bumps_the_generation_counter_unconditionally_after_indexing() -> None:
+    """M-1 (cache-A-fix): fails on pre-fix code -- ``bump_cache_generation`` did not exist,
+    so a re-index never reached a backend running in a DIFFERENT process at all."""
+    from unittest.mock import MagicMock, call
+
+    session = MagicMock()
+    embedder = MagicMock()
+    embedder.embed.return_value = [[0.0]]
+    records = [{"id": "doc::0", "doc_slug": "doc", "text": "hello", "ordinal": 0, "version": "v1"}]
+
+    index_chunks(session, records, embedder)
+
+    executed_sql = [str(c.args[0]) for c in session.execute.call_args_list if c.args]
+    assert any("answer_cache_generation" in sql and "UPDATE" in sql for sql in executed_sql)
+    assert session.commit.call_args_list[-1] == call()  # the bump's own, separate commit
+
+
+def test_index_chunks_never_crashes_when_the_cache_itself_is_broken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-3 (cache-A-fix): a cache-config/DB error bumping the generation counter or
+    flushing the local cache must never make ``index_chunks`` raise -- the chunks above are
+    already committed, real work that must stand regardless. Fails on pre-fix code: both
+    calls were unguarded, so either one raising would propagate out of ``index_chunks``."""
+    from unittest.mock import MagicMock
+
+    from rag_app import cache as cache_module
+
+    def _explode(*_a: object, **_kw: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cache_module, "bump_cache_generation", _explode)
+    monkeypatch.setattr(cache_module, "get_answer_cache", _explode)
+
+    session = MagicMock()
+    embedder = MagicMock()
+    embedder.embed.return_value = [[0.0]]
+    records = [{"id": "doc::0", "doc_slug": "doc", "text": "hello", "ordinal": 0, "version": "v1"}]
+
+    count = index_chunks(session, records, embedder)  # must not raise
+
+    assert count == 1
+    session.rollback.assert_called_once()  # the failed bump's own session.rollback()

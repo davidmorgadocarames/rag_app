@@ -15,11 +15,12 @@ with its OWN fixed, reviewed allow-list (``STEP_ALLOWLIST``) of atomic steps wit
 UI-facing pipeline stages (classifying/retrieving/reranking/generating/checking/
 responding) -- same no-PII discipline, enforced at write time by :func:`observe_step`.
 
-T15.7.5 (block cache-A) adds the answer-cache counters below: ``outcome`` (hit/miss, a
-closed 2-value vocabulary) and ``reason`` (``ANSWER_CACHE_BYPASS_REASONS``, T15.7.2's own
-bypass list) -- never a question, an answer, a chunk id or a user id. See
-``rag_app.cache``'s module docstring for the cache itself; as of this block it is built and
-tested but not yet called from the live request path (X13, dormant -- 15-D's follow-up).
+T15.7.5 (block cache-A) adds the answer-cache counters below: ``outcome`` (hit/miss/error, a
+closed 3-value vocabulary -- ``error`` added by cache-A-fix's A-1 fail-open) and ``reason``
+(``ANSWER_CACHE_BYPASS_REASONS``, T15.7.2's own bypass list) -- never a question, an
+answer, a chunk id or a user id. See ``rag_app.cache``'s module docstring for the cache
+itself; wired into the live request path (``generation.py``, dormant behind feature stage
++ ``ANSWER_CACHE_ENABLED`` -- X13) by block 15-D; hardened (A-1/M-1/M-3) by cache-A-fix.
 
 T14.5.2 adds the assistant/router telemetry counters below, all labelled ONLY ``intent`` --
 the closed, reviewed, 5-value ``rag_app.assistant.router.Intent`` vocabulary (chitchat/
@@ -271,11 +272,13 @@ def observe_router_fallback(intent: str) -> None:
 # --- Answer cache (T15.7.5, block cache-A) -------------------------------------------------
 #
 # Same closed-vocabulary discipline as the understanding counters above: a cache lookup can
-# only ever be a "hit" or a "miss" (``ANSWER_CACHE_OUTCOMES``), and a bypass can only ever be
-# one of T15.7.2's own five reasons (``ANSWER_CACHE_BYPASS_REASONS``) -- both enforced at
-# write time, never a question/answer/chunk-id/user-id label.
+# only ever be a "hit", a "miss" or an "error" (``ANSWER_CACHE_OUTCOMES`` -- "error" added by
+# cache-A-fix's A-1 fail-open: a lookup/store that raised internally and was served without
+# the cache, DA-cache-A-fix-1), and a bypass can only ever be one of T15.7.2's own five
+# reasons (``ANSWER_CACHE_BYPASS_REASONS``) -- both enforced at write time, never a
+# question/answer/chunk-id/user-id label.
 
-ANSWER_CACHE_OUTCOMES: frozenset[str] = frozenset({"hit", "miss"})
+ANSWER_CACHE_OUTCOMES: frozenset[str] = frozenset({"hit", "miss", "error"})
 
 ANSWER_CACHE_BYPASS_REASONS: frozenset[str] = frozenset(
     {
@@ -294,8 +297,8 @@ class UnknownCacheOutcomeError(ValueError):
 
 ANSWER_CACHE_OUTCOME_TOTAL = Counter(
     "secrag_answer_cache_outcome_total",
-    "Permission-safe answer cache lookups, by outcome (T15.7.1/T15.7.5) -- 'hit' or 'miss'"
-    " only, never the turn's own text or a chunk id.",
+    "Permission-safe answer cache lookups, by outcome (T15.7.1/T15.7.5) -- 'hit', 'miss' or"
+    " 'error' (cache-A-fix A-1 fail-open) only, never the turn's own text or a chunk id.",
     ["outcome"],
     registry=REGISTRY,
 )

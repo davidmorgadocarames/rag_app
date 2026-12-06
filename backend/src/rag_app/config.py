@@ -336,11 +336,14 @@ class Settings(JobSettings):
     # off in Azure until 15-P's own smoke proves the behaviour there too (T15.7.3's own
     # wording). Default True so local dev/the gate exercise it without extra setup; the
     # Azure Container App env sets it to false until that smoke runs (runbook note, folded
-    # into the promotion's pre-merge list by the orchestrator). X13: as of this block the
-    # module this flag gates (`rag_app.cache`) is not yet called from
-    # `generation.answer_question`/`answer_question_stream` at all (that wiring is 15-D's
-    # follow-up, owner of `generation.py`) -- so today this flag has no observable effect
-    # either way; it exists so the eventual call site has a single place to read.
+    # into the promotion's pre-merge list by the orchestrator). Wired into
+    # `generation.answer_question`/`answer_question_stream` by block 15-D (still dormant
+    # end-to-end behind feature stage `rag-answer-cache`, X13 -- this flag alone never flips
+    # it live). M-3 (cache-A-fix, 2026-12-05 audit): the two fields below must be strictly
+    # positive while this is `True` -- `_answer_cache_values_when_enabled` below enforces it
+    # at `Settings()` construction (API/CLI/Job start-up), so a `0` typo meant to "disable"
+    # the cache fails FAST and CLEARLY instead of surfacing later, mid-reindex/mid-purge, as
+    # a `ValueError` from `AnswerCache.__init__` AFTER real data was already written.
     answer_cache_enabled: bool = True
     answer_cache_max_entries: int = 512
     answer_cache_ttl_seconds: float = 3600.0
@@ -620,6 +623,33 @@ class Settings(JobSettings):
         ``_database_url_problem``'s check on ``database_url``."""
         if self.env == "prod" and "require_email_verification" not in self.model_fields_set:
             self.require_email_verification = True
+        return self
+
+    @model_validator(mode="after")
+    def _answer_cache_values_when_enabled(self) -> Settings:
+        """M-3 (cache-A-fix, 2026-12-05 audit): ``ANSWER_CACHE_MAX_ENTRIES``/
+        ``ANSWER_CACHE_TTL_SECONDS`` set to ``0`` -- an intuitive but WRONG way to try to
+        "turn the cache off" -- used to pass straight through to the `Settings` object
+        and only blow up the first time something called `rag_app.cache.get_answer_cache()`
+        (`AnswerCache.__init__` itself already refuses ``0``/negative values): for the
+        indexing CLI/the purger, that is their own UNCONDITIONAL `invalidate_all()` call,
+        i.e. AFTER `index_chunks`/a purge batch already wrote its real data -- the indexing
+        script would then exit non-zero even though the corpus WAS indexed, and the purger
+        would raise right after marking a deletion request done. Refusing here instead, at
+        construction time, turns it into an immediate, correctly-timed start-up error for
+        every entrypoint (API, the indexing CLI, Jobs) that builds a `Settings()`. The
+        correct way to disable the cache is `ANSWER_CACHE_ENABLED=false` -- the two numeric
+        fields are then never read by anything, so any value is accepted."""
+        if self.answer_cache_enabled and (
+            self.answer_cache_max_entries < 1 or self.answer_cache_ttl_seconds <= 0
+        ):
+            raise ValueError(
+                "ANSWER_CACHE_MAX_ENTRIES must be >= 1 and ANSWER_CACHE_TTL_SECONDS must be"
+                " > 0 while ANSWER_CACHE_ENABLED is true (got max_entries="
+                f"{self.answer_cache_max_entries!r}, ttl_seconds="
+                f"{self.answer_cache_ttl_seconds!r}) -- set ANSWER_CACHE_ENABLED=false"
+                " instead of 0 to disable the answer cache."
+            )
         return self
 
 

@@ -49,18 +49,60 @@ tracked as a follow-up for 15-D in ``status/blocks/cache-A.md`` -- not silently 
 This is a correctness control (never serving an answer across a permission boundary), so it
 is deliberately *inert* rather than partially wired: an unfinished integration would be far
 worse than none.
+
+**cache-A-fix (2026-12-05 audit, findings A-1/M-1/M-3) -- what changed:**
+
+- **A-1.** :class:`AnswerCache` now actually has the lock its own docstring always claimed
+  ("a single lock guards every read and write") -- see :meth:`AnswerCache.__init__`. Without
+  it, a concurrent expiry/eviction/flush could race two threads into deleting/popping the
+  SAME already-gone key and raise ``KeyError`` (every ``/chat`` request runs its own thread,
+  ``api/conversations.py``). :func:`answer_cache_lookup`/:func:`answer_cache_store` also now
+  catch ANY exception from the cache itself (not just a theoretical race -- any future bug)
+  and fail OPEN: log a warning, record ``metrics.observe_answer_cache_outcome("error")``,
+  and behave as a plain miss/not-stored. A cache error can therefore never fail the user's
+  request, and -- as a direct consequence, with no separate code path needed -- the
+  streaming call site's ``answer_cache_store`` (``generation.py``, after the answer is
+  redacted, before the final ``StreamResult`` is yielded) can no longer raise and lose an
+  already-generated answer either.
+- **M-1.** ``invalidate_all()`` only ever clears the CALLING process' own in-memory cache --
+  harmless for ``generation.py``'s own call sites (the backend clearing its own cache), but
+  the indexing CLI and the purger each call it from a DIFFERENT OS process than the backend
+  that actually serves cached answers, so a corpus re-index or a GDPR purge never reached
+  the backend at all. :func:`bump_cache_generation` (called by both of those, migration
+  ``0017_answer_cache_generation``) now bumps a one-row DB counter; :func:`answer_cache_lookup`
+  polls it (through the caller's OWN already-open ``session`` -- never a fresh connection,
+  see :class:`_CrossProcessGenerationTracker`'s own docstring for why) at most once every
+  :data:`_GENERATION_POLL_INTERVAL_SECONDS` and flushes the in-process cache the first time
+  the number changes.
+- **M-3.** ``Settings`` (``config.py``) now refuses to start when
+  ``ANSWER_CACHE_MAX_ENTRIES``/``ANSWER_CACHE_TTL_SECONDS`` are non-positive AND the cache
+  is enabled -- previously that misconfiguration only surfaced the FIRST time something
+  called :func:`get_answer_cache` (the indexing CLI's/purger's own unconditional
+  ``invalidate_all()``), i.e. AFTER real data had already been written/purged. Both of those
+  call sites also now wrap their cache calls in their own ``try/except`` (defence in depth):
+  neither can crash because of the answer cache, whatever its configuration, ever again.
+
+See ``docs/adr/adr_phase15_answer_cache.md`` for the full write-up and the boundaries this
+leaves (DEBT-085: no stampede/singleflight protection, per-pod cache in k8s, no Phase-21 e2e
+test yet).
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from sqlalchemy import Connection, text
+from sqlalchemy.orm import Session
+
 from rag_app import metrics
+
+logger = logging.getLogger("rag_app.cache")
 
 # T15.7.2: the only intent that is ever cacheable. `chitchat` has its own canned/LLM
 # small-talk reply (no retrieval to key on at all); `followup`/`ambiguous`/`off_topic`
@@ -155,8 +197,8 @@ def build_cache_key(inputs: CacheKeyInputs) -> str:
         zip(inputs.retrieved_chunk_ids, inputs.chunk_versions, inputs.chunk_texts, strict=True)
     )
     chunk_fields: list[str] = []
-    for chunk_id, version, text in ordered:
-        chunk_fields.extend((chunk_id, version, _content_hash(text)))
+    for chunk_id, version, chunk_text in ordered:
+        chunk_fields.extend((chunk_id, version, _content_hash(chunk_text)))
     material = "\x1e".join(
         [
             normalise_question(inputs.question),
@@ -258,29 +300,45 @@ class AnswerCache:
         self._max_entries = max_entries
         self._ttl_seconds = ttl_seconds
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
+        # A-1 (2026-12-05 audit): this is the lock the docstring above always claimed to
+        # have. `get`/`put`/`invalidate_all`/`__len__` are all O(1) `dict` work, never I/O,
+        # so holding it for the whole body of each is cheap -- there is no reason to narrow
+        # the critical section further, and narrowing it would reopen exactly the race this
+        # fixes (e.g. a `get`/`put` interleaving between a length check and the eviction
+        # that is supposed to follow it).
+        self._lock = threading.Lock()
 
     def get(self, key: str) -> CachedAnswer | None:
         """A hit moves the entry to the most-recently-used end and records the
         hit/miss metric (T15.7.5); an expired entry is evicted and counted as a miss."""
-        entry = self._entries.get(key)
-        if entry is None:
-            metrics.observe_answer_cache_outcome("miss")
-            return None
-        if entry.expires_at <= time.monotonic():
-            del self._entries[key]
-            metrics.observe_answer_cache_outcome("miss")
-            return None
-        self._entries.move_to_end(key)
-        metrics.observe_answer_cache_outcome("hit")
-        return entry.value
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                metrics.observe_answer_cache_outcome("miss")
+                return None
+            if entry.expires_at <= time.monotonic():
+                # A-1: `.pop(key, None)` -- NEVER `del self._entries[key]`. Two threads can
+                # both read the SAME expired entry before either one evicts it (the dict
+                # read above is itself lock-protected, but two SEPARATE calls to `get` with
+                # the same key are two separate critical sections); `del` on an already-gone
+                # key raises `KeyError`, `.pop(key, None)` is a silent, correct no-op.
+                self._entries.pop(key, None)
+                metrics.observe_answer_cache_outcome("miss")
+                return None
+            self._entries.move_to_end(key)
+            metrics.observe_answer_cache_outcome("hit")
+            return entry.value
 
     def put(self, key: str, value: CachedAnswer) -> None:
         """Stores/refreshes ``key``, then evicts the least-recently-used entries over
         ``max_entries`` (T15.7.1's in-process LRU)."""
-        self._entries[key] = _Entry(value=value, expires_at=time.monotonic() + self._ttl_seconds)
-        self._entries.move_to_end(key)
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
+        with self._lock:
+            self._entries[key] = _Entry(
+                value=value, expires_at=time.monotonic() + self._ttl_seconds
+            )
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
     def invalidate_all(self) -> None:
         """Full flush (T15.7.3) -- corpus re-index, a model switch (14.7-switch) and an
@@ -288,13 +346,15 @@ class AnswerCache:
         flush the whole cache regardless of whether a human remembered to bump the
         document's ``version`` frontmatter tag, since the content-hash hardening in
         :func:`build_cache_key` is a defence-in-depth measure, not a reason to skip the
-        flush. Wiring those three call sites to actually call it is a follow-up (none of
-        ``ingestion``/``purger``/the model-switch admin action are in this block's
-        touches); tracked in ``status/blocks/cache-A.md``."""
-        self._entries.clear()
+        flush. cache-A-fix (M-1) additionally makes this reach EVERY backend process/pod,
+        not just the one that happens to call this method directly -- see
+        :func:`bump_cache_generation`/:class:`_CrossProcessGenerationTracker`."""
+        with self._lock:
+            self._entries.clear()
 
     def __len__(self) -> int:
-        return len(self._entries)
+        with self._lock:
+            return len(self._entries)
 
 
 # --- T15.7.1: the integration point `assistant/core.py` exposes --------------------------
@@ -319,15 +379,27 @@ def answer_cache_lookup(
     chunk_texts: Sequence[str],
     model: str,
     prompt_version: str,
+    session: Session | None = None,
 ) -> CachedAnswer | None:
     """Checks T15.7.2's bypass rules first (a bypassed turn never builds a key at all), then
-    looks up. Returns ``None`` for both "bypassed" and "genuine miss" -- the caller does not
-    need to tell them apart (either way it must retrieve+generate for real); the metrics
-    (hit/miss/bypass-by-reason) are the place that distinction is actually recorded.
+    looks up. Returns ``None`` for "bypassed", "genuine miss" AND "the cache itself errored"
+    (DA-cache-A-fix-1) -- the caller does not need to tell any of those apart (every one of
+    them means "retrieve+generate for real"); the metrics (hit/miss/error/bypass-by-reason)
+    are the place that distinction is actually recorded.
 
     ``chunk_texts`` (DA-cache-A-1): each retrieved chunk's raw TEXT, positionally aligned
     with ``retrieved_chunk_ids``/``chunk_versions`` -- see ``CacheKeyInputs``'s own
-    docstring and this module's "Call-site contract" note for why/where it comes from."""
+    docstring and this module's "Call-site contract" note for why/where it comes from.
+
+    ``session`` (M-1, DA-cache-A-fix): the caller's own, already-open DB session (``None``
+    is fine -- see :class:`_CrossProcessGenerationTracker`'s own docstring for why that is
+    deliberately a silent no-op rather than opening a fresh connection here), used ONLY to
+    cheaply check whether another process (the indexing CLI, the purger) has bumped the
+    cross-process generation counter since this process last looked.
+
+    **A-1 fail-open:** any exception past this point (building the key, the cache itself)
+    is caught, logged and counted as ``metrics.observe_answer_cache_outcome("error")`` --
+    a cache bug must never turn into a failed chat request."""
     eligibility = check_eligibility(
         intent=intent,
         used_memory=used_memory,
@@ -338,17 +410,23 @@ def answer_cache_lookup(
     if not eligibility.eligible:
         metrics.observe_answer_cache_bypass(eligibility.reason)
         return None
-    key = build_cache_key(
-        CacheKeyInputs(
-            question=question,
-            retrieved_chunk_ids=tuple(retrieved_chunk_ids),
-            chunk_versions=tuple(chunk_versions),
-            chunk_texts=tuple(chunk_texts),
-            model=model,
-            prompt_version=prompt_version,
+    try:
+        _generation_tracker.maybe_invalidate(cache, session)
+        key = build_cache_key(
+            CacheKeyInputs(
+                question=question,
+                retrieved_chunk_ids=tuple(retrieved_chunk_ids),
+                chunk_versions=tuple(chunk_versions),
+                chunk_texts=tuple(chunk_texts),
+                model=model,
+                prompt_version=prompt_version,
+            )
         )
-    )
-    return cache.get(key)
+        return cache.get(key)
+    except Exception:  # noqa: BLE001 - A-1 fail-open: never fail the user's request
+        logger.warning("answer cache lookup failed; serving without the cache", exc_info=True)
+        metrics.observe_answer_cache_outcome("error")
+        return None
 
 
 def answer_cache_store(
@@ -370,10 +448,21 @@ def answer_cache_store(
 ) -> bool:
     """Stores a freshly generated answer, re-checking eligibility (defence in depth -- a
     caller that already skipped the lookup above for an ineligible turn must still never
-    manage to write one). Returns whether it actually stored (``False`` on a bypass).
+    manage to write one). Returns whether it actually stored (``False`` on a bypass OR an
+    internal cache error, DA-cache-A-fix-1 -- the caller cannot tell the two apart and does
+    not need to; either way the already-generated answer it was about to cache is still its
+    own, independent return value, untouched here).
 
     ``chunk_texts`` (DA-cache-A-1): see :func:`answer_cache_lookup`'s own docstring -- must
-    be the SAME texts passed to the matching lookup for a later hit to be possible."""
+    be the SAME texts passed to the matching lookup for a later hit to be possible.
+
+    **A-1 fail-open (DA-cache-A-fix-1):** any exception building the key or writing to the
+    cache is caught, logged and counted as ``metrics.observe_answer_cache_outcome("error")``
+    rather than raised. This is also what makes the streaming call site in ``generation.py``
+    safe: that code calls this function AFTER the answer is already fully generated and
+    redacted, right before yielding the final ``StreamResult`` -- this function can no
+    longer raise, so it can no longer prevent that yield and lose an already-generated
+    answer the user is owed."""
     eligibility = check_eligibility(
         intent=intent,
         used_memory=used_memory,
@@ -384,18 +473,144 @@ def answer_cache_store(
     if not eligibility.eligible:
         metrics.observe_answer_cache_bypass(eligibility.reason)
         return False
-    key = build_cache_key(
-        CacheKeyInputs(
-            question=question,
-            retrieved_chunk_ids=tuple(retrieved_chunk_ids),
-            chunk_versions=tuple(chunk_versions),
-            chunk_texts=tuple(chunk_texts),
-            model=model,
-            prompt_version=prompt_version,
+    try:
+        key = build_cache_key(
+            CacheKeyInputs(
+                question=question,
+                retrieved_chunk_ids=tuple(retrieved_chunk_ids),
+                chunk_versions=tuple(chunk_versions),
+                chunk_texts=tuple(chunk_texts),
+                model=model,
+                prompt_version=prompt_version,
+            )
+        )
+        cache.put(key, CachedAnswer(answer=answer, citations=tuple(citations)))
+        return True
+    except Exception:  # noqa: BLE001 - A-1 fail-open: never fail the user's request
+        logger.warning(
+            "answer cache store failed; the generated answer is unaffected", exc_info=True
+        )
+        metrics.observe_answer_cache_outcome("error")
+        return False
+
+
+# --- M-1: cross-process invalidation (DA-cache-A-fix, migration 0017) -------------------
+
+
+#: Throttle for the DB round trip :class:`_CrossProcessGenerationTracker` makes on a cache
+#: lookup -- "cheap on read" (M-1's own wording), never a round trip on EVERY single lookup.
+#: A module-level constant (not captured into the tracker at construction) so a test can
+#: `monkeypatch.setattr(cache_module, "_GENERATION_POLL_INTERVAL_SECONDS", 0.0)` to force an
+#: immediate re-poll without waiting for real wall-clock time to pass.
+_GENERATION_POLL_INTERVAL_SECONDS = 5.0
+
+
+class _CrossProcessGenerationTracker:
+    """M-1 (2026-12-05 audit): the indexing CLI (``python -m rag_app.indexing``) and the
+    purger (its own container/CronJob, role ``secrag_purger``) each run in a DIFFERENT OS
+    process than the backend that actually serves cached answers. Their own
+    ``get_answer_cache().invalidate_all()`` call (T15.7.3) only ever clears THEIR OWN
+    process' cache -- never the backend's. :func:`bump_cache_generation` gives both of them
+    a way to also bump a one-row DB counter (``answer_cache_generation``, migration
+    ``0017_answer_cache_generation``); this tracker is how the BACKEND notices.
+
+    **Deliberately never opens its own database connection.** It only ever reads the
+    counter through the CALLER's own, already-open ``session`` (:meth:`maybe_invalidate`'s
+    ``session`` argument -- ``generation.py``'s two call sites already have one open for
+    retrieval). A ``None`` session (every direct unit-test call into
+    :func:`answer_cache_lookup`, and ``generation.py``'s own non-``db`` tests that pass
+    ``session=None``) is a silent no-op, not an error: opening a FRESH connection here would
+    be its own per-request cost, AND -- the actual reason this module takes a session rather
+    than building its own engine -- would reach a REAL database from code paths several
+    non-``db``-marked unit tests exercise directly (this module's own historical "no DB at
+    all" design, ``backend/tests/test_cache.py``'s module docstring), tripping
+    ``backend/tests/conftest.py``'s DA-B-3 live-database guard for tests that were never
+    meant to need the harness.
+
+    Polled at most once every :data:`_GENERATION_POLL_INTERVAL_SECONDS` real seconds
+    (``time.monotonic()``), thread-safe (its own lock -- separate from ``AnswerCache``'s
+    own, never held at the same time as it, so there is no lock-ordering risk). A DB error
+    reading the counter fails OPEN (same A-1 contract as the rest of this module): logged,
+    the in-process cache is simply left as-is for this poll.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._known_generation: int | None = None
+        self._last_polled_at: float = float("-inf")
+
+    def reset_for_tests(self) -> None:
+        """Companion to :func:`reset_answer_cache_for_tests` -- a fresh ``AnswerCache``
+        singleton should also start with no memory of a previously-seen generation."""
+        with self._lock:
+            self._known_generation = None
+            self._last_polled_at = float("-inf")
+
+    def maybe_invalidate(self, cache: AnswerCache, session: Session | None) -> None:
+        if session is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_polled_at < _GENERATION_POLL_INTERVAL_SECONDS:
+                return
+            self._last_polled_at = now
+        current = _read_cache_generation(session)
+        if current is None:
+            return  # the read itself already logged a warning; nothing more to do
+        with self._lock:
+            previous = self._known_generation
+            self._known_generation = current
+        # `previous is None` means this is the FIRST poll this process has ever made --
+        # there is nothing to compare against yet, so it only ever establishes the
+        # baseline, never flushes a cache that has not actually seen a stale write.
+        if previous is not None and current != previous:
+            cache.invalidate_all()
+            logger.info(
+                "answer cache: cross-process generation changed (%s -> %s); flushed",
+                previous,
+                current,
+            )
+
+
+def _read_cache_generation(session: Session) -> int | None:
+    """One ``SELECT`` through the caller's own session (M-1) -- ``None`` on any error
+    (missing table on a database migrated before 0017, a transient DB hiccup, ...), which
+    :class:`_CrossProcessGenerationTracker` treats as "could not tell, leave the cache
+    as-is" rather than a reason to flush or to raise."""
+    try:
+        value = session.execute(
+            text("SELECT generation FROM answer_cache_generation WHERE id = 1")
+        ).scalar()
+    except Exception:  # noqa: BLE001 - A-1 fail-open: never fail the caller's request
+        logger.warning(
+            "answer cache: could not read the cross-process generation counter (M-1);"
+            " leaving the in-process cache as-is",
+            exc_info=True,
+        )
+        return None
+    return int(value) if value is not None else None
+
+
+def bump_cache_generation(bind: Session | Connection) -> None:
+    """Atomically increments the DB-backed cross-process invalidation counter (M-1,
+    ``answer_cache_generation``, migration ``0017_answer_cache_generation``) -- called
+    UNCONDITIONALLY by the indexing CLI after a corpus re-index and by the purger after a
+    completed erasure purge, right alongside their existing (same-process-only)
+    ``get_answer_cache().invalidate_all()`` call. ``bind`` is whatever the caller already
+    has open -- a ``Session`` (``rag_app.indexing.index_chunks``) or a ``Connection``
+    (``rag_app.purger.Purger``'s ``self.engine``) -- both support ``.execute(text(...))``,
+    so this never needs to know which one it got. Does NOT commit -- the caller controls
+    its own transaction boundary (and, per both call sites' own wrapping ``try/except``,
+    whether a failure here is allowed to roll back anything else)."""
+    bind.execute(
+        text(
+            "UPDATE answer_cache_generation SET generation = generation + 1,"
+            " updated_at = now() WHERE id = 1"
         )
     )
-    cache.put(key, CachedAnswer(answer=answer, citations=tuple(citations)))
-    return True
+
+
+_generation_tracker = _CrossProcessGenerationTracker()
 
 
 # --- T15.7.4: provider prompt caching (option 7), measurement only -----------------------
@@ -465,6 +680,9 @@ def get_answer_cache() -> AnswerCache:
 def reset_answer_cache_for_tests() -> None:
     """Clears the singleton so the next :func:`get_answer_cache` call rebuilds it from
     (possibly test-overridden) current settings -- tests only, same precedent as
-    ``rag_app.llm.reset_azure_pacers_for_tests``."""
+    ``rag_app.llm.reset_azure_pacers_for_tests``. Also resets the M-1 cross-process
+    generation tracker's own memory (DA-cache-A-fix) -- a freshly rebuilt cache should not
+    inherit a stale "known generation" from whatever the previous test last polled."""
+    _generation_tracker.reset_for_tests()
     global _answer_cache
     _answer_cache = None

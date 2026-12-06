@@ -134,9 +134,37 @@ def index_chunks(
     # hardening in `cache.build_cache_key` is defence in depth, not a reason to skip this).
     # Harmless (cheap, in-process, no I/O) even while `rag-answer-cache` ships dormant
     # (X13) -- nothing has ever been stored in it yet either way.
-    from rag_app.cache import get_answer_cache
+    #
+    # M-1/M-3 (cache-A-fix, 2026-12-05 audit): this `invalidate_all()` only ever clears the
+    # CLI's OWN process cache, never the backend's -- `bump_cache_generation` (M-1) bumps
+    # the DB-backed counter the backend itself polls on its next cache lookup, migration
+    # `0017_answer_cache_generation`. BOTH calls are wrapped in their own `try/except`
+    # (M-3): the chunks above are already committed -- a cache bug (a bad
+    # `ANSWER_CACHE_MAX_ENTRIES`/`ANSWER_CACHE_TTL_SECONDS` value, a database hiccup on the
+    # generation table) must never make this function raise and the indexing run look like
+    # it failed when the real, expensive work (embedding + writing the corpus) already
+    # succeeded.
+    from rag_app.cache import bump_cache_generation, get_answer_cache
 
-    get_answer_cache().invalidate_all()
+    try:
+        bump_cache_generation(session)
+        session.commit()
+    except Exception:  # noqa: BLE001 - M-3 fail-open: the corpus write above must stand
+        logger.warning(
+            "could not bump the cross-process answer-cache generation counter (M-1);"
+            " other backend processes may keep serving a stale cached answer until its TTL"
+            " expires",
+            exc_info=True,
+        )
+        session.rollback()
+    try:
+        get_answer_cache().invalidate_all()
+    except Exception:  # noqa: BLE001 - M-3 fail-open: the corpus write above must stand
+        logger.warning(
+            "could not invalidate this process' own answer cache after indexing (M-3,"
+            " likely a misconfigured ANSWER_CACHE_MAX_ENTRIES/ANSWER_CACHE_TTL_SECONDS)",
+            exc_info=True,
+        )
 
     return len(records)
 

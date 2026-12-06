@@ -1023,6 +1023,10 @@ def answer_question(
                 chunk_texts=[c.text for c in chunks],
                 model=_cache_model_identifier(chat),
                 prompt_version=_CACHE_PROMPT_VERSION,
+                # M-1 (DA-cache-A-fix): this is the SAME session retrieval just used --
+                # answer_cache_lookup only ever reads the cross-process generation counter
+                # through it, never opening a connection of its own.
+                session=session,
             )
             if cached is not None:
                 # The cache key already guarantees `chunks` is byte-identical (ids,
@@ -1726,6 +1730,8 @@ def answer_question_stream(
                 chunk_texts=[c.text for c in chunks],
                 model=_cache_model_identifier(chat),
                 prompt_version=_CACHE_PROMPT_VERSION,
+                # M-1 (DA-cache-A-fix): see `answer_question`'s own identical comment above.
+                session=session,
             )
             if cached is not None:
                 # A cache hit skips the LLM call entirely -- emitted as one StreamToken
