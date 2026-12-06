@@ -1,13 +1,22 @@
 # ADR phase 15 — Permission-safe answer cache (block cache-A, DEC-068 = options 4 + 7)
 
-- **Status:** Done for T15.7.1–T15.7.5 (the cache module itself, its bypass rules, its
-  in-process LRU/TTL store, provider prompt-caching measurement, and the security tests
-  proving the cross-user isolation property). **Dormant (X13, DEC-076)** — not yet called from
-  the live chat flow; see "Self-reported boundary" below. T15.7.6's full golden-set-v2 replay
-  through the real pipeline is a follow-up of the same wiring. **cache-A-fix** (DA findings
-  DA-cache-A-1/DA-cache-A-2) hardened `build_cache_key`'s encoding and added a per-chunk content
-  hash — see "Collision-free serialisation"/"Hardening the version tag" under "Decision" below.
-- **Branch:** `blk/cache-A` (worktree-policy-v2, from `next`).
+- **Status:** Done for T15.7.1–T15.7.6. Block **15-D** wired `answer_cache_lookup`/
+  `answer_cache_store` into `generation.answer_question`/`answer_question_stream` and the three
+  `invalidate_all()` call sites (`indexing.py`, `purger.py`); still **dormant** end-to-end behind
+  feature stage `rag-answer-cache` (X13, DEC-076) — see "Dormant today" below (no longer "not
+  wired", the earlier boundary this ADR documented when only the module existed). The first
+  `cache-A-fix` round (DA findings DA-cache-A-1/DA-cache-A-2) hardened `build_cache_key`'s
+  encoding and added a per-chunk content hash — see "Collision-free serialisation"/"Hardening the
+  version tag" under "Decision" below. **This `cache-A-fix` round** (2026-12-05 audit, findings
+  A-1/M-1/M-3) fixed a real thread-safety bug, cross-process invalidation and a config-robustness
+  gap found AFTER that wiring landed — see "cache-A-fix: A-1/M-1/M-3" below. Hardening items the
+  audit found but that are not bugs (stampede/singleflight, per-pod cache in k8s, the Phase-21
+  e2e test) are **DEBT-085**, not fixed here. **cache-A-fix2** (the DA review of the round above,
+  same branch/block) closed the one residual race that review found in M-1's own fix (the
+  generation could still bump between a request's own lookup and its own later store) — see
+  "cache-A-fix2: DA-cache-A-fix-1/-2" below.
+- **Branch:** `blk/cache-A` (the original module); this `cache-A-fix` round (and its `cache-A-fix2`
+  follow-up, same branch) is `blk/cache-A-fix` (from `next`, worktree-policy-v2/DEC-074).
 - **Related:** `docs/adr/adr_phase14_assistant.md` (the shared understanding step whose
   `Understanding.intent`/memory flags feed this cache's bypass rules); the Phase 15 permission-
   safe answer cache section of the project's internal task plan; DEC-068 (the 14.7 ADR recorded
@@ -105,55 +114,129 @@ is not built. `invalidate_all()` gives a full flush for a corpus re-index, a mod
 `usage` mapping and records both through `rag_app.metrics.observe_answer_cache_provider_usage` —
 proven against a synthetic payload shaped like Azure's real one.
 
-**Metrics (T15.7.5):** `secrag_answer_cache_outcome_total{outcome=hit|miss}`,
-`secrag_answer_cache_bypass_total{reason=...}`,
+**Metrics (T15.7.5):** `secrag_answer_cache_outcome_total{outcome=hit|miss|error|stale_skip}`
+(`error` added by `cache-A-fix`'s A-1 fail-open, `stale_skip` added by `cache-A-fix2`'s
+DA-cache-A-fix-1, both see below), `secrag_answer_cache_bypass_total{reason=...}`,
 `secrag_answer_cache_provider_cached_tokens_total`/`..._prompt_tokens_total` — all unlabelled by
 question/chunk/user text, added to `SAFE_METRIC_LABELS`/the `rag_app.features` registry entry
 (`rag-answer-cache`, `stage="dormant"`).
 
-## Self-reported boundary — not yet wired into the live request path (X13, DEC-076)
+## cache-A-fix: A-1/M-1/M-3 (2026-12-05 audit of block cache-A)
 
-**This is the design's own, explicitly accepted limitation, not an oversight hidden elsewhere.**
-Every piece above is fully built and unit/security tested, but `rag_app.cache.answer_cache_
-lookup`/`answer_cache_store` (re-exported from `rag_app.assistant.core`, the "called from
-assistant/core.py AFTER retrieval" integration point T15.7.1 names) are **not called from
-`generation.answer_question`/`answer_question_stream`** — the only places that actually have a
-retrieved chunk list and a generated answer to cache. Those functions live in `generation.py`,
-owned by block **15-D**, which is **not done this phase** (Changes-since-plan item (1) of this
-block's brief: `generation.py` is out of this block's own `touches`, and any prompt-prefix
-reordering for T15.7.4 must wait for 15-D regardless). Three further invalidation call sites
-(corpus re-index, the model-switch admin action, the admin purge action) are in the same
-position — `invalidate_all()` exists, but nothing calls it yet, because none of `ingestion.py`/
-`purger.py`/the model-switch admin route are in this block's `touches` either.
+Block 15-D wired the cache into `generation.py`/`ingestion.py`/`purger.py` as planned above; a
+read-only audit of the result (`status/proposals/2026-12-05_auditoria-cache-A.md`) found one real
+**thread-safety bug (A-1)**, one real **cross-process invalidation gap (M-1)** and one real
+**config-robustness gap (M-3)** — fixed in this follow-up block, `cache-A-fix`, per the project
+rule that a confirmed bug is fixed in the next block, never parked. The hardening items the same
+audit found (no stampede/singleflight protection, per-pod cache in k8s, no Phase-21 e2e test yet)
+are **not** bugs and are **not** fixed here — tracked as **DEBT-085**.
 
-Because this is a correctness/permission-isolation control, not a performance nicety, shipping it
-**inert rather than partially wired** is the deliberate, reviewed choice (X13: "a correctness
-control stays dormant rather than half-built"). The `answer_cache_enabled` setting
-(`rag_app.config`, default `true` locally, to be set `false` on the Azure Container App until
-15-P's own smoke) therefore has **no observable effect today** either way — it exists so the
-eventual call site in `generation.py` has one place to read, not because anything reads it yet.
+**A-1 — thread-safety + fail-open.** `AnswerCache`'s own docstring always claimed "a single lock
+guards every read and write", but `__init__` never actually created one: `get`/`put`/
+`invalidate_all` raced on the same `OrderedDict` (every `/chat` request runs its own thread,
+`api/conversations.py`), and an expired entry was evicted with `del self._entries[key]` — if a
+second thread's `get` on the SAME key had already evicted it first, `del` raised `KeyError`,
+which would have failed that user's whole `/chat`/`/chat/stream` request. Fixed:
+`AnswerCache.__init__` now creates `self._lock = threading.Lock()`; `get`/`put`/`invalidate_all`/
+`__len__` all run under it; the expiry branch uses `self._entries.pop(key, None)`. Defence in
+depth on top of the lock (a cache bug must never fail the user's request even if some FUTURE
+change reintroduces a race): `answer_cache_lookup`/`answer_cache_store` now catch ANY exception
+from the cache itself, log a warning, record `outcome="error"` and fail OPEN — a lookup error
+behaves exactly like a miss, a store error behaves exactly like "not stored, answer unaffected".
+This also fixes the streaming call site's own risk (`generation.answer_question_stream` calls
+`answer_cache_store` AFTER the answer is redacted, right before the final `StreamResult` is
+yielded) with no change needed in `generation.py` itself: `answer_cache_store` can no longer
+raise, so it can no longer prevent that yield and lose an already-generated, already-paid-for
+answer. Proven by `backend/tests/test_cache.py::test_answer_cache_is_thread_safe_under_concurrent_get_put_invalidate`
+(16 threads x 3000 mixed `get`/`put`/`invalidate_all` operations, `max_entries=4`, a 1ms TTL —
+zero exceptions) and the two `..._fails_open_on_an_internal_cache_error` tests (a duck-typed cache
+whose every method raises).
 
-**Follow-up for 15-D** (tracked in `status/blocks/cache-A.md`, not silently dropped):
+**M-1 — cross-process invalidation.** `invalidate_all()` only ever clears the CALLING process' own
+cache. The indexing CLI (`python -m rag_app.indexing`) and the purger (its own container/CronJob,
+role `secrag_purger`) each call it — but that is never the backend process serving cached answers,
+so a corpus re-index or a GDPR purge never reached the backend at all (T15.7.3's own requirement,
+unmet end-to-end). Fixed with a one-row, DB-backed generation counter
+(`answer_cache_generation`, migration `0017_answer_cache_generation`, same "one row, `id = 1`"
+shape as `master_key_fingerprint`, migration 0005): `rag_app.cache.bump_cache_generation` (called,
+in its own `try/except`, right alongside each of the three existing `invalidate_all()` call sites
+in `indexing.py`/`purger.py`) increments it; `rag_app.cache._CrossProcessGenerationTracker` polls
+it from inside `answer_cache_lookup`, at most once every `_GENERATION_POLL_INTERVAL_SECONDS` (5s),
+and flushes the in-process cache the first time the number changes. **Deliberately never opens its
+own database connection** — it only ever reads the counter through the CALLER's own, already-open
+`session` (the new `session` keyword `answer_cache_lookup` now takes; both `generation.py` call
+sites pass their own retrieval `session` straight through). A fresh connection here would be its
+own per-request cost and — the actual reason for this design — would reach a REAL database from
+code paths several non-`db`-marked unit tests exercise directly (`backend/tests/test_cache.py`'s
+own "No DB" contract, `test_generation.py`'s dormant-feature tests), tripping
+`backend/tests/conftest.py`'s DA-B-3 live-database guard; `session=None` (every such test) is a
+silent no-op instead. Proven by `backend/tests/test_cache.py`'s `_CrossProcessGenerationTracker`
+unit tests (a fake, session-shaped stand-in: baseline-without-flushing on the first poll, flush on
+a changed counter, throttling, fail-open on a DB error) and
+`test_a_cross_process_generation_bump_invalidates_the_backend_cache`/
+`test_a_completed_purge_bumps_the_cross_process_generation_counter` (`@pytest.mark.db`: two
+genuinely separate `Session`s simulate two OS processes).
 
-1. In `generation.answer_question`/`answer_question_stream`, after retrieval and before
-   generation, call `answer_cache_lookup` with the real retrieved chunk ids/versions/**texts**
-   (each chunk's `.text`, per the "Call-site contract" above — DA-cache-A-1), model and a
-   prompt-version tag; on a hit, skip the LLM call and return/stream the cached answer+citations.
-2. After a fresh generation, call `answer_cache_store` with the same inputs plus the new answer.
-3. Reorder the system prompt/instructions into a stable prefix (T15.7.4's other half) and call
-   `extract_provider_cache_usage` on the real Azure response `usage` payload.
-4. Wire `invalidate_all()` into corpus re-index, the model-switch admin action and the admin purge
-   action (T15.7.3), **calling it unconditionally on every corpus re-index** — not only when a
-   re-index happens to bump a document's `version` tag (DA-cache-A-1). The content-hash hardening
-   above makes a missed version bump no longer silently stale, but the flush must not depend on
-   that hardening either: cheap, already the documented plan, this just makes the word
-   "unconditional" explicit in this follow-up so it cannot be read as conditional on a version
-   change being detected.
-5. Once wired, re-run T15.7.6's golden-set-v2 repeated-question replay through the **real**
-   pipeline (this block's `test_repeated_question_replay_returns_the_identical_answer_from_cache`
-   proves the identical-answer property at the module level only, against synthetic data — not a
-   substitute for the live-pipeline replay T15.7.6 actually asks for) and confirm the latency gate
-   is unchanged.
+**M-3 — config robustness.** `ANSWER_CACHE_MAX_ENTRIES`/`ANSWER_CACHE_TTL_SECONDS` set to `0` (an
+intuitive but WRONG way to try to "turn the cache off") used to pass straight through `Settings`
+and only raise the first time something called `get_answer_cache()` — for `indexing.py`/
+`purger.py` that is their own unconditional `invalidate_all()` call, i.e. AFTER real corpus/purge
+data had already been written. Fixed in two layers: `Settings._answer_cache_values_when_enabled`
+(a `model_validator`, so it runs on EVERY `Settings()` construction — API, the indexing CLI, Jobs
+— not only at API-lifespan start-up like `validate_api_settings`) refuses `0`/negative values
+while `ANSWER_CACHE_ENABLED` is `true`, with a message naming the correct fix
+(`ANSWER_CACHE_ENABLED=false`); AND, independently, both `indexing.py`'s and `purger.py`'s cache
+calls (`bump_cache_generation`, `get_answer_cache().invalidate_all()`) are now each wrapped in
+their own `try/except` — so even a misconfiguration the validator above does not reach (e.g.
+`ANSWER_CACHE_ENABLED=false` with `0` values, which the validator deliberately accepts) can never
+turn an already-successful corpus write/purge into a reported failure. Proven by
+`backend/tests/test_config.py`'s four new tests and
+`test_indexing.py::test_index_chunks_never_crashes_when_the_cache_itself_is_broken`/
+`test_purger.py::test_a_purge_never_crashes_when_the_answer_cache_itself_is_broken`.
+
+## cache-A-fix2: DA-cache-A-fix-1/-2 (DA review of the above round)
+
+The DA review of `cache-A-fix` found M-1's own fix incomplete: the tracker only ever flushed on a
+*lookup*, so nothing stopped a request's own `answer_cache_store` from writing the answer it had
+already generated from pre-purge/pre-reindex chunks if the generation counter bumped WHILE that
+request was still generating (bounded only by generation latency, not the 5s poll) — "flushed
+almost always, except this one race" (DA-cache-A-fix-1, HIGH). Fixed two ways, both in
+`rag_app.cache`: (1) the caller now captures the generation its own `answer_cache_lookup` call
+observed (`current_cache_generation()`, read right after that call — the same value
+`_CrossProcessGenerationTracker.maybe_invalidate` just confirmed through the SAME `session`) and
+threads it into `answer_cache_store` as `observed_generation`; before writing, the store re-checks
+the counter through its OWN caller-supplied `session` (same no-new-connection rule as the lookup)
+and skips the write (`outcome="stale_skip"`, added to `ANSWER_CACHE_OUTCOMES`) if the generation has
+since changed. (2) Defence in depth, independent of (1): every in-memory cache entry now also
+carries the generation it was written under (`AnswerCache.put`'s new `generation` keyword), and
+`AnswerCache.get` treats an entry whose generation is older than the generation its caller currently
+knows about as a miss (evicting it) — this catches a stale write that slipped past (1) for any
+reason (no session available, a transaction snapshot that cannot yet see the bump) without waiting
+for the next full `invalidate_all()`. Both `generation.py` call sites (`answer_question`/
+`answer_question_stream`) thread `session`/`observed_generation` through exactly as they already did
+for the lookup's own `session`.
+
+**Worst-case exposure window, explicitly (DA-cache-A-fix-2, LOW/documentation):** before this round,
+the window a purge/GDPR-erasure-triggered flush could fail to close was effectively unbounded — "the
+NEXT flush, whenever that next lookup happens to be ≥5s after the bump, or never, falling back to the
+3600s default TTL". After this round, the worst case is bounded by
+`_GENERATION_POLL_INTERVAL_SECONDS` alone (5s): a request whose own lookup+store both finish within
+the same 5s poll window the tracker has not yet repolled can still read a cached answer that is up to
+5s stale relative to the true generation, but a request whose generation spans a confirmed bump (the
+DA-cache-A-fix-1 race itself) can no longer re-populate the cache with it, and no residual window is
+ever as wide as the TTL again. Proven by `backend/tests/test_cache.py`'s
+`test_answer_cache_store_skips_the_write_when_the_generation_changed_since_the_lookup` (unit, fake
+session) and `test_a_store_after_a_cross_process_generation_bump_is_skipped` (`@pytest.mark.db`, two
+genuinely separate sessions simulating the same race the DA review described).
+
+## Dormant today (X13, DEC-076) — not a self-reported boundary left by this block
+
+15-D wired the cache module into the live request/invalidation paths; it stays **inert** behind
+feature stage `rag-answer-cache` (`stage="dormant"`) + `Settings.answer_cache_enabled`
+(`generation._answer_cache_enabled()` requires BOTH) until a reviewed decision flips the stage to
+`"launched"` and 15-P's own Azure smoke passes — a correctness/permission-isolation control stays
+fully built and tested but dormant rather than partially wired (X13), exactly as this ADR
+originally planned; `cache-A-fix` does not change that gate, and does not switch the cache on.
 
 ## Deployment targets (X12)
 

@@ -30,7 +30,12 @@ from rag_app.assistant.replies import (
     generate_abstention_reply,
     generate_offtopic_reply,
 )
-from rag_app.cache import answer_cache_lookup, answer_cache_store, get_answer_cache
+from rag_app.cache import (
+    answer_cache_lookup,
+    answer_cache_store,
+    current_cache_generation,
+    get_answer_cache,
+)
 from rag_app.config import get_settings
 from rag_app.embeddings import OllamaEmbedder
 from rag_app.guardrails import (
@@ -1009,6 +1014,7 @@ def answer_question(
         # is always False here -- `answer_question` has no conversation at all (TF24).
         cache_active = _answer_cache_enabled()
         personal_data = detect_personal_data(query) if cache_active else False
+        observed_generation: int | None = None
         if cache_active:
             cached = answer_cache_lookup(
                 get_answer_cache(),
@@ -1023,7 +1029,15 @@ def answer_question(
                 chunk_texts=[c.text for c in chunks],
                 model=_cache_model_identifier(chat),
                 prompt_version=_CACHE_PROMPT_VERSION,
+                # M-1 (DA-cache-A-fix): this is the SAME session retrieval just used --
+                # answer_cache_lookup only ever reads the cross-process generation counter
+                # through it, never opening a connection of its own.
+                session=session,
             )
+            # DA-cache-A-fix-1 (cache-A-fix2): captured right after the lookup above, which
+            # just polled through the SAME `session` -- threaded into `answer_cache_store`
+            # below so it can re-check this has not changed while the answer was generated.
+            observed_generation = current_cache_generation()
             if cached is not None:
                 # The cache key already guarantees `chunks` is byte-identical (ids,
                 # versions, content) to what produced `cached.answer` -- re-deriving
@@ -1048,6 +1062,10 @@ def answer_question(
                 prompt_version=_CACHE_PROMPT_VERSION,
                 answer=answer.text,
                 citations=[str(c.marker) for c in answer.citations],
+                # DA-cache-A-fix-1 (cache-A-fix2): same session, same no-new-connection
+                # rule as the lookup above -- re-checked right before the write.
+                session=session,
+                observed_generation=observed_generation,
             )
         return answer
 
@@ -1712,6 +1730,7 @@ def answer_question_stream(
         cache_active = _answer_cache_enabled()
         used_memory = bool(summary) or bool(last_turn)
         personal_data = detect_personal_data(query) if cache_active else False
+        observed_generation: int | None = None
         if cache_active:
             cached = answer_cache_lookup(
                 get_answer_cache(),
@@ -1726,7 +1745,12 @@ def answer_question_stream(
                 chunk_texts=[c.text for c in chunks],
                 model=_cache_model_identifier(chat),
                 prompt_version=_CACHE_PROMPT_VERSION,
+                # M-1 (DA-cache-A-fix): see `answer_question`'s own identical comment above.
+                session=session,
             )
+            # DA-cache-A-fix-1 (cache-A-fix2): see `answer_question`'s own identical comment
+            # above.
+            observed_generation = current_cache_generation()
             if cached is not None:
                 # A cache hit skips the LLM call entirely -- emitted as one StreamToken
                 # (the full text) rather than token-by-token, same simplification
@@ -1863,6 +1887,10 @@ def answer_question_stream(
                     prompt_version=_CACHE_PROMPT_VERSION,
                     answer=answer.text,
                     citations=[str(c.marker) for c in answer.citations],
+                    # DA-cache-A-fix-1 (cache-A-fix2): see `answer_question`'s own identical
+                    # comment above.
+                    session=session,
+                    observed_generation=observed_generation,
                 )
         yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
 

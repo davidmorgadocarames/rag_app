@@ -99,3 +99,56 @@ def test_a_completed_purge_invalidates_the_answer_cache_unconditionally(
     run_one_in_background(request_id)
 
     assert calls == [True]
+
+
+def test_a_completed_purge_bumps_the_cross_process_generation_counter(
+    db_engine: Engine, db_url: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-1 (cache-A-fix, 2026-12-05 audit): fails on pre-fix code -- ``invalidate_all()``
+    above only ever clears the PURGER's own process cache, never the backend's (a
+    different OS process). ``bump_cache_generation`` is what the backend itself polls on
+    its NEXT cache lookup (migration ``0017_answer_cache_generation``)."""
+    purger_url = db_url.render_as_string(hide_password=False)  # type: ignore[attr-defined]
+    monkeypatch.setenv("PURGER_DATABASE_URL", purger_url)
+
+    with db_engine.connect() as conn:
+        before = conn.execute(
+            text("SELECT generation FROM answer_cache_generation WHERE id = 1")
+        ).scalar_one()
+
+    request_id = _open_tombstone(db_engine)
+    run_one_in_background(request_id)
+
+    with db_engine.connect() as conn:
+        after = conn.execute(
+            text("SELECT generation FROM answer_cache_generation WHERE id = 1")
+        ).scalar_one()
+    assert after == before + 1
+
+
+def test_a_purge_never_crashes_when_the_answer_cache_itself_is_broken(
+    db_engine: Engine, db_url: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-3 (cache-A-fix): a broken answer cache (bad config, a DB hiccup bumping the
+    generation counter) must never turn an otherwise-successful purge into a reported
+    failure -- the deletion request is already marked ``done`` by the time either cache
+    call runs. Fails on pre-fix code: both calls were unguarded."""
+    from rag_app import cache as cache_module
+
+    def _explode(*_a: object, **_kw: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cache_module, "bump_cache_generation", _explode)
+    monkeypatch.setattr(cache_module, "get_answer_cache", _explode)
+
+    purger_url = db_url.render_as_string(hide_password=False)  # type: ignore[attr-defined]
+    monkeypatch.setenv("PURGER_DATABASE_URL", purger_url)
+
+    request_id = _open_tombstone(db_engine)
+    run_one_in_background(request_id)  # must not raise
+
+    with db_engine.connect() as conn:
+        status = conn.execute(
+            text("SELECT status FROM deletion_requests WHERE id = :i"), {"i": request_id}
+        ).scalar_one()
+    assert status == "done"  # the purge itself stood despite the broken cache

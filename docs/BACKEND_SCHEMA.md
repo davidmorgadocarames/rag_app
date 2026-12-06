@@ -368,3 +368,21 @@ for the design and its self-reported single-process boundary.
 
 **Downgrade.** Always safe (unconditional `DROP TABLE`) — a lockout counter is operational
 state, not data that must outlive the table (same reasoning as 0014's two tables).
+
+## 10. Migration 0017 (block cache-A-fix, M-1 of the 2026-12-05 audit of block cache-A) —
+written against `next`'s head at the time this block started (0016); number/`down_revision`
+renumbered onto `next`'s actual head at merge time if needed (DEC-075)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `answer_cache_generation` (0017) | `id` smallint PK, `CHECK (id = 1)` · `generation` bigint default `0` · `updated_at` timestamptz default `now()` | Cross-process answer-cache invalidation counter (M-1). `rag_app.cache.AnswerCache.invalidate_all()` only ever clears the CALLING process' own in-memory cache — the indexing CLI and the purger (each a different OS process than the backend that serves cached answers) call it after writing/purging data, but that never reached the backend. Both now also call `rag_app.cache.bump_cache_generation` to increment this single row; the backend's own `_CrossProcessGenerationTracker` polls it (through the SAME session a request already has open for retrieval — never a connection of its own, to avoid tripping the DA-B-3 live-database guard from non-`db` unit tests) at most once every a few seconds and flushes its in-process cache the first time the number changes. No personal data. |
+
+**Grants (0017).** `secrag_app` needs nothing new (covered by its own `ALTER DEFAULT
+PRIVILEGES`: SELECT on every read, UPDATE when the indexing CLI bumps it — same role as the
+backend). `secrag_purger` gets an explicit `SELECT, UPDATE` (no default privileges for that
+role, see `db/roles.sql`'s own header comment) — same shape as 0016's grant. `secrag_backup`
+needs nothing new. 0017 checks that `secrag_purger` exists first (same existence-check
+precedent as 0005 onward).
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — a cache-invalidation counter is
+pure operational state, never data that must outlive the table.

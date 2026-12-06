@@ -463,9 +463,33 @@ class Purger:
         # run_one_in_background) and the scheduled retention Job's own run, so there is one
         # place to get this right rather than two. Harmless (cheap, in-process, no I/O) even
         # while `rag-answer-cache` ships dormant (X13).
-        from rag_app.cache import get_answer_cache
+        #
+        # M-1/M-3 (cache-A-fix, 2026-12-05 audit): `invalidate_all()` only clears THIS
+        # process' (the purger container's/CronJob's) own cache, never the backend's --
+        # `bump_cache_generation` (M-1) bumps the DB counter the backend polls on its next
+        # lookup, migration `0017_answer_cache_generation`. Both wrapped in their own
+        # `try/except` (M-3): the deletion request is already marked "done" above -- a
+        # cache bug must never turn a completed, successful purge into a reported failure.
+        from rag_app.cache import bump_cache_generation, get_answer_cache
 
-        get_answer_cache().invalidate_all()
+        try:
+            with self.engine.begin() as conn:
+                bump_cache_generation(conn)
+        except Exception:  # noqa: BLE001 - M-3 fail-open: the purge above must stand
+            logger.warning(
+                "could not bump the cross-process answer-cache generation counter (M-1);"
+                " other backend processes may keep serving a stale cached answer until its"
+                " TTL expires",
+                exc_info=True,
+            )
+        try:
+            get_answer_cache().invalidate_all()
+        except Exception:  # noqa: BLE001 - M-3 fail-open: the purge above must stand
+            logger.warning(
+                "could not invalidate this process' own answer cache after purging (M-3,"
+                " likely a misconfigured ANSWER_CACHE_MAX_ENTRIES/ANSWER_CACHE_TTL_SECONDS)",
+                exc_info=True,
+            )
         return "done"
 
     # --- one run ----------------------------------------------------------------------
