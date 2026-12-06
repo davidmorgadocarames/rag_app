@@ -46,6 +46,15 @@
 # Sealed Secrets key as usual) -- after that one migration, scripts/k8s/cluster-start.sh survives
 # every future reboot without recreating the cluster or touching the key again.
 #
+# k3d-reboot-fix (2026-12-06, DA-k3d-reboot-1): do that one-time migration while the cluster is
+# HEALTHY (take a fresh Sealed Secrets key backup first, e.g. `cluster-down.sh` on its own run
+# while the cluster is up and reachable) -- never reactively, right after a FAILED `k3d cluster
+# start`, without first checking the date of the newest on-disk backup. At that point the API may
+# be unreachable, `cluster-down.sh` would then refuse to delete (see sealed-secrets-key.sh /
+# cluster-down.sh's own DA-k3d-reboot-1 comments) unless overridden with
+# --i-have-a-current-backup -- only pass that override once you have actually looked at the
+# printed backup path/date and judged it acceptable.
+#
 # the `secrag` namespace, the hand-managed Ollama Service/EndpointSlice/NetworkPolicy
 # (T16.0.4, reusing the T11.0.12 compose pattern for reaching the host's native Ollama), and
 # (T16.1.3/T16.1.4, 16-B living-graph deviation -- see status/blocks/16-B.md) three pinned Helm
@@ -77,20 +86,12 @@ AGENT_MEM_MIB=3072    # 3g, same budget as the old --agents-memory 3g
 log() { echo "[cluster-up] $*"; }
 die() { echo "[cluster-up] ERROR: $*" >&2; exit 1; }
 
-# start_cluster_with_hint <cluster>: `k3d cluster start`, but on the specific stale
-# fake-meminfo-bind-mount failure signature (a pre-k3d-reboot-fix cluster after a Docker Desktop
-# restart) prints an actionable one-time-migration hint instead of a bare docker mount error.
-start_cluster_with_hint() {
-  local cluster="$1" out
-  if ! out="$(k3d cluster start "$cluster" 2>&1)"; then
-    echo "$out" >&2
-    if grep -qi "proc/meminfo\|WriteFileAction" <<<"$out"; then
-      die "cluster '$cluster' failed to start — this matches the stale Docker-Desktop WSL2 bind-mount-after-reboot bug (see this script's own header comment) on a cluster created BEFORE that fix. One-time migration: scripts/k8s/cluster-down.sh (backs up the Sealed Secrets key) then scripts/k8s/cluster-up.sh (restores it, recreates the nodes without the fragile bind mount) — after that, scripts/k8s/cluster-start.sh survives every future reboot."
-    fi
-    die "k3d cluster start failed (see output above)"
-  fi
-  echo "$out"
-}
+# k3d-reboot-fix (2026-12-06, DA-k3d-reboot-4): the stale-bind-mount-after-a-restart hint
+# (previously an inline `start_cluster_with_hint` function here, textually duplicated in
+# cluster-start.sh) and the DA-k3d-reboot-2 tools-helper cleanup now live in one shared, sourced
+# file -- see its own header comment for both findings' full rationale.
+# shellcheck source=scripts/k8s/cluster-start-common.sh
+source "$SCRIPT_DIR/cluster-start-common.sh"
 
 command -v k3d >/dev/null || die "k3d not found — run scripts/k8s/install-tools.sh first"
 command -v kubectl >/dev/null || die "kubectl not found — run scripts/k8s/install-tools.sh first"
@@ -98,7 +99,7 @@ docker info >/dev/null 2>&1 || die "Docker is not reachable — start Docker Des
 
 if k3d cluster list "$CLUSTER" >/dev/null 2>&1; then
   log "cluster '$CLUSTER' already exists — starting it (no recreate)"
-  start_cluster_with_hint "$CLUSTER"
+  k3d_start_cluster_with_hint "$CLUSTER"
 else
   log "creating cluster '$CLUSTER' (1 server + $AGENTS agents, Traefik disabled, registry, memory limits)"
   # Size kubelet's --system-reserved from the REAL host memory the containers see (not a
@@ -121,7 +122,13 @@ else
     --k3s-arg "--kubelet-arg=system-reserved=memory=${agent_reserved_mib}Mi@${agent_filter}" \
     --registry-create "$REGISTRY" \
     --wait --timeout 180s
-  log "applying real (cgroup) memory caps via docker update — server ${SERVER_MEM_MIB}Mi, each agent ${AGENT_MEM_MIB}Mi"
+  # DA-k3d-reboot-3: --memory-swap == --memory is INTENTIONAL -- it disables swap entirely for
+  # these node containers (Docker's own convention for "no swap" is memory-swap == memory, not
+  # memory-swap=0). This differs from the old k3d --servers-memory/--agents-memory flags' own
+  # implicit memory-swap (roughly 2x memory, i.e. some swap allowed) -- a deliberate behaviour
+  # change, not just an Allocatable-matching side effect: Kubernetes' own guidance is that
+  # kubelet nodes should run with swap disabled (the scheduler's memory accounting assumes it).
+  log "applying real (cgroup) memory caps via docker update — server ${SERVER_MEM_MIB}Mi, each agent ${AGENT_MEM_MIB}Mi (swap disabled: memory-swap == memory)"
   docker update --memory="${SERVER_MEM_MIB}m" --memory-swap="${SERVER_MEM_MIB}m" "k3d-$CLUSTER-server-0" >/dev/null
   for ((i = 0; i < AGENTS; i++)); do
     docker update --memory="${AGENT_MEM_MIB}m" --memory-swap="${AGENT_MEM_MIB}m" "k3d-$CLUSTER-agent-$i" >/dev/null

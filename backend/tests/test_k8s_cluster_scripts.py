@@ -12,7 +12,14 @@ the pre-fix script (which did pass `--servers-memory 2g --agents-memory 3g`) and
 Runs the REAL scripts with `k3d`/`docker`/`kubectl`/`helm` replaced by logging stubs on PATH --
 no real cluster, no Docker required, no `db` marker, runs under `--fast` and CI. `envsubst` and
 every other normal shell builtin/coreutil are left real (pure text templating over real repo
-files, no cluster dependency)."""
+files, no cluster dependency).
+
+k3d-reboot-fix (2026-12-06) adds: DA-k3d-reboot-2 (the `k3d-<cluster>-tools` helper container's
+own cross-distro bind, removed if stopped before `k3d cluster start`), DA-k3d-reboot-4 (the
+stale-bind-mount hint deduplicated into one shared `scripts/k8s/cluster-start-common.sh`), and
+`cluster-down.sh` tests for DA-k3d-reboot-1 (refuses `k3d cluster delete` when the Sealed
+Secrets key backup failed for an API-unreachable reason, unless overridden). These fail on
+commit `6499402` (no tools-helper handling, no shared file, no refusal/override logic at all)."""
 
 from __future__ import annotations
 
@@ -69,6 +76,18 @@ case "$1" in
     echo "Address: 10.0.0.5"
     exit 0 ;;
   update) exit 0 ;;
+  inspect)
+    # DA-k3d-reboot-2: the k3d-<cluster>-tools helper container's state, driven by the
+    # TOOLS_HELPER_STATE env var the test sets (unset -> "no such container", matching the
+    # common case of nothing to clean up; "true"/"false" -> it exists, in that run state).
+    if [ -n "${{TOOLS_HELPER_STATE:-}}" ]; then
+      if [[ "$*" == *"-f"* ]]; then
+        echo "$TOOLS_HELPER_STATE"
+      fi
+      exit 0
+    fi
+    exit 1 ;;
+  rm) exit 0 ;;
   *) exit 0 ;;
 esac
 """,
@@ -87,12 +106,15 @@ esac
 
 
 def _run(
-    script: Path, bin_dir: Path, env_extra: dict[str, str] | None = None
+    script: Path,
+    bin_dir: Path,
+    env_extra: dict[str, str] | None = None,
+    args: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     env.update(env_extra or {})
     return subprocess.run(
-        ["bash", str(script)],
+        ["bash", str(script), *args],
         capture_output=True,
         text=True,
         timeout=60,
@@ -230,3 +252,175 @@ def test_cluster_start_delegates_to_cluster_up_when_cluster_does_not_exist_yet(
     result = _run(CLUSTER_START, bin_dir)
     assert result.returncode == 0, result.stderr
     assert "delegating to cluster-up.sh" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# k3d-reboot-fix (2026-12-06), DA-k3d-reboot-2: the k3d-<cluster>-tools helper container
+# carries the same class of cross-distro bind mount (docker.sock) as the server/agent nodes did
+# before this block's main fix; k3d's own `ClusterStart` aborts the whole `k3d cluster start`
+# if starting it fails. It is stateless (k3d recreates it on demand) -- these tests fail on
+# 6499402, which never touches the tools container at all.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("script", [CLUSTER_UP, CLUSTER_START])
+def test_stopped_tools_helper_is_removed_before_starting_the_cluster(
+    tmp_path: Path, script: Path
+) -> None:
+    bin_dir, log_file = _stub_path(
+        tmp_path, k3d_body=_existing_cluster_k3d_body(0, "INFO Started cluster 'secrag'")
+    )
+    result = _run(script, bin_dir, env_extra={"TOOLS_HELPER_STATE": "false"})
+    assert result.returncode == 0, result.stderr
+    log = log_file.read_text(encoding="utf-8")
+    assert any(
+        line.startswith("docker rm") and "k3d-secrag-tools" in line for line in log.splitlines()
+    ), f"expected a 'docker rm -f k3d-secrag-tools' call, got:\n{log}"
+
+
+@pytest.mark.parametrize("script", [CLUSTER_UP, CLUSTER_START])
+def test_running_tools_helper_is_left_alone(tmp_path: Path, script: Path) -> None:
+    bin_dir, log_file = _stub_path(
+        tmp_path, k3d_body=_existing_cluster_k3d_body(0, "INFO Started cluster 'secrag'")
+    )
+    result = _run(script, bin_dir, env_extra={"TOOLS_HELPER_STATE": "true"})
+    assert result.returncode == 0, result.stderr
+    log = log_file.read_text(encoding="utf-8")
+    assert not any(
+        line.startswith("docker rm") for line in log.splitlines()
+    ), f"a running tools helper must not be removed, got:\n{log}"
+
+
+def test_no_tools_helper_present_is_not_an_error(tmp_path: Path) -> None:
+    # TOOLS_HELPER_STATE unset -> the docker stub's `inspect` branch answers "no such
+    # container" (exit 1), matching the common case of nothing to clean up.
+    bin_dir, _ = _stub_path(
+        tmp_path, k3d_body=_existing_cluster_k3d_body(0, "INFO Started cluster 'secrag'")
+    )
+    result = _run(CLUSTER_START, bin_dir)
+    assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# k3d-reboot-fix (2026-12-06), DA-k3d-reboot-1: `cluster-down.sh` must refuse to
+# `k3d cluster delete` when the Sealed Secrets key backup step failed because the Kubernetes API
+# was unreachable (distinct from "controller not installed, quiet skip"), unless
+# --i-have-a-current-backup is passed. These tests fail on 6499402, where `cluster-down.sh`
+# always ran `k3d cluster delete` regardless of why the backup step was silent.
+# ---------------------------------------------------------------------------
+
+CLUSTER_DOWN = REPO_ROOT / "scripts" / "k8s" / "cluster-down.sh"
+
+
+def _stub_path_for_cluster_down(tmp_path: Path, *, namespace_reachable: bool) -> tuple[Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "invocations.log"
+    log_file.write_text("", encoding="utf-8")
+    _make_stub(
+        bin_dir,
+        "k3d",
+        f'echo "k3d $*" >> "{log_file}"\nexit 0\n',
+    )
+    _make_stub(
+        bin_dir,
+        "docker",
+        f'echo "docker $*" >> "{log_file}"\ncase "$1" in\n  network) exit 1 ;;\n  *) exit 0 ;;\nesac\n',
+    )
+    unreachable_branch = (
+        'echo "connection refused" >&2\n    exit 1' if not namespace_reachable else "exit 0"
+    )
+    _make_stub(
+        bin_dir,
+        "kubectl",
+        f"""cat > /dev/null 2>&1 || true
+echo "kubectl $*" >> "{log_file}"
+case "$*" in
+  *"namespace kube-system"*)
+    {unreachable_branch}
+    ;;
+esac
+exit 0
+""",
+    )
+    return bin_dir, log_file
+
+
+@pytest.fixture
+def _require_cluster_down() -> None:
+    assert CLUSTER_DOWN.exists(), f"{CLUSTER_DOWN} does not exist"
+
+
+def test_cluster_down_refuses_delete_when_backup_fails_for_api_unreachable(
+    tmp_path: Path, _require_cluster_down: None
+) -> None:
+    bin_dir, log_file = _stub_path_for_cluster_down(tmp_path, namespace_reachable=False)
+    result = _run(
+        CLUSTER_DOWN, bin_dir, env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "age1dummyrecipient"}
+    )
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    assert "REFUSING" in result.stdout, result.stdout
+    assert "--i-have-a-current-backup" in result.stdout + result.stderr
+    log = log_file.read_text(encoding="utf-8")
+    assert not any(
+        line.startswith("k3d cluster delete") for line in log.splitlines()
+    ), f"must not delete without the override, got:\n{log}"
+
+
+def test_cluster_down_proceeds_with_override_flag_despite_api_unreachable(
+    tmp_path: Path, _require_cluster_down: None
+) -> None:
+    bin_dir, log_file = _stub_path_for_cluster_down(tmp_path, namespace_reachable=False)
+    result = _run(
+        CLUSTER_DOWN,
+        bin_dir,
+        env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "age1dummyrecipient"},
+        args=("--i-have-a-current-backup",),
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    log = log_file.read_text(encoding="utf-8")
+    assert any(
+        line.startswith("k3d cluster delete") for line in log.splitlines()
+    ), f"expected the delete to proceed with the override, got:\n{log}"
+
+
+def test_cluster_down_deletes_normally_when_backup_is_a_quiet_skip(
+    tmp_path: Path, _require_cluster_down: None
+) -> None:
+    bin_dir, log_file = _stub_path_for_cluster_down(tmp_path, namespace_reachable=True)
+    result = _run(
+        CLUSTER_DOWN, bin_dir, env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "age1dummyrecipient"}
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    log = log_file.read_text(encoding="utf-8")
+    assert any(
+        line.startswith("k3d cluster delete") for line in log.splitlines()
+    ), f"a reachable API with no active key yet must still allow delete, got:\n{log}"
+
+
+# ---------------------------------------------------------------------------
+# k3d-reboot-fix (2026-12-06), DA-k3d-reboot-4: the stale-bind-mount hint-detection logic must
+# live in ONE shared, sourced file -- not duplicated verbatim in both cluster-up.sh and
+# cluster-start.sh. Fails on 6499402: the shared file does not exist, and the detection pattern
+# ("proc/meminfo") is duplicated directly in both scripts.
+# ---------------------------------------------------------------------------
+
+
+def test_stale_bind_mount_hint_logic_is_shared_not_duplicated() -> None:
+    shared = REPO_ROOT / "scripts" / "k8s" / "cluster-start-common.sh"
+    assert shared.exists(), f"{shared} does not exist -- the k3d-reboot-fix dedup is missing"
+    up_text = CLUSTER_UP.read_text(encoding="utf-8")
+    start_text = CLUSTER_START.read_text(encoding="utf-8")
+    assert "cluster-start-common.sh" in up_text, "cluster-up.sh must source the shared helper"
+    assert "cluster-start-common.sh" in start_text, "cluster-start.sh must source the shared helper"
+    shared_text = shared.read_text(encoding="utf-8")
+    # The actual duplicated CODE was this exact grep expression (comments mentioning
+    # "proc/meminfo" in prose, e.g. the root-cause write-up, are fine and expected).
+    detection_pattern = 'grep -qi "proc/meminfo\\|WriteFileAction"'
+    assert detection_pattern in shared_text, "the detection logic must live in the shared file"
+    assert (
+        detection_pattern not in up_text
+    ), "cluster-up.sh must not duplicate the detection logic"
+    assert (
+        detection_pattern not in start_text
+    ), "cluster-start.sh must not duplicate the detection logic"

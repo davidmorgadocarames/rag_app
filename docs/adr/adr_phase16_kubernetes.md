@@ -694,4 +694,63 @@ containers are created; the live `secrag` cluster's current node containers were
 the old flags and still carry the fragile bind mount. One more `cluster-down.sh` +
 `cluster-up.sh` cycle (one more Sealed Secrets key backup/restore, as already practised daily)
 is needed to adopt the fix — after that one migration, `cluster-start.sh` should survive every
-future reboot without recreating the cluster or touching the key again.
+future reboot without recreating the cluster or touching the key again. Run that migration
+**while the cluster is healthy** (see DA-k3d-reboot-1 below) — not reactively, right after a
+failed start, without checking the newest backup's date first.
+
+## k3d-reboot-fix (2026-12-06): DA findings on the k3d-reboot block
+
+**DA-k3d-reboot-1 (high, fixed).** `sealed-secrets-key.sh backup` used to treat "the Kubernetes
+API is unreachable" and "the Sealed Secrets controller isn't installed / no key has rotated yet"
+identically — both fell through the same `kubectl ... 2>/dev/null || true` and logged the
+identical "skipping backup" message. That silent collapse was dangerous exactly in the reactive
+path this block's own migration hint recommends: a user who just hit the stale-bind-mount
+failure and runs `cluster-down.sh` next finds the API unreachable (the server node never
+started), so the backup step would have silently no-op'd right before `k3d cluster delete`
+destroyed the cluster — losing any key rotated since the last successful backup, with no
+warning. Fixed: `sealed-secrets-key.sh backup` now checks API reachability FIRST
+(`kubectl get namespace kube-system`, present on any healthy cluster) and exits with a distinct
+code (`RC_API_UNREACHABLE=3`) if that fails, instead of folding it into the same quiet skip.
+`cluster-down.sh` now checks that exit code and REFUSES to run `k3d cluster delete` on it unless
+`--i-have-a-current-backup` is passed, printing the newest on-disk backup's path and modification
+date so the operator can judge whether it's acceptable before overriding. The migration hint text
+in `cluster-up.sh`/`cluster-start.sh` (and the "Migration note" above) now says explicitly: do the
+one-time migration while the cluster is healthy (fresh backup first), never reactively right
+after a failed start without checking the backup date.
+
+**DA-k3d-reboot-2 (medium, confirmed and fixed).** The `k3d-<cluster>-tools` sidecar container
+(used only by `k3d image import` / load-balancer config push) carries the SAME class of
+cross-distro bind mount as the server/agent nodes did before this block's main fix — confirmed
+live via `docker inspect`: `.../docker-desktop-bind-mounts/<Distro>/docker.sock ->
+/var/run/docker.sock`, `RestartPolicy=no`. Reading k3d's own source
+(`k3d-io/k3d` `pkg/client/cluster.go`, `ClusterStart`) confirms this is not just theoretical: it
+sorts cluster nodes into servers/agents/"aux" (everything else, including the tools node) and
+starts the aux/helper nodes too, returning `"Failed to add one or more helper nodes"` (aborting
+the whole `k3d cluster start`) if any of them fails to start — so a stale bind on just this one
+helper container could still break `k3d cluster start` after a Docker Desktop restart, even
+though server/agent nodes are now immune. The tools container is stateless (its real data lives
+in the k3d-managed NAMED volume `k3d-<cluster>-images`, never in the container's own layer) and
+k3d recreates it on demand (`EnsureToolsNode`, called by `k3d image import` and similar) whenever
+anything actually needs it — so the fix removes it, if present and not already running, before
+calling `k3d cluster start` (new shared `scripts/k8s/cluster-start-common.sh`,
+`k3d_remove_stale_tools_helper`). A fresh one, created after the current Docker Desktop boot, has
+a current, non-stale bind. Not reproduced against a literal Docker Desktop restart (same
+self-reported boundary as the main k3d-reboot fix below — the safety classifier denies
+restarting Docker Desktop), but the removal is unconditionally safe (stateless container, k3d's
+own documented recreate-on-demand behaviour) regardless of whether the bind would actually have
+gone stale.
+
+**DA-k3d-reboot-3 (low, documented — intentional).** `cluster-up.sh`'s `docker update
+--memory=X --memory-swap=X` sets `memory-swap == memory`, i.e. disables swap entirely for the
+node containers. This is a deliberate behaviour change from the old k3d
+`--servers-memory`/`--agents-memory` flags' own implicit `memory-swap ≈ 2× memory` (some swap
+allowed), not merely an Allocatable-matching side effect: Kubernetes' own guidance is that
+kubelet nodes should run with swap disabled, since kubelet's memory accounting and the
+scheduler's bin-packing both assume no swap. Intentional, documented here and at the `docker
+update` call site in `cluster-up.sh`.
+
+**DA-k3d-reboot-4 (low, fixed).** `cluster-start.sh` used to duplicate the stale-bind-mount
+detection/hint logic from `cluster-up.sh`'s `start_cluster_with_hint` verbatim (cosmetic drift
+risk only, no functional bug found). Both scripts now source one shared
+`scripts/k8s/cluster-start-common.sh` (`k3d_start_cluster_with_hint`,
+`k3d_remove_stale_tools_helper`) instead.

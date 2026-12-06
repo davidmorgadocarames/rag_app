@@ -16,6 +16,13 @@
 # `k3d cluster start` on it is a plain container start — exactly as reliable as any other
 # Docker container surviving a reboot.
 #
+# k3d-reboot-fix (2026-12-06, DA-k3d-reboot-1): if a migration (cluster-down.sh then
+# cluster-up.sh) is ever needed because this script's own hint below fires, do it while the
+# cluster is HEALTHY -- take a fresh Sealed Secrets key backup first, never reactively right
+# after a failed start without checking the newest on-disk backup's date (cluster-down.sh
+# itself now refuses to delete when its backup step fails because the API is unreachable,
+# unless overridden).
+#
 #   scripts/k8s/cluster-start.sh
 set -euo pipefail
 
@@ -24,6 +31,10 @@ CLUSTER="secrag"
 
 log() { echo "[cluster-start] $*"; }
 die() { echo "[cluster-start] ERROR: $*" >&2; exit 1; }
+
+# DA-k3d-reboot-2/-4: shared with cluster-up.sh -- see its own header comment.
+# shellcheck source=scripts/k8s/cluster-start-common.sh
+source "$SCRIPT_DIR/cluster-start-common.sh"
 
 command -v k3d >/dev/null || die "k3d not found — run scripts/k8s/install-tools.sh first"
 command -v kubectl >/dev/null || die "kubectl not found — run scripts/k8s/install-tools.sh first"
@@ -35,13 +46,7 @@ if ! k3d cluster list "$CLUSTER" >/dev/null 2>&1; then
 fi
 
 log "starting existing cluster '$CLUSTER'"
-if ! start_out="$(k3d cluster start "$CLUSTER" 2>&1)"; then
-  echo "$start_out" >&2
-  if grep -qi "proc/meminfo\|WriteFileAction" <<<"$start_out"; then
-    die "cluster '$CLUSTER' failed to start — this matches the stale Docker-Desktop WSL2 bind-mount-after-reboot bug (see cluster-up.sh's header comment) on a cluster created BEFORE that fix. One-time migration: scripts/k8s/cluster-down.sh (backs up the Sealed Secrets key) then scripts/k8s/cluster-up.sh (restores it, recreates the nodes without the fragile bind mount) — after that, this script survives every future reboot."
-  fi
-  die "k3d cluster start failed (see output above)"
-fi
+start_out="$(k3d_start_cluster_with_hint "$CLUSTER")"
 echo "$start_out"
 
 log "waiting for all nodes to be Ready"
