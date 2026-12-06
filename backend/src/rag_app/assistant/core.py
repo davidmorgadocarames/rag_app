@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from rag_app import metrics
 from rag_app.assistant.fast_path import match_fast_path
 from rag_app.assistant.router import route
-from rag_app.cache import answer_cache_lookup, answer_cache_store
+from rag_app.cache import answer_cache_lookup, answer_cache_store, current_cache_generation
 from rag_app.llm import ChatClient
 
 # T15.7.1 (block cache-A, DEC-068 = options 4+7): re-exported here, not only importable from
@@ -56,9 +56,11 @@ from rag_app.llm import ChatClient
 # DA-cache-A-1: that call site must pass each retrieved chunk's raw `.text`
 # (`retrieval.RetrievedChunk.text`) as `chunk_texts` to both functions below -- see
 # `rag_app.cache`'s own "Call-site contract" docstring note; this module does not need to
-# hash it itself, `rag_app.cache` does.
+# hash it itself, `rag_app.cache` does. `current_cache_generation` (DA-cache-A-fix-1,
+# cache-A-fix2) re-exported for the same reason: the call site reads it right after
+# `answer_cache_lookup` and threads it into `answer_cache_store`.
 __all__ = ["Understanding", "understand", "retrieval_query", "named_owasp_version"]
-__all__ += ["answer_cache_lookup", "answer_cache_store"]
+__all__ += ["answer_cache_lookup", "answer_cache_store", "current_cache_generation"]
 
 
 @dataclass

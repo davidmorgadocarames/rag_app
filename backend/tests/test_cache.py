@@ -351,6 +351,29 @@ def test_answer_cache_invalidate_all_clears_every_entry() -> None:
     assert cache.get("k2") is None
 
 
+def test_answer_cache_get_treats_an_entry_from_an_older_generation_as_a_miss() -> None:
+    """DA-cache-A-fix-1 (cache-A-fix2): the in-memory entry itself carries the generation it
+    was written under -- `get()` must not serve it once a NEWER generation is known, even if
+    nothing has triggered a full `invalidate_all()` yet. Fails on `49f52f6`: `put`/`get` take
+    no `generation`/`current_generation` argument at all."""
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    cache.put("k", CachedAnswer(answer="a", citations=()), generation=1)
+
+    assert cache.get("k", current_generation=2) is None  # newer generation known -> miss
+    assert len(cache) == 0  # evicted, not merely skipped
+
+
+def test_answer_cache_get_ignores_the_generation_check_when_either_side_is_unknown() -> None:
+    """Back-compat: an entry with no recorded generation, or a caller with no current
+    generation to compare against, must behave exactly as before this fix -- a plain hit."""
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    cache.put("k1", CachedAnswer(answer="a", citations=()))  # no generation recorded
+    cache.put("k2", CachedAnswer(answer="b", citations=()), generation=1)
+
+    assert cache.get("k1", current_generation=5) is not None  # entry has no generation stamp
+    assert cache.get("k2", current_generation=None) is not None  # no current generation known
+
+
 def test_answer_cache_get_records_hit_and_miss_metrics() -> None:
     _reset(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="hit")
     _reset(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="miss")
@@ -797,3 +820,154 @@ def test_a_cross_process_generation_bump_invalidates_the_backend_cache(
     with Session(db_engine) as session_a_again:
         miss = answer_cache_lookup(cache, session=session_a_again, **kwargs)
     assert miss is None  # cache-A-fix M-1: process B's bump reached process A's cache
+
+
+# --- DA-cache-A-fix-1 (cache-A-fix2): generation threaded from lookup into store ----------
+
+
+def test_answer_cache_store_skips_the_write_when_the_generation_changed_since_the_lookup() -> None:
+    """Unit-level (a fake, session-shaped stand-in -- no DB): `observed_generation` must be
+    re-checked through the caller's own `session` right before writing, and the write
+    skipped if it no longer matches. Fails on `49f52f6`: `answer_cache_store` takes no
+    `session`/`observed_generation` argument at all, so nothing can ever be skipped."""
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    kwargs = {
+        "intent": "security",
+        "used_memory": False,
+        "contains_personal_data": False,
+        "is_abstention": False,
+        "streaming_error": False,
+        "question": "what is OWASP A01?",
+        "retrieved_chunk_ids": ("doc-1::0",),
+        "chunk_versions": ("v1",),
+        "chunk_texts": ("text",),
+        "model": "m",
+        "prompt_version": "p1",
+    }
+    _reset(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="stale_skip")
+
+    stored = answer_cache_store(
+        cache,
+        **kwargs,
+        answer="Broken Access Control.",
+        citations=(),
+        session=_FakeGenerationSession(2),  # the counter has since moved to 2 ...
+        observed_generation=1,  # ... but this request's own lookup saw 1
+    )
+
+    assert stored is False
+    assert len(cache) == 0  # never written
+    assert _value(metrics.ANSWER_CACHE_OUTCOME_TOTAL, outcome="stale_skip") == 1.0
+
+
+def test_answer_cache_store_writes_normally_when_the_generation_is_unchanged() -> None:
+    """The re-check must not be a blanket refusal -- a store whose observed generation
+    still matches the current one must still write, exactly as before this fix."""
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    kwargs = {
+        "intent": "security",
+        "used_memory": False,
+        "contains_personal_data": False,
+        "is_abstention": False,
+        "streaming_error": False,
+        "question": "what is OWASP A01?",
+        "retrieved_chunk_ids": ("doc-1::0",),
+        "chunk_versions": ("v1",),
+        "chunk_texts": ("text",),
+        "model": "m",
+        "prompt_version": "p1",
+    }
+
+    stored = answer_cache_store(
+        cache,
+        **kwargs,
+        answer="Broken Access Control.",
+        citations=(),
+        session=_FakeGenerationSession(1),
+        observed_generation=1,
+    )
+
+    assert stored is True
+    assert len(cache) == 1
+
+
+def test_answer_cache_store_without_a_session_or_generation_still_writes_unconditionally() -> None:
+    """Back-compat: a caller with no session/no prior lookup (every dormant-feature test in
+    `test_generation.py`, which calls with `session=None`) must store exactly as before this
+    fix -- no re-check, no skip."""
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    kwargs = {
+        "intent": "security",
+        "used_memory": False,
+        "contains_personal_data": False,
+        "is_abstention": False,
+        "streaming_error": False,
+        "question": "what is OWASP A01?",
+        "retrieved_chunk_ids": ("doc-1::0",),
+        "chunk_versions": ("v1",),
+        "chunk_texts": ("text",),
+        "model": "m",
+        "prompt_version": "p1",
+    }
+
+    stored = answer_cache_store(cache, **kwargs, answer="Broken Access Control.", citations=())
+
+    assert stored is True
+    assert len(cache) == 1
+
+
+@pytest.mark.db
+def test_a_store_after_a_cross_process_generation_bump_is_skipped(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-cache-A-fix-1, end-to-end through the real DB: the exact race the DA review of the
+    previous round of this fix found -- a request's own lookup observes generation N, a
+    purge/re-index in a DIFFERENT process bumps it to N+1 WHILE the request is still
+    generating, and that request's own store must not re-populate the cache with the answer
+    it computed from now-stale chunks. Fails on `49f52f6`: `answer_cache_store` has no
+    `session`/`observed_generation` parameter, so the pre-purge answer gets written anyway."""
+    monkeypatch.setattr(cache_module, "_GENERATION_POLL_INTERVAL_SECONDS", 0.0)
+    reset_answer_cache_for_tests()
+    cache = AnswerCache(max_entries=8, ttl_seconds=60.0)
+    kwargs = {
+        "intent": "security",
+        "used_memory": False,
+        "contains_personal_data": False,
+        "is_abstention": False,
+        "streaming_error": False,
+        "question": "what is OWASP A01?",
+        "retrieved_chunk_ids": ("doc-1::0",),
+        "chunk_versions": ("v1",),
+        "chunk_texts": ("Broken Access Control is OWASP A01.",),
+        "model": "m",
+        "prompt_version": "p1",
+    }
+
+    with Session(db_engine) as session_a:
+        # this request's own lookup, BEFORE it starts generating -- a miss (nothing cached
+        # yet), but it establishes this process' generation baseline (M-1).
+        miss = answer_cache_lookup(cache, session=session_a, **kwargs)
+    assert miss is None
+    observed_generation = cache_module.current_cache_generation()
+    assert observed_generation is not None
+
+    with Session(db_engine) as session_b:  # "process B": the indexing CLI/the purger
+        bump_cache_generation(session_b)
+        session_b.commit()
+
+    # the request above is still "generating" at this point (its own simulated latency) --
+    # it now tries to store the answer it already computed from the pre-bump chunks.
+    with Session(db_engine) as session_a_again:
+        stored = answer_cache_store(
+            cache,
+            **kwargs,
+            answer="Broken Access Control.",
+            citations=("doc-1::0",),
+            session=session_a_again,
+            observed_generation=observed_generation,
+        )
+    assert stored is False  # DA-cache-A-fix-1: generation changed since the lookup -> skip
+
+    with Session(db_engine) as session_c:
+        still_a_miss = answer_cache_lookup(cache, session=session_c, **kwargs)
+    assert still_a_miss is None  # the stale answer was never written

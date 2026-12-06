@@ -272,13 +272,15 @@ def observe_router_fallback(intent: str) -> None:
 # --- Answer cache (T15.7.5, block cache-A) -------------------------------------------------
 #
 # Same closed-vocabulary discipline as the understanding counters above: a cache lookup can
-# only ever be a "hit", a "miss" or an "error" (``ANSWER_CACHE_OUTCOMES`` -- "error" added by
+# only ever be a "hit", a "miss", an "error" (``ANSWER_CACHE_OUTCOMES`` -- "error" added by
 # cache-A-fix's A-1 fail-open: a lookup/store that raised internally and was served without
-# the cache, DA-cache-A-fix-1), and a bypass can only ever be one of T15.7.2's own five
-# reasons (``ANSWER_CACHE_BYPASS_REASONS``) -- both enforced at write time, never a
-# question/answer/chunk-id/user-id label.
+# the cache, DA-cache-A-fix-1) or a "stale_skip" (cache-A-fix2, DA-cache-A-fix-1: a store
+# whose generation had changed since the matching lookup, skipped rather than re-populating
+# the cache with an answer generated from now-stale chunks), and a bypass can only ever be
+# one of T15.7.2's own five reasons (``ANSWER_CACHE_BYPASS_REASONS``) -- both enforced at
+# write time, never a question/answer/chunk-id/user-id label.
 
-ANSWER_CACHE_OUTCOMES: frozenset[str] = frozenset({"hit", "miss", "error"})
+ANSWER_CACHE_OUTCOMES: frozenset[str] = frozenset({"hit", "miss", "error", "stale_skip"})
 
 ANSWER_CACHE_BYPASS_REASONS: frozenset[str] = frozenset(
     {
@@ -297,8 +299,9 @@ class UnknownCacheOutcomeError(ValueError):
 
 ANSWER_CACHE_OUTCOME_TOTAL = Counter(
     "secrag_answer_cache_outcome_total",
-    "Permission-safe answer cache lookups, by outcome (T15.7.1/T15.7.5) -- 'hit', 'miss' or"
-    " 'error' (cache-A-fix A-1 fail-open) only, never the turn's own text or a chunk id.",
+    "Permission-safe answer cache lookups, by outcome (T15.7.1/T15.7.5) -- 'hit', 'miss',"
+    " 'error' (cache-A-fix A-1 fail-open) or 'stale_skip' (cache-A-fix2, DA-cache-A-fix-1)"
+    " only, never the turn's own text or a chunk id.",
     ["outcome"],
     registry=REGISTRY,
 )

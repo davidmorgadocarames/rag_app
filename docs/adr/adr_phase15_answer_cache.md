@@ -11,9 +11,12 @@
   A-1/M-1/M-3) fixed a real thread-safety bug, cross-process invalidation and a config-robustness
   gap found AFTER that wiring landed — see "cache-A-fix: A-1/M-1/M-3" below. Hardening items the
   audit found but that are not bugs (stampede/singleflight, per-pod cache in k8s, the Phase-21
-  e2e test) are **DEBT-085**, not fixed here.
-- **Branch:** `blk/cache-A` (the original module); this `cache-A-fix` round is `blk/cache-A-fix`
-  (from `next`, worktree-policy-v2/DEC-074).
+  e2e test) are **DEBT-085**, not fixed here. **cache-A-fix2** (the DA review of the round above,
+  same branch/block) closed the one residual race that review found in M-1's own fix (the
+  generation could still bump between a request's own lookup and its own later store) — see
+  "cache-A-fix2: DA-cache-A-fix-1/-2" below.
+- **Branch:** `blk/cache-A` (the original module); this `cache-A-fix` round (and its `cache-A-fix2`
+  follow-up, same branch) is `blk/cache-A-fix` (from `next`, worktree-policy-v2/DEC-074).
 - **Related:** `docs/adr/adr_phase14_assistant.md` (the shared understanding step whose
   `Understanding.intent`/memory flags feed this cache's bypass rules); the Phase 15 permission-
   safe answer cache section of the project's internal task plan; DEC-068 (the 14.7 ADR recorded
@@ -111,8 +114,9 @@ is not built. `invalidate_all()` gives a full flush for a corpus re-index, a mod
 `usage` mapping and records both through `rag_app.metrics.observe_answer_cache_provider_usage` —
 proven against a synthetic payload shaped like Azure's real one.
 
-**Metrics (T15.7.5):** `secrag_answer_cache_outcome_total{outcome=hit|miss|error}` (`error` added
-by `cache-A-fix`'s A-1 fail-open, see below), `secrag_answer_cache_bypass_total{reason=...}`,
+**Metrics (T15.7.5):** `secrag_answer_cache_outcome_total{outcome=hit|miss|error|stale_skip}`
+(`error` added by `cache-A-fix`'s A-1 fail-open, `stale_skip` added by `cache-A-fix2`'s
+DA-cache-A-fix-1, both see below), `secrag_answer_cache_bypass_total{reason=...}`,
 `secrag_answer_cache_provider_cached_tokens_total`/`..._prompt_tokens_total` — all unlabelled by
 question/chunk/user text, added to `SAFE_METRIC_LABELS`/the `rag_app.features` registry entry
 (`rag-answer-cache`, `stage="dormant"`).
@@ -189,6 +193,41 @@ turn an already-successful corpus write/purge into a reported failure. Proven by
 `backend/tests/test_config.py`'s four new tests and
 `test_indexing.py::test_index_chunks_never_crashes_when_the_cache_itself_is_broken`/
 `test_purger.py::test_a_purge_never_crashes_when_the_answer_cache_itself_is_broken`.
+
+## cache-A-fix2: DA-cache-A-fix-1/-2 (DA review of the above round)
+
+The DA review of `cache-A-fix` found M-1's own fix incomplete: the tracker only ever flushed on a
+*lookup*, so nothing stopped a request's own `answer_cache_store` from writing the answer it had
+already generated from pre-purge/pre-reindex chunks if the generation counter bumped WHILE that
+request was still generating (bounded only by generation latency, not the 5s poll) — "flushed
+almost always, except this one race" (DA-cache-A-fix-1, HIGH). Fixed two ways, both in
+`rag_app.cache`: (1) the caller now captures the generation its own `answer_cache_lookup` call
+observed (`current_cache_generation()`, read right after that call — the same value
+`_CrossProcessGenerationTracker.maybe_invalidate` just confirmed through the SAME `session`) and
+threads it into `answer_cache_store` as `observed_generation`; before writing, the store re-checks
+the counter through its OWN caller-supplied `session` (same no-new-connection rule as the lookup)
+and skips the write (`outcome="stale_skip"`, added to `ANSWER_CACHE_OUTCOMES`) if the generation has
+since changed. (2) Defence in depth, independent of (1): every in-memory cache entry now also
+carries the generation it was written under (`AnswerCache.put`'s new `generation` keyword), and
+`AnswerCache.get` treats an entry whose generation is older than the generation its caller currently
+knows about as a miss (evicting it) — this catches a stale write that slipped past (1) for any
+reason (no session available, a transaction snapshot that cannot yet see the bump) without waiting
+for the next full `invalidate_all()`. Both `generation.py` call sites (`answer_question`/
+`answer_question_stream`) thread `session`/`observed_generation` through exactly as they already did
+for the lookup's own `session`.
+
+**Worst-case exposure window, explicitly (DA-cache-A-fix-2, LOW/documentation):** before this round,
+the window a purge/GDPR-erasure-triggered flush could fail to close was effectively unbounded — "the
+NEXT flush, whenever that next lookup happens to be ≥5s after the bump, or never, falling back to the
+3600s default TTL". After this round, the worst case is bounded by
+`_GENERATION_POLL_INTERVAL_SECONDS` alone (5s): a request whose own lookup+store both finish within
+the same 5s poll window the tracker has not yet repolled can still read a cached answer that is up to
+5s stale relative to the true generation, but a request whose generation spans a confirmed bump (the
+DA-cache-A-fix-1 race itself) can no longer re-populate the cache with it, and no residual window is
+ever as wide as the TTL again. Proven by `backend/tests/test_cache.py`'s
+`test_answer_cache_store_skips_the_write_when_the_generation_changed_since_the_lookup` (unit, fake
+session) and `test_a_store_after_a_cross_process_generation_bump_is_skipped` (`@pytest.mark.db`, two
+genuinely separate sessions simulating the same race the DA review described).
 
 ## Dormant today (X13, DEC-076) — not a self-reported boundary left by this block
 

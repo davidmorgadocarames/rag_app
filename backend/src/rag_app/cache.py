@@ -82,6 +82,26 @@ worse than none.
   call sites also now wrap their cache calls in their own ``try/except`` (defence in depth):
   neither can crash because of the answer cache, whatever its configuration, ever again.
 
+**cache-A-fix2 (DA-cache-A-fix-1/-2) -- the residual race the DA review found:** M-1's own
+tracker only ever flushed on a *lookup*; nothing stopped THIS request's own
+``answer_cache_store`` from writing an answer it had already generated from pre-purge/
+pre-reindex chunks if the generation bumped WHILE it was still generating (bounded only by
+generation latency, not the 5s poll). Fixed two ways: (1) :func:`answer_cache_lookup`'s
+caller now captures the generation it observed (:func:`current_cache_generation`) and
+threads it into :func:`answer_cache_store` as ``observed_generation``; before writing,
+the store re-checks the counter through its OWN caller-supplied ``session`` (same
+no-new-connection rule as the lookup) and skips the write (``outcome="stale_skip"``) if it
+has since changed. (2) Defence in depth, independent of (1): every in-memory
+:class:`_Entry` now also carries the generation it was written under, and :meth:`AnswerCache.get`
+treats an entry whose generation is older than the generation the caller currently knows
+about as a miss (and evicts it) -- this catches a stale write that slipped past (1) for any
+reason (no session available, a transaction isolation level that cannot see the bump yet)
+without waiting for the next full :meth:`AnswerCache.invalidate_all`. Worst-case residual
+exposure after this fix: bounded by :data:`_GENERATION_POLL_INTERVAL_SECONDS` (5s) only --
+no longer the unbounded "until the next flush, possibly never, falling back to the TTL"
+window the DA review found (see ``docs/adr/adr_phase15_answer_cache.md``'s own "M-1"
+section for the explicit numbers, DA-cache-A-fix-2).
+
 See ``docs/adr/adr_phase15_answer_cache.md`` for the full write-up and the boundaries this
 leaves (DEBT-085: no stampede/singleflight protection, per-pod cache in k8s, no Phase-21 e2e
 test yet).
@@ -273,6 +293,11 @@ class CachedAnswer:
 class _Entry:
     value: CachedAnswer
     expires_at: float  # time.monotonic() deadline -- see AnswerCache's own docstring
+    # DA-cache-A-fix-1 (cache-A-fix2): the cross-process generation this entry was written
+    # under, or `None` when the caller never had one to pass (no session, dormant-feature
+    # tests). See `AnswerCache.get`'s own comment for why this exists alongside, not
+    # instead of, the full `invalidate_all()` the tracker already calls.
+    generation: int | None = None
 
 
 class AnswerCache:
@@ -308,9 +333,21 @@ class AnswerCache:
         # that is supposed to follow it).
         self._lock = threading.Lock()
 
-    def get(self, key: str) -> CachedAnswer | None:
+    def get(self, key: str, *, current_generation: int | None = None) -> CachedAnswer | None:
         """A hit moves the entry to the most-recently-used end and records the
-        hit/miss metric (T15.7.5); an expired entry is evicted and counted as a miss."""
+        hit/miss metric (T15.7.5); an expired entry is evicted and counted as a miss.
+
+        ``current_generation`` (DA-cache-A-fix-1, cache-A-fix2): the cross-process
+        generation the CALLER currently believes is current (``cache.current_cache_
+        generation()``, after it has already called `_CrossProcessGenerationTracker.
+        maybe_invalidate`). An entry whose own ``generation`` is older is treated as a
+        miss and evicted -- defence in depth alongside the tracker's own full
+        ``invalidate_all()``: it catches a stale entry that was written WITHOUT the
+        benefit of `answer_cache_store`'s own re-check (no session available, or a
+        transaction snapshot that could not yet see the bump) without waiting for the
+        next full flush. ``None`` on either side (the default) never evicts anything --
+        exactly today's pre-cache-A-fix2 behaviour, so every caller that does not pass a
+        generation at all is unaffected."""
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -325,16 +362,28 @@ class AnswerCache:
                 self._entries.pop(key, None)
                 metrics.observe_answer_cache_outcome("miss")
                 return None
+            if (
+                entry.generation is not None
+                and current_generation is not None
+                and entry.generation < current_generation
+            ):
+                self._entries.pop(key, None)
+                metrics.observe_answer_cache_outcome("miss")
+                return None
             self._entries.move_to_end(key)
             metrics.observe_answer_cache_outcome("hit")
             return entry.value
 
-    def put(self, key: str, value: CachedAnswer) -> None:
+    def put(self, key: str, value: CachedAnswer, *, generation: int | None = None) -> None:
         """Stores/refreshes ``key``, then evicts the least-recently-used entries over
-        ``max_entries`` (T15.7.1's in-process LRU)."""
+        ``max_entries`` (T15.7.1's in-process LRU). ``generation`` (DA-cache-A-fix-1,
+        cache-A-fix2): the cross-process generation this entry was written under -- see
+        :meth:`get`'s own docstring."""
         with self._lock:
             self._entries[key] = _Entry(
-                value=value, expires_at=time.monotonic() + self._ttl_seconds
+                value=value,
+                expires_at=time.monotonic() + self._ttl_seconds,
+                generation=generation,
             )
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
@@ -411,7 +460,7 @@ def answer_cache_lookup(
         metrics.observe_answer_cache_bypass(eligibility.reason)
         return None
     try:
-        _generation_tracker.maybe_invalidate(cache, session)
+        generation = _generation_tracker.maybe_invalidate(cache, session)
         key = build_cache_key(
             CacheKeyInputs(
                 question=question,
@@ -422,7 +471,7 @@ def answer_cache_lookup(
                 prompt_version=prompt_version,
             )
         )
-        return cache.get(key)
+        return cache.get(key, current_generation=generation)
     except Exception:  # noqa: BLE001 - A-1 fail-open: never fail the user's request
         logger.warning("answer cache lookup failed; serving without the cache", exc_info=True)
         metrics.observe_answer_cache_outcome("error")
@@ -445,16 +494,33 @@ def answer_cache_store(
     prompt_version: str,
     answer: str,
     citations: Sequence[str],
+    session: Session | None = None,
+    observed_generation: int | None = None,
 ) -> bool:
     """Stores a freshly generated answer, re-checking eligibility (defence in depth -- a
     caller that already skipped the lookup above for an ineligible turn must still never
-    manage to write one). Returns whether it actually stored (``False`` on a bypass OR an
-    internal cache error, DA-cache-A-fix-1 -- the caller cannot tell the two apart and does
-    not need to; either way the already-generated answer it was about to cache is still its
-    own, independent return value, untouched here).
+    manage to write one). Returns whether it actually stored (``False`` on a bypass, a
+    stale-generation skip (DA-cache-A-fix-1, see below) OR an internal cache error,
+    DA-cache-A-fix-1 -- the caller cannot tell those apart and does not need to; either way
+    the already-generated answer it was about to cache is still its own, independent return
+    value, untouched here).
 
     ``chunk_texts`` (DA-cache-A-1): see :func:`answer_cache_lookup`'s own docstring -- must
     be the SAME texts passed to the matching lookup for a later hit to be possible.
+
+    ``session``/``observed_generation`` (DA-cache-A-fix-1, cache-A-fix2): ``observed_
+    generation`` is the cross-process generation the matching :func:`answer_cache_lookup`
+    call observed (:func:`current_cache_generation`, read right after that call) -- the
+    caller threads it through so THIS function can re-check, through its OWN caller-supplied
+    ``session`` (never a fresh connection, same rule as the lookup's own tracker), whether
+    the generation has changed WHILE the answer was being generated (the race the DA review
+    of the previous round of this fix found: a purge/re-index bumping the counter after the
+    lookup but before this store). If it has, the write is skipped
+    (``outcome="stale_skip"``) rather than re-populating the cache with an answer generated
+    from now-stale chunks. Either argument being ``None`` (no session was ever available, or
+    the caller never ran a lookup first) skips this re-check entirely and stores
+    unconditionally, same as before this fix -- the per-entry generation stamp on
+    :class:`AnswerCache` is the independent backstop for exactly that case.
 
     **A-1 fail-open (DA-cache-A-fix-1):** any exception building the key or writing to the
     cache is caught, logged and counted as ``metrics.observe_answer_cache_outcome("error")``
@@ -474,6 +540,20 @@ def answer_cache_store(
         metrics.observe_answer_cache_bypass(eligibility.reason)
         return False
     try:
+        store_generation = observed_generation
+        if session is not None and observed_generation is not None:
+            current = _read_cache_generation(session)
+            if current is not None:
+                if current != observed_generation:
+                    logger.info(
+                        "answer cache: generation changed since this request's own lookup"
+                        " (%s -> %s); skipping the store (DA-cache-A-fix-1)",
+                        observed_generation,
+                        current,
+                    )
+                    metrics.observe_answer_cache_outcome("stale_skip")
+                    return False
+                store_generation = current
         key = build_cache_key(
             CacheKeyInputs(
                 question=question,
@@ -484,7 +564,11 @@ def answer_cache_store(
                 prompt_version=prompt_version,
             )
         )
-        cache.put(key, CachedAnswer(answer=answer, citations=tuple(citations)))
+        cache.put(
+            key,
+            CachedAnswer(answer=answer, citations=tuple(citations)),
+            generation=store_generation,
+        )
         return True
     except Exception:  # noqa: BLE001 - A-1 fail-open: never fail the user's request
         logger.warning(
@@ -546,17 +630,31 @@ class _CrossProcessGenerationTracker:
             self._known_generation = None
             self._last_polled_at = float("-inf")
 
-    def maybe_invalidate(self, cache: AnswerCache, session: Session | None) -> None:
+    @property
+    def known_generation(self) -> int | None:
+        """The generation this process currently believes is current -- whatever the most
+        recent (possibly throttled, possibly a long time ago) call to
+        :meth:`maybe_invalidate` last confirmed. ``None`` before any poll has ever
+        succeeded. Read-only; never itself triggers a DB read (cache-A-fix2,
+        :func:`current_cache_generation`'s own docstring)."""
+        with self._lock:
+            return self._known_generation
+
+    def maybe_invalidate(self, cache: AnswerCache, session: Session | None) -> int | None:
+        """Returns the generation this process now believes is current (the same value
+        :attr:`known_generation` would read right after this call returns) -- cache-A-fix2,
+        DA-cache-A-fix-1: callers (:func:`answer_cache_lookup`) capture it so it can later be
+        threaded into :func:`answer_cache_store` as ``observed_generation``."""
         if session is None:
-            return
+            return self.known_generation
         now = time.monotonic()
         with self._lock:
             if now - self._last_polled_at < _GENERATION_POLL_INTERVAL_SECONDS:
-                return
+                return self._known_generation
             self._last_polled_at = now
         current = _read_cache_generation(session)
         if current is None:
-            return  # the read itself already logged a warning; nothing more to do
+            return self.known_generation  # the read itself already logged a warning
         with self._lock:
             previous = self._known_generation
             self._known_generation = current
@@ -570,6 +668,7 @@ class _CrossProcessGenerationTracker:
                 previous,
                 current,
             )
+        return current
 
 
 def _read_cache_generation(session: Session) -> int | None:
@@ -611,6 +710,21 @@ def bump_cache_generation(bind: Session | Connection) -> None:
 
 
 _generation_tracker = _CrossProcessGenerationTracker()
+
+
+def current_cache_generation() -> int | None:
+    """cache-A-fix2, DA-cache-A-fix-1: the cross-process generation this process currently
+    believes is current -- a thin, read-only wrapper over
+    ``_generation_tracker.known_generation`` (never itself opens a connection or polls).
+    A caller (``generation.py``'s two call sites) reads this right after its own
+    :func:`answer_cache_lookup` call -- which just invoked
+    :meth:`_CrossProcessGenerationTracker.maybe_invalidate` through the SAME ``session`` --
+    to capture the generation that lookup observed, then passes it to
+    :func:`answer_cache_store` as ``observed_generation`` so the store can re-check it has
+    not changed while the answer was being generated. ``None`` means "no session has ever
+    been available to poll" -- the store then also skips its own re-check and stores
+    unconditionally, exactly as before this fix."""
+    return _generation_tracker.known_generation
 
 
 # --- T15.7.4: provider prompt caching (option 7), measurement only -----------------------
