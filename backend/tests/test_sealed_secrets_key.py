@@ -82,7 +82,7 @@ def test_backup_dies_loudly_with_distinct_exit_code_when_api_unreachable(tmp_pat
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _make_kubectl_stub(bin_dir, namespace_reachable=False)
-    result = _run(bin_dir, ["backup", "--recipient", "age1dummyrecipient"])
+    result = _run(bin_dir, ["backup", "--recipient", "fixture-not-a-real-key"])
     assert result.returncode == RC_API_UNREACHABLE, (
         result.returncode,
         result.stdout,
@@ -98,7 +98,7 @@ def test_backup_skips_quietly_when_controller_not_installed_but_api_is_reachable
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _make_kubectl_stub(bin_dir, namespace_reachable=True, secret_name="")
-    result = _run(bin_dir, ["backup", "--recipient", "age1dummyrecipient"])
+    result = _run(bin_dir, ["backup", "--recipient", "fixture-not-a-real-key"])
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     assert "skipping backup" in result.stdout, result.stdout
     assert "cannot reach the Kubernetes API" not in result.stderr

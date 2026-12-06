@@ -361,7 +361,7 @@ def test_cluster_down_refuses_delete_when_backup_fails_for_api_unreachable(
 ) -> None:
     bin_dir, log_file = _stub_path_for_cluster_down(tmp_path, namespace_reachable=False)
     result = _run(
-        CLUSTER_DOWN, bin_dir, env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "age1dummyrecipient"}
+        CLUSTER_DOWN, bin_dir, env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "fixture-not-a-real-key"}
     )
     assert result.returncode != 0, (result.stdout, result.stderr)
     assert "REFUSING" in result.stdout, result.stdout
@@ -379,7 +379,7 @@ def test_cluster_down_proceeds_with_override_flag_despite_api_unreachable(
     result = _run(
         CLUSTER_DOWN,
         bin_dir,
-        env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "age1dummyrecipient"},
+        env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "fixture-not-a-real-key"},
         args=("--i-have-a-current-backup",),
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -394,7 +394,7 @@ def test_cluster_down_deletes_normally_when_backup_is_a_quiet_skip(
 ) -> None:
     bin_dir, log_file = _stub_path_for_cluster_down(tmp_path, namespace_reachable=True)
     result = _run(
-        CLUSTER_DOWN, bin_dir, env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "age1dummyrecipient"}
+        CLUSTER_DOWN, bin_dir, env_extra={"SEALED_SECRETS_AGE_RECIPIENT": "fixture-not-a-real-key"}
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     log = log_file.read_text(encoding="utf-8")
