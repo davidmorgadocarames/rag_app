@@ -618,3 +618,80 @@ never committed, the manifests stay `:placeholder`): **PASS, 268s** (Valkey pod-
 crash-loop back-off, CNPG failover all real PASSes; the three image-dependent drills an
 explicit, named SKIP). `gate.sh --fast`/`--full` and CI results are in
 `status/blocks/16-C2.md`.
+
+## k3d-reboot (2026-12-06): the cluster did not survive a PC/Docker Desktop restart
+
+**Root cause, verified.** k3d's `--servers-memory`/`--agents-memory` flags (used by
+`cluster-up.sh` since T16.2.2 above) make k3d write a fake `/proc/meminfo` file — purely so
+kubelet's reported node Allocatable reflects the artificial cap instead of the real host total
+(k3d's `pkg/util/infofaker.go`: `MakeFakeMeminfo`) — and bind-mount it read-only into the node
+container. That call happens only from `NodeCreate`, never refreshed on `NodeStart`
+(`pkg/client/node.go`). Under Docker Desktop's WSL2 backend, a bind mount sourced from a WSL
+distro other than the one dockerd itself runs in (the k3d CLI runs in the project's own `Ubuntu`
+distro; dockerd runs inside Docker Desktop's internal `docker-desktop` distro/VM) is proxied
+through an ephemeral path,
+`/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/<Distro>/<hash-of-source-path>`, confirmed
+live via `docker inspect` on both the real `secrag` cluster and a throwaway one, and confirmed
+that `/run` inside the `docker-desktop` distro is `tmpfs` (`mount` output: `none on /run type
+tmpfs`) — wiped on every Docker Desktop VM boot, i.e. every Windows/Docker Desktop restart. A
+node container's bind config is frozen at creation time; `k3d cluster start` only calls `docker
+start` on the already-existing container, so after a restart it tries to re-resolve the
+now-stale proxy entry and fails with exactly the reported two-stage error ("Failed executing
+preStartAction 'WriteFileAction' ... mkdirat proc/meminfo: file exists" then "... not a
+directory") — this exact signature matches a known, previously-reported k3d bug
+(`k3d-io/k3d#1087`). `docker inspect` on every node container's full mount list showed this is
+the ONLY cross-distro host bind mount among all of its mounts: the k3s data dir, kubelet dir,
+cni dir, `/var/log` and the registry's images volume are all Docker-managed NAMED VOLUMES, which
+live entirely inside Docker Desktop's own VM storage and are immune to this proxy-staleness
+class of bug — confirmed empirically (see below).
+
+**Fix.** `cluster-up.sh` no longer passes `--servers-memory`/`--agents-memory` to `k3d cluster
+create` — no fake-meminfo bind mount is ever created. The real memory ceiling is applied
+instead via `docker update --memory`/`--memory-swap` on the freshly created node containers (a
+cgroup-level limit stored in the container's own persisted config — not a host file, not
+cross-distro, survives any number of Docker Desktop restarts; same OOM-kill enforcement k3d's
+own flag gave via `HostConfig.Memory`). kubelet's Allocatable (which the fake-meminfo file
+existed only to shrink) is restored to the identical budget via the standard Kubernetes
+`--kubelet-arg=system-reserved=memory=<reserve>` mechanism (passed through k3d's own
+`--k3s-arg`), with `<reserve>` computed at cluster-create time from the REAL host memory the
+containers see (`docker run --rm alpine cat /proc/meminfo`), so the fix adapts to whatever RAM
+Docker Desktop's VM actually has rather than a hardcoded guess. A new, lean
+`scripts/k8s/cluster-start.sh` is the recommended daily "morning after a shutdown" entrypoint
+(plain `k3d cluster start` + wait-for-Ready, no Helm/manifest re-apply); it delegates to
+`cluster-up.sh` if the cluster does not exist yet. Both scripts detect the old failure signature
+on `k3d cluster start` and print an actionable one-time-migration hint (`cluster-down.sh` then
+`cluster-up.sh`, restoring the Sealed Secrets key as usual) rather than a bare docker mount
+error, for a cluster still carrying the pre-fix node containers.
+
+**Proof (throwaway cluster `secrag-rb`, never the live `secrag` cluster, deleted at the end).**
+Recreating the cluster with the new flags and `docker update`: `docker inspect` showed zero bind
+mounts; `kubectl get nodes -o custom-columns=...allocatable.memory` came back `2097208Ki`
+(server) / `3145784Ki` (agent) — exactly the old 2Gi/3Gi budgets — while `capacity.memory`
+correctly showed the real host total (more accurate than the old fake-meminfo approach, which
+hid the real total entirely). A Secret created before `k3d cluster stop` was still present,
+decoding to the same value, after `k3d cluster start` — proving ordinary stop/start persistence
+(etcd lives in the named `/var/lib/rancher/k3s` volume, never in the container's own layer, so
+it is unaffected either way).
+
+**Self-reported boundary — the literal "PC reboot" step was not reproduced live.** The task
+asked for a true simulated reboot (stop the throwaway cluster, then reproduce what a Docker
+Desktop restart does to the stale proxy entry, e.g. by actually restarting Docker Desktop while
+idle). The agent's own tool-use safety classifier denied the command to stop/restart the Docker
+Desktop processes as a "Destructive or Unwanted Action", before any such restart happened; per
+this project's standing rule for a safety-denied command, it was not retried through any other
+method (no `wsl --terminate docker-desktop`, no scheduled restart, etc.) — root cause and fix
+are instead backed by: the exact matching historical k3d issue text, k3d's own source code
+(`infofaker.go`/`node.go`/`translate.go`), `docker inspect` evidence from both the live and the
+throwaway cluster, and the `tmpfs`-on-`/run` evidence from the `docker-desktop` distro itself.
+The fix removes the only mechanism that could possibly be affected by the proxy-staleness bug
+(no bind mount at all, vs. the old approach's one bind mount), so the live full-reboot
+validation is believed unnecessary for correctness, but a real end-to-end confirmation (one
+natural PC reboot, or the user restarting Docker Desktop themselves) after this merges would
+close the loop completely — recorded for the user's decision, not assumed.
+
+**Migration note for the existing `secrag` cluster.** This fix only changes how FUTURE node
+containers are created; the live `secrag` cluster's current node containers were created with
+the old flags and still carry the fragile bind mount. One more `cluster-down.sh` +
+`cluster-up.sh` cycle (one more Sealed Secrets key backup/restore, as already practised daily)
+is needed to adopt the fix — after that one migration, `cluster-start.sh` should survive every
+future reboot without recreating the cluster or touching the key again.
