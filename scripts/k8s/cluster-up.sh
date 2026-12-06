@@ -7,6 +7,54 @@
 # Insufficient memory` with the old caps. Raised to 2g/3g/3g = 8GB total, matching the
 # internal planning docs' own already-stated "Resource budget (local)" figure for Phase 16 --
 # that figure was never actually realised by 16-A's k3d flags until now),
+#
+# k3d-reboot (2026-12-06, root-cause fix): the per-node memory CAP is no longer applied via k3d's
+# own --servers-memory/--agents-memory flags. Those flags make k3d write a fake /proc/meminfo
+# file in the k3d CLI's own WSL distro home dir and bind-mount it (read-only) into the node
+# container (see k3d's pkg/util/infofaker.go + pkg/client/node.go: MakeFakeMeminfo, called only
+# from NodeCreate, never refreshed on NodeStart). Under Docker Desktop's WSL2 backend, that bind
+# is proxied CROSS-DISTRO through an ephemeral path under
+# /run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/<Distro>/<hash> inside Docker Desktop's
+# own internal VM (confirmed: `/run` there is `tmpfs`, i.e. wiped on every Docker Desktop VM
+# boot -- which happens on every Windows/Docker Desktop restart). A node container's bind config
+# is frozen at creation time; `k3d cluster start` only calls `docker start` on the EXISTING
+# container, so after a restart it tries to re-resolve that now-stale proxy entry and fails with
+# exactly the reported two-stage error ("Failed executing preStartAction 'WriteFileAction' ...
+# mkdirat proc/meminfo: file exists" then "... not a directory") -- this exact signature is a
+# known class of bug, matching k3d-io/k3d#1087. `docker inspect` on every node container showed
+# this bind mount is the ONLY cross-distro host bind mount among all of its mounts -- everything
+# else (the k3s data dir, kubelet dir, cni dir, var/log, the registry's images volume) is a
+# Docker-managed NAMED VOLUME, which lives entirely inside Docker Desktop's own VM storage and is
+# immune to this proxy-staleness class of bug (confirmed empirically: a cluster created WITHOUT
+# the memory flags survives `k3d cluster stop` + `k3d cluster start` with no bind mount at all).
+#
+# Fix: never create that bind mount. The REAL memory ceiling is applied below via `docker
+# update --memory`/`--memory-swap` (a cgroup-level limit on the already-created container,
+# stored in the container's own persisted config -- survives any number of Docker Desktop
+# restarts, same OOM-kill protection k3d's own flag gave via HostConfig.Memory). The
+# kubelet-reported node Allocatable (which the fake-meminfo file existed ONLY to shrink, so the
+# scheduler would not over-commit -- see the 16-A->T16.2.2 history above) is restored to the same
+# budget via the standard Kubernetes `--kubelet-arg=system-reserved=memory=<reserve>` mechanism
+# instead (computed below from the REAL host memory the containers see, so Capacity reports the
+# true host total and Allocatable reports the intended per-node budget -- verified on a throwaway
+# k3d cluster: Allocatable came back at exactly 2Gi/3Gi, matching the old fake-meminfo values).
+#
+# Caution for an existing `secrag` cluster created BEFORE this fix: its node containers still
+# carry the old fake-meminfo bind mount baked into their frozen config. This script's own
+# "already exists" branch below detects that failure signature on `k3d cluster start` and tells
+# the operator to do a ONE-TIME migration (cluster-down.sh then cluster-up.sh, restoring the
+# Sealed Secrets key as usual) -- after that one migration, scripts/k8s/cluster-start.sh survives
+# every future reboot without recreating the cluster or touching the key again.
+#
+# k3d-reboot-fix (2026-12-06, DA-k3d-reboot-1): do that one-time migration while the cluster is
+# HEALTHY (take a fresh Sealed Secrets key backup first, e.g. `cluster-down.sh` on its own run
+# while the cluster is up and reachable) -- never reactively, right after a FAILED `k3d cluster
+# start`, without first checking the date of the newest on-disk backup. At that point the API may
+# be unreachable, `cluster-down.sh` would then refuse to delete (see sealed-secrets-key.sh /
+# cluster-down.sh's own DA-k3d-reboot-1 comments) unless overridden with
+# --i-have-a-current-backup -- only pass that override once you have actually looked at the
+# printed backup path/date and judged it acceptable.
+#
 # the `secrag` namespace, the hand-managed Ollama Service/EndpointSlice/NetworkPolicy
 # (T16.0.4, reusing the T11.0.12 compose pattern for reaching the host's native Ollama), and
 # (T16.1.3/T16.1.4, 16-B living-graph deviation -- see status/blocks/16-B.md) three pinned Helm
@@ -31,9 +79,19 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CLUSTER="secrag"
 REGISTRY="secrag-registry:0.0.0.0:5050"
 NAMESPACE="secrag"
+AGENTS=2
+SERVER_MEM_MIB=2048   # 2g, same budget as the old --servers-memory 2g
+AGENT_MEM_MIB=3072    # 3g, same budget as the old --agents-memory 3g
 
 log() { echo "[cluster-up] $*"; }
 die() { echo "[cluster-up] ERROR: $*" >&2; exit 1; }
+
+# k3d-reboot-fix (2026-12-06, DA-k3d-reboot-4): the stale-bind-mount-after-a-restart hint
+# (previously an inline `start_cluster_with_hint` function here, textually duplicated in
+# cluster-start.sh) and the DA-k3d-reboot-2 tools-helper cleanup now live in one shared, sourced
+# file -- see its own header comment for both findings' full rationale.
+# shellcheck source=scripts/k8s/cluster-start-common.sh
+source "$SCRIPT_DIR/cluster-start-common.sh"
 
 command -v k3d >/dev/null || die "k3d not found — run scripts/k8s/install-tools.sh first"
 command -v kubectl >/dev/null || die "kubectl not found — run scripts/k8s/install-tools.sh first"
@@ -41,16 +99,40 @@ docker info >/dev/null 2>&1 || die "Docker is not reachable — start Docker Des
 
 if k3d cluster list "$CLUSTER" >/dev/null 2>&1; then
   log "cluster '$CLUSTER' already exists — starting it (no recreate)"
-  k3d cluster start "$CLUSTER"
+  k3d_start_cluster_with_hint "$CLUSTER"
 else
-  log "creating cluster '$CLUSTER' (1 server + 2 agents, Traefik disabled, registry, memory limits)"
+  log "creating cluster '$CLUSTER' (1 server + $AGENTS agents, Traefik disabled, registry, memory limits)"
+  # Size kubelet's --system-reserved from the REAL host memory the containers see (not a
+  # hardcoded guess — this adapts to whatever RAM Docker Desktop's VM actually has), so
+  # Allocatable == the intended per-node budget (SERVER_MEM_MIB / AGENT_MEM_MIB) while Capacity
+  # correctly reports the real host total. See the header comment for why this replaces the old
+  # --servers-memory/--agents-memory fake-meminfo-file approach.
+  host_mem_kb="$(docker run --rm alpine cat /proc/meminfo | awk '/^MemTotal:/ {print $2}')"
+  [ -n "$host_mem_kb" ] || die "could not read the host's MemTotal (needed to size --system-reserved)"
+  server_reserved_mib=$(( host_mem_kb / 1024 - SERVER_MEM_MIB ))
+  agent_reserved_mib=$(( host_mem_kb / 1024 - AGENT_MEM_MIB ))
+  [ "$server_reserved_mib" -gt 0 ] || die "host memory is smaller than the server's ${SERVER_MEM_MIB}Mi budget"
+  [ "$agent_reserved_mib" -gt 0 ] || die "host memory is smaller than the agent's ${AGENT_MEM_MIB}Mi budget"
+  agent_filter="agent:0"
+  for ((i = 1; i < AGENTS; i++)); do agent_filter="${agent_filter},${i}"; done
   k3d cluster create "$CLUSTER" \
-    --servers 1 --agents 2 \
+    --servers 1 --agents "$AGENTS" \
     --k3s-arg '--disable=traefik@server:0' \
+    --k3s-arg "--kubelet-arg=system-reserved=memory=${server_reserved_mib}Mi@server:0" \
+    --k3s-arg "--kubelet-arg=system-reserved=memory=${agent_reserved_mib}Mi@${agent_filter}" \
     --registry-create "$REGISTRY" \
-    --servers-memory 2g \
-    --agents-memory 3g \
     --wait --timeout 180s
+  # DA-k3d-reboot-3: --memory-swap == --memory is INTENTIONAL -- it disables swap entirely for
+  # these node containers (Docker's own convention for "no swap" is memory-swap == memory, not
+  # memory-swap=0). This differs from the old k3d --servers-memory/--agents-memory flags' own
+  # implicit memory-swap (roughly 2x memory, i.e. some swap allowed) -- a deliberate behaviour
+  # change, not just an Allocatable-matching side effect: Kubernetes' own guidance is that
+  # kubelet nodes should run with swap disabled (the scheduler's memory accounting assumes it).
+  log "applying real (cgroup) memory caps via docker update — server ${SERVER_MEM_MIB}Mi, each agent ${AGENT_MEM_MIB}Mi (swap disabled: memory-swap == memory)"
+  docker update --memory="${SERVER_MEM_MIB}m" --memory-swap="${SERVER_MEM_MIB}m" "k3d-$CLUSTER-server-0" >/dev/null
+  for ((i = 0; i < AGENTS; i++)); do
+    docker update --memory="${AGENT_MEM_MIB}m" --memory-swap="${AGENT_MEM_MIB}m" "k3d-$CLUSTER-agent-$i" >/dev/null
+  done
 fi
 
 log "waiting for all nodes to be Ready"
