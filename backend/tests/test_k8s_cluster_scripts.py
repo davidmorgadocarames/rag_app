@@ -325,7 +325,12 @@ def _stub_path_for_cluster_down(tmp_path: Path, *, namespace_reachable: bool) ->
     _make_stub(
         bin_dir,
         "docker",
-        f'echo "docker $*" >> "{log_file}"\ncase "$1" in\n  network) exit 1 ;;\n  *) exit 0 ;;\nesac\n',
+        f"""echo "docker $*" >> "{log_file}"
+case "$1" in
+  network) exit 1 ;;
+  *) exit 0 ;;
+esac
+""",
     )
     unreachable_branch = (
         'echo "connection refused" >&2\n    exit 1' if not namespace_reachable else "exit 0"
@@ -418,9 +423,7 @@ def test_stale_bind_mount_hint_logic_is_shared_not_duplicated() -> None:
     # "proc/meminfo" in prose, e.g. the root-cause write-up, are fine and expected).
     detection_pattern = 'grep -qi "proc/meminfo\\|WriteFileAction"'
     assert detection_pattern in shared_text, "the detection logic must live in the shared file"
-    assert (
-        detection_pattern not in up_text
-    ), "cluster-up.sh must not duplicate the detection logic"
+    assert detection_pattern not in up_text, "cluster-up.sh must not duplicate the detection logic"
     assert (
         detection_pattern not in start_text
     ), "cluster-start.sh must not duplicate the detection logic"

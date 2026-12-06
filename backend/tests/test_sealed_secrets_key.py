@@ -83,7 +83,11 @@ def test_backup_dies_loudly_with_distinct_exit_code_when_api_unreachable(tmp_pat
     bin_dir.mkdir()
     _make_kubectl_stub(bin_dir, namespace_reachable=False)
     result = _run(bin_dir, ["backup", "--recipient", "age1dummyrecipient"])
-    assert result.returncode == RC_API_UNREACHABLE, (result.returncode, result.stdout, result.stderr)
+    assert result.returncode == RC_API_UNREACHABLE, (
+        result.returncode,
+        result.stdout,
+        result.stderr,
+    )
     assert "cannot reach the Kubernetes API" in result.stderr, result.stderr
     assert "skipping backup" not in result.stdout + result.stderr
 
