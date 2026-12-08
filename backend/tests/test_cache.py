@@ -141,6 +141,28 @@ def test_build_cache_key_differs_on_model_or_prompt_version() -> None:
     assert build_cache_key(base) != build_cache_key(other_prompt)
 
 
+def test_build_cache_key_differs_when_language_differs() -> None:
+    """block answer-language: the SAME question/chunks/model/prompt answered in a DIFFERENT
+    language must get a DIFFERENT key -- otherwise a Spanish answer cached for a question
+    could be served back for the identical question asked in English (or vice versa). Fails
+    on pre-answer-language code: ``CacheKeyInputs`` had no ``language`` field at all, so this
+    call raises ``TypeError`` for the unexpected keyword."""
+    base_kwargs = {
+        "question": "what is sql injection?",
+        "retrieved_chunk_ids": ("doc-1::0",),
+        "chunk_versions": ("v1",),
+        "chunk_texts": ("chunk text",),
+        "model": "m1",
+        "prompt_version": "p1",
+    }
+    english = CacheKeyInputs(**base_kwargs, language="en")  # type: ignore[arg-type]
+    spanish = CacheKeyInputs(**base_kwargs, language="es")  # type: ignore[arg-type]
+    unset = CacheKeyInputs(**base_kwargs)  # type: ignore[arg-type]
+    assert build_cache_key(english) != build_cache_key(spanish)
+    assert build_cache_key(english) != build_cache_key(unset)
+    assert build_cache_key(spanish) != build_cache_key(unset)
+
+
 def test_cache_key_inputs_rejects_mismatched_lengths() -> None:
     try:
         CacheKeyInputs(
@@ -441,6 +463,39 @@ def test_answer_cache_store_then_lookup_round_trips_for_an_eligible_turn() -> No
     assert hit is not None
     assert hit.answer == "Broken Access Control."
     assert hit.citations == ("doc-1::0",)
+
+
+def test_answer_cache_round_trip_misses_when_the_language_differs() -> None:
+    """block answer-language: an answer cached for a Spanish-detected turn must never be
+    served back for the identical question when the router now detects English (or vice
+    versa) -- otherwise a cached answer could be returned in the WRONG language. Fails on
+    pre-answer-language code: ``answer_cache_lookup``/``answer_cache_store`` had no
+    ``language`` parameter at all, so the key never captured it and this would be a hit."""
+    cache = AnswerCache(max_entries=4, ttl_seconds=60.0)
+    kwargs = {
+        "intent": "security",
+        "used_memory": False,
+        "contains_personal_data": False,
+        "is_abstention": False,
+        "streaming_error": False,
+        "question": "what is OWASP A01?",
+        "retrieved_chunk_ids": ("doc-1::0",),
+        "chunk_versions": ("v1",),
+        "chunk_texts": ("Broken Access Control is OWASP A01.",),
+        "model": "gpt-4.1-mini",
+        "prompt_version": "p1",
+    }
+    stored = answer_cache_store(
+        cache, **kwargs, language="es", answer="Control de acceso roto.", citations=("doc-1::0",)
+    )
+    assert stored is True
+
+    same_language_hit = answer_cache_lookup(cache, **kwargs, language="es")
+    assert same_language_hit is not None
+    assert same_language_hit.answer == "Control de acceso roto."
+
+    different_language_miss = answer_cache_lookup(cache, **kwargs, language="en")
+    assert different_language_miss is None
 
 
 def test_answer_cache_store_refuses_to_write_a_bypassed_turn() -> None:
