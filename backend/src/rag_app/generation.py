@@ -138,11 +138,47 @@ _SYSTEM_PROMPT = (
     f"- {INSTRUCTION_HIERARCHY_RULE}\n"
 )
 
+# answer-language block (measured 2026-12-06,
+# status/proposals/2026-12-06_medicion-multipeticion-espanol.md section 2): `_SYSTEM_PROMPT`
+# above carried NO instruction about which language to answer in -- the model only ever
+# "guessed" from the user's message/the (English) retrieved context, and the live measurement
+# caught it guessing wrong (same thread, same topic, two different languages across two
+# consecutive turns: "Que es XSS?" answered in English, the very next turn in Spanish). These
+# two lines are appended to the system message (never the user/context message, same "system
+# instructions are the only trusted channel" rule every other prompt rule here follows) based
+# on the router's own `Understanding.language` ("en"/"es" -- `assistant.router.Language`),
+# the SAME value `_conversational_abstention_text`/`generate_chitchat_reply`/
+# `generate_offtopic_reply` already key their own replies on -- so a security answer is now
+# forced into the same language as every other reply shape in the SAME turn.
+_LANGUAGE_INSTRUCTION_EN = "- Write the whole answer in English.\n"
+_LANGUAGE_INSTRUCTION_ES = (
+    "- Write the whole answer in Spanish (espanol), even though the numbered context below is"
+    " in English -- translate it faithfully; keep citation markers like [1] and any OWASP/CVE"
+    " codes exactly as written.\n"
+)
+
+
+def _language_instruction(language: str | None) -> str:
+    """``None`` (an older caller that never detected a language -- e.g. a bare
+    ``build_messages``/``answer_from_chunks`` call in a test, or ``eval.benchmark``'s v1
+    golden-set run with no router at all, see ``_conversational_abstention_text``'s own
+    docstring for the same opt-in rule) adds NO instruction, preserving the exact
+    pre-answer-language (unconstrained, "guessed") behaviour for that caller only."""
+    if language == "es":
+        return _LANGUAGE_INSTRUCTION_ES
+    if language == "en":
+        return _LANGUAGE_INSTRUCTION_EN
+    return ""
+
+
 # cache-A follow-up (T15.7.3's invalidation-through-the-key rule): a caller-supplied tag
 # bumped whenever the system prompt/instructions change -- derived from _SYSTEM_PROMPT's own
 # text (never hand-maintained) so editing the prompt automatically invalidates every cached
 # answer keyed on the OLD prompt's version, with nobody needing to remember to bump a
-# separate constant.
+# separate constant. The PER-LANGUAGE instruction above is intentionally NOT folded into this
+# hash -- it is the SAME base prompt for every language; `language` is threaded into the cache
+# key as its own, orthogonal field instead (see `cache.CacheKeyInputs.language`), so this
+# constant's meaning (base-prompt version) stays stable across languages.
 _CACHE_PROMPT_VERSION = hashlib.sha256(_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:12]
 
 
@@ -625,9 +661,20 @@ def build_context(chunks: list[RetrievedChunk]) -> str:
 
 
 def build_messages(
-    query: str, chunks: list[RetrievedChunk], *, canary_token: str | None = None
+    query: str,
+    chunks: list[RetrievedChunk],
+    *,
+    canary_token: str | None = None,
+    language: str | None = None,
 ) -> list[Message]:
-    """T15.4.1: the question itself is ALSO wrapped as untrusted data, same as the context.
+    """``language`` (block answer-language): the router's own detected language
+    (``"en"``/``"es"``, see ``assistant.router.Language``) -- appends
+    :func:`_language_instruction`'s instruction line to the system message so the model is
+    TOLD which language to answer in, instead of only ever guessing from the user message/
+    context. ``None`` (the default, every caller that predates this block or never detected a
+    language) adds no instruction at all -- see :func:`_language_instruction`'s own docstring.
+
+    T15.4.1: the question itself is ALSO wrapped as untrusted data, same as the context.
     T15.4.2: the system message carries the per-process canary token
     (``Settings.canary_token``, :func:`rag_app.guardrails.canary_system_suffix`) -- a value
     the model must never reveal; see :func:`answer_from_chunks`'s own canary check on the
@@ -643,12 +690,14 @@ def build_messages(
     by a caller that does not pass it, e.g. an older test) falls back to one fresh
     ``get_settings()`` call, same as before this parameter existed.
 
-    T15.7.4 (cache-A prompt-prefix reordering): the system message is already fully STATIC
-    across every call in one process (it never embeds the context/question) and is already
-    the FIRST message -- the stable prefix a provider's prompt caching (Azure
-    ``prompt_tokens_details.cached_tokens``) can reuse. No reordering was needed here; this
-    was confirmed by reading the code, not assumed (the cache-A follow-up this block carries
-    only measures/records that reuse, see ``rag_app.llm``)."""
+    T15.7.4 (cache-A prompt-prefix reordering): the system message is STATIC across every
+    call in one process FOR A GIVEN ``language`` (it never embeds the context/question; the
+    `answer-language` block's own instruction line depends only on ``language``, fixed for the
+    whole lifetime of one conversation's language) and is already the FIRST message -- the
+    stable prefix a provider's prompt caching (Azure ``prompt_tokens_details.cached_tokens``)
+    can reuse. No reordering was needed here; this was confirmed by reading the code, not
+    assumed (the cache-A follow-up this block carries only measures/records that reuse, see
+    ``rag_app.llm``)."""
     context = build_context(chunks)
     user = (
         f"Context:\n{context}\n\n"
@@ -656,7 +705,7 @@ def build_messages(
         "Answer using only the context above, with [n] citations."
     )
     token = canary_token if canary_token is not None else get_settings().canary_token
-    system = _SYSTEM_PROMPT + canary_system_suffix(token)
+    system = _SYSTEM_PROMPT + _language_instruction(language) + canary_system_suffix(token)
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
@@ -828,7 +877,9 @@ def answer_from_chunks(
     # `parse_answer`'s (tiny) regex-parse cost.
     with timing.stage("generate"):
         with timing.step("generating", "build_prompt"):
-            messages = build_messages(query, chunks, canary_token=settings.canary_token)
+            messages = build_messages(
+                query, chunks, canary_token=settings.canary_token, language=language
+            )
         # F70 (block answer-empty-citations): up to 2 attempts total (1 bounded retry) --
         # see `_is_citation_only_or_empty`'s own docstring for why this is needed regardless
         # of root cause. A legitimate abstention (INSUFFICIENT_CONTEXT) is never retried, only
@@ -1029,6 +1080,9 @@ def answer_question(
                 chunk_texts=[c.text for c in chunks],
                 model=_cache_model_identifier(chat),
                 prompt_version=_CACHE_PROMPT_VERSION,
+                # block answer-language: the cached answer's language must match the
+                # CURRENTLY detected one -- see `cache.CacheKeyInputs.language`'s docstring.
+                language=decision.language,
                 # M-1 (DA-cache-A-fix): this is the SAME session retrieval just used --
                 # answer_cache_lookup only ever reads the cross-process generation counter
                 # through it, never opening a connection of its own.
@@ -1060,6 +1114,8 @@ def answer_question(
                 chunk_texts=[c.text for c in chunks],
                 model=_cache_model_identifier(chat),
                 prompt_version=_CACHE_PROMPT_VERSION,
+                # block answer-language: must match the lookup above's own value.
+                language=decision.language,
                 answer=answer.text,
                 citations=[str(c.marker) for c in answer.citations],
                 # DA-cache-A-fix-1 (cache-A-fix2): same session, same no-new-connection
@@ -1389,8 +1445,13 @@ def _stream_answer_tokens(
     usage: Usage,
     *,
     previous_raw: str | None = None,
+    language: str | None = None,
 ) -> Iterator[StreamToken | str]:
     """Stream generation deltas, hiding the abstention sentinel; yield the full text last.
+
+    ``language`` (block answer-language): forwarded unchanged into :func:`build_messages`
+    below -- the streaming path's own instance of the same fix ``answer_from_chunks`` already
+    carries; see that function's docstring and :func:`_language_instruction`'s for why.
 
     Deltas are emitted as ``StreamToken`` for preview, THROUGH ``_StreamGuard`` (DA-15-D-1,
     above) -- so a canary/PII fragment straddling two deltas is held back long enough to be
@@ -1441,7 +1502,9 @@ def _stream_answer_tokens(
     guard = _StreamGuard(settings.canary_token)
     max_tokens = settings.effective_bound(settings.max_tokens, "answer")
     with timing.step("generating", "build_prompt"):
-        messages = build_messages(query, chunks, canary_token=settings.canary_token)
+        messages = build_messages(
+            query, chunks, canary_token=settings.canary_token, language=language
+        )
         if previous_raw is not None:
             messages = messages + [
                 {"role": "assistant", "content": previous_raw},
@@ -1745,6 +1808,8 @@ def answer_question_stream(
                 chunk_texts=[c.text for c in chunks],
                 model=_cache_model_identifier(chat),
                 prompt_version=_CACHE_PROMPT_VERSION,
+                # block answer-language: see `answer_question`'s own identical comment above.
+                language=decision.language,
                 # M-1 (DA-cache-A-fix): see `answer_question`'s own identical comment above.
                 session=session,
             )
@@ -1780,7 +1845,7 @@ def answer_question_stream(
             # `_CITATION_ONLY_RETRY_INSTRUCTION`'s own comment for why the retry is still not
             # byte-identical to the first attempt.
             for item in _stream_answer_tokens(
-                chat, query, chunks, usage, previous_raw=previous_raw
+                chat, query, chunks, usage, previous_raw=previous_raw, language=decision.language
             ):
                 if isinstance(item, StreamToken):
                     if first_token:
@@ -1885,6 +1950,8 @@ def answer_question_stream(
                     chunk_texts=[c.text for c in chunks],
                     model=_cache_model_identifier(chat),
                     prompt_version=_CACHE_PROMPT_VERSION,
+                    # block answer-language: must match the lookup above's own value.
+                    language=decision.language,
                     answer=answer.text,
                     citations=[str(c.marker) for c in answer.citations],
                     # DA-cache-A-fix-1 (cache-A-fix2): see `answer_question`'s own identical

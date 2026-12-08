@@ -153,6 +153,18 @@ class CacheKeyInputs:
     instructions change (T15.7.3's invalidation-through-the-key rule) -- this module does
     not try to compute it from ``generation.py``'s own system prompt constant, to stay
     decoupled from a file this block does not own.
+
+    ``language`` (block answer-language): the router-detected answer language
+    (``"en"``/``"es"`` -- ``generation.py`` now passes its own system prompt's
+    ``_language_instruction()`` an identical value, so two different languages genuinely
+    produce two different answers for the SAME question/chunks/model). Deliberately a
+    SEPARATE field from ``prompt_version`` rather than folded into it: ``prompt_version``
+    stays the base-prompt-text version (unchanged by language), ``language`` is the
+    orthogonal dimension that was missing before this block -- without it, a cached Spanish
+    answer could be served back for the identical question asked (by the same or another
+    user) when the router detected English, or vice versa. ``None`` (a caller that predates
+    this block, or that never detected a language -- e.g. ``eval.benchmark``'s v1 golden-set
+    run) is its own distinct key value, never collapsed onto ``"en"``/``"es"``.
     """
 
     question: str
@@ -161,6 +173,7 @@ class CacheKeyInputs:
     chunk_texts: tuple[str, ...]
     model: str
     prompt_version: str
+    language: str | None = None
 
     def __post_init__(self) -> None:
         lengths = {
@@ -196,10 +209,11 @@ def _content_hash(text: str) -> str:
 
 def build_cache_key(inputs: CacheKeyInputs) -> str:
     """SHA-256 hex digest of the normalised question + the exact SORTED chunk
-    ids/versions/content-hashes retrieved + model/deployment + prompt version (T15.7.1,
-    hardened per DA-cache-A-1). Sorting makes the key independent of whatever order
-    retrieval happened to return the chunks in, while still depending on exactly WHICH
-    chunks (id, version AND text) were retrieved -- the property T15.7.5 relies on.
+    ids/versions/content-hashes retrieved + model/deployment + prompt version + answer
+    language (T15.7.1, hardened per DA-cache-A-1; ``language`` added by block
+    answer-language). Sorting makes the key independent of whatever order retrieval happened
+    to return the chunks in, while still depending on exactly WHICH chunks (id, version AND
+    text) were retrieved -- the property T15.7.5 relies on.
 
     **DA-cache-A-2 fix:** every field this hashes -- the top-level ones AND each chunk's own
     id/version/content-hash triple -- joins on the SAME ``\\x1e`` (ASCII "record separator")
@@ -225,6 +239,7 @@ def build_cache_key(inputs: CacheKeyInputs) -> str:
             *chunk_fields,
             inputs.model,
             inputs.prompt_version,
+            inputs.language or "",
         ]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -428,6 +443,7 @@ def answer_cache_lookup(
     chunk_texts: Sequence[str],
     model: str,
     prompt_version: str,
+    language: str | None = None,
     session: Session | None = None,
 ) -> CachedAnswer | None:
     """Checks T15.7.2's bypass rules first (a bypassed turn never builds a key at all), then
@@ -439,6 +455,10 @@ def answer_cache_lookup(
     ``chunk_texts`` (DA-cache-A-1): each retrieved chunk's raw TEXT, positionally aligned
     with ``retrieved_chunk_ids``/``chunk_versions`` -- see ``CacheKeyInputs``'s own
     docstring and this module's "Call-site contract" note for why/where it comes from.
+
+    ``language`` (block answer-language): see ``CacheKeyInputs.language``'s own docstring --
+    forwarded unchanged into the key so a hit can only ever be served back in the SAME
+    language the asking turn's own answer would be generated in.
 
     ``session`` (M-1, DA-cache-A-fix): the caller's own, already-open DB session (``None``
     is fine -- see :class:`_CrossProcessGenerationTracker`'s own docstring for why that is
@@ -469,6 +489,7 @@ def answer_cache_lookup(
                 chunk_texts=tuple(chunk_texts),
                 model=model,
                 prompt_version=prompt_version,
+                language=language,
             )
         )
         return cache.get(key, current_generation=generation)
@@ -494,6 +515,7 @@ def answer_cache_store(
     prompt_version: str,
     answer: str,
     citations: Sequence[str],
+    language: str | None = None,
     session: Session | None = None,
     observed_generation: int | None = None,
 ) -> bool:
@@ -507,6 +529,10 @@ def answer_cache_store(
 
     ``chunk_texts`` (DA-cache-A-1): see :func:`answer_cache_lookup`'s own docstring -- must
     be the SAME texts passed to the matching lookup for a later hit to be possible.
+
+    ``language`` (block answer-language): see ``CacheKeyInputs.language``'s own docstring --
+    must be the SAME value the matching lookup used, for the same reason ``chunk_texts`` must
+    match.
 
     ``session``/``observed_generation`` (DA-cache-A-fix-1, cache-A-fix2): ``observed_
     generation`` is the cross-process generation the matching :func:`answer_cache_lookup`
@@ -562,6 +588,7 @@ def answer_cache_store(
                 chunk_texts=tuple(chunk_texts),
                 model=model,
                 prompt_version=prompt_version,
+                language=language,
             )
         )
         cache.put(
