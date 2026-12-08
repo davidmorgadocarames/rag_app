@@ -26,6 +26,32 @@ needs_tools = pytest.mark.skipif(
 )
 
 
+def _node_meets_floor() -> bool:
+    """True iff the `node` on PATH meets step_frontend's own toolchain floor (22.x >=
+    22.13). CI's "Backend" job (this test file's own job) never pins a node version via
+    actions/setup-node -- only the "Frontend" and "Gate cheap checks" jobs do -- so the
+    runner's DEFAULT node (observed: 24.x) does not meet it (F16/F51 class: a test that
+    shells out to a tool needs a skip/guard for a CI job that lacks it, never a weaker
+    assertion)."""
+    node = shutil.which("node")
+    if node is None:
+        return False
+    try:
+        out = subprocess.run(
+            [node, "--version"], capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+        major_str, minor_str = out.lstrip("v").split(".")[:2]
+        major, minor = int(major_str), int(minor_str)
+    except Exception:
+        return False
+    return major == 22 and minor >= 13
+
+
+needs_node_floor = pytest.mark.skipif(
+    not _node_meets_floor(), reason="needs node 22.x >= 22.13 (step_frontend's own toolchain floor)"
+)
+
+
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
@@ -1243,6 +1269,7 @@ def test_frontend_step_fails_in_fast_mode_too_not_just_full_or_only(tmp_path: Pa
 
 
 @needs_tools
+@needs_node_floor
 def test_frontend_step_proceeds_past_the_check_when_node_modules_matches(tmp_path: Path) -> None:
     """A fresh/matching node_modules is never blocked by this check -- it reaches the real
     toolchain probe (and fails afterwards for the unrelated reason that this throwaway repo
@@ -1260,6 +1287,7 @@ def test_frontend_step_proceeds_past_the_check_when_node_modules_matches(tmp_pat
 
 
 @needs_tools
+@needs_node_floor
 def test_frontend_step_skips_optional_packages_missing_from_node_modules(tmp_path: Path) -> None:
     """npm legitimately omits platform-specific optional packages the current OS/arch does not
     need (e.g. a sibling-platform binary) -- that is not staleness and must never fail."""
