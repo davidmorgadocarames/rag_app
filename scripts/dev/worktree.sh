@@ -48,6 +48,15 @@
 #                                                       <ref> asserted == origin/<ref>
 #   scripts/dev/worktree.sh list
 #   scripts/dev/worktree.sh remove <block> [--force]
+#   scripts/dev/worktree.sh refresh <block>            re-run `npm ci` in <block>'s
+#                                                       frontend/ ONLY if frontend/
+#                                                       node_modules no longer matches
+#                                                       frontend/package-lock.json
+#                                                       (F77: a merge into the block's branch
+#                                                       can change package-lock.json without
+#                                                       anyone re-running `npm ci` in that
+#                                                       worktree); idempotent -- a second call
+#                                                       with nothing changed does not reinstall.
 #
 # Env: SECRAG_WT_ROOT overrides the worktree root (default ~/proyectos/wt).
 set -uo pipefail
@@ -256,10 +265,61 @@ cmd_remove() {
   echo "worktree.sh: removed $wt"
 }
 
+# frontend_node_modules_fresh <frontend dir>: 0 iff <dir>/node_modules/.package-lock.json
+# (npm's own record of what it actually installed, written on every successful `npm
+# ci`/`npm install`) matches every non-optional package version pinned in
+# <dir>/package-lock.json -- 1 otherwise (missing node_modules, missing/stale
+# .package-lock.json, or a version mismatch). Same check, same reasoning as
+# `frontend_lock_fresh()` in scripts/gate.sh (F77) -- duplicated here (not sourced from
+# gate.sh) because worktree.sh is run before a worktree's own copy of gate.sh necessarily
+# exists (a brand-new `add`), and the two scripts are otherwise independent.
+frontend_node_modules_fresh() {
+  local lock="$1/package-lock.json" installed="$1/node_modules/.package-lock.json"
+  [ -f "$lock" ] || return 1
+  [ -f "$installed" ] || return 1
+  command -v node >/dev/null 2>&1 || return 1
+  local mismatch
+  mismatch="$(node -e '
+    const fs = require("fs");
+    const lock = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const installed = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    for (const [key, val] of Object.entries(lock.packages || {})) {
+      if (key === "" || val.optional) continue;
+      const got = installed.packages && installed.packages[key];
+      if (!got || got.version !== val.version) { console.log(key); process.exit(0); }
+    }
+  ' "$lock" "$installed" 2>/dev/null)"
+  [ -z "$mismatch" ]
+}
+
+cmd_refresh() {
+  local block="${1:-}" wt
+  [ -n "$block" ] || { echo "usage: worktree.sh refresh <block>" >&2; return 2; }
+  wt="$(resolve_wt_path "$block")" || return 1
+  [ -e "$wt" ] || { echo "FAIL: no worktree at $wt" >&2; return 1; }
+
+  if [ ! -f "$wt/frontend/package-lock.json" ]; then
+    echo "worktree.sh: $wt/frontend/package-lock.json not found -- nothing to refresh"
+    return 0
+  fi
+
+  if frontend_node_modules_fresh "$wt/frontend"; then
+    echo "worktree.sh: $wt/frontend/node_modules already matches package-lock.json -- nothing to do"
+    return 0
+  fi
+
+  echo "worktree.sh: $wt/frontend/node_modules is stale (package-lock.json changed) -- npm ci"
+  (cd "$wt/frontend" && PATH="$HOME/.local/bin:$PATH" \
+    NODE_OPTIONS=--dns-result-order=ipv4first npm ci --no-audit --no-fund --loglevel=error) \
+    || { echo "FAIL: npm ci failed in $wt/frontend" >&2; return 1; }
+  echo "worktree.sh: $wt/frontend/node_modules refreshed"
+}
+
 case "${1:-}" in
   add) shift; cmd_add "$@" ;;
   list) cmd_list ;;
   remove) shift; cmd_remove "$@" ;;
+  refresh) shift; cmd_refresh "$@" ;;
   -h | --help | "") usage ;;
   *) echo "unknown command: $1" >&2; usage >&2; exit 2 ;;
 esac
