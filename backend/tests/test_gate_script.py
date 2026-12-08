@@ -26,6 +26,32 @@ needs_tools = pytest.mark.skipif(
 )
 
 
+def _node_meets_floor() -> bool:
+    """True iff the `node` on PATH meets step_frontend's own toolchain floor (22.x >=
+    22.13). CI's "Backend" job (this test file's own job) never pins a node version via
+    actions/setup-node -- only the "Frontend" and "Gate cheap checks" jobs do -- so the
+    runner's DEFAULT node (observed: 24.x) does not meet it (F16/F51 class: a test that
+    shells out to a tool needs a skip/guard for a CI job that lacks it, never a weaker
+    assertion)."""
+    node = shutil.which("node")
+    if node is None:
+        return False
+    try:
+        out = subprocess.run(
+            [node, "--version"], capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+        major_str, minor_str = out.lstrip("v").split(".")[:2]
+        major, minor = int(major_str), int(minor_str)
+    except Exception:
+        return False
+    return major == 22 and minor >= 13
+
+
+needs_node_floor = pytest.mark.skipif(
+    not _node_meets_floor(), reason="needs node 22.x >= 22.13 (step_frontend's own toolchain floor)"
+)
+
+
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
@@ -1153,6 +1179,163 @@ def test_the_real_hook_and_gate_are_executable_in_git() -> None:
     assert modes[".githooks/pre-push"] == "100755"
     assert modes["scripts/gate.sh"] == "100755"
     assert os.stat(GATE).st_mode & stat.S_IXUSR
+
+
+# --- F77 (2026-12-04): frontend/node_modules staleness fails every frontend step fast ----
+
+
+def _write_frontend_lock(
+    repo: Path,
+    lock_packages: dict[str, dict[str, object]],
+    installed_packages: dict[str, dict[str, object]],
+) -> None:
+    """Writes a minimal frontend/package-lock.json + frontend/node_modules/.package-lock.json
+    pair (the same two files `frontend_lock_fresh()` in scripts/gate.sh compares) with the
+    given package->metadata maps, and creates frontend/node_modules/ itself."""
+    import json
+
+    frontend = repo / "frontend"
+    (frontend / "node_modules").mkdir(parents=True)
+    (frontend / "package-lock.json").write_text(
+        json.dumps(
+            {"name": "x", "lockfileVersion": 3, "requires": True, "packages": lock_packages}
+        ),
+        encoding="utf-8",
+    )
+    (frontend / "node_modules" / ".package-lock.json").write_text(
+        json.dumps(
+            {"name": "x", "lockfileVersion": 3, "requires": True, "packages": installed_packages}
+        ),
+        encoding="utf-8",
+    )
+
+
+@needs_tools
+def test_frontend_step_fails_fast_on_a_stale_node_modules(tmp_path: Path) -> None:
+    """F77: wt/next's node_modules was built against an older package-lock.json (Next 15.5.29
+    installed, 16.5.0 pinned) and the resulting e2e flakiness looked unrelated to the code for
+    a whole day -- `--only frontend` must FAIL immediately, naming the package and both
+    versions, with the fix command, never silently build/test against the wrong versions."""
+    repo = _make_repo(tmp_path)
+    _write_frontend_lock(
+        repo,
+        lock_packages={"node_modules/next": {"version": "16.5.0"}},
+        installed_packages={"node_modules/next": {"version": "15.5.29"}},
+    )
+    proc = _gate(repo, "--only", "frontend")
+    assert proc.returncode == 1, proc.stdout
+    assert "does not match frontend/package-lock.json" in proc.stdout
+    assert "node_modules/next" in proc.stdout
+    assert "16.5.0" in proc.stdout and "15.5.29" in proc.stdout
+    assert "npm ci" in proc.stdout
+    assert "toolchain: node" not in proc.stdout  # never reaches the real build/lint/test
+
+
+@needs_tools
+def test_frontend_step_fails_fast_when_node_modules_has_no_npm_bookkeeping(tmp_path: Path) -> None:
+    """node_modules exists (so the pre-existing missing_tool check passes) but was never
+    actually produced by npm (no .package-lock.json inside it) -- still a hard FAIL, not a
+    SKIP: the directory's presence alone proves nothing about what it contains."""
+    repo = _make_repo(tmp_path)
+    (repo / "frontend" / "node_modules").mkdir(parents=True)
+    (repo / "frontend" / "package-lock.json").write_text(
+        '{"name":"x","lockfileVersion":3,"requires":true,"packages":{}}', encoding="utf-8"
+    )
+    proc = _gate(repo, "--only", "frontend")
+    assert proc.returncode == 1, proc.stdout
+    assert "no .package-lock.json" in proc.stdout
+    assert "npm ci" in proc.stdout
+
+
+@needs_tools
+def test_frontend_step_fails_in_fast_mode_too_not_just_full_or_only(tmp_path: Path) -> None:
+    """Unlike missing_tool (SKIP in --fast), a version MISMATCH is never a SKIP in any mode --
+    running the real lint/typecheck/build against the wrong versions silently produces a
+    misleading pass or fail, which is worse than not running at all."""
+    repo = _make_repo(tmp_path)
+    _write_frontend_lock(
+        repo,
+        lock_packages={"node_modules/next": {"version": "16.5.0"}},
+        installed_packages={"node_modules/next": {"version": "15.5.29"}},
+    )
+    proc = _gate(repo, "--fast")
+    fail_lines = [
+        line
+        for line in proc.stdout.splitlines()
+        if "does not match frontend/package-lock.json" in line
+    ]
+    assert fail_lines, proc.stdout
+    assert fail_lines[0].lstrip().startswith("FAIL:"), fail_lines[0]
+
+
+@needs_tools
+@needs_node_floor
+def test_frontend_step_proceeds_past_the_check_when_node_modules_matches(tmp_path: Path) -> None:
+    """A fresh/matching node_modules is never blocked by this check -- it reaches the real
+    toolchain probe (and fails afterwards for the unrelated reason that this throwaway repo
+    has no real frontend/package.json scripts, which is fine: the point here is only that the
+    freshness check itself did not trip)."""
+    repo = _make_repo(tmp_path)
+    _write_frontend_lock(
+        repo,
+        lock_packages={"node_modules/next": {"version": "16.5.0"}},
+        installed_packages={"node_modules/next": {"version": "16.5.0"}},
+    )
+    proc = _gate(repo, "--only", "frontend")
+    assert "does not match frontend/package-lock.json" not in proc.stdout
+    assert "toolchain: node" in proc.stdout, proc.stdout
+
+
+@needs_tools
+@needs_node_floor
+def test_frontend_step_skips_optional_packages_missing_from_node_modules(tmp_path: Path) -> None:
+    """npm legitimately omits platform-specific optional packages the current OS/arch does not
+    need (e.g. a sibling-platform binary) -- that is not staleness and must never fail."""
+    repo = _make_repo(tmp_path)
+    _write_frontend_lock(
+        repo,
+        lock_packages={
+            "node_modules/next": {"version": "16.5.0"},
+            "node_modules/@next/swc-darwin-arm64": {"version": "16.5.0", "optional": True},
+        },
+        installed_packages={"node_modules/next": {"version": "16.5.0"}},
+    )
+    proc = _gate(repo, "--only", "frontend")
+    assert "does not match frontend/package-lock.json" not in proc.stdout
+    assert "toolchain: node" in proc.stdout, proc.stdout
+
+
+@needs_tools
+def test_dependency_audit_step_also_fails_fast_on_a_stale_node_modules(tmp_path: Path) -> None:
+    """The same freshness check is wired into step_dependency-audit (not just step_frontend) --
+    a fake venv python (always "import OK") isolates this from the real backend venv/pip."""
+    repo = _make_repo(tmp_path)
+    fake_python = repo / "backend" / ".venv" / "bin" / "python"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_python.chmod(0o755)
+    _write_frontend_lock(
+        repo,
+        lock_packages={"node_modules/next": {"version": "16.5.0"}},
+        installed_packages={"node_modules/next": {"version": "15.5.29"}},
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("GATE_")
+        and k not in {"GITHUB_ACTIONS", "GIT_DIR", "GIT_WORK_TREE", "XDG_RUNTIME_DIR"}
+    }
+    env["HOME"] = str(tmp_path / "scratch-home")
+    proc = subprocess.run(
+        ["bash", str(repo / "scripts" / "gate.sh"), "--only", "dependency-audit"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 1, proc.stdout
+    assert "does not match frontend/package-lock.json" in proc.stdout
 
 
 # --- venv_sync (DA-B-4) -----------------------------------------------------------------

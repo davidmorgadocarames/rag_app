@@ -35,6 +35,8 @@ set -euo pipefail
 
 K8S_TOUCH_PATTERNS=(
   "^deploy/k8s/"
+  "^scripts/k8s/"
+  "^backend/tests/test_k8s_"
   "^backend/src/rag_app/api/app\.py$"
   "^frontend/app/api/health/"
   "^backend/src/rag_app/rate_limit\.py$"

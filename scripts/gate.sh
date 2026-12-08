@@ -238,6 +238,54 @@ missing_tool() {
 }
 need_venv() { [ -x "$PY" ] || { echo "  FAIL: backend venv missing at $VENV"; return 1; }; }
 
+# frontend_lock_fresh: fails fast when frontend/node_modules does not match
+# frontend/package-lock.json (F77, 2026-12-04: wt/next's node_modules was built against an
+# older package-lock.json -- Next 15.5.29 installed vs 16.5.0 pinned -- and every e2e run
+# against it looked like a real, code-unrelated flake for a whole day before the stale
+# install was found by hand). The check reuses npm's OWN bookkeeping: on every successful
+# `npm ci`/`npm install`, npm writes a snapshot of what it actually installed to
+# frontend/node_modules/.package-lock.json. Comparing each non-optional package's pinned
+# version in frontend/package-lock.json against that snapshot is cheap (one `node -e`, no
+# network, no re-resolving) and reliable (the exact signal npm itself keeps for this purpose
+# -- see docs/DEFINITION_OF_DONE.md's note on this check for the fuller justification and the
+# alternatives considered). `optional` entries are skipped: npm legitimately omits
+# platform-specific optional packages the current OS/arch does not need, which is not
+# staleness. Unlike a MISSING frontend/node_modules (missing_tool above: a legitimate "not
+# installed yet" state, SKIP in --fast / FAIL otherwise), a version MISMATCH means
+# node_modules exists but is WRONG -- running real lint/typecheck/build/e2e steps against the
+# wrong versions silently produces a misleading result, so this FAILs in every mode,
+# including --fast (never a SKIP).
+frontend_lock_fresh() {
+  command -v node >/dev/null 2>&1 || { missing_tool "node (frontend toolchain)"; return; }
+  local lock="$REPO_ROOT/frontend/package-lock.json"
+  local installed="$REPO_ROOT/frontend/node_modules/.package-lock.json"
+  [ -f "$lock" ] || { echo "  FAIL: $lock missing"; return 1; }
+  if [ ! -f "$installed" ]; then
+    echo "  FAIL: frontend/node_modules has no .package-lock.json (not produced by npm ci) -- run: (cd frontend && npm ci)"
+    return 1
+  fi
+  local mismatch
+  mismatch="$(node -e '
+    const fs = require("fs");
+    const lock = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const installed = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    for (const [key, val] of Object.entries(lock.packages || {})) {
+      if (key === "" || val.optional) continue;
+      const got = installed.packages && installed.packages[key];
+      if (!got) { console.log(key + ": in package-lock.json but missing from node_modules"); process.exit(0); }
+      if (got.version !== val.version) {
+        console.log(key + ": package-lock.json pins " + val.version + ", node_modules has " + got.version);
+        process.exit(0);
+      }
+    }
+  ' "$lock" "$installed" 2>/dev/null)"
+  if [ -n "$mismatch" ]; then
+    echo "  FAIL: frontend/node_modules does not match frontend/package-lock.json ($mismatch) -- run: (cd frontend && npm ci)"
+    return 1
+  fi
+  return 0
+}
+
 # deferred_to <block> <reason>: an EXPLICIT, PLANNED skip for a --k8s step whose real
 # prerequisite genuinely does not exist yet in THIS codebase (never a missing-tool situation
 # -- that is missing_tool above, which FAILs outside --fast). T16.1.8: "steps whose
@@ -617,6 +665,7 @@ version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; 
 # Toolchain floor: Node >= 22.13 (22.x) and npm >= 11 (scripts/prereqs/install.sh node).
 step_frontend() {
   [ -d frontend/node_modules ] || { missing_tool "frontend/node_modules (npm ci)"; return; }
+  frontend_lock_fresh || return
   local node_v npm_v
   node_v="$(node --version 2>/dev/null | tr -d v)"
   npm_v="$(npm --version 2>/dev/null)"
@@ -633,6 +682,7 @@ step_dependency-audit() {
   "$VENV/bin/python" -c 'import pip_audit' 2>/dev/null \
     || { missing_tool "pip-audit (pip install -r backend/requirements-dev.txt)"; return; }
   [ -d frontend/node_modules ] || { missing_tool "frontend/node_modules (npm ci)"; return; }
+  frontend_lock_fresh || return
   "$PY" -m rag_app.devtools.dependency_audit --root "$REPO_ROOT"
 }
 
@@ -1144,6 +1194,7 @@ step_e2e() {
   need_venv || return 1
   [ -d "$REPO_ROOT/frontend/node_modules/@playwright" ] \
     || { missing_tool "@playwright/test (npm ci, in frontend/)"; return; }
+  frontend_lock_fresh || return
   command -v npx >/dev/null || { missing_tool "npx (node toolchain)"; return; }
   if ! "$VENV/bin/python" -c 'import uvicorn' 2>/dev/null; then
     missing_tool "uvicorn (pip install -r backend/requirements.txt)"
@@ -1244,6 +1295,7 @@ step_security-headers() {
   need_venv || return 1
   [ -d "$REPO_ROOT/frontend/node_modules/@playwright" ] \
     || { missing_tool "@playwright/test (npm ci, in frontend/)"; return; }
+  frontend_lock_fresh || return
   command -v npx >/dev/null || { missing_tool "npx (node toolchain)"; return; }
   if ! "$VENV/bin/python" -c 'import uvicorn' 2>/dev/null; then
     missing_tool "uvicorn (pip install -r backend/requirements.txt)"
@@ -1275,6 +1327,8 @@ ZAP_TARGET_HOST="${ZAP_TARGET_HOST:-host.docker.internal}"
 ZAP_RULES_FILE="$REPO_ROOT/scripts/zap/zap-rules.tsv"
 step_zap-baseline() {
   need_venv || return 1
+  [ -d "$REPO_ROOT/frontend/node_modules" ] || { missing_tool "frontend/node_modules (npm ci)"; return; }
+  frontend_lock_fresh || return
   command -v docker >/dev/null || { missing_tool "docker"; return; }
   [ -f "$ZAP_RULES_FILE" ] || { echo "  FAIL: $ZAP_RULES_FILE missing"; return 1; }
   if ! "$VENV/bin/python" -c 'import uvicorn' 2>/dev/null; then

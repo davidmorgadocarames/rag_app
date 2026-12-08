@@ -395,3 +395,162 @@ def test_add_with_base_never_leaves_main_as_the_upstream_even_under_autosetupmer
     merge = _git(wt_dir, "config", "--get", "branch.blk/inherit-block.merge").stdout.strip()
     assert merge == "refs/heads/blk/inherit-block"
     assert merge != f"refs/heads/{default_branch}"
+
+
+# --- F77 (2026-12-04): `worktree.sh refresh` re-installs node_modules only when stale ----
+
+
+def _make_main_repo_with_frontend(tmp_path: Path) -> Path:
+    """Same as _make_main_repo, plus a minimal frontend/ with a package-lock.json pinning
+    one package -- enough for frontend_node_modules_fresh() to compare against."""
+    repo = _make_main_repo(tmp_path)
+    frontend = repo / "frontend"
+    frontend.mkdir()
+    (frontend / "package.json").write_text('{"name":"x","version":"1.0.0"}\n', encoding="utf-8")
+    (frontend / "package-lock.json").write_text(
+        '{"name":"x","lockfileVersion":3,"requires":true,'
+        '"packages":{"node_modules/next":{"version":"16.5.0"}}}\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add frontend")
+    return repo
+
+
+def _make_fake_npm(tmp_path: Path) -> tuple[Path, Path]:
+    """A stub `npm` at `<scratch HOME>/.local/bin/npm`: both `cmd_add` and `cmd_refresh`
+    explicitly set `PATH="$HOME/.local/bin:$PATH"` around their `npm ci` call (for a
+    deterministic toolchain regardless of the caller's own PATH), so the stub must live
+    there -- a plain PATH-prepended stub elsewhere would be shadowed by the real npm at the
+    real `$HOME/.local/bin/npm`. `npm ci` copies the CURRENT package-lock.json into
+    node_modules/.package-lock.json (mirrors npm's own real bookkeeping once node_modules
+    matches the lock file) and appends the call's argv to a log file this test asserts
+    against -- never a real install (no network, deterministic; `frontend_node_modules_fresh()`'s
+    own comparison still runs the real system `node`, found via the test's otherwise-normal
+    PATH)."""
+    scratch_home = tmp_path / "scratch-home"
+    stub_bin = scratch_home / ".local" / "bin"
+    stub_bin.mkdir(parents=True)
+    call_log = tmp_path / "npm-calls.log"
+    npm = stub_bin / "npm"
+    npm.write_text(
+        "#!/usr/bin/env bash\n"
+        'echo "$*" >> "$NPM_CALL_LOG"\n'
+        'if [ "$1" = "ci" ]; then\n'
+        "  mkdir -p node_modules\n"
+        "  cp package-lock.json node_modules/.package-lock.json\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    npm.chmod(0o755)
+    return scratch_home, call_log
+
+
+def _npm_env(scratch_home: Path, call_log: Path) -> dict[str, str]:
+    return {
+        "HOME": str(scratch_home),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "NPM_CALL_LOG": str(call_log),
+    }
+
+
+def _ci_call_count(call_log: Path) -> int:
+    if not call_log.exists():
+        return 0
+    return sum(
+        1
+        for line in call_log.read_text(encoding="utf-8").splitlines()
+        if line.strip() == "ci --no-audit --no-fund --loglevel=error"
+    )
+
+
+@needs_tools
+def test_refresh_is_a_noop_when_there_is_no_frontend(tmp_path: Path) -> None:
+    repo = _make_main_repo(tmp_path)  # no frontend/ at all
+    wt_root = tmp_path / "wt"
+    assert _wt(repo, "add", "no-fe", SECRAG_WT_ROOT=str(wt_root)).returncode == 0
+
+    proc = _wt(repo, "refresh", "no-fe", SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "nothing to refresh" in proc.stdout
+
+
+@needs_tools
+def test_refresh_reinstalls_when_package_lock_changed(tmp_path: Path) -> None:
+    repo = _make_main_repo_with_frontend(tmp_path)
+    wt_root = tmp_path / "wt"
+    scratch_home, call_log = _make_fake_npm(tmp_path)
+
+    proc_add = _wt(
+        repo, "add", "fe-block", SECRAG_WT_ROOT=str(wt_root), **_npm_env(scratch_home, call_log)
+    )
+    assert proc_add.returncode == 0, proc_add.stdout + proc_add.stderr
+    assert _ci_call_count(call_log) == 1  # `add` always installs once, no frontend yet
+
+    wt_dir = wt_root / "fe-block"
+    installed_before = (wt_dir / "frontend" / "node_modules" / ".package-lock.json").read_text(
+        encoding="utf-8"
+    )
+    assert '"16.5.0"' in installed_before
+
+    # Simulate a merge bumping the pinned version in THIS worktree's own package-lock.json,
+    # with nobody re-running npm ci (the exact F77 precondition).
+    (wt_dir / "frontend" / "package-lock.json").write_text(
+        '{"name":"x","lockfileVersion":3,"requires":true,'
+        '"packages":{"node_modules/next":{"version":"17.0.0"}}}\n',
+        encoding="utf-8",
+    )
+
+    proc = _wt(
+        repo, "refresh", "fe-block", SECRAG_WT_ROOT=str(wt_root), **_npm_env(scratch_home, call_log)
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "stale" in proc.stdout
+    assert "refreshed" in proc.stdout
+    assert _ci_call_count(call_log) == 2  # one more real `npm ci`, only because it was stale
+
+    installed_after = (wt_dir / "frontend" / "node_modules" / ".package-lock.json").read_text(
+        encoding="utf-8"
+    )
+    assert '"17.0.0"' in installed_after
+
+
+@needs_tools
+def test_refresh_is_idempotent_when_already_fresh(tmp_path: Path) -> None:
+    repo = _make_main_repo_with_frontend(tmp_path)
+    wt_root = tmp_path / "wt"
+    scratch_home, call_log = _make_fake_npm(tmp_path)
+
+    assert (
+        _wt(
+            repo,
+            "add",
+            "fresh-block",
+            SECRAG_WT_ROOT=str(wt_root),
+            **_npm_env(scratch_home, call_log),
+        ).returncode
+        == 0
+    )
+    assert _ci_call_count(call_log) == 1
+
+    # Nothing changed -- a second (and third) refresh must never re-install.
+    for _ in range(2):
+        proc = _wt(
+            repo,
+            "refresh",
+            "fresh-block",
+            SECRAG_WT_ROOT=str(wt_root),
+            **_npm_env(scratch_home, call_log),
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "already matches package-lock.json -- nothing to do" in proc.stdout
+    assert _ci_call_count(call_log) == 1  # still just the one install from `add`
+
+
+@needs_tools
+def test_refresh_fails_for_an_unknown_block(tmp_path: Path) -> None:
+    repo = _make_main_repo(tmp_path)
+    wt_root = tmp_path / "wt"
+    proc = _wt(repo, "refresh", "ghost-block", SECRAG_WT_ROOT=str(wt_root))
+    assert proc.returncode == 1
+    assert "no worktree at" in proc.stdout + proc.stderr

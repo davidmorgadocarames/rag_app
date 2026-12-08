@@ -408,10 +408,14 @@ against in-cluster. None of these ever manage the k3d cluster's own lifecycle (b
 tear-down stays the operator's explicit, separate step, for RAM reasons when a concurrent
 block's `--full` needs the same Docker Desktop budget).
 
-**Pre-push `--k8s` scoping (T16.1.8).** `.githooks/pre-push` additionally requires a
+**Pre-push `--k8s` scoping (T16.1.8; `^scripts/k8s/`/`^backend/tests/test_k8s_` added
+DEBT-083, block `gate-nodemods`).** `.githooks/pre-push` additionally requires a
 *recorded* `scripts/gate.sh --k8s` PASS (`.gate/k8s-pass`, exact pushed SHA, same evidence
 shape as the `--full`/`secrag/gate-full` promotion evidence) whenever the pushed **diff**
-touches `deploy/k8s/**`, a probe implementation (`backend/src/rag_app/api/app.py`,
+touches `deploy/k8s/**`, `scripts/k8s/**` (the cluster lifecycle/deploy scripts themselves —
+`k8s-roles-fix` DA finding 4: a push changing only `scripts/k8s/deploy-local.sh` was not
+flagged at all before this), a `backend/tests/test_k8s_*.py` file (the suite that exercises
+those scripts/manifests), a probe implementation (`backend/src/rag_app/api/app.py`,
 `frontend/app/api/health/**`) or a scaling path (`backend/src/rag_app/rate_limit.py`) — never
 by branch name, so a push on an unrelated branch that happens to touch none of these paths is
 never blocked by this (the exact lesson from an earlier cross-branch scoping mistake with
@@ -419,6 +423,31 @@ gitleaks). This never runs k3d inside the pre-push worktree itself (RAM/lock rea
 it only checks the marker exists and names the exact SHA, failing the push with the command
 to run otherwise. This is a presence/SHA check only, not a cryptographic one (DA-16-C-2,
 see the `--k8s` row above) — it catches a forgotten run, not a deliberately forged marker.
+
+**`frontend`/`dependency-audit`/`e2e`/`security-headers`/`zap-baseline` node_modules
+freshness (F77, 2026-12-04; block `gate-nodemods`).** Every gate step that reads
+`frontend/node_modules` first calls a shared `frontend_lock_fresh()` check: it compares each
+non-optional package's pinned version in `frontend/package-lock.json` against npm's OWN
+installed-tree snapshot, `frontend/node_modules/.package-lock.json` (written by npm itself on
+every successful `npm ci`/`npm install` — no extra bookkeeping file of this project's own is
+needed). This was chosen over (a) hashing `package-lock.json` into a stamp file written by a
+previous `npm ci` — works, but duplicates state npm already keeps faithfully, and goes stale
+the same way; (b) `npm ci --dry-run`/`npm outdated` — correct but re-resolves against the
+registry, too slow for a step that must fail in well under a second, and not offline-safe; (c)
+comparing directory mtimes (`node_modules` newer than `package-lock.json`) — cheap but
+unreliable (a `git checkout`/merge can touch `package-lock.json`'s mtime without changing its
+content, or leave `node_modules` newer than a lock file it does not actually match). A
+**missing** `frontend/node_modules` stays the pre-existing `missing_tool` behaviour (SKIP in
+`--fast`, FAIL in `--full`/`--only` — a legitimate "not installed yet" state). A **version
+mismatch** is always a hard FAIL, in every mode including `--fast`: node_modules existing but
+wrong is worse than it not existing at all — a whole worktree's `e2e` run flaked on the wrong
+Next.js version (15.5.29 installed vs 16.5.0 pinned) for a day before this was found by hand
+(F77). The failure message names the first mismatching package with both versions and the fix
+command (`cd frontend && npm ci`). `scripts/dev/worktree.sh refresh <block>` re-runs `npm ci`
+in an existing worktree's `frontend/` **only if** this same check reports it stale — idempotent
+(a second call with nothing changed is a no-op) — for the case `worktree.sh add` does not
+cover: a later merge into an already-created worktree's branch that changes
+`package-lock.json`, with nobody re-running `npm ci` by hand.
 
 `latency` (T11.3.5/T11.4.4/T11.6b.1, `rag_app.eval.latency`): runs the golden set (14
 questions) `N`=3 times through its own inlined per-call-site shape (`reranking.retrieve` +

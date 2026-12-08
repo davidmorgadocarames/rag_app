@@ -203,6 +203,30 @@ def test_probe_implementation_change_also_requires_a_k8s_pass(tmp_path: Path) ->
     assert "no matching .gate/k8s-pass PASS" in proc.stderr
 
 
+def test_scripts_k8s_change_also_requires_a_k8s_pass(tmp_path: Path) -> None:
+    """DEBT-083 (k8s-roles-fix deviation 4): a push that only changes scripts/k8s/** (e.g.
+    deploy-local.sh) must still carry a recorded --k8s PASS -- the pre-DEBT-083 hook's
+    K8S_TOUCH_PATTERNS had no entry for scripts/k8s/ at all, so a change to the deploy script
+    itself slipped through unreviewed."""
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    new = _commit_file(repo, "scripts/k8s/deploy-local.sh", "#!/usr/bin/env bash\necho hi\n")
+    proc = _run_hook(repo, f"refs/heads/feature {new} refs/heads/feature {base}\n")
+    assert proc.returncode == 1
+    assert "no matching .gate/k8s-pass PASS" in proc.stderr
+
+
+def test_k8s_test_file_change_also_requires_a_k8s_pass(tmp_path: Path) -> None:
+    """DEBT-083: a push that only changes a backend/tests/test_k8s_*.py file (the suite that
+    exercises the k8s-specific scripts/manifests) must also carry a recorded --k8s PASS."""
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    new = _commit_file(repo, "backend/tests/test_k8s_deploy_order.py", "# test\n")
+    proc = _run_hook(repo, f"refs/heads/feature {new} refs/heads/feature {base}\n")
+    assert proc.returncode == 1
+    assert "no matching .gate/k8s-pass PASS" in proc.stderr
+
+
 def test_dry_run_reports_the_plan_without_requiring_a_pass(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     base = _git(repo, "rev-parse", "HEAD")
