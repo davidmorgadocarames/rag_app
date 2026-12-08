@@ -1159,7 +1159,9 @@ def test_the_real_hook_and_gate_are_executable_in_git() -> None:
 
 
 def _write_frontend_lock(
-    repo: Path, lock_packages: dict[str, dict[str, object]], installed_packages: dict[str, dict[str, object]]
+    repo: Path,
+    lock_packages: dict[str, dict[str, object]],
+    installed_packages: dict[str, dict[str, object]],
 ) -> None:
     """Writes a minimal frontend/package-lock.json + frontend/node_modules/.package-lock.json
     pair (the same two files `frontend_lock_fresh()` in scripts/gate.sh compares) with the
@@ -1169,7 +1171,9 @@ def _write_frontend_lock(
     frontend = repo / "frontend"
     (frontend / "node_modules").mkdir(parents=True)
     (frontend / "package-lock.json").write_text(
-        json.dumps({"name": "x", "lockfileVersion": 3, "requires": True, "packages": lock_packages}),
+        json.dumps(
+            {"name": "x", "lockfileVersion": 3, "requires": True, "packages": lock_packages}
+        ),
         encoding="utf-8",
     )
     (frontend / "node_modules" / ".package-lock.json").write_text(

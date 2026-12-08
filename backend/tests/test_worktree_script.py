@@ -457,7 +457,11 @@ def _npm_env(scratch_home: Path, call_log: Path) -> dict[str, str]:
 def _ci_call_count(call_log: Path) -> int:
     if not call_log.exists():
         return 0
-    return sum(1 for line in call_log.read_text(encoding="utf-8").splitlines() if line.strip() == "ci --no-audit --no-fund --loglevel=error")
+    return sum(
+        1
+        for line in call_log.read_text(encoding="utf-8").splitlines()
+        if line.strip() == "ci --no-audit --no-fund --loglevel=error"
+    )
 
 
 @needs_tools
@@ -477,7 +481,9 @@ def test_refresh_reinstalls_when_package_lock_changed(tmp_path: Path) -> None:
     wt_root = tmp_path / "wt"
     scratch_home, call_log = _make_fake_npm(tmp_path)
 
-    proc_add = _wt(repo, "add", "fe-block", SECRAG_WT_ROOT=str(wt_root), **_npm_env(scratch_home, call_log))
+    proc_add = _wt(
+        repo, "add", "fe-block", SECRAG_WT_ROOT=str(wt_root), **_npm_env(scratch_home, call_log)
+    )
     assert proc_add.returncode == 0, proc_add.stdout + proc_add.stderr
     assert _ci_call_count(call_log) == 1  # `add` always installs once, no frontend yet
 
@@ -495,7 +501,9 @@ def test_refresh_reinstalls_when_package_lock_changed(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    proc = _wt(repo, "refresh", "fe-block", SECRAG_WT_ROOT=str(wt_root), **_npm_env(scratch_home, call_log))
+    proc = _wt(
+        repo, "refresh", "fe-block", SECRAG_WT_ROOT=str(wt_root), **_npm_env(scratch_home, call_log)
+    )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "stale" in proc.stdout
     assert "refreshed" in proc.stdout
@@ -514,14 +522,26 @@ def test_refresh_is_idempotent_when_already_fresh(tmp_path: Path) -> None:
     scratch_home, call_log = _make_fake_npm(tmp_path)
 
     assert (
-        _wt(repo, "add", "fresh-block", SECRAG_WT_ROOT=str(wt_root), **_npm_env(scratch_home, call_log)).returncode
+        _wt(
+            repo,
+            "add",
+            "fresh-block",
+            SECRAG_WT_ROOT=str(wt_root),
+            **_npm_env(scratch_home, call_log),
+        ).returncode
         == 0
     )
     assert _ci_call_count(call_log) == 1
 
     # Nothing changed -- a second (and third) refresh must never re-install.
     for _ in range(2):
-        proc = _wt(repo, "refresh", "fresh-block", SECRAG_WT_ROOT=str(wt_root), **_npm_env(scratch_home, call_log))
+        proc = _wt(
+            repo,
+            "refresh",
+            "fresh-block",
+            SECRAG_WT_ROOT=str(wt_root),
+            **_npm_env(scratch_home, call_log),
+        )
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "already matches package-lock.json -- nothing to do" in proc.stdout
     assert _ci_call_count(call_log) == 1  # still just the one install from `add`
