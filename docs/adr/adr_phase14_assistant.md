@@ -2748,6 +2748,95 @@ confidential document across permission boundaries.
 **Rollback.** None — this is a documentation-only decision; no code, schema or deployed-image
 change exists to revert.
 
+## Decision — the answer is forced into the detected language on both entry points (block
+answer-language)
+
+**Context.** A live measurement (2026-12-06,
+`status/proposals/2026-12-06_medicion-multipeticion-espanol.md` section 2) found that
+`generation._SYSTEM_PROMPT`/`build_messages()` carried NO instruction about which language to
+answer in: the model only ever "guessed" from the user's own message and the (English)
+retrieved context. The measurement caught the guess fail in a live, controlled repro —
+same conversation thread, same topic: "¿Qué es XSS?" (turn 1) was answered in **English**;
+"¿y cómo lo evito?" (turn 2, same thread) was answered correctly in Spanish. The router
+already detected the right language both times (`Understanding.language`); that value simply
+never reached the generation prompt — only the conversational replies
+(`_conversational_abstention_text`/`generate_chitchat_reply`/`generate_offtopic_reply`) used
+it.
+
+**Decision.** `_SYSTEM_PROMPT` gains a per-language instruction line
+(`_language_instruction`, `_LANGUAGE_INSTRUCTION_EN`/`_LANGUAGE_INSTRUCTION_ES`), appended by
+`build_messages(..., language=...)`. Both call sites that build a cited answer now thread
+the router's `Understanding.language` through: `answer_from_chunks` (already had a
+`language` parameter for its own abstention text, now also forwards it into
+`build_messages`) and the streaming twin `_stream_answer_tokens` (gained a new `language`
+keyword, forwarded from `answer_question_stream`'s `decision.language` the same way). The
+eval runner (`eval.runner.evaluate_dialogues`) already called `answer_from_chunks(...,
+language=decision.language)` for its own abstention text (T14.3.4) — it gets this fix for
+free, with no runner change needed. `language=None` (the default, every caller that predates
+this block or never detected a language — e.g. `eval.benchmark`'s v1 golden-set run, a bare
+`build_messages` call in an older test) adds no instruction at all, preserving the exact old,
+unconstrained behaviour for that caller only — the same opt-in discipline
+`_conversational_abstention_text` already established.
+
+**Cache key (dormant `rag-answer-cache`, cache-A-fix's own module).** `language` changes the
+system prompt, so it changes the answer: `cache.CacheKeyInputs` gains its own `language: str |
+None = None` field (deliberately separate from `prompt_version`, which stays the base-prompt
+text's own version, unchanged by language), folded into `build_cache_key`'s hashed material.
+`answer_cache_lookup`/`answer_cache_store` both gained a `language` keyword, threaded from
+`decision.language` at both of `generation.py`'s call sites (non-streaming and streaming). The
+cache itself stays dormant (`rag-answer-cache` stage, X13) — this only makes sure the key is
+correct for the day it is launched; no migration needed (the cache is in-process, never
+persisted).
+
+**Self-reported boundary — the golden-set assertion is a vocabulary proxy, not a language
+detector.** Done-when #4 asks for ES single-question `golden_set_v2.jsonl` items "asserting
+the answer language", kept deterministic where possible (DEC-090: quarantine only applies to
+judged items). This block's `touches` does not include `eval/deterministic.py`,
+`eval/dataset.py` or `eval/runner.py`, and no language-detection library is in the dependency
+pins — so the three new items (`answer-language-es-sqli-prevent`, `answer-language-es-bac-prevent`,
+`answer-language-es-oscmd-prevent`) use the EXISTING, unmodified `required_facts` deterministic
+check (`eval.deterministic.check_required_facts`, wired since T15.17.7/exam-v2-facts) with the
+Spanish TRANSLATION OF THE QUESTION'S OWN TOPIC NOUN as the fact (`"inyección"` for the two
+injection questions, `"acceso"` for the access-control one, `"sistema operativo"` for the
+OS-command one) rather than a prevention-specific phrase. **Why this choice, not a prevention
+phrase:** a first attempt used exact OWASP-cheat-sheet prevention wording
+(`"consultas parametrizadas"`, `"por defecto"`, `"lista de permitidos"`) and FAILED against the
+real model on the live `gate.sh --full` run (log `gate-20261208T152226Z-73205.log`) — the
+retrieved corpus is English, so a Spanish-instructed model free-translates it on the fly, and
+its paraphrase of a multi-word technical idiom varies run to run (e.g. it said "interfaz
+parametrizada" instead of "consultas parametrizadas", and described "deny by default" partly
+in English rather than writing "por defecto"), even though every answer was independently
+confirmed genuinely fluent, correct Spanish (`eval/artefacts/*.json`, re-run
+`gate-20261208T154549Z-173083.log`). The topic noun itself (the direct Spanish translation of
+the word the user's own question is built from — "injection"/"inyección",
+"access"/"acceso", "operating system"/"sistema operativo") is far more robust: any
+non-abstained answer that actually addresses the question restates its own subject, in
+whichever language it is written in, and these three Spanish nouns are not English cognates
+(unlike, say, "control"), so an answer that slipped into English would say "SQL injection" or
+"operating system", never these exact Spanish strings. Words/idioms that would not appear in an
+English answer to the same question. A model that answers in English fails the
+(never-quarantinable, P3) missing-required-fact check, same gate consequence as any other
+deterministic miss. This is a real, always-on, non-judged signal for the exact regression this
+block fixes, but it is a vocabulary proxy, not a general-purpose language detector — a future
+genuinely bilingual answer (code-switching mid-sentence) could in principle still contain the
+Spanish noun while writing most of the answer in English and pass this check. A dedicated
+language-detection deterministic check (`eval.deterministic`) is a natural follow-up if that
+gap is ever observed in practice.
+
+**Consequence.** Every security/followup answer on both the synchronous and the streaming
+`/chat` path (and the eval runner) is now explicitly told which language to answer in, instead
+of only ever inferring it from the user message/context. Citations (`[n]`) and OWASP/CVE
+codes are explicitly told to stay unchanged in both instruction variants. Temperature stays
+0.0 on every call (orchestrator rule, unaffected by this block).
+
+**Rollback.** `git revert` of this block's commit(s) restores the exact pre-block prompt (no
+language instruction) and the pre-block cache key shape (no `language` field — any dormant
+cache entry written under the new key shape is simply never matched by the reverted code, not
+a crash: `CacheKeyInputs.language`/the `language` keyword on
+`answer_cache_lookup`/`answer_cache_store` are additive, defaulted parameters). No schema, no
+migration, no deployed-image step. The three new `golden_set_v2.jsonl` items and the ADR
+section revert with it; no other golden-set item is touched.
+
 ## Rollback
 
 14-D2: ride-along 1 changes LIVE runtime behaviour (a context-free raw `"followup"` now

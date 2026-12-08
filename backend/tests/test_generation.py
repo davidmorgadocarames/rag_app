@@ -112,6 +112,24 @@ class _FakeChat:
             usage.add(Usage(prompt_tokens=100, completion_tokens=len(self._deltas)))
 
 
+class _RecordingStreamChat:
+    """Like ``_FakeChat`` above, but also logs every ``chat_stream`` call's ``messages`` --
+    used by the block answer-language tests to inspect the real system message
+    ``_stream_answer_tokens`` sends the model."""
+
+    def __init__(self, deltas: list[str]) -> None:
+        self._deltas = deltas
+        self.messages_log: list[list[dict[str, str]]] = []
+
+    def chat_stream(
+        self, messages: list[dict[str, str]], *_a: object, usage: Usage | None = None, **_kw: object
+    ) -> Iterator[str]:
+        self.messages_log.append(messages)
+        yield from self._deltas
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=100, completion_tokens=len(self._deltas)))
+
+
 def _chunk() -> RetrievedChunk:
     return RetrievedChunk(
         chunk_uid="c1", heading="h", text="t", version="2021", effective_date=None, score=1.0
@@ -2640,6 +2658,146 @@ def test_build_messages_wraps_the_context_and_question_as_untrusted_data() -> No
 def test_build_messages_carries_the_canary_token_in_the_system_message() -> None:
     messages = generation.build_messages("q", [_chunk()], canary_token="my-canary-abc123")
     assert "my-canary-abc123" in messages[0]["content"]
+
+
+# --- block answer-language: the answer must be forced into the detected language ----------
+#
+# Measured 2026-12-06 (status/proposals/2026-12-06_medicion-multipeticion-espanol.md section
+# 2): `_SYSTEM_PROMPT` carried no language instruction at all -- "Que es XSS?" was answered in
+# English, the very next turn in the SAME thread in Spanish. These tests fail on pre-block
+# code: `build_messages`/`_stream_answer_tokens` had no `language` parameter at all.
+
+
+def test_build_messages_instructs_the_model_to_answer_in_spanish() -> None:
+    messages = generation.build_messages("q", [_chunk()], canary_token="tok", language="es")
+    system = messages[0]["content"]
+    assert "Spanish" in system
+
+
+def test_build_messages_instructs_the_model_to_answer_in_english() -> None:
+    messages = generation.build_messages("q", [_chunk()], canary_token="tok", language="en")
+    system = messages[0]["content"]
+    assert "English" in system
+
+
+def test_build_messages_adds_no_language_instruction_when_language_is_none() -> None:
+    """Every caller that predates this block (or never detected a language, e.g.
+    ``eval.benchmark``'s v1 golden-set run) must keep the exact old, unconstrained
+    behaviour -- ``language`` defaults to ``None``."""
+    messages = generation.build_messages("q", [_chunk()], canary_token="tok")
+    system = messages[0]["content"]
+    assert "Write the whole answer in" not in system
+
+
+def test_answer_from_chunks_sends_the_spanish_instruction_to_the_model() -> None:
+    """The non-streaming generation path (``answer_from_chunks``) -- proves the real message
+    sent to the LLM, not just ``build_messages`` in isolation."""
+    chat = _FakeChatSyncAnswerSeq(["Usa declaraciones preparadas [1]."])
+    generation.answer_from_chunks(chat, "q", [_chunk()], language="es")
+    system = chat.messages_log[0][0]["content"]
+    assert "Spanish" in system
+
+
+def test_answer_from_chunks_sends_the_english_instruction_to_the_model() -> None:
+    chat = _FakeChatSyncAnswerSeq(["Use prepared statements [1]."])
+    generation.answer_from_chunks(chat, "q", [_chunk()], language="en")
+    system = chat.messages_log[0][0]["content"]
+    assert "English" in system
+
+
+def test_stream_answer_tokens_sends_the_spanish_instruction_to_the_model() -> None:
+    """The streaming generation path (``_stream_answer_tokens``) -- the SAME fix as
+    ``answer_from_chunks`` above, on the other entry point."""
+    chat = _RecordingStreamChat(["Usa ", "declaraciones ", "preparadas ", "[1]."])
+    usage = Usage()
+    list(_stream_answer_tokens(chat, "q", [_chunk()], usage, language="es"))  # type: ignore[arg-type]
+    system = chat.messages_log[0][0]["content"]
+    assert "Spanish" in system
+
+
+def test_stream_answer_tokens_sends_the_english_instruction_to_the_model() -> None:
+    chat = _RecordingStreamChat(["Use ", "prepared ", "statements ", "[1]."])
+    usage = Usage()
+    list(_stream_answer_tokens(chat, "q", [_chunk()], usage, language="en"))  # type: ignore[arg-type]
+    system = chat.messages_log[0][0]["content"]
+    assert "English" in system
+
+
+def test_stream_answer_tokens_adds_no_language_instruction_when_language_is_none() -> None:
+    chat = _RecordingStreamChat(["Use ", "prepared ", "statements ", "[1]."])
+    usage = Usage()
+    list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    system = chat.messages_log[0][0]["content"]
+    assert "Write the whole answer in" not in system
+
+
+class _FakeStreamChatWithRouterOutputAndLog:
+    """Combines ``_FakeChatSyncWithRouterOutput``'s router-controlled ``chat_json`` with a
+    LOGGED ``chat_stream`` (``_RecordingStreamChat``'s own mechanism) -- the first
+    ``chat_stream`` call streams the answer deltas, every later call streams ``verdict``
+    (the groundedness check). Needed for an end-to-end test of ``answer_question_stream``
+    that must both control the router's detected language AND inspect the real system
+    message generation sent."""
+
+    def __init__(
+        self, router_output: RouterOutput, answer_deltas: list[str], verdict: str = "GROUNDED"
+    ) -> None:
+        self._router_output = router_output
+        self._answer_deltas = answer_deltas
+        self._verdict = verdict
+        self.calls = 0
+        self.messages_log: list[list[dict[str, str]]] = []
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
+        return self._router_output
+
+    def chat_stream(
+        self, messages: list[dict[str, str]], *_a: object, usage: Usage | None = None, **_kw: object
+    ) -> Iterator[str]:
+        self.calls += 1
+        self.messages_log.append(messages)
+        deltas = self._answer_deltas if self.calls == 1 else list(self._verdict)
+        yield from deltas
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=10, completion_tokens=len(deltas)))
+
+
+def test_answer_question_stream_forwards_the_detected_language_into_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end on the streaming entry point (``answer_question_stream``): the router's own
+    detected ``language`` must reach the generation call, not just a directly-called helper.
+    Fails on pre-block code: ``_stream_answer_tokens`` was called with no ``language`` kwarg
+    at all, so the system message never carried the instruction regardless of what the
+    router detected."""
+    router_output = RouterOutput(
+        intent="security", language="es", standalone_query="How does SQL injection work?"
+    )
+    chat = _FakeStreamChatWithRouterOutputAndLog(
+        router_output, ["Usa ", "declaraciones ", "preparadas ", "[1]."]
+    )
+    # Retrieval's own embed call must never hit a real Ollama (DA-B-3/F65 discipline, same
+    # as every other `answer_question_stream` test in this file) -- only `hybrid_search`'s
+    # return value is faked below.
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "¿Cómo funciona la inyección SQL?",
+            chat=chat,  # type: ignore[arg-type]
+            use_rerank=False,
+        )
+    )
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.text == "Usa declaraciones preparadas [1]."
+    assert result.answer.grounded is True
+    generation_system_message = chat.messages_log[0][0]["content"]
+    assert "Spanish" in generation_system_message
 
 
 def test_answer_question_blocks_a_reply_that_leaks_the_canary_token(
