@@ -2778,6 +2778,10 @@ def test_answer_question_stream_forwards_the_detected_language_into_generation(
     chat = _FakeStreamChatWithRouterOutputAndLog(
         router_output, ["Usa ", "declaraciones ", "preparadas ", "[1]."]
     )
+    # Retrieval's own embed call must never hit a real Ollama (DA-B-3/F65 discipline, same
+    # as every other `answer_question_stream` test in this file) -- only `hybrid_search`'s
+    # return value is faked below.
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
 
     events = list(
