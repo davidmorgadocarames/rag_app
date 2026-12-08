@@ -2793,18 +2793,35 @@ detector.** Done-when #4 asks for ES single-question `golden_set_v2.jsonl` items
 the answer language", kept deterministic where possible (DEC-090: quarantine only applies to
 judged items). This block's `touches` does not include `eval/deterministic.py`,
 `eval/dataset.py` or `eval/runner.py`, and no language-detection library is in the dependency
-pins — so the three new items (`answer-language-es-sqli-what`, `answer-language-es-bac-what`,
-`answer-language-es-oscmd-what`) use the EXISTING, unmodified `required_facts` deterministic
-check (`eval.deterministic.check_required_facts`, wired since T15.17.7/exam-v2-facts) with a
-Spanish-only phrase as the fact (e.g. `"consultas parametrizadas"`, `"por defecto"`, `"lista de
-permitidos"`) — words/idioms that would not appear in an English answer to the same question.
-A model that answers in English fails the (never-quarantinable, P3) missing-required-fact
-check, same gate consequence as any other deterministic miss. This is a real, always-on,
-non-judged signal for the exact regression this block fixes, but it is a vocabulary proxy, not
-a general-purpose language detector — a future genuinely bilingual answer (code-switching
-mid-sentence) could in principle still contain the Spanish phrase while writing most of the
-answer in English and pass this check. A dedicated language-detection deterministic check
-(`eval.deterministic`) is a natural follow-up if that gap is ever observed in practice.
+pins — so the three new items (`answer-language-es-sqli-prevent`, `answer-language-es-bac-prevent`,
+`answer-language-es-oscmd-prevent`) use the EXISTING, unmodified `required_facts` deterministic
+check (`eval.deterministic.check_required_facts`, wired since T15.17.7/exam-v2-facts) with the
+Spanish TRANSLATION OF THE QUESTION'S OWN TOPIC NOUN as the fact (`"inyección"` for the two
+injection questions, `"acceso"` for the access-control one, `"sistema operativo"` for the
+OS-command one) rather than a prevention-specific phrase. **Why this choice, not a prevention
+phrase:** a first attempt used exact OWASP-cheat-sheet prevention wording
+(`"consultas parametrizadas"`, `"por defecto"`, `"lista de permitidos"`) and FAILED against the
+real model on the live `gate.sh --full` run (log `gate-20261208T152226Z-73205.log`) — the
+retrieved corpus is English, so a Spanish-instructed model free-translates it on the fly, and
+its paraphrase of a multi-word technical idiom varies run to run (e.g. it said "interfaz
+parametrizada" instead of "consultas parametrizadas", and described "deny by default" partly
+in English rather than writing "por defecto"), even though every answer was independently
+confirmed genuinely fluent, correct Spanish (`eval/artefacts/*.json`, re-run
+`gate-20261208T154549Z-173083.log`). The topic noun itself (the direct Spanish translation of
+the word the user's own question is built from — "injection"/"inyección",
+"access"/"acceso", "operating system"/"sistema operativo") is far more robust: any
+non-abstained answer that actually addresses the question restates its own subject, in
+whichever language it is written in, and these three Spanish nouns are not English cognates
+(unlike, say, "control"), so an answer that slipped into English would say "SQL injection" or
+"operating system", never these exact Spanish strings. Words/idioms that would not appear in an
+English answer to the same question. A model that answers in English fails the
+(never-quarantinable, P3) missing-required-fact check, same gate consequence as any other
+deterministic miss. This is a real, always-on, non-judged signal for the exact regression this
+block fixes, but it is a vocabulary proxy, not a general-purpose language detector — a future
+genuinely bilingual answer (code-switching mid-sentence) could in principle still contain the
+Spanish noun while writing most of the answer in English and pass this check. A dedicated
+language-detection deterministic check (`eval.deterministic`) is a natural follow-up if that
+gap is ever observed in practice.
 
 **Consequence.** Every security/followup answer on both the synchronous and the streaming
 `/chat` path (and the eval runner) is now explicitly told which language to answer in, instead
