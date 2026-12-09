@@ -88,6 +88,40 @@ def test_diversify_candidates_is_a_no_op_when_already_diverse() -> None:
     assert diversify_candidates(fused, top_k=4, max_per_document=2) == fused
 
 
+# --- known limitation re-investigated, no safe general fix found (block retrieval-rank-fix,
+# DEBT-090; full diagnosis + attempted fixes + their measured regressions in the ADR's
+# "chunk dominance re-investigated" section, docs/adr/adr_phase11_stability.md) -------------
+
+
+def test_rrf_can_bury_a_chunk_found_strongly_by_only_one_list() -> None:
+    """Pins the exact mechanism diagnosed live for ``dlg-followup-es-1-back`` turn 1
+    (DEBT-090): a chunk found by BOTH lists, even at moderate ranks, out-scores a DIFFERENT
+    chunk found at a STRONG rank by only one list -- RRF rewards cross-list agreement over
+    single-list strength. Live evidence: the correct answer chunk
+    (``cs-os-command-injection-defense::2``) was found only by vector search (rank 3 of 30)
+    because its own prose never repeats the query's words, while two "Introduction" chunks of
+    the SAME document were found by both vector AND BM25 (weaker individual ranks) and so
+    out-scored it after fusion, landing it at RRF rank 16 -- outside the diversified top-10
+    candidate pool the cross-encoder ever sees. This is not itself a bug in
+    ``reciprocal_rank_fusion``/``diversify_candidates`` (both behave exactly as designed); it
+    documents why no change tried to EITHER function, nor to the cross-encoder's own scoring,
+    was found safe (see the ADR): fixing this exact pattern general-purpose measurably
+    regressed other already-correct golden-set turns in every variant tried.
+    """
+    vector_only_strong = ["correct::2", "decoy-a::0"]  # correct::2 found strongly, rank 1
+    both_lists_moderate_vector = ["other::0", "other::1", "correct::2"]
+    both_lists_moderate_bm25 = ["other::1", "other::0", "decoy-b::0"]
+    fused = dict(
+        reciprocal_rank_fusion(
+            [vector_only_strong, both_lists_moderate_vector, both_lists_moderate_bm25]
+        )
+    )
+    # "correct::2" is rank 1 in ONE list and rank 3 in another; "other::0"/"other::1" are only
+    # ever moderate (ranks 1-2) but appear in TWO of the three lists each -- they still win.
+    assert fused["other::0"] > fused["correct::2"]
+    assert fused["other::1"] > fused["correct::2"]
+
+
 # --- DA-13-G1-2: direct unit test for hybrid_search's own atomic-step wiring --------------
 
 
