@@ -59,7 +59,13 @@ from rag_app.llm import ChatClient
 # hash it itself, `rag_app.cache` does. `current_cache_generation` (DA-cache-A-fix-1,
 # cache-A-fix2) re-exported for the same reason: the call site reads it right after
 # `answer_cache_lookup` and threads it into `answer_cache_store`.
-__all__ = ["Understanding", "understand", "retrieval_query", "named_owasp_version"]
+__all__ = [
+    "Understanding",
+    "understand",
+    "retrieval_query",
+    "generation_query",
+    "named_owasp_version",
+]
 __all__ += ["answer_cache_lookup", "answer_cache_store", "current_cache_generation"]
 
 
@@ -140,6 +146,35 @@ def retrieval_query(decision: Understanding, query: str) -> str:
     ``answer_from_chunks``/``_stream_answer_tokens`` so the reply still addresses what the
     user actually typed, in their own language (D14.1).
     """
+    candidate = decision.standalone_query.strip()
+    return candidate if candidate else query
+
+
+def generation_query(decision: Understanding, query: str) -> str:
+    """The query generation (the text the LLM is asked to answer) should address -- block
+    `answer-followup-fix`, DEBT-088 B2 (measured in
+    `status/proposals/es-judge-measure_2026-12-08.md` section 5): an elliptical follow-up's
+    raw message ("Y los comandos del sistema operativo?") carries NO "prevent"/intent
+    framing on its own -- :func:`retrieval_query` above already resolves it into a
+    self-contained English question ("How do I prevent OS command injection?") for
+    RETRIEVAL, but ``answer_from_chunks``/``_stream_answer_tokens`` kept receiving the
+    original, un-resolved ``query`` for GENERATION too, so a live-verified real answer
+    described the attack (or defined the term) instead of covering prevention -- the
+    retrieved chunks were right, the question the model was actually asked was not.
+
+    Scoped to ``decision.intent == "followup"`` ONLY: a first-turn, self-contained
+    "security" question keeps D14.1's original rule (``retrieval_query``'s own docstring,
+    `generation.answer_question`'s module docs) -- the answer addresses what the user
+    actually typed, in their own language -- unchanged. Only a follow-up's own missing
+    intent framing is the gap this closes; B1 (the OTHER measured bug, a first-turn SQLi
+    question that omits the corpus's own "Primary Defenses" section) is a separate,
+    independent fix in this same block's ``generation._SYSTEM_PROMPT``, not this function.
+
+    Same blank/whitespace-only defensive fallback as :func:`retrieval_query` (no live caller
+    produces this today -- every real ``standalone_query`` is non-empty by construction).
+    """
+    if decision.intent != "followup":
+        return query
     candidate = decision.standalone_query.strip()
     return candidate if candidate else query
 

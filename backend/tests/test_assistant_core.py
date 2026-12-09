@@ -12,6 +12,7 @@ from prometheus_client import Counter
 from rag_app import metrics
 from rag_app.assistant.core import (
     Understanding,
+    generation_query,
     named_owasp_version,
     retrieval_query,
     understand,
@@ -167,9 +168,9 @@ def test_understand_never_records_a_clarification_for_a_non_ambiguous_verdict() 
 # --- retrieval_query (T14.2.7, block 14-C2) -------------------------------------------------
 
 
-def _decision(standalone_query: str) -> Understanding:
+def _decision(standalone_query: str, *, intent: str = "followup") -> Understanding:
     return Understanding(
-        intent="followup",
+        intent=intent,
         language="en",
         standalone_query=standalone_query,
         clarification=None,
@@ -214,6 +215,53 @@ def test_retrieval_query_matches_the_original_on_the_security_fallback_path() ->
     assert retrieval_query(decision, "how do I prevent SQL injection?") == (
         "how do I prevent SQL injection?"
     )
+
+
+# --- generation_query (block answer-followup-fix, DEBT-088 B2) -----------------------------
+#
+# Live-verified real bug (status/proposals/es-judge-measure_2026-12-08.md section 5): an
+# elliptical follow-up's raw message carries no "prevent"/intent framing on its own --
+# `retrieval_query` above already resolves it for RETRIEVAL, but `answer_from_chunks`/
+# `_stream_answer_tokens` kept getting the raw message for GENERATION too, so the model
+# answered "what is X" instead of "how do I prevent X" even with the right chunk retrieved.
+# These tests fail on pre-block code: `generation_query` does not exist yet.
+
+
+def test_generation_query_uses_the_standalone_query_for_a_followup() -> None:
+    decision = _decision("How do I prevent OS command injection?", intent="followup")
+    assert (
+        generation_query(decision, "Y los comandos del sistema operativo?")
+        == "How do I prevent OS command injection?"
+    )
+
+
+def test_generation_query_keeps_the_original_message_for_a_first_turn_security_question() -> None:
+    """D14.1 still holds for the common, non-elliptical case: a first-turn "security"
+    question keeps the ORIGINAL query unchanged, even though the router's own
+    `standalone_query` differs (translated/cleaned up) -- only a genuine follow-up's
+    missing intent framing is the gap B2 closes."""
+    decision = _decision("How do I prevent SQL injection?", intent="security")
+    assert (
+        generation_query(decision, "Como puedo prevenir la inyeccion SQL?")
+        == "Como puedo prevenir la inyeccion SQL?"
+    )
+
+
+def test_generation_query_keeps_the_original_message_for_chitchat_ambiguous_and_off_topic() -> None:
+    for intent in ("chitchat", "ambiguous", "off_topic"):
+        decision = _decision("irrelevant rewrite", intent=intent)
+        assert generation_query(decision, "original message") == "original message"
+
+
+def test_generation_query_falls_back_to_the_original_when_standalone_query_is_blank() -> None:
+    """Same defensive guard as `retrieval_query` (no live caller produces this today)."""
+    assert generation_query(_decision(""), "original query") == "original query"
+
+
+def test_generation_query_falls_back_to_the_original_when_standalone_query_is_whitespace_only() -> (
+    None
+):
+    assert generation_query(_decision("   "), "original query") == "original query"
 
 
 # --- named_owasp_version (T14.2.9, block 14-C3, DEC-062) -----------------------------------

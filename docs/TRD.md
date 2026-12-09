@@ -322,14 +322,15 @@ means nothing to hybrid search on its own; the router already resolves it into a
 self-contained English question (e.g. "How does SQL injection rank in the OWASP Top 10
 2021?"), and now retrieval actually searches with that resolved query.
 
-**Generation is unchanged — still the original message.** `answer_from_chunks`/
-`_stream_answer_tokens` still receive the ORIGINAL `query`, never the rewrite: the reply must
-address what the user actually typed, in the language they typed it in (D14.1), which the
-English `standalone_query` would silently break if it reached generation too (an explicit
-reply-language decision belongs to T14.3.1/14-D1, not this block). Reranking is retrieval,
-not generation, so it also searches with the resolved query (`CrossEncoderReranker.rerank
-(search_query, chunks, top_n)`) — the same single-query convention `reranking.retrieve()`
-already used internally before this block existed.
+**Generation is unchanged — still the original message**, except for a genuine follow-up
+(§6.4e narrows this, block `answer-followup-fix`). `answer_from_chunks`/
+`_stream_answer_tokens` still receive the ORIGINAL `query` for every other intent, never the
+rewrite: the reply must address what the user actually typed, in the language they typed it
+in (D14.1), which the English `standalone_query` would silently break if it reached
+generation too (an explicit reply-language decision belongs to T14.3.1/14-D1, not this
+block). Reranking is retrieval, not generation, so it also searches with the resolved query
+(`CrossEncoderReranker.rerank(search_query, chunks, top_n)`) — the same single-query
+convention `reranking.retrieve()` already used internally before this block existed.
 
 **Why this is a no-op on the security-fallback path, by construction, not by a special
 case.** `router._security_fallback` (any router failure: timeout, network error, invalid
@@ -465,6 +466,35 @@ retrieve → generate → groundedness-check → cite-or-abstain path.
 full table, the 2 new misses change 2's prompt wording introduced (a self-reported, accepted
 trade-off — fixing them cleanly re-opened a different deterministic miss instead, not a net
 improvement), and the greeting-typo fast path's own known false-positive risk.
+
+### 6.4e Generation gets the resolved query too, but only for a follow-up (DEBT-088 B2, block answer-followup-fix)
+
+**What changed.** §6.4's own "generation is unchanged" rule had a measured gap (real
+golden-set failure, `status/proposals/es-judge-measure_2026-12-08.md` section 5): a
+follow-up's raw message ("¿Y los comandos del sistema operativo?") carries no
+"prevent"/intent framing on its own, so even though §6.4's `retrieval_query` already found
+the right chunk, generation answered "what is X" instead of "how do I prevent X".
+`rag_app.assistant.core.generation_query(decision, query)` is a new pure function, the same
+shape as `retrieval_query` (§6.4): the router's resolved `standalone_query` ONLY when
+`decision.intent == "followup"`, else the ORIGINAL `query` unchanged. Wired into the same
+three entry points `retrieval_query` already reaches.
+
+**Why this does not reopen D14.1.** D14.1 ("the reply addresses what the user actually
+typed, in their own language") is scoped by this fix to the common, non-elliptical,
+first-turn case, which is unaffected (`generation_query` returns `query` verbatim for every
+intent except `followup`). A follow-up's OWN missing intent framing — not what language it
+is in, already handled separately via `answer_from_chunks`/`_stream_answer_tokens`'s own
+`language` parameter (block `answer-language`, see the ADR) — is the specific gap this
+closes.
+
+**Companion fix, same block (DEBT-088 B1).** A second, independent measured failure in the
+SAME golden-set run: `es-sqli-prevent` ("How do I prevent SQL injection?", a first turn, not
+a follow-up) retrieved the right document but the model only read its earlier, descriptive
+chunk, never the "Primary Defenses" chunk also retrieved. Fixed with one new rule appended
+to `generation._SYSTEM_PROMPT` (not a retrieval/query-resolution change, so no code in this
+module) — see the ADR's own `answer-followup-fix` decision section for why it had to be
+appended LAST, not inserted earlier in the rule list (a measured interaction with the
+existing rank-disambiguation clause).
 
 ### 6.5 Conversational answers (T14.3.1–T14.3.5, block 14-D1)
 

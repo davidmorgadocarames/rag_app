@@ -102,12 +102,22 @@ def evaluate_dialogues(
     T14.2.7 (block 14-C2): retrieval below searches with ``retrieval_query(decision,
     turn.message)`` -- the router's English ``standalone_query`` when present and safe, else
     the turn's raw ``message`` -- the THIRD entry point for this wiring (DEC-059 option A,
-    same pattern as memory). ``answer_from_chunks`` still receives the turn's own raw
-    ``message`` (generation is unchanged). This is the change expected to move
-    ``follow_up_resolution`` off its 0.500 baseline (14-B2-fix/14-C1): the metric is a pure
-    function of what ``retrieve()`` searched for, and a follow-up turn's raw message is
-    frequently a bare reference ("where does it rank?") that means nothing to hybrid search
-    on its own.
+    same pattern as memory). This is the change expected to move ``follow_up_resolution``
+    off its 0.500 baseline (14-B2-fix/14-C1): the metric is a pure function of what
+    ``retrieve()`` searched for, and a follow-up turn's raw message is frequently a bare
+    reference ("where does it rank?") that means nothing to hybrid search on its own.
+
+    B2 (block answer-followup-fix, DEBT-088, living-graph addition -- this runner is the
+    THIRD entry point ``generation.answer_question``/``.answer_question_stream``'s own B2
+    fix already covers, and the REAL golden-set-v2 eval path this gate's ``--full`` run
+    actually scores; it was missing from this block's original touches list, see
+    ``PARALLEL_PLAN.md``'s own note on this block): ``answer_from_chunks`` below now
+    receives ``generation_query(decision, turn.message)`` instead of always the turn's raw
+    ``message`` -- identical to before for every intent except a genuine ``followup``,
+    where it is the router's own resolved ``standalone_query`` instead. Without this change
+    the fix in ``generation.py``/``assistant/core.py`` would never be exercised by the
+    golden set at all (this runner, not the live API, is what ``evaluate_dialogues``'s
+    caller -- the gate's ``eval``/``exam-v2`` steps -- actually scores).
 
     T14.2.9 (block 14-C3, DEC-062): ``retrieve()`` below also passes
     ``named_owasp_version(search_query)`` -- the OWASP edition the resolved search query
@@ -135,7 +145,12 @@ def evaluate_dialogues(
     would need a real per-turn flag if a future noisy item is added inside a multi-turn dialogue
     at a turn other than the first.
     """
-    from rag_app.assistant.core import named_owasp_version, retrieval_query, understand
+    from rag_app.assistant.core import (
+        generation_query,
+        named_owasp_version,
+        retrieval_query,
+        understand,
+    )
     from rag_app.assistant.fast_path import generate_chitchat_reply
     from rag_app.assistant.memory import format_last_turn, summarize_turn
     from rag_app.assistant.replies import clarifying_reply, generate_offtopic_reply
@@ -195,7 +210,8 @@ def evaluate_dialogues(
                     session, search_query, reranker=reranker, top_n=top_n, version=search_version
                 )
                 retrieved_docs = [_doc_slug(c.chunk_uid) for c in chunks]
-                answer = answer_from_chunks(chat, turn.message, chunks, language=decision.language)
+                gen_query = generation_query(decision, turn.message)
+                answer = answer_from_chunks(chat, gen_query, chunks, language=decision.language)
             latency_s = time.perf_counter() - start
 
             # DA-14-C1 finding 1 fix (14-C1-fix, HIGH): the same gap as /chat/stream's

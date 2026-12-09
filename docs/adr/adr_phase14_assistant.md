@@ -491,7 +491,11 @@ points" pattern 14-C1 already used for memory) — now call `retrieve()`/`hybrid
 `CrossEncoderReranker.rerank()` with that resolved query instead of the raw message.
 Generation (`answer_from_chunks`/`_stream_answer_tokens`) is deliberately UNCHANGED — it still
 receives the original `query`, so the reply still addresses what the user actually typed, in
-their own language (D14.1); see `docs/TRD.md` §6.4 for the full design.
+their own language (D14.1); see `docs/TRD.md` §6.4 for the full design. **Narrowed by block
+`answer-followup-fix` (DEBT-088 B2, see that block's own ADR section near the end of this
+file):** generation now gets the router's resolved query too, but ONLY for a genuine
+follow-up (`intent == "followup"`) — every other intent keeps the behaviour described here
+unchanged.
 
 ### Measured effect (real `--only eval`/`--full` run, 48-item/63-turn fixture, same fixture as 14-B2/14-C1)
 
@@ -3049,3 +3053,95 @@ azure_openai_reasoning_model`, both still `False` in every deployed environment 
 reverting it restores the flat 1024 headroom for router, with zero effect on the currently-live
 `gpt-4.1-mini` deployment either way (proven by this part's own non-reasoning-path
 negative-control tests, byte-identical before and after).
+
+## Decision — generation reads every chunk for a "how do I prevent" question, and a genuine follow-up now gets the resolved query (DEBT-088 B1+B2, block answer-followup-fix)
+
+**Measured.** `status/proposals/es-judge-measure_2026-12-08.md` section 5, from 9 real
+`--full`/exam-v2 runs (2026-12-05→08): the golden-set items `es-sqli-prevent` and
+`dlg-followup-es-1-back` turns 0/1 failed the judge in 9/9 runs each, and the English
+twin's own t1 (`dlg-followup-1-back` "What about OS commands?") failed the same way — not a
+Spanish-only/judge problem (the measurement's own translation A/B: translating question,
+reference and system answer to English and re-judging changed NONE of the 6 verdicts).
+
+**B1 — a retrieved chunk the model never read.** `es-sqli-prevent`/`dlg-followup-es-1-back`
+t0 ("How do I prevent SQL injection?") retrieved the correct document
+(`cs-sql-injection-prevention`) at ranks 1 and 3 of 4, yet the real answer only echoed the
+EARLIER, descriptive chunk ("avoid string concatenation", "avoid malicious input") and never
+named prepared statements/parameterized queries — the cheat sheet's own "Primary Defenses"
+section, which WAS retrieved. `_SYSTEM_PROMPT` (`generation.py`) gets one new rule: for a
+"how do I prevent/defend" question, read every numbered chunk, not only the first — a later
+chunk that lists concrete defenses is the one that actually answers the question.
+
+**Self-reported boundary (the rule's placement, not just its wording, matters).** The first
+version of this rule was inserted near the TOP of `_SYSTEM_PROMPT`'s rule list, right before
+the existing rank-disambiguation clause (added by `eval-flake-2025-fix4`, itself explicitly
+documented there as wording/order-sensitive, "confirmed stable (3 runs each)"). Live
+re-checking this block's OWN change (not a hypothetical) found it measurably perturbed that
+UNRELATED clause: a rank question (`bac-rank-2021`'s own fixture, `Where does Broken Access
+Control rank in the 2021 OWASP Top 10?`) that answered correctly 100% of the time on
+pre-block code (`Broken Access Control ranks first in the 2021 OWASP Top 10 [1].`) started
+abstaining some of the time on the first version of this fix (a terser `... ranks first
+[1].`, which the groundedness judge then rejected) — same model, same chunks, same
+groundedness prompt, the only change was an UNRELATED addition earlier in the system
+prompt's rule list changing its completion style. Appending the new rule LAST instead (after
+every existing rule, including the rank-disambiguation one) removed the measured
+interaction (5/5 stable afterwards, both locally and via the gate's own test run) without
+changing the rule's own wording/intent. **Boundary that remains:** any FUTURE addition to
+`_SYSTEM_PROMPT` should be live re-checked against this same rank-disambiguation fixture
+(`test_answer_from_chunks_live_model_states_current_rank_not_stale_prose_number`,
+`test_generation.py`) before being considered safe — this ADR records the mechanism (an
+unrelated instruction shifting the model's completion style enough to flip a
+near-the-boundary groundedness verdict), not a guarantee that position-at-the-end is a
+permanent fix for every possible future addition.
+
+**No live round-trip reproduction accompanies this rule (self-reported).** Several hand-built
+fixtures reproducing the measured 1st/3rd-of-4 retrieval shape (byte-identical excerpts of
+the real `cs-sql-injection-prevention.md`/`cs-injection-prevention.md` corpus files) were
+tried live against this host's qwen2.5:7b and every one of them already named prepared
+statements correctly on the PRE-BLOCK code too — i.e. they do not reproduce the measured
+failure, so none would be a valid regression test. The real failure evidently depends on the
+exact retrieved chunk text/order the live gate run saw, which a hand-built fixture could not
+reliably recreate from the measurement's own description alone. The rule's wording is pinned
+by a static test (`test_system_prompt_requires_reading_every_chunk_for_prevention_questions`);
+its real-world effect is proven by the golden-set item itself passing in this block's own
+`--full` run (see `status/blocks/answer-followup-fix.md`), not by a synthetic live test here.
+
+**B2 — a follow-up answered "what is X" instead of "how do I prevent X".**
+`dlg-followup-es-1-back`/`dlg-followup-1-back` turn 1 ("¿Y los comandos del sistema
+operativo?"/"What about OS commands?"): the router's `standalone_query` correctly resolved
+to "How do I prevent OS command injection?" for RETRIEVAL (T14.2.7, 14-C2's own decision
+above) — the right document was found — but generation (`answer_from_chunks`/
+`_stream_answer_tokens`) still received the raw, elliptical message, which carries no
+"prevent" framing on its own; the real answer described the attack instead of covering
+prevention. **This narrows 14-C2's own "Generation is deliberately UNCHANGED" sentence
+above:** `rag_app.assistant.core.generation_query(decision, query)` is a new pure function,
+the same shape as `retrieval_query` — the router's resolved `standalone_query` ONLY for a
+genuine follow-up (`decision.intent == "followup"`); for every OTHER intent it returns the
+ORIGINAL `query` unchanged, so D14.1 ("the reply addresses what the user actually typed, in
+their own language") still holds for the common, non-elliptical, first-turn case — only a
+follow-up's own missing intent framing is the gap this closes. Wired into all three entry
+points `retrieval_query` already reaches (`generation.answer_question`,
+`.answer_question_stream`, `eval.runner.evaluate_dialogues` — the last one was missing from
+this block's original, medium-confidence `touches` list; added as a living-graph addition,
+see `PARALLEL_PLAN.md`'s own note on this block, because it is the actual code path the
+gate's `--full` golden-set-v2 run scores, not the live API).
+
+**Why this is safe for `answer_question` even though it can never observe `intent ==
+"followup"` live.** `answer_question` never passes `summary`/`last_turn` into `understand()`
+(TF24, 14-B2's own scope note) — the router's own context-free-`"followup"` downgrade
+(DA-router-reliability-2, `router.route`) means a REAL router call there can never return
+`"followup"`. The wiring is still added for symmetry with the streaming/eval entry points
+(per DEBT-088's own ask) and is unit-tested at the `generation_query`/call-site level with a
+directly-constructed `Understanding(intent="followup", ...)`, independent of that
+(already-tested-elsewhere) router rule — not a new capability for `POST /chat` today, same
+precedent as `previous_intent`'s own identical note in `generation.answer_question`'s
+docstring.
+
+**Not fixed by this block (DEBT-088 B3, out of scope, tracked separately).**
+`dlg-followup-es-1-back-reverse` turn 1 ("¿Y la inyección SQL?") has a SECOND, independent
+bug the measurement found: the router's own `standalone_query` resolved to Spanish
+("¿Cómo me defiendo de la inyección SQL?") instead of English, degrading retrieval against
+the English-only corpus. B2 (this block) fixes the GENERATION framing for this turn, but
+cannot fix which chunks retrieval found in the first place. Routed into the `multi-request`
+block (B3's own note in `PARALLEL_PLAN.md`), which already touches the router's
+`standalone_query`/`sub_queries` construction.
