@@ -1596,6 +1596,119 @@ latency floor this whole phase exists to fix (block F: 28-thread p95 ~9.6 s / 2-
 the floor failing again, right after a rollback, for a new regression: it is the expected,
 accepted cost of reverting to pre-11.5 code, exactly as DA-11bF review's own note anticipated.
 
+## Decision — chunk dominance re-investigated, no safe general fix found (block retrieval-rank-fix, DEBT-090)
+
+**Scope.** `answer-followup-fix`'s own measurement (status/blocks/answer-followup-fix.md,
+2026-12-09) found `dlg-followup-es-1-back` turn 1 ("¿Y los comandos del sistema operativo?",
+resolved by the router to `"How do I prevent OS command injection?"`) still fails the judge:
+the OS-command-specific cheat sheet (`cs-os-command-injection-defense`) ranks 4th of 4 in the
+reranked context, behind generic/SQLi-adjacent chunks. This block re-derived the ranking live
+against the real gate-seed corpus (322 chunks, same seed `--full` uses) in a throwaway,
+isolated Postgres project (`secrag-diag`, its own volume/port, torn down afterwards — never
+`rag_ia_pgdata`, never the shared gate project) to find the exact mechanism and test a general
+fix, per DEC's own instruction to prefer a general fix over a one-query special case, or report
+why none is safe.
+
+**Re-diagnosis (live, `hybrid_search`/`CrossEncoderReranker.rerank` called directly against the
+restored seed; no corpus/code change on this throwaway copy except the experiments below).**
+Three compounding, independent causes:
+
+1. **The correct chunk's own prose never repeats the query's words.**
+   `cs-os-command-injection-defense::2` ("Primary Defenses > Defense Option 1: Avoid calling OS
+   commands directly") is the chunk that actually states the answer — its text reads "The
+   primary defense is to avoid calling OS commands directly. Built-in library functions are a
+   very good alternative…" — it never says "prevent" or "injection". The document's OWN
+   "Introduction" chunks (`::0`, `::1`) restate "OS Command Injection" almost verbatim instead
+   (their job is to describe the vulnerability, not to defend against it).
+2. **BM25's generated `tsv` column indexes only `text`, never `heading`** (confirmed in
+   `backend/migrations/versions/0001_initial.py`: `tsv tsvector GENERATED ALWAYS AS
+   (to_tsvector('english', text)) STORED`). The chunk's own heading breadcrumb — "OS Command
+   Injection Defense Cheat Sheet > Primary Defenses" — says exactly what the query needs, but
+   BM25 never sees it: confirmed live, `::2` is absent from `_bm25_uids`'s own result list
+   within a raw pool of 30 (3× today's `_RAW_OVERSAMPLE`), while `::0`/`::1` are found by BOTH
+   vector and BM25.
+3. **RRF rewards being found by both lists over being found strongly by one.** `::2` only
+   reaches the fused list via its (moderate, rank-3) vector score — no BM25 contribution — and
+   lands at RRF rank 16 of the corpus, outside the diversified top-10 pool the cross-encoder
+   ever sees (confirmed live: `reciprocal_rank_fusion` + `diversify_candidates` on the real
+   fused lists). The diversity cap (T14.2.9) cannot rescue it — it caps how many chunks of ONE
+   document reach the pool, never WHICH ones; `::0`/`::1` already fill 2 of that document's 3
+   allowed slots ahead of `::2`. Separately, a generic, multi-topic cheat sheet
+   (`cs-injection-prevention::27`, "Forms of Injection > Operating System Commands") wins the
+   single highest raw cross-encoder score of the whole candidate pool (0.993) because its own
+   prose repeats "OS command injection" almost as densely as the query itself — the
+   cross-encoder is not wrong to rank it topically relevant; the corpus just has no signal
+   distinguishing "describes the attack" from "states the defense".
+
+**Fixes attempted, and why none shipped.** Two independent, corpus-structural (not
+topic-specific) mechanisms were tried, systematically swept, and checked against every
+non-follow-up `golden_set_v2.jsonl` turn with an `expected_doc` (28 turns) plus the 4 turns this
+block was specifically required to keep correct:
+
+1. **Match/rank BM25 against `heading` too, not only `text`** — either as a migration
+   (`ALTER TABLE chunks` to widen the generated `tsv` expression, tested and reverted on the
+   throwaway DB only) or, equivalently and without a migration, by computing `tsv ||
+   to_tsvector('english', heading)` at query time inside `_bm25_uids`. Both give byte-identical
+   results. Alone, this gets `::2` into the candidate pool (RRF rank 16 → 5) but changes
+   NOTHING about the final top 4 — the cross-encoder's own raw score for `::2` (0.545) still
+   loses to 3 other pool members. It ALSO independently regresses 2 already-passing
+   `golden_set_v2` turns (`es-bac-prevent`, `dlg-followup-3-back-es`, both the Spanish "¿Cómo se
+   previene el control de acceso roto?" phrasing): widening BM25's recall tips an existing,
+   already-fragile three-edition (2017/2021/2025) "Broken Access Control" dominance contest the
+   other way. Net: cost with no benefit.
+2. **A "defense/how-to-prevent heading" cross-encoder score boost**, symmetric in design to the
+   existing `_LOW_VALUE_SCORE_PENALTY` (T14.2.9) but in the opposite direction — a regex over
+   heading patterns confirmed corpus-wide, not single-topic (`primary defenses?|defense
+   option|additional defenses?|how to prevent|remediation`; matched 98 real headings across
+   every one of the corpus's 9 documents) — applied on top of fix 1. Swept from 1.0× to 3.0×:
+   below ~1.4× it does not promote `::2` into the final top 4 at all; from ~1.2× it ALSO flips
+   the Broken Access Control collision above, now excluding the correct `top10-2021-...`
+   document entirely (a different three-way edition dominance fight the boost tips the wrong
+   way); only ≥ 1.8× recovers both — but at 2.0× (needed for a comfortable margin on the target
+   turn) it ADDITIONALLY regresses `es-sqli-prevent` turn 0 and `dlg-followup-es-1-back` turn 0
+   — 2 of the exact 4 turns this block was told must stay correct. No boost value in the swept
+   range fixes the target turn without breaking something this corpus already relies on.
+
+**Conclusion: no safe general fix was found within `retrieval.py`/`reranking.py` at this
+corpus's current size (9 documents, heavy structural/lexical overlap between "cheat sheet"
+overview sections and "Top 10" edition sections).** Every general mechanism tried trades one
+document's dominance miss for another's, because the SAME `RRF`/diversity-cap/cross-encoder
+machinery decides both contests, and this 9-document mini-corpus has at least two of them
+(OS-command-vs-generic-injection, and the three-edition Broken-Access-Control one) pulling in
+opposite directions under the mechanisms tried. Per this block's own instruction, no fix ships
+rather than forcing one that trades a measured regression for a measured fix.
+
+**Self-reported boundary (per the DA-13-J2-1 rule: write it here, not only in the block
+report).** `dlg-followup-es-1-back` turn 1 remains a known, reproducible miss: the model's
+answer to "¿Y los comandos del sistema operativo?" cites the right document family but not the
+specific chunk that states the OS-command defense, so it falls back to generic/SQLi-flavoured
+prevention advice. This is the SAME family of limitation 14-C3's own ADR section already named
+("a generic, multi-topic document crowding out the correct one") one level deeper: here the
+correct document IS retrieved, but the correct CHUNK within it is not, for a chunk whose
+heading names the topic correctly but whose own prose does not.
+
+**Options for a future, properly-scoped attempt (not taken here):**
+
+1. **Ingestion-side fix (bigger change, out of this block's `retrieval.py`/`reranking.py`
+   scope):** fold each chunk's heading breadcrumb into the TEXT that gets embedded and BM25-
+   indexed at ingestion time (not retrofitted at query time), so every retrieval signal — vector
+   AND BM25 — sees the same heading-aware text consistently, instead of patching one signal
+   (BM25) after the fact. Needs re-ingestion/re-embedding of the corpus and a new gate seed; a
+   bigger, separately-budgeted block.
+2. **Query-aware fix:** classify the query itself as "how do I prevent/defend" (the SAME pattern
+   `generation.py`'s B1 fix, `answer-followup-fix`, already added on the generation side) and
+   only then widen/boost toward defense-type chunks for THAT query class — narrower blast radius
+   than an unconditional heading boost, but couples `retrieval.py` to an intent concept it does
+   not otherwise have, and would need the same broad regression sweep this block ran, at a
+   larger budget.
+3. **Accept as a documented limitation** (recommended by this block): the corpus is small (9
+   documents) and still growing; revisit once more cheat sheets/Top-10 editions are added and
+   this exact edition-vs-generic tension can be measured against a larger, less brittle
+   candidate pool.
+
+No `backend/src/rag_app/retrieval.py`/`reranking.py` code changed by this block; no latency- or
+eval-baseline-relevant setting changed; `eval/baselines/**` is accordingly untouched.
+
 ## Costs
 
 *Measured the day after each promotion* (Cost Management query) and compared with the caps:
