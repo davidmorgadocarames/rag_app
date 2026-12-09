@@ -665,14 +665,60 @@ def test_evaluate_dialogues_abstention_is_conversational_in_the_detected_languag
     assert results[0].reply_text != generation._ABSTENTION_TEXT
 
 
-def test_evaluate_dialogues_still_generates_the_answer_from_the_raw_message(
+def test_evaluate_dialogues_still_generates_a_non_followup_answer_from_the_raw_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Generation must still address what the user actually typed (D14.1) -- the
-    ``standalone_query`` is for retrieval only (T14.2.7). Fails if a future change
-    accidentally feeds the rewritten English query into ``answer_from_chunks`` too."""
+    """D14.1's rule still holds for a NON-followup intent: generation addresses what the
+    user actually typed -- the ``standalone_query`` is for retrieval only (T14.2.7). Fails if
+    a future change accidentally feeds the rewritten query into ``answer_from_chunks`` too,
+    for an intent OTHER than ``followup`` (B2, block answer-followup-fix, scopes the
+    resolved-query behaviour to ``followup`` only -- see the test right below this one for
+    that case)."""
     router_output = RouterOutput(
-        intent="followup", language="es", standalone_query="REWRITTEN ENGLISH QUERY"
+        intent="security", language="es", standalone_query="REWRITTEN ENGLISH QUERY"
+    )
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: [_chunk("docA::1")])
+    seen_generation_queries: list[str] = []
+    real_build_messages = generation.build_messages
+
+    def spy_build_messages(query: str, chunks: object, **kwargs: object) -> object:
+        seen_generation_queries.append(query)
+        return real_build_messages(query, chunks, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(generation, "build_messages", spy_build_messages)
+
+    dialogue = Dialogue(
+        id="dlg-security-es",
+        turns=(
+            Turn(
+                message="¿y eso, en qué puesto queda?",
+                expected_intent="security",
+                language="es",
+                expected_doc="docA",
+                answerable=True,
+                ground_truth="truth",
+            ),
+        ),
+    )
+    chat = _FakeChatWithRouterOutput(router_output, "Queda en el puesto 5 [1].")
+
+    evaluate_dialogues(None, [dialogue], chat=chat)  # type: ignore[arg-type]
+
+    assert seen_generation_queries == ["¿y eso, en qué puesto queda?"]
+
+
+def test_evaluate_dialogues_generates_a_followup_answer_from_the_resolved_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B2 (block answer-followup-fix, DEBT-088): this runner is the THIRD entry point
+    (``generation.answer_question``/``.answer_question_stream`` have their own identical
+    tests in ``test_generation.py``) -- it is also the REAL golden-set-v2 path the gate's
+    own ``--full`` scores, so the fix must reach it too (living-graph addition, see
+    ``PARALLEL_PLAN.md``'s own note on this block). Fails on pre-block code: generation
+    always got the raw, elliptical ``turn.message``."""
+    router_output = RouterOutput(
+        intent="followup", language="es", standalone_query="How do I prevent OS command injection?"
     )
     monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
     monkeypatch.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: [_chunk("docA::1")])
@@ -688,11 +734,12 @@ def test_evaluate_dialogues_still_generates_the_answer_from_the_raw_message(
     dialogue = Dialogue(
         id="dlg-followup-es",
         turns=(
-            # DA-router-reliability-2 (F24-into-14): see the English sibling test above --
-            # a real preceding turn gives turn 1 genuine context.
+            # DA-router-reliability-2 (F24-into-14): a real preceding turn gives turn 1
+            # genuine context, so the router's own "followup" verdict is trusted, not
+            # downgraded to "security".
             Turn(message="hola", expected_intent="chitchat", language="es"),
             Turn(
-                message="¿y eso, en qué puesto queda?",
+                message="¿Y los comandos del sistema operativo?",
                 expected_intent="followup",
                 language="es",
                 expected_doc="docA",
@@ -701,11 +748,13 @@ def test_evaluate_dialogues_still_generates_the_answer_from_the_raw_message(
             ),
         ),
     )
-    chat = _FakeChatWithRouterOutput(router_output, "Queda en el puesto 5 [1].")
+    chat = _FakeChatWithRouterOutput(
+        router_output, "Usa funciones de biblioteca en vez de comandos del SO [1]."
+    )
 
     evaluate_dialogues(None, [dialogue], chat=chat)  # type: ignore[arg-type]
 
-    assert seen_generation_queries == ["¿y eso, en qué puesto queda?"]
+    assert seen_generation_queries == ["How do I prevent OS command injection?"]
 
 
 # --- T14.2.9 (block 14-C3, DEC-062): named-edition version filter, third entry point -------

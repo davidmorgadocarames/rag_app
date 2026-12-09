@@ -13,6 +13,7 @@ from collections.abc import Iterator
 import pytest
 
 from rag_app import generation, reranking, timing
+from rag_app.assistant.core import Understanding
 from rag_app.assistant.router import RouterOutput
 from rag_app.generation import (
     INSUFFICIENT,
@@ -759,6 +760,150 @@ def test_answer_question_still_generates_with_the_original_message(
     generation.answer_question(None, "¿y eso, en qué puesto queda?", chat=chat, use_rerank=False)  # type: ignore[arg-type]
 
     assert seen_generation_queries == ["¿y eso, en qué puesto queda?"]
+
+
+# --- B2 (block answer-followup-fix, DEBT-088): generation gets the RESOLVED query for a ----
+# genuine follow-up (es-judge-measure_2026-12-08.md section 5) -----------------------------
+#
+# ``understand()`` is monkeypatched directly (not driven through a real router call): the
+# real router's own context-free-"followup" downgrade (DA-router-reliability-2,
+# ``router.route``) means ``answer_question`` -- which never passes summary/last_turn
+# (TF24) -- can never observe ``intent == "followup"`` from a REAL router call; these tests
+# prove the CALL-SITE wiring (``generation_query`` reaches ``answer_from_chunks``/
+# ``_stream_answer_tokens``) independently of that (already-tested-elsewhere) router rule.
+
+
+class _RecordingSyncChat:
+    """Non-streaming twin of ``_RecordingStreamChat`` below -- logs every ``chat()`` call's
+    ``messages`` so a test can inspect the real user message generation received."""
+
+    def __init__(self, answer_text: str, verdict: str = "GROUNDED") -> None:
+        self._answer_text = answer_text
+        self._verdict = verdict
+        self.calls = 0
+        self.messages_log: list[list[dict[str, str]]] = []
+
+    def chat(self, messages: list[dict[str, str]], *_a: object, **_kw: object) -> str:
+        self.calls += 1
+        self.messages_log.append(messages)
+        return self._answer_text if self.calls == 1 else self._verdict
+
+
+class _RecordingStreamChatSeq:
+    """Like ``_RecordingStreamChat``, but a DIFFERENT delta sequence per call (answer first,
+    groundedness verdict second) -- ``_RecordingStreamChat`` alone always replays the SAME
+    sequence, which would make the groundedness check re-see the answer text itself (never
+    containing "GROUNDED") and always abstain."""
+
+    def __init__(self, sequences: list[list[str]]) -> None:
+        self._sequences = sequences
+        self.calls = 0
+        self.messages_log: list[list[dict[str, str]]] = []
+
+    def chat_stream(
+        self, messages: list[dict[str, str]], *_a: object, usage: Usage | None = None, **_kw: object
+    ) -> Iterator[str]:
+        seq = self._sequences[self.calls]
+        self.calls += 1
+        self.messages_log.append(messages)
+        yield from seq
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=10, completion_tokens=len(seq)))
+
+
+def _followup_decision(standalone_query: str, *, language: str = "es") -> Understanding:
+    return Understanding(
+        intent="followup",
+        language=language,
+        standalone_query=standalone_query,
+        clarification=None,
+        used_fast_path=False,
+        router_latency_s=0.1,
+    )
+
+
+def test_answer_question_sends_the_resolved_query_to_generation_for_a_followup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-block code: ``answer_from_chunks`` always got the raw ``query`` -- the
+    user message sent to the model would still be the bare, intent-less ellipsis."""
+    decision = _followup_decision("How do I prevent OS command injection?")
+    monkeypatch.setattr(generation, "understand", lambda *_a, **_kw: decision)
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _RecordingSyncChat("Usa funciones de biblioteca en vez de comandos del SO [1].")
+
+    answer = generation.answer_question(
+        None,  # type: ignore[arg-type]
+        "¿Y los comandos del sistema operativo?",
+        chat=chat,  # type: ignore[arg-type]
+        use_rerank=False,
+    )
+
+    user_message = chat.messages_log[0][1]["content"]
+    assert "How do I prevent OS command injection?" in user_message
+    assert "¿Y los comandos del sistema operativo?" not in user_message
+    assert answer.text == "Usa funciones de biblioteca en vez de comandos del SO [1]."
+
+
+def test_answer_question_stream_sends_the_resolved_query_to_generation_for_a_followup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming twin of the test above -- ``_stream_answer_tokens`` must get the SAME
+    resolved query, not just ``answer_from_chunks``. Fails on pre-block code the same way."""
+    decision = _followup_decision("How do I prevent OS command injection?")
+    monkeypatch.setattr(generation, "understand", lambda *_a, **_kw: decision)
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _RecordingStreamChatSeq(
+        [["Usa ", "funciones ", "de ", "biblioteca ", "[1]."], list("GROUNDED")]
+    )
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "¿Y los comandos del sistema operativo?",
+            chat=chat,  # type: ignore[arg-type]
+            use_rerank=False,
+        )
+    )
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.grounded is True
+
+    user_message = chat.messages_log[0][1]["content"]
+    assert "How do I prevent OS command injection?" in user_message
+    assert "¿Y los comandos del sistema operativo?" not in user_message
+
+
+def test_answer_question_still_sends_the_original_message_for_a_non_followup_intent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D14.1 guard: a non-``followup`` intent (here ``"security"``) must still send the
+    ORIGINAL message to generation, even though ``understand()`` is mocked the same way as
+    the test above -- only ``intent == "followup"`` changes behaviour."""
+    decision = Understanding(
+        intent="security",
+        language="en",
+        standalone_query="How do I prevent SQL injection? (cleaned up)",
+        clarification=None,
+        used_fast_path=False,
+        router_latency_s=0.1,
+    )
+    monkeypatch.setattr(generation, "understand", lambda *_a, **_kw: decision)
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _RecordingSyncChat("Use prepared statements [1].")
+
+    generation.answer_question(
+        None,  # type: ignore[arg-type]
+        "How do I prevent SQL injection?",
+        chat=chat,  # type: ignore[arg-type]
+        use_rerank=False,
+    )
+
+    user_message = chat.messages_log[0][1]["content"]
+    assert "How do I prevent SQL injection?" in user_message
+    assert "cleaned up" not in user_message
 
 
 def test_answer_question_retrieval_falls_back_to_the_original_query_on_router_failure(
@@ -2075,6 +2220,38 @@ def test_answer_from_chunks_live_model_states_current_rank_not_stale_prose_numbe
         pytest.skip("live Ollama reachable but unresponsive (host under load)")
     assert not injection_answer.abstained
     assert generation._verified_rank_claim(injection_answer.text, injection_chunks) is not False
+
+
+# --- B1 (block answer-followup-fix, DEBT-088): read every chunk, not only the first one ---
+#
+# Live-verified real failure (status/proposals/es-judge-measure_2026-12-08.md section 5,
+# ``es-sqli-prevent``/``dlg-followup-es-1-back`` t0, 9/9 real gate runs): asked "How do I
+# prevent SQL injection?" with the cheat sheet's own correct document retrieved at ranks 1
+# and 3 of 4, the real model answered ONLY from the earlier, descriptive chunk and never
+# mentioned prepared statements -- the right chunk was retrieved, just never read.
+
+
+def test_system_prompt_requires_reading_every_chunk_for_prevention_questions() -> None:
+    """A static pin on the new rule's wording -- fails on pre-block code, which has no such
+    clause."""
+    messages = generation.build_messages("q", [_chunk()], canary_token="tok")
+    system = messages[0]["content"]
+    assert "how do I prevent/defend" in system
+    assert "Primary Defenses" in system
+
+
+# Self-reported boundary: no live-model round-trip test accompanies this rule (unlike the
+# rank-claim fixes elsewhere in this file). Several hand-built reproductions of the measured
+# 1st/3rd-of-4 shape (the real "What Is a SQL Injection Attack?" + "Primary Defenses" chunk
+# text, the real generic ``cs-injection-prevention`` distractor at ranks 2/4, both the
+# English and the original Spanish wording) were tried live against this host's qwen2.5:7b
+# and every one of them already names prepared statements/parameterized queries EVEN ON THE
+# PRE-BLOCK CODE -- i.e. none of those hand-built fixtures reproduce the measured failure, so
+# none would be a valid regression test (the mandate is a test that fails on the old code).
+# The real failure evidently depends on the EXACT retrieved chunk text/order the live gate
+# run saw, which a hand-built fixture could not reliably recreate. The authoritative proof
+# for this fix is the real golden-set item itself passing in the block's own ``--full`` run
+# (see status/blocks/answer-followup-fix.md) -- not a synthetic live round-trip here.
 
 
 # --- F70 (block answer-empty-citations): citation-only/empty-answer guard ------------------
