@@ -55,13 +55,25 @@ class RetrievedChunk:
 
 
 def reciprocal_rank_fusion(
-    result_lists: list[list[str]], *, k0: int = 60
+    result_lists: list[list[str]], *, k0: int = 60, weights: list[float] | None = None
 ) -> list[tuple[str, float]]:
-    """Fuse ranked id lists into one ranking. ``k0`` damps the weight of low ranks."""
+    """Fuse ranked id lists into one ranking. ``k0`` damps the weight of low ranks.
+
+    DEC-099/DEBT-090 fix round 1 (block fusion-pool-fix, variant 2a, replaces the
+    fusion-pool block's variant 1 -- see this module's own docstring and the ADR's
+    "fusion-pool fix round 1" section for why): ``weights`` lets a caller trust one list
+    more than another (one weight per entry in ``result_lists``, same order); ``None``
+    (every existing caller except :func:`hybrid_search` below) keeps the original
+    unweighted 1.0-per-list behaviour exactly.
+    """
+    if weights is None:
+        weights = [1.0] * len(result_lists)
+    if len(weights) != len(result_lists):
+        raise ValueError("weights must have one entry per result list")
     scores: dict[str, float] = {}
-    for results in result_lists:
+    for results, weight in zip(result_lists, weights, strict=True):
         for rank, uid in enumerate(results):
-            scores[uid] = scores.get(uid, 0.0) + 1.0 / (k0 + rank + 1)
+            scores[uid] = scores.get(uid, 0.0) + weight / (k0 + rank + 1)
     return sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
 
 
@@ -79,6 +91,16 @@ def doc_slug(chunk_uid: str) -> str:
 # further down that same list, confirmed against the live corpus (one failing turn needed
 # the 11th vector-search rank to reach the relevant document at all).
 _RAW_OVERSAMPLE = 3
+
+# DEC-099/DEBT-090 fix round 1 (block fusion-pool-fix, variant 2a of the fusion-pool
+# matrix, status/blocks/fusion-pool.md Stage 1b): trusts the dense vector list over the
+# lexical BM25 list for [vector_uids, bm25_uids]'s fusion -- measured against the same
+# 54-query regression corpus the fusion-pool block built: 0 regressions on the full v1/v2
+# golden set (unlike variant 1, the chunk-heading prefix that block shipped first, which
+# the real `--full` gate found DOES regress -- see the ADR's "fusion-pool fix round 1"
+# section for the two live failures and why this weighting avoids both). Replaces variant
+# 1 entirely: `reranking.CrossEncoderReranker.rerank` no longer prefixes the heading.
+_RRF_WEIGHTS = [0.7, 0.3]
 
 # How many of the final fused ``top_k`` candidates one document may occupy (T14.2.9): low
 # enough that a document with many near-duplicate/boilerplate chunks (a slide deck, a PDF's
@@ -232,7 +254,7 @@ def hybrid_search(
             bm25_uids = _bm25_uids(session, query, raw_candidate_k, version)
 
         with timing.step("retrieving", "rrf_fusion"):
-            fused_all = reciprocal_rank_fusion([vector_uids, bm25_uids])
+            fused_all = reciprocal_rank_fusion([vector_uids, bm25_uids], weights=_RRF_WEIGHTS)
             fused = diversify_candidates(
                 fused_all,
                 top_k=top_k,

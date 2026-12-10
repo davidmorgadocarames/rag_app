@@ -1799,6 +1799,80 @@ the 4 DEBT-088 turns + 2 edition-ranking items) already pass. Per the task's own
 does not block the decision above; the set stays "awaiting user review" until the user has read
 the plain-Spanish sheet.
 
+## Decision — fusion-pool fix round 1: variant 1 reverted, variant 2a shipped (block fusion-pool-fix)
+
+**Why.** The orchestrator's real `scripts/gate.sh --full` on `6c12d3b` (variant 1, the heading
+prefix above) FAILED the `eval` step **twice** (a second run on an otherwise-idle machine, per the
+gate-invocation rule — both runs printed identical aggregate numbers, `correctness=0.889` and
+`follow_up_resolution=0.800`, strong evidence the failures are deterministic, not load noise):
+
+1. **`dlg-followup-1-back`/`dlg-followup-es-1-back` t1 (both lost the doc-level hit the Stage-1b
+   matrix had measured as fixed).** Root cause, confirmed against the real
+   `Injection_Prevention_Cheat_Sheet.md` source: its `### Operating System Commands` section is a
+   ONE-SENTENCE pointer ("See the OS Command Injection Defense Cheat Sheet for defenses...") whose
+   heading breadcrumb literally contains "Operating System Commands" / "OS commands" — an almost
+   exact lexical match to the follow-up query. With the heading prefixed into the cross-encoder's
+   scored text, this thin pointer chunk's heading match outscored the SUBSTANTIVE
+   `cs-os-command-injection-defense` chunks, which never repeat the query's exact words in either
+   their heading or prose as literally. The matrix's own single-pass measurement did not catch
+   this because of the embedding run-to-run jitter already self-reported above (two live replays
+   of the same query placed the target chunk at two different RRF positions) — variant 1's benefit
+   turned out to be far more sensitive to that jitter than the other mechanisms, because it only
+   helps once the target chunk is already in the reranker's candidate pool to begin with.
+2. **`bac-rank-2021` (v1 golden set): retrieval still found the right DOCUMENT in all 4 top_n
+   slots, yet the answer abstained (`grounded=False`).** `generation.py`'s own deterministic
+   rank-code extraction (`eval-flake-2025`'s fix4) scopes to "ONLY the chunk(s) whose own heading
+   states that EXACT (edition, rank) match" — the heading-prefix reranking change reordered WHICH
+   specific chunks of that document reached the final top_n (doc-level hit stayed 4/4, but the
+   *particular* chunk carrying the `A01:2021` heading code was crowded out by others), so the
+   deterministic extraction found nothing and fell back to abstention. This is a DOC-LEVEL-HIT
+   blind spot in Stage 1b's own matrix methodology: it only checked whether SOME chunk of the
+   right document reached top_n, never whether the SAME specific chunk a downstream mechanism
+   depends on survived reranking — a real gap, not caught before shipping.
+
+**Decision: revert variant 1 entirely; ship variant 2a (weighted RRF, vector 0.7 / lexical 0.3,
+k0=60 — unchanged) instead**, per Stage 1b's own matrix ("variant 2 would ALSO have passed... not
+chosen only because the task's rule is first-variant-wins"). Variant 2a never touches what the
+cross-encoder scores (`reranking.py`'s `rerank` now passes `(query, candidate.text)` again,
+byte-for-byte the pre-fusion-pool behaviour) — it only reweights which candidates the dense vector
+list contributes versus the lexical BM25 list before fusion, in `retrieval.hybrid_search`
+(`reciprocal_rank_fusion` gains an optional `weights` parameter, `None` for every caller except
+this one — identical to today's behaviour by default). Lower risk by construction: it cannot
+reproduce either failure mode above, since neither depends on cross-encoder input text or on
+which exact chunk's heading a downstream generation rule reads.
+
+**Re-measured with the project's own eval tooling** (`scripts/gate.sh --only eval`, real isolated
+gate Postgres + the 322-chunk gate seed + live Ollama, NOT a dry matrix pass): `EVAL GATE: PASS`
+(380s). `correctness: 1.0` (`bac-rank-2021` now answers correctly, grounded, no abstention) —
+`follow_up_resolution: 1.0` (10/10 follow-up turns, including both previously-regressed items,
+now retrieve the right document) — every other golden-set-v2 floor unchanged at 1.0/within
+budget (`greeting_reply_p95_s` 1.539s, `router_p95_s` 1.083s). The 4 DEBT-088 items (`es-sqli-
+prevent`, `dlg-followup-es-1-back` t0, `dlg-followup-es-1-back-reverse` t1, `dlg-followup-doc-
+version` t1) all stay `correct: true`.
+
+**Self-reported residual gap (not a regression — the SAME pre-existing state `answer-followup-
+fix`'s own report already named before fusion-pool existed).** `dlg-followup-es-1-back` t1 (the
+literal DEBT-090 target turn, Spanish wording) now reaches the retrieval-level bar again (the
+correct document IS in the final top_n) but its own `correct` field is still `false`: the target
+chunk lands in the LAST of the 4 top_n slots with only one occurrence, so generation's answer is
+still dominated by the three higher-ranked generic/SQL-flavoured chunks — literally the "ranks
+4th of 4" state DEBT-090 was opened to describe. The ENGLISH equivalent (`dlg-followup-1-back`
+t1) DOES pass at the answer level (the target document appears TWICE, at positions 2 and 3, a
+stronger signal in that case) — this gap is language-specific, not something variant 2a
+introduced (the pre-fusion-pool, pre-variant-1 `6c12d3b` eval run already shows the SAME item
+`correct: false`, confirmed from that run's own saved artefact). Not attempted further here (hard
+stop, smallest-complete-solution scope): fixing this would need the target chunk ranked ABOVE,
+not merely present among, the generic chunks for this specific language/phrasing — out of this
+fix round's budget. DEBT-090 can be considered resolved at the retrieval-ranking level this block
+owns (the matrix's own success criterion: target chunk reaches final top_n, 0 regressions); the
+orchestrator should decide whether to keep a narrower DEBT row open for this residual ES
+answer-quality case specifically, or fold it into the 17-B fallback already named.
+
+**DEBT-094 (heading-length cap) is now moot.** It described a latent risk in variant 1's
+heading-prefix mechanism (a long heading could fill the reranker's whole token budget). Variant 1
+is reverted; `reranking.py`'s `rerank` no longer reads `candidate.heading` at all, so there is no
+heading text to cap. No code change needed to resolve it — only to note it no longer applies.
+
 ## Costs
 
 *Measured the day after each promotion* (Cost Management query) and compared with the caps:

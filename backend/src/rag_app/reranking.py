@@ -282,21 +282,17 @@ class CrossEncoderReranker:
         if not candidates:
             return []
         model = self._ensure_model()
-        # DEC-099/DEBT-090 (block fusion-pool, measured matrix): prefix the chunk's own
-        # hierarchical heading breadcrumb (e.g. "OS Command Injection Defense Cheat Sheet >
-        # Primary Defenses") to the text the cross-encoder scores. Fixes the chunk-dominance
-        # case `retrieval-rank-fix` diagnosed and left open (ADR "chunk dominance
-        # re-investigated" section, this module's own module docstring): the chunk that
-        # actually states a defense often never repeats the query's own words ("prevent" /
-        # "injection") in its PROSE -- only its heading does, and BM25 never sees headings
-        # either (``retrieval.py``'s own docstring) -- so the cross-encoder, which only ever
-        # saw ``candidate.text``, could not use that signal. Measured against the live
-        # gate-seed corpus (322 chunks) + the full v1/v2 golden set: 0 regressions, the named
-        # DEBT-090 target turn's correct chunk (buried at RRF rank ~16, outside the top-10
-        # pool) now reaches the final top_n, reranker p95 unaffected (well within the
-        # settings.reranker_max_length=256 budget -- a heading adds a handful of tokens, at
-        # the cost of a little truncated body text, same truncation=True path as before).
-        pairs = [(query, f"{candidate.heading}\n{candidate.text}") for candidate in candidates]
+        # DEC-099/DEBT-090 fix round 1 (block fusion-pool-fix): the fusion-pool block's
+        # variant 1 (prefixing the chunk's own heading breadcrumb to the text scored here)
+        # is REVERTED -- the real `--full` gate found it regresses two live items (a
+        # generic cheat sheet's one-line pointer section, whose heading literally repeats
+        # the query's words, out-scoring the specific document's substantive chunk; and a
+        # same-document chunk reorder that broke generation's own heading-code rank
+        # extraction for a chunk that WAS already retrieved) -- see the ADR's "fusion-pool
+        # fix round 1" section and status/blocks/fusion-pool.md for the measured evidence.
+        # DEBT-090 is now fixed one layer down instead, in `retrieval.hybrid_search`'s own
+        # RRF weighting (`_RRF_WEIGHTS`, variant 2a) -- measured with 0 regressions.
+        pairs = [(query, candidate.text) for candidate in candidates]
         semaphore = _get_predict_semaphore()
         # DA-13-G1-1(b): `order_by_scores` now runs INSIDE the `rerank_inference` stage span
         # (it used to run just after it closed) so `wait_slot + cross_encoder +

@@ -38,6 +38,74 @@ def test_rrf_k0_damping_is_monotonic() -> None:
     assert (small_k0["x"] - small_k0["y"]) > (large_k0["x"] - large_k0["y"])
 
 
+# --- weighted fusion (DEC-099/DEBT-090 fix round 1, block fusion-pool-fix, variant 2a) -----
+
+
+def test_rrf_no_weights_matches_the_original_unweighted_behaviour() -> None:
+    """``weights=None`` (every caller before this block) must keep scoring exactly as
+    before -- same numeric result as calling with no ``weights`` kwarg at all."""
+    unweighted = reciprocal_rank_fusion([["a", "b"], ["b", "a"]])
+    explicit_equal = reciprocal_rank_fusion([["a", "b"], ["b", "a"]], weights=[1.0, 1.0])
+    assert unweighted == explicit_equal
+
+
+def test_rrf_weights_let_one_list_dominate_a_disagreement() -> None:
+    """Fails on pre-fix-round-1 code: ``reciprocal_rank_fusion`` has no ``weights``
+    parameter at all. With list 0 trusted much more than list 1, the uid list 0 ranks
+    first must win even though list 1 ranks it last."""
+    list0 = ["a", "b"]
+    list1 = ["b", "a"]
+    fused = dict(reciprocal_rank_fusion([list0, list1], weights=[0.9, 0.1]))
+    assert fused["a"] > fused["b"]
+
+
+def test_rrf_weights_length_must_match_the_lists() -> None:
+    with pytest.raises(ValueError):
+        reciprocal_rank_fusion([["a"], ["b"]], weights=[1.0])
+
+
+def test_hybrid_search_fuses_with_the_070_030_vector_bm25_weighting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEC-099/DEBT-090 fix round 1 (variant 2a): ``hybrid_search`` must call
+    ``reciprocal_rank_fusion`` with ``weights=[0.7, 0.3]`` ([vector_uids, bm25_uids] order)
+    instead of the unweighted default. Fails on pre-fix-round-1 code (no ``weights`` kwarg
+    passed at all, equivalent to ``[1.0, 1.0]``)."""
+    import rag_app.retrieval as retrieval
+
+    monkeypatch.setattr(retrieval, "_vector_uids", lambda *_a, **_k: ["a", "b"])
+    monkeypatch.setattr(retrieval, "_bm25_uids", lambda *_a, **_k: ["b", "c"])
+    monkeypatch.setattr(
+        retrieval,
+        "_load_chunks",
+        lambda _session, uids: {
+            uid: RetrievedChunk(
+                chunk_uid=uid, heading="h", text="t", version="2021", effective_date=None, score=0.0
+            )
+            for uid in uids
+        },
+    )
+
+    captured: dict[str, object] = {}
+    real_rrf = retrieval.reciprocal_rank_fusion
+
+    def _capturing_rrf(result_lists: list[list[str]], **kwargs: object) -> list[tuple[str, float]]:
+        captured["result_lists"] = result_lists
+        captured["weights"] = kwargs.get("weights")
+        return real_rrf(result_lists, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(retrieval, "reciprocal_rank_fusion", _capturing_rrf)
+
+    class _FakeEmbedder:
+        def embed_one(self, _query: str) -> list[float]:
+            return [0.1, 0.2]
+
+    retrieval.hybrid_search(object(), "q", embedder=_FakeEmbedder())  # type: ignore[arg-type]
+
+    assert captured["result_lists"] == [["a", "b"], ["b", "c"]]
+    assert captured["weights"] == [0.7, 0.3]
+
+
 # --- doc_slug / diversify_candidates (T14.2.9, block 14-C3, DEC-062) -----------------------
 
 
