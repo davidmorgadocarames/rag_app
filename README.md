@@ -8,20 +8,38 @@ SecRAG answers questions about the OWASP Top 10 and Cheat Sheets from a **versio
 of official documents**. Every answer cites its sources, and when the corpus doesn't
 support an answer, SecRAG **abstains instead of guessing**. It is a complete full-stack
 product: authentication, rate limiting, GDPR-grade data erasure, an evaluation gate that
-blocks regressions, containers, CI/CD and a cloud deployment on Azure. It is built to show
-how a RAG system is engineered for production, not just prototyped.
+blocks regressions, containers, CI/CD and a cloud deployment on Azure (frozen since
+2026-12, re-creatable on demand — see [Current deployment status](#current-deployment-status-dec-091-2026-12-09)).
+It is built to show how a RAG system is engineered for production, not just prototyped.
 
 ## Status
 
-**Live on Azure today:** a conversational assistant with an intent router (chit-chat,
-security questions, follow-ups, off-topic redirects), short-term conversation memory, a
+**As deployed on Azure through phase 14 (frozen 2026-12-09 — see "Current deployment
+status" below):** a conversational assistant with an intent router (chit-chat, security
+questions, follow-ups, off-topic redirects), short-term conversation memory, a
 dialogue-level golden set (v2) as the regression gate, and Azure OpenAI `gpt-4.1-mini` as
 the generation model — on top of the full security baseline (sessions, CSRF, admin RBAC +
-MFA, rate limiting) and the admin dashboard from earlier phases. **In progress:** advanced
-security hardening (object/function-level authorization, session-lifecycle management,
-a security audit log, LLM-specific defences, supply-chain checks) and Kubernetes (a local
-cluster with manifests, autoscaling and cluster security). See the
-[Roadmap](#roadmap) below for the full phase list.
+MFA, rate limiting) and the admin dashboard from earlier phases. **In progress (local-only
+from here on):** advanced security hardening (object/function-level authorization,
+session-lifecycle management, a security audit log, LLM-specific defences, supply-chain
+checks) and Kubernetes (a local cluster with manifests, autoscaling and cluster security).
+See the [Roadmap](#roadmap) below for the full phase list.
+
+### Current deployment status (DEC-091, 2026-12-09)
+
+Azure is **frozen, not decommissioned**: CI/CD no longer deploys to it automatically
+(`.github/workflows/cd.yml`'s `plan` job now requires the repository variable
+`AZURE_CD_ENABLED == 'true'`, absent by default — a push to `main` triggers no Azure job).
+The exact code and infrastructure that ran there through phase 14 is preserved at tag
+[`azure-final`](https://github.com/davidmorgadocarames/rag_app/releases/tag/azure-final)
+and read-only branch
+[`azure`](https://github.com/davidmorgadocarames/rag_app/tree/azure) (both cut from
+`main`@`7f43460`). **Credentials are not revoked** — the deployment can be re-created on
+request (interview demo, budget decision), it just does not run continuously any more. Only
+**Docker (single server)** and **Kubernetes (local)** are actively maintained/parity-tested
+installs going forward — see [`docs/DEPLOYMENT_TARGETS.md`](docs/DEPLOYMENT_TARGETS.md) for
+every install option and [`docs/adr/adr_azure_freeze.md`](docs/adr/adr_azure_freeze.md) for
+the full decision.
 
 ## Roadmap
 
@@ -160,7 +178,12 @@ flowchart LR
     ACA --> AOAI[Azure OpenAI]
 ```
 
-CD runs only after CI succeeded on `main`, refuses a commit without the `secrag/gate-full`
+**This pipeline is currently disabled by default** (DEC-091, Azure frozen — see
+[Current deployment status](#current-deployment-status-dec-091-2026-12-09)): the `plan` job
+requires the repository variable `AZURE_CD_ENABLED == 'true'`, absent on this repo since
+2026-12-09. The description below is of the pipeline as it ran through phase 14, preserved
+at tag `azure-final`/branch `azure`. CD runs only after CI succeeded on `main`, refuses a
+commit without the `secrag/gate-full`
 status that a local `gate.sh --full` PASS publishes, skips docs-only changes and never rolls
 back; migrations run as a Job before the apps are updated, never at container start
 ([ADR phase 11](docs/adr/adr_phase11_stability.md), decisions 1 and 3). The Ollama Container
@@ -882,6 +905,7 @@ bound, so the worst-case cost of a day at the cap is known in advance
 - [ADR phase 9 — Containerization and delivery](docs/adr/adr_phase09_deployment.md)
 - [ADR phase 10 — Cloud deployment on Azure](docs/adr/adr_phase10_azure.md)
 - [ADR phase 11 — Stability: data persistence and rerank latency](docs/adr/adr_phase11_stability.md) (11a Azure-promoted: persistence, migrations Job, asynchronous erasure, backups, daily cap; 11b landed locally: adopted reranker, concurrency cap, baked images, real `latency` gate check — Azure promotion pending)
+- [ADR — Azure frozen, local-only from here on (DEC-091)](docs/adr/adr_azure_freeze.md)
 
 ## Licences and attribution
 

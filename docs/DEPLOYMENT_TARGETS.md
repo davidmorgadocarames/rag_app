@@ -7,13 +7,24 @@
 > half) is purely structural (does the config for each target still parse) and needs no entry
 > here.
 
+**Azure frozen (DEC-091, 2026-12-09, [`docs/adr/adr_azure_freeze.md`](adr/adr_azure_freeze.md)):**
+from this block on, **Docker single server** and **Kubernetes (local only)** are the two
+actively maintained, parity-tested targets. **Azure Container Apps** is kept as a frozen,
+re-creatable example — the exact code/infra that ran through phase 14 is preserved at tag
+`azure-final` and read-only branch `azure` (credentials are not revoked), and CD no longer
+deploys to it automatically (`.github/workflows/cd.yml`'s `plan` job now requires the repo
+variable `AZURE_CD_ENABLED == 'true'`, absent by default). The parity machinery below (the
+`azure_only` registry flags, the settings matrix, the adapter-contract pattern) is left in
+place rather than removed, since Azure can be brought back on request (`AZ-cycle`/`AZ-video`);
+it simply stops being exercised live.
+
 ## The three targets
 
 The project runs, from the **same images and the same code**, on exactly three targets:
 
 | Target | What it is | Where the config lives |
 |---|---|---|
-| **Azure Container Apps** | the hosted cloud option (`secrag-cae`) | Azure CLI commands in the private runbook (no committed main-app env template — see "Known boundary" below); `deploy/azure/jobs/*.yaml` for the Jobs |
+| **Azure Container Apps** | the hosted cloud option (`secrag-cae`) — **frozen since 2026-12-09 (DEC-091), re-creatable, not actively maintained** | Azure CLI commands in the private runbook (no committed main-app env template — see "Known boundary" below); `deploy/azure/jobs/*.yaml` for the Jobs; the exact frozen state is tag `azure-final` / branch `azure` |
 | **Docker single server** | self-hosted, one machine, `docker compose` | `docker-compose.yml` + `.env` (copy of `.env.example`) |
 | **Kubernetes (local only, no AKS)** | self-hosted, a real cluster (k3d locally, any conformant cluster in principle) | `deploy/k8s/base/**` + `deploy/k8s/overlays/local/**` |
 
@@ -116,8 +127,14 @@ pattern instead of inventing a new one.
 
 ## End of the project
 
-Per X12, Azure stays, at the end of the project, only as a keyless example deployment —
-every target must keep working with no Azure subscription at all.
+~~Per X12, Azure stays, at the end of the project, only as a keyless example deployment —
+every target must keep working with no Azure subscription at all.~~ **Superseded by DEC-091
+(2026-12-09):** Azure is frozen now, well before the end of the project (block `AZ-freeze`,
+`docs/adr/adr_azure_freeze.md`), not kept as a live keyless example — the rest of the plan
+(blocks `END-keyless`/the original `END-promo`) is absorbed into this decision. Every target
+must still keep working with no Azure subscription at all (that half of the rule is
+unchanged): Docker and Kubernetes never required one, and nothing added after this block may
+make them depend on one.
 
 ## Follow-ups
 

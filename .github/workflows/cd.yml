@@ -61,6 +61,14 @@ name: CD
 # the tip, an ancestor, docs-only, nothing changed) into a deploy.
 # No job uses `environment:`, so the OIDC subject stays repo:<owner>/<repo>:ref:refs/heads/main
 # (runbook, gotcha 8). CD never enables Job schedules and never applies Job YAML (X1).
+#
+# AZURE FROZEN (DEC-091, 2026-12-09, docs/adr/adr_azure_freeze.md): this whole pipeline is
+# gated off by the repository variable `AZURE_CD_ENABLED` -- the `plan` job (every other job
+# needs it, directly or transitively through `needs.plan.outputs.*`) only runs when
+# `vars.AZURE_CD_ENABLED == 'true'`. The variable is ABSENT by default, so a push to `main`
+# (or a manual dry run) triggers no Azure job at all; CI never needed Azure secrets anyway.
+# Credentials are not revoked (tag `azure-final` + read-only branch `azure` keep the exact
+# code this pipeline deployed, re-creatable on demand) -- only the automatic trigger is off.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -102,11 +110,15 @@ concurrency:
 jobs:
   plan:
     name: Plan (changed files vs last deployed SHA)
+    # DEC-091: Azure frozen -- disabled by default (repo variable absent). Every other job
+    # needs this one (directly or through needs.plan.outputs.*), so gating it here is enough
+    # to skip the entire pipeline when AZURE_CD_ENABLED is not 'true'.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main')
+      vars.AZURE_CD_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main'))
     runs-on: ubuntu-latest
     permissions:
       actions: read       # ci_status.sh: CI runs of the SHA

@@ -118,6 +118,30 @@ def test_cd_runs_after_ci_on_main_and_never_on_a_raw_push(cd: dict) -> None:
     assert {"base_sha", "head_sha", "skip_tip_check"} <= set(inputs)
 
 
+def test_azure_cd_is_disabled_by_default_via_repo_variable(cd: dict) -> None:
+    """DEC-091 (2026-12-09, docs/adr/adr_azure_freeze.md): Azure is frozen -- CD must not run
+    automatically any more. The repo variable `AZURE_CD_ENABLED` is ABSENT by default (GitHub
+    Actions reads an unset `vars.*` as an empty string), so `'' == 'true'` is false and the
+    `plan` job (which every other job needs, directly or through `needs.plan.outputs.*` --
+    see test_real_jobs_need_the_plan_and_the_gate_status) never runs: a push to `main` and a
+    manual dispatch both trigger no Azure job at all."""
+    condition = cd["jobs"]["plan"]["if"]
+    assert "vars.AZURE_CD_ENABLED == 'true'" in condition
+    # The gate must AND with BOTH trigger paths, not just one of them -- otherwise a
+    # workflow_dispatch (or a workflow_run) could still slip through while disabled.
+    gate, _, rest = condition.partition("&&")
+    assert gate.strip() == "vars.AZURE_CD_ENABLED == 'true'"
+    assert "github.event_name == 'workflow_dispatch'" in rest
+    assert "github.event.workflow_run.conclusion == 'success'" in rest
+    # No other job re-implements the trigger itself or bypasses `needs: [plan]` with its own
+    # `vars.AZURE_CD_ENABLED` check -- the single gate on `plan` is the only one, by design
+    # (simpler to audit than one copy per job).
+    for job_id, job in cd["jobs"].items():
+        if job_id == "plan":
+            continue
+        assert "AZURE_CD_ENABLED" not in job.get("if", ""), job_id
+
+
 def test_force_all_input_exists_defaults_false_and_is_allowed_on_real_runs(cd: dict) -> None:
     """T13.CD.1: unlike base_sha/head_sha/skip_tip_check/simulate_failure, force_all works on
     BOTH dry runs and real runs — it must never be refused by the "dry runs only" guard."""
