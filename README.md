@@ -1,7 +1,6 @@
 # SecRAG — a production-minded RAG assistant for OWASP security guidance
 
 [![CI](https://github.com/davidmorgadocarames/rag_app/actions/workflows/ci.yml/badge.svg)](https://github.com/davidmorgadocarames/rag_app/actions/workflows/ci.yml)
-[![CD](https://github.com/davidmorgadocarames/rag_app/actions/workflows/cd.yml/badge.svg)](https://github.com/davidmorgadocarames/rag_app/actions/workflows/cd.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 SecRAG answers questions about the OWASP Top 10 and Cheat Sheets from a **versioned corpus
@@ -27,10 +26,12 @@ See the [Roadmap](#roadmap) below for the full phase list.
 
 ### Current deployment status (DEC-091, 2026-12-09)
 
-Azure is **frozen, not decommissioned**: CI/CD no longer deploys to it automatically
-(`.github/workflows/cd.yml`'s `plan` job now requires the repository variable
-`AZURE_CD_ENABLED == 'true'`, absent by default — a push to `main` triggers no Azure job).
-The exact code and infrastructure that ran there through phase 14 is preserved at tag
+Azure is **frozen, not decommissioned**: CI/CD no longer deploys to it at all — the CD
+pipeline (`.github/workflows/cd.yml`) and the Azure-only tooling it called
+(`scripts/cd/**`, `deploy/azure/**`, most of `scripts/azure/**`) were removed from `next`/
+`main` (DEC-098, 2026-12-10): a push to `main` now triggers no Azure job, by construction, not
+by a toggle. The exact code and infrastructure that ran there through phase 14 is preserved at
+tag
 [`azure-final`](https://github.com/davidmorgadocarames/rag_app/releases/tag/azure-final)
 and read-only branch
 [`azure`](https://github.com/davidmorgadocarames/rag_app/tree/azure) (both cut from
@@ -178,20 +179,20 @@ flowchart LR
     ACA --> AOAI[Azure OpenAI]
 ```
 
-**This pipeline is currently disabled by default** (DEC-091, Azure frozen — see
-[Current deployment status](#current-deployment-status-dec-091-2026-12-09)): the `plan` job
-requires the repository variable `AZURE_CD_ENABLED == 'true'`, absent on this repo since
-2026-12-09. The description below is of the pipeline as it ran through phase 14, preserved
-at tag `azure-final`/branch `azure`. CD runs only after CI succeeded on `main`, refuses a
-commit without the `secrag/gate-full`
-status that a local `gate.sh --full` PASS publishes, skips docs-only changes and never rolls
-back; migrations run as a Job before the apps are updated, never at container start
+**This pipeline no longer exists on `next`/`main`** (DEC-098, Azure frozen — see
+[Current deployment status](#current-deployment-status-dec-091-2026-12-09)): `cd.yml` and the
+Azure-only scripts it called were removed, not merely gated, so a debugging/fix branch off
+`next` never carries Azure-only code forward. The description below is of the pipeline as it
+ran through phase 14, preserved verbatim at tag `azure-final`/branch `azure`. CD ran only
+after CI succeeded on `main`, refused a commit without the `secrag/gate-full`
+status that a local `gate.sh --full` PASS publishes, skipped docs-only changes and never
+rolled back; migrations ran as a Job before the apps were updated, never at container start
 ([ADR phase 11](docs/adr/adr_phase11_stability.md), decisions 1 and 3). The Ollama Container
-App updates BEFORE the backend/frontend apps (T11.4.3: the backend calls it synchronously for
-embeddings, so it must already be serving the baked-in `bge-m3` model before the backend's new
-revision takes traffic); after the apps are updated, CD polls the backend's `/health` and the
-frontend's `/` over their public ingress URLs with a bounded timeout and fails the run if
-either never comes up (`scripts/cd/health_check.sh`).
+App updated BEFORE the backend/frontend apps (T11.4.3: the backend calls it synchronously for
+embeddings, so it had to already be serving the baked-in `bge-m3` model before the backend's
+new revision took traffic); after the apps were updated, CD polled the backend's `/health` and
+the frontend's `/` over their public ingress URLs with a bounded timeout and failed the run if
+either never came up (`scripts/cd/health_check.sh`, now on the `azure` branch only).
 
 ## Tech stack
 
@@ -699,19 +700,22 @@ printing, logging or storing them**:
 ```bash
 scripts/azure/key_recovery.sh init             # ~/.secrag-recovery/candidates (dir 0700, file 0600)
 nano ~/.secrag-recovery/candidates             # one key per line — never on the command line
-# locally, against a throwaway copy of the database (PG* variables), or on Azure inside
-# scripts/azure/db-tunnel.sh (read-only):
+# locally, against a throwaway copy of the database (PG* variables):
 scripts/azure/key_recovery.sh check --accounts all --current-key-from-env-file backend/.env
-# ... rewrap / erase (below); only when EVERY outcome is done — local and Azure:
+# ... rewrap / erase (below); only when every outcome is done:
 scripts/azure/key_recovery.sh shred            # overwrite + delete the candidates
 ```
+
+(Azure's own tunnel wrapper, `db-tunnel.sh`, lived alongside this tool but was Azure-only —
+removed from `next` with the rest of the frozen CD/Azure tooling, DEC-098; it still exists on
+the read-only `azure` branch, unchanged, for exactly this flow against the frozen database.)
 
 It prints the total (`accounts: N in total`) and only `account #i: candidate #j OK|KO`
 lines; pass that `N` back as `--expect-total N` so a later command refuses if accounts were
 added or erased in between. A match is re-wrapped under the current key with `rewrap` (dry
-run by default; `--apply` only after a `pg_dump`). Keep the candidate file until both the
-local and the Azure outcome are done (the Azure `rewrap` needs it too), then `shred`. On the
-local development DB, an account that no key unwraps is erased with
+run by default; `--apply` only after a `pg_dump`). Keep the candidate file until every outcome
+is done, then `shred`. On the local development DB, an account that no key unwraps is erased
+with
 `key_recovery.sh erase --account I --expect-total N --current-key-from-env-file backend/.env`
 (dry run; then `--apply --i-have-a-snapshot`): in the same transaction it proves the current
 key is the app's key (it must match the stored master-key fingerprint, if any, and unwrap at
@@ -802,50 +806,19 @@ a purger killed mid-way is completed by the next run.
 
 Azure runs all three apps (backend, Ollama, frontend) at **min-replicas 0** by default — no
 traffic, no cost, but a cold start (a fresh replica + the Ollama model it needs) takes long
-enough that the very first question after a while can be slow. Demo mode trades that off for
-a few hours when someone actually wants to try the app live (an interview, a quick demo):
+enough that the very first question after a while can be slow. **Demo mode is frozen (DEC-098,
+2026-12-10):** `scripts/azure/demo-mode.sh`/`demo-guard.sh` and the hourly
+`.github/workflows/demo-guard.yml` safety net were removed from `next`/`main` with the rest of
+the Azure-only tooling — they still exist, unchanged, on the read-only `azure` branch. No demo
+runs until `AZ-cycle`/`AZ-video` recreate one (`docs/adr/adr_azure_freeze.md`); that block also
+needs to restore an equivalent scale-down safety net before any app is woken again, since the
+hourly guard no longer runs at all (GitHub only fires a `schedule` trigger from the default
+branch's own workflow file, which no longer exists).
 
-```bash
-export AZURE_RESOURCE_GROUP=rg-secrag AZURE_BACKEND_APP=secrag-backend \
-       AZURE_OLLAMA_APP=secrag-ollama AZURE_FRONTEND_APP=secrag-frontend
-scripts/azure/demo-mode.sh on       # wakes the 3 apps, waits for them, checks /health
-scripts/azure/demo-mode.sh status   # state, end time, approximate cost so far
-scripts/azure/demo-mode.sh off      # back to min-replicas 0 right away
-```
-
-- `on` sets **min-replicas 1** (max stays pinned at **1** — this never scales the app wider,
-  only keeps one replica warm) and tags every app `secrag-demo-until=<now + 3h>` — a
-  **fixed** 3 hours, not configurable. Running `on` again while a demo is already active only
-  **extends** that tag to a new `now + 3h`; an app that is already awake is never restarted.
-  `on` never touches an app's environment variables or secrets. If waiting for the apps to
-  report `Running` or the final `/health` check fails, `on` rolls back everything it changed
-  (every app it scaled goes back to min-replicas 0, every tag it wrote is removed) before
-  exiting non-zero — it never leaves apps up with a future tag but no working demo
-  (DA-11bH-2).
-- `off` sets min-replicas back to 0 and removes the tag.
-- `status` reports one of four states, by checking **every** app individually: **`on`** only
-  if all three apps have min-replicas 1 AND a future `secrag-demo-until` tag; **`expired`** if
-  any app has min-replicas 1 with a missing, expired or malformed tag (demo-guard is a
-  backstop and scales it down eventually — see the guard note below for real observed delays,
-  not within an hour); **`off`** only if all three apps have min-replicas 0; **`partial`**
-  for any other mix (e.g. Ollama asleep while backend/frontend are awake) — a state that is
-  deliberately never reported as `on`, since a demo is not actually ready if even one app
-  could still cold-start-fail the first question (DA-11bH-1). The "approximate cost so far"
-  figure is only meaningful while the window is genuinely open: it is shown as a number
-  (capped at the fixed 3h window) only for `on`, and as `n/a (<reason>)` for `expired`/
-  `partial`/`off` or a malformed tag — a hand-edited or long-expired tag used to be read as
-  if the window had just opened, printing a nonsense figure (F-H-1).
-- A GitHub Actions workflow on an hourly `schedule` trigger (`.github/workflows/demo-guard.yml`,
-  `scripts/azure/demo-guard.sh`) is a **backstop**, not the cost ceiling: it scales any app
-  whose tag has expired (or that is awake with no tag at all — e.g. changed by hand) back to
-  0, even if the machine that ran `demo-mode.sh on` is off. It can only ever scale **down**.
-  In practice, on a low-activity repository GitHub does not fire an hourly `schedule` every
-  hour — observed real gaps of several hours between runs, and in one case an expired demo
-  stayed up for nearly 3 extra hours before a manual `off`. Treat the guard as "eventually
-  off, likely within a few hours", not "within the hour"; the operator switching the demo
-  `off` right after use is what actually bounds the cost, not the guard.
-- Running Ollama 24/7 instead (no cold start, ever) was costed and **not approved** — see
-  ADR 11, decision 11 — it is a future budget decision, not the default.
+The commands used to be `scripts/azure/demo-mode.sh on|status|off` (fixed 3h window, tags every
+app `secrag-demo-until=<now + 3h>`, rolls back everything on a failed health check — DA-11bH-1/
+2) plus the hourly guard's scale-down-only backstop. Running Ollama 24/7 instead (no cold
+start, ever) was costed and **not approved** — see ADR 11, decision 11.
 
 ## API at a glance
 

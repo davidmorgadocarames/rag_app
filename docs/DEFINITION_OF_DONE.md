@@ -147,19 +147,21 @@ are a human/agent checklist.
   expected filenames (computed from the golden-set definitions themselves) — a file for an id
   removed/renamed from the golden set is gone after the very next run, instead of
   accumulating in the directory forever.
-- **Phase 10 (cloud)** — the deployed Azure URL responds to a health check — automated from
-  11b (block D): CD's `deploy` job polls the frontend's `/` and, since 12b (DEC-005/T12.5.6:
-  the backend has no public URL to poll directly once ingress goes internal, T12.6b.5), the
-  backend's health THROUGH the frontend's own `/api/health` BFF route — over the frontend's
-  public ingress URL with a bounded timeout, after the apps are updated, and fails the
-  run if either never comes up (`scripts/cd/health_check.sh`); the eval gate
-  ran and passed **before** the Azure deploy step (not just before the GHCR push) — the
-  pre-push gate blocks the very push that triggers CD, and (from Phase 11a) CD runs only
-  after CI succeeded on `main` and deploys only a SHA carrying `secrag/gate-full` (below);
-  Azure credentials/secrets are supplied via OIDC federated credentials
-  and Container Apps secrets, never committed (this extends norm #2, it is not a new
-  mechanism). Note: norm #1 (**WSL2**) governs where the code is *written and tested* — it
-  does **not** conflict with a container that *runs in production* on Azure.
+- **Phase 10 (cloud, HISTORICAL — Azure frozen DEC-091, CD removed from `next`/`main` DEC-098,
+  `docs/adr/adr_azure_freeze.md`)** — the deployed Azure URL responded to a health check —
+  automated from 11b (block D): CD's `deploy` job polled the frontend's `/` and, since 12b
+  (DEC-005/T12.5.6: the backend has no public URL to poll directly once ingress goes internal,
+  T12.6b.5), the backend's health THROUGH the frontend's own `/api/health` BFF route — over the
+  frontend's public ingress URL with a bounded timeout, after the apps were updated, and failed
+  the run if either never came up (`scripts/cd/health_check.sh`, now on the `azure` branch
+  only); the eval gate ran and passed **before** the Azure deploy step (not just before the
+  GHCR push) — the pre-push gate blocks the very push that triggers CD, and (from Phase 11a) CD
+  ran only after CI succeeded on `main` and deployed only a SHA carrying `secrag/gate-full`
+  (below); Azure credentials/secrets were supplied via OIDC federated credentials and Container
+  Apps secrets, never committed (this extends norm #2, it is not a new mechanism). This whole
+  pipeline exists only on the read-only `azure` branch now, not on `next`/`main`. Note: norm #1
+  (**WSL2**) governs where the code is *written and tested* — it does **not** conflict with a
+  container that *runs in production* on Azure.
 - **Phase 11+ (gate hygiene, X5)** — `--full` runs only in the isolated gate project; every
   sub-phase closes with `--full` or `--only <the steps it adds>`; target `--full` ≤ 30 min.
 - **Phase 12+ (threat catalogue, T12.0.4/T12.0.5)** — every vulnerability-catalogue entry in
@@ -270,32 +272,39 @@ are a human/agent checklist.
   in T11c.E3 without renaming the job). **Right after the promotion
   push** (DA-C-4), check locally that the status really exists for the pushed SHA:
   `bash scripts/cd/gate_status.sh verify <sha> --wait 300 --creator <owner>` → `deploy
-  allowed`. **Recovery** when it is missing (the detached background publisher was killed
-  outright — a machine sleep, a Docker Desktop/WSL restart, a reboot — between its "waiting"
-  log line and ever posting or timing out, 11b block D; see
+  allowed`. **(DEC-098, 2026-12-10) this check is now a convention the orchestrator runs by
+  hand, not something a CD pipeline enforces** — `cd.yml` and the rest of the Azure-only CD
+  code were removed from `next`/`main`, not just gated; `scripts/cd/gate_status.sh` itself
+  stayed (`scripts/gate.sh` still calls it, via `gate_publish.sh`, on every real `--full` run,
+  on any target). **Recovery** when the status is missing (the detached background publisher
+  was killed outright — a machine sleep, a Docker Desktop/WSL restart, a reboot — between its
+  "waiting" log line and ever posting or timing out, 11b block D; see
   `.git/secrag-gate/publish-status.log`): after a `--full` PASS for that SHA,
-  `bash scripts/cd/gate_status.sh publish <sha>`, then **"Re-run failed jobs"** on the CD
-  run whose `gate-status` job timed out. The NEXT `--full` run that publishes for a later SHA
-  also checks for exactly this: a dead, still-unresolved prior "waiting" entry surfaces as a
-  `WARNING` in that run's own output (not only in the log).
+  `bash scripts/cd/gate_status.sh publish <sha>`. The NEXT `--full` run that publishes for a
+  later SHA also checks for exactly this: a dead, still-unresolved prior "waiting" entry
+  surfaces as a `WARNING` in that run's own output (not only in the log).
 - **Rollback block before the merge (Phase 11+)** — every promotion that changes Azure has a
   written rollback block, reviewed by the owner **before** the merge: the previous image
   digests and the exact commands, the trigger, what is kept and what is deleted, and the
   accepted short-window effects. CD never rolls back; a migration's downgrade is never the
   rollback path. 11a's is in the
   [ADR phase 11 — Rollback](adr/adr_phase11_stability.md#rollback).
-- **Gate status enforced by CD (Phase 11+, D-2026-09-27-7 b)** — a `--full` PASS on a clean
-  tree publishes the GitHub commit status **`secrag/gate-full` = success for exactly that
-  SHA** (`scripts/cd/gate_status.sh`, via `gh`). CD's `gate-status` job and the `deploy` job
-  itself refuse a SHA whose newest `secrag/gate-full` status is missing, not `success`, or
-  not posted by the repository owner (`vars.GATE_STATUS_CREATOR` overrides). Under the
-  pre-push hook the commit is not on GitHub yet, so a detached publisher posts the status
-  once the push lands (log: `.git/secrag-gate/publish-status.log`); CD waits up to 10 min
-  for it. A dirty tree (at start or end), a HEAD that moved during the run, a missing `gh`
-  or `SECRAG_GATE_PUBLISH=0` → no status (said in the
-  gate output) → CD refuses. By hand, after a `--full` PASS on a pushed SHA:
-  `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted without
-  running the gate — that is a deliberate act, not an accident (accepted in D-7).
+- **Gate status, convention not CD-enforced since the freeze (Phase 11+, D-2026-09-27-7 b;
+  DEC-098, 2026-12-10)** — a `--full` PASS on a clean tree publishes the GitHub commit status
+  **`secrag/gate-full` = success for exactly that SHA** (`scripts/cd/gate_status.sh`, via
+  `gh`) exactly as before. Historically, CD's `gate-status` job and the `deploy` job
+  themselves refused a SHA whose newest `secrag/gate-full` status was missing, not `success`,
+  or not posted by the repository owner (`vars.GATE_STATUS_CREATOR` overrides) — **that
+  automatic refusal no longer exists on `next`/`main`**: `cd.yml` (the only thing that ever
+  checked this status automatically) was removed with the rest of the Azure-only CD code; the
+  pipeline that still enforces it lives only on the read-only `azure` branch. Posting/verifying
+  the status is unchanged and still required by the "Promotion evidence" rule above, by
+  convention. Under the pre-push hook the commit is not on GitHub yet, so a detached publisher
+  posts the status once the push lands (log: `.git/secrag-gate/publish-status.log`). A dirty
+  tree (at start or end), a HEAD that moved during the run, a missing `gh` or
+  `SECRAG_GATE_PUBLISH=0` → no status (said in the gate output). By hand, after a `--full` PASS
+  on a pushed SHA: `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted
+  without running the gate — that is a deliberate act, not an accident (accepted in D-7).
 - **Phase 15+ (untrusted-data wrapping, T15.4.1)** — any new piece of text a prompt sends to
   an LLM that did not come from our own fixed system-prompt constants (a retrieved chunk, a
   conversation summary/last turn, the user's own message, a corpus-derived hint) is wrapped

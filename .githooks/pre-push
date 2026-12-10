@@ -31,6 +31,16 @@
 # integration branch (DEC-074) -- not `main`, so a block's own push is never flagged for
 # deploy/k8s changes that `next` already carries but `main` doesn't have yet. Everything else
 # (including a push to `main`) keeps diffing against `main`.
+#
+# 2026-12-10 incident (DEBT-079 fix, AZ-freeze-fix): creating a new ref (branch/tag) that
+# points at a commit ALREADY ON a known remote-tracking ref -- e.g. freezing branch `azure`
+# at an old `main` commit (DEC-098) -- used to re-run TODAY's gate against YESTERDAY's code,
+# which can legitimately fail checks that old commit was never written to satisfy (it blocked
+# publishing the frozen ref). `sha_known_on_remote()` below skips the gate (and the --k8s
+# check) for exactly that case: a commit that is itself, or is an ancestor of, some ref already
+# under `refs/remotes/*` (known from the last fetch -- this hook never fetches). A genuinely
+# NEW commit is never an ancestor of any already-known remote ref, so real work stays
+# fail-closed: this only ever widens what is SKIPPED, never what is required.
 set -euo pipefail
 
 K8S_TOUCH_PATTERNS=(
@@ -100,6 +110,22 @@ k8s_pass_recorded() {
   grep -qx "sha=$sha" "$marker"
 }
 
+# sha_known_on_remote <main_root> <sha>: 0 (true) when <sha> is itself, or is an ancestor of,
+# some ref already under refs/remotes/* in this clone (known from the last fetch -- never
+# triggers one). Used to skip BOTH the --k8s requirement and the full gate for a commit that
+# was already pushed (and already gated) under a different ref -- see the 2026-12-10 incident
+# note above (DEBT-079). Fails closed (returns 1, "not known") on any git error, so a doubt
+# always re-runs the gate.
+sha_known_on_remote() {
+  local root="$1" sha="$2" ref
+  git -C "$root" cat-file -e "${sha}^{commit}" 2>/dev/null || return 1
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    git -C "$root" merge-base --is-ancestor "$sha" "$ref" 2>/dev/null && return 0
+  done < <(git -C "$root" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null)
+  return 1
+}
+
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 MAIN_ROOT="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"
 
@@ -114,6 +140,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue
   fi
   [ "$remote_ref" = "refs/heads/main" ] && mode="--full"
+  # DEBT-079 (2), documented not fixed (low severity, rare: one `git push` with two refspecs
+  # for the IDENTICAL commit): the --full/--fast MODE choice above is unaffected (checked on
+  # every stdin line, never deduped). remote_sha_of/remote_ref_of are keyed by local_sha, so
+  # when the same commit is pushed to two refs in one invocation, only the FIRST ref's
+  # remote_sha/remote_ref survives -- it alone drives the --k8s fallback-base choice
+  # (fallback_base_ref) for that SHA. A SHA already skipped by sha_known_on_remote() above
+  # never reaches this logic at all.
   case " ${shas[*]:-} " in
     *" $local_sha "*) ;;
     *)
@@ -132,6 +165,10 @@ fi
 if [ "${SECRAG_PREPUSH_DRY_RUN:-0}" = 1 ]; then
   echo "[pre-push] plan: gate $mode on ${shas[*]}"
   for sha in "${shas[@]}"; do
+    if sha_known_on_remote "$MAIN_ROOT" "$sha"; then
+      echo "[pre-push] plan: ${sha:0:12} already on a known remote ref — gate not re-run"
+      continue
+    fi
     if k8s_touch_required "$MAIN_ROOT" "${remote_sha_of[$sha]:-}" "$sha" "${remote_ref_of[$sha]:-}"; then
       echo "[pre-push] plan: $sha touches deploy/k8s scope — a recorded --k8s PASS will be required"
     fi
@@ -141,6 +178,9 @@ if [ "${SECRAG_PREPUSH_DRY_RUN:-0}" = 1 ]; then
 fi
 
 for sha in "${shas[@]}"; do
+  if sha_known_on_remote "$MAIN_ROOT" "$sha"; then
+    continue
+  fi
   if k8s_touch_required "$MAIN_ROOT" "${remote_sha_of[$sha]:-}" "$sha" "${remote_ref_of[$sha]:-}"; then
     if k8s_pass_recorded "$MAIN_ROOT" "$sha"; then
       echo "[pre-push] ${sha:0:12} touches deploy/k8s scope — recorded --k8s PASS found"
@@ -163,6 +203,10 @@ cleanup() {
 trap cleanup EXIT
 
 for sha in "${shas[@]}"; do
+  if sha_known_on_remote "$MAIN_ROOT" "$sha"; then
+    echo "[pre-push] ${sha:0:12}: already present on a known remote ref — gate not re-run"
+    continue
+  fi
   WT="$(mktemp -d "${TMPDIR:-/tmp}/secrag-gate-wt.XXXXXX")"
   echo "[pre-push] gate $mode on ${sha:0:12} (worktree $WT)"
   git -C "$MAIN_ROOT" worktree add --quiet --detach "$WT" "$sha"

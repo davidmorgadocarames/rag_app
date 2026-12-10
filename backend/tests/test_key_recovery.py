@@ -4,7 +4,7 @@ Hard requirements proven here: the candidate keys (and the current key, the wrap
 the data keys) never appear — as text, as raw bytes, or base64/url-safe base64/hex encoded —
 in stdout, stderr or any file written during a run under the test's $HOME, /tmp, /var/tmp,
 /dev/shm or the repository — also with a malformed or non-UTF-8 candidate and when the
-database or the tunnel fails; the process is non-dumpable; the candidate file must be a
+database fails; the process is non-dumpable; the candidate file must be a
 private regular file (0600 in a 0700 directory, owned by the user, no symlink, not in a git
 work tree, not on a Windows drive); `shred` overwrites before deleting; `rewrap` changes
 exactly one row, only with --apply and --i-have-a-pg-dump, and never in a read-only session;
@@ -12,6 +12,14 @@ exactly one row, only with --apply and --i-have-a-pg-dump, and never in a read-o
 can unwrap and uses the app's erasure path; an error after COMMIT reports "state unknown".
 
 Every run uses `--candidates` in a temporary directory (never the default location).
+
+`scripts/azure/db-tunnel.sh` (the Azure-only vehicle this tool used to reach the Flexible
+Server) was removed from `next` with the rest of the Azure-only tooling (DEC-098,
+AZ-freeze-fix, 2026-12-10) — it lives only on the read-only `azure` branch now. This tool
+itself is unaffected: it also runs directly against the local development DB (README
+"Recovering from a changed master key"), which is what every test below exercises. The
+`erase is local-only` refusal (``PGAPPNAME=secrag-db-tunnel``, below) is a safety check inside
+the tool itself, independent of whether the tunnel script exists.
 """
 
 from __future__ import annotations
@@ -39,7 +47,6 @@ from sqlalchemy.engine import URL
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOL_SH = REPO_ROOT / "scripts" / "azure" / "key_recovery.sh"
 TOOL_PY = REPO_ROOT / "scripts" / "azure" / "key_recovery.py"
-TUNNEL = REPO_ROOT / "scripts" / "azure" / "db-tunnel.sh"
 CAND_DIR = "kr-test"  # the candidate directory inside the test's $HOME
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -402,7 +409,7 @@ def test_a_non_utf8_line_is_unreadable_and_the_others_still_run(
     assert _scan_for_leaks(secrets, since, [proc.stdout, proc.stderr], {path}, home) == []
 
 
-# --- no leak: malformed candidates, database failure, tunnel failure ---------------------------
+# --- no leak: malformed candidates, database failure ---------------------------------------
 
 
 def test_malformed_candidates_are_reported_by_index_only(home: Path, secrets: Secrets) -> None:
@@ -418,74 +425,6 @@ def test_malformed_candidates_are_reported_by_index_only(home: Path, secrets: Se
     assert proc.returncode == 1 and "error (OperationalError)" in proc.stderr
     assert "Traceback" not in proc.stderr
     assert _scan_for_leaks(secrets, since, [proc.stdout, proc.stderr], {path}, home) == []
-
-
-def test_a_tunnel_failure_leaks_nothing(home: Path, tmp_path: Path, secrets: Secrets) -> None:
-    """The tool as the tunnel's command: the fake tunnel cannot reach a server (connection
-    refused on 127.0.0.2); only the class name is printed and the rule is removed."""
-    path = _candidate_file(home, [secrets.key(), secrets.key()])
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    from test_db_tunnel import FAKE_AZ, FAKE_CURL  # the tunnel's own fakes
-
-    (bin_dir / "az.py").write_text(FAKE_AZ, encoding="utf-8")
-    (bin_dir / "az").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{bin_dir}/az.py" "$@"\n')
-    (bin_dir / "az").chmod(0o755)
-    (bin_dir / "curl").write_text(FAKE_CURL)
-    (bin_dir / "curl").chmod(0o755)
-    state = tmp_path / "az_state.json"
-    state.write_text('{"rules": [], "host": "127.0.0.2"}')
-    env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("PG")},
-        "HOME": str(home),
-        "TMPDIR": str(tmp_path),
-        **PYTHON_ENV,
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "FAKE_AZ_STATE": str(state),
-        "FAKE_AZ_LOG": str(tmp_path / "az.log"),
-        "FAKE_IP_A": "203.0.113.7",
-        "FAKE_IP_B": "203.0.113.7",
-        "FAKE_DB_URL": "postgresql://secragadmin:pw@127.0.0.2/rag",
-    }
-    since = time.time() - 1
-    tool = [str(TOOL_SH), "--candidates", str(path), "check", "--accounts", "1"]
-    proc = subprocess.run(
-        ["bash", str(TUNNEL), "--password-from-app", "--", *tool],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert proc.returncode == 1, proc.stderr
-    assert "error (OperationalError)" in proc.stderr and "removed" in proc.stderr
-    assert '"rules": []' in state.read_text()
-    assert _scan_for_leaks(secrets, since, [proc.stdout, proc.stderr], {path}, home) == []
-    # erase never runs through the tunnel (Azure: the owner deletes the account in the app)
-    env_file = tmp_path / "current.env"
-    env_file.write_text(f"DATA_MASTER_KEY={secrets.key()}\n")
-    env_file.chmod(0o600)
-    erase = [str(TOOL_SH), "--candidates", str(path), "erase", "--account", "1"]
-    erase += ["--expect-total", "1", "--current-key-from-env-file", str(env_file)]
-    refused = subprocess.run(
-        ["bash", str(TUNNEL), "--password-from-app", "--read-write", "--", *erase],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert refused.returncode != 0 and "erase is local-only" in refused.stderr
-    assert '"rules": []' in state.read_text()
-    # only this repository's key_recovery.sh may run through the tunnel
-    copy = tmp_path / "key_recovery.sh"
-    shutil.copy(TOOL_SH, copy)
-    refused = subprocess.run(
-        ["bash", str(TUNNEL), "--password-from-app", "--", str(copy), "check", "--accounts", "1"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert refused.returncode == 1 and "only this repository" in refused.stderr
 
 
 def test_erase_refuses_non_local_targets_and_bad_candidates(home: Path, tmp_path: Path) -> None:
