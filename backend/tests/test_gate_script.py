@@ -1416,16 +1416,16 @@ def test_github_actions_are_pinned_to_a_release_on_the_node24_runtime() -> None:
     import yaml
 
     # action -> earliest major confirmed on node24 (checked via each action's action.yml).
+    # "docker/login-action", "azure/cli" and "azure/login" dropped (DEC-098, AZ-freeze-fix,
+    # 2026-12-10): their only users, cd.yml and demo-guard.yml, were removed from next/main --
+    # both actions now live only on the read-only `azure` branch, which this test never reads.
     min_node24_major = {
         "actions/checkout": 5,
         "actions/setup-node": 5,
         "actions/setup-python": 6,
         "actions/cache": 5,
         "docker/build-push-action": 7,
-        "docker/login-action": 4,
         "docker/setup-buildx-action": 4,
-        "azure/login": 3,
-        "azure/cli": 3,
         "gitleaks/gitleaks-action": 3,
     }
     found: set[str] = set()

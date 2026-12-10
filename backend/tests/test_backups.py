@@ -75,7 +75,8 @@ def test_the_scripts_read_the_constant_from_retention_py() -> None:
         "docs/adr/adr_phase06_gdpr_erasure.md",
         "docs/adr/adr_phase09_deployment.md",
         "docs/adr/adr_phase11_stability.md",
-        "deploy/azure/jobs/backup.yaml",
+        # "deploy/azure/jobs/backup.yaml" removed from next (DEC-098, AZ-freeze-fix,
+        # 2026-12-10) -- it lives only on the read-only `azure` branch now, unchanged.
     ],
 )
 def test_the_docs_state_the_same_retention(doc: str) -> None:
