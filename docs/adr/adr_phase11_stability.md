@@ -1709,6 +1709,96 @@ heading names the topic correctly but whose own prose does not.
 No `backend/src/rag_app/retrieval.py`/`reranking.py` code changed by this block; no latency- or
 eval-baseline-relevant setting changed; `eval/baselines/**` is accordingly untouched.
 
+## Decision — fusion-pool measured matrix fixes DEBT-090 (variant 1: heading prefix, DEC-099)
+
+**Scope.** DEC-099 (= package P1', `status/proposals/2026-12-09_debt-090-ruta-revision-en-cascada.md`
+Ronda 2 + Gemini's reply `status/proposals/contestacion_gemini_debt090_busqueda.md`): measure, in
+order, stopping at the first variant that meets the rule on the EXISTING v1/v2 golden corpus (a new,
+user-reviewed focused set is measured too but does not gate this decision — see
+`status/blocks/fusion-pool_revision-usuario.md`): (1) hierarchical heading prefixed to the text the
+cross-encoder scores; (2) weighted RRF / lower `k0`; (3) quota pool (4/4/2, 5/3/2).
+
+**Method.** A throwaway, isolated Postgres project (`secrag-fusionpool-diag`, its own
+volume/port, migrated to this tree's alembic head and restored from the real gate-seed dump —
+322 chunks, byte-identical to what `--full` uses — torn down after use; never `rag_ia_pgdata`,
+never the shared gate project). Router-resolved retrieval queries for every `golden_set_v2.jsonl`
+follow-up turn were captured ONCE via a real `evaluate_dialogues` run (no repeated LLM calls
+needed afterwards); all 6 variants (baseline + 5 candidates across the 3 mechanisms) were then
+measured, for each of 54 fixed (query, expected_doc) pairs — the full v1 golden set (10
+answerable items) + every v2 non-follow-up turn with an `expected_doc` (28) + every v2 follow-up
+turn (10, resolved queries from the capture above) + the 6 brand-new, non-v2 items from
+`eval/golden_set_v2_fusion_focus.jsonl` — sharing the SAME raw vector/BM25 lists per query across
+all 6 variants (so the comparison between variants is apples-to-apples; only the baseline-vs-a
+separate process run, see the boundary below, is subject to run-to-run jitter). Doc-level hit
+(same granularity `noisy_recall`/`follow_up_resolution` use), PLUS an explicit, stricter check for
+the one turn whose exact correct chunk uid is known (`cs-os-command-injection-defense::2`, the
+"Primary Defenses" chunk retrieval-rank-fix's own live diagnosis pinned at RRF rank ~16 — whether
+that EXACT chunk reaches the candidate pool and the final `top_n`, not merely whether some chunk
+of the right document does), and reranker inference latency (`model.predict()` wall time per
+call) were recorded per variant.
+
+**Results (54-query regression corpus; "errors" = doc-level misses; latency = `model.predict()`
+wall time only, single-threaded, no concurrency wait):**
+
+| Variant | v1 errors | v2 errors (incl. follow-up) | Target chunk in pool? | **Target chunk in final top_n?** | New focus-set errors (not gating) | p95 / mean (s) |
+|---|---|---|---|---|---|---|
+| v0 baseline (today) | 0 | 1 (`dlg-chitchat-then-security` t1) | yes | **no** | 1 | 0.647 / 0.610 |
+| **v1 heading prefix** | **0** | **0** | yes | **yes** | 1 | **0.628 / 0.595** |
+| v2a weighted RRF (0.7 vec / 0.3 lex, k0=60) | 0 | 1 | yes | yes | 0 | 0.627 / 0.592 |
+| v2b unweighted, k0=30 | 0 | 1 | yes | no | 1 | 0.626 / 0.579 |
+| v3a quota 4/4/2 | 0 | 2 (incl. 1 NEW regression: `typo-hell-midsentence-2` t0) | yes | no | 0 | 0.630 / 0.590 |
+| v3b quota 5/3/2 | 0 | 2 (same NEW regression) | yes | no | 0 | 0.624 / 0.594 |
+
+**Decision: variant 1 (hierarchical heading prefix) wins — it is FIRST in the specified order and
+is the first to meet the rule.** 0 regressions on the full v1/v2 golden corpus (`v2_errors` drops
+from baseline's 1 to 0 — it incidentally also fixes a pre-existing miss on
+`dlg-chitchat-then-security` t1); the exact DEBT-090 target chunk (not just "some chunk of the
+right document", the stricter check) now reaches the final top_n; latency unaffected (well inside
+the Ronda-2 margin, p95 ≤ 1.35s, and the production floor, ≤ 1.5s — a heading adds only a handful
+of tokens within `reranker_max_length=256`). Variant 2 (weighted RRF) would ALSO have passed and
+additionally fixes a new-focus-set item variant 1 does not — not chosen, because the task's own
+rule is "first variant that meets the rule wins", not "best variant"; recorded here so a future
+block does not re-discover it from scratch. Variants 3a/3b (quota pools) are rejected: they
+introduce a NEW regression (`typo-hell-midsentence-2`, a non-follow-up v2 item previously
+correct) and do not fix the target chunk at all.
+
+**Implemented:** `backend/src/rag_app/reranking.py`, `CrossEncoderReranker.rerank` — the pairs fed
+to `model.predict()` are now `(query, f"{candidate.heading}\n{candidate.text}")` instead of
+`(query, candidate.text)`; `candidate.text` itself (used downstream for citations/generation) is
+unchanged. Test: `backend/tests/test_reranking.py::test_rerank_passes_the_chunk_heading_to_the_cross_encoder`
+(fails on pre-fusion-pool code, confirmed against a `git archive` copy of this block's base
+commit — a fake model that only rewards a pair whose TEXT contains "Primary Defenses" ties on the
+old code, since neither candidate's own heading is ever visible, and a stable sort then keeps the
+original order).
+
+**Self-reported boundary (per the DA-13-J2-1 rule — written here, not only in the block
+report).** While building this matrix, a SEPARATE live replay of the EXACT same target-turn query
+("How do I prevent OS command injection?") against the SAME restored seed, in two separate process
+invocations a few minutes apart, placed `cs-os-command-injection-defense::2` at two different RRF
+positions (once outside the top-10 pool entirely, rank ~16, matching retrieval-rank-fix's own
+documented diagnosis; once INSIDE the diversified pool, close to its boundary). The retrieval
+code and the restored data were identical both times; the most likely source is small run-to-run
+floating-point non-determinism in the fresh query embedding call (`OllamaEmbedder`/`bge-m3`),
+shifting a borderline nearest-neighbour ordering — a DIFFERENT, narrower instance of the same
+class of non-determinism `eval-determinism` (DEC-064) already found and partly fixed for the
+router/judge/generation side (`OLLAMA_NUM_PARALLEL=1`, `exam_env.toml`'s fixed manifest) but not
+investigated here for the embedding call specifically. This jitter does NOT affect the matrix
+decision above (all 6 variants in one measurement pass share the SAME raw vector/BM25 lists per
+query, computed once, so the variant-vs-variant comparison is unaffected) but means a SINGLE
+retrieval replay of a borderline query, on its own, is not fully reproducible evidence — a future
+investigation into embedding-call determinism (scope: whether Ollama's `bge-m3` serving path is
+sensitive to batching/threading for a single, unbatched embed call) is a reasonable follow-up, not
+attempted here (out of this block's scope and budget).
+
+**New, user-reviewed regression set (`eval/golden_set_v2_fusion_focus.jsonl`,
+`status/blocks/fusion-pool_revision-usuario.md`) — measured, not gating.** 1 of its 6 brand-new
+items (`focus-oscmd-paraphrase-noliteral`, a paraphrase of the OS-command prevention question
+with none of the corpus's own words) still misses doc-level with the WINNING variant 1 (fixed
+instead by variant 2a and both quota variants, none of which won); the other 5 items (copies of
+the 4 DEBT-088 turns + 2 edition-ranking items) already pass. Per the task's own instruction, this
+does not block the decision above; the set stays "awaiting user review" until the user has read
+the plain-Spanish sheet.
+
 ## Costs
 
 *Measured the day after each promotion* (Cost Management query) and compared with the caps:

@@ -90,6 +90,47 @@ def test_rerank_down_weights_a_low_value_chunk_below_a_substantive_one(
     assert [c.chunk_uid for c in ranked] == ["overview", "ref"]
 
 
+class _FakeHeadingAwarePredictModel:
+    """Scores a pair higher only when its passed TEXT names "Primary Defenses" -- simulates
+    the cross-encoder seeing more of a chunk's own section context when it is told the
+    chunk's heading, not just its body prose (DEC-099/DEBT-090, block fusion-pool)."""
+
+    def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        return [0.9 if "Primary Defenses" in text else 0.4 for _, text in pairs]
+
+
+def test_rerank_passes_the_chunk_heading_to_the_cross_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEC-099/DEBT-090 (block fusion-pool, measured matrix -- see
+    docs/adr/adr_phase11_stability.md's "fusion-pool" decision section): the chunk that
+    actually states a defense often never repeats the query's own words in its prose -- only
+    its OWN heading does (``retrieval.py``'s own docstring: BM25 never indexes headings
+    either). Fails on pre-fusion-pool code: ``rerank`` built its pairs from
+    ``candidate.text`` alone, so neither candidate's heading is ever visible to the model --
+    both score 0.4 (tied) and a stable sort keeps the ORIGINAL order, failing the assertion
+    below. Passes once the heading is prefixed to the text scored."""
+    import rag_app.reranking as reranking
+
+    monkeypatch.setattr(
+        reranking, "load_cross_encoder", lambda *_a, **_k: _FakeHeadingAwarePredictModel()
+    )
+    reranker = reranking.CrossEncoderReranker(
+        model_name="BAAI/bge-reranker-v2-m3",
+        revision="953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+        quantize=False,
+    )
+    intro_chunk = _chunk("intro", heading="OS Command Injection Defense Cheat Sheet > Introduction")
+    intro_chunk.text = "Command injection is a type of flaw."
+    defense_chunk = _chunk(
+        "defense", heading="OS Command Injection Defense Cheat Sheet > Primary Defenses"
+    )
+    defense_chunk.text = "Avoid calling OS commands directly."
+
+    ranked = reranker.rerank("q", [intro_chunk, defense_chunk], top_n=2)
+    assert [c.chunk_uid for c in ranked] == ["defense", "intro"]
+
+
 # --- pinned revision + offline loading (DA-B-7, PHASE_TASKS row 37d) ---------------------
 
 PINNED = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"

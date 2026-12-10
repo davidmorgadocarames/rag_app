@@ -282,7 +282,21 @@ class CrossEncoderReranker:
         if not candidates:
             return []
         model = self._ensure_model()
-        pairs = [(query, candidate.text) for candidate in candidates]
+        # DEC-099/DEBT-090 (block fusion-pool, measured matrix): prefix the chunk's own
+        # hierarchical heading breadcrumb (e.g. "OS Command Injection Defense Cheat Sheet >
+        # Primary Defenses") to the text the cross-encoder scores. Fixes the chunk-dominance
+        # case `retrieval-rank-fix` diagnosed and left open (ADR "chunk dominance
+        # re-investigated" section, this module's own module docstring): the chunk that
+        # actually states a defense often never repeats the query's own words ("prevent" /
+        # "injection") in its PROSE -- only its heading does, and BM25 never sees headings
+        # either (``retrieval.py``'s own docstring) -- so the cross-encoder, which only ever
+        # saw ``candidate.text``, could not use that signal. Measured against the live
+        # gate-seed corpus (322 chunks) + the full v1/v2 golden set: 0 regressions, the named
+        # DEBT-090 target turn's correct chunk (buried at RRF rank ~16, outside the top-10
+        # pool) now reaches the final top_n, reranker p95 unaffected (well within the
+        # settings.reranker_max_length=256 budget -- a heading adds a handful of tokens, at
+        # the cost of a little truncated body text, same truncation=True path as before).
+        pairs = [(query, f"{candidate.heading}\n{candidate.text}") for candidate in candidates]
         semaphore = _get_predict_semaphore()
         # DA-13-G1-1(b): `order_by_scores` now runs INSIDE the `rerank_inference` stage span
         # (it used to run just after it closed) so `wait_slot + cross_encoder +
