@@ -6,10 +6,13 @@ pointed a brand-new ref at a commit that was already pushed (and already gated) 
 the pre-push hook re-ran TODAY's gate against YESTERDAY's code, which legitimately failed
 checks that old commit was never written to satisfy, blocking the push. `sha_known_on_remote()`
 fixes this: a commit that is itself, or is an ancestor of, some already-known
-`refs/remotes/*` ref is skipped. A genuinely new commit is never an ancestor of any such ref,
-so real work stays fail-closed (second test below). Same throwaway-repo pattern as
-`test_k8s_prepush_scope.py`'s `_make_repo` (never touches the real clone's hook or `.gate/`
-state, never runs the real gate — `scripts/gate.sh` is stubbed to always exit 0).
+`refs/remotes/origin/*` ref is skipped. A genuinely new commit is never an ancestor of any such
+ref, so real work stays fail-closed (second test below). Scoped to `origin` only
+(DA-AZ-freeze-fix-2, AZ-freeze-fix-fix): a commit known only under a DIFFERENT remote's
+tracking ref (a fork, a mirror, a one-off comparison clone) was never gated by this hook on
+that remote, so it must NOT be allowed to skip the gate (last test below). Same throwaway-repo
+pattern as `test_k8s_prepush_scope.py`'s `_make_repo` (never touches the real clone's hook or
+`.gate/` state, never runs the real gate — `scripts/gate.sh` is stubbed to always exit 0).
 """
 
 from __future__ import annotations
@@ -120,3 +123,25 @@ def test_no_remote_tracking_refs_at_all_still_runs_the_gate(tmp_path: Path) -> N
     proc = _run_hook(repo, f"refs/heads/feature {new} refs/heads/feature {base}\n")
     assert proc.returncode == 0, proc.stderr
     assert "(worktree" in proc.stdout
+
+
+def test_a_commit_known_only_on_a_non_origin_remote_ref_does_not_skip_the_gate(
+    tmp_path: Path,
+) -> None:
+    """DA-AZ-freeze-fix-2: `sha_known_on_remote()` must be scoped to `refs/remotes/origin/*`
+    only. A commit already reachable from SOME OTHER remote's tracking ref (a fork, a mirror,
+    a one-off `git remote add` + `fetch` for comparison) was never gated by THIS hook on that
+    remote, so pushing that exact commit to `origin` must still run the gate — it must NOT be
+    treated as "already present on a known remote ref". This is exactly the scope gap
+    DA-AZ-freeze-fix-2 found: it fails (incorrectly skips) against the hook as it stood at
+    `35e445a`, before this fix scoped the scan to `refs/remotes/origin`."""
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    new = _commit_file(repo, "README2.md", "unrelated change\n")
+    # A look-alike ref under a DIFFERENT remote's namespace (e.g. a fork fetched for
+    # comparison) — never origin, never gated on this remote by this hook.
+    _set_ref(repo, "refs/remotes/fork/pr-123", new)
+    proc = _run_hook(repo, f"refs/heads/feature {new} refs/heads/feature {base}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert "(worktree" in proc.stdout  # the gate actually ran for this SHA
+    assert "already present on a known remote ref" not in proc.stdout

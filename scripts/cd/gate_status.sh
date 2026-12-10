@@ -20,7 +20,9 @@
 # second per poll and never sleeps for real. The --wait loop (deadline arithmetic, poll
 # count) runs the identical code path either way — only the time source changes — so a
 # test can assert an EXACT, deterministic number of polls instead of depending on real
-# scheduling (flaky under load: tests/test_cd_pipeline.py::test_verify_waits_for_a_late_status).
+# scheduling (flaky under load: test_verify_waits_for_a_late_status -- that test lived in
+# tests/test_cd_pipeline.py, removed from `next` with the rest of the Azure-only CD tooling
+# (DEC-098); it now exists only on branch `azure`).
 set -euo pipefail
 
 CONTEXT="secrag/gate-full"

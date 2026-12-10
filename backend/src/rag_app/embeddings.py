@@ -34,7 +34,8 @@ class OllamaEmbedder:
     T13.13.3 / DEC-049 (T13.J4-fix): every call also sends ``keep_alive``
     (``Settings.embed_keep_alive``, default "5m" -- Ollama's own server default) unless an
     explicit ``keep_alive`` is passed; see that setting's docstring for why "3h" is only ever
-    reached via an `EMBED_KEEP_ALIVE` env var `demo-mode.sh on` sets, never a code default.
+    reached via an `EMBED_KEEP_ALIVE` env var `demo-mode.sh on` sets (removed from `next` by
+    DEC-098/AZ-freeze-fix, now only on branch `azure`), never a code default.
     """
 
     def __init__(

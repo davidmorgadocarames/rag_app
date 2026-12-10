@@ -64,7 +64,8 @@ def test_validate_api_settings_rejects_embed_timeout_above_the_ingress_budget() 
 def test_default_embed_keep_alive_is_ollamas_own_5_minute_default() -> None:
     """DEC-049 (DA-13-J3J4-4): the default is Ollama's own 5-minute server default EVERYWHERE,
     including the dev PC -- only `demo-mode.sh on` raises it to "3h" via an Azure Container
-    App env var (test_demo_mode.py), never a code-level default."""
+    App env var (that behaviour was covered by test_demo_mode.py, removed from `next` by
+    DEC-098/AZ-freeze-fix and now only on branch `azure`), never a code-level default."""
     assert _settings().embed_keep_alive == "5m"
 
 

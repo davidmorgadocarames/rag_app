@@ -808,12 +808,15 @@ Azure runs all three apps (backend, Ollama, frontend) at **min-replicas 0** by d
 traffic, no cost, but a cold start (a fresh replica + the Ollama model it needs) takes long
 enough that the very first question after a while can be slow. **Demo mode is frozen (DEC-098,
 2026-12-10):** `scripts/azure/demo-mode.sh`/`demo-guard.sh` and the hourly
-`.github/workflows/demo-guard.yml` safety net were removed from `next`/`main` with the rest of
-the Azure-only tooling — they still exist, unchanged, on the read-only `azure` branch. No demo
-runs until `AZ-cycle`/`AZ-video` recreate one (`docs/adr/adr_azure_freeze.md`); that block also
-needs to restore an equivalent scale-down safety net before any app is woken again, since the
-hourly guard no longer runs at all (GitHub only fires a `schedule` trigger from the default
-branch's own workflow file, which no longer exists).
+`.github/workflows/demo-guard.yml` safety net were removed from `next` with the rest of the
+Azure-only tooling — they still exist, unchanged, on the read-only `azure` branch, **and (for
+now) on `main` too**, since GitHub only ever runs a `schedule` trigger from the default
+branch's own copy of the workflow file. The hourly safety net therefore keeps firing normally
+from `main`, unaffected, until whatever eventually promotes this removal into `main` — at that
+point the guard stops, so `AZ-cycle` must restore an equivalent scale-down safety net (from the
+private tools / `azure` branch) **before any promotion of `next` to `main` or any Azure
+wake-up**. No demo runs until `AZ-cycle`/`AZ-video` recreate one
+(`docs/adr/adr_azure_freeze.md`).
 
 The commands used to be `scripts/azure/demo-mode.sh on|status|off` (fixed 3h window, tags every
 app `secrag-demo-until=<now + 3h>`, rolls back everything on a failed health check — DA-11bH-1/

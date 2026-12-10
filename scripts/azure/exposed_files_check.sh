@@ -11,8 +11,10 @@
 #
 # No secrets: a public ingress URL with a fixed, hardcoded path list — only the URL and the
 # resulting HTTP status are ever printed, never a response body (same discipline as
-# scripts/cd/health_check.sh). Used by the Azure smoke (T12.6b.6) and callable locally
-# against any running frontend (`npm run dev`/`start`, or the gate's own e2e stack).
+# scripts/cd/health_check.sh used to have before that script was removed from `next` with
+# the rest of the Azure-only CD tooling (DEC-098) -- it now exists only on branch `azure`).
+# Used by the Azure smoke (T12.6b.6) and callable locally against any running frontend
+# (`npm run dev`/`start`, or the gate's own e2e stack).
 set -euo pipefail
 
 base="${1:-}"

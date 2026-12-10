@@ -50,7 +50,11 @@ set -uo pipefail
 # "asynchronous list" semantics) -- and once ignored, that disposition survives every
 # exec() this process or its children do (an exec() only resets signals that are *caught*
 # back to default; SIG_IGN is preserved), which is exactly what broke the
-# test_db_tunnel.py signal tests three times on 2026-11-25 (F24). A plain foreground
+# test_db_tunnel.py signal tests three times on 2026-11-25 (F24) -- that test file was
+# removed from `next` with the rest of the Azure-only CD tooling (DEC-098, AZ-freeze-fix)
+# and now exists only on branch `azure`, but the underlying signal-disposition risk this
+# guard defends against (any child process, incl. `psql`) is general and still live. A
+# plain foreground
 # invocation (incl. this script's own `bash "$SELF" --run-step ...` re-entrant children,
 # the pre-push hook, CI's `gate.sh --only ...`, and the Bash-tool's own
 # run_in_background mechanism -- verified empirically: it does not set SIGINT to
@@ -73,8 +77,9 @@ check_not_backgrounded() {
     echo "FAIL (F24): scripts/gate.sh refuses to start — SIGINT and SIGQUIT are both" >&2
     echo "  ignored, which means this shell launched it as a manual background job" >&2
     echo "  (\`cmd &\`, \`nohup cmd &\`, or \`( cmd & )\`). That changes signal disposition" >&2
-    echo "  for every child process (incl. psql) and breaks test_db_tunnel.py's signal" >&2
-    echo "  tests (DA-13-HI-2). Run it in the foreground, via the pre-push hook, via CI," >&2
+    echo "  for every child process (incl. psql) -- it broke test_db_tunnel.py's signal" >&2
+    echo "  tests (DA-13-HI-2) before that file moved to branch 'azure' (DEC-098); the" >&2
+    echo "  same risk is general. Run it in the foreground, via the pre-push hook, via CI," >&2
     echo "  or via the sanctioned tool's own background-run mechanism instead." >&2
     echo "  Deliberate override: GATE_BACKGROUND_OK=1 scripts/gate.sh ..." >&2
     exit 1

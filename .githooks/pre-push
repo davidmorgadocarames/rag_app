@@ -38,9 +38,14 @@
 # which can legitimately fail checks that old commit was never written to satisfy (it blocked
 # publishing the frozen ref). `sha_known_on_remote()` below skips the gate (and the --k8s
 # check) for exactly that case: a commit that is itself, or is an ancestor of, some ref already
-# under `refs/remotes/*` (known from the last fetch -- this hook never fetches). A genuinely
-# NEW commit is never an ancestor of any already-known remote ref, so real work stays
-# fail-closed: this only ever widens what is SKIPPED, never what is required.
+# under `refs/remotes/origin/*` (known from the last fetch of OUR OWN trusted push remote --
+# this hook never fetches). Scoped to `origin` only (DA-AZ-freeze-fix-2, AZ-freeze-fix-fix):
+# the safety argument only holds for a ref this same hook already gated on a push to `origin`
+# -- a ref under any OTHER remote (a fork, a mirror, a one-off `git remote add` + `fetch`) was
+# never gated by this hook at all, so a look-alike commit object fetched from there must never
+# be allowed to skip the gate. A genuinely NEW commit is never an ancestor of any already-known
+# `origin` ref, so real work stays fail-closed: this only ever widens what is SKIPPED, never
+# what is required.
 set -euo pipefail
 
 K8S_TOUCH_PATTERNS=(
@@ -111,18 +116,20 @@ k8s_pass_recorded() {
 }
 
 # sha_known_on_remote <main_root> <sha>: 0 (true) when <sha> is itself, or is an ancestor of,
-# some ref already under refs/remotes/* in this clone (known from the last fetch -- never
-# triggers one). Used to skip BOTH the --k8s requirement and the full gate for a commit that
-# was already pushed (and already gated) under a different ref -- see the 2026-12-10 incident
-# note above (DEBT-079). Fails closed (returns 1, "not known") on any git error, so a doubt
-# always re-runs the gate.
+# some ref already under refs/remotes/origin/* in this clone (known from the last fetch of
+# `origin` -- never triggers one). Used to skip BOTH the --k8s requirement and the full gate
+# for a commit that was already pushed (and already gated) under a different ref ON ORIGIN --
+# see the 2026-12-10 incident note above (DEBT-079). Scoped to `origin` only
+# (DA-AZ-freeze-fix-2): any OTHER remote (a fork, a mirror, a one-off comparison clone) was
+# never gated by THIS hook, so a commit known only there must never skip the gate. Fails
+# closed (returns 1, "not known") on any git error, so a doubt always re-runs the gate.
 sha_known_on_remote() {
   local root="$1" sha="$2" ref
   git -C "$root" cat-file -e "${sha}^{commit}" 2>/dev/null || return 1
   while IFS= read -r ref; do
     [ -n "$ref" ] || continue
     git -C "$root" merge-base --is-ancestor "$sha" "$ref" 2>/dev/null && return 0
-  done < <(git -C "$root" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null)
+  done < <(git -C "$root" for-each-ref --format='%(refname)' refs/remotes/origin 2>/dev/null)
   return 1
 }
 

@@ -139,13 +139,16 @@ narrative (`adr_phase14_assistant.md`). Recorded as a deviation in
 
 **DA-AZ-freeze-1 resolved:** `.github/workflows/demo-guard.yml` logs into Azure (OIDC) and
 scales Container Apps down on an hourly `schedule` — confirmed Azure-only, no gating, no local
-caller. Removed per the instruction above. **Operational consequence worth flagging:** GitHub
-only ever runs a `schedule` trigger from the repository's *default* branch (the workflow's own
-header comment said so); once this file is gone from `main`, the hourly scale-down safety net
-stops running *at all* — not merely "frozen on a branch nobody pushes to" like the rest of this
-ADR's code, but functionally disabled repo-wide, even if someone brings an app back up via
-`demo-mode.sh` from the `azure` branch before `AZ-cycle` rebuilds an equivalent guard. See the
-block's "Needs the user's decision" for the options.
+caller. Removed per the instruction above, from `next` only. **Operational consequence,
+correctly scoped (DA-AZ-freeze-fix-1):** GitHub only ever runs a `schedule` trigger from the
+repository's *default* branch's own copy of the workflow file (the workflow's own header
+comment said so). The default branch is `main`, and `main` is unaffected by this removal — it
+still has `demo-guard.yml` and keeps firing the hourly scale-down exactly as before. The loss of
+the safety net is **not current**: it only happens the moment `next` (with this file removed)
+is promoted to `main`, at which point the schedule stops repo-wide. **`AZ-cycle` must restore an
+equivalent scale-down safety net (from the private tools / `azure` branch) before any promotion
+of `next` to `main` or any Azure wake-up** — whichever comes first. See the block's "Needs the
+user's decision" for the options (the DEC row is retargeted at promotion time, not "now").
 
 **DA-AZ-freeze-3 resolved (read-only check, 2026-12-10):** `gh api .../rulesets/29158860`
 (`azure-frozen-readonly`) confirms `target: "branch"`, `conditions.ref_name.include:
