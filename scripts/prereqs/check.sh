@@ -205,19 +205,27 @@ fi
 # token permissions only matter for jobs without an explicit `permissions:` block.
 # Only lines inside the `deploy:` job block count (it ends at the next job key or a
 # top-level key).
-if awk '
-  /^[^[:space:]#]/ { d = 0 }
-  /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { d = ($1 == "deploy:") }
-  d && /^[[:space:]]+deployments:[[:space:]]*write([[:space:]]|#|$)/ { f = 1 }
-  END { exit !f }' .github/workflows/cd.yml 2>/dev/null; then
-  detail="declared on the deploy job in cd.yml"
-  if [ -n "$GH" ] && [ -n "$REPO_SLUG" ]; then
-    def="$("$GH" api "repos/$REPO_SLUG/actions/permissions/workflow" --jq .default_workflow_permissions 2>/dev/null)"
-    detail="$detail; repo default token: ${def:-unknown}"
+# DEC-098 (2026-12-10): cd.yml was removed from next/main (AZ-freeze-fix) -- it exists only
+# on the read-only `azure` branch now. There is no deploy job on this branch to check any
+# more; this is the new normal, not a configuration problem, so it is PENDING (informational),
+# never KO.
+if [ -f .github/workflows/cd.yml ]; then
+  if awk '
+    /^[^[:space:]#]/ { d = 0 }
+    /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { d = ($1 == "deploy:") }
+    d && /^[[:space:]]+deployments:[[:space:]]*write([[:space:]]|#|$)/ { f = 1 }
+    END { exit !f }' .github/workflows/cd.yml 2>/dev/null; then
+    detail="declared on the deploy job in cd.yml"
+    if [ -n "$GH" ] && [ -n "$REPO_SLUG" ]; then
+      def="$("$GH" api "repos/$REPO_SLUG/actions/permissions/workflow" --jq .default_workflow_permissions 2>/dev/null)"
+      detail="$detail; repo default token: ${def:-unknown}"
+    fi
+    report OK "workflow permission deployments: write" "$detail"
+  else
+    report KO "workflow permission deployments: write" "not declared on the deploy job in cd.yml"
   fi
-  report OK "workflow permission deployments: write" "$detail"
 else
-  report KO "workflow permission deployments: write" "not declared on the deploy job in cd.yml"
+  report PENDING "workflow permission deployments: write" "cd.yml removed from next/main (DEC-098, Azure frozen) -- lives only on branch azure now, nothing to check here"
 fi
 
 # --- local secret files (DA-D-8) -------------------------------------------------------

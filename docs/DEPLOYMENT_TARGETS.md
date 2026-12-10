@@ -11,12 +11,14 @@
 from this block on, **Docker single server** and **Kubernetes (local only)** are the two
 actively maintained, parity-tested targets. **Azure Container Apps** is kept as a frozen,
 re-creatable example — the exact code/infra that ran through phase 14 is preserved at tag
-`azure-final` and read-only branch `azure` (credentials are not revoked), and CD no longer
-deploys to it automatically (`.github/workflows/cd.yml`'s `plan` job now requires the repo
-variable `AZURE_CD_ENABLED == 'true'`, absent by default). The parity machinery below (the
-`azure_only` registry flags, the settings matrix, the adapter-contract pattern) is left in
-place rather than removed, since Azure can be brought back on request (`AZ-cycle`/`AZ-video`);
-it simply stops being exercised live.
+`azure-final` and read-only branch `azure` (credentials are not revoked). **CD and the
+Azure-only deploy tooling were removed from `next`/`main` (DEC-098, 2026-12-10)** — not merely
+gated — so a debugging/fix branch off `next` never carries Azure-only code forward; they exist
+only on the `azure` branch now (`.github/workflows/cd.yml`, `scripts/cd/**`, `deploy/azure/**`,
+most of `scripts/azure/**`). The parity machinery below (the `azure_only` registry flags, the
+settings matrix, the adapter-contract pattern) is left in place rather than removed, since
+Azure can be brought back on request (`AZ-cycle`/`AZ-video`); it simply stops being exercised
+live.
 
 ## The three targets
 
@@ -24,7 +26,7 @@ The project runs, from the **same images and the same code**, on exactly three t
 
 | Target | What it is | Where the config lives |
 |---|---|---|
-| **Azure Container Apps** | the hosted cloud option (`secrag-cae`) — **frozen since 2026-12-09 (DEC-091), re-creatable, not actively maintained** | Azure CLI commands in the private runbook (no committed main-app env template — see "Known boundary" below); `deploy/azure/jobs/*.yaml` for the Jobs; the exact frozen state is tag `azure-final` / branch `azure` |
+| **Azure Container Apps** | the hosted cloud option (`secrag-cae`) — **frozen since 2026-12-09 (DEC-091), re-creatable, not actively maintained** | Azure CLI commands in the private runbook (no committed main-app env template — see "Known boundary" below); `deploy/azure/jobs/*.yaml` for the Jobs — removed from `next`/`main` (DEC-098), lives only on the `azure` branch now; the exact frozen state is tag `azure-final` / branch `azure` |
 | **Docker single server** | self-hosted, one machine, `docker compose` | `docker-compose.yml` + `.env` (copy of `.env.example`) |
 | **Kubernetes (local only, no AKS)** | self-hosted, a real cluster (k3d locally, any conformant cluster in principle) | `deploy/k8s/base/**` + `deploy/k8s/overlays/local/**` |
 

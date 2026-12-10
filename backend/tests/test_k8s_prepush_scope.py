@@ -157,6 +157,59 @@ def test_push_to_main_keeps_diffing_against_main_even_if_origin_next_exists(
     assert "no matching .gate/k8s-pass PASS" not in proc.stderr
 
 
+def test_blk_branch_unaffected_when_origin_next_gains_k8s_after_branching(
+    tmp_path: Path,
+) -> None:
+    """DEBT-079 (1): the DA noted no test covered a `blk/*` branched off an OLD `next`
+    when `origin/next` LATER gains an unrelated k8s change (sound by construction via
+    merge-base, but never exercised). Here `blk/foo` branches BEFORE `origin/next` moves —
+    `git merge-base` must still find the ORIGINAL common ancestor regardless of which side
+    advanced further, so the block's own (k8s-free) diff is never polluted by content
+    `origin/next` only gained afterwards."""
+    repo = _make_repo(tmp_path)
+    _git(repo, "checkout", "-b", "next")
+    base_next = _git(repo, "rev-parse", "HEAD")
+    _set_ref(repo, "refs/remotes/origin/next", base_next)
+    _git(repo, "checkout", "-b", "blk/foo")
+    new = _commit_file(repo, "README2.md", "unrelated change\n")
+    # origin/next advances AFTER blk/foo branched off, with an unrelated k8s change.
+    _git(repo, "checkout", "next")
+    next_tip = _commit_file(repo, "deploy/k8s/base/later.yaml", "kind: ConfigMap\n")
+    _set_ref(repo, "refs/remotes/origin/next", next_tip)
+    proc = _run_hook(repo, _new_branch_push_stdin("blk/foo", new))
+    assert proc.returncode == 0, proc.stderr
+    assert "no matching .gate/k8s-pass PASS" not in proc.stderr
+
+
+def test_same_sha_pushed_to_two_refs_in_one_invocation_only_the_first_refs_fallback_wins(
+    tmp_path: Path,
+) -> None:
+    """DEBT-079 (2), documented not fixed (low severity, rare: one `git push` with two
+    refspecs for the identical NEW commit). `remote_sha_of`/`remote_ref_of` key by
+    `local_sha`, so only the FIRST ref's own `remote_sha` survives the dedupe. Here the same
+    commit is pushed to 'blk/foo' first (its remote_sha is a real ancestor two commits back,
+    so k8s_touch_required takes the DIRECT old..new diff path and sees the k8s file committed
+    in between) and to 'main' second (remote_sha all-zero — its own fallback, diffing from
+    main's tip, would see no k8s file at all). The first ref's conclusion (required) wins for
+    the whole SHA, even though the SECOND ref alone would have said "not required" — pinned
+    here so a future change to the dedupe is a deliberate, reviewed decision, not a silent
+    behaviour change."""
+    repo = _make_repo(tmp_path)
+    init = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-b", "mainline")
+    main_tip = _commit_file(repo, "deploy/k8s/base/x.yaml", "kind: ConfigMap\n")
+    _git(repo, "branch", "-f", "main", main_tip)
+    _git(repo, "checkout", "-b", "blk/foo", main_tip)
+    new = _commit_file(repo, "README2.md", "unrelated change\n")
+    stdin = (
+        f"refs/heads/blk/foo {new} refs/heads/blk/foo {init}\n"
+        f"refs/heads/main {new} refs/heads/main {ZERO}\n"
+    )
+    proc = _run_hook(repo, stdin)
+    assert proc.returncode == 1, proc.stderr
+    assert "no matching .gate/k8s-pass PASS" in proc.stderr
+
+
 def test_k8s_touching_commit_blocked_without_a_recorded_pass(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     base = _git(repo, "rev-parse", "HEAD")

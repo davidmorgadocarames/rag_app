@@ -145,10 +145,12 @@ class Settings(JobSettings):
     # review flagged as silently tying up VRAM/RAM on a machine also used for gaming (user's
     # own standing rule). DEC-049 (user, 2026-11-23): keep the default at Ollama's own 5
     # minutes everywhere, including the dev PC, and scope the longer 3h window to an actual
-    # Azure demo only -- `scripts/azure/demo-mode.sh on` sets `EMBED_KEEP_ALIVE=3h` as a
-    # Container App env var on the BACKEND, in the SAME `az containerapp update` call it
-    # already makes to wake it (no extra revision); `off` removes the var, restoring this
-    # default.
+    # Azure demo only -- `demo-mode.sh on` (removed from `next` by DEC-098/AZ-freeze-fix,
+    # now only on branch `azure`) sets `EMBED_KEEP_ALIVE=3h` as a Container App env var on
+    # the BACKEND, in the SAME `az containerapp update` call it already makes to wake it (no
+    # extra revision); `off` removes the var, restoring this default. The `EMBED_KEEP_ALIVE`
+    # env var mechanism itself is unaffected by the removal -- only the script that used to
+    # set it is gone from `next`.
     embed_keep_alive: str = "5m"
     # T11.5.1/T11.5.3 (11b block F): adopted winner. v2-m3 fp32 (any top_k/max_length)
     # could not clear the 1.5s/2-thread floor -- see the ADR (decision 8) for the full

@@ -7,7 +7,9 @@
 - **Related:** the private Phase 13 planning record (P13-D1…D6),
   [ADR phase 11](adr_phase11_stability.md) (the CD pipeline this phase extends — plan,
   gate-status, images, migrate, deploy jobs; the digest-pinning and no-rollback invariants),
-  [`.github/workflows/cd.yml`](../../.github/workflows/cd.yml) (header comment).
+  `.github/workflows/cd.yml` (header comment) — removed from `next`/`main` since (DEC-098,
+  `docs/adr/adr_azure_freeze.md`); the exact file this ADR describes is preserved on the
+  read-only `azure` branch.
 
 ## Context
 
