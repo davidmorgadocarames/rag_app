@@ -282,6 +282,16 @@ class CrossEncoderReranker:
         if not candidates:
             return []
         model = self._ensure_model()
+        # DEC-099/DEBT-090 fix round 1 (block fusion-pool-fix): the fusion-pool block's
+        # variant 1 (prefixing the chunk's own heading breadcrumb to the text scored here)
+        # is REVERTED -- the real `--full` gate found it regresses two live items (a
+        # generic cheat sheet's one-line pointer section, whose heading literally repeats
+        # the query's words, out-scoring the specific document's substantive chunk; and a
+        # same-document chunk reorder that broke generation's own heading-code rank
+        # extraction for a chunk that WAS already retrieved) -- see the ADR's "fusion-pool
+        # fix round 1" section and status/blocks/fusion-pool.md for the measured evidence.
+        # DEBT-090 is now fixed one layer down instead, in `retrieval.hybrid_search`'s own
+        # RRF weighting (`_RRF_WEIGHTS`, variant 2a) -- measured with 0 regressions.
         pairs = [(query, candidate.text) for candidate in candidates]
         semaphore = _get_predict_semaphore()
         # DA-13-G1-1(b): `order_by_scores` now runs INSIDE the `rerank_inference` stage span

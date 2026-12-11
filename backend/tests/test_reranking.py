@@ -90,6 +90,49 @@ def test_rerank_down_weights_a_low_value_chunk_below_a_substantive_one(
     assert [c.chunk_uid for c in ranked] == ["overview", "ref"]
 
 
+class _FakeCapturingPredictModel:
+    """Records every ``(query, text)`` pair it was asked to score, so the test can assert
+    exactly what the cross-encoder sees."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        self.calls.extend(pairs)
+        return [0.5 for _ in pairs]
+
+
+def test_rerank_scores_only_the_chunk_text_never_its_heading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEC-099/DEBT-090 fix round 1 (block fusion-pool-fix): the fusion-pool block's variant
+    1 (prefixing ``candidate.heading`` to the text scored) is reverted -- the real `--full`
+    gate found it regresses two live items (status/blocks/fusion-pool.md, "Fix round 1";
+    docs/adr/adr_phase11_stability.md's "fusion-pool fix round 1" section): a generic cheat
+    sheet's one-line pointer section, whose heading happens to literally repeat the query's
+    own words, out-scored the specific document's substantive chunk; and a same-document
+    chunk reorder broke generation's own heading-code rank extraction for a chunk that WAS
+    already retrieved. DEBT-090 is now fixed one layer down, in ``retrieval.hybrid_search``'s
+    RRF weighting instead. Fails on the fusion-pool code (6c12d3b): ``rerank`` built its
+    pairs as ``(query, f"{candidate.heading}\\n{candidate.text}")``, so the captured pair's
+    text would contain the heading string below, which this assertion forbids."""
+    import rag_app.reranking as reranking
+
+    model = _FakeCapturingPredictModel()
+    monkeypatch.setattr(reranking, "load_cross_encoder", lambda *_a, **_k: model)
+    reranker = reranking.CrossEncoderReranker(
+        model_name="BAAI/bge-reranker-v2-m3",
+        revision="953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+        quantize=False,
+    )
+    chunk = _chunk("defense", heading="OS Command Injection Defense Cheat Sheet > Primary Defenses")
+    chunk.text = "Avoid calling OS commands directly."
+
+    reranker.rerank("q", [chunk], top_n=1)
+
+    assert model.calls == [("q", "Avoid calling OS commands directly.")]
+
+
 # --- pinned revision + offline loading (DA-B-7, PHASE_TASKS row 37d) ---------------------
 
 PINNED = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
