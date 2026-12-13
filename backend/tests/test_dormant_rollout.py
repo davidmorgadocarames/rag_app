@@ -95,6 +95,15 @@ def test_set_rollout_then_get_rollout_round_trips_for_a_launched_feature(
     db_session.commit()
     assert get_rollout(db_session, launched_id) == "percentage"
 
+    # Fix round 1 (found via the official `gate.sh --full` db-tests step, not one of the 3 DA
+    # items): `db_url` is session-scoped (one shared database for the whole run, conftest.py's
+    # own docstring) -- clear the row this test wrote so the very next test below, which reads
+    # the SAME `launched_id` expecting no explicit row at all, is not accidentally left with one.
+    from rag_app.switches.store import clear_switch, rollout_id
+
+    clear_switch(db_session, rollout_id(launched_id))
+    db_session.commit()
+
 
 def test_get_rollout_defaults_to_on_with_no_explicit_row(db_session: Session) -> None:
     launched_id = next(e.id for e in REGISTRY if e.stage == "launched" and not e.dev_only)
