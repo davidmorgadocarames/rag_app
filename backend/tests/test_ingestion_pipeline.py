@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from rag_app.guardrails import content_hash
-from rag_app.ingestion.pipeline import MANIFEST_FILENAME, run_ingestion
+from rag_app.ingestion.pipeline import MANIFEST_FILENAME, SlugCollisionError, run_ingestion
 
 
 def _make_data_dir(tmp_path: Path) -> Path:
@@ -120,3 +122,109 @@ def test_run_ingestion_accepts_a_separate_manifest_and_output_dirs_without_touch
     assert "doc-b::0" in extended_chunks
     assert (data_dir / "markdown_extended" / "doc-b.md").exists()
     assert (data_dir / "chunks_extended" / MANIFEST_FILENAME).exists()
+
+
+# --- DA-17-B-1 (block 17-B fix round 1): slug disjointness, default vs. non-default -------
+
+
+def test_run_ingestion_refuses_a_non_default_manifest_that_shares_a_slug_with_the_default(
+    tmp_path: Path,
+) -> None:
+    """Fails on pre-fix code: a manifest sharing a slug with the default corpus was
+    ingested without any check, and would later silently overwrite the default corpus's
+    document metadata (``indexing._upsert_document`` upserts by slug across every
+    version)."""
+    data_dir = _make_data_dir(tmp_path)  # default corpus_manifest.json has slug "doc-a"
+    (data_dir / "raw_md_extended").mkdir(parents=True)
+    (data_dir / "raw_md_extended" / "doc-a.md").write_text(
+        "# Heading\n\nColliding slug, different content.\n", encoding="utf-8"
+    )
+    colliding_manifest = {
+        "items": [
+            {
+                "slug": "doc-a",  # same slug as the default manifest's own item
+                "kind": "md",
+                "filename": "doc-a.md",
+                "title": "Doc A (extended)",
+                "version": "current",
+                "url": "https://example.com/doc-a-extended",
+                "effective_date": None,
+                "category_rank": None,
+            }
+        ]
+    }
+    (data_dir / "corpus_manifest_extended.json").write_text(
+        json.dumps(colliding_manifest), encoding="utf-8"
+    )
+
+    with pytest.raises(SlugCollisionError, match="doc-a"):
+        run_ingestion(
+            data_dir,
+            chunk_size=500,
+            chunk_overlap=0,
+            manifest_path=data_dir / "corpus_manifest_extended.json",
+            raw_md_dir=data_dir / "raw_md_extended",
+            markdown_dir=data_dir / "markdown_extended",
+            chunks_dir=data_dir / "chunks_extended",
+        )
+
+    # Refused BEFORE any chunk/markdown was written for the colliding manifest.
+    assert not (data_dir / "chunks_extended").exists()
+    assert not (data_dir / "markdown_extended").exists()
+
+
+def test_run_ingestion_allows_a_non_default_manifest_with_no_slug_overlap(
+    tmp_path: Path,
+) -> None:
+    """The happy path (no collision, e.g. the existing
+    ``test_run_ingestion_accepts_a_separate_manifest_and_output_dirs...`` test above) still
+    works after the DA-17-B-1 guard was added -- this asserts the guard itself raises
+    nothing when disjoint, the exact code path the guard's own early-return must take."""
+    data_dir = _make_data_dir(tmp_path)  # default manifest has slug "doc-a" only
+    (data_dir / "raw_md_extended").mkdir(parents=True)
+    (data_dir / "raw_md_extended" / "doc-c.md").write_text(
+        "# Heading\n\nNo collision here.\n", encoding="utf-8"
+    )
+    disjoint_manifest = {
+        "items": [
+            {
+                "slug": "doc-c",
+                "kind": "md",
+                "filename": "doc-c.md",
+                "title": "Doc C",
+                "version": "current",
+                "url": "https://example.com/doc-c",
+                "effective_date": None,
+                "category_rank": None,
+            }
+        ]
+    }
+    (data_dir / "corpus_manifest_extended.json").write_text(
+        json.dumps(disjoint_manifest), encoding="utf-8"
+    )
+
+    run_ingestion(  # must not raise
+        data_dir,
+        chunk_size=500,
+        chunk_overlap=0,
+        manifest_path=data_dir / "corpus_manifest_extended.json",
+        raw_md_dir=data_dir / "raw_md_extended",
+        markdown_dir=data_dir / "markdown_extended",
+        chunks_dir=data_dir / "chunks_extended",
+    )
+
+    assert (data_dir / "chunks_extended" / "chunks.jsonl").exists()
+
+
+def test_run_ingestion_on_the_default_manifest_itself_never_checks_for_collisions(
+    tmp_path: Path,
+) -> None:
+    """Ingesting the default manifest (``manifest_path`` omitted/equal to the default) must
+    never compare it against itself -- every slug in a manifest trivially collides with
+    itself, which would make the documented default command
+    (``python -m rag_app.ingestion --data-dir ../data``, README.md Sec 4) always raise."""
+    data_dir = _make_data_dir(tmp_path)
+
+    run_ingestion(data_dir, chunk_size=500, chunk_overlap=0)  # must not raise
+
+    assert (data_dir / "chunks" / "chunks.jsonl").exists()

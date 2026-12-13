@@ -28,6 +28,25 @@ DEFAULT_DATA_DIR = REPO_ROOT / "data"
 MANIFEST_FILENAME = "chunks.manifest.json"
 
 
+class SlugCollisionError(ValueError):
+    """Raised by :func:`run_ingestion` (DA-17-B-1, block 17-B fix round 1) when a
+    NON-default manifest shares a ``slug`` with the default corpus manifest
+    (``data_dir/corpus_manifest.json``). ``rag_app.indexing._upsert_document`` upserts
+    documents by ``slug`` ACROSS every corpus version (``docs/corpus/CORPUS_VERSIONS.md``'s
+    "different corpora produce different slugs" is a relied-on convention, not previously
+    an enforced check) -- an overlapping slug would silently overwrite the other version's
+    live document metadata instead of failing loudly, early, before any chunk is written."""
+
+
+def _manifest_slugs(path: Path) -> set[str]:
+    """Every ``slug`` in a corpus manifest file (DA-17-B-1); ``set()`` for a missing file
+    (nothing to collide with yet -- e.g. a fresh checkout with no default corpus fetched)."""
+    if not path.exists():
+        return set()
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return {item["slug"] for item in data.get("items", []) if item.get("slug")}
+
+
 @dataclass
 class IngestStats:
     """Summary of an ingestion run."""
@@ -80,6 +99,22 @@ def run_ingestion(
         raise FileNotFoundError(f"{manifest_path} not found. Run scripts/fetch_corpus.py first.")
 
     manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # DA-17-B-1 (fix round 1): a non-default manifest (e.g. the extended fetch's
+    # corpus_manifest_extended.json) must never share a slug with the default corpus
+    # manifest -- fail loudly here, before a single chunk is written, rather than letting
+    # indexing silently overwrite the default corpus's document metadata later.
+    default_manifest_path = data_dir / "corpus_manifest.json"
+    if manifest_path != default_manifest_path:
+        this_slugs = {item["slug"] for item in manifest.get("items", []) if item.get("slug")}
+        collisions = this_slugs & _manifest_slugs(default_manifest_path)
+        if collisions:
+            raise SlugCollisionError(
+                f"{manifest_path} shares {len(collisions)} slug(s) with the default "
+                f"corpus manifest {default_manifest_path} (DA-17-B-1): "
+                f"{sorted(collisions)} -- rename the colliding slug(s) before ingesting."
+            )
+
     markdown_dir.mkdir(parents=True, exist_ok=True)
     chunks_dir.mkdir(parents=True, exist_ok=True)
 
