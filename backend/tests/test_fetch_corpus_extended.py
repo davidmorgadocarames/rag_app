@@ -273,9 +273,7 @@ def test_extended_run_stops_early_once_the_total_cap_is_reached(
         {"name": "One_Cheat_Sheet.md", "type": "file"},
         {"name": "Two_Cheat_Sheet.md", "type": "file"},
     ]
-    monkeypatch.setattr(
-        module.urllib.request, "urlopen", _fake_urlopen_factory(listing, b"x" * 20)
-    )
+    monkeypatch.setattr(module.urllib.request, "urlopen", _fake_urlopen_factory(listing, b"x" * 20))
 
     exit_code = module.main(["--extended"])
 
