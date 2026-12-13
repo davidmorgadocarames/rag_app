@@ -394,16 +394,16 @@ def test_router_and_judge_calls_now_pin_num_ctx_to_match_answer_groundedness() -
     right after generate/groundedness on the SAME turn (the live stream path) or the SAME
     dialogue turn (the eval runner) -- same reasoning, same pin.
 
-    T14.3.3/T14.3.4 (block 14-D1): the off-topic redirect and the conversational abstention
-    (``assistant.replies.generate_offtopic_reply``/``.generate_abstention_reply``) are on the
-    LIVE chat path too (and the eval runner), run back-to-back with generate/groundedness in
-    the SAME process -- both pin ``num_ctx_answer`` too, same reasoning.
+    T14.3.3/T14.3.4 (block 14-D1), superseded by T15.21.2 (guardrail-fix-1, DEC-118): the
+    off-topic redirect and the conversational abstention used to be LLM-phrased calls here
+    too -- ``assistant.replies`` now makes NO LLM call at all (fixed, deterministic
+    templates), so it is no longer in the module list below.
     """
     from rag_app import agentic
-    from rag_app.assistant import fast_path, memory, replies, router
+    from rag_app.assistant import fast_path, memory, router
     from rag_app.eval import judge
 
-    for module in (agentic, judge, router, fast_path, memory, replies):
+    for module in (agentic, judge, router, fast_path, memory):
         calls = _llm_calls(Path(module.__file__))
         assert calls, f"{module.__name__}: expected at least one LLM call"
         attrs = [_num_ctx_attr_name(call) for call in calls]
@@ -504,36 +504,10 @@ def test_router_route_unchanged_on_the_non_reasoning_path() -> None:
     assert chat.bounds == [("chat_json", ROUTER_MAX_TOKENS)]
 
 
-def test_replies_offtopic_and_abstention_add_headroom_on_the_reasoning_path(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from rag_app.assistant import replies
-
-    monkeypatch.setattr(replies, "get_settings", _reasoning_settings)
-    chat = _RecordingChat()
-    replies.generate_offtopic_reply(chat, "what's the weather?", "en")
-    replies.generate_abstention_reply(chat, "q", "en")
-    assert chat.bounds == [
-        ("chat", replies.OFFTOPIC_REPLY_MAX_TOKENS + 1024),
-        ("chat", replies.ABSTENTION_REPLY_MAX_TOKENS + 1024),
-    ]
-
-
-def test_replies_offtopic_and_abstention_unchanged_on_the_non_reasoning_path() -> None:
-    from rag_app.assistant.replies import (
-        ABSTENTION_REPLY_MAX_TOKENS,
-        OFFTOPIC_REPLY_MAX_TOKENS,
-        generate_abstention_reply,
-        generate_offtopic_reply,
-    )
-
-    chat = _RecordingChat()
-    generate_offtopic_reply(chat, "what's the weather?", "en")
-    generate_abstention_reply(chat, "q", "en")
-    assert chat.bounds == [
-        ("chat", OFFTOPIC_REPLY_MAX_TOKENS),
-        ("chat", ABSTENTION_REPLY_MAX_TOKENS),
-    ]
+# T15.21.2 (guardrail-fix-1, DEC-118) removed the two reasoning-headroom tests that used to
+# live here (``test_replies_offtopic_and_abstention_*``): ``assistant.replies`` no longer
+# makes any LLM call at all (fixed, deterministic templates), so there is no bound left to
+# test -- see ``test_assistant_replies.py`` for its pure-function behaviour instead.
 
 
 def test_memory_summarize_turn_adds_headroom_on_the_reasoning_path(

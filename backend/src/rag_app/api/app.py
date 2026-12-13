@@ -5,32 +5,19 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from sqlalchemy import text
 
 from rag_app import __version__, authz, csp_report, metrics, reranking, timing, wake, warmup
 from rag_app.api import admin, auth, conversations, me_features
 from rag_app.api import registry as feature_registry
-from rag_app.api.deps import (
-    AnswerFn,
-    ReserveFn,
-    SessionDep,
-    get_answer_reserver,
-    get_answerer,
-    rate_limit_chat,
-)
-from rag_app.api.schemas import ChatRequest, ChatResponse, CitationOut, HealthResponse
-from rag_app.authz import require_permission
+from rag_app.api.deps import SessionDep
+from rag_app.api.schemas import HealthResponse
 from rag_app.config import Settings, check_dev_only_flags, get_settings, validate_api_settings
-from rag_app.csrf import require_csrf
 from rag_app.db.session import make_engine
 from rag_app.keycheck import check_master_key_fingerprint
 from rag_app.logsafe import install_log_redaction
-
-AnswererDep = Annotated[AnswerFn, Depends(get_answerer)]
-ReserverDep = Annotated[ReserveFn, Depends(get_answer_reserver)]
 
 logger = logging.getLogger("rag_app.api.app")
 
@@ -242,44 +229,15 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
             raise HTTPException(status_code=503, detail="database unreachable") from exc
         return HealthResponse(status="ok")
 
-    # Authenticated like /chat/stream: every answer costs an LLM call, so anonymous callers
-    # must not reach it. Auth runs before the rate limit so they don't consume a bucket.
-    @app.post(
-        "/chat",
-        response_model=ChatResponse,
-        tags=["rag"],
-        dependencies=[
-            Depends(require_permission("user:base", route=("POST", "/chat"), matrix=False)),
-            Depends(rate_limit_chat),
-            Depends(require_csrf),
-        ],
-    )
-    def chat(
-        request: ChatRequest,
-        session: SessionDep,
-        answerer: AnswererDep,
-        reserve: ReserverDep,
-    ) -> ChatResponse:
-        # Global daily answer cap (R6-1): counted before the LLM call; 429 once reached. In
-        # the body, so an unauthenticated, rate-limited or invalid call never uses one up.
-        with metrics.track_in_flight():
-            reserve(session, request.question)
-            answer = answerer(session, request.question, request.version)
-            return ChatResponse(
-                answer=answer.text,
-                abstained=answer.abstained,
-                grounded=answer.grounded,
-                citations=[
-                    CitationOut(
-                        marker=c.marker,
-                        chunk_uid=c.chunk_uid,
-                        heading=c.heading,
-                        version=c.version,
-                        effective_date=c.effective_date,
-                    )
-                    for c in answer.citations
-                ],
-            )
+    # T15.21.5 (guardrail-fix-1, DEC-119): the legacy, non-streaming `POST /chat` route was
+    # removed entirely here -- the web BFF already refused to proxy it (nothing in the
+    # shipped frontend ever called it), it had no per-user daily token budget
+    # (`token_budget.py`'s own "Deferred" note, guardrail-confirm item 4), and `/chat/stream`
+    # is the only real, production chat entry point. `get_answerer`/`get_answer_reserver`/
+    # `AnswerFn`/`ReserveFn` (`api/deps.py`) and `ChatRequest`/`ChatResponse` (`api/schemas.py`)
+    # existed only to serve this route and were removed with it; every backend test that
+    # exercised it now exercises `/chat/stream` instead (`test_api.py`/`test_daily_cap.py`/
+    # `test_chat_stream.py`).
 
     return app
 

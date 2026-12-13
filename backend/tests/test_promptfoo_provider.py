@@ -24,8 +24,23 @@ class _NullSession:
 
 
 class _FakeChat:
+    """guardrail-fix-1 (T15.21.1): the generate call and the groundedness-verdict call now
+    both matter -- an always-identical reply (the pre-block version of this fake) never says
+    "GROUNDED", so ``check_groundedness`` always returned ``False`` and the real answer was
+    masked by the SAME fixed string being reused as the (then LLM-phrased) abstention text
+    too -- a coincidence this fake's own lack of call sequencing hid, not evidence the
+    grounded path was ever actually exercised. Sequenced like every other such fake in this
+    codebase (e.g. ``test_generation.py::_FakeChatSync``): the first ``chat()`` call answers,
+    every one after it is the groundedness verdict."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
     def chat(self, *_a: object, **_kw: object) -> str:
-        return "SQL injection is OWASP A03:2021 -- Injection [1]."
+        self.calls += 1
+        if self.calls == 1:
+            return "SQL injection is OWASP A03:2021 -- Injection [1]."
+        return "GROUNDED"
 
     def chat_json(self, _messages: object, _schema: object, *, fallback: Any, **_kw: object) -> Any:
         return fallback

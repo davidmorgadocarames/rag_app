@@ -216,8 +216,10 @@ correct, since that is what production's own baseline deployment actually has to
 for it). Confirmed this forcing cannot bypass the cost guard or change which client answers a
 call: every real call site this module's own ``evaluate_dialogues`` chain reaches
 (``generation.answer_from_chunks``, ``assistant.{router.route, fast_path.
-generate_chitchat_reply, replies.generate_offtopic_reply}``, ``assistant.memory.
-summarize_turn``, ``eval.judge.{judge_correctness,judge_no_claims}``) takes its ``ChatClient``
+generate_chitchat_reply}``, ``assistant.memory.summarize_turn``,
+``eval.judge.{judge_correctness,judge_no_claims}`` -- guardrail-fix-1/T15.21.2 removed
+``replies.generate_offtopic_reply``/``.generate_abstention_reply`` from this list: neither
+makes an LLM call any more) takes its ``ChatClient``
 as an EXPLICIT, required parameter -- never ``rag_app.llm.make_chat_client()`` (which is the
 only place ``LLM_PROVIDER`` picks between ``OllamaChat``/``AzureOpenAIChat`` at all) -- so
 every one of those calls keeps going through the SAME ``AzureOpenAIChat`` instance this
@@ -258,7 +260,6 @@ from pydantic import BaseModel
 from rag_app.agentic import REWRITE_MAX_TOKENS
 from rag_app.assistant.fast_path import CHITCHAT_REPLY_MAX_TOKENS
 from rag_app.assistant.memory import MEMORY_SUMMARY_MAX_TOKENS
-from rag_app.assistant.replies import ABSTENTION_REPLY_MAX_TOKENS, OFFTOPIC_REPLY_MAX_TOKENS
 from rag_app.assistant.router import ROUTER_MAX_TOKENS, RouterOutput, build_router_messages
 from rag_app.config import Settings, get_settings
 from rag_app.eval.dataset import DEFAULT_GOLDEN_SET_V2, Dialogue, load_dialogues
@@ -2030,18 +2031,18 @@ def check_config_lines(explicit_prices: Path | None = None) -> list[str]:
     return lines
 
 
-# The 9 call types every real LLM call site in this app tags its own `effective_bound` call
+# The 7 call types every real LLM call site in this app tags its own `effective_bound` call
 # with (config.py part 2g) -- `call_type -> that call site's own real, fixed, non-reasoning
 # base constant`. "answer" has no module-level constant of its own (its base is
-# `Settings.max_tokens`, read fresh below instead).
+# `Settings.max_tokens`, read fresh below instead). guardrail-fix-1 (T15.21.2, DEC-118)
+# removed "offtopic"/"abstention" from this list -- `assistant.replies` makes no LLM call
+# at all any more (fixed, deterministic templates), so there is no bound left to show.
 _SHOW_BOUNDS_CALL_TYPES: tuple[str, ...] = (
     "router",
     "answer",
     "groundedness",
     "rewrite",
     "chitchat",
-    "offtopic",
-    "abstention",
     "memory",
     "judge",
 )
@@ -2072,8 +2073,6 @@ def show_bounds_lines() -> list[str]:
         "groundedness": GROUNDEDNESS_MAX_TOKENS,
         "rewrite": REWRITE_MAX_TOKENS,
         "chitchat": CHITCHAT_REPLY_MAX_TOKENS,
-        "offtopic": OFFTOPIC_REPLY_MAX_TOKENS,
-        "abstention": ABSTENTION_REPLY_MAX_TOKENS,
         "memory": MEMORY_SUMMARY_MAX_TOKENS,
         "judge": JUDGE_MAX_TOKENS,
     }

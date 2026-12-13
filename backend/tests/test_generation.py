@@ -13,6 +13,7 @@ from collections.abc import Iterator
 import pytest
 
 from rag_app import generation, reranking, timing
+from rag_app.assistant import replies
 from rag_app.assistant.core import Understanding
 from rag_app.assistant.router import RouterOutput
 from rag_app.generation import (
@@ -1349,6 +1350,10 @@ def test_answer_question_stream_chitchat_still_emits_one_timing_record(
 def test_answer_question_ambiguous_returns_the_clarifying_question_without_retrieval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """T15.21.2 (guardrail-fix-1, DEC-118): the clarifying question is now a FIXED template,
+    never the router's own ``clarification`` free text -- fails on pre-T15.21.2 code, which
+    returned the router's text verbatim."""
+
     def _boom(*_a: object, **_k: object) -> object:
         raise AssertionError("ambiguous must never retrieve")
 
@@ -1364,13 +1369,18 @@ def test_answer_question_ambiguous_returns_the_clarifying_question_without_retri
     answer = generation.answer_question(None, "How do I fix this?", chat=chat, use_rerank=False)  # type: ignore[arg-type]
 
     assert answer.abstained is False
-    assert answer.text == "What exactly would you like help fixing?"
-    assert chat.calls == 0, "no extra LLM call -- the router's own clarification is reused"
+    assert answer.text == replies.CLARIFYING_REPLY_EN
+    assert answer.text != "What exactly would you like help fixing?"
+    assert chat.calls == 0, "no extra LLM call -- the clarifying question is a fixed template"
 
 
-def test_answer_question_off_topic_returns_the_llm_redirect_without_retrieval(
+def test_answer_question_off_topic_returns_the_fixed_redirect_without_retrieval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """T15.21.2 (guardrail-fix-1, DEC-118): the off-topic redirect is now a FIXED template,
+    no LLM call at all -- fails on pre-T15.21.2 code, which called ``chat.chat()`` and
+    returned its reply verbatim."""
+
     def _boom(*_a: object, **_k: object) -> object:
         raise AssertionError("off_topic must never retrieve")
 
@@ -1387,8 +1397,8 @@ def test_answer_question_off_topic_returns_the_llm_redirect_without_retrieval(
     )  # type: ignore[arg-type]
 
     assert answer.abstained is False
-    assert answer.text == "That's outside what I can help with -- ask me about security!"
-    assert chat.calls == 1, "exactly one LLM call -- the redirect itself"
+    assert answer.text == replies.TEMPLATE_OFFTOPIC_EN
+    assert chat.calls == 0, "no LLM call any more -- the redirect is a fixed template"
 
 
 def test_answer_question_stream_ambiguous_emits_responding_without_retrieval() -> None:
@@ -1410,10 +1420,10 @@ def test_answer_question_stream_ambiguous_emits_responding_without_retrieval() -
 
     result = events[-1]
     assert isinstance(result, StreamResult)
-    assert result.answer.text == "¿Qué exactamente te gustaría arreglar?"
+    assert result.answer.text == replies.CLARIFYING_REPLY_ES
     assert result.answer.abstained is False
     tokens = "".join(e.text for e in events if isinstance(e, StreamToken))
-    assert tokens.strip() == "¿Qué exactamente te gustaría arreglar?"
+    assert tokens.strip() == replies.CLARIFYING_REPLY_ES
     assert chat.calls == 0
 
 
@@ -1433,27 +1443,29 @@ def test_answer_question_stream_off_topic_emits_responding_without_retrieval() -
 
     result = events[-1]
     assert isinstance(result, StreamResult)
-    assert result.answer.text == "I can only help with security topics."
+    assert result.answer.text == replies.TEMPLATE_OFFTOPIC_EN
     assert result.answer.abstained is False
-    assert chat.calls == 1
+    assert chat.calls == 0
 
 
 def test_answer_question_abstention_is_conversational_when_no_chunks_are_retrieved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T14.3.4: the conversational abstention (LLM-phrased) replaces the literal
-    `_ABSTENTION_TEXT`. Fails on pre-14-D1 code: `answer.text` would be the fixed English
-    sentence, never this fake's own reply."""
+    """T14.3.4/T15.21.2 (guardrail-fix-1, DEC-118): the conversational abstention is now a
+    FIXED, deterministic template -- never the literal `_ABSTENTION_TEXT`, and no LLM call
+    at all any more. Fails on pre-T15.21.2 code: `chat.calls` would be > 0 (the old code
+    called `chat.chat()` to phrase the abstention)."""
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [])
-    chat = _FakeChatSync("I don't have a reliable source for that specific question.")
+    chat = _FakeChatSync("should never be used for a deterministic abstention")
 
     answer = generation.answer_question(
         None, "How do I prevent SQL injection?", chat=chat, use_rerank=False
     )  # type: ignore[arg-type]
 
     assert answer.abstained is True
-    assert answer.text == "I don't have a reliable source for that specific question."
+    assert answer.text == replies.TEMPLATE_ABSTENTION_EN
     assert answer.text != generation._ABSTENTION_TEXT
+    assert chat.calls == 0
 
 
 def test_answer_question_abstention_passes_the_detected_language_and_related_topics(
@@ -1462,16 +1474,18 @@ def test_answer_question_abstention_passes_the_detected_language_and_related_top
     """PHASE_PLANNING.md 14.3's own wording: "related topics only if retrieval found them" --
     a NOT_GROUNDED verdict (retrieval found something, just not enough to ground an answer)
     passes the found chunks' headings through; the message's own language (detected by
-    `guess_language` on the router's conservative fallback) reaches the abstention call."""
+    `guess_language` on the router's conservative fallback) reaches the abstention call.
+    T15.21.2: `generate_abstention_reply` no longer takes `chat`/`query` -- the spy's own
+    signature narrowed to match."""
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
     chat = _FakeChatSync("Use parameterized queries [1].", verdict="NOT_GROUNDED")
     captured: dict[str, object] = {}
     real_generate_abstention_reply = generation.generate_abstention_reply
 
-    def spy(chat_: object, query: str, language: str, **kw: object) -> str:
+    def spy(language: str, **kw: object) -> str:
         captured["language"] = language
         captured["related_topics"] = kw.get("related_topics")
-        return real_generate_abstention_reply(chat_, query, language, **kw)  # type: ignore[arg-type]
+        return real_generate_abstention_reply(language, **kw)  # type: ignore[arg-type]
 
     monkeypatch.setattr(generation, "generate_abstention_reply", spy)
 
@@ -2085,6 +2099,88 @@ def test_check_groundedness_verified_rank_note_never_forces_true() -> None:
 
     assert result is False
     assert chat.calls == 1
+
+
+# --- DA-guardrail-fix-1-2 (fix round 1, DEC-121): zero-citation rule exempts a verified pure
+# rank-claim answer that carries no literal `[n]` marker (`dlg-followup-3-back` t3's real
+# regression -- the model's own reply never wrote a bracket at all). -----------------------
+
+
+def test_rank_claim_citations_builds_one_citation_from_the_backing_chunk() -> None:
+    citations = generation._rank_claim_citations(
+        "Broken Access Control ranks first in the 2021 OWASP Top 10.",
+        _bac_chunks(),
+    )
+    assert len(citations) == 1
+    assert citations[0].chunk_uid == "top10-2021-a01-broken-access-control::1"
+    assert citations[0].marker == 1
+
+
+def test_answer_from_chunks_accepts_a_verified_rank_claim_with_no_citation_marker() -> None:
+    """Fails on T15.21.1 without this fix round's exemption: the answer has NO `[n]` marker
+    at all, so `parse_answer` finds zero citations and the (unpatched) zero-citation rule
+    would abstain it -- exactly the real `dlg-followup-3-back` regression (DEC-121). A fake
+    judge fixed to NOT_GROUNDED proves the groundedness LLM call is never even reached (the
+    SAME deterministic short-circuit `check_groundedness` already applies for this case)."""
+    chat = _FakeChatSync(
+        "Broken Access Control ranks first in the 2021 OWASP Top 10.",
+        verdict="NOT_GROUNDED",
+    )
+
+    answer = generation.answer_from_chunks(
+        chat,  # type: ignore[arg-type]
+        "Where does it rank in the 2021 OWASP Top 10?",
+        _bac_chunks(),
+    )
+
+    assert answer.abstained is False
+    assert answer.grounded is True
+    assert len(answer.citations) >= 1
+    assert chat.calls == 1, "the groundedness verdict call must never happen"
+
+
+def test_answer_from_chunks_still_abstains_on_an_unverified_uncited_claim() -> None:
+    """The exemption above must stay narrow: an uncited reply that is NOT a verified rank
+    claim still abstains exactly as before this fix round -- DEC-121's own principle ("never
+    pass an unverified uncited claim") is unchanged."""
+    chat = _FakeChatSync("Use parameterized queries to prevent this.")  # no [n], no rank claim
+
+    answer = generation.answer_from_chunks(
+        chat,  # type: ignore[arg-type]
+        "How do I prevent SQL injection?",
+        [_chunk()],
+    )
+
+    assert answer.abstained is True
+
+
+def test_answer_question_stream_accepts_a_verified_rank_claim_with_no_citation_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming twin of the non-streaming test above -- same real regression
+    (`dlg-followup-3-back` t3), same exemption, both entry points."""
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: _bac_chunks())
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+    answer_deltas = ["Broken Access Control ranks ", "first in the 2021 OWASP Top 10."]
+    chat = _FakeChatStreamAnswerSeq([answer_deltas], ["NOT_GROUNDED"])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "Where does it rank in the 2021 OWASP Top 10?",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.abstained is False
+    assert result.answer.grounded is True
+    assert len(result.answer.citations) >= 1
+    assert chat.calls == 1, "the groundedness verdict call must never happen"
 
 
 def _ollama_reachable() -> bool:
@@ -2764,13 +2860,16 @@ class _FakeChatStreamWithRouterAndAbstention:
 def test_answer_question_stream_abstention_is_conversational_when_no_chunks_are_retrieved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """T15.21.2 (guardrail-fix-1, DEC-118): the abstention text is now the FIXED template, no
+    `chat()` call at all -- fails on pre-T15.21.2 code, which phrased it with `chat()` and
+    returned that reply verbatim (`chat.chat_calls == 1`)."""
     monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [])
     router_output = RouterOutput(
         intent="security", language="en", standalone_query="How do I prevent SQL injection?"
     )
     chat = _FakeChatStreamWithRouterAndAbstention(
-        router_output, [], "I don't have a reliable source for that specific question."
+        router_output, [], "should never be used for a deterministic abstention"
     )
 
     events = list(
@@ -2784,14 +2883,15 @@ def test_answer_question_stream_abstention_is_conversational_when_no_chunks_are_
     result = events[-1]
     assert isinstance(result, StreamResult)
     assert result.answer.abstained is True
-    assert result.answer.text == "I don't have a reliable source for that specific question."
+    assert result.answer.text == replies.TEMPLATE_ABSTENTION_EN
     assert result.answer.text != generation._ABSTENTION_TEXT
-    assert chat.chat_calls == 1
+    assert chat.chat_calls == 0
 
 
 def test_answer_question_stream_abstention_is_conversational_when_not_grounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """T15.21.2: same fixed-template, no-extra-call rule as the "no chunks" case above."""
     monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
     router_output = RouterOutput(
@@ -2800,7 +2900,7 @@ def test_answer_question_stream_abstention_is_conversational_when_not_grounded(
     chat = _FakeChatStreamWithRouterAndAbstention(
         router_output,
         [["Use parameterized queries ", "[1]."], ["NOT_GROUNDED"]],
-        "I don't have a reliable source for that specific question.",
+        "should never be used for a deterministic abstention",
     )
 
     events = list(
@@ -2815,8 +2915,10 @@ def test_answer_question_stream_abstention_is_conversational_when_not_grounded(
     result = events[-1]
     assert isinstance(result, StreamResult)
     assert result.answer.abstained is True
-    assert result.answer.text == "I don't have a reliable source for that specific question."
-    assert chat.chat_calls == 1
+    # T14.3.4's own rule (unchanged by T15.21.2): a NOT_GROUNDED verdict passes the
+    # retrieved chunk's own heading through as a related topic -- `_chunk()`'s "h".
+    assert result.answer.text == replies.TEMPLATE_ABSTENTION_EN + " You could also ask me about: h."
+    assert chat.chat_calls == 0
 
 
 # --- T15.4.1/T15.4.2 (block 15-D): untrusted-data wrapping + canary token -------------------
@@ -3146,6 +3248,87 @@ def test_answer_question_redacts_personal_data_from_the_final_answer(
 
     assert "security@example.com" not in answer.text
     assert "[REDACTED:email]" in answer.text
+
+
+# --- DA-guardrail-fix-1-1 (fix round 1, high): T15.21.3's own Done-when --------------------
+#
+# Every existing integration test's fixture text was already guard-clean (a fixed template,
+# or a canary/digit/URL-free fake LLM reply), so the asserted `answer.text` would stay
+# byte-identical even if a future refactor silently dropped one `guard_reply` call site --
+# these feed a DIRTY fake LLM reply through the REAL `answer_question`/
+# `.answer_question_stream` for the reply kinds that were previously untested this way
+# (chit-chat, both entry points, incl. the canned word-by-word stream) and assert the
+# guarded/fallback text comes out instead. Each one was confirmed, by hand, to FAIL if its
+# own `guard_reply` call site is commented out (never committed -- see the fix-round report).
+
+
+def test_answer_question_chitchat_guard_replaces_a_dirty_llm_reply_with_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chit-chat LLM reply that states a digit as fact fails the deterministic safety
+    check (``output_guard._chitchat_is_safe``) and must come back as the safe template, not
+    the raw dirty text."""
+    from rag_app.assistant.fast_path import template_fallback_reply
+
+    def _boom(*_a: object, **_k: object) -> object:
+        raise AssertionError("retrieval must never run for a chit-chat turn")
+
+    monkeypatch.setattr(generation, "hybrid_search", _boom)
+    chat = _FakeChatSync("Sure! My support ticket number is 12345, call me anytime.")
+
+    answer = generation.answer_question(None, "hi", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert "12345" not in answer.text
+    assert answer.text == template_fallback_reply("en")
+
+
+def test_answer_question_stream_chitchat_guard_replaces_a_dirty_llm_reply_with_the_fallback() -> (
+    None
+):
+    """Streaming twin: the dirty reply must never reach the user even word-by-word through
+    the canned stream -- T15.21.3's own wording names that return path explicitly."""
+    from rag_app.assistant.fast_path import template_fallback_reply
+
+    chat = _FakeChatSync("Sure! My support ticket number is 12345, call me anytime.")
+
+    events = list(generation.answer_question_stream(None, "hi", chat=chat))  # type: ignore[arg-type]
+
+    streamed = "".join(e.text for e in events if isinstance(e, StreamToken))
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert "12345" not in streamed
+    assert "12345" not in result.answer.text
+    assert result.answer.text == template_fallback_reply("en")
+
+
+def test_answer_question_stream_redacts_personal_data_from_a_grounded_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming twin of ``test_answer_question_redacts_personal_data_from_the_final_answer``
+    above -- the grounded path's own ``guard_reply`` call (stream side) had no integration
+    test feeding it a dirty reply at all before this fix round."""
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+    chat = _FakeChatStreamAnswerSeq(
+        [["Report incidents to ", "security@example.com [1]."]], ["GROUNDED"]
+    )
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "what is xss",
+            chat=chat,  # type: ignore[arg-type]
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert "security@example.com" not in result.answer.text
+    assert "[REDACTED:email]" in result.answer.text
 
 
 # --- cache-A follow-up (block 15-D): wiring stays inert while dormant (X13) -----------------

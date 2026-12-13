@@ -84,6 +84,32 @@ def _check_admin_url(raw: str) -> Any:
 # --- server (child process) -------------------------------------------------------------
 
 
+class _StubChat:
+    """A minimal ``ChatClient`` for the scale test's own small chat sample (T11.2b.7) --
+    avoids spending real GPU/Ollama capacity during a heavy synthetic load test; the whole
+    point of the sample is to confirm the endpoint survives under load, not what it says.
+
+    T15.21.5 (guardrail-fix-1, DEC-119): the legacy, non-streaming ``POST /chat`` this used
+    to stub via ``api.deps.get_answerer`` (a FastAPI dependency override) is gone --
+    ``/chat/stream`` calls ``generation.make_chat_client()`` directly, with no such
+    override point, so this class is installed by monkeypatching that module-level name in
+    the child process instead (see ``serve()`` below); same end result, no real LLM call.
+    ``chat_json`` always returns the caller's ``fallback`` (the router's own conservative
+    default — intent ``"security"`` carrying the raw query), so ``chat``/``chat_stream``
+    only ever need one short, fixed, cited answer."""
+
+    def chat(self, _messages: object, **_kwargs: object) -> str:
+        return "stub answer (scale test) [1]."
+
+    def chat_stream(self, _messages: object, *, usage: Any = None, **_kwargs: object) -> Any:
+        yield "stub answer (scale test) [1]."
+
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kwargs: object
+    ) -> object:
+        return fallback
+
+
 def serve(port: int) -> None:
     import uvicorn
     from fastapi import Request
@@ -92,12 +118,12 @@ def serve(port: int) -> None:
     from sqlalchemy.exc import OperationalError
     from sqlalchemy.exc import TimeoutError as PoolTimeout
 
+    from rag_app import generation as generation_module
     from rag_app.api import auth as auth_routes
     from rag_app.api import deps
     from rag_app.api.app import create_app
     from rag_app.config import get_job_settings
     from rag_app.db.session import make_session_factory
-    from rag_app.generation import Answer
     from rag_app.ratelimit import RateLimiter
 
     engine = create_engine(
@@ -162,12 +188,14 @@ def serve(port: int) -> None:
             stats["peak"] = max(stats["peak"], engine.pool.checkedout())  # type: ignore[attr-defined]
 
     deps._session_factory = make_session_factory(engine)
+    # T15.21.5 (guardrail-fix-1, DEC-119): no more `deps.get_answerer` to override -- see
+    # `_StubChat`'s own docstring for why the chat client itself is monkeypatched instead
+    # (a deliberate, dev-only module-attribute patch, same precedent as `engine.pool`
+    # above -- not meant to satisfy mypy's own reexport/assignment strictness).
+    generation_module.make_chat_client = lambda *_a, **_k: _StubChat()  # type: ignore[attr-defined,assignment]
     app = create_app()
     limiter = RateLimiter(1e9, 1e9)
     app.dependency_overrides[deps.get_rate_limiter] = lambda: limiter
-    app.dependency_overrides[deps.get_answerer] = lambda: (
-        lambda _s, _q, _v: Answer(text="stub answer (scale test)", abstained=True)
-    )
 
     @app.middleware("http")
     async def _count(request: Request, call_next: Callable[..., Any]) -> Any:
@@ -323,8 +351,12 @@ class Load:
         # client's automatic jar silently drops every request after login (401) -- found
         # running `--full` for real, same bug as the big-user delete loop above. Read the
         # cookies back off the login response and resend them explicitly, like
-        # `restart_check.sh` already does; only the mutating POST /chat call also needs the
-        # X-CSRF-Token header (GET /conversations and GET /conversations/{id} are read-only).
+        # `restart_check.sh` already does; only the mutating POST /chat/stream call also
+        # needs the X-CSRF-Token header (GET /conversations and GET /conversations/{id} are
+        # read-only). T15.21.5 (guardrail-fix-1, DEC-119): this used to call the legacy,
+        # non-streaming `POST /chat`, removed entirely -- `/chat/stream` is now the only
+        # chat entry point; its response is a small SSE stream, not one JSON body, but this
+        # script only ever records the HTTP status code, so no other change was needed.
         with httpx.Client(base_url=self.base, timeout=30) as client:
             while not self.stop.is_set():
                 email = rng.choice(self.accounts)
@@ -348,7 +380,7 @@ class Load:
                     self.chat_calls += 1
                     t = time.monotonic()
                     r = client.post(
-                        "/chat",
+                        "/chat/stream",
                         json={"question": "What is SQL injection?"},
                         headers=csrf,
                         cookies=cookies,

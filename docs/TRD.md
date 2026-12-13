@@ -258,8 +258,11 @@ have a conversation at all:
    turns (reset per dialogue; no DB, no encryption — a golden-set dialogue is not a real
    account).
 
-`generation.answer_question` (`POST /chat`) stays memory-less by design — it genuinely has no
-conversation (TF24) — nothing to read or write; this is a documented boundary, not a gap.
+`generation.answer_question` stays memory-less by design — it genuinely has no conversation
+(TF24) — nothing to read or write; this is a documented boundary, not a gap. **guardrail-fix-1
+(T15.21.5, DEC-119):** its former live caller, the legacy, non-streaming `POST /chat`, is
+removed — the function itself stays (the eval runner/CLI/tests still call it directly), but
+it has no HTTP route of its own any more; `/chat/stream` is the only chat entry point.
 
 **Write** (`assistant.memory.summarize_turn`, T14.2.6): one bounded `chat_json` call against
 `ConversationSummary {topics, entities, owasp_version, open_questions}` (≤
@@ -312,7 +315,8 @@ cover the column). Downgrade refuses while any conversation holds a non-null sum
 ### 6.4 Retrieval with the standalone query (T14.2.7, block 14-C2)
 
 **What changed.** The three entry points that call `understand()` — `generation
-.answer_question` (`POST /chat`), `generation.answer_question_stream` (`/chat/stream`) and
+.answer_question` (no HTTP route since guardrail-fix-1/T15.21.5; still called directly by
+the eval runner/CLI/tests), `generation.answer_question_stream` (`/chat/stream`) and
 `eval.runner.evaluate_dialogues` — now search with `rag_app.assistant.core.retrieval_query
 (decision, query)` instead of always the original message: the router's own English
 `standalone_query` when it is a genuine, non-empty rewrite, else the original `query`
@@ -599,7 +603,9 @@ documented as pre-existing, not caused by this fix, in the ADR's "Known limitati
   130s for the pre-block-H fat image (6.3 GB on GHCR) vs. a hard-coded 120s embed-wait
   timeout in the backend, so the backend answered HTTP 500 before Ollama had even finished
   waking up. Two independent fixes: (1) `EMBED_TIMEOUT_SECONDS` (default **170s**, was a
-  module constant) is the SAME setting for `/chat` and `/chat/stream` — backend cold ~60s +
+  module constant) — guardrail-fix-1 (T15.21.5) removed the legacy, non-streaming `/chat`
+  this used to also apply to; `/chat/stream` is the only HTTP entry point it bounds today —
+  backend cold ~60s +
   embed wait ≤170s + answer ~5s ≈ 235s, under Azure ingress's ~240s cutoff (waiting longer
   is useless: the ingress cuts the request first) — `validate_api_settings` fail-closed
   rejects any `EMBED_TIMEOUT_SECONDS` above 230s for the same reason (DA-11bH-4: past that
@@ -684,15 +690,16 @@ documented as pre-existing, not caused by this fix, in the ADR's "Known limitati
 - **Global daily answer cap (R6-1)**: `DAILY_ANSWER_CAP` answers per UTC day for all users
   together (default 150 = the Azure value; `0` = off, allowed only with `ENV=dev`; `ENV=prod` refuses to start
   without a positive cap). The counter is `usage_daily` (`day`, `answers`, `tokens` — no
-  personal data). `/chat` and `/chat/stream` reserve the answer at request start, before any
-  LLM call, with one `INSERT … ON CONFLICT (day) DO UPDATE … WHERE answers < cap RETURNING`
-  (race-safe: concurrent requests at `cap − 1` get exactly one answer). Failed or
-  interrupted turns stay counted, but a turn that never reaches the pipeline does not (a data
-  key that cannot be unwrapped is refused before the reservation; a turn whose message cannot
-  be stored gives it back); tokens are added when the pipeline reports them. At the
-  cap: `/chat` → `429` with `Retry-After` (seconds to UTC midnight); `/chat/stream` → the
-  `conversation` event and an `error` event (`daily_cap_reached`) with the id, nothing
-  stored. The chit-chat canned reply (no LLM call) is not counted. Each refusal logs
+  personal data). `/chat/stream` (the only chat entry point since guardrail-fix-1, T15.21.5 —
+  the legacy, non-streaming `POST /chat` and its own synchronous `429`/`Retry-After` shape
+  are removed) reserves the answer at request start, before any LLM call, with one
+  `INSERT … ON CONFLICT (day) DO UPDATE … WHERE answers < cap RETURNING` (race-safe:
+  concurrent requests at `cap − 1` get exactly one answer). Failed or interrupted turns stay
+  counted, but a turn that never reaches the pipeline does not (a data key that cannot be
+  unwrapped is refused before the reservation; a turn whose message cannot be stored gives it
+  back); tokens are added when the pipeline reports them. At the cap: the `conversation` event
+  and an `error` event (`daily_cap_reached`) with the id, nothing stored. The chit-chat canned
+  reply (no LLM call) is not counted. Each refusal logs
   `daily answer cap reached: day=… cap=…` (no personal data) for the Phase 13 banner.
   Every LLM call is bounded (`max_tokens`: generation 1024, groundedness check 16), so one
   answer costs at most ~$0.0076 (ADR 11 "Costs").

@@ -703,19 +703,24 @@ def test_a_real_streamed_answer_logs_every_timing_stage_through_the_threadpool(
     _assert_no_orphans(db_engine, user)
 
 
-# --- DA-11bC-2: concurrent /chat + /chat/stream on the shared reranker, real paths ----------
+# --- DA-11bC-2: two concurrent /chat/stream requests on the shared reranker, real paths ----
 
 
-def test_concurrent_chat_and_chat_stream_requests_use_the_shared_reranker_correctly(
+def test_concurrent_chat_stream_requests_use_the_shared_reranker_correctly(
     client: Any, db_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``get_shared_reranker()`` is ONE process-wide instance (T11.4.1); ``/chat`` (FastAPI's
-    sync-route threadpool) and ``/chat/stream`` (its own worker thread, T11.2.16/DA-G2-2) both
-    call its ``.rerank()``/``.predict()``. A real ``/chat`` request and a real
-    ``/chat/stream`` request, about two different documents, fired at the same time (real
-    threads, through the actual API — only the external Ollama embed/LLM calls and the heavy
-    cross-encoder model are mocked): each must get back its own correct, uncorrupted answer —
-    no cross-talk between the two concurrent requests sharing the one reranker instance."""
+    """``get_shared_reranker()`` is ONE process-wide instance (T11.4.1), called from
+    ``/chat/stream``'s own worker thread (T11.2.16/DA-G2-2). Two real ``/chat/stream``
+    requests, about two different documents, fired at the same time (real threads, through
+    the actual API — only the external Ollama embed/LLM calls and the heavy cross-encoder
+    model are mocked): each must get back its own correct, uncorrupted answer — no cross-talk
+    between the two concurrent requests sharing the one reranker instance.
+
+    T15.21.5 (guardrail-fix-1, DEC-119): this used to fire one legacy, non-streaming
+    ``/chat`` request (FastAPI's sync-route threadpool) alongside one ``/chat/stream``
+    request -- ``/chat`` is gone, so both legs are now ``/chat/stream`` calls; the property
+    under test (no cross-talk through the ONE shared reranker instance across concurrent
+    real threads) is unchanged and still exercised for real."""
     import threading
     import time
 
@@ -830,19 +835,9 @@ def test_concurrent_chat_and_chat_stream_requests_use_the_shared_reranker_correc
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
-    def ask_sync(slug: str, question: str) -> None:
-        try:
-            barrier.wait()
-            user = _make_user(db_engine)
-            res = client.post("/chat", json={"question": question}, headers=_auth(db_engine, user))
-            assert res.status_code == 200, res.text
-            answers[slug] = res.json()["answer"]
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
-
     (sql_slug, _h1, _t1, sql_q, sql_expect), (csrf_slug, _h2, _t2, csrf_q, csrf_expect) = scenarios
     t1 = threading.Thread(target=ask_stream, args=(sql_slug, sql_q))
-    t2 = threading.Thread(target=ask_sync, args=(csrf_slug, csrf_q))
+    t2 = threading.Thread(target=ask_stream, args=(csrf_slug, csrf_q))
     t1.start()
     t2.start()
     t1.join(timeout=30)

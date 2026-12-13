@@ -5,8 +5,10 @@ Unit tests (no database): settings validation, ``Retry-After`` arithmetic, the f
 
 - the answer is reserved in ``usage_daily`` at request START, in one statement: N concurrent
   requests at ``cap - 1`` → exactly one gets through (DA-G3-1);
-- cap reached → no LLM call; ``/chat`` answers 429 + ``Retry-After`` until UTC midnight,
-  ``/chat/stream`` ends with an ``error`` event carrying the conversation id;
+- cap reached → no LLM call; ``/chat/stream`` ends with an ``error`` event carrying the
+  conversation id (T15.21.5, guardrail-fix-1, DEC-119: the legacy, non-streaming ``/chat``
+  and its own synchronous 429 + ``Retry-After`` are gone -- ``/chat/stream`` is the only
+  entry point now);
 - failed turns still count; tokens are added when known; the chit-chat canned reply (no LLM
   call) does not count; the counter starts again every UTC day.
 """
@@ -19,7 +21,6 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -279,43 +280,12 @@ def test_concurrent_streams_at_cap_minus_one_let_exactly_one_through(
     assert _usage(db_engine) == (3, 15)
 
 
-@pytest.mark.db
-def test_chat_at_the_cap_is_a_429_with_retry_after_and_no_llm_call(
-    client: Any, db_engine: Engine
-) -> None:
-    from rag_app.api.auth import get_current_user
-    from rag_app.api.deps import get_answerer
-    from rag_app.generation import Answer
-
-    calls: list[str] = []
-
-    def answerer() -> Any:
-        def _answer(_session: Any, question: str, _version: str | None) -> Answer:
-            calls.append(question)
-            return Answer(text="Use prepared statements.")
-
-        return _answer
-
-    app = client.app
-    app.dependency_overrides[get_answerer] = answerer
-    # T12.5.2: /chat now also checks a permission (always user:base for a real
-    # account) -- the fake user needs a .role, not a bare object() any more.
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role="user")
-
-    _set_answers(db_engine, 2)
-    invalid = client.post("/chat", json={"question": ""})
-    assert invalid.status_code == 422 and _usage(db_engine)[0] == 2  # never counted
-    ok = client.post("/chat", json={"question": QUESTION})
-    assert ok.status_code == 200 and len(calls) == 1
-    assert _usage(db_engine)[0] == 3
-
-    refused = client.post("/chat", json={"question": QUESTION})
-    assert refused.status_code == 429
-    assert refused.json()["detail"] == DAILY_CAP_MESSAGE
-    retry_after = int(refused.headers["Retry-After"])
-    assert 1 <= retry_after <= 86_400
-    assert len(calls) == 1, "the LLM was called after the cap was reached"
-    assert _usage(db_engine)[0] == 3
+# T15.21.5 (guardrail-fix-1, DEC-119): the legacy, non-streaming `POST /chat`'s own
+# synchronous 429 + `Retry-After` test used to live here. That shape is gone with the route
+# (it has no SSE equivalent -- `/chat/stream` ends with an `error` event instead, never an
+# HTTP 429). The properties it covered -- no LLM call once the cap is reached, the right
+# message -- are already proven on `/chat/stream` by
+# `test_concurrent_streams_at_cap_minus_one_let_exactly_one_through` above.
 
 
 # --- 14-B2-fix (DA-14-B2 findings 1+2): cap exemption keyed off the EXACT fast path only ----
@@ -366,38 +336,10 @@ def test_the_old_heuristic_would_have_called_the_compound_bypass_message_chitcha
     assert classify_intent(COMPOUND_BYPASS_MESSAGE) == "chitchat"
 
 
-@pytest.mark.db
-def test_a_compound_message_that_used_to_bypass_the_cap_is_counted_on_chat(
-    client: Any, db_engine: Engine
-) -> None:
-    """DA-14-B2 finding 2 (14-B2-fix, orchestrator option B): the new exemption is keyed off
-    ``assistant.fast_path.match_fast_path`` (exact, anchored) instead of the old
-    ``classify_intent`` heuristic -- the compound bypass message above is NOT an exact
-    greeting/thanks/farewell, so it must still be counted, unlike the old heuristic's
-    "chitchat" verdict (previous test)."""
-    from rag_app.api.auth import get_current_user
-    from rag_app.api.deps import get_answerer
-    from rag_app.generation import Answer
-
-    calls: list[str] = []
-
-    def answerer() -> Any:
-        def _answer(_session: Any, question: str, _version: str | None) -> Answer:
-            calls.append(question)
-            return Answer(text="I can only answer security questions.")
-
-        return _answer
-
-    app = client.app
-    app.dependency_overrides[get_answerer] = answerer
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role="user")
-
-    before = _usage(db_engine)[0]
-    res = client.post("/chat", json={"question": COMPOUND_BYPASS_MESSAGE})
-    assert res.status_code == 200 and calls == [COMPOUND_BYPASS_MESSAGE]
-    assert (
-        _usage(db_engine)[0] == before + 1
-    ), "the compound message was exempt from the cap -- the bypass is still open"
+# T15.21.5 (guardrail-fix-1, DEC-119): the `/chat` twin of the stream test below used to
+# live here, stubbing `get_answerer` directly -- gone with the route. The fix itself
+# (`match_fast_path`, exact/anchored) is entry-point-agnostic, and the stream twin already
+# proves it is actually wired on the only remaining entry point.
 
 
 @pytest.mark.db
@@ -429,34 +371,11 @@ def test_a_compound_message_that_used_to_bypass_the_cap_is_counted_on_chat_strea
     ), "the compound message was exempt from the cap -- the bypass is still open"
 
 
-@pytest.mark.db
-def test_an_exact_greeting_is_exempt_from_the_cap_on_chat(client: Any, db_engine: Engine) -> None:
-    """DA-14-B2 finding 1 (14-B2-fix): before this fix ``POST /chat`` had NO chit-chat
-    exemption at all -- every call counted, even an exact "hola", unlike ``/chat/stream``.
-    **Fails on 9234819**: ``reserve_daily_answer`` took no ``question`` argument and
-    unconditionally reserved a slot, so an exact greeting at the cap would have been
-    refused (429) instead of answered."""
-    from rag_app.api.auth import get_current_user
-    from rag_app.api.deps import get_answerer
-    from rag_app.generation import Answer
-
-    calls: list[str] = []
-
-    def answerer() -> Any:
-        def _answer(_session: Any, question: str, _version: str | None) -> Answer:
-            calls.append(question)
-            return Answer(text="¡Hola!", abstained=False, grounded=True)
-
-        return _answer
-
-    app = client.app
-    app.dependency_overrides[get_answerer] = answerer
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role="user")
-
-    _set_answers(db_engine, 3)  # at the cap: an exempt turn must still succeed
-    res = client.post("/chat", json={"question": "hola"})
-    assert res.status_code == 200 and calls == ["hola"]
-    assert _usage(db_engine)[0] == 3, "an exact greeting was counted against the cap"
+# T15.21.5 (guardrail-fix-1, DEC-119): the `/chat` twin of
+# `test_an_exact_spanish_greeting_is_not_counted_and_works_at_the_cap_on_chat_stream` below
+# used to live here (identical scenario -- an exact "hola" at the cap -- just stubbed through
+# the now-removed `get_answerer`). Fully redundant with that stream test even before the
+# route was removed; gone with it.
 
 
 @pytest.mark.db
@@ -719,31 +638,9 @@ def test_stream_fails_closed_when_the_counter_cannot_be_written(
     assert n == 0
 
 
-@pytest.mark.db
-def test_chat_fails_closed_when_the_counter_cannot_be_written(
-    client: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from fastapi.testclient import TestClient
-
-    from rag_app.api import deps
-    from rag_app.api.auth import get_current_user
-    from rag_app.generation import Answer
-
-    calls: list[str] = []
-
-    def answerer() -> Any:
-        def _answer(_session: Any, question: str, _version: str | None) -> Answer:
-            calls.append(question)
-            return Answer(text="Use prepared statements.")
-
-        return _answer
-
-    app = client.app
-    app.dependency_overrides[deps.get_answerer] = answerer
-    # T12.5.2: /chat now also checks a permission (always user:base for a real
-    # account) -- the fake user needs a .role, not a bare object() any more.
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role="user")
-    monkeypatch.setattr(deps, "reserve_answer", _counter_down)
-    res = TestClient(app, raise_server_exceptions=False).post("/chat", json={"question": QUESTION})
-    assert 500 <= res.status_code < 600
-    assert calls == [], "the answerer (LLM) ran without a counted answer (fail open)"
+# T15.21.5 (guardrail-fix-1, DEC-119): the `/chat` twin of the stream test above (a counter
+# write failure must fail closed) used to live here -- it tested a DIFFERENT failure SHAPE
+# specific to `/chat`'s own dependency-based reservation (an uncaught exception -> a bare
+# 500), which no longer exists once the route is gone. The underlying principle -- no
+# uncounted answer on a storage failure -- is fully covered on the only remaining entry
+# point by `test_stream_fails_closed_when_the_counter_cannot_be_written` above.
