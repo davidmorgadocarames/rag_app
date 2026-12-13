@@ -63,7 +63,7 @@ from rag_app.security import (
     verify_password,
 )
 from rag_app.signup_cap import release_new_account, reserve_new_account
-from rag_app.switches.store import is_user_suspended
+from rag_app.switches.store import is_general_lockdown_active, is_user_suspended
 
 logger = logging.getLogger("rag_app.api.auth")
 
@@ -197,7 +197,17 @@ def get_current_user(session: SessionDep, http: Request) -> User:
     full access until it expired on its own. The same per-request check ``login()`` does is
     repeated here, next to ``must_change_password`` (same pattern, same file); a DB error
     during the check propagates (fails closed -- ``is_user_suspended``/``is_engaged`` have no
-    ``except``), unlike the non-security ``email:pause_sends`` check which fails open."""
+    ``except``), unlike the non-security ``email:pause_sends`` check which fails open.
+
+    T15.14.1 (block 15-switches-wire): ``general:lockdown`` -- CurrentUserDep is the single
+    choke point every authenticated route goes through (DA-15-switches-be-1-r1's re-check
+    found no bypass: no websocket/SSE route, no refresh-token endpoint, every route incl. the
+    chat stream and every admin route resolves this same dependency) -- an admin role is
+    exempt (so the admin switches API itself, and every other admin route, stays reachable to
+    lift the lockdown), every other role is refused a plain 403 while the switch is engaged.
+    Same fail-closed contract as the suspend check right above (no ``except`` around
+    ``is_general_lockdown_active``, a store read error propagates as a 500, never silently
+    lets a locked-down caller through)."""
     cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
     if cookie_raw is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
@@ -207,6 +217,8 @@ def get_current_user(session: SessionDep, http: Request) -> User:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or expired session")
     if is_user_suspended(session, user.id):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "account suspended")
+    if user.role != "admin" and is_general_lockdown_active(session):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "general lockdown is active")
     if (
         user.must_change_password
         and (http.method, http.url.path) not in FORCED_CHANGE_ALLOWED_ROUTES
@@ -701,6 +713,17 @@ def login(
         )
         session.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "account suspended")
+    # T15.14.1 (block 15-switches-wire): ``general:lockdown`` -- a non-admin credential that
+    # is otherwise perfectly correct still never gets a session while the switch is engaged
+    # (an admin logging in to LIFT the lockdown must still be able to); same per-request
+    # check as ``get_current_user`` above, repeated here so a lockdown started before this
+    # attempt also refuses a brand-new login, not only an already-open session.
+    if user.role != "admin" and is_general_lockdown_active(session):
+        audit.record_event(
+            session, audit.EVENT_LOGIN_FAILURE, user_id=user.id, result="general_lockdown"
+        )
+        session.commit()
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "general lockdown is active")
 
     lockout.clear_lockout(session, settings.lockout_hmac_secret, request.email)
     # T12.5.3: login no longer returns a JWT -- only the session + CSRF cookies.
