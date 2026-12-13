@@ -28,6 +28,7 @@ are a human/agent checklist.
 | 14 | Evaluation data well-formed (golden set, judge labels, thresholds, baseline) | `schema-check` |
 | 15 | The gate cannot be skipped silently: tracked scripts `100755` in git and executable on disk; the pushing clone has `core.hooksPath = .githooks` and an executable `.githooks/pre-push` | `git-modes` (+ `scripts/prereqs/check.sh`; CI job `cheap-checks` for the modes) |
 | 16 | Public, tracked Markdown never names a private planning file (DEBT-026) | `private-names` |
+| 17 | GitHub Actions workflow YAML clean: no unpinned action reference, no excessive permissions, no credential persistence past checkout, no untrusted expression pasted into a `run:` script (T15.12.2) | `workflow-lint` (`actionlint` + `zizmor`, or an inline-justified zizmor finding) |
 
 ## Phase-specific norms
 
@@ -348,7 +349,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | `registry` | - | 60 s | `security-suite` | gate DB | 180 s |
 | `manifests` | - | 90 s | `restart-check` | own throwaway projects | 900 s |
 | `parity` | - | 30 s | `latency` | gate DB + seed + Ollama | 900 s |
-| | | | `e2e` | gate DB + seed + Ollama | 600 s |
+| `workflow-lint` | - | 60 s | `e2e` | gate DB + seed + Ollama | 600 s |
 | | | | `security-headers` | gate DB | 300 s |
 | | | | `zap-baseline` | gate DB | 600 s |
 | | | | `email-e2e` | gate DB | 180 s |
@@ -401,6 +402,19 @@ lightweight render smoke for `docker-compose.yml` (`docker compose config`, thro
 same pattern as `scripts/restart_check.sh`) and the local k8s overlay (`kustomize build`,
 same `--load-restrictor` flag as `manifests` above) — cheaper than `manifests`' own
 kubeconform/kube-linter pass, not a replacement for it.
+
+`workflow-lint` (T15.12.2, fast tier + CI's `cheap-checks` job): `actionlint` (syntax/
+semantics + its own `shellcheck` integration on every `run:` step, config at
+`.github/actionlint.yaml`) and `zizmor` (GitHub Actions-specific security audit — unpinned
+action references, excessive `permissions:`, credential persistence past checkout,
+template/expression injection) over every file in `.github/workflows/`. `actionlint` is
+installed by `scripts/prereqs/install.sh actionlint` (pinned, checksum-verified, same
+pattern as `shellcheck`/`jq`/`gh`); `zizmor` is pinned in `backend/requirements-dev.txt` (a
+PyPI wheel, no separate binary) and runs from the gate's own venv. Both must be clean, or a
+remaining `zizmor` finding carries an inline `# zizmor: ignore[rule] <reason>` comment —
+never a silent, repo-wide suppression in `zizmor.yml`. `cd.yml`/`demo-guard.yml` (Azure-only)
+were removed from `next` by AZ-freeze-fix (DEC-098) before this step existed; they are
+hardened separately on the read-only `azure` branch, which this step never reads.
 
 `--k8s` steps (T16.1.8): `k8s-chaos` is the one implemented check today — applies the local
 overlay via `scripts/k8s/deploy-local.sh` with short per-stage timeouts (`APPLY_FOUNDATION`,
