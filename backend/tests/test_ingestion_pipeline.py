@@ -65,3 +65,58 @@ def test_run_ingestion_manifest_hash_matches_the_actual_chunk_text(tmp_path: Pat
     ]
     for record in records:
         assert manifest[record["id"]] == content_hash(record["text"])
+
+
+# --- T17.pre.3 (block 17-B): a second corpus manifest, into its own output dirs -------------
+
+
+def test_run_ingestion_accepts_a_separate_manifest_and_output_dirs_without_touching_the_default(
+    tmp_path: Path,
+) -> None:
+    """Fails on pre-17-B code: ``run_ingestion`` only ever read ``corpus_manifest.json``
+    and wrote to ``markdown``/``chunks`` -- there was no way to ingest a SECOND corpus
+    (e.g. the extended fetch) without first overwriting the default corpus's
+    ``chunks/chunks.jsonl``, the file ``rag_app.indexing``'s own default/the gate's
+    ``--make-seed`` step reads for corpus version 1."""
+    data_dir = _make_data_dir(tmp_path)  # default corpus_manifest.json / raw_md / doc-a
+    (data_dir / "raw_md_extended").mkdir(parents=True)
+    (data_dir / "raw_md_extended" / "doc-b.md").write_text(
+        "# Heading\n\nSome genuine security content about XSS.\n", encoding="utf-8"
+    )
+    extended_manifest = {
+        "items": [
+            {
+                "slug": "doc-b",
+                "kind": "md",
+                "filename": "doc-b.md",
+                "title": "Doc B",
+                "version": "current",
+                "url": "https://example.com/doc-b",
+                "effective_date": None,
+                "category_rank": None,
+            }
+        ]
+    }
+    (data_dir / "corpus_manifest_extended.json").write_text(
+        json.dumps(extended_manifest), encoding="utf-8"
+    )
+
+    run_ingestion(
+        data_dir,
+        chunk_size=500,
+        chunk_overlap=0,
+        manifest_path=data_dir / "corpus_manifest_extended.json",
+        raw_md_dir=data_dir / "raw_md_extended",
+        markdown_dir=data_dir / "markdown_extended",
+        chunks_dir=data_dir / "chunks_extended",
+    )
+
+    # The default corpus's own chunks.jsonl/markdown are untouched (never created by this
+    # call at all -- proves the two runs are fully independent).
+    assert not (data_dir / "chunks").exists()
+    assert not (data_dir / "markdown").exists()
+
+    extended_chunks = (data_dir / "chunks_extended" / "chunks.jsonl").read_text(encoding="utf-8")
+    assert "doc-b::0" in extended_chunks
+    assert (data_dir / "markdown_extended" / "doc-b.md").exists()
+    assert (data_dir / "chunks_extended" / MANIFEST_FILENAME).exists()

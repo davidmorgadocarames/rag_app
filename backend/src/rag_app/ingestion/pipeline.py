@@ -43,9 +43,9 @@ class IngestStats:
         return self.chars // self.chunks if self.chunks else 0
 
 
-def _source_path(data_dir: Path, item: dict[str, Any]) -> Path:
-    sub = "raw_pdfs" if item["kind"] == "pdf" else "raw_md"
-    return data_dir / sub / str(item["filename"])
+def _source_path(item: dict[str, Any], *, raw_md_dir: Path, raw_pdf_dir: Path) -> Path:
+    base = raw_pdf_dir if item["kind"] == "pdf" else raw_md_dir
+    return base / str(item["filename"])
 
 
 def run_ingestion(
@@ -53,15 +53,33 @@ def run_ingestion(
     *,
     chunk_size: int,
     chunk_overlap: int,
+    manifest_path: Path | None = None,
+    raw_md_dir: Path | None = None,
+    raw_pdf_dir: Path | None = None,
+    markdown_dir: Path | None = None,
+    chunks_dir: Path | None = None,
 ) -> IngestStats:
-    """Run the full ingestion over the corpus manifest."""
-    manifest_path = data_dir / "corpus_manifest.json"
+    """Run the full ingestion over a corpus manifest.
+
+    T17.pre.3 (block 17-B): every path below defaults to the same default-corpus layout
+    this function always used (``data_dir/corpus_manifest.json``, ``data_dir/raw_md``,
+    ``data_dir/markdown``, ``data_dir/chunks``) -- an existing caller that passes none of
+    these keyword-only arguments sees IDENTICAL behaviour. Passing them explicitly lets a
+    SECOND corpus (e.g. the extended fetch's ``corpus_manifest_extended.json`` /
+    ``raw_md_extended/``) be ingested into its OWN output directories
+    (``markdown_extended/``, ``chunks_extended/``), so it never overwrites the default
+    corpus's ``chunks/chunks.jsonl`` that ``rag_app.indexing``'s own default/the gate's
+    ``--make-seed`` step reads for corpus version 1.
+    """
+    manifest_path = manifest_path or (data_dir / "corpus_manifest.json")
+    raw_md_dir = raw_md_dir or (data_dir / "raw_md")
+    raw_pdf_dir = raw_pdf_dir or (data_dir / "raw_pdfs")
+    markdown_dir = markdown_dir or (data_dir / "markdown")
+    chunks_dir = chunks_dir or (data_dir / "chunks")
     if not manifest_path.exists():
         raise FileNotFoundError(f"{manifest_path} not found. Run scripts/fetch_corpus.py first.")
 
     manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
-    markdown_dir = data_dir / "markdown"
-    chunks_dir = data_dir / "chunks"
     markdown_dir.mkdir(parents=True, exist_ok=True)
     chunks_dir.mkdir(parents=True, exist_ok=True)
 
@@ -69,7 +87,7 @@ def run_ingestion(
     records: list[dict[str, Any]] = []
 
     for item in manifest.get("items", []):
-        source_path = _source_path(data_dir, item)
+        source_path = _source_path(item, raw_md_dir=raw_md_dir, raw_pdf_dir=raw_pdf_dir)
         if item.get("status") == "failed" or not source_path.exists():
             stats.skipped += 1
             continue

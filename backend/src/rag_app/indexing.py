@@ -307,7 +307,28 @@ def main(argv: list[str] | None = None) -> int:
             " other than 1."
         ),
     )
+    parser.add_argument(
+        "--activate",
+        type=int,
+        default=None,
+        metavar="VERSION",
+        help=(
+            "T17.pre.3 (block 17-B): flip which corpus version answers retrieval, and"
+            " EXIT without touching --chunks/--corpus-version at all -- a separate,"
+            " explicit step from indexing, run only after the eval rule for that"
+            " version has passed (scripts/promote_corpus_version.sh does both in"
+            " sequence). Rollback of any corpus change = run this again with the"
+            " previous version (docs/corpus/CORPUS_VERSIONS.md)."
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if args.activate is not None:
+        session_factory = make_session_factory()
+        with session_factory() as session:
+            activate_corpus_version(session, args.activate)
+        print(f"\nActivated corpus version {args.activate}\n")
+        return 0
 
     manifest_path = args.manifest or (args.chunks.parent / MANIFEST_FILENAME)
     manifest = load_corpus_manifest(manifest_path)
@@ -321,6 +342,11 @@ def main(argv: list[str] | None = None) -> int:
     records = load_chunk_records(args.chunks)
     session_factory = make_session_factory()
     with session_factory() as session:
+        # T17.pre.3 (block 17-B): registers the target corpus_versions row (idempotent,
+        # ON CONFLICT DO NOTHING) BEFORE indexing -- the FK on chunks.corpus_version
+        # requires it to exist first, and a brand-new version (e.g. 2, the extended
+        # corpus) is never active until the explicit --activate step above runs.
+        register_corpus_version(session, args.corpus_version)
         count = index_chunks(
             session,
             records,
