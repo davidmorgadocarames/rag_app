@@ -7,11 +7,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
 from rag_app.guardrails import CorpusIntegrityError, content_hash
-from rag_app.indexing import index_chunks, load_corpus_manifest
+from rag_app.indexing import (
+    activate_corpus_version,
+    index_chunks,
+    load_corpus_manifest,
+    register_corpus_version,
+)
 
 
 def test_load_corpus_manifest_returns_none_when_the_file_does_not_exist(tmp_path: Path) -> None:
@@ -135,3 +141,77 @@ def test_index_chunks_never_crashes_when_the_cache_itself_is_broken(
 
     assert count == 1
     session.rollback.assert_called_once()  # the failed bump's own session.rollback()
+
+
+# --- T17.pre.0a (block 17-A): per-corpus-version upsert, not a global wipe ------------------
+
+
+def test_index_chunks_deletes_only_the_requested_corpus_versions_chunks() -> None:
+    """Fails on pre-17-A code: ``index_chunks`` had no ``corpus_version`` parameter at all
+    (a ``TypeError``), and its DELETE was an unconditional ``session.query(Chunk).delete()``
+    that would have wiped every corpus version, not just the one being refreshed."""
+    session = MagicMock()
+    embedder = MagicMock()
+    embedder.embed.return_value = [[0.0]]
+    records = [{"id": "doc::0", "doc_slug": "doc", "text": "hello", "ordinal": 0, "version": "v1"}]
+
+    index_chunks(session, records, embedder, corpus_version=2)
+
+    delete_call = session.execute.call_args_list[0]
+    assert "DELETE FROM chunks" in str(delete_call.args[0])
+    assert delete_call.args[1] == {"v": 2}
+
+
+def test_index_chunks_never_issues_a_global_document_wipe() -> None:
+    """Fails on pre-17-A code: the old body called ``session.query(Document).delete()``,
+    which CASCADE-deletes every chunk of every corpus version via the ``document_id``
+    foreign key -- this would make a second corpus version impossible to keep alongside
+    the first one. The new body never calls ``session.query`` at all (upsert-by-slug via
+    raw SQL instead)."""
+    session = MagicMock()
+    embedder = MagicMock()
+    embedder.embed.return_value = [[0.0]]
+    records = [{"id": "doc::0", "doc_slug": "doc", "text": "hello", "ordinal": 0, "version": "v1"}]
+
+    index_chunks(session, records, embedder)
+
+    session.query.assert_not_called()
+
+
+def test_register_corpus_version_uses_on_conflict_do_nothing_and_commits() -> None:
+    """Fails on pre-17-A code: ``register_corpus_version`` did not exist."""
+    session = MagicMock()
+
+    register_corpus_version(session, 2, active=False)
+
+    sql, params = session.execute.call_args.args
+    assert "ON CONFLICT (version) DO NOTHING" in str(sql)
+    assert params == {"v": 2, "active": False}
+    session.commit.assert_called_once()
+
+
+def test_activate_corpus_version_refuses_an_unregistered_version() -> None:
+    """Fails on pre-17-A code: the function did not exist, so nothing refused an unknown
+    version at all."""
+    session = MagicMock()
+    session.execute.return_value.first.return_value = None
+
+    with pytest.raises(ValueError, match="no corpus_versions row"):
+        activate_corpus_version(session, 99)
+
+
+def test_activate_corpus_version_flips_active_and_rebuilds_the_partial_index() -> None:
+    session = MagicMock()
+    session.execute.return_value.first.return_value = (1,)  # version 3 "exists"
+
+    activate_corpus_version(session, 3)
+
+    executed_sql = [str(c.args[0]) for c in session.execute.call_args_list if c.args]
+    assert any("SET active = false" in sql for sql in executed_sql)
+    assert any("SET active = true WHERE version = :v" in sql for sql in executed_sql)
+    assert any("DROP INDEX IF EXISTS ix_chunks_embedding_active" in sql for sql in executed_sql)
+    assert any(
+        "CREATE INDEX ix_chunks_embedding_active" in sql and "corpus_version = 3" in sql
+        for sql in executed_sql
+    )
+    session.commit.assert_called_once()

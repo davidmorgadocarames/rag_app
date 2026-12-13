@@ -418,6 +418,13 @@ alembic upgrade head                           # schema (needs the db-roles step
 python -m rag_app.indexing                     # embed chunks with bge-m3 → pgvector
 ```
 
+**T17.pre.2 (full Cheat Sheet Series + ASVS, a SECOND corpus version):**
+`python ../scripts/fetch_corpus.py --extended` fetches the whole OWASP Cheat Sheet Series +
+ASVS (via the GitHub API's directory listing, not the curated set above) into its own
+`data/raw_md_extended/` / `data/corpus_manifest_extended.json` — the default command above is
+unaffected. Ingesting/embedding that manifest as corpus version 2 is a later block
+(`docs/corpus/CORPUS_VERSIONS.md`); `--extended` only downloads and validates the metadata.
+
 **If your local Postgres already ran `alembic upgrade head` before 2026-11-30** (DA-15-C-2):
 revision `0010_session_device_hint` was extended IN PLACE for block 15-C (the security audit
 log) rather than given a new revision — a long-lived local database that already recorded

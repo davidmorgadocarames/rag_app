@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Download the SecRAG OWASP corpus from official OWASP sources.
 
-The corpus is deliberately *mini* and injection-focused, and it contains the same
-topic across OWASP editions so the system can be tested on version/date drift:
+The default (curated) corpus is deliberately *mini* and injection-focused, and it
+contains the same topic across OWASP editions so the system can be tested on
+version/date drift:
 
     Injection ranking:  A1 (2017)  ->  A03 (2021)  ->  A05 (2025)
 
@@ -12,9 +13,13 @@ ingestion pipeline). Source Markdown is downloaded to ``data/raw_md/``. A
 (version, effective_date, source URL) for later ingestion.
 
 Usage:
-    python scripts/fetch_corpus.py            # download everything (skip existing)
-    python scripts/fetch_corpus.py --force    # re-download even if present
-    python scripts/fetch_corpus.py --only md  # only markdown  (or: --only pdf)
+    python scripts/fetch_corpus.py              # download everything (skip existing)
+    python scripts/fetch_corpus.py --force      # re-download even if present
+    python scripts/fetch_corpus.py --only md    # only markdown  (or: --only pdf)
+    python scripts/fetch_corpus.py --extended   # T17.pre.2: full Cheat Sheet Series +
+                                                 # ASVS instead of the curated set above,
+                                                 # written to a SEPARATE manifest/raw dir
+                                                 # (does not touch the default corpus)
 """
 
 from __future__ import annotations
@@ -27,12 +32,23 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
+
+from rag_app.corpus.metadata_validate import validate_item
+from rag_app.corpus.profile import DEFAULT_PROFILE, CorpusProfile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = REPO_ROOT / "data"
 PDF_DIR = DATA_DIR / "raw_pdfs"
 MD_DIR = DATA_DIR / "raw_md"
 MANIFEST_PATH = DATA_DIR / "corpus_manifest.json"
+
+# T17.pre.2 (block 17-A): the extended fetch (full Cheat Sheet Series + ASVS) is a
+# SEPARATE, opt-in run (``--extended``) -- its own raw dir and manifest, so the default
+# `python scripts/fetch_corpus.py` command (README.md, the curated corpus_version-1
+# demo corpus) is completely unaffected.
+EXTENDED_MD_DIR = DATA_DIR / "raw_md_extended"
+EXTENDED_MANIFEST_PATH = DATA_DIR / "corpus_manifest_extended.json"
 
 USER_AGENT = (
     "SecRAG-corpus-fetcher/0.1 (+https://github.com/davidmorgadocarames/rag_app)"
@@ -42,6 +58,12 @@ TIMEOUT_SECONDS = 90
 RAW = "https://raw.githubusercontent.com/OWASP"
 TOP10 = f"{RAW}/Top10/master"
 CHEATSHEETS = f"{RAW}/CheatSheetSeries/master/cheatsheets"
+ASVS_RAW = f"{RAW}/ASVS/master/4.0/en"
+
+GITHUB_API = "https://api.github.com"
+CHEATSHEETS_SERIES_LISTING = f"{GITHUB_API}/repos/OWASP/CheatSheetSeries/contents/cheatsheets"
+ASVS_LISTING = f"{GITHUB_API}/repos/OWASP/ASVS/contents/4.0/en"
+GITHUB_ACCEPT = "application/vnd.github+json"
 
 
 @dataclass(frozen=True)
@@ -57,10 +79,14 @@ class Source:
     effective_date: str | None  # ISO date if reliably known, else None
     category_rank: str | None = None  # e.g. "A03" for OWASP Top 10 categories
     notes: str = ""
+    # T17.pre.2: the extended fetch (full Cheat Sheet Series + ASVS) writes into its own
+    # directory so it never collides with or overwrites the curated default corpus above.
+    base_dir: Path | None = None
 
     @property
     def dest(self) -> Path:
-        return (PDF_DIR if self.kind == "pdf" else MD_DIR) / self.filename
+        base = self.base_dir or (PDF_DIR if self.kind == "pdf" else MD_DIR)
+        return base / self.filename
 
 
 # Every URL below was verified to return HTTP 200 from the official OWASP repos.
@@ -168,6 +194,76 @@ class Result:
     error: str = ""
 
 
+def _list_github_dir(api_url: str) -> list[dict[str, Any]]:
+    """One GitHub Contents API call listing a directory (T17.pre.2) -- the FULL Cheat
+    Sheet Series and ASVS chapter lists are fetched this way instead of being hand-typed
+    here one by one, so this script never drifts out of date against either repo's real
+    contents. Raw file bytes themselves are still downloaded from ``raw.githubusercontent
+    .com`` via :func:`_download` (not rate-limited the way the authenticated-free
+    `api.github.com` listing call is)."""
+    request = urllib.request.Request(
+        api_url, headers={"User-Agent": USER_AGENT, "Accept": GITHUB_ACCEPT}
+    )
+    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
+        data = json.loads(response.read().decode("utf-8"))
+    if not isinstance(data, list):
+        raise ValueError(f"unexpected GitHub API response for {api_url}: not a directory listing")
+    return data
+
+
+def _title_from_filename(name: str) -> str:
+    return name[:-3].replace("_", " ").replace("-", " ").strip()
+
+
+def cheatsheet_series_sources() -> list[Source]:
+    """Every markdown cheat sheet in the OWASP Cheat Sheet Series repo (T17.pre.2: "full
+    Cheat Sheet Series", not the hand-picked subset in ``SOURCES`` above)."""
+    sources = []
+    for entry in _list_github_dir(CHEATSHEETS_SERIES_LISTING):
+        name = entry.get("name", "")
+        if entry.get("type") != "file" or not name.endswith(".md"):
+            continue
+        stem = name[:-3]
+        sources.append(
+            Source(
+                slug=f"cs-{stem.lower().replace('_', '-')}",
+                url=f"{CHEATSHEETS}/{name}",
+                filename=f"cheatsheet_{stem.lower()}.md",
+                kind="markdown",
+                title=f"OWASP Cheat Sheet - {_title_from_filename(name)}",
+                version="current",
+                effective_date=None,
+                notes="OWASP Cheat Sheet Series.",
+                base_dir=EXTENDED_MD_DIR,
+            )
+        )
+    return sources
+
+
+def asvs_sources() -> list[Source]:
+    """Every ASVS 4.0 chapter in the OWASP ASVS repo (T17.pre.2)."""
+    sources = []
+    for entry in _list_github_dir(ASVS_LISTING):
+        name = entry.get("name", "")
+        if entry.get("type") != "file" or not name.endswith(".md"):
+            continue
+        stem = name[:-3]
+        sources.append(
+            Source(
+                slug=f"asvs-{stem.lower().replace('_', '-')}",
+                url=f"{ASVS_RAW}/{name}",
+                filename=f"asvs_{stem.lower()}.md",
+                kind="markdown",
+                title=f"OWASP ASVS 4.0 - {_title_from_filename(name)}",
+                version="4.0",
+                effective_date=None,
+                notes="OWASP Application Security Verification Standard.",
+                base_dir=EXTENDED_MD_DIR,
+            )
+        )
+    return sources
+
+
 def _encode_url(url: str) -> str:
     """Percent-encode the path (handles spaces/parentheses in OWASP filenames)."""
     parts = urllib.parse.urlsplit(url)
@@ -209,17 +305,38 @@ def fetch(source: Source, *, force: bool) -> Result:
     return Result(source.slug, "downloaded", str(dest), len(data))
 
 
-def write_manifest(sources: list[Source], results: list[Result]) -> None:
+def write_manifest(
+    sources: list[Source],
+    results: list[Result],
+    *,
+    manifest_path: Path = MANIFEST_PATH,
+    profile: CorpusProfile = DEFAULT_PROFILE,
+) -> None:
+    """Write the manifest, validating each item's free-text fields (``title``, ``notes``,
+    ``url``) through ``rag_app.corpus.metadata_validate`` first (T17.pre.2: wires the
+    corpus-profile primitive -- ``docs/corpus/CORPUS_PROFILE.md``'s own "self-reported
+    boundaries" named this exact wiring as NOT done yet before this block). A rejected
+    field (e.g. an unsafe URL scheme smuggled in via a renamed/compromised upstream file)
+    is dropped from the item, never from the manifest as a whole -- same per-field
+    behaviour as the validator's own contract. The corpus's CC BY-SA attribution line is
+    recorded once, at the top level, from ``profile.attribution``."""
     by_key = {r.slug: r for r in results}
     items = []
     for source in sources:
         result = by_key.get(source.slug)
         entry = asdict(source)
+        entry.pop("base_dir", None)  # internal routing only, not corpus metadata
+        validated = validate_item(entry, profile)
+        for field_name in profile.validated_fields():
+            entry.pop(field_name, None)  # rejected fields end up absent, not stale
+        entry.update(validated.fields)
+        entry["rejected_fields"] = validated.rejected_fields
         entry["downloaded_bytes"] = result.bytes if result else 0
         entry["status"] = result.status if result else "unknown"
         items.append(entry)
-    MANIFEST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    MANIFEST_PATH.write_text(json.dumps({"items": items}, indent=2), encoding="utf-8")
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_data = {"profile": profile.name, "attribution": profile.attribution, "items": items}
+    manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -233,16 +350,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="restrict to one kind (pdf or md)",
     )
+    parser.add_argument(
+        "--extended",
+        action="store_true",
+        help=(
+            "T17.pre.2: fetch the full Cheat Sheet Series + ASVS instead of the curated"
+            f" default set, into {EXTENDED_MD_DIR} / {EXTENDED_MANIFEST_PATH} (never"
+            " touches the default corpus)."
+        ),
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     kind_filter = {"pdf": "pdf", "md": "markdown"}.get(args.only or "")
-    sources = [s for s in SOURCES if not kind_filter or s.kind == kind_filter]
+
+    if args.extended:
+        sources = cheatsheet_series_sources() + asvs_sources()
+        manifest_path = EXTENDED_MANIFEST_PATH
+    else:
+        sources = SOURCES
+        manifest_path = MANIFEST_PATH
+    sources = [s for s in sources if not kind_filter or s.kind == kind_filter]
 
     results: list[Result] = [fetch(s, force=args.force) for s in sources]
-    write_manifest(sources, results)
+    write_manifest(sources, results, manifest_path=manifest_path)
 
     print(f"\nSecRAG corpus fetch -> {DATA_DIR}\n")
     for result in results:
@@ -257,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
     downloaded = sum(1 for r in results if r.status == "downloaded")
     skipped = sum(1 for r in results if r.status == "skipped")
     print(f"\n{downloaded} downloaded, {skipped} skipped, {len(failed)} failed.")
-    print(f"Manifest: {MANIFEST_PATH}\n")
+    print(f"Manifest: {manifest_path}\n")
     return 1 if failed else 0
 
 

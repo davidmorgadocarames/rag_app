@@ -1,0 +1,90 @@
+# Corpus versions: multi-corpus coexistence + the extended fetch
+
+> T17.pre.0 / T17.pre.0a / T17.pre.0b / T17.pre.0c / T17.pre.2 (block `17-A`). Code:
+> `backend/migrations/versions/0018_corpus_versions.py`, `backend/src/rag_app/indexing.py`,
+> `backend/src/rag_app/retrieval.py`, `scripts/fetch_corpus.py`. Tests:
+> `backend/tests/test_corpus_versions.py`, `backend/tests/test_indexing.py`,
+> `backend/tests/test_retrieval.py`, `backend/tests/test_fetch_corpus_extended.py`.
+
+## Why
+
+Phase 17.pre loads a second corpus (the full OWASP Cheat Sheet Series + ASVS) that must
+coexist with today's OWASP corpus, with a clean rollback path ("activate the previous
+version"). Before this block there was no notion of "which corpus is this chunk from" at
+all: `chunk_uid` was globally unique and every index run wiped and replaced the WHOLE
+`documents`/`chunks` tables.
+
+## Schema (migration 0018)
+
+- `corpus_versions(version integer PRIMARY KEY, active boolean, created_at, retired_at)` --
+  exactly one row is `active` at a time.
+- `chunks.corpus_version integer NOT NULL REFERENCES corpus_versions(version)`, backfilled
+  to `1` for every existing chunk; `corpus_versions` gets its matching `(1, active=true)`
+  row.
+- Uniqueness on `chunks` moves from GLOBAL `chunk_uid` to `(chunk_uid, corpus_version)` --
+  a chunk id is only unique WITHIN a corpus version now.
+- The old global HNSW index (`ix_chunks_embedding`) is replaced by a PARTIAL HNSW index
+  scoped to the active version (`ix_chunks_embedding_active`, `WHERE corpus_version = 1`
+  today); `rag_app.indexing.activate_corpus_version` drops and rebuilds it whenever the
+  active version changes.
+
+## Indexing (`rag_app.indexing`)
+
+- `index_chunks(..., corpus_version=1)`: scoped upsert, not a global wipe. `DELETE FROM
+  chunks WHERE corpus_version = :v` replaces the old unconditional
+  `session.query(Chunk).delete()`; documents are upserted by `slug`
+  (`INSERT ... ON CONFLICT (slug) DO UPDATE`) instead of being wiped at all, so indexing
+  one corpus version never cascades into deleting another version's documents/chunks
+  through the `chunks.document_id` foreign key.
+- `register_corpus_version(session, version, active=False)`: creates the `corpus_versions`
+  row a new version needs before it can be indexed (the FK requires it to exist first).
+- `activate_corpus_version(session, version)`: flips which version is `active` and
+  rebuilds the partial HNSW index to match -- calling it with the PREVIOUS version IS the
+  rollback described in `PHASE_PLANNING.md` Sec 17.pre; no chunk/document data is touched.
+
+## Retrieval (`rag_app.retrieval`)
+
+`hybrid_search`/`_vector_uids`/`_bm25_uids`/`_load_chunks` all gained a `corpus_version`
+parameter. `version` keeps meaning the OWASP **edition** filter ("2021", "2025", ...),
+unchanged; `corpus_version` is the new, separate "which loaded corpus" filter. `None`
+(every caller today) resolves to whichever `corpus_versions` row is `active`, in the SAME
+SQL statement (`COALESCE(:corpus_version, (SELECT version FROM corpus_versions WHERE
+active LIMIT 1))`) -- no extra round trip, and existing unit tests that monkeypatch these
+functions away entirely are unaffected. Because today's whole corpus is backfilled as
+version 1 = active, this changes nothing for the existing eval/latency floors.
+
+## Fetch (T17.pre.2, `scripts/fetch_corpus.py`)
+
+`--extended` fetches the FULL Cheat Sheet Series + ASVS (via the GitHub Contents API
+directory listing, not a hand-typed subset) into their own directory/manifest
+(`data/raw_md_extended/`, `data/corpus_manifest_extended.json`) -- the documented default
+command (`python scripts/fetch_corpus.py`, README.md Sec 4) is unaffected. `write_manifest`
+now validates every item's `title`/`notes`/`url` through `rag_app.corpus.metadata_validate`
+(T17.pre.6) before writing, and records the corpus's CC BY-SA attribution
+(`DEFAULT_PROFILE.attribution`) once at the manifest's top level -- the wiring
+`docs/corpus/CORPUS_PROFILE.md`'s own "self-reported boundaries" named as not done yet.
+
+## Self-reported boundaries
+
+- **No 30-day purge of inactive corpus versions yet.** The schema/index this block ships
+  is what a purge job would act on; the job itself (enough versions must exist first to
+  need one) is a later block.
+- **`documents` has no `corpus_version` column.** A document is upserted by `slug` across
+  every corpus version; this relies on the convention that different corpora produce
+  different document slugs (true in practice for OWASP Top 10/Cheat Sheets vs ASVS). A
+  slug reused by two simultaneously-active corpus versions is not specially handled -- it
+  would upsert the later version's metadata onto the same document row. Explicit document
+  removal (`corpus-retire`) is a separate, later block.
+- **Partial HNSW index, not `pgvector`'s `hnsw.iterative_scan`.** The iterative-scan GUC
+  (a WHERE-filtered-ANN alternative needing no index rebuild on activation) was
+  considered, but this repo's pinned `pgvector/pgvector:pg16` image was not checked to
+  confirm the GUC exists on it; the partial-index approach needs no new runtime
+  dependency and works on every pgvector version this repo has ever pinned.
+- **The extended fetch's manifest is not wired into `rag_app.ingestion.pipeline` yet.**
+  `run_ingestion` still only reads `data/corpus_manifest.json` (the default/curated
+  corpus); reading `corpus_manifest_extended.json` as corpus version 2 is the Ingest row
+  (T17.pre.3, block 17-B), not this one.
+- **`chunk_uid` collisions across two simultaneously-loaded corpus versions are not
+  specially handled** -- relies on the convention that different corpora produce
+  different document slugs (so different `chunk_uid` strings too); see `indexing.
+  _upsert_document`'s own docstring.

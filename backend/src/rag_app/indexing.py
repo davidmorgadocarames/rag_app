@@ -2,7 +2,11 @@
 
 Reads ``data/chunks/chunks.jsonl`` (produced by ``rag_app.ingestion``), embeds each
 chunk with bge-m3 (via Ollama), and writes documents + chunks to the database.
-The load is a full refresh (wipe + insert) so it is safe to re-run.
+
+T17.pre.0a (block 17-A): the load is an upsert SCOPED TO ONE CORPUS VERSION (documents
+by slug, chunks by ``(chunk_uid, corpus_version)``), not a global wipe -- see
+:func:`index_chunks`'s own docstring. Safe to re-run for the SAME ``corpus_version``;
+leaves every other corpus version untouched.
 """
 
 from __future__ import annotations
@@ -11,13 +15,15 @@ import argparse
 import datetime as dt
 import json
 import logging
+import uuid
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from rag_app import metrics
-from rag_app.db.models import Chunk, Document
+from rag_app.db.models import Chunk
 from rag_app.db.session import make_session_factory
 from rag_app.embeddings import OllamaEmbedder
 from rag_app.guardrails import CorpusIntegrityError, verify_corpus_manifest
@@ -60,14 +66,114 @@ def _embed_all(embedder: OllamaEmbedder, texts: list[str]) -> list[list[float]]:
     return vectors
 
 
+def _upsert_document(session: Session, record: dict[str, Any]) -> uuid.UUID:
+    """Get-or-create a document row by slug (T17.pre.0a, block 17-A).
+
+    Before this, a re-index WIPED every document (``session.query(Document).delete()``),
+    which CASCADE-deleted every chunk of every corpus version through the
+    ``chunks.document_id`` foreign key -- fine while only one corpus version ever
+    existed, but it would silently destroy a DIFFERENT, still-active corpus version the
+    moment a second one exists (loading/refreshing version 2 must never touch version
+    1's documents or chunks). This upserts by ``slug`` instead: an existing document is
+    updated in place, a new one is inserted, and nothing is ever deleted here --
+    document/chunk removal is now an explicit operation
+    (``corpus-retire``, depends on this block), never an accidental side effect of a
+    routine re-index.
+
+    Relies on the convention that ``doc_slug`` is unique ACROSS corpus versions too
+    (true in practice: different corpora produce different document slugs); a slug
+    reused by two different, simultaneously-active corpus versions is not specially
+    handled -- it would upsert the later version's metadata onto the SAME document row.
+    """
+    new_id = uuid.uuid4()
+    row = session.execute(
+        text(
+            "INSERT INTO documents "
+            "(id, slug, source, title, version, effective_date, category_rank) "
+            "VALUES (:id, :slug, :source, :title, :version, :effective_date, :category_rank) "
+            "ON CONFLICT (slug) DO UPDATE SET "
+            "source = EXCLUDED.source, title = EXCLUDED.title, version = EXCLUDED.version, "
+            "effective_date = EXCLUDED.effective_date, category_rank = EXCLUDED.category_rank "
+            "RETURNING id"
+        ),
+        {
+            "id": new_id,
+            "slug": record["doc_slug"],
+            "source": record.get("source"),
+            "title": record.get("title"),
+            "version": record["version"],
+            "effective_date": _parse_date(record.get("effective_date")),
+            "category_rank": record.get("category_rank"),
+        },
+    )
+    return row.scalar_one()
+
+
+def register_corpus_version(session: Session, version: int, *, active: bool = False) -> None:
+    """Create a ``corpus_versions`` row for a NEW corpus version before indexing it
+    (T17.pre.0c) -- the FK on ``chunks.corpus_version`` requires the row to exist first.
+    ``active=False`` by default: loading a new version's chunks must never flip which
+    version answers retrieval; call :func:`activate_corpus_version` as an explicit,
+    separate step once the new version has been checked (T17.pre.5, block 17-B)."""
+    session.execute(
+        text(
+            "INSERT INTO corpus_versions (version, active) VALUES (:v, :active) "
+            "ON CONFLICT (version) DO NOTHING"
+        ),
+        {"v": version, "active": active},
+    )
+    session.commit()
+
+
+def activate_corpus_version(session: Session, version: int) -> None:
+    """Switch which corpus version answers retrieval (T17.pre.0c): sets exactly one
+    ``corpus_versions`` row ``active`` and rebuilds the partial HNSW index
+    (``ix_chunks_embedding_active``, migration 0018) to match it -- a stale partial index
+    scoped to the OLD active version would silently return zero ANN results for the new
+    one. "Rollback of any corpus change = activate the previous version"
+    (``PHASE_PLANNING.md`` Sec 17.pre): calling this with the previous version IS the
+    rollback -- no chunk/document data is touched, only which version is searched.
+    """
+    exists = session.execute(
+        text("SELECT 1 FROM corpus_versions WHERE version = :v"), {"v": version}
+    ).first()
+    if exists is None:
+        raise ValueError(f"corpus version {version} has no corpus_versions row -- index it first")
+
+    session.execute(text("UPDATE corpus_versions SET active = false"))
+    session.execute(
+        text("UPDATE corpus_versions SET active = true WHERE version = :v"), {"v": version}
+    )
+    session.execute(text("DROP INDEX IF EXISTS ix_chunks_embedding_active"))
+    session.execute(
+        text(
+            "CREATE INDEX ix_chunks_embedding_active ON chunks "
+            f"USING hnsw (embedding vector_cosine_ops) WHERE corpus_version = {int(version)}"
+        )
+    )
+    session.commit()
+
+
 def index_chunks(
     session: Session,
     records: list[dict[str, Any]],
     embedder: OllamaEmbedder,
     *,
+    corpus_version: int = 1,
     manifest: dict[str, str] | None = None,
 ) -> int:
-    """Refresh documents/chunks from records; returns the number of chunks written.
+    """Refresh one corpus version's documents/chunks from records; returns the number of
+    chunks written.
+
+    ``corpus_version`` (T17.pre.0a, block 17-A, DEFAULT 1 -- today's only corpus):
+    scopes the whole refresh to ONE version. Only that version's chunks are replaced
+    (``DELETE ... WHERE corpus_version = :v``, never a global wipe); documents are
+    upserted by slug across every version (see :func:`_upsert_document`). This lets a
+    second corpus version be loaded/re-indexed without touching the first one at all --
+    the prerequisite for "rollback = activate the previous version"
+    (``activate_corpus_version``). The target ``corpus_version`` must already have a
+    ``corpus_versions`` row (:func:`register_corpus_version`) -- the FK added by
+    migration 0018 refuses an unregistered version.
 
     ``manifest`` (T15.4.5, "corpus integrity verified at index time"): when given, every
     record's content hash is re-verified against it (:func:`rag_app.guardrails
@@ -94,29 +200,20 @@ def index_chunks(
     for record in records:
         documents.setdefault(record["doc_slug"], record)
 
-    session.query(Chunk).delete()
-    session.query(Document).delete()
+    session.execute(text("DELETE FROM chunks WHERE corpus_version = :v"), {"v": corpus_version})
     session.flush()
 
-    doc_objects: dict[str, Document] = {}
-    for slug, record in documents.items():
-        document = Document(
-            slug=slug,
-            source=record.get("source"),
-            title=record.get("title"),
-            version=record["version"],
-            effective_date=_parse_date(record.get("effective_date")),
-            category_rank=record.get("category_rank"),
-        )
-        session.add(document)
-        doc_objects[slug] = document
+    doc_ids: dict[str, uuid.UUID] = {
+        slug: _upsert_document(session, record) for slug, record in documents.items()
+    }
     session.flush()
 
     vectors = _embed_all(embedder, [record["text"] for record in records])
+    chunk_uids: list[str] = []
     for record, vector in zip(records, vectors, strict=True):
         session.add(
             Chunk(
-                document_id=doc_objects[record["doc_slug"]].id,
+                document_id=doc_ids[record["doc_slug"]],
                 chunk_uid=record["id"],
                 heading=record.get("heading", ""),
                 ordinal=record["ordinal"],
@@ -125,6 +222,20 @@ def index_chunks(
                 version=record["version"],
                 effective_date=_parse_date(record.get("effective_date")),
             )
+        )
+        chunk_uids.append(record["id"])
+    session.flush()
+
+    if chunk_uids:
+        # `Chunk` has no mapped `corpus_version` column (db/models.py is another block's
+        # file, see this block's own report "deviations"), so the column the ORM insert
+        # above left at its DB DEFAULT (1) is corrected here in one raw-SQL statement --
+        # a no-op whenever `corpus_version == 1`, the only value ANY caller uses today.
+        session.execute(
+            text("UPDATE chunks SET corpus_version = :v WHERE chunk_uid IN :uids").bindparams(
+                bindparam("uids", expanding=True)
+            ),
+            {"v": corpus_version, "uids": chunk_uids},
         )
     session.commit()
 
@@ -186,6 +297,16 @@ def main(argv: list[str] | None = None) -> int:
             " control shipped); present and mismatched refuses to index."
         ),
     )
+    parser.add_argument(
+        "--corpus-version",
+        type=int,
+        default=1,
+        help=(
+            "T17.pre.0a: which corpus_versions row this run refreshes (default 1, today's"
+            " only corpus). Must already exist (register_corpus_version) for any value"
+            " other than 1."
+        ),
+    )
     args = parser.parse_args(argv)
 
     manifest_path = args.manifest or (args.chunks.parent / MANIFEST_FILENAME)
@@ -200,7 +321,13 @@ def main(argv: list[str] | None = None) -> int:
     records = load_chunk_records(args.chunks)
     session_factory = make_session_factory()
     with session_factory() as session:
-        count = index_chunks(session, records, OllamaEmbedder(), manifest=manifest)
+        count = index_chunks(
+            session,
+            records,
+            OllamaEmbedder(),
+            corpus_version=args.corpus_version,
+            manifest=manifest,
+        )
 
     print(f"\nIndexed {count} chunks from {args.chunks}\n")
     return 0

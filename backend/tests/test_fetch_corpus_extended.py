@@ -1,0 +1,178 @@
+"""T17.pre.2 (block 17-A): fetching the full OWASP Cheat Sheet Series + ASVS (not the
+curated default ``SOURCES`` list) and wiring the corpus-profile metadata validator
+(T17.pre.6) into the manifest writer. No real network: every ``urllib`` call is mocked,
+same convention ``test_corpus_profile.py`` already uses for loading this script.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FETCH_CORPUS_PATH = REPO_ROOT / "scripts" / "fetch_corpus.py"
+
+
+def _load_fetch_corpus() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("fetch_corpus_ext", FETCH_CORPUS_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module
+
+
+@pytest.fixture
+def module() -> ModuleType:
+    return _load_fetch_corpus()
+
+
+class _FakeResponse:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._payload
+
+
+GITHUB_LISTING = [
+    {"name": "SQL_Injection_Prevention_Cheat_Sheet.md", "type": "file"},
+    {"name": "assets", "type": "dir"},  # directories must be skipped
+    {"name": "README.html", "type": "file"},  # non-markdown files must be skipped
+]
+
+
+def _fake_urlopen_factory(listing: list[dict[str, Any]], file_body: bytes):
+    def _fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:  # noqa: ARG001
+        url = request.full_url if hasattr(request, "full_url") else request
+        if "api.github.com" in url:
+            return _FakeResponse(json.dumps(listing).encode("utf-8"))
+        return _FakeResponse(file_body)
+
+    return _fake_urlopen
+
+
+def test_cheatsheet_series_sources_parses_the_github_listing_and_skips_non_markdown(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails on pre-17-A code: ``cheatsheet_series_sources`` does not exist at all."""
+    monkeypatch.setattr(
+        module.urllib.request, "urlopen", _fake_urlopen_factory(GITHUB_LISTING, b"# x")
+    )
+
+    sources = module.cheatsheet_series_sources()
+
+    assert len(sources) == 1  # the dir entry and the .html entry were skipped
+    source = sources[0]
+    assert source.slug == "cs-sql-injection-prevention-cheat-sheet"
+    assert source.url == f"{module.CHEATSHEETS}/SQL_Injection_Prevention_Cheat_Sheet.md"
+    assert source.kind == "markdown"
+    assert source.base_dir == module.EXTENDED_MD_DIR
+
+
+def test_asvs_sources_parses_the_github_listing(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails on pre-17-A code: ``asvs_sources`` does not exist at all."""
+    listing = [{"name": "0x10-V1-Architecture.md", "type": "file"}]
+    monkeypatch.setattr(module.urllib.request, "urlopen", _fake_urlopen_factory(listing, b"# asvs"))
+
+    sources = module.asvs_sources()
+
+    assert len(sources) == 1
+    assert sources[0].slug == "asvs-0x10-v1-architecture"
+    assert sources[0].version == "4.0"
+    assert sources[0].url == f"{module.ASVS_RAW}/0x10-V1-Architecture.md"
+
+
+def test_extended_fetch_writes_its_own_manifest_with_attribution(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fails on pre-17-A code: there is no ``--extended`` flag, no extended manifest, and
+    the manifest it writes today has no ``attribution``/``profile`` key at all."""
+    extended_dir = tmp_path / "raw_md_extended"
+    extended_manifest = tmp_path / "corpus_manifest_extended.json"
+    monkeypatch.setattr(module, "EXTENDED_MD_DIR", extended_dir)
+    monkeypatch.setattr(module, "EXTENDED_MANIFEST_PATH", extended_manifest)
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        _fake_urlopen_factory(
+            [{"name": "A_Cheat_Sheet.md", "type": "file"}], b"# content"
+        ),
+    )
+    # ASVS listing call reuses the SAME fake (also returns the one-file listing above) --
+    # both collections end up with exactly one item each, two items total.
+
+    exit_code = module.main(["--extended"])
+
+    assert exit_code == 0
+    manifest = json.loads(extended_manifest.read_text(encoding="utf-8"))
+    assert manifest["profile"] == "owasp"
+    assert manifest["attribution"] == module.DEFAULT_PROFILE.attribution
+    assert len(manifest["items"]) == 2  # one cheat sheet + one ASVS chapter
+    for item in manifest["items"]:
+        assert item["status"] == "downloaded"
+        assert (extended_dir / item["filename"]).exists()
+
+
+def test_default_fetch_is_unaffected_by_the_extended_flag(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The documented default command (README.md) must still fetch the curated
+    ``SOURCES`` list, not the extended one, when ``--extended`` is absent."""
+    md_dir = tmp_path / "raw_md"
+    pdf_dir = tmp_path / "raw_pdfs"
+    manifest_path = tmp_path / "corpus_manifest.json"
+    monkeypatch.setattr(module, "MD_DIR", md_dir)
+    monkeypatch.setattr(module, "PDF_DIR", pdf_dir)
+    monkeypatch.setattr(module, "MANIFEST_PATH", manifest_path)
+    monkeypatch.setattr(module.urllib.request, "urlopen", _fake_urlopen_factory([], b"%PDF-x"))
+
+    exit_code = module.main(["--only", "pdf", "--force"])
+
+    assert exit_code == 0
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    pdf_slugs = {s.slug for s in module.SOURCES if s.kind == "pdf"}
+    assert {item["slug"] for item in manifest["items"]} == pdf_slugs
+
+
+def test_write_manifest_drops_a_rejected_url_field_but_keeps_the_item(
+    module: ModuleType, tmp_path: Path
+) -> None:
+    """Fails on pre-17-A code: ``write_manifest`` never called the validator at all, so a
+    ``file://`` URL would have been written into the manifest verbatim."""
+    hostile = module.Source(
+        slug="hostile",
+        url="file:///etc/passwd",
+        filename="hostile.md",
+        kind="markdown",
+        title="Evil‮ Title",  # RLO override character
+        version="current",
+        effective_date=None,
+    )
+    manifest_path = tmp_path / "manifest.json"
+
+    module.write_manifest([hostile], [], manifest_path=manifest_path)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    item = manifest["items"][0]
+    assert "url" not in item  # rejected: unsafe scheme
+    assert set(item["rejected_fields"]) == {"url"}
+    assert "‮" not in item["title"]  # cleaned, not rejected
