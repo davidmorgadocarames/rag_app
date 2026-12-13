@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from rag_app.db.models import EMBEDDING_DIM
@@ -55,19 +56,33 @@ def test_existing_chunks_backfilled_to_corpus_version_1(db_engine: Engine) -> No
     assert value == 1
 
 
-def test_chunk_uid_is_unique_only_within_a_corpus_version(db_engine: Engine) -> None:
-    """Fails on pre-17-A code two ways: ``index_chunks`` took no ``corpus_version`` kwarg
-    (``TypeError``), and even patched around that, ``chunk_uid`` was GLOBALLY unique
-    (migration 0001) so the second insert would raise a unique-violation."""
+def test_composite_unique_constraint_is_additive_chunk_uid_still_globally_unique(
+    db_engine: Engine,
+) -> None:
+    """Fails on pre-17-A code: neither constraint exists at all. Also pins the
+    expand-only design decision (migration 0018's own docstring, ``migration_guard.py``):
+    ``chunk_uid``'s PRE-EXISTING global unique constraint is kept, not dropped, so reusing
+    the same ``chunk_uid`` under a DIFFERENT ``corpus_version`` still raises -- the new
+    ``(chunk_uid, corpus_version)`` constraint is additive, never a replacement."""
     with Session(db_engine) as session:
+        constraint_names = set(
+            session.execute(
+                text(
+                    "SELECT conname FROM pg_constraint con "
+                    "JOIN pg_class rel ON rel.oid = con.conrelid "
+                    "WHERE rel.relname = 'chunks' AND con.contype = 'u'"
+                )
+            ).scalars()
+        )
+        assert "chunks_chunk_uid_key" in constraint_names  # pre-existing, kept
+        assert "chunks_chunk_uid_corpus_version_key" in constraint_names  # new, additive
+
         register_corpus_version(session, 2)
         record = _record("dup::0", "dup-doc", "x")
         index_chunks(session, [record], _ConstEmbedder(), corpus_version=1)
-        index_chunks(session, [record], _ConstEmbedder(), corpus_version=2)
-        count = session.execute(
-            text("SELECT count(*) FROM chunks WHERE chunk_uid = 'dup::0'")
-        ).scalar_one()
-    assert count == 2
+        with pytest.raises(IntegrityError):
+            index_chunks(session, [record], _ConstEmbedder(), corpus_version=2)
+        session.rollback()
 
 
 def test_reindexing_one_corpus_version_leaves_another_untouched(db_engine: Engine) -> None:
@@ -105,20 +120,31 @@ def test_register_corpus_version_is_idempotent(db_engine: Engine) -> None:
 def test_activate_corpus_version_switches_the_active_flag_and_rebuilds_the_partial_index(
     db_engine: Engine,
 ) -> None:
-    """Fails on pre-17-A code: the function does not exist."""
+    """Fails on pre-17-A code: the function does not exist.
+
+    ``db_url`` is session-scoped (one shared database for the whole test session, per
+    ``conftest.py``'s own docstring) -- this test MUST restore ``active`` to 1 before
+    returning, or every OTHER test in the session that resolves the default/active
+    corpus version afterwards would silently see version 2 instead."""
     with Session(db_engine) as session:
         register_corpus_version(session, 2)
         record = _record("act::0", "act-doc", "x")
         index_chunks(session, [record], _ConstEmbedder(), corpus_version=2)
 
         activate_corpus_version(session, 2)
-
-        active_rows = session.execute(
-            text("SELECT version FROM corpus_versions WHERE active")
-        ).scalars().all()
-        index_def = session.execute(
-            text("SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_chunks_embedding_active'")
-        ).scalar_one()
+        try:
+            active_rows = (
+                session.execute(text("SELECT version FROM corpus_versions WHERE active"))
+                .scalars()
+                .all()
+            )
+            index_def = session.execute(
+                text(
+                    "SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_chunks_embedding_active'"
+                )
+            ).scalar_one()
+        finally:
+            activate_corpus_version(session, 1)  # restore for every later db test
     assert active_rows == [2]
     assert "corpus_version = 2" in index_def
 

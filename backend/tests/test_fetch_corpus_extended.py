@@ -7,7 +7,6 @@ same convention ``test_corpus_profile.py`` already uses for loading this script.
 from __future__ import annotations
 
 import importlib.util
-import io
 import json
 import sys
 from pathlib import Path
@@ -41,7 +40,7 @@ class _FakeResponse:
     def __init__(self, payload: bytes) -> None:
         self._payload = payload
 
-    def __enter__(self) -> "_FakeResponse":
+    def __enter__(self) -> _FakeResponse:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -113,9 +112,7 @@ def test_extended_fetch_writes_its_own_manifest_with_attribution(
     monkeypatch.setattr(
         module.urllib.request,
         "urlopen",
-        _fake_urlopen_factory(
-            [{"name": "A_Cheat_Sheet.md", "type": "file"}], b"# content"
-        ),
+        _fake_urlopen_factory([{"name": "A_Cheat_Sheet.md", "type": "file"}], b"# content"),
     )
     # ASVS listing call reuses the SAME fake (also returns the one-file listing above) --
     # both collections end up with exactly one item each, two items total.

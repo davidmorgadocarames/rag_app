@@ -17,7 +17,7 @@ import json
 import logging
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
@@ -106,7 +106,7 @@ def _upsert_document(session: Session, record: dict[str, Any]) -> uuid.UUID:
             "category_rank": record.get("category_rank"),
         },
     )
-    return row.scalar_one()
+    return cast(uuid.UUID, row.scalar_one())
 
 
 def register_corpus_version(session: Session, version: int, *, active: bool = False) -> None:

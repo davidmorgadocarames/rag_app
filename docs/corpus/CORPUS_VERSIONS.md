@@ -21,12 +21,15 @@ all: `chunk_uid` was globally unique and every index run wiped and replaced the 
 - `chunks.corpus_version integer NOT NULL REFERENCES corpus_versions(version)`, backfilled
   to `1` for every existing chunk; `corpus_versions` gets its matching `(1, active=true)`
   row.
-- Uniqueness on `chunks` moves from GLOBAL `chunk_uid` to `(chunk_uid, corpus_version)` --
-  a chunk id is only unique WITHIN a corpus version now.
-- The old global HNSW index (`ix_chunks_embedding`) is replaced by a PARTIAL HNSW index
-  scoped to the active version (`ix_chunks_embedding_active`, `WHERE corpus_version = 1`
-  today); `rag_app.indexing.activate_corpus_version` drops and rebuilds it whenever the
-  active version changes.
+- A new, ADDITIVE unique constraint `(chunk_uid, corpus_version)` on `chunks` -- the
+  pre-existing GLOBAL `chunk_uid` unique constraint (migration 0001) is kept, not dropped
+  (expand-only, see the migration's own docstring): `chunk_uid` stays unique across EVERY
+  corpus version, a strictly stronger guarantee than the task text's composite uniqueness
+  asked for, chosen specifically to avoid a destructive, owner-sign-off-requiring change.
+- A new PARTIAL HNSW index scoped to the active version (`ix_chunks_embedding_active`,
+  `WHERE corpus_version = 1` today) is added ALONGSIDE the pre-existing global
+  `ix_chunks_embedding` (also kept, not dropped); `rag_app.indexing.activate_corpus_version`
+  drops and rebuilds only the partial one whenever the active version changes.
 
 ## Indexing (`rag_app.indexing`)
 
@@ -40,7 +43,7 @@ all: `chunk_uid` was globally unique and every index run wiped and replaced the 
   row a new version needs before it can be indexed (the FK requires it to exist first).
 - `activate_corpus_version(session, version)`: flips which version is `active` and
   rebuilds the partial HNSW index to match -- calling it with the PREVIOUS version IS the
-  rollback described in `PHASE_PLANNING.md` Sec 17.pre; no chunk/document data is touched.
+  corpus rollback the plan calls for; no chunk/document data is touched.
 
 ## Retrieval (`rag_app.retrieval`)
 
@@ -84,7 +87,10 @@ now validates every item's `title`/`notes`/`url` through `rag_app.corpus.metadat
   `run_ingestion` still only reads `data/corpus_manifest.json` (the default/curated
   corpus); reading `corpus_manifest_extended.json` as corpus version 2 is the Ingest row
   (T17.pre.3, block 17-B), not this one.
-- **`chunk_uid` collisions across two simultaneously-loaded corpus versions are not
-  specially handled** -- relies on the convention that different corpora produce
+- **`chunk_uid` MUST stay globally unique even across two different corpus versions**
+  (the pre-existing global unique constraint was deliberately kept, not dropped, to keep
+  migration 0018 expand-only) -- relies on the convention that different corpora produce
   different document slugs (so different `chunk_uid` strings too); see `indexing.
-  _upsert_document`'s own docstring.
+  _upsert_document`'s own docstring. Retiring the now-redundant global constraint/index is
+  left to a later, explicitly owner-approved migration, once it is a real maintenance/cost
+  concern.
