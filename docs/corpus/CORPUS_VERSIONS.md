@@ -145,7 +145,7 @@ ingested (step 1 above is also not run in this block, same rule).
   block wrote the CLI wiring, the promotion script and draft golden items only (HEAVY-WORK
   RULE); nobody has run `fetch_corpus.py --extended` against the real GitHub repos, so
   there is no real corpus version 2 in any database yet, and the draft golden items in
-  `eval/golden_set_v2_extended_draft.jsonl` have not been checked against a real manifest
+  `eval/golden_set_extended_draft.jsonl` have not been checked against a real manifest
   (their `expected_doc` slugs are best-effort from the public OWASP Cheat Sheet Series/ASVS
   filenames known at the time of writing -- they MUST be cross-checked against the actual
   `corpus_manifest_extended.json` once that heavy fetch runs, before any item moves into
