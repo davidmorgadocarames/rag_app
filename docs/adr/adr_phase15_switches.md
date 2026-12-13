@@ -101,7 +101,11 @@ block added the two missing call sites:
   caller's-fault unavailability (`GET /health/ready`'s `"database unreachable"`, the erasure
   path's lock-timeout 503), which fits an admin-engaged pause better than a 4xx: the request
   itself was not malformed or forbidden by the caller's own identity, the SERVICE is
-  temporarily paused and the same call will succeed once it is lifted.
+  temporarily paused and the same call will succeed once it is lifted. **Self-reported
+  boundary:** the check runs once at request dispatch; a chat answer already streaming when
+  an admin engages the pause keeps running to completion (seconds, local model); only new
+  requests are refused; interrupting in-flight generators is out of scope (future work if
+  ever needed).
 - **General** (lockdown: admins only): `rag_app.api.auth.get_current_user` and `login()`
   both now check `rag_app.switches.store.is_general_lockdown_active`, exempting
   `user.role == "admin"`. `get_current_user` is the single choke point every authenticated
