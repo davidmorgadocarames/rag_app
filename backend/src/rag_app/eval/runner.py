@@ -128,12 +128,14 @@ def evaluate_dialogues(
     fixed one layer down, in ``retrieval.hybrid_search``/``reranking.CrossEncoderReranker``
     themselves, so every caller of ``retrieve()`` gets that fix for free.
 
-    T14.3.1/T14.3.3/T14.3.4 (block 14-D1): the THIRD entry point for the conversational
-    replies -- ``ambiguous`` asks the router's own clarifying question
-    (``assistant.replies.clarifying_reply``), ``off_topic`` gets a polite redirect
-    (``assistant.replies.generate_offtopic_reply``), neither retrieves; ``answer_from_chunks``
-    now receives ``language=decision.language`` too, so a ``security``/``followup`` turn's
-    abstention is the LLM-phrased conversational one, same as the two live entry points.
+    T14.3.1/T14.3.3/T14.3.4 (block 14-D1)/T15.21.2-T15.21.4 (guardrail-fix-1, DEC-118): the
+    THIRD entry point for the conversational replies -- ``ambiguous`` asks a FIXED clarifying
+    question (``assistant.replies.clarifying_reply``), ``off_topic`` gets a FIXED, polite
+    redirect (``assistant.replies.generate_offtopic_reply``), neither retrieves, both pass
+    through the same ``assistant.output_guard.guard_reply`` exit filter the two live entry
+    points use; ``answer_from_chunks`` now receives ``language=decision.language`` too, so a
+    ``security``/``followup`` turn's abstention is the same deterministic, guarded
+    conversational one as the two live entry points.
 
     Uses ``make_chat_client()`` (TF21), unlike the v1 ``evaluate()`` above, which keeps its
     pre-existing hard-coded ``OllamaChat`` default unchanged (out of scope here — the v1 gate
@@ -153,6 +155,7 @@ def evaluate_dialogues(
     )
     from rag_app.assistant.fast_path import generate_chitchat_reply
     from rag_app.assistant.memory import format_last_turn, summarize_turn
+    from rag_app.assistant.output_guard import guard_reply
     from rag_app.assistant.replies import clarifying_reply, generate_offtopic_reply
     from rag_app.eval.judge import judge_correctness, judge_no_claims
     from rag_app.generation import Answer, answer_from_chunks
@@ -191,14 +194,25 @@ def evaluate_dialogues(
             # `followup` (and, as a conservative fallback, a router error) still retrieve.
             if decision.intent == "chitchat":
                 reply = generate_chitchat_reply(chat, turn.message, decision.language)
+                reply, _ok = guard_reply(
+                    reply, kind="chitchat", language=decision.language, citation_count=0
+                )
                 answer: Answer = Answer(text=reply, abstained=False, grounded=True)
                 retrieved_docs: list[str] = []
             elif decision.intent == "ambiguous":
-                reply = clarifying_reply(decision.clarification, decision.language)
+                # T15.21.2 (guardrail-fix-1, DEC-118): a FIXED question, no LLM call any
+                # more -- see `assistant.replies.clarifying_reply`'s own docstring.
+                reply = clarifying_reply(decision.language)
+                reply, _ok = guard_reply(
+                    reply, kind="clarification", language=decision.language, citation_count=0
+                )
                 answer = Answer(text=reply, abstained=False, grounded=True)
                 retrieved_docs = []
             elif decision.intent == "off_topic":
-                reply = generate_offtopic_reply(chat, turn.message, decision.language)
+                reply = generate_offtopic_reply(decision.language)
+                reply, _ok = guard_reply(
+                    reply, kind="off_topic", language=decision.language, citation_count=0
+                )
                 answer = Answer(text=reply, abstained=False, grounded=True)
                 retrieved_docs = []
             else:

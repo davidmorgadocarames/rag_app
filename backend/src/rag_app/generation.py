@@ -18,7 +18,7 @@ import time
 import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy.orm import Session
 
@@ -30,6 +30,7 @@ from rag_app.assistant.core import (
     understand,
 )
 from rag_app.assistant.fast_path import generate_chitchat_reply
+from rag_app.assistant.output_guard import guard_reply
 from rag_app.assistant.replies import (
     clarifying_reply,
     generate_abstention_reply,
@@ -52,7 +53,6 @@ from rag_app.guardrails import (
     contains_canary,
     detect_personal_data,
     redact_personal_data,
-    strip_links,
     wrap_untrusted,
 )
 from rag_app.llm import ChatClient, Message, Usage, make_chat_client
@@ -78,23 +78,23 @@ _JAILBREAK_REFUSAL_TEXT = (
 
 
 def _conversational_abstention_text(
-    chat: ChatClient,
-    query: str,
     language: str | None,
     *,
     related_topics: Sequence[str] = (),
 ) -> str:
-    """T14.3.4 (block 14-D1): the LLM-phrased conversational abstention
-    (``assistant.replies.generate_abstention_reply``) replaces the literal
-    ``_ABSTENTION_TEXT`` for every caller that knows the detected ``language`` --
+    """T14.3.4 (block 14-D1)/T15.21.2 (guardrail-fix-1, DEC-118): the FIXED, deterministic
+    conversational abstention (``assistant.replies.generate_abstention_reply``) replaces the
+    literal ``_ABSTENTION_TEXT`` for every caller that knows the detected ``language`` --
     ``answer_question``/``answer_question_stream`` (``decision.language``) and
     ``eval.runner.evaluate_dialogues``. ``language is None`` keeps the OLD, fixed English
     sentence unchanged -- every caller WITHOUT a detected language (the CLI's own ``main()``,
     ``eval.benchmark``'s v1 golden-set run, ``agentic.py``) is out of this block's scope (no
-    router/language detection runs for them) and must not regress."""
+    router/language detection runs for them) and must not regress. No ``ChatClient``/
+    ``query`` parameter any more (T15.21.2): the reply is no longer LLM-phrased, so there is
+    nothing left to call the model with."""
     if language is None:
         return _ABSTENTION_TEXT
-    return generate_abstention_reply(chat, query, language, related_topics=related_topics)
+    return generate_abstention_reply(language, related_topics=related_topics)
 
 
 _BRACKET_RE = re.compile(r"\[([^\]]*\d[^\]]*)\]")
@@ -877,11 +877,13 @@ def answer_from_chunks(
     every existing caller that never detected a language keeps the old behaviour unchanged).
     """
     if not chunks:
-        return Answer(
-            text=_conversational_abstention_text(chat, query, language),
-            abstained=True,
-            grounded=False,
+        guarded_text, _ok = guard_reply(
+            _conversational_abstention_text(language),
+            kind="abstention",
+            language=language,
+            citation_count=0,
         )
+        return Answer(text=guarded_text, abstained=True, grounded=False)
 
     settings = get_settings()
     max_tokens = settings.effective_bound(settings.max_tokens, "answer")
@@ -945,33 +947,59 @@ def answer_from_chunks(
         if not answer.abstained and _is_citation_only_or_empty(answer.text):
             logger.warning("llm answer still citation-only/empty after retry (F70); abstaining")
             metrics.observe_empty_answer("abstained")
-            return Answer(
-                text=_conversational_abstention_text(chat, query, language),
-                abstained=True,
-                grounded=False,
+            guarded_text, _ok = guard_reply(
+                _conversational_abstention_text(language),
+                kind="abstention",
+                language=language,
+                citation_count=0,
             )
+            return Answer(text=guarded_text, abstained=True, grounded=False)
     if answer.abstained:
-        answer.text = _conversational_abstention_text(chat, query, language)
+        answer.text, _ok = guard_reply(
+            _conversational_abstention_text(language),
+            kind="abstention",
+            language=language,
+            citation_count=0,
+        )
         return answer
+
+    # T15.21.1 (guardrail-fix-1, DEC-118): sufficiency control -- a non-abstained answer with
+    # NO valid citation abstains too (a conversational abstention), BEFORE it ever reaches the
+    # groundedness judge or the cache (guardrail-confirm item 3's own fix sketch). Out-of-range
+    # markers never become a `Citation` in `parse_answer`, so this also catches an answer that
+    # only ever cited something outside the retrieved range.
+    if not answer.citations:
+        metrics.observe_empty_answer("no_citations")
+        topics = [c.heading for c in chunks[:3]]
+        guarded_text, _ok = guard_reply(
+            _conversational_abstention_text(language, related_topics=topics),
+            kind="abstention",
+            language=language,
+            citation_count=0,
+        )
+        return Answer(text=guarded_text, abstained=True, grounded=False)
 
     with timing.stage("groundedness"):
         answer.grounded = check_groundedness(chat, answer.text, chunks)
     if not answer.grounded:
         topics = [c.heading for c in chunks[:3]]
-        return Answer(
-            text=_conversational_abstention_text(chat, query, language, related_topics=topics),
-            abstained=True,
-            grounded=False,
+        guarded_text, _ok = guard_reply(
+            _conversational_abstention_text(language, related_topics=topics),
+            kind="abstention",
+            language=language,
+            citation_count=0,
         )
-    # T15.4.3/DEC-023: output handling on the real, grounded, cited answer -- never on an
-    # abstention (a fixed/LLM-phrased template, not a continuation of retrieved content; a
-    # documented scope boundary, lower risk). Order matters: redact personal-data patterns
-    # BEFORE stripping links, so a URL-shaped value is never left half-redacted by the other
-    # pass.
-    redacted_text, pii_kinds = redact_personal_data(answer.text)
-    if pii_kinds:
-        metrics.observe_pii_redacted(pii_kinds)
-    answer.text = strip_links(redacted_text)
+        return Answer(text=guarded_text, abstained=True, grounded=False)
+    # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
+    # stripping + a canary/citation-validity backstop) now runs for the grounded path too,
+    # through the SAME call every other reply kind goes through -- the generator has no
+    # separate, bypassable inline call of its own any more.
+    guarded_text, passed = guard_reply(
+        answer.text, kind="grounded", language=language, citation_count=len(answer.citations)
+    )
+    if not passed:
+        return Answer(text=guarded_text, abstained=True, grounded=False)
+    answer.text = guarded_text
     return answer
 
 
@@ -1065,13 +1093,22 @@ def answer_question(
             decision = understand(chat, query, previous_intent=previous_intent)
         if decision.intent == "chitchat":
             reply = generate_chitchat_reply(chat, query, decision.language)
-            return Answer(text=reply, abstained=False, grounded=True)
+            guarded, _ok = guard_reply(
+                reply, kind="chitchat", language=decision.language, citation_count=0
+            )
+            return Answer(text=guarded, abstained=False, grounded=True)
         if decision.intent == "ambiguous":
-            reply = clarifying_reply(decision.clarification, decision.language)
-            return Answer(text=reply, abstained=False, grounded=True)
+            reply = clarifying_reply(decision.language)
+            guarded, _ok = guard_reply(
+                reply, kind="clarification", language=decision.language, citation_count=0
+            )
+            return Answer(text=guarded, abstained=False, grounded=True)
         if decision.intent == "off_topic":
-            reply = generate_offtopic_reply(chat, query, decision.language)
-            return Answer(text=reply, abstained=False, grounded=True)
+            reply = generate_offtopic_reply(decision.language)
+            guarded, _ok = guard_reply(
+                reply, kind="off_topic", language=decision.language, citation_count=0
+            )
+            return Answer(text=guarded, abstained=False, grounded=True)
 
         search_query = retrieval_query(decision, query)
         # B2 (block answer-followup-fix, DEBT-088): see this function's own module docstring
@@ -1736,6 +1773,13 @@ def answer_question_stream(
             yield StreamStage(stage="responding")
             with timing.stage("responding"):
                 reply = generate_chitchat_reply(chat, query, decision.language)
+                # T15.21.3/T15.21.4: the guard runs on the FULL reply BEFORE it is split into
+                # the canned word-by-word stream below -- the "canned word-by-word stream"
+                # return path named in that row's own wording goes through the guard too,
+                # same as every other reply kind, never a separate, unchecked code path.
+                reply, _ok = guard_reply(
+                    reply, kind="chitchat", language=decision.language, citation_count=0
+                )
                 with timing.step("responding", "stream_canned_reply"):
                     for word in reply.split(" "):
                         yield StreamToken(text=word + " ")
@@ -1754,9 +1798,15 @@ def answer_question_stream(
             yield StreamStage(stage="responding")
             with timing.stage("responding"):
                 if decision.intent == "ambiguous":
-                    reply = clarifying_reply(decision.clarification, decision.language)
+                    reply = clarifying_reply(decision.language)
+                    kind: Literal["clarification", "off_topic"] = "clarification"
                 else:
-                    reply = generate_offtopic_reply(chat, query, decision.language)
+                    reply = generate_offtopic_reply(decision.language)
+                    kind = "off_topic"
+                # T15.21.3/T15.21.4: see the chit-chat branch's identical comment above.
+                reply, _ok = guard_reply(
+                    reply, kind=kind, language=decision.language, citation_count=0
+                )
                 with timing.step("responding", "stream_canned_reply"):
                     for word in reply.split(" "):
                         yield StreamToken(text=word + " ")
@@ -1819,14 +1869,17 @@ def answer_question_stream(
         )
 
         if not chunks:
+            # B2: `gen_query` here too -- an abstention for a follow-up should paraphrase the
+            # resolved intent, not echo the bare raw ellipsis (unused by the now-deterministic
+            # template itself, kept for symmetry/possible future per-query wording).
+            guarded_text, _ok = guard_reply(
+                _conversational_abstention_text(decision.language),
+                kind="abstention",
+                language=decision.language,
+                citation_count=0,
+            )
             yield StreamResult(
-                answer=Answer(
-                    # B2: `gen_query` here too -- an abstention for a follow-up should
-                    # paraphrase the resolved intent, not echo the bare raw ellipsis.
-                    text=_conversational_abstention_text(chat, gen_query, decision.language),
-                    abstained=True,
-                    grounded=False,
-                ),
+                answer=Answer(text=guarded_text, abstained=True, grounded=False),
                 usage=usage,
                 intent=decision.intent,
             )
@@ -1953,16 +2006,38 @@ def answer_question_stream(
                 "llm streamed answer still citation-only/empty after retry (F70); abstaining"
             )
             metrics.observe_empty_answer("abstained")
-            answer = Answer(
+            guarded_text, _ok = guard_reply(
                 # B2: `gen_query` -- see the "not chunks" abstention above for why.
-                text=_conversational_abstention_text(chat, gen_query, decision.language),
-                abstained=True,
-                grounded=False,
+                _conversational_abstention_text(decision.language),
+                kind="abstention",
+                language=decision.language,
+                citation_count=0,
             )
+            answer = Answer(text=guarded_text, abstained=True, grounded=False)
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
         if answer.abstained:
-            answer.text = _conversational_abstention_text(chat, gen_query, decision.language)
+            answer.text, _ok = guard_reply(
+                _conversational_abstention_text(decision.language),
+                kind="abstention",
+                language=decision.language,
+                citation_count=0,
+            )
+            yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
+            return
+
+        # T15.21.1 (guardrail-fix-1, DEC-118): sufficiency control -- see `answer_from_chunks`'s
+        # identical comment above for why this runs BEFORE the groundedness judge/cache.
+        if not answer.citations:
+            metrics.observe_empty_answer("no_citations")
+            topics = [c.heading for c in chunks[:3]]
+            guarded_text, _ok = guard_reply(
+                _conversational_abstention_text(decision.language, related_topics=topics),
+                kind="abstention",
+                language=decision.language,
+                citation_count=0,
+            )
+            answer = Answer(text=guarded_text, abstained=True, grounded=False)
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
 
@@ -1971,22 +2046,30 @@ def answer_question_stream(
             answer.grounded = _check_groundedness_counted(chat, answer.text, chunks, usage)
         if not answer.grounded:
             topics = [c.heading for c in chunks[:3]]
-            answer = Answer(
-                text=_conversational_abstention_text(
-                    chat, gen_query, decision.language, related_topics=topics
-                ),
-                abstained=True,
-                grounded=False,
+            guarded_text, _ok = guard_reply(
+                _conversational_abstention_text(decision.language, related_topics=topics),
+                kind="abstention",
+                language=decision.language,
+                citation_count=0,
             )
+            answer = Answer(text=guarded_text, abstained=True, grounded=False)
         else:
-            # T15.4.3/DEC-023: same output handling as `answer_question` -- only on a real,
-            # grounded, cited answer (never on an abstention template). The (post-hoc) canary
-            # check above already returned early on a leak, so this only ever runs on an
-            # otherwise-clean reply.
-            redacted_text, pii_kinds = redact_personal_data(answer.text)
-            if pii_kinds:
-                metrics.observe_pii_redacted(pii_kinds)
-            answer.text = strip_links(redacted_text)
+            # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
+            # stripping + a canary/citation-validity backstop) now runs here too, through the
+            # SAME call every other reply kind goes through -- no separate, bypassable inline
+            # call. The (post-hoc) canary check above already returned early on a leak, so
+            # this only ever runs on an otherwise-clean reply.
+            guarded_text, passed = guard_reply(
+                answer.text,
+                kind="grounded",
+                language=decision.language,
+                citation_count=len(answer.citations),
+            )
+            if not passed:
+                answer = Answer(text=guarded_text, abstained=True, grounded=False)
+                yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
+                return
+            answer.text = guarded_text
             if cache_active:
                 answer_cache_store(
                     get_answer_cache(),

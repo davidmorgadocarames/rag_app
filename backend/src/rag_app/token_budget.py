@@ -7,14 +7,13 @@ authors exactly one migration; this module is the code 15-D adds to read/write i
 table/day key is meant to be shared with Phase 17's future background workers (PHASE_TASKS
 T15.4.6's own wording) -- not built yet, nothing here assumes a particular caller.
 
-**Wired into ``/chat/stream`` only (self-reported boundary, also in the ADR):**
-``api.conversations._reserve_stream_answer`` checks the budget before the pipeline runs and
-``_chat_events`` adds the turn's real usage afterwards -- the real production chat UI.
-``POST /chat`` (``generation.answer_question``) has no ``Usage`` accounting of its own AT ALL
-today (a PRE-EXISTING gap shared with the global ``usage_daily.tokens`` counter, which
-``/chat`` also never updates -- not a new gap this block introduces) -- wiring it there would
-need threading a ``Usage`` object through a stateless entry point that was deliberately never
-built that way (TF24/DEC-059). Deferred, not silently dropped.
+**Wired into ``/chat/stream`` only** (``api.conversations._reserve_stream_answer`` checks the
+budget before the pipeline runs and ``_chat_events`` adds the turn's real usage afterwards)
+-- the real, and now ONLY, production chat entry point. The legacy, non-streaming
+``POST /chat`` (``generation.answer_question`` called directly, with no ``Usage``
+accounting of its own) was removed entirely (T15.21.5, guardrail-fix-1, DEC-119) -- the gap
+this docstring used to call "deferred" no longer exists because the route it would have
+applied to does not either.
 
 **Enforcement shape: check-before / add-after, not one atomic statement (X10 note).**
 ``within_daily_token_budget`` reads today's running total before the pipeline starts;

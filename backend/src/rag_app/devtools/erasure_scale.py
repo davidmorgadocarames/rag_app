@@ -323,8 +323,12 @@ class Load:
         # client's automatic jar silently drops every request after login (401) -- found
         # running `--full` for real, same bug as the big-user delete loop above. Read the
         # cookies back off the login response and resend them explicitly, like
-        # `restart_check.sh` already does; only the mutating POST /chat call also needs the
-        # X-CSRF-Token header (GET /conversations and GET /conversations/{id} are read-only).
+        # `restart_check.sh` already does; only the mutating POST /chat/stream call also
+        # needs the X-CSRF-Token header (GET /conversations and GET /conversations/{id} are
+        # read-only). T15.21.5 (guardrail-fix-1, DEC-119): this used to call the legacy,
+        # non-streaming `POST /chat`, removed entirely -- `/chat/stream` is now the only
+        # chat entry point; its response is a small SSE stream, not one JSON body, but this
+        # script only ever records the HTTP status code, so no other change was needed.
         with httpx.Client(base_url=self.base, timeout=30) as client:
             while not self.stop.is_set():
                 email = rng.choice(self.accounts)
@@ -348,7 +352,7 @@ class Load:
                     self.chat_calls += 1
                     t = time.monotonic()
                     r = client.post(
-                        "/chat",
+                        "/chat/stream",
                         json={"question": "What is SQL injection?"},
                         headers=csrf,
                         cookies=cookies,

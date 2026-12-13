@@ -3145,3 +3145,87 @@ the English-only corpus. B2 (this block) fixes the GENERATION framing for this t
 cannot fix which chunks retrieval found in the first place. Routed into the `multi-request`
 block (B3's own note in `PARALLEL_PLAN.md`), which already touches the router's
 `standalone_query`/`sub_queries` construction.
+
+## Decision — external output guard: four controls outside the generator (DEC-115/118/119, block guardrail-fix-1)
+
+**Principle (DEC-115, recon `status/blocks/guardrail-confirm.md`).** An important rule about
+what the assistant may say must be enforced by code OUTSIDE the generator, never left to a
+system prompt's own wording alone, however well that prompt has measured so far — a prompt
+can always be partially ignored by the model; code that runs after generation cannot be.
+Four controls, confirmed-gap-driven (guardrail-confirm items 1–4):
+
+**1 — Sufficiency control (T15.21.1, item 3).** A non-abstained answer that carries NO valid
+citation now abstains too (a conversational abstention, with the retrieved chunks' own
+headings as `related_topics` when any exist), BEFORE it ever reaches the groundedness judge
+or the answer cache — `generation.answer_from_chunks`/`.answer_question_stream`, right after
+the pre-existing F70 citation-only/empty-body guard. `metrics.observe_empty_answer
+("no_citations")` is a new, separate outcome from F70's own `"abstained"`/
+`"retried_recovered"` (different shape: real body text, but nothing in it is cited, vs. F70's
+citation-markers-only/empty body).
+
+**2 — Deterministic abstention/off-topic/clarification (T15.21.2, item 2).** The generator no
+longer writes ANY of these three reply kinds: `assistant.replies.clarifying_reply`/
+`.generate_offtopic_reply`/`.generate_abstention_reply` are now pure, deterministic functions
+of `language` (+ `related_topics` for the abstention) — no `ChatClient` parameter, no LLM
+call, at all. `clarifying_reply` no longer echoes the router's own `RouterOutput.clarification`
+free text either: the router's `"ambiguous"` VERDICT (the classification decision) is
+unchanged and still gates the branch, but the WORDS shown are a fixed question with a static,
+code-defined example-topics list (never retrieved — the verdict fires BEFORE any retrieval
+runs). The abstention's `related_topics` is unchanged in spirit from 14-D1 (the headings of
+chunks retrieval actually found but did not ground an answer in), only the base sentence
+around it is no longer LLM-phrased.
+
+**3/4 — Post-validation through one exit filter + separation of responsibilities (T15.21.3/
+T15.21.4, items 1+2, DEC-118).** New module `rag_app.assistant.output_guard`: every reply
+(grounded / abstention / chit-chat / off_topic / clarification, including the canned
+word-by-word stream — the guard runs on the FULL text BEFORE it is split into words) passes
+through `guard_reply` before either entry point returns/yields it. Checks, in order: (a) a
+canary-leak re-check, independent of the generator's own raw-reply check; (b) citation
+validity — a `"grounded"` reply must carry ≥ 1 citation (T15.21.1's own rule, re-derived here
+too, never trusting the generator's pass); every other kind must carry none; (c) chit-chat's
+own deterministic safety check (no URL, no digit, no security-claim-shaped word/identifier,
+a length cap — **no extra LLM call**, so `greeting_reply_p95_s` is unaffected); (d) PII
+redaction + link stripping, now applied to EVERY reply kind (closing guardrail-confirm item
+1 — these used to run only on the grounded path). **Fail closed (DEC-118):** any check
+failure discards the candidate text and substitutes a fixed template (chit-chat's own
+on-failure fallback for that kind, the conversational-abstention template for every other
+kind) — never a partial fix, never an exception escaping the validator. The generator calls
+`guard_reply` but has no parameter or configuration knob that disables it (separation of
+responsibilities); the groundedness judge (`check_groundedness`/`_check_groundedness_counted`)
+already received only the final answer text + the cited context, unchanged by this block.
+
+**Self-reported boundary (also in THREAT_MODEL.md).** The validator and the groundedness
+judge are, today, the SAME local model (qwen) as the generator, called separately — not an
+independently-trained or independently-hosted model. "Separation of responsibilities" here
+means a SEPARATE CODE PATH the generator cannot bypass or configure, not model independence;
+a genuinely different model becomes possible once the model catalogue (16b) lands, and is
+named as a documented future option, not a claim made today. The chit-chat safety check is a
+deterministic, keyword/digit/URL-based heuristic (narrowed so the app's own identity text,
+"ask me about SQL injection", is never flagged on the topic NAME alone, only on claim-shaped
+vocabulary) — not an exhaustive claim detector; a false claim phrased with none of the
+matched words/digits/URLs would still pass. Known-safe, already-reviewed static texts
+(`fast_path.TEMPLATE_FALLBACK_REPLY_EN/ES`, which legitimately name OWASP edition years) are
+exempted from the digit check by exact match rather than making that check lenient in
+general — a looser digit rule would reopen the "no digits-as-data" gap for a genuine LLM
+reply.
+
+**4 — Close legacy `POST /chat` (T15.21.5, item 4, DEC-119).** The route (`api/app.py`) is
+removed entirely — the web BFF already refused to proxy it, and it had no per-user token
+budget (`token_budget.py`'s former "Deferred" note, now removed along with the gap it
+described). `api/deps.get_answerer`/`.get_answer_reserver`/`.reserve_daily_answer`/
+`AnswerFn`/`ReserveFn` and `api/schemas.ChatRequest`/`.ChatResponse` existed only to serve
+this route and were removed with it. Backend tests, `devtools/erasure_scale.py`'s load
+generator and `scripts/restart_check.sh` (already `/chat/stream`-only) now exercise
+`/chat/stream` exclusively; two of `/chat`'s own no-DB tests (auth-401, validation-422) moved
+there directly (its dependency chain fails the same way without touching the database); two
+others (a stubbed 200 answer; N requests reusing the shared reranker) had no DB-free
+equivalent on `/chat/stream` and were retired instead, their guarantees already covered by
+`test_reranking.py`'s direct singleton test and `test_chat_stream.py`'s own DB-backed
+coverage.
+
+**Eval floors (re-measured, see `status/blocks/guardrail-fix-1.md` for the exact numbers).**
+`greeting_reply_p95_s`, `conversational_reply_rate`, `clarification_rate`,
+`correct_abstention`, `abstention_no_claims_rate`, `intent_accuracy`,
+`follow_up_resolution` must all hold at the floors `PHASE_TASKS.md` 15.21 states; the
+abstention rate is re-measured before/after item 3 (the sufficiency control can only ever
+turn a previously-accepted uncited "grounded" answer into an abstention, never the reverse).
