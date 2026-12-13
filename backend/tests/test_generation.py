@@ -2395,6 +2395,58 @@ def test_answer_question_abstains_after_two_citation_only_replies(
     )
 
 
+# --- T15.21.1 (guardrail-fix-1, DEC-118): the SAME retry now also fires on a non-abstained,
+# non-empty reply that carries NO valid citation at all (real prose, zero [n] markers) --
+# live-measured: a follow-up whose retrieval missed the right document still got answered
+# from the model's own general knowledge, never actually grounded, and used to be accepted
+# as "grounded" regardless. Fails on pre-T15.21.1 code: the old retry condition only ever
+# checked `_is_citation_only_or_empty`, which is False for real, uncited prose -- so the old
+# code broke out of the loop after attempt 0 and reached groundedness with `chat.calls == 2`,
+# never retrying and never seeing `_NO_CITATION_RETRY_INSTRUCTION` at all.
+
+
+def test_answer_question_retries_once_on_an_uncited_reply_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _FakeChatSyncAnswerSeq(["Use prepared statements.", "Use prepared statements [1]."])
+
+    answer = generation.answer_question(None, "q", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert answer.text == "Use prepared statements [1]."
+    assert chat.calls == 3  # attempt 1 (uncited), attempt 2 (recovered), groundedness verdict
+    retry_messages = chat.messages_log[1]
+    assert retry_messages[-2] == {"role": "assistant", "content": "Use prepared statements."}
+    assert retry_messages[-1] == {
+        "role": "user",
+        "content": generation._NO_CITATION_RETRY_INSTRUCTION,
+    }
+
+
+def test_answer_question_abstains_after_two_uncited_replies(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both attempts have real prose but never cite -- abstain (sufficiency control),
+    never show either uncited reply, and the related-topics suffix is still attached (same
+    as the NOT_GROUNDED case) since real chunks WERE retrieved."""
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    chat = _FakeChatSyncAnswerSeq(["Use prepared statements.", "Still no citation here."])
+
+    with caplog.at_level(logging.WARNING, logger="rag_app.generation"):
+        answer = generation.answer_question(None, "q", chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is True
+    assert answer.text not in ("Use prepared statements.", "Still no citation here.")
+    assert answer.text.endswith("You could also ask me about: h.")
+    assert chat.calls == 2  # both generation attempts spent, groundedness never called
+    assert any(
+        "still uncited after retry" in r.message
+        for r in caplog.records
+        if r.name == "rag_app.generation"
+    )
+
+
 def test_answer_question_normal_answer_is_never_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression guard: a normal, non-empty answer must cost exactly ONE generation call
     (plus the groundedness verdict) -- the retry guard must never fire on real content."""
