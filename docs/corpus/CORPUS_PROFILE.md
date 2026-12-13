@@ -59,11 +59,12 @@ document-generator feature). This validator never inspects or rejects a field be
 
 ## Self-reported boundaries
 
-- **Not wired into the ingestion pipeline yet.** `rag_app.ingestion.pipeline.run_ingestion` and
-  `scripts/fetch_corpus.py` are unchanged by this block and stay OWASP-only; they do not yet call
-  `validate_manifest_items`. Wiring a real second corpus into the fetch/ingest CLI is T17.pre.2
-  (Fetch) and T17.pre.3 (Ingest + embed), not this block — this block ships the reusable primitive
-  and proves it against both the real OWASP data and a synthetic second-profile fixture.
+- **Wired into `scripts/fetch_corpus.py`, not yet into the ingestion pipeline (updated, block
+  `17-A`).** `write_manifest` now validates every item's free-text fields through
+  `validate_item`/`DEFAULT_PROFILE` before writing the manifest (T17.pre.2) — see
+  `docs/corpus/CORPUS_VERSIONS.md`. `rag_app.ingestion.pipeline.run_ingestion` itself still only
+  reads `data/corpus_manifest.json` (the default/curated corpus); reading the extended fetch's
+  manifest as a new corpus version is T17.pre.3 (Ingest + embed), block 17-B.
 - **`MAX_FIELD_LENGTH` is a single constant (500 chars)** shared by every field of every profile —
   there is no per-field override. Good enough for titles/attribution lines; a corpus whose
   legitimate field needs more will need a profile-level override added later if it ever matters.
