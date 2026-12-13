@@ -21,7 +21,10 @@ every set/clear. No new Pydantic base lives here beyond ``rag_app.api.schemas.St
 - **Accounts** (freeze creation + invites, suspend user) and **E-mail** (pause sends) are
   wired into the real request paths (``rag_app.api.auth.login``, ``rag_app.api.admin``'s
   user/invite creation, ``rag_app.emailer._send``) -- flipping one of these switches has a
-  real, immediate effect.
+  real, immediate effect. Suspend is checked TWICE: once at ``login`` (never issue a session
+  to a suspended account) and once per request in ``rag_app.api.auth.get_current_user``
+  (fix round 1, DA-15-switches-be-1 -- an already-open session must lose access on its very
+  next request too, not only at its next login).
 - **Chat** (pause all / one user) and **General** (lockdown: admins only) store state and
   expose a read helper (``rag_app.switches.store.is_chat_paused_for``/
   ``is_general_lockdown_active``) that is NOT YET called from the chat request path or a
@@ -29,7 +32,9 @@ every set/clear. No new Pydantic base lives here beyond ``rag_app.api.schemas.St
   ``rag_app.api.app``, files owned by the concurrently-running block ``guardrail-fix-1`` at
   the time this block was written (ORCHESTRATION.md "Concurrency": never edit another
   running block's files). A follow-up fix block wires the two call sites once that overlap
-  clears.
+  clears. Fix round 1 (DA-15-switches-be-2) added ``enforced: bool`` to every ``SwitchOut``
+  (``false`` for ``chat:*``/``general:*`` until that fix block lands) so the caller is never
+  told "done" for a switch with no real effect yet.
 - **Agent tools** and **Models** have no real target to gate yet (Phase 17's agent/MCP
   tools, 15-model-be's model catalogue) -- the registry/read-helper exist and are proven
   with a synthetic/fake id in tests, ready for those future blocks to call.
@@ -59,6 +64,17 @@ from rag_app.switches.tools import known_tool_ids
 
 router = APIRouter()
 
+# T15.14.1 fix round 1 (DA-15-switches-be-2): the two categories this block's own module
+# docstring already says are "NOT YET called from the chat request path or a global request
+# gate" -- the API told the caller "200, mode set" with nothing distinguishing a real switch
+# from a not-yet-wired one. `15-switches-wire` empties this tuple (and the docstring section
+# above) the moment both call sites land; nothing else needs to change.
+NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("chat:", "general:")
+
+
+def _is_enforced(switch_id: str) -> bool:
+    return not switch_id.startswith(NOT_YET_ENFORCED_PREFIXES)
+
 
 class SwitchOut(BaseModel):
     switch_id: str
@@ -71,6 +87,7 @@ class SwitchOut(BaseModel):
     expires_at: dt.datetime | None
     created_at: dt.datetime
     updated_at: dt.datetime
+    enforced: bool
 
 
 class SwitchesListResponse(BaseModel):
@@ -112,6 +129,7 @@ def _out(record: store.SwitchRecord) -> SwitchOut:
         expires_at=record.expires_at,
         created_at=record.created_at,
         updated_at=record.updated_at,
+        enforced=_is_enforced(record.switch_id),
     )
 
 

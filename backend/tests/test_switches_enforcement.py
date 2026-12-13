@@ -103,6 +103,50 @@ def test_a_suspended_user_cannot_log_in_even_with_the_correct_password(
     assert "suspended" in blocked.text
 
 
+def test_suspending_an_already_logged_in_user_blocks_their_existing_session(
+    db_engine: Engine,
+) -> None:
+    """DA-15-switches-be-1 (BLOCKER): the test above only proves suspension is checked at
+    login -- a session created BEFORE the suspend switch flips must also lose access on its
+    very next request (sessions are DB-backed with hour-long timeouts, not short-lived JWTs,
+    T15.2.5), and must regain it once unsuspended. Fails against `8adf3af` (no per-request
+    check existed yet)."""
+    client = _client()
+    creds = {
+        "email": f"suspend-live-{uuid.uuid4().hex[:10]}@example.test",
+        "password": "correct horse battery staple " + uuid.uuid4().hex[:6],
+    }
+    register = client.post("/auth/register", json=creds)
+    assert register.status_code == 202, register.text
+    login = client.post("/auth/login", json=creds)
+    assert login.status_code == 200, login.text
+
+    from sqlalchemy import select
+
+    from rag_app.db.models import User
+
+    with Session(db_engine) as session:
+        user_id = session.scalar(select(User.id).where(User.email == creds["email"]))
+
+    # Same cookie jar as the login above -- the session already exists.
+    still_works = client.get("/me/features")
+    assert still_works.status_code == 200, still_works.text
+
+    admin_headers = _admin_headers(db_engine)
+    switch_id = store.accounts_suspend_user_id(user_id)
+    _set_switch(client, admin_headers, switch_id, "accounts")
+
+    blocked = client.get("/me/features")
+    assert blocked.status_code == 403
+    assert "suspended" in blocked.text
+
+    clear = client.delete(f"/admin/switches/{switch_id}", headers=admin_headers)
+    assert clear.status_code == 200, clear.text
+
+    restored = client.get("/me/features")
+    assert restored.status_code == 200, restored.text
+
+
 # --- accounts: freeze_creation ------------------------------------------------------------
 
 
@@ -156,6 +200,13 @@ def test_email_pause_sends_switch_stops_smtp_from_being_called(
         sent = emailer._send("someone@example.test", "subject", "body", kind="test")
     assert sent is False
     mock_smtp.assert_not_called()
+
+    # Fix round 1: this file's own `db_url` is session-scoped (one shared database for the
+    # whole run, conftest.py's own docstring) -- clear the switch this test set so the
+    # negative-control test right below it is not accidentally still paused.
+    with Session(db_engine) as session:
+        store.clear_switch(session, store.email_pause_sends_id())
+        session.commit()
 
 
 def test_without_the_switch_engaged_smtp_is_called_normally(

@@ -189,7 +189,15 @@ def get_current_user(session: SessionDep, http: Request) -> User:
 
     T15.9.2: a session whose account still has ``must_change_password`` set is refused on
     every route outside ``FORCED_CHANGE_ALLOWED_ROUTES`` -- a plain 403 (the caller IS
-    authenticated; it is simply not allowed to do anything else yet)."""
+    authenticated; it is simply not allowed to do anything else yet).
+
+    T15.14.1 fix round 1 (DA-15-switches-be-1): ``login()`` already refused a suspended
+    account at sign-in, but sessions here are DB-backed with idle/absolute timeouts up to
+    hours (no JWT, T15.2.5) -- a session created BEFORE an admin suspends the account kept
+    full access until it expired on its own. The same per-request check ``login()`` does is
+    repeated here, next to ``must_change_password`` (same pattern, same file); a DB error
+    during the check propagates (fails closed -- ``is_user_suspended``/``is_engaged`` have no
+    ``except``), unlike the non-security ``email:pause_sends`` check which fails open."""
     cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
     if cookie_raw is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
@@ -197,6 +205,8 @@ def get_current_user(session: SessionDep, http: Request) -> User:
     session.commit()
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or expired session")
+    if is_user_suspended(session, user.id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "account suspended")
     if (
         user.must_change_password
         and (http.method, http.url.path) not in FORCED_CHANGE_ALLOWED_ROUTES

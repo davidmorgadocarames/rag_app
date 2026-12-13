@@ -62,6 +62,23 @@ it up with zero edits to `rag_app.api.app` (owned by `guardrail-fix-1` throughou
 block's run) — see "Deviations" in `status/blocks/15-switches-be.md` for why this extra
 file was not pre-declared.
 
+**Fix round 1 (DA-15-switches-be-1): suspension is checked at login AND per-request.**
+`rag_app.api.auth.login` refusing a suspended account only closed the door at sign-in —
+sessions here are DB-backed with idle/absolute timeouts up to hours (no JWT, T15.2.5), so a
+session created before the suspend switch flips kept full access until it expired on its
+own. `get_current_user()` now repeats the same `is_user_suspended` check on every request,
+next to the pre-existing `must_change_password` check (same file, same pattern); a DB error
+during the check propagates (fails closed), unlike the non-security `email:pause_sends`
+check.
+
+**Fix round 1 (DA-15-switches-be-2): the API reports which switches are actually live.**
+Every `SwitchOut` (both `GET /admin/switches` and the `POST` response) now carries an
+`enforced: bool` field, `false` for `chat:*`/`general:*` switch ids
+(`admin_switches.NOT_YET_ENFORCED_PREFIXES`) until `15-switches-wire` lands and empties that
+tuple — an admin setting `chat:pause_all` during a live incident now sees `enforced: false`
+in the same response that confirms the write, instead of a plain "done" that implies the
+emergency action is already in effect.
+
 ## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
 
 - **Chat (pause all / one user) and General (lockdown: admins only) are NOT enforced in any
@@ -72,7 +89,11 @@ file was not pre-declared.
   `guardrail-fix-1` owned for the whole duration of this block. Per the brief's own
   instruction ("stop that part and record a deviation"), this is deferred to a follow-up fix
   block once that overlap clears — recorded as a deviation in `status/blocks/
-  15-switches-be.md`, not silently left as "done".
+  15-switches-be.md`, not silently left as "done". Fix round 1 (DA-15-switches-be-2) closed
+  the usability gap this created: the admin API's `enforced: false` field on every
+  `chat:*`/`general:*` switch tells the caller (and, once built, `15-switches-fe`'s admin
+  panel) the switch has no real effect yet, instead of a plain "200, done" that implies
+  otherwise.
 - **Agent tools and Models have no real target to gate yet.** No MCP/agent tool exists
   before Phase 17, and no model catalogue exists before `15-model-be` — both FUTURE blocks
   are expected to call `rag_app.switches.tools.register_switchable_tool`/

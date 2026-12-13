@@ -133,6 +133,63 @@ def test_admin_switches_set_then_list_round_trips_and_is_audited(db_engine: Engi
         assert action.target == "chat:pause_all"
         assert action.result == "on"
 
+    # Fix round 1: this file's own `db_url` is session-scoped (one shared database for every
+    # test in the run, conftest.py's own docstring) -- clean up the switch this test set so a
+    # LATER test (`..._clear_404s_when_nothing_was_set`, which targets this exact switch_id
+    # expecting it absent) is not accidentally left with something to clear.
+    cleanup = client.delete("/admin/switches/chat:pause_all", headers=headers)
+    assert cleanup.status_code == 200, cleanup.text
+
+
+def test_admin_switches_set_reports_whether_the_switch_is_actually_enforced(
+    db_engine: Engine,
+) -> None:
+    """DA-15-switches-be-2: an admin setting ``chat:pause_all`` during a live incident gets
+    ``enforced: false`` in the SAME response that confirms the write (not a convincing "done"
+    that implies the emergency action already took effect) -- ``accounts:freeze_creation`` is
+    a real, wired category and must read ``enforced: true``. Fails against `8adf3af` (field
+    does not exist yet, so this response body has no ``enforced`` key at all)."""
+    client = _client()
+    headers = _admin_headers(db_engine, stepped_up=True)
+
+    not_yet_wired = client.post(
+        "/admin/switches",
+        headers=headers,
+        json={"switch_id": "chat:pause_all", "category": "chat", "mode": "on"},
+    )
+    assert not_yet_wired.status_code == 200, not_yet_wired.text
+    assert not_yet_wired.json()["switch"]["enforced"] is False
+
+    lockdown = client.post(
+        "/admin/switches",
+        headers=headers,
+        json={"switch_id": "general:lockdown", "category": "general", "mode": "on"},
+    )
+    assert lockdown.status_code == 200, lockdown.text
+    assert lockdown.json()["switch"]["enforced"] is False
+
+    wired = client.post(
+        "/admin/switches",
+        headers=headers,
+        json={"switch_id": "accounts:freeze_creation", "category": "accounts", "mode": "on"},
+    )
+    assert wired.status_code == 200, wired.text
+    assert wired.json()["switch"]["enforced"] is True
+
+    listed = client.get("/admin/switches", headers=headers).json()
+    by_id = {s["switch_id"]: s["enforced"] for s in listed["switches"]}
+    assert by_id == {
+        "chat:pause_all": False,
+        "general:lockdown": False,
+        "accounts:freeze_creation": True,
+    }
+
+    # Same session-scoped-database cleanup as the round-trip test above -- three switches
+    # set here must not leak into later tests in this file (e.g. the clear/404 pair).
+    for switch_id in ("chat:pause_all", "general:lockdown", "accounts:freeze_creation"):
+        cleanup = client.delete(f"/admin/switches/{switch_id}", headers=headers)
+        assert cleanup.status_code == 200, cleanup.text
+
 
 def test_admin_switches_set_rejects_an_invalid_body_with_400(db_engine: Engine) -> None:
     client = _client()
@@ -203,9 +260,17 @@ def test_admin_switches_clear_removes_it_and_is_audited(db_engine: Engine) -> No
     assert listed["switches"] == []
 
     with Session(db_engine) as session:
-        action = session.scalar(select(AdminAction).where(AdminAction.action == "switch_clear"))
+        # Fix round 1: narrowed by `target` too -- this file's own `db_url` is
+        # session-scoped (shared database for the whole run), and earlier tests' own
+        # cleanup `DELETE`s (added in this same fix round) now also record `switch_clear`
+        # actions, so "the first switch_clear ever" is no longer unique to this test.
+        action = session.scalar(
+            select(AdminAction).where(
+                AdminAction.action == "switch_clear",
+                AdminAction.target == "general:lockdown",
+            )
+        )
         assert action is not None
-        assert action.target == "general:lockdown"
 
 
 def test_admin_switches_set_with_expiry_in_the_past_reads_as_not_engaged(
