@@ -109,6 +109,12 @@ else
   report KO "shellcheck" "missing — run scripts/prereqs/install.sh shellcheck"
 fi
 
+if command -v actionlint >/dev/null; then
+  report OK "actionlint" "$(actionlint -version | head -1)"
+else
+  report KO "actionlint" "missing — run scripts/prereqs/install.sh actionlint"
+fi
+
 if command -v jq >/dev/null; then
   report OK "jq" "$(jq --version)"
 else

@@ -175,6 +175,7 @@ pytest           - 300
 ci-parity        - 300
 gitleaks         - 180
 shellcheck       - 60
+workflow-lint    - 60
 schema-check     - 30
 adr-links        - 30
 private-names    - 30
@@ -437,6 +438,25 @@ step_shellcheck() {
   mapfile -t files < <(tracked_scripts)
   echo "  ${#files[@]} files: ${files[*]}"
   shellcheck -x "${files[@]}"
+}
+
+# T15.12.2: static analysis over the workflow YAML itself -- actionlint (syntax/semantics +
+# its own shellcheck integration on `run:` steps, config at .github/actionlint.yaml) and
+# zizmor (GitHub Actions-specific security audit: unpinned actions, excessive permissions,
+# credential persistence, template injection). Both must be clean, or every remaining
+# zizmor finding carries an inline `# zizmor: ignore[rule] <reason>` comment (DEBT-045's
+# expression-injection class is one of the audits zizmor's `template-injection` rule
+# covers going forward). Stack-free (safe for --fast); CI's cheap-checks job runs the same
+# two commands server-side.
+step_workflow-lint() {
+  command -v actionlint >/dev/null \
+    || { missing_tool "actionlint (scripts/prereqs/install.sh actionlint)"; return; }
+  need_venv || return 1
+  [ -x "$VENV/bin/zizmor" ] \
+    || { missing_tool "zizmor (pip install -r backend/requirements-dev.txt)"; return; }
+  local files=(.github/workflows/*.yml)
+  actionlint "${files[@]}" \
+    && "$VENV/bin/zizmor" "${files[@]}"
 }
 
 step_schema-check() {

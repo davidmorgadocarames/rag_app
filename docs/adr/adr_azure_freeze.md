@@ -157,6 +157,34 @@ tag-protection rule) covering the tag `azure-final`: it remains force-movable/de
 repository owner. "Immutable" in this ADR's "Decision" bullet above is **enforced for the
 branch, a convention only for the tag**.
 
+## Addendum (T15.12.2, block `15-OSS-ci`, 2026-12-13): workflow hardening's scope boundary
+
+T15.12.2's row text ("fork-PR secret isolation ... `environment: azure-prod` in `cd.yml` ...")
+predates this ADR's own removal of `cd.yml` from `next` (above). By the time this block ran,
+`.github/workflows/` on `next` held only `ci.yml` — `cd.yml` and `demo-guard.yml` were already
+gone. Consequently:
+
+- The GitHub **Environment** `azure-prod` (an approval gate on the Azure deploy job, T15.12.1's
+  own scope, a different block) and `cd.yml`'s fork-PR/head-repository checks were **never
+  implemented on `next`** — there is no Azure deploy job left on `next` to gate. Both still exist
+  on the frozen `azure` branch (`azure-final` tag), unchanged, and apply there if/when `AZ-cycle`
+  ever reactivates Azure CD from that branch.
+- This block's actual hardening — workflow-level `permissions: contents: read`, every `uses:`
+  pinned to a commit SHA, `persist-credentials: false` on every checkout, actionlint + zizmor
+  clean (or inline-justified) — was applied to **`ci.yml` only**, the one workflow that still
+  exists on `next`. The fork-PR secret-isolation proof reduces to: `ci.yml` only reacts to
+  `pull_request` (never `pull_request_target`) and references no secret besides the
+  auto-injected `GITHUB_TOKEN`, which the workflow-level `permissions:` already scopes to
+  `contents: read` — so a fork PR run has nothing to leak, with no `head_repository` check
+  needed (that check exists specifically to guard a `pull_request_target` job, which `ci.yml`
+  never uses).
+- DEBT-045 (the original expression-injection finding) lived entirely in `demo-guard.yml`, which
+  is gone from `next`; `ci.yml` was independently checked and had no instance of the same
+  pattern (an untrusted `github.event.*`/`github.head_ref`/`inputs.*`/`steps.*.outputs.*`
+  context interpolated directly inside a `run:` script) — see
+  `backend/tests/test_ci_workflow_hardening.py`'s generalised guard test. DEBT-045 itself closes
+  once this is recorded (the file it described no longer exists on `next` or `main`).
+
 **CI-on-`azure`-branch conclusion (verified, no `ci.yml` change needed):** `ci.yml` triggers on
 `push: branches: ["**"]`, which includes `azure`, but the `azure-frozen-readonly` ruleset
 (above) makes the branch read-only — it was pushed to exactly once (branch creation at
