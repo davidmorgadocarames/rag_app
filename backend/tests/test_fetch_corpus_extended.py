@@ -90,10 +90,11 @@ def test_cheatsheet_series_sources_parses_the_github_listing_and_skips_non_markd
     assert len(sources) == 1  # the dir entry and the .html entry were skipped
     source = sources[0]
     assert source.slug == "cs-sql-injection-prevention-cheat-sheet"
-    assert (
-        source.url
-        == f"{module.RAW}/CheatSheetSeries/{RESOLVED_SHA}/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.md"
+    expected_url = (
+        f"{module.RAW}/CheatSheetSeries/{RESOLVED_SHA}/cheatsheets/"
+        "SQL_Injection_Prevention_Cheat_Sheet.md"
     )
+    assert source.url == expected_url
     assert source.kind == "markdown"
     assert source.base_dir == module.EXTENDED_MD_DIR
     assert source.pinned_ref == RESOLVED_SHA  # DA-17-A-3: resolved SHA recorded

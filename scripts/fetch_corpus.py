@@ -367,7 +367,10 @@ def fetch(source: Source, *, force: bool) -> Result:
         # DA-17-A-3: a per-file cap -- an upstream file of unexpected size is rejected
         # rather than written, same as the existing PDF-signature check below.
         return Result(
-            source.slug, "failed", str(dest), error=f"exceeds per-file cap of {MAX_FILE_BYTES} bytes"
+            source.slug,
+            "failed",
+            str(dest),
+            error=f"exceeds per-file cap of {MAX_FILE_BYTES} bytes",
         )
     if source.kind == "pdf" and not _looks_like_pdf(data):
         return Result(source.slug, "failed", str(dest), error="not a valid PDF")
@@ -455,7 +458,12 @@ def main(argv: list[str] | None = None) -> int:
     for s in sources:
         if cap_hit:
             results.append(
-                Result(s.slug, "skipped", str(s.dest), error="total size cap reached, run stopped early")
+                Result(
+                    s.slug,
+                    "skipped",
+                    str(s.dest),
+                    error="total size cap reached, run stopped early",
+                )
             )
             continue
         result = fetch(s, force=args.force)
