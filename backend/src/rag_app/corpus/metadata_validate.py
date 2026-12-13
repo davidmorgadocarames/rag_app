@@ -3,9 +3,11 @@
 A corpus item's free-text metadata (title, attribution/licence credit, the source
 URL) ends up rendered back to the user verbatim -- citations, and later the document
 generator (17-doc-gen) -- so it is sanitised here before anything downstream trusts
-it: Unicode NFC normalisation, C0/C1 control characters removed, bidi-override and
-zero-width characters removed (they can disguise what a field visibly says), and a
-max length per field. A field that is still unsafe after cleaning (today, only an
+it: Unicode NFC normalisation, C0/C1 control characters removed, bidi-override,
+bidi-isolate and zero-width characters removed (the Trojan Source family,
+CVE-2021-42574 -- they can disguise what a field visibly says), tabs/newlines/line
+separators collapsed to a single space (metadata fields are single-line), and a max
+length per field. A field that is still unsafe after cleaning (today, only an
 unsafe source-URL scheme -- ``file://``, ``javascript:``, etc.) is REJECTED: logged by
 **field name only, never its content** (so a crafted value is never copied into a
 log), and the item loads without that one field rather than failing outright.
@@ -34,19 +36,39 @@ MAX_FIELD_LENGTH = 500
 _SAFE_URL_SCHEMES = frozenset({"http", "https"})
 
 # C0 (0x00-0x1F) + DEL (0x7F) + C1 (0x80-0x9F) control characters, minus tab/LF/CR
-# (metadata fields are single-line; a literal newline/tab is cleaned by the general
-# whitespace collapse below, not treated as a control-character violation).
+# (those three are not stripped here -- they are collapsed to a single space by
+# ``_clean_text``'s whitespace pass instead, since metadata fields are single-line).
 _CONTROL_CHARS = "".join(
     chr(c) for c in (*range(0x00, 0x20), 0x7F, *range(0x80, 0xA0)) if c not in (0x09, 0x0A, 0x0D)
 )
 
-# Bidi override/embedding characters (can make a field render in an order different
-# from its logical byte order, e.g. disguising a file extension or a URL) and
-# zero-width characters (invisible, can hide extra content inside a field).
-_BIDI_AND_ZERO_WIDTH = (
-    "​‌‍‎‏"  # zero-width space/non-joiners/joiner, LRM/RLM
-    "‪‫‬‭‮"  # LRE/RLE/PDF/LRO/RLO
-    "⁠﻿"  # word joiner, BOM/zero-width no-break space
+# Zero-width characters (invisible, can hide extra content inside a field).
+_ZERO_WIDTH_CODEPOINTS = (
+    0x200B,  # zero-width space
+    0x200C,  # zero-width non-joiner
+    0x200D,  # zero-width joiner
+    0x200E,  # left-to-right mark
+    0x200F,  # right-to-left mark
+    0x2060,  # word joiner
+    0xFEFF,  # zero-width no-break space / BOM
+)
+# Bidi override/embedding characters: can make a field RENDER in an order different
+# from its logical byte order (e.g. disguising a file extension or a URL).
+_BIDI_OVERRIDE_CODEPOINTS = (0x202A, 0x202B, 0x202C, 0x202D, 0x202E)  # LRE RLE PDF LRO RLO
+# Bidi isolate characters: same visual-reordering attack family as the overrides
+# above (Trojan Source, CVE-2021-42574) -- DA-corpus-profile-1: these were missing
+# from the strip set even though the overrides were already covered.
+_BIDI_ISOLATE_CODEPOINTS = (0x2066, 0x2067, 0x2068, 0x2069)  # LRI RLI FSI PDI
+_ARABIC_LETTER_MARK = 0x061C  # ALM -- same bidi-disguise family, Unicode 6.3+
+
+_BIDI_AND_ZERO_WIDTH = "".join(
+    chr(c)
+    for c in (
+        *_ZERO_WIDTH_CODEPOINTS,
+        *_BIDI_OVERRIDE_CODEPOINTS,
+        *_BIDI_ISOLATE_CODEPOINTS,
+        _ARABIC_LETTER_MARK,
+    )
 )
 
 _STRIP_TABLE = {ord(c): None for c in (_CONTROL_CHARS + _BIDI_AND_ZERO_WIDTH)}
@@ -62,15 +84,22 @@ class ValidatedItem:
 
 
 def _clean_text(value: str) -> str:
-    """NFC-normalise, strip control/bidi/zero-width characters, cap the length."""
+    """NFC-normalise, strip control/bidi/isolate/zero-width characters, collapse any
+    run of whitespace (incl. tab/CR/LF and the Unicode line/paragraph separators
+    U+2028/U+2029/U+0085 -- ``str.split()`` already treats all of these, and any
+    other Unicode whitespace, as separators) to a single space -- metadata fields
+    are single-line, so an embedded CR/LF can never smuggle a second logical line
+    (e.g. a header-injection-shaped value) through this validator -- and cap the
+    length."""
     value = unicodedata.normalize("NFC", value)
     value = value.translate(_STRIP_TABLE)
+    value = " ".join(value.split())
     return value[:MAX_FIELD_LENGTH]
 
 
 def _is_safe_url(value: str) -> bool:
     if not value:
-        return True  # an empty/missing URL field is not this function's problem
+        return True  # defensive: validate_item already drops an empty URL before this call
     try:
         scheme = urlsplit(value).scheme.lower()
     except ValueError:
@@ -96,10 +125,15 @@ def validate_item(item: dict[str, object], profile: CorpusProfile) -> ValidatedI
             continue
 
         value = _clean_text(raw)
-        if field_name == profile.source_url_field and not _is_safe_url(value):
-            rejected.append(field_name)
-            logger.warning("corpus metadata field rejected (unsafe URL scheme): %s", field_name)
-            continue
+        if field_name == profile.source_url_field:
+            if not value:
+                # DA-corpus-profile-4: an explicit empty-string URL is dropped, like
+                # a missing field, not kept as a present-but-empty source URL.
+                continue
+            if not _is_safe_url(value):
+                rejected.append(field_name)
+                logger.warning("corpus metadata field rejected (unsafe URL scheme): %s", field_name)
+                continue
 
         cleaned[field_name] = value
 

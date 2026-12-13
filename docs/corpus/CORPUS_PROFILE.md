@@ -31,13 +31,22 @@ field names needs only a new `CorpusProfile` value, never a change to this modul
 take a profile's `validated_fields()` and, per item:
 
 1. Unicode NFC-normalise the value.
-2. Strip C0/C1 control characters (except tab/LF/CR) and bidi-override + zero-width characters
-   (`​`–`‏`, `‪`–`‮`, `⁠`, `﻿`) — these can disguise what a field
-   visibly renders as (e.g. an RLO character reversing a file extension).
-3. Cap the value at `MAX_FIELD_LENGTH` (500 chars).
-4. For the profile's `source_url_field` only: reject the field outright unless its URL scheme is
-   `http`/`https` (`file://`, `javascript:`, etc. are rejected, not cleaned — there is no safe way to
-   "clean" an unsafe scheme into a usable citation link).
+2. Strip C0/C1 control characters, bidi-override (U+202A–U+202E), bidi-isolate (U+2066–U+2069),
+   the Arabic Letter Mark (U+061C) and zero-width characters (U+200B–U+200F, U+2060, U+FEFF) — the
+   Trojan Source attack family (CVE-2021-42574): these can disguise what a field visibly renders as
+   (e.g. a bidi character reversing a file extension). Fix round 1 (DA-corpus-profile-1) added the
+   isolate characters and ALM, which the first version missed even though the override characters
+   were already covered.
+3. Collapse tab/CR/LF and the Unicode line/paragraph separators (U+2028, U+2029, U+0085) to a single
+   space (`" ".join(value.split())`) — metadata fields are single-line, so an embedded CR/LF can
+   never smuggle a second logical line through this validator (fix round 1,
+   DA-corpus-profile-2: the first version's comment claimed this collapse already happened; it did
+   not).
+4. Cap the value at `MAX_FIELD_LENGTH` (500 chars).
+5. For the profile's `source_url_field` only: an empty string is dropped (treated as a missing field,
+   fix round 1, DA-corpus-profile-4); otherwise the field is rejected outright unless its URL scheme
+   is `http`/`https` (`file://`, `javascript:`, etc. are rejected, not cleaned — there is no safe way
+   to "clean" an unsafe scheme into a usable citation link).
 
 A rejected field is **logged by name only, never its value** (`logger.warning("... : %s",
 field_name)`) and is simply excluded from the returned `fields` dict — the item still loads with
@@ -65,6 +74,14 @@ document-generator feature). This validator never inspects or rejects a field be
   which can cut a multi-codepoint grapheme (e.g. an emoji or combining sequence) mid-way. Acceptable
   for the metadata fields in scope (titles, short attribution lines); not safe to reuse verbatim for
   long-form rendered content.
+- **The source-URL check is scheme-only, not host-aware** (DA-corpus-profile-3): `_is_safe_url` only
+  verifies the URL scheme is `http`/`https` — it does not detect userinfo or lookalike-host tricks
+  such as `https://owasp.org@attacker.com/` (the browser-visible host is `attacker.com`, not
+  `owasp.org`) or `https://owasp.org.attacker.com/`, both of which pass this check unchanged. This
+  matches T17.pre.6's Done-when exactly (no allow-list beyond scheme was asked for), but any future
+  reuse of this validator for something a user might click (citations, the document generator's
+  source list) must not assume "scheme-safe" also means "phishing-safe" — a host allow-list or a
+  rendered "visit this exact host" confirmation would be a separate control, not implied by this one.
 
 ## Testing
 
@@ -82,3 +99,10 @@ document-generator feature). This validator never inspects or rejects a field be
   rejected individually and the item still loads.
 - `test_rejected_field_is_logged_without_its_content` — the log line names the field, never the
   rejected value.
+- `test_bidi_isolate_characters_are_stripped_not_only_overrides` (fix round 1,
+  DA-corpus-profile-1) — isolate characters (LRI/RLI/FSI/PDI) and ALM only, no override characters,
+  so it cannot pass by accident on the override-stripping logic alone.
+- `test_embedded_crlf_and_tab_are_collapsed_to_a_single_line` (fix round 1, DA-corpus-profile-2) —
+  a title shaped like a header-injection payload (`"Evil\r\nInjected-Header: x\ttabbed"`) collapses
+  onto one line.
+- `test_an_explicit_empty_url_field_is_treated_as_missing` (fix round 1, DA-corpus-profile-4).

@@ -163,3 +163,47 @@ def test_a_non_string_field_is_rejected_without_raising() -> None:
 
     assert "title" not in result.fields
     assert "title" in result.rejected_fields
+
+
+def test_bidi_isolate_characters_are_stripped_not_only_overrides() -> None:
+    """DA-corpus-profile-1: bidi *isolate* characters (LRI/RLI/FSI/PDI, U+2066-U+2069)
+    are the same Trojan Source attack family (CVE-2021-42574) as the bidi
+    *override* characters already covered by the original hostile-metadata test --
+    this test uses ONLY isolates (no override characters) so it cannot pass by
+    accident on the override-stripping logic alone."""
+    lri, rli, fsi, pdi = (chr(c) for c in (0x2066, 0x2067, 0x2068, 0x2069))
+    alm = chr(0x061C)  # Arabic Letter Mark -- same disguise family
+    hostile_title = f"Evil{lri}Isolate{rli}{fsi}{pdi}attack{alm}"
+
+    [result] = validate_manifest_items([{"title": hostile_title}], DEFAULT_PROFILE)
+
+    cleaned_title = result.fields["title"]
+    for isolate_char in (lri, rli, fsi, pdi, alm):
+        assert isolate_char not in cleaned_title
+    assert cleaned_title == "EvilIsolateattack"
+
+
+def test_embedded_crlf_and_tab_are_collapsed_to_a_single_line() -> None:
+    """DA-corpus-profile-2: an embedded CR/LF/tab must never survive into a cleaned
+    field -- metadata fields are single-line, so a value shaped like a header/line
+    injection (e.g. a fake extra header appended after a newline) collapses onto one
+    line and is no longer two logical lines."""
+    hostile_title = "Evil\r\nInjected-Header: x\ttabbed"
+
+    [result] = validate_manifest_items([{"title": hostile_title}], DEFAULT_PROFILE)
+
+    cleaned_title = result.fields["title"]
+    assert "\r" not in cleaned_title
+    assert "\n" not in cleaned_title
+    assert "\t" not in cleaned_title
+    assert cleaned_title == "Evil Injected-Header: x tabbed"
+
+
+def test_an_explicit_empty_url_field_is_treated_as_missing() -> None:
+    """DA-corpus-profile-4: an explicit empty-string source-URL field is dropped,
+    like a genuinely missing field, rather than kept as a present-but-empty URL."""
+    [result] = validate_manifest_items([{"title": "Doc", "url": ""}], DEFAULT_PROFILE)
+
+    assert "url" not in result.fields
+    assert "url" not in result.rejected_fields
+    assert result.fields["title"] == "Doc"
