@@ -165,24 +165,33 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      counted **before** any LLM call, after the user's data key is known to unwrap. Once the
      cap is reached the stream sends the `conversation` event and one `error` event
      (`daily_cap_reached`, "SecRAG has reached its daily answer limit … come back after
-     midnight UTC") and stores nothing; the one-shot `POST /chat` answers **429** with
-     `Retry-After` (seconds to UTC midnight). An EXACT greeting/thanks/farewell (fast path) is
-     exempt from the cap on BOTH endpoints (14-B2-fix, TRD §6.2) — a typo'd greeting or any
-     router-classified chit-chat turn still counts, since T14.2.2 even a chit-chat reply is a
-     small real LLM call, not a free canned one.
+     midnight UTC") and stores nothing (the legacy, non-streaming `POST /chat` and its own
+     synchronous `429`/`Retry-After` shape were removed, guardrail-fix-1, T15.21.5 — `/chat/
+     stream` is the only chat entry point now). An EXACT greeting/thanks/farewell (fast path)
+     is exempt from the cap (14-B2-fix, TRD §6.2) — a typo'd greeting or any router-classified
+     chit-chat turn still counts, since T14.2.2 even a chit-chat reply is a small real LLM
+     call, not a free canned one.
    - **Understands the message** (TRD §6.2): an EXACT greeting/thanks/farewell (en/es —
      "hello", "hola", "thanks") takes the **fast path** and skips the router only; a typo'd
      greeting ("hol"), a follow-up, an ambiguous or off-topic message all go through the **LLM
      router** instead, which classifies intent/language and rewrites an English standalone
      query. Every reply is in the user's own detected language (D14.1): a chit-chat-classified
      message gets a brief, honest, LLM-generated reply (template fallback on failure) — no
-     retrieval, no citations, no abstention. An **ambiguous** message gets the router's own
-     clarifying question instead — asks, rather than guessing. An **off-topic** message gets
-     a polite, LLM-phrased redirect, never an uncited answer (TRD §6.5). A misclassified or
-     adversarial router reply can never bypass retrieval/citation: any failure degrades to the
-     conservative "security" fallback carrying the user's raw message.
-   - **Remembers the conversation** (TRD §6.3, block 14-C1 — `/chat/stream` only; the one-shot
-     `POST /chat` has no conversation at all, so it never reads or writes memory). Before the
+     retrieval, no citations, no abstention. An **ambiguous** message gets a FIXED clarifying
+     question instead of the router's own free text — asks, rather than guessing, with a
+     static, code-defined example-topics list (guardrail-fix-1, T15.21.2, DEC-118: important
+     reply text is code, never an LLM's own wording). An **off-topic** message gets a FIXED,
+     polite redirect, never an uncited answer (TRD §6.5) — same reasoning, no LLM call either.
+     A misclassified or adversarial router reply can never bypass retrieval/citation: any
+     failure degrades to the conservative "security" fallback carrying the user's raw message.
+     Every reply (grounded/abstention/chit-chat/off-topic/clarification) also passes through
+     one external exit filter (`rag_app.assistant.output_guard`, guardrail-fix-1, T15.21.3/
+     T15.21.4) before the user ever sees it — PII redaction, link stripping, a canary-leak
+     re-check and a citation-validity check, failing closed to a fixed template on any check's
+     failure; chit-chat's own extra check (no URL/digit/security-claim shape) is deterministic,
+     so it costs no extra LLM call.
+   - **Remembers the conversation** (TRD §6.3, block 14-C1 — `/chat/stream` only, now the one
+     and only chat entry point). Before the
      router runs, the server reads this conversation's own bounded summary (topics/entities/
      OWASP edition/open questions) and its last clean turn — never another conversation's,
      even for the same account. After the turn is answered and stored, the summary is updated
@@ -387,7 +396,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
 | `/` | no | Landing |
 | `/register`, `/login`, `/verify`, `/reset`, `/forgot-password` | no | `/register` (T15.9.5, DEC-072): shows a form only with a valid-looking `?invite=` in the URL, else a neutral "by invitation" message; `/verify`/`/reset` (T12.4.5/T12.4.6): a GET only renders the page, its own button POSTs the token |
 | `/chat`, `/account`, `/change-password` | yes | Redirect to `/login` if not authenticated; `/change-password` (T15.9.5) also requires `must_change_password` to make any sense, but the cookie-presence guard is the same |
-| `POST /chat/stream`, `POST /chat`, `GET/PATCH/DELETE /conversations…` | yes | Chat is rate-limited (cost-aware) and counted against the global daily answer cap |
+| `POST /chat/stream`, `GET/PATCH/DELETE /conversations…` | yes | Chat is rate-limited (cost-aware) and counted against the global daily answer cap. The legacy, non-streaming `POST /chat` was removed (guardrail-fix-1, T15.21.5, DEC-119). |
 | `POST /auth/register`, `POST /auth/resend-verification`, `POST /auth/verify`, `POST /auth/forgot-password`, `POST /auth/reset`, `POST /auth/change-password` | no (register: closed, see §2.1); change-password: yes | T12.4.4/T12.4.6/T15.9.1-2: register always refuses without a valid `demo`-mode invite (DEC-072); resend-verification/forgot-password never confirm whether an address already has an account (generic response either way); resend/forgot-password are reached by email, not a session; `change-password` is the one authenticated route a forced-change session can always reach; each is rate-limited per real IP, per recipient and globally (T12.4.8) |
 | `DELETE /account` | yes | |
 | `GET /me/features` | yes | T15.10.6 (DEC-076): `user:base`; lists only `stage == "launched"` features + each one's current `rollout` state, for UI gating (`frontend/lib/features.ts`) — a dormant/retired feature never appears, not even to a logged-in caller ("no public feature list" extends to "never named here either") |

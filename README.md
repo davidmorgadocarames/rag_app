@@ -205,7 +205,7 @@ either never came up (`scripts/cd/health_check.sh`, now on the `azure` branch on
 | Embeddings / reranking | `bge-m3` (baked into a custom Ollama image on Azure, T11.4.3 — no pull on cold start) · `BAAI/bge-reranker-base` (cross-encoder, dynamically int8-quantized for CPU, pinned Hub commit `RERANKER_REVISION`, baked into the backend image and always loaded offline, ONE shared instance per process, concurrency-capped — T11.5.1/T11.5.3, 11b block F) |
 | Security | argon2, JWT, Fernet envelope encryption (crypto-shred), token bucket |
 | Evaluation | Separate retrieval and generation metrics, LLM judge, regression gate |
-| Quality | ruff, mypy `--strict`, pytest, ESLint, `tsc`, pre-commit, gitleaks |
+| Quality | ruff, mypy `--strict`, pytest, ESLint, `tsc`, pre-commit, gitleaks, actionlint, zizmor |
 | Delivery | Docker, Docker Compose, GitHub Actions, GHCR, Azure Container Apps (OIDC) |
 
 ## Getting started
@@ -223,8 +223,10 @@ wheels are not yet available for it), **Node 22 (≥ 22.13) with npm 11** and
 [Ollama](https://ollama.com). An NVIDIA GPU is strongly recommended for the local LLM.
 
 **Contributor toolchain (WSL2).** The gate and the operations scripts also need the
-PostgreSQL 16 client (`psql`/`pg_dump`), `age`, `shellcheck`, `jq`, the GitHub CLI and the Linux
-Azure CLI. One script installs all of them as user binaries (no `sudo`) under
+PostgreSQL 16 client (`psql`/`pg_dump`), `age`, `shellcheck`, `actionlint`, `jq`, the GitHub
+CLI and the Linux Azure CLI (`zizmor` is pinned in `backend/requirements-dev.txt` instead —
+it ships as a PyPI wheel, no separate binary). One script installs all of them as user
+binaries (no `sudo`) under
 `~/.local/opt`, with entry points in `~/.local/bin`; another prints every prerequisite as
 OK / KO / PENDING (PENDING = a login or a repository/Azure setting that only the owner can do):
 
@@ -496,8 +498,8 @@ git config core.hooksPath .githooks            # phase gate on every push (WSL2/
 
 ```bash
 bash scripts/gate.sh --fast          # default: lint, types, unit tests, gitleaks, shellcheck,
-                                     # schema-check, adr-links, private-names, frontend,
-                                     # dependency-audit
+                                     # workflow-lint (actionlint + zizmor), schema-check,
+                                     # adr-links, private-names, frontend, dependency-audit
 bash scripts/gate.sh --make-seed     # once (and when the corpus changes): build the gate seed
 bash scripts/gate.sh --full          # fast + DB tests, migrations round trip, restart check
                                      # and eval, in isolated throwaway projects

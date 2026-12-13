@@ -1410,10 +1410,13 @@ def test_github_actions_are_pinned_to_a_release_on_the_node24_runtime() -> None:
     """DEBT-018: GitHub is removing the Node 20 runtime from hosted runners (Actions started
     refusing node20 actions once the opt-out flag window closed), so every action pinned in
     any workflow must be on a release confirmed (against its own action.yml at the time of
-    this fix) to run on node24 -- not just "the next major", in case a future major regresses."""
-    import re
+    this fix) to run on node24 -- not just "the next major", in case a future major regresses.
 
-    import yaml
+    T15.12.2 (zizmor `unpinned-uses`): every `uses:` is now pinned to a full commit SHA, not
+    a floating tag -- `yaml.safe_load` drops the trailing `# vN` comment that carries the
+    human-readable version, so this reads the raw text (same technique as
+    test_ci_pins_the_same_shellcheck_as_the_local_installer above) instead of the parsed doc."""
+    import re
 
     # action -> earliest major confirmed on node24 (checked via each action's action.yml).
     # "docker/login-action", "azure/cli" and "azure/login" dropped (DEC-098, AZ-freeze-fix,
@@ -1428,22 +1431,33 @@ def test_github_actions_are_pinned_to_a_release_on_the_node24_runtime() -> None:
         "docker/setup-buildx-action": 4,
         "gitleaks/gitleaks-action": 3,
     }
+    uses_re = re.compile(
+        r"uses:\s*(?P<name>[\w.-]+/[\w.-]+)@(?P<ref>[0-9a-f]{40}|v?\d[\w.-]*)"
+        r"(?:\s*#\s*v?(?P<comment_version>\d+))?"
+    )
     found: set[str] = set()
     for wf in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
-        doc = yaml.safe_load(wf.read_text(encoding="utf-8"))
-        for job in doc.get("jobs", {}).values():
-            for step in job.get("steps", []):
-                uses = step.get("uses", "")
-                name, _, version = uses.partition("@")
-                if name not in min_node24_major:
-                    continue
-                found.add(name)
-                match = re.match(r"v?(\d+)", version)
-                assert match, f"{wf.name}: {uses} is not pinned to a major version"
-                major = int(match.group(1))
-                assert (
-                    major >= min_node24_major[name]
-                ), f"{wf.name}: {uses} predates node24 (need >= v{min_node24_major[name]})"
+        text = wf.read_text(encoding="utf-8")
+        for match in uses_re.finditer(text):
+            name = match.group("name")
+            if name not in min_node24_major:
+                continue
+            found.add(name)
+            ref = match.group("ref")
+            if re.fullmatch(r"[0-9a-f]{40}", ref):
+                comment_version = match.group("comment_version")
+                assert comment_version, (
+                    f"{wf.name}: {name}@{ref} is pinned to a commit SHA with no "
+                    "trailing '# vN' comment -- the human-readable version is unreadable"
+                )
+                major = int(comment_version)
+            else:
+                tag_match = re.match(r"v?(\d+)", ref)
+                assert tag_match, f"{wf.name}: {name}@{ref} is not pinned to a major version"
+                major = int(tag_match.group(1))
+            assert (
+                major >= min_node24_major[name]
+            ), f"{wf.name}: {name}@{ref} predates node24 (need >= v{min_node24_major[name]})"
     missing = set(min_node24_major) - found
     assert not missing, f"missing from the workflows: {missing}"
 

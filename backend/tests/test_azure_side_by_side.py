@@ -2796,6 +2796,10 @@ def _write_fake_prices_file(monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 # --- Part 2i (F44): --show-bounds -----------------------------------------------------------
+#
+# guardrail-fix-1 (T15.21.2, DEC-118) removed "offtopic"/"abstention" from this table --
+# `assistant.replies` makes no LLM call at all any more, so `sbs._SHOW_BOUNDS_CALL_TYPES`
+# no longer lists them and there is no bound left to assert on.
 
 _SHOW_BOUNDS_EXPECTED_HEADROOM: dict[str, int] = {
     "router": 200,
@@ -2803,8 +2807,6 @@ _SHOW_BOUNDS_EXPECTED_HEADROOM: dict[str, int] = {
     "groundedness": 16,
     "rewrite": 128,
     "chitchat": 80,
-    "offtopic": 80,
-    "abstention": 100,
     "memory": 300,
     "judge": 64,
 }

@@ -57,6 +57,12 @@ AGE_SHA256="cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10"
 SHELLCHECK_VERSION="0.11.0"
 SHELLCHECK_SHA256="8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
 
+# T15.12.2: static linter for the GitHub Actions workflow YAML itself (the gate's
+# `workflow-lint` step; zizmor, the companion security audit tool, is pinned in
+# backend/requirements-dev.txt instead -- it ships as a PyPI wheel, no separate binary).
+ACTIONLINT_VERSION="1.7.7"
+ACTIONLINT_SHA256="023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
+
 # jq: the CD tests run the real `gh --jq` filters against fixture JSON (DA-C2-2).
 JQ_VERSION="1.7.1"
 JQ_SHA256="5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5"
@@ -206,6 +212,20 @@ install_shellcheck() {
   ln -sfn "$dir/shellcheck" "$BIN/shellcheck"
 }
 
+install_actionlint() {
+  local dir="$OPT/actionlint-v$ACTIONLINT_VERSION"
+  if [ ! -x "$dir/actionlint" ]; then
+    local tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" st
+    log "actionlint $ACTIONLINT_VERSION"
+    fetch "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/$tarball" \
+      "$ACTIONLINT_SHA256" "$TMP/$tarball"
+    st="$(stage actionlint)"
+    tar -xzf "$TMP/$tarball" -C "$st" actionlint
+    commit "$st" "$dir"
+  fi
+  ln -sfn "$dir/actionlint" "$BIN/actionlint"
+}
+
 install_jq() {
   local dir="$OPT/jq-$JQ_VERSION"
   if [ ! -x "$dir/jq" ]; then
@@ -317,7 +337,7 @@ main() {
     --lock-az) lock_az; return ;;
   esac
   local tools=("$@")
-  [ ${#tools[@]} -eq 0 ] && tools=(node pg age shellcheck jq gh az)
+  [ ${#tools[@]} -eq 0 ] && tools=(node pg age shellcheck actionlint jq gh az)
   local t
   for t in "${tools[@]}"; do
     case "$t" in
@@ -325,10 +345,11 @@ main() {
       pg) install_pg ;;
       age) install_age ;;
       shellcheck) install_shellcheck ;;
+      actionlint) install_actionlint ;;
       jq) install_jq ;;
       gh) install_gh ;;
       az) install_az ;;
-      *) echo "unknown tool: $t (node pg age shellcheck jq gh az)" >&2; exit 2 ;;
+      *) echo "unknown tool: $t (node pg age shellcheck actionlint jq gh az)" >&2; exit 2 ;;
     esac
   done
   log "done — run scripts/prereqs/check.sh"

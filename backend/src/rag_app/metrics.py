@@ -431,7 +431,16 @@ CORPUS_MANIFEST_VIOLATION_TOTAL = Counter(
 # Same closed-vocabulary discipline as the answer-cache counters above: the guard either
 # recovers on its one bounded retry, or abstains -- nothing else, never the question/answer
 # text.
-EMPTY_ANSWER_OUTCOMES: frozenset[str] = frozenset({"retried_recovered", "abstained"})
+#
+# T15.21.1 (guardrail-fix-1, DEC-118): "no_citations" -- an otherwise non-abstained answer
+# that carries NO valid citation at all (every bracket marker, if any, pointed outside the
+# retrieved chunk range) abstains too, before it ever reaches the groundedness judge or the
+# cache (the sufficiency control guardrail-confirm item 3 names) -- a separate outcome from
+# "abstained" above (that one is F70's own citation-ONLY/empty-body guard; this is the
+# opposite shape: real body text, but nothing in it is actually cited).
+EMPTY_ANSWER_OUTCOMES: frozenset[str] = frozenset(
+    {"retried_recovered", "abstained", "no_citations"}
+)
 
 
 class UnknownEmptyAnswerOutcomeError(ValueError):
