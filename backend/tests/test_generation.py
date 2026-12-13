@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterator
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -336,6 +337,75 @@ def test_stream_guard_eventually_releases_a_closed_url_once_more_text_follows() 
     assert "https://x.example/a" not in running
     assert "[external link removed]" in running
     assert len(tokens) > 1  # not a single bulk release
+
+
+def test_stream_guard_never_releases_a_raw_character_of_a_still_open_url_longer_than_the_lookbehind_window() -> (  # noqa: E501
+    None
+):
+    """DA-guardrail-fix-2-1 (blocker) repro. Pre-fix, `_StreamGuard.feed`'s `safe_len` was
+    computed against `len(full_held)` (`stripped_held + open_tail`) with no cap at
+    `len(stripped_held)` -- so once a still-open (unclosed) bare URL's own length exceeded
+    `_LOOKBEHIND_CHARS`, the excess was sliced straight out of the RAW `open_tail` and
+    released on the wire, one single `feed()` call is enough: the whole oversized URL
+    arrives as ONE delta, already longer than the look-behind window, and never closes
+    before the stream ends (exercising `flush()` too, since nothing more arrives to close
+    it)."""
+    host = "attacker.example.com"
+    url = f"https://{host}/" + "a" * 200  # well over _LOOKBEHIND_CHARS past "https://"
+    chat = _FakeChat(["Click here: " + url])  # the whole oversized, still-open URL in ONE delta
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert host not in running, "a raw URL fragment leaked before the stream ended"
+    assert host not in running
+    assert "[external link removed]" in running
+
+
+@pytest.mark.parametrize("delta_size", [1, 3])
+def test_stream_guard_never_releases_a_raw_character_of_a_still_open_url_split_across_many_deltas(
+    delta_size: int,
+) -> None:
+    """Same DA-guardrail-fix-2-1 repro, but the oversized still-open URL is split across many
+    small deltas (never closing before the stream ends) -- proving `feed()` itself never
+    leaks a fragment on any of the many intermediate calls, not just on a single big one."""
+    host = "attacker.example.com"
+    url = f"https://{host}/" + "a" * 200
+    deltas = _chunks_of("Click here: " + url, delta_size)
+    chat = _FakeChat(deltas)
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert host not in running, "a raw URL fragment leaked before the stream ended"
+    assert host not in running
+    assert "[external link removed]" in running
+
+
+def test_stream_guard_flush_never_releases_a_raw_character_of_the_held_open_url_tail() -> None:
+    """Direct unit proof of the `flush()` path: feed the still-open, oversized URL through
+    `_StreamGuard.feed()` directly (never closing it), then call `flush()` -- neither the
+    `feed()` calls along the way nor the final `flush()` may ever expose a raw character of
+    the URL's host."""
+    host = "attacker.example.com"
+    url = f"https://{host}/" + "a" * 200
+    guard = generation._StreamGuard(canary_token="CANARY-TOKEN-TEST")
+
+    released = ""
+    for chunk in _chunks_of(url, 7):
+        released += guard.feed(chunk)
+        assert host not in released, "a raw URL fragment leaked before flush()"
+    released += guard.flush()
+    assert host not in released
+    assert "[external link removed]" in released
 
 
 def test_answer_question_stream_never_emits_the_canary_token_split_across_deltas(
@@ -3634,3 +3704,34 @@ def test_answer_question_stream_uses_the_cache_once_launched(
     result = events[-1]
     assert isinstance(result, StreamResult)
     assert result.answer.text == "Use prepared statements [1]."
+
+
+def test_main_commits_the_session_so_an_alert_write_is_not_silently_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-guardrail-fix-2-4 repro. Fails on pre-fix code: `main()` passes a real `session`
+    to `answer_question` (so any `record_security_event_safe` alert write it makes is a real
+    pending write), but never calls `session.commit()` before the `with session_factory() as
+    session:` block exits -- `Session.__exit__` does not commit on normal exit, so the write
+    was silently discarded, contradicting the "only session=None skips the alert" contract."""
+    fake_session = MagicMock()
+
+    class _FakeSessionFactory:
+        def __call__(self) -> MagicMock:
+            return fake_session
+
+    fake_session.__enter__ = MagicMock(return_value=fake_session)
+    fake_session.__exit__ = MagicMock(return_value=False)
+
+    monkeypatch.setattr(
+        "rag_app.db.session.make_session_factory", lambda: _FakeSessionFactory()
+    )
+    monkeypatch.setattr(
+        generation,
+        "answer_question",
+        lambda session, query, **_kw: generation.Answer(text="answer text"),
+    )
+
+    generation.main(["what is sql injection"])
+
+    fake_session.commit.assert_called_once()

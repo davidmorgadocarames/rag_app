@@ -3329,10 +3329,26 @@ limiter family — see DEBT-097, which tracks THAT half, 16-D Valkey). `_buckets
 `idle_ttl_seconds`, default 1h, using the SAME caller-supplied deterministic `now` every
 `consume()` already took — never the wall clock, so the fix stays fully unit-testable) is
 dropped on every `allow()` call, and a hard `max_buckets` cap (default 50,000) evicts the
-still-least-recently-used entries if idle eviction alone was not enough. Both defaults are
-generous enough that no EXISTING caller (the chat/login/wake/CSP/MFA/email/spray limiters)
-changes its allow/deny OUTCOME under normal load — an idle-expired key simply starts a fresh,
-full bucket on its next request, identical in effect to a brand-new key.
+still-least-recently-used entries if idle eviction alone was not enough.
+
+**DA-guardrail-fix-2-2 (medium, fix round 1) — "no existing caller's outcome changes" held
+only under an unenforced precondition.** Dropping an idle bucket and recreating it at full
+`capacity` on the key's next request is only equivalent to true, continuous refill tracking
+when `idle_ttl_seconds >= capacity / refill_per_second` — nothing checked that for every
+limiter (`email_abuse.py`'s own match was exact, 3600 == 3600, not a margin), and a
+zero/slow-refill limiter would hand back more tokens than it would ever really have earned
+just by going idle, an outright rate-limit bypass. Fixed in `_evict_idle` itself: a bucket is
+now only actually dropped once true refill math (`tokens + idle_elapsed * refill_per_second`)
+says it would ALREADY be at full capacity by now; a bucket that is not yet provably full is
+left in place, stale, until its own next `consume()` call applies the same true-elapsed
+refill math for real — so the allow/deny OUTCOME genuinely never changes, unconditionally.
+
+**X — index-time scan fail-open on a classifier exception (low, fix round 1).**
+`scan_for_embedded_instructions`' per-chunk `classify_jailbreak` call is now wrapped in a
+`try/except`: an exception is logged (chunk id + exception class name only, never the chunk
+text) and counted (`secrag_corpus_instruction_scan_error_total`), then treated as "not
+flagged" — it must never abort `index_chunks`. A classifier bug turning into an indexing
+outage would be strictly worse than the FLAG-never-REFUSE control it belongs to.
 
 **X3 — streamed link stripping (T15.21.8).** `_StreamGuard` (the look-behind buffer
 `generation._stream_answer_tokens` already used for the canary/PII checks) never ran
@@ -3349,10 +3365,20 @@ any later continuation (no `https?://` prefix left to re-match against once repl
 bare-URL match that reaches the very end of the held buffer is therefore left RAW and
 deferred (never released — it stays inside the look-behind window) until either it closes (a
 later `feed()` call where it no longer reaches the buffer's end) or the stream itself ends
-(`flush()`, which strips unconditionally — nothing more can possibly arrive by then). The
-same residual limitation already documented for the unbounded phone-number PII pattern
-applies here too: a single URL longer than `_LOOKBEHIND_CHARS` (128) that never closes before
-crossing the release boundary could still have its earliest characters released before the
-full pattern is recognised — accepted as the same bounded, realistic-case trade-off, not a
-claim of a mathematically exhaustive fix; the final whole-answer `strip_links` call
-(`output_guard.guard_reply`, unconditional, on the complete text) is the backstop either way.
+(`flush()`, which strips unconditionally — nothing more can possibly arrive by then).
+
+**DA-guardrail-fix-2-1 (blocker, fix round 1) — the deferral above was not actually
+unconditional.** Unlike the unbounded phone/email PII patterns (where a single match longer
+than `_LOOKBEHIND_CHARS` is a genuinely accepted, bounded trade-off — PII values of that
+length are unrealistic), a URL IS realistically longer than 128 characters (query strings,
+tracking params), and `feed`'s `safe_len` was computed against the TOTAL held-buffer length
+(`stripped_held + open_tail`) with no cap at `len(stripped_held)` — so once the still-open
+`open_tail` itself exceeded `_LOOKBEHIND_CHARS`, the excess was sliced straight out of the
+RAW, un-stripped tail and released on the wire, violating this row's own "no raw URL is ever
+emitted" Done-when outright (not a bounded residual to accept). Fixed by capping
+`safe_len = min(len(full_held) - _LOOKBEHIND_CHARS, len(stripped_held))`: nothing inside
+`open_tail` is ever eligible for release, regardless of its length — only the already-checked
+`stripped_held` prefix is, and only past the look-behind margin. A still-open URL of any
+length is now held in full, raw, inside the guard's own state (never on the wire) until it
+closes or `flush()` strips it unconditionally; the final whole-answer `strip_links` call
+(`output_guard.guard_reply`, on the complete text) remains the backstop either way.

@@ -1636,7 +1636,14 @@ class _StreamGuard:
         # ``[REDACTED:<kind>]``/``[external link removed]`` marker is a fixed string, shorter
         # or longer than the text it replaced) -- the safe length is always recomputed against
         # the PROCESSED string, never against the raw buffer's length computed before it ran.
-        safe_len = len(full_held) - _LOOKBEHIND_CHARS
+        # DA-guardrail-fix-2-1 (blocker): capped at ``len(stripped_held)`` -- ``open_tail`` is
+        # still RAW (never passed through ``strip_links``, see ``_strip_links_keep_open_tail``'s
+        # own docstring), so when the still-open URL itself is longer than
+        # ``_LOOKBEHIND_CHARS`` the uncapped ``len(full_held) - _LOOKBEHIND_CHARS`` sliced
+        # straight into it, releasing the raw host/path on the wire. Nothing inside
+        # ``open_tail`` may ever be released here; only ``stripped_held`` (already checked and
+        # safe) is eligible, and even that only past the look-behind margin.
+        safe_len = min(len(full_held) - _LOOKBEHIND_CHARS, len(stripped_held))
         if safe_len <= 0:
             self._held = full_held
             return ""
@@ -2343,6 +2350,13 @@ def main(argv: list[str] | None = None) -> int:
         answer = answer_question(
             session, args.query, use_rerank=not args.no_rerank, version=args.version
         )
+        # DA-guardrail-fix-2-4 (low): a real `session` is passed above (not `None`), so any
+        # `record_security_event_safe` alert write triggered during this CLI run (canary
+        # leak/jailbreak blocked) must be committed here -- `Session.__exit__` does not
+        # commit on normal exit, so without this the write would be silently discarded on
+        # close, contradicting the "only session=None skips the alert" contract this
+        # function's own session kwarg relies on.
+        session.commit()
 
     print(f"\nQ: {args.query}\n")
     print(answer.text)

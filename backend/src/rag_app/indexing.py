@@ -50,12 +50,33 @@ def scan_for_embedded_instructions(records: list[dict[str, Any]]) -> list[str]:
     already curated and SHA-manifest-checked (:func:`verify_corpus_manifest`, right above
     this function's own caller) -- flagging adds visibility (a metric + a log line an admin
     can review) without that availability risk. Returns only the flagged chunk ids, never
-    the chunk text."""
-    return [
-        str(record["id"])
-        for record in records
-        if classify_jailbreak(str(record.get("text", ""))).flagged
-    ]
+    the chunk text.
+
+    **DA-guardrail-fix-2-3 (fix round 1):** a per-chunk ``classify_jailbreak`` exception is
+    caught, logged (chunk id + exception class name only, never the chunk text or the
+    exception's own message, which this control cannot guarantee never echoes its input) and
+    counted, then treated as "not flagged" -- it must never abort indexing. Fail-open is the
+    correct behaviour for a FLAG-never-REFUSE control: a classifier bug must not become an
+    indexing outage."""
+    flagged_ids: list[str] = []
+    error_count = 0
+    for record in records:
+        try:
+            flagged = classify_jailbreak(str(record.get("text", ""))).flagged
+        except Exception as exc:  # noqa: BLE001 -- fail open, see docstring above
+            error_count += 1
+            logger.warning(
+                "instruction scan failed for chunk %s (%s) -- treated as not flagged"
+                " (fail open, FLAG never REFUSE)",
+                record.get("id", "<unknown>"),
+                type(exc).__name__,
+            )
+            continue
+        if flagged:
+            flagged_ids.append(str(record["id"]))
+    if error_count:
+        metrics.observe_corpus_instruction_scan_error(error_count)
+    return flagged_ids
 
 
 def load_corpus_manifest(path: Path) -> dict[str, str] | None:
