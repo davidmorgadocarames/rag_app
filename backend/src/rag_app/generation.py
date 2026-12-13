@@ -1074,11 +1074,12 @@ def answer_question(
 
     ``previous_intent`` (DA-router-reliability-1, F24-into-14): forwarded unchanged into
     ``understand()``, same parameter ``answer_question_stream`` below also carries --
-    ``None`` by default. ``POST /chat`` (``api.deps.get_answerer``) remains stateless by
-    design (TF24/DEC-059: no conversation at all here, same scope boundary that already
-    excludes ``summary``/``last_turn`` from this function), so no live caller supplies a
-    real value today; the parameter exists for symmetry with ``understand()``'s own
-    signature, not as a new capability for this entry point.
+    ``None`` by default. This function remains stateless by design (TF24/DEC-059: no
+    conversation at all here, same scope boundary that already excludes ``summary``/
+    ``last_turn`` from this function); its former live caller, the legacy ``POST /chat``
+    (``api.deps.get_answerer``), was removed entirely (T15.21.5, guardrail-fix-1, DEC-119),
+    so no live caller supplies a real value today; the parameter exists for symmetry with
+    ``understand()``'s own signature, not as a new capability for this entry point.
     """
     blocked = _jailbreak_guard(query)
     if blocked is not None:

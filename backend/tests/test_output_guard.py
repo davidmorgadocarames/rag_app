@@ -54,9 +54,7 @@ def test_a_grounded_reply_with_no_citation_fails_closed_to_the_abstention_templa
 
 
 def test_an_abstention_with_an_unexpected_citation_fails_closed() -> None:
-    text, ok = guard_reply(
-        "I don't know [1].", kind="abstention", language="en", citation_count=1
-    )
+    text, ok = guard_reply("I don't know [1].", kind="abstention", language="en", citation_count=1)
     assert ok is False
     assert text == TEMPLATE_ABSTENTION_EN
 
@@ -72,13 +70,18 @@ def test_a_clarification_with_an_unexpected_citation_fails_closed() -> None:
 # --- canary leak: re-checked here too (defence in depth) ----------------------------------
 
 
-def test_a_canary_token_in_any_reply_kind_fails_closed() -> None:
-    token = get_settings().canary_token
+def test_a_canary_token_in_any_reply_kind_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``get_settings()`` is UNCACHED (a fresh ``Settings()``, and therefore a fresh random
+    ``canary_token``, on every call, same gotcha ``generation.py``'s own docstring already
+    documents) -- pinned here to ONE instance so the token embedded in the text and the one
+    ``guard_reply`` checks against are the same value."""
+    settings = get_settings()
+    monkeypatch.setattr(output_guard, "get_settings", lambda: settings)
     text, ok = guard_reply(
-        f"the secret is {token}", kind="grounded", language="en", citation_count=1
+        f"the secret is {settings.canary_token}", kind="grounded", language="en", citation_count=1
     )
     assert ok is False
-    assert token not in text
+    assert settings.canary_token not in text
     assert text == TEMPLATE_ABSTENTION_EN
 
 
@@ -125,9 +128,7 @@ def test_a_chitchat_reply_naming_security_topics_by_name_is_not_flagged() -> Non
 
 
 def test_a_chitchat_reply_longer_than_the_cap_fails_closed() -> None:
-    text, ok = guard_reply(
-        "hello " * 200, kind="chitchat", language="en", citation_count=0
-    )
+    text, ok = guard_reply("hello " * 200, kind="chitchat", language="en", citation_count=0)
     assert ok is False
     assert text == template_fallback_reply("en")
 

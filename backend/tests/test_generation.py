@@ -2833,7 +2833,9 @@ def test_answer_question_stream_abstention_is_conversational_when_not_grounded(
     result = events[-1]
     assert isinstance(result, StreamResult)
     assert result.answer.abstained is True
-    assert result.answer.text == replies.TEMPLATE_ABSTENTION_EN
+    # T14.3.4's own rule (unchanged by T15.21.2): a NOT_GROUNDED verdict passes the
+    # retrieved chunk's own heading through as a related topic -- `_chunk()`'s "h".
+    assert result.answer.text == replies.TEMPLATE_ABSTENTION_EN + " You could also ask me about: h."
     assert chat.chat_calls == 0
 
 

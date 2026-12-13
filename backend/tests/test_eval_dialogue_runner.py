@@ -27,6 +27,7 @@ import pytest
 
 import rag_app.assistant.core as assistant_core
 from rag_app import generation
+from rag_app.assistant import replies
 from rag_app.assistant.router import RouterOutput
 from rag_app.eval import gate
 from rag_app.eval.dataset import Dialogue, Turn
@@ -591,10 +592,12 @@ def test_evaluate_dialogues_ambiguous_asks_the_clarifying_question_without_retri
 
     assert len(results) == 1
     assert results[0].observed_intent == "ambiguous"
-    assert results[0].reply_text == "What exactly would you like help fixing?"
+    # T15.21.2 (guardrail-fix-1, DEC-118): a FIXED template, never the router's own
+    # clarification text.
+    assert results[0].reply_text == replies.CLARIFYING_REPLY_EN
     assert results[0].abstained is False
     assert results[0].retrieved_docs == []
-    assert chat.calls == 0, "no extra LLM call -- the router's own clarification is reused"
+    assert chat.calls == 0, "no LLM call -- the clarifying question is a fixed template"
 
 
 def test_evaluate_dialogues_off_topic_gets_the_llm_redirect_without_retrieving(
@@ -621,10 +624,11 @@ def test_evaluate_dialogues_off_topic_gets_the_llm_redirect_without_retrieving(
 
     assert len(results) == 1
     assert results[0].observed_intent == "off_topic"
-    assert results[0].reply_text == "I can only help with security topics."
+    # T15.21.2 (guardrail-fix-1, DEC-118): a FIXED template, no LLM call at all any more.
+    assert results[0].reply_text == replies.TEMPLATE_OFFTOPIC_EN
     assert results[0].abstained is False
     assert results[0].retrieved_docs == []
-    assert chat.calls == 1
+    assert chat.calls == 0
 
 
 def test_evaluate_dialogues_abstention_is_conversational_in_the_detected_language(
@@ -632,7 +636,9 @@ def test_evaluate_dialogues_abstention_is_conversational_in_the_detected_languag
 ) -> None:
     """T14.3.4: `answer_from_chunks` now receives `language=decision.language` from this
     runner too, the THIRD entry point. Fails on pre-14-D1 code: the reply would be the fixed
-    English `_ABSTENTION_TEXT`, never this fake's own (Spanish) text."""
+    English `_ABSTENTION_TEXT`, never the Spanish template. T15.21.2 (guardrail-fix-1,
+    DEC-118): the abstention is now a FIXED, deterministic Spanish template -- no LLM call,
+    so this fake's own ``chat()`` reply is never used for it."""
 
     def fake_retrieve(*_a: object, **_kw: object) -> list[RetrievedChunk]:
         return []
@@ -655,13 +661,13 @@ def test_evaluate_dialogues_abstention_is_conversational_in_the_detected_languag
             ),
         ),
     )
-    chat = _FakeChatWithRouterOutput(router_output, "No tengo una fuente fiable para esa pregunta.")
+    chat = _FakeChatWithRouterOutput(router_output, "should never be used for a deterministic abstention")
 
     results = evaluate_dialogues(None, [dialogue], chat=chat)  # type: ignore[arg-type]
 
     assert len(results) == 1
     assert results[0].abstained is True
-    assert results[0].reply_text == "No tengo una fuente fiable para esa pregunta."
+    assert results[0].reply_text == replies.TEMPLATE_ABSTENTION_ES
     assert results[0].reply_text != generation._ABSTENTION_TEXT
 
 

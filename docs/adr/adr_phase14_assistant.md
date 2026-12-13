@@ -3226,6 +3226,6 @@ coverage.
 **Eval floors (re-measured, see `status/blocks/guardrail-fix-1.md` for the exact numbers).**
 `greeting_reply_p95_s`, `conversational_reply_rate`, `clarification_rate`,
 `correct_abstention`, `abstention_no_claims_rate`, `intent_accuracy`,
-`follow_up_resolution` must all hold at the floors `PHASE_TASKS.md` 15.21 states; the
-abstention rate is re-measured before/after item 3 (the sufficiency control can only ever
-turn a previously-accepted uncited "grounded" answer into an abstention, never the reverse).
+`follow_up_resolution` must all hold at this block's own stated floors; the abstention rate
+is re-measured before/after item 3 (the sufficiency control can only ever turn a
+previously-accepted uncited "grounded" answer into an abstention, never the reverse).
