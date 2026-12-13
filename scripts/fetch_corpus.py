@@ -57,13 +57,33 @@ TIMEOUT_SECONDS = 90
 
 RAW = "https://raw.githubusercontent.com/OWASP"
 TOP10 = f"{RAW}/Top10/master"
+# Curated default SOURCES below only: N hand-picked, known-good files on `master` -- the
+# --extended fetch (full Cheat Sheet Series + ASVS) resolves and pins its own commit SHA
+# per run instead (DA-17-A-3; see `cheatsheet_series_sources`/`asvs_sources`).
 CHEATSHEETS = f"{RAW}/CheatSheetSeries/master/cheatsheets"
-ASVS_RAW = f"{RAW}/ASVS/master/4.0/en"
 
 GITHUB_API = "https://api.github.com"
-CHEATSHEETS_SERIES_LISTING = f"{GITHUB_API}/repos/OWASP/CheatSheetSeries/contents/cheatsheets"
-ASVS_LISTING = f"{GITHUB_API}/repos/OWASP/ASVS/contents/4.0/en"
+CHEATSHEET_SERIES_REPO = "OWASP/CheatSheetSeries"
+ASVS_REPO = "OWASP/ASVS"
+CHEATSHEETS_SERIES_LISTING = f"{GITHUB_API}/repos/{CHEATSHEET_SERIES_REPO}/contents/cheatsheets"
+ASVS_LISTING = f"{GITHUB_API}/repos/{ASVS_REPO}/contents/4.0/en"
 GITHUB_ACCEPT = "application/vnd.github+json"
+
+# T17.pre.2 (block 17-A, DA-17-A-3): the --extended fetch (full Cheat Sheet Series + ASVS)
+# pins every file in a single run to ONE resolved commit SHA per repo, rather than the
+# moving `master` branch -- resolved once via `_resolve_ref` and recorded on each `Source`
+# (`pinned_ref`, flows straight into the manifest), so a later diff can tell exactly which
+# upstream snapshot was ingested and a re-run does not silently pick up upstream edits
+# mid-run (a listing-then-fetch TOCTOU otherwise). The curated default `SOURCES` below keep
+# their hand-picked `master` URLs unchanged -- N known-good files, not "whatever `master`
+# currently contains" the way `--extended` is.
+DEFAULT_REF = "master"
+
+# Per-file and total caps for the --extended fetch (DA-17-A-3): generous for a markdown
+# cheat sheet or ASVS chapter, but bounded -- "fetch whatever `master` currently contains"
+# must not turn into an unbounded download.
+MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_EXTENDED_TOTAL_BYTES = 100 * 1024 * 1024  # 100 MB
 
 
 @dataclass(frozen=True)
@@ -82,6 +102,9 @@ class Source:
     # T17.pre.2: the extended fetch (full Cheat Sheet Series + ASVS) writes into its own
     # directory so it never collides with or overwrites the curated default corpus above.
     base_dir: Path | None = None
+    # T17.pre.2 (DA-17-A-3): the commit SHA this item was actually fetched from, when
+    # pinned (only set for the --extended fetch); flows into the manifest as-is.
+    pinned_ref: str | None = None
 
     @property
     def dest(self) -> Path:
@@ -215,19 +238,55 @@ def _title_from_filename(name: str) -> str:
     return name[:-3].replace("_", " ").replace("-", " ").strip()
 
 
-def cheatsheet_series_sources() -> list[Source]:
+def _is_safe_listing_name(name: str) -> bool:
+    """Defence in depth against a traversal/separator smuggled into a GitHub directory
+    listing entry's ``name`` (T17.pre.2, DA-17-A-3) before it is used to build a
+    filesystem path under ``EXTENDED_MD_DIR``. GitHub's own API should never return one of
+    these for a real repo, but the listing is still third-party input this script writes
+    straight into a destination path -- never trusted blindly."""
+    if not name or name in {".", ".."}:
+        return False
+    return "/" not in name and "\\" not in name
+
+
+def _resolve_ref(repo: str, ref: str = DEFAULT_REF) -> str:
+    """Resolve a branch name to the commit SHA it currently points at (T17.pre.2,
+    DA-17-A-3): every file fetched in one ``--extended`` run then comes from that ONE
+    pinned SHA (listing + raw bytes), not the moving branch -- no mid-run TOCTOU, and a
+    reproducible, auditable pin recorded on each ``Source`` (``pinned_ref``) in the
+    manifest."""
+    api_url = f"{GITHUB_API}/repos/{repo}/commits/{ref}"
+    request = urllib.request.Request(
+        api_url, headers={"User-Agent": USER_AGENT, "Accept": GITHUB_ACCEPT}
+    )
+    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
+        data = json.loads(response.read().decode("utf-8"))
+    sha = data.get("sha") if isinstance(data, dict) else None
+    if not sha:
+        raise ValueError(f"could not resolve ref {ref!r} for {repo}")
+    return sha
+
+
+def cheatsheet_series_sources(ref: str | None = None) -> list[Source]:
     """Every markdown cheat sheet in the OWASP Cheat Sheet Series repo (T17.pre.2: "full
-    Cheat Sheet Series", not the hand-picked subset in ``SOURCES`` above)."""
+    Cheat Sheet Series", not the hand-picked subset in ``SOURCES`` above), pinned to one
+    resolved commit SHA (DA-17-A-3; pass ``ref`` explicitly to reuse an already-resolved
+    SHA, e.g. shared with :func:`asvs_sources` in the same run -- it does not share a
+    repo, so in practice each resolves its own)."""
+    resolved = ref or _resolve_ref(CHEATSHEET_SERIES_REPO)
+    listing_url = f"{CHEATSHEETS_SERIES_LISTING}?ref={resolved}"
     sources = []
-    for entry in _list_github_dir(CHEATSHEETS_SERIES_LISTING):
+    for entry in _list_github_dir(listing_url):
         name = entry.get("name", "")
         if entry.get("type") != "file" or not name.endswith(".md"):
+            continue
+        if not _is_safe_listing_name(name):
             continue
         stem = name[:-3]
         sources.append(
             Source(
                 slug=f"cs-{stem.lower().replace('_', '-')}",
-                url=f"{CHEATSHEETS}/{name}",
+                url=f"{RAW}/CheatSheetSeries/{resolved}/cheatsheets/{name}",
                 filename=f"cheatsheet_{stem.lower()}.md",
                 kind="markdown",
                 title=f"OWASP Cheat Sheet - {_title_from_filename(name)}",
@@ -235,23 +294,29 @@ def cheatsheet_series_sources() -> list[Source]:
                 effective_date=None,
                 notes="OWASP Cheat Sheet Series.",
                 base_dir=EXTENDED_MD_DIR,
+                pinned_ref=resolved,
             )
         )
     return sources
 
 
-def asvs_sources() -> list[Source]:
-    """Every ASVS 4.0 chapter in the OWASP ASVS repo (T17.pre.2)."""
+def asvs_sources(ref: str | None = None) -> list[Source]:
+    """Every ASVS 4.0 chapter in the OWASP ASVS repo (T17.pre.2), pinned to one resolved
+    commit SHA (DA-17-A-3; see :func:`cheatsheet_series_sources`)."""
+    resolved = ref or _resolve_ref(ASVS_REPO)
+    listing_url = f"{ASVS_LISTING}?ref={resolved}"
     sources = []
-    for entry in _list_github_dir(ASVS_LISTING):
+    for entry in _list_github_dir(listing_url):
         name = entry.get("name", "")
         if entry.get("type") != "file" or not name.endswith(".md"):
+            continue
+        if not _is_safe_listing_name(name):
             continue
         stem = name[:-3]
         sources.append(
             Source(
                 slug=f"asvs-{stem.lower().replace('_', '-')}",
-                url=f"{ASVS_RAW}/{name}",
+                url=f"{RAW}/ASVS/{resolved}/4.0/en/{name}",
                 filename=f"asvs_{stem.lower()}.md",
                 kind="markdown",
                 title=f"OWASP ASVS 4.0 - {_title_from_filename(name)}",
@@ -259,6 +324,7 @@ def asvs_sources() -> list[Source]:
                 effective_date=None,
                 notes="OWASP Application Security Verification Standard.",
                 base_dir=EXTENDED_MD_DIR,
+                pinned_ref=resolved,
             )
         )
     return sources
@@ -297,6 +363,12 @@ def fetch(source: Source, *, force: bool) -> Result:
 
     if not data:
         return Result(source.slug, "failed", str(dest), error="empty response")
+    if len(data) > MAX_FILE_BYTES:
+        # DA-17-A-3: a per-file cap -- an upstream file of unexpected size is rejected
+        # rather than written, same as the existing PDF-signature check below.
+        return Result(
+            source.slug, "failed", str(dest), error=f"exceeds per-file cap of {MAX_FILE_BYTES} bytes"
+        )
     if source.kind == "pdf" and not _looks_like_pdf(data):
         return Result(source.slug, "failed", str(dest), error="not a valid PDF")
 
@@ -374,7 +446,23 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path = MANIFEST_PATH
     sources = [s for s in sources if not kind_filter or s.kind == kind_filter]
 
-    results: list[Result] = [fetch(s, force=args.force) for s in sources]
+    # DA-17-A-3: a total cap on the --extended run -- "fetch whatever the pinned SHA
+    # contains" must still stop at a bound, not download an unbounded number of files.
+    # The curated default run is small by construction and never approaches this cap.
+    results: list[Result] = []
+    total_bytes = 0
+    cap_hit = False
+    for s in sources:
+        if cap_hit:
+            results.append(
+                Result(s.slug, "skipped", str(s.dest), error="total size cap reached, run stopped early")
+            )
+            continue
+        result = fetch(s, force=args.force)
+        results.append(result)
+        total_bytes += result.bytes
+        if args.extended and total_bytes > MAX_EXTENDED_TOTAL_BYTES:
+            cap_hit = True
     write_manifest(sources, results, manifest_path=manifest_path)
 
     print(f"\nSecRAG corpus fetch -> {DATA_DIR}\n")

@@ -54,6 +54,12 @@ data/markdown/*
 data/chunks/*
 !data/chunks/.gitkeep
 data/corpus_manifest.json
+# T17.pre.2 (block 17-A, DA-17-A-1): the --extended fetch (full Cheat Sheet Series + ASVS,
+# scripts/fetch_corpus.py) writes a separate, potentially 100+ file raw dump -- never
+# committed, same as the curated raw_md/ above.
+data/raw_md_extended/*
+!data/raw_md_extended/.gitkeep
+data/corpus_manifest_extended.json
 
 # --- Eval run output (metrics + golden set / thresholds / baseline are tracked) ---
 eval/results.json

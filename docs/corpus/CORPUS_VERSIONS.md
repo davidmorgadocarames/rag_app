@@ -1,7 +1,7 @@
 # Corpus versions: multi-corpus coexistence + the extended fetch
 
 > T17.pre.0 / T17.pre.0a / T17.pre.0b / T17.pre.0c / T17.pre.2 (block `17-A`). Code:
-> `backend/migrations/versions/0018_corpus_versions.py`, `backend/src/rag_app/indexing.py`,
+> `backend/migrations/versions/0019_corpus_versions.py`, `backend/src/rag_app/indexing.py`,
 > `backend/src/rag_app/retrieval.py`, `scripts/fetch_corpus.py`. Tests:
 > `backend/tests/test_corpus_versions.py`, `backend/tests/test_indexing.py`,
 > `backend/tests/test_retrieval.py`, `backend/tests/test_fetch_corpus_extended.py`.
@@ -89,8 +89,14 @@ now validates every item's `title`/`notes`/`url` through `rag_app.corpus.metadat
   (T17.pre.3, block 17-B), not this one.
 - **`chunk_uid` MUST stay globally unique even across two different corpus versions**
   (the pre-existing global unique constraint was deliberately kept, not dropped, to keep
-  migration 0018 expand-only) -- relies on the convention that different corpora produce
+  migration 0019 expand-only) -- relies on the convention that different corpora produce
   different document slugs (so different `chunk_uid` strings too); see `indexing.
   _upsert_document`'s own docstring. Retiring the now-redundant global constraint/index is
   left to a later, explicitly owner-approved migration, once it is a real maintenance/cost
   concern.
+- **`version` (OWASP edition filter) vs. `corpus_version` (which loaded corpus) are the two
+  real concepts; `version` was NOT renamed to `edition` (DA-17-A-4).** T17.pre.0b's plan
+  text named the API parameter `edition`; this block kept `version` instead, for backward
+  API compatibility with every existing caller/test of `hybrid_search` and friends (see the
+  "Retrieval" section above for the exact semantics). Accepted as-is, cosmetic only -- a
+  later block (17-B) must use these same two names, never introduce a third.
