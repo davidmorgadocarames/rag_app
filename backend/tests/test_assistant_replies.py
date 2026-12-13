@@ -74,3 +74,38 @@ def test_generate_abstention_reply_appends_related_topics_in_spanish() -> None:
 
 def test_generate_abstention_reply_omits_the_suffix_when_related_topics_is_empty() -> None:
     assert generate_abstention_reply("en", related_topics=[]) == TEMPLATE_ABSTENTION_EN
+
+
+# --- DA-guardrail-fix-1-3 (fix round 1): related-topics heading sanitiser -----------------
+
+
+def test_generate_abstention_reply_strips_control_and_zero_width_characters_from_a_topic() -> None:
+    """Fails on pre-fix code: a control char and a zero-width space in a heading would reach
+    the user verbatim (joined straight in with ``", ".join``)."""
+    dirty = "SQL Injection\x07​Prevention"
+    reply = generate_abstention_reply("en", related_topics=[dirty])
+    assert "\x07" not in reply
+    assert "​" not in reply
+    assert "SQL Injection Prevention" in reply
+
+
+def test_generate_abstention_reply_strips_a_newline_from_a_topic() -> None:
+    reply = generate_abstention_reply("en", related_topics=["SQL Injection\nPrevention"])
+    assert "\n" not in reply
+    assert "SQL Injection Prevention" in reply
+
+
+def test_generate_abstention_reply_caps_an_overlong_topic_heading() -> None:
+    reply = generate_abstention_reply("en", related_topics=["A" * 200])
+    assert "A" * 200 not in reply
+
+
+def test_generate_abstention_reply_drops_a_topic_that_contains_a_url() -> None:
+    """A heading has no legitimate reason to carry a URL -- dropped outright, never
+    partially stripped; a clean co-listed topic still comes through."""
+    reply = generate_abstention_reply(
+        "en",
+        related_topics=["Visit http://evil.example.com for more", "Broken Access Control"],
+    )
+    assert "http://" not in reply
+    assert "Broken Access Control" in reply

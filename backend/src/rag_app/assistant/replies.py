@@ -28,6 +28,7 @@ text, it does not decide whether it is safe to show.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 # --- T15.21.2: clarifying question for `ambiguous` (fixed question, code-computed options) -
@@ -88,6 +89,33 @@ TEMPLATE_ABSTENTION_ES = (
 _RELATED_TOPICS_SUFFIX_EN = " You could also ask me about: {topics}."
 _RELATED_TOPICS_SUFFIX_ES = " También puedes preguntarme sobre: {topics}."
 
+# DA-guardrail-fix-1-3 (fix round 1): a retrieved chunk's own heading reaches this template
+# verbatim -- unlike every other reply kind, whose text goes through
+# ``output_guard.guard_reply``'s PII/link checks, this string is trusted corpus metadata, not
+# LLM text. It is still user-facing, so it gets its own small deterministic floor: strip
+# control characters (incl. a bare ``\n``/``\r``) and bidi-override/zero-width characters (a
+# heading crafted to visually spoof text direction or hide characters), collapse whitespace,
+# cap length, and drop a topic outright if it contains a URL (a heading has no legitimate
+# reason to carry one -- never partially stripped). Bounded today by the corpus being
+# curated/manifest-checked at index time (guardrail-confirm item 7); this is a second,
+# independent floor, not a replacement for that.
+_TOPIC_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_TOPIC_BIDI_ZERO_WIDTH_RE = re.compile("[​-‏‪-‮⁦-⁩﻿]")
+_TOPIC_URL_RE = re.compile(r"https?://|www\.\S+", re.IGNORECASE)
+_TOPIC_MAX_CHARS = 80
+
+
+def _sanitize_related_topic(topic: str) -> str:
+    """One related-topic heading, sanitised for this template -- see the module-level
+    comment above for why. Returns ``""`` (dropped by the caller) when the topic contains a
+    URL or is empty/whitespace-only after cleaning."""
+    cleaned = _TOPIC_CONTROL_CHARS_RE.sub(" ", topic)
+    cleaned = _TOPIC_BIDI_ZERO_WIDTH_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned or _TOPIC_URL_RE.search(cleaned):
+        return ""
+    return cleaned[:_TOPIC_MAX_CHARS]
+
 
 def generate_abstention_reply(language: str, *, related_topics: Sequence[str] = ()) -> str:
     """T15.21.2 (DEC-118): the conversational abstention -- a FIXED, bilingual template, no
@@ -95,10 +123,12 @@ def generate_abstention_reply(language: str, *, related_topics: Sequence[str] = 
     unchanged; only the wording source changed, from an LLM phrasing of it to a literal
     sentence). ``related_topics`` (T14.3.4's own rule, unchanged): the headings of chunks
     retrieval actually found but did not ground an answer in -- real, code-computed from
-    this turn's own retrieval, never invented -- appended verbatim when non-empty, omitted
-    entirely otherwise (no LLM involved in deciding whether/how to mention them either)."""
+    this turn's own retrieval, never invented -- appended, sanitised (see
+    ``_sanitize_related_topic``), when non-empty, omitted entirely otherwise (no LLM involved
+    in deciding whether/how to mention them either)."""
     template = TEMPLATE_ABSTENTION_ES if language == "es" else TEMPLATE_ABSTENTION_EN
-    if not related_topics:
+    sanitized = [t for t in (_sanitize_related_topic(topic) for topic in related_topics) if t]
+    if not sanitized:
         return template
     suffix = _RELATED_TOPICS_SUFFIX_ES if language == "es" else _RELATED_TOPICS_SUFFIX_EN
-    return template + suffix.format(topics=", ".join(related_topics))
+    return template + suffix.format(topics=", ".join(sanitized))

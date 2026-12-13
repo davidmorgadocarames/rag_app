@@ -857,6 +857,44 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
         return parse_groundedness(raw)
 
 
+def _rank_claim_citations(answer_text: str, chunks: list[RetrievedChunk]) -> list[Citation]:
+    """DA-guardrail-fix-1-2 (fix round 1, T15.21.1): synthesizes the ``Citation`` metadata
+    for a verified, pure rank-claim answer that carries no literal ``[n]`` marker of its own
+    -- caller must already know ``_verified_rank_claim(answer_text, chunks) is True`` (only
+    ever called from that branch, mirroring ``check_groundedness``'s own short-circuit
+    immediately below). One ``Citation`` per confirmed ``(edition, rank)`` match whose own
+    heading code a retrieved chunk actually states, in chunk order -- empty only if,
+    surprisingly, none matches (defensive; unreachable in practice since the caller's own
+    ``_is_pure_rank_claim_answer`` check already proved a backing chunk exists via
+    ``_context_subject_phrases``)."""
+    _verdict, matches = _verified_rank_claim_details(answer_text, chunks)
+    citations: list[Citation] = []
+    seen_idx: set[int] = set()
+    for edition, rank in matches:
+        for idx, chunk in enumerate(chunks, start=1):
+            if idx in seen_idx:
+                continue
+            top_segment = chunk.heading.split(">", 1)[0]
+            code_match = _CONTEXT_CODE_RE.search(top_segment)
+            if (
+                code_match
+                and int(code_match.group(1)) == rank
+                and int(code_match.group(2)) == edition
+            ):
+                citations.append(
+                    Citation(
+                        marker=idx,
+                        chunk_uid=chunk.chunk_uid,
+                        heading=chunk.heading,
+                        version=chunk.version,
+                        effective_date=chunk.effective_date,
+                    )
+                )
+                seen_idx.add(idx)
+                break
+    return citations
+
+
 def answer_from_chunks(
     chat: ChatClient,
     query: str,
@@ -968,6 +1006,21 @@ def answer_from_chunks(
     # groundedness judge or the cache (guardrail-confirm item 3's own fix sketch). Out-of-range
     # markers never become a `Citation` in `parse_answer`, so this also catches an answer that
     # only ever cited something outside the retrieved range.
+    #
+    # DA-guardrail-fix-1-2 (fix round 1, DEC-121): EXCEPT the one case `check_groundedness`
+    # below already trusts WITHOUT requiring a citation -- a verified, pure rank-claim answer
+    # (`_verified_rank_claim`/`_is_pure_rank_claim_answer`, F73/eval-flake-2025-fix6). The
+    # model's own words never got as far as writing an `[n]` marker, but the claim IS a real,
+    # deterministically-verified fact from the retrieved context, never an invented one -- so
+    # its citation is SYNTHESIZED from the backing chunk (`_rank_claim_citations`) instead of
+    # treated as absent. An unverified, or non-pure-rank-claim, uncited answer still abstains
+    # exactly as before -- this never widens the rule to "trust any uncited claim" (dlg-
+    # followup-1-back, a genuine retrieval gap, is unaffected: no rank claim to verify there).
+    if not answer.citations:
+        if _verified_rank_claim(answer.text, chunks) is True and _is_pure_rank_claim_answer(
+            answer.text, chunks
+        ):
+            answer.citations = _rank_claim_citations(answer.text, chunks)
     if not answer.citations:
         metrics.observe_empty_answer("no_citations")
         topics = [c.heading for c in chunks[:3]]
@@ -2029,6 +2082,13 @@ def answer_question_stream(
 
         # T15.21.1 (guardrail-fix-1, DEC-118): sufficiency control -- see `answer_from_chunks`'s
         # identical comment above for why this runs BEFORE the groundedness judge/cache.
+        # DA-guardrail-fix-1-2 (fix round 1, DEC-121): see `answer_from_chunks`'s identical
+        # comment above for the verified-pure-rank-claim exemption.
+        if not answer.citations:
+            if _verified_rank_claim(answer.text, chunks) is True and _is_pure_rank_claim_answer(
+                answer.text, chunks
+            ):
+                answer.citations = _rank_claim_citations(answer.text, chunks)
         if not answer.citations:
             metrics.observe_empty_answer("no_citations")
             topics = [c.heading for c in chunks[:3]]
