@@ -3163,6 +3163,17 @@ the pre-existing F70 citation-only/empty-body guard. `metrics.observe_empty_answ
 `"retried_recovered"` (different shape: real body text, but nothing in it is cited, vs. F70's
 citation-markers-only/empty body).
 
+**1b — Narrow exemption (DA-guardrail-fix-1-2, fix round 1, DEC-121).** The one case
+`check_groundedness` already trusts WITHOUT a citation — a verified, pure rank-claim answer
+(`_verified_rank_claim`/`_is_pure_rank_claim_answer`, F73/eval-flake-2025-fix6) — is exempted
+from the zero-citation abstention too: `_rank_claim_citations` synthesizes the `Citation`
+metadata from the chunk whose own heading code backs the confirmed claim, so the answer
+proceeds as a normal grounded reply instead of abstaining just because the model's words
+never wrote a literal `[n]` marker. This is deliberately narrow — an uncited answer that is
+NOT a verified pure rank claim still abstains exactly as before; the control never widens to
+"trust any uncited claim" (`dlg-followup-1-back`, a genuine retrieval gap unrelated to
+citation shape, is unaffected).
+
 **2 — Deterministic abstention/off-topic/clarification (T15.21.2, item 2).** The generator no
 longer writes ANY of these three reply kinds: `assistant.replies.clarifying_reply`/
 `.generate_offtopic_reply`/`.generate_abstention_reply` are now pure, deterministic functions
@@ -3228,4 +3239,6 @@ coverage.
 `correct_abstention`, `abstention_no_claims_rate`, `intent_accuracy`,
 `follow_up_resolution` must all hold at this block's own stated floors; the abstention rate
 is re-measured before/after item 3 (the sufficiency control can only ever turn a
-previously-accepted uncited "grounded" answer into an abstention, never the reverse).
+previously-accepted uncited "grounded" answer into an abstention, except for item 1b's own
+narrow, deterministically-verified exemption above, which restores exactly the pure
+rank-claim case to grounded and nothing wider).
