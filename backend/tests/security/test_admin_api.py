@@ -885,6 +885,74 @@ def test_banner_alerts_lockout_spike_threshold(api_env: Engine) -> None:
     assert any(a.code == "lockout_spike" and a.feature_ids == ["identity-lockout"] for a in at)
 
 
+def test_banner_alerts_canary_leak_detected_threshold(api_env: Engine) -> None:
+    """T15.21.6 (block guardrail-fix-2, guardrail-confirm item 5): fails on pre-guardrail-
+    fix-2 code -- there was no ``canary_leak_detected``/``jailbreak_blocked_spike`` banner
+    entry at all. Canary's own threshold is 1 (a single leak is already a real finding),
+    unlike the "spike" style thresholds."""
+    from rag_app.api.admin import CANARY_LEAK_ALERT_THRESHOLD, _banner_alerts
+
+    class _FakeMetricsBackend:
+        def __init__(self, values: dict[str, float | None]) -> None:
+            self._values = values
+
+        def current_value(self, metric_name: str) -> float | None:
+            return self._values.get(metric_name)
+
+        def current_values(self, metric_names: Sequence[str]) -> dict[str, float | None]:
+            return {name: self.current_value(name) for name in metric_names}
+
+    with Session(api_env) as session:
+        below = _banner_alerts(
+            session,
+            _FakeMetricsBackend({"secrag_canary_leak_total": CANARY_LEAK_ALERT_THRESHOLD - 1}),
+            [],
+        )
+        at = _banner_alerts(
+            session,
+            _FakeMetricsBackend({"secrag_canary_leak_total": CANARY_LEAK_ALERT_THRESHOLD}),
+            [],
+        )
+    assert not any(a.code == "canary_leak_detected" for a in below)
+    assert any(a.code == "canary_leak_detected" and a.severity == "red" for a in at)
+    assert any(
+        a.code == "canary_leak_detected" and a.feature_ids == ["rag-generation-groundedness"]
+        for a in at
+    )
+
+
+def test_banner_alerts_jailbreak_blocked_spike_threshold(api_env: Engine) -> None:
+    from rag_app.api.admin import JAILBREAK_BLOCKED_SPIKE_THRESHOLD, _banner_alerts
+
+    class _FakeMetricsBackend:
+        def __init__(self, values: dict[str, float | None]) -> None:
+            self._values = values
+
+        def current_value(self, metric_name: str) -> float | None:
+            return self._values.get(metric_name)
+
+        def current_values(self, metric_names: Sequence[str]) -> dict[str, float | None]:
+            return {name: self.current_value(name) for name in metric_names}
+
+    with Session(api_env) as session:
+        below = _banner_alerts(
+            session,
+            _FakeMetricsBackend(
+                {"secrag_jailbreak_blocked_total": JAILBREAK_BLOCKED_SPIKE_THRESHOLD - 1}
+            ),
+            [],
+        )
+        at = _banner_alerts(
+            session,
+            _FakeMetricsBackend(
+                {"secrag_jailbreak_blocked_total": JAILBREAK_BLOCKED_SPIKE_THRESHOLD}
+            ),
+            [],
+        )
+    assert not any(a.code == "jailbreak_blocked_spike" for a in below)
+    assert any(a.code == "jailbreak_blocked_spike" and a.severity == "amber" for a in at)
+
+
 def test_banner_alerts_email_failures_any_nonzero(api_env: Engine) -> None:
     from rag_app.api.admin import _banner_alerts
 

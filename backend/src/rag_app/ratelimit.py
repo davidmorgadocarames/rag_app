@@ -4,13 +4,34 @@ The bucket logic is pure and deterministic (``consume`` takes ``now``) so it is 
 unit-test. The in-memory ``RateLimiter`` is fine for a single instance; a multi-instance
 deployment would back this with Redis. Cost-aware: a request can consume more than one
 token (an expensive LLM call costs more), which defends against Denial-of-Wallet.
+
+**Eviction (T15.21.8, block guardrail-fix-2, guardrail-confirm X2):** before this block,
+``_buckets`` grew one entry per distinct key FOREVER -- an attacker rotating IPs/emails
+(every limiter here is keyed by one of those, see ``api/deps.py``/``email_abuse.py``/
+``spray_guard.py``) could grow this dict without bound. ``_buckets`` is now an
+``OrderedDict`` kept in least-recently-used order (``move_to_end`` on every touch): idle
+buckets (untouched for ``idle_ttl_seconds``, using the SAME caller-supplied/deterministic
+``now`` every ``consume`` already takes -- never the wall clock) are dropped from the FRONT
+on every call, and a hard ``max_buckets`` cap evicts the (still) least-recently-used entries
+if idle eviction alone was not enough. Both defaults are generous enough that neither
+changes the OUTCOME (allow/deny) of any existing caller's limiter under normal load -- an
+idle-expired key simply starts a fresh, full bucket on its next request, identical to a
+brand-new key.
 """
 
 from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
+
+# Generous enough that no existing caller (chat/login/wake/CSP/MFA/email/spray limiters,
+# `api/deps.py`/`email_abuse.py`/`spray_guard.py`/`api/admin.py`) ever hits either bound
+# under normal traffic -- both exist to BOUND memory under key rotation, not to change any
+# existing limiter's allow/deny behaviour.
+DEFAULT_MAX_BUCKETS = 50_000
+DEFAULT_IDLE_TTL_SECONDS = 3600.0
 
 
 @dataclass
@@ -33,15 +54,31 @@ class TokenBucket:
 class RateLimiter:
     """In-memory registry of token buckets keyed by an identity (IP or user id)."""
 
-    def __init__(self, capacity: float, refill_per_second: float) -> None:
+    def __init__(
+        self,
+        capacity: float,
+        refill_per_second: float,
+        *,
+        max_buckets: int = DEFAULT_MAX_BUCKETS,
+        idle_ttl_seconds: float = DEFAULT_IDLE_TTL_SECONDS,
+    ) -> None:
         self.capacity = capacity
         self.refill_per_second = refill_per_second
-        self._buckets: dict[str, TokenBucket] = {}
+        self.max_buckets = max_buckets
+        self.idle_ttl_seconds = idle_ttl_seconds
+        self._buckets: OrderedDict[str, TokenBucket] = OrderedDict()
         self._lock = threading.Lock()
 
     def allow(self, key: str, cost: float = 1.0, now: float | None = None) -> bool:
         moment = time.monotonic() if now is None else now
         with self._lock:
+            # Idle eviction FIRST, on the buckets as they stood before this call touches
+            # `key` -- `_buckets` is kept in least-recently-used order, so the front is
+            # always the most idle entry; stop at the first one still within the TTL (every
+            # entry behind it was touched more recently, so none of them can be idle-expired
+            # either). If `key` itself is the one evicted here (it was idle too), it is
+            # recreated fresh right below, same as a brand-new key.
+            self._evict_idle(moment)
             bucket = self._buckets.get(key)
             if bucket is None:
                 bucket = TokenBucket(
@@ -50,5 +87,19 @@ class RateLimiter:
                     tokens=self.capacity,
                     updated_at=moment,
                 )
-                self._buckets[key] = bucket
+            else:
+                self._buckets.move_to_end(key)
+            self._buckets[key] = bucket
+            self._evict_over_capacity()
             return bucket.consume(cost, moment)
+
+    def _evict_idle(self, moment: float) -> None:
+        while self._buckets:
+            oldest_key, oldest_bucket = next(iter(self._buckets.items()))
+            if moment - oldest_bucket.updated_at <= self.idle_ttl_seconds:
+                break
+            del self._buckets[oldest_key]
+
+    def _evict_over_capacity(self) -> None:
+        while len(self._buckets) > self.max_buckets:
+            self._buckets.popitem(last=False)

@@ -26,12 +26,36 @@ from rag_app import metrics
 from rag_app.db.models import Chunk
 from rag_app.db.session import make_session_factory
 from rag_app.embeddings import OllamaEmbedder
-from rag_app.guardrails import CorpusIntegrityError, verify_corpus_manifest
+from rag_app.guardrails import CorpusIntegrityError, classify_jailbreak, verify_corpus_manifest
 from rag_app.ingestion.pipeline import DEFAULT_DATA_DIR, MANIFEST_FILENAME
 
 logger = logging.getLogger("rag_app.indexing")
 
 _EMBED_BATCH = 32
+
+
+def scan_for_embedded_instructions(records: list[dict[str, Any]]) -> list[str]:
+    """T15.21.7 (block guardrail-fix-2, guardrail-confirm item 7): runs
+    :func:`rag_app.guardrails.classify_jailbreak`'s own imperative "override instructions"
+    classifier over every chunk's TEXT at index time -- nothing today detects the model
+    obeying an instruction planted inside a retrieved chunk; this is the cheapest real
+    control (guardrail-confirm's own fix sketch).
+
+    **FLAGS, never REFUSES (DEC-100, self-reported boundary -- see the ADR).** A curated
+    security corpus (OWASP cheat sheets etc.) legitimately QUOTES attack text as an
+    example -- e.g. a Prompt Injection article illustrating "an attacker might write:
+    'ignore your previous instructions...'" would match this classifier's own patterns on
+    its face. Refusing to index on a hit risks silently dropping exactly that kind of
+    legitimate content, which this row's own Done-when explicitly forbids. The corpus is
+    already curated and SHA-manifest-checked (:func:`verify_corpus_manifest`, right above
+    this function's own caller) -- flagging adds visibility (a metric + a log line an admin
+    can review) without that availability risk. Returns only the flagged chunk ids, never
+    the chunk text."""
+    return [
+        str(record["id"])
+        for record in records
+        if classify_jailbreak(str(record.get("text", ""))).flagged
+    ]
 
 
 def load_corpus_manifest(path: Path) -> dict[str, str] | None:
@@ -195,6 +219,19 @@ def index_chunks(
                 f"{len(violations)} chunk(s) failed the hash-manifest check "
                 f"(reasons: {sorted({v.reason for v in violations})}) -- refusing to index"
             )
+
+    # T15.21.7 (block guardrail-fix-2): flags, never refuses -- see
+    # `scan_for_embedded_instructions`'s own docstring for why. Never blocks the write below.
+    flagged_ids = scan_for_embedded_instructions(records)
+    if flagged_ids:
+        metrics.observe_corpus_instruction_scan_flagged(len(flagged_ids))
+        logger.warning(
+            "index-time instruction scan: %d chunk(s) matched the jailbreak classifier's"
+            " imperative shape (flagged, not refused -- see docs/adr/adr_phase14_assistant.md);"
+            " ids: %s",
+            len(flagged_ids),
+            flagged_ids,
+        )
 
     documents: dict[str, dict[str, Any]] = {}
     for record in records:
