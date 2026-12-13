@@ -1,13 +1,16 @@
 """corpus_versions: multi-version corpus coexistence (T17.pre.0, block 17-A)
 
-Revision ID: 0018_corpus_versions
-Revises: 0017_answer_cache_generation
+Revision ID: 0019_corpus_versions
+Revises: 0018_switches
 Create Date: 2026-12-13
 
-Written against `next`'s head at the time this block started (0017_answer_cache_generation); the
-merge script (`tools/ops/wt_merge.sh`, DEC-075) renumbers this onto `next`'s ACTUAL head at merge
-time -- block `15-switches-be` also targets `0018` on its own branch, so this number WILL collide
-and be renumbered; never renumbered by hand here.
+Written against `next`'s head at the time this block started (0017_answer_cache_generation);
+renumbered at merge time (fix round 1, 17-A-fix) onto `next`'s actual head after block
+`15-switches-be` landed `0018_switches` first -- the collision this docstring warned about.
+Renumbered manually in this fix round (the merge itself was done by the fix agent per the
+orchestrator's authorization, not `wt_merge.sh`), following `migrations_renumber`'s exact
+field convention (filename, `revision`, `down_revision`, `Revision ID:`/`Revises:` docstring
+lines) so the result is indistinguishable from what the script would have produced.
 
 **Why (T17.pre.0; `artifacts.kind` dropped from this file's scope per the 17-0 re-check's finding
 #2 -- the `artifacts` table does not exist yet, it gets its own migration 0013 in block 17-E):**
@@ -65,8 +68,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0018_corpus_versions"
-down_revision: str | None = "0017_answer_cache_generation"
+revision: str = "0019_corpus_versions"
+down_revision: str | None = "0018_switches"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
