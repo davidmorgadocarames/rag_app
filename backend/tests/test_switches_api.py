@@ -128,9 +128,7 @@ def test_admin_switches_set_then_list_round_trips_and_is_audited(db_engine: Engi
     assert [s["switch_id"] for s in listed["switches"]] == ["chat:pause_all"]
 
     with Session(db_engine) as session:
-        action = session.scalar(
-            select(AdminAction).where(AdminAction.action == "switch_set")
-        )
+        action = session.scalar(select(AdminAction).where(AdminAction.action == "switch_set"))
         assert action is not None
         assert action.target == "chat:pause_all"
         assert action.result == "on"
@@ -205,9 +203,7 @@ def test_admin_switches_clear_removes_it_and_is_audited(db_engine: Engine) -> No
     assert listed["switches"] == []
 
     with Session(db_engine) as session:
-        action = session.scalar(
-            select(AdminAction).where(AdminAction.action == "switch_clear")
-        )
+        action = session.scalar(select(AdminAction).where(AdminAction.action == "switch_clear"))
         assert action is not None
         assert action.target == "general:lockdown"
 

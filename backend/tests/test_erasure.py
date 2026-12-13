@@ -98,6 +98,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # one-row-per-user shape as user_mfa above.
         "mfa_lockouts",
         "admin_actions",
+        # T15.14.1 (0018, block 15-switches-be): admin_user_id's pseudonymisation step,
+        # same shape as admin_actions above, before users.
+        "switches",
         # T15.9.4 (0013, block 15-G2): created_by's pseudonymisation step, before users.
         "signup_invites",
         # T15.3.5 (0010): two new leaf-first steps, before users.

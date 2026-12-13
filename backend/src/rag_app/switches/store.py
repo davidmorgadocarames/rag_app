@@ -33,9 +33,7 @@ from sqlalchemy.orm import Session
 from rag_app.db.models import Switch
 from rag_app.rollout import ROLLOUT_MODES, RolloutMode, validate_rollout_target
 
-SwitchCategory = Literal[
-    "chat", "agent_tools", "accounts", "email", "models", "general", "rollout"
-]
+SwitchCategory = Literal["chat", "agent_tools", "accounts", "email", "models", "general", "rollout"]
 
 CATEGORIES: tuple[SwitchCategory, ...] = (
     "chat",
@@ -152,7 +150,9 @@ def _validate(
         )
     if category == ROLLOUT_CATEGORY:
         if mode not in ROLLOUT_MODES:
-            raise SwitchValidationError(f"rollout mode must be one of {ROLLOUT_MODES}, got {mode!r}")
+            raise SwitchValidationError(
+                f"rollout mode must be one of {ROLLOUT_MODES}, got {mode!r}"
+            )
         feature_id = switch_id.split(":", 1)[1]
         validate_rollout_target(feature_id)  # raises RolloutValidationError if refused
         if mode == "percentage":

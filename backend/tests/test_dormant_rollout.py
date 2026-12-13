@@ -47,9 +47,7 @@ def test_validate_rollout_target_rejects_a_retired_id() -> None:
 
 
 def test_validate_rollout_target_rejects_a_dev_only_id() -> None:
-    dev_only = replace(
-        REGISTRY[0], id="__test_rollout_dev_only__", stage="launched", dev_only=True
-    )
+    dev_only = replace(REGISTRY[0], id="__test_rollout_dev_only__", stage="launched", dev_only=True)
     with pytest.raises(RolloutValidationError, match="dev_only"):
         validate_rollout_target(dev_only.id, entries=(dev_only,))
 

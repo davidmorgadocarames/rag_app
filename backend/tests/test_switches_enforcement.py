@@ -96,9 +96,7 @@ def test_a_suspended_user_cannot_log_in_even_with_the_correct_password(
         user_id = session.scalar(select(User.id).where(User.email == creds["email"]))
 
     admin_headers = _admin_headers(db_engine)
-    _set_switch(
-        client, admin_headers, store.accounts_suspend_user_id(user_id), "accounts"
-    )
+    _set_switch(client, admin_headers, store.accounts_suspend_user_id(user_id), "accounts")
 
     blocked = client.post("/auth/login", json=creds)
     assert blocked.status_code == 403
