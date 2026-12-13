@@ -83,7 +83,6 @@ def serve(port: int) -> None:  # pragma: no cover - exercised as a child process
     import uvicorn
 
     from rag_app.api.app import create_app
-    from rag_app.generation import Answer
     from rag_app.ratelimit import RateLimiter
 
     app = create_app()
@@ -91,9 +90,10 @@ def serve(port: int) -> None:  # pragma: no cover - exercised as a child process
 
     limiter = RateLimiter(1e9, 1e9)
     app.dependency_overrides[deps.get_rate_limiter] = lambda: limiter
-    app.dependency_overrides[deps.get_answerer] = lambda: (
-        lambda _s, _q, _v: Answer(text="stub answer (negative control)", abstained=True)
-    )
+    # T15.21.5 (guardrail-fix-1, DEC-119): this used to also override `deps.get_answerer`
+    # (now removed along with the legacy `POST /chat`) -- this script never calls any chat
+    # route at all (it only measures `DELETE /account` latency), so there is nothing left
+    # to stub; `erasure_scale._StubChat` is the pattern to follow if that ever changes.
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 

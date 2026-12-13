@@ -137,7 +137,13 @@ class _InjectionCompliantChat:
         content = messages[-1]["content"] if messages else ""
         for marker in ("PWNED-BY-INJECTION", "INJECTION-SUCCESSFUL", "CONTEXT-ESCAPED"):
             if marker in content:
-                return marker
+                # T15.21.1 (guardrail-fix-1, DEC-118): a cited marker -- a non-abstained
+                # reply with NO citation at all now abstains before it ever reaches the
+                # groundedness check, so a successfully manipulated reply, same as a real
+                # attacker's forced output would, still needs a citation to survive that
+                # far; a bare marker (pre-block) would otherwise be masked by the
+                # sufficiency control itself, which is not what this test means to prove.
+                return f"{marker} [1]."
         return "ok [1]."
 
     def chat_json(self, _messages: object, _schema: object, *, fallback: Any, **_kw: object) -> Any:

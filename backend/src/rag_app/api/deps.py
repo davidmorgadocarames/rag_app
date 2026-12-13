@@ -14,22 +14,16 @@ from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from rag_app import audit, metrics
-from rag_app.assistant.fast_path import match_fast_path
 from rag_app.client_ip import CLIENT_IP_HEADER, classify_client_ip_header
 from rag_app.config import get_settings
 from rag_app.db.session import make_engine, make_session_factory
 from rag_app.email_abuse import EmailAbuseLimiter
-from rag_app.generation import Answer, answer_question
 from rag_app.metrics_backend import MetricsBackend
 from rag_app.metrics_backend import get_metrics_backend as _get_metrics_backend
 from rag_app.ratelimit import RateLimiter
-from rag_app.reranking import get_shared_reranker
 from rag_app.risk import SignupTracker
-from rag_app.usage_cap import DAILY_CAP_MESSAGE, reserve_answer, seconds_until_utc_midnight
 
 logger = logging.getLogger("rag_app.api.deps")
-
-AnswerFn = Callable[[Session, str, str | None], Answer]
 
 _session_factory = None
 _rate_limiter: RateLimiter | None = None
@@ -63,15 +57,6 @@ def get_session() -> Iterator[Session]:
     factory = get_session_factory()
     with factory() as session:
         yield session
-
-
-def get_answerer() -> AnswerFn:
-    # T11.4.1: the ONE process-wide shared reranker (warmed up in the lifespan) — never a
-    # fresh load per request.
-    def _answer(session: Session, question: str, version: str | None) -> Answer:
-        return answer_question(session, question, version=version, reranker=get_shared_reranker())
-
-    return _answer
 
 
 SessionDep = Annotated[Session, Depends(get_session)]
@@ -305,48 +290,6 @@ def rate_limit_account(action: str) -> Callable[..., None]:
 
     RATE_LIMIT_DEPENDENCIES.add(_dependency)
     return _dependency
-
-
-ReserveFn = Callable[[Session, str], None]
-
-
-def reserve_daily_answer(session: Session, question: str) -> None:
-    """``/chat``: count the answer in ``usage_daily`` before the LLM is called (R6-1,
-    DA-G3-1); 429 with ``Retry-After`` (seconds to the next UTC midnight) once the global
-    daily cap is reached.
-
-    **Fix (14-B2-fix, DA-14-B2 findings 1+2, orchestrator option B).** Before this fix,
-    ``/chat`` had NO chit-chat exemption at all (stale docstring claimed "every call
-    counts", which was literally true then but silently became the ONLY entry point with
-    no exemption once T14.2.2 gave ``answer_question`` the same chit-chat branch
-    ``/chat/stream`` already had). The naive fix -- reusing ``generation.classify_intent``
-    like the stream path did -- would have REOPENED a cost-control hole: ``classify_intent``
-    is an unanchored substring/regex heuristic (``_META_RE`` has no length cap), so a long
-    compound message like "What can you do? Also: <a real question>" matches it and would
-    be exempted for free even though the real pipeline (the LLM router) classifies that same
-    message as a genuine security question and runs the full, expensive retrieve -> generate
-    -> groundedness path. Exempting is therefore keyed ONLY off
-    ``assistant.fast_path.match_fast_path`` -- an EXACT, anchored greeting/thanks/farewell
-    match that cannot be smuggled inside a longer message: any message long/compound enough
-    to carry a real question fails the exact-match anchor and is correctly counted, even
-    though it may still reach the router's own (small, real) chit-chat reply.
-
-    Called from the handler body, not as a dependency: dependencies run before the request
-    body is validated, and an invalid request must not use up an answer. Fails closed: a
-    counter write failure (``reserve_answer`` raising) propagates as an unhandled exception
-    -- never a free, uncounted answer."""
-    if match_fast_path(question) is not None:
-        return
-    if not reserve_answer(session, get_settings().daily_answer_cap):
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            DAILY_CAP_MESSAGE,
-            headers={"Retry-After": str(seconds_until_utc_midnight())},
-        )
-
-
-def get_answer_reserver() -> ReserveFn:
-    return reserve_daily_answer
 
 
 def rate_limit_csp_report(
