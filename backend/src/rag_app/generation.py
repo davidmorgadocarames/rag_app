@@ -787,31 +787,6 @@ _CITATION_ONLY_RETRY_INSTRUCTION = (
     "Write the answer again, in full sentences this time, still citing sources with [n]."
 )
 
-# T15.21.1 (guardrail-fix-1, DEC-118): the SAME one-bounded-retry mechanism F70 already
-# established (a different prompt, never a different temperature -- see
-# `_CITATION_ONLY_RETRY_INSTRUCTION`'s own comment), for the OTHER shape a non-abstained
-# reply can be deficient in: real prose, but not one valid `[n]` marker anywhere in it (a
-# live-measured gap, `status/blocks/guardrail-fix-1.md`: a follow-up whose retrieval missed
-# the right document still got answered -- correctly, by the model's own general knowledge,
-# but never actually grounded in the retrieved context -- and used to be accepted as a
-# "grounded" answer by the LLM judge regardless). Retrying first, rather than abstaining
-# immediately, gives the model one chance to add a citation before this is treated as
-# insufficient.
-_NO_CITATION_RETRY_INSTRUCTION = (
-    "Your previous reply did not cite any of the numbered context with an [n] marker. Write "
-    "the answer again, citing at least one source this time."
-)
-
-
-def _needs_retry(answer: Answer) -> bool:
-    """F70 + T15.21.1: true for a non-abstained answer that is either citation-only/empty
-    (F70) or carries no valid citation at all (T15.21.1) -- both get the SAME one bounded
-    retry before this module gives up and abstains. A legitimate abstention
-    (``INSUFFICIENT_CONTEXT``) is never retried."""
-    if answer.abstained:
-        return False
-    return _is_citation_only_or_empty(answer.text) or not answer.citations
-
 
 def _is_citation_only_or_empty(text: str) -> bool:
     """True when ``text`` has no real body left once every ``[n]``-style citation marker
@@ -927,9 +902,10 @@ def answer_from_chunks(
             messages = build_messages(
                 query, chunks, canary_token=settings.canary_token, language=language
             )
-        # F70 (block answer-empty-citations) + T15.21.1 (guardrail-fix-1, DEC-118): up to 2
-        # attempts total (1 bounded retry) -- see `_needs_retry`'s own docstring for the two
-        # shapes this covers. A legitimate abstention (INSUFFICIENT_CONTEXT) is never retried.
+        # F70 (block answer-empty-citations): up to 2 attempts total (1 bounded retry) --
+        # see `_is_citation_only_or_empty`'s own docstring for why this is needed regardless
+        # of root cause. A legitimate abstention (INSUFFICIENT_CONTEXT) is never retried, only
+        # a non-abstained reply whose body is empty once its citations are stripped.
         answer: Answer | None = None
         call_messages = messages
         raw = ""  # set for real on attempt 0, below; only read back on attempt 1's re-prompt
@@ -938,15 +914,9 @@ def answer_from_chunks(
             # `_CITATION_ONLY_RETRY_INSTRUCTION`'s own comment for why the retry is still not
             # byte-identical to the first attempt.
             if attempt > 0:
-                assert answer is not None
-                instruction = (
-                    _CITATION_ONLY_RETRY_INSTRUCTION
-                    if _is_citation_only_or_empty(answer.text)
-                    else _NO_CITATION_RETRY_INSTRUCTION
-                )
                 call_messages = messages + [
                     {"role": "assistant", "content": raw},
-                    {"role": "user", "content": instruction},
+                    {"role": "user", "content": _CITATION_ONLY_RETRY_INSTRUCTION},
                 ]
             with timing.step("generating", "llm_first_token"):
                 raw = chat.chat(
@@ -967,24 +937,18 @@ def answer_from_chunks(
                 return Answer(text=CANARY_BLOCKED_TEXT, abstained=True, grounded=False)
             with timing.step("generating", "parse_answer"):
                 answer = parse_answer(raw, chunks)
-            if not _needs_retry(answer):
+            if answer.abstained or not _is_citation_only_or_empty(answer.text):
                 if attempt > 0:
-                    logger.info("empty/citation-only/uncited answer recovered on retry")
+                    logger.info("empty/citation-only answer recovered on retry (F70)")
                     metrics.observe_empty_answer("retried_recovered")
                 break
-            logger.info("llm answer was citation-only/empty or uncited; retrying once")
+            logger.info("llm answer was citation-only/empty (F70); retrying once")
         assert answer is not None  # the loop above always runs at least once
-        if _needs_retry(answer):
-            if _is_citation_only_or_empty(answer.text):
-                logger.warning("llm answer still citation-only/empty after retry (F70); abstaining")
-                metrics.observe_empty_answer("abstained")
-                topics: list[str] = []
-            else:
-                logger.warning("llm answer still uncited after retry (T15.21.1); abstaining")
-                metrics.observe_empty_answer("no_citations")
-                topics = [c.heading for c in chunks[:3]]
+        if not answer.abstained and _is_citation_only_or_empty(answer.text):
+            logger.warning("llm answer still citation-only/empty after retry (F70); abstaining")
+            metrics.observe_empty_answer("abstained")
             guarded_text, _ok = guard_reply(
-                _conversational_abstention_text(language, related_topics=topics),
+                _conversational_abstention_text(language),
                 kind="abstention",
                 language=language,
                 citation_count=0,
@@ -998,6 +962,22 @@ def answer_from_chunks(
             citation_count=0,
         )
         return answer
+
+    # T15.21.1 (guardrail-fix-1, DEC-118): sufficiency control -- a non-abstained answer with
+    # NO valid citation abstains too (a conversational abstention), BEFORE it ever reaches the
+    # groundedness judge or the cache (guardrail-confirm item 3's own fix sketch). Out-of-range
+    # markers never become a `Citation` in `parse_answer`, so this also catches an answer that
+    # only ever cited something outside the retrieved range.
+    if not answer.citations:
+        metrics.observe_empty_answer("no_citations")
+        topics = [c.heading for c in chunks[:3]]
+        guarded_text, _ok = guard_reply(
+            _conversational_abstention_text(language, related_topics=topics),
+            kind="abstention",
+            language=language,
+            citation_count=0,
+        )
+        return Answer(text=guarded_text, abstained=True, grounded=False)
 
     with timing.stage("groundedness"):
         answer.grounded = check_groundedness(chat, answer.text, chunks)
@@ -1537,7 +1517,6 @@ def _stream_answer_tokens(
     usage: Usage,
     *,
     previous_raw: str | None = None,
-    retry_instruction: str = _CITATION_ONLY_RETRY_INSTRUCTION,
     language: str | None = None,
 ) -> Iterator[StreamToken | str]:
     """Stream generation deltas, hiding the abstention sentinel; yield the full text last.
@@ -1583,12 +1562,10 @@ def _stream_answer_tokens(
     own clean look-behind window, never reusing attempt 0's held state.
 
     ``previous_raw`` (eval-flake-2025-fix2, F70 follow-up): on a retry, the caller passes the
-    PREVIOUS (citation-only, or -- T15.21.1, guardrail-fix-1 -- uncited) raw reply here --
-    appended as an assistant turn followed by ``retry_instruction`` (the caller's own choice
-    of ``_CITATION_ONLY_RETRY_INSTRUCTION``/``_NO_CITATION_RETRY_INSTRUCTION``, matching
-    whichever problem the previous attempt actually had), so the retry call is a DIFFERENT
-    prompt, never a byte-identical one, even though ``temperature`` stays 0.0 on every call
-    (orchestrator rule, 2026-12-04: temperature is always 0, including retries).
+    PREVIOUS (citation-only) raw reply here -- appended as an assistant turn followed by
+    ``_CITATION_ONLY_RETRY_INSTRUCTION``, so the retry call is a DIFFERENT prompt, never a
+    byte-identical one, even though ``temperature`` stays 0.0 on every call (orchestrator
+    rule, 2026-12-04: temperature is always 0, including retries).
     """
     buffer = ""
     emitting = False
@@ -1603,7 +1580,7 @@ def _stream_answer_tokens(
         if previous_raw is not None:
             messages = messages + [
                 {"role": "assistant", "content": previous_raw},
-                {"role": "user", "content": retry_instruction},
+                {"role": "user", "content": _CITATION_ONLY_RETRY_INSTRUCTION},
             ]
     stream = chat.chat_stream(
         messages,
@@ -1960,7 +1937,6 @@ def answer_question_stream(
         # legitimate abstention (INSUFFICIENT_CONTEXT) is never retried.
         answer: Answer | None = None
         previous_raw: str | None = None
-        retry_instruction = _CITATION_ONLY_RETRY_INSTRUCTION
         for attempt in range(2):
             raw = ""
             first_token = True
@@ -1973,7 +1949,6 @@ def answer_question_stream(
                 chunks,
                 usage,
                 previous_raw=previous_raw,
-                retry_instruction=retry_instruction,
                 language=decision.language,
             ):
                 if isinstance(item, StreamToken):
@@ -2018,36 +1993,23 @@ def answer_question_stream(
             # stage total itself grows by `parse_answer`'s (tiny) regex-parse cost.
             with timing.step("generating", "parse_answer"):
                 answer = parse_answer(raw, chunks)
-            if not _needs_retry(answer):
+            if answer.abstained or not _is_citation_only_or_empty(answer.text):
                 if attempt > 0:
-                    logger.info("empty/citation-only/uncited streamed answer recovered on retry")
+                    logger.info("empty/citation-only streamed answer recovered on retry (F70)")
                     metrics.observe_empty_answer("retried_recovered")
                 break
-            logger.info("llm streamed answer was citation-only/empty or uncited; retrying once")
+            logger.info("llm streamed answer was citation-only/empty (F70); retrying once")
             previous_raw = raw
-            retry_instruction = (
-                _CITATION_ONLY_RETRY_INSTRUCTION
-                if _is_citation_only_or_empty(answer.text)
-                else _NO_CITATION_RETRY_INSTRUCTION
-            )
         timing.record("generate", time.perf_counter() - generate_start)
         assert answer is not None  # the loop above always runs at least once
-        if _needs_retry(answer):
-            if _is_citation_only_or_empty(answer.text):
-                logger.warning(
-                    "llm streamed answer still citation-only/empty after retry (F70); abstaining"
-                )
-                metrics.observe_empty_answer("abstained")
-                topics: list[str] = []
-            else:
-                logger.warning(
-                    "llm streamed answer still uncited after retry (T15.21.1); abstaining"
-                )
-                metrics.observe_empty_answer("no_citations")
-                topics = [c.heading for c in chunks[:3]]
+        if not answer.abstained and _is_citation_only_or_empty(answer.text):
+            logger.warning(
+                "llm streamed answer still citation-only/empty after retry (F70); abstaining"
+            )
+            metrics.observe_empty_answer("abstained")
             guarded_text, _ok = guard_reply(
                 # B2: `gen_query` -- see the "not chunks" abstention above for why.
-                _conversational_abstention_text(decision.language, related_topics=topics),
+                _conversational_abstention_text(decision.language),
                 kind="abstention",
                 language=decision.language,
                 citation_count=0,
@@ -2062,6 +2024,21 @@ def answer_question_stream(
                 language=decision.language,
                 citation_count=0,
             )
+            yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
+            return
+
+        # T15.21.1 (guardrail-fix-1, DEC-118): sufficiency control -- see `answer_from_chunks`'s
+        # identical comment above for why this runs BEFORE the groundedness judge/cache.
+        if not answer.citations:
+            metrics.observe_empty_answer("no_citations")
+            topics = [c.heading for c in chunks[:3]]
+            guarded_text, _ok = guard_reply(
+                _conversational_abstention_text(decision.language, related_topics=topics),
+                kind="abstention",
+                language=decision.language,
+                citation_count=0,
+            )
+            answer = Answer(text=guarded_text, abstained=True, grounded=False)
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
 
