@@ -24,8 +24,9 @@ table were invented instead.
 
 Two other blocks ran in the same window as this one (`guardrail-fix-1`:
 `generation.py`/`assistant/**`/`api/app.py`/`api/deps.py`/`features.py`/`metrics.py`;
-`corpus-profile`: `corpus/**`) — ORCHESTRATION.md's concurrency rule forbids editing either
-block's files, which directly shapes what could be wired for real here (see below).
+`corpus-profile`: `corpus/**`) — the project's parallel-worktree concurrency rule forbids
+editing either block's files while they are running, which directly shapes what could be
+wired for real here (see below).
 
 ## Decision
 
