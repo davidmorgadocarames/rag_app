@@ -386,3 +386,23 @@ precedent as 0005 onward).
 
 **Downgrade.** Always safe (unconditional `DROP TABLE`) — a cache-invalidation counter is
 pure operational state, never data that must outlive the table.
+
+## 11. Migration 0018 (block 15-switches-be, T15.14.1) — written against `next`'s head at
+the time this block started (0017); number/`down_revision` renumbered onto `next`'s actual
+head at merge time if needed (DEC-075)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `switches` (0018) | `id` uuid PK default `gen_random_uuid()` · `switch_id` text unique (e.g. `chat:pause_all`, `rollout:<feature_id>`) · `category` text (`chat`/`agent_tools`/`accounts`/`email`/`models`/`general`/`rollout`) · `mode` text (`on`/`off` for the five emergency categories; `off`/`percentage`/`groups`/`on` for `rollout`) · `percentage` int null (rollout only) · `groups` jsonb null (rollout only) · `reason` text null · `admin_user_id` uuid null → `users` (SET NULL) · `expires_at` timestamptz null · `created_at`/`updated_at` timestamptz default `now()` | One table for both the six emergency-switch categories (Chat, Agent tools, Accounts, E-mail, Models, General) and feature rollout (off/%/groups/on, `rollout` rows live here per the dormant cascade's own follow-up note) — `rag_app.switches.store` validates every write (category/mode/switch_id-prefix match; rollout additionally via `rag_app.rollout.validate_rollout_target`, refusing a dormant/retired/dev-only/unknown feature id). `mode="on"` means the emergency action is CURRENTLY ENGAGED; a missing or `expires_at`-expired row always reads as `"off"` (read-time expiry, no cleanup job — see `rag_app.db.models.Switch`'s own docstring). Audited through the existing `rag_app.admin_audit.record_admin_action` (admin_actions + the generic security audit log), no separate audit table. |
+
+**Grants (0018).** `secrag_app` needs nothing new (covered by its own `ALTER DEFAULT
+PRIVILEGES`: full CRUD, including DELETE for "clear a switch" — unlike `mfa_lockouts`/
+`signup_invites`, this table's own delete action is real app behaviour, not narrowed).
+`secrag_purger` gets an explicit `SELECT, UPDATE (admin_user_id)` (no default privileges
+for that role) for its own `PURGE_STEPS` entry (pseudonymises `admin_user_id`, same shape
+as `admin_actions`' 0008 grant) — never `DELETE`, this step never removes a row.
+`secrag_backup` needs nothing new. 0018 checks that `secrag_purger` exists first (same
+existence-check precedent as 0005 onward).
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — switches/rollout state is pure
+operational state, never data that must outlive the table.
