@@ -1,30 +1,31 @@
 """`rollout` validation boundary (T15.10.6, DEC-076, dormant cascade §4 point 3): a rollout
-write is only ever accepted for a currently `stage == "launched"` feature id -- enforced in
-`rag_app.rollout.validate_rollout_target`, the one function every future caller (today: the
-in-memory placeholder store here; later: 15-switches-be's own table write path) goes
-through. Pure, no DB needed."""
+write is only ever accepted for a currently `stage == "launched"`, non-`dev_only` feature id
+-- enforced in `rag_app.rollout.validate_rollout_target`, the one function every caller
+(`rag_app.switches.store`'s real write path, today's tests) goes through.
+
+DB-backed since block 15-switches-be (`get_rollout`/`set_rollout` now read/write the real
+`switches` table, see `rag_app.rollout`'s own module docstring) -- `validate_rollout_target`
+itself stays pure/no-DB (it only reads the in-process `REGISTRY`)."""
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 
 import pytest
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
 
+from rag_app.db.models import User
 from rag_app.features import REGISTRY
 from rag_app.rollout import (
     RolloutValidationError,
     get_rollout,
-    reset_rollouts_for_tests,
     set_rollout,
     validate_rollout_target,
 )
 
-
-@pytest.fixture(autouse=True)
-def _reset() -> None:
-    reset_rollouts_for_tests()
-    yield
-    reset_rollouts_for_tests()
+pytestmark = pytest.mark.db
 
 
 def test_validate_rollout_target_accepts_a_launched_id() -> None:
@@ -45,25 +46,65 @@ def test_validate_rollout_target_rejects_a_retired_id() -> None:
         validate_rollout_target(retired.id, entries=(retired,))
 
 
+def test_validate_rollout_target_rejects_a_dev_only_id() -> None:
+    dev_only = replace(REGISTRY[0], id="__test_rollout_dev_only__", stage="launched", dev_only=True)
+    with pytest.raises(RolloutValidationError, match="dev_only"):
+        validate_rollout_target(dev_only.id, entries=(dev_only,))
+
+
 def test_validate_rollout_target_rejects_an_unknown_id() -> None:
     with pytest.raises(RolloutValidationError, match="unknown feature id"):
         validate_rollout_target("__definitely_not_a_real_feature_id__", entries=())
 
 
-def test_set_rollout_rejects_a_dormant_feature_the_real_dormant_cache_feature() -> None:
+@pytest.fixture()
+def db_session(db_engine: Engine):  # noqa: ANN201
+    with Session(db_engine) as session:
+        yield session
+
+
+@pytest.fixture()
+def admin_id(db_session: Session) -> uuid.UUID:
+    user = User(
+        email=f"rollout-admin-{uuid.uuid4().hex[:10]}@example.test",
+        password_hash="x",
+        email_verified=True,
+        role="admin",
+    )
+    db_session.add(user)
+    db_session.flush()
+    db_session.commit()
+    return user.id
+
+
+def test_set_rollout_rejects_a_dormant_feature_the_real_dormant_cache_feature(
+    db_session: Session, admin_id: uuid.UUID
+) -> None:
     """Against the REAL registry: `rag-answer-cache` is dormant today -- a rollout write for
     it must be refused, proving the boundary holds for the one real dormant feature that
     exists right now, not just a synthetic fixture."""
     with pytest.raises(RolloutValidationError):
-        set_rollout("rag-answer-cache", "on")
+        set_rollout(db_session, "rag-answer-cache", "on", admin_user_id=admin_id)
 
 
-def test_set_rollout_then_get_rollout_round_trips_for_a_launched_feature() -> None:
-    launched_id = next(e.id for e in REGISTRY if e.stage == "launched")
-    set_rollout(launched_id, "percentage")
-    assert get_rollout(launched_id) == "percentage"
+def test_set_rollout_then_get_rollout_round_trips_for_a_launched_feature(
+    db_session: Session, admin_id: uuid.UUID
+) -> None:
+    launched_id = next(e.id for e in REGISTRY if e.stage == "launched" and not e.dev_only)
+    set_rollout(db_session, launched_id, "percentage", admin_user_id=admin_id, percentage=25)
+    db_session.commit()
+    assert get_rollout(db_session, launched_id) == "percentage"
+
+    # Fix round 1 (found via the official `gate.sh --full` db-tests step, not one of the 3 DA
+    # items): `db_url` is session-scoped (one shared database for the whole run, conftest.py's
+    # own docstring) -- clear the row this test wrote so the very next test below, which reads
+    # the SAME `launched_id` expecting no explicit row at all, is not accidentally left with one.
+    from rag_app.switches.store import clear_switch, rollout_id
+
+    clear_switch(db_session, rollout_id(launched_id))
+    db_session.commit()
 
 
-def test_get_rollout_defaults_to_on_with_no_explicit_row() -> None:
-    launched_id = next(e.id for e in REGISTRY if e.stage == "launched")
-    assert get_rollout(launched_id) == "on"
+def test_get_rollout_defaults_to_on_with_no_explicit_row(db_session: Session) -> None:
+    launched_id = next(e.id for e in REGISTRY if e.stage == "launched" and not e.dev_only)
+    assert get_rollout(db_session, launched_id) == "on"

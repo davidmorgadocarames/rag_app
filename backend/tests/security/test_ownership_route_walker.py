@@ -62,6 +62,12 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # compare against (any admin may revoke any invite); see
         # backend/tests/security/test_invites.py for its own 404/409-free coverage.
         ("POST", "/admin/invites/{invite_id}/revoke"),
+        # T15.14.1 (block 15-switches-be): admin-only clear of ANY emergency switch/rollout
+        # row, by design -- same shape as the erasure/invite actions above: `admin:users` +
+        # MFA step-up gates WHO may call it, not WHICH `switch_id`. A switch is a global
+        # operational control (e.g. "chat:pause_all", "rollout:<feature_id>"), never a
+        # per-requester owned object -- there is no "owner" among admins to compare against.
+        ("DELETE", "/admin/switches/{switch_id}"),
     }
 )
 

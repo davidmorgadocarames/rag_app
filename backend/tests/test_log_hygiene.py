@@ -107,13 +107,26 @@ def test_emailer_without_smtp_logs_neither_address_nor_link(
     assert token not in text and "/auth/verify" not in text
 
 
+@pytest.mark.live_db_optional
 def test_emailer_with_an_unreachable_smtp_host_does_not_raise(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """T12.1.11: Mailpit's `depends_on` only waits for "started", not healthy (it has no
     healthcheck) -- a transient connection failure right after `docker compose up` must
     never turn register/resend-verification into a 500. Old code (no try/except around
-    smtplib) propagated this exception straight out of send_verification_email."""
+    smtplib) propagated this exception straight out of send_verification_email.
+
+    ``live_db_optional`` (DA-B-3 exemption, 15-C2; block 15-switches-be): `_send` now also
+    checks the `email:pause_sends` switch (`rag_app.emailer._email_sending_paused`), which
+    opens its own short-lived connection against whatever `DATABASE_URL` currently
+    resolves to -- genuinely reachable when this file happens to run with the gate's
+    stack/ambient `DATABASE_URL` already up (e.g. after an earlier `db-tests`-style step in
+    the SAME `--full` run, DEBT-076's own precedent for this exact ambient-env-var shape),
+    "down"/unreachable otherwise (plain `--fast`/CI). Either way this test's own assertion
+    (SMTP unreachable -> no exception, "SMTP error" in the log) holds identically -- a
+    read-only, outcome-independent check, the same shape
+    `test_every_health_probe_answers_within_budget` already established for this
+    exemption."""
     import socket
 
     from rag_app.emailer import send_verification_email

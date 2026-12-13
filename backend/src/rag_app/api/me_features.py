@@ -20,7 +20,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 
 from rag_app.api.auth import CurrentUserDep
-from rag_app.api.deps import rate_limit_account
+from rag_app.api.deps import SessionDep, rate_limit_account
 from rag_app.api.schemas import MeFeatureOut, MeFeaturesResponse
 from rag_app.authz import require_permission
 from rag_app.features import REGISTRY
@@ -43,10 +43,10 @@ router = APIRouter()
         Depends(rate_limit_account("me_features")),
     ],
 )
-def me_features(user: CurrentUserDep) -> MeFeaturesResponse:
+def me_features(user: CurrentUserDep, session: SessionDep) -> MeFeaturesResponse:
     del user  # authentication only -- the response never depends on WHO is asking
     out = [
-        MeFeatureOut(id=entry.id, name=entry.name, rollout=get_rollout(entry.id))
+        MeFeatureOut(id=entry.id, name=entry.name, rollout=get_rollout(session, entry.id))
         for entry in REGISTRY
         if entry.stage == "launched"
     ]
