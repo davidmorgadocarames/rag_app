@@ -58,9 +58,22 @@ BODY_OWNED_ID_FIELDS: frozenset[tuple[str, str, str]] = frozenset(
 )
 
 # A closed set of (method, path, field) that name an id-like body field but are deliberately
-# NOT a per-requester ownership check -- none exist today; a genuine future exception is
-# added here on purpose, by exact name, with a reason, never a wildcard.
-NOT_OWNED_BODY_ID_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset()
+# NOT a per-requester ownership check -- a genuine exception is added here on purpose, by
+# exact name, with a reason, never a wildcard.
+NOT_OWNED_BODY_ID_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        # 15-switches-be (fix round 1, 15-H-tests-fix): `switch_id` names a GLOBAL system
+        # switch (`<category>:<name>`, e.g. `chat:pause_all`), or for the
+        # `chat:pause_user:<user_id>` category it NAMES another user's id inside the switch
+        # id -- but the control here is `admin:users` + MFA step-up (`require_permission_and_
+        # mfa`) plus `require_csrf` and an audited write (`record_admin_action`), same shape
+        # as `test_ownership_route_walker.py`'s own `NOT_OWNED_OBJECT_ALLOWLIST` admin-only
+        # entries: WHO may call it is gated by admin authorisation, not by comparing the
+        # requester against an "owner" of the switch (there is none -- a switch is a shared
+        # system setting an admin may affect for any user). Correct control for this shape.
+        ("POST", "/admin/switches", "switch_id"),
+    }
+)
 
 
 def _strict_model_id_fields(model: type[BaseModel]) -> list[str]:
