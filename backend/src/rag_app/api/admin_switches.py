@@ -1,0 +1,213 @@
+"""``/admin/switches`` (T15.14.1, block 15-switches-be): emergency switches (Chat, Agent
+tools, Accounts, E-mail, Models, General) + feature rollout (off/percentage/groups/on),
+admin-only, step-up (MFA) gated, audited, with optional auto-expiry.
+
+Registered through ``rag_app.api.registry`` from ``rag_app.api.features.switches`` (a
+one-line import-for-side-effect shim, see that module) rather than a direct
+``app.include_router`` -- the SAME "a new feature is a new file, nothing in ``api.app``
+changes" contract every other feature router uses (T15.10.1).
+
+Every route here follows the exact same shape ``rag_app.api.admin`` already established:
+``require_permission_and_mfa`` (GET -> ``admin:read``, mutating -> ``admin:users``),
+``require_csrf`` on every mutation, ``rate_limit_account``, and ``record_admin_action`` (+
+the generic security audit log, in the SAME transaction/commit as the actual change) for
+every set/clear. No new Pydantic base lives here beyond ``rag_app.api.schemas.StrictModel``
+(imported, never redefined) for the one request body -- the mass-assignment defence
+(T12.3.6) every other request body in this codebase already gets.
+
+**What is, and is not, actually enforced today (self-reported, ADR
+``docs/adr/adr_phase15_switches.md`` carries the same list):**
+
+- **Accounts** (freeze creation + invites, suspend user) and **E-mail** (pause sends) are
+  wired into the real request paths (``rag_app.api.auth.login``, ``rag_app.api.admin``'s
+  user/invite creation, ``rag_app.emailer._send``) -- flipping one of these switches has a
+  real, immediate effect.
+- **Chat** (pause all / one user) and **General** (lockdown: admins only) store state and
+  expose a read helper (``rag_app.switches.store.is_chat_paused_for``/
+  ``is_general_lockdown_active``) that is NOT YET called from the chat request path or a
+  global request gate -- those live in ``rag_app.api.deps``/``rag_app.generation``/
+  ``rag_app.api.app``, files owned by the concurrently-running block ``guardrail-fix-1`` at
+  the time this block was written (ORCHESTRATION.md "Concurrency": never edit another
+  running block's files). A follow-up fix block wires the two call sites once that overlap
+  clears.
+- **Agent tools** and **Models** have no real target to gate yet (Phase 17's agent/MCP
+  tools, 15-model-be's model catalogue) -- the registry/read-helper exist and are proven
+  with a synthetic/fake id in tests, ready for those future blocks to call.
+- **Rollout** is fully wired (``rag_app.rollout``/``rag_app.switches.store``, used by
+  ``GET /me/features`` today).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+
+from rag_app.admin_audit import record_admin_action
+from rag_app.api import registry as feature_registry
+from rag_app.api.auth import CurrentUserDep
+from rag_app.api.deps import SessionDep, rate_limit_account
+from rag_app.api.schemas import StrictModel
+from rag_app.authz import require_permission_and_mfa
+from rag_app.csrf import require_csrf
+from rag_app.features import REGISTRY
+from rag_app.rollout import RolloutValidationError
+from rag_app.switches import store
+from rag_app.switches.store import SwitchValidationError
+from rag_app.switches.tools import known_tool_ids
+
+router = APIRouter()
+
+
+class SwitchOut(BaseModel):
+    switch_id: str
+    category: str
+    mode: str
+    percentage: int | None
+    groups: list[str]
+    reason: str | None
+    admin_user_id: str | None
+    expires_at: dt.datetime | None
+    created_at: dt.datetime
+    updated_at: dt.datetime
+
+
+class SwitchesListResponse(BaseModel):
+    switches: list[SwitchOut]
+    categories: list[str]
+    known_tool_ids: list[str]
+    rollout_eligible_feature_ids: list[str]
+
+
+class SetSwitchRequest(StrictModel):
+    switch_id: str
+    category: str
+    mode: str
+    reason: str | None = None
+    expires_at: dt.datetime | None = None
+    percentage: int | None = None
+    groups: list[str] | None = None
+
+
+class SwitchActionResponse(BaseModel):
+    detail: str
+    switch: SwitchOut
+
+
+class ClearSwitchResponse(BaseModel):
+    detail: str
+    switch_id: str
+
+
+def _out(record: store.SwitchRecord) -> SwitchOut:
+    return SwitchOut(
+        switch_id=record.switch_id,
+        category=record.category,
+        mode=record.mode,
+        percentage=record.percentage,
+        groups=list(record.groups),
+        reason=record.reason,
+        admin_user_id=str(record.admin_user_id) if record.admin_user_id is not None else None,
+        expires_at=record.expires_at,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+    )
+
+
+@router.get(
+    "/admin/switches",
+    response_model=SwitchesListResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission_and_mfa("admin:read", route=("GET", "/admin/switches"))),
+        Depends(rate_limit_account("admin_switches")),
+    ],
+)
+def admin_switches_list(session: SessionDep) -> SwitchesListResponse:
+    switches = [_out(record) for record in store.list_switches(session)]
+    rollout_eligible = sorted(
+        entry.id for entry in REGISTRY if entry.stage == "launched" and not entry.dev_only
+    )
+    return SwitchesListResponse(
+        switches=switches,
+        categories=list(store.CATEGORIES),
+        known_tool_ids=list(known_tool_ids()),
+        rollout_eligible_feature_ids=rollout_eligible,
+    )
+
+
+@router.post(
+    "/admin/switches",
+    response_model=SwitchActionResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("POST", "/admin/switches"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_switches_set")),
+    ],
+)
+def admin_switches_set(
+    request: SetSwitchRequest, admin: CurrentUserDep, session: SessionDep
+) -> SwitchActionResponse:
+    """Sets (or replaces) one switch -- validated by ``rag_app.switches.store.set_switch``
+    FIRST (a dormant/retired/dev-only/unknown rollout target, or an invalid category/mode/
+    percentage/groups combination, is refused with a 400, never written); audited (both
+    ``admin_actions`` and the generic security audit log) in the SAME transaction as the
+    write, same discipline as every other mutating ``/admin/*`` route."""
+    try:
+        record = store.set_switch(
+            session,
+            switch_id=request.switch_id,
+            category=request.category,
+            mode=request.mode,
+            admin_user_id=admin.id,
+            reason=request.reason,
+            expires_at=request.expires_at,
+            percentage=request.percentage,
+            groups=request.groups,
+        )
+    except (SwitchValidationError, RolloutValidationError) as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    record_admin_action(
+        session, admin.id, "switch_set", target=request.switch_id, result=request.mode
+    )
+    session.commit()
+    return SwitchActionResponse(detail="Switch set.", switch=_out(record))
+
+
+@router.delete(
+    "/admin/switches/{switch_id}",
+    response_model=ClearSwitchResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users",
+                route=("DELETE", "/admin/switches/{switch_id}"),
+                matrix=False,
+            )
+        ),
+        Depends(rate_limit_account("admin_switches_clear")),
+    ],
+)
+def admin_switches_clear(
+    switch_id: str, admin: CurrentUserDep, session: SessionDep
+) -> ClearSwitchResponse:
+    """Clears a switch back to its implicit default (no row = "off" for an emergency switch,
+    "on" for a rollout target) -- 404 if nothing was set. Audited like every other mutation."""
+    cleared = store.clear_switch(session, switch_id)
+    if not cleared:
+        session.rollback()
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such switch is currently set")
+    record_admin_action(session, admin.id, "switch_clear", target=switch_id, result="cleared")
+    session.commit()
+    return ClearSwitchResponse(detail="Switch cleared.", switch_id=switch_id)
+
+
+feature_registry.register_router("switches", router, stage="launched")

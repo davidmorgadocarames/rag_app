@@ -129,6 +129,7 @@ from rag_app.purger import run_one_in_background
 from rag_app.ratelimit import RateLimiter
 from rag_app.security import generate_verification_token, hash_token
 from rag_app.signup_cap import release_new_account, reserve_new_account
+from rag_app.switches.store import is_account_creation_frozen
 from rag_app.usage_cap import today_answers
 
 # The eval gate's own metric keys/regression epsilon (rag_app.eval.gate): kept as a local
@@ -1116,7 +1117,13 @@ def admin_create_user(
     SAME generic 400 wording below -- the admin learns "this did not create an account",
     never WHY, so this route cannot be used to probe which emails already exist (same
     discipline as ``register``'s own enumeration-safe contract, just scoped to an
-    authenticated admin caller instead of the public)."""
+    authenticated admin caller instead of the public).
+
+    T15.14.1 (block 15-switches-be): refused while the ``accounts:freeze_creation``
+    emergency switch is engaged -- checked first, before the daily-cap reservation below,
+    so a frozen period never consumes any of that cap."""
+    if is_account_creation_frozen(session):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "account creation is frozen")
     settings = get_settings()
     if not reserve_new_account(session, settings.new_account_daily_cap):
         metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
@@ -1230,7 +1237,13 @@ def admin_create_invite(
     """T15.9.4 (DEC-072 = D1): the only way a visitor registers while ``AUTH_MODE=demo`` --
     see ``rag_app.api.auth.register``. The raw token is returned here ONCE (never emailed,
     never logged, never audited or metric-labelled -- the audit row below carries only the
-    invite's own opaque id, same discipline as ``EVENT_ACCOUNT_CREATED_BY_ADMIN``)."""
+    invite's own opaque id, same discipline as ``EVENT_ACCOUNT_CREATED_BY_ADMIN``).
+
+    T15.14.1 (block 15-switches-be): the SAME ``accounts:freeze_creation`` switch as
+    ``admin_create_user`` above also freezes invite creation -- one switch for "no new
+    accounts right now", whichever of the two paths an admin would otherwise use."""
+    if is_account_creation_frozen(session):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "account creation is frozen")
     invite_id, raw_token, expires_at = create_invite(session, admin.id, ttl_hours=request.ttl_hours)
     audit.record_event(
         session,

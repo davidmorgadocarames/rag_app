@@ -63,6 +63,7 @@ from rag_app.security import (
     verify_password,
 )
 from rag_app.signup_cap import release_new_account, reserve_new_account
+from rag_app.switches.store import is_user_suspended
 
 logger = logging.getLogger("rag_app.api.auth")
 
@@ -680,6 +681,16 @@ def login(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
     if settings.require_email_verification and not user.email_verified:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "email not verified")
+    # T15.14.1 (block 15-switches-be): a correct password for a SUSPENDED account still
+    # never gets a session -- checked only after the password/verification gates above (an
+    # attacker guessing passwords against a suspended account learns nothing new: the 403
+    # here is identical whether the account is suspended or merely unverified).
+    if is_user_suspended(session, user.id):
+        audit.record_event(
+            session, audit.EVENT_LOGIN_FAILURE, user_id=user.id, result="account_suspended"
+        )
+        session.commit()
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "account suspended")
 
     lockout.clear_lockout(session, settings.lockout_hmac_secret, request.email)
     # T12.5.3: login no longer returns a JWT -- only the session + CSRF cookies.

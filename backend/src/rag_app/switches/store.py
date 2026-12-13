@@ -1,0 +1,306 @@
+"""The persisted ``switches`` table (T15.14.1): one row per emergency switch or per-feature
+rollout setting. See ``rag_app.db.models.Switch`` for the full schema rationale.
+
+**Six emergency-switch categories** (``CATEGORIES`` minus ``"rollout"``): Chat, Agent tools,
+Accounts, E-mail, Models, General -- each a plain ``"on"``/``"off"`` toggle where ``"on"``
+means the emergency action is CURRENTLY ENGAGED (see :data:`Switch`'s own docstring for why).
+A missing row, or one past its ``expires_at``, always reads as ``"off"`` -- :func:`is_engaged`
+is the one place that decides this, every category-specific helper below goes through it.
+
+**Rollout** (``category="rollout"``) is a fourth-value enum (``rag_app.rollout.
+ROLLOUT_MODES``) scoped to an existing, ``stage == "launched"`` feature id -- validated by
+``rag_app.rollout.validate_rollout_target`` BEFORE any write, never after (dormant/retired/
+dev-only/unknown feature ids can never get a row here, X13).
+
+**Audit** is the caller's job, deliberately not this module's: every route that calls
+:func:`set_switch`/:func:`clear_switch` also calls ``rag_app.admin_audit.record_admin_action``
+in the SAME transaction (see ``rag_app.api.admin_switches``) -- this module only owns the
+table's own read/write/validate contract, not "how was this access logged", so a future
+second caller (e.g. a CLI) is never tempted to skip the audit call by assuming this module
+already did it.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from dataclasses import dataclass
+from typing import Literal
+
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from rag_app.db.models import Switch
+from rag_app.rollout import ROLLOUT_MODES, RolloutMode, validate_rollout_target
+
+SwitchCategory = Literal[
+    "chat", "agent_tools", "accounts", "email", "models", "general", "rollout"
+]
+
+CATEGORIES: tuple[SwitchCategory, ...] = (
+    "chat",
+    "agent_tools",
+    "accounts",
+    "email",
+    "models",
+    "general",
+    "rollout",
+)
+
+# The five non-rollout categories: a plain engaged/clear toggle (see module docstring for the
+# "on means engaged" convention).
+TOGGLE_MODES: tuple[str, ...] = ("on", "off")
+
+ROLLOUT_CATEGORY: SwitchCategory = "rollout"
+
+MAX_PERCENTAGE = 100
+
+
+class SwitchValidationError(ValueError):
+    """Raised for any switch write that fails this module's own validation -- never a bare
+    ``ValueError``/DB constraint error, so every caller can catch one thing."""
+
+
+@dataclass(frozen=True)
+class SwitchRecord:
+    switch_id: str
+    category: str
+    mode: str
+    percentage: int | None
+    groups: tuple[str, ...]
+    reason: str | None
+    admin_user_id: uuid.UUID | None
+    expires_at: dt.datetime | None
+    created_at: dt.datetime
+    updated_at: dt.datetime
+
+
+def _to_record(row: Switch) -> SwitchRecord:
+    return SwitchRecord(
+        switch_id=row.switch_id,
+        category=row.category,
+        mode=row.mode,
+        percentage=row.percentage,
+        groups=tuple(row.groups) if row.groups else (),
+        reason=row.reason,
+        admin_user_id=row.admin_user_id,
+        expires_at=row.expires_at,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+# --- switch_id builders (so no caller hand-formats one of these strings differently) -------
+
+
+def chat_pause_all_id() -> str:
+    return "chat:pause_all"
+
+
+def chat_pause_user_id(user_id: uuid.UUID | str) -> str:
+    return f"chat:pause_user:{user_id}"
+
+
+def agent_tools_all_id() -> str:
+    return "agent_tools:all"
+
+
+def agent_tools_tool_id(tool_id: str) -> str:
+    return f"agent_tools:tool:{tool_id}"
+
+
+def accounts_freeze_creation_id() -> str:
+    return "accounts:freeze_creation"
+
+
+def accounts_suspend_user_id(user_id: uuid.UUID | str) -> str:
+    return f"accounts:suspend_user:{user_id}"
+
+
+def email_pause_sends_id() -> str:
+    return "email:pause_sends"
+
+
+def models_retire_id(model_id: str) -> str:
+    return f"models:retire:{model_id}"
+
+
+def general_lockdown_id() -> str:
+    return "general:lockdown"
+
+
+def rollout_id(feature_id: str) -> str:
+    return f"rollout:{feature_id}"
+
+
+# --- validation (the one gate every write goes through) ------------------------------------
+
+
+def _validate(
+    *,
+    switch_id: str,
+    category: str,
+    mode: str,
+    percentage: int | None,
+    groups: tuple[str, ...] | list[str] | None,
+) -> None:
+    if category not in CATEGORIES:
+        raise SwitchValidationError(f"unknown category {category!r}")
+    if not switch_id.startswith(f"{category}:"):
+        raise SwitchValidationError(
+            f"switch_id {switch_id!r} does not start with its own category {category!r}:"
+        )
+    if category == ROLLOUT_CATEGORY:
+        if mode not in ROLLOUT_MODES:
+            raise SwitchValidationError(f"rollout mode must be one of {ROLLOUT_MODES}, got {mode!r}")
+        feature_id = switch_id.split(":", 1)[1]
+        validate_rollout_target(feature_id)  # raises RolloutValidationError if refused
+        if mode == "percentage":
+            if percentage is None or not (0 <= percentage <= MAX_PERCENTAGE):
+                raise SwitchValidationError(
+                    f"rollout mode 'percentage' needs an integer percentage in"
+                    f" [0, {MAX_PERCENTAGE}]"
+                )
+        elif percentage is not None:
+            raise SwitchValidationError("percentage is only meaningful for mode='percentage'")
+        if mode == "groups":
+            if not groups:
+                raise SwitchValidationError("rollout mode 'groups' needs a non-empty group list")
+        elif groups:
+            raise SwitchValidationError("groups is only meaningful for mode='groups'")
+        return
+    if mode not in TOGGLE_MODES:
+        raise SwitchValidationError(f"mode must be one of {TOGGLE_MODES}, got {mode!r}")
+    if percentage is not None or groups:
+        raise SwitchValidationError("percentage/groups are only meaningful for category='rollout'")
+
+
+# --- read/write/clear ------------------------------------------------------------------------
+
+
+def get_switch(session: Session, switch_id: str) -> SwitchRecord | None:
+    row = session.scalar(select(Switch).where(Switch.switch_id == switch_id))
+    return _to_record(row) if row is not None else None
+
+
+def list_switches(session: Session, *, category: str | None = None) -> list[SwitchRecord]:
+    stmt = select(Switch).order_by(Switch.category, Switch.switch_id)
+    if category is not None:
+        stmt = stmt.where(Switch.category == category)
+    return [_to_record(row) for row in session.scalars(stmt)]
+
+
+def is_expired(record: SwitchRecord, *, now: dt.datetime | None = None) -> bool:
+    if record.expires_at is None:
+        return False
+    return record.expires_at <= (now or dt.datetime.now(dt.UTC))
+
+
+def set_switch(
+    session: Session,
+    *,
+    switch_id: str,
+    category: str,
+    mode: str,
+    admin_user_id: uuid.UUID | None,
+    reason: str | None = None,
+    expires_at: dt.datetime | None = None,
+    percentage: int | None = None,
+    groups: list[str] | None = None,
+) -> SwitchRecord:
+    """Validates FIRST (raises :class:`SwitchValidationError`/``RolloutValidationError``,
+    never writes a row that fails), then upserts by ``switch_id`` (its own unique
+    constraint). Caller commits and audits (``rag_app.admin_audit.record_admin_action``) in
+    the same transaction -- see this module's own docstring."""
+    _validate(
+        switch_id=switch_id, category=category, mode=mode, percentage=percentage, groups=groups
+    )
+    row = session.scalar(select(Switch).where(Switch.switch_id == switch_id))
+    now = dt.datetime.now(dt.UTC)
+    if row is None:
+        row = Switch(switch_id=switch_id, category=category)
+        session.add(row)
+    row.category = category
+    row.mode = mode
+    row.percentage = percentage
+    row.groups = list(groups) if groups else None
+    row.reason = reason
+    row.admin_user_id = admin_user_id
+    row.expires_at = expires_at
+    row.updated_at = now
+    session.flush()
+    return _to_record(row)
+
+
+def clear_switch(session: Session, switch_id: str) -> bool:
+    """Deletes the row (back to the implicit default) if present. Returns whether a row was
+    actually removed -- the caller (``rag_app.api.admin_switches``) uses this to 404 a clear
+    of something that was never set."""
+    result = session.execute(delete(Switch).where(Switch.switch_id == switch_id))
+    return result.rowcount > 0
+
+
+# --- effective state (expiry-aware reads every category helper below goes through) ---------
+
+
+def effective_mode(session: Session, switch_id: str, *, default: str) -> str:
+    record = get_switch(session, switch_id)
+    if record is None or is_expired(record):
+        return default
+    return record.mode
+
+
+def is_engaged(session: Session, switch_id: str) -> bool:
+    """The five emergency-switch categories' own convenience read: ``True`` iff a non-expired
+    row for ``switch_id`` has ``mode == "on"`` -- see this module's docstring for why
+    "on" means engaged and a missing/expired row means "off"."""
+    return effective_mode(session, switch_id, default="off") == "on"
+
+
+def rollout_mode(session: Session, feature_id: str) -> RolloutMode:
+    """Same default as the old in-memory placeholder (``rag_app.rollout.get_rollout``):
+    a launched feature with no explicit row is fully live (``"on"``)."""
+    mode = effective_mode(session, rollout_id(feature_id), default="on")
+    return mode  # type: ignore[return-value]  # effective_mode's default is itself a RolloutMode
+
+
+# --- category-specific convenience read helpers (what a real call site imports) -------------
+
+
+def is_chat_paused_for(session: Session, user_id: uuid.UUID | str | None = None) -> bool:
+    """Chat is paused if EITHER the global pause is engaged OR, when ``user_id`` is given,
+    that one user's own pause is engaged."""
+    if is_engaged(session, chat_pause_all_id()):
+        return True
+    if user_id is None:
+        return False
+    return is_engaged(session, chat_pause_user_id(user_id))
+
+
+def is_account_creation_frozen(session: Session) -> bool:
+    return is_engaged(session, accounts_freeze_creation_id())
+
+
+def is_user_suspended(session: Session, user_id: uuid.UUID | str) -> bool:
+    return is_engaged(session, accounts_suspend_user_id(user_id))
+
+
+def is_email_sending_paused(session: Session) -> bool:
+    return is_engaged(session, email_pause_sends_id())
+
+
+def is_general_lockdown_active(session: Session) -> bool:
+    return is_engaged(session, general_lockdown_id())
+
+
+def is_tool_switched_off(session: Session, tool_id: str) -> bool:
+    """Agent tools (T17.8.2): off if EITHER the "all tools" switch OR this one tool's own
+    switch is engaged -- the registry-extensible half (``rag_app.switches.tools``) only needs
+    to know tool ids, this is the actual enforcement check a future tool call site imports."""
+    if is_engaged(session, agent_tools_all_id()):
+        return True
+    return is_engaged(session, agent_tools_tool_id(tool_id))
+
+
+def is_model_retired(session: Session, model_id: str) -> bool:
+    return is_engaged(session, models_retire_id(model_id))

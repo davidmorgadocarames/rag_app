@@ -238,6 +238,21 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM admin_actions WHERE admin_user_id = :uid)",
         remaining_count="SELECT count(*) FROM admin_actions WHERE admin_user_id = :uid",
     ),
+    # switches (0018, T15.14.1, block 15-switches-be): NOT a delete -- same "pseudonymise,
+    # keep the row" shape as the admin_actions step above (an emergency switch/rollout
+    # setting outlives the admin who set it; only the link to their now-erased account is
+    # severed, leaf-first, before the admin's own "users" row).
+    PurgeStep(
+        name="switches",
+        table="switches",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM switches WHERE admin_user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            UPDATE switches SET admin_user_id = NULL WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM switches WHERE admin_user_id = :uid)",
+        remaining_count="SELECT count(*) FROM switches WHERE admin_user_id = :uid",
+    ),
     # signup_invites (0013, T15.9.4): NOT a delete -- same "pseudonymise, keep the row" shape
     # as the admin_actions step above. created_by is a real FK to users.id (caught by the
     # FK-TARGET scan below, not the name-based one -- "created_by" matches neither
