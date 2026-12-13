@@ -36,9 +36,7 @@ _RACE_DAY = dt.datetime(2033, 6, 15, 12, 0, tzinfo=dt.UTC)
 @pytest.fixture(autouse=True)
 def _clean_race_day(db_engine: Engine) -> None:
     with db_engine.begin() as conn:
-        conn.execute(
-            text("DELETE FROM new_accounts_daily WHERE day = :d"), {"d": _RACE_DAY.date()}
-        )
+        conn.execute(text("DELETE FROM new_accounts_daily WHERE day = :d"), {"d": _RACE_DAY.date()})
 
 
 def _count(engine: Engine) -> int:
