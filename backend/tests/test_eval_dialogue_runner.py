@@ -661,7 +661,9 @@ def test_evaluate_dialogues_abstention_is_conversational_in_the_detected_languag
             ),
         ),
     )
-    chat = _FakeChatWithRouterOutput(router_output, "should never be used for a deterministic abstention")
+    chat = _FakeChatWithRouterOutput(
+        router_output, "should never be used for a deterministic abstention"
+    )
 
     results = evaluate_dialogues(None, [dialogue], chat=chat)  # type: ignore[arg-type]
 
