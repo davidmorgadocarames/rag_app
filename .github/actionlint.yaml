@@ -1,0 +1,15 @@
+# actionlint config (T15.12.2). Auto-discovered by `actionlint` with no flag needed when
+# run from the repo root (local `workflow-lint` gate step and CI's own `workflow-lint` job
+# below use the same discovery, so this is the one source of truth).
+self-hosted-runner:
+  # Every job runs on a GitHub-hosted `ubuntu-latest` runner -- no self-hosted labels exist.
+  labels: []
+
+# No workflow in this repo reads `vars.*` (repository/organization configuration
+# variables) today -- an empty list means a `vars.` reference added later without a
+# matching update here fails closed instead of silently passing.
+config-variables: []
+
+# No per-path ignore rules: actionlint (incl. its shellcheck integration on `run:` steps)
+# is clean on every workflow file (T15.12.2); a genuine false positive goes here with a
+# comment explaining why, never a silent global disable.

@@ -98,6 +98,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # one-row-per-user shape as user_mfa above.
         "mfa_lockouts",
         "admin_actions",
+        # T15.14.1 (0018, block 15-switches-be): admin_user_id's pseudonymisation step,
+        # same shape as admin_actions above, before users.
+        "switches",
         # T15.9.4 (0013, block 15-G2): created_by's pseudonymisation step, before users.
         "signup_invites",
         # T15.3.5 (0010): two new leaf-first steps, before users.
@@ -613,6 +616,10 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # T15.11.1 (0016): this user never had an MFA lockout row.
         "mfa_lockouts": 0,
         "admin_actions": 0,
+        # T15.14.1 (0018, block 15-switches-be): same shape as admin_actions above -- this
+        # user never set an emergency switch as an admin, so no `switches.admin_user_id` row
+        # references them either.
+        "switches": 0,
         # T15.9.4 (0013, block 15-G2): this user never created any invites as an admin.
         "signup_invites": 0,
         # T15.3.5 (0010): two new leaf-first steps, same "always an entry, even 0" shape
@@ -637,6 +644,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "user_mfa",
         "mfa_lockouts",
         "admin_actions",
+        "switches",
         "signup_invites",
         "audit_events",
         "daily_token_budget",
