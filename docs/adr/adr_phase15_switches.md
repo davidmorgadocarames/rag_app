@@ -82,10 +82,10 @@ live incident saw `enforced: false` in the same response that confirmed the writ
 of a plain "done" that implied the emergency action was already in effect.
 
 **`15-switches-wire` (T15.14.1): Chat and General are wired into real request paths.**
-Once `guardrail-fix-1`'s hold on `api/deps.py`/`api/app.py` cleared (ORCHESTRATION.md
-"Concurrency": never edit another running block's files, the exact constraint the
-"Self-reported boundaries" section below named at the time), this follow-up block added the
-two missing call sites:
+Once `guardrail-fix-1`'s hold on `api/deps.py`/`api/app.py` cleared (the project's
+parallel-worktree concurrency rule forbids editing another running block's files, the exact
+constraint the "Self-reported boundaries" section below named at the time), this follow-up
+block added the two missing call sites:
 
 - **Chat** (pause all / one user): `rag_app.api.deps.require_chat_not_paused`, a new
   FastAPI dependency reading `rag_app.switches.store.is_chat_paused_for`, added to every
