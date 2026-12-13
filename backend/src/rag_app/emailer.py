@@ -29,6 +29,39 @@ from rag_app.config import get_settings
 logger = logging.getLogger("rag_app.emailer")
 
 
+def _email_sending_paused() -> bool:
+    """Best-effort check against the ``email:pause_sends`` emergency switch (T15.14.1, block
+    15-switches-be). Opens its own short-lived connection (same shape as ``rag_app.
+    features._short_engine``/``probe_postgres``) rather than taking a ``Session`` parameter:
+    ``_send`` is called from many pre-existing call sites across this codebase (``auth.py``,
+    ``admin.py``, ``invites.py``, ``alerts/service.py``) that would all need a new parameter
+    threaded through for a convenience, non-security switch -- a much larger, riskier ripple
+    for this block's own declared file to carry alone.
+
+    **Fails OPEN** (returns ``False``, i.e. "not paused", on ANY error -- unset/unreachable
+    database, missing table before this block's migration has run, etc.): unlike a security
+    control, a DB hiccup here must never silently block every e-mail the app would otherwise
+    send; the emergency switch is an ops convenience, not a fail-closed boundary (X13:
+    "security controls are never switches")."""
+    try:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+
+        from rag_app.switches.store import is_email_sending_paused
+
+        url = get_settings().database_url
+        engine = create_engine(
+            url, future=True, hide_parameters=True, connect_args={"connect_timeout": 2}
+        )
+        try:
+            with Session(engine) as session:
+                return is_email_sending_paused(session)
+        finally:
+            engine.dispose()
+    except Exception:  # noqa: BLE001 - fail open, see docstring
+        return False
+
+
 def verification_link(token: str) -> str:
     base = get_settings().public_app_url.rstrip("/")
     return f"{base}/verify?token={token}"
@@ -64,6 +97,9 @@ def _send(to_email: str, subject: str, body: str, *, kind: str) -> bool:
             " (no SMTP configured -- set SMTP_HOST, e.g. Mailpit locally)"
         )
         metrics.EMAIL_FAILED_TOTAL.labels(kind=kind).inc()
+        return False
+    if _email_sending_paused():
+        logger.info("email not sent: email sending is paused by an admin switch")
         return False
     message = EmailMessage()
     message["From"] = settings.smtp_from

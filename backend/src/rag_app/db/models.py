@@ -370,6 +370,70 @@ class EmailVerificationToken(Base):
     )
 
 
+class Switch(Base):
+    """Emergency switches + feature rollout (0018, T15.14.1, block 15-switches-be).
+
+    One generic table for two related, admin-only controls, deliberately not two tables --
+    the dormant-code cascade's own follow-up note (``rag_app.rollout``'s module docstring,
+    ``PARALLEL_PLAN.md``'s 15-dormant entry: "rollout rows live in the switches table") asks
+    for exactly this, to avoid a second, drifting schema for the same "admin flips something
+    off/on, audited, maybe time-boxed" shape:
+
+    1. **Emergency switches** (``category`` one of ``chat``/``agent_tools``/``accounts``/
+       ``email``/``models``/``general``): ``mode`` is ``"on"``/``"off"``, where ``"on"`` means
+       the emergency action is CURRENTLY ENGAGED (chat IS paused, creation IS frozen, the
+       user/tool/model IS suspended/off, lockdown IS active) -- the natural "flip it on to
+       engage it" reading an admin UI toggle gives, and a MISSING row (nothing ever set, or an
+       expired row -- see below) always means "off" (business as usual). ``switch_id`` encodes
+       which one: e.g. ``"chat:pause_all"``, ``"chat:pause_user:<uuid>"``,
+       ``"accounts:suspend_user:<uuid>"``, ``"agent_tools:tool:<tool_id>"``.
+    2. **Feature rollout** (``category="rollout"``, ``switch_id="rollout:<feature_id>"``):
+       ``mode`` is one of ``rag_app.rollout.ROLLOUT_MODES`` (``off``/``percentage``/``groups``/
+       ``on``); ``percentage``/``groups`` are only meaningful here. Every write for this
+       category is validated against ``rag_app.features.REGISTRY`` FIRST (``rag_app.rollout.
+       validate_rollout_target``) -- a dormant/retired/dev-only/unknown feature id can never
+       get a row here, by construction (X13: "switches/rollout can never turn on a dormant or
+       dev-only feature").
+
+    **Expiry is read-time, not a cleanup job** (T15.14.1's "optional auto-expiry"): a row past
+    its ``expires_at`` is simply treated as absent by every reader in ``rag_app.switches.
+    store`` -- correctness never depends on a sweep deleting it (a stale expired row sitting in
+    the table changes nothing); a periodic cleanup of long-expired rows is a reasonable,
+    not-yet-built follow-up (see this block's own report).
+
+    **Audit**: every write/clear goes through ``rag_app.admin_audit.record_admin_action`` in
+    the SAME transaction (admin_actions + the generic security audit log) -- no separate audit
+    table here, same discipline as every other admin-mutating route in ``rag_app.api.admin``.
+
+    **Not a security control** (X13: "security controls are never switches/dormant") -- this
+    table can pause product behaviour (chat, email, account creation, a model, an agent tool)
+    for ops reasons, never rate limiting, CSRF, auth or MFA.
+
+    ``admin_user_id`` (FK ``users.id``, ``ON DELETE SET NULL``): same "pseudonymise, keep the
+    row" shape as ``AdminAction.admin_user_id``/``SignupInvite.created_by`` -- see the
+    ``switches`` entry added to ``rag_app.erasure.PURGE_STEPS``."""
+
+    __tablename__ = "switches"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    switch_id: Mapped[str] = mapped_column(String, unique=True, index=True)
+    category: Mapped[str] = mapped_column(String, index=True)
+    mode: Mapped[str] = mapped_column(String)
+    percentage: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    groups: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    admin_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 STREAM_TASK_STATUSES = ("running", "done", "stopped", "error")
 
 
