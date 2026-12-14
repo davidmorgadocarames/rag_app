@@ -125,9 +125,9 @@ def test_config_module_does_not_import_other_rag_app_modules() -> None:
                 assert not bad, f"{path.name} imports {node.module} — {msg}"
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    bad = alias.name.startswith(
-                        "rag_app."
-                    ) and not _is_allowed_rag_app_import(alias.name)
+                    bad = alias.name.startswith("rag_app.") and not _is_allowed_rag_app_import(
+                        alias.name
+                    )
                     assert not bad, f"{path.name} imports {alias.name} — {msg}"
 
 
