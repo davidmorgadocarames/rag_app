@@ -49,6 +49,12 @@ def api_env(db_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Engine:
     monkeypatch.setenv("CSRF_SECRET", "c" * 48)
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("SMTP_HOST", "")
+    # T15.9.1 (DEC-072): closed signup is AUTH_MODE's default -- this file lives at
+    # `backend/tests/` (root), not under `backend/tests/security/`, so it does NOT get that
+    # directory's own `_auth_allow_open_signup_by_default` autouse fixture; same narrowly
+    # scoped local override `test_log_hygiene.py`/`test_risk.py`/`test_erasure.py` already
+    # use, for the same reason (see that fixture's own docstring).
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")
     return db_engine
 
 
