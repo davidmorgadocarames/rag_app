@@ -181,6 +181,7 @@ schema-check     - 30
 adr-links        - 30
 private-names    - 30
 threat-catalogue - 30
+scenario-catalogue - 30
 registry         - 60
 dormant          - 20
 parity           - 30
@@ -479,6 +480,11 @@ step_private-names() { need_venv && "$PY" -m rag_app.devtools.private_names --ro
 # T12.0.5: every THREAT_MODEL.md catalogue entry has a phase + test ID; mitigated entries
 # point at a test that exists.
 step_threat-catalogue() { need_venv && "$PY" -m rag_app.devtools.threat_catalogue --root "$REPO_ROOT"; }
+
+# T22.0.4 (DEC-092 C8): every SCENARIO_CATALOGUE.yaml entry has a valid pentest-scenario
+# shape; the catalogue leaves no OWASP category blind and holds both box levels plus a
+# 3+ step chain.
+step_scenario-catalogue() { need_venv && "$PY" -m rag_app.devtools.scenario_catalogue --root "$REPO_ROOT"; }
 
 # T13.0.5: router tags/metrics/modules match rag_app.features.REGISTRY; every health probe
 # answers <= 2s. T14.5.3 (DEBT-049): the single-item misspelling quality probe is now
