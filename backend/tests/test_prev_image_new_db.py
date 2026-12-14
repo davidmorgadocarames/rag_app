@@ -222,17 +222,17 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
     block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
     plain FILE-position window would have silently anchored AFTER 0016/0018's real class
-    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0016
-    (``mfa_lockouts``, block 15-H-mfa -- adds ``MfaLockout``) and 0018 (``switches``, block
-    15-switches-be -- adds ``Switch``); this assertion slides forward (via that function)
+    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0018
+    (``switches``, block 15-switches-be -- adds ``Switch``) and 0020 (``data_exports``, block
+    dsar-export -- adds ``DataExport``); this assertion slides forward (via that function)
     every time a later block's migration actually touches `db/models.py`; a future such
-    block's own assertions need updating to match, same as THIS merge did for 0015/0016
-    (``StreamTask``/``StreamEvent`` dropped out of the window once 0018 `Switch` took their
-    place as the newer of the two model-touching migrations)."""
+    block's own assertions need updating to match, same as THIS merge did for 0016/0018
+    (``MfaLockout`` dropped out of the window once 0020 `DataExport` took its place as the
+    newer of the two model-touching migrations)."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
-    assert not hasattr(old, "MfaLockout")
     assert not hasattr(old, "Switch")
+    assert not hasattr(old, "DataExport")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------

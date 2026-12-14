@@ -10,6 +10,7 @@ import datetime as dt
 import threading
 import uuid
 
+import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
@@ -18,8 +19,6 @@ from rag_app.crypto import generate_user_key, unwrap_key, wrap_key
 from rag_app.db.models import DataExport, User, UserKey
 from rag_app.privacy.export import consume_download, request_export
 from rag_app.security import generate_verification_token, hash_token
-
-import pytest
 
 pytestmark = [pytest.mark.db]
 

@@ -115,7 +115,7 @@ def test_request_route_exists_in_preview_all_but_needs_auth(api_env: Engine) -> 
 
 
 def test_no_mfa_enrolled_means_no_export(api_env: Engine) -> None:
-    """"No MFA -> no export": an account that never enrolled MFA can never have
+    """ "No MFA -> no export": an account that never enrolled MFA can never have
     ``mfa_verified_at`` set at all, so ``require_permission_and_mfa`` refuses -- there is no
     separate flag to bypass."""
     password = _password()

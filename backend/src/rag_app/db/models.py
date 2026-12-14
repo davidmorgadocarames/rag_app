@@ -402,7 +402,9 @@ class DataExport(Base):
     expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     download_token_hash: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
     download_token_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
-    downloaded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    downloaded_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     file_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[dt.datetime] = mapped_column(

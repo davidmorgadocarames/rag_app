@@ -52,7 +52,9 @@ class DataExportOut(BaseModel):
     tags=["data-export"],
     dependencies=[
         Depends(require_csrf),
-        Depends(require_permission_and_mfa("user:base", route=("POST", REQUEST_PATH), matrix=False)),
+        Depends(
+            require_permission_and_mfa("user:base", route=("POST", REQUEST_PATH), matrix=False)
+        ),
         Depends(rate_limit_account("data_export_request")),
     ],
 )

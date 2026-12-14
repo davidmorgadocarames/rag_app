@@ -1,4 +1,4 @@
-""""Export my data" (T15.19.1, GDPR/UK GDPR arts. 15 + 20, block dsar-export, dormant/X13).
+""" "Export my data" (T15.19.1, GDPR/UK GDPR arts. 15 + 20, block dsar-export, dormant/X13).
 
 One ZIP per request: ``data.json`` (versioned, structured -- ``SCHEMA_VERSION``) + a readable
 ``README.md`` (date, scope, exclusions). **Included**: profile, conversations + messages,
@@ -60,7 +60,7 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from rag_app.crypto import decrypt, encrypt, unwrap_key
+from rag_app.crypto import decrypt, unwrap_key
 from rag_app.db.models import AuditEvent, Conversation, DataExport, Message, User, UserMfa
 from rag_app.security import generate_verification_token, hash_token
 
@@ -138,8 +138,7 @@ def request_export(
     _null_stale_blob(session, user_id, moment)
     existing = session.execute(
         text(
-            "SELECT 1 FROM data_exports WHERE user_id = :uid"
-            " AND requested_at > :cutoff LIMIT 1"
+            "SELECT 1 FROM data_exports WHERE user_id = :uid" " AND requested_at > :cutoff LIMIT 1"
         ),
         {"uid": user_id, "cutoff": moment - dt.timedelta(hours=EXPORT_RATE_LIMIT_HOURS)},
     ).first()
@@ -163,11 +162,13 @@ def _profile_section(user: User) -> dict[str, object]:
     }
 
 
-def _conversations_section(session: Session, user_id: uuid.UUID, key: bytes | None) -> list[dict]:
+def _conversations_section(
+    session: Session, user_id: uuid.UUID, key: bytes | None
+) -> list[dict[str, object]]:
     conversations = session.scalars(
         select(Conversation).where(Conversation.user_id == user_id)
     ).all()
-    out = []
+    out: list[dict[str, object]] = []
     for conv in conversations:
         title = None
         if key is not None and conv.title_encrypted is not None:
@@ -178,7 +179,7 @@ def _conversations_section(session: Session, user_id: uuid.UUID, key: bytes | No
         messages = session.scalars(
             select(Message).where(Message.conversation_id == conv.id).order_by(Message.created_at)
         ).all()
-        msg_out = []
+        msg_out: list[dict[str, object]] = []
         for msg in messages:
             content = "[this message cannot be decrypted]"
             if key is not None:
@@ -216,7 +217,7 @@ def _mfa_section(session: Session, user_id: uuid.UUID) -> dict[str, object]:
     }
 
 
-def _audit_actions_section(session: Session, user_id: uuid.UUID) -> list[dict]:
+def _audit_actions_section(session: Session, user_id: uuid.UUID) -> list[dict[str, object]]:
     rows = session.scalars(
         select(AuditEvent).where(AuditEvent.user_id == user_id).order_by(AuditEvent.created_at)
     ).all()
