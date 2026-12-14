@@ -33,7 +33,21 @@ const ME_FEATURES_ROUTES: readonly FeatureRoute[] = [
   { method: "GET", pattern: /^\/me\/features$/, stage: "launched" },
 ];
 
-const FEATURE_ROUTES: readonly FeatureRoute[] = [...DUMMY_FEATURE_ROUTES, ...ME_FEATURES_ROUTES];
+// T15.19.1 (block dsar-export): "export my data" -- `stage: "dormant"` until a reviewed
+// promotion flips `backend/src/rag_app/api/features/data_export.py`'s own registration to
+// `"launched"` (see `backend/src/rag_app/features.py`'s `launch_target` convention); same
+// "does not exist" guarantee in the normal shape as the dummy feature's own fragment above.
+const DATA_EXPORT_ROUTES: readonly FeatureRoute[] = [
+  { method: "POST", pattern: /^\/account\/export$/, stage: "dormant" },
+  { method: "GET", pattern: /^\/account\/export\/status$/, stage: "dormant" },
+  { method: "GET", pattern: /^\/account\/export\/download$/, stage: "dormant" },
+];
+
+const FEATURE_ROUTES: readonly FeatureRoute[] = [
+  ...DUMMY_FEATURE_ROUTES,
+  ...ME_FEATURES_ROUTES,
+  ...DATA_EXPORT_ROUTES,
+];
 
 /** Every feature-route fragment that should be allowed right now, in the given shape --
  * same ``previewAll``/``stage`` contract as the backend's ``mounted_routers``. */

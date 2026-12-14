@@ -17,8 +17,9 @@ pytestmark = pytest.mark.db
 # T13.16.1-style pin (same spirit as test_features.py's DoD-grandfathered-ids count): a
 # future PR adding a new event type must touch this number deliberately, not silently widen
 # the vocabulary a test never checks.
-EXPECTED_EVENT_TYPE_COUNT = 21  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
+EXPECTED_EVENT_TYPE_COUNT = 23  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
 # T15.11.1: +1 mfa_lockout (block 15-H-mfa)
+# T15.19.1: +2 export_requested/export_downloaded (block dsar-export, dormant/X13)
 
 
 def test_event_types_count_is_pinned() -> None:

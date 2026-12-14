@@ -406,3 +406,32 @@ existence-check precedent as 0005 onward).
 
 **Downgrade.** Always safe (unconditional `DROP TABLE`) — switches/rollout state is pure
 operational state, never data that must outlive the table.
+
+## 12. Migration 0020 (block dsar-export, T15.19.1) — "export my data", dormant (X13);
+written against `next`'s head at the time this block started (0019); number/`down_revision`
+renumbered onto `next`'s actual head at merge time if needed (DEC-075)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `data_exports` (0020) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid NOT NULL → `users` (CASCADE) · `status` text default `'pending'` (`pending`/`running`/`done`/`failed`, CHECK) · `requested_at` timestamptz default `now()` · `completed_at`/`expires_at`/`downloaded_at` timestamptz null · `download_token_hash` text null unique · `download_token_encrypted`/`file_encrypted` bytea null · `error` text null · `updated_at` timestamptz default `now()` | One row per GDPR/UK GDPR arts. 15+20 export request/run — see `rag_app.privacy.export` for the full read/write shape. `download_token_hash` verifies a presented token (one-use, X10, same `UPDATE ... RETURNING` shape as `rag_app.invites.redeem_invite`); `download_token_encrypted` is the SAME raw token, Fernet-encrypted with the OWNER's own per-user data key (recoverable, so the status endpoint can show it back to its owner) — never the master key alone, never a plaintext column. `file_encrypted` is the built ZIP, encrypted the same way; nulled by the download endpoint in the SAME transaction that consumes the token, or opportunistically by the user's next request if a previous export expired unclaimed (documented residual — no dedicated age-based sweep Job for this table in this version). The 24h request cap is a `pg_advisory_xact_lock` per user, not a column on this table. |
+
+**Erasure (X3).** `user_id` is a real, direct FK to `users.id` — `rag_app.erasure.PURGE_STEPS`
+carries an explicit leaf-first DELETE step (same "still explicit, defence in depth with `ON
+DELETE CASCADE`" shape as `sessions`/`user_mfa`/`mfa_lockouts`), right before `users`.
+
+**Grants (0020).** `secrag_app`'s default-privilege `DELETE` is explicitly **revoked** (same
+narrowing shape as 0013's `signup_invites`/0016's `mfa_lockouts`) — the app only ever inserts a
+new request and updates its own row's status/blob/token columns; the X3 purge step is the only
+deleter. `secrag_purger` gets `SELECT, DELETE, UPDATE (id)` — same triple as `sessions`' own
+0006 grant (the `UPDATE (id)` is for the row lock the purge step's `FOR UPDATE SKIP LOCKED`
+needs). `secrag_backup` needs nothing new. 0020 checks that `secrag_purger` exists first (same
+existence-check precedent as 0005 onward).
+
+**Dormant (X13).** `rag_app.api.features.data_export`'s router is registered `stage="dormant"`
+— none of its three routes (`POST /account/export`, `GET /account/export/status`, `GET
+/account/export/download`) exist in the normal (prod) shape. See
+`docs/adr/adr_data_export.md` for the full design and known limitations.
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — an export request/blob is
+reproducible, disposable operational state (the user can simply request another one), never
+data that must outlive the table.
