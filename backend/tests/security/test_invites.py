@@ -3,8 +3,9 @@
 Covers: only the token hash is stored; atomic single redeem (X10) incl. a concurrent
 double-redeem race with real connections; revoke is atomic and cannot re-open a closed
 invite; the daily new-account cap applies to invite redemptions; a failed user insert never
-burns the invite (one transaction); ``POST /auth/register {invite}`` in ``demo`` mode is the
-only other way in -- ``enterprise`` mode refuses even with a valid token, every closed-signup
+burns the invite (one transaction); ``POST /auth/register {invite}`` in ``invite`` mode
+(T15.10.3/DEC-078: renamed from ``demo``) is the only other way in -- ``enterprise`` mode
+refuses even with a valid token, every closed-signup
 outcome gets the identical generic 403; admin endpoints (create/list/revoke) require
 ``admin:users`` + step-up + CSRF; the raw token/link never reaches a log, an audit row or a
 metric label, and the list endpoint carries no token/hash; the age-based retention sweep."""
@@ -49,7 +50,7 @@ def api_env(db_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Engine:
     monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "l" * 48)
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("SMTP_HOST", "")
-    monkeypatch.setenv("AUTH_MODE", "demo")
+    monkeypatch.setenv("AUTH_MODE", "invite")
     monkeypatch.delenv("AUTH_ALLOW_OPEN_SIGNUP", raising=False)  # closed by default, this file
     return db_engine
 
@@ -316,7 +317,7 @@ def test_admin_create_invite_ttl_is_bounded(api_env: Engine) -> None:
 # --- POST /auth/register {invite} (DEC-072 = D1) ---------------------------------------------
 
 
-def test_register_with_a_valid_invite_succeeds_in_demo_mode_only(
+def test_register_with_a_valid_invite_succeeds_in_invite_mode_only(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = _client()

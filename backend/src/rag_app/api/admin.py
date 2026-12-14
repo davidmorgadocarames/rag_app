@@ -1276,7 +1276,7 @@ def _invite_status(invite: SignupInvite) -> str:
 def admin_create_invite(
     request: AdminCreateInviteRequest, admin: CurrentUserDep, session: SessionDep
 ) -> AdminCreateInviteResponse:
-    """T15.9.4 (DEC-072 = D1): the only way a visitor registers while ``AUTH_MODE=demo`` --
+    """T15.9.4 (DEC-072 = D1): the only way a visitor registers while ``AUTH_MODE=invite`` --
     see ``rag_app.api.auth.register``. The raw token is returned here ONCE (never emailed,
     never logged, never audited or metric-labelled -- the audit row below carries only the
     invite's own opaque id, same discipline as ``EVENT_ACCOUNT_CREATED_BY_ADMIN``).

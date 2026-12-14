@@ -15,18 +15,20 @@ from typing import Annotated, Any, Literal, Union, get_args, get_origin
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# DEBT-077 (block 15-H-alerts): this file deliberately imports NOTHING ELSE from `rag_app`
-# (see `test_backend_image.py::test_config_module_does_not_import_other_rag_app_modules`) --
-# the Dockerfile's narrow COPY only ever stages `rag_app/__init__.py` + this file before the
-# reranker-download layer, so `from rag_app.config import get_settings` must keep working
-# with NOTHING else under `rag_app/` present on disk yet. This is exactly why the
-# `rag_app.settings` package's mixins (see its own docstring for the intended migration
-# path) CANNOT be imported here and mixed into `Settings` via inheritance, despite that
-# being the obviously nicer shape -- `rag_app.settings.alerts.AlertsSettings` mirrors the
-# three fields declared directly below instead, as a same-shape "target contract" a later
-# block's Dockerfile/test-allow-list fix can switch this class to actually inherit from
-# (`test_settings_alerts.py::test_alert_fields_match_the_alertssettings_contract` keeps the
-# two in sync meanwhile -- see that file and `status/blocks/15-H-alerts.md` for the follow-up).
+from rag_app.settings.alerts import AlertsSettings
+from rag_app.settings.auth_mode import AuthModeSettings
+
+# DEBT-077 (block 15-H-alerts, option A landed in 15-invite): this file deliberately imports
+# NOTHING ELSE from `rag_app` EXCEPT `rag_app.settings.*` (see `test_backend_image.py::
+# test_config_module_does_not_import_other_rag_app_modules`, which allow-lists exactly that
+# one package) -- the Dockerfile's narrow COPY stages `rag_app/__init__.py` + this file +
+# the whole `rag_app/settings/` directory (tiny, dependency-free leaf modules) before the
+# reranker-download layer, so `from rag_app.config import get_settings` keeps working with
+# nothing ELSE under `rag_app/` present on disk yet. `Settings` below actually INHERITS
+# `AlertsSettings`/`AuthModeSettings` now -- the original `15-H-alerts` block could only ship
+# a same-shape, non-inherited "target contract" (`AlertsSettings`) plus a parity test, because
+# this Dockerfile/allow-list extension had not landed yet; see `rag_app.settings`'s own
+# docstring for the full history.
 
 # Development-only features (PHASE_PLANNING §1 rule 2, "fail-closed flags"): fake LLM
 # provider (Phase 16), defence lab (13), data explorer (19), code-fix (20). Each one is a
@@ -112,11 +114,12 @@ class JobSettings(BaseSettings):
         return v
 
 
-class Settings(JobSettings):
+class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     """Application (API) settings, populated from the environment / `.env`.
 
     Constructing them never fails on a missing secret; the API validates them in its
     lifespan (``validate_api_settings``) and refuses to start. Jobs use ``JobSettings``.
+    ``auth_mode``/alert_* fields come from the ``rag_app.settings`` mixins above (DEBT-077).
     """
 
     # --- Ollama / models (only 3 models across the whole system) ---
@@ -548,17 +551,11 @@ class Settings(JobSettings):
     )
 
     # --- Access modes (T15.9.1, DEC-072 = E1 + D1) ---------------------------------------
-    # No open public signup in either mode: 'enterprise' (E1) refuses POST /auth/register
-    # unconditionally -- accounts are admin-created only (rag_app.api.admin's POST
-    # /admin/users, T15.9.2). 'demo' (D1) refuses it without a valid invite link; 15-G2
-    # adds the invite mechanism itself -- until it ships, 'demo' also refuses
-    # unconditionally (there is nothing yet that could make an invite "valid"). Defaults to
-    # 'enterprise' for local/dev convenience (same "fills in a default, ENV=prod must set it
-    # EXPLICITLY" pattern as `_default_require_email_verification_with_prod` below) -- see
-    # validate_api_settings. An unknown value (anything outside the Literal) is rejected the
-    # moment Settings() is constructed, by pydantic itself, in EVERY environment -- never
-    # only once ENV=prod.
-    auth_mode: Literal["enterprise", "demo"] = "enterprise"
+    # `auth_mode` itself is inherited from `rag_app.settings.auth_mode.AuthModeSettings`
+    # (DEBT-077 option A; see that module for the full design, defaults and the T15.10.3/
+    # DEC-078 demo->invite rename + its dedicated refusal message). These two stay declared
+    # directly here -- unrelated to the per-feature-module split, no new settings file needed
+    # for them:
 
     # Dev/test-only escape hatch (changes-since-plan item (d), 15-G1): with this ON,
     # POST /auth/register ignores AUTH_MODE entirely and behaves exactly as it did before
@@ -607,14 +604,8 @@ class Settings(JobSettings):
     adversarial_eval_max_eur: float = 0.20
 
     # --- Security alerts (T15.11.2, block 15-H-alerts) ---
-    # These three mirror `rag_app.settings.alerts.AlertsSettings` field-for-field (see that
-    # module's docstring, and this file's own top-of-file DEBT-077 note, for why they are
-    # declared directly here instead of inherited from it). Empty recipient = the whole
-    # mechanism is a no-op (rag_app.alerts.process_pending_alerts), same "empty = no-op"
-    # contract SMTP_HOST already uses.
-    alert_recipient: str = ""
-    alert_daily_cap: int = Field(default=20, ge=1)
-    alert_dedup_window_seconds: int = Field(default=3600, ge=0)
+    # The three alert_* fields are inherited from `rag_app.settings.alerts.AlertsSettings`
+    # (DEBT-077 option A, 15-invite) -- no longer duplicated here.
 
     @model_validator(mode="after")
     def _default_require_email_verification_with_prod(self) -> Settings:
@@ -739,7 +730,7 @@ def validate_api_settings(settings: Settings) -> None:
     # unknown value is already rejected by pydantic's own Literal type, in every
     # environment, before this function ever runs.
     if settings.env == "prod" and "auth_mode" not in settings.model_fields_set:
-        problems.append("AUTH_MODE must be set explicitly with ENV=prod ('enterprise' or 'demo')")
+        problems.append("AUTH_MODE must be set explicitly with ENV=prod ('enterprise' or 'invite')")
     if settings.new_account_daily_cap < 0:
         problems.append("NEW_ACCOUNT_DAILY_CAP must be 0 (off, ENV=dev only) or a positive number")
     elif settings.env == "prod" and settings.new_account_daily_cap == 0:
