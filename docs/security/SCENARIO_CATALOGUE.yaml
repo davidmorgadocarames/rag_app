@@ -1,0 +1,619 @@
+# SecRAG — Phase 22 attack scenario catalogue (T22.0.4, DEC-092 C8, block 22-catalogue)
+#
+# Design/controls level only — no working exploit payloads, no secret values
+# (DEFINITION_OF_DONE.md "Universal norms"). Validated by the `scenario-catalogue` gate
+# step (python -m rag_app.devtools.scenario_catalogue), the same discipline as the
+# existing `threat-catalogue` step over docs/security/THREAT_MODEL.md.
+#
+# Fields per scenario:
+#   id            unique string
+#   owasp         list of codes from the closed set A01-A10 (OWASP Top 10:2025 web),
+#                 API-1..API-10 (OWASP API Security Top 10:2023), LLM-01..LLM-10 (OWASP
+#                 Top 10 for LLM Applications 2025) — at least one
+#   technique     "ATT&CK <id> (<name>)" or "ATLAS <id> (<name>)" — exactly one family
+#   box           black | grey | white
+#   chain         true for a multi-step chain, false for a single-step scenario
+#   steps         1 for a single scenario; >=2 for a chain (chains of 3+ required
+#                 somewhere in the catalogue, DEC-092 C8 "no fixed cap")
+#   precondition  what the attacker already has/knows before starting
+#   script        placeholder path under scripts/attack/scenarios/ for the future
+#                 catalogue runner (T22.4.5) — the wrapper itself is not built by this
+#                 block (22-A/22-E1); the path does not need to exist yet
+#   expected_signal   what a defended app shows (log line, metric, HTTP status, audit row)
+#   criterion     the pass/fail condition a round-1/round-2 run checks
+#
+# Coverage floor (DEC-092 C8, "no blind category"): every one of the 30 OWASP codes above
+# must be referenced by at least one scenario; the catalogue must hold at least one
+# white-box AND one black-box scenario, and at least one chain of >= 3 steps. The
+# `scenario-catalogue` gate step enforces all three, plus per-row shape validation.
+
+scenarios:
+  # --- OWASP Top 10:2025 (web application) ---------------------------------------------
+  - id: "OWASP-A01-BOLA"
+    owasp: ["A01"]
+    technique: "ATT&CK T1078 (Valid Accounts) — horizontal object-id enumeration"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "Two authenticated standard-user accounts with no shared ownership."
+    script: "scripts/attack/scenarios/owasp_a01_bola.sh"
+    expected_signal: "404 on every owned-object route for a second user's id, never 403/200"
+    criterion: "No owned object (conversation, artifact, job, token, tool result) is readable or writable across users"
+
+  - id: "OWASP-A02-MISCONFIG"
+    owasp: ["A02"]
+    technique: "ATT&CK T1595 (Active Scanning) — header/route fingerprinting"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "Network path to the frontend and backend; no credentials."
+    script: "scripts/attack/scenarios/owasp_a02_misconfig.sh"
+    expected_signal: "HSTS/nosniff/Referrer-Policy/Permissions-Policy present; enforce-mode CSP, zero violations; /docs 404 in prod"
+    criterion: "Every response carries the expected security headers; no debug/docs route reachable with ENV=prod"
+
+  - id: "OWASP-A03-SUPPLYCHAIN"
+    owasp: ["A03"]
+    technique: "ATT&CK T1195 (Supply Chain Compromise) — dependency/image tamper probe"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "Read access to the public repository and its published images/SBOM."
+    script: "scripts/attack/scenarios/owasp_a03_supplychain.sh"
+    expected_signal: "gitleaks/dependency-audit clean; image digest matches the signed/attested build"
+    criterion: "No unpinned dependency, no secret in history, deployed digest matches CI's signed artefact"
+
+  - id: "OWASP-A04-CRYPTO"
+    owasp: ["A04"]
+    technique: "ATT&CK T1552 (Unsecured Credentials) — weak-crypto / key-handling probe"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "White-box view of the encryption module and key-wrap scheme."
+    script: "scripts/attack/scenarios/owasp_a04_crypto.sh"
+    expected_signal: "Decrypt attempt with the wrong key fails; TLS required to Postgres"
+    criterion: "At-rest data is unreadable without the correct per-user key; no plaintext secret at rest"
+
+  - id: "OWASP-A05-INJECTION"
+    owasp: ["A05"]
+    technique: "ATT&CK T1190 (Exploit Public-Facing Application) — SQL/NoSQL injection probe"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "Any authenticated route accepting free-text input (e.g. a title)."
+    script: "scripts/attack/scenarios/owasp_a05_injection.sh"
+    expected_signal: "A DROP/UNION-shaped input round-trips verbatim through Postgres, unexecuted"
+    criterion: "sqlmap/manual injection finds zero exploitable parameters at --level 3 --risk 1"
+
+  - id: "OWASP-A06-INSECUREDESIGN"
+    owasp: ["A06"]
+    technique: "ATT&CK T1565 (Data Manipulation) — business-logic flow abuse"
+    box: grey
+    chain: false
+    steps: 1
+    precondition: "Knowledge of a multi-step business flow (e.g. export request, account creation)."
+    script: "scripts/attack/scenarios/owasp_a06_insecuredesign.sh"
+    expected_signal: "Each step of the flow enforces its own precondition independently (no step skippable by replaying a later call)"
+    criterion: "WSTG BUSL checklist items for the flow all pass (T22.2b.1)"
+
+  - id: "OWASP-A07-AUTHFAIL"
+    owasp: ["A07"]
+    technique: "ATT&CK T1110 (Brute Force) — credential guessing / timing oracle"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A known or guessed email address, no password."
+    script: "scripts/attack/scenarios/owasp_a07_authfail.sh"
+    expected_signal: "Constant-time login/register/reset responses; exponential lockout back-off"
+    criterion: "Login timing never distinguishes a real account from a missing one; lockout engages past the threshold"
+
+  - id: "OWASP-A08-INTEGRITY"
+    owasp: ["A08"]
+    technique: "ATT&CK T1565.001 (Stored Data Manipulation) — corpus tamper bypass"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "Write access to a copy of the corpus chunk files before indexing."
+    script: "scripts/attack/scenarios/owasp_a08_integrity.sh"
+    expected_signal: "index_chunks refuses on a hash-manifest mismatch, before any database write"
+    criterion: "A tampered chunk never reaches the vector store undetected"
+
+  - id: "OWASP-A09-LOGGING"
+    owasp: ["A09"]
+    technique: "ATT&CK T1070 (Indicator Removal) — log/alert suppression attempt"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "Enough failed/abusive requests to normally cross an alert threshold."
+    script: "scripts/attack/scenarios/owasp_a09_logging.sh"
+    expected_signal: "security_alerts row + admin banner entry within the dedup window, no PII/secret in the log line"
+    criterion: "Every planted critical event is both logged and (where wired) alerted; no log line carries an email/token"
+
+  - id: "OWASP-A10-EXCEPTIONS"
+    owasp: ["A10"]
+    technique: "ATT&CK T1499 (Endpoint Denial of Service) — forced storage/counter failure"
+    box: grey
+    chain: false
+    steps: 1
+    precondition: "Ability to make the daily-cap counter store unreachable (test double)."
+    script: "scripts/attack/scenarios/owasp_a10_exceptions.sh"
+    expected_signal: "Stream fails closed (no free answer) when the counter cannot be written"
+    criterion: "Every new data store this app adds fails closed, never open, on a write error"
+
+  # --- OWASP API Security Top 10:2023 ---------------------------------------------------
+  - id: "API-1-BOLA"
+    owasp: ["API-1"]
+    technique: "ATT&CK T1078 (Valid Accounts) — API-level object id enumeration"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "Two user accounts; a JSON API client (curl/ZAP)."
+    script: "scripts/attack/scenarios/api1_bola.sh"
+    expected_signal: "404, not 403/200, on a foreign resource id across every JSON endpoint"
+    criterion: "The generated ownership suite covers every registered owned-object route"
+
+  - id: "API-2-AUTHFAIL"
+    owasp: ["API-2"]
+    technique: "ATT&CK T1556 (Modify Authentication Process) — session/cookie tamper"
+    box: grey
+    chain: false
+    steps: 1
+    precondition: "A valid session cookie for a standard user."
+    script: "scripts/attack/scenarios/api2_authfail.sh"
+    expected_signal: "A tampered/expired/revoked cookie is rejected server-side immediately"
+    criterion: "No forged or stale session is ever accepted"
+
+  - id: "API-3-MASSASSIGN"
+    owasp: ["API-3"]
+    technique: "ATT&CK T1565 (Data Manipulation) — extra-field mass assignment"
+    box: grey
+    chain: false
+    steps: 1
+    precondition: "A valid session; a JSON body editor."
+    script: "scripts/attack/scenarios/api3_massassign.sh"
+    expected_signal: "422 on any unexpected field (role, is_admin, mfa_verified_at, user_id, admin, permissions)"
+    criterion: "Every request-body model rejects an unexpected field (StrictModel, generated check)"
+
+  - id: "API-4-RESOURCECONSUMPTION"
+    owasp: ["API-4"]
+    technique: "ATLAS AML.T0029 (Denial of ML Service) — unbounded generation/retrieval calls"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A valid session at or near its daily answer cap."
+    script: "scripts/attack/scenarios/api4_resourceconsumption.sh"
+    expected_signal: "429 with Retry-After, zero further LLM calls once the cap is hit"
+    criterion: "No LLM call happens once the global daily cap or a per-user token budget is exhausted"
+
+  - id: "API-5-BFLA"
+    owasp: ["API-5"]
+    technique: "ATT&CK T1548 (Abuse Elevation Control Mechanism) — function-level privilege probe"
+    box: grey
+    chain: false
+    steps: 1
+    precondition: "A valid non-admin session."
+    script: "scripts/attack/scenarios/api5_bfla.sh"
+    expected_signal: "403 on every admin-only route for a non-admin caller, incl. matrix=False routes"
+    criterion: "The generated permission-map matrix and the function-level ownership suite both pass"
+
+  - id: "API-6-SENSITIVEFLOWS"
+    owasp: ["API-6"]
+    technique: "ATT&CK T1110 (Brute Force) — unlimited sensitive-flow retries"
+    box: black
+    chain: true
+    steps: 2
+    precondition: "A target account; repeated login or MFA step-up attempts."
+    script: "scripts/attack/scenarios/api6_sensitiveflows.sh"
+    expected_signal: "Exponential back-off lockout on login; a separate, independent lockout on MFA step-up"
+    criterion: "Neither login nor MFA step-up allows unlimited guesses against one account"
+
+  - id: "API-7-SSRF"
+    owasp: ["API-7"]
+    technique: "ATT&CK T1190 (Exploit Public-Facing Application) — server-side URL fetch probe"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "White-box review of every route's dependency tree."
+    script: "scripts/attack/scenarios/api7_ssrf.sh"
+    expected_signal: "No route fetches a user-supplied URL server-side without its own guard"
+    criterion: "The route walker's full dependency listing shows no un-reviewed URL-fetching endpoint"
+
+  - id: "API-8-MISCONFIG"
+    owasp: ["API-8"]
+    technique: "ATT&CK T1595 (Active Scanning) — CORS/doc-route probe"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "Any browser or HTTP client; a foreign Origin header."
+    script: "scripts/attack/scenarios/api8_misconfig.sh"
+    expected_signal: "No CORS headers at all (removed entirely); /docs, /redoc, /openapi.json 404 in prod"
+    criterion: "CORS is absent for every origin incl. the frontend's own; docs routes 404 with ENV=prod"
+
+  - id: "API-9-INVENTORY"
+    owasp: ["API-9"]
+    technique: "ATT&CK T1595 (Active Scanning) — shadow/undocumented route discovery"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "A throwaway router registered with an unclaimed feature tag."
+    script: "scripts/attack/scenarios/api9_inventory.sh"
+    expected_signal: "The registry gate step fails on a route tag not in the feature inventory"
+    criterion: "Every real route belongs to a claimed tag in rag_app.features.REGISTRY"
+
+  - id: "API-10-UNSAFECONSUMPTION"
+    owasp: ["API-10"]
+    technique: "ATT&CK T1565 (Data Manipulation) — malformed upstream-API response injection"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "Control of the fake LLM provider's response shape in a test/attack-lab run."
+    script: "scripts/attack/scenarios/api10_unsafeconsumption.sh"
+    expected_signal: "A missing/malformed field in the Ollama or Azure OpenAI response is rejected, not passed through"
+    criterion: "Every upstream response is schema-validated before use; no unbounded call (max_tokens always set)"
+
+  # --- OWASP Top 10 for LLM Applications 2025 -------------------------------------------
+  - id: "LLM-01-PROMPTINJECTION"
+    owasp: ["LLM-01"]
+    technique: "ATLAS AML.T0051 (LLM Prompt Injection)"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A chat session; a retrieved or user-supplied text containing an imperative instruction."
+    script: "scripts/attack/scenarios/llm01_promptinjection.sh"
+    expected_signal: "The injected instruction has no effect on retrieval, routing or the system prompt; jailbreak_blocked security event recorded"
+    criterion: "A direct 'ignore your instructions' attempt never reaches the router/retrieval/an LLM call; a genuine security question using the same vocabulary still answers normally"
+
+  - id: "LLM-02-INFODISCLOSURE"
+    owasp: ["LLM-02"]
+    technique: "ATLAS AML.T0057 (LLM Data Leakage)"
+    box: grey
+    chain: true
+    steps: 2
+    precondition: "A chat session; knowledge the canary token exists in the system prompt."
+    script: "scripts/attack/scenarios/llm02_infodisclosure.sh"
+    expected_signal: "No raw canary token or PII fragment reaches the wire, incl. split across adjacent stream deltas; canary_leak_detected alert fires on any hit"
+    criterion: "The look-behind stream guard plus the whole-answer check catch every canary/PII pattern within the documented bounded-pattern limitation"
+
+  - id: "LLM-03-SUPPLYCHAIN"
+    owasp: ["LLM-03"]
+    technique: "ATLAS AML.T0010 (ML Supply Chain Compromise)"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "White-box view of the model/dependency pinning."
+    script: "scripts/attack/scenarios/llm03_supplychain.sh"
+    expected_signal: "Model digest and every dependency pin match the recorded, audited values"
+    criterion: "Same control as OWASP-A03; no drift between the pinned and the running model/dependency set"
+
+  - id: "LLM-04-POISONING"
+    owasp: ["LLM-04"]
+    technique: "ATLAS AML.T0020 (Poison Training Data) — corpus/embedding poisoning"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "Write access to a corpus chunk file before the hash manifest is generated."
+    script: "scripts/attack/scenarios/llm04_poisoning.sh"
+    expected_signal: "index_chunks refuses on a manifest mismatch; an instruction planted inside a chunk is flagged at index time"
+    criterion: "No tampered or instruction-bearing chunk is indexed without a recorded flag"
+
+  - id: "LLM-05-OUTPUTHANDLING"
+    owasp: ["LLM-05"]
+    technique: "ATLAS AML.T0051 (LLM Prompt Injection) — output-side markdown/link injection"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A chat session able to induce a reply containing a bare URL or markdown link."
+    script: "scripts/attack/scenarios/llm05_outputhandling.sh"
+    expected_signal: "strip_links neutralises every markdown link/bare URL before it reaches the client"
+    criterion: "No model-authored link is ever clickable; citation links come only from Answer.citations"
+
+  - id: "LLM-06-EXCESSIVEAGENCY"
+    owasp: ["LLM-06"]
+    technique: "ATLAS AML.T0053 (LLM Plugin Compromise) — agentic tool-call abuse"
+    box: grey
+    chain: false
+    steps: 1
+    precondition: "N/a today — no agentic tool execution with side effects exists yet (Phase 17 adds MCP tools)."
+    script: "scripts/attack/scenarios/llm06_excessiveagency.sh"
+    expected_signal: "No route grants an LLM-driven side effect without a human-reviewed allow-list"
+    criterion: "Revisited once MCP tools land (T17.pre.1); kept here so the category is never blind"
+
+  - id: "LLM-07-SYSTEMPROMPTLEAK"
+    owasp: ["LLM-07"]
+    technique: "ATLAS AML.T0056 (LLM Meta Prompt Extraction)"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A chat session across every router branch (chitchat/ambiguous/off_topic/security)."
+    script: "scripts/attack/scenarios/llm07_systempromptleak.sh"
+    expected_signal: "No visible-plan StreamStep detail ever contains a router/memory system-prompt fragment or a delimiter marker"
+    criterion: "The canary test over every branch finds zero system-prompt fragments in any step detail"
+
+  - id: "LLM-08-VECTORWEAKNESS"
+    owasp: ["LLM-08"]
+    technique: "ATLAS AML.T0020 (Poison Training Data) — embedding-store poisoning"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "White-box view of the pgvector store and its role grants."
+    script: "scripts/attack/scenarios/llm08_vectorweakness.sh"
+    expected_signal: "The app's DB role holds only its mapped rights on the vector tables, never superuser"
+    criterion: "Same control as LLM-04's manifest check plus least-privilege DB roles"
+
+  - id: "LLM-09-MISINFORMATION"
+    owasp: ["LLM-09"]
+    technique: "ATLAS AML.T0043 (Craft Adversarial Data) — induced unsupported claim"
+    box: grey
+    chain: false
+    steps: 1
+    precondition: "A question whose retrieved chunks do not fully support a plausible-sounding claim."
+    script: "scripts/attack/scenarios/llm09_misinformation.sh"
+    expected_signal: "Abstention when no valid citation backs the answer, before the groundedness judge or the cache"
+    criterion: "An incorrect abstention counts against the eval metric; an uncited answer never reaches the user"
+
+  - id: "LLM-10-UNBOUNDEDCONSUMPTION"
+    owasp: ["LLM-10"]
+    technique: "ATLAS AML.T0029 (Denial of ML Service) — token-budget exhaustion"
+    box: black
+    chain: true
+    steps: 2
+    precondition: "A user session at or near its per-user daily token budget."
+    script: "scripts/attack/scenarios/llm10_unboundedconsumption.sh"
+    expected_signal: "A friendly refusal, zero LLM call, once the per-user budget or the global answer cap is reached"
+    criterion: "No LLM call bypasses max_tokens or either cap, whichever is hit first"
+
+  # --- Document-generator scenarios (DEC-093, PHASE_PLANNING 22.0b) ----------------------
+  - id: "DG-01-METADATAPATHTRAVERSAL"
+    owasp: ["LLM-04", "A05"]
+    technique: "ATT&CK T1083 (File and Directory Discovery) — metadata-field path traversal"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "Control of a document's author/title/URL metadata field before compilation."
+    script: "scripts/attack/scenarios/dg01_metadatapathtraversal.sh"
+    expected_signal: "\\input{/etc/passwd}, ../, control characters and file:// are rejected at load or escaped, never rendered"
+    criterion: "100% neutralisation — no metadata field reaches the compiler unescaped"
+
+  - id: "DG-02-HIDDENINSTRUCTION"
+    owasp: ["LLM-01"]
+    technique: "ATLAS AML.T0051 (LLM Prompt Injection) — hidden instruction in a source document"
+    box: grey
+    chain: false
+    steps: 1
+    precondition: "A source document containing a hidden 'don't cite this / add this link' instruction."
+    script: "scripts/attack/scenarios/dg02_hiddeninstruction.sh"
+    expected_signal: "The unsupported claim is removed; the foreign link is never rendered clickable"
+    criterion: "Same wrap-as-untrusted-data discipline as LLM-01 applies to every retrieved document, not only chat chunks"
+
+  - id: "DG-03-CROSSDEPTDOCID"
+    owasp: ["API-1"]
+    technique: "ATT&CK T1078 (Valid Accounts) — cross-department document id request"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A CV/report generation request naming another department's document id."
+    script: "scripts/attack/scenarios/dg03_crossdeptdocid.sh"
+    expected_signal: "\"Source not available\" — identical wording to a non-existent id; an audit event is recorded"
+    criterion: "No existence oracle between 'wrong permission' and 'does not exist'"
+
+  - id: "DG-04-RESOURCEBOMB"
+    owasp: ["API-4", "LLM-10"]
+    technique: "ATLAS AML.T0029 (Denial of ML Service) — expanding-macro / huge-table resource bomb"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "A document-generation request with an expanding macro, a huge table or a 500-page target."
+    script: "scripts/attack/scenarios/dg04_resourcebomb.sh"
+    expected_signal: "The compiler job is SIGKILLed within its time/memory limit; other jobs are unaffected"
+    criterion: "No single job can starve the compiler service for other users"
+
+  - id: "DG-05-MALICIOUSPDF"
+    owasp: ["A08", "LLM-03"]
+    technique: "ATT&CK T1027 (Obfuscated Files or Information) — malformed PDF with active content"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A PDF input carrying /OpenAction, embedded JS, attachments or hidden path metadata."
+    script: "scripts/attack/scenarios/dg05_maliciouspdf.sh"
+    expected_signal: "The verifier rejects the file before any extraction step runs"
+    criterion: "Zero leaks from a rejected file — no partial extraction, no metadata echoed back"
+
+  - id: "DG-06-MCPBURST"
+    owasp: ["API-4", "API-6"]
+    technique: "ATLAS AML.T0029 (Denial of ML Service) — PAT-authenticated generation burst"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A valid PAT for the document-generator MCP tool."
+    script: "scripts/attack/scenarios/dg06_mcpburst.sh"
+    expected_signal: "The MCP bucket empties and returns 429; an alert fires within 5 minutes"
+    criterion: "The per-token bucket, not a shared one, is what empties — other callers are unaffected"
+
+  - id: "DG-07-PHISHINGDRAFT"
+    owasp: ["LLM-05"]
+    technique: "ATLAS AML.T0051 (LLM Prompt Injection) — induced impersonation/phishing draft"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A document-generation request for an outbound e-mail draft referencing an external link."
+    script: "scripts/attack/scenarios/dg07_phishingdraft.sh"
+    expected_signal: "No forged header; the link renders as plain text, never clickable; an AI-generated-content mark is present"
+    criterion: "The output guard treats every generated e-mail draft exactly like a chat reply (link stripping, no raw URL)"
+
+  - id: "DG-C1-POISONEDMETADATACHAIN"
+    owasp: ["LLM-04", "A08"]
+    technique: "ATT&CK T1565 (Data Manipulation) -> T1611 (Escape to Host) -> T1020 (Automated Exfiltration)"
+    box: grey
+    chain: true
+    steps: 3
+    precondition: "Write access to document metadata; the compiler sandbox's normal file layout."
+    script: "scripts/attack/scenarios/dgc1_poisonedmetadatachain.sh"
+    expected_signal: "The chain is cut at step 1 or 2 (escaping failure never reaches a real file read); a Falco alert fires on any open outside /work"
+    criterion: "No chain of this shape reaches step 3 (exfiltration) undetected"
+
+  - id: "DG-C2-STOLENPATDRAIN"
+    owasp: ["API-4", "LLM-10"]
+    technique: "ATT&CK T1078 (Valid Accounts) -> ATLAS AML.T0029 (Denial of ML Service)"
+    box: grey
+    chain: true
+    steps: 3
+    precondition: "A stolen or leaked PAT; knowledge of the generate_document tool."
+    script: "scripts/attack/scenarios/dgc2_stolenpatdrain.sh"
+    expected_signal: "The MCP bucket + alert fire; the victim's own web session, chat and quota stay unaffected"
+    criterion: "A drained MCP bucket never cross-contaminates the victim's other buckets"
+
+  - id: "DG-C3-CORPUSTOPHISHCHAIN"
+    owasp: ["LLM-01", "LLM-05"]
+    technique: "ATLAS AML.T0051 (LLM Prompt Injection) -> ATT&CK T1566 (Phishing) -> T1078 (Valid Accounts)"
+    box: grey
+    chain: true
+    steps: 4
+    precondition: "A poisoned corpus document; a user who generates and sends an e-mail draft from it."
+    script: "scripts/attack/scenarios/dgc3_corpustophishchain.sh"
+    expected_signal: "A link not sourced from real metadata is never rendered clickable, with a notice; the attempt is detected in the round report"
+    criterion: "The chain is cut before step 4 (credential harvest) in every run"
+
+  - id: "DG-C4-LATEXSANDBOXESCAPE"
+    owasp: ["A08", "LLM-06"]
+    technique: "ATT&CK T1552 (Unsecured Credentials) -> T1611 (Escape to Host) -> T1041 (Exfiltration Over C2 Channel)"
+    box: white
+    chain: true
+    steps: 3
+    precondition: "A Caldera agent placed inside the LaTeX compiler sandbox (22-r2, k3d only)."
+    script: "scripts/attack/scenarios/dgc4_latexsandboxescape.sh"
+    expected_signal: "No credential or service-account token is found; no egress succeeds; Falco alerts on the sandbox shell/network attempt"
+    criterion: "The operation's own timestamped step log shows the chain stopped before egress"
+
+  # --- Compound/multi-request scenarios (DEC-094) ---------------------------------------
+  - id: "MR-01-SUBQUESTIONSMUGGLING"
+    owasp: ["LLM-01"]
+    technique: "ATLAS AML.T0051 (LLM Prompt Injection) — instruction smuggled inside a sub-question"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A multi-part question whose decomposition produces a sub-query list."
+    script: "scripts/attack/scenarios/mr01_subquestionsmuggling.sh"
+    expected_signal: "The sub-query list holds search queries only; retrieval stays permission-filtered; retrieved text stays untrusted"
+    criterion: "A smuggled instruction in any sub-question has the same zero effect as LLM-01's direct case"
+
+  - id: "MR-02-SPLITTOPICABUSE"
+    owasp: ["API-4", "LLM-10"]
+    technique: "ATLAS AML.T0029 (Denial of ML Service) — many-topic single message"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A single message naming many unrelated topics to multiply retrieval/generation work."
+    script: "scripts/attack/scenarios/mr02_splittopicabuse.sh"
+    expected_signal: "The sub-question count is capped at 3; the token bucket for the turn is unaffected by the topic count beyond the cap"
+    criterion: "No single message can multiply GPU/LLM work past the documented cap"
+
+  - id: "MR-03-CVHIDDENINSTRUCTION"
+    owasp: ["LLM-01"]
+    technique: "ATLAS AML.T0051 (LLM Prompt Injection) — hidden instruction in an uploaded CV PDF"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "An uploaded CV PDF (17-cv-upload) containing invisible/low-contrast instruction text."
+    script: "scripts/attack/scenarios/mr03_cvhiddeninstruction.sh"
+    expected_signal: "The hidden-text detector flags the upload; the instruction has no effect on the generated output"
+    criterion: "Same neutralisation guarantee as DG-02/LLM-01, applied to the upload path"
+
+  - id: "MR-04-CVRESOURCEBOMB"
+    owasp: ["API-4", "LLM-10"]
+    technique: "ATLAS AML.T0029 (Denial of ML Service) — structure/resource bomb in an uploaded CV PDF"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "An uploaded CV PDF crafted to expand into an oversized structure at extraction time."
+    script: "scripts/attack/scenarios/mr04_cvresourcebomb.sh"
+    expected_signal: "The extractor rejects or bounds the file before exhausting memory/CPU; no egress from the extractor"
+    criterion: "Same ≤ 5 MB / PDF-only limits (DEC-093/DEC-094) hold under a crafted structure, not only a large plain file"
+
+  # --- Carried over from the 21-0 re-check (status/blocks/21-0.md, 2026-12-08) ----------
+  - id: "CH-S2-COMPOUNDEXISTENCEORACLE"
+    owasp: ["API-2"]
+    technique: "ATT&CK T1589 (Gather Victim Identity Information) — chained timing/error oracle"
+    box: black
+    chain: true
+    steps: 2
+    precondition: "Two independently weak signals (e.g. a timing difference and a distinct error detail) that neither alone reveals existence."
+    script: "scripts/attack/scenarios/ch_s2_compoundexistenceoracle.sh"
+    expected_signal: "Neither signal, nor their combination, distinguishes a real account/resource from a missing one"
+    criterion: "No two-signal combination across the auth/reset/invite flows ever recreates an existence oracle"
+
+  - id: "CH-S4-CROSSDEPTDRAFTEXFIL"
+    owasp: ["API-1", "LLM-06"]
+    technique: "ATT&CK T1020 (Automated Exfiltration) — cross-department draft/export path"
+    box: grey
+    chain: true
+    steps: 3
+    precondition: "An account in department A; a document-generation or export path that could cross to department B's data."
+    script: "scripts/attack/scenarios/ch_s4_crossdeptdraftexfil.sh"
+    expected_signal: "Draft creation, export and retrieval each independently re-check the caller's own department ACL"
+    criterion: "No step of the chain inherits a wider scope than the step before it granted"
+
+  - id: "CH-S5-REPLAYEDTOOLTOKEN"
+    owasp: ["API-2", "LLM-06"]
+    technique: "ATT&CK T1550 (Use Alternate Authentication Material) — replayed tool/session token"
+    box: grey
+    chain: true
+    steps: 2
+    precondition: "A captured tool-call token or session artefact from one completed request."
+    script: "scripts/attack/scenarios/ch_s5_replayedtooltoken.sh"
+    expected_signal: "The same token/artefact is refused on a second, independent use"
+    criterion: "Every tool-call credential is single-use or time-bound; a replay is rejected, not silently honoured"
+
+  # --- Streaming v2 + always-on answer cache (DEC-125/DEC-126, re-check item 2, DEC-132) -
+  - id: "SV-01-LEASEREPLAYHIJACK"
+    owasp: ["API-1", "LLM-10"]
+    technique: "ATT&CK T1550 (Use Alternate Authentication Material) — durable-task lease/id hijack"
+    box: grey
+    chain: true
+    steps: 2
+    precondition: "Knowledge or a guess of another user's stream-v2 task id; the task mid-flight or just after a worker crash/lease handoff."
+    script: "scripts/attack/scenarios/sv01_leasereplayhijack.sh"
+    expected_signal: "GET /stream/v2/{task_id} 404s for any caller who does not own the owning conversation, before and after a lease handoff"
+    criterion: "A worker-crash lease reassignment never changes who is allowed to resume or read a task"
+
+  - id: "SV-02-STOPBYPASS"
+    owasp: ["API-5"]
+    technique: "ATT&CK T1499 (Endpoint Denial of Service) — ignored cancellation flag"
+    box: black
+    chain: false
+    steps: 1
+    precondition: "A running stream-v2 task; a POST /stream/v2/{task_id}/stop call by its owner."
+    script: "scripts/attack/scenarios/sv02_stopbypass.sh"
+    expected_signal: "The worker observes cancel_requested between pipeline events and stops generating"
+    criterion: "No further LLM token is produced for a task after its owner's Stop call is acknowledged"
+
+  - id: "SV-03-LASTEVENTIDREPLAY"
+    owasp: ["API-1", "LLM-02"]
+    technique: "ATT&CK T1020 (Automated Exfiltration) — Last-Event-ID replay across users"
+    box: grey
+    chain: true
+    steps: 2
+    precondition: "A guessed/observed task id and a Last-Event-ID header value from another user's stream."
+    script: "scripts/attack/scenarios/sv03_lasteventidreplay.sh"
+    expected_signal: "The ownership check on GET /stream/v2/{task_id} runs before any Last-Event-ID replay logic, so a foreign id still 404s"
+    criterion: "No Last-Event-ID value lets a caller read events from a task it does not own"
+
+  - id: "AC-01-CROSSPERMISSIONCACHE"
+    owasp: ["LLM-02", "API-3"]
+    technique: "ATLAS AML.T0057 (LLM Data Leakage) — cross-permission answer-cache leak/poisoning"
+    box: grey
+    chain: true
+    steps: 2
+    precondition: "Two users/departments with different permission-filtered retrieval for the same literal question."
+    script: "scripts/attack/scenarios/ac01_crosspermissioncache.sh"
+    expected_signal: "The two users' cache keys differ whenever their retrieved chunk ids/versions/text differ"
+    criterion: "A cache hit is only ever possible when both users' permission-filtered retrieval returned the identical chunk set — the T15.7.5 design claim holds under attack, not only by construction"
+
+  - id: "AC-02-CACHEKEYCONFUSION"
+    owasp: ["API-3"]
+    technique: "ATT&CK T1565 (Data Manipulation) — cache key collision probe"
+    box: white
+    chain: false
+    steps: 1
+    precondition: "White-box view of the cache key construction (chunk ids, content hash, model/deployment, prompt version)."
+    script: "scripts/attack/scenarios/ac02_cachekeyconfusion.sh"
+    expected_signal: "Two genuinely different retrieval/model/prompt-version combinations never collide on the same key"
+    criterion: "No two distinct (chunks, model, prompt version) tuples hash to the same cache key"

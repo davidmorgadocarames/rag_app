@@ -26,6 +26,13 @@ warn_unused_configs = true
 module = ["pymupdf4llm", "pymupdf", "pgvector.*", "sentence_transformers"]
 ignore_missing_imports = true
 
+# PyYAML is pinned (dev-only, requirements-dev.txt) but ships no type stubs; used by
+# rag_app.devtools.scenario_catalogue (T22.0.4) the same way test_devtools.py already uses
+# it untyped in tests (mypy only checks src).
+[[tool.mypy.overrides]]
+module = ["yaml"]
+ignore_missing_imports = true
+
 # Azure SDK: only in the slim jobs image (requirements-jobs.txt), not in the dev venv.
 [[tool.mypy.overrides]]
 module = ["azure.*"]

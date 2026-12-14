@@ -22,6 +22,15 @@ gate step (§6) enforces that every entry has a phase and a test ID, and that ev
 This document stays at the level of controls and verification — no exploit payloads, no
 working proof-of-concept code, no secret values (DEFINITION_OF_DONE.md "Universal norms").
 
+**Phase 22 (T22.0.4, DEC-092 C8):** `docs/security/SCENARIO_CATALOGUE.yaml` is this
+document's attack-scenario sibling — one YAML entry per pentest scenario (id, OWASP
+Web/API/LLM code, ATT&CK/ATLAS technique, box level, single or chain incl. chains of 3+,
+precondition, script placeholder, expected signal, criterion), validated by the
+`scenario-catalogue` gate step with the same discipline §6 describes for this file's own
+Markdown tables. It covers every OWASP category this file's §5 catalogue names (no blind
+category), plus the document-generator (DG-*), compound-request (MR-*/CH-*) and new
+streaming-v2/answer-cache (SV-*/AC-*) surfaces described in TB10/TB11 below.
+
 ## 2. Data-flow diagram
 
 Reflects the architecture as of Phase 11c (standard Container Apps environment `secrag-cae`,
@@ -43,6 +52,8 @@ flowchart TB
         FE["frontend app\n(Next.js, BFF route handlers,\nincl. /api/health, DEC-005)"]
         BE["backend app\n(FastAPI) — public today (12a)\ninternal from 12b (T12.6b.5)"]
         OLL["ollama app\n(internal ingress only)"]
+        SV2["stream-v2 durable task\n(dormant, X13 — DEC-125)"]
+        CACHE["answer cache\n(permission-keyed, DEC-068/DEC-126)"]
         JM["Job: migrate\n(one-shot, pre-deploy)"]
         JP["Job: purge\n(hourly CronJob-style schedule)"]
         JB["Job: backup\n(daily)"]
@@ -61,6 +72,8 @@ flowchart TB
     BE -->|internal ingress| OLL
     BE -->|API key, GlobalStandard| AOAI
     BE -->|12b: verify/reset/lockout emails| ACS
+    BE -->|same process, ownership-checked\n(SV-01/SV-02/SV-03)| SV2
+    BE -->|read/write, keyed AFTER\npermission-filtered retrieval\n(AC-01/AC-02)| CACHE
     JM --> PG
     JP --> PG
     JB --> PG
@@ -96,6 +109,8 @@ flowchart TB
 | TB7 | CI/CD ↔ Azure | GitHub Actions → GHCR / Container Apps / Jobs | OIDC federated credential (no stored cloud secret); images deployed by digest; `secrag/gate-full` status gates `main` deploys. |
 | TB8 | demo-guard ↔ Azure | Scheduled workflow → Container Apps | Scale-down only (`test_the_script_can_never_scale_up`); backstop for the manual demo-mode window (DEBT-011/030, §5.4). |
 | TB9 | Local dev stack | WSL2 host only | Lower trust requirements by design (not internet-reachable); still shares code with prod paths, so dev-only bypasses are fail-closed (`ENV=prod` guard, `test_env_guard.py`). |
+| TB10 | Backend ↔ stream-v2 durable task | `backend` → `rag_app.api.features.stream_v2` / `rag_app.streaming.runner` (dormant, X13 — DEC-125) | Same process, no network hop; every task is reached only through the owning conversation (`_owned_task`, 404 not 403 — API-1). `docs/security/SCENARIO_CATALOGUE.yaml` scenarios SV-01 (lease/replay hijack across a worker-crash handoff), SV-02 (Stop bypass) and SV-03 (`Last-Event-ID` replay across users) probe this boundary; security enforcement here is never itself dormant. |
+| TB11 | Backend ↔ answer cache | `backend` → `rag_app.cache` (in-process today; Valkey-backed once DEC-126 lands as the always-on default) | Cache key is built from the asking user's own permission-filtered retrieval output (chunk ids/versions/text + model + prompt version), never from the question text alone or the user's identity — a cross-permission hit is structurally impossible by construction (T15.7.5). `SCENARIO_CATALOGUE.yaml` scenarios AC-01 (cross-permission leak/poisoning) and AC-02 (cache key confusion) attack this claim directly rather than taking it on trust. |
 
 ## 4. STRIDE per trust boundary
 
