@@ -1045,6 +1045,11 @@ E2E_ACCESS_MODES_ADMIN_EMAIL="e2e-access-modes-admin@example.test"
 # DEBT-051/DEC-041 reason: this spec enrols MFA for real to reach the Triage section's
 # "Dormant" badge, never sharing an account another spec's own real MFA enrolment touched.
 E2E_DORMANT_ADMIN_EMAIL="e2e-dormant-admin@example.test"
+# T15.14.2 (block 15-switches-fe): switches.spec.ts's own admin -- separate from
+# E2E_ADMIN_EMAIL/E2E_ADMIN2_EMAIL/E2E_ACCESS_MODES_ADMIN_EMAIL/E2E_DORMANT_ADMIN_EMAIL above
+# for the SAME DEBT-051/DEC-041 reason: this spec enrols MFA for real to reach the Switches
+# section, never sharing an account another spec's own real MFA enrolment touched.
+E2E_SWITCHES_ADMIN_EMAIL="e2e-switches-admin@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -1212,7 +1217,10 @@ e2e_seed_admin() {
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ACCESS_MODES_ADMIN_EMAIL" --role admin) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_DORMANT_ADMIN_EMAIL" --role admin)
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_DORMANT_ADMIN_EMAIL" --role admin) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SWITCHES_ADMIN_EMAIL" --role admin)
 }
 
 step_e2e() {
@@ -1277,6 +1285,11 @@ step_e2e() {
   # dormant.spec.ts (T15.10.6, block 15-dormant): added to this explicit list for the SAME
   # "a spec not named here simply never executes" reason -- /me/features (plain user) and
   # the admin Triage "Dormant" badge, through its own seeded E2E_DORMANT_ADMIN_EMAIL admin.
+  # switches.spec.ts (T15.14.2, block 15-switches-fe): added to this explicit list for the
+  # SAME reason -- the admin "Switches" UI (set/clear an emergency switch, the enforced
+  # badge, rollout for a launched feature id, the switch-only audit trail view), through its
+  # own seeded E2E_SWITCHES_ADMIN_EMAIL admin (never shared with another spec's own real MFA
+  # enrolment, same DEBT-051/DEC-041 reasoning as E2E_ADMIN2_EMAIL).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -1288,10 +1301,11 @@ step_e2e() {
     E2E_SESSIONS_EMAIL="$E2E_SESSIONS_EMAIL" \
     E2E_ACCESS_MODES_ADMIN_EMAIL="$E2E_ACCESS_MODES_ADMIN_EMAIL" \
     E2E_DORMANT_ADMIN_EMAIL="$E2E_DORMANT_ADMIN_EMAIL" \
+    E2E_SWITCHES_ADMIN_EMAIL="$E2E_SWITCHES_ADMIN_EMAIL" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
-      e2e/access-modes.spec.ts e2e/dormant.spec.ts)
+      e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
