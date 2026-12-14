@@ -1,12 +1,19 @@
 """request_log: metadata-only live requests panel log (T15.15.1, block 15-reqpanel-be)
 
-Revision ID: 0020_request_log
-Revises: 0019_corpus_versions
+Revision ID: 0021_request_log
+Revises: 0020_data_exports
 Create Date: 2026-12-14
 
-Written against `next`'s head at the time this block started (0019_corpus_versions); the
-merge script (`tools/ops/wt_merge.sh`, DEC-075) renumbers this onto `next`'s ACTUAL head at
-merge time if another block has landed a migration there first -- never renumbered by hand.
+Written against `next`'s head at the time this block started (0019_corpus_versions, as
+0020); renumbered onto `next`'s actual head (0020_data_exports, block dsar-export) at
+update-merge time, per `tools/ops/wt_merge.sh`'s own renumbering contract (DEC-075) --
+never renumbered by hand except at this documented update-merge step. This renumber is its
+own commit, separate from the update-merge commit itself, so `git log --follow` can still
+pair this file back to its original add-commit (a rename's content-similarity heuristic
+does not cross a two-parent merge commit's diff -- confirmed empirically while resolving
+this update-merge; see `backend/tests/test_prev_image_new_db.py::
+test_follow_rename_detection_survives_wt_merge_style_renumber`'s own docstring for the
+single-parent-commit shape this relies on).
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new table; the
 previous image never reads or writes it.
@@ -44,8 +51,8 @@ from collections.abc import Sequence
 from alembic import op
 from sqlalchemy import text
 
-revision: str = "0020_request_log"
-down_revision: str | None = "0019_corpus_versions"
+revision: str = "0021_request_log"
+down_revision: str | None = "0020_data_exports"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -76,7 +83,7 @@ def _require_roles() -> None:
     missing = [r for r in REQUIRED_ROLES if r not in present]
     if missing:
         raise RuntimeError(
-            "0020 grants to database roles that do not exist: "
+            "0021 grants to database roles that do not exist: "
             + ", ".join(missing)
             + " — run db/roles.sql first (scripts/db/apply_roles.sh; compose db-roles)"
         )
