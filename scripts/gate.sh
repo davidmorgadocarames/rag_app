@@ -1126,6 +1126,23 @@ e2e_start_backend() {
   . "$E2E_ENV"
   set +a
   e2e_ensure_mailpit || return 1
+  # T15.14.2 fix round 3 (F95 idle-e2e investigation, 2026-12-14): a run whose own bash
+  # process is killed ungracefully (SIGKILL, a tool timeout) never fires e2e_cleanup's EXIT
+  # trap, so its uvicorn stays bound to this fixed port with the PREVIOUS run's own
+  # GATE_DB_PASSWORD/DATABASE_URL baked into its environment. The NEXT run's own `uvicorn
+  # ... &` below then fails to bind (port already in use) and exits immediately, but
+  # e2e_wait_healthy only polled `/health` -- a pure liveness probe that NEVER touches the
+  # DB (app.py's own docstring) -- so it saw the STALE process answer 200 and declared the
+  # (nonexistent) new backend healthy. Every test then silently hit the stale process, whose
+  # DB connection auths against a gate DB that no longer exists (torn down -v by THIS run's
+  # own stack_up) -- every DB-touching request (login included) 500s, which is exactly the
+  # broad "/chat" -> "/login" cascade the orchestrator reproduced once idle (27 failed) and
+  # once clean (43/43 passed) on the identical SHA: the stale occupant, not this block's
+  # code, was the difference. Kill whatever is already on this port BEFORE binding (belt),
+  # and poll `/health/ready` below instead of `/health` (suspenders: `/health/ready` runs a
+  # real `SELECT 1` against OUR OWN fresh DB, so a stale occupant answering 200 on a dead
+  # connection can never again be mistaken for this run's own backend).
+  e2e_kill_port "$E2E_BACKEND_PORT"
   echo "  native backend on 127.0.0.1:$E2E_BACKEND_PORT (log: $log_dir/backend.log)"
   # T12.4.4/T12.4.5: SMTP points at the gate's own Mailpit (not "" any more) and
   # PUBLIC_APP_URL points at the e2e frontend -- register's verification email actually
@@ -1147,11 +1164,14 @@ e2e_start_backend() {
         --host 127.0.0.1 --port "$E2E_BACKEND_PORT" \
   ) >"$log_dir/backend.log" 2>&1 &
   E2E_BACKEND_PID=$!
-  e2e_wait_healthy "http://127.0.0.1:$E2E_BACKEND_PORT/health" "$E2E_BACKEND_PID" 60 "$log_dir/backend.log"
+  e2e_wait_healthy "http://127.0.0.1:$E2E_BACKEND_PORT/health/ready" "$E2E_BACKEND_PID" 60 "$log_dir/backend.log"
 }
 # e2e_start_frontend <log dir>: needs E2E_CLIENT_IP_KEY already set by e2e_start_backend.
 e2e_start_frontend() {
   local log_dir="$1"
+  # Same stale-occupant risk as e2e_start_backend above (a killed run's own `next start`
+  # left bound to this fixed port) -- kill whatever is already here before binding.
+  e2e_kill_port "$E2E_FRONTEND_PORT"
   echo "  frontend build + next start on 127.0.0.1:$E2E_FRONTEND_PORT (log: $log_dir/frontend.log)"
   # The direct binary, not `npx next ...`: npx does not reliably exec-replace itself with
   # the resolved binary, which left an orphaned `next-server` running after $E2E_FRONTEND_PID
