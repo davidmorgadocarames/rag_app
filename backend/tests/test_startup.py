@@ -157,6 +157,32 @@ def test_auth_mode_defaults_to_enterprise() -> None:
     assert settings.auth_mode == "enterprise"
 
 
+# --- T15.10.3 (DEC-078): AUTH_MODE=demo was renamed to AUTH_MODE=invite --------------------
+
+
+def test_auth_mode_old_demo_value_is_refused_with_a_clear_rename_message() -> None:
+    """The renamed value is refused with an explicit message naming the rename -- never
+    silently accepted, and never only pydantic's generic Literal error (which would just say
+    "input should be 'enterprise' or 'invite'" with no hint of WHY `demo` stopped working)."""
+    with pytest.raises(ValueError, match="AUTH_MODE=demo was renamed to AUTH_MODE=invite"):
+        Settings(_env_file=None, env="dev", auth_mode="demo")  # type: ignore[arg-type]
+
+
+def test_auth_mode_old_demo_value_from_the_environment_is_also_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same refusal through the real `AUTH_MODE` env var, not only a constructor kwarg --
+    this is how it is actually set in practice (``backend/.env``, docker-compose, Azure)."""
+    monkeypatch.setenv("AUTH_MODE", "demo")
+    with pytest.raises(ValueError, match="AUTH_MODE=demo was renamed to AUTH_MODE=invite"):
+        Settings(_env_file=None, env="dev")
+
+
+def test_auth_mode_invite_value_is_accepted() -> None:
+    settings = Settings(_env_file=None, env="dev", auth_mode="invite")  # type: ignore[arg-type]
+    assert settings.auth_mode == "invite"
+
+
 def test_new_account_daily_cap_zero_requires_env_dev() -> None:
     with pytest.raises(SettingsValidationError, match="NEW_ACCOUNT_DAILY_CAP"):
         validate_api_settings(_settings(new_account_daily_cap=0))  # type: ignore[arg-type]

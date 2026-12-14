@@ -1,22 +1,19 @@
-"""Security-alert settings — the TARGET shape (T15.11.2, DEBT-077) — see
-``rag_app.settings``'s own docstring for the migration path this is the first (partial)
-example of.
+"""Security-alert settings (T15.11.2, DEBT-077) — see ``rag_app.settings``'s own docstring
+for the migration history this module was the first (originally partial) example of.
 
-**Not actually mixed into ``rag_app.config.Settings`` yet.** The intended design — ``Settings``
-inheriting from this mixin — turned out to be blocked by a PRE-EXISTING constraint this block
-discovered: ``backend/Dockerfile``'s reranker-download layer does a narrow ``COPY`` of only
-``rag_app/__init__.py`` + ``rag_app/config.py`` (DA-11bC-1) before the rest of ``src/`` exists
-on disk, and ``test_backend_image.py::test_config_module_does_not_import_other_rag_app_modules``
-enforces that ``config.py`` imports NOTHING else from ``rag_app`` — so ``config.py`` cannot
-import this module. Instead, ``rag_app.config.Settings`` declares the SAME three fields
-directly (see its own DEBT-077 comment), and
-``test_settings_alerts.py::test_alert_fields_match_the_alertssettings_contract`` keeps the two
-declarations in sync by comparing field specs, never by inheritance. A follow-up block can
-switch ``Settings`` to actually inherit from this class once it ALSO extends the Dockerfile's
-narrow COPY (and this test's allow-list) to include ``rag_app/settings/`` — tiny, dependency-free
-(pydantic/pydantic_settings only, exactly like ``config.py`` itself) leaf modules that would not
-meaningfully change that layer's cache-invalidation frequency. See
-``status/blocks/15-H-alerts.md`` for the recorded follow-up.
+**Actually mixed into ``rag_app.config.Settings`` since 15-invite (DEBT-077 option A,
+2026-12-14).** The ORIGINAL block (15-H-alerts, 2026-12-04) found inheriting this mixin
+blocked by a PRE-EXISTING constraint: ``backend/Dockerfile``'s reranker-download layer did a
+narrow ``COPY`` of only ``rag_app/__init__.py`` + ``rag_app/config.py`` (DA-11bC-1) before the
+rest of ``src/`` existed on disk, and ``test_backend_image.py::
+test_config_module_does_not_import_other_rag_app_modules`` enforced that ``config.py``
+imported NOTHING else from ``rag_app`` — so it shipped the same three fields declared
+directly in ``Settings`` instead, kept in sync by a parity test
+(``test_settings_alerts.py::test_alert_fields_match_the_alertssettings_contract``). 15-invite
+extended the Dockerfile's narrow COPY and that test's allow-list to include
+``rag_app/settings/`` (tiny, dependency-free leaf modules, exactly like ``config.py`` itself)
+and switched ``Settings`` to actually inherit from this class — the duplicated fields and the
+now-vacuous parity test were deleted.
 
 Sender identity is NOT duplicated here: a security alert e-mail reuses the existing
 ``SMTP_*``/``SMTP_FROM`` settings (``rag_app.config.Settings``, unchanged) — the sender is
@@ -33,9 +30,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class AlertsSettings(BaseSettings):
-    """The target contract ``rag_app.config.Settings``'s own three alert fields must stay
-    in sync with (see this module's docstring for why it is not literal inheritance yet) —
-    never instantiated in the running app itself, only in tests."""
+    """Alert settings, inherited directly by ``rag_app.config.Settings`` (DEBT-077)."""
 
     model_config = SettingsConfigDict(
         env_file=".env",

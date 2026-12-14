@@ -271,21 +271,22 @@ def register(
     # 15-G3 builds the real admin "Accounts" UI -- `dev_only_flag()` makes it impossible to
     # set with ENV=prod (rag_app.config.check_dev_only_flags).
     #
-    # T15.9.4 (DEC-072 = D1, changes-since-plan item (b)): in `demo` mode ONLY, a request that
-    # carries an `invite` field is the one and only other way in -- enterprise mode refuses
-    # even with a token (never even attempts to redeem it: no DB round trip, no timing
-    # difference to leak between the two modes a single deployment can never be both of
-    # anyway). Every closed-signup outcome (no token, an unknown/expired/revoked/already-
-    # redeemed token, wrong mode, or the daily cap) reuses the exact SAME atomic-consume
-    # shape every other X10 token in this codebase already relies on for parity
-    # (`_consume_password_reset_token` etc. never special-case "expired" vs "unknown" either)
-    # and the SAME generic 403 wording -- reusing 15-FP's timing-parity principle: whatever
-    # the exact reason a demo-mode caller is refused, it must look and cost the same.
+    # T15.9.4 (DEC-072 = D1, changes-since-plan item (b)): in `invite` mode ONLY (T15.10.3/
+    # DEC-078: renamed from `demo`), a request that carries an `invite` field is the one and
+    # only other way in -- enterprise mode refuses even with a token (never even attempts to
+    # redeem it: no DB round trip, no timing difference to leak between the two modes a single
+    # deployment can never be both of anyway). Every closed-signup outcome (no token, an
+    # unknown/expired/revoked/already-redeemed token, wrong mode, or the daily cap) reuses the
+    # exact SAME atomic-consume shape every other X10 token in this codebase already relies on
+    # for parity (`_consume_password_reset_token` etc. never special-case "expired" vs
+    # "unknown" either) and the SAME generic 403 wording -- reusing 15-FP's timing-parity
+    # principle: whatever the exact reason an invite-mode caller is refused, it must look and
+    # cost the same.
     settings = get_settings()
     invite_claimed = False
     invite_id: uuid.UUID | None = None
     if not settings.auth_allow_open_signup:
-        if settings.auth_mode == "demo" and request.invite:
+        if settings.auth_mode == "invite" and request.invite:
             if not reserve_new_account(session, settings.new_account_daily_cap):
                 metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
                 audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
@@ -298,11 +299,13 @@ def register(
                 # Not yet committed (X10: the redeem attempt matched zero rows, nothing to
                 # undo) -- only the ALREADY-COMMITTED cap reservation above needs giving back.
                 release_new_account(session, settings.new_account_daily_cap)
-                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="auth_mode_demo").inc()
+                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="auth_mode_invite").inc()
                 raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
             invite_claimed = True
         else:
-            reason = "auth_mode_demo" if settings.auth_mode == "demo" else "auth_mode_enterprise"
+            reason = (
+                "auth_mode_invite" if settings.auth_mode == "invite" else "auth_mode_enterprise"
+            )
             metrics.SIGNUP_BLOCKED_TOTAL.labels(reason=reason).inc()
             raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
 

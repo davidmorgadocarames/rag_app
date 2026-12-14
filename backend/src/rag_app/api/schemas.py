@@ -37,7 +37,7 @@ class RegisterRequest(StrictModel):
     # email local part) is `rag_app.password_policy.validate_password`, below -- this Field's
     # own bound is only a cheap backstop against an absurdly long body.
     password: str = Field(min_length=1, max_length=256)
-    # T15.9.4 (DEC-072 = D1): AUTH_MODE=demo's only way to register -- a one-time invite
+    # T15.9.4 (DEC-072 = D1): AUTH_MODE=invite's only way to register -- a one-time invite
     # token (rag_app.invites). Ignored entirely in enterprise mode and when
     # AUTH_ALLOW_OPEN_SIGNUP is set (changes-since-plan item (b)/(d)). Same length bound as
     # every other raw-token field in this module (VerifyEmailRequest.token, etc.).

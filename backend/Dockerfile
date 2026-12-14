@@ -23,16 +23,20 @@ ENV PYTHONPATH=/app/src
 # never the network, even on a cold start with no egress: this also removes the Hugging Face
 # Hub as a runtime supply-chain surface (DA-B-7) for the deployed container.
 #
-# DA-11bC-1: this layer COPIES ONLY the two files `get_settings()` actually needs
-# (`rag_app/__init__.py`, `rag_app/config.py` — neither imports any other `rag_app` module,
-# guarded by test_backend_image.py) instead of the whole `src/` tree. Docker's layer cache is
-# sequential: an earlier `COPY src ./src` (which changes on nearly every commit) would have
-# invalidated this ~2.1-2.3 GB download on every ordinary code-only change, in both a local
-# `docker build` and CI's `backend-image` job (no registry/GHA cache is configured there
-# either — see ci.yml). Ordinary commits now reuse this layer from cache; only a
-# `reranker_model`/`reranker_revision` bump (or a change to one of these two files) re-runs
-# the download.
+# DA-11bC-1: this layer COPIES ONLY the files `get_settings()` actually needs
+# (`rag_app/__init__.py`, `rag_app/config.py`, and the per-feature `rag_app/settings/`
+# package config.py is now allowed to import from — DEBT-077 option A, 15-invite; neither
+# `__init__.py`/`config.py` imports any other `rag_app` module, and `config.py` may only
+# import `rag_app.settings.*`, both guarded by test_backend_image.py) instead of the whole
+# `src/` tree. Docker's layer cache is sequential: an earlier `COPY src ./src` (which changes
+# on nearly every commit) would have invalidated this ~2.1-2.3 GB download on every ordinary
+# code-only change, in both a local `docker build` and CI's `backend-image` job (no
+# registry/GHA cache is configured there either — see ci.yml). Ordinary commits now reuse
+# this layer from cache; only a `reranker_model`/`reranker_revision` bump (or a change to one
+# of these files) re-runs the download. `rag_app/settings/` is copied as a whole directory
+# (not per-file) so a future feature's own settings module needs no Dockerfile edit either.
 COPY src/rag_app/__init__.py src/rag_app/config.py ./src/rag_app/
+COPY src/rag_app/settings ./src/rag_app/settings
 # ignore_patterns (T11.5.3, 11b block F) excludes redundant weight formats some Hub repos
 # ship alongside safetensors (bge-reranker-base's own repo carries BOTH a 1.1 GB
 # pytorch_model.bin AND a 1.1 GB model.safetensors for the SAME weights, plus an onnx/

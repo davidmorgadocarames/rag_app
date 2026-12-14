@@ -343,7 +343,7 @@ below).
 #### Access modes: who can sign in (DEC-072 = E1 + D1, T15.9.1-6)
 
 There is no open, self-service sign-up — **one** setting, `AUTH_MODE` (`enterprise` or
-`demo`), decides how the small number of accounts a deployment actually needs get created.
+`invite`), decides how the small number of accounts a deployment actually needs get created.
 Both targets this project ships to use it the same way, with a different value:
 
 - **Self-hosted install (`AUTH_MODE=enterprise`, the default if unset).** Accounts exist
@@ -357,7 +357,7 @@ Both targets this project ships to use it the same way, with a different value:
   DEBT-055c) is still provisioned only through the offline `rag_app.admin` CLI with direct
   server access (see "Operator guidance — a separate admin account" under Security below),
   never over the network — no API route can ever set `role='admin'`.
-- **Azure demo deployment (`AUTH_MODE=demo`, set on `secrag-backend`, T15.6.3).** The same
+- **Azure demo deployment (`AUTH_MODE=invite`, set on `secrag-backend`, T15.6.3).** The same
   Accounts panel also offers **Create an invite** (default 72 h, max 7 days): the raw
   register link (`https://<frontend>/register?invite=<token>`) is shown once, to send
   however the operator chooses (never e-mailed by the backend itself) — handing it to
