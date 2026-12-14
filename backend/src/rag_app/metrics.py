@@ -426,6 +426,30 @@ CORPUS_MANIFEST_VIOLATION_TOTAL = Counter(
     registry=REGISTRY,
 )
 
+# T15.21.7 (block guardrail-fix-2, guardrail-confirm item 7): chunks whose text matched the
+# jailbreak classifier's imperative shape at index time. FLAGGED only (indexing.py never
+# refuses on this -- see `indexing.scan_for_embedded_instructions`'s own docstring for why);
+# this counter is the admin-visible signal that a review may be worthwhile, never a blocker.
+CORPUS_INSTRUCTION_SCAN_FLAGGED_TOTAL = Counter(
+    "secrag_corpus_instruction_scan_flagged_total",
+    "Chunks flagged (never refused) by the index-time instruction scan (T15.21.7) because"
+    " their text matched the jailbreak classifier's imperative shape -- never the chunk"
+    " text, count only.",
+    registry=REGISTRY,
+)
+
+# DA-guardrail-fix-2-3 (fix round 1): a chunk whose `classify_jailbreak` call raised an
+# exception during the scan above -- caught, logged (id + exception class name only, never
+# the chunk text) and counted here, never aborting indexing (fail open is correct for a
+# FLAG-never-REFUSE control).
+CORPUS_INSTRUCTION_SCAN_ERROR_TOTAL = Counter(
+    "secrag_corpus_instruction_scan_error_total",
+    "Chunks the index-time instruction scan (T15.21.7) could not classify because"
+    " classify_jailbreak raised -- treated as not flagged, indexing continues regardless;"
+    " never the chunk text, count only.",
+    registry=REGISTRY,
+)
+
 # F70 (block answer-empty-citations): the local model occasionally answers with citation
 # markers only (e.g. "[1] [2]"), no body text -- a real reply the user must never see as-is.
 # Same closed-vocabulary discipline as the answer-cache counters above: the guard either
@@ -485,6 +509,16 @@ def observe_empty_answer(outcome: str) -> None:
 
 def observe_corpus_manifest_violation(reason: str) -> None:
     CORPUS_MANIFEST_VIOLATION_TOTAL.labels(reason=reason).inc()
+
+
+def observe_corpus_instruction_scan_flagged(count: int) -> None:
+    if count > 0:
+        CORPUS_INSTRUCTION_SCAN_FLAGGED_TOTAL.inc(count)
+
+
+def observe_corpus_instruction_scan_error(count: int) -> None:
+    if count > 0:
+        CORPUS_INSTRUCTION_SCAN_ERROR_TOTAL.inc(count)
 
 
 def counter_value(name: str, registry: CollectorRegistry = REGISTRY) -> float:

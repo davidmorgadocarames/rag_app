@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -65,7 +66,9 @@ CHEATSHEETS = f"{RAW}/CheatSheetSeries/master/cheatsheets"
 GITHUB_API = "https://api.github.com"
 CHEATSHEET_SERIES_REPO = "OWASP/CheatSheetSeries"
 ASVS_REPO = "OWASP/ASVS"
-CHEATSHEETS_SERIES_LISTING = f"{GITHUB_API}/repos/{CHEATSHEET_SERIES_REPO}/contents/cheatsheets"
+CHEATSHEETS_SERIES_LISTING = (
+    f"{GITHUB_API}/repos/{CHEATSHEET_SERIES_REPO}/contents/cheatsheets"
+)
 ASVS_LISTING = f"{GITHUB_API}/repos/{ASVS_REPO}/contents/4.0/en"
 GITHUB_ACCEPT = "application/vnd.github+json"
 
@@ -84,6 +87,20 @@ DEFAULT_REF = "master"
 # must not turn into an unbounded download.
 MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_EXTENDED_TOTAL_BYTES = 100 * 1024 * 1024  # 100 MB
+
+# DA-17-A-5 (block 17-B bugs-now item): a resolved GitHub commit SHA must look like one --
+# ``_resolve_ref`` raises rather than trusting an unexpected API response shape blindly.
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+# DA-17-A-5 secondary note (block 17-B bugs-now item): ``_download`` reads in chunks of
+# this size and aborts as soon as the running total exceeds its caller's cap, instead of
+# buffering an entire (possibly huge) response body in memory before any size check runs.
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+
+
+class DownloadTooLargeError(Exception):
+    """Raised by :func:`_download` when the response body exceeds ``max_bytes`` while
+    still streaming -- the caller never sees the (possibly huge) partial body."""
 
 
 @dataclass(frozen=True)
@@ -230,7 +247,9 @@ def _list_github_dir(api_url: str) -> list[dict[str, Any]]:
     with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
         data = json.loads(response.read().decode("utf-8"))
     if not isinstance(data, list):
-        raise ValueError(f"unexpected GitHub API response for {api_url}: not a directory listing")
+        raise ValueError(
+            f"unexpected GitHub API response for {api_url}: not a directory listing"
+        )
     return data
 
 
@@ -262,8 +281,14 @@ def _resolve_ref(repo: str, ref: str = DEFAULT_REF) -> str:
     with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
         data = json.loads(response.read().decode("utf-8"))
     sha = data.get("sha") if isinstance(data, dict) else None
-    if not sha:
-        raise ValueError(f"could not resolve ref {ref!r} for {repo}")
+    if not sha or not _SHA_RE.fullmatch(sha):
+        # DA-17-A-5: an unexpected GitHub API response shape (future API change, a proxy/
+        # cache anomaly) must never be trusted blindly -- it would otherwise be embedded
+        # verbatim in every listing/raw-file URL for the run and recorded as the
+        # manifest's ``pinned_ref``.
+        raise ValueError(
+            f"could not resolve ref {ref!r} for {repo}: invalid sha {sha!r}"
+        )
     return sha
 
 
@@ -339,12 +364,29 @@ def _encode_url(url: str) -> str:
     )
 
 
-def _download(url: str) -> bytes:
+def _download(url: str, *, max_bytes: int | None = None) -> bytes:
+    """Download ``url``'s body, streaming in ``_DOWNLOAD_CHUNK_BYTES`` chunks (DA-17-A-5
+    secondary note): when ``max_bytes`` is given, the download is aborted (raises
+    :class:`DownloadTooLargeError`) the moment the running total exceeds it, rather than
+    reading the whole -- possibly huge -- body into memory first and checking only
+    afterwards."""
     request = urllib.request.Request(
         _encode_url(url), headers={"User-Agent": USER_AGENT}
     )
     with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
-        return response.read()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise DownloadTooLargeError(
+                    f"exceeds per-file cap of {max_bytes} bytes while streaming"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
 
 
 def _looks_like_pdf(data: bytes) -> bool:
@@ -357,21 +399,16 @@ def fetch(source: Source, *, force: bool) -> Result:
         return Result(source.slug, "skipped", str(dest), dest.stat().st_size)
 
     try:
-        data = _download(source.url)
+        data = _download(source.url, max_bytes=MAX_FILE_BYTES)
+    except DownloadTooLargeError as exc:
+        # DA-17-A-3 / DA-17-A-5: a per-file cap -- an upstream file of unexpected size is
+        # rejected (now aborted mid-stream, never fully buffered) rather than written.
+        return Result(source.slug, "failed", str(dest), error=str(exc))
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as exc:
         return Result(source.slug, "failed", str(dest), error=str(exc))
 
     if not data:
         return Result(source.slug, "failed", str(dest), error="empty response")
-    if len(data) > MAX_FILE_BYTES:
-        # DA-17-A-3: a per-file cap -- an upstream file of unexpected size is rejected
-        # rather than written, same as the existing PDF-signature check below.
-        return Result(
-            source.slug,
-            "failed",
-            str(dest),
-            error=f"exceeds per-file cap of {MAX_FILE_BYTES} bytes",
-        )
     if source.kind == "pdf" and not _looks_like_pdf(data):
         return Result(source.slug, "failed", str(dest), error="not a valid PDF")
 
@@ -410,7 +447,11 @@ def write_manifest(
         entry["status"] = result.status if result else "unknown"
         items.append(entry)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_data = {"profile": profile.name, "attribution": profile.attribution, "items": items}
+    manifest_data = {
+        "profile": profile.name,
+        "attribution": profile.attribution,
+        "items": items,
+    }
     manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
 
 
