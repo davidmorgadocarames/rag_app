@@ -6,10 +6,13 @@ FROM python:3.12-slim@sha256:f77ac9e44ae96ef2c90b8053ea08c31f8be030f824196b0ae4d
 WORKDIR /app
 
 # System deps kept minimal; torch is installed CPU-only (pinned, from its own index) to keep
-# the image small, then the runtime pins from PyPI.
-COPY requirements-torch.txt requirements.txt ./
-RUN pip install --no-cache-dir -r requirements-torch.txt \
-    && pip install --no-cache-dir -r requirements.txt
+# the image small, then the runtime pins from PyPI. DEBT-008: both steps install from a
+# hash-locked lock file (--require-hashes refuses anything not listed with a matching hash);
+# torch stays its own RUN layer so its large wheel keeps its own Docker cache layer (DA-B2-3)
+# — requirements.lock.txt also pins torch (same hash), so re-installing it here is a no-op.
+COPY requirements-torch.lock.txt requirements.lock.txt ./
+RUN pip install --no-cache-dir --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-torch.lock.txt \
+    && pip install --no-cache-dir --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.lock.txt
 
 ENV PYTHONPATH=/app/src
 

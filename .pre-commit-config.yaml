@@ -25,9 +25,14 @@ repos:
         files: ^backend/
 
   # --- Secret scanning: blocks committing .env / keys / tokens ---
-  # Same gitleaks version as CI's gitleaks-action (8.24.3 on 2026-09-28).
+  # DEBT-028 (3): bumped from v8.24.3 (2026-09-28) to the latest release (v8.30.1,
+  # 2026-03-21, checked 2026-12-14 via `gh release view`). CI's gitleaks-action@v3 is a
+  # separately-released, self-contained action (its own compiled JS bundle) with no input
+  # to pin the underlying gitleaks binary version -- only this local pre-commit hook (built
+  # from source at this git tag) is independently pinnable; keeping gitleaks-action itself
+  # current is covered by test_github_actions_are_pinned_to_a_release_on_the_node24_runtime.
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.24.3
+    rev: v8.30.1
     hooks:
       - id: gitleaks
       # Gate step `gitleaks` (manual stage): the committed history, like CI. The hook above

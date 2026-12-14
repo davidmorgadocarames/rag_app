@@ -6,11 +6,13 @@ import datetime as dt
 import json
 import re
 import shutil
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from cryptography.fernet import Fernet
 
 from rag_app.devtools import (
     adr_links,
@@ -477,6 +479,55 @@ def test_an_osv_failure_fails_the_audit() -> None:
     assert errors == ["OSV query failed"]
 
 
+def test_the_jobs_image_lock_is_audited_as_its_own_pip_audit_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """DEBT-009/DEBT-037: the gate's dependency-audit must read BOTH hash-locked lock files
+    (the dev venv's and the slim jobs image's) via pip-audit's requirement-file mode (``-r``),
+    never the ambient venv -- a package only pinned in requirements-jobs.txt (e.g. the Azure
+    Blob client) was previously invisible to the gate (only CI's separate jobs-image job
+    audited it), and an orphan package the long-lived venv still has installed could
+    previously produce a false-positive finding for something never actually shipped."""
+    (tmp_path / "audit-exceptions.toml").write_text(EXCEPTIONS, encoding="utf-8")
+    npm_json = _write(tmp_path / "npm.json", json.dumps(NPM_REPORT))
+    osv_json = _write(tmp_path / "osv.json", json.dumps(OSV_CLEAN))
+    calls: list[Path] = []
+
+    def fake_run_json(cmd: list[str], cwd: Path) -> dict[str, Any]:
+        path = Path(cmd[-1])
+        calls.append(path)
+        assert "--no-deps" in cmd and "--disable-pip" in cmd
+        if path.name == "requirements-dev.lock.txt":
+            return {"dependencies": [{"name": "alembic", "version": "1.14.0", "vulns": []}]}
+        if path.name == "requirements-jobs.txt":
+            return {
+                "dependencies": [
+                    {
+                        "name": "azure-storage-blob",
+                        "version": "1.0.0",
+                        "vulns": [{"id": "GHSA-jobs-only-1", "aliases": []}],
+                    }
+                ]
+            }
+        raise AssertionError(f"unexpected pip-audit requirement file: {path}")
+
+    monkeypatch.setattr(dependency_audit, "_run_json", fake_run_json)
+    rc = dependency_audit.main(
+        [
+            "--root",
+            str(tmp_path),
+            "--npm-json",
+            str(npm_json),
+            "--osv-json",
+            str(osv_json),
+        ]
+    )
+    assert [p.name for p in calls] == ["requirements-dev.lock.txt", "requirements-jobs.txt"]
+    assert rc == 1  # azure-storage-blob's finding has no matching exception
+    captured = capsys.readouterr()
+    assert "azure-storage-blob" in captured.err and "GHSA-jobs-only-1" in captured.err
+
+
 def test_the_repository_exceptions_file_is_valid() -> None:
     entries, errors = dependency_audit.load_exceptions(REPO_ROOT / "audit-exceptions.toml")
     assert errors == []
@@ -497,6 +548,65 @@ def test_the_repository_exceptions_file_is_valid() -> None:
     python = [e for e in entries if e.ecosystem == "pypi"]
     assert all(e.reason.startswith(("INTERIM", "PERMANENT")) for e in python)
     assert all("reachab" in e.reason.lower() for e in python)
+
+
+# --- gitleaks custom rules (DEBT-028) --------------------------------------------------
+
+GITLEAKS_CONFIG = tomllib.loads((REPO_ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+
+
+def _gitleaks_rule(rule_id: str) -> re.Pattern[str]:
+    (rule,) = (r for r in GITLEAKS_CONFIG["rules"] if r["id"] == rule_id)
+    return re.compile(rule["regex"])
+
+
+def test_no_custom_gitleaks_rule_uses_lookaround() -> None:
+    """gitleaks' regexp engine is Go's RE2 (confirmed with a real `gitleaks detect` panic
+    while writing the DEBT-028 rules below: "invalid or unsupported Perl syntax: `(?!`") --
+    it has no lookahead/lookbehind support at all, unlike Python's `re`. A future edit that
+    reaches for `(?!`/`(?=`/`(?<=`/`(?<!` here would pass this file's own tests (Python's
+    `re` supports them) but break every real gitleaks run (pre-commit, CI, the pre-push
+    hook) the next time anyone runs it -- this guard catches that before it ships."""
+    for rule in GITLEAKS_CONFIG["rules"]:
+        assert "(?!" not in rule["regex"] and "(?=" not in rule["regex"]
+        assert "(?<" not in rule["regex"], rule["id"]
+
+
+def test_postgres_url_rule_matches_a_real_password_not_the_dev_placeholder() -> None:
+    rule = _gitleaks_rule("secrag-postgres-url-with-password")
+    real = "postgresql://appuser:Sup3rSecretPW9!@db.example.com:5432/ragdb"
+    placeholder = "postgresql://rag:rag@localhost:5432/ragdb"
+    assert rule.search(real)
+    # The rule itself still matches the dev placeholder (it looks like any other
+    # user:pass@host URL) -- it is the allowlist regex "rag:rag@" that suppresses it.
+    match = rule.search(placeholder)
+    assert match and re.search(r"rag:rag@", match.group(0))
+    assert not re.search(r"rag:rag@", real)
+
+
+def test_data_master_key_rule_matches_a_real_fernet_key_not_the_empty_default() -> None:
+    rule = _gitleaks_rule("secrag-data-master-key")
+    real_key = Fernet.generate_key().decode()
+    assert rule.search(f"DATA_MASTER_KEY={real_key}")
+    assert not rule.search("DATA_MASTER_KEY=")  # .env.example's documented empty default
+
+
+def test_jwt_secret_rule_matches_a_real_value_not_the_live_min_length_setting() -> None:
+    rule = _gitleaks_rule("secrag-jwt-secret")
+    assert rule.search("JWT_SECRET=aVeryLongRandomSecretValue1234567890")
+    # JWT_SECRET itself was removed in T15.2.5; JWT_SECRET_MIN_LENGTH is the still-live
+    # setting that must never false-positive just because it shares the "JWT_SECRET" prefix.
+    assert not rule.search("JWT_SECRET_MIN_LENGTH=32")
+
+
+def test_docker_compose_is_no_longer_path_allow_listed_whole() -> None:
+    """DEBT-028 (1): only the two dev-placeholder regexes stay allow-listed; the path entry
+    that used to exempt the whole file is gone."""
+    paths = GITLEAKS_CONFIG["allowlist"]["paths"]
+    assert not any("docker-compose" in p for p in paths)
+    regexes = GITLEAKS_CONFIG["allowlist"]["regexes"]
+    assert any("rag:rag@" in r for r in regexes)
+    assert any("POSTGRES_PASSWORD" in r for r in regexes)
 
 
 # --- schema-check ---------------------------------------------------------------------

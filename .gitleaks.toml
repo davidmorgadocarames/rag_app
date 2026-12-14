@@ -5,9 +5,21 @@ useDefault = true
 
 [allowlist]
 description = "Dev-only placeholders (no real secrets)"
+# DEBT-028 (1): docker-compose.yml used to be allow-listed WHOLE (a path entry below) --
+# narrowed to just the two dev-placeholder regexes it actually needs (rag:rag@ /
+# POSTGRES_PASSWORD: rag), so the file is scanned like any other tracked file for anything
+# else that might land in it. `.env.example` stays path-allow-listed: every value in it is
+# a documented placeholder/empty default by construction, never a real secret.
+# `sealed-secrets*.yaml` (T16.1.3) stays path-allow-listed for a different, structural reason
+# (not a convenience exemption like docker-compose.yml's old one): a `kind: SealedSecret`
+# manifest's `encryptedData` values are RSA/AES-sealed ciphertext by the Sealed Secrets
+# controller -- decryptable only by that k3d cluster's own private key, which never leaves
+# the cluster. The underlying plaintext is already a disposable, locally-generated value
+# (comment at the top of the file), and the ciphertext itself can never be a "real secret"
+# gitleaks could usefully flag.
 paths = [
   '''\.env\.example$''',
-  '''docker-compose\.yml$''',
+  '''sealed-secrets.*\.yaml$''',
 ]
 # Local dev credentials for the throwaway Postgres container (user:pass = rag:rag); the
 # generic git remote address (not a secret); one deliberate "real, non-disposable
@@ -21,6 +33,12 @@ paths = [
 # `"KEY-shaped-name": "sufficiently-random-looking-value"` pair in gitleaks' git-history scan,
 # including an already-committed earlier revision of this value (`age1dummyrecipient`, same
 # commits); the string is literally never a real age key, never used against a real cluster.
+# DEBT-028 (2026-12-14): a handful of doc/test placeholder DB credentials across the
+# DB-tooling test suite and runbook snippets (<pw>, u:p, u:pw, owner:pw, secrag_gate:pw,
+# pw-not-echoed, config.py's docstring example, the CI ephemeral Postgres password, and the
+# README's own "…" redaction convention for a runbook command) now match the new
+# secrag-postgres-url-with-password rule below -- narrow literal regexes, same convention as
+# rag:rag@ above, never a real credential shape.
 regexes = [
   '''rag:rag@''',
   '''POSTGRES_PASSWORD:\s*rag''',
@@ -28,6 +46,19 @@ regexes = [
   '''a@gmail\.com''',
   '''age1dummyrecipient''',
   '''fixture-not-a-real-key''',
+  ''':<pw>@''',
+  ''':p@''',
+  ''':pw@''',
+  ''':pw-not-echoed@''',
+  ''':pass@''',
+  ''':ci-throwaway@''',
+  ''':…@''',
+  # Deliberately secret-shaped POSITIVE fixtures in backend/tests/test_devtools.py, proving
+  # secrag-postgres-url-with-password / secrag-jwt-secret actually fire on a real-looking
+  # value (same rationale as the a@gmail.com / fixture-not-a-real-key fixtures above) --
+  # never real credentials, never reused anywhere else.
+  '''Sup3rSecretPW9!@db\.example\.com''',
+  '''aVeryLongRandomSecretValue1234567890''',
 ]
 
 # DEBT-042 (2026-11-14, user request): the project's OWN sender mailbox (SMTP_FROM / ACS
@@ -48,3 +79,37 @@ description = "A real free-mail-provider address committed to a tracked file (DE
 # matched until this was fixed).
 regex = '''[A-Za-z0-9._%+-]+@(?:gmail|googlemail|outlook|hotmail|live|yahoo|icloud|me|aol|protonmail|proton|gmx|yandex|zoho)\.(?:com|net|org|co\.uk)'''
 tags = ["email", "pii"]
+
+# DEBT-028 (2): custom rules for project secrets the default ruleset may miss. No capturing
+# groups (same pitfall as secrag-real-sender-mailbox above): a capturing group would make
+# gitleaks treat the captured text, not the whole match, as the "secret" the allowlist
+# regexes are checked against.
+[[rules]]
+id = "secrag-postgres-url-with-password"
+description = "A PostgreSQL connection URL with an embedded LITERAL password (DEBT-028) -- DATABASE_URL/PURGER_DATABASE_URL etc. are runtime secrets (env var / Azure secret), never a literal URL in a tracked file; the dev placeholder rag:rag@ is allow-listed above. The user/password classes exclude '$' and '{' so a shell- or Python-f-string-templated URL (gate.sh/backup_drill.sh build these from $GATE_DB_PASSWORD-style variables or $1/$2 positional params; an older test built one from an f-string {ENCODED}/{HOST} placeholder) is never flagged -- neither ever carries a literal value."
+regex = '''postgres(?:ql)?://[^\s:@/'"${]+:[^\s@/'"${]+@[^\s'"]+'''
+tags = ["secret", "database"]
+
+# DATA_MASTER_KEY is a Fernet key: urlsafe-base64 of 32 random bytes, always exactly 44
+# characters ending in "=" (keycheck.py / config.py validate this exact shape at startup).
+# The empty default in .env.example ("DATA_MASTER_KEY=") does not match (no 44-char value);
+# gitleaks' regexp engine is Go's RE2 (no lookahead/lookbehind -- confirmed with a real
+# `gitleaks detect` panic while writing this rule), so the longer setting name
+# DATA_MASTER_KEY_MIN_LENGTH (if one existed) is excluded simply because "_MIN_LENGTH"
+# cannot match the required `\s*[=:]` straight after the name, never by a lookahead.
+[[rules]]
+id = "secrag-data-master-key"
+description = "A real DATA_MASTER_KEY value (DEBT-028) -- a 44-char urlsafe-base64 Fernet key committed to a tracked file; the key lives only in the Azure secret + the user's own escrow, never in the repo"
+regex = '''DATA_MASTER_KEY\s*[=:]\s*['"]?[A-Za-z0-9_-]{43}=['"]?'''
+tags = ["secret", "key"]
+
+# JWT_SECRET itself was removed from the app in T15.2.5 (Bearer auth dropped in 12b); this
+# rule is now a defensive backstop only -- it still guards docs/scripts/history and any
+# accidental reintroduction. The still-live JWT_SECRET_MIN_LENGTH setting is excluded the
+# same way as DATA_MASTER_KEY above (no lookahead support in gitleaks' regexp engine): its
+# tiny integer value never reaches the required 16-char minimum anyway.
+[[rules]]
+id = "secrag-jwt-secret"
+description = "A real JWT_SECRET value (DEBT-028, defensive -- the setting itself was removed in T15.2.5) committed to a tracked file"
+regex = '''JWT_SECRET\s*[=:]\s*['"]?[A-Za-z0-9+/_=-]{16,}['"]?'''
+tags = ["secret", "key"]

@@ -639,8 +639,9 @@ after the `latency` step was added): `--full` ≈ 14 min (860 s: eval ≈ 4 min,
 main tree's `backend/.venv` when the checked tree's requirements hash equals the main tree's
 and the installed versions equal the pins; otherwise (a pushed commit that changes the pins)
 a venv cached per requirements hash under `$(git rev-parse --git-common-dir)/secrag-gate/venvs/`
-(built once with `uv`: same Python and CPU torch as the main venv, then
-`requirements-dev.txt`; the two most recent are kept). In the main tree a drifted venv is
+(built once with `uv`: `pip install --require-hashes` from the hash-locked
+`backend/requirements-dev.lock.txt`, DEBT-008 — torch + runtime + dev tooling in one call;
+the two most recent are kept). In the main tree a drifted venv is
 never rebuilt behind the developer's back: the gate fails (every mode, also `--only <step>`
 without the `venv` step — DA-B2-2) with the install command.
 `GATE_VENV=<dir>` overrides the choice (CI); the `venv` step still checks it.
@@ -686,15 +687,19 @@ app code (`get_settings()`, `make_engine()`, the API) would resolve anything but
 `secrag_test_*` database on a loopback, non-5432 port. `alembic.ini` keeps `sqlalchemy.url`
 empty (tested), so Alembic always follows `DATABASE_URL`.
 
-**Dependency audit.** `pip-audit` over the backend venv and `npm audit --omit=dev` over the
-frontend. Every advisory must match an entry of `audit-exceptions.toml` (advisory, package,
-ecosystem, reason, `expires` date); an expired entry fails even if the advisory is gone, and
-a duplicated entry is invalid. Each reason states how (or whether) the vulnerable code is
-reachable in SecRAG; `INTERIM` entries expire with the block that fixes them, `PERMANENT`
-ones (no fixed version) carry a re-review date. A package pip-audit cannot find on PyPI
-because of a local version label (`torch 2.14.0+cpu` from the PyTorch CPU index) is audited
-by its base version through the OSV API; any other unauditable package fails. CI runs the
-same step in the `cheap-checks` job.
+**Dependency audit.** `pip-audit` in requirement-file mode (`-r`, `--no-deps --disable-pip`)
+over the hash-locked `backend/requirements-dev.lock.txt` (dev venv) AND
+`backend/requirements-jobs.txt` (the slim jobs image's own pins, DEBT-009) — not the ambient
+venv (DEBT-037: a long-lived venv's orphan transitive packages can no longer produce a
+false-positive finding for something never actually shipped) — plus `npm audit --omit=dev`
+over the frontend. Every advisory must match an entry of `audit-exceptions.toml` (advisory,
+package, ecosystem, reason, `expires` date); an expired entry fails even if the advisory is
+gone, and a duplicated entry is invalid. Each reason states how (or whether) the vulnerable
+code is reachable in SecRAG; `INTERIM` entries expire with the block that fixes them,
+`PERMANENT` ones (no fixed version) carry a re-review date. A package pip-audit cannot find
+on PyPI because of a local version label (`torch 2.14.0+cpu` from the PyTorch CPU index) is
+audited by its base version through the OSV API; any other unauditable package fails. CI
+runs the same step in the `cheap-checks` job.
 
 **Links.** `adr-links` checks every relative link and heading anchor in tracked Markdown;
 with `RUNBOOK_PATH=<private runbook>` it also checks the runbook (unset → explicit SKIP).
