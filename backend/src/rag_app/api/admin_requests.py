@@ -188,9 +188,7 @@ def admin_requests_action(
     groups: list[str] | None = None
     if body.action == "suspend_user":
         if row.user_id is None:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST, "this request has no user to suspend"
-            )
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "this request has no user to suspend")
         switch_id = switch_store.accounts_suspend_user_id(row.user_id)
         category, mode = "accounts", "on"
     elif body.action == "block_ip":

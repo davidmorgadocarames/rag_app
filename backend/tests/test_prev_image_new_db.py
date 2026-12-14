@@ -32,7 +32,8 @@ DA-17-A-1 -- this file's own claim above about "without this file needing an edi
 disproved for that specific test, hence this fix; DA-17-A-2's merge-time note added 0018
 `switches` -- another model-touching migration, `Switch` -- to the window this function
 walks, which is exactly why the skip-ormless logic generalizes instead of hardcoding
-0015/0016)."""
+0015/0016; block 15-reqpanel-be's own 0020 `request_log` (`RequestLog`) is the same kind of
+slide again, dropping 0016 `MfaLockout` out of the window)."""
 
 from __future__ import annotations
 
@@ -221,18 +222,19 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
     17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
     block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
-    plain FILE-position window would have silently anchored AFTER 0016/0018's real class
-    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0016
-    (``mfa_lockouts``, block 15-H-mfa -- adds ``MfaLockout``) and 0018 (``switches``, block
-    15-switches-be -- adds ``Switch``); this assertion slides forward (via that function)
+    plain FILE-position window would have silently anchored AFTER 0018/0020's real class
+    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0018
+    (``switches``, block 15-switches-be -- adds ``Switch``) and 0020 (``request_log``, block
+    15-reqpanel-be -- adds ``RequestLog``); this assertion slides forward (via that function)
     every time a later block's migration actually touches `db/models.py`; a future such
     block's own assertions need updating to match, same as THIS merge did for 0015/0016
     (``StreamTask``/``StreamEvent`` dropped out of the window once 0018 `Switch` took their
-    place as the newer of the two model-touching migrations)."""
+    place, and as THIS block's own merge now does for 0016 `MfaLockout`, which drops out of
+    the window in turn once 0018 and 0020 are the two newest)."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
-    assert not hasattr(old, "MfaLockout")
     assert not hasattr(old, "Switch")
+    assert not hasattr(old, "RequestLog")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------

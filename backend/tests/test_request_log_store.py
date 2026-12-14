@@ -176,8 +176,10 @@ def test_list_requests_filters_by_time_range_and_paginates(db_engine: Engine) ->
 def _backdate(engine: Engine, request_id: uuid.UUID, days: int) -> None:
     with engine.begin() as conn:
         conn.execute(
-            text("UPDATE request_log SET created_at = now() - make_interval(days => :d)"
-                 " WHERE id = :id"),
+            text(
+                "UPDATE request_log SET created_at = now() - make_interval(days => :d)"
+                " WHERE id = :id"
+            ),
             {"d": days, "id": request_id},
         )
 

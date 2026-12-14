@@ -210,15 +210,19 @@ def main(argv: list[str] | None = None) -> int:
             deleted = retention_sweep(
                 engine, retention_days=args.retention_days, batch_size=args.batch_size
             )
-            print(f"request_log retention: {deleted} row(s) deleted (older than"
-                  f" {args.retention_days} d)")
+            print(
+                f"request_log retention: {deleted} row(s) deleted (older than"
+                f" {args.retention_days} d)"
+            )
             return 0
         while True:  # loop: the local compose runner, once wired
             deleted = retention_sweep(
                 engine, retention_days=args.retention_days, batch_size=args.batch_size
             )
-            print(f"request_log retention: {deleted} row(s) deleted (older than"
-                  f" {args.retention_days} d)")
+            print(
+                f"request_log retention: {deleted} row(s) deleted (older than"
+                f" {args.retention_days} d)"
+            )
             sys.stdout.flush()
             time.sleep(max(1, args.interval))
     finally:

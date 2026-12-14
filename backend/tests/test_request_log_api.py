@@ -97,9 +97,7 @@ def test_admin_requests_list_is_content_free_and_filters(db_engine: Engine) -> N
         suspicion_reason="jailbreak_blocked",
     )
 
-    response = client.get(
-        "/admin/requests", headers=headers, params={"user_id": str(user_id)}
-    )
+    response = client.get("/admin/requests", headers=headers, params={"user_id": str(user_id)})
     assert response.status_code == 200, response.text
     body = response.json()
     assert len(body["requests"]) == 2
@@ -256,9 +254,7 @@ def test_switch_off_feature_action_disables_a_launched_feature(db_engine: Engine
     with Session(db_engine) as session:
         assert switch_store.rollout_mode(session, "stack-health-endpoint") == "off"
 
-    cleanup = client.delete(
-        "/admin/switches/rollout:stack-health-endpoint", headers=headers
-    )
+    cleanup = client.delete("/admin/switches/rollout:stack-health-endpoint", headers=headers)
     assert cleanup.status_code == 200, cleanup.text
 
 
