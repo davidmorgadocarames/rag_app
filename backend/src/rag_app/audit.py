@@ -78,6 +78,11 @@ EVENT_NEW_ACCOUNT_CAP_HIT = "new_account_cap_hit"
 EVENT_INVITE_CREATED = "invite_created"
 EVENT_INVITE_REDEEMED = "invite_redeemed"
 EVENT_INVITE_REVOKED = "invite_revoked"
+# T15.19.1 (block dsar-export, dormant/X13): "export my data" -- both keyed by the OWNER's own
+# user_id (there is no admin involved in either). EVENT_EXPORT_DOWNLOADED is recorded by the
+# SAME atomic one-use token-consuming statement's caller, never on a mere status poll.
+EVENT_EXPORT_REQUESTED = "export_requested"
+EVENT_EXPORT_DOWNLOADED = "export_downloaded"
 
 EVENT_TYPES = frozenset(
     {
@@ -102,6 +107,8 @@ EVENT_TYPES = frozenset(
         EVENT_INVITE_CREATED,
         EVENT_INVITE_REDEEMED,
         EVENT_INVITE_REVOKED,
+        EVENT_EXPORT_REQUESTED,
+        EVENT_EXPORT_DOWNLOADED,
     }
 )
 
