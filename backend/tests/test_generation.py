@@ -3723,9 +3723,7 @@ def test_main_commits_the_session_so_an_alert_write_is_not_silently_lost(
     fake_session.__enter__ = MagicMock(return_value=fake_session)
     fake_session.__exit__ = MagicMock(return_value=False)
 
-    monkeypatch.setattr(
-        "rag_app.db.session.make_session_factory", lambda: _FakeSessionFactory()
-    )
+    monkeypatch.setattr("rag_app.db.session.make_session_factory", lambda: _FakeSessionFactory())
     monkeypatch.setattr(
         generation,
         "answer_question",

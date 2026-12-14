@@ -70,9 +70,7 @@ def test_rate_limiter_evicts_an_idle_bucket_once_it_would_truly_be_full_again() 
     assert limiter.allow("a", 1, now=11) is False
 
 
-def test_rate_limiter_idle_eviction_never_grants_more_tokens_than_true_refill_math_allows() -> (
-    None
-):
+def test_rate_limiter_idle_eviction_never_grants_more_tokens_than_true_refill_math_allows() -> None:
     """DA-guardrail-fix-2-2 repro. Fails on pre-fix code: a `refill_per_second=0` bucket can
     NEVER naturally recover once exhausted -- true refill math says it stays at 0 tokens
     forever -- yet the pre-fix `_evict_idle` dropped it unconditionally once `idle_ttl_seconds`
