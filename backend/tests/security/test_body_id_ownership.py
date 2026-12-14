@@ -72,6 +72,13 @@ NOT_OWNED_BODY_ID_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
         # requester against an "owner" of the switch (there is none -- a switch is a shared
         # system setting an admin may affect for any user). Correct control for this shape.
         ("POST", "/admin/switches", "switch_id"),
+        # T15.15.1 (block 15-reqpanel-be): `feature_id` (only present for the
+        # "switch_off_feature" action) names a rollout target in `rag_app.features.REGISTRY`,
+        # never a per-requester owned object -- same admin-authorisation shape as
+        # `switch_id` above (`admin:users` + MFA step-up + `require_csrf` +
+        # `record_admin_action`); `rag_app.rollout.validate_rollout_target` also refuses an
+        # unknown/dormant/dev-only id before anything is written.
+        ("POST", "/admin/requests/{request_id}/actions", "feature_id"),
     }
 )
 

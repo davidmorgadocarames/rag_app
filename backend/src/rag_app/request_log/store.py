@@ -1,0 +1,229 @@
+"""The persisted ``request_log`` table (T15.15.1, block 15-reqpanel-be): one row per request
+an admin may want to see or act on through the live requests panel. See
+``rag_app.db.models.RequestLog`` for the full schema rationale.
+
+**"Never content" is structural, not a filter.** :func:`record_request` has no parameter a
+caller could pass a prompt, an answer or a document chunk through -- there is nowhere for
+request/response content to go even if a future call site tried. Every field it does accept
+is metadata already treated as safe to log elsewhere in this codebase: ``kind``/``result``
+are short labels (same shape as ``rag_app.audit``'s event types, but not a closed
+vocabulary -- a future call site names its own request kind, no central enum to edit),
+``user_id`` is the opaque id convention ``rag_app.audit.AuditEvent.user_id`` already uses
+(no FK, nulled on erasure -- see ``rag_app.erasure.PURGE_STEPS``' ``request_log`` entry),
+and ``ip_hmac`` is ``rag_app.audit.ip_hmac``'s own keyed digest, never a raw address.
+
+**Filters** (:func:`list_requests`) are read-only and admin-only (``rag_app.api.
+admin_requests``) -- ``kind``/``result``/``user_id``/``suspicious_only``/``since``/``until``,
+newest first, paginated.
+
+**Actions** (suspend user, block IP, switch off a feature) are deliberately NOT implemented
+in this module: ``rag_app.api.admin_requests`` calls straight into ``rag_app.switches.
+store`` (the merged 15-switches-be machinery) for all three, so a requests-panel action is
+audited, step-up-gated and validated exactly like every other admin switch -- this module
+never duplicates that logic, it only tells the caller WHICH user/IP a given log row names.
+
+**Retention (DEC-106, 7 days).** :func:`retention_sweep` is the standalone CLI's own query
+below (``python -m rag_app.request_log retain|loop``, run as ``secrag_retention``) -- same
+batched, own-lock/statement-timeout shape as ``rag_app.audit.retention_sweep``. Not yet
+wired into a compose service or a k8s CronJob (self-reported boundary, see this block's own
+report): ``rag_app.purger.py`` already belongs to a concurrently-running sibling block at
+the time this one was written (ORCHESTRATION.md "Concurrency": never edit another running
+block's declared files), so the sweep ships as its own CLI/role first, the same way
+``audit-retention-cronjob.yaml`` shipped suspended ahead of ``audit_events`` existing.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from dataclasses import dataclass
+
+from sqlalchemy import Engine, delete, select, text
+from sqlalchemy.orm import Session
+
+from rag_app.db.models import RequestLog
+
+# DEC-106 (2026-12-10 19:16): 7 days, configurable -- change this constant and nowhere else
+# (same "module constant is the one source of truth" convention as rag_app.audit.
+# AUDIT_RETENTION_DAYS / rag_app.lockout.LOCKOUT_RETENTION_DAYS).
+REQUEST_LOG_RETENTION_DAYS = 7
+
+
+@dataclass(frozen=True)
+class RequestLogRecord:
+    id: uuid.UUID
+    created_at: dt.datetime
+    user_id: uuid.UUID | None
+    kind: str
+    result: str
+    latency_ms: int | None
+    tokens: int | None
+    suspicion_reason: str | None
+    ip_hmac: str | None
+
+
+def _to_record(row: RequestLog) -> RequestLogRecord:
+    return RequestLogRecord(
+        id=row.id,
+        created_at=row.created_at,
+        user_id=row.user_id,
+        kind=row.kind,
+        result=row.result,
+        latency_ms=row.latency_ms,
+        tokens=row.tokens,
+        suspicion_reason=row.suspicion_reason,
+        ip_hmac=row.ip_hmac,
+    )
+
+
+def record_request(
+    session: Session,
+    *,
+    kind: str,
+    result: str,
+    user_id: uuid.UUID | str | None = None,
+    latency_ms: int | None = None,
+    tokens: int | None = None,
+    suspicion_reason: str | None = None,
+    ip_hmac: str | None = None,
+) -> RequestLogRecord:
+    """Adds the row (caller commits, same convention as ``rag_app.admin_audit.
+    record_admin_action`` / ``rag_app.audit.record_event``). Metadata only -- see this
+    module's own docstring for why there is no way to pass request/response content here."""
+    if not kind:
+        raise ValueError("kind must not be empty")
+    if not result:
+        raise ValueError("result must not be empty")
+    row = RequestLog(
+        user_id=uuid.UUID(str(user_id)) if user_id is not None else None,
+        kind=kind,
+        result=result,
+        latency_ms=latency_ms,
+        tokens=tokens,
+        suspicion_reason=suspicion_reason,
+        ip_hmac=ip_hmac,
+    )
+    session.add(row)
+    session.flush()
+    return _to_record(row)
+
+
+def get_request(session: Session, request_id: uuid.UUID | str) -> RequestLogRecord | None:
+    row = session.get(RequestLog, uuid.UUID(str(request_id)))
+    return _to_record(row) if row is not None else None
+
+
+def list_requests(
+    session: Session,
+    *,
+    kind: str | None = None,
+    result: str | None = None,
+    user_id: uuid.UUID | str | None = None,
+    suspicious_only: bool = False,
+    since: dt.datetime | None = None,
+    until: dt.datetime | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[RequestLogRecord]:
+    """Newest first, paginated. ``suspicious_only`` filters to rows with a non-null
+    ``suspicion_reason`` -- the panel's own "show me what looked wrong" toggle."""
+    stmt = select(RequestLog).order_by(RequestLog.created_at.desc())
+    if kind is not None:
+        stmt = stmt.where(RequestLog.kind == kind)
+    if result is not None:
+        stmt = stmt.where(RequestLog.result == result)
+    if user_id is not None:
+        stmt = stmt.where(RequestLog.user_id == uuid.UUID(str(user_id)))
+    if suspicious_only:
+        stmt = stmt.where(RequestLog.suspicion_reason.is_not(None))
+    if since is not None:
+        stmt = stmt.where(RequestLog.created_at >= since)
+    if until is not None:
+        stmt = stmt.where(RequestLog.created_at <= until)
+    stmt = stmt.limit(limit).offset(offset)
+    return [_to_record(row) for row in session.scalars(stmt)]
+
+
+def delete_request_for_test(session: Session, request_id: uuid.UUID) -> None:
+    """Test-only helper (no production call site): removes one row outright. Production
+    deletion of a ``request_log`` row only ever happens through :func:`retention_sweep`
+    (age-based) -- never a per-row admin delete, same "no UPDATE/DELETE for secrag_app"
+    discipline as ``audit_events``."""
+    session.execute(delete(RequestLog).where(RequestLog.id == request_id))
+
+
+# --- retention (age-based, no X3 purge step: this is NOT a per-user batch) -----------------
+
+_RETENTION_SQL = """
+    WITH victim AS (
+        SELECT id FROM request_log WHERE created_at < now() - make_interval(days => :days)
+         LIMIT :n FOR UPDATE SKIP LOCKED)
+    DELETE FROM request_log WHERE id IN (SELECT id FROM victim)
+"""
+
+
+def retention_sweep(
+    engine: Engine, *, retention_days: int = REQUEST_LOG_RETENTION_DAYS, batch_size: int = 1000
+) -> int:
+    """Age-based retention sweep (``secrag_retention``): deletes ``request_log`` rows older
+    than ``retention_days`` -- same batched, short-transaction shape as ``rag_app.audit.
+    retention_sweep``/``rag_app.lockout.purge_expired_lockouts``. Returns the number
+    deleted."""
+    deleted = 0
+    while True:
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '2s'"))
+            conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+            batch = conn.execute(
+                text(_RETENTION_SQL), {"days": retention_days, "n": batch_size}
+            ).rowcount
+        deleted += batch
+        if batch < batch_size:
+            break
+    return deleted
+
+
+# --- CLI (not yet wired into a compose service/CronJob -- see this module's own docstring) --
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import sys
+    import time
+
+    from rag_app.db.session import make_engine
+
+    parser = argparse.ArgumentParser(prog="python -m rag_app.request_log")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    retain = sub.add_parser("retain", help="one retention sweep over request_log")
+    retain.add_argument("--retention-days", type=int, default=REQUEST_LOG_RETENTION_DAYS)
+    retain.add_argument("--batch-size", type=int, default=1000)
+    loop = sub.add_parser("loop", help="run the retention sweep every --interval seconds")
+    loop.add_argument("--interval", type=int, default=86400)
+    loop.add_argument("--retention-days", type=int, default=REQUEST_LOG_RETENTION_DAYS)
+    loop.add_argument("--batch-size", type=int, default=1000)
+    args = parser.parse_args(argv)
+
+    engine = make_engine()
+    try:
+        if args.cmd == "retain":
+            deleted = retention_sweep(
+                engine, retention_days=args.retention_days, batch_size=args.batch_size
+            )
+            print(f"request_log retention: {deleted} row(s) deleted (older than"
+                  f" {args.retention_days} d)")
+            return 0
+        while True:  # loop: the local compose runner, once wired
+            deleted = retention_sweep(
+                engine, retention_days=args.retention_days, batch_size=args.batch_size
+            )
+            print(f"request_log retention: {deleted} row(s) deleted (older than"
+                  f" {args.retention_days} d)")
+            sys.stdout.flush()
+            time.sleep(max(1, args.interval))
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
