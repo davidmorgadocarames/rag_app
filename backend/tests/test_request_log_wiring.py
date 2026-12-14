@@ -234,20 +234,22 @@ def test_mfa_step_up_outcomes_write_rows_with_suspicion_only_when_locked(
         "/account/mfa/step-up", json={"code": _next_code(secret)}, headers=_csrf_header(login)
     )
     assert step_up.status_code == 200
+    # T12.3.5: a SUCCESSFUL step-up rotates the session (and reissues the CSRF cookie) --
+    # every call from here on must use THIS response's CSRF token, not the stale
+    # pre-rotation one from `login` (a stale token fails CSRF validation before the route
+    # body -- including the lockout counter -- ever runs, which would make every
+    # "failure" below silently a CSRF 403 instead of a real one).
+    csrf_headers = _csrf_header(step_up)
 
     # MFA_LOCKOUT_THRESHOLD free failures, plus ONE more that SETS the lock -- all still
     # 403 (the lock is only checked at the START of the NEXT request); same convention as
     # test_mfa.py's own test_an_alerts_failure_never_changes_the_mfa_step_up_outcome and
     # auth.login's own LOCKOUT_THRESHOLD + 1 pattern.
     for _ in range(MFA_LOCKOUT_THRESHOLD + 1):
-        bad = client.post(
-            "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(login)
-        )
+        bad = client.post("/account/mfa/step-up", json={"code": "000000"}, headers=csrf_headers)
         assert bad.status_code == 403, bad.text
-    locked = client.post(
-        "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(login)
-    )
-    assert locked.status_code == 429
+    locked = client.post("/account/mfa/step-up", json={"code": "000000"}, headers=csrf_headers)
+    assert locked.status_code == 429, locked.text
 
     with Session(api_env) as session:
         rows = request_log_store.list_requests(session, kind="mfa", user_id=user_id, limit=50)
