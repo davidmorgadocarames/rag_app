@@ -235,7 +235,11 @@ def test_mfa_step_up_outcomes_write_rows_with_suspicion_only_when_locked(
     )
     assert step_up.status_code == 200
 
-    for _ in range(MFA_LOCKOUT_THRESHOLD):
+    # MFA_LOCKOUT_THRESHOLD free failures, plus ONE more that SETS the lock -- all still
+    # 403 (the lock is only checked at the START of the NEXT request); same convention as
+    # test_mfa.py's own test_an_alerts_failure_never_changes_the_mfa_step_up_outcome and
+    # auth.login's own LOCKOUT_THRESHOLD + 1 pattern.
+    for _ in range(MFA_LOCKOUT_THRESHOLD + 1):
         bad = client.post(
             "/account/mfa/step-up", json={"code": "000000"}, headers=_csrf_header(login)
         )
@@ -253,7 +257,7 @@ def test_mfa_step_up_outcomes_write_rows_with_suspicion_only_when_locked(
 
     assert len(by_result["success"]) == 1
     assert by_result["success"][0].suspicion_reason is None
-    assert len(by_result["failure"]) == MFA_LOCKOUT_THRESHOLD
+    assert len(by_result["failure"]) == MFA_LOCKOUT_THRESHOLD + 1
     assert all(r.suspicion_reason is None for r in by_result["failure"])
     assert len(by_result["locked"]) == 1
     assert by_result["locked"][0].suspicion_reason == "repeated_failures"
