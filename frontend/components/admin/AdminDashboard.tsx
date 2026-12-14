@@ -55,6 +55,7 @@ import FeatureDrawer from "./FeatureDrawer";
 import LatencyPanel from "./LatencyPanel";
 import QualityPanel from "./QualityPanel";
 import StatusBadge from "./StatusBadge";
+import SwitchesPanel from "./SwitchesPanel";
 import TriagePanel from "./TriagePanel";
 
 // Azure (T13.4.2): low frequency + a manual "Refresh now" button, never a tight loop --
@@ -77,6 +78,7 @@ type Section =
   | "erasure"
   | "audit"
   | "accounts"
+  | "switches"
   | "lab"
   // T15.10.1: the dummy feature's own admin-section fixture (stage "dormant" below) --
   // proves SECTION_DEFS filters a dormant entry out of the nav exactly like a dormant
@@ -94,6 +96,9 @@ const SECTION_DEFS: { key: Section; label: string; stage: Stage }[] = [
   // T15.9.5 (DEC-072 = E1 + D1): same "no mockup, append after the existing sections"
   // precedent as Audit above -- admin-created accounts + one-time invite links.
   { key: "accounts", label: "Accounts", stage: "launched" },
+  // T15.14.2 (block 15-switches-fe): same "no mockup, append after the existing sections"
+  // precedent as Audit/Accounts above -- emergency switches + feature rollout.
+  { key: "switches", label: "Switches", stage: "launched" },
   { key: "lab", label: "Defence lab", stage: "launched" },
   { key: "dummy-feature", label: "Dummy feature", stage: "dormant" },
 ];
@@ -481,6 +486,7 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
     // T15.9.5: never fetched on the hot poll/SSE path (same lazy-load precedent as "audit"
     // above) -- the panel loads its own invite list the first time it is opened.
     accounts: "manage",
+    switches: "manage",
     lab: "local",
     // T15.10.1: never shown in the normal shape (filtered out below) -- only reachable with
     // previewAll.
@@ -647,6 +653,7 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
             <AuditPanel events={auditEvents} loading={auditLoading} onRefresh={refreshAudit} />
           )}
           {section === "accounts" && <AccountsPanel />}
+          {section === "switches" && <SwitchesPanel />}
           {section === "lab" && <DefenceLabPanel features={features} />}
           {/* T15.10.1: the dummy feature's fixture panel -- stage "dormant", never reachable
               (and never in the nav) outside previewAll; proves the section filter above has

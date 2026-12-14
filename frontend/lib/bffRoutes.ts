@@ -92,6 +92,12 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   // before, 404 in local (the lab is off in Azure, LAB_ENABLED, so this never surfaced there).
   { method: "POST", pattern: /^\/admin\/lab\/run\/[^/]+$/ },
   { method: "GET", pattern: /^\/admin\/lab\/runs$/ },
+  // T15.14.2 (block 15-switches-fe; backend T15.14.1): emergency switches + feature rollout
+  // -- the backend gates every one of these with require_permission_and_mfa + CSRF, same
+  // discipline as every other admin route; this allow-list only decides what reaches it.
+  { method: "GET", pattern: /^\/admin\/switches$/ },
+  { method: "POST", pattern: /^\/admin\/switches$/ },
+  { method: "DELETE", pattern: /^\/admin\/switches\/[^/]+$/ },
 ];
 
 /** Whether ``method path`` (upstream path, no "/api" prefix) is on the allow-list.

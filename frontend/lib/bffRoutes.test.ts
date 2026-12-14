@@ -190,6 +190,11 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   adminLabRun: () => api.adminLabRun(),
   adminLabRunProbe: () => api.adminLabRunProbe("sql-injection"),
   adminLabRuns: () => api.adminLabRuns(),
+  // T15.14.2 (block 15-switches-fe): emergency switches + feature rollout.
+  adminSwitchesList: () => api.adminSwitchesList(),
+  adminSetSwitch: () =>
+    api.adminSetSwitch({ switch_id: "chat:pause_all", category: "chat", mode: "on" }),
+  adminClearSwitch: () => api.adminClearSwitch("chat:pause_all"),
   listConversations: () => api.listConversations(),
   getConversation: () => api.getConversation("conv-1"),
   renameConversation: () => api.renameConversation("conv-1", "new title"),
@@ -252,6 +257,10 @@ test("DEBT-073 guard, part 2: every route lib/api.ts actually calls is on the BF
   assert.ok(seen.includes("POST /admin/invites"));
   assert.ok(seen.includes("GET /admin/invites"));
   assert.ok(seen.includes("POST /admin/invites/invite-1/revoke"));
+  // T15.14.2: the switches routes this block added.
+  assert.ok(seen.includes("GET /admin/switches"));
+  assert.ok(seen.includes("POST /admin/switches"));
+  assert.ok(seen.includes("DELETE /admin/switches/chat%3Apause_all"));
 });
 
 test("DEBT-073 guard, negative control: an unlisted path is refused (proves the guard above is not vacuous)", () => {
