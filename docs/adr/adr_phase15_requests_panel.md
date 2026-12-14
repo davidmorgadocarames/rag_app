@@ -6,9 +6,10 @@
   (`GET /admin/requests`)
   and three admin actions (`POST /admin/requests/{id}/actions`: suspend user, block IP,
   switch off a feature), admin-only, step-up (MFA) gated, audited, 7-day retention
-  (DEC-106). No request path yet writes a row, and the "block IP" action's switch is not
-  yet enforced anywhere — see "Self-reported boundaries" below, written at the same time
-  as the design, not after.
+  (DEC-106). **Updated by block `reqpanel-wire` (T15.15.3, DEC-129, see below):** chat,
+  login and MFA step-up now write rows through the real routes; the "block IP" action's
+  switch is still not enforced anywhere — see "Self-reported boundaries" below, written at
+  the same time as the design, not after.
 - **Branch:** `blk/15-reqpanel-be` (worktree-policy-v2, from `next` @ `85b073b`).
 - **Related:** `docs/adr/adr_phase15_switches.md` (the machinery every action here reuses);
   `rag_app.db.models.RequestLog`'s own docstring (full schema rationale);
@@ -82,3 +83,64 @@ is the declared file, `rag_app.api.features.reqpanel` is the one-line
   shape as `audit-retention-cronjob.yaml` shipping suspended ahead of `audit_events`
   existing — the CLI/role exist and are tested (`test_request_log_store.py`'s retention
   tests call the sweep function directly), but no scheduler invokes them yet.
+
+## Update (T15.15.3, block `reqpanel-wire`, DEC-129) — wiring real request paths
+
+**`record_request_safe` (new, in `rag_app.request_log.store`) is the one failure-tolerant
+entry point every real path below calls.** Its own short-lived session off a lazily built,
+process-wide pooled engine (built once under a lock, same shape as
+`rag_app.api.conversations._stream_session_factory`) — never a fresh engine per call, which
+would add real connection-setup overhead to every single chat turn or login. Any exception
+(DB down, pool exhausted) is caught and logged by class name only, never re-raised: the
+request it describes finishes exactly as it would without this call existing at all.
+
+- **Chat** (`rag_app.api.conversations.chat_stream`, `POST /chat/stream` — today's only chat
+  route; v1 and v2 share the same backend turn shape, DEC-125): the SSE generator
+  (`_chat_events`) sets a mutable `result_holder` at each of its own existing exit points
+  (blocked/key-unavailable/storage-failed/retrieval-failed/generation-failed/interrupted/ok);
+  `_chat_events_with_metrics` wraps it in one `try/finally` so exactly one row is written
+  per real turn, whatever the exit path, read back from `result_holder` — never duplicated,
+  never skipped. `rag_app.assistant.core.record_chat_request` is the ONE place that fixes
+  `kind="chat"` and forwards to `record_request_safe`, so a future v2 chat route reuses it
+  rather than re-deriving the same mapping (this is what DEC-125 asked for: "new chat logic
+  lives in assistant/core.py so it is shared by v1 and the future v2").
+- **Login** (`rag_app.api.auth.login`): a `record_request_safe` call next to each existing
+  `audit.record_event` call, on the SAME five outcomes that route already distinguishes
+  (`locked`, `invalid_credentials`, `account_suspended`, `general_lockdown`, `success`).
+  `suspicion_reason="repeated_failures"` is set ONLY on the `locked` branch — the ONE place
+  an existing guard (the per-email lockout counter) has already decided this address crossed
+  its own threshold; an ordinary single wrong password carries no suspicion label. The
+  per-IP spraying guard (`rag_app.spray_guard`) raises its own 429 AFTER this row is already
+  written for the current attempt, so a sprayed attempt's own row never gets a special
+  suspicion label either — a disclosed limitation, not a bug: the spray guard's decision is
+  about the attacker's PATTERN across many different accounts/addresses, not about any one
+  attempt in isolation, and it already has its own real-time 429 + rate-limit-block audit
+  row independent of this log.
+- **MFA step-up** (`rag_app.api.admin.mfa_step_up`, `POST /account/mfa/step-up` — the actual
+  re-authentication gate; enroll/confirm are account-setup, not an attack-relevant surface,
+  and are out of this row's scope): same shape as login, on its three outcomes (`locked`,
+  `failure`, `success`), `suspicion_reason="repeated_failures"` only on `locked` (the
+  per-account MFA-lockout guard already decided).
+- **Agent-tool calls:** no real call site exists anywhere in this tree yet (`agent_tools:`
+  today is only an emergency-switch id prefix, X13 dormant — the pipeline it would gate does
+  not exist). Per this row's own instructions, the hook is a documented paragraph in
+  `rag_app.request_log.store`'s own module docstring: the future call site should call
+  `record_request_safe(kind="agent_tool", ...)`.
+
+**`backend/src/rag_app/api/admin.py` was not in this block's original declared `touches`**
+(MFA step-up lives there, not in `auth.py`) — added to `PARALLEL_PLAN.md`'s `touches` for
+`reqpanel-wire` before editing it (living graph rule), checked against every currently
+`running` sibling (no collision). `python tools/ops/dag.py validate` then reports exactly
+one new `ERROR` (`reqpanel-wire` ~ `21-B`, both touching `admin.py` verbatim) — `21-B` is
+`status: todo`, deep in Phase 21 behind `21-0`, not scheduled anywhere near this block's own
+short lifetime; see this block's own `status/blocks/reqpanel-wire.md` "Needs the user's
+decision" for the orchestrator's options.
+
+### Self-reported boundary (this update)
+
+**Latency budget:** not re-measured with a dedicated micro-benchmark in this block — the
+existing `gate.sh --full` `latency` step already exercises `/chat/stream` under this new
+code on every run, and the write itself is one more INSERT on an already-pooled connection
+(the same marginal cost `rag_app.audit.record_event`'s own writes already add on these same
+paths), so no new, separate timing test was written; the gate's own `latency` step is the
+real check this row's own "latency budget unchanged" wording actually points at.

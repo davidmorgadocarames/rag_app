@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import re
 import time
+import uuid
 from dataclasses import dataclass
 
 from rag_app import metrics
@@ -65,6 +66,7 @@ __all__ = [
     "retrieval_query",
     "generation_query",
     "named_owasp_version",
+    "record_chat_request",
 ]
 __all__ += ["answer_cache_lookup", "answer_cache_store", "current_cache_generation"]
 
@@ -201,3 +203,30 @@ def named_owasp_version(text: str) -> str | None:
     """
     match = _OWASP_EDITION_RE.search(text)
     return match.group(1) if match else None
+
+
+def record_chat_request(
+    *,
+    user_id: uuid.UUID | str | None,
+    result: str,
+    latency_ms: int | None = None,
+    tokens: int | None = None,
+    ip_hmac: str | None = None,
+) -> None:
+    """The ONE place every chat route version calls to log a ``request_log`` row for a chat
+    turn (T15.15.3, DEC-129; DEC-125: new chat logic lives here so a future v2 route shares
+    this instead of re-deriving the same ``kind="chat"``/field mapping). Thin pass-through
+    onto :func:`rag_app.request_log.store.record_request_safe` -- metadata only (never a
+    prompt, an answer or a citation; see that function's own docstring for the
+    failure-tolerant, never-raises contract). ``rag_app.api.conversations.chat_stream`` is
+    today's only caller."""
+    from rag_app.request_log.store import record_request_safe
+
+    record_request_safe(
+        kind="chat",
+        result=result,
+        user_id=user_id,
+        latency_ms=latency_ms,
+        tokens=tokens,
+        ip_hmac=ip_hmac,
+    )

@@ -54,6 +54,7 @@ from rag_app.erasure import (
 )
 from rag_app.invites import redeem_invite
 from rag_app.password_policy import validate_password
+from rag_app.request_log.store import record_request_safe
 from rag_app.risk import is_disposable, is_high_risk, signup_risk_score
 from rag_app.security import (
     dummy_password_hash,
@@ -652,6 +653,15 @@ def login(
             result="blocked",
         )
         session.commit()
+        # T15.15.3 (DEC-129): `suspicion_reason="repeated_failures"` ONLY here -- the
+        # lockout guard above has already decided this address crossed its own threshold;
+        # a single ordinary wrong-password attempt below never gets this label.
+        record_request_safe(
+            kind="login",
+            result="locked",
+            suspicion_reason="repeated_failures",
+            ip_hmac=audit.ip_hmac(settings.lockout_hmac_secret, _client_ip(http)),
+        )
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "too many failed attempts; account temporarily locked",
@@ -696,6 +706,15 @@ def login(
             result="invalid_credentials",
         )
         session.commit()
+        # T15.15.3 (DEC-129): no suspicion_reason here -- a single wrong password/unknown
+        # email has not yet crossed any guard's own threshold (see the lockout branch above
+        # for the case where it has).
+        record_request_safe(
+            kind="login",
+            result="invalid_credentials",
+            user_id=user.id if user is not None else None,
+            ip_hmac=audit.ip_hmac(settings.lockout_hmac_secret, _client_ip(http)),
+        )
         # T15.11.1 (12-attack review req C1): per-IP spraying guard -- bucketed by the
         # client IP ALONE, across every DIFFERENT account this address has tried, never by
         # email+ip like `rate_limit_login` above (which a spraying attacker defeats simply
@@ -715,6 +734,12 @@ def login(
             session, audit.EVENT_LOGIN_FAILURE, user_id=user.id, result="account_suspended"
         )
         session.commit()
+        record_request_safe(
+            kind="login",
+            result="account_suspended",
+            user_id=user.id,
+            ip_hmac=audit.ip_hmac(settings.lockout_hmac_secret, _client_ip(http)),
+        )
         raise HTTPException(status.HTTP_403_FORBIDDEN, "account suspended")
     # T15.14.1 (block 15-switches-wire): ``general:lockdown`` -- a non-admin credential that
     # is otherwise perfectly correct still never gets a session while the switch is engaged
@@ -726,6 +751,12 @@ def login(
             session, audit.EVENT_LOGIN_FAILURE, user_id=user.id, result="general_lockdown"
         )
         session.commit()
+        record_request_safe(
+            kind="login",
+            result="general_lockdown",
+            user_id=user.id,
+            ip_hmac=audit.ip_hmac(settings.lockout_hmac_secret, _client_ip(http)),
+        )
         raise HTTPException(status.HTTP_403_FORBIDDEN, "general lockdown is active")
 
     lockout.clear_lockout(session, settings.lockout_hmac_secret, request.email)
@@ -736,6 +767,12 @@ def login(
     raw_session = session_service.create_session(session, user, device_hint=device_hint)
     audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user.id, result="success")
     session.commit()
+    record_request_safe(
+        kind="login",
+        result="success",
+        user_id=user.id,
+        ip_hmac=audit.ip_hmac(settings.lockout_hmac_secret, _client_ip(http)),
+    )
     set_session_cookie(response, raw_session)
     set_csrf_cookie(response, raw_session)
     # DEC-050 (T13.J4-fix, DA-13-J3J4-5): a SUCCESSFUL login triggers the Ollama warm-up
