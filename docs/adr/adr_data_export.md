@@ -1,11 +1,13 @@
 # ADR — "Export my data" (block dsar-export, T15.19.1, DEC-092 = C2)
 
 - **Status:** Done. Ships **dormant** (X13, DEC-076): `rag_app.api.features.data_export`
-  registers its router `stage="dormant"`, `launch_target="15-P"` — none of its three routes
-  (`POST /account/export`, `GET /account/export/status`, `GET /account/export/download`) exist
-  in the normal (prod) shape until a reviewed promotion flips that one call site to
-  `stage="launched"`. Frontend fragment (`frontend/lib/bffRoutesFeatures.ts`) mirrors the same
-  stage, same "does not exist" guarantee at the BFF layer.
+  registers its router `stage="dormant"` — none of its three routes (`POST /account/export`,
+  `GET /account/export/status`, `GET /account/export/download`) exist in the normal (prod)
+  shape until a reviewed promotion flips that one call site to `stage="launched"`. Documented
+  launch target: **15-P** (prose only, not a `register_router`/code attribute — this block adds
+  no `rag_app.features.REGISTRY` entry at all, see "Self-reported boundaries" below). Frontend
+  fragment (`frontend/lib/bffRoutesFeatures.ts`) mirrors the same stage, same "does not exist"
+  guarantee at the BFF layer.
 - **Branch:** `blk/dsar-export` (worktree-policy-v2, DEC-074/075).
 - **Related:** `status/proposals/2026-12-05_partes-sin-definir-fase22-revision-en-cascada.md`
   sec. 2.1 point 3 (the decision this implements); `docs/adr/adr_phase06_gdpr_erasure.md`
