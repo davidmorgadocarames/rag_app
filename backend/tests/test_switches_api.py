@@ -141,79 +141,66 @@ def test_admin_switches_set_then_list_round_trips_and_is_audited(db_engine: Engi
     assert cleanup.status_code == 200, cleanup.text
 
 
+@pytest.mark.parametrize(
+    ("switch_id", "category", "extra", "expected_enforced"),
+    [
+        # DA-15-switches-be-2-r1 (block 15-switches-wire): Chat/General are now wired for
+        # real (rag_app.api.deps.require_chat_not_paused, rag_app.api.auth.get_current_user/
+        # login) -- enforced: true, unlike the DA-15-switches-be-2 original which expected
+        # false for both.
+        ("chat:pause_all", "chat", {}, True),
+        ("general:lockdown", "general", {}, True),
+        # Already wired since 15-switches-be fix round 1 -- unchanged.
+        ("accounts:freeze_creation", "accounts", {}, True),
+        ("email:pause_sends", "email", {}, True),
+        # Rollout is fully wired (rag_app.rollout/switches.store, used by GET /me/features).
+        ("rollout:stack-health-endpoint", "rollout", {}, True),
+        # DA-15-switches-be-2-r1: Agent tools / Models have no real target to gate yet (no
+        # MCP/agent tool before Phase 17, no model catalogue before 15-model-be) -- the two
+        # categories ADDED to NOT_YET_ENFORCED_PREFIXES by this block.
+        ("agent_tools:tool:fake-tool", "agent_tools", {}, False),
+        ("models:retire:fake-model", "models", {}, False),
+        # DA-15-reqpanel-be-2 (block 15-reqpanel-be, fix round 1): `/admin/requests`' "block
+        # IP" action sets an `accounts:block_ip:<ip_hmac>` switch through this same
+        # `set_switch` call, but nothing in a request path checks it yet -- it must read
+        # `enforced: false` too, same honesty reason as agent_tools/models above. Fails on
+        # the old code (prefix missing from `NOT_YET_ENFORCED_PREFIXES`): the switch would
+        # read `enforced: true` even though no request path blocks the IP yet.
+        ("accounts:block_ip:deadbeef", "accounts", {}, False),
+    ],
+)
 def test_admin_switches_set_reports_whether_the_switch_is_actually_enforced(
     db_engine: Engine,
+    switch_id: str,
+    category: str,
+    extra: dict[str, object],
+    expected_enforced: bool,
 ) -> None:
-    """DA-15-switches-be-2: an admin setting ``chat:pause_all`` during a live incident gets
-    ``enforced: false`` in the SAME response that confirms the write (not a convincing "done"
-    that implies the emergency action already took effect) -- ``accounts:freeze_creation`` is
-    a real, wired category and must read ``enforced: true``. Fails against `8adf3af` (field
-    does not exist yet, so this response body has no ``enforced`` key at all).
-
-    DA-15-reqpanel-be-2 (fix round 1): ``/admin/requests``' "block IP" action (block
-    15-reqpanel-be) sets an ``accounts:block_ip:<ip_hmac>`` switch through this same
-    ``set_switch`` call, but nothing in a request path checks it yet -- it must read
-    ``enforced: false`` too, same honesty reason as ``chat:pause_all``/``general:lockdown``.
-    Fails on the old code (prefix missing from ``NOT_YET_ENFORCED_PREFIXES``): the switch
-    would read ``enforced: true`` even though no request path blocks the IP yet."""
+    """DA-15-switches-be-2 / DA-15-switches-be-2-r1 / DA-15-reqpanel-be-2: an admin setting a
+    switch during a live incident gets ``enforced`` in the SAME response that confirms the
+    write -- never a convincing "done" that implies an emergency action already took effect
+    when nothing in the app actually reads that switch yet. One category at a time (own
+    parametrize id), proving neither direction is hard-coded: a real, wired category reads
+    ``true``, one with no real target yet (incl. ``accounts:block_ip:*``, block
+    15-reqpanel-be) reads ``false``."""
     client = _client()
     headers = _admin_headers(db_engine, stepped_up=True)
-
-    not_yet_wired = client.post(
+    response = client.post(
         "/admin/switches",
         headers=headers,
-        json={"switch_id": "chat:pause_all", "category": "chat", "mode": "on"},
+        json={"switch_id": switch_id, "category": category, "mode": "on", **extra},
     )
-    assert not_yet_wired.status_code == 200, not_yet_wired.text
-    assert not_yet_wired.json()["switch"]["enforced"] is False
-
-    lockdown = client.post(
-        "/admin/switches",
-        headers=headers,
-        json={"switch_id": "general:lockdown", "category": "general", "mode": "on"},
-    )
-    assert lockdown.status_code == 200, lockdown.text
-    assert lockdown.json()["switch"]["enforced"] is False
-
-    blocked_ip = client.post(
-        "/admin/switches",
-        headers=headers,
-        json={
-            "switch_id": "accounts:block_ip:deadbeef",
-            "category": "accounts",
-            "mode": "on",
-        },
-    )
-    assert blocked_ip.status_code == 200, blocked_ip.text
-    assert blocked_ip.json()["switch"]["enforced"] is False
-
-    wired = client.post(
-        "/admin/switches",
-        headers=headers,
-        json={"switch_id": "accounts:freeze_creation", "category": "accounts", "mode": "on"},
-    )
-    assert wired.status_code == 200, wired.text
-    assert wired.json()["switch"]["enforced"] is True
+    assert response.status_code == 200, response.text
+    assert response.json()["switch"]["enforced"] is expected_enforced
 
     listed = client.get("/admin/switches", headers=headers).json()
     by_id = {s["switch_id"]: s["enforced"] for s in listed["switches"]}
-    assert by_id == {
-        "chat:pause_all": False,
-        "general:lockdown": False,
-        "accounts:block_ip:deadbeef": False,
-        "accounts:freeze_creation": True,
-    }
+    assert by_id[switch_id] is expected_enforced
 
-    # Same session-scoped-database cleanup as the round-trip test above -- four switches
-    # set here must not leak into later tests in this file (e.g. the clear/404 pair).
-    for switch_id in (
-        "chat:pause_all",
-        "general:lockdown",
-        "accounts:block_ip:deadbeef",
-        "accounts:freeze_creation",
-    ):
-        cleanup = client.delete(f"/admin/switches/{switch_id}", headers=headers)
-        assert cleanup.status_code == 200, cleanup.text
+    # This file's own `db_url` is session-scoped (one shared database for every test in the
+    # run) -- clean up so a later test/parametrize case is never left with something set.
+    cleanup = client.delete(f"/admin/switches/{switch_id}", headers=headers)
+    assert cleanup.status_code == 200, cleanup.text
 
 
 def test_admin_switches_set_rejects_an_invalid_body_with_400(db_engine: Engine) -> None:

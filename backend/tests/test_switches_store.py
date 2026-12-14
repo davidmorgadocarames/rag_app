@@ -151,6 +151,14 @@ def test_set_then_get_switch_round_trips(db_engine: Engine) -> None:
         assert record.mode == "on"
         assert record.reason == "incident 42"
         assert record.admin_user_id == admin_id
+        # T15.14.1 (15-switches-wire): this file's own `db_url` fixture is session-scoped
+        # (one shared database for the whole `db-tests` gate step) -- `chat:pause_all` is
+        # now read for real by `rag_app.api.deps.require_chat_not_paused` on every
+        # `/chat/stream` call, so leaving it "on" here would 503 every later db test in the
+        # SAME run that expects a normal chat turn (found exactly this way: `--full`'s
+        # `db-tests` step, this test runs alphabetically before `test_token_budget.py`).
+        store.clear_switch(session, store.chat_pause_all_id())
+        session.commit()
 
 
 def test_is_engaged_defaults_to_false_with_no_row(db_engine: Engine) -> None:
@@ -170,6 +178,14 @@ def test_is_engaged_true_once_set_on(db_engine: Engine) -> None:
         )
         session.commit()
         assert store.is_engaged(session, store.general_lockdown_id()) is True
+        # T15.14.1 (15-switches-wire): `general:lockdown` is now read for real by
+        # `rag_app.api.auth.get_current_user`/`login` on every authenticated request --
+        # same session-scoped-database cleanup reasoning as the chat:pause_all fix above
+        # (found the SAME way: `test_token_budget.py::
+        # test_chat_stream_refuses_a_user_already_at_their_token_budget` got a 403 instead
+        # of its expected 200 because this row was still "on" from this earlier test).
+        store.clear_switch(session, store.general_lockdown_id())
+        session.commit()
 
 
 def test_an_expired_switch_reads_as_not_engaged(db_engine: Engine) -> None:
@@ -236,6 +252,12 @@ def test_is_chat_paused_for_checks_global_then_per_user(db_engine: Engine) -> No
         )
         session.commit()
         assert store.is_chat_paused_for(session, other_user_id) is True
+        # T15.14.1 (15-switches-wire): same session-scoped-database cleanup reasoning as
+        # `test_set_then_get_switch_round_trips` above -- this is a SECOND, independent
+        # source of the same `chat:pause_all` leak.
+        store.clear_switch(session, store.chat_pause_all_id())
+        store.clear_switch(session, store.chat_pause_user_id(user_id))
+        session.commit()
 
 
 def test_is_account_creation_frozen(db_engine: Engine) -> None:

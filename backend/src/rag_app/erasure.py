@@ -287,7 +287,7 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM audit_events WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM audit_events WHERE user_id = :uid",
     ),
-    # request_log (0020, T15.15.1, block 15-reqpanel-be): NOT a delete -- same "pseudonymise,
+    # request_log (0021, T15.15.1, block 15-reqpanel-be): NOT a delete -- same "pseudonymise,
     # keep the row" shape as audit_events above (a metadata-only request log must outlive the
     # account it names, same reasoning). secrag_purger's grant here is UPDATE (user_id) only,
     # never DELETE (see rag_app.db.models.RequestLog's own docstring).
@@ -315,6 +315,21 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
                 SELECT user_id, day FROM victim)""",
         remaining="SELECT EXISTS (SELECT 1 FROM daily_token_budget WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM daily_token_budget WHERE user_id = :uid",
+    ),
+    # data_exports (0020, T15.19.1, block dsar-export, dormant/X13): a real, direct FK to
+    # users.id, same "still explicit, defence in depth with ON DELETE CASCADE" shape as
+    # sessions/user_mfa/mfa_lockouts above -- a straight delete, no pseudonymisation (an
+    # export request/blob is disposable operational state, not an audit record).
+    PurgeStep(
+        name="data_exports",
+        table="data_exports",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM data_exports WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM data_exports WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM data_exports WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM data_exports WHERE user_id = :uid",
     ),
     # Lockout rows join here when 12b-B adds its table.
     PurgeStep(

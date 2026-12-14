@@ -90,6 +90,15 @@ def test_chat_stream_validation_rejects_empty_question() -> None:
     # T12.5.2: /chat/stream checks a permission (always user:base for a real account) --
     # the fake user needs a .role, not a bare object() any more.
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role="user")
+    # T15.14.1 (15-switches-wire): `require_chat_not_paused` is called EAGERLY as part of
+    # dependency resolution, same as every other sub-dependency here, regardless of whether
+    # the body ends up failing validation -- unlike the route's own `session: SessionDep`
+    # FUNCTION parameter, which this test never used to need stubbing for because nothing
+    # touched it before a body-validation error short-circuited the handler (a SQLAlchemy
+    # `Session` object does not open a real connection just by being constructed). Stubbed
+    # the same way `test_health_ready_ok` above stubs `get_session` -- a `.scalar()` that
+    # returns `None` (no switch row) is read by `is_chat_paused_for` as "not paused".
+    app.dependency_overrides[get_session] = lambda: SimpleNamespace(scalar=lambda *a, **k: None)
     client = TestClient(app)
     response = client.post("/chat/stream", json={"question": ""})
     assert response.status_code == 422

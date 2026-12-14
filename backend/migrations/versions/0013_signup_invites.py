@@ -4,9 +4,10 @@ Revision ID: 0013_signup_invites
 Revises: 0012_must_change_password
 Create Date: 2026-12-02
 
-T15.9.4: one-time, expiring invite links an admin generates for ``AUTH_MODE=demo``'s public
-registration (``POST /auth/register`` accepts ONLY a valid invite token in demo mode; refused
-unconditionally in enterprise mode -- changes-since-plan item (b)). Only the SHA-256 hash of
+T15.9.4: one-time, expiring invite links an admin generates for ``AUTH_MODE=invite``'s public
+registration (``POST /auth/register`` accepts ONLY a valid invite token in invite mode;
+refused unconditionally in enterprise mode -- changes-since-plan item (b); T15.10.3/DEC-078
+renamed the value from ``demo``). Only the SHA-256 hash of
 the raw token is stored (``rag_app.security.hash_token``), the same discipline as
 ``password_reset_tokens``/``email_verification_tokens``.
 

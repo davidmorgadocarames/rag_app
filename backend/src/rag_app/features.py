@@ -1754,10 +1754,10 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         " T15.9.4 (DEC-072 = D1): POST /admin/invites {ttl_hours} returns a one-time"
         " register link once; GET /admin/invites lists them (no token/hash); POST"
         " /admin/invites/{id}/revoke closes one early; POST /auth/register {invite} is the"
-        " only way a visitor registers in AUTH_MODE=demo",
+        " only way a visitor registers in AUTH_MODE=invite",
         observable="account created with no usable password, forced to set one before"
         " any other route works; POST /auth/register refuses with AUTH_MODE on (both"
-        " modes) unless AUTH_ALLOW_OPEN_SIGNUP (dev/test only) or (demo mode only) a valid,"
+        " modes) unless AUTH_ALLOW_OPEN_SIGNUP (dev/test only) or (invite mode only) a valid,"
         " unexpired, unredeemed, unrevoked invite token",
         key_files=(
             "backend/src/rag_app/api/admin.py",

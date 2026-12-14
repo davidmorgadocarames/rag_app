@@ -370,13 +370,57 @@ class EmailVerificationToken(Base):
     )
 
 
+DATA_EXPORT_STATUSES = ("pending", "running", "done", "failed")
+
+
+class DataExport(Base):
+    """One "export my data" request/run (0020, T15.19.1, block dsar-export, dormant/X13) --
+    see ``rag_app.privacy.export`` for the full read/write shape. ``download_token_hash``
+    verifies a presented token (same one-use discipline as ``SignupInvite``/
+    ``PasswordResetToken`` -- only the hash is ever matched against); ``download_token_
+    encrypted`` is the SAME raw token, Fernet-encrypted with the OWNER's own per-user data
+    key (not the master key alone) so the status endpoint can decrypt and show it back to the
+    legitimate owner while it is still live -- a stolen row yields neither the plaintext (needs
+    the user's own key) nor a working token via the hash alone. ``file_encrypted`` is the built
+    ZIP, encrypted the same way -- crypto-shredded the moment ``user_keys`` is deleted, and
+    nulled out earlier still by the download endpoint (one-use consume) or the user's next
+    request (an unclaimed, expired export)."""
+
+    __tablename__ = "data_exports"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    status: Mapped[str] = mapped_column(String, server_default="pending", default="pending")
+    requested_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    completed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    download_token_hash: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
+    download_token_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    downloaded_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    file_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class RequestLog(Base):
-    """The live requests panel's own metadata-only log (0020, T15.15.1, block
-    15-reqpanel-be). One row per request an admin may want to see or act on -- NEVER the
-    request's content: there is no column here a caller could put a prompt, an answer or a
-    document chunk into, by construction (the record function this table's only writer uses,
-    ``rag_app.request_log.store.record_request``, has no such parameter at all -- the "never
-    content" rule is enforced by the function's own signature, not by filtering afterwards).
+    """The live requests panel's own metadata-only log (0021, T15.15.1, block
+    15-reqpanel-be -- renumbered from 0020 onto `next`'s actual head, dsar-export's 0020
+    `data_exports`, at update-merge time, DEC-075). One row per request an admin may want to
+    see or act on -- NEVER the request's content: there is no column here a caller could put
+    a prompt, an answer or a document chunk into, by construction (the record function this
+    table's only writer uses, ``rag_app.request_log.store.record_request``, has no such
+    parameter at all -- the "never content" rule is enforced by the function's own
+    signature, not by filtering afterwards).
 
     ``user_id`` is deliberately OPAQUE and carries **no FK at all** -- same shape as
     ``AuditEvent.user_id`` (see that model's own docstring for why: the restricted app role
@@ -599,7 +643,7 @@ class SecurityAlertDaily(Base):
 
 class SignupInvite(Base):
     """One-time, expiring admin-generated invite link (0013, T15.9.4, DEC-072 = D1) --
-    ``AUTH_MODE=demo``'s ONLY way to register without an admin creating the account directly
+    ``AUTH_MODE=invite``'s ONLY way to register without an admin creating the account directly
     (T15.9.2). Only the SHA-256 hash of the raw token is ever stored (same discipline as
     ``PasswordResetToken``/``EmailVerificationToken``) -- see ``rag_app.invites``.
 

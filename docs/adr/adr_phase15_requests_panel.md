@@ -1,7 +1,9 @@
 # ADR phase 15 — Live requests panel backend (block 15-reqpanel-be, T15.15.1)
 
 - **Status:** Done for T15.15.1's declared scope — one `request_log` table (migration
-  0020), metadata-only (never request/response content), filters (`GET /admin/requests`)
+  0021, renumbered from 0020 onto `next`'s actual head, dsar-export's 0020 `data_exports`,
+  at update-merge time, DEC-075), metadata-only (never request/response content), filters
+  (`GET /admin/requests`)
   and three admin actions (`POST /admin/requests/{id}/actions`: suspend user, block IP,
   switch off a feature), admin-only, step-up (MFA) gated, audited, 7-day retention
   (DEC-106). No request path yet writes a row, and the "block IP" action's switch is not
@@ -27,7 +29,7 @@ below.
 ## Decision
 
 **One table, metadata only, same "never content" discipline as `audit_events`.**
-`request_log` (0020) carries time, an opaque `user_id` (no FK, same shape as
+`request_log` (0021) carries time, an opaque `user_id` (no FK, same shape as
 `AuditEvent.user_id`), `kind`/`result` (free-form short labels, not a closed vocabulary —
 a future call site names its own request kind), `latency_ms`/`tokens`, `suspicion_reason`
 and `ip_hmac` (never a raw address). `rag_app.request_log.store.record_request`'s own

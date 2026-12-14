@@ -407,20 +407,49 @@ existence-check precedent as 0005 onward).
 **Downgrade.** Always safe (unconditional `DROP TABLE`) — switches/rollout state is pure
 operational state, never data that must outlive the table.
 
-## 12. Migration 0020 (block 15-reqpanel-be, T15.15.1) — written against `next`'s head at
-the time this block started (0019); number/`down_revision` renumbered onto `next`'s actual
-head at merge time if needed (DEC-075)
+## 12. Migration 0020 (block dsar-export, T15.19.1) — "export my data", dormant (X13);
+written against `next`'s head at the time this block started (0019); number/`down_revision`
+renumbered onto `next`'s actual head at merge time if needed (DEC-075)
 
 | Table | Columns (type; nullable = null) | Notes |
 |---|---|---|
-| `request_log` (0020) | `id` uuid PK default `gen_random_uuid()` · `created_at` timestamptz default `now()` · `user_id` uuid null, NO FK (same opaque shape as `audit_events.user_id`) · `kind` text · `result` text · `latency_ms` int null · `tokens` int null · `suspicion_reason` text null · `ip_hmac` text null | The live requests panel's metadata-only log (time, pseudonymous user id, kind, result, latency, tokens, suspicion reason, IP as HMAC only — never request/response content; `rag_app.request_log.store.record_request`'s own parameter list has no content field to begin with). Filters (`GET /admin/requests`) and three actions (`POST /admin/requests/{id}/actions`: suspend user, block IP, switch off a feature) call straight into `rag_app.switches.store` (the merged 15-switches-be machinery) for the actual write — audited through the existing `rag_app.admin_audit.record_admin_action`, no separate audit table here either. Retention: 7 days (DEC-106), age-based, `secrag_retention` (standalone CLI, `python -m rag_app.request_log retain\|loop` — not yet wired into a compose service/CronJob, same as `audit-retention-cronjob.yaml` shipped suspended ahead of `audit_events`). |
+| `data_exports` (0020) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid NOT NULL → `users` (CASCADE) · `status` text default `'pending'` (`pending`/`running`/`done`/`failed`, CHECK) · `requested_at` timestamptz default `now()` · `completed_at`/`expires_at`/`downloaded_at` timestamptz null · `download_token_hash` text null unique · `download_token_encrypted`/`file_encrypted` bytea null · `error` text null · `updated_at` timestamptz default `now()` | One row per GDPR/UK GDPR arts. 15+20 export request/run — see `rag_app.privacy.export` for the full read/write shape. `download_token_hash` verifies a presented token (one-use, X10, same `UPDATE ... RETURNING` shape as `rag_app.invites.redeem_invite`); `download_token_encrypted` is the SAME raw token, Fernet-encrypted with the OWNER's own per-user data key (recoverable, so the status endpoint can show it back to its owner) — never the master key alone, never a plaintext column. `file_encrypted` is the built ZIP, encrypted the same way; nulled by the download endpoint in the SAME transaction that consumes the token, or opportunistically by the user's next request if a previous export expired unclaimed (documented residual — no dedicated age-based sweep Job for this table in this version). The 24h request cap is a `pg_advisory_xact_lock` per user, not a column on this table. |
 
-**Grants (0020).** `secrag_app` keeps only `INSERT, SELECT` (append-only, `UPDATE`/`DELETE`
+**Erasure (X3).** `user_id` is a real, direct FK to `users.id` — `rag_app.erasure.PURGE_STEPS`
+carries an explicit leaf-first DELETE step (same "still explicit, defence in depth with `ON
+DELETE CASCADE`" shape as `sessions`/`user_mfa`/`mfa_lockouts`), right before `users`.
+
+**Grants (0020).** `secrag_app`'s default-privilege `DELETE` is explicitly **revoked** (same
+narrowing shape as 0013's `signup_invites`/0016's `mfa_lockouts`) — the app only ever inserts a
+new request and updates its own row's status/blob/token columns; the X3 purge step is the only
+deleter. `secrag_purger` gets `SELECT, DELETE, UPDATE (id)` — same triple as `sessions`' own
+0006 grant (the `UPDATE (id)` is for the row lock the purge step's `FOR UPDATE SKIP LOCKED`
+needs). `secrag_backup` needs nothing new. 0020 checks that `secrag_purger` exists first (same
+existence-check precedent as 0005 onward).
+
+**Dormant (X13).** `rag_app.api.features.data_export`'s router is registered `stage="dormant"`
+— none of its three routes (`POST /account/export`, `GET /account/export/status`, `GET
+/account/export/download`) exist in the normal (prod) shape. See
+`docs/adr/adr_data_export.md` for the full design and known limitations.
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — an export request/blob is
+reproducible, disposable operational state (the user can simply request another one), never
+data that must outlive the table.
+
+## 13. Migration 0021 (block 15-reqpanel-be, T15.15.1) — written against `next`'s head at
+the time this block started (0019, as 0020); renumbered onto `next`'s actual head (0020
+`data_exports`, block dsar-export) at update-merge time (DEC-075)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `request_log` (0021) | `id` uuid PK default `gen_random_uuid()` · `created_at` timestamptz default `now()` · `user_id` uuid null, NO FK (same opaque shape as `audit_events.user_id`) · `kind` text · `result` text · `latency_ms` int null · `tokens` int null · `suspicion_reason` text null · `ip_hmac` text null | The live requests panel's metadata-only log (time, pseudonymous user id, kind, result, latency, tokens, suspicion reason, IP as HMAC only — never request/response content; `rag_app.request_log.store.record_request`'s own parameter list has no content field to begin with). Filters (`GET /admin/requests`) and three actions (`POST /admin/requests/{id}/actions`: suspend user, block IP, switch off a feature) call straight into `rag_app.switches.store` (the merged 15-switches-be machinery) for the actual write — audited through the existing `rag_app.admin_audit.record_admin_action`, no separate audit table here either. Retention: 7 days (DEC-106), age-based, `secrag_retention` (standalone CLI, `python -m rag_app.request_log retain\|loop` — not yet wired into a compose service/CronJob, same as `audit-retention-cronjob.yaml` shipped suspended ahead of `audit_events`). |
+
+**Grants (0021).** `secrag_app` keeps only `INSERT, SELECT` (append-only, `UPDATE`/`DELETE`
 revoked right after the fresh-database default grant — same shape as `audit_events`, 0010).
 `secrag_purger` gets an explicit `SELECT, UPDATE (user_id)` for its own `PURGE_STEPS` entry
 (pseudonymises `user_id`, same shape as `audit_events`' 0010 grant) — never `DELETE`.
 `secrag_retention` gets `SELECT, DELETE` (the age-based sweep) — same shape as its existing
-`audit_events` grant. `secrag_backup` needs nothing new. 0020 checks that `secrag_app`/
+`audit_events` grant. `secrag_backup` needs nothing new. 0021 checks that `secrag_app`/
 `secrag_purger`/`secrag_retention` exist first (same existence-check precedent as 0005
 onward).
 
