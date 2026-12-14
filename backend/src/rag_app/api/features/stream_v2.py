@@ -42,7 +42,12 @@ from starlette.types import Receive, Scope, Send
 
 from rag_app.api import registry
 from rag_app.api.auth import CurrentUserDep
-from rag_app.api.deps import SessionDep, rate_limit_account, rate_limit_chat
+from rag_app.api.deps import (
+    SessionDep,
+    rate_limit_account,
+    rate_limit_chat,
+    require_chat_not_paused,
+)
 from rag_app.api.schemas import ChatStreamRequest
 from rag_app.authz import declare_owned_route, require_permission
 from rag_app.csrf import require_csrf
@@ -117,6 +122,13 @@ def _owned_task(session: Session, user_id: uuid.UUID, task_id: str) -> StreamTas
     tags=[FEATURE_ID],
     dependencies=[
         Depends(require_permission("user:base", route=("POST", CHAT_PATH), matrix=False)),
+        # T15.14.1 (15-switches-wire): same Chat emergency-switch enforcement as the real
+        # `POST /chat/stream` (`rag_app.api.conversations`) -- this dormant twin starts a
+        # durable task that would otherwise reach the same pipeline unchecked. Dormant
+        # (`stage="dormant"`): only reachable at all in the preview-all test shape; the
+        # dependency is here so a future `stage="launched"` promotion never ships this route
+        # without it.
+        Depends(require_chat_not_paused),
         Depends(rate_limit_chat),
         Depends(require_csrf),
     ],
