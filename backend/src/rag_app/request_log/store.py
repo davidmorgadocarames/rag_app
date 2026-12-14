@@ -44,6 +44,22 @@ caught and logged (class name only), never re-raised: the request it describes m
 exactly as it would have if this logging did not exist (DEC-129's own "a log write never
 breaks or slows a request" rule; see ``test_request_log_wiring.py``).
 
+**Fix round 1 (DA-reqpanel-wire-1): this pool is deliberately NOT the default pool.**
+``make_engine()``'s SQLAlchemy defaults (``QueuePool(pool_size=5, max_overflow=10,
+timeout=30.0)``) would let a login/MFA/chat request block for up to 30 s waiting for a
+LOGGING connection before the (already-swallowed) ``TimeoutError`` fired -- exactly
+backwards for a request that targets a brute-force/spray burst, the busiest moment for
+this very pool. :func:`_log_session_factory` below builds its OWN small engine
+(``_LOG_POOL_SIZE``/``_LOG_MAX_OVERFLOW``/``_LOG_POOL_TIMEOUT_SECONDS``) instead of calling
+``make_engine()``, so exhaustion fails fast (around 1 s, not 30 s) and the drop is counted
+by ``rag_app.metrics.REQUEST_LOG_WRITE_FAILED_TOTAL`` rather than only logged. Per-process
+connection budget (reviewed together, not pool-by-pool -- see F97/status/failures.md and
+this block's own ADR "Update" section for the full table): this adds at most
+``_LOG_POOL_SIZE + _LOG_MAX_OVERFLOW`` connections on top of the pre-existing
+``rag_app.api.deps``/``rag_app.api.conversations._stream_sessions``/
+``rag_app.api.stream_v2._sessions`` pools, each still at the SQLAlchemy default as of this
+block.
+
 **Agent-tool calls -- documented hook, not wired (self-reported boundary).** No request
 path actually executes an agent tool call yet anywhere in this tree (``agent_tools:`` today
 is only an emergency-switch id PREFIX in ``rag_app.switches.store``/``admin_switches.py``,
@@ -62,9 +78,10 @@ import threading
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import Engine, delete, select, text
+from sqlalchemy import Engine, create_engine, delete, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from rag_app import metrics
 from rag_app.db.models import RequestLog
 
 logger = logging.getLogger("rag_app.request_log.store")
@@ -140,6 +157,13 @@ def record_request(
 # `rag_app.api.conversations._stream_session_factory` (never a fresh engine per call: a new
 # engine/connection on every chat turn or login would be real, measurable overhead this
 # row's own "latency budget unchanged" rule forbids).
+#
+# Fix round 1 (DA-reqpanel-wire-1): small and short-timeout ON PURPOSE -- see this module's
+# own docstring "Fix round 1" section. 2 + 3 = 5 connections max, 1 s to wait for one.
+_LOG_POOL_SIZE = 2
+_LOG_MAX_OVERFLOW = 3
+_LOG_POOL_TIMEOUT_SECONDS = 1.0
+
 _log_sessions: sessionmaker[Session] | None = None
 _log_sessions_lock = threading.Lock()
 
@@ -151,9 +175,22 @@ def _log_session_factory() -> sessionmaker[Session]:
         with _log_sessions_lock:
             factory = _log_sessions
             if factory is None:
-                from rag_app.db.session import make_session_factory
+                # NOT `make_engine()`: that one keeps SQLAlchemy's QueuePool defaults
+                # (pool_size=5, max_overflow=10, timeout=30.0) -- fine for a session a
+                # request NEEDS, wrong for a best-effort log write a request must never
+                # wait 30 s on (see "Fix round 1" above). Same URL source
+                # (`JobSettings.database_url`, no API secrets) as `make_engine()`.
+                from rag_app.config import get_job_settings
 
-                factory = _log_sessions = make_session_factory()
+                engine = create_engine(
+                    get_job_settings().database_url,
+                    future=True,
+                    hide_parameters=True,
+                    pool_size=_LOG_POOL_SIZE,
+                    max_overflow=_LOG_MAX_OVERFLOW,
+                    pool_timeout=_LOG_POOL_TIMEOUT_SECONDS,
+                )
+                factory = _log_sessions = sessionmaker(bind=engine, expire_on_commit=False)
     return factory
 
 
@@ -169,10 +206,11 @@ def record_request_safe(
 ) -> None:
     """The failure-tolerant call every real request path uses (T15.15.3): never raises and
     never leaves a transaction open on the caller's own session -- its own session, from the
-    lazily built factory above. A write failure (DB down, pool exhausted) is logged (by
+    lazily built factory above. A write failure (DB down, pool exhausted -- see "Fix round 1"
+    above) is counted (:data:`rag_app.metrics.REQUEST_LOG_WRITE_FAILED_TOTAL`) and logged (by
     exception class name only, same "never log raw exception text" convention as
-    ``rag_app.api.conversations``'s own error handling) and otherwise swallowed: the request
-    this row would have described must finish exactly as it would have without this call."""
+    ``rag_app.api.conversations``'s own error handling), never re-raised: the request this
+    row would have described must finish exactly as it would have without this call."""
     try:
         with _log_session_factory()() as session:
             record_request(
@@ -187,6 +225,7 @@ def record_request_safe(
             )
             session.commit()
     except Exception as exc:  # noqa: BLE001 - best-effort, see docstring
+        metrics.REQUEST_LOG_WRITE_FAILED_TOTAL.inc()
         logger.warning("request_log row not written (kind=%s): %s", kind, type(exc).__name__)
 
 

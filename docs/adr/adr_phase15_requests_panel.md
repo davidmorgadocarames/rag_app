@@ -109,13 +109,11 @@ request it describes finishes exactly as it would without this call existing at 
   (`locked`, `invalid_credentials`, `account_suspended`, `general_lockdown`, `success`).
   `suspicion_reason="repeated_failures"` is set ONLY on the `locked` branch — the ONE place
   an existing guard (the per-email lockout counter) has already decided this address crossed
-  its own threshold; an ordinary single wrong password carries no suspicion label. The
-  per-IP spraying guard (`rag_app.spray_guard`) raises its own 429 AFTER this row is already
-  written for the current attempt, so a sprayed attempt's own row never gets a special
-  suspicion label either — a disclosed limitation, not a bug: the spray guard's decision is
-  about the attacker's PATTERN across many different accounts/addresses, not about any one
-  attempt in isolation, and it already has its own real-time 429 + rate-limit-block audit
-  row independent of this log.
+  its own threshold; an ordinary single wrong password carries no suspicion label.
+  **Fixed in fix round 1 (DA-reqpanel-wire-2), see below:** originally the per-IP spraying
+  guard (`rag_app.spray_guard`) raised its own 429 AFTER this row was already written for
+  the current attempt, so a sprayed attempt's own row never got a special suspicion label —
+  the row now waits for the guard to run first.
 - **MFA step-up** (`rag_app.api.admin.mfa_step_up`, `POST /account/mfa/step-up` — the actual
   re-authentication gate; enroll/confirm are account-setup, not an attack-relevant surface,
   and are out of this row's scope): same shape as login, on its three outcomes (`locked`,
@@ -144,3 +142,55 @@ code on every run, and the write itself is one more INSERT on an already-pooled 
 (the same marginal cost `rag_app.audit.record_event`'s own writes already add on these same
 paths), so no new, separate timing test was written; the gate's own `latency` step is the
 real check this row's own "latency budget unchanged" wording actually points at.
+
+## Update (fix round 1 — DA-reqpanel-wire-1/2/3) — the log write never waits, the spray row is flagged, every SSE exit point is tested
+
+**DA-reqpanel-wire-1 (high): `_log_session_factory`'s own pool was the SAME SQLAlchemy
+default (`QueuePool(pool_size=5, max_overflow=10, timeout=30.0)`) `make_engine()` gives
+every other caller.** Under exactly the traffic this feature targets (a login/MFA/chat
+burst from one source), that pool could block a real request for up to 30 s before the
+(already-swallowed) `TimeoutError` fired — the request never broke, but DEC-129 promises it
+is never *slowed* either. Fixed: `_log_session_factory` now builds its own `create_engine`
+call directly (not `make_engine()`) with a small, short-timeout pool
+(`_LOG_POOL_SIZE=2`, `_LOG_MAX_OVERFLOW=3`, `_LOG_POOL_TIMEOUT_SECONDS=1.0` — see
+`rag_app.request_log.store`'s own "Fix round 1" docstring section); exhaustion now fails in
+~1 s instead of ~30 s, and the dropped write is counted
+(`rag_app.metrics.REQUEST_LOG_WRITE_FAILED_TOTAL`, unlabelled) rather than only logged.
+Proven by `test_record_request_safe_returns_quickly_when_its_own_pool_is_exhausted`
+(`backend/tests/test_request_log_wiring.py`): holds every connection the pool can give out,
+times the call, asserts it returns in well under the old 30 s bound and that the metric
+incremented — this assertion is false against the pre-fix code (it would take ~30 s).
+
+**Per-process connection budget (as of this fix, reviewed together per the DA's own ask —
+not yet touching F97's separate, not-yet-merged `DB_POOL_SIZE`/`DB_MAX_OVERFLOW` env-based
+fix on `blk/15-switches-fe`):**
+
+| Pool | Module | `pool_size` | `max_overflow` | `pool_timeout` | Max connections |
+| --- | --- | --- | --- | --- | --- |
+| API request session | `rag_app.api.deps` | 5 (default) | 10 (default) | 30 s (default) | 15 |
+| Chat stream session | `rag_app.api.conversations._stream_sessions` | 5 (default) | 10 (default) | 30 s (default) | 15 |
+| v2 stream session (dormant) | `rag_app.api.stream_v2._sessions` | 5 (default) | 10 (default) | 30 s (default) | 15 |
+| Request-log write (this fix) | `rag_app.request_log.store._log_sessions` | 2 | 3 | 1 s | 5 |
+
+Four pools, 50 connections worst case for one API process today (unchanged by this fix
+except the last row, which existed before this fix too — only its size/timeout shrank).
+F97's own fix (once merged) makes the first three configurable via env, not this one on
+purpose: this pool's small size and short timeout are the point, not a knob to widen.
+
+**DA-reqpanel-wire-2 (medium): a spray-guard-blocked login attempt's row now carries
+`suspicion_reason="ip_spray_blocked"`.** `rag_app.api.auth.login`'s `invalid_credentials`
+branch now calls `spray_guard.record_spray_failure` BEFORE writing the `request_log` row
+(previously after) — `result` stays `"invalid_credentials"` (the password really was wrong)
+but the row gets the suspicion label exactly when the guard's own 429 fires, same "the guard
+that already decided gets to label the row" convention the `locked` branch's own
+`suspicion_reason="repeated_failures"` already uses. Proven by
+`test_a_spray_guard_blocked_attempt_is_flagged_suspicious`: `SPRAY_GUARD_CAPACITY` ordinary
+failures (random, never-reused emails, so the per-email lockout never fires) then one more
+that trips the guard — only that last row carries the label.
+
+**DA-reqpanel-wire-3 (low): one test per non-"ok" `_chat_events` exit point.** Previously
+only `ok` and the chat failure-tolerance case were covered at the `request_log` level; added
+one test each for `blocked` (daily answer cap), `key_unavailable`, `storage_failed`,
+`retrieval_failed`, `generation_failed` and `interrupted` — each reusing the exact failure
+injection `test_chat_stream.py` already proved for that failure, checked at the
+`request_log` row level instead of the SSE error-event level.

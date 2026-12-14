@@ -12,10 +12,19 @@ breaks or slows a request" rule).
 Same cookie/CSRF/register-then-login harness as ``test_auth_cookies.py``/``test_mfa.py``;
 the chat harness (closed-port Ollama, the exact-greeting fast path + its template fallback,
 T14.2.2) is the same one ``test_chat_stream.py`` already uses -- a real ``/chat/stream`` turn
-that needs no live LLM."""
+that needs no live LLM.
+
+**Fix round 1 (DA-reqpanel-wire-3):** one test per non-"ok" exit point ``_chat_events`` sets
+in ``result_holder`` (blocked/key_unavailable/storage_failed/retrieval_failed/
+generation_failed/interrupted) -- each reusing the exact same failure-injection technique
+``test_chat_stream.py`` already proved for that failure (foreign-key-wrapped data key,
+``_start_turn`` monkeypatched to raise, the closed-port Ollama's own real retrieval/
+generation failure, a slow pipeline closed mid-stream), checked at the ``request_log`` row
+level instead of the SSE error-event level."""
 
 from __future__ import annotations
 
+import datetime as dt
 import inspect
 import uuid
 from collections.abc import Iterator
@@ -25,7 +34,7 @@ import pyotp
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
@@ -141,6 +150,41 @@ def test_a_successful_login_writes_exactly_one_content_free_request_log_row(
     assert rows[0].result == "success"
     assert rows[0].suspicion_reason is None
     assert rows[0].ip_hmac is not None
+
+
+def test_a_spray_guard_blocked_attempt_is_flagged_suspicious(api_env: Engine) -> None:
+    """Fix round 1 (DA-reqpanel-wire-2): a DIFFERENT random email on every attempt (never
+    the same one twice) so the per-EMAIL lockout branch above never fires -- this is purely
+    the per-IP spray guard, bucketed by the client address alone (``rag_app.spray_guard``)."""
+    from rag_app.spray_guard import SPRAY_GUARD_CAPACITY
+
+    client = _client()
+
+    def _attempt() -> Any:
+        creds = {"email": f"reqlog-spray-{uuid.uuid4().hex[:10]}@example.test", "password": "no"}
+        return client.post("/auth/login", json=creds)
+
+    with Session(api_env) as session:
+        before = request_log_store.list_requests(
+            session, kind="login", result="invalid_credentials", limit=1000
+        )
+
+    # SPRAY_GUARD_CAPACITY free failures (still 401 -- the shared per-IP budget has not run
+    # out yet), plus ONE more that exhausts it (429).
+    for _ in range(int(SPRAY_GUARD_CAPACITY)):
+        attempt = _attempt()
+        assert attempt.status_code == 401, attempt.text
+    blocked = _attempt()
+    assert blocked.status_code == 429, blocked.text
+
+    with Session(api_env) as session:
+        after = request_log_store.list_requests(
+            session, kind="login", result="invalid_credentials", limit=1000
+        )
+    new_rows = after[: len(after) - len(before)]  # newest first -- the ones THIS test added
+    assert len(new_rows) == int(SPRAY_GUARD_CAPACITY) + 1
+    assert new_rows[0].suspicion_reason == "ip_spray_blocked"  # the spray-blocked attempt
+    assert all(r.suspicion_reason is None for r in new_rows[1:])  # every ordinary failure
 
 
 def test_repeated_wrong_passwords_lock_the_account_and_only_the_locking_row_is_suspicious(
@@ -293,11 +337,17 @@ def chat_client(chat_env: str) -> Iterator[Any]:
     yield TestClient(app)
 
 
-def _make_chat_user(engine: Engine) -> uuid.UUID:
+def _make_chat_user(engine: Engine, *, foreign_key: bool = False) -> uuid.UUID:
+    """``foreign_key`` wraps the data key with ANOTHER master key (the ``key_unavailable``
+    case below) -- same technique as ``test_chat_stream.py``'s own ``_make_user``."""
     from rag_app.crypto import generate_user_key, wrap_key
     from rag_app.db.models import UserKey
     from rag_app.security import hash_password
 
+    if foreign_key:
+        wrapped = Fernet(Fernet.generate_key()).encrypt(generate_user_key())
+    else:
+        wrapped = wrap_key(generate_user_key())
     with Session(engine) as session:
         user = User(
             email=f"reqlog-chat-{uuid.uuid4().hex[:10]}@example.test",
@@ -305,7 +355,7 @@ def _make_chat_user(engine: Engine) -> uuid.UUID:
         )
         session.add(user)
         session.flush()
-        session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
+        session.add(UserKey(user_id=user.id, wrapped_key=wrapped))
         session.commit()
         return user.id
 
@@ -349,3 +399,230 @@ def test_a_failing_request_log_write_still_serves_the_chat_request(
     with Session(db_engine) as session:
         rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
     assert rows == []
+
+
+# --- chat SSE non-"ok" exit points (fix round 1, DA-reqpanel-wire-3) -----------------------
+
+
+def test_a_blocked_turn_writes_a_row_with_the_blocked_code(
+    db_engine: Engine, chat_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real (non-fast-path) question: the daily cap is checked AFTER the fast-path
+    short-circuit (``_reserve_stream_answer``'s own first check) -- a bare "hi?" would never
+    reach the cap at all, same reasoning as ``test_daily_cap.py``'s own ``QUESTION``."""
+    from conftest import cookie_auth_headers
+    from rag_app.usage_cap import DAILY_CAP_CODE
+
+    monkeypatch.setenv("DAILY_ANSWER_CAP", "1")
+    with db_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO usage_daily (day, answers, tokens) VALUES (:d, 1, 0)"
+                " ON CONFLICT (day) DO UPDATE SET answers = 1, tokens = 0"
+            ),
+            {"d": dt.datetime.now(dt.UTC).date()},
+        )
+    user_id = _make_chat_user(db_engine)
+    headers = cookie_auth_headers(db_engine, user_id)
+    res = chat_client.post(
+        "/chat/stream", json={"question": "How do I prevent SQL injection?"}, headers=headers
+    )
+    assert res.status_code == 200
+    assert '"type": "error"' in res.text, res.text
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
+    assert len(rows) == 1
+    assert rows[0].result == DAILY_CAP_CODE
+    assert rows[0].tokens is None
+
+
+def test_a_key_unavailable_turn_writes_a_row_with_the_key_unavailable_result(
+    db_engine: Engine, chat_client: Any
+) -> None:
+    from conftest import cookie_auth_headers
+
+    user_id = _make_chat_user(db_engine, foreign_key=True)
+    headers = cookie_auth_headers(db_engine, user_id)
+    res = chat_client.post("/chat/stream", json={"question": "hi?"}, headers=headers)
+    assert res.status_code == 200
+    assert '"type": "error"' in res.text, res.text
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
+    assert len(rows) == 1
+    assert rows[0].result == "key_unavailable"
+    assert rows[0].tokens is None
+
+
+def test_a_storage_failure_writes_a_row_with_the_storage_failed_result(
+    db_engine: Engine, chat_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from conftest import cookie_auth_headers
+    from rag_app.api import conversations
+
+    def _down(*_a: object, **_k: object) -> None:
+        raise OperationalError("INSERT", {}, Exception("server closed the connection"))
+
+    monkeypatch.setattr(conversations, "_start_turn", _down)
+    user_id = _make_chat_user(db_engine)
+    headers = cookie_auth_headers(db_engine, user_id)
+    res = chat_client.post("/chat/stream", json={"question": "hi?"}, headers=headers)
+    assert res.status_code == 200
+    assert '"type": "error"' in res.text, res.text
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
+    assert len(rows) == 1
+    assert rows[0].result == "storage_failed"
+    assert rows[0].tokens is None
+
+
+def test_a_retrieval_failure_writes_a_row_with_the_retrieval_failed_result(
+    db_engine: Engine, chat_client: Any
+) -> None:
+    """No monkeypatching needed: ``chat_env``'s own closed-port Ollama already fails a real
+    (non-greeting) question at the ``retrieving`` stage -- same real failure
+    ``test_chat_stream.py``'s ``test_an_embedding_failure_...`` relies on."""
+    from conftest import cookie_auth_headers
+
+    user_id = _make_chat_user(db_engine)
+    headers = cookie_auth_headers(db_engine, user_id)
+    res = chat_client.post(
+        "/chat/stream", json={"question": "How do I prevent SQL injection?"}, headers=headers
+    )
+    assert res.status_code == 200
+    assert '"type": "error"' in res.text, res.text
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
+    assert len(rows) == 1
+    assert rows[0].result == "retrieval_failed"
+    assert rows[0].tokens is None
+
+
+def test_a_generation_failure_writes_a_row_with_the_generation_failed_result(
+    db_engine: Engine, chat_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retrieval monkeypatched to succeed (same technique as ``test_chat_stream.py``'s
+    ``test_an_llm_failure_ends_with_an_error_event``) so the turn reaches ``generating``,
+    where ``chat_env``'s own closed-port Ollama fails the real LLM call."""
+    from conftest import cookie_auth_headers
+    from rag_app import generation, reranking
+    from rag_app.retrieval import RetrievedChunk
+
+    chunk = RetrievedChunk(
+        chunk_uid="reqlog-gen::0",
+        heading="SQL Injection Prevention",
+        text="Use prepared statements.",
+        version="current",
+        effective_date=None,
+        score=1.0,
+    )
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [chunk])
+    monkeypatch.setattr(
+        reranking.CrossEncoderReranker, "rerank", lambda _self, _q, chunks, _n: chunks
+    )
+    user_id = _make_chat_user(db_engine)
+    headers = cookie_auth_headers(db_engine, user_id)
+    res = chat_client.post(
+        "/chat/stream", json={"question": "How do I prevent SQL injection?"}, headers=headers
+    )
+    assert res.status_code == 200
+    assert '"type": "error"' in res.text, res.text
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
+    assert len(rows) == 1
+    assert rows[0].result == "generation_failed"
+    assert rows[0].tokens is None
+
+
+def test_an_interrupted_turn_writes_a_row_with_the_interrupted_result(
+    db_engine: Engine, chat_env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Calls ``_chat_events_with_metrics`` directly (the generator ``chat_stream`` hands to
+    the SSE response) and closes it after the first event -- the same "client went away"
+    shape ``test_chat_stream.py``'s own ``test_a_client_that_goes_away_leaves_an_interrupted_
+    marker`` drives through ``_chat_events``, one level further out so the ``finally`` that
+    writes the ``request_log`` row (``_chat_events_with_metrics``, never ``_chat_events``
+    itself) is actually under test."""
+    import json
+    import time
+
+    from rag_app.api import conversations
+    from rag_app.api.schemas import ChatStreamRequest
+    from rag_app.db.models import UserKey
+    from rag_app.generation import StreamStage
+
+    def slow_pipeline(_session: Session, _question: str, **_kw: Any) -> Iterator[Any]:
+        yield StreamStage("retrieving")
+        time.sleep(5)
+
+    monkeypatch.setattr(conversations, "answer_question_stream", slow_pipeline)
+    user_id = _make_chat_user(db_engine)
+    with Session(db_engine) as session:
+        wrapped = (
+            session.scalars(select(UserKey).where(UserKey.user_id == user_id)).one().wrapped_key
+        )
+
+    events = conversations._chat_events_with_metrics(
+        user_id, bytes(wrapped), ChatStreamRequest(question="hi?")
+    )
+    first = json.loads(next(events)[len("data: ") :])
+    assert first["type"] == "conversation"
+    events.close()  # the client went away
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
+    assert len(rows) == 1
+    assert rows[0].result == "interrupted"
+    assert rows[0].tokens is None
+
+
+# --- record_request_safe's own pool, under load (fix round 1, DA-reqpanel-wire-1) ----------
+
+
+def test_record_request_safe_returns_quickly_when_its_own_pool_is_exhausted(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holds every connection the dedicated log pool can give out (``_LOG_POOL_SIZE +
+    _LOG_MAX_OVERFLOW``), then calls ``record_request_safe`` and times it: before this fix,
+    ``_log_session_factory`` reused SQLAlchemy's QueuePool default (``timeout=30.0``), so
+    this same scenario would take ~30 s -- a login/MFA/chat request stuck behind a log write
+    for half a minute, exactly the DEC-129 "never slows a request" rule this row exists to
+    uphold. The short ``pool_timeout`` means this now takes about 1 s; asserting well under
+    that old 30 s bound is what proves the fix (and fails on the pre-fix code)."""
+    import time
+
+    from rag_app import metrics
+    from rag_app.request_log import store as request_log_store_module
+
+    monkeypatch.setattr(request_log_store_module, "_log_sessions", None)
+    factory = request_log_store_module._log_session_factory()
+    engine = factory.kw["bind"]
+    held = [
+        engine.connect()
+        for _ in range(
+            request_log_store_module._LOG_POOL_SIZE + request_log_store_module._LOG_MAX_OVERFLOW
+        )
+    ]
+    try:
+        before = metrics.REQUEST_LOG_WRITE_FAILED_TOTAL._value.get()
+        start = time.perf_counter()
+        request_log_store_module.record_request_safe(kind="reqlog_pool_test", result="ok")
+        elapsed = time.perf_counter() - start
+        after = metrics.REQUEST_LOG_WRITE_FAILED_TOTAL._value.get()
+    finally:
+        for conn in held:
+            conn.close()
+
+    assert elapsed < 5.0, f"record_request_safe blocked for {elapsed:.1f}s on an exhausted pool"
+    assert after == before + 1
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="reqlog_pool_test", limit=10)
+    assert rows == []  # the write never happened -- dropped, not delayed-then-written

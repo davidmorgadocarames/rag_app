@@ -706,22 +706,37 @@ def login(
             result="invalid_credentials",
         )
         session.commit()
-        # T15.15.3 (DEC-129): no suspicion_reason here -- a single wrong password/unknown
-        # email has not yet crossed any guard's own threshold (see the lockout branch above
-        # for the case where it has).
-        record_request_safe(
-            kind="login",
-            result="invalid_credentials",
-            user_id=user.id if user is not None else None,
-            ip_hmac=audit.ip_hmac(settings.lockout_hmac_secret, _client_ip(http)),
-        )
         # T15.11.1 (12-attack review req C1): per-IP spraying guard -- bucketed by the
         # client IP ALONE, across every DIFFERENT account this address has tried, never by
         # email+ip like `rate_limit_login` above (which a spraying attacker defeats simply
         # by rotating the target email). Raises its OWN 429 once this IP's shared failure
         # budget is exhausted; the ordinary 401 below is reached only while it still has
         # budget left.
-        spray_guard.record_spray_failure(http, "login")
+        #
+        # Fix round 1 (DA-reqpanel-wire-2): the `request_log` row is written AFTER this call,
+        # never before -- `result` stays "invalid_credentials" (the password really was
+        # wrong), but `suspicion_reason="ip_spray_blocked"` is added exactly when the guard's
+        # own 429 fires, same "a guard that already decided gets to label the row" convention
+        # as the `locked` branch's own `suspicion_reason="repeated_failures"` above. Before
+        # this fix the row was written BEFORE the guard ran, so a spray-blocked attempt (the
+        # panel's own headline use case) looked identical to an ordinary wrong password.
+        try:
+            spray_guard.record_spray_failure(http, "login")
+        except HTTPException:
+            record_request_safe(
+                kind="login",
+                result="invalid_credentials",
+                user_id=user.id if user is not None else None,
+                suspicion_reason="ip_spray_blocked",
+                ip_hmac=audit.ip_hmac(settings.lockout_hmac_secret, _client_ip(http)),
+            )
+            raise
+        record_request_safe(
+            kind="login",
+            result="invalid_credentials",
+            user_id=user.id if user is not None else None,
+            ip_hmac=audit.ip_hmac(settings.lockout_hmac_secret, _client_ip(http)),
+        )
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid credentials")
     if settings.require_email_verification and not user.email_verified:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "email not verified")
