@@ -40,3 +40,28 @@ def test_engine_from_bare_url_uses_psycopg3_not_psycopg2() -> None:
     settings = Settings(database_url="postgresql://u:p@host:5432/db")
     engine = make_engine(settings.database_url)
     assert engine.dialect.driver == "psycopg"
+
+
+def test_pool_size_defaults_are_unchanged_without_db_pool_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T15.14.2 fix round 5: with DB_POOL_SIZE/DB_MAX_OVERFLOW unset (every existing
+    deployment, incl. Azure), `make_engine` must pass NO pool kwarg at all, so the engine's
+    pool keeps SQLAlchemy's own QueuePool defaults -- proves the production shape is
+    unchanged by the gate-only env override `scripts/gate.sh`'s e2e step sets (see
+    `rag_app.db.session.make_engine`'s own docstring)."""
+    monkeypatch.delenv("DB_POOL_SIZE", raising=False)
+    monkeypatch.delenv("DB_MAX_OVERFLOW", raising=False)
+    engine = make_engine("postgresql+psycopg://u:p@host:5432/db")
+    assert engine.pool.size() == 5  # SQLAlchemy's own QueuePool default
+    assert engine.pool._max_overflow == 10  # noqa: SLF001 -- no public getter exists
+
+
+def test_pool_size_env_override_is_applied(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gate-only override path: with the env vars set, `make_engine` must actually use
+    them (otherwise a larger gate-only pool would be a silent no-op)."""
+    monkeypatch.setenv("DB_POOL_SIZE", "20")
+    monkeypatch.setenv("DB_MAX_OVERFLOW", "25")
+    engine = make_engine("postgresql+psycopg://u:p@host:5432/db")
+    assert engine.pool.size() == 20
+    assert engine.pool._max_overflow == 25  # noqa: SLF001 -- no public getter exists

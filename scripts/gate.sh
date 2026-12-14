@@ -1151,6 +1151,18 @@ e2e_start_backend() {
   # T15.3.7/15-C2: the native backend itself connects as secrag_app (least privilege), not
   # the gate DB owner $DATABASE_URL every OTHER native step (migrations, raw-SQL seeding)
   # uses.
+  # T15.14.2 fix round 5: this ONE process fields every concurrent Playwright worker in
+  # `step_e2e`/`step_security-headers`/`step_zap-baseline` (13 spec files today) -- unlike
+  # Azure, which never puts this many real concurrent browsers against a single backend
+  # process. SQLAlchemy's own QueuePool default (size 5 + overflow 10 = 15 connections) ran
+  # out under real concurrent admin/login/MFA traffic
+  # (`sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 10 reached`), and every
+  # later request needing a connection then queued behind a 30s pool_timeout and failed --
+  # the broad "/chat -> /login" cascade across unrelated specs. DB_POOL_SIZE/DB_MAX_OVERFLOW
+  # (`rag_app.config.JobSettings`, both unset/None everywhere else, incl. Azure --
+  # `backend/tests/test_db.py` proves the production default is unchanged) give this one
+  # process real headroom; Postgres' own default max_connections (100, not overridden by
+  # compose.gate.yml) comfortably covers 20+25=45 from this single process.
   (cd "$REPO_ROOT/backend" && exec env \
       DATABASE_URL="$APP_DATABASE_URL" ENV=dev CSRF_SECRET="$E2E_CSRF_SECRET" \
       LOCKOUT_HMAC_SECRET="$E2E_LOCKOUT_SECRET" \
@@ -1160,6 +1172,7 @@ e2e_start_backend() {
       PUBLIC_APP_URL="http://localhost:$E2E_FRONTEND_PORT" \
       ADMIN_LIVE_MODE=sse \
       AUTH_ALLOW_OPEN_SIGNUP=true \
+      DB_POOL_SIZE=20 DB_MAX_OVERFLOW=25 \
       "$VENV/bin/uvicorn" rag_app.api.app:create_app --factory \
         --host 127.0.0.1 --port "$E2E_BACKEND_PORT" \
   ) >"$log_dir/backend.log" 2>&1 &
