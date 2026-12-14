@@ -100,7 +100,7 @@ PYTHONPATH=src python -m rag_app.indexing \
 
 Activating a new corpus version must never happen before the SAME eval gate every other
 block runs (the existing golden sets, testing TODAY's questions) still passes against it --
-"old metrics >= previous baseline" (PHASE_TASKS.md T17.pre.5). `scripts/
+"old metrics >= previous baseline" (per the corpus-version promotion plan, T17.pre.5). `scripts/
 promote_corpus_version.sh <new_version> <rollback_version>` does exactly this, as one
 step: activates `<new_version>`, runs `python -m rag_app.eval.gate --require-stack`
 against it, and on FAIL re-activates `<rollback_version>` automatically (version 1's chunks
