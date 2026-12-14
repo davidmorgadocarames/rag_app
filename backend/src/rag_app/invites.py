@@ -1,5 +1,5 @@
-"""Signup invites: one-time, expiring links an admin generates for ``AUTH_MODE=demo``'s public
-registration (0013, T15.9.4, DEC-072 = D1).
+"""Signup invites: one-time, expiring links an admin generates for ``AUTH_MODE=invite``'s
+public registration (0013, T15.9.4, DEC-072 = D1).
 
 Only the SHA-256 hash of the raw token is ever stored (``rag_app.security.hash_token``) --
 the SAME discipline as every other single-use token in this codebase

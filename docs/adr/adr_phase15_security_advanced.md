@@ -885,6 +885,15 @@ by this block):**
 
 ## 15-G1 (2026-12-02) — access modes: AUTH_MODE closed signup + admin-created accounts (DEC-072 = E1 + D1)
 
+**Renamed 2026-12-14 (15-invite, T15.10.3/DEC-078):** the value named `demo` throughout this
+section and 15-G2/15-G3 below was renamed to `invite` — `AUTH_MODE=demo` is now refused at
+start-up with a dedicated message naming the rename (never silently accepted, never only
+pydantic's generic Literal error), so every code/doc reference below should be read as
+`invite` for anything written after that date. The design itself, and every test/behaviour
+described, is otherwise unchanged. **Self-reported boundary:** `AUTH_MODE` was never actually
+set on Azure before Azure was frozen (DEC-091/DEC-123) — there was no live deployment value to
+migrate, no alias was added, and this rename is local-only until Azure is ever unfrozen.
+
 **Design.** One setting, `AUTH_MODE` (`enterprise`/`demo`, Literal, no production default —
 `ENV=prod` must set it explicitly, same `model_fields_set` pattern as `DATABASE_URL`/
 `REQUIRE_EMAIL_VERIFICATION`; an unknown value is rejected by pydantic itself, in every

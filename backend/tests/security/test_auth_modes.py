@@ -88,7 +88,7 @@ def _stepped_up_admin(db_engine: Engine, client: TestClient) -> dict[str, str]:
 
 @pytest.mark.parametrize(
     ("mode", "reason"),
-    [("enterprise", "auth_mode_enterprise"), ("demo", "auth_mode_demo")],
+    [("enterprise", "auth_mode_enterprise"), ("invite", "auth_mode_invite")],
 )
 def test_register_is_refused_in_every_mode(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch, mode: str, reason: str
@@ -111,18 +111,18 @@ def test_register_refusal_message_is_the_same_whatever_the_mode_or_address(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No enumeration: the SAME wording whether the address is real, fake, enterprise or
-    demo mode."""
+    invite mode."""
     client = _client()
     monkeypatch.setenv("AUTH_MODE", "enterprise")
     enterprise = client.post(
         "/auth/register", json={"email": "anything@example.test", "password": _password()}
     )
-    monkeypatch.setenv("AUTH_MODE", "demo")
-    demo = client.post(
+    monkeypatch.setenv("AUTH_MODE", "invite")
+    invite = client.post(
         "/auth/register", json={"email": "anything-else@example.test", "password": _password()}
     )
-    assert enterprise.status_code == demo.status_code == 403
-    assert enterprise.json()["detail"] == demo.json()["detail"]
+    assert enterprise.status_code == invite.status_code == 403
+    assert enterprise.json()["detail"] == invite.json()["detail"]
 
 
 def test_auth_allow_open_signup_restores_the_old_behaviour(

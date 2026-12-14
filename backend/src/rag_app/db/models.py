@@ -594,7 +594,7 @@ class SecurityAlertDaily(Base):
 
 class SignupInvite(Base):
     """One-time, expiring admin-generated invite link (0013, T15.9.4, DEC-072 = D1) --
-    ``AUTH_MODE=demo``'s ONLY way to register without an admin creating the account directly
+    ``AUTH_MODE=invite``'s ONLY way to register without an admin creating the account directly
     (T15.9.2). Only the SHA-256 hash of the raw token is ever stored (same discipline as
     ``PasswordResetToken``/``EmailVerificationToken``) -- see ``rag_app.invites``.
 

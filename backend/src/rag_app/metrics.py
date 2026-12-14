@@ -95,7 +95,7 @@ EMAIL_FAILED_TOTAL = Counter(
 #   route_group  chat / login / email / csp_report / account / mfa / wake / spray
 #                (RATE_LIMIT_HITS_TOTAL; "spray" = rag_app.spray_guard's per-IP-only
 #                bucket, T15.11.1 -- never the account/email-keyed buckets above)
-#   reason       disposable_email / signup_velocity / auth_mode_enterprise / auth_mode_demo /
+#   reason       disposable_email / signup_velocity / auth_mode_enterprise / auth_mode_invite /
 #                new_account_cap (SIGNUP_BLOCKED_TOTAL; the last three added T15.9.1, DEC-072)
 #   result       success / failure (MFA_STEP_UP_TOTAL, MFA_REENROLL_TOTAL)
 RATE_LIMIT_HITS_TOTAL = Counter(
