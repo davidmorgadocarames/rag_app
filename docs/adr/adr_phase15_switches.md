@@ -161,3 +161,37 @@ block added the two missing call sites:
   e-mail sent before migration 0018 has run in a given environment pays one extra failed
   connection attempt (caught, logged at `info`, otherwise invisible) before falling back to
   "not paused".
+
+## Admin "Switches" UI addendum (T15.14.2, block 15-switches-fe)
+
+A new "Switches" admin nav section (`frontend/components/admin/SwitchesPanel.tsx`, no
+dedicated mockup — same append-after-the-existing-sections precedent as Audit/Accounts)
+reads/writes the above `/admin/switches` API directly.
+
+- **Step-up re-auth has no dedicated UI of its own.** The whole `/admin` page already
+  redirects to `/account/security` unless the session has a fresh step-up
+  (`app/admin/page.tsx`) — a second, section-local check would duplicate that gate rather
+  than add anything. **Self-reported boundary:** the step-up TTL (T15.2.7) can still decay
+  *between* page load and a later set/clear click in this one section; the panel detects a
+  403 on that call and links to Account security instead of showing a generic error, but
+  this is a point check on the mutation, not a continuously-refreshed guarantee — the exact
+  same caveat `AdminDashboard.tsx`'s own header comment already states for not showing an
+  "MFA verified" badge anywhere on the dashboard.
+- **Enforcement is shown exactly as the backend reports it, never inferred.** Every row
+  renders `SwitchOut.enforced` via the shared `StatusBadge` — `agent_tools:`/`models:` ids
+  always read "Not yet enforced" today, honestly, even right after a successful "on" write.
+- **Per-id switches have no catalogue to pick from yet.** `agent_tools:tool:<id>` offers a
+  `<select>` built from the backend's own `known_tool_ids` (empty today — no tool exists
+  before Phase 17); `models:retire:<id>` and the two `*_user:<id>` kinds (chat/accounts) are
+  plain free-text id inputs, with no client-side existence check — the backend does not
+  validate a user/model id's existence against another table before accepting a switch
+  write either (self-reported in `rag_app.switches.store`'s own module already; the FE adds
+  no new gap here, just inherits the same one).
+- **The audit trail view adds no new backend endpoint.** It re-fetches the SAME
+  `GET /admin/audit/events` the existing Audit section already calls, filtered client-side
+  to `switch_set`/`switch_clear` targets (`lib/adminSwitches.ts::switchAuditTrail`) — a
+  future change to that endpoint's pagination/retention is shared, not duplicated.
+- **`ROLLOUT_MODES` (`lib/adminSwitches.ts`) is a small, hand-duplicated copy of
+  `rag_app.rollout.ROLLOUT_MODES`** — same "MUST stay in sync" precedent `lib/adminColours.ts`
+  already uses for its own backend-mirrored constants, rather than a build-time code-gen
+  step for one four-value tuple.
