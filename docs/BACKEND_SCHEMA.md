@@ -435,3 +435,23 @@ existence-check precedent as 0005 onward).
 **Downgrade.** Always safe (unconditional `DROP TABLE`) — an export request/blob is
 reproducible, disposable operational state (the user can simply request another one), never
 data that must outlive the table.
+
+## 13. Migration 0021 (block 15-reqpanel-be, T15.15.1) — written against `next`'s head at
+the time this block started (0019, as 0020); renumbered onto `next`'s actual head (0020
+`data_exports`, block dsar-export) at update-merge time (DEC-075)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `request_log` (0021) | `id` uuid PK default `gen_random_uuid()` · `created_at` timestamptz default `now()` · `user_id` uuid null, NO FK (same opaque shape as `audit_events.user_id`) · `kind` text · `result` text · `latency_ms` int null · `tokens` int null · `suspicion_reason` text null · `ip_hmac` text null | The live requests panel's metadata-only log (time, pseudonymous user id, kind, result, latency, tokens, suspicion reason, IP as HMAC only — never request/response content; `rag_app.request_log.store.record_request`'s own parameter list has no content field to begin with). Filters (`GET /admin/requests`) and three actions (`POST /admin/requests/{id}/actions`: suspend user, block IP, switch off a feature) call straight into `rag_app.switches.store` (the merged 15-switches-be machinery) for the actual write — audited through the existing `rag_app.admin_audit.record_admin_action`, no separate audit table here either. Retention: 7 days (DEC-106), age-based, `secrag_retention` (standalone CLI, `python -m rag_app.request_log retain\|loop` — not yet wired into a compose service/CronJob, same as `audit-retention-cronjob.yaml` shipped suspended ahead of `audit_events`). |
+
+**Grants (0021).** `secrag_app` keeps only `INSERT, SELECT` (append-only, `UPDATE`/`DELETE`
+revoked right after the fresh-database default grant — same shape as `audit_events`, 0010).
+`secrag_purger` gets an explicit `SELECT, UPDATE (user_id)` for its own `PURGE_STEPS` entry
+(pseudonymises `user_id`, same shape as `audit_events`' 0010 grant) — never `DELETE`.
+`secrag_retention` gets `SELECT, DELETE` (the age-based sweep) — same shape as its existing
+`audit_events` grant. `secrag_backup` needs nothing new. 0021 checks that `secrag_app`/
+`secrag_purger`/`secrag_retention` exist first (same existence-check precedent as 0005
+onward).
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — a metadata-only operational log is
+never data that must outlive the table (same reasoning as 0018's `switches`).
