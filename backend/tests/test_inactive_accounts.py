@@ -53,7 +53,7 @@ def _make_user(
     engine: Engine,
     *,
     role: str = "user",
-    created_at: dt.datetime,
+    created_at: dt.datetime = NOW,
     last_login_at: dt.datetime | None = None,
     suspended: bool = False,
 ) -> uuid.UUID:

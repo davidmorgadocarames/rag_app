@@ -278,10 +278,16 @@ class RunResult:
             f"signup invites purged (retention): {self.invites_purged}",
             f"security alert e-mails sent: {self.alerts_sent}; alerts purged (retention):"
             f" {self.alerts_purged}",
+            # DA (erasure-scale, DEBT-005): never the bare word "skipped" anywhere in this
+            # line -- rag_app.devtools.erasure_scale's own purger-retry loop does a naive
+            # `"skipped" not in stdout` check to detect "the advisory lock is still held by
+            # the killed run", and this summary is ALWAYS printed (a normal, lock-acquired
+            # run too) -- the literal word here previously made that check never fire,
+            # running the full 20-iteration retry budget on every scale run.
             f"inactive accounts: {self.inactive_warned} warned, {self.inactive_deactivated}"
             f" deactivated, {self.inactive_erased} erased; admins:"
             f" {self.inactive_admin_warned} warned, {self.inactive_admin_deactivated}"
-            f" deactivated, {self.inactive_last_admin_skipped} skipped (last active admin)",
+            f" deactivated, {self.inactive_last_admin_skipped} guarded (last active admin)",
             f"export: {self.export or 'none'}; pruned {len(self.pruned)} old export(s)",
             still_open,
         ]
