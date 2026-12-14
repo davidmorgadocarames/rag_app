@@ -124,6 +124,14 @@ test("an admin sets and clears emergency switches, sees honest enforcement + rol
     // The audit trail view: both switch_set mutations above are real admin_actions rows,
     // never a mocked response -- the switch-only filter must show them (and the panel's own
     // GET /admin/switches calls never pollute it, only switch_set/switch_clear do).
+    // SwitchesPanel.tsx fetches the audit trail ONCE on mount and never auto-refreshes it
+    // after a mutation (same documented lazy-load-once pattern as AdminDashboard.tsx's own
+    // Audit effect, SwitchesPanel.tsx's own "Recent switch changes" comment) -- a manual
+    // "Refresh" click is the real, intended way an admin sees a change they just made, so
+    // the test drives that click too, exactly like it already does before the switch_clear
+    // check below (T15.14.2 fix round 2: this assertion never actually ran against fresh
+    // data before -- idle e2e surfaced it only once the earlier failures were fixed).
+    await page.getByTestId("switch-audit-refresh").click();
     await expect(page.getByTestId("switch-audit-row").first()).toBeVisible();
     await expect(page.getByTestId("switch-audit-trail")).toContainText(
       `switch_set:${CHAT_SWITCH_ID}`,
