@@ -52,7 +52,12 @@ from starlette.types import Receive, Scope, Send
 
 from rag_app import metrics, warmup
 from rag_app.api.auth import CurrentUserDep
-from rag_app.api.deps import SessionDep, rate_limit_account, rate_limit_chat
+from rag_app.api.deps import (
+    SessionDep,
+    rate_limit_account,
+    rate_limit_chat,
+    require_chat_not_paused,
+)
 from rag_app.api.schemas import (
     ChatStreamRequest,
     ConversationDetailOut,
@@ -772,6 +777,10 @@ def _reserve_stream_answer(
     tags=["rag"],
     dependencies=[
         Depends(require_permission("user:base", route=("POST", "/chat/stream"), matrix=False)),
+        # T15.14.1 (15-switches-wire): the Chat emergency switch's real enforcement -- after
+        # require_permission above (so request.state.user_id is already set), before the
+        # rate limiter (a paused turn should not spend the caller's chat rate-limit budget).
+        Depends(require_chat_not_paused),
         Depends(rate_limit_chat),
         Depends(require_csrf),
     ],

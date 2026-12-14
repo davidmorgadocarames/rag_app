@@ -22,6 +22,7 @@ from rag_app.metrics_backend import MetricsBackend
 from rag_app.metrics_backend import get_metrics_backend as _get_metrics_backend
 from rag_app.ratelimit import RateLimiter
 from rag_app.risk import SignupTracker
+from rag_app.switches.store import is_chat_paused_for
 
 logger = logging.getLogger("rag_app.api.deps")
 
@@ -266,6 +267,32 @@ def rate_limit_chat(
 
 
 RATE_LIMIT_DEPENDENCIES.add(rate_limit_chat)
+
+
+def require_chat_not_paused(request: Request, session: SessionDep) -> None:
+    """T15.14.1 (block 15-switches-wire): the Chat emergency switch's real request-path
+    enforcement -- refuses a chat turn while ``chat:pause_all`` (every user) or this
+    caller's own ``chat:pause_user:<id>`` is engaged (``rag_app.switches.store.
+    is_chat_paused_for``). Added to every real chat entry point: ``POST /chat/stream``
+    (``rag_app.api.conversations``) and the dormant ``POST /stream/v2/chat``
+    (``rag_app.api.features.stream_v2``, mounted only in the preview-all shape, T15.10.1) --
+    an already-open session is checked on its very next chat call too, same as
+    ``rag_app.api.auth.get_current_user``'s per-request suspend check, there is no
+    login-time short-circuit for chat.
+
+    Same ordering reliance as ``rate_limit_chat`` right above: ``request.state.user_id`` is
+    set by ``get_current_user``, which a route's own ``require_permission``/``CurrentUserDep``
+    sub-dependency always resolves BEFORE this one (declared later in the route's own
+    ``dependencies=`` list) -- never read here directly from ``CurrentUserDep`` itself, which
+    would need importing ``rag_app.api.auth`` from this module (a cycle: ``auth`` already
+    imports ``SessionDep`` etc. from here).
+
+    FAILS CLOSED (security control, unlike the non-security ``email:pause_sends`` check,
+    which fails open): a store read error propagates as a plain 500, never silently lets a
+    paused chat turn through."""
+    user_id = getattr(request.state, "user_id", None)
+    if is_chat_paused_for(session, user_id):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "chat is paused")
 
 
 def rate_limit_account(action: str) -> Callable[..., None]:
