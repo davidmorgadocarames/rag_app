@@ -69,7 +69,13 @@ router = APIRouter()
 # gate" -- the API told the caller "200, mode set" with nothing distinguishing a real switch
 # from a not-yet-wired one. `15-switches-wire` empties this tuple (and the docstring section
 # above) the moment both call sites land; nothing else needs to change.
-NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("chat:", "general:")
+#
+# T15.15.1 fix round 1 (DA-15-reqpanel-be-2): `/admin/requests`' "block IP" action (block
+# 15-reqpanel-be) sets an `accounts:block_ip:<ip_hmac>` switch via the same `set_switch` --
+# nothing in a request path checks it yet (that is a separate, not-yet-assigned follow-up,
+# `api/deps.py`), so this prefix must stay listed here until that check exists, for the same
+# honesty reason the two above are listed.
+NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("chat:", "general:", "accounts:block_ip:")
 
 
 def _is_enforced(switch_id: str) -> bool:

@@ -148,7 +148,14 @@ def test_admin_switches_set_reports_whether_the_switch_is_actually_enforced(
     ``enforced: false`` in the SAME response that confirms the write (not a convincing "done"
     that implies the emergency action already took effect) -- ``accounts:freeze_creation`` is
     a real, wired category and must read ``enforced: true``. Fails against `8adf3af` (field
-    does not exist yet, so this response body has no ``enforced`` key at all)."""
+    does not exist yet, so this response body has no ``enforced`` key at all).
+
+    DA-15-reqpanel-be-2 (fix round 1): ``/admin/requests``' "block IP" action (block
+    15-reqpanel-be) sets an ``accounts:block_ip:<ip_hmac>`` switch through this same
+    ``set_switch`` call, but nothing in a request path checks it yet -- it must read
+    ``enforced: false`` too, same honesty reason as ``chat:pause_all``/``general:lockdown``.
+    Fails on the old code (prefix missing from ``NOT_YET_ENFORCED_PREFIXES``): the switch
+    would read ``enforced: true`` even though no request path blocks the IP yet."""
     client = _client()
     headers = _admin_headers(db_engine, stepped_up=True)
 
@@ -168,6 +175,18 @@ def test_admin_switches_set_reports_whether_the_switch_is_actually_enforced(
     assert lockdown.status_code == 200, lockdown.text
     assert lockdown.json()["switch"]["enforced"] is False
 
+    blocked_ip = client.post(
+        "/admin/switches",
+        headers=headers,
+        json={
+            "switch_id": "accounts:block_ip:deadbeef",
+            "category": "accounts",
+            "mode": "on",
+        },
+    )
+    assert blocked_ip.status_code == 200, blocked_ip.text
+    assert blocked_ip.json()["switch"]["enforced"] is False
+
     wired = client.post(
         "/admin/switches",
         headers=headers,
@@ -181,12 +200,18 @@ def test_admin_switches_set_reports_whether_the_switch_is_actually_enforced(
     assert by_id == {
         "chat:pause_all": False,
         "general:lockdown": False,
+        "accounts:block_ip:deadbeef": False,
         "accounts:freeze_creation": True,
     }
 
-    # Same session-scoped-database cleanup as the round-trip test above -- three switches
+    # Same session-scoped-database cleanup as the round-trip test above -- four switches
     # set here must not leak into later tests in this file (e.g. the clear/404 pair).
-    for switch_id in ("chat:pause_all", "general:lockdown", "accounts:freeze_creation"):
+    for switch_id in (
+        "chat:pause_all",
+        "general:lockdown",
+        "accounts:block_ip:deadbeef",
+        "accounts:freeze_creation",
+    ):
         cleanup = client.delete(f"/admin/switches/{switch_id}", headers=headers)
         assert cleanup.status_code == 200, cleanup.text
 

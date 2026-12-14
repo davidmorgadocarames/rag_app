@@ -388,8 +388,9 @@ class RequestLog(Base):
     e.g. ``"jailbreak_blocked"``, ``"rate_limited"`` -- never a raw value a client sent).
     ``ip_hmac`` is ``HMAC(LOCKOUT_HMAC_SECRET, ip)`` (``rag_app.audit.ip_hmac``), never the
     raw address -- same "signed/hashed, never raw" rule every other table in this codebase
-    follows; it is what the "block IP" admin action keys off (``rag_app.switches.store.
-    accounts_block_ip_id``), so blocking never needs to recover the real address either.
+    follows; it is what the "block IP" admin action keys off (built locally in the action
+    route, ``rag_app.api.admin_requests._accounts_block_ip_switch_id``), so blocking never
+    needs to recover the real address either.
 
     **Append-only for the app role** (same discipline as ``audit_events``, T15.3.3):
     ``secrag_app`` has ``INSERT, SELECT`` only. ``secrag_purger`` has ``UPDATE (user_id)``
