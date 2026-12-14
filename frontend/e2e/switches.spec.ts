@@ -61,6 +61,33 @@ async function clearSwitchIfPresent(page: Page, switchId: string): Promise<void>
   }
 }
 
+// T15.14.2 fix round 4 (DA-15-switches-fe-2): `rollout:admin-api` is a REAL launched
+// production feature id, not a throwaway (unlike CHAT_SWITCH_ID/TOOLS_SWITCH_ID above) --
+// `GET /me/features` (rag_app/api/me_features.py) is a real consumer of its mode. The
+// RolloutForm has no "clear"/"reset" control in the UI today (nothing to click), so this
+// DELETEs the switch record directly through the real BFF route
+// (`DELETE /admin/switches/{id}`, same route `adminClearSwitch` in lib/api.ts calls) with
+// the session's own CSRF cookie -- same global-state-leak pattern root cause B already fixed
+// for the chat switch (file header, fix round 2), applied here with a direct API call
+// because there is no UI path to reset a rollout record.
+const CSRF_COOKIE_NAME = "__Host-secrag_csrf"; // must stay in sync with lib/api.ts
+const ROLLOUT_SWITCH_ID = "rollout:admin-api";
+
+/** Best-effort teardown: DELETEs `switchId` through the real BFF route if a CSRF cookie is
+ * present, swallowing its own errors -- same contract as clearSwitchIfPresent above. */
+async function resetRolloutSwitch(page: Page, switchId: string): Promise<void> {
+  try {
+    const cookies = await page.context().cookies();
+    const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+    if (!csrf) return;
+    await page.request.delete(`/api/admin/switches/${encodeURIComponent(switchId)}`, {
+      headers: { "X-CSRF-Token": csrf },
+    });
+  } catch {
+    // Best-effort only -- see clearSwitchIfPresent's own comment.
+  }
+}
+
 test("an admin sets and clears emergency switches, sees honest enforcement + rollout + the audit trail", async ({
   page,
 }) => {
@@ -157,5 +184,6 @@ test("an admin sets and clears emergency switches, sees honest enforcement + rol
     // gate run's other specs.
     await clearSwitchIfPresent(page, CHAT_SWITCH_ID);
     await clearSwitchIfPresent(page, TOOLS_SWITCH_ID);
+    await resetRolloutSwitch(page, ROLLOUT_SWITCH_ID);
   }
 });

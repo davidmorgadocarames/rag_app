@@ -227,7 +227,13 @@ function SetSwitchForm({
     >
       <label className="text-xs text-vault-text-muted">
         Switch
+        {/* T15.14.2 fix round 4 (DA-15-switches-fe-1): same label-wrap defect fix round 2
+           already fixed on the rollout Mode select -- a <select> implicitly wrapped by its
+           own <label> computes its accessible name from the label's FULL subtree text,
+           including every rendered <option> ("Switch" + every kind label concatenated). An
+           explicit aria-label makes the real accessible name just "Switch". */}
         <select
+          aria-label="Switch"
           value={kind}
           onChange={(e) => {
             setKind(e.target.value);
@@ -246,7 +252,11 @@ function SetSwitchForm({
       {selected?.needsId && category === "agent_tools" && kind === "tool" ? (
         <label className="text-xs text-vault-text-muted">
           {selected.idLabel}
+          {/* T15.14.2 fix round 4 (DA-15-switches-fe-1): same fix as the Switch select above --
+             aria-label makes the accessible name just selected.idLabel, not idLabel + every
+             tool-id option concatenated. */}
           <select
+            aria-label={selected.idLabel}
             value={id}
             onChange={(e) => setId(e.target.value)}
             disabled={knownToolIds.length === 0}
