@@ -142,21 +142,51 @@ def _to_vector_literal(vector: list[float]) -> str:
     return "[" + ",".join(repr(float(x)) for x in vector) + "]"
 
 
+# T17.pre.0b (block 17-A): every chunk-reading query is now ALSO scoped to a corpus
+# version (not just `version`, the pre-existing OWASP-edition filter). `:corpus_version`
+# is bound as `NULL` whenever a caller does not name one (every caller before this
+# block, and every caller today) -- `COALESCE` then falls back to whichever
+# `corpus_versions` row is `active`, resolved by the SAME query (no extra round trip).
+# Today's single corpus version is backfilled as version 1 = active (migration 0018), so
+# this changes NOTHING for the existing eval/latency floors: every caller keeps seeing
+# exactly the rows it saw before.
+_ACTIVE_CORPUS_VERSION_SQL = (
+    "COALESCE(:corpus_version, (SELECT version FROM corpus_versions WHERE active LIMIT 1))"
+)
+
+
 def _vector_uids(
-    session: Session, query_vector: list[float], limit: int, version: str | None
+    session: Session,
+    query_vector: list[float],
+    limit: int,
+    version: str | None,
+    corpus_version: int | None = None,
 ) -> list[str]:
-    where = "WHERE version = :version" if version else ""
+    where_parts = [f"corpus_version = {_ACTIVE_CORPUS_VERSION_SQL}"]
+    if version:
+        where_parts.append("version = :version")
+    where = "WHERE " + " AND ".join(where_parts)
     sql = text(
-        f"SELECT chunk_uid FROM chunks {where} "  # noqa: S608 (version is a bound param)
+        f"SELECT chunk_uid FROM chunks {where} "  # noqa: S608 (bound params)
         "ORDER BY embedding <=> CAST(:qvec AS vector) LIMIT :k"
     )
-    params = {"qvec": _to_vector_literal(query_vector), "k": limit}
+    params = {
+        "qvec": _to_vector_literal(query_vector),
+        "k": limit,
+        "corpus_version": corpus_version,
+    }
     if version:
         params["version"] = version
     return [row[0] for row in session.execute(sql, params)]
 
 
-def _bm25_uids(session: Session, query: str, limit: int, version: str | None) -> list[str]:
+def _bm25_uids(
+    session: Session,
+    query: str,
+    limit: int,
+    version: str | None,
+    corpus_version: int | None = None,
+) -> list[str]:
     """Keyword search (T14.2.9's OR rewrite, see this module's own docstring): builds
     ``plainto_tsquery`` for its dictionary-aware tokenizing/stemming/stopword handling, then
     turns its implicit AND into OR (``' & '`` -> ``' | '`` on the tsquery's own text form, the
@@ -167,25 +197,29 @@ def _bm25_uids(session: Session, query: str, limit: int, version: str | None) ->
         "SELECT chunk_uid FROM chunks, "
         "(SELECT replace(plainto_tsquery('english', :q)::text, ' & ', ' | ')::tsquery AS q) "
         "AS parsed "  # noqa: S608 (bound params)
-        "WHERE tsv @@ parsed.q "
+        f"WHERE corpus_version = {_ACTIVE_CORPUS_VERSION_SQL} "
+        "AND tsv @@ parsed.q "
         f"{version_filter} "
         "ORDER BY ts_rank_cd(tsv, parsed.q) DESC LIMIT :k"
     )
-    params = {"q": query, "k": limit}
+    params = {"q": query, "k": limit, "corpus_version": corpus_version}
     if version:
         params["version"] = version
     return [row[0] for row in session.execute(sql, params)]
 
 
-def _load_chunks(session: Session, uids: list[str]) -> dict[str, RetrievedChunk]:
+def _load_chunks(
+    session: Session, uids: list[str], corpus_version: int | None = None
+) -> dict[str, RetrievedChunk]:
     if not uids:
         return {}
     sql = text(
         "SELECT chunk_uid, heading, text, version, effective_date "
-        "FROM chunks WHERE chunk_uid IN :uids"
+        "FROM chunks WHERE chunk_uid IN :uids "
+        f"AND corpus_version = {_ACTIVE_CORPUS_VERSION_SQL}"
     ).bindparams(bindparam("uids", expanding=True))
     result: dict[str, RetrievedChunk] = {}
-    for row in session.execute(sql, {"uids": uids}):
+    for row in session.execute(sql, {"uids": uids, "corpus_version": corpus_version}):
         effective = row.effective_date.isoformat() if row.effective_date else None
         result[row.chunk_uid] = RetrievedChunk(
             chunk_uid=row.chunk_uid,
@@ -222,6 +256,7 @@ def hybrid_search(
     top_k: int | None = None,
     candidate_k: int | None = None,
     version: str | None = None,
+    corpus_version: int | None = None,
     query_vector: list[float] | None = None,
 ) -> list[RetrievedChunk]:
     """Return the top chunks for a query, fusing vector and BM25 rankings.
@@ -230,6 +265,11 @@ def hybrid_search(
     :func:`embed_query`'s docstring), it is reused as-is and ``embedder`` is never touched
     -- every other caller is unaffected, the embed call still happens right here, exactly
     as before.
+
+    ``corpus_version`` (T17.pre.0b, block 17-A): ``None`` (every caller today) searches
+    whichever ``corpus_versions`` row is ``active`` -- ``version`` keeps meaning the OWASP
+    *edition* filter, unchanged; ``corpus_version`` is the new, separate "which loaded
+    corpus" dimension.
     """
     settings = get_settings()
     top_k = top_k or settings.rerank_top_n
@@ -249,9 +289,11 @@ def hybrid_search(
 
     with timing.stage("hybrid_search"):
         with timing.step("retrieving", "vector_search"):
-            vector_uids = _vector_uids(session, query_vector, raw_candidate_k, version)
+            vector_uids = _vector_uids(
+                session, query_vector, raw_candidate_k, version, corpus_version
+            )
         with timing.step("retrieving", "bm25_search"):
-            bm25_uids = _bm25_uids(session, query, raw_candidate_k, version)
+            bm25_uids = _bm25_uids(session, query, raw_candidate_k, version, corpus_version)
 
         with timing.step("retrieving", "rrf_fusion"):
             fused_all = reciprocal_rank_fusion([vector_uids, bm25_uids], weights=_RRF_WEIGHTS)
@@ -266,7 +308,7 @@ def hybrid_search(
         # untracked (still inside `stage("hybrid_search")`, so the stage total itself is
         # unaffected; only the step/stage split changes).
         with timing.step("retrieving", "load_chunks"):
-            chunks = _load_chunks(session, [uid for uid, _ in fused])
+            chunks = _load_chunks(session, [uid for uid, _ in fused], corpus_version)
             ranked: list[RetrievedChunk] = []
             for uid, score in fused:
                 chunk = chunks.get(uid)
@@ -279,13 +321,28 @@ def hybrid_search(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Query the corpus (hybrid retrieval).")
     parser.add_argument("query", help="the question to search for")
-    parser.add_argument("--version", default=None, help="filter by corpus version")
+    # T17.pre.0b: `--version` filters the OWASP EDITION (e.g. "2021", "2025") -- unchanged
+    # since before corpus versioning existed; `--corpus-version` is the new, separate
+    # "which loaded corpus" filter (defaults to whichever is active).
+    parser.add_argument("--version", default=None, help="filter by OWASP edition")
+    parser.add_argument(
+        "--corpus-version",
+        type=int,
+        default=None,
+        help="filter by corpus version (default: active)",
+    )
     parser.add_argument("--top-k", type=int, default=None)
     args = parser.parse_args(argv)
 
     session_factory = make_session_factory()
     with session_factory() as session:
-        results = hybrid_search(session, args.query, top_k=args.top_k, version=args.version)
+        results = hybrid_search(
+            session,
+            args.query,
+            top_k=args.top_k,
+            version=args.version,
+            corpus_version=args.corpus_version,
+        )
 
     print(f'\nQuery: {args.query!r}  (version={args.version or "any"})\n')
     for i, chunk in enumerate(results, start=1):

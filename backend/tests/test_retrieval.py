@@ -78,7 +78,7 @@ def test_hybrid_search_fuses_with_the_070_030_vector_bm25_weighting(
     monkeypatch.setattr(
         retrieval,
         "_load_chunks",
-        lambda _session, uids: {
+        lambda _session, uids, *_a, **_k: {
             uid: RetrievedChunk(
                 chunk_uid=uid, heading="h", text="t", version="2021", effective_date=None, score=0.0
             )
@@ -235,7 +235,9 @@ def test_hybrid_search_emits_exactly_its_allow_listed_steps(
     monkeypatch.setattr(retrieval, "_vector_uids", lambda *_a, **_k: ["a", "b"])
     monkeypatch.setattr(retrieval, "_bm25_uids", lambda *_a, **_k: ["b", "c"])
 
-    def _fake_load_chunks(_session: object, uids: list[str]) -> dict[str, RetrievedChunk]:
+    def _fake_load_chunks(
+        _session: object, uids: list[str], *_a: object, **_k: object
+    ) -> dict[str, RetrievedChunk]:
         # A deliberate, measurable delay: with trivial fake data every step is otherwise
         # sub-millisecond, so a genuine "this step fell outside the stage span" regression
         # (DA-13-G1-1's own load_chunks case) would be invisible against timer noise without

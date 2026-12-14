@@ -2,18 +2,15 @@
 
 The app code as it existed BEFORE the two newest migrations landed must still start/query
 against the schema AFTER them: ``rag_app.db.models.User`` at a git revision that predates
-the two newest migrations (0017 ``answer_cache_generation``, block cache-A-fix, and 0018
-``switches``, block 15-switches-be -- see ``find_base_sha``'s own docstring: this window
-SLIDES forward every time a block adds a new migration, so whichever two are newest at any
-given time are what
-``test_previous_image_user_model_lacks_the_newest_columns`` actually checks for) is loaded
-as an isolated module (same ``importlib.util`` pattern as
-``test_key_recovery.py``, via ``git show`` -- never a checkout/worktree/branch switch, which
-the senior-engineer role may not do) and used to INSERT/SELECT a user against a database
-migrated all the way to the current HEAD. If either newest migration had done anything
-non-expand (dropped/narrowed a column the old model relies on, for instance), the old
-model's INSERT/SELECT would fail outright -- this is a real regression check, not a vacuous
-one (``test_previous_image_user_model_lacks_the_newest_columns`` proves the "previous image"
+the two newest migration FILES (see ``find_base_sha``'s own docstring: this window SLIDES
+forward every time a block adds a new migration) is loaded as an isolated module (same
+``importlib.util`` pattern as ``test_key_recovery.py``, via ``git show`` -- never a
+checkout/worktree/branch switch, which the senior-engineer role may not do) and used to
+INSERT/SELECT a user against a database migrated all the way to the current HEAD. If either
+newest migration had done anything non-expand (dropped/narrowed a column the old model
+relies on, for instance), the old model's INSERT/SELECT would fail outright -- this is a
+real regression check, not a vacuous one
+(``test_previous_image_user_model_lacks_the_newest_columns`` proves the "previous image"
 genuinely predates both).
 
 Runs entirely in the gate's own isolated harness database (``db_engine``/``db_url``,
@@ -21,11 +18,21 @@ Runs entirely in the gate's own isolated harness database (``db_engine``/``db_ur
 applied and migrated to ``head`` for this session, dropped at teardown). Never the developer's
 shared dev volume.
 
-``find_base_sha`` is generic, not hard-coded to 0012/0013: it always resolves to the commit
-BEFORE the second-newest migration file under ``backend/migrations/versions`` was added, so a
-future migration block's own ``migrations-roundtrip``-style gate step keeps exercising a real,
-two-migrations-wide expand-only gap without this file needing an edit.
-"""
+``find_base_sha`` is generic, not hard-coded to any migration numbers: it always resolves to
+the commit BEFORE the second-newest migration FILE under ``backend/migrations/versions`` was
+added, so a future migration block's own ``migrations-roundtrip``-style gate step keeps
+exercising a real, two-migrations-wide expand-only gap without this file needing an edit --
+``test_previous_image_queries_the_head_migrated_schema`` uses exactly that.
+``test_previous_image_user_model_lacks_the_newest_columns`` is the ONE exception: an
+"ormless" migration (raw SQL only, no `db.models` class -- 0017 `answer_cache_generation`,
+0019 `corpus_versions`, see either migration's own docstring) shifts the plain FILE-position
+window WITHOUT changing what the old model class set looks like, so that one test uses
+``find_base_sha_for_model_changes`` instead, which skips ormless migrations (block 17-A,
+DA-17-A-1 -- this file's own claim above about "without this file needing an edit" was
+disproved for that specific test, hence this fix; DA-17-A-2's merge-time note added 0018
+`switches` -- another model-touching migration, `Switch` -- to the window this function
+walks, which is exactly why the skip-ormless logic generalizes instead of hardcoding
+0015/0016)."""
 
 from __future__ import annotations
 
@@ -52,19 +59,54 @@ def _git(args: list[str]) -> str:
     return result.stdout.strip()
 
 
+def _add_commit_for(path: Path) -> str:
+    """The real "add" commit for ``path`` (``--follow`` survives a `wt_merge.sh` rename)."""
+    rel = path.relative_to(REPO_ROOT).as_posix()
+    log = _git(["log", "--follow", "--diff-filter=A", "--format=%H", "--", rel])
+    add_commits = log.splitlines()
+    assert add_commits, f"no commit found that added {rel}"
+    return add_commits[-1]  # oldest entry in the --follow log = the real add
+
+
 def find_base_sha(versions_dir: Path = VERSIONS_DIR) -> str:
     """The commit right before the second-newest migration file was added -- "the previous
     image": app code that predates both the newest and the second-newest migration, so the
     gap is at least two real migrations wide, never a single trivially-unrelated one."""
     files = sorted(p for p in versions_dir.glob("*.py") if p.name[0].isdigit())
     assert len(files) >= 2, "need at least two migrations to pick a meaningful previous image"
-    target = files[-2]
-    rel = target.relative_to(REPO_ROOT).as_posix()
-    log = _git(["log", "--follow", "--diff-filter=A", "--format=%H", "--", rel])
-    add_commits = log.splitlines()
-    assert add_commits, f"no commit found that added {rel}"
-    add_commit = add_commits[-1]  # oldest entry in the --follow log = the real add
-    return _git(["rev-parse", f"{add_commit}^"])
+    return _git(["rev-parse", f"{_add_commit_for(files[-2])}^"])
+
+
+def find_base_sha_for_model_changes(versions_dir: Path = VERSIONS_DIR) -> str:
+    """Like :func:`find_base_sha`, but skips "ormless" migrations -- raw-SQL-only tables
+    never mapped as a `db.models` class (0017 `answer_cache_generation`, 0019
+    `corpus_versions`/`chunks.corpus_version`, block 17-A -- see either migration's own
+    docstring for why neither adds a `db.models` class).
+
+    Without this, :func:`find_base_sha` alone would anchor
+    ``test_previous_image_user_model_lacks_the_newest_columns`` on "right before the
+    second-NEWEST FILE", which an ormless migration shifts forward without changing what
+    the OLD model class set actually looks like -- silently landing AFTER an earlier
+    migration's real class additions (0016's `MfaLockout`, or 0015's `StreamTask`/
+    `StreamEvent` before block 15-switches-be's 0018 `Switch` took their place in the
+    window) and making "lacks the newest columns" false, exactly the failure this block's
+    own gate run hit when its migration was added (DA-17-A-1) and that DA-17-A-2's
+    merge-time note confirmed still holds once 0018 `switches` (model-touching) lands
+    between 0016 and this block's own (renumbered) migration."""
+    files = sorted((p for p in versions_dir.glob("*.py") if p.name[0].isdigit()), reverse=True)
+    model_touching: list[Path] = []
+    for path in files:
+        add_commit = _add_commit_for(path)
+        changed = _git(["diff-tree", "--no-commit-id", "--name-only", "-r", add_commit])
+        if MODELS_PATH in changed.splitlines():
+            model_touching.append(path)
+        if len(model_touching) == 2:
+            break
+    assert len(model_touching) == 2, (
+        "need at least two migrations whose own add-commit also touched "
+        f"{MODELS_PATH} to pick a meaningful previous image"
+    )
+    return _git(["rev-parse", f"{_add_commit_for(model_touching[1])}^"])
 
 
 def load_models_module_at(sha: str, module_name: str, tmp_path: Path) -> ModuleType:
@@ -173,21 +215,23 @@ def test_follow_rename_detection_survives_wt_merge_style_renumber(tmp_path: Path
 
 def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> None:
     """Not a vacuous check: the old model genuinely does not know about the columns/tables
-    the two newest migrations add, so the INSERT/SELECT test below is a real proof, not a
-    no-op that would pass regardless of what those migrations did.
+    the two newest MODEL-CHANGING migrations add, so the INSERT/SELECT test below is a real
+    proof, not a no-op that would pass regardless of what those migrations did.
 
-    After block 15-switches-be's 0018 migration, the two newest are 0017
-    (``answer_cache_generation``, block cache-A-fix -- a raw-SQL table with NO ORM model in
-    ``rag_app.db.models``, so it adds nothing for this particular check) and 0018
-    (``switches``, block 15-switches-be -- adds ``Switch``); this assertion slides forward
-    with ``find_base_sha`` every time a later block adds a new migration (see that
-    function's own docstring); a future block's migration shifts the window again and this
-    test's own assertions need updating to match, same as THIS change just did for 0016/0017
-    (``StreamTask``/``StreamEvent``/``MfaLockout`` dropped out of the window -- the base
-    image now predates only 0017/0018, so it already has them; ``Switch`` takes their
-    place)."""
-    base_sha = find_base_sha()
+    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
+    17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
+    block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
+    plain FILE-position window would have silently anchored AFTER 0016/0018's real class
+    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0016
+    (``mfa_lockouts``, block 15-H-mfa -- adds ``MfaLockout``) and 0018 (``switches``, block
+    15-switches-be -- adds ``Switch``); this assertion slides forward (via that function)
+    every time a later block's migration actually touches `db/models.py`; a future such
+    block's own assertions need updating to match, same as THIS merge did for 0015/0016
+    (``StreamTask``/``StreamEvent`` dropped out of the window once 0018 `Switch` took their
+    place as the newer of the two model-touching migrations)."""
+    base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
+    assert not hasattr(old, "MfaLockout")
     assert not hasattr(old, "Switch")
 
 
@@ -197,10 +241,12 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
 @pytest.mark.db
 def test_previous_image_queries_the_head_migrated_schema(db_engine: Engine, tmp_path: Path) -> None:
     """``db_engine`` is already migrated all the way to ``head`` (``conftest.db_url``). The
-    OLD ``User`` model -- from before the two newest migrations (0015/0016 after the
-    15-H-mfa-update merge; see ``find_base_sha``) -- INSERTs and SELECTs a row through that
-    schema: it must succeed exactly as it did before those migrations existed, proving they
-    were expand-only."""
+    OLD ``User`` model -- from before the two newest migration FILES (whichever they are;
+    see ``find_base_sha``'s own docstring -- unlike
+    ``test_previous_image_user_model_lacks_the_newest_columns``, this test does not care
+    whether those migrations touch `db/models.py` at all, only that `User` itself predates
+    them) -- INSERTs and SELECTs a row through that schema: it must succeed exactly as it
+    did before those migrations existed, proving they were expand-only."""
     base_sha = find_base_sha()
     old = load_models_module_at(base_sha, "rag_app_prev_models_query", tmp_path)
     old_user = old.User(
