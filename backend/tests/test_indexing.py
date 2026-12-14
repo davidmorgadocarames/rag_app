@@ -11,11 +11,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import rag_app.indexing as indexing_module
 from rag_app.guardrails import CorpusIntegrityError, content_hash
 from rag_app.indexing import (
     activate_corpus_version,
     index_chunks,
     load_corpus_manifest,
+    main,
     register_corpus_version,
 )
 
@@ -215,3 +217,47 @@ def test_activate_corpus_version_flips_active_and_rebuilds_the_partial_index() -
         for sql in executed_sql
     )
     session.commit.assert_called_once()
+
+
+# --- T17.pre.3 (block 17-B): explicit --activate CLI, separate from indexing ---------------
+
+
+def test_main_activate_flag_only_activates_and_never_loads_or_indexes_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-17-B code: ``--activate`` did not exist at all (``main`` always loaded
+    ``--chunks`` and called ``index_chunks``). Proves the activation step is a separate,
+    explicit CLI mode -- it must never touch chunk loading/indexing at all."""
+    session = MagicMock()
+    monkeypatch.setattr(
+        indexing_module, "make_session_factory", lambda: lambda: _SessionContext(session)
+    )
+    activate_calls: list[tuple[object, int]] = []
+    monkeypatch.setattr(
+        indexing_module,
+        "activate_corpus_version",
+        lambda s, v: activate_calls.append((s, v)),
+    )
+
+    def _exploding_load(*_a: object, **_kw: object) -> None:
+        raise AssertionError("--activate must never load chunk records")
+
+    monkeypatch.setattr(indexing_module, "load_chunk_records", _exploding_load)
+
+    exit_code = main(["--activate", "2"])
+
+    assert exit_code == 0
+    assert activate_calls == [(session, 2)]
+
+
+class _SessionContext:
+    """Minimal ``with session_factory() as session`` stand-in for a test session."""
+
+    def __init__(self, session: object) -> None:
+        self._session = session
+
+    def __enter__(self) -> object:
+        return self._session
+
+    def __exit__(self, *exc: object) -> None:
+        return None

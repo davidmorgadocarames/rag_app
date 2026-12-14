@@ -34,6 +34,17 @@ logger = logging.getLogger("rag_app.indexing")
 _EMBED_BATCH = 32
 
 
+class CorpusVersionSlugCollisionError(ValueError):
+    """Raised by :func:`_upsert_document` (DA-17-B-1, block 17-B fix round 1) when a
+    document ``slug`` already has chunks under a DIFFERENT ``corpus_version`` than the one
+    being indexed. Documents have no ``corpus_version`` column of their own (upserted by
+    ``slug`` ACROSS every version, see this module's own docstring) -- upserting here would
+    silently overwrite that other version's live ``title``/``source``/``effective_date``/
+    ``category_rank`` instead of failing loudly, as the "last line of defence" the
+    manifest-level check in ``rag_app.ingestion.pipeline.run_ingestion`` cannot catch alone
+    (e.g. manifests edited/regenerated after ingestion, or indexed out of band)."""
+
+
 def load_corpus_manifest(path: Path) -> dict[str, str] | None:
     """Loads the hash manifest `rag_app.ingestion.pipeline.run_ingestion` writes next to
     `chunks.jsonl` (T15.4.5). Returns ``None`` (not an error) when the file does not exist --
@@ -66,7 +77,7 @@ def _embed_all(embedder: OllamaEmbedder, texts: list[str]) -> list[list[float]]:
     return vectors
 
 
-def _upsert_document(session: Session, record: dict[str, Any]) -> uuid.UUID:
+def _upsert_document(session: Session, record: dict[str, Any], corpus_version: int) -> uuid.UUID:
     """Get-or-create a document row by slug (T17.pre.0a, block 17-A).
 
     Before this, a re-index WIPED every document (``session.query(Document).delete()``),
@@ -81,10 +92,31 @@ def _upsert_document(session: Session, record: dict[str, Any]) -> uuid.UUID:
     routine re-index.
 
     Relies on the convention that ``doc_slug`` is unique ACROSS corpus versions too
-    (true in practice: different corpora produce different document slugs); a slug
-    reused by two different, simultaneously-active corpus versions is not specially
-    handled -- it would upsert the later version's metadata onto the SAME document row.
+    (true in practice: different corpora produce different document slugs). DA-17-B-1
+    (block 17-B fix round 1): that convention is now ENFORCED, not just relied on --
+    before upserting, checks whether this slug already has chunks under a DIFFERENT
+    ``corpus_version`` and raises :class:`CorpusVersionSlugCollisionError` rather than
+    silently overwriting that other version's metadata on the same document row.
     """
+    other_versions = list(
+        session.execute(
+            text(
+                "SELECT DISTINCT c.corpus_version FROM chunks c "
+                "JOIN documents d ON d.id = c.document_id "
+                "WHERE d.slug = :slug AND c.corpus_version != :corpus_version"
+            ),
+            {"slug": record["doc_slug"], "corpus_version": corpus_version},
+        )
+        .scalars()
+        .all()
+    )
+    if other_versions:
+        raise CorpusVersionSlugCollisionError(
+            f"document slug {record['doc_slug']!r} already has chunks under corpus "
+            f"version(s) {sorted(other_versions)} -- refusing to upsert its metadata "
+            f"from corpus version {corpus_version} (DA-17-B-1)"
+        )
+
     new_id = uuid.uuid4()
     row = session.execute(
         text(
@@ -204,7 +236,8 @@ def index_chunks(
     session.flush()
 
     doc_ids: dict[str, uuid.UUID] = {
-        slug: _upsert_document(session, record) for slug, record in documents.items()
+        slug: _upsert_document(session, record, corpus_version)
+        for slug, record in documents.items()
     }
     session.flush()
 
@@ -307,7 +340,28 @@ def main(argv: list[str] | None = None) -> int:
             " other than 1."
         ),
     )
+    parser.add_argument(
+        "--activate",
+        type=int,
+        default=None,
+        metavar="VERSION",
+        help=(
+            "T17.pre.3 (block 17-B): flip which corpus version answers retrieval, and"
+            " EXIT without touching --chunks/--corpus-version at all -- a separate,"
+            " explicit step from indexing, run only after the eval rule for that"
+            " version has passed (scripts/promote_corpus_version.sh does both in"
+            " sequence). Rollback of any corpus change = run this again with the"
+            " previous version (docs/corpus/CORPUS_VERSIONS.md)."
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if args.activate is not None:
+        session_factory = make_session_factory()
+        with session_factory() as session:
+            activate_corpus_version(session, args.activate)
+        print(f"\nActivated corpus version {args.activate}\n")
+        return 0
 
     manifest_path = args.manifest or (args.chunks.parent / MANIFEST_FILENAME)
     manifest = load_corpus_manifest(manifest_path)
@@ -321,6 +375,11 @@ def main(argv: list[str] | None = None) -> int:
     records = load_chunk_records(args.chunks)
     session_factory = make_session_factory()
     with session_factory() as session:
+        # T17.pre.3 (block 17-B): registers the target corpus_versions row (idempotent,
+        # ON CONFLICT DO NOTHING) BEFORE indexing -- the FK on chunks.corpus_version
+        # requires it to exist first, and a brand-new version (e.g. 2, the extended
+        # corpus) is never active until the explicit --activate step above runs.
+        register_corpus_version(session, args.corpus_version)
         count = index_chunks(
             session,
             records,
