@@ -616,6 +616,45 @@ class Settings(JobSettings):
     alert_daily_cap: int = Field(default=20, ge=1)
     alert_dedup_window_seconds: int = Field(default=3600, ge=0)
 
+    # --- Inactive accounts (T15.19.2, block inactive-accounts; DEC-092 C2+C3) ---
+    # Configurable per install. ``rag_app.accounts.inactivity.run_inactivity_cycle`` (run by
+    # the hourly purger, SAME Job/compose loop as the alerts/lockout/invite sweeps above)
+    # measures every live account's inactivity against ``last_login_at`` (falling back to
+    # ``created_at`` for an account that has never logged in): a regular user is warned,
+    # then deactivated (the existing ``accounts:suspend_user:<id>`` switch), then
+    # crypto-erased (the existing erasure path); an admin is warned then deactivated but
+    # **never** auto-erased, and never deactivated while it is the only live, active admin
+    # left (P13-D8, same guard shape as ``rag_app.api.admin.admin_erase_user``'s DEC-033).
+    inactive_user_warn_days: int = Field(default=90, ge=1)
+    inactive_user_deactivate_days: int = Field(default=120, ge=1)
+    inactive_user_erase_days: int = Field(default=180, ge=1)
+    inactive_admin_warn_days: int = Field(default=30, ge=1)
+    inactive_admin_deactivate_days: int = Field(default=45, ge=1)
+
+    @model_validator(mode="after")
+    def _inactive_accounts_thresholds_ordered(self) -> Settings:
+        """Same "fail loudly at construction time" discipline as
+        ``_answer_cache_values_when_enabled`` below -- a misconfigured install (e.g. the
+        erase threshold set lower than the deactivate one) must never silently run a cycle
+        that skips a stage; every entrypoint that builds a ``Settings()`` refuses first."""
+        if not (
+            self.inactive_user_warn_days
+            < self.inactive_user_deactivate_days
+            < self.inactive_user_erase_days
+        ):
+            raise ValueError(
+                "INACTIVE_USER_WARN_DAYS < INACTIVE_USER_DEACTIVATE_DAYS <"
+                " INACTIVE_USER_ERASE_DAYS must all hold (got"
+                f" {self.inactive_user_warn_days!r} < {self.inactive_user_deactivate_days!r} <"
+                f" {self.inactive_user_erase_days!r})"
+            )
+        if not (self.inactive_admin_warn_days < self.inactive_admin_deactivate_days):
+            raise ValueError(
+                "INACTIVE_ADMIN_WARN_DAYS < INACTIVE_ADMIN_DEACTIVATE_DAYS must hold (got"
+                f" {self.inactive_admin_warn_days!r} < {self.inactive_admin_deactivate_days!r})"
+            )
+        return self
+
     @model_validator(mode="after")
     def _default_require_email_verification_with_prod(self) -> Settings:
         """T12.4.4: ``require_email_verification`` defaults to ``True`` with ``ENV=prod`` and

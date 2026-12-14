@@ -1,0 +1,107 @@
+# ADR phase 15 — Inactive accounts (block inactive-accounts, T15.19.2)
+
+- **Status:** Done for T15.19.2's declared scope — `users.last_login_at` (migration
+  0020_last_login), a configurable warn/deactivate/(erase for users only) cycle run by the
+  existing hourly purger, an admin "expiring accounts" list + reactivate action, and a
+  self-service "notice on next login".
+- **Branch:** `blk/inactive-accounts` (from `next` @ `85b073b`).
+- **Related:** DEC-092 (user 2026-12-05) C2+C3, `status/proposals/2026-12-05_partes-sin-
+  definir-fase22-revision-en-cascada.md` sec. 2.1 point 4; `rag_app.accounts.inactivity`
+  (the implementation); `rag_app.switches.store` (the suspend/warn-marker primitives this
+  block reuses rather than inventing new ones); `rag_app.erasure`/`rag_app.purger` (the
+  existing crypto-erase path and the hourly Job/compose loop this rides on, no new Job);
+  `rag_app.api.admin.admin_erase_user`'s own DEC-033 (the "last live admin" guard shape this
+  block's P13-D8 deactivation guard copies).
+
+## Context
+
+Three agreed stages per account class (DEC-092 C2+C3): a regular user is warned at 90 days
+of inactivity, deactivated at 120, crypto-erased at 180 (the existing GDPR erasure path, not
+a new one); an admin is warned at 30, deactivated at 45, **never** auto-erased, and **never**
+deactivated while it is the only live, active admin left (P13-D8 — losing the last in-API
+admin would leave only the offline CLI as a recovery path, the exact same reasoning
+`admin_erase_user`'s DEC-033 already applied to erasure). All five day counts are
+configurable per install (`INACTIVE_*_DAYS` env vars, validated at start-up: warn <
+deactivate < erase for users, warn < deactivate for admins).
+
+**Concurrency constraint that shaped the implementation (ORCHESTRATION Concurrency C4).**
+Two other blocks were running in the same window: `15-switches-wire` (owns
+`rag_app.api.auth`) and `dsar-export` (owns `rag_app.api.schemas`, `rag_app.db.models`,
+`rag_app.audit`, `rag_app.features`, `frontend/lib/api.ts`,
+`frontend/lib/bffRoutesFeatures.ts`, `docs/BACKEND_SCHEMA.md`). Every one of those files was
+an obvious first choice for this row (the login hook, the ORM column, a new audit event
+type, the frontend API client, the admin BFF allow-list, the schema doc) — all were routed
+around instead; see "Decision" below for each.
+
+## Decision
+
+**`last_login_at` is set and read entirely through raw SQL, never a mapped ORM column.** The
+hook point is `rag_app.sessions.create_session` (every successful login creates exactly one
+session row — this IS the login event, so no second write site exists) rather than
+`rag_app.api.auth.login` itself, and the column is never declared on `rag_app.db.models.
+User` (both files belonged to the two other running blocks above). Every read (the cycle,
+the admin list, the self-service notice) goes through `text()` queries instead of
+`User.last_login_at` — the purger/erasure modules already do most of their own work this
+way, so this is not a style break.
+
+**Warn-once bookkeeping reuses the existing `switches` table, not a new one.** Re-running
+the cycle every hour for the whole ~30-day warn window would otherwise re-send the warning
+alert on every single run (the alerts module's own dedup window is much shorter than that).
+A second `accounts:inactivity_warned:<id>` switch row (same table, same category, no new
+migration) tracks "already warned this stretch"; cleared the moment the account leaves the
+warn window (a fresh login, or it moves on to deactivated/erased) so a later inactive
+stretch warns again.
+
+**Deactivation reuses the existing `accounts:suspend_user:<id>` switch** (`15-switches-be`)
+rather than a new column/state machine — it is already checked at login and on every
+authenticated request, so "deactivated" has a real, immediate effect for free. The mail
+channel is the existing `rag_app.alerts` security-alert notifier (deduped, daily-capped, to
+the operator's `ALERT_RECIPIENT`) for BOTH the warn and the deactivate transitions — there is
+no per-user transactional e-mail in this codebase to reuse instead, and building one was out
+of this row's scope.
+
+**No new audit event type, no new `features.py` registry entry, no new `bffRoutesFeatures.ts`
+fragment.** The three new routes (`GET /account/inactivity-notice`,
+`GET /admin/inactive/accounts`, `POST /admin/inactive/accounts/{id}/reactivate`) reuse the
+EXISTING `"identity"`/`"admin"` route tags every other self-service/admin route already
+carries, so the `registry` gate step's tag-claim check needs no new entry; the reactivate
+action logs through the existing `rag_app.admin_audit.record_admin_action` (which itself
+already writes the existing `EVENT_ADMIN_ACTION`), so no new audit vocabulary entry was
+needed either. The frontend API client is its own new file
+(`frontend/lib/api/inactiveAccounts.ts`), importing the already-exported `request`/
+`ApiError`/`WakeHooks` from `lib/api.ts` — that module's own comment already names this as
+the intended pattern for a new feature's client, independent of the concurrency constraint.
+The BFF allow-list entries, however, went into the OLDER `bffRoutes.ts` rather than the
+newer, intended `bffRoutesFeatures.ts` (owned by `dsar-export` right now) — a deliberate,
+documented exception, flagged for a one-line relocation once that block merges.
+
+## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
+
+- **A manual "reactivate" is only a grace window, not an override.** Clearing the suspend
+  switch without the user actually logging back in leaves `last_login_at` unchanged, so the
+  very next hourly cycle sees the same inactivity and deactivates the account again. This is
+  the policy working as designed (the account genuinely showed no new activity), not a bug,
+  but it means an admin cannot "reactivate and leave it" — only "reactivate and tell the user
+  to log in within the hour". A future block could add an explicit, audited "exempt until
+  `<date>`" switch if that boundary ever needs closing; not built here (DEC-100, not asked by
+  this row).
+- **One e-mail destination, not per-user.** Both the warn and the deactivate transitions
+  notify the SAME operator-configured `ALERT_RECIPIENT`, never the affected user's own
+  address — there is no per-user transactional e-mail path in this codebase to send to
+  instead. The self-service "notice on next login" is this feature's only user-facing
+  channel; a user who never logs back in during their own warn window never sees it.
+- **Admin thresholds are checked against `users.last_login_at`, not the switches table's
+  `admin_user_id`.** An admin who only ever acts through the admin UI (sets/clears switches,
+  erases accounts, ...) but never actually re-authenticates (an already-open, long-lived
+  session) keeps its `last_login_at` frozen at the original login — this reads "inactive" by
+  this feature's own definition even though the account is clearly in active use. Session
+  absolute/idle timeouts (`rag_app.sessions`) already bound how long that can go on before a
+  fresh login is forced anyway, so the gap is time-bounded, not unbounded — not treated as a
+  defect worth a second signal (e.g. `last_seen_at`) in this row's scope.
+- **The admin "expiring accounts" list shows live e-mail addresses.** `admin:users` already
+  lets an admin create/erase an account by its e-mail (`rag_app.api.admin`); this list is a
+  read-only convenience view of accounts that role can already fully manage by address, not
+  a new category of exposed data.
+- **BFF allow-list placement is a temporary exception**, documented at both ends
+  (`frontend/lib/bffRoutes.ts`'s own comment at these three entries, and this ADR) — see
+  "Decision" above.

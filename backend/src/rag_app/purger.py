@@ -226,6 +226,15 @@ class RunResult:
     # lockouts_purged/invites_purged above.
     alerts_sent: int = 0
     alerts_purged: int = 0
+    # T15.19.2 (block inactive-accounts): one pass of rag_app.accounts.inactivity.
+    # run_inactivity_cycle -- see that module's own docstring for the warn/deactivate/erase
+    # (users) and warn/deactivate-never-erase (admins, never the last active one) policy.
+    inactive_warned: int = 0
+    inactive_deactivated: int = 0
+    inactive_erased: int = 0
+    inactive_admin_warned: int = 0
+    inactive_admin_deactivated: int = 0
+    inactive_last_admin_skipped: int = 0
     # After the run (DA-G1-1, DA-G1-8): tombstones still open, and those open for more than
     # PURGE_DEADLINE_HOURS; None when they could not be counted (that is an error).
     open_left: int | None = None
@@ -269,6 +278,10 @@ class RunResult:
             f"signup invites purged (retention): {self.invites_purged}",
             f"security alert e-mails sent: {self.alerts_sent}; alerts purged (retention):"
             f" {self.alerts_purged}",
+            f"inactive accounts: {self.inactive_warned} warned, {self.inactive_deactivated}"
+            f" deactivated, {self.inactive_erased} erased; admins:"
+            f" {self.inactive_admin_warned} warned, {self.inactive_admin_deactivated}"
+            f" deactivated, {self.inactive_last_admin_skipped} skipped (last active admin)",
             f"export: {self.export or 'none'}; pruned {len(self.pruned)} old export(s)",
             still_open,
         ]
@@ -612,6 +625,23 @@ class Purger:
                 # `finally`), same discipline as that block's own `except Exception`.
                 result.errors += 1
                 result.last_error = f"security alert processing: {_error_class(exc)}"
+            try:
+                # T15.19.2 (block inactive-accounts): same Job/compose loop, no new Azure
+                # Job -- see rag_app.accounts.inactivity's own docstring for the policy.
+                from rag_app.accounts.inactivity import run_inactivity_cycle
+
+                inactivity_result = run_inactivity_cycle(self.engine)
+                result.inactive_warned = inactivity_result.warned
+                result.inactive_deactivated = inactivity_result.deactivated
+                result.inactive_erased = inactivity_result.erased
+                result.inactive_admin_warned = inactivity_result.admin_warned
+                result.inactive_admin_deactivated = inactivity_result.admin_deactivated
+                result.inactive_last_admin_skipped = inactivity_result.skipped_last_admin
+            except Exception as exc:  # noqa: BLE001 - same discipline as the alerts block
+                # above: a bug in the inactivity cycle must never abort the export/
+                # bookkeeping that still follows.
+                result.errors += 1
+                result.last_error = f"inactive accounts processing: {_error_class(exc)}"
             if self.export is not None:
                 try:
                     result.export, result.pruned, result.problems = self.export.publish(self.engine)

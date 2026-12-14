@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from rag_app.config import get_settings
 from rag_app.db.models import DeletionRequest, UserKey
 from rag_app.erasure import request_erasure
-from rag_app.purger import run_one_in_background
+from rag_app.purger import Purger, run_one_in_background
 
 pytestmark = pytest.mark.db
 
@@ -152,3 +152,48 @@ def test_a_purge_never_crashes_when_the_answer_cache_itself_is_broken(
             text("SELECT status FROM deletion_requests WHERE id = :i"), {"i": request_id}
         ).scalar_one()
     assert status == "done"  # the purge itself stood despite the broken cache
+
+
+def test_a_run_also_runs_the_inactivity_cycle(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T15.19.2 (block inactive-accounts): the SAME hourly-purger locked section as the
+    alerts/lockout/invite sweeps also runs ``rag_app.accounts.inactivity.
+    run_inactivity_cycle`` -- fails on pre-block code (the fields/call did not exist)."""
+    monkeypatch.setenv("INACTIVE_USER_WARN_DAYS", "90")
+    monkeypatch.setenv("INACTIVE_USER_DEACTIVATE_DAYS", "120")
+    monkeypatch.setenv("INACTIVE_USER_ERASE_DAYS", "180")
+    monkeypatch.setenv("INACTIVE_ADMIN_WARN_DAYS", "30")
+    monkeypatch.setenv("INACTIVE_ADMIN_DEACTIVATE_DAYS", "45")
+    user_id = uuid.uuid4()
+    with Session(db_engine) as session:
+        session.execute(
+            text(
+                "INSERT INTO users (id, email, password_hash, created_at)"
+                " VALUES (:u, :e, 'x', now() - interval '91 days')"
+            ),
+            {"u": user_id, "e": f"{user_id.hex}@example.test"},
+        )
+        session.commit()
+    result = Purger(db_engine).run()
+    # >= 1, not == 1: the harness database is shared across test files with no automatic
+    # per-test rollback (see test_alerts_service.py's own cleanup-fixture precedent) -- a
+    # leftover live user from another file could in principle also be in its warn window.
+    # The result object HAVING these fields at all is the real done-when (they did not exist
+    # on pre-block code); MY account's own marker is checked directly below for certainty.
+    assert result.inactive_warned >= 1
+    with db_engine.connect() as conn:
+        suspended = conn.execute(
+            text("SELECT switch_id FROM switches WHERE switch_id = :s"),
+            {"s": f"accounts:suspend_user:{user_id}"},
+        ).first()
+        warned = conn.execute(
+            text("SELECT switch_id FROM switches WHERE switch_id = :s"),
+            {"s": f"accounts:inactivity_warned:{user_id}"},
+        ).first()
+    assert suspended is None  # 91 days: warned, not yet deactivated (120)
+    assert warned is not None
+    with db_engine.begin() as conn:
+        conn.execute(text("DELETE FROM security_alerts"))
+        conn.execute(text("DELETE FROM switches"))
+        conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": user_id})
