@@ -409,7 +409,19 @@ function RolloutForm({
         </label>
         <label className="text-xs text-vault-text-muted">
           Mode
+          {/* T15.14.2 fix round 2: a <select> implicitly wrapped by its own <label> computes
+             its accessible name from the label's FULL subtree text -- here "Mode" plus every
+             rendered <option> ("off"/"percentage"/"groups"/"on"), i.e. the real (buggy)
+             computed name is "Modeoffpercentagegroupson". That is a genuine a11y defect (a
+             screen reader announces the garbled string, not "Mode") which also broke
+             e2e/switches.spec.ts for real: Playwright's default getByLabel("Percentage")
+             substring-matches that polluted name as well as the actual Percentage <input>,
+             a strict-mode "resolved to 2 elements" failure (idle e2e: 10 failed/33 passed,
+             switches.spec.ts:69). `aria-label` takes precedence over the label-wrap's
+             content-derived name, fixing both the real defect and the test ambiguity --
+             never worked around by weakening the test's selector instead. */}
           <select
+            aria-label="Mode"
             value={mode}
             onChange={(e) => setMode(e.target.value as RolloutMode)}
             className="mt-1 w-full border border-vault-steel-dark bg-transparent px-2 py-1 text-vault-steel-light"
