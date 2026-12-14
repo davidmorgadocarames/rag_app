@@ -13,8 +13,9 @@
   sec. 2.1 point 3 (the decision this implements); `docs/adr/adr_phase06_gdpr_erasure.md`
   (crypto-shred, the same per-user data key this block reuses to encrypt the export's own
   ciphertext); `docs/adr/adr_phase15_dormant_mechanism.md` (the `stage`/registry mechanism);
-  `docs/security/THREAT_MODEL.md` REC-21 (the X10 proof for the one-use download token + the
-  24h request cap).
+  `docs/security/THREAT_MODEL.md` REC-23 (the X10 proof for the one-use download token + the
+  24h request cap; renumbered from REC-21 at the update-merge with `next`, where REC-21/REC-22
+  were already taken by `15-switches-wire`'s chat-pause/lockdown entries).
 
 ## Context
 

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from rag_app import metrics
 from rag_app.assistant.fast_path import (
@@ -49,6 +49,9 @@ from rag_app.assistant.fast_path import (
 from rag_app.assistant.replies import TEMPLATE_ABSTENTION_EN, TEMPLATE_ABSTENTION_ES
 from rag_app.config import get_settings
 from rag_app.guardrails import contains_canary, redact_personal_data, strip_links
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 logger = logging.getLogger("rag_app.assistant.output_guard")
 
@@ -106,16 +109,33 @@ def _chitchat_is_safe(text: str) -> bool:
 
 
 def guard_reply(
-    text: str, *, kind: ReplyKind, language: str | None, citation_count: int
+    text: str,
+    *,
+    kind: ReplyKind,
+    language: str | None,
+    citation_count: int,
+    session: Session | None = None,
 ) -> tuple[str, bool]:
     """The one exit filter. Returns ``(text, True)`` unchanged when every check passes, or
     ``(fallback_template, False)`` on any failure -- the caller decides what, if anything, to
     also change about the ``Answer``'s own metadata (e.g. ``abstained``/``grounded``/
-    ``citations``) when ``False`` comes back; this module only ever returns text."""
+    ``citations``) when ``False`` comes back; this module only ever returns text.
+
+    ``session`` (T15.21.6, block guardrail-fix-2, guardrail-confirm item 5): when given, a
+    canary leak caught HERE -- the independent re-check this module's own docstring already
+    describes as "the validator never assumes the generator's own check already ran" -- is
+    also recorded as one ``record_security_event_safe(kind="canary_leak", ...)`` occurrence,
+    same storm-wide dedup as ``generation.py``'s own two raw-reply canary checks. ``None``
+    (the default -- every existing caller/test that does not pass it) skips the alert
+    silently, never a behaviour change to the returned text."""
     try:
         settings = get_settings()
         if contains_canary(text, settings.canary_token):
             logger.warning("output_guard: canary token found in a %s reply", kind)
+            if session is not None:
+                from rag_app.alerts import record_security_event_safe
+
+                record_security_event_safe(session, kind="canary_leak", dedup_key="canary_leak")
             return _fallback_template(kind, language), False
         if kind == "grounded":
             if citation_count < 1:

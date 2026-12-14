@@ -59,12 +59,14 @@ document-generator feature). This validator never inspects or rejects a field be
 
 ## Self-reported boundaries
 
-- **Wired into `scripts/fetch_corpus.py`, not yet into the ingestion pipeline (updated, block
-  `17-A`).** `write_manifest` now validates every item's free-text fields through
-  `validate_item`/`DEFAULT_PROFILE` before writing the manifest (T17.pre.2) — see
-  `docs/corpus/CORPUS_VERSIONS.md`. `rag_app.ingestion.pipeline.run_ingestion` itself still only
-  reads `data/corpus_manifest.json` (the default/curated corpus); reading the extended fetch's
-  manifest as a new corpus version is T17.pre.3 (Ingest + embed), block 17-B.
+- **Wired into `scripts/fetch_corpus.py` (block `17-A`) and now into the ingestion pipeline
+  too (block `17-B`, T17.pre.3).** `write_manifest` validates every item's free-text fields
+  through `validate_item`/`DEFAULT_PROFILE` before writing the manifest (T17.pre.2) — see
+  `docs/corpus/CORPUS_VERSIONS.md`. `rag_app.ingestion.pipeline.run_ingestion` reads a
+  manifest path explicitly now (`manifest_path`, default `data/corpus_manifest.json`
+  unchanged), so the extended fetch's already-validated `corpus_manifest_extended.json`
+  can be ingested as a new corpus version without any further profile wiring — see
+  `docs/corpus/CORPUS_VERSIONS.md`'s "Ingesting a second corpus version".
 - **`MAX_FIELD_LENGTH` is a single constant (500 chars)** shared by every field of every profile —
   there is no per-field override. Good enough for titles/attribution lines; a corpus whose
   legitimate field needs more will need a profile-level override added later if it ever matters.
