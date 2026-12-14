@@ -10,16 +10,17 @@ description = "Dev-only placeholders (no real secrets)"
 # POSTGRES_PASSWORD: rag), so the file is scanned like any other tracked file for anything
 # else that might land in it. `.env.example` stays path-allow-listed: every value in it is
 # a documented placeholder/empty default by construction, never a real secret.
-# `sealed-secrets*.yaml` (T16.1.3) stays path-allow-listed for a different, structural reason
-# (not a convenience exemption like docker-compose.yml's old one): a `kind: SealedSecret`
-# manifest's `encryptedData` values are RSA/AES-sealed ciphertext by the Sealed Secrets
-# controller -- decryptable only by that k3d cluster's own private key, which never leaves
-# the cluster. The underlying plaintext is already a disposable, locally-generated value
-# (comment at the top of the file), and the ciphertext itself can never be a "real secret"
-# gitleaks could usefully flag.
+# DA-15-E2-1 fix round (2026-12-14): `sealed-secrets*.yaml` (T16.1.3) used to be a blanket,
+# unanchored PATH allow-list here -- exactly the whole-file-exemption pattern DEBT-028 point
+# (1) removed for docker-compose.yml, and it would have silently hidden a real plaintext
+# secret accidentally pasted into the same file outside `encryptedData` (e.g. a forgotten
+# `kubeseal` step). Replaced by a VALUE-SHAPE regex in `regexes` below, scoped to the
+# ciphertext itself, not the file: a `kind: SealedSecret` manifest's `encryptedData` values
+# are RSA/AES-sealed ciphertext produced by the Sealed Secrets controller -- decryptable only
+# by that k3d cluster's own private key, which never leaves the cluster -- so they are never
+# a "real secret" gitleaks could usefully flag, regardless of which file they end up in.
 paths = [
   '''\.env\.example$''',
-  '''sealed-secrets.*\.yaml$''',
 ]
 # Local dev credentials for the throwaway Postgres container (user:pass = rag:rag); the
 # generic git remote address (not a secret); one deliberate "real, non-disposable
@@ -59,6 +60,17 @@ regexes = [
   # never real credentials, never reused anywhere else.
   '''Sup3rSecretPW9!@db\.example\.com''',
   '''aVeryLongRandomSecretValue1234567890''',
+  # DA-15-E2-1 fix round: a Sealed Secrets v2 `encryptedData` value -- an RSA-OAEP-wrapped
+  # session key followed by an AES-GCM payload, always 700+ base64 characters in this repo's
+  # 4096-bit cluster key (checked: shortest live value is 712 chars; see
+  # deploy/k8s/overlays/local/sealed-secrets.yaml). 300+ consecutive base64 characters is
+  # far beyond any real secret this repo's own rules/fixtures ever produce (the longest,
+  # secrag-jwt-secret's test fixture, is 36 chars; a Fernet key is 44; even a JWT access
+  # token uses '.'/'-'/'_' separators that break a 300-char unbroken [A-Za-z0-9+/] run) --
+  # this is a VALUE-shape exemption, not a path exemption, so a real secret pasted into this
+  # (or any other) file outside `encryptedData` is still caught by whatever rule normally
+  # flags it (proven by backend/tests/test_devtools.py's real-gitleaks-binary test).
+  '''[A-Za-z0-9+/]{300,}={0,2}''',
 ]
 
 # DEBT-042 (2026-11-14, user request): the project's OWN sender mailbox (SMTP_FROM / ACS

@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import re
 import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -607,6 +608,118 @@ def test_docker_compose_is_no_longer_path_allow_listed_whole() -> None:
     regexes = GITLEAKS_CONFIG["allowlist"]["regexes"]
     assert any("rag:rag@" in r for r in regexes)
     assert any("POSTGRES_PASSWORD" in r for r in regexes)
+
+
+# --- DA-15-E2-1 fix round: sealed-secrets allow-list is field-targeted, not path-wide -----
+
+
+def _find_gitleaks_binary() -> Path | None:
+    """Locate the real `gitleaks` binary pre-commit already built from `.pre-commit-config.yaml`
+    (the golang hook) for THIS machine -- it is never on PATH and never installed system-wide.
+    CI's "Backend" job (this test file's own job) never builds it, only the separate
+    gitleaks-action job does (see `.github/workflows/ci.yml`'s `gitleaks` job) -- same
+    `needs_tools`/`_node_meets_floor` pattern as `test_gate_script.py`: skip cleanly where an
+    optional heavy tool is absent, never weaken the assertion when it is present."""
+    found = shutil.which("gitleaks")
+    if found:
+        return Path(found)
+    for candidate in sorted(
+        Path.home().glob(".cache/pre-commit/repo*/golangenv-default/bin/gitleaks")
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+needs_gitleaks_binary = pytest.mark.skipif(
+    _find_gitleaks_binary() is None,
+    reason="real gitleaks binary not built locally (pre-commit golang cache) in this job",
+)
+
+SEALED_SECRETS_MANIFEST = (
+    REPO_ROOT / "deploy" / "k8s" / "overlays" / "local" / "sealed-secrets.yaml"
+)
+
+
+def _sealed_secrets_value_shape_regex() -> re.Pattern[str]:
+    regexes = GITLEAKS_CONFIG["allowlist"]["regexes"]
+    (pattern,) = (r for r in regexes if "{300,}" in r)
+    return re.compile(pattern)
+
+
+def test_sealed_secrets_is_no_longer_path_allow_listed_whole() -> None:
+    """DA-15-E2-1: the blanket, unanchored path exemption (`sealed-secrets.*\\.yaml$`) is
+    gone -- the exact whole-file pattern DEBT-028 point (1) removed for docker-compose.yml."""
+    paths = GITLEAKS_CONFIG["allowlist"]["paths"]
+    assert not any("sealed-secret" in p for p in paths)
+
+
+def test_sealed_secrets_allowlist_regex_matches_every_real_ciphertext_value() -> None:
+    """The new value-shape regex allow-lists exactly what the old path exemption allowed:
+    every live `encryptedData` ciphertext value in the real manifest."""
+    rule = _sealed_secrets_value_shape_regex()
+    manifest = SEALED_SECRETS_MANIFEST.read_text(encoding="utf-8")
+    values = re.findall(r"^ {4}[\w.\-]+:\s+([A-Za-z0-9+/=]+)\s*$", manifest, re.MULTILINE)
+    assert len(values) >= 10  # sanity: the manifest's 5 SealedSecrets were actually parsed
+    assert all(rule.search(v) for v in values)
+
+
+def test_sealed_secrets_allowlist_regex_does_not_match_a_real_secret_shape() -> None:
+    """The value-shape regex must never accidentally allow-list a real secret this repo's
+    own rules/fixtures produce -- all far shorter than the 300-char floor."""
+    rule = _sealed_secrets_value_shape_regex()
+    assert not rule.search("Sup3rSecretPW9!@db.example.com")
+    assert not rule.search("aVeryLongRandomSecretValue1234567890")
+    assert not rule.search(Fernet.generate_key().decode())
+
+
+@needs_gitleaks_binary
+def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
+    tmp_path: Path,
+) -> None:
+    """DA-15-E2-1's own ask: a real-looking secret placed in a sealed-secret file OUTSIDE
+    `encryptedData` is still detected -- run the REAL gitleaks binary against the project's
+    real `.gitleaks.toml`, the way `scripts/gate.sh`'s `step_gitleaks` does. Fails on the old
+    code (the blanket path allow-list exempted the whole file, this secret included)."""
+    manifest = SEALED_SECRETS_MANIFEST.read_text(encoding="utf-8")
+    fresh_key = Fernet.generate_key().decode()
+    injected = manifest + (
+        "\n# DA-15-E2-1 test fixture: a real-looking secret that was NEVER run through"
+        " kubeseal (the mistake the old blanket path allow-list would have hidden forever).\n"
+        f"DATA_MASTER_KEY={fresh_key}\n"
+    )
+    target_dir = tmp_path / "manifest"
+    target_dir.mkdir()
+    (target_dir / "sealed-secrets.yaml").write_text(injected, encoding="utf-8")
+    report_path = tmp_path / "report.json"
+    gitleaks = _find_gitleaks_binary()
+    assert gitleaks is not None
+    subprocess.run(
+        [
+            str(gitleaks),
+            "dir",
+            str(target_dir),
+            "--config",
+            str(REPO_ROOT / ".gitleaks.toml"),
+            "--report-format",
+            "json",
+            "--report-path",
+            str(report_path),
+            "--exit-code",
+            "0",
+            "--no-banner",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    findings = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
+    secrets_found = [f["Secret"] for f in findings]
+    assert any(fresh_key in s for s in secrets_found), secrets_found
+    # None of the real ciphertext values (712-936 chars each, see the ADR) were ever flagged
+    # -- only our short injected secret was.
+    assert all(len(s) < 300 for s in secrets_found)
 
 
 # --- schema-check ---------------------------------------------------------------------

@@ -1619,9 +1619,13 @@ of the old file, per the no-stash rule — never a `git stash`).
    — `DATA_MASTER_KEY`'s exact shape), `secrag-jwt-secret` (defensive only: `JWT_SECRET`
    itself was removed from the app in T15.2.5, but docs/scripts/history and any accidental
    reintroduction are still guarded).
-3. The pre-commit gitleaks hook is bumped from v8.24.3 (2026-09-28) to v8.30.1 (latest,
-   checked 2026-12-14). CI's `gitleaks-action@v3` has no input to pin the underlying binary
-   version (self-contained compiled action) — only the local hook is independently pinnable.
+3. The pre-commit gitleaks hook is bumped from v8.24.3 (pinned here on 2026-09-28; that date
+   is SecRAG's own pin date, not v8.24.3's upstream release date) to v8.30.1, the latest
+   release as of 2026-12-14 (released upstream 2026-03-21, confirmed via `gh release view`
+   — DA-15-E2-3: worded to keep the two different kinds of date from reading as an
+   impossible chronology). CI's `gitleaks-action@v3` has no input to pin the underlying
+   binary version (self-contained compiled action) — only the local hook is independently
+   pinnable.
 
 **Pitfalls found while writing the rules (real, caught with the actual `gitleaks` binary,
 not assumed):**
@@ -1645,10 +1649,23 @@ not assumed):**
   pre-existing `rag:rag@` entry, never a path-level exemption.
 - `deploy/k8s/overlays/local/sealed-secrets.yaml`'s `JWT_SECRET` entry is a `kind:
   SealedSecret` `encryptedData` value — ciphertext only decryptable by the k3d cluster's own
-  Sealed Secrets private key, which never leaves the cluster. Allow-listed by path
-  (`sealed-secrets.*\.yaml$`) for a structural reason (the file can never contain anything
-  OTHER than ciphertext), not a blanket-convenience exemption like the one just removed from
-  `docker-compose.yml`.
+  Sealed Secrets private key, which never leaves the cluster. **DA-15-E2-1 fix round
+  (2026-12-14):** the first version of this block allow-listed it by PATH
+  (`sealed-secrets.*\.yaml$`, unanchored) — the DA correctly flagged this as the exact
+  whole-file-exemption pattern DEBT-028 point (1) removed for `docker-compose.yml`: it would
+  have silently hidden a real plaintext secret pasted into the same file by mistake (e.g. a
+  forgotten `kubeseal` step), and the unanchored regex could grow to cover an unintended
+  future file. Replaced with a VALUE-SHAPE allow-list regex
+  (`[A-Za-z0-9+/]{300,}={0,2}`) in `.gitleaks.toml`'s `regexes`, scoped to the ciphertext
+  itself rather than any file: every live `encryptedData` value in the repo is 700+ base64
+  characters, while the longest real secret shape this repo's own rules/fixtures produce is
+  44 characters (a Fernet key) — proven by `backend/tests/test_devtools.py` against the real
+  `gitleaks` binary, both that the real file stays clean and that a real-looking secret
+  placed outside `encryptedData` in the same file is still caught. **Self-reported
+  boundary:** this is a length heuristic, not a cryptographic check — a hypothetical future
+  secret of 300+ unbroken base64 characters anywhere in the repo would also be allow-listed;
+  no real secret in this project is remotely that long (the next longest is two orders of
+  magnitude shorter), so the risk is theoretical, not practical, but it is not zero.
 - The test fixtures proving the two new rules fire on a real-looking secret
   (`backend/tests/test_devtools.py`) are themselves literal secret-shaped strings in a
   tracked file — allow-listed by their exact value (same pattern as the pre-existing
