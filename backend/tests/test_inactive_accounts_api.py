@@ -141,9 +141,7 @@ def test_admin_reactivate_requires_csrf(db_engine: Engine) -> None:
     client = _client()
     admin_headers = _admin_headers(db_engine, stepped_up=True)
     no_csrf = {"Cookie": admin_headers["Cookie"]}
-    response = client.post(
-        f"/admin/inactive/accounts/{uuid.uuid4()}/reactivate", headers=no_csrf
-    )
+    response = client.post(f"/admin/inactive/accounts/{uuid.uuid4()}/reactivate", headers=no_csrf)
     assert response.status_code == 403
 
 

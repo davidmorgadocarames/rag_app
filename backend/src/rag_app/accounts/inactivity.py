@@ -20,7 +20,7 @@ sweeps (``rag_app.purger.Purger._run_locked``) -- no new Azure Job, no new compo
 **Why this reads/writes ``users.last_login_at`` through raw SQL, never the ORM.** The
 ``User`` model (``rag_app.db.models``) and the login route (``rag_app.api.auth``) were both
 owned by a DIFFERENT, concurrently-running block at the time this one was written
-(ORCHESTRATION Concurrency C4: never edit another running block's files) -- the column is
+(the project's parallel-worktree rule: never edit another running block's files) -- the column is
 set by ``rag_app.sessions.create_session`` (every successful login creates a session; see
 that function's own comment) and read here with plain ``text()`` queries, the same style the
 purger/erasure modules already use for most of their own batch work. A follow-up could
@@ -190,7 +190,9 @@ def _set_system_switch(session: Session, switch_id: str, *, category: str, reaso
     )
 
 
-def run_inactivity_cycle(engine: Engine, *, now: dt.datetime | None = None) -> InactivityCycleResult:
+def run_inactivity_cycle(
+    engine: Engine, *, now: dt.datetime | None = None
+) -> InactivityCycleResult:
     """One pass over every live account -- run by the hourly purger (``rag_app.purger.
     Purger._run_locked``), already inside that run's advisory lock (never a concurrent call).
     Never raises: a ``SQLAlchemyError`` from one account's own short transaction propagates
@@ -227,12 +229,16 @@ def run_inactivity_cycle(engine: Engine, *, now: dt.datetime | None = None) -> I
                     # counting, so two concurrent deactivation decisions can never both see
                     # "more than one active admin" and leave zero -- the second one re-reads
                     # the (now smaller) set only once the first has committed.
-                    live_admin_ids = session.execute(
-                        text(
-                            "SELECT id FROM users WHERE role = 'admin' AND deleted_at IS NULL"
-                            " FOR UPDATE"
+                    live_admin_ids = (
+                        session.execute(
+                            text(
+                                "SELECT id FROM users WHERE role = 'admin' AND deleted_at IS NULL"
+                                " FOR UPDATE"
+                            )
                         )
-                    ).scalars().all()
+                        .scalars()
+                        .all()
+                    )
                     active_admin_ids = [
                         admin_id
                         for admin_id in live_admin_ids
@@ -274,9 +280,7 @@ def run_inactivity_cycle(engine: Engine, *, now: dt.datetime | None = None) -> I
                         session,
                         kind="inactive_account_warning",
                         dedup_key=f"inactive_warn:{user_id}",
-                        detail=(
-                            "An account is approaching automatic deactivation for inactivity."
-                        ),
+                        detail=("An account is approaching automatic deactivation for inactivity."),
                     )
                     session.commit()
                     if role == ADMIN_ROLE:

@@ -18,7 +18,8 @@ Registered with the SAME ``"admin"``/``"identity"`` route tags every other admin
 route already uses (not a new tag) -- the ``registry`` gate step's tag-claim check is already
 satisfied by the existing registry entries that claim those tags, so this feature needs no
 new entry in ``rag_app.features.REGISTRY`` (that file was owned by a concurrently-running
-block at the time this was written -- ORCHESTRATION Concurrency C4)."""
+block at the time this was written -- the project's parallel-worktree rule, never edit
+another running block's files)."""
 
 from __future__ import annotations
 
@@ -87,7 +88,9 @@ def _notice_text(*, role: str, days: float, warn_days: int, deactivate_days: int
         Depends(rate_limit_account("account_inactivity_notice")),
     ],
 )
-def account_inactivity_notice(user: CurrentUserDep, session: SessionDep) -> InactivityNoticeResponse:
+def account_inactivity_notice(
+    user: CurrentUserDep, session: SessionDep
+) -> InactivityNoticeResponse:
     settings = get_settings()
     reference_at = session.execute(
         text("SELECT COALESCE(last_login_at, created_at) FROM users WHERE id = :uid"),
@@ -171,7 +174,9 @@ def admin_inactive_accounts_reactivate(
     if not cleared:
         session.rollback()
         raise HTTPException(status.HTTP_404_NOT_FOUND, "that account is not deactivated")
-    record_admin_action(session, admin.id, "inactive_account_reactivate", target=user_id, result="reactivated")
+    record_admin_action(
+        session, admin.id, "inactive_account_reactivate", target=user_id, result="reactivated"
+    )
     session.commit()
     return ReactivateAccountResponse(detail="Account reactivated.")
 

@@ -130,18 +130,14 @@ def test_user_is_deactivated_at_120_days(db_engine: Engine) -> None:
 
 
 def test_user_is_erased_at_180_days(db_engine: Engine) -> None:
-    user_id = _make_user(
-        db_engine, last_login_at=NOW - dt.timedelta(days=181), suspended=True
-    )
+    user_id = _make_user(db_engine, last_login_at=NOW - dt.timedelta(days=181), suspended=True)
     result = run_inactivity_cycle(db_engine, now=NOW)
     assert result.erased == 1
     assert _is_live(db_engine, user_id) is False
 
 
 def test_suspended_user_not_yet_past_erase_days_is_left_alone(db_engine: Engine) -> None:
-    user_id = _make_user(
-        db_engine, last_login_at=NOW - dt.timedelta(days=130), suspended=True
-    )
+    user_id = _make_user(db_engine, last_login_at=NOW - dt.timedelta(days=130), suspended=True)
     result = run_inactivity_cycle(db_engine, now=NOW)
     assert result.erased == 0
     assert result.deactivated == 0
@@ -212,9 +208,7 @@ def test_admin_is_never_auto_erased(db_engine: Engine) -> None:
 
 
 def test_the_last_active_admin_is_never_deactivated(db_engine: Engine) -> None:
-    only_admin = _make_user(
-        db_engine, role="admin", last_login_at=NOW - dt.timedelta(days=46)
-    )
+    only_admin = _make_user(db_engine, role="admin", last_login_at=NOW - dt.timedelta(days=46))
     result = run_inactivity_cycle(db_engine, now=NOW)
     assert result.skipped_last_admin == 1
     assert result.admin_deactivated == 0
@@ -296,9 +290,7 @@ def test_list_expiring_accounts_only_includes_warn_and_deactivated(db_engine: En
 
 
 def test_reactivate_account_clears_the_suspend_switch(db_engine: Engine) -> None:
-    user_id = _make_user(
-        db_engine, last_login_at=NOW - dt.timedelta(days=125), suspended=True
-    )
+    user_id = _make_user(db_engine, last_login_at=NOW - dt.timedelta(days=125), suspended=True)
     with Session(db_engine) as session:
         assert reactivate_account(session, user_id) is True
         session.commit()

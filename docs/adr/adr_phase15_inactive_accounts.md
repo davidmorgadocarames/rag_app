@@ -24,14 +24,14 @@ admin would leave only the offline CLI as a recovery path, the exact same reason
 configurable per install (`INACTIVE_*_DAYS` env vars, validated at start-up: warn <
 deactivate < erase for users, warn < deactivate for admins).
 
-**Concurrency constraint that shaped the implementation (ORCHESTRATION Concurrency C4).**
-Two other blocks were running in the same window: `15-switches-wire` (owns
-`rag_app.api.auth`) and `dsar-export` (owns `rag_app.api.schemas`, `rag_app.db.models`,
-`rag_app.audit`, `rag_app.features`, `frontend/lib/api.ts`,
-`frontend/lib/bffRoutesFeatures.ts`, `docs/BACKEND_SCHEMA.md`). Every one of those files was
-an obvious first choice for this row (the login hook, the ORM column, a new audit event
-type, the frontend API client, the admin BFF allow-list, the schema doc) — all were routed
-around instead; see "Decision" below for each.
+**Concurrency constraint that shaped the implementation (the project's parallel-worktree
+rule: never edit another running block's files).** Two other blocks were running in the
+same window: `15-switches-wire` (owns `rag_app.api.auth`) and `dsar-export` (owns
+`rag_app.api.schemas`, `rag_app.db.models`, `rag_app.audit`, `rag_app.features`,
+`frontend/lib/api.ts`, `frontend/lib/bffRoutesFeatures.ts`, `docs/BACKEND_SCHEMA.md`). Every
+one of those files was an obvious first choice for this row (the login hook, the ORM
+column, a new audit event type, the frontend API client, the admin BFF allow-list, the
+schema doc) — all were routed around instead; see "Decision" below for each.
 
 ## Decision
 

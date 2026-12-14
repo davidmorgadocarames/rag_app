@@ -95,8 +95,8 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   // T15.19.2 (block inactive-accounts): per this file's own header comment, a NEW feature's
   // route fragment since T15.10.1 belongs in `./bffRoutesFeatures.ts`, not here -- these 3
   // entries are a deliberate, documented exception: that file was owned by a concurrently-
-  // running block (dsar-export) at the time this was written (ORCHESTRATION Concurrency
-  // C4 -- never edit another running block's files). A one-line relocation follow-up once
+  // running block (dsar-export) at the time this was written (the project's parallel-
+  // worktree rule -- never edit another running block's files). A one-line relocation follow-up once
   // that block merges, not a behaviour change either way (these entries are always "on",
   // same as every other entry in THIS array).
   { method: "GET", pattern: /^\/account\/inactivity-notice$/ },

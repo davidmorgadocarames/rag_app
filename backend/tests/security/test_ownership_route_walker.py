@@ -68,6 +68,12 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # operational control (e.g. "chat:pause_all", "rollout:<feature_id>"), never a
         # per-requester owned object -- there is no "owner" among admins to compare against.
         ("DELETE", "/admin/switches/{switch_id}"),
+        # T15.19.2 (block inactive-accounts): admin-only reactivate of ANY deactivated
+        # account, by design -- same shape as the erasure/invite/switch actions above:
+        # `admin:users` + MFA step-up gates WHO may call it, not WHICH `user_id`. An admin is
+        # expected to reactivate any account in the "expiring accounts" list; there is no
+        # "owner" among admins to compare against.
+        ("POST", "/admin/inactive/accounts/{user_id}/reactivate"),
     }
 )
 
