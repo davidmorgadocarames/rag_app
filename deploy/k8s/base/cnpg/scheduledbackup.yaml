@@ -9,6 +9,16 @@
 # schedule and runs it as a Job under the hood. Daily at 03:00, same time-of-day as the existing
 # Azure backup Job's post-promotion cron (deploy/azure/jobs/backup.yaml: "0 3 * * *").
 # Retention: Cluster.spec.backup.retentionPolicy = 14d (X9), set in cluster.yaml.
+#
+# T16.7.5 (16a-backup): the `secrag-backups` bucket this writes to is Object-Lock protected
+# (../backup/objlock-init-job.yaml, which MUST complete before this ScheduledBackup's first
+# run -- object lock can only be enabled at bucket creation, never retroactively). Its default
+# retention is 7d, deliberately SHORTER than this Cluster's own 14d retentionPolicy: by the
+# time Barman Cloud prunes a backup older than 14 days (ordinary DELETE calls, no Object Lock
+# involved), that backup's own 7-day lock has already expired, so routine pruning is never
+# blocked -- Object Lock only refuses an early delete (accidental or malicious) in a backup's
+# first week. See docs/BACKUP_RESTORE.md "Retention trade-off" and "Known limitation" (this
+# cluster's bucket predates objlock-init-job and is NOT yet locked; a fresh install is).
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
 metadata:

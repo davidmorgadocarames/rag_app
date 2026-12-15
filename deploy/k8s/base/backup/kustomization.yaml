@@ -1,0 +1,16 @@
+# T16.7.5 (16a-backup). Same convention as ../jobs/kustomization.yaml's roles-scripts
+# configMapGenerator: the objlock-scripts ConfigMap is generated FROM the repo's real
+# scripts/backup/local/s3_objlock.py (relative path below), read-only, never copied/duplicated
+# into deploy/k8s/** -- one implementation shared with Docker mode (scripts/backup/local/
+# push.sh, drill.sh, init_bucket.sh run the SAME file directly on the host).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - objlock-init-job.yaml
+  - objlock-drill-cronjob.yaml
+configMapGenerator:
+  - name: objlock-scripts
+    files:
+      - s3_objlock.py=../../../../scripts/backup/local/s3_objlock.py
+generatorOptions:
+  disableNameSuffixHash: true
