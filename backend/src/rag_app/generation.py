@@ -748,7 +748,10 @@ def parse_answer(raw: str, chunks: list[RetrievedChunk]) -> Answer:
         # chunks DID exist (this sentinel is only ever reached with a non-empty `chunks`
         # list upstream), their relevance/content is simply below what answering needs.
         return Answer(
-            text=_ABSTENTION_TEXT, abstained=True, grounded=False, abstention_reason="below_threshold"
+            text=_ABSTENTION_TEXT,
+            abstained=True,
+            grounded=False,
+            abstention_reason="below_threshold",
         )
 
     markers = sorted(

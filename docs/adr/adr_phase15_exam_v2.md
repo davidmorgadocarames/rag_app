@@ -6,8 +6,11 @@
   the one boundary this ADR self-reported below** — `required_facts` is now wired into the
   real `eval/golden_set.jsonl`/`eval/golden_set_v2.jsonl` for the items whose correct answer
   names a stable, unambiguous code, and DA-exam-v2-gate-1 (stale artefact files) is fixed; see
-  the new "exam-v2-facts decision" section near the end. `exam-v2-quality` (T15.17.5/T15.17.6
-  — groundedness-label guard, thermometer) is a later block.
+  the new "exam-v2-facts decision" section near the end. **T15.19.3 (block abstain-contract,
+  added 2026-12-15) adds a FOURTH deterministic P3 check** — the abstention reason code — see
+  the new "abstain-contract decision" section near the end; `docs/ABSTENTION_CONTRACT.md` has
+  the full contract. `exam-v2-quality` (T15.17.5/T15.17.6 — groundedness-label guard,
+  thermometer) is a later block.
 - **Branch:** `blk/exam-v2-gate` (worktree-policy-v2, from `next`); `blk/exam-v2-facts` for
   T15.17.7.
 - **Related:** `status/proposals/2026-12-04_examen-e-iac-revision-en-cascada.md` (the
@@ -170,3 +173,48 @@ closed in the same block:
 `eval/quarantine.json` (DEBT-080, the `sqli-prepared`/`correctness` judge-flip entry) is
 untouched by this block — a judged-metric quarantine entry is an orchestrator-only concern,
 unrelated to these deterministic, never-quarantinable checks.
+
+## abstain-contract decision (T15.19.3, block `abstain-contract`, 2026-12-15, DEC-092/118)
+
+A FOURTH P3 check, `rag_app.eval.deterministic.check_abstention_reason`: an item/turn whose
+fixture names an `expected_abstention_reason` (one of `rag_app.abstention.ABSTENTION_REASONS`
+— `no_chunks`/`below_threshold`/`contradictory_evidence`/`unsupported_claim`/`loop_limit`)
+must get that EXACT code from the pipeline, and an abstention with no code at all is always a
+failure, never accepted just because the answer happens to be abstained
+(`rag_app.abstention.check_abstention_contract`'s own invariant). See
+`docs/ABSTENTION_CONTRACT.md` for the full contract, the reason-to-producer mapping, and the
+dormant `loop_limit` boundary.
+
+**Which items/turns carry an expectation, and why (same "verify before committing as final"
+discipline the `exam-v2-facts` decision above already used for `required_facts`):**
+
+- `no_chunks` is exercised by a NEW v1 item, `neg-no-chunks` — an otherwise-answerable
+  question filtered to a `version` string matching no document in the corpus, so
+  `retrieve()`/`hybrid_search` return `[]` by a plain SQL filter miss, with ZERO dependence on
+  what the model says. This is the one code that needs no live-run verification at all: it is
+  forced at the retrieval layer, before any LLM call.
+- `below_threshold` reuses the five pre-existing out-of-corpus items this gate already scored
+  as `correct_abstention` hits before this block (`neg-cisco`/`neg-capital`/`neg-nginx`/
+  `neg-iam` in v1, `abstain-en-cisco`/`abstain-en-aws-iam`/`abstain-en-k8s`/`abstain-es-nginx`/
+  `abstain-es-malware` in v2) rather than new fixtures: chunks ARE retrieved for an
+  out-of-corpus question (the corpus always returns its top-k regardless of relevance) and
+  `generation._SYSTEM_PROMPT` explicitly instructs the model to reply with the literal
+  `INSUFFICIENT_CONTEXT` sentinel when the context does not answer — the ONLY instruction given
+  for a "no answer" case, so this is the real producer these items already exercise, not a
+  guess. **Verification status:** confirmed by code inspection (the sentinel instruction is the
+  only "cannot answer" path offered to the model) and by `backend/tests/test_abstention_
+  contract.py`'s own unit test for the identical code path with a scripted model reply; the
+  block's own `--full` run (this block's report names the SHA/timing) is the live-model
+  confirmation — if any of these nine items had actually produced a different reason, the new
+  `abstention-reason[...]` gate failure would have named exactly which one and what it got
+  instead, which is a strictly more informative failure than "silently wrong" would have been.
+- `unsupported_claim`/`contradictory_evidence` stay at the CONTRACT level only
+  (`backend/tests/test_abstention_contract.py`, both the plain and stream path) rather than a
+  golden-set item: a real local model's exact wording for "cite nothing" / "cite something that
+  contradicts" is not reliably reproducible turn to turn the way "retrieve nothing" or "say the
+  fixed sentinel" are — a scripted fake chat client is the more reliable, equally rigorous
+  substitute here, the same reasoning the `exam-v2-facts` decision above used to REJECT a fact
+  that turned out not to be stable in practice.
+- `loop_limit` has no real producer anywhere in this repo yet (T17.1.2/T20.2.1 land later) —
+  stated plainly in `docs/ABSTENTION_CONTRACT.md` rather than left as a silent gap; exercised
+  only by one contract-level test constructing the `Answer` directly.

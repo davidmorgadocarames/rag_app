@@ -17,10 +17,9 @@ from rag_app.abstention import (
     check_abstention_contract,
     is_valid_abstention_reason,
 )
-from rag_app.eval.dataset import GoldenItem, Turn, _turn_from_row
+from rag_app.eval.dataset import Dialogue, GoldenItem, Turn, _turn_from_row
 from rag_app.eval.deterministic import check_abstention_reason
 from rag_app.eval.gate import _abstention_reason_failures, _abstention_reason_failures_v2
-from rag_app.eval.dataset import Dialogue
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult
 from rag_app.generation import INSUFFICIENT, StreamResult
 from rag_app.llm import Usage
@@ -92,7 +91,9 @@ class _FakeChatSync:
         self.calls += 1
         return self._answer_text if self.calls == 1 else self._verdict
 
-    def chat_json(self, _messages: object, _schema: object, *, fallback: object, **_kw: object) -> object:
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
         return fallback
 
 
@@ -123,7 +124,9 @@ class _FakeChatStreamSeq:
         if usage is not None:
             usage.add(Usage(prompt_tokens=10, completion_tokens=len(seq)))
 
-    def chat_json(self, _messages: object, _schema: object, *, fallback: object, **_kw: object) -> object:
+    def chat_json(
+        self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+    ) -> object:
         return fallback
 
 
