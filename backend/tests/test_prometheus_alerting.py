@@ -98,9 +98,7 @@ def test_compose_prometheus_mounts_the_shared_alert_rules_and_depends_on_alertma
     assert "alertmanager" in prom["depends_on"]
 
 
-def test_compose_prometheus_config_has_rule_files_and_points_at_the_alertmanager_service() -> (
-    None
-):
+def test_compose_prometheus_config_has_rule_files_and_points_at_the_alertmanager_service() -> None:
     config = yaml.safe_load(
         (REPO_ROOT / "deploy" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
     )
@@ -126,7 +124,9 @@ def test_docker_alertmanager_config_routes_to_the_local_mailpit_sink_not_a_real_
 
 def test_k8s_prometheus_config_has_rule_files_and_points_at_the_alertmanager_service() -> None:
     docs = _load_all(REPO_ROOT / "deploy" / "k8s" / "base" / "services" / "prometheus.yaml")
-    cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "prometheus-config")
+    cm = next(
+        d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "prometheus-config"
+    )
     config = yaml.safe_load(cm["data"]["prometheus.yml"])
     assert config["rule_files"] == ["/etc/prometheus/alerts/*.yml"]
     targets = config["alerting"]["alertmanagers"][0]["static_configs"][0]["targets"]
@@ -134,7 +134,12 @@ def test_k8s_prometheus_config_has_rule_files_and_points_at_the_alertmanager_ser
 
     deployment = next(d for d in docs if d["kind"] == "Deployment")
     mounts = deployment["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
-    assert {"name": "alert-rules", "mountPath": "/etc/prometheus/alerts", "readOnly": True} in mounts
+    expected_mount = {
+        "name": "alert-rules",
+        "mountPath": "/etc/prometheus/alerts",
+        "readOnly": True,
+    }
+    assert expected_mount in mounts
     volumes = deployment["spec"]["template"]["spec"]["volumes"]
     alert_rules_vol = next(v for v in volumes if v["name"] == "alert-rules")
     assert alert_rules_vol["configMap"]["name"] == "secrag-alert-rules"
@@ -161,9 +166,7 @@ def test_k8s_alertmanager_manifests_exist_and_are_hardened_like_the_rest_of_the_
     assert config["route"]["receiver"] == "email"
 
 
-def test_k8s_alertmanager_kustomization_generates_the_rules_configmap_from_the_real_files() -> (
-    None
-):
+def test_k8s_alertmanager_kustomization_generates_the_rules_configmap_from_the_real_files() -> None:
     base = REPO_ROOT / "deploy" / "k8s" / "base" / "alertmanager"
     kust = yaml.safe_load((base / "kustomization.yaml").read_text(encoding="utf-8"))
     [generator] = kust["configMapGenerator"]
