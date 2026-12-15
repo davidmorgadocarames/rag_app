@@ -125,7 +125,12 @@ spec:
 # doing, no sidecar added here) for the `cnpg` scrape job above. Selects the same instance
 # pods CNPG's own secrag-pg-r/-ro/-rw Services select (deploy/k8s/base/cnpg/cluster.yaml,
 # not edited here) -- a new, independent Service, never a port added to a CNPG-managed one
-# (the operator reconciles those and would revert a manual edit).
+# (the operator reconciles those and would revert a manual edit). kube-linter's dangling-
+# service check only matches a Service's selector against Deployment/StatefulSet/DaemonSet
+# pod templates in the SAME rendered manifest set -- it cannot see the CNPG operator's own
+# Cluster CRD, which is what actually creates these pods at runtime (confirmed live:
+# secrag-pg-1/-2 carry exactly this selector's labels). Same narrow, per-object exception
+# pattern as deploy/k8s/base/ollama/service.yaml's own dangling-service annotation.
 apiVersion: v1
 kind: Service
 metadata:
@@ -133,6 +138,8 @@ metadata:
   namespace: secrag
   labels:
     app.kubernetes.io/name: secrag-pg-metrics
+  annotations:
+    ignore-check.kube-linter.io/dangling-service: "T16.7.6 fix round 1: selects CNPG-operator-managed pods (Cluster CRD, not a rendered Deployment/StatefulSet) -- kube-linter cannot see them statically; confirmed live against the running k3d cluster."
     app.kubernetes.io/part-of: secrag
 spec:
   selector:
