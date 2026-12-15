@@ -607,6 +607,67 @@ export function adminRevokeInvite(inviteId: string): Promise<{ detail: string }>
   return request(`/admin/invites/${inviteId}/revoke`, { method: "POST" });
 }
 
+// --- emergency switches + feature rollout (T15.14.2, block 15-switches-fe; backend
+// T15.14.1/15-switches-be) -- every field below mirrors `rag_app.api.admin_switches`'s own
+// Pydantic models EXACTLY (SwitchOut/SwitchesListResponse/SetSwitchRequest/
+// SwitchActionResponse/ClearSwitchResponse). `enforced` is the backend's own, honest signal
+// that a switch category (today: every `agent_tools:`/`models:` id, see
+// NOT_YET_ENFORCED_PREFIXES in that module) has no real effect yet -- the panel must read
+// and show this exactly as sent, never infer or hide it.
+
+export interface AdminSwitchOut {
+  switch_id: string;
+  category: string;
+  mode: string;
+  percentage: number | null;
+  groups: string[];
+  reason: string | null;
+  admin_user_id: string | null;
+  expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+  enforced: boolean;
+}
+
+export interface AdminSwitchesListResponse {
+  switches: AdminSwitchOut[];
+  categories: string[];
+  known_tool_ids: string[];
+  rollout_eligible_feature_ids: string[];
+}
+
+export interface SetAdminSwitchRequest {
+  switch_id: string;
+  category: string;
+  mode: string;
+  reason?: string | null;
+  expires_at?: string | null;
+  percentage?: number | null;
+  groups?: string[] | null;
+}
+
+export interface AdminSwitchActionResponse {
+  detail: string;
+  switch: AdminSwitchOut;
+}
+
+export interface AdminClearSwitchResponse {
+  detail: string;
+  switch_id: string;
+}
+
+export function adminSwitchesList(): Promise<AdminSwitchesListResponse> {
+  return request("/admin/switches");
+}
+
+export function adminSetSwitch(body: SetAdminSwitchRequest): Promise<AdminSwitchActionResponse> {
+  return request("/admin/switches", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function adminClearSwitch(switchId: string): Promise<AdminClearSwitchResponse> {
+  return request(`/admin/switches/${encodeURIComponent(switchId)}`, { method: "DELETE" });
+}
+
 // --- defence lab (T13.3.5, local only -- DEC-028) -------------------------
 
 export interface DefenceProbeResultOut {
