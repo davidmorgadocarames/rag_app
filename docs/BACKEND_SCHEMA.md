@@ -51,7 +51,6 @@ users 1───∞ query_logs
 | email_verified | boolean | default false |
 | status | text | `active` / `disabled` |
 | risk_score | int | signup risk (Sybil defense) |
-| last_login_at | timestamptz, null | T15.19.2 (migration `0020_last_login`); set by `rag_app.sessions.create_session` on every successful login/MFA step-up; drives the inactive-account warn/deactivate/erase cycle (`rag_app.accounts.inactivity`) |
 | created_at | timestamptz | |
 | updated_at | timestamptz | |
 
@@ -456,3 +455,15 @@ onward).
 
 **Downgrade.** Always safe (unconditional `DROP TABLE`) — a metadata-only operational log is
 never data that must outlive the table (same reasoning as 0018's `switches`).
+
+## 14. Migration 0020_last_login (block inactive-accounts, T15.19.2) — written against
+`next`'s head at the time this block started (0019, like dsar-export's 0020 and
+15-reqpanel-be's original 0020); not yet renumbered onto `next`'s actual head (DEC-075 —
+the merge script assigns the real number at merge time, never by hand)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `users.last_login_at` (0020_last_login) | timestamptz, null | Additive column, no other column touched. Set by `rag_app.sessions.create_session` on every successful login/MFA step-up (never through the ORM — read/write both go through plain `text()` SQL, the same style the purger/erasure modules already use for batch work, since `rag_app.db.models.User`/`rag_app.api.auth` were owned by a different, concurrently-running block when this was written). Drives the inactive-account warn (`INACTIVE_USER_WARN_DAYS`, default 90) / deactivate (`INACTIVE_USER_DEACTIVATE_DAYS`, default 120) / crypto-erase (`INACTIVE_USER_ERASE_DAYS`, default 180) cycle for regular users, and warn (30) / deactivate (45, never auto-erased, never the only remaining active admin — P13-D8) for admins, in `rag_app.accounts.inactivity`. A `NULL` value (never logged in) falls back to `created_at` for the age calculation. No new grant needed (same precedent as 0012's `must_change_password` — a new column on an already-granted table needs none). |
+
+**Downgrade.** Always safe (`DROP COLUMN`) — `last_login_at` is a derived operational
+signal (recomputed from the next login), never data that must outlive the column.
