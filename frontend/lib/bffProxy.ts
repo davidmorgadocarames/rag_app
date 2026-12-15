@@ -46,6 +46,10 @@ const FORWARDED_REQUEST_HEADERS = [
   "content-type",
   "accept",
   "user-agent",
+  // T15.13.2 (block 15-stream-fe): streaming v2's reconnect (`GET /stream/v2/{task_id}`)
+  // sends this to replay events by `seq` -- without it every reconnect would silently
+  // restart from the beginning (`Last-Event-ID` absent -> `since_seq=0` server-side).
+  "last-event-id",
 ];
 const CLIENT_IP_HEADER = "x-secrag-client-ip";
 

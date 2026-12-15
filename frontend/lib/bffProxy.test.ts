@@ -256,6 +256,25 @@ test("User-Agent is forwarded upstream (15-B-fix4: device_hint_from_user_agent n
   assert.equal(sentHeaders?.get("user-agent"), "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0");
 });
 
+test("Last-Event-ID is forwarded upstream (T15.13.2: streaming v2's reconnect replays by seq)", async () => {
+  let sentHeaders: Headers | undefined;
+  const fetchImpl = (async (_url, init) => {
+    sentHeaders = new Headers(init?.headers as HeadersInit);
+    return new Response(JSON.stringify({ detail: "ok" }), { status: 200 });
+  }) as typeof fetch;
+
+  await proxyToBackend(
+    baseRequest({
+      method: "GET",
+      path: "/conversations", // any allow-listed path: this proves generic header passthrough
+      headers: new Headers({ "last-event-id": "42" }),
+    }),
+    baseConfig({ fetchImpl }),
+  );
+
+  assert.equal(sentHeaders?.get("last-event-id"), "42");
+});
+
 test("a client-supplied X-SecRAG-Client-IP is never forwarded (negative control: only the allow-listed headers above, plus the BFF's own signed value, ever reach the upstream call)", async () => {
   let sentHeaders: Headers | undefined;
   const fetchImpl = (async (_url, init) => {

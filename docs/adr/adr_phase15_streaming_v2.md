@@ -147,3 +147,81 @@ launches.
   feature with no route mounted in the prod shape needs no `FeatureEntry` for the `registry`
   gate step's tag cross-check (that check only inspects the prod-shape app) — add one when
   this feature is actually launched, not before.
+
+# ADR phase 15 — Streaming v2 frontend (block 15-stream-fe, T15.13.2)
+
+- **Status:** Done for T15.13.2's own scope: an append-only, idempotent-by-`seq` SSE v2
+  consumer (`frontend/lib/chatStream.ts`'s `consumeStreamV2`/`parseV2Frames`), a client
+  (`frontend/lib/api/stream.ts`) that starts a task, reconnects with `Last-Event-ID` on a
+  dropped connection, and stops one via its own `POST`, and a BFF allow-list fragment
+  (`bffRoutesFeatures.ts`'s `STREAM_V2_ROUTES`, `stage: "dormant"`). Same done-when as
+  15-stream-be: Stop freezes the text `"stopped by user"`, a reconnect replays by `seq`
+  without duplicates — proven end to end (unit tests + a network-mocked e2e spec).
+- **Branch:** `blk/15-stream-fe` (`next`-based worktree, DEC-074/075).
+- **Related:** this file's own 15-stream-be section above (the backend contract this block
+  consumes); `docs/DORMANT_FEATURES.md`; DEC-125 (2026-12-13: stream-v2 REPLACES v1 when
+  launched, not before); PARALLEL_PLAN.md's `15-stream-fe` entry.
+
+## Decision
+
+**All testable logic lives in `chatStream.ts`; network wiring in `lib/api/stream.ts` stays
+thin and unit-test-free, like every other such pair in this codebase.** `npm test`'s own glob
+(`lib/*.test.ts`, `package.json`) does not reach `lib/api/*.test.ts` — the same reason
+`lib/api/dataExport.ts` has no companion test file. `consumeStreamV2`/`parseV2Frames` are pure
+(no imports, no `fetch`) and fully covered by `node --test`; `runStreamV2`'s reconnect LOOP
+(the only genuinely network-shaped new logic) is exercised instead by the e2e spec and by the
+same two-part "every route this file calls is on the right allow-list, dormant or not"
+DEBT-073-style guard the dsar-export block already added to `bffRoutes.test.ts` for
+`dataExport.ts` — extended here for `stream.ts`'s own three routes.
+
+**Idempotent by `seq`, not by server trust.** `consumeStreamV2` drops any event whose `seq` is
+not strictly greater than the highest one already dispatched — the client's OWN guarantee
+against double-rendering a replayed event, never assumed from the server's `UNIQUE (task_id,
+seq)` constraint alone (that constraint prevents the server writing a duplicate; it says
+nothing about what happens when a reconnect's replay legitimately re-sends an already-seen
+`seq`, which is exactly what `Last-Event-ID` replay does by definition).
+
+**Reconnect is a bounded, client-owned retry loop (`runStreamV2`), not built into
+`consumeStreamV2`.** A dropped connection with no terminal event returns `finished: false`
+from `consumeStreamV2` rather than an error — the caller decides whether/how to reconnect.
+`runStreamV2` retries with a short, capped backoff (`[250, 500, 1000, 2000]` ms, 5 total
+attempts by default), reporting `onError("stream_unreachable")` exactly once if every attempt
+is exhausted — bounded, never an unbounded client-side reconnect loop, mirroring the backend's
+own `MAX_FOLLOW_SECONDS` bound on the follow-polling side of the same route.
+
+**No wiring into `app/chat/page.tsx`'s real send flow.** DEC-125 says v2 replaces v1 only on
+launch — this block does not touch that page's `streamChat`/`sendQuestion` call at all. The
+three new UI states (streaming, stopped by user, reconnected) instead live in a new, narrowly
+scoped preview harness, `app/chat/stream-v2/page.tsx`, reusing the exact same bubble/button
+Tailwind classes as the real chat page (no new mockup) — never linked from any real nav, and
+itself still behind the dormant BFF allow-list (its own network calls 404 in any real
+deployment, same guarantee `/account/export`'s page already has for its own dormant feature).
+
+**`Last-Event-ID` added to `bffProxy.ts`'s `FORWARDED_REQUEST_HEADERS`** (outside this block's
+named `touches` — recorded in the block report) — without it, every reconnect would silently
+restart from `since_seq=0` (the header never reaching the backend at all), defeating the whole
+point of reconnecting by `seq`.
+
+## Self-reported boundaries (not hidden)
+
+- **The e2e spec drives the preview harness with the backend MOCKED at the browser's network
+  layer (Playwright `page.route`), not the real dormant backend route.** This is not a
+  workaround invented for this block: `proxyToBackend` (`bffProxy.ts`) calls
+  `isAllowedUpstreamPath` with NO `previewAll` argument at all, and `scripts/gate.sh`'s
+  `e2e_start_backend` always runs the module-level `app = create_app()` (prod shape,
+  `preview_all=False`) — there is currently no way, anywhere in this codebase, to make a REAL
+  running e2e backend/BFF serve a dormant route's preview-all shape. (`dsar-export`'s own
+  `/account/export` page shipped with no e2e spec at all for exactly this reason — see that
+  block's own report.) Building that infrastructure (a second e2e backend mode, a BFF
+  `previewAll` env toggle threaded through `app/api/[...path]/route.ts`) is a reasonable
+  follow-up for whichever block actually launches a dormant feature's UI, not invented
+  speculatively here. The genuinely-live half of this spec (the dormant-posture 404 test) uses
+  the real, unmocked backend/BFF, same as `dormant.spec.ts` does for `rag-answer-cache`.
+- **The preview harness has no question-history/conversation list, no citations, no cost
+  footer, no wake-banner/plan-panel integration** — none of those are this row's own done-when
+  (Stop freezes text; reconnect replays by seq without duplicates); wiring the full chat
+  experience to v2 is DEC-125's own launch-time scope, not this block's.
+- **`runStreamV2`'s reconnect uses a fixed backoff schedule, not exponential-with-jitter.**
+  Adequate for a client retrying ITS OWN single SSE connection (no thundering-herd risk the
+  way a server-side retry against a shared resource would have); revisit if this feature
+  ever needs a stricter SLA once launched.

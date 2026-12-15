@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import * as api from "./api.ts";
 import * as dataExportApi from "./api/dataExport.ts";
+import * as streamApi from "./api/stream.ts";
 import { isAllowedUpstreamPath } from "./bffRoutes.ts";
 
 test("the allow-listed backend routes pass", () => {
@@ -347,5 +348,65 @@ test(
         "DATA_EXPORT_ROUTES allow-list (previewAll=true)",
     );
     assert.equal(isAllowedUpstreamPath("GET", path, false), false);
+  },
+);
+
+// --- T15.13.2 (block 15-stream-fe): the same DEBT-073-style guard, for lib/api/stream.ts ---
+//
+// Same reasoning as the dataExport guard above, scoped to streaming v2's three routes --
+// `runStreamV2` is excluded from ROUTE_CALLS (it orchestrates a reconnect LOOP over
+// `openStreamEvents`, never itself a single route call; same role `request` plays in the
+// first guard above), but the three actual route-calling exports are each captured and
+// checked against `bffRoutesFeatures.ts`'s `STREAM_V2_ROUTES` fragment.
+
+const STREAM_V2_ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
+  startStreamChat: () => streamApi.startStreamChat({ question: "hi" }),
+  stopStreamTask: () => streamApi.stopStreamTask("task-1"),
+  openStreamEvents: () => streamApi.openStreamEvents("task-1", 0),
+};
+
+const STREAM_V2_NON_ROUTE_EXPORTS = new Set([
+  // Orchestrates a reconnect loop over `openStreamEvents` -- not itself a single route call.
+  "runStreamV2",
+]);
+
+test("T15.13.2 guard, part 1: every callable lib/api/stream.ts export is accounted for (fail-closed)", () => {
+  const callable = Object.keys(streamApi).filter(
+    (k) => typeof (streamApi as unknown as Record<string, unknown>)[k] === "function",
+  );
+  for (const name of callable) {
+    assert.ok(
+      name in STREAM_V2_ROUTE_CALLS || STREAM_V2_NON_ROUTE_EXPORTS.has(name),
+      `lib/api/stream.ts exports a callable "${name}" this guard does not know about -- add ` +
+        "it to STREAM_V2_ROUTE_CALLS (it calls the BFF) or STREAM_V2_NON_ROUTE_EXPORTS " +
+        "(it never does) in bffRoutes.test.ts",
+    );
+  }
+});
+
+test(
+  "T15.13.2 guard, part 2: every route lib/api/stream.ts actually calls is on " +
+    "bffRoutesFeatures.ts's STREAM_V2_ROUTES allow-list (previewAll=true), and stays " +
+    "refused while dormant (previewAll=false)",
+  async () => {
+    const seen: string[] = [];
+    for (const [name, invoke] of Object.entries(STREAM_V2_ROUTE_CALLS)) {
+      const call = await captureRoute(invoke);
+      seen.push(`${call.method} ${call.path}`);
+      assert.ok(
+        isAllowedUpstreamPath(call.method, call.path, true),
+        `stream.ts's ${name}() calls ${call.method} ${call.path}, which is NOT on ` +
+          "bffRoutesFeatures.ts's STREAM_V2_ROUTES allow-list (previewAll=true)",
+      );
+      assert.equal(
+        isAllowedUpstreamPath(call.method, call.path, false),
+        false,
+        `${name}()'s route must stay refused in the normal (non-preview) shape while dormant`,
+      );
+    }
+    assert.ok(seen.length === 3, "STREAM_V2_ROUTE_CALLS looks suspiciously small/large");
+    assert.ok(seen.includes("POST /stream/v2/chat"));
+    assert.ok(seen.includes("POST /stream/v2/task-1/stop"));
+    assert.ok(seen.includes("GET /stream/v2/task-1"));
   },
 );
