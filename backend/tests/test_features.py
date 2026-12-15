@@ -139,6 +139,31 @@ def test_route_probe_reports_down_for_an_unknown_route() -> None:
     assert run_health_probe(probe).status == "down"
 
 
+def test_probe_exposed_files_finds_a_static_mount_inside_a_sub_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DEBT-047: before the fix, a ``StaticFiles`` mount placed inside an
+    ``include_router()``'d sub-router was invisible to ``probe_exposed_files`` because it
+    read ``app.router.routes`` directly, where FastAPI wraps the whole sub-router as one
+    opaque ``_IncludedRouter`` entry (its real routes live on ``.original_router.routes``) --
+    the same blind spot ``iter_routes``/``route_probe`` already avoid. Builds a throwaway app
+    with exactly that shape rather than depending on the real app ever adding such a mount."""
+    from starlette.staticfiles import StaticFiles
+
+    from rag_app import features
+
+    fake_app = FastAPI()
+    sub_router = APIRouter()
+    sub_router.mount("/static-in-subrouter", StaticFiles(directory="."), name="static")
+    fake_app.include_router(sub_router)
+
+    monkeypatch.setattr("rag_app.api.app.create_app", lambda: fake_app)
+
+    result = features.probe_exposed_files()
+    assert result.status == "down"
+    assert "1 StaticFiles mount" in result.detail
+
+
 # --- the misspelling quality probe: skipped with no stack, never a crash -----------------
 
 
