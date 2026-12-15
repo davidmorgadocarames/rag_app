@@ -133,17 +133,18 @@ def test_mixed_legacy_and_v2_rows_in_one_file(tmp_path: Path) -> None:
 
 
 def test_v1_golden_set_still_loads_unchanged_through_the_old_loader() -> None:
-    """`GoldenItem`/`load_golden_set` are untouched by T14.0.2 -- 15 items (14 + T15.19.3's
-    `neg-no-chunks`, block abstain-contract)."""
+    """`GoldenItem`/`load_golden_set` are untouched by T14.0.2 -- 17 items (14 + T15.19.3's
+    `neg-no-chunks`, block abstain-contract, + fix round 3/DEC-144's `neg-unsupported-claim`/
+    `neg-contradictory-evidence`)."""
     items = load_golden_set(DEFAULT_GOLDEN_SET)
-    assert len(items) == 15
+    assert len(items) == 17
     assert all(isinstance(item, GoldenItem) for item in items)
 
 
 def test_v1_golden_set_also_loads_through_the_v2_loader_backwards_compatibly() -> None:
     """Every v1 item is loadable through `load_dialogues` as a one-turn `Dialogue`."""
     dialogues = load_dialogues(DEFAULT_GOLDEN_SET)
-    assert len(dialogues) == 15
+    assert len(dialogues) == 17
     assert all(d.is_single_turn for d in dialogues)
     assert all(d.turns[0].expected_intent == "security" for d in dialogues)
 

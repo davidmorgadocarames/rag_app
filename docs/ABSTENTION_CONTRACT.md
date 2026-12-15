@@ -73,15 +73,21 @@ not an LLM judge).
   always returns its top-k regardless of relevance), and the system prompt instructs the model
   to reply with the literal `INSUFFICIENT_CONTEXT` sentinel when the context does not answer —
   confirmed this is what actually happens, not a guess.
-- **`unsupported_claim`** / **`contradictory_evidence`** — exercised at the CONTRACT level
-  (`backend/tests/test_abstention_contract.py`), both on the plain path
-  (`answer_from_chunks`) and the stream path (`answer_question_stream`), with a scripted fake
-  chat client that deterministically returns an uncited claim / a cited-but-NOT_GROUNDED
-  claim — a real local model's wording for these shapes is not reliably reproducible turn to
-  turn the way "retrieve nothing" or "say the fixed sentinel" are, so a contract-level test
-  (controlling exactly what the model "said") is the more reliable, equally rigorous substitute
-  for a golden-set item here; every test fails on pre-abstain-contract code (no
-  `abstention_reason` field existed at all).
+- **`unsupported_claim`** / **`contradictory_evidence`** — fix round 3 (DEC-144, 2026-12-15):
+  the user did not accept a contract-level substitute for these two codes (see "Fix round 3"
+  below) — each now has a REAL `eval/golden_set.jsonl` item (`neg-unsupported-claim`,
+  `neg-contradictory-evidence`) that goes through the exam's REAL `evaluate()` path end to
+  end: real retrieval (`retrieve()`/`hybrid_search` against the real corpus, same as every
+  other item), the real `generation.answer_from_chunks` abstention/guard logic, the real
+  reason-code attachment, and the real exam scoring
+  (`rag_app.eval.deterministic.check_abstention_reason` / `rag_app.eval.gate.
+  _abstention_reason_failures`). The ONLY thing replaced is the model's own wording, via a
+  PREPARED, fault-injected reply the item declares for itself (`GoldenItem.prepared_reply`,
+  `rag_app.eval.runner.PreparedReply`) — see "Fix round 3" below for the injection seam, why
+  it cannot leak to production, and the one-shot semantics. The pre-existing contract-level
+  tests (`backend/tests/test_abstention_contract.py`, both the plain and stream path, a
+  scripted fake chat client) still exist unchanged — they cover the SAME codes at the unit
+  level, with zero DB/retrieval, as a cheap/fast complement to the real exam items.
 
 ## Self-reported boundary: `loop_limit` is dormant
 

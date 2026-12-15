@@ -10,19 +10,23 @@ Every test here fails on pre-abstain-contract code: ``generation.Answer`` had no
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
+import rag_app
 from rag_app import generation
 from rag_app.abstention import (
     ABSTENTION_REASONS,
     check_abstention_contract,
     is_valid_abstention_reason,
 )
-from rag_app.eval.dataset import Dialogue, GoldenItem, Turn, _turn_from_row
+from rag_app.config import Settings
+from rag_app.eval.dataset import Dialogue, GoldenItem, PreparedReply, Turn, _turn_from_row
 from rag_app.eval.deterministic import check_abstention_reason
 from rag_app.eval.gate import _abstention_reason_failures, _abstention_reason_failures_v2
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult
+from rag_app.eval.runner import _PreparedReplyChat, evaluate
 from rag_app.generation import INSUFFICIENT, StreamResult
-from rag_app.llm import Usage
+from rag_app.llm import AzureOpenAIChat, OllamaChat, Usage, make_chat_client
 from rag_app.retrieval import RetrievedChunk
 
 # --- abstention.py: the pure contract -------------------------------------------------------
@@ -359,3 +363,200 @@ def test_gate_v1_passes_only_when_the_reason_matches() -> None:
 
     wrong = ItemResult(**{**vars(correct), "abstention_reason": "below_threshold"})
     assert _abstention_reason_failures([wrong], [item]) != []
+
+
+# --- fix round 3 (DEC-144): REAL golden-set items for unsupported_claim/contradictory_evidence
+# via a PREPARED, fault-injected model reply (rag_app.eval.runner._PreparedReplyChat) ---------
+#
+# Every test below fails on the pre-fix-round-3 code: `GoldenItem` had no `prepared_reply`
+# field at all (`TypeError: unexpected keyword argument`), and `rag_app.eval.runner` had no
+# `_PreparedReplyChat` (`ImportError`).
+
+
+def _item_chunk() -> RetrievedChunk:
+    return RetrievedChunk(
+        chunk_uid="cs-sql-injection-prevention::1",
+        heading="Use parameterized queries",
+        text="Use parameterized queries to prevent SQL injection.",
+        version="2021",
+        effective_date=None,
+        score=1.0,
+    )
+
+
+def _fake_session_evaluate(items: list[GoldenItem], chat: object) -> list[ItemResult]:
+    """`evaluate()`'s own ``retrieve``/``get_shared_reranker`` imports are deferred (resolved
+    at call time), same reason ``test_eval_dialogue_runner.py`` monkeypatches
+    ``rag_app.reranking.retrieve`` directly instead of ``rag_app.eval.runner.retrieve`` (which
+    does not exist as a module-level name)."""
+    import pytest
+
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+        mp.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: [_item_chunk()])
+        return evaluate(object(), items, chat=chat)  # type: ignore[arg-type]
+    finally:
+        mp.undo()
+
+
+def test_prepared_reply_chat_fires_the_answer_call_type_once_only() -> None:
+    """The wrapper intercepts exactly the ``"answer"`` call, never touches the real delegate
+    for it, and falls through to the delegate for every other call type/every later call."""
+    prepared = PreparedReply(answer="prepared text")
+    delegate = _FakeChatSync("delegate text")
+    chat = _PreparedReplyChat(delegate, prepared)
+
+    assert chat.chat([], call_type="answer") == "prepared text"
+    assert delegate.calls == 0  # the real delegate was never reached for this call
+    # a SECOND "answer" call (e.g. a retry) is no longer prepared -- falls through for real
+    assert chat.chat([], call_type="answer") == "delegate text"
+    assert delegate.calls == 1
+
+
+class _CallTypeEchoChat:
+    """Minimal fake that answers by ``call_type`` (unlike ``_FakeChatSync``, which answers by
+    call ORDER) -- used only to test ``_PreparedReplyChat``'s own fall-through in isolation."""
+
+    def __init__(self, reply_by_call_type: dict[str, str]) -> None:
+        self._reply_by_call_type = reply_by_call_type
+        self.calls: list[str] = []
+
+    def chat(self, *_a: object, call_type: str = "unknown", **_kw: object) -> str:
+        self.calls.append(call_type)
+        return self._reply_by_call_type.get(call_type, "unused")
+
+
+def test_prepared_reply_chat_fires_groundedness_only_when_the_item_prepared_one() -> None:
+    delegate = _CallTypeEchoChat({"groundedness": "GROUNDED"})
+    chat = _PreparedReplyChat(delegate, PreparedReply(answer="a"))  # no groundedness prepared
+    assert chat.chat([], call_type="groundedness") == "GROUNDED"  # falls through for real
+    assert delegate.calls == ["groundedness"]
+
+    chat2 = _PreparedReplyChat(
+        _CallTypeEchoChat({}), PreparedReply(answer="a", groundedness="NOT_GROUNDED")
+    )
+    assert chat2.chat([], call_type="groundedness") == "NOT_GROUNDED"
+
+
+def test_evaluate_attaches_unsupported_claim_from_a_prepared_reply() -> None:
+    """The REAL `generation.answer_from_chunks` code decides this, from a REAL (mocked)
+    retrieval -- only the model's own wording is replaced."""
+    item = GoldenItem(
+        id="neg-unsupported-claim",
+        question="How do I prevent SQL injection?",
+        ground_truth="NOT_IN_CORPUS",
+        expected_doc=None,
+        version=None,
+        answerable=False,
+        expected_abstention_reason="unsupported_claim",
+        prepared_reply=PreparedReply(
+            answer="I believe this is handled somewhere, though I am not certain exactly how."
+        ),
+    )
+    chat = _FakeChatSync("unused")
+    results = _fake_session_evaluate([item], chat)
+    assert results[0].abstention_reason == "unsupported_claim"
+    assert chat.calls == 0  # the real delegate was never reached: fully injected
+    assert _abstention_reason_failures(results, [item]) == []
+
+
+def test_evaluate_attaches_contradictory_evidence_from_a_prepared_reply() -> None:
+    item = GoldenItem(
+        id="neg-contradictory-evidence",
+        question="How do I prevent SQL injection?",
+        ground_truth="NOT_IN_CORPUS",
+        expected_doc=None,
+        version=None,
+        answerable=False,
+        expected_abstention_reason="contradictory_evidence",
+        prepared_reply=PreparedReply(
+            answer="Parameterized queries are irrelevant to preventing SQL injection [1].",
+            groundedness="NOT_GROUNDED",
+        ),
+    )
+    chat = _FakeChatSync("unused")
+    results = _fake_session_evaluate([item], chat)
+    assert results[0].abstention_reason == "contradictory_evidence"
+    assert chat.calls == 0
+    assert _abstention_reason_failures(results, [item]) == []
+
+
+def test_prepared_reply_items_fail_the_exam_when_the_mapping_is_broken(
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    """DEC-144: proves these are REAL discriminating exam items, not vacuous passes --
+    temporarily breaking the reason the real code attaches (monkeypatch, never stashing, F80)
+    must make the SAME prepared-reply item fail the exam check."""
+    item = GoldenItem(
+        id="neg-contradictory-evidence",
+        question="How do I prevent SQL injection?",
+        ground_truth="NOT_IN_CORPUS",
+        expected_doc=None,
+        version=None,
+        answerable=False,
+        expected_abstention_reason="contradictory_evidence",
+        prepared_reply=PreparedReply(
+            answer="Parameterized queries are irrelevant to preventing SQL injection [1].",
+            groundedness="NOT_GROUNDED",
+        ),
+    )
+    real_answer_from_chunks = generation.answer_from_chunks
+
+    def _wrong_code(*args: object, **kwargs: object) -> generation.Answer:
+        answer = real_answer_from_chunks(*args, **kwargs)  # type: ignore[arg-type]
+        if answer.abstained:
+            answer.abstention_reason = "below_threshold"  # the WRONG code, on purpose
+        return answer
+
+    monkeypatch.setattr(generation, "answer_from_chunks", _wrong_code)
+    results = _fake_session_evaluate([item], _FakeChatSync("unused"))
+    assert results[0].abstention_reason == "below_threshold"
+    failures = _abstention_reason_failures(results, [item])
+    assert failures and "mismatch" in failures[0]
+
+    def _no_code(*args: object, **kwargs: object) -> generation.Answer:
+        answer = real_answer_from_chunks(*args, **kwargs)  # type: ignore[arg-type]
+        if answer.abstained:
+            answer.abstention_reason = None  # no code at all, on purpose
+        return answer
+
+    monkeypatch.setattr(generation, "answer_from_chunks", _no_code)
+    results_no_code = _fake_session_evaluate([item], _FakeChatSync("unused"))
+    failures_no_code = _abstention_reason_failures(results_no_code, [item])
+    assert failures_no_code and "no valid reason code" in failures_no_code[0]
+
+
+# --- the injection seam cannot leak to production (DEC-144) ----------------------------------
+
+_SRC = Path(rag_app.__file__).parent
+# `eval/` is the gate/dev module tree the seam itself lives in; `devtools/` is the OTHER
+# gate-only tree (`schema_check.py`'s own docstring names the seam in prose, never imports
+# it) -- neither is reachable from a live request. Every module outside both must never
+# reference the seam at all.
+_GATE_ONLY_DIRS = {"eval", "devtools"}
+_PRODUCTION_PY_FILES = [
+    p for p in sorted(_SRC.rglob("*.py")) if not _GATE_ONLY_DIRS & set(p.relative_to(_SRC).parts)
+]
+
+
+def test_prepared_reply_chat_cannot_be_reached_from_production() -> None:
+    """Every production module (everything outside `rag_app.eval`) is grepped for any
+    reference to the injection seam -- it must be completely absent, not merely unused."""
+    assert _PRODUCTION_PY_FILES  # sanity: the scan actually found files
+    for path in _PRODUCTION_PY_FILES:
+        text = path.read_text(encoding="utf-8")
+        assert "PreparedReply" not in text, f"{path} references the exam-only injection seam"
+
+
+def test_make_chat_client_never_returns_the_prepared_reply_wrapper() -> None:
+    """No `Settings`/env combination a live request could produce ever makes the production
+    chat-client factory return anything but a real provider client -- `make_chat_client` reads
+    only `Settings.llm_provider` and never consults anything named `prepared_reply`."""
+    ollama_client = make_chat_client(Settings(llm_provider="ollama"))
+    assert isinstance(ollama_client, OllamaChat)
+    assert not isinstance(ollama_client, _PreparedReplyChat)
+
+    azure_client = make_chat_client(Settings(llm_provider="azure_openai"))
+    assert isinstance(azure_client, AzureOpenAIChat)
+    assert not isinstance(azure_client, _PreparedReplyChat)
