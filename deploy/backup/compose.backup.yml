@@ -1,0 +1,42 @@
+# T16.7.5 (16a-backup): optional add-on compose file for Docker single-server mode (-f, never
+# merged into compose.prod.yml -- 16a-docker, which has not landed yet, decides how its own
+# compose files are composed). Brings up ONE thing: a local S3 Object Lock target
+# ("backup-store") that scripts/backup/local/init_bucket.sh / push.sh / drill.sh talk to, same
+# pinned SeaweedFS digest as the Kubernetes services/seaweedfs.yaml and the same image this
+# block verified Object Lock against (docs/BACKUP_RESTORE.md "Verification evidence").
+#
+# KNOWN LIMITATION, documented per the row's own words ("a real install points it to another
+# host/disk"): by default this runs ON THE SAME DOCKER HOST as the database it backs up, so it
+# protects against accidental/malicious DELETE of a backup file, NOT against losing the whole
+# host (disk failure, host compromise, site loss). scripts/backup/local/{init_bucket,push,drill}.sh
+# only need BACKUP_OBJLOCK_ENDPOINT/BUCKET/ACCESS_KEY_ID/SECRET_ACCESS_KEY -- point them at any
+# other S3-compatible endpoint (a NAS, a second host, a cloud bucket with Object Lock) and this
+# compose service becomes unnecessary; it exists only so a single-server install has a WORM
+# target without asking the admin to provision one on day one.
+#
+#   docker compose -f deploy/backup/compose.backup.yml up -d backup-store
+#   BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333 BACKUP_OBJLOCK_BUCKET=secrag-backups \
+#     BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
+#     scripts/backup/local/init_bucket.sh   # once, at install time
+name: secrag-backup
+
+services:
+  backup-store:
+    image: chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+    command:
+      - server
+      - -dir=/data
+      - -s3
+      - -s3.port=8333
+      - -volume.max=0
+      - -master.volumeSizeLimitMB=1024
+    ports:
+      # loopback only -- this is a backup TARGET, never a public endpoint (same convention as
+      # compose.gate.yml's db service: 127.0.0.1, never 0.0.0.0).
+      - "127.0.0.1:${BACKUP_OBJLOCK_HOST_PORT:-8333}:8333"
+    volumes:
+      - backup_store_data:/data
+    restart: unless-stopped
+
+volumes:
+  backup_store_data:
