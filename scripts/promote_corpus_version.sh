@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Corpus version promotion (T17.pre.3/T17.pre.5, block 17-B): activate a newly-ingested
 # corpus version ONLY if the eval gate (old golden sets, v1 + v2) still passes against it --
-# "old metrics >= previous baseline" (PHASE_TASKS.md T17.pre.5). A new corpus version must
+# "old metrics >= previous baseline" (T17.pre.5). A new corpus version must
 # already be ingested first (python -m rag_app.indexing --chunks ... --corpus-version N,
 # see docs/corpus/CORPUS_VERSIONS.md "Promotion procedure") -- this script only activates +
 # checks + rolls back, it never ingests.
