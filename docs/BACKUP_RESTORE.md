@@ -1,0 +1,165 @@
+# Backup, restore and the undeletable (Object Lock) layer
+
+> T16.7.5 (16a-backup). Azure is frozen (DEC-091/098/123) — this document covers the two
+> actively maintained targets only: local Docker single server and local Kubernetes (k3d).
+> Azure's own encrypted-backup path (`scripts/db/backup.sh --blob`, Azure Blob + age) predates
+> this block, is unaffected by it, and is not described here (see the `azure` branch).
+
+## What exists already (unchanged by this block)
+
+- `scripts/db/backup.sh --file`: `pg_dump` as the read-only `secrag_backup` role → `age`
+  (recipient-only encryption) → a local directory (default `~/secrag-db-backups`, mode 0700),
+  with retention pruning by file-name timestamp (X9).
+- `scripts/db/backup_drill.sh`: the full DB-level proof (T11.2.10) — backup → erase a test
+  account via the real request path → restore with the OFFLINE copy of the age key → the
+  account stays erased, the other account and a large table are intact. Gate step
+  `backup-drill` (`db` stack).
+- Kubernetes: CNPG's own `ScheduledBackup` (`deploy/k8s/base/cnpg/scheduledbackup.yaml`) runs
+  Barman Cloud backups + continuous WAL archiving to the in-cluster SeaweedFS S3 store
+  (`deploy/k8s/base/services/seaweedfs.yaml`), retention 14 days
+  (`Cluster.spec.backup.retentionPolicy`).
+
+Neither of the above was, on its own, **undeletable**: a Docker host or cluster with enough
+access to run a backup also had enough access to delete every copy of it (ransomware, a
+compromised credential, an operator mistake).
+
+## This block: an undeletable (Object Lock / WORM) layer
+
+### Verification evidence (first task of this row)
+
+Checked against the pinned SeaweedFS image **before** writing any of the rest of this block:
+`chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9`
+(tag `4.55`, the same digest `deploy/k8s/base/services/seaweedfs.yaml` and
+`deploy/backup/compose.backup.yml` run). Method: a throwaway standalone container (never the
+k3d cluster, never the gate stack), driven first with `boto3` (sanity check) and then with
+this block's own pure-stdlib client (`scripts/backup/local/s3_objlock.py`) to prove the
+*script*, not just the *server*, behaves correctly. Real HTTP round trips, not a mock.
+
+Result: **SeaweedFS 4.55 supports real S3 Object Lock.** Observed, in order:
+
+1. `CreateBucket` with `x-amz-bucket-object-lock-enabled: true` succeeds and **automatically
+   enables bucket versioning** (object lock requires it; SeaweedFS does this itself, matching
+   AWS S3).
+2. `PutBucketObjectLockConfiguration` (default retention, `Mode=COMPLIANCE`, N days) is
+   accepted and `GetBucketObjectLockConfiguration` reflects it back.
+3. Every object `PUT` afterwards is **automatically locked** for N days — no per-object call
+   needed (see "Design decision" below for why this matters).
+4. `DeleteObject` of a locked version → **refused, HTTP 403 `AccessDenied`** (confirmed both
+   via `boto3`'s bulk `delete_objects` and via this script's own `DeleteObject`).
+5. `PutObjectRetention` asking for a **shorter** retention than the object already has →
+   **refused, HTTP 403** — real S3 `COMPLIANCE`-mode semantics (retention can only be
+   extended, never shortened), confirmed with `boto3` independently of this script.
+6. Overwriting the same key (`PUT` again) **succeeds** (creates a new version, as a versioned
+   bucket does) and the **original, locked version's bytes are unchanged** afterwards.
+
+Because every check passed, the restic + `rest-server --append-only` fallback the row named as
+a backstop was **not needed**.
+
+### Design decision: bucket-wide default retention, never per-object calls
+
+Because `PutObjectRetention` cannot shorten an existing `COMPLIANCE` lock (point 5 above),
+`scripts/backup/local/s3_objlock.py` never calls it. `init-bucket` sets the retention **once**,
+at the bucket level; every later `push`/`drill` object inherits it automatically. This is also
+the only way a backup written by CNPG's own Barman Cloud client — which has no idea this
+feature exists — gets locked at all.
+
+### `scripts/backup/local/s3_objlock.py`
+
+Pure standard library (`hashlib`/`hmac`/`urllib`), no new dependency (DEC-100: Azure's SDK has
+no S3 concept and never ships this feature (DEC-123); the AWS SigV4 signing this needs is "a
+few lines" of stdlib, not a reason to add `boto3` to the backend). One implementation, used
+directly on the Docker host (`push.sh`/`drill.sh`/`init_bucket.sh`, `python3` is already a hard
+requirement of `scripts/db/backup_lib.sh`) and mounted into a Kubernetes ConfigMap for the `jobs`
+image (`deploy/k8s/base/backup/`) — X12 parity, one file.
+
+```
+s3_objlock.py init-bucket --endpoint URL --bucket NAME --retention-days N [--mode COMPLIANCE|GOVERNANCE]
+s3_objlock.py push        --endpoint URL --bucket NAME --file PATH --key KEY
+s3_objlock.py drill       --endpoint URL --bucket NAME [--prefix drill/]
+```
+
+Credentials: `ACCESS_KEY_ID` / `SECRET_ACCESS_KEY` environment variables (same names as the
+`seaweedfs-credentials` Secret already uses for CNPG's own Barman Cloud target) — never on the
+command line, never printed.
+
+### Known limitation (self-reported, per workflow rule)
+
+**Object Lock can only be enabled at bucket *creation* time — S3 and SeaweedFS both refuse to
+enable it retroactively on an existing bucket.** `init-bucket` is therefore idempotent in a
+specific, limited way: if the bucket does not exist, it creates it locked; if it already
+exists, it reports whether it is locked and **never** attempts to change that. This block's own
+development k3d cluster is a live example: its `secrag-backups` bucket was created (by an
+earlier CNPG backup run, before `objlock-init-job.yaml` existed) **without** lock, and running
+`init-bucket` against it today only prints a warning — it is not retroactively protected. A
+fresh install that runs `objlock-init-job.yaml` / `init_bucket.sh` **before** the first backup
+is protected from day one. Migrating an existing, already-unlocked install requires an operator
+to create a new locked bucket and copy (or let age out) the old backups — not scripted here, as
+no production SecRAG install exists yet to migrate.
+
+### Retention trade-off
+
+The Object Lock default retention (7 days, `COMPLIANCE`) is deliberately **shorter** than
+CNPG's own `Cluster.spec.backup.retentionPolicy` (14 days). By the time Barman Cloud's ordinary
+pruning deletes a backup older than 14 days, that backup's lock already expired 7 days earlier
+— routine retention pruning is never blocked. Object Lock only refuses an *early* delete
+(accidental or malicious) in a backup's first week. A shop that wants the two numbers to match
+exactly would need Barman Cloud's pruning to run with `--bypass-governance-retention` once the
+lock mode is `GOVERNANCE` (not used here — `COMPLIANCE` was chosen because it cannot be
+bypassed by anyone, including an administrator, which is the point of "undeletable").
+
+### Docker mode
+
+```
+docker compose -f deploy/backup/compose.backup.yml up -d backup-store   # once
+BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333 BACKUP_OBJLOCK_BUCKET=secrag-backups \
+  BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
+  scripts/backup/local/init_bucket.sh                                   # once
+
+# periodic (cron / Task Scheduler, DEBT-022):
+scripts/backup/local/push.sh     # backup.sh --file, then uploads the dump, locked
+scripts/backup/local/drill.sh    # backup_drill.sh (unchanged) + the Object Lock proof
+```
+
+`deploy/backup/compose.backup.yml`'s `backup-store` service runs the same pinned SeaweedFS
+digest **on the same Docker host** by default — this protects against accidental/malicious
+deletion of a backup file, **not** against losing the whole host (disk failure, host
+compromise). A real production install should point `BACKUP_OBJLOCK_ENDPOINT`/`BUCKET` at a
+genuinely separate host or disk (NAS, a second machine, a cloud S3 bucket with Object Lock) —
+the mechanism works against any S3-compatible endpoint, the bundled container only exists so a
+single-server install has something to point at on day one.
+
+### Kubernetes mode
+
+`deploy/k8s/base/backup/objlock-init-job.yaml` (one-shot) and `objlock-drill-cronjob.yaml`
+(weekly, Sunday 04:00) run the same `s3_objlock.py`, mounted from the `objlock-scripts`
+ConfigMap, against the in-cluster SeaweedFS and the existing `seaweedfs-credentials` Secret.
+
+**Self-reported boundary, same one `k8s-restart-check`/`k8s-eval` already have:** the `jobs`
+image these manifests reference (`secrag-registry:5050/secrag/jobs:placeholder`) has no
+scripted build+push step yet (16a-k8s-prep, T16.7.11) — on today's cluster these Jobs sit in
+`ImagePullBackOff`, same as `purge-cronjob.yaml` already does. The manifests themselves are
+kubeconform/kube-linter clean (`scripts/k8s/smoke-16-1.sh`). The gate's `step_k8s-backup-objlock`
+works around this by proving the mechanism a different way: it port-forwards to the **live**
+in-cluster `seaweedfs` Service and runs `s3_objlock.py` directly with the real
+`seaweedfs-credentials` Secret, against a disposable test bucket (never `secrag-backups`, the
+real Barman Cloud target) — real in-cluster parity evidence without needing the real image.
+Wiring `objlock-init-job.yaml` into `scripts/k8s/deploy-local.sh`'s apply-and-wait ordering
+(it must complete before CNPG's first `ScheduledBackup` run) is left for whoever lands the real
+`jobs` image, since the Job cannot actually run until then.
+
+## Signals for alerting (16a-alerting matches on these; not edited by this block)
+
+| Signal | Target | Metric / check | Notes |
+|---|---|---|---|
+| Backup failed | Kubernetes | `cnpg_collector_last_failed_backup_timestamp` (CNPG's own exporter, port 9187) rising, or `cnpg_collector_last_available_backup_timestamp` not advancing | Already scraped, verified live on this cluster — no new code |
+| Drill overdue | Kubernetes | `time() - kube_cronjob_status_last_successful_time{namespace="secrag",cronjob="backup-objlock-drill"} > <period>` | `kube-state-metrics` already runs in this cluster |
+| Drill failed | Kubernetes | `kube_job_status_failed{namespace="secrag",job_name=~"backup-objlock-drill-.*"} > 0` | same source |
+| Backup/drill failed or overdue | Docker | exit code of `scripts/backup/local/push.sh` / `drill.sh`, and the absence of a fresh `backup-drill: PASS (object lock verified)` line | no Prometheus assumed on a single-server install; the app notifier reads the script's exit status/log, per T16.7.6 |
+
+## Restore
+
+Unchanged: `scripts/db/restore.sh` (Docker mode, offline age key) and CNPG's native
+`Backup`/PITR restore (Kubernetes mode) both restore from whichever copy is reachable —
+locally, from SeaweedFS, or (once pulled down with `s3_objlock.py`'s underlying GET, or any S3
+client) from the Object Lock bucket itself. Object Lock changes nothing about how a restore
+reads a dump — it only changes whether a dump can be *deleted* before its time.

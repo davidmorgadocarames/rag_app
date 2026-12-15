@@ -1,0 +1,81 @@
+# T16.7.5 (16a-backup): periodic WORM proof (the row's "periodic drill schedule"). Weekly,
+# Sunday 04:00 (off-peak, like purge-cronjob.yaml's hourly schedule picks a quiet convention).
+# Runs scripts/backup/local/s3_objlock.py drill against the SAME bucket/credentials as
+# objlock-init-job.yaml -- a fresh tiny test object under drill/, delete refused, overwrite
+# proven safe. Same jobs-image boundary as objlock-init-job.yaml (deferred_to 16a-k8s-prep in
+# scripts/gate.sh's step_k8s-backup-objlock; this cluster's in-cluster SeaweedFS was proven
+# live via port-forward instead, see that gate step).
+#
+# Signal for 16a-alerting (never edited by this block, per its own instructions): this
+# CronJob's own status, already scraped by kube-state-metrics (confirmed running in this
+# cluster) -- no new Prometheus config needed.
+#   "drill overdue":  time() - kube_cronjob_status_last_successful_time{namespace="secrag",cronjob="backup-objlock-drill"} > <period>
+#   "drill failed":   kube_job_status_failed{namespace="secrag",job_name=~"backup-objlock-drill-.*"} > 0
+# "Backup failed" (the Barman/CNPG half, not this CronJob) already has its own CNPG-native
+# gauges, also no new code: cnpg_collector_last_failed_backup_timestamp /
+# cnpg_collector_last_available_backup_timestamp (verified live on this cluster's CNPG exporter,
+# port 9187) -- see docs/BACKUP_RESTORE.md "Signals for alerting".
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-objlock-drill
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: backup-objlock-drill
+    app.kubernetes.io/part-of: secrag
+spec:
+  schedule: "0 4 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: backup-objlock-drill
+            app.kubernetes.io/part-of: secrag
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          containers:
+            - name: backup-objlock-drill
+              image: secrag-registry:5050/secrag/jobs:placeholder
+              command:
+                - python
+                - /secrag/scripts/backup/local/s3_objlock.py
+                - drill
+                - --endpoint=http://seaweedfs.secrag.svc.cluster.local:8333
+                - --bucket=secrag-backups
+              env:
+                - name: ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: seaweedfs-credentials
+                      key: ACCESS_KEY_ID
+                - name: SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: seaweedfs-credentials
+                      key: SECRET_ACCESS_KEY
+              volumeMounts:
+                - name: objlock-script
+                  mountPath: /secrag/scripts/backup/local/s3_objlock.py
+                  subPath: s3_objlock.py
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                capabilities:
+                  drop: ["ALL"]
+          volumes:
+            - name: objlock-script
+              configMap:
+                name: objlock-scripts
+                defaultMode: 0555

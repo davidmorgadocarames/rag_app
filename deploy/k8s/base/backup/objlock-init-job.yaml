@@ -1,0 +1,75 @@
+# T16.7.5 (16a-backup): runs scripts/backup/local/s3_objlock.py init-bucket ONCE, before CNPG's
+# ScheduledBackup (cnpg/scheduledbackup.yaml) ever writes to `secrag-backups` -- object lock can
+# only be enabled AT bucket creation (S3/SeaweedFS rule), so this Job must complete before the
+# first backup, not after (same "images -> migrate Job -> apps -> Jobs" ordering convention
+# X1 already uses; deploy-local.sh wiring to run+wait for THIS Job specifically is a follow-up,
+# same boundary as k8s-restart-check/k8s-eval -- the `jobs` image is still :placeholder, see
+# scripts/gate.sh's step_k8s-restart-check comment). Same image/command convention as
+# jobs/purge-cronjob.yaml (slim `jobs` image, python3 + the repo's own scripts, no new image to
+# build/maintain for an S3-only feature). Idempotent (see s3_objlock.py's own docstring): safe
+# to re-apply, never touches an already-existing bucket's lock state.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: backup-objlock-init
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: backup-objlock-init
+    app.kubernetes.io/part-of: secrag
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: backup-objlock-init
+        app.kubernetes.io/part-of: secrag
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: backup-objlock-init
+          image: secrag-registry:5050/secrag/jobs:placeholder
+          command:
+            - python
+            - /secrag/scripts/backup/local/s3_objlock.py
+            - init-bucket
+            - --endpoint=http://seaweedfs.secrag.svc.cluster.local:8333
+            - --bucket=secrag-backups
+            # Shorter than cnpg/cluster.yaml's retentionPolicy (14d) ON PURPOSE: by the time
+            # CNPG's own Barman Cloud pruning deletes a backup older than 14d, this Object Lock
+            # has already expired (7d < 14d) and does not fight that normal pruning -- it only
+            # refuses an EARLY delete (accidental or malicious) within the first week. See
+            # docs/BACKUP_RESTORE.md "Retention trade-off".
+            - --retention-days=7
+          env:
+            - name: ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: seaweedfs-credentials
+                  key: ACCESS_KEY_ID
+            - name: SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: seaweedfs-credentials
+                  key: SECRET_ACCESS_KEY
+          volumeMounts:
+            - name: objlock-script
+              mountPath: /secrag/scripts/backup/local/s3_objlock.py
+              subPath: s3_objlock.py
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: objlock-script
+          configMap:
+            name: objlock-scripts
+            defaultMode: 0555

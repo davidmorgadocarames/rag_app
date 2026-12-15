@@ -221,6 +221,7 @@ k8s-autoscale      10
 k8s-policies       10
 k8s-restart-check  10
 k8s-eval           10
+k8s-backup-objlock 60
 "
 k8s_step_names() { awk 'NF==2 {print $1}' <<<"$K8S_STEP_TABLE"; }
 k8s_step_budget() { awk -v n="$1" 'NF==2 && $1==n {print $2}' <<<"$K8S_STEP_TABLE"; }
@@ -698,6 +699,53 @@ step_k8s-restart-check() { deferred_to "16-D/16-F" "no scripted backend/frontend
 # Same boundary as k8s-restart-check, plus eval also needs Ollama reachable from the cluster.
 step_k8s-eval() { deferred_to "16-D/16-F" "no scripted backend image build+push step exists yet -- eval needs a real running backend + Ollama reachable from the cluster"; }
 
+# T16.7.5 (16a-backup): proves the Object Lock mechanism against the REAL in-cluster SeaweedFS
+# (not a throwaway container, unlike the `backup-drill` step's own objlock check) -- port-forward
+# to the live seaweedfs Service, run scripts/backup/local/s3_objlock.py directly with the
+# cluster's own seaweedfs-credentials Secret (read into env, never echoed), against a disposable
+# TEST bucket (never `secrag-backups`, the real Barman Cloud target -- this step must never
+# interfere with another block's use of that bucket on the shared cluster). Does NOT apply
+# ../../deploy/k8s/base/backup/*.yaml as real Job/CronJob objects: same self-reported boundary
+# as k8s-restart-check/k8s-eval above (the `jobs` image is still :placeholder) -- that part is
+# deferred_to 16a-k8s-prep, same as those two steps; this step instead proves the SCRIPT and the
+# CLUSTER's SeaweedFS work together correctly, which is the part that does not need a real image.
+step_k8s-backup-objlock() {
+  command -v kubectl >/dev/null || { missing_tool "kubectl (scripts/k8s/install-tools.sh kubectl)"; return; }
+  k8s_cluster_reachable || { echo "  FAIL: no k3d cluster reachable -- run scripts/k8s/cluster-up.sh first"; return 1; }
+  kubectl -n "$K8S_NS" wait --for=condition=Available deployment/seaweedfs --timeout=60s \
+    || { echo "  FAIL: seaweedfs Deployment never became Available"; return 1; }
+
+  local access_key secret_key port=18339 pf_pid="" rc=0 bucket="secrag-gate-k8s-objlock-test"
+  access_key="$(kubectl -n "$K8S_NS" get secret seaweedfs-credentials -o jsonpath='{.data.ACCESS_KEY_ID}' | base64 -d)"
+  secret_key="$(kubectl -n "$K8S_NS" get secret seaweedfs-credentials -o jsonpath='{.data.SECRET_ACCESS_KEY}' | base64 -d)"
+  [ -n "$access_key" ] && [ -n "$secret_key" ] \
+    || { echo "  FAIL: seaweedfs-credentials Secret has no ACCESS_KEY_ID/SECRET_ACCESS_KEY"; return 1; }
+
+  kubectl -n "$K8S_NS" port-forward svc/seaweedfs "$port:8333" >/dev/null 2>&1 &
+  pf_pid=$!
+  # shellcheck disable=SC2329 # invoked indirectly via `trap k8s_objlock_cleanup RETURN` below
+  k8s_objlock_cleanup() { kill "$pf_pid" >/dev/null 2>&1 || true; wait "$pf_pid" 2>/dev/null || true; }
+  trap k8s_objlock_cleanup RETURN
+  local elapsed=0
+  while [ "$elapsed" -lt 15 ] && ! kill -0 "$pf_pid" 2>/dev/null; do sleep 1; elapsed=$((elapsed + 1)); done
+  sleep 2   # port-forward needs a moment after the process starts before it accepts connections
+
+  ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
+    "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
+    --endpoint "http://127.0.0.1:$port" --bucket "$bucket" --retention-days 1 \
+    2>&1 | sed 's/^/  /'
+  rc="${PIPESTATUS[0]}"
+  [ "$rc" = 0 ] || { echo "  FAIL: init-bucket against the in-cluster seaweedfs (rc $rc)"; return 1; }
+
+  ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
+    "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" drill \
+    --endpoint "http://127.0.0.1:$port" --bucket "$bucket" \
+    2>&1 | sed 's/^/  /'
+  rc="${PIPESTATUS[0]}"
+  [ "$rc" = 0 ] || { echo "  FAIL: drill against the in-cluster seaweedfs (rc $rc)"; return 1; }
+  echo "  in-cluster SeaweedFS Object Lock parity proven (test bucket $bucket, never the real secrag-backups)"
+}
+
 version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
 
 # Toolchain floor: Node >= 22.13 (22.x) and npm >= 11 (scripts/prereqs/install.sh node).
@@ -880,7 +928,61 @@ step_backup-drill() {
   install_drill_azure_extension || { echo "  FAIL: cannot install the stand-in azure extension in the gate DB"; return 1; }
   DRILL_ADMIN_URL="postgresql://$GATE_DB_USER:$GATE_DB_PASSWORD@127.0.0.1:$GATE_DB_PORT/postgres" \
     SECRAG_PYTHON="$PY" bash "$REPO_ROOT/scripts/db/backup_drill.sh" 2>&1 | sed 's/^/  /'
-  return "${PIPESTATUS[0]}"
+  [ "${PIPESTATUS[0]}" = 0 ] || return 1
+
+  echo "  object lock (WORM) proof (T16.7.5, 16a-backup): a throwaway SeaweedFS container, never the compose stack"
+  backup_drill_objlock
+}
+
+# T16.7.5 (16a-backup): the "undeletable" half of the backup-drill step, kept separate from the
+# DB-restore half above on purpose -- a throwaway SeaweedFS container (pinned digest, same one
+# deploy/k8s/base/services/seaweedfs.yaml runs), never the gate's own compose stack (RAM: brought
+# up only for this check, torn down at the end of the function via a RETURN trap). Proves the
+# SAME claim the ADR records (docs/BACKUP_RESTORE.md "Verification evidence"): a bucket created
+# with Object Lock + a default retention refuses a real delete of a locked object and survives a
+# real overwrite with the original bytes intact -- scripts/backup/local/s3_objlock.py drill.
+backup_drill_objlock() {
+  command -v docker >/dev/null || { missing_tool "docker"; return; }
+  local port="${GATE_OBJLOCK_PORT:-18339}" name="secrag-gate-objlock" dir rc=0
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/secrag-gate-objlock.XXXXXX")"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  local cleaned=0
+  # shellcheck disable=SC2329 # invoked indirectly via `trap cleanup RETURN` below
+  cleanup() {
+    [ "$cleaned" = 1 ] && return
+    cleaned=1
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    rm -rf -- "$dir"
+  }
+  trap cleanup RETURN
+
+  if ! docker run -d --rm --name "$name" -p "127.0.0.1:$port:8333" -v "$dir:/data" \
+    chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9 \
+    server -dir=/data -s3 -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=256 >/dev/null; then
+    echo "  FAIL: could not start the throwaway SeaweedFS container"
+    return 1
+  fi
+  local elapsed=0
+  while [ "$elapsed" -lt 20 ]; do
+    docker logs "$name" 2>&1 | grep -q "Start Seaweed S3 API Server" && break
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  [ "$elapsed" -lt 20 ] || { echo "  FAIL: the throwaway SeaweedFS did not start within 20s"; return 1; }
+
+  ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+    "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
+    --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-drill --retention-days 1 \
+    2>&1 | sed 's/^/  /'
+  rc="${PIPESTATUS[0]}"
+  [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (rc $rc)"; return 1; }
+
+  ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+    "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" drill \
+    --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-drill \
+    2>&1 | sed 's/^/  /'
+  rc="${PIPESTATUS[0]}"
+  [ "$rc" = 0 ] || { echo "  FAIL: drill (rc $rc)"; return 1; }
 }
 
 # T11.2b.7: a synthetic user with 100,000 messages erased under concurrent login + listing

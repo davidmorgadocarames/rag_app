@@ -754,3 +754,68 @@ detection/hint logic from `cluster-up.sh`'s `start_cluster_with_hint` verbatim (
 risk only, no functional bug found). Both scripts now source one shared
 `scripts/k8s/cluster-start-common.sh` (`k3d_start_cluster_with_hint`,
 `k3d_remove_stale_tools_helper`) instead.
+
+## 16a-backup (2026-12-15): undeletable backups (Object Lock) + restore drill (T16.7.5)
+
+**First task, per the row: verify the mechanism before designing around it.** SeaweedFS's S3
+gateway, at the exact pinned digest both `services/seaweedfs.yaml` and
+`deploy/backup/compose.backup.yml` run (`chrislusf/seaweedfs@sha256:7ca4…42b9`, tag `4.55`),
+was checked live in a throwaway container: `CreateBucket` with the object-lock header
+auto-enables versioning, a bucket-wide default `COMPLIANCE` retention locks every object
+written afterwards, a real `DeleteObject`/`DeleteObjects` of a locked version is refused (403),
+and an overwrite creates a new version while the locked one keeps its original bytes — real S3
+Object Lock semantics, not an approximation. Full transcript in `docs/BACKUP_RESTORE.md`
+"Verification evidence". Because it held, the row's named fallback (restic +
+`rest-server --append-only`) was not needed — one mechanism, one implementation, for both
+Docker and Kubernetes (X12).
+
+**Decision: one pure-stdlib Python client, not a new dependency.** `scripts/backup/local/
+s3_objlock.py` implements the small slice of AWS SigV4 + S3 REST this needs
+(`hashlib`/`hmac`/`urllib` only). Azure's own SDK (`azure-storage-blob`) has no S3 Object Lock
+concept and Azure is frozen (DEC-123) — adding `boto3` as a permanent backend dependency for an
+S3-only, local-only feature would be disproportionate (DEC-100). The same file runs directly on
+a Docker host (`python3` is already a hard requirement of `scripts/db/backup_lib.sh`'s
+`pg_env_from_url`) and is mounted into a Kubernetes `ConfigMap` for the `jobs` image — one
+implementation, two invocations.
+
+**Decision: lock at the bucket, never per object.** A live check (both with `boto3` and with
+this script) showed that `PutObjectRetention` asking for a *shorter* retention than an object
+already carries under `COMPLIANCE` mode is itself refused (403) — real S3 behaviour, not a bug.
+Since the bucket's own default retention already locks every object automatically, calling
+`PutObjectRetention` per object would only ever fight that default. `push`/`drill` therefore
+never call it; `init-bucket` sets the retention once, at the bucket.
+
+**KNOWN BOUNDARY, self-reported (per the orchestrator's instruction, same convention as
+DEC-051 above):** Object Lock can only be enabled **at bucket creation**, never retroactively —
+an S3/SeaweedFS rule, not a shortcut taken here. This cluster's own `secrag-backups` bucket
+already existed (created by an earlier CNPG `ScheduledBackup` run, before
+`objlock-init-job.yaml` existed) **without** lock; running `init-bucket` against it today only
+prints a warning and changes nothing — recreating it is an operator action, not scripted (no
+production install exists yet to migrate). A fresh install is protected from the first backup
+on.
+
+**KNOWN BOUNDARY, shared with `k8s-restart-check`/`k8s-eval` (16-B-fix):** `objlock-init-job.yaml`
+and `objlock-drill-cronjob.yaml` reference `secrag-registry:5050/secrag/jobs:placeholder` — no
+scripted build+push exists yet (16a-k8s-prep), so on today's cluster they would sit in
+`ImagePullBackOff`, same as the existing `purge` CronJob already does. The manifests are
+kubeconform/kube-linter clean (`scripts/k8s/smoke-16-1.sh`) but were never applied as live Job/
+CronJob objects against the shared cluster for that reason. The gate's new
+`step_k8s-backup-objlock` works around the blocker differently: it port-forwards to the
+already-Running `seaweedfs` Service and runs `s3_objlock.py` directly (the gate's own Python,
+the real `seaweedfs-credentials` Secret, a disposable test bucket — never `secrag-backups`
+itself, to avoid disturbing CNPG's real backup target on a cluster other blocks share) — real
+in-cluster parity evidence for the script+server pair without needing the real `jobs` image.
+
+**Retention trade-off.** The Object Lock default (7 days) is deliberately shorter than CNPG's
+own `retentionPolicy` (14 days): by the time Barman Cloud's ordinary pruning would delete a
+14-day-old backup, that backup's own lock already expired a week earlier, so routine pruning is
+never blocked — Object Lock only refuses an *early* delete.
+
+**Signals for alerting (16a-alerting, not touched by this block):** CNPG's own exporter already
+has `cnpg_collector_last_failed_backup_timestamp` /
+`cnpg_collector_last_available_backup_timestamp` (confirmed live on this cluster, port 9187,
+zero new code); the weekly drill CronJob's own `kube_cronjob_status_last_successful_time` /
+`kube_job_status_failed` (via `kube-state-metrics`, already running) give "drill overdue" /
+"drill failed" for free. Docker mode has no Prometheus assumed, so the signal there is the
+wrapper scripts' own exit status and their final log line (`docs/BACKUP_RESTORE.md` "Signals
+for alerting").
