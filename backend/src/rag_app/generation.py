@@ -47,6 +47,7 @@ from rag_app.embeddings import OllamaEmbedder
 from rag_app.guardrails import (
     CANARY_BLOCKED_TEXT,
     INSTRUCTION_HIERARCHY_RULE,
+    MAX_PII_MATCH_CHARS,
     canary_leak_log_fields,
     canary_system_suffix,
     classify_jailbreak,
@@ -1531,18 +1532,27 @@ StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 
 # DA-15-D-1 (2026-12-04, block 15-stream-be): how many trailing characters
 # ``_StreamGuard`` always holds back before releasing anything as a ``StreamToken``. Must
-# cover the canary token (``secrets.token_hex(16)`` = 32 hex chars, ``config.py``) and the
-# longest BOUNDED ``guardrails.redact_personal_data`` pattern (IBAN ~34, card-or-id ~37) with
-# margin -- derived (not guessed): 128 is more than 3x the longest bounded pattern (37), so a
-# bounded pattern can never be more than one delta's width into the released prefix once
-# ``feed`` checks the whole held buffer (see DA-15-stream-be-1 below) before slicing anything
-# off it. **Residual, documented limitation:** the phone pattern's ``{7,}`` repetition and an
-# email's local-part/domain have no hard upper bound in the regex itself -- a pathological
-# reply with a single PII-shaped run longer than this window could still have its EARLIEST
-# characters released before the full match is recognised. This is accepted as a bounded,
-# realistic-case fix (see the ADR's "Known limitations"), not a claim of a mathematically
-# exhaustive one; the existing whole-answer check below is the backstop either way.
+# cover the canary token (``secrets.token_hex(16)`` = 32 hex chars, ``config.py``) and
+# ``guardrails.MAX_PII_MATCH_CHARS`` (127, derivation in ``guardrails.py``) with margin --
+# derived (not guessed): 128 is more than 3x the longest bounded pattern (card-or-id, 38), so
+# a pattern can never be more than one delta's width into the released prefix once ``feed``
+# checks the whole held buffer (see DA-15-stream-be-1 below) before slicing anything off it.
+# **gaps-sec fix (2026-12-15):** every ``guardrails`` PII regex quantifier is now itself
+# bounded (previously the email local-part/domain and the phone pattern's ``{7,}`` middle run
+# had no upper bound, so a PII-shaped run longer than this window could leak its earliest
+# characters before the match was recognised -- confirmed by a live repro and closed, not
+# merely narrowed; see ``guardrails.py``'s own comment for the exact bound derivation and
+# ``test_guardrails.py::test_pii_patterns_worst_case_length_fits_the_streaming_lookbehind_
+# window``, which fails loudly if either constant ever drifts). ``MAX_PII_MATCH_CHARS <
+# _LOOKBEHIND_CHARS`` is therefore no longer merely a realistic-case design choice -- every
+# PII pattern's own worst case is PROVABLY inside the window, the same guarantee the canary
+# token already had. The existing whole-answer check below remains the backstop either way.
 _LOOKBEHIND_CHARS = 128
+# Fails at import time, not just in a test, if a future regex edit widens
+# ``guardrails.MAX_PII_MATCH_CHARS`` past this window without updating both.
+assert MAX_PII_MATCH_CHARS < _LOOKBEHIND_CHARS, (
+    "guardrails.MAX_PII_MATCH_CHARS must stay under generation._LOOKBEHIND_CHARS"
+)
 
 # T15.21.8 (block guardrail-fix-2, guardrail-confirm X3): ``guardrails._BARE_URL_RE`` is
 # ``https?://\S+`` -- unbounded (no closing delimiter other than whitespace/end-of-string),

@@ -39,10 +39,16 @@ Safety (Changes-since-plan note, 15-B2):
   committed but the operator's own connection dropped before they saw the confirmation), the
   tool reports success without touching anything else -- a safe re-run, not a refusal.
 - The row lock (``SELECT ... FOR UPDATE`` on ``master_key_fingerprint``) serialises two
-  concurrent rewrap attempts against EACH OTHER, but this tool takes no lock against the
-  live API inserting a NEW ``user_keys``/``user_mfa`` row mid-rotation (self-reported
-  boundary, see the ADR): run rotation with the app stopped, or accept re-running it once
-  more immediately afterwards (idempotent, see above) to pick up anything created meanwhile.
+  concurrent rewrap attempts against EACH OTHER. **gaps-sec fix (2026-12-15):** this tool
+  also takes a Postgres advisory lock (``rag_app.keyrewrap_guard.acquire_rotation_lock``) for
+  the WHOLE of its own transaction, and every write path that can insert a new
+  ``user_keys``/``user_mfa`` row (``POST /auth/register``, the admin-created-account and
+  MFA-enroll routes) now probes that same lock (``rag_app.keyrewrap_guard.
+  rotation_in_progress``) before inserting and fails closed with ``503`` if a rotation is
+  currently running -- no longer only a runbook step ("scale the backend to zero first"),
+  though running with the app scaled to zero (or re-running the idempotent tool once more
+  immediately afterwards to pick up anything the guard still let through in the brief
+  check-then-insert window) remains the belt-and-braces recommendation for a real rotation.
 """
 
 from __future__ import annotations
@@ -56,6 +62,7 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import Connection
 
 from rag_app.keycheck import FINGERPRINT_ALGORITHM, fingerprint
+from rag_app.keyrewrap_guard import acquire_rotation_lock
 
 DATABASE_URL_ENV = "KEY_REWRAP_DATABASE_URL"
 OLD_KEY_ENV = "OLD_DATA_MASTER_KEY"
@@ -146,6 +153,12 @@ def rewrap(*, dry_run: bool) -> int:
         conn = engine.connect()
         trans = conn.begin()
         try:
+            # gaps-sec fix (2026-12-15, docs/adr/adr_phase15_security_advanced.md ~865-870):
+            # blocks until free, then held for the rest of THIS transaction (auto-released at
+            # commit/rollback below) -- every write path's own `rotation_in_progress` probe
+            # now sees a real rotation as "in progress" for its whole run, not just the
+            # row-lock window the FOR UPDATE select below already covers.
+            acquire_rotation_lock(conn)
             stored = conn.execute(
                 text(
                     "SELECT fingerprint, algorithm FROM master_key_fingerprint WHERE id = 1"

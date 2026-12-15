@@ -123,6 +123,7 @@ from rag_app.erasure import (
 from rag_app.eval.gate import BASELINE_PATH, RESULTS_PATH, THRESHOLDS_PATH
 from rag_app.features import REGISTRY, feature_expected_here, run_health_probe
 from rag_app.invites import create_invite, list_invites, revoke_invite
+from rag_app.keyrewrap_guard import rotation_in_progress
 from rag_app.metrics_backend import MetricsBackend
 from rag_app.mfa import hash_recovery_code
 from rag_app.purger import run_one_in_background
@@ -1164,7 +1165,16 @@ def admin_create_user(
 
     T15.14.1 (block 15-switches-be): refused while the ``accounts:freeze_creation``
     emergency switch is engaged -- checked first, before the daily-cap reservation below,
-    so a frozen period never consumes any of that cap."""
+    so a frozen period never consumes any of that cap.
+
+    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870):** also refused (503) while a
+    ``rag_app.keyrewrap`` key rotation currently holds the maintenance advisory lock --
+    checked before anything else is reserved/written, same reasoning as the freeze-creation
+    check just above."""
+    if rotation_in_progress(session):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
+        )
     if is_account_creation_frozen(session):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "account creation is frozen")
     settings = get_settings()
@@ -1498,7 +1508,19 @@ def mfa_enroll(
     (``claim_recovery_code``'s single atomic UPDATE, X10, applies here too -- never a
     SELECT-then-UPDATE). T15.2.12/DEBT-052: the TOTP half also goes through
     ``claim_totp_step`` -- the SAME code cannot be replayed to re-enrol a second time
-    either."""
+    either.
+
+    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870):** refused (503) while a
+    ``rag_app.keyrewrap`` rotation holds the maintenance advisory lock -- both the
+    first-enrolment INSERT below and the re-enrolment UPDATE write a
+    ``user_mfa.secret_encrypted`` wrapped under whichever key is CURRENT at that instant, so
+    either one, mid-rotation, risks the same "wrapped under the old key, missed by the
+    rotation that already decided which rows to re-wrap" gap this fix closes for
+    ``user_keys``."""
+    if rotation_in_progress(session):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
+        )
     record = session.get(UserMfa, user.id)
     if record is not None and record.enabled:
         code = request.code if request is not None else None

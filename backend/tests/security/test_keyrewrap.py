@@ -15,6 +15,7 @@ pytest session has already seeded into that one shared database. Connects as the
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from collections.abc import Iterator
 
@@ -22,6 +23,7 @@ import pytest
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session
 
 from db_harness import apply_roles, create_database, drop_database, migrate
 from rag_app.keycheck import MasterKeyMismatchError, check_master_key_fingerprint, fingerprint
@@ -32,6 +34,7 @@ from rag_app.keyrewrap import (
     RewrapRefusal,
     rewrap,
 )
+from rag_app.keyrewrap_guard import MAINTENANCE_LOCK_KEY, rotation_in_progress
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
@@ -285,6 +288,66 @@ def test_rewrap_says_which_role_it_connects_as(
     assert rewrap(dry_run=False) == 0
     out = capsys.readouterr().out
     assert "connected as role:" in out
+
+
+# --- gaps-sec fix (2026-12-15, DEBT/ADR ~865-870): mid-rotation write guard ------------------
+
+
+def test_rotation_in_progress_reflects_a_held_lock_and_the_probe_releases_itself(
+    rewrap_engine: Engine,
+) -> None:
+    """``rotation_in_progress`` must fail on the pre-fix code (the function/module did not
+    exist at all): a held lock on ``MAINTENANCE_LOCK_KEY`` makes the probe report ``True``,
+    releasing it makes the probe report ``False`` again -- and the probe's OWN brief
+    acquire-then-release never leaves the lock held for the NEXT caller (a third probe,
+    right after, still sees it free)."""
+    holder = rewrap_engine.connect()
+    holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+    try:
+        with Session(rewrap_engine) as probe_session:
+            assert rotation_in_progress(probe_session) is True
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        holder.close()
+    with Session(rewrap_engine) as probe_session:
+        assert rotation_in_progress(probe_session) is False
+    with Session(rewrap_engine) as probe_session:
+        assert rotation_in_progress(probe_session) is False  # the probe above released it
+
+
+def test_rewrap_genuinely_blocks_until_the_maintenance_lock_is_free(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEBT/ADR ~865-870 fix: ``rewrap`` must take the SAME maintenance advisory lock a write
+    path probes, for the whole of its own transaction -- proven by holding that lock
+    ourselves (a separate connection) and watching the tool genuinely wait until we release
+    it (a mocked "was it called" assertion could not prove real mutual exclusion; this uses a
+    background thread and a real Postgres lock)."""
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+
+    holder = rewrap_engine.connect()
+    holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+
+    result: dict[str, int] = {}
+
+    def _run() -> None:
+        result["code"] = rewrap(dry_run=False)
+
+    thread = threading.Thread(target=_run)
+    thread.start()
+    try:
+        thread.join(timeout=1.0)
+        assert thread.is_alive(), "rewrap() returned without waiting for the held lock"
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        holder.close()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "rewrap() never finished after the lock was released"
+    assert result["code"] == 0
 
 
 def test_rewrap_refuses_when_connected_as_secrag_app(

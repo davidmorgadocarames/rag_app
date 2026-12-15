@@ -133,10 +133,37 @@ def strip_links(text: str) -> str:
 
 # --- DEC-023: output PII redaction ---------------------------------------------------------
 
-_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
-_PHONE_RE = re.compile(r"(?<!\w)(\+?\d[\d .\-()]{7,}\d)(?!\w)")
+# gaps-sec fix (2026-12-15, streaming look-behind gap named in
+# adr_phase15_security_advanced.md ~1340-1345 / status/proposals/2026-12-15_barrido-huecos-
+# documentados.md): every quantifier below is now bounded, so each pattern's own worst-case
+# match length is a fixed, computable number -- never open-ended. `generation._StreamGuard`
+# holds back `_LOOKBEHIND_CHARS` (128) trailing characters specifically so a pattern that has
+# just finished forming is still fully inside that window; that argument only holds if NO
+# pattern can ever match more than 128 characters. Before this fix, `_EMAIL_RE`'s local-part
+# (`[\w.+-]+`) and domain (`[\w-]+\.[\w.-]+`) and `_PHONE_RE`'s middle run (`{7,}`) had no
+# upper bound at all, so a sufficiently long email/phone value could start leaking its
+# earliest characters before the regex ever got a chance to recognise it (confirmed by a live
+# repro: a 150-char local part leaked 31 raw characters before the match formed). Bounds
+# below are generous for any realistic email/phone (RFC 5321's own local-part limit is 64;
+# international phone numbers with separators rarely exceed ~20 characters) while keeping
+# the provable total under the window:
+#   email:  64 (local)  + 1 ("@") + 62 (domain incl. dots)      = 127
+#   phone:  1 ("+") + 1 (leading digit) + 25 (middle) + 1 (last) = 28
+#   card:   19 * 2 (unchanged, already bounded)                  = 38
+#   iban:   2 + 2 + 30 (unchanged, already bounded)               = 34
+# max(127, 28, 38, 34) = 127 < 128 = `generation._LOOKBEHIND_CHARS` -- provably covered, with
+# a 1-char margin verified by `test_guardrails.py::test_pii_patterns_worst_case_length_fits_
+# the_streaming_lookbehind_window`, which fails loudly (not silently) if either module's
+# constant ever drifts out of sync.
+_EMAIL_RE = re.compile(r"\b[\w.+-]{1,64}@[\w.-]{1,62}\b")
+_PHONE_RE = re.compile(r"(?<!\w)(\+?\d[\d .\-()]{7,25}\d)(?!\w)")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")
+
+# The provable upper bound on any single match of any pattern above (see the derivation in
+# the comment block just above) -- `test_generation.py` and `test_guardrails.py` both check
+# this against `generation._LOOKBEHIND_CHARS` directly rather than hard-coding "128" twice.
+MAX_PII_MATCH_CHARS = 127
 
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", _EMAIL_RE),

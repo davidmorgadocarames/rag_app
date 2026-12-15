@@ -52,6 +52,7 @@ from rag_app.erasure import (
     ERASURE_RETRYABLE_SQLSTATES,
     request_erasure,
 )
+from rag_app.keyrewrap_guard import rotation_in_progress
 from rag_app.invites import redeem_invite
 from rag_app.password_policy import validate_password
 from rag_app.request_log.store import record_request_safe
@@ -262,7 +263,16 @@ def register(
     used), discarded by a rollback rather than detected in advance by a cheaper read. The two
     outcomes are now the literal same code path up to that point, never a cheaper one for an
     attacker to time against (``test_register_timing_does_not_distinguish_an_existing_account_
-    from_a_new_one``)."""
+    from_a_new_one``).
+
+    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870):** refused (503) while a
+    ``rag_app.keyrewrap`` rotation currently holds the maintenance advisory lock -- checked
+    FIRST, before any of the invite/risk-check work below, so a refusal here never reserves
+    or redeems anything that would need rolling back."""
+    if rotation_in_progress(session):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
+        )
     # T15.9.1 (DEC-072 = E1 + D1): no open public signup in either mode -- checked BEFORE
     # the risk check below, and with the SAME generic 202 the risk check already returns as
     # a 403 (no enumeration -- there is nothing to distinguish; every caller is refused
@@ -431,7 +441,7 @@ def _consume_email_verification_token(
     "/auth/verify",
     response_model=MessageResponse,
     tags=["identity"],
-    dependencies=[Depends(require_origin)],
+    dependencies=[Depends(require_origin), Depends(rate_limit_email("verify"))],
 )
 def verify_email(request: VerifyEmailRequest, session: SessionDep) -> MessageResponse:
     """T12.4.5: POST, not a GET query param -- the frontend's `/verify?token=...` page (a
@@ -440,7 +450,20 @@ def verify_email(request: VerifyEmailRequest, session: SessionDep) -> MessageRes
 
     T12.4.6 (X10): the token consume is now the SAME atomic-UPDATE shape as the reset token
     below and ``rag_app.api.admin.claim_recovery_code`` -- see
-    ``_consume_email_verification_token``."""
+    ``_consume_email_verification_token``.
+
+    **DEBT-089(1) fix (gaps-sec, 2026-12-15).** Previously only ``require_origin`` -- a
+    256-bit token makes the token itself unguessable, but the DB lookup it triggers was
+    otherwise unthrottled, same gap `/auth/login`/`/auth/forgot-password` already closed for
+    their own tokens/credentials. Reuses `rate_limit_email` (the SAME factory
+    `/auth/resend-verification`/`/auth/forgot-password` already use), its own documented
+    "missing body field degrades to IP+global limiting only" fallback (see that function's
+    docstring): `VerifyEmailRequest` carries only `token`, no `email`, so every caller's
+    per-recipient bucket collapses to one shared ``email="unknown"`` key -- the per-IP and
+    per-(IP, that shared key) buckets still throttle a single attacker's own DB-lookup
+    volume; the shared pure-recipient/global buckets then act as one extra system-wide cap on
+    top of (not a replacement for) the per-IP one, same as they already would for any other
+    route reusing this factory on a body with no `email` field."""
     now = dt.datetime.now(dt.UTC)
     user_id = _consume_email_verification_token(session, request.token, now)
     if user_id is None:

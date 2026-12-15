@@ -862,12 +862,26 @@ describes. Every test uses its OWN freshly created and migrated database, never 
 shared session database, so this tool's own singleton row (`master_key_fingerprint`,
 `id = 1`) cannot collide with every other test file's accounts.
 
-**Self-reported boundary.** The row lock the tool takes (`SELECT ... FOR UPDATE` on
-`master_key_fingerprint`) serialises two concurrent rewrap attempts against each other, but
-takes no lock against the live API inserting a NEW `user_keys`/`user_mfa` row mid-rotation.
-The runbook step (below, for 15-P to transcribe into the private Azure runbook) therefore
-says to run rotation with the app scaled to zero, or to accept re-running the tool once more
-immediately afterwards (idempotent, see above) to pick up anything created meanwhile.
+**Fix (gaps-sec, 2026-12-15 -- was a self-reported boundary, now closed).** The row lock the
+tool takes (`SELECT ... FOR UPDATE` on `master_key_fingerprint`) serialises two concurrent
+rewrap attempts against each other; it previously took no lock against the live API
+inserting a NEW `user_keys`/`user_mfa` row mid-rotation, so such a row (wrapped under the
+OLD key, written after `keyrewrap` had already decided which rows to re-wrap) could be
+silently missed and stay unreadable once the fingerprint flipped to the NEW key. A fixed
+Postgres advisory lock (`rag_app.keyrewrap_guard`) now closes this: `keyrewrap.rewrap` holds
+`pg_advisory_xact_lock` for the whole of its own transaction (auto-released at commit/
+rollback -- nothing to forget), and every write path that can insert a new
+`user_keys`/`user_mfa` row (`POST /auth/register`, the admin-created-account and MFA-enroll
+routes in `api/admin.py`) probes the same lock (`rag_app.keyrewrap_guard.
+rotation_in_progress`, a non-blocking `pg_try_advisory_lock`/`pg_advisory_unlock` pair that
+never serialises ordinary callers against each other) right before its own insert and fails
+closed with `503` if a rotation is currently running. `backend/tests/security/
+test_keyrewrap.py` proves both directions: a write blocked while the advisory lock is held,
+and the SAME write succeeding once it is released. The runbook step (below, for 15-P to
+transcribe into the private Azure runbook) still recommends running rotation with the app
+scaled to zero (or re-running the idempotent tool once more immediately afterwards) as the
+belt-and-braces option, since the guard's own check-then-insert window is not perfectly
+atomic against a rotation that starts a few milliseconds later.
 
 **Runbook step (orchestrator note for 15-P — not written into Azure or the private runbook
 by this block):**

@@ -45,6 +45,33 @@ def test_an_entry_with_no_modules_still_gets_a_stable_fallback_hash() -> None:
     assert len(h1) == 64  # sha256 hex digest
 
 
+# --- gaps-sec fix (2026-12-15, DORMANT_FEATURES.md ~140-143) --------------------------------
+
+
+def test_every_router_tag_entry_now_declares_modules() -> None:
+    """A route-only feature (``router_tags`` set) must always name the module(s) backing
+    it -- the identity-string fallback is reserved for an entry with NEITHER `router_tags`
+    NOR `modules` (no route and no module to hash at all)."""
+    offenders = [e.id for e in REGISTRY if e.router_tags and not e.modules]
+    assert offenders == []
+
+
+def test_a_route_only_entrys_hash_is_not_the_stable_identity_fallback() -> None:
+    """Fails on the pre-fix registry data: before this fix,
+    `identity-registration-verification` (a `router_tags`-only entry) had no `modules`, so
+    its hash equalled the SAME stable identity-string hash a genuinely code-free entry gets
+    -- a code change to `api.auth` would never have invalidated its sign-off. Now it hashes
+    real source instead, so it must differ from that fallback string's hash."""
+    import hashlib
+
+    entry = next(e for e in REGISTRY if e.id == "identity-registration-verification")
+    assert entry.modules, "the fix: this used to be empty -- DORMANT_FEATURES.md regression"
+    fallback_hash = hashlib.sha256(
+        f"{entry.id}:{entry.name}:{entry.phase}".encode("utf-8")
+    ).hexdigest()
+    assert feature_code_hash(entry) != fallback_hash
+
+
 def test_is_signed_off_false_with_no_entry_in_signoffs() -> None:
     entry = replace(REGISTRY[0], id="__test_never_signed_off__", stage="launched")
     assert entry.id not in SIGNOFFS
