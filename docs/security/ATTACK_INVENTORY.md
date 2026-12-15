@@ -13,8 +13,8 @@
 > Design/controls level only — no exploit payloads, no working proof-of-concept code, no secret
 > values. Every row below is a restatement, at the control-type/blast-radius/containment level,
 > of a mitigation already designed or decided elsewhere in this repository (`SCENARIO_CATALOGUE.yaml`,
-> `THREAT_MODEL.md`, `DEBT_REGISTER.md`'s DEC rows) — this document adds no new control, only a
-> second lens over the controls that already exist or are already decided.
+> `THREAT_MODEL.md`, plain `DEC-` tracking IDs in the private decision log) — this document adds
+> no new control, only a second lens over the controls that already exist or are already decided.
 
 ## 1. Control-type vocabulary
 
