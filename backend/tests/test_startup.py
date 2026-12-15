@@ -183,6 +183,17 @@ def test_auth_mode_invite_value_is_accepted() -> None:
     assert settings.auth_mode == "invite"
 
 
+@pytest.mark.parametrize("old_value", ["DEMO", "Demo", " demo ", "DEMO ", " Demo"])
+def test_auth_mode_old_demo_value_is_refused_case_and_whitespace_insensitively(
+    old_value: str,
+) -> None:
+    """DA-15-invite-1 (low): a case variant (``DEMO``/``Demo``) or stray whitespace (``"
+    demo "``) in an old deployment config is a plausible typo, not a deliberate new value --
+    it must get the same dedicated rename message, never pydantic's generic Literal error."""
+    with pytest.raises(ValueError, match="AUTH_MODE=demo was renamed to AUTH_MODE=invite"):
+        Settings(_env_file=None, env="dev", auth_mode=old_value)  # type: ignore[arg-type]
+
+
 def test_new_account_daily_cap_zero_requires_env_dev() -> None:
     with pytest.raises(SettingsValidationError, match="NEW_ACCOUNT_DAILY_CAP"):
         validate_api_settings(_settings(new_account_daily_cap=0))  # type: ignore[arg-type]
