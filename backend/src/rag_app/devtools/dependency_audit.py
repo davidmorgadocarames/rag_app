@@ -2,8 +2,15 @@
 
 Sources:
 
-- Python: ``pip-audit`` (pinned in ``requirements-dev.txt``) over the backend virtualenv —
-  runtime and development packages as installed from the pinned requirements.
+- Python: ``pip-audit`` in **requirement-file mode** (``-r``, ``--no-deps --disable-pip``)
+  over ``backend/requirements-dev.lock.txt`` (dev venv: torch + runtime + dev tooling) AND
+  ``backend/requirements-jobs.txt`` (the slim jobs image's own pins — DEBT-009, previously
+  only audited in CI's ``jobs-image`` job). DEBT-037: auditing the hash-locked LOCK FILES
+  instead of the ambient venv's installed packages means a stale/orphan package the shared
+  venv happens to still have installed (``venv_sync`` only checks the pins are present, it
+  never prunes extras) can no longer produce a false-positive finding for something that was
+  never actually shipped — the audit always reflects what the lock files say is shipped, not
+  whatever else is lying around in that Python environment.
 - Frontend: ``npm audit --omit=dev`` (production dependency tree of ``frontend/``).
 
 Every finding must match an entry of ``audit-exceptions.toml`` (repo root) by package and
@@ -44,6 +51,10 @@ from typing import Any
 
 EXCEPTIONS_FILE = "audit-exceptions.toml"
 OSV_QUERY_URL = "https://api.osv.dev/v1/query"
+# DEBT-008/DEBT-009/DEBT-037: audit the hash-locked lock files (what is actually resolved
+# and shipped), not the ambient venv -- covers the dev venv (gate.sh build_venv) and the
+# slim jobs image (backend/Dockerfile.jobs), previously only audited in CI's jobs-image job.
+PIP_LOCK_FILES = ("backend/requirements-dev.lock.txt", "backend/requirements-jobs.txt")
 _ECOSYSTEMS = ("pypi", "npm")
 _REQUIRED = ("advisory", "package", "ecosystem", "reason", "expires")
 
@@ -301,10 +312,30 @@ def main(argv: list[str] | None = None) -> int:
         if args.pip_json:
             pip_report = json.loads(args.pip_json.read_text(encoding="utf-8"))
         else:
-            pip_report = _run_json(
-                [sys.executable, "-m", "pip_audit", "-f", "json", "--progress-spinner", "off"],
-                root,
-            )
+            # One pip-audit call PER lock file, merged here, not one call with two "-r"
+            # flags: pip-audit's requirement-file parser errors on a package pinned in both
+            # files (e.g. certifi, cryptography — shared by the dev and the jobs closures),
+            # even at the identical version (found while writing this audit).
+            dependencies: list[dict[str, Any]] = []
+            for rel in PIP_LOCK_FILES:
+                report = _run_json(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip_audit",
+                        "-f",
+                        "json",
+                        "--progress-spinner",
+                        "off",
+                        "--no-deps",
+                        "--disable-pip",
+                        "-r",
+                        str(root / rel),
+                    ],
+                    root,
+                )
+                dependencies += report.get("dependencies", [])
+            pip_report = {"dependencies": dependencies}
         findings += parse_pip_audit(pip_report)
         extra, audit_notes, skip_errors = audit_skipped(skipped_packages(pip_report), osv)
         findings += extra

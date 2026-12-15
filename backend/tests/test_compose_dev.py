@@ -328,9 +328,13 @@ def test_the_jobs_image_is_slim_pinned_and_migrates() -> None:
 
 
 def _pins(path: Path) -> dict[str, str]:
+    # DEBT-008: a hash-locked file's top-level pin line ends in " \" (continued by indented
+    # "--hash=sha256:…" lines, which never contain "==" and are already skipped below) --
+    # strip that continuation marker before splitting on "==" or the version keeps a stray
+    # trailing backslash and never matches the plain requirements.txt's clean version.
     pins = {}
     for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.split("#", 1)[0].strip()
+        line = line.split("#", 1)[0].strip().rstrip("\\").strip()
         if "==" in line:
             name, version = line.split("==", 1)
             pins[name.split("[")[0].strip().lower().replace("_", "-")] = version.strip()

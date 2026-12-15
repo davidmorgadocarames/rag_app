@@ -203,6 +203,45 @@ def test_only_with_missing_tooling_fails_instead_of_skipping(tmp_path: Path) -> 
 
 
 @needs_tools
+def test_pinned_deps_passes_on_a_hash_locked_lock_file(tmp_path: Path) -> None:
+    """DEBT-008: a hash-locked pin spans several lines ("name==version \\" then indented
+    "--hash=sha256:…" continuation lines) — the old step_pinned-deps only skipped a line
+    whose FIRST character was literally "-", so an indented "--hash=…" line (and the
+    trailing backslash on the pin line itself) looked like an unpinned "pkg" name."""
+    repo = _make_repo(tmp_path)
+    (repo / "backend").mkdir()
+    (repo / "backend" / "requirements.lock.txt").write_text(
+        "# header comment\n"
+        "-c requirements.txt\n"
+        "torch==2.14.0+cpu \\\n"
+        "    --hash=sha256:aaaa \\\n"
+        "    --hash=sha256:bbbb\n"
+        "    # via -r requirements-torch.txt\n"
+        "plainpkg==1.0.0\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    proc = _gate(repo, "--only", "pinned-deps")
+    assert proc.returncode == 0, proc.stdout
+    assert "unpinned" not in proc.stdout
+
+
+@needs_tools
+def test_pinned_deps_still_catches_a_genuinely_unpinned_dependency(tmp_path: Path) -> None:
+    """Regression guard for the fix above: a real unpinned line must still fail."""
+    repo = _make_repo(tmp_path)
+    (repo / "backend").mkdir()
+    (repo / "backend" / "requirements.lock.txt").write_text(
+        "torch==2.14.0+cpu \\\n    --hash=sha256:aaaa\nunpinned-pkg\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    proc = _gate(repo, "--only", "pinned-deps")
+    assert proc.returncode == 1
+    assert "unpinned-pkg" in proc.stdout
+
+
+@needs_tools
 def test_only_fails_in_the_main_tree_when_the_venv_drifted_from_the_pins(tmp_path: Path) -> None:
     """DA-B2-2: `--only <step>` without the venv step must not pass on a drifted venv."""
     repo = _make_repo(tmp_path)

@@ -2,5 +2,11 @@
 # CI, gate.sh venvs). Kept in its own file so only torch resolves against that index; pinned
 # with its local label so the venv check and the gate venv cache key see the exact build
 # (DA-B2-3, PHASE_TASKS row 37d). The runtime pins in requirements.txt resolve from PyPI.
---index-url https://download.pytorch.org/whl/cpu
+#
+# DEBT-008: the PyTorch CPU index is passed as --extra-index-url on every install/compile
+# command instead of as an --index-url directive HERE. uv/pip treat a requirements file's
+# own --index-url as REPLACING the default index for anything resolved from that file (not
+# just adding to it) -- combined with -c requirements.txt during requirements.lock.txt's
+# compile, that silently looked for pydantic etc. ONLY on the PyTorch index and failed
+# (found while writing requirements-torch.lock.txt). Hash-locked in requirements-torch.lock.txt.
 torch==2.14.0+cpu

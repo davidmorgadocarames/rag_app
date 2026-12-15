@@ -90,6 +90,29 @@ export async function enrolAndStepUpMfa(page: Page): Promise<string> {
   const secret = secretText?.replace("Secret: ", "").trim();
   if (!secret) throw new Error("MFA secret was not rendered");
 
+  // T15.14.2 fix round 4: `previousTotpCode` deliberately uses the step BEFORE "now"
+  // (`k = c - 1`, see that function's own comment) so this call's code never collides with
+  // the step-up call's `totpCode` below. That backward shift, combined with
+  // `verify_totp_code_with_step`'s `valid_window=1` (accepts server-step-1..server-step+1,
+  // `rag_app/mfa.py`), means this code is ONLY still acceptable while the server's own
+  // current step has not yet advanced past the step it was generated for -- i.e. whatever
+  // real time remains in step `c` when the code is computed, with NO slack at all once that
+  // step rolls over. Under heavy host load (confirmed: concurrent `gate.sh` runs pushed load
+  // average past 30, this block's own fix round 1-3 logs), the real round trip for
+  // `/account/mfa/confirm` (network + backend processing, itself contended for CPU) can
+  // legitimately take long enough to cross that boundary -- found as the real cause of
+  // access-modes.spec.ts:53/128/146, admin-dashboard.spec.ts:44/219/272 and
+  // switches.spec.ts:64 all failing at THIS exact line across three different seeded admin
+  // accounts in the same gate run (never the same account -- ruling out a replay/lockout
+  // collision between them), all failing only at CONFIRM, never at the unshifted step-up
+  // code below (which keeps up to a full extra step of slack, `c` in {s-1,s,s+1} vs this
+  // call's {s,s+1,s+2} with s>=c always -- i.e. only s==c actually passes). Waiting for a
+  // FRESH step boundary right before computing this code (the same primitive
+  // `stepUpOnlyMfa` already uses for its own, unrelated race -- DEBT-052) maximises the real
+  // time available before the step rolls over, up to a near-full 30s of margin instead of an
+  // arbitrary, possibly near-zero one -- it does not touch the backend's anti-replay/lockout,
+  // widen its window, or raise any test timeout (DEC-100).
+  await waitForFreshTotpStep();
   await page.getByLabel(/6-digit code your app shows/).fill(previousTotpCode(secret));
   await page.getByRole("button", { name: "CONFIRM" }).click();
   await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();

@@ -1544,3 +1544,148 @@ updated to still exercise the alerts-failure SAVEPOINT path now that the alert o
 on the locking attempt), `docs/security/THREAT_MODEL.md` and this ADR file itself were
 touched outside `15-H-mfa`'s declared `touches` — listed in `status/blocks/15-H-mfa.md` for
 the orchestrator to fold into the graph (never self-edited into `PARALLEL_PLAN.md`, F59).
+
+## 15-E2 (2026-12-14) — Supply chain, part 2: hash-locked lockfile, gitleaks (DEBT-008, 009, 028, 037)
+
+**Scope note (DEC-127, user 2026-12-14 13:13):** Azure CD signature/digest verification and
+anything that only runs in Azure CD (T15.5.5's CD-side half) is DROPPED; only the local
+lockfile/gitleaks/DEBT work below is in scope for this block.
+
+### DEBT-008 — hash-locked lock files
+
+Four new generated files (`uv pip compile --generate-hashes`, the same tool the repo already
+uses to produce `requirements-jobs.txt`): `backend/requirements-torch.lock.txt`,
+`backend/requirements.lock.txt`, `backend/requirements-dev.lock.txt` (new), and
+`backend/requirements-jobs.txt` itself gained hashes in place (same filename, same
+convention as its own `.in` file already documents). Each lists every TRANSITIVE package,
+not just the ~52/22/1 direct ones the hand-curated `requirements*.txt` source files name —
+closing the "~70 transitive packages float" gap. `backend/Dockerfile` / `Dockerfile.jobs`
+and `scripts/gate.sh`'s `build_venv` now install with `pip install --require-hashes` /
+`uv pip install --require-hashes`, which refuses anything not listed with a matching hash.
+The hand-curated source files (`requirements.txt`, `requirements-dev.txt`,
+`requirements-torch.txt`) are unchanged and stay the place a developer edits to add/bump a
+dependency — the regenerate command is documented in each lock file's own header comment.
+
+**Design decisions / pitfalls found while building this (worth recording, not obvious from
+the diff alone):**
+
+1. `requirements-torch.txt`'s `--index-url` directive (replacing the default index, not
+   adding to it) broke `uv pip compile` combining it with `-c requirements.txt`: the combined
+   resolution could only see the PyTorch CPU index and failed to find `pydantic`. Fixed by
+   moving the PyTorch index to `--extra-index-url` on every compile/install command instead
+   of inside the file.
+2. The PyTorch CPU index mirrors a few PyPI packages (`setuptools`, `filelock`) at OLDER
+   versions than this repo's own security-fixed pins (`setuptools==84.1.0`,
+   `filelock==4.3.3`, DEC-018). Without `--index-strategy unsafe-best-match`, `uv` stops at
+   the first index that has ANY version of a package and would have silently DOWNGRADED
+   both — found by diffing the resolved lock against the existing pins before committing,
+   not assumed safe.
+3. `pip-audit`'s multi-file `-r a -r b` mode errors on a package pinned in both files (even
+   at an identical version) — `dependency_audit.py` runs one `pip-audit` call per lock file
+   and merges the two JSON reports in Python instead (see DEBT-009/037 below).
+4. `scripts/gate.sh`'s `step_pinned-deps` globs `backend/requirements*.txt`, which also
+   matches the new `*.lock.txt` files — its "unpinned dependency" check did not `lstrip`
+   before checking for a leading `-`, so an indented `--hash=sha256:…` continuation line (or
+   the trailing `\` on a pin line) looked like an unpinned package. Fixed (lstrip first,
+   strip the continuation marker) with a regression test proving BOTH the fix and that a
+   genuinely unpinned line still fails (`backend/tests/test_gate_script.py`).
+
+**Self-reported boundary:** the lock files are a snapshot taken 2026-12-14 — regenerating
+them later (a dependency bump) can legitimately pick up newer transitive versions; nothing
+here freezes the project to today's versions forever, it only makes a given commit's
+resolved set reproducible and verifiable instead of ambient.
+
+### DEBT-009 / DEBT-037 — the gate's dependency-audit now audits what is shipped
+
+`rag_app.devtools.dependency_audit` ran bare `pip-audit` (no `-r`) over the AMBIENT venv —
+whatever happens to be installed, including orphan transitive packages a long-lived venv
+never prunes (`venv_sync` only checks the pins ARE present, never removes extras) and never
+the slim jobs image's own pins (`requirements-jobs.txt`), which were only audited separately
+in CI's `jobs-image` job. It now runs `pip-audit -r <file> --no-deps --disable-pip` once per
+lock file (`requirements-dev.lock.txt`, `requirements-jobs.txt`) and merges the two JSON
+reports before the existing exceptions/evaluation logic — unchanged otherwise, so
+`audit-exceptions.toml` still works exactly as before. `backend/tests/test_devtools.py`'s
+new test proves (via a monkeypatched `_run_json`) that both files are read as two separate
+calls, which fails hard against the old module (asserted via a standalone `importlib` load
+of the old file, per the no-stash rule — never a `git stash`).
+
+### DEBT-028 — gitleaks hardening
+
+1. `docker-compose.yml`'s blanket path exemption is gone; only the two regexes it actually
+   needs (`rag:rag@`, `POSTGRES_PASSWORD:\s*rag`) stay allow-listed, so the file is scanned
+   like any other tracked file now.
+2. Three new custom rules: `secrag-postgres-url-with-password` (a PostgreSQL URL with a
+   LITERAL embedded password), `secrag-data-master-key` (a 44-char urlsafe-base64 Fernet key
+   — `DATA_MASTER_KEY`'s exact shape), `secrag-jwt-secret` (defensive only: `JWT_SECRET`
+   itself was removed from the app in T15.2.5, but docs/scripts/history and any accidental
+   reintroduction are still guarded).
+3. The pre-commit gitleaks hook is bumped from v8.24.3 (pinned here on 2026-09-28; that date
+   is SecRAG's own pin date, not v8.24.3's upstream release date) to v8.30.1, the latest
+   release as of 2026-12-14 (released upstream 2026-03-21, confirmed via `gh release view`
+   — DA-15-E2-3: worded to keep the two different kinds of date from reading as an
+   impossible chronology). CI's `gitleaks-action@v3` has no input to pin the underlying
+   binary version (self-contained compiled action) — only the local hook is independently
+   pinnable.
+
+**Pitfalls found while writing the rules (real, caught with the actual `gitleaks` binary,
+not assumed):**
+
+- gitleaks' regexp engine is Go's RE2, which has **no lookahead/lookbehind at all** — a
+  first draft used `(?!...)` to exclude `JWT_SECRET_MIN_LENGTH` from the `JWT_SECRET` rule
+  and `gitleaks detect` panicked outright (`invalid or unsupported Perl syntax`). Fixed by
+  relying on the required `\s*[=:]` straight after the setting name instead (a longer name
+  like `_MIN_LENGTH` can never match that), which needed no lookahead at all. A regression
+  test (`test_no_custom_gitleaks_rule_uses_lookaround`) now fails any future `(?!`/`(?=`/
+  `(?<` in a custom rule before it ever reaches a real gitleaks run.
+- Running the new `secrag-postgres-url-with-password` rule against the repo's own 654-commit
+  history (not just a synthetic fixture) surfaced 30 real findings, all non-secret: shell-
+  templated URLs (`gate.sh`/`backup_drill.sh` build them from `$GATE_DB_USER`-style
+  variables or `$1`/`$2` positional params), an old Python f-string placeholder
+  (`{ENCODED}`/`{HOST}`), and a handful of doc/test placeholder credentials (`<pw>`, `u:p`,
+  `u:pw`, `owner:pw`, `ci-throwaway`, the README's own `…` redaction convention). Fixed by
+  excluding `$`/`{` from the rule's user/password character classes (neither a shell
+  variable nor an f-string placeholder is ever a literal secret) plus a handful of narrow
+  literal allow-list regexes for the remaining doc/test placeholders — same convention as the
+  pre-existing `rag:rag@` entry, never a path-level exemption.
+- `deploy/k8s/overlays/local/sealed-secrets.yaml`'s `JWT_SECRET` entry is a `kind:
+  SealedSecret` `encryptedData` value — ciphertext only decryptable by the k3d cluster's own
+  Sealed Secrets private key, which never leaves the cluster. **DA-15-E2-1 fix round
+  (2026-12-14):** the first version of this block allow-listed it by PATH
+  (`sealed-secrets.*\.yaml$`, unanchored) — the DA correctly flagged this as the exact
+  whole-file-exemption pattern DEBT-028 point (1) removed for `docker-compose.yml`: it would
+  have silently hidden a real plaintext secret pasted into the same file by mistake (e.g. a
+  forgotten `kubeseal` step), and the unanchored regex could grow to cover an unintended
+  future file. Replaced with a VALUE-SHAPE allow-list regex
+  (`[A-Za-z0-9+/]{300,}={0,2}`) in `.gitleaks.toml`'s `regexes`, scoped to the ciphertext
+  itself rather than any file: every live `encryptedData` value in the repo is 700+ base64
+  characters, while the longest real secret shape this repo's own rules/fixtures produce is
+  44 characters (a Fernet key) — proven by `backend/tests/test_devtools.py` against the real
+  `gitleaks` binary, both that the real file stays clean and that a real-looking secret
+  placed outside `encryptedData` in the same file is still caught. **Self-reported
+  boundary:** this is a length heuristic, not a cryptographic check — a hypothetical future
+  secret of 300+ unbroken base64 characters anywhere in the repo would also be allow-listed;
+  no real secret in this project is remotely that long (the next longest is two orders of
+  magnitude shorter), so the risk is theoretical, not practical, but it is not zero.
+- The test fixtures proving the two new rules fire on a real-looking secret
+  (`backend/tests/test_devtools.py`) are themselves literal secret-shaped strings in a
+  tracked file — allow-listed by their exact value (same pattern as the pre-existing
+  `a@gmail.com` / `fixture-not-a-real-key` test fixtures), never widened beyond that literal.
+
+**Self-reported boundary:** these are heuristic regexes, not an exhaustive secret-detection
+engine — a real secret that happens to be built from a `$`-prefixed or `{`-braced
+expression in source (not a literal) is outside what `secrag-postgres-url-with-password` can
+ever flag (by design, since those are never literal values either); gitleaks is one layer of
+the project's defence-in-depth (pre-commit, gate history scan, CI, GitHub secret scanning +
+push protection), never the only one.
+
+### T15.5.3–T15.5.7 — not implemented in this block (orchestrator's call)
+
+Checked in CI/the Dockerfiles as of this block (2026-12-14), to let the orchestrator plan
+them: **T15.5.3 SBOM** — no CycloneDX/`cosign attest` step exists anywhere. **T15.5.4
+Trivy** — no Trivy step/job exists. **T15.5.5 Signing + verify by digest** — no keyless
+signing step exists (and DEC-127 drops the CD-side verification half entirely while Azure is
+frozen). **T15.5.6 Pinning** — already done: every `uses:` in every workflow is pinned to a
+40-char commit SHA (`test_github_actions_are_pinned_to_a_release_on_the_node24_runtime`),
+and both backend Dockerfiles pin their base by digest
+(`test_the_backend_and_jobs_images_pin_the_same_base_by_digest`). **T15.5.7 CodeQL** — no
+CodeQL workflow/job exists for either Python or JS/TS.

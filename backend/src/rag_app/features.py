@@ -334,13 +334,19 @@ def probe_exposed_files() -> HealthProbeResult:
     """Backend-only half of T12.5.7's exposed-files guard: the backend mounts no
     ``StaticFiles`` app at all (the frontend-facing half, ``scripts/azure/
     exposed_files_check.sh`` against a live frontend URL, is an Azure-smoke/ops check, not an
-    in-process probe -- see ``backend/tests/security/test_exposed_files.py``)."""
+    in-process probe -- see ``backend/tests/security/test_exposed_files.py``).
+
+    DEBT-047: uses ``iter_routes`` (not ``app.router.routes`` directly) so a ``StaticFiles``
+    mount placed inside an ``include_router()``'d sub-router -- which FastAPI wraps as one
+    opaque ``_IncludedRouter`` entry in ``app.router.routes``, hiding its real routes on
+    ``.original_router.routes`` -- is still found, same blind spot ``route_probe`` above
+    already avoids."""
     from starlette.staticfiles import StaticFiles
 
     from rag_app.api.app import create_app
 
     app = create_app()
-    mounted = [r for r in app.router.routes if isinstance(getattr(r, "app", None), StaticFiles)]
+    mounted = [r for r in iter_routes(app) if isinstance(getattr(r, "app", None), StaticFiles)]
     if mounted:
         return HealthProbeResult("down", f"{len(mounted)} StaticFiles mount(s) found")
     return HealthProbeResult("ok", "no StaticFiles mount on the backend")
