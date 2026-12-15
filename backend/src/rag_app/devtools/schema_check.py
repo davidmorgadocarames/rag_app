@@ -4,8 +4,10 @@ Checks, without any stack:
 
 - ``eval/golden_set.jsonl`` — one JSON object per line with exactly the keys the loader and the
   runner use (plus the OPTIONAL ``required_facts`` key, T15.17.7, block exam-v2-facts: a list
-  of non-empty strings naming codes/terms a correct answer must contain, absent on most rows);
-  unique ids; answerable items name an ``expected_doc``, negative ones do not;
+  of non-empty strings naming codes/terms a correct answer must contain, absent on most rows;
+  and the OPTIONAL ``expected_abstention_reason`` key, T15.19.3, block abstain-contract: one of
+  ``rag_app.abstention.ABSTENTION_REASONS``, only on a negative item); unique ids; answerable
+  items name an ``expected_doc``, negative ones do not;
 - ``eval/judge_labels.jsonl`` — the judge-validation labels (keys, unique ids, known buckets);
 - ``eval/thresholds.json`` / ``eval/baseline_metrics.json`` — every gated metric present, a
   number in [0, 1];
