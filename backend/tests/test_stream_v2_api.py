@@ -153,12 +153,9 @@ def test_per_user_token_budget_blocks_task_creation(
 ) -> None:
     """Per-user daily token budget (distinct from the global cap above): over budget ->
     429 + the token-budget message, no task row -- this is the check the old code never ran
-    at all (only `rate_limit_chat`)."""
-    from rag_app.config import get_settings
-
-    get_settings.cache_clear()
+    at all (only `rate_limit_chat`). `get_settings()` is never cached (a plain `Settings()`
+    call, config.py) -- `monkeypatch.setenv` alone is enough, no `cache_clear`."""
     monkeypatch.setenv("DAILY_TOKEN_BUDGET_PER_USER", "100")
-    get_settings.cache_clear()
     user = _make_user(db_engine)
     with db_engine.begin() as conn:
         conn.execute(
@@ -176,7 +173,6 @@ def test_per_user_token_budget_blocks_task_creation(
     assert res.status_code == 429
     assert res.json()["detail"] == DAILY_TOKEN_BUDGET_MESSAGE
     assert _task_count(db_engine) == 0
-    get_settings.cache_clear()
 
 
 @pytest.mark.db
