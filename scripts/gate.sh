@@ -967,6 +967,16 @@ step_backup-drill() {
 # leak into the caller's later returns.
 backup_drill_objlock() {
   command -v docker >/dev/null || { missing_tool "docker"; return; }
+
+  # DA-16a-backup-2-r2: pure-stdlib unit tests (no network, no Docker) proving
+  # _verify_credential_scope's default-retention heal runs on every exit path (an early
+  # `fail()`, an unexpected S3Error, or a clean pass) and never masks an earlier failure reason
+  # with the heal's own outcome -- see test_s3_objlock.py's own docstring.
+  local unit_rc
+  "$PY" "$REPO_ROOT/scripts/backup/local/test_s3_objlock.py" -v 2>&1 | sed 's/^/  /'
+  unit_rc="${PIPESTATUS[0]}"
+  [ "$unit_rc" = 0 ] || { echo "  FAIL: test_s3_objlock.py (rc $unit_rc)"; return 1; }
+
   (
     local port="${GATE_OBJLOCK_PORT:-18339}" name="secrag-gate-objlock" dir rc=0
     dir="$(mktemp -d "${TMPDIR:-/tmp}/secrag-gate-objlock.XXXXXX")"

@@ -394,112 +394,161 @@ def cmd_drill(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_verify_credential_scope(args: argparse.Namespace) -> int:
+def _heal_default_retention(client: S3Client, bucket: str, mode: str, retention_days: int) -> tuple[bool, str]:
+    """Re-applies the intended default retention. Returns (ok, message) -- never raises, so a
+    heal failure can be reported without ever masking whatever the caller was already reporting."""
+    restore_xml = (
+        "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+        "<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>"
+        f"<Mode>{mode}</Mode><Days>{retention_days}</Days></DefaultRetention></Rule>"
+        "</ObjectLockConfiguration>"
+    ).encode()
+    try:
+        status, body = client.put_bucket_object_lock_configuration_raw(bucket, restore_xml)
+    except S3Error as e:
+        return False, f"could not restore the bucket's default retention to {retention_days}d: {e}"
+    if status != 200:
+        return False, (f"could not restore the bucket's default retention to {retention_days}d "
+                        f"(HTTP {status}: {body[:150]})")
+    return True, f"healed: restored the bucket's default retention to {retention_days}d {mode}"
+
+
+def _verify_credential_scope(client: S3Client, bucket: str, prefix: str, mode: str,
+                              retention_days: int) -> int:
     """DA-16a-backup-2: can the ONE credential used for routine writes also attack the lock's
     own configuration, not just a plain delete? See the module docstring for the three attacks.
     Every attack targets the SAME baseline object, written once, under whatever default
-    retention the bucket already has when this command starts."""
-    client = _client_from_args(args)
-    ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
-    key = f"{args.prefix}{ts}-credscope.test"
-    payload = os.urandom(256)
+    retention the bucket already has when this command starts. Client-agnostic (takes an
+    already-constructed client) so this can be unit-tested with a fake one -- see
+    test_s3_objlock.py.
+
+    DA-16a-backup-2-r2: the default-retention heal must run whenever ANY weakening call was
+    accepted, regardless of how the rest of the function ends (an early `fail`, an unexpected
+    exception, or a clean pass) -- the attack this function runs must never be the thing that
+    leaves a bucket permanently unprotected. The heal itself runs in a `finally` block; if it
+    fails, that is reported (non-zero exit) but never overwrites/masks an earlier failure
+    message that already explains what actually went wrong.
+    """
+    weakenings: list[str] = []  # config-mutating calls the credential got ACCEPTED (residual risk)
+    fail_reason: str | None = None
 
     def fail(msg: str) -> int:
+        nonlocal fail_reason
+        fail_reason = msg
         print(f"verify-credential-scope: FAIL -- {msg}")
         return 1
 
-    try:
-        version_id = client.put_object(args.bucket, key, payload)
-    except S3Error as e:
-        return fail(f"could not write the baseline object: {e}")
-    print(f"  baseline: wrote {key} (version {version_id}), locked by the bucket's current default retention")
+    def run_attacks() -> int:
+        """Every early exit is a `return` HERE, inside this nested function -- never directly
+        inside the outer `try` -- so the outer `finally` below can still change the result
+        afterwards by assigning `rc` (DA-16a-backup-2-r2: a `return` inside a `try` block freezes
+        its value before `finally` runs; only a plain assignment that `finally` reads back out,
+        as done here, lets the heal step's own outcome affect the final exit code)."""
+        ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+        key = f"{prefix}{ts}-credscope.test"
+        payload = os.urandom(256)
+        try:
+            version_id = client.put_object(bucket, key, payload)
+        except S3Error as e:
+            return fail(f"could not write the baseline object: {e}")
+        print(f"  baseline: wrote {key} (version {version_id}), locked by the bucket's current default retention")
 
-    weakenings: list[str] = []  # config-mutating calls the credential got ACCEPTED (residual risk)
-
-    # Attack (a): lower, then remove entirely, the bucket's DEFAULT retention for FUTURE
-    # objects -- then try to delete the version that predates either change.
-    lower_xml = (
-        "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-        "<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>"
-        f"<Mode>{args.mode}</Mode><Days>1</Days></DefaultRetention></Rule>"
-        "</ObjectLockConfiguration>"
-    ).encode()
-    status, body = client.put_bucket_object_lock_configuration_raw(args.bucket, lower_xml)
-    if status == 200:
-        weakenings.append("lowered the bucket's default retention to 1 day")
-        print("  note: PutBucketObjectLockConfiguration (lower default retention) was ACCEPTED")
-    else:
-        print(f"  note: PutBucketObjectLockConfiguration (lower) refused (HTTP {status}: {body[:150]})")
-
-    remove_xml = (
-        "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-        "<ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"
-    ).encode()
-    status, body = client.put_bucket_object_lock_configuration_raw(args.bucket, remove_xml)
-    if status == 200:
-        weakenings.append("removed the bucket's default retention rule entirely")
-        print("  note: PutBucketObjectLockConfiguration (remove default retention) was ACCEPTED")
-    else:
-        print(f"  note: PutBucketObjectLockConfiguration (remove) refused (HTTP {status}: {body[:150]})")
-
-    status, _body = client.delete_object(args.bucket, key, version_id)
-    if status in (200, 204):
-        return fail("attack-a: DeleteObject of the pre-existing locked version SUCCEEDED "
-                     "after weakening the bucket's default retention")
-    print(f"  ok: attack-a -- the pre-existing locked version still refused DeleteObject (HTTP {status})")
-
-    # Attack (b): suspend bucket versioning, then try to delete the same locked version.
-    status, body = client.put_bucket_versioning(args.bucket, "Suspended")
-    if status == 200:
-        weakenings.append("suspended bucket versioning")
-        print("  note: PutBucketVersioning(Suspended) was ACCEPTED")
-    else:
-        print(f"  note: PutBucketVersioning(Suspended) refused (HTTP {status}: {body[:150]})")
-    status, _body = client.delete_object(args.bucket, key, version_id)
-    delete_after_suspend_refused = status not in (200, 204)
-    # Restore versioning regardless of the outcome so the bucket stays usable afterwards.
-    client.put_bucket_versioning(args.bucket, "Enabled")
-    if not delete_after_suspend_refused:
-        return fail("attack-b: DeleteObject of the locked version SUCCEEDED after suspending versioning")
-    print(f"  ok: attack-b -- the locked version still refused DeleteObject after suspending/restoring versioning (HTTP {status})")
-
-    # Attack (c): bulk (Multi-Object) delete, then delete the bucket itself while the locked
-    # version still exists.
-    status, body = client.delete_objects_bulk(args.bucket, [(key, version_id)])
-    if status == 200 and "<Deleted>" in body and f"<Key>{key}</Key>" in body.split("<Deleted>", 1)[1].split("</Deleted>", 1)[0]:
-        return fail("attack-c: bulk DeleteObjects reported the locked version as Deleted")
-    print(f"  ok: attack-c -- bulk DeleteObjects did not report the locked version deleted (HTTP {status})")
-
-    status, body = client.delete_bucket(args.bucket)
-    if status in (200, 204):
-        return fail("attack-c: DeleteBucket SUCCEEDED while a locked version still existed in it")
-    print(f"  ok: attack-c -- DeleteBucket refused while the locked version still exists (HTTP {status}: {body[:150]})")
-
-    if weakenings:
-        print("  RESIDUAL RISK (future objects only, this baseline version was never at risk): "
-              "the app credential can " + "; ".join(weakenings) + " -- see docs/BACKUP_RESTORE.md "
-              "'Verification evidence -- credential scope'")
-        # Heal the bucket back to its intended default retention. Without this, the attack this
-        # command just ran would leave the TEST bucket permanently unprotected for whatever ran
-        # init-bucket before it (and, if this were ever pointed at a real bucket by mistake,
-        # every backup written after this command runs). Demonstrating the attack must not be
-        # the thing that disables protection going forward.
-        restore_xml = (
+        # Attack (a): lower, then remove entirely, the bucket's DEFAULT retention for FUTURE
+        # objects -- then try to delete the version that predates either change.
+        lower_xml = (
             "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
             "<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>"
-            f"<Mode>{args.mode}</Mode><Days>{args.retention_days}</Days></DefaultRetention></Rule>"
+            f"<Mode>{mode}</Mode><Days>1</Days></DefaultRetention></Rule>"
             "</ObjectLockConfiguration>"
         ).encode()
-        status, body = client.put_bucket_object_lock_configuration_raw(args.bucket, restore_xml)
-        if status != 200:
-            return fail(f"could not restore the bucket's default retention to {args.retention_days}d "
-                         f"after the attack (HTTP {status}: {body[:150]})")
-        print(f"  healed: restored the bucket's default retention to {args.retention_days}d {args.mode}")
-    else:
-        print("  no config-mutating call was accepted either -- the credential cannot weaken "
-              "the lock for future objects via any tested path")
-    print("verify-credential-scope: PASS")
-    return 0
+        status, body = client.put_bucket_object_lock_configuration_raw(bucket, lower_xml)
+        if status == 200:
+            weakenings.append("lowered the bucket's default retention to 1 day")
+            print("  note: PutBucketObjectLockConfiguration (lower default retention) was ACCEPTED")
+        else:
+            print(f"  note: PutBucketObjectLockConfiguration (lower) refused (HTTP {status}: {body[:150]})")
+
+        remove_xml = (
+            "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            "<ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"
+        ).encode()
+        status, body = client.put_bucket_object_lock_configuration_raw(bucket, remove_xml)
+        if status == 200:
+            weakenings.append("removed the bucket's default retention rule entirely")
+            print("  note: PutBucketObjectLockConfiguration (remove default retention) was ACCEPTED")
+        else:
+            print(f"  note: PutBucketObjectLockConfiguration (remove) refused (HTTP {status}: {body[:150]})")
+
+        status, _body = client.delete_object(bucket, key, version_id)
+        if status in (200, 204):
+            return fail("attack-a: DeleteObject of the pre-existing locked version SUCCEEDED "
+                        "after weakening the bucket's default retention")
+        print(f"  ok: attack-a -- the pre-existing locked version still refused DeleteObject (HTTP {status})")
+
+        # Attack (b): suspend bucket versioning, then try to delete the same locked version.
+        status, body = client.put_bucket_versioning(bucket, "Suspended")
+        if status == 200:
+            weakenings.append("suspended bucket versioning")
+            print("  note: PutBucketVersioning(Suspended) was ACCEPTED")
+        else:
+            print(f"  note: PutBucketVersioning(Suspended) refused (HTTP {status}: {body[:150]})")
+        status, _body = client.delete_object(bucket, key, version_id)
+        delete_after_suspend_refused = status not in (200, 204)
+        # Restore versioning regardless of the outcome so the bucket stays usable afterwards.
+        client.put_bucket_versioning(bucket, "Enabled")
+        if not delete_after_suspend_refused:
+            return fail("attack-b: DeleteObject of the locked version SUCCEEDED after suspending versioning")
+        print(f"  ok: attack-b -- the locked version still refused DeleteObject after suspending/restoring versioning (HTTP {status})")
+
+        # Attack (c): bulk (Multi-Object) delete, then delete the bucket itself while the locked
+        # version still exists.
+        status, body = client.delete_objects_bulk(bucket, [(key, version_id)])
+        if status == 200 and "<Deleted>" in body and f"<Key>{key}</Key>" in body.split("<Deleted>", 1)[1].split("</Deleted>", 1)[0]:
+            return fail("attack-c: bulk DeleteObjects reported the locked version as Deleted")
+        print(f"  ok: attack-c -- bulk DeleteObjects did not report the locked version deleted (HTTP {status})")
+
+        status, body = client.delete_bucket(bucket)
+        if status in (200, 204):
+            return fail("attack-c: DeleteBucket SUCCEEDED while a locked version still existed in it")
+        print(f"  ok: attack-c -- DeleteBucket refused while the locked version still exists (HTTP {status}: {body[:150]})")
+
+        return 0
+
+    try:
+        rc = run_attacks()
+    except S3Error as e:
+        rc = fail(f"unexpected S3 error during the attack sequence: {e}")
+    finally:
+        # Runs on every exit path above: an early `fail()` inside run_attacks(), the clean `0`
+        # path, or the S3Error catch -- exactly the DA-16a-backup-2-r2 requirement. A heal is
+        # only attempted if some weakening was actually accepted; there is nothing to undo
+        # otherwise. Because run_attacks()'s own returns are already resolved by the time this
+        # block runs, reassigning `rc` here (never `return`ing from inside this `finally`) is
+        # what actually changes the value the function returns below.
+        if weakenings:
+            print("  RESIDUAL RISK (future objects only, this baseline version was never at risk): "
+                  "the app credential can " + "; ".join(weakenings) + " -- see docs/BACKUP_RESTORE.md "
+                  "'Verification evidence -- credential scope'")
+            heal_ok, heal_msg = _heal_default_retention(client, bucket, mode, retention_days)
+            print(f"  {heal_msg}")
+            if not heal_ok:
+                # Report the heal failure (non-zero exit) without masking an earlier, more
+                # specific failure reason -- only override the exit code if the attack sequence
+                # itself had otherwise passed cleanly.
+                if fail_reason is None:
+                    fail(f"the attack sequence passed but the heal afterwards failed: {heal_msg}")
+                rc = 1
+        elif rc == 0:
+            print("  no config-mutating call was accepted either -- the credential cannot weaken "
+                  "the lock for future objects via any tested path")
+        if rc == 0:
+            print("verify-credential-scope: PASS")
+    return rc
+
+
+def cmd_verify_credential_scope(args: argparse.Namespace) -> int:
+    client = _client_from_args(args)
+    return _verify_credential_scope(client, args.bucket, args.prefix, args.mode, args.retention_days)
 
 
 def main(argv: list[str]) -> int:

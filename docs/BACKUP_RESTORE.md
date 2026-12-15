@@ -87,7 +87,12 @@ locked under the bucket's then-current default retention:
 `verify-credential-scope` then **heals** the bucket -- re-applies the intended default retention
 -- so running the check never leaves a test (or, if ever mispointed, a real) bucket permanently
 unprotected for the writes that follow it; re-running `drill` immediately afterward confirms a
-new object is locked again.
+new object is locked again. **Fix round 2 (DA-16a-backup-2-r2):** that heal now runs
+unconditionally -- an early attack failure, an unexpected exception, or a clean pass all go
+through the same `finally` -- and a heal failure is itself reported (non-zero exit) without
+overwriting a more specific earlier failure reason. `scripts/backup/local/test_s3_objlock.py`
+(pure stdlib `unittest` + a fake S3 client, run by the `backup-drill` gate step before the real
+container check) proves this on every exit path, including the heal running on an early-fail.
 
 **Conclusion: the "undeletable ... including an administrator" claim holds for every object
 already written before an attack** -- none of the three attacks, nor any other S3 call tried,
