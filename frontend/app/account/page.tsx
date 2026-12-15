@@ -13,6 +13,7 @@ import {
   resendVerification,
   type UserInfo,
 } from "@/lib/api";
+import { accountInactivityNotice } from "@/lib/api/inactiveAccounts";
 
 export default function AccountPage() {
   const router = useRouter();
@@ -22,6 +23,11 @@ export default function AccountPage() {
   const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
   // The server's 202 message after an erasure (it states the purge and backup deadlines).
   const [deleted, setDeleted] = useState<string | null>(null);
+  // T15.19.2 (block inactive-accounts): the "notice on next login" requirement -- null
+  // whenever this account is not currently in its own inactivity warn window; best-effort
+  // (a failed fetch never blocks the rest of this page, same reasoning as onResend's own
+  // error handling).
+  const [inactivityNotice, setInactivityNotice] = useState<string | null>(null);
 
   async function onResend() {
     setVerifyMsg(null);
@@ -43,6 +49,11 @@ export default function AccountPage() {
       .catch((err) => {
         // T15.9.5: a forced-change session goes to /change-password, never /login.
         router.replace(isForcedPasswordChangeError(err) ? "/change-password" : "/login");
+      });
+    accountInactivityNotice()
+      .then((res) => setInactivityNotice(res.notice))
+      .catch(() => {
+        // Best-effort: never blocks the rest of this page (see this state's own comment).
       });
   }, [router]);
 
@@ -101,6 +112,15 @@ export default function AccountPage() {
         </div>
       ) : (
         <p className="text-sm text-vault-steel">Loading…</p>
+      )}
+
+      {inactivityNotice && (
+        <div
+          data-testid="inactivity-notice"
+          className="border border-vault-amber p-4 text-sm text-vault-amber-bright"
+        >
+          {inactivityNotice}
+        </div>
       )}
 
       {user && !user.email_verified && (
