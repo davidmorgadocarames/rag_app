@@ -519,10 +519,17 @@
 - **Applies:** yes.
 - **Steps:** walk the frontend's own DOM-manipulating code paths (`grep` for
   `dangerouslySetInnerHTML`, `innerHTML`, `document.write`) and confirm every hit found
-  (`PlanPanel.tsx`, `NotFoundVault.tsx`, `QrCode.tsx`) is either a comment explaining its absence
-  or a safe, non-user-controlled use (confirm each one live in the browser, not just by reading
-  the source) — e.g. the MFA QR code is rendered from a provisioning URI built server-side from
-  the account's own secret, not from arbitrary user input.
+  (`PlanPanel.tsx`, `NotFoundVault.tsx`, `QrCode.tsx`, `VaultDoor.tsx`) is either a comment
+  explaining its absence or a safe, non-user-controlled use (confirm each one live in the
+  browser, not just by reading the source) — e.g. the MFA QR code is rendered from a
+  provisioning URI built server-side from the account's own secret, not from arbitrary user
+  input; `VaultDoor.tsx:80`'s `pre!.innerHTML = filas.join("\n")` (and `NotFoundVault.tsx`'s
+  equivalent `gridToHtml` assignment) builds its markup purely from the ASCII vault-door
+  geometry (`createVaultSampler`, numeric `giro`/`retraccion`/`zoom` state, a fixed `"░▒▓█"`
+  character set and a small, fixed set of `toneClass` CSS class names) — no network response,
+  URL parameter or other user-controlled string ever reaches that assignment; confirm this
+  live too (inspect the rendered `<pre>` for anything beyond `<span class="...">` wrapping the
+  fixed glyph set).
 - **Expected result:** no DOM sink is fed attacker-controlled data.
 - **Evidence slot:** `wstg-clnt-01/`
 - **Status:** not run
