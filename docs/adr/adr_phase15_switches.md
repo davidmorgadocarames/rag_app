@@ -195,3 +195,11 @@ reads/writes the above `/admin/switches` API directly.
   `rag_app.rollout.ROLLOUT_MODES`** — same "MUST stay in sync" precedent `lib/adminColours.ts`
   already uses for its own backend-mirrored constants, rather than a build-time code-gen
   step for one four-value tuple.
+- **Gate-only e2e DB pool override (fix round 5, F97; DA re-check r2 low finding).**
+  `backend/src/rag_app/db/session.py::make_engine` reads `DB_POOL_SIZE`/`DB_MAX_OVERFLOW` from
+  the environment and only passes them to `create_engine` when set; `scripts/gate.sh`'s
+  `e2e_start_backend` is the ONLY place that sets them (20/25), for the gate's single native
+  e2e backend process, because that one process serves every concurrent Playwright worker's
+  requests through one SQLAlchemy connection pool — a shape Azure's per-replica scaling never
+  has. Unset everywhere else (Docker Compose, k8s manifests, Azure Container Apps), so
+  production keeps SQLAlchemy's plain defaults (pool size 5, overflow 10) unchanged.
