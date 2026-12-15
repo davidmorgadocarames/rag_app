@@ -600,7 +600,21 @@ def _standalone_topic_is_grounded(query: str, standalone_query: str, context: st
     or one that names no topic beyond what the message already said, is never flagged. A
     NEW topic word that is grounded in NEITHER the message NOR the real context is the exact
     few-shot-contagion signature this block's 11-replay study found: the model named a topic
-    nothing in the real conversation supports."""
+    nothing in the real conversation supports.
+
+    **DA-router-topic-fix-1 fix (self-caught, ``test_eval_dialogue_runner.py``'s own existing
+    ``test_evaluate_dialogues_generates_a_followup_answer_from_the_resolved_query``):** when
+    ``query`` ITSELF already names a topic (:func:`_topic_words` non-empty -- the exact
+    opposite of :func:`_is_bare_reference_query`'s own condition), the message is
+    self-contained and ``standalone_query`` is simply its TRANSLATION, which legitimately
+    shares few or no literal tokens with a non-English ``query`` ("¿Y los comandos del
+    sistema operativo?" -> "How do I prevent OS command injection?" shares not one literal
+    token: "comandos" vs "command", singular/plural and language both differ). Trusted
+    unconditionally in that case -- the DEC-143 bug this guard targets only ever arises on a
+    BARE reference query, which has no topic of its own to translate FROM in the first
+    place."""
+    if _topic_words(query):
+        return True
     added = _topic_words(standalone_query) - _topic_words(query)
     if not added:
         return True
