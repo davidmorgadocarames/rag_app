@@ -1,0 +1,35 @@
+# In-cluster Alertmanager config (T16.7.6, DEC-P4 A). Same intent as
+# deploy/prometheus/alertmanager.yml (Docker target) -- content differs only in the SMTP
+# smarthost hostname (in-cluster Mailpit Service DNS name vs the compose network alias): a
+# single shared file is not used here for the SAME reason prometheus.yml itself is not shared
+# between targets (deploy/k8s/base/services/prometheus.yaml's own embedded config already
+# follows this convention). Routes to the same Mailpit SMTP sink the backend's own notifier
+# uses -- never a real relay or a literal secret. The on-prem production overlay must patch
+# smtp_smarthost/to with a real relay + recipient (SealedSecret) before go-live -- left to
+# 16a-overlay/16a-install (tracked in status/blocks/16a-alerting.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  namespace: secrag
+  labels:
+    app.kubernetes.io/part-of: secrag
+data:
+  alertmanager.yml: |
+    global:
+      smtp_smarthost: "mailpit.secrag.svc.cluster.local:1025"
+      smtp_from: "alertmanager@secrag.localtest.me"
+      smtp_require_tls: false
+
+    route:
+      receiver: email
+      group_by: ["alertname"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+
+    receivers:
+      - name: email
+        email_configs:
+          - to: "secrag-ops@secrag.localtest.me"
+            send_resolved: true

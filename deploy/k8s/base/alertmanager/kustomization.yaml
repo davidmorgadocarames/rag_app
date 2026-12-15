@@ -1,0 +1,18 @@
+# T16.7.6. secrag-alert-rules is GENERATED from the repo's real deploy/prometheus/alerts/*.yml
+# (relative paths below) -- read-only, never duplicated -- so Prometheus always loads today's
+# actual rule files, shared verbatim with the Docker target (see deploy/prometheus/prometheus.yml
+# and deploy/k8s/base/services/prometheus.yaml, which mounts this ConfigMap by its fixed name).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - configmap.yaml
+  - deployment.yaml
+configMapGenerator:
+  - name: secrag-alert-rules
+    files:
+      - cnpg.yml=../../../prometheus/alerts/cnpg.yml
+      - backup.yml=../../../prometheus/alerts/backup.yml
+      - cert.yml=../../../prometheus/alerts/cert.yml
+      - limiter.yml=../../../prometheus/alerts/limiter.yml
+generatorOptions:
+  disableNameSuffixHash: true
