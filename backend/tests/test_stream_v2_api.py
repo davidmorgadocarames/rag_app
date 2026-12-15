@@ -65,6 +65,11 @@ def test_stream_v2_sse_event_formatting_carries_id_and_event_type() -> None:
 def env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("JWT_SECRET", "t" * 48)
+    # T11.2.2 (validate_api_settings, run at lifespan start-up): required whenever the
+    # TestClient is entered via `with` (unlike test_daily_cap.py's own `client` fixture,
+    # which never enters the lifespan at all) -- both at least SECRET_MIN_LENGTH characters.
+    monkeypatch.setenv("CSRF_SECRET", "c" * 48)
+    monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "l" * 48)
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:9")  # any real LLM call would fail
     monkeypatch.setenv("DAILY_ANSWER_CAP", "3")

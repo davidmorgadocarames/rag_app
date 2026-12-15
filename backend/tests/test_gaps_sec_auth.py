@@ -30,7 +30,12 @@ def env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _client(env: None) -> TestClient:  # noqa: ARG001 - env applies via monkeypatch
     app = create_app()
-    app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
+    # ONE instance shared across every request this client makes (FastAPI's dependency
+    # cache is per-request only) -- overriding with the bare class would hand each request
+    # its own FRESH limiter at full capacity, so the bucket could never actually deplete
+    # across the sequential calls `test_auth_verify_is_rate_limited_per_ip` below relies on.
+    limiter = EmailAbuseLimiter()
+    app.dependency_overrides[get_email_abuse_limiter] = lambda: limiter
     return TestClient(app, base_url=BASE_URL)
 
 
