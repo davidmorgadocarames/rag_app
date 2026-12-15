@@ -5,8 +5,8 @@
   existing hourly purger, an admin "expiring accounts" list + reactivate action, and a
   self-service "notice on next login".
 - **Branch:** `blk/inactive-accounts` (from `next` @ `85b073b`).
-- **Related:** DEC-092 (user 2026-12-05) C2+C3, `status/proposals/2026-12-05_partes-sin-
-  definir-fase22-revision-en-cascada.md` sec. 2.1 point 4; `rag_app.accounts.inactivity`
+- **Related:** DEC-092 (user 2026-12-05) C2+C3, from the 2026-12-05 planning review's
+  undefined-parts discussion sec. 2.1 point 4; `rag_app.accounts.inactivity`
   (the implementation); `rag_app.switches.store` (the suspend/warn-marker primitives this
   block reuses rather than inventing new ones); `rag_app.erasure`/`rag_app.purger` (the
   existing crypto-erase path and the hourly Job/compose loop this rides on, no new Job);
