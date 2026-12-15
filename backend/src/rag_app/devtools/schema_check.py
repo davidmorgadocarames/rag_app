@@ -25,11 +25,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rag_app.abstention import ABSTENTION_REASONS
+
 METRICS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
 GOLDEN_KEYS = {"id", "question", "ground_truth", "expected_doc", "version", "answerable"}
 # T15.17.7 (exam-v2-facts): OPTIONAL -- most rows have no `required_facts` key at all; only
 # the items whose correct answer names a stable, unambiguous code/term set it.
-GOLDEN_OPTIONAL_KEYS = {"required_facts"}
+# T15.19.3 (abstain-contract): OPTIONAL -- `expected_abstention_reason`, only on the negative
+# items this block's own exam check (`rag_app.eval.deterministic.check_abstention_reason`)
+# names a reason for.
+GOLDEN_OPTIONAL_KEYS = {"required_facts", "expected_abstention_reason"}
 LABEL_KEYS = {"id", "bucket", "question", "reference", "candidate", "label"}
 LABEL_BUCKETS = {"found", "edge", "abstain"}
 
@@ -99,6 +104,17 @@ def check_golden(path: Path, corpus_docs: set[str] | None, errors: list[str]) ->
                 isinstance(fact, str) and fact for fact in facts
             ):
                 errors.append(f"{where}: required_facts must be a list of non-empty strings")
+        if "expected_abstention_reason" in row:
+            reason = row["expected_abstention_reason"]
+            if reason not in ABSTENTION_REASONS:
+                errors.append(
+                    f"{where}: expected_abstention_reason must be one of "
+                    f"{sorted(ABSTENTION_REASONS)}"
+                )
+            if row["answerable"] is not False:
+                errors.append(
+                    f"{where}: expected_abstention_reason only applies to a negative item"
+                )
     return len(rows)
 
 
