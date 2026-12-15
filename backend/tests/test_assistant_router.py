@@ -908,9 +908,7 @@ def test_route_corrects_any_unrelated_contagious_topic_not_just_sql_injection(
     assert real_topic in out.standalone_query
 
 
-def test_route_leaves_a_followup_alone_when_the_new_topic_is_named_in_the_current_message() -> (
-    None
-):
+def test_route_leaves_a_followup_alone_when_the_new_topic_is_named_in_the_current_message() -> None:
     """Negative control: a genuine topic switch named INSIDE the current message itself
     (never copied from a few-shot/anywhere else) must stay untouched -- the guard only
     corrects a topic grounded NOWHERE in the real conversation, never one the user just
@@ -960,9 +958,7 @@ def test_correct_ungrounded_followup_topic_is_a_byte_identical_no_op_when_ground
     assert out == grounded
 
 
-def test_correct_ungrounded_followup_topic_uses_last_turn_when_no_summary_subject() -> (
-    None
-):
+def test_correct_ungrounded_followup_topic_uses_last_turn_when_no_summary_subject() -> None:
     """Memory's subject can also come from ``last_turn`` alone (an empty/subject-less
     summary, e.g. right after the very first turn, before ``summarize_turn`` has run)."""
     contagious = RouterOutput(

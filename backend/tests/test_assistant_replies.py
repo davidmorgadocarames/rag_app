@@ -53,9 +53,9 @@ def test_generate_offtopic_reply_is_the_fixed_spanish_template() -> None:
 # nor the off-topic redirect may name a REAL corpus topic verbatim -- that text is fed back -
 # into `assistant.memory.summarize_turn` as the turn's "answer", and a named real topic there
 # was live-reproduced corrupting memory for a LATER follow-up turn (see replies.py's own
-# module docstring and status/blocks/router-topic-fix.md for the full trace). **Fails on the
-# pre-fix wording** ("SQL injection"/"inyección SQL", "broken access control"/"control de
-# acceso" used to appear verbatim in these 4 templates).
+# module docstring for the full trace). **Fails on the pre-fix wording** ("SQL injection"/
+# "inyección SQL", "broken access control"/"control de acceso" used to appear verbatim in
+# these 4 templates).
 _BANNED_REAL_TOPIC_SUBSTRINGS = (
     "sql injection",
     "inyección sql",

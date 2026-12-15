@@ -3382,3 +3382,103 @@ emitted" Done-when outright (not a bounded residual to accept). Fixed by capping
 length is now held in full, raw, inside the guard's own state (never on the wire) until it
 closes or `flush()` strips it unconditionally; the final whole-answer `strip_links` call
 (`output_guard.guard_reply`, on the complete text) remains the backstop either way.
+
+## Decision — DEC-143 root-cause fix: router topic-contagion guard + structured active topics + fictitious few-shots (block router-topic-fix, Gemini-4-reviewed)
+
+**Root cause (11 live replays, temperature 0, fixed seed, `OLLAMA_NUM_PARALLEL=1`, no code
+change -- Gemini-4-reviewed root-cause study, DEC-143):** golden-set item
+`dlg-followup-3-back-es` turn 4's raw model verdict is ALWAYS `"followup"`, never
+`"ambiguous"` -- so none of the five DEC-066 tie-breakers above (every one of them scoped to
+`"ambiguous"` only) ever ran -- and 8/11 times the model's own `standalone_query` named "SQL
+injection" (the topic of `_ROUTER_SYSTEM`'s own FIRST few-shot example) while the real topic,
+intact in the summary the whole time ("control de acceso roto"/broken access control), was
+ignored. Gemini's own diagnosis (filtered/cross-checked before any code was written, per
+"revisión en cascada"): a 7B quantized model under GPU/kernel floating-point
+non-associativity sometimes anchors on the most lexically salient pattern in its OWN system
+prompt (the first few-shot's topic) instead of extracting the real topic from the delimited,
+untrusted conversation data -- more likely on a short query separated from the real topic by
+several chit-chat/off-topic turns.
+
+### Three changes, belt-and-braces (Gemini's own framing: no single one was judged sufficient)
+
+1. **A new, code-level guard, widened to EVERY `"followup"` verdict**
+   (`router._standalone_topic_is_grounded`/`_correct_ungrounded_followup_topic`): the exact
+   same "trust memory over an unreliable model verdict" precedent DEC-066 change 5 already
+   established for `"ambiguous"`, now also applied to `"followup"` regardless of the model's
+   own confidence. A `standalone_query` that adds a NEW topic word (beyond what the raw
+   message/query already said) which is grounded in NEITHER the message NOR the real
+   `summary`/`last_turn` is rewritten from memory's own real subject
+   (`_memory_subject`/`_memory_topics`) instead. **Scoped to a BARE-reference query only**
+   (`_topic_words(query)` empty -- the opposite condition from `_is_bare_reference_query`):
+   a query that ALREADY names its own topic (e.g. a genuine non-English self-contained
+   follow-up, "¿Y los comandos del sistema operativo?" -> "How do I prevent OS command
+   injection?", which shares not one literal token with its own translation) is trusted
+   unconditionally -- caught live by this block's own run of the PRE-EXISTING
+   `test_evaluate_dialogues_generates_a_followup_answer_from_the_resolved_query`, which
+   regressed on the guard's first version and is the reason this scoping exists.
+2. **Active topic(s) as a structured field** (`build_router_messages`'s new `active_topics`
+   parameter, fed from the summary's own `topics` list via `_memory_topics`, never joined
+   with `entities`): a short `<<<ACTIVE_TOPICS>>>` block next to the message, same
+   delimiting/escaping discipline as every other untrusted field here -- the model no longer
+   has to extract the current topic out of JSON prose by itself.
+3. **Fictitious topics in the three FOLLOWUP-pattern few-shots** ("widget buffer
+   overflow"/"acme token flaw", explicitly marked PLACEHOLDER in the prompt text, never a
+   real corpus subject) -- the model has nothing real left in the prompt to copy into an
+   unrelated turn. The two "Contrast" examples (genuinely ambiguous; a misspelled but
+   self-contained question) keep their original real-topic wording deliberately: they teach
+   intent CLASSIFICATION, not context-dependent rewriting, and the misspelling one is the
+   live-verified fix for golden-set item `typo-injecion-what` (14-D1 resume note above);
+   changing its topic risked regressing that item for no contagion-safety benefit (it is
+   never consulted to resolve a follow-up's topic).
+
+### Secondary finding, fixed in the same block: a DIFFERENT contagion vector, through memory
+
+`scripts/eval/router_stability.py`'s own first live run (N=1, current/fixed router code
+already applied) still showed the SAME wrong "SQL injection" topic -- traced to a SECOND,
+independent mechanism: `assistant.replies.CLARIFYING_REPLY_EN/ES` and
+`TEMPLATE_OFFTOPIC_EN/ES` (the fixed, user-facing templates `generate_offtopic_reply`/
+`clarifying_reply` return, DEC-118) named a real corpus topic verbatim ("SQL injection"/
+"inyección SQL", "broken access control"/"control de acceso") as a worked example. That
+text is not an LLM prompt, but it IS fed back into `assistant.memory.summarize_turn` as the
+turn's own "answer" (every real caller does this for an `ambiguous`/`off_topic` turn too,
+same as any other) -- so an off-topic redirect's own suggested example got mistaken by the
+summarizer for genuine conversation content, corrupting the stored summary's `entities` with
+"SQL injection" while the real topic faded out of `topics`. By the final follow-up turn, the
+new DEC-143 guard found "SQL" genuinely grounded in that (already-corrupted) summary and
+correctly did NOT fire -- the guard was not wrong; the input it trusted was already
+poisoned, one layer upstream, by the exact same "a fixed example happens to name a real
+corpus topic" pattern this ADR's own change 3 above fixes in the router's few-shots. Fixed
+by rewording all 4 templates to describe the same kind of help (a vulnerability class, how
+to prevent it, how a ranking changed between editions) without naming one verbatim.
+
+### Measured (N=20, live Ollama, `dlg-followup-3-back-es`, `scripts/eval/router_stability.py`)
+
+| | standalone_query distribution | topic-hit rate |
+|---|---|---|
+| Before (base `5024c6a`, via `git archive`, F80 -- never stashed) | 20/20: `"¿En qué puesto está inyección SQL en el Top 10 de 2021?"` (wrong topic) | 0/20 |
+| After (this block, `f6c3b9a`) | 20/20: `"¿En qué puesto está la vulnerabilidad de control de acceso roto en el Top 10 de 2021?"` (correct topic) | 20/20 |
+
+**Self-reported boundary (Gemini's own diagnosis, not fixed by this block, cannot be):** the
+root cause of why temperature-0, fixed-seed Ollama inference still alternates between
+different outputs run to run is GPU/quantization-kernel floating-point non-associativity
+(parallel reduction order in attention/matmul kernels is not guaranteed bit-identical even
+under greedy decoding) -- a genuine model/runtime-level non-determinism. This block's guard
+corrects the CONSEQUENCE (a wrong topic reaching retrieval) deterministically, 100% of the
+time it fires, proven by both the live N=20 measurement above and
+`test_route_corrects_a_followup_whose_standalone_query_names_an_unrelated_topic` (plus its
+parametrized crypto/SSRF/auth-failure variants, run against SIMULATED router replies so the
+guard's own correctness does not depend on the live model reproducing the bug on demand) --
+it does not make the underlying sampling itself reproducible, and a future engine swap
+(Ollama -> vLLM, DEC-143's own framing) will hit the same non-associativity class again,
+mitigated the same way (a deterministic code-level guard over the model's output), not
+eliminated by the engine change.
+
+**Self-reported boundary — the live measurement's own methodology differs slightly from the
+original hand study.** The original 11-replay study (3/11 vs 8/11) called the REAL
+generation pipeline for every intermediate turn; `router_stability.py` deliberately uses the
+golden item's own `ground_truth` text as the intermediate turn's "answer" instead (see that
+script's own module docstring for why -- no DB/retrieval dependency, router+memory only).
+The exact memory content fed to later turns therefore differs slightly from a live
+generation run, which is consistent with this measurement's own 20/20-vs-20/20 (rather than
+a milder N/20) outcome -- a difference in degree, not in the finding itself (both
+methodologies show the SAME wrong-topic failure mode before the fix and its absence after).

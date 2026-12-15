@@ -76,15 +76,13 @@ _EXACT_FAREWELL_ES_RE = re.compile(
     r"^\s*(adi[oó]s|chao|hasta\s+luego|hasta\s+pronto)[\s!.,?]*$", re.IGNORECASE
 )
 _EXACT_THANKS_EN_RE = re.compile(r"^\s*(thanks|thank\s+you|thx|cheers)[\s!.,?]*$", re.IGNORECASE)
-# DEC-143 secondary finding (Gemini 4, status/proposals/2026-12-15_gemini_4_contagio-
-# seguimiento.md section 3): the Spanish opening punctuation mark ("¡Gracias!", "¿Gracias?")
-# was not accepted, so "¡Gracias!" missed this fast path and fell through to the LLM router
+# DEC-143 secondary finding (Gemini-4-reviewed root-cause study): the Spanish opening
+# punctuation mark ("¡Gracias!", "¿Gracias?") was not accepted, so "¡Gracias!" missed this
+# fast path and fell through to the LLM router
 # (and an unnecessary extra `summarize_turn` call) instead of exiting here with no LLM call
 # at all. `[¡¿]?` is optional and allows EITHER opening mark (an opening "¡" is the normal
 # case; "¿Gracias?" is unusual but not wrong Spanish and costs nothing extra to accept).
-_EXACT_THANKS_ES_RE = re.compile(
-    r"^\s*[¡¿]?\s*(gracias|muchas\s+gracias)[\s!.,?]*$", re.IGNORECASE
-)
+_EXACT_THANKS_ES_RE = re.compile(r"^\s*[¡¿]?\s*(gracias|muchas\s+gracias)[\s!.,?]*$", re.IGNORECASE)
 
 _EN_PATTERNS = (_EXACT_GREETING_EN_RE, _EXACT_FAREWELL_EN_RE, _EXACT_THANKS_EN_RE)
 _ES_PATTERNS = (_EXACT_GREETING_ES_RE, _EXACT_FAREWELL_ES_RE, _EXACT_THANKS_ES_RE)
