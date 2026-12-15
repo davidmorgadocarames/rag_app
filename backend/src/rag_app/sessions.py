@@ -23,7 +23,7 @@ import re
 import secrets
 import uuid
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.orm import Session
 
 from rag_app import audit
@@ -126,7 +126,17 @@ def create_session(
     """Insert a new session row for ``user``; return the RAW token (never stored — only its
     hash is). ``device_hint`` (T15.2.1) is the caller's already-derived, coarse label (see
     ``device_hint_from_user_agent``) -- this function never looks at a request itself, to
-    stay testable without one. Caller commits."""
+    stay testable without one. Caller commits.
+
+    T15.19.2 (block inactive-accounts): a new session IS a login -- the one call site every
+    successful ``rag_app.api.auth.login`` already goes through, so ``users.last_login_at``
+    is stamped HERE rather than duplicating the write in the login route itself (also keeps
+    ``rag_app.accounts.inactivity``'s read/write of this column off ``rag_app.api.auth``,
+    which a concurrently-running block owned at the time this was written). Raw SQL, not
+    ``user.last_login_at = moment`` -- the same reason: the ORM ``User`` model (``rag_app.
+    db.models``) is owned by that same concurrently-running block, so this column is never
+    declared as a mapped attribute, only read/written through ``text()`` (the purger/erasure
+    modules already do most of their own work this way)."""
     moment = now if now is not None else _now()
     raw = secrets.token_urlsafe(SESSION_ID_BYTES)
     role = user.role or "user"
@@ -140,6 +150,10 @@ def create_session(
             absolute_expires_at=moment + _absolute_timeout(role),
             device_hint=device_hint,
         )
+    )
+    session.execute(
+        text("UPDATE users SET last_login_at = :moment WHERE id = :uid"),
+        {"moment": moment, "uid": user.id},
     )
     return raw
 

@@ -2,10 +2,15 @@
 admin purge-now/retry must run the purger's batch-delete SQL through a secrag_purger-scoped
 connection (``Settings.purger_database_url``), never through the API's own ``database_url`` --
 and must fail CLOSED (do nothing, log a warning) when that setting is unset, rather than
-silently falling back to the wider credential."""
+silently falling back to the wider credential.
+
+Also covers (DEC-128, block dsar-sweep): the hourly ``Purger.run()`` pass sweeps expired,
+never-downloaded ``data_exports`` rows via ``rag_app.privacy.export.purge_expired_exports``
+(unit-level proofs of that function itself live in ``test_data_export.py``)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import uuid
 
@@ -14,9 +19,9 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 from rag_app.config import get_settings
-from rag_app.db.models import DeletionRequest, UserKey
+from rag_app.db.models import DataExport, DeletionRequest, UserKey
 from rag_app.erasure import request_erasure
-from rag_app.purger import run_one_in_background
+from rag_app.purger import Purger, run_one_in_background
 
 pytestmark = pytest.mark.db
 
@@ -36,6 +41,63 @@ def _open_tombstone(engine: Engine) -> uuid.UUID:
         )
     assert request_id is not None
     return request_id
+
+
+def _make_export_user(engine: Engine, *, expires_at: dt.datetime, downloaded: bool) -> uuid.UUID:
+    user_id = uuid.uuid4()
+    now = dt.datetime.now(dt.UTC)
+    with Session(engine) as session:
+        session.execute(
+            text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+            {"u": user_id, "e": f"{user_id.hex}@example.test"},
+        )
+        session.add(
+            DataExport(
+                user_id=user_id,
+                status="done",
+                requested_at=now - dt.timedelta(hours=1),
+                completed_at=now - dt.timedelta(hours=1),
+                expires_at=expires_at,
+                download_token_hash=f"tok-{uuid.uuid4().hex}",
+                download_token_encrypted=b"enc",
+                file_encrypted=None if downloaded else b"zip-bytes",
+                downloaded_at=(now - dt.timedelta(minutes=30)) if downloaded else None,
+            )
+        )
+        session.commit()
+    return user_id
+
+
+def test_run_sweeps_expired_never_downloaded_exports_and_keeps_the_rest(db_engine: Engine) -> None:
+    """DEC-128: one real ``Purger.run()`` pass (the hourly Job/compose loop) must sweep an
+    expired, never-downloaded export and report it in ``exports_purged`` + the summary line
+    -- fails on pre-fix code, which never calls ``purge_expired_exports`` at all and has no
+    ``exports_purged`` field. A fresh (not yet expired) and an already-downloaded export are
+    both left untouched."""
+    now = dt.datetime.now(dt.UTC)
+    expired_user = _make_export_user(
+        db_engine, expires_at=now - dt.timedelta(minutes=5), downloaded=False
+    )
+    fresh_user = _make_export_user(
+        db_engine, expires_at=now + dt.timedelta(minutes=10), downloaded=False
+    )
+    downloaded_user = _make_export_user(
+        db_engine, expires_at=now - dt.timedelta(minutes=5), downloaded=True
+    )
+
+    result = Purger(db_engine, sleep=lambda _s: None).run()
+
+    assert result.exports_purged == 1
+    assert "data exports purged (expired, never downloaded): 1" in result.summary()
+    with Session(db_engine) as session:
+        remaining = {row.user_id for row in session.scalars(select(DataExport))}
+    assert expired_user not in remaining
+    assert fresh_user in remaining
+    assert downloaded_user in remaining
+
+    # idempotent: a second real pass finds nothing left to sweep
+    again = Purger(db_engine, sleep=lambda _s: None).run()
+    assert again.exports_purged == 0
 
 
 def test_run_one_in_background_is_a_noop_without_purger_database_url(
@@ -152,3 +214,48 @@ def test_a_purge_never_crashes_when_the_answer_cache_itself_is_broken(
             text("SELECT status FROM deletion_requests WHERE id = :i"), {"i": request_id}
         ).scalar_one()
     assert status == "done"  # the purge itself stood despite the broken cache
+
+
+def test_a_run_also_runs_the_inactivity_cycle(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T15.19.2 (block inactive-accounts): the SAME hourly-purger locked section as the
+    alerts/lockout/invite sweeps also runs ``rag_app.accounts.inactivity.
+    run_inactivity_cycle`` -- fails on pre-block code (the fields/call did not exist)."""
+    monkeypatch.setenv("INACTIVE_USER_WARN_DAYS", "90")
+    monkeypatch.setenv("INACTIVE_USER_DEACTIVATE_DAYS", "120")
+    monkeypatch.setenv("INACTIVE_USER_ERASE_DAYS", "180")
+    monkeypatch.setenv("INACTIVE_ADMIN_WARN_DAYS", "30")
+    monkeypatch.setenv("INACTIVE_ADMIN_DEACTIVATE_DAYS", "45")
+    user_id = uuid.uuid4()
+    with Session(db_engine) as session:
+        session.execute(
+            text(
+                "INSERT INTO users (id, email, password_hash, created_at)"
+                " VALUES (:u, :e, 'x', now() - interval '91 days')"
+            ),
+            {"u": user_id, "e": f"{user_id.hex}@example.test"},
+        )
+        session.commit()
+    result = Purger(db_engine).run()
+    # >= 1, not == 1: the harness database is shared across test files with no automatic
+    # per-test rollback (see test_alerts_service.py's own cleanup-fixture precedent) -- a
+    # leftover live user from another file could in principle also be in its warn window.
+    # The result object HAVING these fields at all is the real done-when (they did not exist
+    # on pre-block code); MY account's own marker is checked directly below for certainty.
+    assert result.inactive_warned >= 1
+    with db_engine.connect() as conn:
+        suspended = conn.execute(
+            text("SELECT switch_id FROM switches WHERE switch_id = :s"),
+            {"s": f"accounts:suspend_user:{user_id}"},
+        ).first()
+        warned = conn.execute(
+            text("SELECT switch_id FROM switches WHERE switch_id = :s"),
+            {"s": f"accounts:inactivity_warned:{user_id}"},
+        ).first()
+    assert suspended is None  # 91 days: warned, not yet deactivated (120)
+    assert warned is not None
+    with db_engine.begin() as conn:
+        conn.execute(text("DELETE FROM security_alerts"))
+        conn.execute(text("DELETE FROM switches"))
+        conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": user_id})

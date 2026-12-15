@@ -127,6 +127,13 @@ def test_get_request_returns_none_for_an_unknown_id(db_engine: Engine) -> None:
 
 
 def test_list_requests_filters_by_kind_result_user_and_suspicion(db_engine: Engine) -> None:
+    """T15.15.3 (block reqpanel-wire): every filter below is ALSO scoped by one of this
+    test's own two fresh, random ``user_id``s -- the real request paths now wired into
+    ``record_request_safe`` write real ``login``/``chat``/``mfa`` rows of their own into this
+    SAME shared harness table during the same gate run (`--full` runs every db-marked test
+    against one database, never truncated between files), so a bare ``kind="login"`` or
+    ``suspicious_only=True`` query with no ``user_id`` is no longer guaranteed to see ONLY
+    the two rows this test itself just inserted."""
     with Session(db_engine) as session:
         user_a = _make_user(session)
         user_b = _make_user(session)
@@ -141,16 +148,16 @@ def test_list_requests_filters_by_kind_result_user_and_suspicion(db_engine: Engi
         )
         session.commit()
 
-        by_kind = store.list_requests(session, kind="login")
+        by_kind = store.list_requests(session, kind="login", user_id=user_b)
         assert [r.kind for r in by_kind] == ["login"]
 
-        by_result = store.list_requests(session, result="blocked")
+        by_result = store.list_requests(session, result="blocked", user_id=user_b)
         assert [r.result for r in by_result] == ["blocked"]
 
         by_user = store.list_requests(session, user_id=user_a)
         assert [r.user_id for r in by_user] == [user_a]
 
-        suspicious = store.list_requests(session, suspicious_only=True)
+        suspicious = store.list_requests(session, suspicious_only=True, user_id=user_b)
         assert len(suspicious) == 1 and suspicious[0].suspicion_reason == "jailbreak_blocked"
 
 

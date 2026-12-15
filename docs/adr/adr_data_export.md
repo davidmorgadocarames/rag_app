@@ -85,16 +85,14 @@ gives every other encrypted column.
 
 ## Self-reported boundaries
 
-- **No dedicated retention Job for a never-downloaded, expired export's blob.** It is nulled
-  either by the download endpoint (the common case) or opportunistically the next time the SAME
-  user calls `request_export` (the advisory-lock transaction also nulls any of their own stale,
-  unclaimed blobs first) — never by an age-based sweep running independently. Low risk (the
-  ciphertext needs that same user's own data key to read at all, and the row is still removed
-  outright the moment the account itself is erased, X3), but a user who requests one export and
-  never comes back, and never requests another, leaves that one ZIP's ciphertext in the table
-  indefinitely. A reasonable follow-up (wire `purge_expired_exports` into the existing hourly
-  purger loop, same shape as `rag_app.invites.purge_expired_invites`), not built in this version
-  to keep this block at its estimated size.
+- **A never-downloaded, expired export's blob is now also swept independently.** It is nulled
+  by the download endpoint (the common case), opportunistically the next time the SAME user
+  calls `request_export` (the advisory-lock transaction also nulls any of their own stale,
+  unclaimed blobs first), and — since the `dsar-sweep` block — by an age-based sweep: `rag_app.
+  privacy.export.purge_expired_exports` is wired into the existing hourly purger loop
+  (`rag_app.purger.Purger._run_locked`), same shape as `rag_app.invites.purge_expired_invites`.
+  A user who requests one export and never comes back, and never requests another, no longer
+  leaves that ZIP's ciphertext in the table indefinitely.
 - **No `features.py` registry entry.** Like `rag_app.api.features.stream_v2` (a comparable,
   real, dormant-routed feature), this block registers `stage` directly on the router
   (`rag_app.api.registry.register_router`) rather than adding a `FeatureEntry` to

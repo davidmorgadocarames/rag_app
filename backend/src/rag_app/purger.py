@@ -28,9 +28,11 @@ One run:
    on schedule, keeps failing or keeps being skipped fails visibly (DA-G1-1).
 
 Also runs, in the SAME locked section as step 3: ``login_lockouts``/``signup_invites``
-age-based retention sweeps, and (T15.11.2) ``rag_app.alerts.process_pending_alerts`` +
-``purge_old_alerts`` — sends deduped security-alert e-mails (daily-capped) and purges
-resolved ones. None of these are new Azure Jobs; they all ride the SAME hourly schedule.
+age-based retention sweeps, (DEC-128, block dsar-sweep) ``rag_app.privacy.export.
+purge_expired_exports`` — a never-downloaded, expired "export my data" blob + its row —, and
+(T15.11.2) ``rag_app.alerts.process_pending_alerts`` + ``purge_old_alerts`` — sends deduped
+security-alert e-mails (daily-capped) and purges resolved ones. None of these are new Azure
+Jobs; they all ride the SAME hourly schedule.
 
 Output is counts only (never an id or an email). Exit 1 when a tombstone failed, the export
 failed, an export name needs a look, or an erasure is overdue (the WARNING line says which);
@@ -220,12 +222,26 @@ class RunResult:
     # more than rag_app.invites.INVITE_RETENTION_DAYS -- same age-based-sweep shape as
     # lockouts_purged above, not a per-tombstone PURGE_STEPS entry.
     invites_purged: int = 0
+    # DEC-128 (block dsar-sweep): data_exports rows swept -- a never-downloaded export past
+    # its link's expires_at, same age-based-sweep shape as lockouts_purged/invites_purged
+    # above, not a per-tombstone PURGE_STEPS entry (see rag_app.privacy.export.
+    # purge_expired_exports).
+    exports_purged: int = 0
     # T15.11.2 (block 15-H-alerts): security alert e-mails actually SENT this run (dedup +
     # daily cap already applied -- see rag_app.alerts.service.process_pending_alerts), and
     # resolved security_alerts rows purged by the SAME age-based retention shape as
     # lockouts_purged/invites_purged above.
     alerts_sent: int = 0
     alerts_purged: int = 0
+    # T15.19.2 (block inactive-accounts): one pass of rag_app.accounts.inactivity.
+    # run_inactivity_cycle -- see that module's own docstring for the warn/deactivate/erase
+    # (users) and warn/deactivate-never-erase (admins, never the last active one) policy.
+    inactive_warned: int = 0
+    inactive_deactivated: int = 0
+    inactive_erased: int = 0
+    inactive_admin_warned: int = 0
+    inactive_admin_deactivated: int = 0
+    inactive_last_admin_skipped: int = 0
     # After the run (DA-G1-1, DA-G1-8): tombstones still open, and those open for more than
     # PURGE_DEADLINE_HOURS; None when they could not be counted (that is an error).
     open_left: int | None = None
@@ -267,8 +283,19 @@ class RunResult:
             f" {self.backoffs} back-off(s)",
             f"login lockouts purged (retention): {self.lockouts_purged}",
             f"signup invites purged (retention): {self.invites_purged}",
+            f"data exports purged (expired, never downloaded): {self.exports_purged}",
             f"security alert e-mails sent: {self.alerts_sent}; alerts purged (retention):"
             f" {self.alerts_purged}",
+            # DA (erasure-scale, DEBT-005): never the bare word "skipped" anywhere in this
+            # line -- rag_app.devtools.erasure_scale's own purger-retry loop does a naive
+            # `"skipped" not in stdout` check to detect "the advisory lock is still held by
+            # the killed run", and this summary is ALWAYS printed (a normal, lock-acquired
+            # run too) -- the literal word here previously made that check never fire,
+            # running the full 20-iteration retry budget on every scale run.
+            f"inactive accounts: {self.inactive_warned} warned, {self.inactive_deactivated}"
+            f" deactivated, {self.inactive_erased} erased; admins:"
+            f" {self.inactive_admin_warned} warned, {self.inactive_admin_deactivated}"
+            f" deactivated, {self.inactive_last_admin_skipped} guarded (last active admin)",
             f"export: {self.export or 'none'}; pruned {len(self.pruned)} old export(s)",
             still_open,
         ]
@@ -599,6 +626,13 @@ class Purger:
                 result.errors += 1
                 result.last_error = f"invite retention purge: {_error_class(exc)}"
             try:
+                from rag_app.privacy.export import purge_expired_exports
+
+                result.exports_purged = purge_expired_exports(self.engine)
+            except SQLAlchemyError as exc:
+                result.errors += 1
+                result.last_error = f"data export retention purge: {_error_class(exc)}"
+            try:
                 # T15.11.2 (block 15-H-alerts): same Job/compose loop, no new Azure Job --
                 # dedup + daily cap already applied inside process_pending_alerts.
                 from rag_app.alerts import process_pending_alerts, purge_old_alerts
@@ -612,6 +646,23 @@ class Purger:
                 # `finally`), same discipline as that block's own `except Exception`.
                 result.errors += 1
                 result.last_error = f"security alert processing: {_error_class(exc)}"
+            try:
+                # T15.19.2 (block inactive-accounts): same Job/compose loop, no new Azure
+                # Job -- see rag_app.accounts.inactivity's own docstring for the policy.
+                from rag_app.accounts.inactivity import run_inactivity_cycle
+
+                inactivity_result = run_inactivity_cycle(self.engine)
+                result.inactive_warned = inactivity_result.warned
+                result.inactive_deactivated = inactivity_result.deactivated
+                result.inactive_erased = inactivity_result.erased
+                result.inactive_admin_warned = inactivity_result.admin_warned
+                result.inactive_admin_deactivated = inactivity_result.admin_deactivated
+                result.inactive_last_admin_skipped = inactivity_result.skipped_last_admin
+            except Exception as exc:  # noqa: BLE001 - same discipline as the alerts block
+                # above: a bug in the inactivity cycle must never abort the export/
+                # bookkeeping that still follows.
+                result.errors += 1
+                result.last_error = f"inactive accounts processing: {_error_class(exc)}"
             if self.export is not None:
                 try:
                     result.export, result.pruned, result.problems = self.export.publish(self.engine)

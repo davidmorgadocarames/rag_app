@@ -1,0 +1,15 @@
+# DORMANT/PENDING (T16.7.6, X13): cert-manager (16a-tls, soft dependency) is not installed
+# yet, so nothing scrapes certmanager_certificate_expiration_timestamp_seconds -- cert-
+# manager's own standard, documented metric name (jetstack/cert-manager), not invented here.
+# No series exists until 16a-tls lands and adds the scrape target, so this never fires early.
+groups:
+  - name: secrag-cert
+    rules:
+      - alert: CertificateExpiringSoon
+        expr: certmanager_certificate_expiration_timestamp_seconds{namespace="secrag"} - time() < 86400 * 14
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "A TLS certificate expires in under 14 days"
+          description: "{{ $labels.name }} in namespace {{ $labels.namespace }} expires soon."
