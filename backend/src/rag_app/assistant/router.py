@@ -591,16 +591,23 @@ def _topic_words(text: str) -> set[str]:
     return _content_words(text) - _BARE_REFERENCE_STOPWORDS
 
 
+_TOPIC_SEGMENT_SPLIT_RE = re.compile(r"\b(?:and|y)\b", re.IGNORECASE)
+
+
 def _standalone_topic_is_grounded(query: str, standalone_query: str, context: str) -> bool:
-    """``True`` when every NEW topic word ``standalone_query`` adds beyond the raw ``query``
-    (same "added" concept as :func:`_resolves_a_reference`, narrowed to topic-bearing words
-    only) is grounded somewhere real -- in the message itself or in ``context`` (``summary``/
-    ``last_turn`` concatenated). ``True`` (safe, "nothing to contradict") when no new topic
-    word was added at all -- a rewrite that only translates/reorders the message's own words,
-    or one that names no topic beyond what the message already said, is never flagged. A
-    NEW topic word that is grounded in NEITHER the message NOR the real context is the exact
-    few-shot-contagion signature this block's 11-replay study found: the model named a topic
-    nothing in the real conversation supports.
+    """``True`` when EVERY topic ``standalone_query`` names beyond the raw ``query`` is
+    grounded somewhere real -- in the message itself or in ``context`` (``summary``/
+    ``last_turn`` concatenated). ``standalone_query`` is split into segments on a coordinating
+    conjunction (``"and"``/``"y"``) and each segment is checked independently: a segment with
+    at least one of its own added topic words grounded is accepted AS A WHOLE (the deliberate
+    "any" leniency below), but a segment where NONE of its added words are grounded anywhere
+    fails the check, even when an EARLIER, unrelated segment is genuinely grounded. ``True``
+    (safe, "nothing to contradict") when a segment adds no new topic word at all -- a rewrite
+    that only translates/reorders the message's own words, or one that names no topic beyond
+    what the message already said, is never flagged. A segment whose added words are grounded
+    in NEITHER the message NOR the real context is the exact few-shot-contagion signature this
+    block's 11-replay study found: the model named a topic nothing in the real conversation
+    supports.
 
     **DA-router-topic-fix-1 fix (self-caught, ``test_eval_dialogue_runner.py``'s own existing
     ``test_evaluate_dialogues_generates_a_followup_answer_from_the_resolved_query``):** when
@@ -612,14 +619,35 @@ def _standalone_topic_is_grounded(query: str, standalone_query: str, context: st
     token: "comandos" vs "command", singular/plural and language both differ). Trusted
     unconditionally in that case -- the DEC-143 bug this guard targets only ever arises on a
     BARE reference query, which has no topic of its own to translate FROM in the first
-    place."""
+    place.
+
+    **DA review (04c533c) finding 1 fix:** the check used to be a single, GLOBAL
+    ``bool(added & grounded_elsewhere)`` over the WHOLE ``standalone_query`` -- true as soon
+    as ONE added word anywhere was grounded, even when the rewrite also carried an entirely
+    different, wholly ungrounded topic (e.g. "broken access control and SQL injection" when
+    only "broken access control" is real: "control" alone was enough to mark the WHOLE thing
+    grounded, leaving the fabricated "SQL injection" half uncorrected). A literal "every single
+    word must be grounded" bar (``added <= grounded_elsewhere``) is NOT the right fix either --
+    it was tried and breaks the guard's own, deliberate cross-language grounding (a single real
+    topic translated across languages, e.g. "SQL injection" / "inyección SQL", legitimately
+    shares only PART of its words, e.g. the language-invariant "SQL", with the context's own
+    spelling; both existing tests in this module's own suite rely on exactly that leniency
+    ``test_standalone_topic_is_grounded_detects_an_ungrounded_addition``'s "broken access
+    control" / "control de acceso" case, and
+    ``test_route_overrides_ambiguous_to_followup_for_a_spanish_followup_grounded_in_context``'s
+    Spanish-context case). Splitting on the conjunction and requiring EVERY SEGMENT (not every
+    word) to have at least one grounded word keeps that per-topic leniency while still catching
+    the real contagion case, where the fabricated topic is its OWN segment with nothing of its
+    own grounded; see
+    ``test_route_corrects_a_followup_mixing_one_grounded_word_with_one_hallucinated_word``."""
     if _topic_words(query):
         return True
-    added = _topic_words(standalone_query) - _topic_words(query)
-    if not added:
-        return True
     grounded_elsewhere = _topic_words(query) | _topic_words(context)
-    return bool(added & grounded_elsewhere)
+    for segment in _TOPIC_SEGMENT_SPLIT_RE.split(standalone_query):
+        added = _topic_words(segment) - _topic_words(query)
+        if added and not (added & grounded_elsewhere):
+            return False
+    return True
 
 
 def _correct_ungrounded_followup_topic(

@@ -908,6 +908,31 @@ def test_route_corrects_any_unrelated_contagious_topic_not_just_sql_injection(
     assert real_topic in out.standalone_query
 
 
+def test_route_corrects_a_followup_mixing_one_grounded_word_with_one_hallucinated_word() -> None:
+    """DA review (04c533c) finding 1: the guard must require EVERY added topic word to be
+    grounded, not just any one of them. **Fails on the pre-fix code**
+    (``bool(added & grounded_elsewhere)``): "access" is grounded (real topic in memory) so the
+    old check returned ``True`` and left "injection" -- a hallucinated, ungrounded word --
+    uncorrected in the final standalone_query."""
+    contagious = RouterOutput(
+        intent="followup",
+        language="en",
+        standalone_query="What rank does broken access control and SQL injection have in "
+        "the 2021 OWASP Top 10?",
+        clarification=None,
+    )
+    chat = _FakeChat(result=contagious)
+    out = route(
+        chat,
+        "Where does it rank in the 2021 Top 10?",
+        summary='{"topics":["broken access control"],"entities":[]}',
+        last_turn="User: Tell me a joke.\nAssistant: That is outside what I can help with.",
+    )
+    assert out.intent == "followup"
+    assert "injection" not in out.standalone_query.lower()
+    assert "broken access control" in out.standalone_query
+
+
 def test_route_leaves_a_followup_alone_when_the_new_topic_is_named_in_the_current_message() -> None:
     """Negative control: a genuine topic switch named INSIDE the current message itself
     (never copied from a few-shot/anywhere else) must stay untouched -- the guard only
