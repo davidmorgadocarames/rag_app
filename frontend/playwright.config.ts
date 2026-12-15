@@ -14,6 +14,20 @@ export default defineConfig({
   timeout: 90_000,
   retries: 0,
   reporter: "list",
+  // F103: the gate's single native e2e run shares this one machine with ~78 headless
+  // Chromium processes + Ollama. Playwright's own default worker count (~half the CPU
+  // cores) pushed load to 50-298 and caused random spec timeouts on specs that pass
+  // cleanly 43/43-44/44 when run alone idle. Pinned to a small fixed number so the gate's
+  // e2e run no longer competes with itself; overridable via PLAYWRIGHT_WORKERS (e.g. for a
+  // dedicated CI runner) -- CI (.github/workflows/ci.yml) does not run `e2e` today, only
+  // `gate.sh --only <fast steps>`, so this has no effect there yet.
+  // DA-tiny-fix-2-1: a non-numeric, zero, negative or non-integer PLAYWRIGHT_WORKERS (e.g. a
+  // typo'd env var) must not silently hand Playwright 0/NaN/a negative count -- fall back to
+  // the same safe default of 4.
+  workers: (() => {
+    const n = Number.parseInt(process.env.PLAYWRIGHT_WORKERS ?? "", 10);
+    return Number.isInteger(n) && n > 0 ? n : 4;
+  })(),
   use: {
     // "localhost", not "127.0.0.1": Next.js's own middleware redirects canonicalise to
     // "localhost" regardless of the actual Host header (see scripts/gate.sh's step_e2e) --
