@@ -1,11 +1,13 @@
 """users.last_login_at (T15.19.2, block inactive-accounts)
 
-Revision ID: 0020_last_login
-Revises: 0019_corpus_versions
+Revision ID: 0022_last_login
+Revises: 0021_request_log
 Create Date: 2026-12-14
 
-Written against `next`'s head at the time this block started (0019); number/`down_revision`
-renumbered onto `next`'s actual head at merge time if needed (DEC-075).
+Written against `next`'s head at the time this block started (0019_corpus_versions, as
+0020); renumbered onto `next`'s actual head (0021_request_log) at update-merge time, per
+`tools/ops/wt_merge.sh`'s own renumbering contract (DEC-075) -- never renumbered by hand
+except at this documented update-merge step.
 
 A single, nullable `timestamptz` column: set to `now()` by `rag_app.sessions.create_session`
 (raw SQL, not the ORM -- see that module's own comment for why) on every successful login,
@@ -33,8 +35,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0020_last_login"
-down_revision: str | None = "0019_corpus_versions"
+revision: str = "0022_last_login"
+down_revision: str | None = "0021_request_log"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

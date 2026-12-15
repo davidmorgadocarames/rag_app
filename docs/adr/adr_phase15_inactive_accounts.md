@@ -1,7 +1,7 @@
 # ADR phase 15 — Inactive accounts (block inactive-accounts, T15.19.2)
 
 - **Status:** Done for T15.19.2's declared scope — `users.last_login_at` (migration
-  0020_last_login), a configurable warn/deactivate/(erase for users only) cycle run by the
+  0022_last_login), a configurable warn/deactivate/(erase for users only) cycle run by the
   existing hourly purger, an admin "expiring accounts" list + reactivate action, and a
   self-service "notice on next login".
 - **Branch:** `blk/inactive-accounts` (from `next` @ `85b073b`).
