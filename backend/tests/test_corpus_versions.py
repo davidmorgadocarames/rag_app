@@ -14,7 +14,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from rag_app.db.models import EMBEDDING_DIM
-from rag_app.indexing import activate_corpus_version, index_chunks, register_corpus_version
+from rag_app.indexing import (
+    CorpusVersionSlugCollisionError,
+    activate_corpus_version,
+    index_chunks,
+    register_corpus_version,
+)
 from rag_app.retrieval import _bm25_uids, _vector_uids
 
 pytestmark = pytest.mark.db
@@ -63,7 +68,16 @@ def test_composite_unique_constraint_is_additive_chunk_uid_still_globally_unique
     expand-only design decision (migration 0018's own docstring, ``migration_guard.py``):
     ``chunk_uid``'s PRE-EXISTING global unique constraint is kept, not dropped, so reusing
     the same ``chunk_uid`` under a DIFFERENT ``corpus_version`` still raises -- the new
-    ``(chunk_uid, corpus_version)`` constraint is additive, never a replacement."""
+    ``(chunk_uid, corpus_version)`` constraint is additive, never a replacement.
+
+    DA-17-B-1 (block 17-B fix round 1): the SAME ``doc_slug`` for both calls would now be
+    refused earlier by ``_upsert_document``'s own cross-version guard
+    (``CorpusVersionSlugCollisionError``, see
+    ``test_upsert_document_refuses_a_slug_that_already_belongs_to_a_different_corpus_version``
+    below) before the chunk-level INSERT is ever reached -- this test now uses two
+    DIFFERENT slugs (same ``chunk_uid``) to isolate the ``chunk_uid`` constraint check from
+    that new, independent guard.
+    """
     with Session(db_engine) as session:
         constraint_names = set(
             session.execute(
@@ -78,11 +92,53 @@ def test_composite_unique_constraint_is_additive_chunk_uid_still_globally_unique
         assert "chunks_chunk_uid_corpus_version_key" in constraint_names  # new, additive
 
         register_corpus_version(session, 2)
-        record = _record("dup::0", "dup-doc", "x")
-        index_chunks(session, [record], _ConstEmbedder(), corpus_version=1)
+        index_chunks(
+            session, [_record("dup::0", "v1-dup-doc", "x")], _ConstEmbedder(), corpus_version=1
+        )
         with pytest.raises(IntegrityError):
-            index_chunks(session, [record], _ConstEmbedder(), corpus_version=2)
+            index_chunks(
+                session,
+                [_record("dup::0", "v2-dup-doc", "x")],
+                _ConstEmbedder(),
+                corpus_version=2,
+            )
         session.rollback()
+
+
+def test_upsert_document_refuses_a_slug_that_already_belongs_to_a_different_corpus_version(
+    db_engine: Engine,
+) -> None:
+    """DA-17-B-1 (block 17-B fix round 1): fails on pre-fix code, which had no such guard
+    at all -- indexing version 2 with a slug version 1 already owns would have silently
+    overwritten version 1's live document metadata (``_upsert_document`` upserts by slug
+    across every corpus version) instead of refusing loudly, before any write."""
+    with Session(db_engine) as session:
+        register_corpus_version(session, 2)
+        index_chunks(
+            session,
+            [_record("shared::0", "shared-doc", "v1 text")],
+            _ConstEmbedder(),
+            corpus_version=1,
+        )
+        with pytest.raises(CorpusVersionSlugCollisionError, match="shared-doc"):
+            index_chunks(
+                session,
+                [_record("shared::1", "shared-doc", "v2 text")],
+                _ConstEmbedder(),
+                corpus_version=2,
+            )
+        session.rollback()
+
+        # The guard fired BEFORE any write for version 2 -- no version-2 chunk exists,
+        # and version 1's own chunk (the only evidence of a real write) is untouched.
+        v2_chunk_count = session.execute(
+            text("SELECT count(*) FROM chunks WHERE corpus_version = 2 AND chunk_uid = 'shared::1'")
+        ).scalar_one()
+        v1_text = session.execute(
+            text("SELECT text FROM chunks WHERE chunk_uid = 'shared::0'")
+        ).scalar_one()
+    assert v2_chunk_count == 0
+    assert v1_text == "v1 text"
 
 
 def test_reindexing_one_corpus_version_leaves_another_untouched(db_engine: Engine) -> None:

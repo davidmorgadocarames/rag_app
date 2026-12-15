@@ -39,6 +39,7 @@ def module() -> ModuleType:
 class _FakeResponse:
     def __init__(self, payload: bytes) -> None:
         self._payload = payload
+        self._pos = 0
 
     def __enter__(self) -> _FakeResponse:
         return self
@@ -46,8 +47,19 @@ class _FakeResponse:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def read(self) -> bytes:
-        return self._payload
+    def read(self, size: int = -1) -> bytes:
+        """Mimics ``http.client.HTTPResponse.read`` -- ``size < 0`` (the default) reads
+        everything remaining in one call (every pre-existing caller here does that);
+        ``_download``'s streaming loop (DA-17-A-5 secondary note) calls this repeatedly
+        with a fixed chunk size instead, so this fake must honour ``size`` to exercise
+        that loop at all."""
+        if size is None or size < 0:
+            chunk = self._payload[self._pos :]
+            self._pos = len(self._payload)
+            return chunk
+        chunk = self._payload[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
 
 
 GITHUB_LISTING = [
@@ -56,7 +68,8 @@ GITHUB_LISTING = [
     {"name": "README.html", "type": "file"},  # non-markdown files must be skipped
 ]
 
-RESOLVED_SHA = "deadbeefcafe0123456789abcdef0123456789a"  # fake, fixed test pin
+RESOLVED_SHA = "deadbeefcafe0123456789abcdef0123456789ab"  # fake, fixed test pin (40 hex
+# chars -- DA-17-A-5 added validation in _resolve_ref, see block 17-B bugs-now item)
 
 
 def _fake_urlopen_factory(
@@ -257,6 +270,53 @@ def test_fetch_rejects_a_file_over_the_per_file_cap(
     assert result.status == "failed"
     assert "per-file cap" in result.error
     assert not (tmp_path / "big.md").exists()
+
+
+def test_resolve_ref_rejects_a_non_hex40_sha_from_the_api(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-17-A-5 (block 17-B bugs-now item): fails on pre-fix code, which accepted ANY
+    truthy ``sha`` field from the GitHub API response without checking its shape at all."""
+
+    def _fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:  # noqa: ARG001
+        return _FakeResponse(json.dumps({"sha": "not-a-real-sha"}).encode("utf-8"))
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", _fake_urlopen)
+
+    with pytest.raises(ValueError, match="invalid sha"):
+        module._resolve_ref("OWASP/CheatSheetSeries")
+
+
+def test_resolve_ref_accepts_a_real_looking_hex40_sha(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The happy path still works after the DA-17-A-5 validation was added."""
+
+    def _fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:  # noqa: ARG001
+        return _FakeResponse(json.dumps({"sha": RESOLVED_SHA}).encode("utf-8"))
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", _fake_urlopen)
+
+    assert module._resolve_ref("OWASP/CheatSheetSeries") == RESOLVED_SHA
+
+
+def test_download_aborts_mid_stream_once_the_cap_is_exceeded_without_buffering_fully(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-17-A-5 secondary note (block 17-B bugs-now item): fails on pre-fix code, which
+    called ``response.read()`` once (no ``size`` argument) -- this fake's ``read`` only
+    ever returns up to ``_DOWNLOAD_CHUNK_BYTES`` bytes per call, so a caller that still
+    does a single unbounded ``read()`` would get back far fewer bytes than the oversized
+    payload and never raise at all."""
+    oversized = b"x" * (module._DOWNLOAD_CHUNK_BYTES * 3)
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        lambda *a, **k: _FakeResponse(oversized),  # noqa: ARG005
+    )
+
+    with pytest.raises(module.DownloadTooLargeError, match="per-file cap"):
+        module._download("https://example.invalid/big.md", max_bytes=module._DOWNLOAD_CHUNK_BYTES)
 
 
 def test_extended_run_stops_early_once_the_total_cap_is_reached(

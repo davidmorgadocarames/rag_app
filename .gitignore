@@ -60,6 +60,14 @@ data/corpus_manifest.json
 data/raw_md_extended/*
 !data/raw_md_extended/.gitkeep
 data/corpus_manifest_extended.json
+# T17.pre.3 (block 17-B): the extended corpus's own ingestion output dirs (python -m
+# rag_app.ingestion --markdown-out/--chunks-out), same "never committed" rule as the
+# default corpus's markdown/chunks above -- keeps a real --extended ingest run from
+# dumping normalized Markdown + chunks.jsonl for 100+ documents into a commit.
+data/markdown_extended/*
+!data/markdown_extended/.gitkeep
+data/chunks_extended/*
+!data/chunks_extended/.gitkeep
 
 # --- Eval run output (metrics + golden set / thresholds / baseline are tracked) ---
 eval/results.json

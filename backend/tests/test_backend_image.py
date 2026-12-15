@@ -96,24 +96,55 @@ def test_download_layer_copies_only_the_two_files_config_needs_before_the_full_t
     assert narrow_copy_idx < download_idx < full_copy_idx
 
 
+def _is_allowed_rag_app_import(module: str) -> bool:
+    """DEBT-077 option A (15-invite): ``config.py`` may import ``rag_app.settings`` or any
+    ``rag_app.settings.*`` submodule specifically — those leaf modules are deliberately tiny
+    and dependency-free (pydantic/pydantic_settings only, exactly like ``config.py`` itself)
+    and the Dockerfile's narrow COPY now stages the whole ``rag_app/settings/`` directory
+    alongside ``__init__.py``/``config.py`` — never a blanket allow of every ``rag_app.*``
+    module, which would reintroduce the problem the narrow COPY exists to avoid."""
+    return module == "rag_app.settings" or module.startswith("rag_app.settings.")
+
+
 def test_config_module_does_not_import_other_rag_app_modules() -> None:
     """The Dockerfile's narrow COPY (above) is only safe as long as ``config.py`` (and the
     package ``__init__.py``) import nothing else from ``rag_app`` — otherwise
     ``from rag_app.config import get_settings`` would fail at build time with a clear
     ``ModuleNotFoundError`` for files the narrow COPY never copied in. A static AST check
     instead of relying on the build to fail: a future contributor who adds such an import to
-    ``config.py`` finds out here, in a two-second test, not after a multi-minute Docker build."""
+    ``config.py`` finds out here, in a two-second test, not after a multi-minute Docker build.
+    The one allowed exception is ``rag_app.settings.*`` (see ``_is_allowed_rag_app_import``)."""
     msg = "the Dockerfile's narrow COPY would miss it"
     for path in (INIT_PY, CONFIG_PY):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
-                bad = node.module.startswith("rag_app")
+                bad = node.module.startswith("rag_app") and not _is_allowed_rag_app_import(
+                    node.module
+                )
                 assert not bad, f"{path.name} imports {node.module} — {msg}"
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    bad = alias.name.startswith("rag_app.")
+                    bad = alias.name.startswith("rag_app.") and not _is_allowed_rag_app_import(
+                        alias.name
+                    )
                     assert not bad, f"{path.name} imports {alias.name} — {msg}"
+
+
+def test_download_layer_copies_the_settings_package_too_before_the_full_tree() -> None:
+    """DEBT-077 option A (15-invite): the narrow-COPY layer must also stage
+    ``rag_app/settings/`` BEFORE the download RUN step (same cache-safety reasoning as the
+    ``__init__.py``/``config.py`` narrow COPY above) — otherwise ``config.py`` importing
+    ``rag_app.settings.*`` would fail at build time with the directory missing."""
+    lines = _lines()
+    settings_copy_idx = next(
+        i
+        for i, line in enumerate(lines)
+        if line == "COPY src/rag_app/settings ./src/rag_app/settings"
+    )
+    download_idx = next(i for i, line in enumerate(lines) if "snapshot_download" in line)
+    full_copy_idx = next(i for i, line in enumerate(lines) if line == "COPY src ./src")
+    assert settings_copy_idx < download_idx < full_copy_idx
 
 
 def test_ci_has_a_backend_image_job_that_proves_offline_rerank() -> None:

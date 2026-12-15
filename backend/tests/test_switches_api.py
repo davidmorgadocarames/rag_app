@@ -160,6 +160,13 @@ def test_admin_switches_set_then_list_round_trips_and_is_audited(db_engine: Engi
         # categories ADDED to NOT_YET_ENFORCED_PREFIXES by this block.
         ("agent_tools:tool:fake-tool", "agent_tools", {}, False),
         ("models:retire:fake-model", "models", {}, False),
+        # DA-15-reqpanel-be-2 (block 15-reqpanel-be, fix round 1): `/admin/requests`' "block
+        # IP" action sets an `accounts:block_ip:<ip_hmac>` switch through this same
+        # `set_switch` call, but nothing in a request path checks it yet -- it must read
+        # `enforced: false` too, same honesty reason as agent_tools/models above. Fails on
+        # the old code (prefix missing from `NOT_YET_ENFORCED_PREFIXES`): the switch would
+        # read `enforced: true` even though no request path blocks the IP yet.
+        ("accounts:block_ip:deadbeef", "accounts", {}, False),
     ],
 )
 def test_admin_switches_set_reports_whether_the_switch_is_actually_enforced(
@@ -169,12 +176,13 @@ def test_admin_switches_set_reports_whether_the_switch_is_actually_enforced(
     extra: dict[str, object],
     expected_enforced: bool,
 ) -> None:
-    """DA-15-switches-be-2 / DA-15-switches-be-2-r1: an admin setting a switch during a live
-    incident gets ``enforced`` in the SAME response that confirms the write -- never a
-    convincing "done" that implies an emergency action already took effect when nothing in
-    the app actually reads that switch yet. One category at a time (own parametrize id),
-    proving neither direction is hard-coded: a real, wired category reads ``true``, one with
-    no real target yet reads ``false``."""
+    """DA-15-switches-be-2 / DA-15-switches-be-2-r1 / DA-15-reqpanel-be-2: an admin setting a
+    switch during a live incident gets ``enforced`` in the SAME response that confirms the
+    write -- never a convincing "done" that implies an emergency action already took effect
+    when nothing in the app actually reads that switch yet. One category at a time (own
+    parametrize id), proving neither direction is hard-coded: a real, wired category reads
+    ``true``, one with no real target yet (incl. ``accounts:block_ip:*``, block
+    15-reqpanel-be) reads ``false``."""
     client = _client()
     headers = _admin_headers(db_engine, stepped_up=True)
     response = client.post(

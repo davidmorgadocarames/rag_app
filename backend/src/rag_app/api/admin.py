@@ -659,6 +659,15 @@ ERASURE_ALERT_AMBER_HOURS = 20  # T13.5.2: an early warning before the 24h promi
 # lockouts in one replica's lifetime is worth an admin's attention.
 LOCKOUT_SPIKE_THRESHOLD = 5
 
+# T15.21.6 (block guardrail-fix-2, guardrail-confirm item 5): a canary-token leak means the
+# model's own reply echoed the per-process secret back -- a single occurrence is already a
+# real finding (the per-call `record_security_event_safe` alert e-mail, see `generation.py`,
+# fires on the FIRST hit too), so the admin banner's own threshold is 1, unlike the
+# "spike" style thresholds above. Jailbreak attempts are noisier (automated scanners probe
+# constantly) -- same documented threshold style as LOCKOUT_SPIKE_THRESHOLD, amber not red.
+CANARY_LEAK_ALERT_THRESHOLD = 1
+JAILBREAK_BLOCKED_SPIKE_THRESHOLD = 5
+
 # T15.3.6: unlike LOCKOUT_SPIKE_THRESHOLD above, audit_events HAS timestamps -- this alert
 # is a real WINDOWED rate (query, not a per-replica Prometheus counter), so it is meaningful
 # even across a restart/multiple replicas.
@@ -777,6 +786,39 @@ def _banner_alerts(
                 severity="amber",
                 message=f"Login lockouts: {int(lockout_hits)} since this replica started.",
                 feature_ids=["identity-lockout"],
+            )
+        )
+
+    # T15.21.6 (block guardrail-fix-2, guardrail-confirm item 5): no dedicated "LLM security
+    # controls" registry entry exists -- "rag-generation-groundedness" is the closest EXISTING
+    # one (DA-13-G1-5's own precedent for reusing the closest match rather than inventing a
+    # new id), since both a canary leak and a blocked jailbreak are about the generation
+    # pipeline's own output/input integrity.
+    canary_leaks = metrics_backend.current_value("secrag_canary_leak_total")
+    if canary_leaks is not None and canary_leaks >= CANARY_LEAK_ALERT_THRESHOLD:
+        alerts.append(
+            AdminAlertOut(
+                code="canary_leak_detected",
+                severity="red",
+                message=(
+                    f"Canary-token leak(s) blocked: {int(canary_leaks)} since this replica"
+                    " started."
+                ),
+                feature_ids=["rag-generation-groundedness"],
+            )
+        )
+
+    jailbreak_hits = metrics_backend.current_value("secrag_jailbreak_blocked_total")
+    if jailbreak_hits is not None and jailbreak_hits >= JAILBREAK_BLOCKED_SPIKE_THRESHOLD:
+        alerts.append(
+            AdminAlertOut(
+                code="jailbreak_blocked_spike",
+                severity="amber",
+                message=(
+                    f"Jailbreak attempts blocked: {int(jailbreak_hits)} since this replica"
+                    " started."
+                ),
+                feature_ids=["rag-generation-groundedness"],
             )
         )
 
@@ -1234,7 +1276,7 @@ def _invite_status(invite: SignupInvite) -> str:
 def admin_create_invite(
     request: AdminCreateInviteRequest, admin: CurrentUserDep, session: SessionDep
 ) -> AdminCreateInviteResponse:
-    """T15.9.4 (DEC-072 = D1): the only way a visitor registers while ``AUTH_MODE=demo`` --
+    """T15.9.4 (DEC-072 = D1): the only way a visitor registers while ``AUTH_MODE=invite`` --
     see ``rag_app.api.auth.register``. The raw token is returned here ONCE (never emailed,
     never logged, never audited or metric-labelled -- the audit row below carries only the
     invite's own opaque id, same discipline as ``EVENT_ACCOUNT_CREATED_BY_ADMIN``).

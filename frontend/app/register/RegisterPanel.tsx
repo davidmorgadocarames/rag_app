@@ -4,7 +4,7 @@
 // /login and /reset form style (border-bottom inputs, amber submit, muted secondary link).
 // Changes-since-plan item (c): with no `invite` in the URL this shows a neutral
 // "registration is by invitation" message and renders NO form at all -- there is nothing
-// here for a visitor to distinguish "enterprise mode" from "demo mode with no link yet"
+// here for a visitor to distinguish "enterprise mode" from "invite mode with no link yet"
 // (no oracle about modes). `register()`'s own response is the SAME generic message
 // whatever the real outcome (new account, already-registered address, or a closed/expired/
 // reused/wrong-mode invite) -- see lib/api.ts's own comment on GENERIC_REGISTER_MESSAGE.

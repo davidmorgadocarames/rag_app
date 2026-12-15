@@ -118,8 +118,9 @@ SEED_META="$GATE_STATE/seed.meta"
 CHUNKS="$MAIN_ROOT/data/chunks/chunks.jsonl"
 
 # Venvs for trees whose pins differ from the main venv (DA-B-4).
+PYTORCH_INDEX="https://download.pytorch.org/whl/cpu"  # DEBT-008: torch's own index (CPU wheels)
 VENV_CACHE="$GIT_COMMON/secrag-gate/venvs"
-VENV_RECIPE=2                     # bump when build_venv changes (2: torch from requirements-torch.txt)
+VENV_RECIPE=3                     # bump when build_venv changes (3: DEBT-008 hash-locked install from requirements-dev.lock.txt, --require-hashes)
 VENV_BUILD_BUDGET=900
 VENV_CACHE_KEEP=2                 # ~1.5 GB each (torch)
 
@@ -180,6 +181,7 @@ schema-check     - 30
 adr-links        - 30
 private-names    - 30
 threat-catalogue - 30
+scenario-catalogue - 30
 registry         - 60
 dormant          - 20
 parity           - 30
@@ -370,10 +372,16 @@ step_git-modes() {
 }
 
 step_pinned-deps() {
-  local unpinned="" line pkg
+  # DEBT-008: requirements*.txt now also matches the hash-locked *.lock.txt files (every
+  # pinned entry spans several lines: "name==version \" then indented "--hash=sha256:…"
+  # continuation lines). Strip leading whitespace FIRST so an indented "--hash=…" line is
+  # recognised by the -*/directive skip below (it used to only match a literal leading "-",
+  # never an indented one, and `tr -d '[:space:]'` on it looks like an unpinned "pkg").
+  local unpinned="" line stripped pkg
   while IFS= read -r line; do
-    case "$line" in '' | '#'* | -*) continue ;; esac
-    pkg="$(tr -d '[:space:]' <<<"${line%%#*}")"
+    stripped="${line#"${line%%[![:space:]]*}"}"
+    case "$stripped" in '' | '#'* | -*) continue ;; esac
+    pkg="$(tr -d '[:space:]' <<<"${stripped%%[\\#]*}")"
     [ -z "$pkg" ] && continue
     case "$pkg" in *==*) ;; *) unpinned="$unpinned $pkg" ;; esac
   done < <(cat backend/requirements*.txt 2>/dev/null)
@@ -386,7 +394,7 @@ step_venv() {
   need_venv || return 1
   echo "  $("$PY" --version 2>&1) at $VENV"
   "$PY" -m rag_app.devtools.venv_sync --root "$REPO_ROOT" 2>&1 | sed 's/^/  /'
-  [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "  FAIL: fix with: $VENV/bin/pip install -r backend/requirements-torch.txt, then -r backend/requirements-dev.txt"; return 1; }
+  [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "  FAIL: fix with: $VENV/bin/pip install --require-hashes --extra-index-url $PYTORCH_INDEX -r backend/requirements-dev.lock.txt"; return 1; }
 }
 
 step_ruff-lint() { need_venv && (cd backend && "$VENV/bin/ruff" check .); }
@@ -472,6 +480,11 @@ step_private-names() { need_venv && "$PY" -m rag_app.devtools.private_names --ro
 # T12.0.5: every THREAT_MODEL.md catalogue entry has a phase + test ID; mitigated entries
 # point at a test that exists.
 step_threat-catalogue() { need_venv && "$PY" -m rag_app.devtools.threat_catalogue --root "$REPO_ROOT"; }
+
+# T22.0.4 (DEC-092 C8): every SCENARIO_CATALOGUE.yaml entry has a valid pentest-scenario
+# shape; the catalogue leaves no OWASP category blind and holds both box levels plus a
+# 3+ step chain.
+step_scenario-catalogue() { need_venv && "$PY" -m rag_app.devtools.scenario_catalogue --root "$REPO_ROOT"; }
 
 # T13.0.5: router tags/metrics/modules match rag_app.features.REGISTRY; every health probe
 # answers <= 2s. T14.5.3 (DEBT-049): the single-item misspelling quality probe is now
@@ -1428,11 +1441,10 @@ step_zap-baseline() {
 
 # --- backend venv matching the pins (DA-B-4) --------------------------------------------
 
-req_hash() { # req_hash <tree>: build recipe + the requirement files (torch pin included)
+req_hash() { # req_hash <tree>: build recipe + the hash-locked closure build_venv installs
   {
     echo "recipe=$VENV_RECIPE"
-    cat "$1/backend/requirements-torch.txt" "$1/backend/requirements.txt" \
-      "$1/backend/requirements-dev.txt" 2>/dev/null
+    cat "$1/backend/requirements-dev.lock.txt" 2>/dev/null
   } | sha256sum | cut -c1-16
 }
 
@@ -1455,9 +1467,11 @@ build_venv() {
     py_version="$("$MAIN_VENV/bin/python" -c 'import platform; print(platform.python_version())')"
   fi
   uv venv --quiet --seed --python "$py_version" "$dir" || return 1
-  uv pip install --quiet --python "$dir/bin/python" -r "$REPO_ROOT/backend/requirements-torch.txt" \
-    || return 1
-  uv pip install --quiet --python "$dir/bin/python" -r "$REPO_ROOT/backend/requirements-dev.txt" \
+  # DEBT-008: one hash-locked install (torch + runtime + dev, every transitive package) —
+  # --require-hashes refuses to install anything not listed with a matching hash in the lock.
+  uv pip install --quiet --python "$dir/bin/python" --require-hashes \
+    --extra-index-url "$PYTORCH_INDEX" --index-strategy unsafe-best-match \
+    -r "$REPO_ROOT/backend/requirements-dev.lock.txt" \
     || return 1
   "$dir/bin/python" -m rag_app.devtools.venv_sync --root "$REPO_ROOT" || return 1
   touch "$dir/.secrag-complete"
@@ -1488,7 +1502,7 @@ resolve_venv() {
     # Never rebuilt behind the developer's back. Every step fails (VENV_ERROR), not only the
     # venv step: `--only pytest` must not pass against drifted packages (DA-B2-2).
     VENV="$MAIN_VENV"
-    VENV_ERROR="the main venv ($MAIN_VENV) does not match this tree's pins — fix with: $MAIN_VENV/bin/pip install -r backend/requirements-torch.txt, then -r backend/requirements-dev.txt"
+    VENV_ERROR="the main venv ($MAIN_VENV) does not match this tree's pins — fix with: $MAIN_VENV/bin/pip install --require-hashes --extra-index-url $PYTORCH_INDEX -r backend/requirements-dev.lock.txt"
     echo "venv: main venv is out of sync with the pins"
   else
     dir="$VENV_CACHE/$want"

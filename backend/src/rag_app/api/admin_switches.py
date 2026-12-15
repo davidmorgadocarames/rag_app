@@ -74,7 +74,13 @@ router = APIRouter()
 # disabling an agent tool or retiring a model reported `enforced: true` though nothing reads
 # either switch outside tests (confirmed: no real, non-test caller of
 # `is_tool_switched_off`/`is_model_retired` exists yet).
-NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:", "models:")
+#
+# T15.15.1 fix round 1 (DA-15-reqpanel-be-2): `/admin/requests`' "block IP" action (block
+# 15-reqpanel-be) sets an `accounts:block_ip:<ip_hmac>` switch via the same `set_switch` --
+# nothing in a request path checks it yet (that is a separate, not-yet-assigned follow-up,
+# `api/deps.py`), so this prefix must stay listed here until that check exists, for the same
+# honesty reason the two above are listed.
+NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:", "models:", "accounts:block_ip:")
 
 
 def _is_enforced(switch_id: str) -> bool:

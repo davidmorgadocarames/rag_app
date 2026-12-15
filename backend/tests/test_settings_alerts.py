@@ -1,18 +1,16 @@
-"""``rag_app.settings.alerts.AlertsSettings`` (DEBT-077, block 15-H-alerts): the first
-per-feature settings module out of ``rag_app.config``'s single 700-line ``Settings`` class --
-a PARTIAL fix (see ``rag_app.settings``'s own docstring, "Discovered blocker": ``config.py``
-cannot import this package without breaking the Dockerfile's narrow-COPY reranker-download
-layer, so ``Settings`` declares the same three fields directly instead of inheriting them).
+"""``rag_app.settings.alerts.AlertsSettings`` (DEBT-077, block 15-H-alerts; real inheritance
+landed in 15-invite, DEBT-077 option A, 2026-12-14): the first per-feature settings module out
+of ``rag_app.config``'s single 700-line ``Settings`` class.
 
-This file proves two things:
+``Settings`` now genuinely inherits from ``AlertsSettings`` (``class Settings(JobSettings,
+AuthModeSettings, AlertsSettings):``), so the field-spec parity test this file used to carry
+(``test_alert_fields_match_the_alertssettings_contract``) was deleted -- inheritance makes it
+unconditionally true, which would make it vacuous.
 
-1. ``Settings``'s own ``alert_*`` fields and ``AlertsSettings``'s field specs stay in sync
-   (the parity this block's two-source-of-truth compromise relies on) -- a future edit to
-   one without the other fails ``test_alert_fields_match_the_alertssettings_contract``.
-2. The split is behaviour-preserving (T15.11.2 done-when, "keep BaseSettings security
-   behaviour identical"): every pre-existing ``config.py`` check (secret length, Fernet
-   key, …) still runs and still refuses exactly as it did before this block's change --
-   nothing about ``validate_api_settings`` or its error messages changed.
+This file proves the split is behaviour-preserving (T15.11.2 done-when, "keep BaseSettings
+security behaviour identical"): every pre-existing ``config.py`` check (secret length, Fernet
+key, …) still runs and still refuses exactly as it did before this block's change -- nothing
+about ``validate_api_settings`` or its error messages changed.
 """
 
 from __future__ import annotations
@@ -22,19 +20,6 @@ import pytest
 
 from rag_app.config import JobSettings, Settings, get_settings, validate_api_settings
 from rag_app.settings.alerts import AlertsSettings
-
-ALERT_FIELD_NAMES = ("alert_recipient", "alert_daily_cap", "alert_dedup_window_seconds")
-
-
-def test_alert_fields_match_the_alertssettings_contract() -> None:
-    """The parity check the module docstring promises: same default, same annotation, same
-    constraints (``metadata``, e.g. ``Field(ge=1)``) for every alert field, on both sides."""
-    for name in ALERT_FIELD_NAMES:
-        settings_field = Settings.model_fields[name]
-        contract_field = AlertsSettings.model_fields[name]
-        assert settings_field.default == contract_field.default, name
-        assert settings_field.annotation == contract_field.annotation, name
-        assert settings_field.metadata == contract_field.metadata, name
 
 
 def test_settings_has_the_alert_fields_with_their_documented_defaults() -> None:
