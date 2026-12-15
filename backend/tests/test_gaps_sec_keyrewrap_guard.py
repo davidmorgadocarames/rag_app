@@ -22,12 +22,44 @@ from cryptography.fernet import Fernet
 from fastapi import HTTPException
 
 
+def _register_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T13.0.6's own "no DB" invariant means `register` must reach the rotation guard
+    WITHOUT a live database -- open signup (skips the invite reservation, which needs a
+    real session) and a risk check forced to pass (`is_high_risk` stubbed) get there using
+    only in-memory settings."""
+    from rag_app.api import auth
+
+    monkeypatch.setattr(auth, "is_high_risk", lambda score: False)
+    monkeypatch.setattr(auth, "_client_ip", lambda http: "203.0.113.1")
+    monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("JWT_SECRET", "t" * 48)
+    monkeypatch.setenv("CSRF_SECRET", "c" * 48)
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")
+
+
+class _FakeRegisterRequest:
+    email = "someone@example.test"
+    invite = None
+
+
+class _FakeTracker:
+    def count(self, ip: str) -> int:  # noqa: ARG002
+        return 0
+
+
 def test_register_refuses_during_a_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
     from rag_app.api import auth
 
+    _register_env(monkeypatch)
     monkeypatch.setattr(auth, "rotation_in_progress", lambda session: True)
     with pytest.raises(HTTPException) as exc_info:
-        auth.register(request=None, http=None, session=None, tracker=None)  # type: ignore[arg-type]
+        auth.register(
+            request=_FakeRegisterRequest(),  # type: ignore[arg-type]
+            http=None,  # type: ignore[arg-type]
+            session=None,  # type: ignore[arg-type]
+            tracker=_FakeTracker(),  # type: ignore[arg-type]
+        )
     assert exc_info.value.status_code == 503
 
 
@@ -54,21 +86,31 @@ def test_register_proceeds_normally_when_no_rotation_is_running(
 ) -> None:
     """Sanity check the other way: a ``False`` probe must NOT short-circuit -- `register`
     must reach its NEXT real check instead of stopping at the guard (proves the guard does
-    not over-block, using the "no open public signup" refusal as a convenient, DB-free
-    second checkpoint to observe)."""
+    not over-block). Here `is_high_risk` is left UNSTUBBED and the email is a disposable one
+    (DEC-023-era `rag_app.risk`), so a real, natural 403 from the risk check -- not a mocked
+    one -- is the convenient DB-free second checkpoint to observe."""
     from rag_app.api import auth
 
+    # Deliberately NOT `_register_env` -- `is_high_risk` stays the REAL function here, so a
+    # genuinely disposable email produces its own, natural 403.
     monkeypatch.setattr(auth, "rotation_in_progress", lambda session: False)
+    monkeypatch.setattr(auth, "_client_ip", lambda http: "203.0.113.1")
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("JWT_SECRET", "t" * 48)
     monkeypatch.setenv("CSRF_SECRET", "c" * 48)
     monkeypatch.setenv("ENV", "dev")
-    monkeypatch.delenv("AUTH_ALLOW_OPEN_SIGNUP", raising=False)
+    monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")
 
-    class _FakeRequest:
+    class _FakeDisposableRequest:
+        email = "attacker@mailinator.com"  # a real disposable domain -- a genuine 403
         invite = None
 
     with pytest.raises(HTTPException) as exc_info:
-        auth.register(request=_FakeRequest(), http=None, session=None, tracker=None)  # type: ignore[arg-type]
+        auth.register(
+            request=_FakeDisposableRequest(),  # type: ignore[arg-type]
+            http=None,  # type: ignore[arg-type]
+            session=None,  # type: ignore[arg-type]
+            tracker=_FakeTracker(),  # type: ignore[arg-type]
+        )
     # 403 (signup blocked by risk check), never 503 -- the guard let it through.
     assert exc_info.value.status_code == 403

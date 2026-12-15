@@ -267,12 +267,12 @@ def register(
 
     **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870):** refused (503) while a
     ``rag_app.keyrewrap`` rotation currently holds the maintenance advisory lock -- checked
-    FIRST, before any of the invite/risk-check work below, so a refusal here never reserves
-    or redeems anything that would need rolling back."""
-    if rotation_in_progress(session):
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
-        )
+    right before the actual `UserKey` insert (NOT at the very top of this function): the
+    invite/risk-check work above can refuse a request (disposable email, signup velocity, a
+    closed-signup mode) WITHOUT ever touching the database (T13.0.6's own "first lines, no
+    DB" invariant, ``test_register_with_a_disposable_email_is_blocked_and_counted``) -- a
+    rotation probe that early would have made every one of those DB-free refusals need a
+    live database too."""
     # T15.9.1 (DEC-072 = E1 + D1): no open public signup in either mode -- checked BEFORE
     # the risk check below, and with the SAME generic 202 the risk check already returns as
     # a 403 (no enumeration -- there is nothing to distinguish; every caller is refused
@@ -347,6 +347,11 @@ def register(
         reason = "disposable_email" if is_disposable(request.email) else "signup_velocity"
         metrics.SIGNUP_BLOCKED_TOTAL.labels(reason=reason).inc()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
+
+    if rotation_in_progress(session):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
+        )
 
     # Paid on EVERY call, whatever the outcome turns out to be below -- same reasoning as
     # login's dummy_password_hash (T12.4.1): an attacker must not be able to time-distinguish
