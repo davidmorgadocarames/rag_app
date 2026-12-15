@@ -811,6 +811,26 @@ own `retentionPolicy` (14 days): by the time Barman Cloud's ordinary pruning wou
 14-day-old backup, that backup's own lock already expired a week earlier, so routine pruning is
 never blocked — Object Lock only refuses an *early* delete.
 
+**Fix round 1 (2026-12-15, DA-16a-backup-2): the "undeletable ... including an administrator"
+claim is narrower than first written.** The first task's verification only tried a plain
+`DeleteObject`/`DeleteObjects` with the app's own `seaweedfs-credentials` (shared with CNPG's
+Barman Cloud write path — no separate identity exists). `s3_objlock.py verify-credential-scope`
+(wired into both `backup-drill` and `k8s-backup-objlock`) then tried, with that SAME credential:
+lowering/removing the bucket's default retention (both **accepted**), suspending bucket
+versioning (**refused**, HTTP 409, matching real S3), and bulk-delete/delete-the-bucket while a
+locked object existed (both **refused**). Result: **every already-locked object survived every
+attack** — the claim holds for the past. But **a new object written after the default-retention
+rule is removed gets no lock at all** (confirmed: `DeleteObject` on it succeeds immediately) —
+the one credential that writes backups can disable protection for *future* backups. See
+`docs/BACKUP_RESTORE.md` "Verification evidence — credential scope" for the full transcript and
+the proposed restricted-identity follow-up (not built this round — a new IAM identity/Secret
+split is a plan decision, DEC-100).
+
+**Self-reported boundary (DA low note): Kubernetes-mode restore is asserted, not drilled.** Only
+the Docker-mode restore (`backup_drill.sh`'s T11.2.10 row-count proof) actually runs in this
+repo's gate; CNPG's native PITR restore has never been exercised on this cluster (`k8s-chaos`'s
+`backup-restore` check `SKIP`s for the pre-existing `jobs:placeholder` boundary, 16a-k8s-prep).
+
 **Signals for alerting (16a-alerting, not touched by this block):** CNPG's own exporter already
 has `cnpg_collector_last_failed_backup_timestamp` /
 `cnpg_collector_last_available_backup_timestamp` (confirmed live on this cluster, port 9187,

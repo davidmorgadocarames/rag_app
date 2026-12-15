@@ -748,6 +748,17 @@ step_k8s-backup-objlock() {
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: drill against the in-cluster seaweedfs (rc $rc)"; exit 1; }
+
+    # DA-16a-backup-2: same credential-scope attacks as backup_drill_objlock, now against the
+    # REAL in-cluster seaweedfs-credentials Secret -- same disposable test bucket (never
+    # secrag-backups). Proves SeaweedFS's cluster deployment enforces the same refusals as the
+    # throwaway-container check, not just the pinned image in isolation.
+    ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-credential-scope \
+      --endpoint "http://127.0.0.1:$port" --bucket "$bucket" --retention-days 1 \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-credential-scope against the in-cluster seaweedfs (rc $rc)"; exit 1; }
     echo "  in-cluster SeaweedFS Object Lock parity proven (test bucket $bucket, never the real secrag-backups)"
   )
 }
@@ -991,6 +1002,26 @@ backup_drill_objlock() {
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: drill (rc $rc)"; exit 1; }
+
+    # DA-16a-backup-2: the checks above only prove a PLAIN delete is refused. This proves the
+    # SAME credential cannot also delete an already-locked version via the config-mutating
+    # paths S3 offers (lower/remove the bucket's default retention, suspend versioning, bulk
+    # delete, delete the bucket) -- see docs/BACKUP_RESTORE.md "Verification evidence --
+    # credential scope". A fresh bucket is used so the config-weakening calls this makes never
+    # touch the bucket the plain drill above just proved.
+    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-credscope --retention-days 7 \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (credscope) (rc $rc)"; exit 1; }
+
+    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-credential-scope \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-credscope --retention-days 7 \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-credential-scope (rc $rc)"; exit 1; }
   )
 }
 

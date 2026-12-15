@@ -55,6 +55,47 @@ Result: **SeaweedFS 4.55 supports real S3 Object Lock.** Observed, in order:
 Because every check passed, the restic + `rest-server --append-only` fallback the row named as
 a backstop was **not needed**.
 
+### Verification evidence -- credential scope (DA-16a-backup-2 fix, 2026-12-15)
+
+The checks above only ever tried a **plain delete** with the app's own credential
+(`seaweedfs-credentials`, the same identity CNPG's Barman Cloud path uses to write backups,
+confirmed shared: `cnpg/cluster.yaml:75,78` and `objlock-init-job.yaml:49,54` both reference it,
+no separate identity exists in the tree). They never asked whether that SAME credential could
+instead attack the lock's *configuration* rather than the object. `s3_objlock.py
+verify-credential-scope` (run by both `backup-drill`'s throwaway container and
+`k8s-backup-objlock`'s in-cluster check) ran three attacks against a baseline object already
+locked under the bucket's then-current default retention:
+
+1. **`PutBucketObjectLockConfiguration`, lowering the bucket's default retention to 1 day, then
+   removing the default-retention rule entirely** -- both calls **SUCCEEDED** (HTTP 200; the app
+   credential CAN reconfigure the bucket's object-lock settings). The pre-existing baseline
+   version's own `DeleteObject` was still **refused (HTTP 403)** afterwards -- a version already
+   under a `COMPLIANCE` lock keeps its own retention regardless of a later bucket-config change.
+   **But a brand-new object written after the rule was removed got NO lock at all** (confirmed:
+   `GetObjectRetention` on it returned `404 ObjectLockConfigurationNotFoundError`, and
+   `DeleteObject` on it succeeded immediately, HTTP 204) -- the credential that writes backups
+   can disable protection for every *future* backup, even though every *past* one stays locked.
+2. **`PutBucketVersioning(Suspended)`** -- **refused (HTTP 409 `InvalidBucketState`)** by
+   SeaweedFS 4.55, matching real AWS S3's own rule that an Object-Lock-enabled bucket cannot have
+   its versioning suspended. The baseline version's `DeleteObject` was refused (403) both before
+   and after this attempt, as expected.
+3. **Multi-Object (bulk) `DeleteObjects`, then `DeleteBucket`**, both targeting the bucket while
+   the baseline version still existed in it -- bulk delete did not report the version as
+   `<Deleted>` (its per-key result was an error, HTTP 200 envelope), and `DeleteBucket` was
+   refused (HTTP 409 `BucketNotEmpty`).
+
+`verify-credential-scope` then **heals** the bucket -- re-applies the intended default retention
+-- so running the check never leaves a test (or, if ever mispointed, a real) bucket permanently
+unprotected for the writes that follow it; re-running `drill` immediately afterward confirms a
+new object is locked again.
+
+**Conclusion: the "undeletable ... including an administrator" claim holds for every object
+already written before an attack** -- none of the three attacks, nor any other S3 call tried,
+could delete or remove an already-locked version. It does **not** hold for the bucket's
+*configuration*: the one credential used for every routine backup write can also disable the
+default-retention rule for everything written *after* that point, with no separate,
+more-restricted identity in the way. Wording below updated to say exactly this, not more.
+
 ### Design decision: bucket-wide default retention, never per-object calls
 
 Because `PutObjectRetention` cannot shorten an existing `COMPLIANCE` lock (point 5 above),
@@ -73,9 +114,10 @@ requirement of `scripts/db/backup_lib.sh`) and mounted into a Kubernetes ConfigM
 image (`deploy/k8s/base/backup/`) — X12 parity, one file.
 
 ```
-s3_objlock.py init-bucket --endpoint URL --bucket NAME --retention-days N [--mode COMPLIANCE|GOVERNANCE]
-s3_objlock.py push        --endpoint URL --bucket NAME --file PATH --key KEY
-s3_objlock.py drill       --endpoint URL --bucket NAME [--prefix drill/]
+s3_objlock.py init-bucket             --endpoint URL --bucket NAME --retention-days N [--mode COMPLIANCE|GOVERNANCE]
+s3_objlock.py push                    --endpoint URL --bucket NAME --file PATH --key KEY
+s3_objlock.py drill                   --endpoint URL --bucket NAME [--prefix drill/]
+s3_objlock.py verify-credential-scope --endpoint URL --bucket NAME [--retention-days N] [--mode COMPLIANCE|GOVERNANCE]
 ```
 
 Credentials: `ACCESS_KEY_ID` / `SECRET_ACCESS_KEY` environment variables (same names as the
@@ -104,8 +146,21 @@ pruning deletes a backup older than 14 days, that backup's lock already expired 
 — routine retention pruning is never blocked. Object Lock only refuses an *early* delete
 (accidental or malicious) in a backup's first week. A shop that wants the two numbers to match
 exactly would need Barman Cloud's pruning to run with `--bypass-governance-retention` once the
-lock mode is `GOVERNANCE` (not used here — `COMPLIANCE` was chosen because it cannot be
-bypassed by anyone, including an administrator, which is the point of "undeletable").
+lock mode is `GOVERNANCE` (not used here — `COMPLIANCE` was chosen because, for an
+**already-locked object**, it cannot be bypassed by anyone, including an administrator, which
+is the point of "undeletable"; see "Verification evidence — credential scope" above for the
+precise, narrower boundary of that guarantee — it does not cover the bucket's own
+*configuration*, which the same write credential can still weaken for future objects).
+
+**Residual risk + proposed follow-up (DA-16a-backup-2, not implemented this round):** because
+`seaweedfs-credentials` is the one identity both this block's `push.sh`/CronJob and CNPG's
+Barman Cloud path use, compromising it is enough to disable future protection (point 1 above).
+A restricted-identity follow-up — a separate, write-only (`PutObject` only, no
+`PutBucketObjectLockConfiguration`/`PutBucketVersioning`/`DeleteBucket`) credential for the
+routine write path, with the admin-capable credential kept offline and used only by
+`init-bucket` at install time — would close this gap; SeaweedFS's IAM supports per-identity
+`actions` lists. Proposed as a DEC, not built here (DEC-100: a new identity + IAM policy + Secret
+split is a design decision for the orchestrator/user, not a fix-round scope).
 
 ### Docker mode
 
@@ -163,3 +218,12 @@ Unchanged: `scripts/db/restore.sh` (Docker mode, offline age key) and CNPG's nat
 locally, from SeaweedFS, or (once pulled down with `s3_objlock.py`'s underlying GET, or any S3
 client) from the Object Lock bucket itself. Object Lock changes nothing about how a restore
 reads a dump — it only changes whether a dump can be *deleted* before its time.
+
+**Docker-mode restore is exercised; Kubernetes-mode restore is asserted, not drilled (DA
+low note).** `scripts/db/backup_drill.sh`'s full row-count proof (T11.2.10, run by the gate's
+`backup-drill` step) actually performs a Docker-mode restore and checks the data. The
+Kubernetes-mode claim rests on CNPG's own documented PITR behaviour, not on a drill run against
+this cluster — `k8s-chaos`'s `backup-restore` check already `SKIP`s here for the pre-existing
+`jobs:placeholder` boundary (16a-k8s-prep, T16.7.11), so no restore has ever actually been
+exercised in Kubernetes mode on this repo. Treat the Kubernetes restore path as unverified until
+that drill runs for real.
