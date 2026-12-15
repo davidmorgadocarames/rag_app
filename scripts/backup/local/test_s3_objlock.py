@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -153,6 +155,104 @@ class VerifyCredentialScopeHealTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         config_calls = client.config_calls()
         self.assertEqual(len(config_calls), 2, "no heal call when nothing was weakened")
+
+
+class GetBucketDefaultRetentionTest(unittest.TestCase):
+    """16a-backup-iam (DEC-146 option C): pure XML-parsing unit test for the new
+    get_bucket_default_retention helper -- no network, a FakeClient that only overrides
+    _request with a canned GetBucketObjectLockConfiguration response body."""
+
+    def _client_with_response(self, status: int, body: str) -> s3_objlock.S3Client:
+        client = s3_objlock.S3Client("http://example.invalid", "ak", "sk")
+        client._request = lambda *a, **kw: (status, {}, body.encode())  # type: ignore[method-assign]
+        return client
+
+    def test_parses_mode_and_days(self) -> None:
+        body = (
+            '<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>"
+            "<Mode>COMPLIANCE</Mode><Days>7</Days></DefaultRetention></Rule>"
+            "</ObjectLockConfiguration>"
+        )
+        mode, days = self._client_with_response(200, body).get_bucket_default_retention("b")
+        self.assertEqual((mode, days), ("COMPLIANCE", 7))
+
+    def test_no_default_rule_returns_none_none(self) -> None:
+        body = (
+            '<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"
+        )
+        mode, days = self._client_with_response(200, body).get_bucket_default_retention("b")
+        self.assertEqual((mode, days), (None, None))
+
+    def test_non_200_returns_none_none(self) -> None:
+        mode, days = self._client_with_response(404, "").get_bucket_default_retention("b")
+        self.assertEqual((mode, days), (None, None))
+
+
+class DrillRetentionDriftTest(unittest.TestCase):
+    """16a-backup-iam (DEC-146 option C): cmd_drill's --expected-retention-days check must FAIL
+    the whole drill (before even writing a test object) the moment the bucket's live default
+    retention differs from what the caller expects -- this is the detective control for
+    DA-16a-backup-2's attack-a (lowering/removing the default retention), proven here without a
+    real server."""
+
+    class _Args:
+        def __init__(self, expected_retention_days):
+            self.endpoint = "http://example.invalid"
+            self.bucket = "b"
+            self.access_key_env = "FAKE_AK"
+            self.secret_key_env = "FAKE_SK"
+            self.prefix = "drill/"
+            self.mode = "COMPLIANCE"
+            self.expected_retention_days = expected_retention_days
+
+    def setUp(self) -> None:
+        os.environ["FAKE_AK"] = "ak"
+        os.environ["FAKE_SK"] = "sk"
+
+    def _run_with_fake_retention(self, mode, days, expected_days):
+        args = self._Args(expected_days)
+        client = s3_objlock._client_from_args(args)
+        client.get_bucket_default_retention = lambda bucket: (mode, days)  # type: ignore[method-assign]
+        # Everything AFTER the retention-drift check is irrelevant to these tests (it needs a
+        # real server); stop deterministically right there instead of hitting the network.
+        client.put_object = lambda *a, **kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            s3_objlock.S3Error(599, "stopped-after-retention-check (test stub)")
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), unittest.mock.patch.object(
+            s3_objlock, "_client_from_args", return_value=client
+        ):
+            rc = s3_objlock.cmd_drill(args)
+        return rc, buf.getvalue()
+
+    def test_matching_retention_passes_the_check(self) -> None:
+        rc, out = self._run_with_fake_retention("COMPLIANCE", 7, 7)
+        self.assertNotIn("RETENTION DRIFT", out)
+        self.assertIn("still", out)
+        # the stub above makes the drill fail right after, on the (irrelevant here) put_object
+        # call -- proves the retention check itself did not block a matching value.
+        self.assertEqual(rc, 1)
+        self.assertIn("stopped-after-retention-check", out)
+
+    def test_lowered_days_is_reported_as_drift_and_fails_immediately(self) -> None:
+        rc, out = self._run_with_fake_retention("COMPLIANCE", 1, 7)
+        self.assertEqual(rc, 1)
+        self.assertIn("RETENTION DRIFT", out)
+        self.assertIn("is COMPLIANCE 1d, expected COMPLIANCE 7d", out)
+
+    def test_removed_default_rule_is_reported_as_drift(self) -> None:
+        rc, out = self._run_with_fake_retention(None, None, 7)
+        self.assertEqual(rc, 1)
+        self.assertIn("RETENTION DRIFT", out)
+        self.assertIn("NO default Object Lock retention rule", out)
+
+    def test_no_expectation_skips_the_check_entirely(self) -> None:
+        rc, out = self._run_with_fake_retention("COMPLIANCE", 1, None)
+        self.assertNotIn("RETENTION DRIFT", out)
+        self.assertEqual(rc, 1)
+        self.assertIn("stopped-after-retention-check", out)
 
 
 if __name__ == "__main__":

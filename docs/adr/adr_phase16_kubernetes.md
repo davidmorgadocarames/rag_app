@@ -893,3 +893,46 @@ Mailpit smarthost (catches everything, no real delivery). Nothing in this phase 
 email leave the host. The on-prem production overlay (16a-overlay/16a-install, not built yet)
 must patch `smtp_smarthost`/`to` with a real relay + recipient via a SealedSecret before any
 alert is expected to reach a real inbox -- not done here, flagged for those blocks.
+
+## 16a-backup-iam (2026-12-15): SeaweedFS IAM identity split (DEC-146 option A) BLOCKED upstream; detective retention-drift control (option C) built and real
+
+**Attempted fix, found impossible on the pinned SeaweedFS build.** DEC-146 option A asked for a
+write-only identity (no `PutBucketObjectLockConfiguration`/`PutBucketVersioning`/`DeleteBucket`
+rights) for `push.sh`/Barman, with an admin identity kept offline. Before wiring any Secret/
+manifest, the mechanism was verified the same way the original `16a-backup` block verified
+Object Lock itself: live, in a throwaway container running the EXACT command
+`deploy/k8s/base/services/seaweedfs.yaml`/`compose.backup.yml` both use
+(`weed server -dir=/data -s3 -s3.config=<identities.json> ...`, pinned digest
+`chrislusf/seaweedfs@sha256:7ca4…42b9`, tag `4.55`). Result: **the per-identity `actions` list is
+not enforced for any data-plane or bucket-config S3 call** — confirmed three independent ways
+(unconfigured access key, known key with the wrong secret, and zero `Authorization` header at
+all, the last one cross-checked from a *different* container on the Docker bridge network to
+rule out a loopback/port-mapping artefact) against `PutObject`, `DeleteObject`, bulk
+`DeleteObjects`, `PutBucketObjectLockConfiguration`, `PutBucketVersioning` and `DeleteBucket` —
+all succeed or fail purely on the object-lock/S3 rules themselves, never on the caller's
+identity. The one exception found is `-autoCreateBucket`'s own admin-only gate at bucket-creation
+time, unrelated to reads/writes on an existing bucket. Full reproduction steps (including the
+`security.toml` `jwt.filer_signing.key` fix needed just to clear the unrelated
+"Failed to load IAM configuration" STS error, which made no difference to the result) are in
+`docs/BACKUP_RESTORE.md` "16a-backup-iam". **A write-only identity split would therefore be
+security theatre today, not a real control** — worse than DEC-146's original framing, which
+assumed `actions` restrictions were the gate.
+
+Per the senior-engineer workflow's "row is wrong/impossible" rule, option A is not implemented as
+a working control this round; three options (investigate a different SeaweedFS invocation shape;
+accept as a documented residual risk relying on the network boundary + the detective control
+below; or a network-layer proxy/NetworkPolicy restriction instead of S3 IAM) are recorded in
+`docs/BACKUP_RESTORE.md` with a recommendation, for the orchestrator/user to decide.
+
+**Option C (detective control): built, real, independent of the finding above.** `s3_objlock.py
+drill --expected-retention-days N` now fetches the bucket's LIVE default retention
+(`get_bucket_default_retention`, a new `GetBucketObjectLockConfiguration` parse) and fails the
+whole drill immediately if it does not match `N`/the configured mode, or if the default-retention
+rule is missing — the exact DA-16a-backup-2 attack-a weakening. Wired into
+`scripts/backup/local/drill.sh` (Docker), `objlock-drill-cronjob.yaml` (Kubernetes — a drift now
+makes that Job fail, which is the **existing** `RestoreDrillFailed` alert/`kube_job_status_failed`
+signal 16a-alerting already wired — no new metric invented), and both of `scripts/gate.sh`'s
+`backup_drill_objlock`/`step_k8s-backup-objlock`. Proven for real: removing a throwaway bucket's
+default-retention rule makes the next `drill` run print `RETENTION DRIFT` and exit 1, where it
+previously printed `PASS`. 7 new unit tests in `test_s3_objlock.py` cover the XML parsing and the
+drill's early-fail branch without a server.

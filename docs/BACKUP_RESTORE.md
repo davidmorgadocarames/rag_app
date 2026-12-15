@@ -167,6 +167,81 @@ routine write path, with the admin-capable credential kept offline and used only
 `actions` lists. Proposed as a DEC, not built here (DEC-100: a new identity + IAM policy + Secret
 split is a design decision for the orchestrator/user, not a fix-round scope).
 
+### 16a-backup-iam (DEC-146 = A + C, 2026-12-15) — the identity-split fix was attempted and is BLOCKED upstream; the detective control is built and real
+
+**Self-reported finding, found while implementing DEC-146 option A:** the restricted-identity
+follow-up proposed above cannot be made effective on the pinned SeaweedFS digest/invocation this
+project uses (`chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9`,
+tag 4.55, started as `weed server -dir=/data -s3 -s3.config=<identities.json> ...` — the exact
+command `deploy/k8s/base/services/seaweedfs.yaml` and `deploy/backup/compose.backup.yml` both
+run). Proven live, three independent ways, against a throwaway container with a correctly-loaded
+`s3_config.json` (verbatim copy of `weed s3 -h`'s own documented example, no parse error, no
+"Failed to load IAM configuration" error once `security.toml`'s `jwt.filer_signing.key` is also
+set — see below):
+
+1. A `PutObject` with a **completely unrelated, never-configured access key** (not present in
+   the identities file at all) succeeds against an existing, already-locked bucket.
+2. A `PutObject` with a **known access key but the wrong secret** (so the SigV4 signature is
+   cryptographically invalid) succeeds too.
+3. A raw `PUT` with **no `Authorization` header at all** succeeds — confirmed from a *different*
+   container on the Docker bridge network (ruling out any loopback/port-mapping quirk on the
+   test harness side), and confirmed for `DeleteObject` too (204) against a plain, non-locked
+   test bucket.
+
+Only ONE thing is genuinely gated by identity in this setup: `-autoCreateBucket`'s own
+admin-only rule (an unauthenticated `PUT` that would auto-create a bucket is refused, 403) — this
+is a bucket-*creation*-time check, unrelated to reads/writes/deletes on a bucket that already
+exists. Every per-object and per-bucket-config S3 call tested (`PutObject`, `DeleteObject`,
+`DeleteObjects` bulk, `PutBucketObjectLockConfiguration`, `PutBucketVersioning`, `DeleteBucket`)
+is accepted or refused purely on its own merits (the Object Lock mechanism itself, or S3's own
+rules like "can't delete a non-empty bucket") — **never** on the caller's identity or actions
+list. Splitting `seaweedfs-credentials` into a write-only identity and an admin identity would
+therefore be security theatre today: the write-only identity's `actions: ["Write"]` restriction
+would not actually stop it from calling `PutBucketObjectLockConfiguration`/`PutBucketVersioning`/
+`DeleteBucket`, because NOTHING stops any caller, authenticated or not, from calling them on an
+existing bucket. This is a materially **worse** residual risk than DEC-146 originally scoped (it
+assumed identity *actions* were the gate; they are not enforced at all in this configuration).
+
+**Per the senior-engineer workflow's "row is wrong/impossible" rule, option A is not implemented
+as a real control this round.** Options for the orchestrator/user:
+- **(A1)** Investigate further (a different SeaweedFS invocation shape — e.g. a standalone
+  `weed filer` + `weed s3 -filer=... -config=...` instead of the combined `server -s3` flags, or
+  a newer/older SeaweedFS release) in a dedicated follow-up block, then retry the identity split.
+  Real fix, unknown effort/feasibility.
+- **(A2)** Accept this as a documented residual risk (the single shared credential — and in fact
+  any guessed/absent credential — can read/write/delete anything in the store today) and rely on
+  the network boundary (SeaweedFS is only reachable inside the cluster/compose network, never
+  exposed) plus the detective control below. Zero extra work.
+- **(A3)** Put a reverse proxy / `NetworkPolicy` in front of SeaweedFS that blocks the specific
+  dangerous query strings (`?object-lock`, `?versioning`, bucket-root `DELETE`) for the backup
+  write path, enforcing the restriction at the network layer instead of relying on SeaweedFS's
+  own (non-functional) IAM. Bigger, not attempted this round.
+
+Recommendation: **(A2)** for now, pending the user's decision on whether (A1) is worth a
+dedicated investigation block.
+
+**Option C (detective control) was built and IS real, independent of the above finding:**
+`s3_objlock.py drill --expected-retention-days N` now also calls the new
+`get_bucket_default_retention()` and FAILS the whole drill (before writing any test object) if
+the bucket's live default retention (mode + days) does not exactly match `N`/the configured
+mode, or if the default-retention rule is missing entirely. Proven for real against a throwaway
+container: removing the default-retention rule (the exact DA-16a-backup-2 attack-a weakening)
+makes the next `drill` run print `RETENTION DRIFT` and exit 1, where it previously printed
+`PASS` regardless. Wired into:
+- `scripts/backup/local/drill.sh` (Docker, `--expected-retention-days "${BACKUP_OBJLOCK_RETENTION_DAYS:-7}"`)
+  — the signal is the same as today (exit status + log line), per DEC-145 (open).
+- `deploy/k8s/base/backup/objlock-drill-cronjob.yaml` (`--expected-retention-days=7`, matching
+  `objlock-init-job.yaml`'s own `--retention-days=7`) — a drift makes the CronJob's Job fail,
+  which is the **existing** `RestoreDrillFailed` alert (`deploy/prometheus/alerts/backup.yml`,
+  `kube_job_status_failed{job_name=~"backup-objlock-drill-.*"}`) — no new metric needed; that
+  rule's description now names "a changed default retention" as one of its causes.
+- `scripts/gate.sh`'s `backup_drill_objlock` and `step_k8s-backup-objlock` (both now pass
+  `--expected-retention-days`, proving the check against both the throwaway container and the
+  live in-cluster SeaweedFS).
+- Unit-tested without a server: `scripts/backup/local/test_s3_objlock.py`'s
+  `GetBucketDefaultRetentionTest` (XML parsing) and `DrillRetentionDriftTest` (the drill's
+  early-fail branch) — 7 new tests, all independent of the IAM-enforcement finding above.
+
 ### Docker mode
 
 ```
@@ -213,8 +288,8 @@ Wiring `objlock-init-job.yaml` into `scripts/k8s/deploy-local.sh`'s apply-and-wa
 |---|---|---|---|
 | Backup failed | Kubernetes | `cnpg_collector_last_failed_backup_timestamp` (CNPG's own exporter, port 9187) rising, or `cnpg_collector_last_available_backup_timestamp` not advancing | Already scraped, verified live on this cluster — no new code |
 | Drill overdue | Kubernetes | `time() - kube_cronjob_status_last_successful_time{namespace="secrag",cronjob="backup-objlock-drill"} > <period>` | `kube-state-metrics` already runs in this cluster |
-| Drill failed | Kubernetes | `kube_job_status_failed{namespace="secrag",job_name=~"backup-objlock-drill-.*"} > 0` | same source |
-| Backup/drill failed or overdue | Docker | exit code of `scripts/backup/local/push.sh` / `drill.sh`, and the absence of a fresh `backup-drill: PASS (object lock verified)` line | no Prometheus assumed on a single-server install; the app notifier reads the script's exit status/log, per T16.7.6 |
+| Drill failed (incl. a retention drift, 16a-backup-iam) | Kubernetes | `kube_job_status_failed{namespace="secrag",job_name=~"backup-objlock-drill-.*"} > 0` | same source; the drill Job now also fails if `s3_objlock.py drill --expected-retention-days` detects the bucket's default retention no longer matches `objlock-init-job.yaml`'s value — see "16a-backup-iam" above |
+| Backup/drill failed or overdue (incl. a retention drift) | Docker | exit code of `scripts/backup/local/push.sh` / `drill.sh`, and the absence of a fresh `backup-drill: PASS (object lock verified)` line | no Prometheus assumed on a single-server install; the app notifier reads the script's exit status/log, per T16.7.6 |
 
 ## Restore
 
