@@ -63,7 +63,7 @@ from rag_app.security import (
     verify_password,
 )
 from rag_app.signup_cap import release_new_account, reserve_new_account
-from rag_app.switches.store import is_user_suspended
+from rag_app.switches.store import is_general_lockdown_active, is_user_suspended
 
 logger = logging.getLogger("rag_app.api.auth")
 
@@ -197,7 +197,17 @@ def get_current_user(session: SessionDep, http: Request) -> User:
     full access until it expired on its own. The same per-request check ``login()`` does is
     repeated here, next to ``must_change_password`` (same pattern, same file); a DB error
     during the check propagates (fails closed -- ``is_user_suspended``/``is_engaged`` have no
-    ``except``), unlike the non-security ``email:pause_sends`` check which fails open."""
+    ``except``), unlike the non-security ``email:pause_sends`` check which fails open.
+
+    T15.14.1 (block 15-switches-wire): ``general:lockdown`` -- CurrentUserDep is the single
+    choke point every authenticated route goes through (DA-15-switches-be-1-r1's re-check
+    found no bypass: no websocket/SSE route, no refresh-token endpoint, every route incl. the
+    chat stream and every admin route resolves this same dependency) -- an admin role is
+    exempt (so the admin switches API itself, and every other admin route, stays reachable to
+    lift the lockdown), every other role is refused a plain 403 while the switch is engaged.
+    Same fail-closed contract as the suspend check right above (no ``except`` around
+    ``is_general_lockdown_active``, a store read error propagates as a 500, never silently
+    lets a locked-down caller through)."""
     cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
     if cookie_raw is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
@@ -207,6 +217,8 @@ def get_current_user(session: SessionDep, http: Request) -> User:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or expired session")
     if is_user_suspended(session, user.id):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "account suspended")
+    if user.role != "admin" and is_general_lockdown_active(session):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "general lockdown is active")
     if (
         user.must_change_password
         and (http.method, http.url.path) not in FORCED_CHANGE_ALLOWED_ROUTES
@@ -259,21 +271,22 @@ def register(
     # 15-G3 builds the real admin "Accounts" UI -- `dev_only_flag()` makes it impossible to
     # set with ENV=prod (rag_app.config.check_dev_only_flags).
     #
-    # T15.9.4 (DEC-072 = D1, changes-since-plan item (b)): in `demo` mode ONLY, a request that
-    # carries an `invite` field is the one and only other way in -- enterprise mode refuses
-    # even with a token (never even attempts to redeem it: no DB round trip, no timing
-    # difference to leak between the two modes a single deployment can never be both of
-    # anyway). Every closed-signup outcome (no token, an unknown/expired/revoked/already-
-    # redeemed token, wrong mode, or the daily cap) reuses the exact SAME atomic-consume
-    # shape every other X10 token in this codebase already relies on for parity
-    # (`_consume_password_reset_token` etc. never special-case "expired" vs "unknown" either)
-    # and the SAME generic 403 wording -- reusing 15-FP's timing-parity principle: whatever
-    # the exact reason a demo-mode caller is refused, it must look and cost the same.
+    # T15.9.4 (DEC-072 = D1, changes-since-plan item (b)): in `invite` mode ONLY (T15.10.3/
+    # DEC-078: renamed from `demo`), a request that carries an `invite` field is the one and
+    # only other way in -- enterprise mode refuses even with a token (never even attempts to
+    # redeem it: no DB round trip, no timing difference to leak between the two modes a single
+    # deployment can never be both of anyway). Every closed-signup outcome (no token, an
+    # unknown/expired/revoked/already-redeemed token, wrong mode, or the daily cap) reuses the
+    # exact SAME atomic-consume shape every other X10 token in this codebase already relies on
+    # for parity (`_consume_password_reset_token` etc. never special-case "expired" vs
+    # "unknown" either) and the SAME generic 403 wording -- reusing 15-FP's timing-parity
+    # principle: whatever the exact reason an invite-mode caller is refused, it must look and
+    # cost the same.
     settings = get_settings()
     invite_claimed = False
     invite_id: uuid.UUID | None = None
     if not settings.auth_allow_open_signup:
-        if settings.auth_mode == "demo" and request.invite:
+        if settings.auth_mode == "invite" and request.invite:
             if not reserve_new_account(session, settings.new_account_daily_cap):
                 metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
                 audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
@@ -286,11 +299,13 @@ def register(
                 # Not yet committed (X10: the redeem attempt matched zero rows, nothing to
                 # undo) -- only the ALREADY-COMMITTED cap reservation above needs giving back.
                 release_new_account(session, settings.new_account_daily_cap)
-                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="auth_mode_demo").inc()
+                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="auth_mode_invite").inc()
                 raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
             invite_claimed = True
         else:
-            reason = "auth_mode_demo" if settings.auth_mode == "demo" else "auth_mode_enterprise"
+            reason = (
+                "auth_mode_invite" if settings.auth_mode == "invite" else "auth_mode_enterprise"
+            )
             metrics.SIGNUP_BLOCKED_TOTAL.labels(reason=reason).inc()
             raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
 
@@ -701,6 +716,17 @@ def login(
         )
         session.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "account suspended")
+    # T15.14.1 (block 15-switches-wire): ``general:lockdown`` -- a non-admin credential that
+    # is otherwise perfectly correct still never gets a session while the switch is engaged
+    # (an admin logging in to LIFT the lockdown must still be able to); same per-request
+    # check as ``get_current_user`` above, repeated here so a lockdown started before this
+    # attempt also refuses a brand-new login, not only an already-open session.
+    if user.role != "admin" and is_general_lockdown_active(session):
+        audit.record_event(
+            session, audit.EVENT_LOGIN_FAILURE, user_id=user.id, result="general_lockdown"
+        )
+        session.commit()
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "general lockdown is active")
 
     lockout.clear_lockout(session, settings.lockout_hmac_secret, request.email)
     # T12.5.3: login no longer returns a JWT -- only the session + CSRF cookies.

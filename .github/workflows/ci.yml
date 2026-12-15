@@ -63,10 +63,15 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Install dependencies (pinned CPU torch first, as in backend/Dockerfile)
+      # DEBT-008: hash-locked, as in backend/Dockerfile/scripts/gate.sh -- --require-hashes
+      # refuses anything not listed with a matching hash; --extra-index-url is now always
+      # passed explicitly (requirements-torch.txt no longer embeds --index-url: that directive
+      # REPLACES the default index for anything resolved from the file, which broke
+      # `uv pip compile`'s combined resolution while writing these lock files).
+      - name: Install dependencies (pinned CPU torch first, hash-locked, as in backend/Dockerfile)
         run: |
-          pip install -r requirements-torch.txt
-          pip install -r requirements-dev.txt
+          pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-torch.lock.txt
+          pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-dev.lock.txt
       - name: Ruff (lint)
         run: ruff check .
       - name: Ruff (format check)
@@ -496,11 +501,12 @@ jobs:
         # scripts/prereqs/install.sh and the Dockerfile) -- not a floating/latest install,
         # and npm's own installer verifies the package from the official registry.
         run: npm install -g npm@11.20.0
-      - name: Backend venv (CPU torch as in backend/Dockerfile, then the pins)
+      # DEBT-008: hash-locked, as in backend/Dockerfile/scripts/gate.sh.
+      - name: Backend venv (CPU torch as in backend/Dockerfile, then the pins, hash-locked)
         run: |
           python -m venv backend/.venv
-          backend/.venv/bin/pip install --quiet -r backend/requirements-torch.txt
-          backend/.venv/bin/pip install --quiet -r backend/requirements-dev.txt
+          backend/.venv/bin/pip install --quiet --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r backend/requirements-torch.lock.txt
+          backend/.venv/bin/pip install --quiet --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r backend/requirements-dev.lock.txt
       - name: Frontend dependencies (npm audit needs the lock tree)
         working-directory: frontend
         run: npm ci --no-audit --no-fund

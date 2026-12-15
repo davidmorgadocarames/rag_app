@@ -1,10 +1,14 @@
 # Corpus versions: multi-corpus coexistence + the extended fetch
 
-> T17.pre.0 / T17.pre.0a / T17.pre.0b / T17.pre.0c / T17.pre.2 (block `17-A`). Code:
+> T17.pre.0 / T17.pre.0a / T17.pre.0b / T17.pre.0c / T17.pre.2 (block `17-A`); T17.pre.3 /
+> T17.pre.5 (block `17-B`, ingest + activate + promotion procedure). Code:
 > `backend/migrations/versions/0019_corpus_versions.py`, `backend/src/rag_app/indexing.py`,
-> `backend/src/rag_app/retrieval.py`, `scripts/fetch_corpus.py`. Tests:
-> `backend/tests/test_corpus_versions.py`, `backend/tests/test_indexing.py`,
-> `backend/tests/test_retrieval.py`, `backend/tests/test_fetch_corpus_extended.py`.
+> `backend/src/rag_app/retrieval.py`, `backend/src/rag_app/ingestion/pipeline.py`,
+> `backend/src/rag_app/ingestion/__main__.py`, `scripts/fetch_corpus.py`,
+> `scripts/promote_corpus_version.sh`. Tests: `backend/tests/test_corpus_versions.py`,
+> `backend/tests/test_indexing.py`, `backend/tests/test_retrieval.py`,
+> `backend/tests/test_fetch_corpus_extended.py`, `backend/tests/test_ingestion_pipeline.py`,
+> `backend/tests/test_ingestion_main.py`.
 
 ## Why
 
@@ -67,6 +71,53 @@ now validates every item's `title`/`notes`/`url` through `rag_app.corpus.metadat
 (`DEFAULT_PROFILE.attribution`) once at the manifest's top level -- the wiring
 `docs/corpus/CORPUS_PROFILE.md`'s own "self-reported boundaries" named as not done yet.
 
+## Ingesting a second corpus version (T17.pre.3, block 17-B)
+
+The extended fetch's manifest is now wired into the ingestion pipeline, into its OWN
+output directories so it never overwrites the default corpus (version 1):
+
+```bash
+# 1. fetch (heavy: real network, ~100+ files) -- already covered by block 17-A
+python scripts/fetch_corpus.py --extended
+
+# 2. ingest into separate dirs (never touches data/markdown or data/chunks)
+cd backend && PYTHONPATH=src python -m rag_app.ingestion \
+  --data-dir ../data \
+  --manifest ../data/corpus_manifest_extended.json \
+  --raw-md-dir ../data/raw_md_extended \
+  --markdown-out ../data/markdown_extended \
+  --chunks-out ../data/chunks_extended
+
+# 3. index as corpus version 2, NOT active yet (register_corpus_version is automatic,
+#    active=False by default -- see indexing.main)
+PYTHONPATH=src python -m rag_app.indexing \
+  --chunks ../data/chunks_extended/chunks.jsonl \
+  --manifest ../data/chunks_extended/chunks.manifest.json \
+  --corpus-version 2
+```
+
+## Promotion procedure (T17.pre.5, block 17-B)
+
+Activating a new corpus version must never happen before the SAME eval gate every other
+block runs (the existing golden sets, testing TODAY's questions) still passes against it --
+"old metrics >= previous baseline" (per the corpus-version promotion plan, T17.pre.5). `scripts/
+promote_corpus_version.sh <new_version> <rollback_version>` does exactly this, as one
+step: activates `<new_version>`, runs `python -m rag_app.eval.gate --require-stack`
+against it, and on FAIL re-activates `<rollback_version>` automatically (version 1's chunks
+are never touched by any of this -- only which version `corpus_versions.active` points at).
+On PASS the script prints, but does NOT itself run, the command to write the new baseline
+(`--update-baseline --update-v2-baseline`) -- accepting a new baseline is a deliberate,
+reviewed step, never an automatic side effect of a script a human might re-run.
+
+```bash
+scripts/promote_corpus_version.sh 2 1
+```
+
+Needs the real stack (Postgres + Ollama) reachable, same as `scripts/gate.sh --only eval
+--require-stack`. **Not run in block 17-B** (HEAVY-WORK RULE: no real eval/Ollama run while
+the user is on the PC) -- the orchestrator runs it once the corpus is actually fetched and
+ingested (step 1 above is also not run in this block, same rule).
+
 ## Self-reported boundaries
 
 - **No 30-day purge of inactive corpus versions yet.** The schema/index this block ships
@@ -83,10 +134,22 @@ now validates every item's `title`/`notes`/`url` through `rag_app.corpus.metadat
   considered, but this repo's pinned `pgvector/pgvector:pg16` image was not checked to
   confirm the GUC exists on it; the partial-index approach needs no new runtime
   dependency and works on every pgvector version this repo has ever pinned.
-- **The extended fetch's manifest is not wired into `rag_app.ingestion.pipeline` yet.**
-  `run_ingestion` still only reads `data/corpus_manifest.json` (the default/curated
-  corpus); reading `corpus_manifest_extended.json` as corpus version 2 is the Ingest row
-  (T17.pre.3, block 17-B), not this one.
+- **(17-A boundary, closed by 17-B) The extended fetch's manifest was not wired into
+  `rag_app.ingestion.pipeline` at the end of block 17-A** -- `run_ingestion` only read
+  `data/corpus_manifest.json` (the default/curated corpus). T17.pre.3 (block 17-B) added
+  the `manifest_path`/`raw_md_dir`/`markdown_dir`/`chunks_dir` parameters (all optional,
+  defaulting to the exact pre-existing behaviour) so `corpus_manifest_extended.json` can be
+  ingested as corpus version 2 into its own output dirs -- see "Ingesting a second corpus
+  version" above.
+- **(17-B) The real `--extended` fetch + ingest + promote run has not happened yet.** This
+  block wrote the CLI wiring, the promotion script and draft golden items only (HEAVY-WORK
+  RULE); nobody has run `fetch_corpus.py --extended` against the real GitHub repos, so
+  there is no real corpus version 2 in any database yet, and the draft golden items in
+  `eval/golden_set_extended_draft.jsonl` have not been checked against a real manifest
+  (their `expected_doc` slugs are best-effort from the public OWASP Cheat Sheet Series/ASVS
+  filenames known at the time of writing -- they MUST be cross-checked against the actual
+  `corpus_manifest_extended.json` once that heavy fetch runs, before any item moves into
+  the gating golden set).
 - **`chunk_uid` MUST stay globally unique even across two different corpus versions**
   (the pre-existing global unique constraint was deliberately kept, not dropped, to keep
   migration 0019 expand-only) -- relies on the convention that different corpora produce

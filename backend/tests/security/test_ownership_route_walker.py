@@ -74,6 +74,12 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # expected to reactivate any account in the "expiring accounts" list; there is no
         # "owner" among admins to compare against.
         ("POST", "/admin/inactive/accounts/{user_id}/reactivate"),
+        # T15.15.1 (block 15-reqpanel-be): admin-only action on ANY request_log row, by
+        # design -- same shape as the erasure/invite/switch actions above: `admin:users` +
+        # MFA step-up gates WHO may call it, not WHICH `request_id`. The row only names
+        # which user/IP/feature the action targets; there is no "owner" among admins to
+        # compare against.
+        ("POST", "/admin/requests/{request_id}/actions"),
     }
 )
 

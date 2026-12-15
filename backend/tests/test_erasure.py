@@ -105,7 +105,13 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         "signup_invites",
         # T15.3.5 (0010): two new leaf-first steps, before users.
         "audit_events",
+        # T15.15.1 (0021, block 15-reqpanel-be): user_id's pseudonymisation step, same shape
+        # as audit_events above, before users.
+        "request_log",
         "daily_token_budget",
+        # T15.19.1 (0020, block dsar-export, dormant/X13): a real, direct FK to users.id,
+        # same "still explicit" shape as sessions/user_mfa/mfa_lockouts above.
+        "data_exports",
         "users",
     ]
     for step in erasure.PURGE_STEPS:
@@ -629,7 +635,12 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # purger's own job is to pseudonymise (null user_id on) exactly that one row.
         # daily_token_budget stays 0 -- this user never had a per-day token-budget row.
         "audit_events": 1,
+        # T15.15.1 (0021, block 15-reqpanel-be): same "always an entry, even 0" shape --
+        # this user never has a request_log row in this fixture.
+        "request_log": 0,
         "daily_token_budget": 0,
+        # T15.19.1 (0020, block dsar-export): this user never requested an export.
+        "data_exports": 0,
         "users": 1,
     }
     assert result.batches >= 8 + 1 + 1 + 1 and result.max_transaction_seconds < 2
@@ -647,7 +658,9 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "switches",
         "signup_invites",
         "audit_events",
+        "request_log",
         "daily_token_budget",
+        "data_exports",
         "users",
     ]
     gone = _counts(db_engine, user_id)

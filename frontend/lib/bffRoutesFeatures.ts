@@ -33,7 +33,33 @@ const ME_FEATURES_ROUTES: readonly FeatureRoute[] = [
   { method: "GET", pattern: /^\/me\/features$/, stage: "launched" },
 ];
 
-const FEATURE_ROUTES: readonly FeatureRoute[] = [...DUMMY_FEATURE_ROUTES, ...ME_FEATURES_ROUTES];
+// T15.19.1 (block dsar-export): "export my data" -- `stage: "dormant"` until a reviewed
+// promotion flips `backend/src/rag_app/api/features/data_export.py`'s own registration to
+// `"launched"` (see `backend/src/rag_app/features.py`'s `launch_target` convention); same
+// "does not exist" guarantee in the normal shape as the dummy feature's own fragment above.
+const DATA_EXPORT_ROUTES: readonly FeatureRoute[] = [
+  { method: "POST", pattern: /^\/account\/export$/, stage: "dormant" },
+  { method: "GET", pattern: /^\/account\/export\/status$/, stage: "dormant" },
+  { method: "GET", pattern: /^\/account\/export\/download$/, stage: "dormant" },
+];
+
+// T15.19.2 (block inactive-accounts, fix round 1): the self-service notice + the admin
+// "expiring accounts" list/reactivate action -- `stage: "launched"` (the feature is fully
+// live, not gated behind a promotion, same as `ME_FEATURES_ROUTES` above). Moved here from
+// `bffRoutes.ts` per that file's own header comment once `dsar-export` (which owned this file
+// while running) merged into `next`.
+const INACTIVE_ACCOUNTS_ROUTES: readonly FeatureRoute[] = [
+  { method: "GET", pattern: /^\/account\/inactivity-notice$/, stage: "launched" },
+  { method: "GET", pattern: /^\/admin\/inactive\/accounts$/, stage: "launched" },
+  { method: "POST", pattern: /^\/admin\/inactive\/accounts\/[^/]+\/reactivate$/, stage: "launched" },
+];
+
+const FEATURE_ROUTES: readonly FeatureRoute[] = [
+  ...DUMMY_FEATURE_ROUTES,
+  ...ME_FEATURES_ROUTES,
+  ...DATA_EXPORT_ROUTES,
+  ...INACTIVE_ACCOUNTS_ROUTES,
+];
 
 /** Every feature-route fragment that should be allowed right now, in the given shape --
  * same ``previewAll``/``stage`` contract as the backend's ``mounted_routers``. */

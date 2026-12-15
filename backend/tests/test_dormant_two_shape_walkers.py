@@ -64,6 +64,9 @@ _NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # T15.19.2 (block inactive-accounts): see test_ownership_route_walker.py's own copy
         # of this entry for the full reason (admin-only, no per-requester owner).
         ("POST", "/admin/inactive/accounts/{user_id}/reactivate"),
+        # T15.15.1 (block 15-reqpanel-be): see test_ownership_route_walker.py's own copy of
+        # this entry for the full reason (admin-only, no per-requester owner).
+        ("POST", "/admin/requests/{request_id}/actions"),
     }
 )
 

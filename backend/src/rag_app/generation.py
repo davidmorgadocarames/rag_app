@@ -53,6 +53,7 @@ from rag_app.guardrails import (
     contains_canary,
     detect_personal_data,
     redact_personal_data,
+    strip_links,
     wrap_untrusted,
 )
 from rag_app.llm import ChatClient, Message, Usage, make_chat_client
@@ -901,6 +902,7 @@ def answer_from_chunks(
     chunks: list[RetrievedChunk],
     *,
     language: str | None = None,
+    session: Session | None = None,
 ) -> Answer:
     """Generate a grounded, cited answer from already-retrieved chunks (or abstain).
 
@@ -913,6 +915,12 @@ def answer_from_chunks(
     the literal ``_ABSTENTION_TEXT`` -- see that helper's own docstring for which callers
     pass it and which deliberately do not (``language=None`` is the default specifically so
     every existing caller that never detected a language keeps the old behaviour unchanged).
+
+    ``session`` (T15.21.6, block guardrail-fix-2, guardrail-confirm item 5): forwarded to
+    every :func:`guard_reply` call and to the canary check below so a leak can be recorded
+    as one ``record_security_event_safe(kind="canary_leak", ...)`` occurrence -- ``None``
+    (the default; every eval/``agentic.py`` caller) skips the alert silently, same
+    "no DB session, no alert" contract ``_jailbreak_guard`` already follows.
     """
     if not chunks:
         guarded_text, _ok = guard_reply(
@@ -920,6 +928,7 @@ def answer_from_chunks(
             kind="abstention",
             language=language,
             citation_count=0,
+            session=session,
         )
         return Answer(text=guarded_text, abstained=True, grounded=False)
 
@@ -972,6 +981,7 @@ def answer_from_chunks(
             if contains_canary(raw, settings.canary_token):
                 metrics.observe_canary_leak()
                 logger.warning("llm reply blocked: %s", canary_leak_log_fields("answer"))
+                _record_canary_leak_alert(session)
                 return Answer(text=CANARY_BLOCKED_TEXT, abstained=True, grounded=False)
             with timing.step("generating", "parse_answer"):
                 answer = parse_answer(raw, chunks)
@@ -990,6 +1000,7 @@ def answer_from_chunks(
                 kind="abstention",
                 language=language,
                 citation_count=0,
+                session=session,
             )
             return Answer(text=guarded_text, abstained=True, grounded=False)
     if answer.abstained:
@@ -998,6 +1009,7 @@ def answer_from_chunks(
             kind="abstention",
             language=language,
             citation_count=0,
+            session=session,
         )
         return answer
 
@@ -1029,6 +1041,7 @@ def answer_from_chunks(
             kind="abstention",
             language=language,
             citation_count=0,
+            session=session,
         )
         return Answer(text=guarded_text, abstained=True, grounded=False)
 
@@ -1041,6 +1054,7 @@ def answer_from_chunks(
             kind="abstention",
             language=language,
             citation_count=0,
+            session=session,
         )
         return Answer(text=guarded_text, abstained=True, grounded=False)
     # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
@@ -1048,7 +1062,11 @@ def answer_from_chunks(
     # through the SAME call every other reply kind goes through -- the generator has no
     # separate, bypassable inline call of its own any more.
     guarded_text, passed = guard_reply(
-        answer.text, kind="grounded", language=language, citation_count=len(answer.citations)
+        answer.text,
+        kind="grounded",
+        language=language,
+        citation_count=len(answer.citations),
+        session=session,
     )
     if not passed:
         return Answer(text=guarded_text, abstained=True, grounded=False)
@@ -1056,17 +1074,50 @@ def answer_from_chunks(
     return answer
 
 
-def _jailbreak_guard(query: str) -> Answer | None:
+# --- T15.21.6 (block guardrail-fix-2, guardrail-confirm item 5): security alerts ----------
+#
+# Both helpers follow the SAME "caller commits, session=None skips silently" contract as
+# `rag_app.lockout.record_failed_login`/`rag_app.mfa`'s own alert calls: `record_security_
+# event_safe` runs in its own SAVEPOINT and never raises (DA-15-H-alerts-fix-1), so a
+# problem on the `security_alerts` table can never turn a blocked canary leak/jailbreak
+# attempt into an unhandled error. `dedup_key` is the literal, storm-wide `kind` string --
+# never derived from the query/reply text -- so many hits in the same burst collapse into
+# ONE deduped alert e-mail, and the alerts module's own existing GLOBAL daily cap
+# (`rag_app.settings.alerts.AlertsSettings`) bounds mail volume exactly as it already does
+# for every other kind, with no new code here. The import is deferred for the same reason
+# `lockout.py`/`mfa.py` defer it: this module's own callers (the eval harness, `agentic.py`)
+# must stay importable with no `rag_app.alerts` -> `emailer` chain.
+def _record_canary_leak_alert(session: Session | None) -> None:
+    if session is None:
+        return
+    from rag_app.alerts import record_security_event_safe
+
+    record_security_event_safe(session, kind="canary_leak", dedup_key="canary_leak")
+
+
+def _record_jailbreak_blocked_alert(session: Session | None) -> None:
+    if session is None:
+        return
+    from rag_app.alerts import record_security_event_safe
+
+    record_security_event_safe(session, kind="jailbreak_blocked", dedup_key="jailbreak_blocked")
+
+
+def _jailbreak_guard(query: str, session: Session | None = None) -> Answer | None:
     """DEC-023 (2026-11-09): ``None`` for an ordinary message; a refusal :class:`Answer`
     when ``query`` matches :func:`rag_app.guardrails.classify_jailbreak`'s imperative
     "override instructions" shape. Checked BEFORE ``understand()``/retrieval in both
     ``answer_question`` and ``answer_question_stream`` -- a flagged turn never reaches the
-    router or the corpus, never spends an LLM call at all."""
+    router or the corpus, never spends an LLM call at all.
+
+    ``session`` (T15.21.6): forwarded to :func:`_record_jailbreak_blocked_alert` -- ``None``
+    (the eval harness's own ``answer_question(None, ...)`` caller) skips the alert."""
     verdict = classify_jailbreak(query)
     if not verdict.flagged:
         return None
     metrics.observe_jailbreak_blocked(verdict.matched_pattern or "unknown")
     logger.info("turn blocked by jailbreak classifier (pattern=%s)", verdict.matched_pattern)
+    _record_jailbreak_blocked_alert(session)
     return Answer(text=_JAILBREAK_REFUSAL_TEXT, abstained=True, grounded=False)
 
 
@@ -1134,7 +1185,7 @@ def answer_question(
     so no live caller supplies a real value today; the parameter exists for symmetry with
     ``understand()``'s own signature, not as a new capability for this entry point.
     """
-    blocked = _jailbreak_guard(query)
+    blocked = _jailbreak_guard(query, session)
     if blocked is not None:
         return blocked
 
@@ -1148,19 +1199,31 @@ def answer_question(
         if decision.intent == "chitchat":
             reply = generate_chitchat_reply(chat, query, decision.language)
             guarded, _ok = guard_reply(
-                reply, kind="chitchat", language=decision.language, citation_count=0
+                reply,
+                kind="chitchat",
+                language=decision.language,
+                citation_count=0,
+                session=session,
             )
             return Answer(text=guarded, abstained=False, grounded=True)
         if decision.intent == "ambiguous":
             reply = clarifying_reply(decision.language)
             guarded, _ok = guard_reply(
-                reply, kind="clarification", language=decision.language, citation_count=0
+                reply,
+                kind="clarification",
+                language=decision.language,
+                citation_count=0,
+                session=session,
             )
             return Answer(text=guarded, abstained=False, grounded=True)
         if decision.intent == "off_topic":
             reply = generate_offtopic_reply(decision.language)
             guarded, _ok = guard_reply(
-                reply, kind="off_topic", language=decision.language, citation_count=0
+                reply,
+                kind="off_topic",
+                language=decision.language,
+                citation_count=0,
+                session=session,
             )
             return Answer(text=guarded, abstained=False, grounded=True)
 
@@ -1224,7 +1287,9 @@ def answer_question(
                 # always exact, never a guess.
                 return parse_answer(cached.answer, chunks)
 
-        answer = answer_from_chunks(chat, gen_query, chunks, language=decision.language)
+        answer = answer_from_chunks(
+            chat, gen_query, chunks, language=decision.language, session=session
+        )
         if cache_active:
             answer_cache_store(
                 get_answer_cache(),
@@ -1479,6 +1544,31 @@ StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 # exhaustive one; the existing whole-answer check below is the backstop either way.
 _LOOKBEHIND_CHARS = 128
 
+# T15.21.8 (block guardrail-fix-2, guardrail-confirm X3): ``guardrails._BARE_URL_RE`` is
+# ``https?://\S+`` -- unbounded (no closing delimiter other than whitespace/end-of-string),
+# so a URL still being streamed character-by-character always matches "to the end of
+# whatever has arrived so far". Re-matching it here (rather than importing the private
+# pattern) keeps this module's own copy explicit about why it needs the match object, not
+# just the replaced string `strip_links` returns.
+_OPEN_BARE_URL_RE = re.compile(r"https?://\S+$")
+
+
+def _strip_links_keep_open_tail(text: str) -> tuple[str, str]:
+    """Same stripping `guardrails.strip_links` does, except a bare URL match that reaches
+    the very END of ``text`` is left RAW and returned separately as ``open_tail`` -- it may
+    still be growing (more non-whitespace characters could be the next delta), and replacing
+    it now would strand any later continuation (no more ``https?://`` prefix left to match
+    against). Every markdown link and every bare URL that is NOT at the tail (i.e. already
+    closed by a following character) is stripped normally. The caller re-appends
+    ``open_tail`` to the held buffer; it is stripped for real once it closes (a later
+    `feed()` call where it no longer reaches the end) or the stream ends (`flush()`, which
+    always strips unconditionally -- nothing more can possibly arrive by then)."""
+    match = _OPEN_BARE_URL_RE.search(text)
+    if match is None:
+        return strip_links(text), ""
+    body, open_tail = text[: match.start()], text[match.start() :]
+    return strip_links(body), open_tail
+
 
 class _StreamGuard:
     """Holds back the trailing ``_LOOKBEHIND_CHARS`` of the raw stream so a canary token or a
@@ -1535,22 +1625,38 @@ class _StreamGuard:
         # derivation above) is replaced by its marker before any of its characters can be
         # sliced off into the released prefix.
         redacted_held, _kinds = redact_personal_data(self._held)
-        # The redacted string's length can differ from the raw one (a ``[REDACTED:<kind>]``
-        # marker is a fixed string, shorter or longer than the text it replaced) -- the safe
-        # length is always recomputed against the REDACTED string, never against the raw
-        # buffer's length computed before redaction ran.
-        safe_len = len(redacted_held) - _LOOKBEHIND_CHARS
+        # T15.21.8 (guardrail-confirm X3): same whole-buffer discipline for links -- a bare
+        # URL split across deltas is still fully inside `redacted_held` at this point, never
+        # only the about-to-be-released slice. `open_tail` (still possibly growing, see
+        # `_strip_links_keep_open_tail`'s own docstring) is kept RAW and re-appended so a
+        # later delta can still complete/close it.
+        stripped_held, open_tail = _strip_links_keep_open_tail(redacted_held)
+        full_held = stripped_held + open_tail
+        # The redacted/stripped string's length can differ from the raw one (a
+        # ``[REDACTED:<kind>]``/``[external link removed]`` marker is a fixed string, shorter
+        # or longer than the text it replaced) -- the safe length is always recomputed against
+        # the PROCESSED string, never against the raw buffer's length computed before it ran.
+        # DA-guardrail-fix-2-1 (blocker): capped at ``len(stripped_held)`` -- ``open_tail`` is
+        # still RAW (never passed through ``strip_links``, see ``_strip_links_keep_open_tail``'s
+        # own docstring), so when the still-open URL itself is longer than
+        # ``_LOOKBEHIND_CHARS`` the uncapped ``len(full_held) - _LOOKBEHIND_CHARS`` sliced
+        # straight into it, releasing the raw host/path on the wire. Nothing inside
+        # ``open_tail`` may ever be released here; only ``stripped_held`` (already checked and
+        # safe) is eligible, and even that only past the look-behind margin.
+        safe_len = min(len(full_held) - _LOOKBEHIND_CHARS, len(stripped_held))
         if safe_len <= 0:
-            self._held = redacted_held
+            self._held = full_held
             return ""
-        to_release, self._held = redacted_held[:safe_len], redacted_held[safe_len:]
+        to_release, self._held = full_held[:safe_len], full_held[safe_len:]
         return to_release
 
     def flush(self) -> str:
         """The remaining held-back tail, released once the caller knows no MORE text is
         coming (the generator's own loop just ended) -- there is no longer a "could still be
         completing" risk, so the same checks run once more on what's left and it is safe to
-        release in full."""
+        release in full (including any `open_tail` a previous `feed()` call deferred --
+        nothing more can possibly arrive to close it, so `strip_links` runs on it
+        unconditionally here, never deferred again)."""
         if self.blocked or not self._held:
             self._held = ""
             return ""
@@ -1559,8 +1665,9 @@ class _StreamGuard:
             self._held = ""
             return ""
         redacted, _kinds = redact_personal_data(self._held)
+        stripped = strip_links(redacted)
         self._held = ""
-        return redacted
+        return stripped
 
 
 def _stream_answer_tokens(
@@ -1796,7 +1903,7 @@ def answer_question_stream(
     ``reranker`` (T11.4.1): see ``answer_question`` — defaults to the ONE process-wide
     shared instance, never a fresh load per stream.
     """
-    blocked = _jailbreak_guard(query)
+    blocked = _jailbreak_guard(query, session)
     if blocked is not None:
         yield StreamResult(answer=blocked, usage=Usage())
         return
@@ -1832,7 +1939,11 @@ def answer_question_stream(
                 # return path named in that row's own wording goes through the guard too,
                 # same as every other reply kind, never a separate, unchecked code path.
                 reply, _ok = guard_reply(
-                    reply, kind="chitchat", language=decision.language, citation_count=0
+                    reply,
+                    kind="chitchat",
+                    language=decision.language,
+                    citation_count=0,
+                    session=session,
                 )
                 with timing.step("responding", "stream_canned_reply"):
                     for word in reply.split(" "):
@@ -1859,7 +1970,11 @@ def answer_question_stream(
                     kind = "off_topic"
                 # T15.21.3/T15.21.4: see the chit-chat branch's identical comment above.
                 reply, _ok = guard_reply(
-                    reply, kind=kind, language=decision.language, citation_count=0
+                    reply,
+                    kind=kind,
+                    language=decision.language,
+                    citation_count=0,
+                    session=session,
                 )
                 with timing.step("responding", "stream_canned_reply"):
                     for word in reply.split(" "):
@@ -1931,6 +2046,7 @@ def answer_question_stream(
                 kind="abstention",
                 language=decision.language,
                 citation_count=0,
+                session=session,
             )
             yield StreamResult(
                 answer=Answer(text=guarded_text, abstained=True, grounded=False),
@@ -2033,6 +2149,7 @@ def answer_question_stream(
             if contains_canary(raw, settings.canary_token):
                 metrics.observe_canary_leak()
                 logger.warning("llm reply blocked: %s", canary_leak_log_fields("answer_stream"))
+                _record_canary_leak_alert(session)
                 yield StreamResult(
                     answer=Answer(text=CANARY_BLOCKED_TEXT, abstained=True, grounded=False),
                     usage=usage,
@@ -2066,6 +2183,7 @@ def answer_question_stream(
                 kind="abstention",
                 language=decision.language,
                 citation_count=0,
+                session=session,
             )
             answer = Answer(text=guarded_text, abstained=True, grounded=False)
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
@@ -2076,6 +2194,7 @@ def answer_question_stream(
                 kind="abstention",
                 language=decision.language,
                 citation_count=0,
+                session=session,
             )
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
@@ -2097,6 +2216,7 @@ def answer_question_stream(
                 kind="abstention",
                 language=decision.language,
                 citation_count=0,
+                session=session,
             )
             answer = Answer(text=guarded_text, abstained=True, grounded=False)
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
@@ -2112,6 +2232,7 @@ def answer_question_stream(
                 kind="abstention",
                 language=decision.language,
                 citation_count=0,
+                session=session,
             )
             answer = Answer(text=guarded_text, abstained=True, grounded=False)
         else:
@@ -2124,6 +2245,7 @@ def answer_question_stream(
                 answer.text,
                 kind="grounded",
                 language=decision.language,
+                session=session,
                 citation_count=len(answer.citations),
             )
             if not passed:
@@ -2228,6 +2350,13 @@ def main(argv: list[str] | None = None) -> int:
         answer = answer_question(
             session, args.query, use_rerank=not args.no_rerank, version=args.version
         )
+        # DA-guardrail-fix-2-4 (low): a real `session` is passed above (not `None`), so any
+        # `record_security_event_safe` alert write triggered during this CLI run (canary
+        # leak/jailbreak blocked) must be committed here -- `Session.__exit__` does not
+        # commit on normal exit, so without this the write would be silently discarded on
+        # close, contradicting the "only session=None skips the alert" contract this
+        # function's own session kwarg relies on.
+        session.commit()
 
     print(f"\nQ: {args.query}\n")
     print(answer.text)

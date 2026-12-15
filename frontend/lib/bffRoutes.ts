@@ -92,16 +92,12 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   // before, 404 in local (the lab is off in Azure, LAB_ENABLED, so this never surfaced there).
   { method: "POST", pattern: /^\/admin\/lab\/run\/[^/]+$/ },
   { method: "GET", pattern: /^\/admin\/lab\/runs$/ },
-  // T15.19.2 (block inactive-accounts): per this file's own header comment, a NEW feature's
-  // route fragment since T15.10.1 belongs in `./bffRoutesFeatures.ts`, not here -- these 3
-  // entries are a deliberate, documented exception: that file was owned by a concurrently-
-  // running block (dsar-export) at the time this was written (the project's parallel-
-  // worktree rule -- never edit another running block's files). A one-line relocation follow-up once
-  // that block merges, not a behaviour change either way (these entries are always "on",
-  // same as every other entry in THIS array).
-  { method: "GET", pattern: /^\/account\/inactivity-notice$/ },
-  { method: "GET", pattern: /^\/admin\/inactive\/accounts$/ },
-  { method: "POST", pattern: /^\/admin\/inactive\/accounts\/[^/]+\/reactivate$/ },
+  // T15.14.2 (block 15-switches-fe; backend T15.14.1): emergency switches + feature rollout
+  // -- the backend gates every one of these with require_permission_and_mfa + CSRF, same
+  // discipline as every other admin route; this allow-list only decides what reaches it.
+  { method: "GET", pattern: /^\/admin\/switches$/ },
+  { method: "POST", pattern: /^\/admin\/switches$/ },
+  { method: "DELETE", pattern: /^\/admin\/switches\/[^/]+$/ },
 ];
 
 /** Whether ``method path`` (upstream path, no "/api" prefix) is on the allow-list.

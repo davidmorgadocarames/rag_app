@@ -18,26 +18,26 @@ every set/clear. No new Pydantic base lives here beyond ``rag_app.api.schemas.St
 **What is, and is not, actually enforced today (self-reported, ADR
 ``docs/adr/adr_phase15_switches.md`` carries the same list):**
 
-- **Accounts** (freeze creation + invites, suspend user) and **E-mail** (pause sends) are
-  wired into the real request paths (``rag_app.api.auth.login``, ``rag_app.api.admin``'s
-  user/invite creation, ``rag_app.emailer._send``) -- flipping one of these switches has a
-  real, immediate effect. Suspend is checked TWICE: once at ``login`` (never issue a session
-  to a suspended account) and once per request in ``rag_app.api.auth.get_current_user``
-  (fix round 1, DA-15-switches-be-1 -- an already-open session must lose access on its very
-  next request too, not only at its next login).
-- **Chat** (pause all / one user) and **General** (lockdown: admins only) store state and
-  expose a read helper (``rag_app.switches.store.is_chat_paused_for``/
-  ``is_general_lockdown_active``) that is NOT YET called from the chat request path or a
-  global request gate -- those live in ``rag_app.api.deps``/``rag_app.generation``/
-  ``rag_app.api.app``, files owned by the concurrently-running block ``guardrail-fix-1`` at
-  the time this block was written (ORCHESTRATION.md "Concurrency": never edit another
-  running block's files). A follow-up fix block wires the two call sites once that overlap
-  clears. Fix round 1 (DA-15-switches-be-2) added ``enforced: bool`` to every ``SwitchOut``
-  (``false`` for ``chat:*``/``general:*`` until that fix block lands) so the caller is never
-  told "done" for a switch with no real effect yet.
+- **Accounts** (freeze creation + invites, suspend user), **E-mail** (pause sends), **Chat**
+  (pause all / one user) and **General** (lockdown: admins only) are all wired into real
+  request paths. Accounts/E-mail: ``rag_app.api.auth.login``, ``rag_app.api.admin``'s
+  user/invite creation, ``rag_app.emailer._send``. Chat: ``rag_app.api.deps.
+  require_chat_not_paused`` on every real chat entry point (``POST /chat/stream`` and the
+  dormant ``POST /stream/v2/chat``, block ``15-switches-wire``, T15.14.1 -- deferred past
+  ``15-switches-be`` because those files were owned by the concurrently-running block
+  ``guardrail-fix-1`` at the time, see the ADR's "Self-reported boundaries"). General:
+  ``rag_app.api.auth.get_current_user``/``login`` (same block) -- an admin role is exempt
+  (the admin switches API stays reachable to lift the lockdown), every other role is refused.
+  Suspend is checked TWICE: once at ``login`` (never issue a session to a suspended account)
+  and once per request in ``get_current_user`` (fix round 1, DA-15-switches-be-1 -- an
+  already-open session must lose access on its very next request too, not only at its next
+  login); lockdown follows the exact same two-checkpoint shape.
 - **Agent tools** and **Models** have no real target to gate yet (Phase 17's agent/MCP
   tools, 15-model-be's model catalogue) -- the registry/read-helper exist and are proven
-  with a synthetic/fake id in tests, ready for those future blocks to call.
+  with a synthetic/fake id in tests, ready for those future blocks to call. ``enforced:
+  false`` on every ``SwitchOut`` for these two categories (DA-15-switches-be-2, widened by
+  DA-15-switches-be-2-r1 once Chat/General were wired for real) so the caller is never told
+  "done" for a switch with no real effect yet.
 - **Rollout** is fully wired (``rag_app.rollout``/``rag_app.switches.store``, used by
   ``GET /me/features`` today).
 """
@@ -64,12 +64,23 @@ from rag_app.switches.tools import known_tool_ids
 
 router = APIRouter()
 
-# T15.14.1 fix round 1 (DA-15-switches-be-2): the two categories this block's own module
-# docstring already says are "NOT YET called from the chat request path or a global request
-# gate" -- the API told the caller "200, mode set" with nothing distinguishing a real switch
-# from a not-yet-wired one. `15-switches-wire` empties this tuple (and the docstring section
-# above) the moment both call sites land; nothing else needs to change.
-NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("chat:", "general:")
+# T15.14.1 fix round 1 (DA-15-switches-be-2) originally listed ("chat:", "general:") here --
+# the two categories NOT YET called from the chat request path or a global request gate at
+# the time. DA-15-switches-be-2-r1 (block `15-switches-wire`): both are wired for real now
+# (`rag_app.api.deps.require_chat_not_paused`, `rag_app.api.auth.get_current_user`/`login`),
+# so they come OFF this tuple; `agent_tools:`/`models:` go ON instead -- the module's own
+# docstring already said those two have "no real target to gate yet" (Phase 17's agent/MCP
+# tools, 15-model-be's model catalogue), yet the old tuple only listed chat/general, so
+# disabling an agent tool or retiring a model reported `enforced: true` though nothing reads
+# either switch outside tests (confirmed: no real, non-test caller of
+# `is_tool_switched_off`/`is_model_retired` exists yet).
+#
+# T15.15.1 fix round 1 (DA-15-reqpanel-be-2): `/admin/requests`' "block IP" action (block
+# 15-reqpanel-be) sets an `accounts:block_ip:<ip_hmac>` switch via the same `set_switch` --
+# nothing in a request path checks it yet (that is a separate, not-yet-assigned follow-up,
+# `api/deps.py`), so this prefix must stay listed here until that check exists, for the same
+# honesty reason the two above are listed.
+NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:", "models:", "accounts:block_ip:")
 
 
 def _is_enforced(switch_id: str) -> bool:

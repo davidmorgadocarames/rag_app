@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import * as api from "./api.ts";
+import * as dataExportApi from "./api/dataExport.ts";
 import { isAllowedUpstreamPath } from "./bffRoutes.ts";
 
 test("the allow-listed backend routes pass", () => {
@@ -190,6 +191,11 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   adminLabRun: () => api.adminLabRun(),
   adminLabRunProbe: () => api.adminLabRunProbe("sql-injection"),
   adminLabRuns: () => api.adminLabRuns(),
+  // T15.14.2 (block 15-switches-fe): emergency switches + feature rollout.
+  adminSwitchesList: () => api.adminSwitchesList(),
+  adminSetSwitch: () =>
+    api.adminSetSwitch({ switch_id: "chat:pause_all", category: "chat", mode: "on" }),
+  adminClearSwitch: () => api.adminClearSwitch("chat:pause_all"),
   listConversations: () => api.listConversations(),
   getConversation: () => api.getConversation("conv-1"),
   renameConversation: () => api.renameConversation("conv-1", "new title"),
@@ -252,6 +258,10 @@ test("DEBT-073 guard, part 2: every route lib/api.ts actually calls is on the BF
   assert.ok(seen.includes("POST /admin/invites"));
   assert.ok(seen.includes("GET /admin/invites"));
   assert.ok(seen.includes("POST /admin/invites/invite-1/revoke"));
+  // T15.14.2: the switches routes this block added.
+  assert.ok(seen.includes("GET /admin/switches"));
+  assert.ok(seen.includes("POST /admin/switches"));
+  assert.ok(seen.includes("DELETE /admin/switches/chat%3Apause_all"));
 });
 
 test("DEBT-073 guard, negative control: an unlisted path is refused (proves the guard above is not vacuous)", () => {
@@ -262,3 +272,80 @@ test("DEBT-073 guard, negative control: an unlisted path is refused (proves the 
   // been, and still is not, allow-listed.
   assert.equal(isAllowedUpstreamPath("GET", "/admin/alerts"), false);
 });
+
+// --- DA-dsar-export-1: the same DEBT-073 guard, one file over ------------------------------
+//
+// `bffRoutesFeatures.ts`'s own header comment names a future feature's own
+// `frontend/lib/api/<feature>.ts` client file as the exact pattern `frontend/lib/api/
+// dataExport.ts` follows -- but the DEBT-073 guard above only ever introspects `api.ts`
+// itself, so a later path/method typo in either `dataExport.ts` or its
+// `DATA_EXPORT_ROUTES` fragment could silently 404 the feature once launched, with nothing
+// here catching it. Same two-part shape as the guard above, scoped to this one feature file,
+// run with `previewAll=true` since its routes are `stage: "dormant"` (fails on the old code:
+// before this test existed, nothing tied the two files together at all).
+
+const DATA_EXPORT_ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
+  requestDataExport: () => dataExportApi.requestDataExport(),
+  dataExportStatus: () => dataExportApi.dataExportStatus(),
+};
+
+const DATA_EXPORT_NON_ROUTE_EXPORTS = new Set([
+  // Builds a URL string for the browser's own navigation (a real file download) -- never
+  // calls fetch itself; checked separately below instead of through captureRoute().
+  "dataExportDownloadUrl",
+]);
+
+test("DA-dsar-export-1 guard, part 1: every callable dataExport.ts export is accounted for (fail-closed)", () => {
+  const callable = Object.keys(dataExportApi).filter(
+    (k) => typeof (dataExportApi as unknown as Record<string, unknown>)[k] === "function",
+  );
+  for (const name of callable) {
+    assert.ok(
+      name in DATA_EXPORT_ROUTE_CALLS || DATA_EXPORT_NON_ROUTE_EXPORTS.has(name),
+      `lib/api/dataExport.ts exports a callable "${name}" this guard does not know about -- ` +
+        "add it to DATA_EXPORT_ROUTE_CALLS (it calls the BFF) or DATA_EXPORT_NON_ROUTE_EXPORTS " +
+        "(it never does) in bffRoutes.test.ts",
+    );
+  }
+});
+
+test(
+  "DA-dsar-export-1 guard, part 2: every route lib/api/dataExport.ts actually calls is on " +
+    "bffRoutesFeatures.ts's DATA_EXPORT_ROUTES allow-list (previewAll=true), and stays " +
+    "refused while dormant (previewAll=false)",
+  async () => {
+    const seen: string[] = [];
+    for (const [name, invoke] of Object.entries(DATA_EXPORT_ROUTE_CALLS)) {
+      const call = await captureRoute(invoke);
+      seen.push(`${call.method} ${call.path}`);
+      assert.ok(
+        isAllowedUpstreamPath(call.method, call.path, true),
+        `dataExport.ts's ${name}() calls ${call.method} ${call.path}, which is NOT on ` +
+          "bffRoutesFeatures.ts's DATA_EXPORT_ROUTES allow-list (previewAll=true)",
+      );
+      assert.equal(
+        isAllowedUpstreamPath(call.method, call.path, false),
+        false,
+        `${name}()'s route must stay refused in the normal (non-preview) shape while dormant`,
+      );
+    }
+    assert.ok(seen.length === 2, "DATA_EXPORT_ROUTE_CALLS looks suspiciously small/large");
+    assert.ok(seen.includes("POST /account/export"));
+    assert.ok(seen.includes("GET /account/export/status"));
+  },
+);
+
+test(
+  "DA-dsar-export-1 guard, part 3: dataExportDownloadUrl's own path is on the DATA_EXPORT_ROUTES " +
+    "allow-list (previewAll=true), and stays refused while dormant (previewAll=false)",
+  () => {
+    const url = dataExportApi.dataExportDownloadUrl("a-token");
+    const path = stripApiPrefix(url.split("?")[0]);
+    assert.ok(
+      isAllowedUpstreamPath("GET", path, true),
+      `dataExportDownloadUrl()'s path "${path}" is NOT on bffRoutesFeatures.ts's ` +
+        "DATA_EXPORT_ROUTES allow-list (previewAll=true)",
+    );
+    assert.equal(isAllowedUpstreamPath("GET", path, false), false);
+  },
+);

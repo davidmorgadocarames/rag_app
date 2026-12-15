@@ -41,8 +41,9 @@ Admin dashboard (/admin)  [authenticated, role=admin, MFA set on the session]
 
 There is **no open public sign-up page any more** — `POST /auth/register` always refuses
 unless it carries a valid, unredeemed, unrevoked, unexpired `invite` token AND the
-deployment's `AUTH_MODE` is `demo`. Both `enterprise` (E1) and `demo` without a usable
-invite give the SAME generic 403, never distinguishing the two modes or a real address from
+deployment's `AUTH_MODE` is `invite` (T15.10.3/DEC-078: renamed from `demo`). Both
+`enterprise` (E1) and `invite` (D1) without a usable invite give the SAME generic 403, never
+distinguishing the two modes or a real address from
 a fake one by response or timing (F3/F11, user enumeration — DEC-072's own extension of it).
 There are exactly two ways into the app:
 
