@@ -38,22 +38,24 @@ import json
 import logging
 import queue
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Generator
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import iterate_in_threadpool
 from starlette.types import Receive, Scope, Send
 
-from rag_app import metrics, warmup
+from rag_app import audit, metrics, warmup
 from rag_app.api.auth import CurrentUserDep
 from rag_app.api.deps import (
     SessionDep,
+    _client_ip,
     rate_limit_account,
     rate_limit_chat,
     require_chat_not_paused,
@@ -66,6 +68,7 @@ from rag_app.api.schemas import (
     MessageResponse,
     RenameRequest,
 )
+from rag_app.assistant.core import record_chat_request
 from rag_app.assistant.fast_path import match_fast_path
 from rag_app.assistant.memory import previous_intent_from_summary, select_last_turn, summarize_turn
 from rag_app.authz import declare_owned_route, require_permission
@@ -487,13 +490,23 @@ def _chat_events(
     *,
     blocked: str | None = None,
     counted: bool = False,
+    result_holder: dict[str, Any] | None = None,
 ) -> Generator[str, None, None]:
     """The SSE body. ``blocked``: an error code decided at request start (the data key
     cannot be unwrapped, the daily cap, or its counter unavailable) — the turn ends right
     away, nothing is stored, no pipeline.
-    ``counted``: the turn holds a ``usage_daily`` reservation, so its tokens are added."""
+    ``counted``: the turn holds a ``usage_daily`` reservation, so its tokens are added.
+
+    ``result_holder`` (T15.15.3, DEC-129): a mutable dict the caller
+    (``_chat_events_with_metrics``) reads AFTER this generator ends, to log exactly one
+    ``request_log`` row per real turn with the actual outcome/token count — set right
+    before each exit point below, never guessed from the outside. Defaults to a throwaway
+    dict so a direct call (as several tests already make) behaves exactly as before."""
+    if result_holder is None:
+        result_holder = {}
     conv_id = request.conversation_id
     if blocked is not None:
+        result_holder["result"] = blocked
         yield _sse({"type": "conversation", "conversation_id": conv_id})
         yield _error_event(conv_id, blocked)
         return
@@ -502,6 +515,7 @@ def _chat_events(
     except Exception as exc:  # noqa: BLE001 - e.g. InvalidToken: master key changed
         # Nothing can be stored encrypted, so no conversation is created or touched.
         logger.warning("chat stream: data key cannot be unwrapped (%s)", type(exc).__name__)
+        result_holder["result"] = ERROR_KEY
         yield _sse({"type": "conversation", "conversation_id": conv_id})
         yield _error_event(conv_id, ERROR_KEY)
         return
@@ -517,6 +531,7 @@ def _chat_events(
             logger.warning("chat stream: turn not stored (%s)", type(exc).__name__)
             if counted:  # DA-31b-1: the pipeline never runs, so the answer is given back
                 release_answer(session, get_settings().daily_answer_cap)
+            result_holder["result"] = ERROR_STORAGE
             yield _sse({"type": "conversation", "conversation_id": conv_id})
             yield _error_event(conv_id, ERROR_STORAGE)
             return
@@ -574,6 +589,7 @@ def _chat_events(
                 logger.warning("chat stream: %s at stage %s (%s)", code, stage, type(exc).__name__)
                 _persist_error_marker(session, conv, key, code)
                 replied = True
+                result_holder["result"] = code
                 yield _error_event(conv_id, code)
                 return
             finally:
@@ -617,6 +633,7 @@ def _chat_events(
                 if not replied:
                     _persist_error_marker(session, conv, key, ERROR_STORAGE)
                     replied = True
+                result_holder["result"] = ERROR_STORAGE
                 yield _error_event(conv_id, ERROR_STORAGE)
                 return
             # T14.2.6 (memory write): AFTER the answer above is persisted, BEFORE the "done"
@@ -643,6 +660,8 @@ def _chat_events(
                     answer=answer.text,
                     observed_intent=observed_intent,
                 )
+            result_holder["result"] = "ok"
+            result_holder["tokens"] = usage.total_tokens
             yield _sse(
                 {
                     "type": "done",
@@ -666,16 +685,43 @@ def _chat_events(
             if not replied:
                 logger.warning("chat stream: client disconnected; turn marked interrupted")
                 _persist_error_marker(session, conv, key, ERROR_INTERRUPTED)
+                result_holder["result"] = ERROR_INTERRUPTED
             raise
 
 
-def _chat_events_with_metrics(*args: Any, **kwargs: Any) -> Generator[str, None, None]:
+def _chat_events_with_metrics(
+    user_id: uuid.UUID,
+    wrapped_key: bytes,
+    request: ChatStreamRequest,
+    *,
+    ip_hmac: str | None = None,
+    **kwargs: Any,
+) -> Generator[str, None, None]:
     """``_chat_events`` wrapped so one SSE turn counts toward the in-flight chat gauge
     (T11.3.2) for its whole duration — including the pipeline run, not just request setup.
     ``yield from`` forwards ``GeneratorExit``/exceptions through unchanged, so
-    ``_chat_events``'s own disconnect handling (the ``interrupted`` marker) is untouched."""
-    with metrics.track_in_flight():
-        yield from _chat_events(*args, **kwargs)
+    ``_chat_events``'s own disconnect handling (the ``interrupted`` marker) is untouched.
+
+    **T15.15.3 (DEC-129):** also the ONE place that logs this turn's ``request_log`` row --
+    ``finally`` guarantees it runs exactly once, whatever the generator's own exit path
+    (normal end, an early ``return``, or a client-disconnect ``GeneratorExit``), reading the
+    real outcome/token count back from ``result_holder`` (set by ``_chat_events`` itself at
+    each of its own exit points, never guessed from out here)."""
+    start = time.perf_counter()
+    result_holder: dict[str, Any] = {"result": "error", "tokens": None}
+    try:
+        with metrics.track_in_flight():
+            yield from _chat_events(
+                user_id, wrapped_key, request, result_holder=result_holder, **kwargs
+            )
+    finally:
+        record_chat_request(
+            user_id=user_id,
+            result=result_holder["result"],
+            latency_ms=int((time.perf_counter() - start) * 1000),
+            tokens=result_holder.get("tokens"),
+            ip_hmac=ip_hmac,
+        )
 
 
 async def _closing_body(events: Generator[str, None, None]) -> AsyncIterator[str]:
@@ -786,13 +832,17 @@ def _reserve_stream_answer(
     ],
 )
 def chat_stream(
-    request: ChatStreamRequest, session: SessionDep, user: CurrentUserDep
+    request: ChatStreamRequest, http: Request, session: SessionDep, user: CurrentUserDep
 ) -> StreamingResponse:
     # Read the wrapped key now, while the request session is still alive; the SSE
     # generator then works from plain bytes on its own session.
     if user.key is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "user has no data key")
     user_id, wrapped_key = user.id, user.key.wrapped_key
+    # T15.15.3 (DEC-129): never the raw address -- the SAME keyed digest
+    # `rag_app.audit.ip_hmac` already uses elsewhere (reusing `lockout_hmac_secret`, like
+    # `rag_app.api.deps._record_rate_limit_block`'s own audit write).
+    ip_hmac_value = audit.ip_hmac(get_settings().lockout_hmac_secret, _client_ip(http))
     if request.conversation_id:
         # Someone else's (or an unknown) conversation is a plain 404 before any streaming.
         _get_owned_conversation(session, user_id, request.conversation_id)
@@ -809,7 +859,7 @@ def chat_stream(
     # connection; the dependency's own close later is a no-op.
     session.close()
     events = _chat_events_with_metrics(
-        user_id, wrapped_key, request, blocked=blocked, counted=counted
+        user_id, wrapped_key, request, blocked=blocked, counted=counted, ip_hmac=ip_hmac_value
     )
     return _ClosingStreamingResponse(
         _closing_body(events),

@@ -127,6 +127,7 @@ from rag_app.metrics_backend import MetricsBackend
 from rag_app.mfa import hash_recovery_code
 from rag_app.purger import run_one_in_background
 from rag_app.ratelimit import RateLimiter
+from rag_app.request_log.store import record_request_safe
 from rag_app.security import generate_verification_token, hash_token
 from rag_app.signup_cap import release_new_account, reserve_new_account
 from rag_app.switches.store import is_account_creation_frozen
@@ -1636,6 +1637,17 @@ def mfa_step_up(
         metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
         audit.record_event(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
         session.commit()
+        # T15.15.3 (DEC-129): `suspicion_reason="repeated_failures"` only here -- the
+        # per-account MFA lockout guard above has already decided this account crossed its
+        # own threshold; see `login`'s own lockout branch in `rag_app.api.auth` for the
+        # same convention.
+        record_request_safe(
+            kind="mfa",
+            result="locked",
+            user_id=user.id,
+            suspicion_reason="repeated_failures",
+            ip_hmac=audit.ip_hmac(get_settings().lockout_hmac_secret, _client_ip(http)),
+        )
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "too many failed attempts; MFA temporarily locked",
@@ -1667,6 +1679,12 @@ def mfa_step_up(
         # every mere failure.
         mfa_service.record_mfa_failure(session, user.id)
         session.commit()  # persist the (non-)claim attempt either way
+        record_request_safe(
+            kind="mfa",
+            result="failure",
+            user_id=user.id,
+            ip_hmac=audit.ip_hmac(get_settings().lockout_hmac_secret, _client_ip(http)),
+        )
         metrics.MFA_STEP_UP_TOTAL.labels(result="failure").inc()
         # T15.11.1: per-IP spraying guard -- bucketed by the client IP ALONE, across every
         # DIFFERENT account this address has tried, never by the per-account counter
@@ -1693,6 +1711,12 @@ def mfa_step_up(
     # rag_app.lockout.clear_lockout after a successful login.
     mfa_service.clear_mfa_lockout(session, user.id)
     session.commit()
+    record_request_safe(
+        kind="mfa",
+        result="success",
+        user_id=user.id,
+        ip_hmac=audit.ip_hmac(get_settings().lockout_hmac_secret, _client_ip(http)),
+    )
     set_session_cookie(response, new_raw)
     set_csrf_cookie(response, new_raw)
     metrics.MFA_STEP_UP_TOTAL.labels(result="success").inc()
