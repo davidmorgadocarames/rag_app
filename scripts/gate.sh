@@ -1506,6 +1506,13 @@ step_e2e() {
   # badge, rollout for a launched feature id, the switch-only audit trail view), through its
   # own seeded E2E_SWITCHES_ADMIN_EMAIL admin (never shared with another spec's own real MFA
   # enrolment, same DEBT-051/DEC-041 reasoning as E2E_ADMIN2_EMAIL).
+  # stream-v2.spec.ts (T15.13.2, block 15-stream-fe): added to this explicit list for the
+  # SAME reason -- (1) the dormant `/stream/v2/*` posture against the real BFF/backend (no
+  # extra env, reuses E2E_PLAIN_USER_EMAIL's own session), (2) the streaming-v2 preview
+  # harness (`/chat/stream-v2`, never linked from the real nav) with the backend MOCKED at
+  # the browser's network layer (`page.route`) -- there is currently no `previewAll` toggle
+  # for a REAL running e2e backend/BFF to serve a dormant route's preview-all shape (see that
+  # block's own ADR section, "Self-reported boundaries").
   # inactive-accounts.spec.ts (T15.19.2 fix round 1, block inactive-accounts): added to this
   # explicit list for the SAME reason -- the admin "Inactive accounts" tab (DA finding 1: it
   # was unreachable from the real nav before this fix round), through its own seeded
@@ -1530,7 +1537,7 @@ step_e2e() {
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
-      e2e/inactive-accounts.spec.ts)
+      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for

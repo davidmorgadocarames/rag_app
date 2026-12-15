@@ -43,6 +43,18 @@ const DATA_EXPORT_ROUTES: readonly FeatureRoute[] = [
   { method: "GET", pattern: /^\/account\/export\/download$/, stage: "dormant" },
 ];
 
+// T15.13.2 (block 15-stream-fe; backend T15.13.1, block 15-stream-be): streaming v2's three
+// routes -- `stage: "dormant"` until DEC-125's launch flips the backend registration (which
+// replaces v1's `/chat/stream` entirely, not listed here, unchanged). The GET route needs the
+// BFF to forward the `Last-Event-ID` request header for a reconnect to replay correctly (see
+// `bffProxy.ts`'s `FORWARDED_REQUEST_HEADERS` -- added alongside this fragment, outside this
+// file, so the header reaches the backend even before this feature ever launches).
+const STREAM_V2_ROUTES: readonly FeatureRoute[] = [
+  { method: "POST", pattern: /^\/stream\/v2\/chat$/, stage: "dormant" },
+  { method: "GET", pattern: /^\/stream\/v2\/[^/]+$/, stage: "dormant" },
+  { method: "POST", pattern: /^\/stream\/v2\/[^/]+\/stop$/, stage: "dormant" },
+];
+
 // T15.19.2 (block inactive-accounts, fix round 1): the self-service notice + the admin
 // "expiring accounts" list/reactivate action -- `stage: "launched"` (the feature is fully
 // live, not gated behind a promotion, same as `ME_FEATURES_ROUTES` above). Moved here from
@@ -58,6 +70,7 @@ const FEATURE_ROUTES: readonly FeatureRoute[] = [
   ...DUMMY_FEATURE_ROUTES,
   ...ME_FEATURES_ROUTES,
   ...DATA_EXPORT_ROUTES,
+  ...STREAM_V2_ROUTES,
   ...INACTIVE_ACCOUNTS_ROUTES,
 ];
 

@@ -6,10 +6,14 @@ import {
   CONVERSATION_GONE,
   CONVERSATION_UNREADABLE,
   DAILY_CAP_REACHED,
+  STOPPED_BY_USER,
   STREAM_INTERRUPTED,
+  type StreamV2Done,
   consumeChatStream,
+  consumeStreamV2,
   conversationLoadError,
   parseFrames,
+  parseV2Frames,
   refusedStream,
 } from "./chatStream.ts";
 
@@ -209,4 +213,162 @@ test("an unreadable (409) or vanished (404) conversation gets a clear message (D
     message: "request failed (500)",
     clear: false,
   });
+});
+
+// --- Streaming v2 (T15.13.2, block 15-stream-fe) --------------------------------------------
+
+function bodyV2(...chunks: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+}
+
+const sseV2 = (seq: number, type: string, data: object) =>
+  `id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+
+function recordV2() {
+  const calls: string[] = [];
+  return {
+    calls,
+    handlers: {
+      onStage: (stage: string) => calls.push(`stage:${stage}`),
+      onStep: (stage: string, step: string, phase: string, detail?: string) =>
+        calls.push(`step:${stage}:${step}:${phase}${detail !== undefined ? `:${detail}` : ""}`),
+      onToken: (text: string) => calls.push(`token:${text}`),
+      onDone: (data: StreamV2Done) =>
+        calls.push(`done:${data.answer}:${data.ttft_ms}:${data.abstention_reason ?? ""}`),
+      onStopped: (text: string) => calls.push(`stopped:${text}`),
+      onError: (code: string) => calls.push(`error:${code}`),
+    },
+  };
+}
+
+test("v2: parseV2Frames reads id/event/data lines; a frame missing id or event is skipped", () => {
+  const [events, rest] = parseV2Frames(
+    "id: 1\nevent: stage\ndata: {\"stage\":\"x\"}\n\n" +
+      ": keep-alive\n\n" +
+      "event: token\ndata: {\"text\":\"no id\"}\n\n" +
+      "id: 2\nevent: token\ndata: {oops\n\n" +
+      "id: 3",
+  );
+  assert.deepEqual(events, [{ seq: 1, type: "stage", data: { stage: "x" } }]);
+  assert.equal(rest, "id: 3");
+});
+
+test("v2: stage/step/token/done are dispatched in order", async () => {
+  const { calls, handlers } = recordV2();
+  await consumeStreamV2(
+    bodyV2(
+      sseV2(1, "stage", { stage: "retrieving" }),
+      sseV2(2, "step", { stage: "retrieving", step: "embed_query", phase: "start", detail: null }),
+      sseV2(3, "token", { text: "Hello" }),
+      sseV2(4, "done", { answer: "Hello", abstained: false, grounded: true, ttft_ms: 42.5 }),
+    ),
+    handlers,
+  );
+  assert.deepEqual(calls, [
+    "stage:retrieving",
+    "step:retrieving:embed_query:start",
+    "token:Hello",
+    "done:Hello:42.5:",
+  ]);
+});
+
+test("v2: an optional abstention_reason (blk/abstain-contract) is forwarded when present, absent otherwise", async () => {
+  const { calls, handlers } = recordV2();
+  await consumeStreamV2(
+    bodyV2(
+      sseV2(1, "done", {
+        answer: "",
+        abstained: true,
+        grounded: false,
+        ttft_ms: null,
+        abstention_reason: "no_match",
+      }),
+    ),
+    handlers,
+  );
+  assert.deepEqual(calls, ["done::null:no_match"]);
+});
+
+test("v2: Stop freezes the text 'stopped by user' (T15.13.1's own done-when) and ends the turn", async () => {
+  const { calls, handlers } = recordV2();
+  const result = await consumeStreamV2(
+    bodyV2(
+      sseV2(1, "token", { text: "partial" }),
+      sseV2(2, "stopped", { text: STOPPED_BY_USER }),
+      // Anything after the terminal event (should never happen server-side, but proves the
+      // client freezes too) is never dispatched.
+      sseV2(3, "token", { text: "more" }),
+    ),
+    handlers,
+  );
+  assert.deepEqual(calls, ["token:partial", `stopped:${STOPPED_BY_USER}`]);
+  assert.deepEqual(result, { lastSeq: 2, finished: true });
+});
+
+test("v2: idempotent by seq -- a replayed/duplicate event (seq <= lastSeq) is dropped, never re-rendered", async () => {
+  const { calls, handlers } = recordV2();
+  await consumeStreamV2(
+    bodyV2(
+      sseV2(1, "token", { text: "Hello" }),
+      sseV2(1, "token", { text: "Hello" }), // duplicate seq: dropped
+      sseV2(2, "token", { text: " world" }),
+    ),
+    handlers,
+  );
+  assert.deepEqual(calls, ["token:Hello", "token: world"]);
+});
+
+test("v2: a dropped connection with no terminal event reports finished=false (the caller reconnects, not an immediate error)", async () => {
+  const { calls, handlers } = recordV2();
+  const result = await consumeStreamV2(
+    bodyV2(sseV2(1, "stage", { stage: "generating" }), sseV2(2, "token", { text: "Hi" })),
+    handlers,
+  );
+  assert.deepEqual(calls, ["stage:generating", "token:Hi"]);
+  assert.deepEqual(result, { lastSeq: 2, finished: false });
+});
+
+test("v2: a reconnect (sinceSeq from the previous result) never duplicates already-dispatched text", async () => {
+  const { calls, handlers } = recordV2();
+  const first = await consumeStreamV2(
+    bodyV2(sseV2(1, "token", { text: "Hello" }), sseV2(2, "token", { text: " world" })),
+    handlers,
+  );
+  assert.equal(first.finished, false);
+  // The server replays from Last-Event-ID (= first.lastSeq), which always includes the last
+  // event already seen, plus the new terminal one.
+  const second = await consumeStreamV2(
+    bodyV2(
+      sseV2(2, "token", { text: " world" }),
+      sseV2(3, "done", { answer: "Hello world", abstained: false, grounded: true, ttft_ms: 10 }),
+    ),
+    handlers,
+    first.lastSeq,
+  );
+  assert.deepEqual(calls, ["token:Hello", "token: world", "done:Hello world:10:"]);
+  assert.deepEqual(second, { lastSeq: 3, finished: true });
+});
+
+test("v2: an unrecognised event type is ignored -- an older client never crashes or misfires another handler", async () => {
+  const { calls, handlers } = recordV2();
+  await consumeStreamV2(
+    bodyV2(
+      sseV2(1, "some_future_event", { whatever: 42 }),
+      sseV2(2, "done", { answer: "x", abstained: false, grounded: true, ttft_ms: 1 }),
+    ),
+    handlers,
+  );
+  assert.deepEqual(calls, ["done:x:1:"]);
+});
+
+test("v2: an error event reports its code", async () => {
+  const { calls, handlers } = recordV2();
+  await consumeStreamV2(bodyV2(sseV2(1, "error", { code: "generation_failed" })), handlers);
+  assert.deepEqual(calls, ["error:generation_failed"]);
 });
