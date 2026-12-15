@@ -40,8 +40,13 @@ class AuthModeSettings(BaseSettings):
     @classmethod
     def _reject_the_renamed_demo_value(cls, v: object) -> object:
         """Runs BEFORE the ``Literal`` coercion, so ``demo`` never reaches pydantic's generic
-        "not a valid value" error — it gets this specific, actionable one instead."""
-        if v == "demo":
+        "not a valid value" error — it gets this specific, actionable one instead.
+
+        DA-15-invite-1 (low): compares case/whitespace-insensitively (``AUTH_MODE=Demo`` or
+        ``" demo "`` in an old deployment config is a plausible typo, not a deliberate new
+        value) so it still gets the dedicated rename message instead of falling through to
+        the generic Literal error."""
+        if isinstance(v, str) and v.strip().lower() == "demo":
             raise ValueError(
                 "AUTH_MODE=demo was renamed to AUTH_MODE=invite (DEC-078) -- 'demo' is no"
                 " longer a valid value; update your configuration."

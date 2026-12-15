@@ -1058,6 +1058,11 @@ E2E_ACCESS_MODES_ADMIN_EMAIL="e2e-access-modes-admin@example.test"
 # DEBT-051/DEC-041 reason: this spec enrols MFA for real to reach the Triage section's
 # "Dormant" badge, never sharing an account another spec's own real MFA enrolment touched.
 E2E_DORMANT_ADMIN_EMAIL="e2e-dormant-admin@example.test"
+# T15.14.2 (block 15-switches-fe): switches.spec.ts's own admin -- separate from
+# E2E_ADMIN_EMAIL/E2E_ADMIN2_EMAIL/E2E_ACCESS_MODES_ADMIN_EMAIL/E2E_DORMANT_ADMIN_EMAIL above
+# for the SAME DEBT-051/DEC-041 reason: this spec enrols MFA for real to reach the Switches
+# section, never sharing an account another spec's own real MFA enrolment touched.
+E2E_SWITCHES_ADMIN_EMAIL="e2e-switches-admin@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -1134,6 +1139,23 @@ e2e_start_backend() {
   . "$E2E_ENV"
   set +a
   e2e_ensure_mailpit || return 1
+  # T15.14.2 fix round 3 (F95 idle-e2e investigation, 2026-12-14): a run whose own bash
+  # process is killed ungracefully (SIGKILL, a tool timeout) never fires e2e_cleanup's EXIT
+  # trap, so its uvicorn stays bound to this fixed port with the PREVIOUS run's own
+  # GATE_DB_PASSWORD/DATABASE_URL baked into its environment. The NEXT run's own `uvicorn
+  # ... &` below then fails to bind (port already in use) and exits immediately, but
+  # e2e_wait_healthy only polled `/health` -- a pure liveness probe that NEVER touches the
+  # DB (app.py's own docstring) -- so it saw the STALE process answer 200 and declared the
+  # (nonexistent) new backend healthy. Every test then silently hit the stale process, whose
+  # DB connection auths against a gate DB that no longer exists (torn down -v by THIS run's
+  # own stack_up) -- every DB-touching request (login included) 500s, which is exactly the
+  # broad "/chat" -> "/login" cascade the orchestrator reproduced once idle (27 failed) and
+  # once clean (43/43 passed) on the identical SHA: the stale occupant, not this block's
+  # code, was the difference. Kill whatever is already on this port BEFORE binding (belt),
+  # and poll `/health/ready` below instead of `/health` (suspenders: `/health/ready` runs a
+  # real `SELECT 1` against OUR OWN fresh DB, so a stale occupant answering 200 on a dead
+  # connection can never again be mistaken for this run's own backend).
+  e2e_kill_port "$E2E_BACKEND_PORT"
   echo "  native backend on 127.0.0.1:$E2E_BACKEND_PORT (log: $log_dir/backend.log)"
   # T12.4.4/T12.4.5: SMTP points at the gate's own Mailpit (not "" any more) and
   # PUBLIC_APP_URL points at the e2e frontend -- register's verification email actually
@@ -1142,6 +1164,18 @@ e2e_start_backend() {
   # T15.3.7/15-C2: the native backend itself connects as secrag_app (least privilege), not
   # the gate DB owner $DATABASE_URL every OTHER native step (migrations, raw-SQL seeding)
   # uses.
+  # T15.14.2 fix round 5: this ONE process fields every concurrent Playwright worker in
+  # `step_e2e`/`step_security-headers`/`step_zap-baseline` (13 spec files today) -- unlike
+  # Azure, which never puts this many real concurrent browsers against a single backend
+  # process. SQLAlchemy's own QueuePool default (size 5 + overflow 10 = 15 connections) ran
+  # out under real concurrent admin/login/MFA traffic
+  # (`sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 10 reached`), and every
+  # later request needing a connection then queued behind a 30s pool_timeout and failed --
+  # the broad "/chat -> /login" cascade across unrelated specs. DB_POOL_SIZE/DB_MAX_OVERFLOW
+  # (`rag_app.config.JobSettings`, both unset/None everywhere else, incl. Azure --
+  # `backend/tests/test_db.py` proves the production default is unchanged) give this one
+  # process real headroom; Postgres' own default max_connections (100, not overridden by
+  # compose.gate.yml) comfortably covers 20+25=45 from this single process.
   (cd "$REPO_ROOT/backend" && exec env \
       DATABASE_URL="$APP_DATABASE_URL" ENV=dev CSRF_SECRET="$E2E_CSRF_SECRET" \
       LOCKOUT_HMAC_SECRET="$E2E_LOCKOUT_SECRET" \
@@ -1151,15 +1185,19 @@ e2e_start_backend() {
       PUBLIC_APP_URL="http://localhost:$E2E_FRONTEND_PORT" \
       ADMIN_LIVE_MODE=sse \
       AUTH_ALLOW_OPEN_SIGNUP=true \
+      DB_POOL_SIZE=20 DB_MAX_OVERFLOW=25 \
       "$VENV/bin/uvicorn" rag_app.api.app:create_app --factory \
         --host 127.0.0.1 --port "$E2E_BACKEND_PORT" \
   ) >"$log_dir/backend.log" 2>&1 &
   E2E_BACKEND_PID=$!
-  e2e_wait_healthy "http://127.0.0.1:$E2E_BACKEND_PORT/health" "$E2E_BACKEND_PID" 60 "$log_dir/backend.log"
+  e2e_wait_healthy "http://127.0.0.1:$E2E_BACKEND_PORT/health/ready" "$E2E_BACKEND_PID" 60 "$log_dir/backend.log"
 }
 # e2e_start_frontend <log dir>: needs E2E_CLIENT_IP_KEY already set by e2e_start_backend.
 e2e_start_frontend() {
   local log_dir="$1"
+  # Same stale-occupant risk as e2e_start_backend above (a killed run's own `next start`
+  # left bound to this fixed port) -- kill whatever is already here before binding.
+  e2e_kill_port "$E2E_FRONTEND_PORT"
   echo "  frontend build + next start on 127.0.0.1:$E2E_FRONTEND_PORT (log: $log_dir/frontend.log)"
   # The direct binary, not `npx next ...`: npx does not reliably exec-replace itself with
   # the resolved binary, which left an orphaned `next-server` running after $E2E_FRONTEND_PID
@@ -1225,7 +1263,10 @@ e2e_seed_admin() {
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ACCESS_MODES_ADMIN_EMAIL" --role admin) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_DORMANT_ADMIN_EMAIL" --role admin)
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_DORMANT_ADMIN_EMAIL" --role admin) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SWITCHES_ADMIN_EMAIL" --role admin)
 }
 
 step_e2e() {
@@ -1290,6 +1331,11 @@ step_e2e() {
   # dormant.spec.ts (T15.10.6, block 15-dormant): added to this explicit list for the SAME
   # "a spec not named here simply never executes" reason -- /me/features (plain user) and
   # the admin Triage "Dormant" badge, through its own seeded E2E_DORMANT_ADMIN_EMAIL admin.
+  # switches.spec.ts (T15.14.2, block 15-switches-fe): added to this explicit list for the
+  # SAME reason -- the admin "Switches" UI (set/clear an emergency switch, the enforced
+  # badge, rollout for a launched feature id, the switch-only audit trail view), through its
+  # own seeded E2E_SWITCHES_ADMIN_EMAIL admin (never shared with another spec's own real MFA
+  # enrolment, same DEBT-051/DEC-041 reasoning as E2E_ADMIN2_EMAIL).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -1301,10 +1347,11 @@ step_e2e() {
     E2E_SESSIONS_EMAIL="$E2E_SESSIONS_EMAIL" \
     E2E_ACCESS_MODES_ADMIN_EMAIL="$E2E_ACCESS_MODES_ADMIN_EMAIL" \
     E2E_DORMANT_ADMIN_EMAIL="$E2E_DORMANT_ADMIN_EMAIL" \
+    E2E_SWITCHES_ADMIN_EMAIL="$E2E_SWITCHES_ADMIN_EMAIL" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
-      e2e/access-modes.spec.ts e2e/dormant.spec.ts)
+      e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
