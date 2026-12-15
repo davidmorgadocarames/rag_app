@@ -1,6 +1,6 @@
 # Abstention contract (T15.19.3, block `abstain-contract`, gap G-b, DEC-092/118)
 
-Source: `status/proposals/2026-12-05_partes-sin-definir-fase22-revision-en-cascada.md` §2.2
+Source: the 2026-12-05 planning review §2.2
 gap G-b; DEC-118 (guardrail-confirm item 2, 2026-12-13) — "the assistant must say it does not
 know, never assume or invent", enforced by external guardrails (code outside the generator),
 not a prompt-only rule.

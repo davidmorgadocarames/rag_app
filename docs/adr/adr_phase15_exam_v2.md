@@ -225,7 +225,7 @@ discipline the `exam-v2-facts` decision above already used for `required_facts`)
 
 ## abstain-contract fix round 3 (DEC-144, 2026-12-15)
 
-DEC-144 (DA review finding 2, `status/blocks/abstain-contract.md` "DA review (14e4ba2)")
+DEC-144 (DA review finding 2, the abstain-contract DA review "DA review (14e4ba2)")
 decided: the contract-level substitution above does not satisfy the row's own Done-when ("each
 reason has >= 1 EXAM item that passes only with the right code") literally. Fix: real
 `eval/golden_set.jsonl` items for `unsupported_claim`/`contradictory_evidence` too, using a
