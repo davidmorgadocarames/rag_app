@@ -38,12 +38,15 @@ never a SELECT-then-UPDATE; a concurrent double-download can never both succeed.
 is nulled out in the SAME transaction that consumes the token (bounds how long the ciphertext
 sits in the table once it has served its purpose).
 
-**Self-cleaning, no dedicated retention Job (documented residual).** A never-downloaded, expired
-export's ``file_encrypted``/``download_token_encrypted`` are only nulled the next time this SAME
-user calls ``request_export`` (opportunistic cleanup, same transaction, same advisory lock) --
-not proactively by an age-based sweep. Low risk (single-user scope, the ciphertext needs that
-same user's own data key to read at all) and documented here rather than adding a new Job for a
-block already at its estimated size; a reasonable follow-up, not built in this version."""
+**Self-cleaning (opportunistic) + proactive sweep (DEC-128, block dsar-sweep).** A
+never-downloaded, expired export's ``file_encrypted``/``download_token_encrypted`` are nulled
+the next time this SAME user calls ``request_export`` (opportunistic cleanup, same
+transaction, same advisory lock, ``_null_stale_blob`` above) -- that alone never covers a user
+who never requests another export. :func:`purge_expired_exports` is the proactive counterpart:
+the existing hourly purger (``rag_app.purger.Purger._run_locked``, same job as
+``purge_expired_invites``/``purge_expired_lockouts``) deletes the WHOLE row (ciphertext +
+metadata together -- there is no separate history table for exports) once its download link
+has expired and it was never downloaded. No new Job."""
 
 from __future__ import annotations
 
@@ -58,6 +61,7 @@ from dataclasses import dataclass
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from rag_app.crypto import decrypt, unwrap_key
@@ -409,3 +413,71 @@ def consume_download(
         return Fernet(key).decrypt(blob)
     except InvalidToken:
         return None
+
+
+# --- age-based retention sweep (DEC-128, block dsar-sweep) -------------------------------
+
+_SELECT_EXPIRED_EXPORTS_SQL = """
+    SELECT id FROM data_exports
+     WHERE status = 'done' AND downloaded_at IS NULL
+       AND expires_at IS NOT NULL AND expires_at < :now
+     ORDER BY expires_at
+     LIMIT :n
+"""
+
+_DELETE_ONE_EXPIRED_EXPORT_SQL = """
+    DELETE FROM data_exports
+     WHERE id = :id AND status = 'done' AND downloaded_at IS NULL
+       AND expires_at IS NOT NULL AND expires_at < :now
+"""
+
+
+def _delete_one_expired_export(engine: Engine, export_id: uuid.UUID, now: dt.datetime) -> int:
+    """One row, one short transaction -- isolated so an unexpected failure on a single row
+    never aborts the rest of :func:`purge_expired_exports`' batch. Re-checks every condition
+    from the DELETE itself (not just the earlier SELECT), same race-safety shape as
+    ``rag_app.invites.purge_expired_invites``' ``FOR UPDATE SKIP LOCKED`` batch: a row claimed
+    by a concurrent ``request_export``/``consume_download`` in between simply matches zero
+    rows here, never a stale double-delete."""
+    with engine.begin() as conn:
+        conn.execute(text("SET LOCAL lock_timeout = '2s'"))
+        conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+        return conn.execute(
+            text(_DELETE_ONE_EXPIRED_EXPORT_SQL), {"id": export_id, "now": now}
+        ).rowcount
+
+
+def purge_expired_exports(
+    engine: Engine, *, now: dt.datetime | None = None, batch_size: int = 1000
+) -> int:
+    """Age-based retention sweep (run by the purger Job, ``secrag_purger`` -- see
+    ``rag_app.purger.Purger._run_locked``): deletes a ``data_exports`` row (ciphertext +
+    metadata together) once its download link has expired and it was NEVER downloaded --
+    see the module docstring's "Self-cleaning (opportunistic) + proactive sweep" note. Never
+    touches a row that is still live (``expires_at`` in the future or ``NULL``), already
+    downloaded (its blob is already nulled by :func:`consume_download`), or not yet ``done``
+    (``pending``/``running``/``failed`` carry no blob). X3: unconditional, not scoped to one
+    user. Idempotent (a second pass at the same moment finds nothing left). Counts only --
+    never logs an id or an e-mail. A single row whose delete fails is skipped (logged by
+    class name only), never aborting the rest of the batch."""
+    moment = now or dt.datetime.now(dt.UTC)
+    deleted = 0
+    while True:
+        with engine.connect() as conn:
+            ids = list(
+                conn.execute(
+                    text(_SELECT_EXPIRED_EXPORTS_SQL), {"now": moment, "n": batch_size}
+                ).scalars()
+            )
+        if not ids:
+            break
+        for export_id in ids:
+            try:
+                deleted += _delete_one_expired_export(engine, export_id, moment)
+            except SQLAlchemyError as exc:
+                logger.warning(
+                    "could not purge an expired data export row (%s)", type(exc).__name__
+                )
+        if len(ids) < batch_size:
+            break
+    return deleted

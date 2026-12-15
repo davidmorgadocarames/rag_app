@@ -2,10 +2,15 @@
 admin purge-now/retry must run the purger's batch-delete SQL through a secrag_purger-scoped
 connection (``Settings.purger_database_url``), never through the API's own ``database_url`` --
 and must fail CLOSED (do nothing, log a warning) when that setting is unset, rather than
-silently falling back to the wider credential."""
+silently falling back to the wider credential.
+
+Also covers (DEC-128, block dsar-sweep): the hourly ``Purger.run()`` pass sweeps expired,
+never-downloaded ``data_exports`` rows via ``rag_app.privacy.export.purge_expired_exports``
+(unit-level proofs of that function itself live in ``test_data_export.py``)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import uuid
 
@@ -14,7 +19,7 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 from rag_app.config import get_settings
-from rag_app.db.models import DeletionRequest, UserKey
+from rag_app.db.models import DataExport, DeletionRequest, UserKey
 from rag_app.erasure import request_erasure
 from rag_app.purger import Purger, run_one_in_background
 
@@ -36,6 +41,63 @@ def _open_tombstone(engine: Engine) -> uuid.UUID:
         )
     assert request_id is not None
     return request_id
+
+
+def _make_export_user(engine: Engine, *, expires_at: dt.datetime, downloaded: bool) -> uuid.UUID:
+    user_id = uuid.uuid4()
+    now = dt.datetime.now(dt.UTC)
+    with Session(engine) as session:
+        session.execute(
+            text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+            {"u": user_id, "e": f"{user_id.hex}@example.test"},
+        )
+        session.add(
+            DataExport(
+                user_id=user_id,
+                status="done",
+                requested_at=now - dt.timedelta(hours=1),
+                completed_at=now - dt.timedelta(hours=1),
+                expires_at=expires_at,
+                download_token_hash=f"tok-{uuid.uuid4().hex}",
+                download_token_encrypted=b"enc",
+                file_encrypted=None if downloaded else b"zip-bytes",
+                downloaded_at=(now - dt.timedelta(minutes=30)) if downloaded else None,
+            )
+        )
+        session.commit()
+    return user_id
+
+
+def test_run_sweeps_expired_never_downloaded_exports_and_keeps_the_rest(db_engine: Engine) -> None:
+    """DEC-128: one real ``Purger.run()`` pass (the hourly Job/compose loop) must sweep an
+    expired, never-downloaded export and report it in ``exports_purged`` + the summary line
+    -- fails on pre-fix code, which never calls ``purge_expired_exports`` at all and has no
+    ``exports_purged`` field. A fresh (not yet expired) and an already-downloaded export are
+    both left untouched."""
+    now = dt.datetime.now(dt.UTC)
+    expired_user = _make_export_user(
+        db_engine, expires_at=now - dt.timedelta(minutes=5), downloaded=False
+    )
+    fresh_user = _make_export_user(
+        db_engine, expires_at=now + dt.timedelta(minutes=10), downloaded=False
+    )
+    downloaded_user = _make_export_user(
+        db_engine, expires_at=now - dt.timedelta(minutes=5), downloaded=True
+    )
+
+    result = Purger(db_engine, sleep=lambda _s: None).run()
+
+    assert result.exports_purged == 1
+    assert "data exports purged (expired, never downloaded): 1" in result.summary()
+    with Session(db_engine) as session:
+        remaining = {row.user_id for row in session.scalars(select(DataExport))}
+    assert expired_user not in remaining
+    assert fresh_user in remaining
+    assert downloaded_user in remaining
+
+    # idempotent: a second real pass finds nothing left to sweep
+    again = Purger(db_engine, sleep=lambda _s: None).run()
+    assert again.exports_purged == 0
 
 
 def test_run_one_in_background_is_a_noop_without_purger_database_url(

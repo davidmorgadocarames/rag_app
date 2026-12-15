@@ -28,9 +28,11 @@ One run:
    on schedule, keeps failing or keeps being skipped fails visibly (DA-G1-1).
 
 Also runs, in the SAME locked section as step 3: ``login_lockouts``/``signup_invites``
-age-based retention sweeps, and (T15.11.2) ``rag_app.alerts.process_pending_alerts`` +
-``purge_old_alerts`` — sends deduped security-alert e-mails (daily-capped) and purges
-resolved ones. None of these are new Azure Jobs; they all ride the SAME hourly schedule.
+age-based retention sweeps, (DEC-128, block dsar-sweep) ``rag_app.privacy.export.
+purge_expired_exports`` — a never-downloaded, expired "export my data" blob + its row —, and
+(T15.11.2) ``rag_app.alerts.process_pending_alerts`` + ``purge_old_alerts`` — sends deduped
+security-alert e-mails (daily-capped) and purges resolved ones. None of these are new Azure
+Jobs; they all ride the SAME hourly schedule.
 
 Output is counts only (never an id or an email). Exit 1 when a tombstone failed, the export
 failed, an export name needs a look, or an erasure is overdue (the WARNING line says which);
@@ -220,6 +222,11 @@ class RunResult:
     # more than rag_app.invites.INVITE_RETENTION_DAYS -- same age-based-sweep shape as
     # lockouts_purged above, not a per-tombstone PURGE_STEPS entry.
     invites_purged: int = 0
+    # DEC-128 (block dsar-sweep): data_exports rows swept -- a never-downloaded export past
+    # its link's expires_at, same age-based-sweep shape as lockouts_purged/invites_purged
+    # above, not a per-tombstone PURGE_STEPS entry (see rag_app.privacy.export.
+    # purge_expired_exports).
+    exports_purged: int = 0
     # T15.11.2 (block 15-H-alerts): security alert e-mails actually SENT this run (dedup +
     # daily cap already applied -- see rag_app.alerts.service.process_pending_alerts), and
     # resolved security_alerts rows purged by the SAME age-based retention shape as
@@ -276,6 +283,7 @@ class RunResult:
             f" {self.backoffs} back-off(s)",
             f"login lockouts purged (retention): {self.lockouts_purged}",
             f"signup invites purged (retention): {self.invites_purged}",
+            f"data exports purged (expired, never downloaded): {self.exports_purged}",
             f"security alert e-mails sent: {self.alerts_sent}; alerts purged (retention):"
             f" {self.alerts_purged}",
             # DA (erasure-scale, DEBT-005): never the bare word "skipped" anywhere in this
@@ -617,6 +625,13 @@ class Purger:
             except SQLAlchemyError as exc:
                 result.errors += 1
                 result.last_error = f"invite retention purge: {_error_class(exc)}"
+            try:
+                from rag_app.privacy.export import purge_expired_exports
+
+                result.exports_purged = purge_expired_exports(self.engine)
+            except SQLAlchemyError as exc:
+                result.errors += 1
+                result.last_error = f"data export retention purge: {_error_class(exc)}"
             try:
                 # T15.11.2 (block 15-H-alerts): same Job/compose loop, no new Azure Job --
                 # dedup + daily cap already applied inside process_pending_alerts.
