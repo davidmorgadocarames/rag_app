@@ -38,28 +38,49 @@ test("the Inactive accounts tab is reachable from the admin nav and shows the se
 
   const panel = page.getByTestId("admin-inactive-accounts-panel");
   await expect(panel).toBeVisible();
+
+  const rows = panel.locator("tbody tr");
+  const warnRow = rows.filter({ hasText: WARN_EMAIL as string });
+  const deactivatedRow = rows.filter({ hasText: DEACTIVATED_EMAIL as string });
+
+  // Fix round 3 (root cause of the orchestrator's empty 01 screenshot at 43c8f11): the
+  // panel's own <section> is visible on mount, well before its `useEffect` fetch to
+  // `GET /admin/inactive/accounts` resolves -- a real DB round trip serialized behind every
+  // OTHER e2e worker's concurrent admin/MFA traffic against the SAME native backend. The old
+  // code screenshotted right after `toBeVisible()`, racing ahead of that fetch and capturing
+  // "No accounts are currently warned or deactivated for inactivity." even though the admin
+  // API itself was correct -- the test still reported PASS because its own row assertions,
+  // several lines below the screenshot, retried until the data actually landed. Asserting
+  // every seeded field (account, role, status, days inactive) for BOTH rows here, before
+  // either screenshot, forces the wait the screenshot itself needs.
+  await expect(warnRow.locator("td").nth(0)).toHaveText(WARN_EMAIL as string);
+  await expect(warnRow.locator("td").nth(1)).toHaveText("user");
+  await expect(warnRow.locator("td").nth(2)).toHaveText("Warned");
+  await expect(warnRow.locator("td").nth(3)).toHaveText(/^\d+$/);
+  await expect(deactivatedRow.locator("td").nth(0)).toHaveText(DEACTIVATED_EMAIL as string);
+  await expect(deactivatedRow.locator("td").nth(1)).toHaveText("user");
+  await expect(deactivatedRow.locator("td").nth(2)).toHaveText("Deactivated");
+  await expect(deactivatedRow.locator("td").nth(3)).toHaveText(/^\d+$/);
+
   await page.screenshot({
     path: "test-results/inactive-accounts-screens/01-warned-and-deactivated.png",
     fullPage: true,
   });
 
-  const rows = panel.locator("tbody tr");
-  await expect(rows.filter({ hasText: WARN_EMAIL as string })).toContainText("Warned");
-  const deactivatedRow = rows.filter({ hasText: DEACTIVATED_EMAIL as string });
-  await expect(deactivatedRow).toContainText("Deactivated");
-
   await deactivatedRow.getByRole("button", { name: "Reactivate" }).click();
   await deactivatedRow.getByRole("button", { name: "Confirm reactivate?" }).click();
   await expect(panel).toContainText("reactivated", { ignoreCase: true });
+
+  // The reactivated row no longer shows "Deactivated" (either gone from the list entirely,
+  // since its age alone is below the warn threshold after the switch clears, or at worst
+  // "Warned" -- never still "Deactivated") -- asserted, and so already true, BEFORE the
+  // second screenshot, not after it.
+  await expect(rows.filter({ hasText: DEACTIVATED_EMAIL as string })).not.toContainText(
+    "Deactivated",
+  );
+
   await page.screenshot({
     path: "test-results/inactive-accounts-screens/02-after-reactivate.png",
     fullPage: true,
   });
-
-  // The reactivated row no longer shows "Deactivated" (either gone from the list entirely,
-  // since its age alone is below the warn threshold after the switch clears, or at worst
-  // "Warned" -- never still "Deactivated").
-  await expect(rows.filter({ hasText: DEACTIVATED_EMAIL as string })).not.toContainText(
-    "Deactivated",
-  );
 });
