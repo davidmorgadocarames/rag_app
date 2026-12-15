@@ -75,6 +75,23 @@ The BFF allow-list entries, however, went into the OLDER `bffRoutes.ts` rather t
 newer, intended `bffRoutesFeatures.ts` (owned by `dsar-export` right now) — a deliberate,
 documented exception, flagged for a one-line relocation once that block merges.
 
+**Fix round 1 (after the DA review, GO-with-edits):**
+
+- **Admin nav tab.** `frontend/app/admin/inactive/page.tsx` (a standalone route) is removed;
+  the admin "expiring accounts" list is now a section inside `AdminDashboard.tsx`
+  (`SECTION_DEFS`'s `"inactive"` entry, `stage: "launched"`), reachable the same way as every
+  other admin feature (Accounts, Switches, Audit, ...) — DA finding 1.
+- **BFF allow-list relocated.** `dsar-export` has merged into `next`, so the three routes'
+  entries moved from `bffRoutes.ts` into `bffRoutesFeatures.ts`'s own
+  `INACTIVE_ACCOUNTS_ROUTES` fragment (`stage: "launched"`), closing the documented exception
+  above.
+- **The manual `POST /admin/switches` suspend path now has the same last-active-admin guard
+  as the automatic cycle** (DA finding 3, a pre-existing gap from block `15-switches-be`):
+  `rag_app.api.admin_switches.admin_switches_set` refuses (409) to engage
+  `accounts:suspend_user:<id>` if `<id>` is the only remaining live, non-suspended admin —
+  same row-lock-before-count shape as `run_inactivity_cycle`'s own guard and
+  `rag_app.api.admin.admin_erase_user`'s DEC-033.
+
 ## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
 
 - **A manual "reactivate" is only a grace window, not an override.** Clearing the suspend
@@ -102,6 +119,5 @@ documented exception, flagged for a one-line relocation once that block merges.
   lets an admin create/erase an account by its e-mail (`rag_app.api.admin`); this list is a
   read-only convenience view of accounts that role can already fully manage by address, not
   a new category of exposed data.
-- **BFF allow-list placement is a temporary exception**, documented at both ends
-  (`frontend/lib/bffRoutes.ts`'s own comment at these three entries, and this ADR) — see
-  "Decision" above.
+- ~~BFF allow-list placement is a temporary exception~~ — **closed in fix round 1** (see
+  "Decision" above): relocated to `bffRoutesFeatures.ts` once `dsar-export` merged.

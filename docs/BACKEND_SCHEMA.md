@@ -51,6 +51,7 @@ users 1───∞ query_logs
 | email_verified | boolean | default false |
 | status | text | `active` / `disabled` |
 | risk_score | int | signup risk (Sybil defense) |
+| last_login_at | timestamptz, null | T15.19.2 (migration `0020_last_login`); set by `rag_app.sessions.create_session` on every successful login/MFA step-up; drives the inactive-account warn/deactivate/erase cycle (`rag_app.accounts.inactivity`) |
 | created_at | timestamptz | |
 | updated_at | timestamptz | |
 
