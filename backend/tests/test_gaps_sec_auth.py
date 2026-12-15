@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter
-from rag_app.email_abuse import EmailAbuseLimiter, _RECIPIENT_IP_CAPACITY
+from rag_app.email_abuse import _RECIPIENT_IP_CAPACITY, EmailAbuseLimiter
 
 BASE_URL = "https://testserver"
 
@@ -44,9 +44,9 @@ def test_auth_verify_has_no_rate_limit_dependency_fails_on_old_code() -> None:
 
     route = next(r for r in auth.router.routes if getattr(r, "path", None) == "/auth/verify")
     dependency_callables = {d.call for d in route.dependant.dependencies}
-    assert dependency_callables & RATE_LIMIT_DEPENDENCIES, (
-        "POST /auth/verify has no rate-limit dependency -- DEBT-089(1) regression"
-    )
+    assert (
+        dependency_callables & RATE_LIMIT_DEPENDENCIES
+    ), "POST /auth/verify has no rate-limit dependency -- DEBT-089(1) regression"
 
 
 @pytest.mark.db

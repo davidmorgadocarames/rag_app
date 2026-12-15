@@ -126,7 +126,7 @@ def test_pii_patterns_worst_case_length_fits_the_streaming_lookbehind_window() -
     pattern whose worst case exceeds the look-behind window can leak its earliest characters
     before ``_StreamGuard`` ever sees the full match)."""
     from rag_app.generation import _LOOKBEHIND_CHARS
-    from rag_app.guardrails import MAX_PII_MATCH_CHARS, _CARD_RE, _EMAIL_RE, _IBAN_RE, _PHONE_RE
+    from rag_app.guardrails import _CARD_RE, _EMAIL_RE, _IBAN_RE, _PHONE_RE, MAX_PII_MATCH_CHARS
 
     worst_case_candidates = {
         "email": ("a" * 64) + "@" + ("b" * 62),
@@ -134,7 +134,12 @@ def test_pii_patterns_worst_case_length_fits_the_streaming_lookbehind_window() -
         "card_or_id_number": "1" * 19,
         "iban": "AA00" + "A" * 30,
     }
-    patterns = {"email": _EMAIL_RE, "phone": _PHONE_RE, "card_or_id_number": _CARD_RE, "iban": _IBAN_RE}
+    patterns = {
+        "email": _EMAIL_RE,
+        "phone": _PHONE_RE,
+        "card_or_id_number": _CARD_RE,
+        "iban": _IBAN_RE,
+    }
     worst = 0
     for kind, candidate in worst_case_candidates.items():
         match = patterns[kind].search(candidate)
@@ -153,7 +158,7 @@ def test_email_and_phone_match_length_is_capped_even_for_an_extremely_long_candi
     grow the match past ``MAX_PII_MATCH_CHARS`` on the current, bounded patterns -- this is
     the literal property ``adr_phase15_security_advanced.md`` ~1340-1345 named as missing
     ("no hard upper bound in the regex itself")."""
-    from rag_app.guardrails import MAX_PII_MATCH_CHARS, _EMAIL_RE, _PHONE_RE
+    from rag_app.guardrails import _EMAIL_RE, _PHONE_RE, MAX_PII_MATCH_CHARS
 
     huge_email = ("a" * 1000) + "@" + ("b" * 20) + ".com"
     huge_phone = "+" + ("1" * 1000) + "9"

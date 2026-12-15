@@ -66,9 +66,7 @@ def test_a_route_only_entrys_hash_is_not_the_stable_identity_fallback() -> None:
 
     entry = next(e for e in REGISTRY if e.id == "identity-registration-verification")
     assert entry.modules, "the fix: this used to be empty -- DORMANT_FEATURES.md regression"
-    fallback_hash = hashlib.sha256(
-        f"{entry.id}:{entry.name}:{entry.phase}".encode("utf-8")
-    ).hexdigest()
+    fallback_hash = hashlib.sha256(f"{entry.id}:{entry.name}:{entry.phase}".encode()).hexdigest()
     assert feature_code_hash(entry) != fallback_hash
 
 

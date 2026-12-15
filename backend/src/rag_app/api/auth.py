@@ -52,8 +52,8 @@ from rag_app.erasure import (
     ERASURE_RETRYABLE_SQLSTATES,
     request_erasure,
 )
-from rag_app.keyrewrap_guard import rotation_in_progress
 from rag_app.invites import redeem_invite
+from rag_app.keyrewrap_guard import rotation_in_progress
 from rag_app.password_policy import validate_password
 from rag_app.request_log.store import record_request_safe
 from rag_app.risk import is_disposable, is_high_risk, signup_risk_score

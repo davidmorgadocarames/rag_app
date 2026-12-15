@@ -1550,9 +1550,9 @@ StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 _LOOKBEHIND_CHARS = 128
 # Fails at import time, not just in a test, if a future regex edit widens
 # ``guardrails.MAX_PII_MATCH_CHARS`` past this window without updating both.
-assert MAX_PII_MATCH_CHARS < _LOOKBEHIND_CHARS, (
-    "guardrails.MAX_PII_MATCH_CHARS must stay under generation._LOOKBEHIND_CHARS"
-)
+assert (
+    MAX_PII_MATCH_CHARS < _LOOKBEHIND_CHARS
+), "guardrails.MAX_PII_MATCH_CHARS must stay under generation._LOOKBEHIND_CHARS"
 
 # T15.21.8 (block guardrail-fix-2, guardrail-confirm X3): ``guardrails._BARE_URL_RE`` is
 # ``https?://\S+`` -- unbounded (no closing delimiter other than whitespace/end-of-string),
