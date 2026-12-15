@@ -25,6 +25,13 @@
 # 16a-k8s-prep), so RestoreDrillOverdue/RestoreDrillFailed correctly sit "pending, no data"
 # until that boundary clears and the CronJob actually runs once -- not a bug in this rule file.
 #
+# DA-16a-alerting-r2-1 (fix round 2): on a FRESH cluster, before the very first CNPG backup
+# ever completes, `cnpg_collector_last_available_backup_timestamp` is exported as 0 (not
+# absent) -- a plain `time() - 0 > threshold` would immediately and permanently fire
+# CNPGBackupTooOld, which is wrong (there has been no backup to be "too old" yet). The
+# `unless ... == 0` guard below keeps a fresh cluster silent until the first backup lands;
+# CNPGBackupFailed/CNPGBackupTooOld take over normal duty from then on.
+#
 # Docker mode has NO equivalent metric (DEC-145, open user decision, as of this fix round):
 # the Docker-only backup path (scripts/backup/local/push.sh/drill.sh) has no Prometheus
 # exporter and docker-compose.yml's Prometheus does not scrape anything backup-related.
@@ -44,13 +51,13 @@ groups:
           summary: "CNPG recorded a failed backup more recently than its last success"
           description: "cnpg_collector_last_failed_backup_timestamp is newer than cnpg_collector_last_available_backup_timestamp -- the Barman Cloud backup is failing."
       - alert: CNPGBackupTooOld
-        expr: time() - cnpg_collector_last_available_backup_timestamp > 86400 + 7200
+        expr: (time() - cnpg_collector_last_available_backup_timestamp > 86400 + 7200) unless cnpg_collector_last_available_backup_timestamp == 0
         for: 10m
         labels:
           severity: critical
         annotations:
           summary: "No successful CNPG backup in over 26 hours"
-          description: "cnpg_collector_last_available_backup_timestamp is more than 26h old (ScheduledBackup runs daily at 03:00)."
+          description: "cnpg_collector_last_available_backup_timestamp is more than 26h old (ScheduledBackup runs daily at 03:00). Silent on a fresh cluster (gauge still 0, no backup yet)."
       - alert: RestoreDrillOverdue
         expr: time() - kube_cronjob_status_last_successful_time{namespace="secrag", cronjob="backup-objlock-drill"} > 86400 * 8
         for: 10m

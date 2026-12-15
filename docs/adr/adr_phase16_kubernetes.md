@@ -790,6 +790,11 @@ on Kubernetes) -- DEC-P4 A ("app/Job notifier over SMTP both + Alertmanager on-p
   (`scripts/backup/local/push.sh`/`drill.sh`) has no Prometheus exporter; its signal today is
   the wrapper scripts' own exit status/log line, read by the app notifier, not Prometheus. No
   metric name is invented for that case; DEC-145 is whether/how to add one later.
+  **KNOWN BOUNDARY, self-reported (DA-16a-alerting-r2-1, fix round 2):** on a fresh cluster,
+  before the first CNPG backup ever completes, `cnpg_collector_last_available_backup_timestamp`
+  reads 0 (not absent) -- `CNPGBackupTooOld` carries an `unless ... == 0` guard so a fresh
+  cluster stays silent instead of firing immediately; `CNPGBackupFailed`/`CNPGBackupTooOld`
+  take over normal duty from the first real backup onward.
 - `cert.yml` (`CertificateExpiringSoon`) -- **DORMANT**: cert-manager (16a-tls) is not
   installed yet; uses cert-manager's own real metric name
   (`certmanager_certificate_expiration_timestamp_seconds`), not invented.

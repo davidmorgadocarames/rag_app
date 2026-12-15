@@ -104,6 +104,20 @@ def test_backup_rules_are_live_on_kubernetes_with_real_metric_names() -> None:
     }
 
 
+def test_cnpg_backup_too_old_stays_silent_on_a_fresh_cluster() -> None:
+    """DA-16a-alerting-r2-1 fix: on a FRESH cluster, before the first CNPG backup ever
+    completes, cnpg_collector_last_available_backup_timestamp is exported as 0 (not absent).
+    A plain `time() - 0 > threshold` would immediately and permanently fire CNPGBackupTooOld,
+    which is wrong -- there has been no backup to be "too old" yet. The rule must guard
+    against the gauge being exactly 0."""
+    doc = yaml.safe_load((ALERTS_DIR / "backup.yml").read_text(encoding="utf-8"))
+    [group] = doc["groups"]
+    rule = next(r for r in group["rules"] if r["alert"] == "CNPGBackupTooOld")
+    assert "unless" in rule["expr"]
+    assert "cnpg_collector_last_available_backup_timestamp == 0" in rule["expr"]
+    assert "fresh cluster" in rule["annotations"]["description"].lower()
+
+
 def test_k8s_prometheus_scrapes_the_cnpg_exporter_via_a_new_metrics_service() -> None:
     """The CNPG exporter (port 9187, real on every secrag-pg-* pod) had no Service exposing
     it before this fix -- without a scrape target, backup.yml's two CNPG rules would never
