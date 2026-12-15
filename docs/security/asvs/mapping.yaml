@@ -692,7 +692,10 @@ V6.3.2:
 V6.3.3:
   applies: 'yes'
   control: regular (non-admin) users log in with a single factor (password) only; MFA (TOTP + recovery
-    codes, require_permission_and_mfa) is mandatory solely for the admin role's privileged routes
+    codes, require_permission_and_mfa) is mandatory for admin-role privileged routes and, in code, for
+    the user:base data-export request route (backend/src/rag_app/api/data_export.py:56) -- but that
+    route is registered stage="dormant" (X13), not mounted in the prod shape, so no real user-facing
+    MFA step-up is reachable today
   test: '-'
   status: not met
   note: 'gap: ASVS L2 generally expects MFA (or an equivalent multi-factor combination) for application
@@ -918,10 +921,12 @@ V7.4.5:
   note: ''
 V7.5.1:
   applies: 'yes'
-  control: changing a sensitive account attribute (e.g. email address) does not itself require a fresh
-    re-authentication step beyond the existing session; only password change explicitly requires the current
-    password (V6.2.3), and MFA re-enrolment already revokes other sessions (V7.4.3) but does not require
-    re-entering a factor first
+  control: the application has no email-address-change route to assess (git grep confirms none); the one
+    real sensitive-attribute change that exists, MFA enrolment/re-enrolment (POST /account/mfa/enroll,
+    backend/src/rag_app/api/admin.py:1471), is guarded only by require_permission("user:base", ...) --
+    an ordinary authenticated session, no fresh password/MFA check first. Password change is the one
+    attribute that DOES require the current password first (V6.2.3); MFA re-enrolment revokes other
+    sessions AFTER the change (V7.4.3) but does not require re-entering a factor BEFORE it
   test: '-'
   status: not met
   note: 'gap: filed as a DEBT proposal -- require a fresh password/MFA check before an email-address change
@@ -1671,13 +1676,13 @@ V14.3.1:
   note: ''
 V14.3.2:
   applies: 'yes'
-  control: 'no Cache-Control: no-store header is explicitly set by the backend or frontend on authenticated
-    API responses (git grep for Cache-Control in backend/src/rag_app/api and frontend/app finds no hit)'
-  test: '-'
-  status: not met
-  note: 'gap: filed as a DEBT proposal -- add Cache-Control: no-store to authenticated API responses;
-    low likelihood of real exploitation given no shared/caching proxy sits in the path today, but cheap
-    to close and worth doing before a round assumes it is already there'
+  control: 'the security_headers middleware (backend/src/rag_app/api/app.py:108) sets Cache-Control:
+    no-store on every response; wired unconditionally via _add_security_headers(app) in create_app
+    (backend/src/rag_app/api/app.py:143) -- DA-22-asvs-leaf-1 (orchestrator review of da2e94a) caught
+    my original git grep missing this hit'
+  test: manual review (same grep as V3.4.4/V13.4.2)
+  status: untested
+  note: ''
 V14.3.3:
   applies: 'yes'
   control: 'F1 closure (T12.5.3): the session token is never written to localStorage/sessionStorage/IndexedDB/a
