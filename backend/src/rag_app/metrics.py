@@ -383,6 +383,22 @@ def observe_estimated_cost(amount: float) -> None:
         ESTIMATED_COST_TOTAL.inc(amount)
 
 
+# T15.15.3 fix round 1 (DA-reqpanel-wire-1): ``rag_app.request_log.store.record_request_safe``
+# never raises and (since this fix) never blocks the caller for more than its own short
+# ``pool_timeout`` -- when its dedicated pool has no connection free in time, the row is
+# dropped rather than written, and that drop is counted here so it is visible on a dashboard
+# instead of silently vanishing into a per-kind-swallowed log line. Unlabelled: every write
+# failure (pool exhaustion or anything else) is one more row the admin panel will never show,
+# which is the one fact this counter needs to carry.
+REQUEST_LOG_WRITE_FAILED_TOTAL = Counter(
+    "secrag_request_log_write_failed_total",
+    "record_request_safe calls whose request_log row was NOT written (pool exhausted or any"
+    " other failure) -- the real request this row would have described still completed"
+    " normally (T15.15.3 fix round 1, DA-reqpanel-wire-1).",
+    registry=REGISTRY,
+)
+
+
 # --- T15.4.x (block 15-D): LLM security controls (OWASP LLM Top 10 2025) -------------------
 
 CANARY_LEAK_TOTAL = Counter(
