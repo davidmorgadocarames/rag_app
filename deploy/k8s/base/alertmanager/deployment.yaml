@@ -1,0 +1,72 @@
+# In-cluster Alertmanager (T16.7.6, DEC-P4 A). Same hardening pattern as Prometheus/
+# kube-state-metrics in this base (non-root, drop ALL capabilities, no ServiceAccount token).
+# No persistent volume: its own nflog/silences state is operational, throwaway data -- losing
+# it on a restart just resets silences, never a correctness issue (same tier as Prometheus's
+# own emptyDir TSDB, one level further down since it is not even 7-day retained data).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: alertmanager
+    app.kubernetes.io/part-of: secrag
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: alertmanager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: alertmanager
+        app.kubernetes.io/part-of: secrag
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
+          args:
+            - --config.file=/etc/alertmanager/alertmanager.yml
+          ports:
+            - name: http
+              containerPort: 9093
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: alertmanager-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: alertmanager
+    app.kubernetes.io/part-of: secrag
+spec:
+  selector:
+    app.kubernetes.io/name: alertmanager
+  ports:
+    - name: http
+      port: 9093
+      targetPort: http

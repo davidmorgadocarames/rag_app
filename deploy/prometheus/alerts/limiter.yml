@@ -1,0 +1,17 @@
+# DORMANT/PENDING (T16.7.6, X13): the Valkey-backed shared rate-limiter store (16-D, soft
+# dependency, DEBT-097) has not landed -- limiters are in-memory per process today, with no
+# "store up/down" signal at all. secrag_limiter_store_up (gauge, 1 connected / 0 not) is the
+# metric contract proposed here for 16-D to expose from the backend's existing metrics port
+# (rag_app.metrics); confirm/adjust in 16-D's own report. No series exists until then, so this
+# never fires early.
+groups:
+  - name: secrag-limiter
+    rules:
+      - alert: LimiterStoreDown
+        expr: secrag_limiter_store_up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Shared rate-limiter store (Valkey) is down"
+          description: "secrag_limiter_store_up has been 0 for 5 minutes."

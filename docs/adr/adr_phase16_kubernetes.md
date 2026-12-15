@@ -839,3 +839,57 @@ zero new code); the weekly drill CronJob's own `kube_cronjob_status_last_success
 "drill failed" for free. Docker mode has no Prometheus assumed, so the signal there is the
 wrapper scripts' own exit status and their final log line (`docs/BACKUP_RESTORE.md` "Signals
 for alerting").
+
+## 16a-alerting (2026-12-15): Alerting -- Alertmanager -> SMTP + shared Prometheus rule files (T16.7.6)
+
+**Design.** One set of Prometheus rule files, `deploy/prometheus/alerts/{cnpg,backup,cert,
+limiter}.yml`, byte-identical on both targets: mounted read-only on Docker
+(`docker-compose.yml`'s `prometheus` service) and generated into the `secrag-alert-rules`
+ConfigMap on Kubernetes (`deploy/k8s/base/alertmanager/kustomization.yaml`'s
+`configMapGenerator`, no duplication of the rule text). Each target runs its own Alertmanager
+(`prom/alertmanager`, pinned by digest) routed to the same local SMTP sink the app's own
+15-H-alerts notifier already uses (Mailpit on Docker, `mailpit.secrag.svc.cluster.local:1025`
+on Kubernetes) -- DEC-P4 A ("app/Job notifier over SMTP both + Alertmanager on-prem"), one
+`email` receiver, same grouping (`group_by: [alertname]`, `group_wait: 30s`, `group_interval:
+5m`, `repeat_interval: 4h`). Azure has no variant anywhere (DEC-123, frozen).
+
+**Live vs dormant, per rule file:**
+- `cnpg.yml` (`CNPGPodNotReady`) -- **LIVE**: `kube_pod_status_ready{pod=~"secrag-pg-.*"}`,
+  already scraped by kube-state-metrics.
+- `backup.yml` (`CNPGBackupFailed`/`CNPGBackupTooOld`/`RestoreDrillOverdue`/
+  `RestoreDrillFailed`) -- **LIVE on Kubernetes as of fix round 1** (DA-16a-alerting-1): the
+  original draft invented `secrag_backup_last_success_timestamp_seconds` /
+  `secrag_backup_drill_last_run_timestamp_seconds`, metrics nobody was going to implement.
+  16a-backup's own CronJob manifest and `docs/BACKUP_RESTORE.md` "Signals for alerting"
+  document real producers instead: CNPG's Barman Cloud exporter
+  (`cnpg_collector_last_failed_backup_timestamp` /
+  `cnpg_collector_last_available_backup_timestamp`, port 9187, verified live on this cluster,
+  marked "(Deprecated)" in CNPG 1.30.2's own HELP text but still exported, no replacement
+  name) and kube-state-metrics' `kube_cronjob_status_last_successful_time` /
+  `kube_job_status_failed` for the `backup-objlock-drill` CronJob (both confirmed STABLE
+  metric names on the live pod). The CNPG exporter had no Service exposing it to Prometheus
+  before this fix; `deploy/k8s/base/services/prometheus.yaml` gained a new, independent
+  `secrag-pg-metrics` Service (selects the same instance pods CNPG's own Services select,
+  never a port added to a CNPG-managed Service) and a `cnpg` scrape job. **Docker mode has no
+  equivalent metric (DEC-145, open)** -- the Docker-only backup path
+  (`scripts/backup/local/push.sh`/`drill.sh`) has no Prometheus exporter; its signal today is
+  the wrapper scripts' own exit status/log line, read by the app notifier, not Prometheus. No
+  metric name is invented for that case; DEC-145 is whether/how to add one later.
+  **KNOWN BOUNDARY, self-reported (DA-16a-alerting-r2-1, fix round 2):** on a fresh cluster,
+  before the first CNPG backup ever completes, `cnpg_collector_last_available_backup_timestamp`
+  reads 0 (not absent) -- `CNPGBackupTooOld` carries an `unless ... == 0` guard so a fresh
+  cluster stays silent instead of firing immediately; `CNPGBackupFailed`/`CNPGBackupTooOld`
+  take over normal duty from the first real backup onward.
+- `cert.yml` (`CertificateExpiringSoon`) -- **DORMANT**: cert-manager (16a-tls) is not
+  installed yet; uses cert-manager's own real metric name
+  (`certmanager_certificate_expiration_timestamp_seconds`), not invented.
+- `limiter.yml` (`LimiterStoreDown`) -- **DORMANT**: the Valkey-backed shared limiter store
+  (16-D, DEBT-097) has not landed; `secrag_limiter_store_up` is a proposed contract for that
+  block to confirm/adjust.
+
+**KNOWN BOUNDARY, self-reported: the SMTP smarthost/recipient must be patched before go-live.**
+Both Alertmanager configs ship dev-only placeholder `to`/`from` addresses and an unauthenticated
+Mailpit smarthost (catches everything, no real delivery). Nothing in this phase makes a real
+email leave the host. The on-prem production overlay (16a-overlay/16a-install, not built yet)
+must patch `smtp_smarthost`/`to` with a real relay + recipient via a SealedSecret before any
+alert is expected to reach a real inbox -- not done here, flagged for those blocks.
