@@ -325,11 +325,29 @@ services:
       - --storage.tsdb.retention.time=7d
     volumes:
       - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alerts:/etc/prometheus/alerts:ro
       - prometheus_data:/prometheus
     ports:
       - "127.0.0.1:${DEV_PROMETHEUS_PORT:-9090}:9090"
     depends_on:
       - backend
+      - alertmanager
+
+  # Alertmanager (T16.7.6, DEC-P4 A): receives Prometheus's alerts and sends them over SMTP to
+  # the same local Mailpit sink the backend's own notifier uses (no auth/TLS, 127.0.0.1-only --
+  # never a real relay here). Image pinned by digest (X1), like Prometheus above. No volume for
+  # its own nflog/silences state: that is operational, throwaway data (same tier as Prometheus's
+  # own TSDB), losing it on a restart just means silences reset, never a correctness issue.
+  alertmanager:
+    image: prom/alertmanager@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+    volumes:
+      - ./deploy/prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "127.0.0.1:${DEV_ALERTMANAGER_PORT:-9093}:9093"
+    depends_on:
+      - mailpit
 
 volumes:
   # The development database lives in ONE fixed, external volume (T11.2.1). Before, `pgdata`

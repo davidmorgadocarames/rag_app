@@ -1,0 +1,18 @@
+# CNPG health (T16.7.6, "CNPG unhealthy"). LIVE on Kubernetes: kube-state-metrics (already
+# deployed + scraped, deploy/k8s/base/services/kube-state-metrics.yaml,
+# deploy/k8s/base/services/prometheus.yaml) reports pod readiness by name, and CNPG's Cluster
+# "secrag-pg" (deploy/k8s/base/cnpg/cluster.yaml) creates pods named secrag-pg-<n> -- no new
+# scrape target needed. Inert on Docker (no CNPG, no kube-state-metrics there,
+# deploy/prometheus/prometheus.yml): the query returns no series, so the rule never fires --
+# never an error.
+groups:
+  - name: secrag-cnpg
+    rules:
+      - alert: CNPGPodNotReady
+        expr: kube_pod_status_ready{namespace="secrag", condition="true", pod=~"secrag-pg-.*"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A CNPG Postgres pod is not Ready"
+          description: "{{ $labels.pod }} in namespace {{ $labels.namespace }} has not been Ready for 5 minutes."
