@@ -1,0 +1,31 @@
+# DORMANT/PENDING (T16.7.6, X13): no producer exists in `next` yet -- 16a-backup (local
+# undeletable backups + restore drill, built in its own parallel worktree) has not merged.
+# These two rules are written against the metric NAMES that block is expected to expose, so
+# they start firing the moment it lands with no edit here. Contract proposed by 16a-alerting
+# (see status/blocks/16a-alerting.md) -- confirm/adjust in 16a-backup's own report:
+#   secrag_backup_last_success_timestamp_seconds   gauge, unix seconds of the last backup
+#                                                    verified restorable
+#   secrag_backup_drill_last_run_timestamp_seconds  gauge, unix seconds of the last completed
+#                                                    periodic restore drill
+# Until 16a-backup ships both gauges neither query matches any series, so neither alert can
+# ever fire early (no fake "firing" proof, per this block's brief) -- promtool only checks
+# that this file PARSES.
+groups:
+  - name: secrag-backup
+    rules:
+      - alert: BackupFailing
+        expr: time() - secrag_backup_last_success_timestamp_seconds > 86400 * 2
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful backup in over 2 days"
+          description: "secrag_backup_last_success_timestamp_seconds is more than 48h old."
+      - alert: RestoreDrillOverdue
+        expr: time() - secrag_backup_drill_last_run_timestamp_seconds > 86400 * 30
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No restore drill run in over 30 days"
+          description: "secrag_backup_drill_last_run_timestamp_seconds is more than 30d old."
