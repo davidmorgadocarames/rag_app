@@ -46,6 +46,14 @@ test("streaming v2 preview: append-only render, Stop freezes 'stopped by user', 
   page,
 }) => {
   await loginAndReachChat(page, PLAIN_USER_EMAIL as string, PASSWORD as string);
+  // Every other spec using loginAndReachChat waits for the post-login navigation to land on
+  // /chat before doing anything else (see plan-panel.spec.ts, access-modes.spec.ts,
+  // sessions.spec.ts, ...) -- loginAndReachChat itself only clicks ENTER and returns, it does
+  // not wait for the redirect/cookie to settle. Without this wait, the page.goto below races
+  // the login's own navigation and lands back on /login (session cookie not set yet), which is
+  // exactly the "locator.fill: Test timeout exceeded while waiting for the placeholder"
+  // symptom this test hit in the gate.
+  await expect(page).toHaveURL(/\/chat$/);
 
   const taskId = "11111111-1111-1111-1111-111111111111";
 
