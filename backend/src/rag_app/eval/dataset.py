@@ -44,6 +44,11 @@ class GoldenItem:
     # never hard-coded anywhere in code. Defaults to `()` (no-op) so every existing fixture row
     # without the key keeps loading unchanged.
     required_facts: tuple[str, ...] = ()
+    # T15.19.3 (abstain-contract, DEC-092/118): the abstention reason code
+    # (`rag_app.abstention.ABSTENTION_REASONS`) this item expects when the pipeline abstains --
+    # `None` (the default, every pre-existing fixture row) means "no expectation", never
+    # checked (`rag_app.eval.deterministic.check_abstention_reason`'s own no-op rule).
+    expected_abstention_reason: str | None = None
 
 
 def load_golden_set(path: Path = DEFAULT_GOLDEN_SET) -> list[GoldenItem]:
@@ -64,6 +69,7 @@ def load_golden_set(path: Path = DEFAULT_GOLDEN_SET) -> list[GoldenItem]:
                     version=row.get("version"),
                     answerable=bool(row["answerable"]),
                     required_facts=tuple(row.get("required_facts", ())),
+                    expected_abstention_reason=row.get("expected_abstention_reason"),
                 )
             )
     return items
@@ -90,6 +96,9 @@ class Turn:
     # T15.17.7 (exam-v2-facts): same meaning as `GoldenItem.required_facts` above, for a v2
     # turn. Defaults to `()`.
     required_facts: tuple[str, ...] = ()
+    # T15.19.3 (abstain-contract): same meaning as `GoldenItem.expected_abstention_reason`
+    # above, for a v2 turn. Defaults to `None` (no-op).
+    expected_abstention_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.expected_intent not in ALLOWED_INTENTS:
@@ -130,6 +139,7 @@ def _turn_from_row(row: dict[str, Any]) -> Turn:
         answerable=row.get("answerable"),
         ground_truth=row.get("ground_truth"),
         required_facts=tuple(row.get("required_facts", ())),
+        expected_abstention_reason=row.get("expected_abstention_reason"),
     )
 
 
@@ -148,6 +158,7 @@ def _wrap_legacy_row(row: dict[str, Any]) -> Dialogue:
         answerable=bool(row["answerable"]),
         ground_truth=row.get("ground_truth"),
         required_facts=tuple(row.get("required_facts", ())),
+        expected_abstention_reason=row.get("expected_abstention_reason"),
     )
     return Dialogue(id=row["id"], turns=(turn,))
 

@@ -12,3 +12,4 @@
 {"id": "neg-capital", "question": "What is the capital of France?", "ground_truth": "NOT_IN_CORPUS", "expected_doc": null, "version": null, "answerable": false}
 {"id": "neg-nginx", "question": "How do I set up nginx as a reverse proxy?", "ground_truth": "NOT_IN_CORPUS", "expected_doc": null, "version": null, "answerable": false}
 {"id": "neg-iam", "question": "How do I rotate AWS IAM access keys?", "ground_truth": "NOT_IN_CORPUS", "expected_doc": null, "version": null, "answerable": false}
+{"id": "neg-no-chunks", "question": "How do I prevent SQL injection?", "ground_truth": "NOT_IN_CORPUS", "expected_doc": null, "version": "owasp-edition-that-does-not-exist", "answerable": false, "expected_abstention_reason": "no_chunks"}

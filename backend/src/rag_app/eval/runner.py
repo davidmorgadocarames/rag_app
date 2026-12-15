@@ -61,6 +61,7 @@ def evaluate(
                 grounded=answer.grounded,
                 correct=correct,
                 answer_text=answer.text,
+                abstention_reason=answer.abstention_reason,
             )
         )
     return results
@@ -276,6 +277,7 @@ def evaluate_dialogues(
                     abstention_no_claims=abstention_no_claims,
                     latency_s=latency_s,
                     router_latency_s=decision.router_latency_s,
+                    abstention_reason=answer.abstention_reason,
                 )
             )
     return results

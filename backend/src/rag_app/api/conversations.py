@@ -607,6 +607,7 @@ def _chat_events(
                 "citations": _citation_dicts(answer),
                 "abstained": answer.abstained,
                 "grounded": answer.grounded,
+                "abstention_reason": answer.abstention_reason,
             }
             try:
                 _persist_message(session, conv, key, "assistant", payload, usage)
@@ -650,6 +651,7 @@ def _chat_events(
                     "answer": answer.text,
                     "abstained": answer.abstained,
                     "grounded": answer.grounded,
+                    "abstention_reason": answer.abstention_reason,
                     "citations": _citation_dicts(answer),
                     "usage": {
                         "prompt_tokens": usage.prompt_tokens,
@@ -913,6 +915,7 @@ def get_conversation(
                 citations=data.get("citations", []),
                 abstained=bool(data.get("abstained", False)),
                 grounded=bool(data.get("grounded", True)),
+                abstention_reason=data.get("abstention_reason"),
                 prompt_tokens=m.prompt_tokens,
                 completion_tokens=m.completion_tokens,
                 created_at=m.created_at,
