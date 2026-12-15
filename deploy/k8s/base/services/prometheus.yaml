@@ -31,6 +31,12 @@ data:
       - job_name: kube-state-metrics
         static_configs:
           - targets: ["kube-state-metrics.secrag.svc.cluster.local:8080"]
+      - job_name: cnpg
+        static_configs:
+          # secrag-pg-metrics below (T16.7.6 fix round 1, DA-16a-alerting-1): CNPG's own
+          # Barman Cloud exporter, already listening on port 9187 on every secrag-pg-* pod
+          # (verified live), had no Service exposing it before this fix.
+          - targets: ["secrag-pg-metrics.secrag.svc.cluster.local:9187"]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -113,3 +119,26 @@ spec:
     - name: http
       port: 9090
       targetPort: http
+---
+# secrag-pg-metrics (T16.7.6 fix round 1, DA-16a-alerting-1): a plain Service exposing CNPG's
+# own Barman Cloud exporter port (9187, already listening on every instance pod -- CNPG's own
+# doing, no sidecar added here) for the `cnpg` scrape job above. Selects the same instance
+# pods CNPG's own secrag-pg-r/-ro/-rw Services select (deploy/k8s/base/cnpg/cluster.yaml,
+# not edited here) -- a new, independent Service, never a port added to a CNPG-managed one
+# (the operator reconciles those and would revert a manual edit).
+apiVersion: v1
+kind: Service
+metadata:
+  name: secrag-pg-metrics
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: secrag-pg-metrics
+    app.kubernetes.io/part-of: secrag
+spec:
+  selector:
+    cnpg.io/cluster: secrag-pg
+    cnpg.io/podRole: instance
+  ports:
+    - name: metrics
+      port: 9187
+      targetPort: metrics

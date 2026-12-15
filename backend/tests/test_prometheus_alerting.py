@@ -55,14 +55,12 @@ def test_every_expected_rule_file_exists_and_parses_as_a_prometheus_rule_group()
 
 
 def test_dormant_rules_are_marked_pending_and_name_the_contract_metric() -> None:
-    """16a-tls cert expiry, 16-D limiter store and 16a-backup (drill + failure) have no
-    producer in `next` yet -- DEC-123/this block's brief: never a fake "firing" proof, just
-    the contract metric name in a clearly marked comment."""
+    """16a-tls cert expiry and 16-D limiter store have no producer in `next` yet --
+    DEC-123/this block's brief: never a fake "firing" proof, just the contract metric name
+    in a clearly marked comment."""
     for name, metric in [
         ("cert.yml", "certmanager_certificate_expiration_timestamp_seconds"),
         ("limiter.yml", "secrag_limiter_store_up"),
-        ("backup.yml", "secrag_backup_last_success_timestamp_seconds"),
-        ("backup.yml", "secrag_backup_drill_last_run_timestamp_seconds"),
     ]:
         text = (ALERTS_DIR / name).read_text(encoding="utf-8")
         assert "DORMANT/PENDING" in text, name
@@ -76,6 +74,59 @@ def test_cnpg_rule_is_live_against_the_already_scraped_kube_state_metrics() -> N
     assert "DORMANT/PENDING" not in text
     assert "kube_pod_status_ready" in text
     assert "secrag-pg-" in text
+
+
+def test_backup_rules_are_live_on_kubernetes_with_real_metric_names() -> None:
+    """DA-16a-alerting-1 fix: the K8s backup/drill rules use 16a-backup's own documented
+    real producers (its CronJob manifest + docs/BACKUP_RESTORE.md "Signals for alerting"),
+    never an invented `secrag_backup_*` gauge nobody implements."""
+    text = (ALERTS_DIR / "backup.yml").read_text(encoding="utf-8")
+    assert "secrag_backup_last_success_timestamp_seconds" not in text
+    assert "secrag_backup_drill_last_run_timestamp_seconds" not in text
+    for metric in [
+        "cnpg_collector_last_failed_backup_timestamp",
+        "cnpg_collector_last_available_backup_timestamp",
+        'kube_cronjob_status_last_successful_time{namespace="secrag", '
+        'cronjob="backup-objlock-drill"}',
+        'kube_job_status_failed{namespace="secrag", job_name=~"backup-objlock-drill-.*"}',
+    ]:
+        assert metric in text, metric
+    # DEC-145 (open): Docker mode has no equivalent metric yet -- must stay documented, not
+    # invented.
+    assert "DEC-145" in text
+    doc = yaml.safe_load(text)
+    [group] = doc["groups"]
+    assert {rule["alert"] for rule in group["rules"]} == {
+        "CNPGBackupFailed",
+        "CNPGBackupTooOld",
+        "RestoreDrillOverdue",
+        "RestoreDrillFailed",
+    }
+
+
+def test_k8s_prometheus_scrapes_the_cnpg_exporter_via_a_new_metrics_service() -> None:
+    """The CNPG exporter (port 9187, real on every secrag-pg-* pod) had no Service exposing
+    it before this fix -- without a scrape target, backup.yml's two CNPG rules would never
+    resolve against any series. secrag-pg-metrics is a new Service, independent of the
+    CNPG-operator-managed secrag-pg-r/-ro/-rw Services (never a port added to those)."""
+    docs = _load_all(REPO_ROOT / "deploy" / "k8s" / "base" / "services" / "prometheus.yaml")
+    cm = next(
+        d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "prometheus-config"
+    )
+    config = yaml.safe_load(cm["data"]["prometheus.yml"])
+    cnpg_job = next(j for j in config["scrape_configs"] if j["job_name"] == "cnpg")
+    assert cnpg_job["static_configs"][0]["targets"] == [
+        "secrag-pg-metrics.secrag.svc.cluster.local:9187"
+    ]
+
+    service = next(
+        d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "secrag-pg-metrics"
+    )
+    assert service["spec"]["selector"] == {
+        "cnpg.io/cluster": "secrag-pg",
+        "cnpg.io/podRole": "instance",
+    }
+    assert service["spec"]["ports"][0]["port"] == 9187
 
 
 # ---------------------------------------------------------------------------------------

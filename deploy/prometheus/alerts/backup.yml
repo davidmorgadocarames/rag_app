@@ -1,31 +1,69 @@
-# DORMANT/PENDING (T16.7.6, X13): no producer exists in `next` yet -- 16a-backup (local
-# undeletable backups + restore drill, built in its own parallel worktree) has not merged.
-# These two rules are written against the metric NAMES that block is expected to expose, so
-# they start firing the moment it lands with no edit here. Contract proposed by 16a-alerting
-# (see status/blocks/16a-alerting.md) -- confirm/adjust in 16a-backup's own report:
-#   secrag_backup_last_success_timestamp_seconds   gauge, unix seconds of the last backup
-#                                                    verified restorable
-#   secrag_backup_drill_last_run_timestamp_seconds  gauge, unix seconds of the last completed
-#                                                    periodic restore drill
-# Until 16a-backup ships both gauges neither query matches any series, so neither alert can
-# ever fire early (no fake "firing" proof, per this block's brief) -- promtool only checks
-# that this file PARSES.
+# LIVE on Kubernetes (T16.7.6 fix round 1, DA-16a-alerting-1): 16a-backup's own CronJob
+# manifest (deploy/k8s/base/backup/objlock-drill-cronjob.yaml, built in its own parallel
+# worktree, not edited here) documents the real producers for these four signals, and this
+# block verified each metric name live against the running k3d cluster `secrag`
+# (Prometheus's /api/v1/label/__name__/values plus a direct port-forward to the CNPG
+# exporter and kube-state-metrics pods):
+#   cnpg_collector_last_failed_backup_timestamp      CNPG's own Barman Cloud exporter, port
+#   cnpg_collector_last_available_backup_timestamp   9187 on every secrag-pg-* pod -- real,
+#                                                     confirmed present (marked "(Deprecated)"
+#                                                     in CNPG's own HELP text but still
+#                                                     exported; no replacement name exists on
+#                                                     this CNPG version, 1.30.2).
+#   kube_cronjob_status_last_successful_time{cronjob="backup-objlock-drill"}  kube-state-
+#   kube_job_status_failed{job_name=~"backup-objlock-drill-.*"}               metrics, already
+#                                                     scraped (deploy/k8s/base/services/
+#                                                     kube-state-metrics.yaml); STABLE metric
+#                                                     names, confirmed on the live pod.
+# The CNPG exporter was NOT previously scraped by our Prometheus (no job existed in
+# /api/v1/targets before this fix) -- added as the new `cnpg` scrape job + `secrag-pg-metrics`
+# Service in deploy/k8s/base/services/prometheus.yaml (this block's own file, no edit to CNPG's
+# or 16a-backup's manifests). Both pairs of rules below now resolve against real, scraped
+# series the moment this overlay is applied; they do not need to wait for anything else to
+# land. The CronJob itself has never completed yet on this cluster (`backup-objlock-drill`
+# blocked on the same `jobs:placeholder` image boundary 16a-backup's own report documents --
+# 16a-k8s-prep), so RestoreDrillOverdue/RestoreDrillFailed correctly sit "pending, no data"
+# until that boundary clears and the CronJob actually runs once -- not a bug in this rule file.
+#
+# Docker mode has NO equivalent metric (DEC-145, open user decision, as of this fix round):
+# the Docker-only backup path (scripts/backup/local/push.sh/drill.sh) has no Prometheus
+# exporter and docker-compose.yml's Prometheus does not scrape anything backup-related.
+# Nothing in this file applies on Docker; per docs/BACKUP_RESTORE.md "Signals for alerting",
+# the Docker-mode signal today is the wrapper scripts' own exit status/log line, read by the
+# app notifier, not Prometheus -- DEC-145 is whether/how to add a Docker-side gauge later. No
+# metric name is invented here for that case.
 groups:
   - name: secrag-backup
     rules:
-      - alert: BackupFailing
-        expr: time() - secrag_backup_last_success_timestamp_seconds > 86400 * 2
+      - alert: CNPGBackupFailed
+        expr: cnpg_collector_last_failed_backup_timestamp > cnpg_collector_last_available_backup_timestamp
         for: 10m
         labels:
           severity: critical
         annotations:
-          summary: "No successful backup in over 2 days"
-          description: "secrag_backup_last_success_timestamp_seconds is more than 48h old."
+          summary: "CNPG recorded a failed backup more recently than its last success"
+          description: "cnpg_collector_last_failed_backup_timestamp is newer than cnpg_collector_last_available_backup_timestamp -- the Barman Cloud backup is failing."
+      - alert: CNPGBackupTooOld
+        expr: time() - cnpg_collector_last_available_backup_timestamp > 86400 + 7200
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful CNPG backup in over 26 hours"
+          description: "cnpg_collector_last_available_backup_timestamp is more than 26h old (ScheduledBackup runs daily at 03:00)."
       - alert: RestoreDrillOverdue
-        expr: time() - secrag_backup_drill_last_run_timestamp_seconds > 86400 * 30
+        expr: time() - kube_cronjob_status_last_successful_time{namespace="secrag", cronjob="backup-objlock-drill"} > 86400 * 8
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "No restore drill run in over 30 days"
-          description: "secrag_backup_drill_last_run_timestamp_seconds is more than 30d old."
+          summary: "No successful backup-objlock-drill run in over 8 days"
+          description: "kube_cronjob_status_last_successful_time{cronjob=\"backup-objlock-drill\"} is more than 8d old (the CronJob runs weekly, Sunday 04:00)."
+      - alert: RestoreDrillFailed
+        expr: kube_job_status_failed{namespace="secrag", job_name=~"backup-objlock-drill-.*"} > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The backup-objlock-drill Job failed"
+          description: "kube_job_status_failed{job_name=~\"backup-objlock-drill-.*\"} is > 0."
