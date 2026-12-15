@@ -166,9 +166,15 @@ def test_purge_expired_exports_removes_only_expired_never_downloaded_rows(
     user_id = _make_user(db_engine)
     now = dt.datetime.now(dt.UTC)
 
-    expired_id = _make_export_row(db_engine, user_id, expires_at=now - dt.timedelta(minutes=5), downloaded=False)
-    fresh_id = _make_export_row(db_engine, user_id, expires_at=now + dt.timedelta(minutes=10), downloaded=False)
-    downloaded_id = _make_export_row(db_engine, user_id, expires_at=now - dt.timedelta(minutes=5), downloaded=True)
+    expired_id = _make_export_row(
+        db_engine, user_id, expires_at=now - dt.timedelta(minutes=5), downloaded=False
+    )
+    fresh_id = _make_export_row(
+        db_engine, user_id, expires_at=now + dt.timedelta(minutes=10), downloaded=False
+    )
+    downloaded_id = _make_export_row(
+        db_engine, user_id, expires_at=now - dt.timedelta(minutes=5), downloaded=True
+    )
 
     deleted = purge_expired_exports(db_engine, now=now)
     assert deleted == 1
@@ -182,7 +188,10 @@ def test_purge_expired_exports_removes_only_expired_never_downloaded_rows(
 
 
 def test_purge_expired_exports_does_not_abort_on_one_failing_row(
-    db_engine: Engine, master_key: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    db_engine: Engine,
+    master_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A single row whose delete fails (unexpected DB error) must never abort the rest of
     the batch, and the warning it logs must carry no PII (no id, no e-mail) -- fails on
@@ -190,8 +199,12 @@ def test_purge_expired_exports_does_not_abort_on_one_failing_row(
     user_a = _make_user(db_engine)
     user_b = _make_user(db_engine)
     now = dt.datetime.now(dt.UTC)
-    bad_id = _make_export_row(db_engine, user_a, expires_at=now - dt.timedelta(minutes=5), downloaded=False)
-    good_id = _make_export_row(db_engine, user_b, expires_at=now - dt.timedelta(minutes=5), downloaded=False)
+    bad_id = _make_export_row(
+        db_engine, user_a, expires_at=now - dt.timedelta(minutes=5), downloaded=False
+    )
+    good_id = _make_export_row(
+        db_engine, user_b, expires_at=now - dt.timedelta(minutes=5), downloaded=False
+    )
 
     real_delete = export_module._delete_one_expired_export
 

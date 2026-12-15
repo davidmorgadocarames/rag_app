@@ -75,19 +75,22 @@ def test_run_sweeps_expired_never_downloaded_exports_and_keeps_the_rest(db_engin
     ``exports_purged`` field. A fresh (not yet expired) and an already-downloaded export are
     both left untouched."""
     now = dt.datetime.now(dt.UTC)
-    expired_user = _make_export_user(db_engine, expires_at=now - dt.timedelta(minutes=5), downloaded=False)
-    fresh_user = _make_export_user(db_engine, expires_at=now + dt.timedelta(minutes=10), downloaded=False)
-    downloaded_user = _make_export_user(db_engine, expires_at=now - dt.timedelta(minutes=5), downloaded=True)
+    expired_user = _make_export_user(
+        db_engine, expires_at=now - dt.timedelta(minutes=5), downloaded=False
+    )
+    fresh_user = _make_export_user(
+        db_engine, expires_at=now + dt.timedelta(minutes=10), downloaded=False
+    )
+    downloaded_user = _make_export_user(
+        db_engine, expires_at=now - dt.timedelta(minutes=5), downloaded=True
+    )
 
     result = Purger(db_engine, sleep=lambda _s: None).run()
 
     assert result.exports_purged == 1
     assert "data exports purged (expired, never downloaded): 1" in result.summary()
     with Session(db_engine) as session:
-        remaining = {
-            row.user_id
-            for row in session.scalars(select(DataExport))
-        }
+        remaining = {row.user_id for row in session.scalars(select(DataExport))}
     assert expired_user not in remaining
     assert fresh_user in remaining
     assert downloaded_user in remaining
