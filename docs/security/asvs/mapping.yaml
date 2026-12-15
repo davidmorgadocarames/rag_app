@@ -1,0 +1,1967 @@
+# Hand-maintained mapping: OWASP ASVS 5.0.0 requirement ID -> SecRAG control evidence.
+#
+# Read by scripts/security/asvs_matrix.py together with the official
+# docs/security/asvs/OWASP_Application_Security_Verification_Standard_5.0.0_en.flat.json
+# release file to regenerate docs/security/ASVS_L2_MATRIX.md. Every requirement at ASVS
+# Level <= 2 (L in {1, 2}) in the official file MUST have an entry here, keyed by its exact
+# req_id -- the generator fails loudly (not silently) on a missing or an extra (invented) id.
+#
+# Fields per entry:
+#   applies: yes or n/a               -- whether this clause applies to SecRAG at all
+#   control: free text                -- where/how it is met, partially met, or why it does
+#                                         not apply; every code citation here was verified
+#                                         with git grep against this worktree, not memory
+#   test:    free text                -- the pytest id / WSTG id / tool that exercises it,
+#                                         or dash when applies is n/a
+#   status:  met, partial, not met, untested, or n/a
+#   note:    free text (optional)      -- residual limitation, DEBT-proposal text, or re-check
+#                                         trigger (e.g. once 21-sso lands)
+#
+# Status convention (methodology note, read alongside the doc own intro):
+#   - met: an existing, named automated test already asserts this exact property end to
+#     end in CI (not just the code looks right by reading it).
+#   - untested: a real control was identified and verified by reading the code (git grep),
+#     but no automated test names this exact clause and/or no Phase 22 execution round has
+#     run against it yet.
+#   - not met: no control was identified for this specific clause -- a real gap, listed as
+#     a DEBT proposal in the block report.
+#   - partial: a control exists but has a documented, known limitation.
+#   - n/a: the requirement does not apply (technology not used, feature not built/merged on
+#     this SHA, etc.) -- a concrete reason is always given, never a bare n/a.
+
+V1.1.1:
+  applies: 'yes'
+  control: Starlette/FastAPI parses each request body exactly once (JSON into Python objects); no custom
+    re-decode pass exists anywhere in the request pipeline
+  test: manual review
+  status: untested
+  note: ''
+V1.1.2:
+  applies: 'yes'
+  control: React's JSX escaping runs at final render time; backend output_guard runs as the last step
+    before a reply leaves the server (guardrail-fix-1)
+  test: backend/tests/security/ (output_guard suite)
+  status: untested
+  note: ''
+V1.2.1:
+  applies: 'yes'
+  control: React JSX auto-escapes HTML context; HTTP header values are set via Starlette's Response.headers
+    dict, which rejects non-latin1/control-character values
+  test: manual review
+  status: untested
+  note: ''
+V1.2.2:
+  applies: 'yes'
+  control: the assistant's own output_guard strips every URL out of generated replies outright (link-stripping
+    pass) rather than encoding them; no other code path builds a URL from untrusted input
+  test: backend/tests/security/ (output_guard suite)
+  status: untested
+  note: ''
+V1.2.3:
+  applies: 'yes'
+  control: every JSON response is built by FastAPI/Pydantic's stdlib-json-based serializer (correctly
+    escapes quotes/backslashes/control chars); no manual string-concatenated JSON exists
+  test: manual review
+  status: untested
+  note: ''
+V1.2.4:
+  applies: 'yes'
+  control: SQLAlchemy ORM/Core parameterized queries exclusively; a repo-wide search for f-string-built
+    SQL (execute(f-string)) finds none in backend/src
+  test: manual review + test_db_roles.py
+  status: untested
+  note: ''
+V1.2.5:
+  applies: n/a
+  control: no HTTP request handler invokes an OS command; the only subprocess usage is in offline devtools/CLI
+    scripts (backend/src/rag_app/devtools/*.py), never reachable from a network request and never passed
+    unsanitised request data
+  test: '-'
+  status: n/a
+  note: ''
+V1.2.6:
+  applies: n/a
+  control: no LDAP client or LDAP query exists anywhere in the stack
+  test: '-'
+  status: n/a
+  note: ''
+V1.2.7:
+  applies: n/a
+  control: no XPath/XML query exists anywhere in the stack
+  test: '-'
+  status: n/a
+  note: ''
+V1.2.8:
+  applies: n/a
+  control: 'no LaTeX processor is invoked on this SHA; the planned document generator (DEC-093: deterministic
+    renderer, shell-escape disabled, command allowlist) is Phase 17, dormant/unmerged'
+  test: '-'
+  status: n/a
+  note: ''
+V1.2.9:
+  applies: 'yes'
+  control: no regular expression is compiled from untrusted request data anywhere in backend/src; PII/guardrail
+    regexes are fixed patterns authored in code, never built from a request field
+  test: manual review
+  status: untested
+  note: ''
+V1.3.1:
+  applies: n/a
+  control: the application has no WYSIWYG editor or rich-text input anywhere; chat input is plain text
+  test: '-'
+  status: n/a
+  note: ''
+V1.3.2:
+  applies: 'yes'
+  control: no eval()/exec()/template-expression-language call exists in any request-handling path; the
+    only eval/exec hits in the whole tree are PyTorch's model.eval() inference-mode flag (reranking.py)
+    and backend/src/rag_app/api/admin.py's admin_eval (an unrelated KPI-evaluation route name), both unrelated
+    to dynamic code execution
+  test: manual review
+  status: untested
+  note: ''
+V1.3.3:
+  applies: 'yes'
+  control: every request body is validated against a Pydantic schema (type, length, allowed values) before
+    the handler body runs; FastAPI rejects a request that fails schema validation with 422 before any
+    application code sees it
+  test: manual review
+  status: untested
+  note: ''
+V1.3.4:
+  applies: n/a
+  control: the application accepts no user-supplied SVG anywhere
+  test: '-'
+  status: n/a
+  note: ''
+V1.3.5:
+  applies: 'yes'
+  control: chat/assistant text is rendered as a plain JSX text node (auto-escaped, no Markdown/CSS/XSL
+    interpreter in the dependency tree); the 3 dangerouslySetInnerHTML sites found by git grep (PlanPanel.tsx,
+    VaultDoor.tsx, QrCode.tsx) build fixed ASCII-art strings from numeric geometry only, never from user
+    or model-generated content
+  test: manual review (same grep as WSTG-CLNT-01)
+  status: untested
+  note: ''
+V1.3.6:
+  applies: 'yes'
+  control: no feature accepts a user-supplied URL and fetches it server-side; every outbound HTTP call
+    (httpx) in backend/src targets a fixed internal endpoint (Ollama, Prometheus) or runs only in offline
+    devtools/eval scripts, never a request-supplied destination
+  test: manual review
+  status: untested
+  note: ''
+V1.3.7:
+  applies: n/a
+  control: no server-side template engine builds a document from untrusted input (no Jinja2/similar templating
+    of user content anywhere in backend/src)
+  test: '-'
+  status: n/a
+  note: ''
+V1.3.8:
+  applies: n/a
+  control: no JNDI (not a JVM application)
+  test: '-'
+  status: n/a
+  note: ''
+V1.3.9:
+  applies: n/a
+  control: no memcache/Memcached client anywhere in the stack
+  test: '-'
+  status: n/a
+  note: ''
+V1.3.10:
+  applies: 'yes'
+  control: no user-controlled value is ever passed as a Python/JS format-string template; f-strings/format
+    calls are only ever built with code-authored templates, never a format string sourced from request
+    data
+  test: manual review
+  status: untested
+  note: ''
+V1.3.11:
+  applies: 'yes'
+  control: all outbound email (rag_app.emailer) addresses/subjects come from validated Pydantic email
+    fields and a small set of code-authored subject templates; no raw user string is concatenated into
+    SMTP header fields
+  test: none dedicated
+  status: not met
+  note: 'gap: no automated test specifically asserts a CRLF/header-injection attempt in an email field
+    is rejected or stripped -- filed as a DEBT proposal for the 22-r1 round, not yet proven either way'
+V1.4.1:
+  applies: n/a
+  control: backend is Python (garbage-collected, bounds-checked strings/buffers) and frontend is TypeScript/JavaScript
+    (same managed-memory model); no unmanaged/unsafe memory code (C/C++/Rust unsafe, raw pointer arithmetic)
+    exists anywhere in the stack
+  test: '-'
+  status: n/a
+  note: ''
+V1.4.2:
+  applies: n/a
+  control: Python integers are arbitrary-precision (no fixed-width integer overflow is possible in backend
+    arithmetic); JavaScript/TypeScript numeric precision limits are a correctness concern, not a memory-safety
+    vulnerability class, and no security decision in the codebase depends on integer-overflow-prone arithmetic
+  test: '-'
+  status: n/a
+  note: ''
+V1.4.3:
+  applies: n/a
+  control: both runtimes (CPython, Node.js/V8) are garbage-collected; there is no manual free()/dangling-pointer
+    class of bug to prevent
+  test: '-'
+  status: n/a
+  note: ''
+V1.5.1:
+  applies: n/a
+  control: no XML parser is used anywhere in the stack (git grep for xml.etree/lxml/an XML import in backend/src
+    finds none)
+  test: '-'
+  status: n/a
+  note: ''
+V1.5.2:
+  applies: 'yes'
+  control: no pickle/marshal/yaml.load(unsafe)-style deserialization of untrusted data exists anywhere
+    in backend/src (git grep for pickle finds no hits); all request/response (de)serialization goes through
+    Pydantic's schema-validated JSON parsing, which never instantiates an arbitrary object type from untrusted
+    input
+  test: manual review
+  status: untested
+  note: ''
+V2.1.1:
+  applies: 'yes'
+  control: docs/security/THREAT_MODEL.md and docs/TRD.md document the expected structure for passwords
+    (password_policy.py), emails, invite tokens and the daily-answer-cap counters
+  test: manual review
+  status: untested
+  note: ''
+V2.1.2:
+  applies: 'yes'
+  control: no documented cross-field consistency rule exists (the app has few multi-field forms where
+    this would apply); the registration/invite flows validate each field independently
+  test: '-'
+  status: partial
+  note: no cross-field business rule is documented because none is currently needed; re-check if a multi-field
+    form is added
+V2.1.3:
+  applies: 'yes'
+  control: 'per-user and global limits are documented per-feature: rag_app.usage_cap (global daily answer
+    cap), rag_app.signup_cap (global), rag_app.ratelimit (per-account/IP)'
+  test: manual review
+  status: untested
+  note: ''
+V2.2.1:
+  applies: 'yes'
+  control: password_policy.validate_password (allow-list style length+denylist check), AdminCreateInviteRequest's
+    bounded TTL, Pydantic field constraints on every endpoint
+  test: backend/tests/test_password_policy.py
+  status: untested
+  note: ''
+V2.2.2:
+  applies: 'yes'
+  control: every validation listed above runs server-side in the FastAPI handler/Pydantic layer; the frontend
+    duplicates some checks only for UX, never as the sole control
+  test: manual review
+  status: untested
+  note: ''
+V2.2.3:
+  applies: 'yes'
+  control: no generic cross-field consistency check exists; the one place combined fields matter (password
+    change requiring current+new password, V6.2.3) is individually enforced
+  test: backend/tests/
+  status: partial
+  note: same residual as V2.1.2 -- no generic multi-field consistency layer exists because the app has
+    few multi-field forms
+V2.3.1:
+  applies: 'yes'
+  control: enrol-to-confirm, invite-to-register, verify-to-login, reset-request-to-reset are each gated
+    by a single-use DB state transition that cannot be skipped or reordered
+  test: manual review -> WSTG-BUSL-06
+  status: untested
+  note: ''
+V2.3.2:
+  applies: 'yes'
+  control: documented limits (usage_cap, signup_cap, lockout thresholds, invite TTLs) are implemented
+    exactly as documented, not just described
+  test: manual review
+  status: untested
+  note: ''
+V2.3.3:
+  applies: 'yes'
+  control: state-changing business operations run inside a single DB transaction (SQLAlchemy Session /
+    with_for_update blocks); a failure rolls back the whole operation, e.g. erasure's request step, admin
+    invite creation
+  test: backend/tests/ (erasure, invites)
+  status: untested
+  note: ''
+V2.3.4:
+  applies: 'yes'
+  control: 'X10 atomic reservation pattern: usage_cap.reserve_answer (the project''s limited-quantity
+    resource, the daily answer cap) uses an atomic UPDATE ... WHERE under concurrency, not a check-then-act
+    read/write pair'
+  test: pytest test_concurrent_* (usage_cap)
+  status: untested
+  note: ''
+V2.4.1:
+  applies: 'yes'
+  control: rag_app.ratelimit (login/email/account token-bucket), rag_app.lockout, rag_app.signup_cap,
+    rag_app.email_abuse, rag_app.spray_guard
+  test: manual review -> WSTG-BUSL-05/07
+  status: untested
+  note: ''
+V3.2.1:
+  applies: 'yes'
+  control: 'backend/src/rag_app/api/app.py sets Content-Disposition where a resource could be requested
+    directly (export downloads); API JSON responses are never rendered by a browser as HTML due to Content-Type:
+    application/json plus nosniff'
+  test: manual review -> WSTG-CLNT-01
+  status: untested
+  note: ''
+V3.2.2:
+  applies: 'yes'
+  control: React renders all chat/assistant text as plain JSX text nodes (textContent-equivalent), never
+    innerHTML, for any user- or model-supplied content
+  test: manual review (same grep as WSTG-CLNT-01)
+  status: untested
+  note: ''
+V3.3.1:
+  applies: 'yes'
+  control: both cookies use the __Host- prefix, which itself requires Secure
+  test: backend/tests/security/test_cookie_flags.py, test_auth_cookies.py
+  status: untested
+  note: ''
+V3.3.2:
+  applies: 'yes'
+  control: both cookies use SameSite=lax, not Strict; lax is a deliberate CSRF-layer choice (top-level
+    GET navigation still carries the cookie, which the project's CSRF token layer is designed to compensate
+    for) rather than per-cookie-purpose tuning
+  test: backend/tests/security/test_csrf.py
+  status: partial
+  note: SameSite=lax plus a separate double-submit CSRF token (DEC-010) is the project's chosen defence-in-depth
+    combination; documented here as partial because the ASVS wording expects the SameSite value itself
+    to be purpose-tuned, not uniformly lax
+V3.3.3:
+  applies: 'yes'
+  control: __Host- prefix used on both the session and CSRF cookies (backend/src/rag_app/api/auth.py)
+  test: backend/tests/security/test_cookie_flags.py
+  status: untested
+  note: ''
+V3.3.4:
+  applies: 'yes'
+  control: session cookie carries HttpOnly; CSRF cookie deliberately does not (it must stay script-readable
+    so JS can echo it in the X-CSRF-Token header) -- the session token itself is never exposed to script
+  test: backend/tests/security/test_cookie_flags.py
+  status: untested
+  note: ''
+V3.4.1:
+  applies: 'yes'
+  control: 'Strict-Transport-Security: max-age=63072000; includeSubDomains (frontend/lib/securityHeaders.mjs)
+    -- exceeds the 1-year floor and covers subdomains; preload deliberately omitted (documented E7: shared
+    *.azurecontainerapps.io hostname, see the file''s own comment)'
+  test: frontend/lib/securityHeaders.test.ts + zap-baseline
+  status: untested
+  note: ''
+V3.4.2:
+  applies: 'yes'
+  control: no Access-Control-Allow-Origin header is ever sent at all (CORSMiddleware was removed entirely
+    in 12b, closing F8); the BFF architecture leaves no CORS preflight path for the API to control
+  test: manual review -> WSTG-CLNT-07
+  status: untested
+  note: ''
+V3.4.3:
+  applies: 'yes'
+  control: per-request nonce CSP (frontend/lib/csp.ts, proxy.ts) enforcing (not report-only) since 12a-E
+    phase 2; directives reviewed include object-src 'none' and base-uri 'none'
+  test: frontend/e2e/security-headers.spec.ts, scripts/gate.sh's security-headers step
+  status: untested
+  note: ''
+V3.4.4:
+  applies: 'yes'
+  control: 'X-Content-Type-Options: nosniff on every response (backend/src/rag_app/api/app.py)'
+  test: frontend/lib/securityHeaders.test.ts + zap-baseline
+  status: untested
+  note: ''
+V3.4.5:
+  applies: 'yes'
+  control: 'Referrer-Policy: strict-origin-when-cross-origin (backend app.py and frontend securityHeaders.mjs)'
+  test: frontend/lib/securityHeaders.test.ts + zap-baseline
+  status: untested
+  note: ''
+V3.4.6:
+  applies: 'yes'
+  control: 'Content-Security-Policy: frame-ancestors ''none'' on every response (backend/src/rag_app/api/app.py);
+    X-Frame-Options not relied upon'
+  test: manual review -> WSTG-CLNT-09
+  status: untested
+  note: ''
+V3.5.1:
+  applies: 'yes'
+  control: require_csrf dependency validates a double-submit anti-forgery token (HMAC-bound to the session
+    id) on every cookie-authenticated POST/PATCH/PUT/DELETE route
+  test: backend/tests/security/test_csrf.py
+  status: untested
+  note: ''
+V3.5.2:
+  applies: n/a
+  control: the application does not rely on the CORS preflight mechanism at all (no CORS is served); V3.5.1's
+    token-based defence is the sole CSRF control, consistent with the n/a reasoning here
+  test: '-'
+  status: n/a
+  note: ''
+V3.5.3:
+  applies: 'yes'
+  control: every sensitive state-changing route uses POST/PATCH/PUT/DELETE (enforced by the FastAPI route
+    declarations themselves); GET/HEAD never mutate state
+  test: backend/tests/security/test_route_walker.py
+  status: untested
+  note: ''
+V3.5.4:
+  applies: n/a
+  control: the project has a single application hosted on a single hostname (no separate per-tenant/per-feature
+    subdomain split exists to leverage same-origin restrictions between)
+  test: '-'
+  status: n/a
+  note: ''
+V3.5.5:
+  applies: 'yes'
+  control: no postMessage listener exists anywhere in the frontend (git grep for addEventListener("message"
+    finds none)
+  test: manual review
+  status: untested
+  note: ''
+V3.7.1:
+  applies: 'yes'
+  control: the frontend is a current Next.js/React/TypeScript stack; no Flash/Silverlight/ActiveX/NSAPI/applet
+    technology is used anywhere
+  test: manual review
+  status: untested
+  note: ''
+V3.7.2:
+  applies: 'yes'
+  control: no feature redirects to a different hostname/domain not controlled by the application (no open-redirect-shaped
+    route exists); the only redirects are same-origin Next.js route redirects
+  test: manual review
+  status: untested
+  note: ''
+V4.1.1:
+  applies: 'yes'
+  control: 'FastAPI''s default response serialization sets Content-Type: application/json; charset=utf-8
+    on every JSON response; static assets are served with their correct MIME type by Next.js'
+  test: manual review
+  status: untested
+  note: ''
+V4.1.2:
+  applies: n/a
+  control: the deployed ingress terminates TLS before any request reaches the application; the application
+    itself never serves plain HTTP in production and performs no HTTP-to-HTTPS redirect logic of its own
+  test: '-'
+  status: n/a
+  note: ''
+V4.1.3:
+  applies: 'yes'
+  control: the BFF (Next.js) is the only component allowed to set internal-trust header fields when calling
+    the backend; the backend does not trust any client-supplied X-Forwarded-*/X-Real-IP/X-User-ID value
+    for an authorization decision -- rag_app.client_ip derives the signed IP server-side
+  test: manual review
+  status: untested
+  note: ''
+V4.2.1:
+  applies: 'yes'
+  control: the deployment's ingress (local k3d / Azure Container Apps) is responsible for HTTP/1.x and
+    HTTP/2 framing; the application itself does not parse raw HTTP framing (Starlette/Uvicorn handle this
+    at a layer below application code) and sets no conflicting Transfer-Encoding/Content-Length pair
+  test: manual review
+  status: untested
+  note: ''
+V4.3.1:
+  applies: n/a
+  control: the application exposes no GraphQL endpoint
+  test: '-'
+  status: n/a
+  note: ''
+V4.3.2:
+  applies: n/a
+  control: same -- no GraphQL endpoint exists
+  test: '-'
+  status: n/a
+  note: ''
+V4.4.1:
+  applies: n/a
+  control: the application uses no WebSocket connection anywhere; real-time updates use Server-Sent Events
+    (SSE) over the same HTTPS connection, see WSTG-CLNT-10
+  test: '-'
+  status: n/a
+  note: ''
+V4.4.2:
+  applies: n/a
+  control: same -- no WebSocket handshake exists
+  test: '-'
+  status: n/a
+  note: ''
+V4.4.3:
+  applies: n/a
+  control: same -- no WebSocket session token exists; the admin SSE stream reuses the project's standard
+    cookie session, which already meets the Session Management chapter
+  test: '-'
+  status: n/a
+  note: ''
+V4.4.4:
+  applies: n/a
+  control: same -- no WebSocket channel exists to transition a session onto
+  test: '-'
+  status: n/a
+  note: ''
+V5.1.1:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); file
+    type/extension/size limits and safe-download behaviour for each upload feature is a future control
+    for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V5.2.1:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); server-side
+    size limit before processing a file is a future control for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V5.2.2:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); file
+    extension vs magic-bytes/content-type validation is a future control for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V5.2.3:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); zip-bomb
+    / decompression-ratio limits is a future control for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V5.3.1:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); uploaded/generated
+    files are never executed as server-side code is a future control for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V5.3.2:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); file
+    paths built from trusted data, not user-submitted filenames is a future control for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V5.4.1:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); user-submitted
+    filename validated/ignored for Content-Disposition is a future control for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V5.4.2:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); served
+    filenames encoded/sanitised (RFC 6266) is a future control for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V5.4.3:
+  applies: n/a
+  control: no file-upload feature is live on this SHA (CV upload = 17-cv-upload, dormant/unmerged); antivirus
+    scanning of files from untrusted sources is a future control for that block
+  test: '-'
+  status: n/a
+  note: re-check once 17-cv-upload (or any upload feature) launches
+V6.1.1:
+  applies: 'yes'
+  control: docs/security/THREAT_MODEL.md and password_policy.py's own module docstring document the lockout/rate-limit/denylist
+    controls and how they avoid a malicious-lockout denial-of-service oracle (HMAC-keyed, not email-keyed)
+  test: manual review
+  status: untested
+  note: ''
+V6.1.2:
+  applies: 'yes'
+  control: password_policy.validate_password checks the account's own email local-part against the submitted
+    password (context-specific word check); no broader documented list of org/product/project codenames
+    exists because the project has no such fixed vocabulary to leak
+  test: backend/tests/test_password_policy.py
+  status: untested
+  note: ''
+V6.1.3:
+  applies: 'yes'
+  control: the application has exactly one authentication pathway (cookie session + password, with admin
+    MFA step-up); no second pathway exists to document inconsistently
+  test: manual review
+  status: untested
+  note: ''
+V6.2.1:
+  applies: 'yes'
+  control: password_policy.MIN_LENGTH = 12 (exceeds both the 8-char floor and the project's own prior
+    8-char baseline)
+  test: backend/tests/test_password_policy.py
+  status: untested
+  note: ''
+V6.2.2:
+  applies: 'yes'
+  control: POST /auth/change-password lets a user change their password
+  test: backend/tests/ (change-password route tests)
+  status: untested
+  note: ''
+V6.2.3:
+  applies: 'yes'
+  control: ChangePasswordRequest requires both current_password and new_password; the handler verifies
+    the current password before accepting the new one
+  test: backend/tests/
+  status: untested
+  note: ''
+V6.2.4:
+  applies: 'yes'
+  control: password_policy's NCSC top-100k denylist (SecLists mirror, pinned sha256) is checked on registration
+    and password change -- exceeds the 3000-password floor
+  test: backend/tests/test_password_policy.py
+  status: untested
+  note: ''
+V6.2.5:
+  applies: 'yes'
+  control: password_policy enforces no character-composition rule (no mandatory upper/lower/digit/special-char
+    requirement); only length and denylist membership are checked
+  test: backend/tests/test_password_policy.py
+  status: untested
+  note: ''
+V6.2.6:
+  applies: 'yes'
+  control: every password input field in the frontend uses type="password" (LoginPanel.tsx, RegisterPanel.tsx,
+    ResetPanel.tsx, ChangePasswordPanel.tsx)
+  test: manual review
+  status: untested
+  note: ''
+V6.2.7:
+  applies: 'yes'
+  control: no onPaste handler blocks pasting anywhere in the frontend (git grep for onPaste in app/components
+    finds none); no custom password-manager-blocking attribute is set
+  test: manual review
+  status: untested
+  note: ''
+V6.2.8:
+  applies: 'yes'
+  control: the backend verifies the password exactly as received (Argon2's PasswordHasher.verify on the
+    raw submitted string); MAX_LENGTH=256 is a sanity bound, not a silent truncation before hashing
+  test: backend/tests/
+  status: untested
+  note: ''
+V6.2.9:
+  applies: 'yes'
+  control: password_policy.MAX_LENGTH = 256, well above the 64-character floor
+  test: backend/tests/test_password_policy.py
+  status: untested
+  note: ''
+V6.2.10:
+  applies: 'yes'
+  control: no periodic forced password rotation exists anywhere in the codebase (git grep for a rotation/expiry
+    job over user passwords finds none); a password stays valid until the user changes it or it is reset
+  test: manual review
+  status: untested
+  note: ''
+V6.2.11:
+  applies: 'yes'
+  control: same single check as V6.1.2/V6.2.4 -- the email-local-part denylist rule
+  test: backend/tests/test_password_policy.py
+  status: untested
+  note: ''
+V6.2.12:
+  applies: 'yes'
+  control: same NCSC-breached-password denylist as V6.2.4, checked on both registration and password change
+  test: backend/tests/test_password_policy.py
+  status: untested
+  note: ''
+V6.3.1:
+  applies: 'yes'
+  control: rag_app.lockout (HMAC-keyed, enumeration-safe) plus rag_app.ratelimit on /auth/login and /auth/*;
+    documented in THREAT_MODEL.md
+  test: manual review -> WSTG-ATHN-03
+  status: untested
+  note: ''
+V6.3.2:
+  applies: 'yes'
+  control: no seeded/default account exists in any deployed image; the only admin account is created offline
+    via a CLI tool, never shipped pre-created
+  test: manual review -> WSTG-ATHN-02
+  status: untested
+  note: ''
+V6.3.3:
+  applies: 'yes'
+  control: regular (non-admin) users log in with a single factor (password) only; MFA (TOTP + recovery
+    codes, require_permission_and_mfa) is mandatory solely for the admin role's privileged routes
+  test: '-'
+  status: not met
+  note: 'gap: ASVS L2 generally expects MFA (or an equivalent multi-factor combination) for application
+    access, not only for privileged functions; today''s regular-user login is single-factor. Filed as
+    a DEBT proposal (offer optional MFA to regular users, or record a documented risk-based rationale
+    for the admin-only scope per the ASVS text''s own allowance for a ''fully documented rationale'')'
+V6.3.4:
+  applies: 'yes'
+  control: there is exactly one authentication pathway (password + optional admin MFA step-up); no undocumented
+    second pathway exists
+  test: manual review
+  status: untested
+  note: ''
+V6.4.1:
+  applies: 'yes'
+  control: signup invite codes/tokens (invites.redeem_invite) are generated with secrets.token_urlsafe,
+    follow the invite TTL policy, and are single-use (X10 atomic consume); they are never themselves usable
+    as a long-term password since the account still requires setting its own password at registration
+  test: backend/tests/ (invites)
+  status: untested
+  note: ''
+V6.4.2:
+  applies: 'yes'
+  control: no password hint or knowledge-based secret-question feature exists anywhere in the registration/account-recovery
+    flow
+  test: manual review
+  status: untested
+  note: ''
+V6.4.3:
+  applies: 'yes'
+  control: the password-reset flow (_consume_password_reset_token, X10 atomic, single-use, time-limited)
+    does not bypass the admin MFA step-up requirement -- a reset only restores password-based access;
+    admin routes still require a fresh MFA step-up afterwards
+  test: manual review -> WSTG-ATHN-09
+  status: untested
+  note: ''
+V6.4.4:
+  applies: 'yes'
+  control: losing a TOTP device/recovery codes falls back to the same password-reset flow as any other
+    credential recovery; no separate, stronger identity-proofing step exists for the specific case of
+    a lost MFA factor
+  test: '-'
+  status: not met
+  note: 'gap: an attacker who has already phished/reused the account password could use the generic password-reset
+    flow to regain access even after the legitimate user re-enrolled MFA, without the identity-proofing
+    step this clause expects for the MFA-recovery case specifically. Mitigated in part by V7.3/session
+    revocation on MFA re-enrolment (revoke_all_except, T15.2.3), but the identity-proofing gap itself
+    is filed as a DEBT proposal'
+V6.5.1:
+  applies: 'yes'
+  control: claim_totp_step atomically consumes the matched time-step (X10); claim_recovery_code is single-use
+  test: backend/tests/security/test_mfa.py
+  status: untested
+  note: ''
+V6.5.2:
+  applies: n/a
+  control: no lookup-secret (static backup-code list with low entropy) mechanism exists; recovery codes
+    are generated with secrets.token_urlsafe and are themselves high-entropy, stored hashed
+  test: '-'
+  status: n/a
+  note: ''
+V6.5.3:
+  applies: 'yes'
+  control: TOTP seeds and recovery codes are both generated with Python's secrets (CSPRNG) module
+  test: manual review
+  status: untested
+  note: ''
+V6.5.4:
+  applies: n/a
+  control: no out-of-band/SMS/lookup-secret code is issued; only TOTP (RFC 6238, standard 6-digit/30s)
+    and recovery codes (secrets.token_urlsafe, well above 20 bits) are used
+  test: '-'
+  status: n/a
+  note: ''
+V6.5.5:
+  applies: 'yes'
+  control: TOTP uses the standard 30-second time-step window (pyotp/equivalent default); recovery codes
+    are long-lived by design (intended as a durable backup factor, each still strictly single-use)
+  test: backend/tests/security/test_mfa.py
+  status: untested
+  note: ''
+V6.6.1:
+  applies: n/a
+  control: no PSTN/phone/SMS OTP delivery mechanism exists anywhere in the application
+  test: '-'
+  status: n/a
+  note: ''
+V6.6.2:
+  applies: n/a
+  control: no out-of-band authentication request/code/token is issued (TOTP and recovery codes are not
+    out-of-band in the ASVS sense -- they are entered directly by the user, not delivered via a separate
+    channel)
+  test: '-'
+  status: n/a
+  note: ''
+V6.6.3:
+  applies: 'yes'
+  control: rag_app.mfa's own lockout (keyed by user_id, since the caller is already authenticated) rate-limits
+    TOTP/recovery-code brute force attempts; TOTP itself has ~1,000,000 (10^6) combinations and recovery
+    codes are secrets.token_urlsafe-generated (well above 64 bits)
+  test: backend/tests/security/test_mfa_lockout.py
+  status: untested
+  note: ''
+V6.8.1:
+  applies: n/a
+  control: the application has no external Identity Provider integration on this SHA; the planned Dex-based
+    SSO (DEC-092 C5) is Phase 21, dormant/unmerged
+  test: '-'
+  status: n/a
+  note: ''
+V6.8.2:
+  applies: n/a
+  control: same -- no SAML/JWT assertion from an external IdP is ever accepted
+  test: '-'
+  status: n/a
+  note: ''
+V6.8.3:
+  applies: n/a
+  control: same -- no SAML assertions exist
+  test: '-'
+  status: n/a
+  note: ''
+V6.8.4:
+  applies: n/a
+  control: same -- no external IdP exists to source an authentication-strength claim from
+  test: '-'
+  status: n/a
+  note: ''
+V7.1.1:
+  applies: 'yes'
+  control: SESSION_IDLE_TIMEOUT_MINUTES/SESSION_ABSOLUTE_TIMEOUT_HOURS are documented constants in rag_app.sessions
+    (15 min idle / 12 h absolute user, 15 min / 8 h admin) and in docs/security/THREAT_MODEL.md
+  test: manual review
+  status: untested
+  note: ''
+V7.1.2:
+  applies: 'yes'
+  control: no documented policy exists for the maximum number of concurrent sessions per account, and
+    none is enforced (a user may hold an unbounded number of simultaneously valid sessions)
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- either document a deliberate ''no limit'' decision with its
+    rationale (the project does offer logout-everywhere / revoke_all as a user-triggered control), or
+    add a bounded concurrent-session cap'
+V7.1.3:
+  applies: n/a
+  control: no federated identity system (SSO/IdP) exists on this SHA; see V6.8.*
+  test: '-'
+  status: n/a
+  note: ''
+V7.2.1:
+  applies: 'yes'
+  control: sessions.authenticate re-reads and verifies the session row from the backend database on every
+    request; no client-trusted verification path exists
+  test: manual review -> WSTG-ATHZ-02
+  status: untested
+  note: ''
+V7.2.2:
+  applies: 'yes'
+  control: session tokens are reference tokens (opaque, DB-backed), dynamically generated per login via
+    secrets.token_urlsafe(32) -- not a static API key/secret
+  test: manual review
+  status: untested
+  note: ''
+V7.2.3:
+  applies: 'yes'
+  control: secrets.token_urlsafe(32) = 256 bits of CSPRNG entropy, well above the 128-bit floor
+  test: manual review -> WSTG-SESS-01
+  status: untested
+  note: ''
+V7.2.4:
+  applies: 'yes'
+  control: a fresh session token is issued on every login and on re-authentication (MFA step-up rotate());
+    the previous token is terminated, not reused
+  test: manual review -> WSTG-SESS-03
+  status: untested
+  note: ''
+V7.3.1:
+  applies: 'yes'
+  control: 15-minute idle timeout (user and admin), documented and enforced server-side in rag_app.sessions
+  test: manual review -> WSTG-SESS-07
+  status: untested
+  note: ''
+V7.3.2:
+  applies: 'yes'
+  control: 12-hour (user) / 8-hour (admin) absolute session lifetime, enforced server-side
+  test: manual review -> WSTG-SESS-07
+  status: untested
+  note: ''
+V7.4.1:
+  applies: 'yes'
+  control: revoke deletes the session's DB row; the reference-token design means a deleted row is immediately
+    and permanently unusable -- no self-contained-token denylist problem to solve
+  test: manual review -> WSTG-SESS-06
+  status: untested
+  note: ''
+V7.4.2:
+  applies: 'yes'
+  control: an admin-erased or deleted account has every session revoked as part of the erasure/deletion
+    transaction (session_service.revoke_all)
+  test: backend/tests/ (erasure)
+  status: untested
+  note: ''
+V7.4.3:
+  applies: 'yes'
+  control: revoke_all_except runs on MFA re-enrolment (T15.2.3) and on a successful password reset (session_service.revoke_all)
+  test: manual review -> WSTG-ATHN-09/11
+  status: untested
+  note: ''
+V7.4.4:
+  applies: 'yes'
+  control: every authenticated page in the frontend renders a visible logout control in the shared navigation
+    shell
+  test: manual review
+  status: untested
+  note: ''
+V7.4.5:
+  applies: 'yes'
+  control: an admin can revoke any individual user's sessions and their own, via the admin user-management
+    routes (require_permission_and_mfa)
+  test: manual review -> WSTG-ATHZ-03
+  status: untested
+  note: ''
+V7.5.1:
+  applies: 'yes'
+  control: changing a sensitive account attribute (e.g. email address) does not itself require a fresh
+    re-authentication step beyond the existing session; only password change explicitly requires the current
+    password (V6.2.3), and MFA re-enrolment already revokes other sessions (V7.4.3) but does not require
+    re-entering a factor first
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- require a fresh password/MFA check before an email-address change
+    or MFA-settings update, not only after'
+V7.5.2:
+  applies: 'yes'
+  control: logout-everywhere (revoke_all) is available after the user is already authenticated in their
+    current session; a view of ALL active sessions with per-session detail is not yet built
+  test: manual review
+  status: partial
+  note: the project lets a user terminate every session (logout-everywhere) but does not yet show a per-session
+    list (device/IP/last-seen) for the user to review before terminating -- that listing UI is a residual
+    item, not a security control gap per se
+V7.6.1:
+  applies: n/a
+  control: no federated/IdP-based re-authentication exists on this SHA; see V6.8.*
+  test: '-'
+  status: n/a
+  note: ''
+V7.6.2:
+  applies: 'yes'
+  control: every session is created by an explicit user action (submitting the login form, or an admin
+    step-up action); no session is created silently without user interaction
+  test: manual review
+  status: untested
+  note: ''
+V8.1.1:
+  applies: 'yes'
+  control: docs/security/THREAT_MODEL.md plus authz.py's own module docstring document the permission
+    model (role -> permission, deny-by-default on an unmapped permission)
+  test: manual review
+  status: untested
+  note: ''
+V8.1.2:
+  applies: 'yes'
+  control: no dedicated documentation exists for field-level (as opposed to route/object-level) read/write
+    restrictions; the project's privileged-field protection (role not client-settable, V8.6) is enforced
+    in code but not separately documented as a field-level access policy
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- add a short field-level access-restriction note to THREAT_MODEL.md
+    or TRD.md naming which fields are never client-writable (role, is_admin-equivalent, erasure/tombstone
+    state) even though the enforcement itself already exists (V8.6, V15.3.1)'
+V8.2.1:
+  applies: 'yes'
+  control: rag_app.authz.require_permission fails closed on an unknown/unmapped permission and is required
+    on every declared-permission route
+  test: backend/tests/security/test_authz.py::test_an_unknown_permission_denies_every_role
+  status: met
+  note: ''
+V8.2.2:
+  applies: 'yes'
+  control: ownership of a user-owned object (conversation, document, export) is checked server-side on
+    every access via the OwnedRoute/declare_owned_route registry; a non-owner gets a uniform 404, not
+    403, closing the IDOR/BOLA class
+  test: backend/tests/security/test_ownership_suite.py
+  status: untested
+  note: ''
+V8.2.3:
+  applies: 'yes'
+  control: Pydantic response/request schema models never expose privileged fields (role and similar) as
+    settable or readable beyond the intended audience; covered by the mass-assignment suite
+  test: backend/tests/security/test_ownership_mass_assignment.py
+  status: untested
+  note: ''
+V8.3.1:
+  applies: 'yes'
+  control: every authorization rule (require_permission, OwnedRoute ownership checks) runs server-side
+    in the FastAPI dependency layer; the frontend never gates a server call on its own, unenforced client-side
+    check
+  test: backend/tests/security/test_route_walker.py
+  status: untested
+  note: ''
+V8.4.1:
+  applies: n/a
+  control: the application is single-tenant; no cross-tenant isolation control is needed because there
+    is no tenant concept anywhere in the data model (git grep for tenant in backend/src/rag_app finds
+    no hits)
+  test: '-'
+  status: n/a
+  note: ''
+V9.1.1:
+  applies: n/a
+  control: 'no self-contained token (JWT or similar) is issued or accepted anywhere on this SHA; the legacy
+    JWT/Bearer path was removed, not replaced, in 12b (closes F1/F8). The planned MCP token issuer (DEC-092
+    AS-1: own Ed25519+kid issuer, 5-minute lifetime, one per tool call, audience-scoped) is Phase 21,
+    dormant/unmerged, and will need digital-signature/MAC validation of a self-contained token before
+    trusting its contents when it ships'
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso/AS-1 lands
+V9.1.2:
+  applies: n/a
+  control: 'no self-contained token (JWT or similar) is issued or accepted anywhere on this SHA; the legacy
+    JWT/Bearer path was removed, not replaced, in 12b (closes F1/F8). The planned MCP token issuer (DEC-092
+    AS-1: own Ed25519+kid issuer, 5-minute lifetime, one per tool call, audience-scoped) is Phase 21,
+    dormant/unmerged, and will need an algorithm allowlist excluding ''None'' for self-contained tokens
+    when it ships'
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso/AS-1 lands
+V9.1.3:
+  applies: n/a
+  control: 'no self-contained token (JWT or similar) is issued or accepted anywhere on this SHA; the legacy
+    JWT/Bearer path was removed, not replaced, in 12b (closes F1/F8). The planned MCP token issuer (DEC-092
+    AS-1: own Ed25519+kid issuer, 5-minute lifetime, one per tool call, audience-scoped) is Phase 21,
+    dormant/unmerged, and will need trusted, pre-configured key-material sources for token validation
+    when it ships'
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso/AS-1 lands
+V9.2.1:
+  applies: n/a
+  control: 'no self-contained token (JWT or similar) is issued or accepted anywhere on this SHA; the legacy
+    JWT/Bearer path was removed, not replaced, in 12b (closes F1/F8). The planned MCP token issuer (DEC-092
+    AS-1: own Ed25519+kid issuer, 5-minute lifetime, one per tool call, audience-scoped) is Phase 21,
+    dormant/unmerged, and will need validity-time-span (nbf/exp-equivalent) enforcement on a self-contained
+    token when it ships'
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso/AS-1 lands
+V9.2.2:
+  applies: n/a
+  control: 'no self-contained token (JWT or similar) is issued or accepted anywhere on this SHA; the legacy
+    JWT/Bearer path was removed, not replaced, in 12b (closes F1/F8). The planned MCP token issuer (DEC-092
+    AS-1: own Ed25519+kid issuer, 5-minute lifetime, one per tool call, audience-scoped) is Phase 21,
+    dormant/unmerged, and will need token-type/purpose validation before accepting a self-contained token''s
+    contents when it ships'
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso/AS-1 lands
+V9.2.3:
+  applies: n/a
+  control: 'no self-contained token (JWT or similar) is issued or accepted anywhere on this SHA; the legacy
+    JWT/Bearer path was removed, not replaced, in 12b (closes F1/F8). The planned MCP token issuer (DEC-092
+    AS-1: own Ed25519+kid issuer, 5-minute lifetime, one per tool call, audience-scoped) is Phase 21,
+    dormant/unmerged, and will need audience (''aud''-equivalent) validation against an allowlist when
+    it ships'
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso/AS-1 lands
+V9.2.4:
+  applies: n/a
+  control: 'no self-contained token (JWT or similar) is issued or accepted anywhere on this SHA; the legacy
+    JWT/Bearer path was removed, not replaced, in 12b (closes F1/F8). The planned MCP token issuer (DEC-092
+    AS-1: own Ed25519+kid issuer, 5-minute lifetime, one per tool call, audience-scoped) is Phase 21,
+    dormant/unmerged, and will need per-audience restriction when one issuer key serves multiple audiences
+    when it ships'
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso/AS-1 lands
+V10.1.1:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need scoping tokens so only the
+    backend-for-frontend holds them, never the browser when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.1.2:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need binding the authorization-code
+    flow to the originating user-agent session (PKCE/state/nonce) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.2.1:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need CSRF protection on the OAuth
+    client's token request (PKCE or state) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.2.2:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need mix-up-attack defence across
+    multiple authorization servers when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.3.1:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need resource-server audience validation
+    of an access token when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.3.2:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need authorization decisions based
+    on access-token claims (sub/scope/authorization_details) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.3.3:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need unique, non-reassignable user
+    identification from access-token claims when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.3.4:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need authentication-strength/recentness
+    claim verification by the resource server when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.1:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need redirect-URI allowlisting by
+    exact string comparison when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.2:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need single-use authorization codes
+    with revocation on reuse when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.3:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need short-lived authorization codes
+    when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.4:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need per-client grant-type restriction,
+    excluding Implicit/ROPC when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.5:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need refresh-token replay mitigation
+    (DPoP/mTLS or rotation) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.6:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need PKCE enforcement on the code
+    grant when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.7:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need dynamic client registration
+    safeguards when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.8:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need absolute refresh-token expiration
+    when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.9:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need user-facing token revocation
+    UI when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.10:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need confidential-client authentication
+    on backchannel requests when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.4.11:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need least-scope assignment per
+    OAuth client when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.5.1:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need ID-Token replay mitigation
+    (nonce) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.5.2:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need unique user identification
+    from ID-Token claims (sub) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.5.3:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need issuer-metadata impersonation
+    defence when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.5.4:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need ID-Token audience validation
+    (aud == client_id) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.5.5:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need back-channel logout token validation
+    (logout+jwt typing, no nonce) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.6.1:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need OpenID Provider response-mode
+    restriction (no bare Implicit token) when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.6.2:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need forced-logout denial-of-service
+    mitigation at the OpenID Provider when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.7.1:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need explicit user consent per authorization
+    request when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.7.2:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need clear consent-screen information
+    when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V10.7.3:
+  applies: n/a
+  control: no OAuth/OIDC authorization-server, client, or resource-server role exists anywhere on this
+    SHA; the application's only admin path is the local break-glass CLI-created account. The planned Dex-based
+    SSO test IdP (DEC-092 C5) is Phase 21, dormant/unmerged, and will need user review/revocation of granted
+    consents when it ships
+  test: '-'
+  status: n/a
+  note: re-check once 21-sso lands
+V11.1.1:
+  applies: 'yes'
+  control: no documented key-management-lifecycle policy exists citing NIST SP 800-57 by name; the master
+    key (DATA_MASTER_KEY) and per-user wrapped keys follow an informal but real lifecycle (wrap/unwrap,
+    rotation runbook step for keyrewrap), not a written standard-referenced policy
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- write a short key-management policy section in THREAT_MODEL.md
+    or a new docs/security note, even if informal, naming key types, who/what holds each, and the rotation
+    procedure that already exists operationally'
+V11.1.2:
+  applies: 'yes'
+  control: no maintained cryptographic inventory document exists (a single file listing every key/algorithm/certificate
+    in use and where each may/may not be used)
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- a short docs/security/CRYPTO_INVENTORY.md (master key, per-user
+    Fernet keys, HMAC secrets, CSRF secret, session-token CSPRNG, Argon2 password hashes, TLS certs) would
+    close this cheaply'
+V11.2.1:
+  applies: 'yes'
+  control: cryptography (pyca/cryptography, Fernet), argon2-cffi, and Python's secrets module are all
+    industry-validated, actively maintained libraries; no hand-rolled cryptographic primitive exists anywhere
+    in backend/src
+  test: manual review
+  status: untested
+  note: ''
+V11.2.2:
+  applies: 'yes'
+  control: no documented crypto-agility design exists; algorithms (Argon2id, Fernet/AES-128-CBC+HMAC-SHA256,
+    SHA-256) are hard-selected in code with no abstraction layer that would let them be swapped without
+    a code change across every call site
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- out of scope for a small single-team project today (no PQC migration
+    pressure yet), but worth a one-paragraph documented decision rather than silence'
+V11.2.3:
+  applies: 'yes'
+  control: AES-128 (Fernet) provides 128 bits of security; Argon2id and SHA-256 both meet or exceed the
+    128-bit floor; session tokens use 256 bits of CSPRNG entropy
+  test: manual review
+  status: untested
+  note: ''
+V11.3.1:
+  applies: 'yes'
+  control: Fernet uses AES-128-CBC with PKCS7 padding plus an HMAC-SHA256 authentication tag (not ECB,
+    not raw unauthenticated CBC); no insecure block mode or PKCS#1 v1.5 padding exists anywhere else in
+    the codebase
+  test: manual review
+  status: untested
+  note: ''
+V11.3.2:
+  applies: 'yes'
+  control: Fernet's AES-128-CBC+HMAC construction is an approved authenticated-encryption combination,
+    but it is not AES-GCM; the clause's example (AES-GCM) is not what is used, though the combination
+    is still an approved AEAD-equivalent per NIST SP 800-38 guidance
+  test: manual review
+  status: partial
+  note: documented as partial because the literal clause names AES-GCM as the example; Fernet's encrypt-then-MAC
+    combination is a recognised approved alternative, not a weak choice, but it is worth a one-line note
+    rather than a silent 'met'
+V11.3.3:
+  applies: 'yes'
+  control: Fernet's HMAC-SHA256 tag protects against unauthorized modification (encrypt-then-MAC); verification
+    fails closed on a mismatched tag
+  test: manual review
+  status: untested
+  note: ''
+V11.4.1:
+  applies: 'yes'
+  control: SHA-256 is used throughout (session-token hashing, lockout HMAC keys, CSRF token HMAC); no
+    MD5/SHA-1 use exists anywhere in backend/src for a cryptographic purpose
+  test: manual review
+  status: untested
+  note: ''
+V11.4.2:
+  applies: 'yes'
+  control: Argon2id via argon2-cffi's PasswordHasher with its maintained default parameters (time_cost/memory_cost/parallelism
+    tuned by the library's own current-guidance defaults)
+  test: backend/tests/ (security tests)
+  status: untested
+  note: ''
+V11.4.3:
+  applies: 'yes'
+  control: SHA-256 (256-bit output) is used wherever collision resistance matters (session-token hash,
+    lockout key); well above the 128-bit/256-bit floors named in the clause
+  test: manual review
+  status: untested
+  note: ''
+V11.4.4:
+  applies: 'yes'
+  control: Argon2id (a key-derivation function with explicit stretching parameters) derives the stored
+    password hash; no raw hash is used for this purpose
+  test: manual review
+  status: untested
+  note: ''
+V11.5.1:
+  applies: 'yes'
+  control: secrets.token_urlsafe/secrets.choice (CSPRNG) generate every session token, CSRF secret, invite
+    code, TOTP seed and recovery code, each well above 128 bits of entropy; no UUID is used as a security
+    token
+  test: manual review
+  status: untested
+  note: ''
+V11.6.1:
+  applies: 'yes'
+  control: no custom public-key generation exists; the only public-key-style primitive in use today is
+    TLS (handled by the ingress/terminating proxy, not application code), so there is no application-level
+    key-generation routine that could produce a weak key
+  test: manual review
+  status: untested
+  note: ''
+V12.1.1:
+  applies: 'yes'
+  control: the deployment's TLS-terminating ingress (local k3d / Azure Container Apps) is configured for
+    TLS 1.2/1.3 only; this is an ingress-layer control, not application code
+  test: manual review of deploy/k8s, deploy/azure
+  status: untested
+  note: ''
+V12.1.2:
+  applies: 'yes'
+  control: no documented review of the ingress's enabled cipher-suite list/preference order has been performed
+    on this SHA (the existing chapter-level matrix's testssl.sh plan has not run yet)
+  test: scripts/attack (testssl.sh planned, not yet run)
+  status: untested
+  note: ''
+V12.1.3:
+  applies: n/a
+  control: the application uses no mutual-TLS (mTLS) client-certificate authentication anywhere
+  test: '-'
+  status: n/a
+  note: ''
+V12.2.1:
+  applies: 'yes'
+  control: the __Host- cookie prefix requires Secure; the frontend's own fetch calls to the backend never
+    fall back to plain HTTP
+  test: manual review -> WSTG-ATHN-01
+  status: untested
+  note: ''
+V12.2.2:
+  applies: 'yes'
+  control: the deployed hostnames (local k3d ingress, Azure Container Apps' *.azurecontainerapps.io) use
+    publicly trusted certificates (cert-manager/Let's Encrypt locally, the platform-managed certificate
+    on Azure), not self-signed ones
+  test: manual review of deploy/k8s, deploy/azure
+  status: untested
+  note: ''
+V12.3.1:
+  applies: 'yes'
+  control: backend-to-Postgres and backend-to-Ollama traffic stays inside the Docker/k3d overlay network
+    boundary (not exposed as plaintext over a public network); Azure Container Apps' internal ingress
+    keeps the equivalent boundary there (T12.6b.5, X12)
+  test: manual review of deploy/k8s, deploy/azure
+  status: untested
+  note: ''
+V12.3.2:
+  applies: 'yes'
+  control: no TLS client anywhere in backend/src disables certificate verification (no verify=False on
+    an httpx/requests call; git grep confirms none)
+  test: manual review
+  status: untested
+  note: ''
+V12.3.3:
+  applies: 'yes'
+  control: internal service-to-service traffic inside the Docker Compose/k3d overlay network (backend
+    to Postgres, backend to Ollama) is not itself TLS-encrypted; it relies solely on network-boundary
+    isolation (V12.3.1), not transport encryption between the containers
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- the project''s documented position (DEC-091, Azure frozen; local
+    k3d network-isolation-only) already accepts this for a single-node/single-cluster deployment, but
+    the ASVS clause itself expects TLS or an equivalent transport-encryption mechanism even on internal
+    links, so this is recorded as a real, deliberate gap rather than silently calling it met'
+V12.3.4:
+  applies: n/a
+  control: no internally-generated/self-signed certificate is used anywhere for internal traffic, because
+    internal traffic is not TLS-encrypted at all (V12.3.3) -- there is no cert-trust configuration to
+    assess
+  test: '-'
+  status: n/a
+  note: ''
+V13.1.1:
+  applies: 'yes'
+  control: all external service/connection needs (Postgres, Ollama, SMTP/ACS, Azure Blob, SeaweedFS) are
+    documented in README.md's architecture section and .env.example
+  test: manual review
+  status: untested
+  note: ''
+V13.2.1:
+  applies: 'yes'
+  control: 'backend-to-Postgres uses a dedicated per-role service account (X4 least-privilege roles: app,
+    purger, backup, worker, retention, read-only analyst) with its own credential, not a shared superuser
+    login'
+  test: backend/tests/security/test_db_roles.py
+  status: untested
+  note: ''
+V13.2.2:
+  applies: 'yes'
+  control: 'same X4 per-role grants: each service account has only the GRANTs (including sequence USAGE
+    and default privileges) its own workload needs'
+  test: backend/tests/security/test_db_roles.py
+  status: untested
+  note: ''
+V13.2.3:
+  applies: 'yes'
+  control: no default credential (root/root, admin/admin) is shipped or accepted anywhere; every service
+    credential is generated per-deployment (Sealed Secrets / .env, never committed)
+  test: manual review, gitleaks
+  status: untested
+  note: ''
+V13.2.4:
+  applies: 'yes'
+  control: the backend calls only a fixed, small set of outbound destinations (Ollama, Postgres, SMTP/ACS,
+    Azure Blob/SeaweedFS); there is no feature that lets a user or admin supply an arbitrary outbound
+    destination
+  test: manual review
+  status: untested
+  note: ''
+V13.2.5:
+  applies: 'yes'
+  control: same as V13.2.4 -- the application itself is the allowlist (no configurable arbitrary-destination
+    feature exists); no separate server-level allowlist config is needed beyond that
+  test: manual review
+  status: untested
+  note: ''
+V13.3.1:
+  applies: 'yes'
+  control: secrets (DATA_MASTER_KEY, DB credentials, SMTP/ACS credentials, HMAC/CSRF secrets) are stored
+    via Kubernetes Sealed Secrets / .env, not a dedicated secrets-management product (e.g. HashiCorp Vault/Azure
+    Key Vault) and not an HSM
+  test: manual review
+  status: partial
+  note: Sealed Secrets gives create/store/access-control/rotate capability at the cluster level, which
+    is a real secrets-management control, but it is not a dedicated vault product and the L3 HSM bar does
+    not apply at L2 anyway -- recorded as partial because the clause's own example ("such as a key vault")
+    is not literally what is used
+V13.3.2:
+  applies: 'yes'
+  control: Sealed Secrets/`.env` access is scoped per-deployment and per-role (X4); no secret is readable
+    by a workload that does not need it
+  test: manual review
+  status: untested
+  note: ''
+V13.4.1:
+  applies: 'yes'
+  control: no deployed image or build artifact includes a .git or .svn folder (Dockerfiles use COPY of
+    specific source paths, not the full repo checkout including VCS metadata)
+  test: manual review of backend/Dockerfile, frontend/Dockerfile
+  status: untested
+  note: ''
+V13.4.2:
+  applies: 'yes'
+  control: debug_url/docs_url/redoc_url/openapi_url are all gated to ENV=dev and return 404 otherwise
+    (closes F7); FastAPI's own debug=True mode is never enabled in a deployed image
+  test: backend/tests/ (exposed-docs test)
+  status: untested
+  note: ''
+V13.4.3:
+  applies: 'yes'
+  control: no static-file server in the stack is configured to serve directory listings (Next.js and FastAPI's
+    StaticFiles, where used, never enable autoindex-equivalent behaviour)
+  test: manual review
+  status: untested
+  note: ''
+V13.4.4:
+  applies: 'yes'
+  control: no route handles the HTTP TRACE method (FastAPI/Starlette does not register TRACE handlers
+    by default and none is added)
+  test: manual review
+  status: untested
+  note: ''
+V13.4.5:
+  applies: 'yes'
+  control: same as V13.4.2 for API docs; no monitoring endpoint (Prometheus metrics route) is exposed
+    outside the internal network boundary
+  test: manual review
+  status: untested
+  note: ''
+V14.1.1:
+  applies: 'yes'
+  control: no formal data-classification document exists naming every sensitive-data category and its
+    protection level; THREAT_MODEL.md and the X3 purge-step registry identify personal-data-bearing columns
+    but not a graded classification scheme
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- a short classification table (account credentials, chat content,
+    IP/device metadata, admin audit log) each tagged with a protection level would close this without
+    changing any control'
+V14.1.2:
+  applies: 'yes'
+  control: same gap as V14.1.1 -- no per-level documented requirement set exists (though individual controls
+    for encryption/retention/logging already exist per-feature, see V14.2-14.5)
+  test: '-'
+  status: not met
+  note: 'gap: same DEBT proposal as V14.1.1 would cover both -- the controls already exist, only the organising
+    document does not'
+V14.2.1:
+  applies: 'yes'
+  control: no API accepts a sensitive value (session token, password, API key) via the URL/query string;
+    session auth is cookie-based and the CSRF token is header-based, never a query parameter
+  test: manual review
+  status: untested
+  note: ''
+V14.2.2:
+  applies: 'yes'
+  control: no load balancer/edge cache exists in front of the application that could cache a personalised
+    response (Azure Container Apps' own ingress does not cache application responses; the frontend sets
+    no-store on authenticated routes)
+  test: manual review
+  status: untested
+  note: ''
+V14.2.3:
+  applies: 'yes'
+  control: no third-party analytics/tracker/tag-manager script exists anywhere in the frontend (git grep
+    for a tracking-script domain or SDK import finds none)
+  test: manual review
+  status: untested
+  note: ''
+V14.2.4:
+  applies: 'yes'
+  control: per-feature controls exist (Fernet encryption for stored documents, HMAC for lockout keys,
+    retention sweeps, X3 purge coverage) but are not cross-referenced back to a single protection-level
+    document (same gap as V14.1.1/V14.1.2)
+  test: manual review
+  status: partial
+  note: the individual controls are real and tested; only the single source-of-truth mapping from 'this
+    data's protection level' to 'these specific controls' does not exist as a document yet
+V14.3.1:
+  applies: 'yes'
+  control: the session cookie is HttpOnly (never in DOM/JS-readable storage to begin with); no authenticated
+    data is written to localStorage/sessionStorage; Clear-Site-Data is not sent on logout but there is
+    nothing client-side-persisted that would need clearing
+  test: manual review -> WSTG-CLNT-12
+  status: untested
+  note: ''
+V14.3.2:
+  applies: 'yes'
+  control: 'no Cache-Control: no-store header is explicitly set by the backend or frontend on authenticated
+    API responses (git grep for Cache-Control in backend/src/rag_app/api and frontend/app finds no hit)'
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- add Cache-Control: no-store to authenticated API responses;
+    low likelihood of real exploitation given no shared/caching proxy sits in the path today, but cheap
+    to close and worth doing before a round assumes it is already there'
+V14.3.3:
+  applies: 'yes'
+  control: 'F1 closure (T12.5.3): the session token is never written to localStorage/sessionStorage/IndexedDB/a
+    non-HttpOnly cookie; only the CSRF token (not itself sensitive -- it is meaningless without the paired
+    HttpOnly session cookie) is client-script-readable'
+  test: manual review -> WSTG-CLNT-12
+  status: untested
+  note: ''
+V15.1.1:
+  applies: 'yes'
+  control: no documented risk-based remediation-time-frame policy exists for vulnerable third-party component
+    versions (Dependabot opens PRs, but there is no written SLA for how quickly a given severity must
+    be remediated)
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- a one-line policy (e.g. critical/high CVEs remediated within
+    N days) would close this cheaply and is a natural companion to the SBOM/scanning gap at V15.1.2'
+V15.1.2:
+  applies: 'yes'
+  control: Dependabot (X8) maintains an implicit inventory via its own dependency graph, and pinned Dockerfile/lockfile
+    versions are reviewable, but no explicit SBOM artifact (CycloneDX/SPDX) is generated or published
+  test: '-'
+  status: not met
+  note: 'gap: wiring an SBOM-generation step (e.g. syft) into CI would
+    close this and V15.1.1 together'
+V15.1.3:
+  applies: 'yes'
+  control: docs/security/THREAT_MODEL.md and the usage_cap/ratelimit module docstrings identify the expensive/resource-demanding
+    paths (LLM inference, reranking, exam/eval batch jobs) and their mitigations (async processing, per-user
+    quotas, rate limiting)
+  test: manual review
+  status: untested
+  note: ''
+V15.2.1:
+  applies: 'yes'
+  control: no explicit, continuously-checked assertion exists that every dependency is currently within
+    its own remediation time frame (there is no time-frame policy to check against -- same root cause
+    as V15.1.1)
+  test: '-'
+  status: not met
+  note: 'gap: directly downstream of the V15.1.1 gap -- writing the policy and then gating it in CI closes
+    both together'
+V15.2.2:
+  applies: 'yes'
+  control: rag_app.ratelimit (token-bucket, cost-aware -- an expensive LLM call consumes more tokens)
+    and rag_app.usage_cap (daily answer cap) are the documented, implemented defences against availability
+    loss from resource-demanding functionality
+  test: manual review
+  status: untested
+  note: ''
+V15.2.3:
+  applies: 'yes'
+  control: the admin test/attack-surface zone (T22.0.9) is itself a dormant feature (X13) that is not
+    mounted/reachable unless explicitly launched; debug_url/docs_url are gated to ENV=dev; no sample/test
+    route is reachable in a production deployment
+  test: manual review -> V4.3/V13.4.2 above
+  status: untested
+  note: ''
+V15.3.1:
+  applies: 'yes'
+  control: Pydantic response models declare only the fields intended to be returned; an ORM object is
+    never serialized directly without going through a response schema
+  test: manual review
+  status: untested
+  note: ''
+V15.3.2:
+  applies: 'yes'
+  control: no backend-to-external-URL call follows an HTTP redirect implicitly by default (httpx's default
+    follow_redirects=False unless explicitly overridden; git grep confirms no call site sets follow_redirects=True)
+  test: manual review
+  status: untested
+  note: ''
+V15.3.3:
+  applies: 'yes'
+  control: Pydantic request schemas define an explicit allow-list of settable fields per endpoint; privileged
+    fields (role) are never part of a client-writable schema -- covered by the mass-assignment suite
+  test: backend/tests/security/test_ownership_mass_assignment.py
+  status: untested
+  note: ''
+V15.3.4:
+  applies: 'yes'
+  control: rag_app.client_ip derives the client IP from the BFF's own trusted header injection (not a
+    client-supplied X-Forwarded-For), used consistently for rate limiting and audit logging
+  test: manual review
+  status: untested
+  note: ''
+V15.3.5:
+  applies: 'yes'
+  control: Python's static-ish typing (type hints) plus Pydantic's strict field validation prevent most
+    type-juggling; comparisons use ==/is with explicit type checks where it matters (e.g. role string
+    comparison, never a loose/coerced comparison)
+  test: manual review
+  status: untested
+  note: ''
+V15.3.6:
+  applies: 'yes'
+  control: no object literal is used as a lookup/map keyed by untrusted input anywhere in the frontend
+    (git grep for a pattern assigning a dynamic key to a plain {} object from request/user data finds
+    none); TypeScript's structural typing also reduces this class of bug
+  test: manual review
+  status: untested
+  note: ''
+V15.3.7:
+  applies: 'yes'
+  control: FastAPI/Pydantic's parameter binding is unambiguous about parameter source (path/query/body/header
+    are distinct, explicitly declared parameter types, not a single merged dict); there is no framework-level
+    parameter-pollution ambiguity to exploit
+  test: manual review
+  status: untested
+  note: ''
+V16.1.1:
+  applies: 'yes'
+  control: no single inventory document lists every logging layer (application audit log, Uvicorn/FastAPI
+    access log, Postgres log, k3d/Azure platform log), its format, storage location, access control and
+    retention period together
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- rag_app.audit''s own module already documents its own event
+    types and retention; a short docs/security note tying ALL layers together (not just the audit table)
+    would close this'
+V16.2.1:
+  applies: 'yes'
+  control: every rag_app.audit.record_event call captures a timestamp, event type, acting user id (where
+    known) and a detail field; admin actions additionally go through record_admin_action
+  test: backend/tests/security/test_audit.py, backend/tests/test_admin_audit.py
+  status: untested
+  note: ''
+V16.2.2:
+  applies: 'yes'
+  control: Postgres's now() (used throughout audit/alerts inserts) is UTC by server configuration; no
+    local-timezone timestamp is used for a security event
+  test: manual review
+  status: untested
+  note: ''
+V16.2.3:
+  applies: 'yes'
+  control: logs are written only to the documented destinations (the audit table, the alerts table, structured
+    stdout logs collected by the platform); no ad-hoc extra log sink exists
+  test: manual review
+  status: untested
+  note: ''
+V16.2.4:
+  applies: 'yes'
+  control: rag_app.audit's events share one structured schema (event type, timestamp, actor, detail) that
+    a single log processor/query can read uniformly
+  test: manual review
+  status: untested
+  note: ''
+V16.2.5:
+  applies: 'yes'
+  control: lockout keys are HMACs, not raw emails; recovery/reset/invite tokens are only ever logged as
+    hashes or not at all; passwords are never logged anywhere
+  test: manual review
+  status: untested
+  note: ''
+V16.3.1:
+  applies: 'yes'
+  control: EVENT_LOGIN_SUCCESS/EVENT_LOGIN_FAILURE are recorded for every login attempt, including the
+    authentication method metadata the event schema carries
+  test: backend/tests/security/test_audit.py
+  status: untested
+  note: ''
+V16.3.2:
+  applies: 'yes'
+  control: authorization failures are not yet logged as a distinct audit event class (EVENT_TYPES has
+    no dedicated 'authz_denied' entry); a failed require_permission check currently returns a 403/404
+    without a corresponding audit row
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- add an EVENT_AUTHZ_DENIED (or similar) audit event so a brute-force
+    IDOR/permission-probing attempt is independently detectable, not only inferable from access-log volume'
+V16.3.3:
+  applies: 'yes'
+  control: EVENT_RATE_LIMIT_BLOCK and EVENT_LOCKOUT/EVENT_MFA_LOCKOUT record attempts to bypass the anti-automation/business-logic
+    controls named in docs/security/THREAT_MODEL.md
+  test: backend/tests/security/test_audit.py, test_mfa_lockout.py
+  status: untested
+  note: ''
+V16.3.4:
+  applies: 'yes'
+  control: unexpected application errors (5xx) are not currently routed into the rag_app.audit event stream
+    as a distinct security-relevant class; they are only visible in the platform's own structured stdout
+    logs, not the audit table used for the detection/alerting floor (DEC-092, V16.5)
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- route unhandled-exception/5xx events into the same audit/alert
+    pipeline so a backend-TLS-failure-shaped or crash-loop incident is detectable the same way an account-lockout
+    burst already is'
+V16.4.1:
+  applies: 'yes'
+  control: every audit event's detail field is a structured, code-authored string or a small set of known-safe
+    interpolations (never a raw multi-line user string embedded directly); the DB column itself is the
+    storage target, not a line-oriented text log vulnerable to newline injection
+  test: manual review
+  status: untested
+  note: ''
+V16.4.2:
+  applies: 'yes'
+  control: the audit/alerts tables are only reachable via the backend's own DB role grants (X4); no role
+    other than the owning service and the read-only analyst role can write to them, and the analyst role
+    is read-only by grant
+  test: backend/tests/security/test_db_roles.py
+  status: untested
+  note: ''
+V16.4.3:
+  applies: 'yes'
+  control: the audit/alerts tables live in the same Postgres instance as the application data, not a logically
+    separate analysis system; a full DB compromise would expose both the application data and its own
+    audit trail together
+  test: '-'
+  status: partial
+  note: X4's least-privilege roles and the append-only nature of record_event/record_security_event_safe
+    (SAVEPOINT-isolated, never rolled back by the caller) reduce but do not eliminate this -- shipping
+    logs to a logically separate system is a residual item, not yet built
+V16.5.1:
+  applies: 'yes'
+  control: FastAPI's exception handlers return a generic error body in production (ENV!=dev); stack traces/queries/secret
+    values are never included in an HTTP response (closes an earlier internal-error-leak finding)
+  test: manual review, backend/tests/
+  status: untested
+  note: ''
+V16.5.2:
+  applies: 'yes'
+  control: no circuit-breaker/graceful-degradation pattern exists for the main external dependency (Ollama
+    inference); an Ollama outage currently surfaces as a request-level failure rather than a documented
+    degraded mode
+  test: '-'
+  status: not met
+  note: 'gap: filed as a DEBT proposal -- out of scope for a single-instance local/Azure deployment today,
+    but worth a documented decision (e.g. a clear user-facing ''service unavailable'' message is already
+    the fallback) rather than silence'
+V16.5.3:
+  applies: 'yes'
+  control: validation failures fail closed (a Pydantic validation error returns 422 and never proceeds
+    to the handler body); no code path processes a transaction despite a caught validation/security exception
+  test: manual review
+  status: untested
+  note: ''
+V17.1.1:
+  applies: n/a
+  control: SecRAG uses no WebRTC media/data channel or TURN/signaling server anywhere; real-time updates
+    use Server-Sent Events (SSE) over the existing HTTPS connection (see WSTG-CLNT-10)
+  test: '-'
+  status: n/a
+  note: technology not used
+V17.2.1:
+  applies: n/a
+  control: SecRAG uses no WebRTC media/data channel or TURN/signaling server anywhere; real-time updates
+    use Server-Sent Events (SSE) over the existing HTTPS connection (see WSTG-CLNT-10)
+  test: '-'
+  status: n/a
+  note: technology not used
+V17.2.2:
+  applies: n/a
+  control: SecRAG uses no WebRTC media/data channel or TURN/signaling server anywhere; real-time updates
+    use Server-Sent Events (SSE) over the existing HTTPS connection (see WSTG-CLNT-10)
+  test: '-'
+  status: n/a
+  note: technology not used
+V17.2.3:
+  applies: n/a
+  control: SecRAG uses no WebRTC media/data channel or TURN/signaling server anywhere; real-time updates
+    use Server-Sent Events (SSE) over the existing HTTPS connection (see WSTG-CLNT-10)
+  test: '-'
+  status: n/a
+  note: technology not used
+V17.2.4:
+  applies: n/a
+  control: SecRAG uses no WebRTC media/data channel or TURN/signaling server anywhere; real-time updates
+    use Server-Sent Events (SSE) over the existing HTTPS connection (see WSTG-CLNT-10)
+  test: '-'
+  status: n/a
+  note: technology not used
+V17.3.1:
+  applies: n/a
+  control: SecRAG uses no WebRTC media/data channel or TURN/signaling server anywhere; real-time updates
+    use Server-Sent Events (SSE) over the existing HTTPS connection (see WSTG-CLNT-10)
+  test: '-'
+  status: n/a
+  note: technology not used
+V17.3.2:
+  applies: n/a
+  control: SecRAG uses no WebRTC media/data channel or TURN/signaling server anywhere; real-time updates
+    use Server-Sent Events (SSE) over the existing HTTPS connection (see WSTG-CLNT-10)
+  test: '-'
+  status: n/a
+  note: technology not used
