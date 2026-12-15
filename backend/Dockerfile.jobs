@@ -36,8 +36,12 @@ RUN set -eux; \
 
 WORKDIR /app
 
+# DEBT-008/DEBT-009: requirements-jobs.txt is itself the hash-locked lock file (same
+# convention as requirements-jobs.in's uv pip compile command) -- --require-hashes refuses
+# anything not listed with a matching hash, and the gate's dependency-audit audits these
+# exact pins too (dependency_audit.py), not only the dev venv's.
 COPY requirements-jobs.txt ./
-RUN pip install --no-cache-dir -r requirements-jobs.txt
+RUN pip install --no-cache-dir --require-hashes -r requirements-jobs.txt
 
 COPY src ./src
 COPY alembic.ini ./

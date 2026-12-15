@@ -1,8 +1,10 @@
 # Direct dependencies of the slim `jobs` image (Dockerfile.jobs, T11.2.12): migrations,
 # purge and backup Jobs. No torch, no sentence-transformers, no models, no web server.
-# Resolved into requirements-jobs.txt with the SAME versions as requirements.txt:
-#   uv pip compile requirements-jobs.in -c requirements.txt --python-version 3.12 \
-#     --no-header --annotation-style line -o requirements-jobs.txt
+# Resolved into requirements-jobs.txt with the SAME versions as requirements.txt, hash-locked
+# (DEBT-008/DEBT-009 -- the slim jobs image's pins are audited too, backend/Dockerfile.jobs
+# installs with --require-hashes):
+#   uv pip compile requirements-jobs.in -c requirements.txt --generate-hashes \
+#     --python-version 3.12 --no-header --annotation-style line -o requirements-jobs.txt
 pydantic
 pydantic-settings
 SQLAlchemy
