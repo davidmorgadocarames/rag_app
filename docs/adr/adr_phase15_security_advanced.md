@@ -873,11 +873,18 @@ Postgres advisory lock (`rag_app.keyrewrap_guard`) now closes this: `keyrewrap.r
 rollback -- nothing to forget), and every write path that can insert a new
 `user_keys`/`user_mfa` row (`POST /auth/register`, the admin-created-account and MFA-enroll
 routes in `api/admin.py`) probes the same lock (`rag_app.keyrewrap_guard.
-rotation_in_progress`, a non-blocking `pg_try_advisory_lock`/`pg_advisory_unlock` pair that
-never serialises ordinary callers against each other) right before its own insert and fails
-closed with `503` if a rotation is currently running. `backend/tests/security/
-test_keyrewrap.py` proves both directions: a write blocked while the advisory lock is held,
-and the SAME write succeeding once it is released. The runbook step (below, for 15-P to
+rotation_in_progress`) right before its own insert and fails closed with `503` if a rotation
+is currently running. The probe is a READ-ONLY `pg_locks` check, never an attempt to
+acquire the lock itself -- an earlier version used `pg_try_advisory_lock`/
+`pg_advisory_unlock` as a "try then release" probe, which is a real mutual-exclusion
+attempt on the same key: two unrelated, legitimate callers probing at the same instant
+could make one of them see "rotation in progress" even though neither was a rotation,
+confirmed by e2e flakiness (concurrent register/admin-create/MFA-enrol requests colliding
+with each other) in this block's own `--full` run, and fixed the same day. `backend/tests/
+security/test_keyrewrap.py` proves both directions (a write blocked while the advisory lock
+is held, and the SAME write succeeding once it is released) plus the collision regression
+(many concurrent probes with no rotation running must all report `False`). The runbook step
+(below, for 15-P to
 transcribe into the private Azure runbook) still recommends running rotation with the app
 scaled to zero (or re-running the idempotent tool once more immediately afterwards) as the
 belt-and-braces option, since the guard's own check-then-insert window is not perfectly

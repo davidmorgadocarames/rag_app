@@ -293,26 +293,58 @@ def test_rewrap_says_which_role_it_connects_as(
 # --- gaps-sec fix (2026-12-15, DEBT/ADR ~865-870): mid-rotation write guard ------------------
 
 
-def test_rotation_in_progress_reflects_a_held_lock_and_the_probe_releases_itself(
+def test_rotation_in_progress_reflects_a_held_lock_and_never_acquires_it_itself(
     rewrap_engine: Engine,
 ) -> None:
     """``rotation_in_progress`` must fail on the pre-fix code (the function/module did not
     exist at all): a held lock on ``MAINTENANCE_LOCK_KEY`` makes the probe report ``True``,
-    releasing it makes the probe report ``False`` again -- and the probe's OWN brief
-    acquire-then-release never leaves the lock held for the NEXT caller (a third probe,
-    right after, still sees it free)."""
+    releasing it makes the probe report ``False`` again -- and, since this is a read-only
+    ``pg_locks`` check (fix, 2026-12-15: an earlier `pg_try_advisory_lock`/
+    `pg_advisory_unlock` version DID briefly acquire it), the probe itself never shows up as
+    a holder: a SECOND, concurrent probe (a fresh session) run while the first one's query is
+    conceptually "in flight" sees the SAME answer, never interfering with it."""
     holder = rewrap_engine.connect()
     holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
     try:
-        with Session(rewrap_engine) as probe_session:
+        with Session(rewrap_engine) as probe_session, Session(rewrap_engine) as probe_session_2:
             assert rotation_in_progress(probe_session) is True
+            assert rotation_in_progress(probe_session_2) is True
     finally:
         holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
         holder.close()
     with Session(rewrap_engine) as probe_session:
         assert rotation_in_progress(probe_session) is False
-    with Session(rewrap_engine) as probe_session:
-        assert rotation_in_progress(probe_session) is False  # the probe above released it
+
+
+def test_two_concurrent_probes_never_make_each_other_see_a_rotation(
+    rewrap_engine: Engine,
+) -> None:
+    """Regression test for the exact bug a live gate `--full` run caught (2026-12-15): the
+    FIRST version of `rotation_in_progress` used `pg_try_advisory_lock`/
+    `pg_advisory_unlock` as a "try then release" probe -- a REAL mutual-exclusion attempt on
+    the SAME key, so two unrelated callers probing at the same instant could make ONE of them
+    see "rotation in progress" even though no rotation was running (confirmed by e2e
+    flakiness: concurrent register/admin-create/MFA-enrol requests colliding with each
+    other). With NO rotation running, many concurrent probes (here, a thread per probe,
+    hammering the check at once) must ALL report ``False`` -- not even one false positive."""
+    results: list[bool] = []
+    lock = threading.Lock()
+
+    def _probe() -> None:
+        with Session(rewrap_engine) as probe_session:
+            result = rotation_in_progress(probe_session)
+        with lock:
+            results.append(result)
+
+    threads = [threading.Thread(target=_probe) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert len(results) == 20
+    assert all(
+        result is False for result in results
+    ), "a probe with no rotation running reported `True` -- the exact collision bug"
 
 
 def test_rewrap_genuinely_blocks_until_the_maintenance_lock_is_free(

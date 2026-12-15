@@ -87,8 +87,16 @@ def client(env: None, db_engine: Engine):
         conn.execute(text("DELETE FROM stream_tasks"))
     app = create_app(preview_all=True)
     app.dependency_overrides[get_rate_limiter] = lambda: RateLimiter(100_000, 1_000.0)
-    with TestClient(app) as test_client:
-        yield test_client
+    # Deliberately NOT `with TestClient(app) as test_client` (same reasoning as
+    # test_daily_cap.py's own `client` fixture): entering the context manager runs the
+    # lifespan, which calls `check_master_key_fingerprint` -- on the SHARED db-tests
+    # session database, that is the FIRST-EVER call for whichever random `DATA_MASTER_KEY`
+    # a test happens to generate, and it would then validate EVERY pre-existing `user_keys`
+    # row from every OTHER already-run test (wrapped under THEIR own random keys) against
+    # THIS one, always failing (`UnreadableKeysError`, confirmed by a live repro: "51 of 51
+    # stored user keys do not unwrap"). Never entering `with` skips the lifespan entirely,
+    # same as every other test file that shares this database.
+    return TestClient(app)
 
 
 def _make_user(engine: Engine) -> uuid.UUID:
