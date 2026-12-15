@@ -27,6 +27,17 @@ WITH_LOCK = REPO_ROOT / "scripts" / "dev" / "with-lock.sh"
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
 
+def test_the_header_comment_never_names_a_private_planning_file() -> None:
+    """DA-17-B-3: the header comment used to cite ``PHASE_TASKS.md`` (a private, git-excluded
+    planning file, DEBT-026) alongside the task id -- the gate's own ``private-names`` step
+    only globs ``*.md`` and so structurally cannot see a hit in this ``.sh`` file. Reworded to
+    keep the task id (``T17.pre.5``) without the private filename; this test is the regression
+    guard for this one file since the gate step itself never reaches it."""
+    from rag_app.devtools.private_names import check_file
+
+    assert check_file(SCRIPT) == []
+
+
 def _make_fake_venv(tmp_path: Path, *, activate_exit: int = 0, eval_exit: int = 0) -> Path:
     """A fake venv (``<dir>/bin/python``) that logs every invocation to ``<dir>/log.txt``
     and exits ``activate_exit``/``eval_exit`` depending on which module it was asked to
