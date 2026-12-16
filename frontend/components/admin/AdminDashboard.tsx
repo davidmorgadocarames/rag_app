@@ -50,6 +50,7 @@ import WakeBanner from "../WakeBanner";
 import AccountsPanel from "./AccountsPanel";
 import AuditPanel from "./AuditPanel";
 import DefenceLabPanel from "./DefenceLabPanel";
+import DocBucketPanel from "./DocBucketPanel";
 import ErasurePanel from "./ErasurePanel";
 import FeatureDrawer from "./FeatureDrawer";
 import InactiveAccountsPanel from "./InactiveAccountsPanel";
@@ -82,6 +83,10 @@ type Section =
   | "switches"
   | "inactive"
   | "lab"
+  // T17.3b.6 (block docgen-bucket, dormant/X13): the document-request token bucket --
+  // stage "dormant" below, same reason as dummy-feature (no consumer, no real
+  // account-type signal yet) but a REAL panel/routes once previewed, not a fixture.
+  | "doc-bucket"
   // T15.10.1: the dummy feature's own admin-section fixture (stage "dormant" below) --
   // proves SECTION_DEFS filters a dormant entry out of the nav exactly like a dormant
   // backend route/BFF fragment, never rendered in the normal (previewAll=false) shape.
@@ -105,6 +110,10 @@ const SECTION_DEFS: { key: Section; label: string; stage: Stage }[] = [
   // sections" precedent as Audit/Accounts/Switches above -- the "expiring accounts" list.
   { key: "inactive", label: "Inactive accounts", stage: "launched" },
   { key: "lab", label: "Defence lab", stage: "launched" },
+  // T17.3b.6 (block docgen-bucket): dormant -- no document-generation consumer exists yet
+  // (17-doc-gen/17-mcp-docgen), so there is nothing for an admin to usefully configure
+  // ahead of real traffic; the backend routes it calls are themselves stage="dormant".
+  { key: "doc-bucket", label: "Doc bucket", stage: "dormant" },
   { key: "dummy-feature", label: "Dummy feature", stage: "dormant" },
 ];
 
@@ -497,6 +506,9 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
     // it is opened.
     inactive: "manage",
     lab: "local",
+    // T17.3b.6: never shown in the normal shape (filtered out below) -- only reachable with
+    // previewAll, same reason as dummy-feature right below.
+    "doc-bucket": "dormant",
     // T15.10.1: never shown in the normal shape (filtered out below) -- only reachable with
     // previewAll.
     "dummy-feature": "dormant",
@@ -665,6 +677,10 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
           {section === "switches" && <SwitchesPanel />}
           {section === "inactive" && <InactiveAccountsPanel />}
           {section === "lab" && <DefenceLabPanel features={features} />}
+          {/* T17.3b.6 (block docgen-bucket): stage "dormant" -- never reachable (and never in
+              the nav) outside previewAll, same as the dummy-feature fixture right below, but
+              this one is a real panel making real (dormant) backend calls once previewed. */}
+          {section === "doc-bucket" && <DocBucketPanel />}
           {/* T15.10.1: the dummy feature's fixture panel -- stage "dormant", never reachable
               (and never in the nav) outside previewAll; proves the section filter above has
               teeth without needing a real backend call. */}

@@ -37,7 +37,7 @@ Usage:
   s3_objlock.py push --endpoint URL --bucket NAME --file PATH --key KEY
       Uploads PATH as KEY. The bucket's default retention (set by init-bucket) locks it
       automatically -- no retention flag here. Prints the version id on stdout (nothing else).
-  s3_objlock.py drill --endpoint URL --bucket NAME [--prefix drill/]
+  s3_objlock.py drill --endpoint URL --bucket NAME [--prefix drill/] [--expected-retention-days N]
       Self-contained proof, meant to run periodically (the "restore drill" the row asks for, WORM
       half): uploads a small test object (locked by the bucket default, same as a real backup),
       confirms the lock is refused by a real delete AND a real overwrite-then-reread, then lists
@@ -46,6 +46,18 @@ Usage:
       only if every check above held; otherwise prints which one failed and exits 1 -- this exit
       status (and the absence of a fresh PASS line) is the "backup WORM failed" / "drill overdue"
       signal the alerting block (16a-alerting) matches on; see docs/BACKUP_RESTORE.md.
+      16a-backup-iam (DEC-146 option C): if --expected-retention-days is given, this ALSO fetches
+      the bucket's live default retention first and fails immediately ("RETENTION DRIFT", exit 1)
+      if it does not match N/--mode, or if the default-retention rule is missing entirely -- a
+      cheap, periodic detective control for DA-16a-backup-2's attack-a (lowering/removing the
+      bucket's default retention), independent of whether that attack can currently be PREVENTED
+      by IAM (see "verify-credential-scope" below -- it currently cannot, on the pinned SeaweedFS
+      build; docs/BACKUP_RESTORE.md "16a-backup-iam").
+      16a-backup-iam fix round 1 (DA finding 1): a non-200/network failure while fetching that
+      live retention is reported as a SEPARATE "FAIL (could not verify)" message and exit code 2
+      -- never conflated with a confirmed "RETENTION DRIFT" (exit 1). Both still fail the drill
+      (fail-closed), so the existing RestoreDrillFailed alert still fires either way; only the
+      message/exit code tells an on-call responder which kind of failure they are looking at.
   s3_objlock.py verify-credential-scope --endpoint URL --bucket NAME [--mode COMPLIANCE|GOVERNANCE]
       DA-16a-backup-2 fix: the first task's verification proved the LOCK holds against a plain
       DeleteObject; it never asked whether the SAME credential that writes backups (the one
@@ -68,6 +80,17 @@ Usage:
       call was accepted, this command HEALS the bucket afterwards (--retention-days, default 7,
       should match whatever init-bucket used) so running this check never leaves a bucket
       permanently unprotected for the writes that follow it.
+      16a-backup-iam: the config-mutating calls above were expected to become REFUSED once
+      `push.sh`/Barman used a write-only IAM identity instead of the shared admin-capable one
+      (DEC-146 option A). Confirmed NOT achievable on the pinned SeaweedFS build (tag 4.55,
+      the `weed server -s3 -s3.config=` invocation this project's manifests use): per-identity
+      `actions` are not enforced for ANY data-plane or bucket-config S3 call in that setup --
+      even a completely unconfigured access key, a known key with the wrong secret, or a request
+      with no Authorization header at all succeeds. See docs/BACKUP_RESTORE.md "16a-backup-iam"
+      for the full reproduction and the options recorded for the orchestrator/user. This command
+      still correctly reports what IS and ISN'T refused with whatever credential is passed to
+      it -- that reporting is accurate; only the premise that a differently-scoped IAM identity
+      would change the result does not hold today.
 
 Credentials: ACCESS_KEY_ID / SECRET_ACCESS_KEY from the environment (the same key names the
 seaweedfs-credentials Secret already uses for CNPG's Barman Cloud target, deploy/k8s/base/cnpg/
@@ -240,6 +263,42 @@ class S3Client:
             return "Enabled"
         return "Disabled"
 
+    def get_bucket_default_retention(self, bucket: str) -> tuple[str | None, int | None]:
+        """16a-backup-iam (DEC-146 option C, detective control): the bucket's CURRENT default
+        retention mode/days, straight from GetBucketObjectLockConfiguration -- used by `drill`'s
+        `--expected-retention-days` check to detect the exact DA-16a-backup-2 weakening
+        (`verify-credential-scope`'s attack-a) actually happening for real, not just in a
+        one-off check run. Returns (None, None) ONLY on a CONFIRMED 200 response whose body has
+        no default-retention rule (removed entirely) or no Object Lock -- a real, verified drift.
+
+        16a-backup-iam fix round 1 (DA finding 1): a non-200 response (403/404/500, or any
+        transient server error) raises S3Error instead of also returning (None, None) -- that
+        used to make "the bucket genuinely lost its rule" and "I could not even ask the bucket"
+        look identical to the caller, which `cmd_drill` then reported as the same alarming
+        "RETENTION DRIFT" message for both. A caller-level network failure (connection
+        refused/timeout) is not caught here either; it propagates as the underlying
+        urllib/OSError, same as every other S3Client method -- `cmd_drill` distinguishes the
+        confirmed-absent case from both failure modes and reports each with its own message."""
+        status, _h, body = self._request("GET", f"/{bucket}", {"object-lock": ""}, b"", {})
+        if status != 200:
+            raise S3Error(status, body.decode(errors="replace"))
+        text = body.decode(errors="replace")
+        mode: str | None = None
+        for m in ("COMPLIANCE", "GOVERNANCE"):
+            if f"<Mode>{m}</Mode>" in text:
+                mode = m
+                break
+        days: int | None = None
+        start = text.find("<Days>")
+        if start != -1:
+            end = text.find("</Days>", start)
+            if end != -1:
+                try:
+                    days = int(text[start + 6:end])
+                except ValueError:
+                    days = None
+        return mode, days
+
     def put_object(self, bucket: str, key: str, data: bytes) -> str:
         status, headers, body = self._request(
             "PUT", f"/{bucket}/{key}", None, data, {"content-type": "application/octet-stream"}
@@ -343,6 +402,55 @@ def cmd_drill(args: argparse.Namespace) -> int:
     def fail(msg: str) -> int:
         print(f"backup-objlock-drill: FAIL -- {msg}")
         return 1
+
+    def fail_inconclusive(msg: str) -> int:
+        # 16a-backup-iam fix round 1 (DA finding 1): a DISTINCT exit code (2, not 1) and a
+        # DISTINCT message for "could not verify" vs "confirmed drift" -- still fail-closed (the
+        # drill still fails, so the existing RestoreDrillFailed alert
+        # (kube_job_status_failed{job_name=~"backup-objlock-drill-.*"}) still fires and gets
+        # retried), but an on-call responder reading the Job's exit code/log line should not
+        # chase a security-incident theory ("someone disabled WORM protection") for what may be
+        # a transient network blip, a momentarily-wrong credential (403), or a server error
+        # (500) -- see docs/BACKUP_RESTORE.md "16a-backup-iam".
+        print(f"backup-objlock-drill: FAIL (could not verify) -- {msg}")
+        return 2
+
+    # 16a-backup-iam (DEC-146 option C): detective control -- the bucket's DEFAULT retention
+    # (the knob DA-16a-backup-2's attack-a targets) must still match what init-bucket configured
+    # at install time. Checked FIRST, before writing a new test object, so a drift is reported
+    # even if every other drill step would otherwise pass. Only runs when the caller opts in
+    # (--expected-retention-days) -- the Docker/k8s wrappers always pass it (see drill.sh and
+    # objlock-drill-cronjob.yaml), but a bare manual `drill` run without the flag skips this
+    # check rather than failing on an unspecified expectation.
+    if args.expected_retention_days is not None:
+        try:
+            actual_mode, actual_days = client.get_bucket_default_retention(args.bucket)
+        except S3Error as e:
+            return fail_inconclusive(
+                f"GetBucketObjectLockConfiguration returned HTTP {e.status} ({e.body[:150]}); "
+                "this is NOT a confirmed retention change, it could be a transient 403/404/500 "
+                "or an expired/rotated credential. Retry before treating it as drift."
+            )
+        except (urllib.error.URLError, OSError) as e:
+            return fail_inconclusive(
+                f"could not reach the bucket to check its default retention ({e}); this is NOT "
+                "a confirmed retention change, it could be a transient network failure."
+            )
+        if actual_mode is None or actual_days is None:
+            return fail(
+                "RETENTION DRIFT -- the bucket has NO default Object Lock retention rule "
+                f"(expected {args.mode} {args.expected_retention_days}d); every object written "
+                "from now on is unprotected. See docs/BACKUP_RESTORE.md 'Verification evidence "
+                "-- credential scope'."
+            )
+        if actual_mode != args.mode or actual_days != args.expected_retention_days:
+            return fail(
+                f"RETENTION DRIFT -- the bucket's default retention is {actual_mode} "
+                f"{actual_days}d, expected {args.mode} {args.expected_retention_days}d; someone "
+                "lowered/changed it since init-bucket ran."
+            )
+        print(f"  ok: the bucket's default retention is still {actual_mode} "
+              f"{actual_days}d, matching what init-bucket configured")
 
     try:
         version_id = client.put_object(args.bucket, key, payload)
@@ -574,6 +682,12 @@ def main(argv: list[str]) -> int:
     drill_p = sub.choices["drill"]
     drill_p.add_argument("--prefix", default="drill/")
     drill_p.add_argument("--mode", choices=["COMPLIANCE", "GOVERNANCE"], default="COMPLIANCE")
+    drill_p.add_argument("--expected-retention-days", type=int, default=None,
+                          help="16a-backup-iam detective control: FAIL if the bucket's current "
+                               "default retention (days+mode) differs from this value or is "
+                               "missing entirely -- catches DA-16a-backup-2's attack-a "
+                               "(lowering/removing the default retention) even outside a "
+                               "verify-credential-scope run. Omit to skip this check.")
     drill_p.set_defaults(func=cmd_drill)
 
     vcs_p = sub.choices["verify-credential-scope"]

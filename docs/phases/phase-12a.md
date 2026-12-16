@@ -93,7 +93,7 @@ inside November's free grant; 2026-11-09 not fully posted yet). **12a ≈ €0.0
 
 **Container Apps billing, settled.** October was the first full month to show it: Container
 Apps **€1.05** of the month's **€1.08** — €0 until 2026-10-18, then **€0.81** on 2026-10-19
-(an interview demo left on ~6 h 50 min, i.e. ≥ €0.12/h for the three apps) and ~€0.01/day
+(a demo session left on ~6 h 50 min, i.e. ≥ €0.12/h for the three apps) and ~€0.01/day
 afterwards for the scheduled purge and backup Jobs. So the standard environment's monthly
 free grant covers the first part of each month's usage and is then billed normally; the
 demo-mode estimate of €0.15–0.17/h stays as the upper bound. November is back at €0 so far.

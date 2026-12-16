@@ -74,9 +74,9 @@ whole subscription, queried 2026-10-15 20:45): daily 2026-10-14 **€0.0044**. B
 CD deploy and a ~7-minute demo activation. Most likely the Container Apps environment's
 monthly free grant now covers this subscription's usage in the standard environment, as in
 11b (not guaranteed; watched monthly, not assumed permanent). **11c total ≈ €0.004 so far**
-against the ≈€0.05 estimate and the €0.50 cap. 2026-10-15 activity (the interview demo, ~5 h
+against the ≈€0.05 estimate and the €0.50 cap. 2026-10-15 activity (the demo session, ~5 h
 45 min on, plus the PR #14 CI/CD run) is not posted yet at close — tracked as a follow-up, see
-Known follow-ups. Subscription total since 2026-09-01: **€6.18 of the €40** student budget.
+Known follow-ups. Subscription total since 2026-09-01: **€6.18 of the €40** budget.
 
 ## Changed docs
 
@@ -89,7 +89,7 @@ reworded to generic terms).
 
 - A stray container registry tag from an earlier phase's bootstrap step is pending
   administrative cleanup (deletion needs the account owner's package-delete permission, not a
-  code change); the 2026-10-15 cost figure (interview demo + CI/CD run) was still pending at
+  code change); the 2026-10-15 cost figure (demo session + CI/CD run) was still pending at
   the time of writing (Azure's Cost Management data lags by up to a day) — see Cost above.
 - The demo-guard's `schedule` trigger firing far less often than configured is accepted as a
   known gap: the demo window itself is fixed and self-bounding, and the operator switches demo

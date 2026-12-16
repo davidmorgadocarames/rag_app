@@ -307,7 +307,7 @@ say "migrate one-shot: exited 0, alembic $head"
 # AUTH_MODE closed signup (15-G1) refuses POST /auth/register unconditionally, in every
 # mode, with no ENV=prod-safe escape hatch (AUTH_ALLOW_OPEN_SIGNUP is a dev-only flag --
 # refused outright above). This dedicated throwaway account is instead bootstrapped with the
-# SAME CLI built for the interview/demo-account need (`rag_app.admin demo-account`,
+# SAME CLI built for the demo-account need (`rag_app.admin demo-account`,
 # T12.4.11/DEC-007), run inside the backend container (`compose exec`) -- already
 # `email_verified=True`, so this also drops the old register → Mailpit-verify dance
 # entirely (that real-SMTP coverage lives in the security-suite's own email tests, not here;
