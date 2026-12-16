@@ -5,7 +5,7 @@
   time of this decision; only 12 of them (≈ 36 h) actually needed a live Azure subscription.
   Azure's fixed cost runs whether or not anyone uses the app (`secrag-ollama`/`secrag-backend`/
   `secrag-frontend` scale to zero, but the managed Postgres Flexible Server does not — roughly
-  14.5 $/month plus disk) against an 86 $ student credit. Keeping three fully-parity targets
+  14.5 $/month plus disk) against an 86 $ budget. Keeping three fully-parity targets
   (Azure Container Apps, Docker, Kubernetes) alive and tested for the rest of the project taxes
   nearly every later block with an Azure-specific sub-task it will mostly never be demoed with.
   Full analysis in the Azure-freeze cascade review (option
@@ -17,8 +17,7 @@
   through phase 14 (`main`@`7f43460`) is preserved at the immutable tag `azure-final` and a
   read-only branch `azure`, both created from that commit. Nothing on Azure is deleted by this
   block; **credentials are not revoked** — a later block (`AZ-cycle`) adds the teardown/
-  recreate scripts, so the demo can be brought back on demand (an interview, a cost-budget
-  decision) without starting from scratch.
+  recreate scripts, so the demo can be brought back on demand without starting from scratch.
 - **CD no longer runs automatically.** `.github/workflows/cd.yml`'s `plan` job (every other job
   needs it, directly or through `needs.plan.outputs.*`) now requires the repository variable
   `AZURE_CD_ENABLED == 'true'`. The variable is **absent by default**, so a push to `main` (or
@@ -82,7 +81,7 @@ were never scoped any tighter) and is unchanged by it.
   blocks this decision itself adds (`AZ-freeze`, `AZ-cycle`, `AZ-video`) — see the cascade
   proposal's §4 "Complete packages" table for the full breakdown.
 - No live demo until `AZ-cycle` + `AZ-video` recreate one on request; a recorded video (`AZ-
-  video`) replaces a live walkthrough for the portfolio/interviews until then.
+  video`) replaces a live walkthrough until then.
 - `docs/DEFINITION_OF_DONE.md`'s `gate --final` (zero dormant features, DEC-076) is unaffected:
   the CD gate itself is not a `FeatureEntry` and was never subject to that check; it is ordinary
   CI/CD configuration, dormant by a repo variable the same way other infra toggles already are.

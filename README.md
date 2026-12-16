@@ -36,7 +36,7 @@ tag
 and read-only branch
 [`azure`](https://github.com/davidmorgadocarames/rag_app/tree/azure) (both cut from
 `main`@`7f43460`). **Credentials are not revoked** — the deployment can be re-created on
-request (interview demo, budget decision), it just does not run continuously any more. Only
+request, it just does not run continuously any more. Only
 **Docker (single server)** and **Kubernetes (local)** are actively maintained/parity-tested
 installs going forward — see [`docs/DEPLOYMENT_TARGETS.md`](docs/DEPLOYMENT_TARGETS.md) for
 every install option and [`docs/adr/adr_azure_freeze.md`](docs/adr/adr_azure_freeze.md) for
@@ -866,8 +866,8 @@ bound, so the worst-case cost of a day at the cap is known in advance
   carries a status (`mitigated`/`planned`/`accepted`), a defence difficulty, an attack
   level and a test ID; a `mitigated` entry's test ID is checked by its own gate step
   (`threat-catalogue`) to resolve to a real, existing test.
-- [`docs/security/SECURITY_REVIEW.md`](docs/security/SECURITY_REVIEW.md) — a portfolio-
-  facing summary: scope, method (threat model, the catalogue, automated tests, OWASP ZAP,
+- [`docs/security/SECURITY_REVIEW.md`](docs/security/SECURITY_REVIEW.md) — a plain-language
+  summary: scope, method (threat model, the catalogue, automated tests, OWASP ZAP,
   devil's-advocate reviews) and every finding with its severity and how it was closed
   (fix/commit/test) or accepted as a risk, with the debt ID.
 - **Session lifecycle (T15.2):** every session idle-expires after 15 minutes, whatever the
