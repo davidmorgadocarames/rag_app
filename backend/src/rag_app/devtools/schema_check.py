@@ -17,6 +17,10 @@ Checks, without any stack:
 - ``eval/thresholds.json`` / ``eval/baseline_metrics.json`` — every gated metric present, a
   number in [0, 1];
 - ``eval/judge_validation.json`` — ``cohen_kappa`` and ``threshold`` numbers.
+- ``backend/eval/code_golden_set.json`` (T20.0.2/T20.0.3, block 20-A): the Phase-20 code-fix
+  golden set — a single JSON object with ``items``, each one of the exact keys below, a known
+  ``category``/``language``/``cwe`` shape, unique id, and a non-empty snippet/fix/explanation/
+  source/licence.
 
 When the (git-ignored) corpus ``data/chunks/chunks.jsonl`` exists, every ``expected_doc`` must
 be a document of it; otherwise that cross-check is reported as skipped.
@@ -35,6 +39,34 @@ from typing import Any
 from rag_app.abstention import ABSTENTION_REASONS
 
 METRICS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
+# T20.0.2 (block 20-A): the 8 code-fix categories, exactly as named in PHASE_TASKS.md §20.0.
+CODE_GOLDEN_CATEGORIES = {
+    "sql_injection",
+    "os_command_injection",
+    "xss",
+    "path_traversal",
+    "insecure_deserialization",
+    "weak_crypto",
+    "hardcoded_secrets",
+    "broken_access_control",
+}
+CODE_GOLDEN_LANGUAGES = {"python", "javascript"}
+# "tsx" added for DA-20-A-1: 2 items (xss-js-02, bac-js-05) are JSX components with TS type
+# annotations -- real JSX, not valid under plain "ts" (ts.createSourceFile fails to parse them
+# with ScriptKind.TS). No item in the golden set needs plain "jsx" (JSX without TS types).
+CODE_GOLDEN_DIALECTS = {"js", "ts", "tsx"}
+CODE_GOLDEN_KEYS = {
+    "id",
+    "language",
+    "dialect",
+    "category",
+    "cwe",
+    "vulnerable_snippet",
+    "reference_fix",
+    "explanation",
+    "source",
+    "licence",
+}
 GOLDEN_KEYS = {"id", "question", "ground_truth", "expected_doc", "version", "answerable"}
 # T15.17.7 (exam-v2-facts): OPTIONAL -- most rows have no `required_facts` key at all; only
 # the items whose correct answer names a stable, unambiguous code/term set it.
@@ -196,6 +228,68 @@ def check_judge_validation(path: Path, errors: list[str]) -> None:
             errors.append(f"{path.name}: {key} must be a number")
 
 
+def check_code_golden(path: Path, errors: list[str]) -> int:
+    if not path.is_file():
+        # Same convention as the corpus cross-check: a tmp_path test fixture that only
+        # copies `eval/` (not `backend/eval/`) is not exercising this file at all, so its
+        # absence there is not an error -- the real repo root always has it once T20.0.3
+        # lands.
+        return 0
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f"{path.name}: invalid JSON ({exc.msg})")
+        return 0
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        errors.append(f"{path.name}: must be an object with an 'items' array")
+        return 0
+    items = data["items"]
+    seen: set[str] = set()
+    for index, row in enumerate(items):
+        where = f"{path.name}:items[{index}]"
+        if not isinstance(row, dict):
+            errors.append(f"{where}: not a JSON object")
+            continue
+        keys = set(row)
+        missing = CODE_GOLDEN_KEYS - keys
+        extra = keys - CODE_GOLDEN_KEYS
+        if missing or extra:
+            errors.append(
+                f"{where}: keys differ (missing {sorted(missing)}, extra {sorted(extra)})"
+            )
+            continue
+        ident = row["id"]
+        if not isinstance(ident, str) or not ident:
+            errors.append(f"{where}: id must be a non-empty string")
+        elif ident in seen:
+            errors.append(f"{where}: duplicate id {ident!r}")
+        else:
+            seen.add(ident)
+        if row["language"] not in CODE_GOLDEN_LANGUAGES:
+            errors.append(f"{where}: language must be one of {sorted(CODE_GOLDEN_LANGUAGES)}")
+        dialect = row["dialect"]
+        if row.get("language") == "javascript":
+            if dialect not in CODE_GOLDEN_DIALECTS:
+                errors.append(f"{where}: dialect must be one of {sorted(CODE_GOLDEN_DIALECTS)}")
+        elif dialect is not None:
+            errors.append(f"{where}: dialect must be null for a non-javascript item")
+        if row["category"] not in CODE_GOLDEN_CATEGORIES:
+            errors.append(f"{where}: category must be one of {sorted(CODE_GOLDEN_CATEGORIES)}")
+        cwe = row["cwe"]
+        if not isinstance(cwe, str) or not cwe.startswith("CWE-"):
+            errors.append(f"{where}: cwe must be a string starting with 'CWE-'")
+        for key in (
+            "vulnerable_snippet",
+            "reference_fix",
+            "explanation",
+            "source",
+            "licence",
+        ):
+            if not isinstance(row[key], str) or not row[key].strip():
+                errors.append(f"{where}: {key} must be a non-empty string")
+    return len(items)
+
+
 def corpus_documents(chunks: Path) -> set[str] | None:
     if not chunks.is_file():
         return None
@@ -222,9 +316,15 @@ def main(argv: list[str] | None = None) -> int:
     check_metrics(eval_dir / "thresholds.json", errors)
     check_metrics(eval_dir / "baseline_metrics.json", errors)
     check_judge_validation(eval_dir / "judge_validation.json", errors)
+    n_code_golden = check_code_golden(
+        args.root / "backend" / "eval" / "code_golden_set.json", errors
+    )
 
     corpus = "skipped (no data/chunks/chunks.jsonl)" if docs is None else f"{len(docs)} documents"
-    print(f"schema-check: golden set {n_golden} items, judge labels {n_labels}, corpus {corpus}")
+    print(
+        f"schema-check: golden set {n_golden} items, judge labels {n_labels}, corpus {corpus}, "
+        f"code golden set {n_code_golden} items"
+    )
     for error in errors:
         print(f"  FAIL {error}", file=sys.stderr)
     return 1 if errors else 0

@@ -853,6 +853,202 @@ def test_schema_check_rejects_an_empty_string_fact(tmp_path: Path) -> None:
     assert schema_check.main(["--root", str(tmp_path)]) == 1
 
 
+# --- T20.0.2/T20.0.3 (block 20-A): backend/eval/code_golden_set.json ------------------------
+
+
+def _code_golden_item(**overrides: Any) -> dict[str, Any]:
+    item = {
+        "id": "sqli-py-01",
+        "language": "python",
+        "dialect": None,
+        "category": "sql_injection",
+        "cwe": "CWE-89",
+        "vulnerable_snippet": "cur.execute('SELECT * FROM t WHERE x = %s' % x)",
+        "reference_fix": "cur.execute('SELECT * FROM t WHERE x = ?', (x,))",
+        "explanation": "String formatting lets an attacker change the query.",
+        "source": "original",
+        "licence": "MIT",
+    }
+    item.update(overrides)
+    return item
+
+
+def test_repository_code_golden_set_has_at_least_5_per_category_per_language() -> None:
+    """Fails on pre-20-A code: the file does not exist yet."""
+    data = json.loads(
+        (REPO_ROOT / "backend" / "eval" / "code_golden_set.json").read_text(encoding="utf-8")
+    )
+    counts: dict[tuple[str, str], int] = {}
+    for row in data["items"]:
+        key = (row["category"], row["language"])
+        counts[key] = counts.get(key, 0) + 1
+    for category in schema_check.CODE_GOLDEN_CATEGORIES:
+        for language in schema_check.CODE_GOLDEN_LANGUAGES:
+            assert counts.get((category, language), 0) >= 5, (category, language)
+
+
+def test_schema_check_accepts_a_minimal_code_golden_set(tmp_path: Path) -> None:
+    """Fails on pre-20-A code: `check_code_golden` does not exist."""
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item()]}), encoding="utf-8"
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 0
+
+
+def test_schema_check_rejects_a_code_golden_item_with_unknown_category(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item(category="not_a_real_category")]}),
+        encoding="utf-8",
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_duplicate_code_golden_id(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item(), _code_golden_item()]}), encoding="utf-8"
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_javascript_item_without_a_dialect(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps(
+            {"items": [_code_golden_item(id="xss-js-01", language="javascript", dialect=None)]}
+        ),
+        encoding="utf-8",
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_code_golden_item_with_an_unknown_language(
+    tmp_path: Path,
+) -> None:
+    """DA-20-A-3: "rust" is not in `CODE_GOLDEN_LANGUAGES` ({"python", "javascript"})."""
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item(language="rust", dialect=None)]}),
+        encoding="utf-8",
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_code_golden_item_missing_a_key(tmp_path: Path) -> None:
+    """DA-20-A-3: a required key (``cwe``) absent entirely, not just empty."""
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    item = _code_golden_item()
+    del item["cwe"]
+    (eval_dir / "code_golden_set.json").write_text(json.dumps({"items": [item]}), encoding="utf-8")
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_skips_code_golden_set_when_file_absent(tmp_path: Path) -> None:
+    """No backend/eval/ at all (the other schema-check tmp_path fixtures): not an error."""
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 0
+
+
+def _typescript_module_path() -> Path | None:
+    """The frontend's own `typescript` package (never installed for backend tests) -- the
+    same parser a downstream sandbox (T20.3) would use on these snippets."""
+    candidate = REPO_ROOT / "frontend" / "node_modules" / "typescript"
+    return candidate if (candidate / "package.json").is_file() else None
+
+
+needs_node_and_typescript = pytest.mark.skipif(
+    shutil.which("node") is None or _typescript_module_path() is None,
+    reason="needs node + the frontend's typescript package (npm ci) to parse js/ts snippets",
+)
+
+# Parses every javascript golden-set snippet/fix under its own declared `dialect` with the
+# TypeScript compiler API, the same way a downstream sandbox (T20.3) would. Reports JSON on
+# stdout instead of a process exit code so the Python test can assert on the full failure list.
+_DIALECT_PARSE_SCRIPT = r"""
+const ts = require(process.argv[2]);
+const fs = require("fs");
+const data = JSON.parse(fs.readFileSync(process.argv[3], "utf-8"));
+const kindFor = {
+  js: ts.ScriptKind.JS,
+  ts: ts.ScriptKind.TS,
+  tsx: ts.ScriptKind.TSX,
+  jsx: ts.ScriptKind.JSX,
+};
+const failures = [];
+let checked = 0;
+for (const item of data.items) {
+  if (item.language !== "javascript") continue;
+  const kind = kindFor[item.dialect];
+  for (const key of ["vulnerable_snippet", "reference_fix"]) {
+    checked += 1;
+    const sourceFile = ts.createSourceFile(
+      `${item.id}-${key}.${item.dialect}`,
+      item[key],
+      ts.ScriptTarget.Latest,
+      false,
+      kind
+    );
+    const diagnostics = sourceFile.parseDiagnostics || [];
+    if (diagnostics.length) {
+      failures.push(
+        `${item.id} ${key} (dialect ${item.dialect}): ` +
+          diagnostics.map((d) => d.messageText).join("; ")
+      );
+    }
+  }
+}
+process.stdout.write(JSON.stringify({ checked, failures }));
+"""
+
+
+@needs_node_and_typescript
+def test_repository_code_golden_set_js_items_parse_under_their_declared_dialect(
+    tmp_path: Path,
+) -> None:
+    """Fails on pre-fix-round-1 code: `xss-js-02`/`bac-js-05` were tagged `dialect: "ts"` but
+    contain real JSX (`<div dangerouslySetInnerHTML …/>`, `<AdminPanel />`); the frontend's own
+    `typescript` package rejects both under `ScriptKind.TS` (DA-20-A-1). Every javascript golden
+    item's snippet and fix must parse clean under the dialect it declares."""
+    data = json.loads(
+        (REPO_ROOT / "backend" / "eval" / "code_golden_set.json").read_text(encoding="utf-8")
+    )
+    expected_checked = 2 * sum(1 for row in data["items"] if row["language"] == "javascript")
+    script = tmp_path / "parse_check.js"
+    script.write_text(_DIALECT_PARSE_SCRIPT, encoding="utf-8")
+    ts_module = _typescript_module_path()
+    assert ts_module is not None
+    result = subprocess.run(
+        [
+            "node",
+            str(script),
+            str(ts_module),
+            str(REPO_ROOT / "backend" / "eval" / "code_golden_set.json"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["failures"] == [], report["failures"]
+    assert report["checked"] == expected_checked
+    assert report["checked"] > 0
+
+
 # --- gate project isolation -----------------------------------------------------------
 
 
