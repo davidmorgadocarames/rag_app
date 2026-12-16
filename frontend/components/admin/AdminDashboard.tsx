@@ -55,6 +55,7 @@ import FeatureDrawer from "./FeatureDrawer";
 import InactiveAccountsPanel from "./InactiveAccountsPanel";
 import LatencyPanel from "./LatencyPanel";
 import QualityPanel from "./QualityPanel";
+import RequestsPanel from "./RequestsPanel";
 import StatusBadge from "./StatusBadge";
 import SwitchesPanel from "./SwitchesPanel";
 import TriagePanel from "./TriagePanel";
@@ -81,6 +82,7 @@ type Section =
   | "accounts"
   | "switches"
   | "inactive"
+  | "requests"
   | "lab"
   // T15.10.1: the dummy feature's own admin-section fixture (stage "dormant" below) --
   // proves SECTION_DEFS filters a dormant entry out of the nav exactly like a dormant
@@ -104,6 +106,10 @@ const SECTION_DEFS: { key: Section; label: string; stage: Stage }[] = [
   // T15.19.2 fix round 1 (DA finding 1): same "no mockup, append after the existing
   // sections" precedent as Audit/Accounts/Switches above -- the "expiring accounts" list.
   { key: "inactive", label: "Inactive accounts", stage: "launched" },
+  // T15.15.2 (block 15-reqpanel-fe): same "no mockup, append after the existing sections"
+  // precedent as Audit/Accounts/Switches/Inactive accounts above -- the metadata-only live
+  // request log + its three actions.
+  { key: "requests", label: "Requests", stage: "launched" },
   { key: "lab", label: "Defence lab", stage: "launched" },
   { key: "dummy-feature", label: "Dummy feature", stage: "dormant" },
 ];
@@ -496,6 +502,10 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
     // precedent as accounts/switches above -- the panel loads its own list the first time
     // it is opened.
     inactive: "manage",
+    // T15.15.2: same "fetches its own data, never the hot poll/SSE path" precedent as
+    // accounts/switches/inactive above for the INITIAL load -- the panel's own live refresh
+    // (DEC-123) subscribes to this same /admin/stream connection itself, independently.
+    requests: "live",
     lab: "local",
     // T15.10.1: never shown in the normal shape (filtered out below) -- only reachable with
     // previewAll.
@@ -664,6 +674,7 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
           {section === "accounts" && <AccountsPanel />}
           {section === "switches" && <SwitchesPanel />}
           {section === "inactive" && <InactiveAccountsPanel />}
+          {section === "requests" && <RequestsPanel />}
           {section === "lab" && <DefenceLabPanel features={features} />}
           {/* T15.10.1: the dummy feature's fixture panel -- stage "dormant", never reachable
               (and never in the nav) outside previewAll; proves the section filter above has

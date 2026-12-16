@@ -66,12 +66,24 @@ const INACTIVE_ACCOUNTS_ROUTES: readonly FeatureRoute[] = [
   { method: "POST", pattern: /^\/admin\/inactive\/accounts\/[^/]+\/reactivate$/, stage: "launched" },
 ];
 
+// T15.15.2 (block 15-reqpanel-fe; backend T15.15.1/15-reqpanel-be): the metadata-only live
+// request log's filtered list + its one action route -- `stage: "launched"` (the feature is
+// fully live, not gated behind a promotion, same as `INACTIVE_ACCOUNTS_ROUTES` above). The
+// backend gates every one of these with `require_permission_and_mfa` + CSRF on the mutating
+// route, same discipline as every other admin route; this allow-list only decides what
+// reaches it at all.
+const REQUESTS_ROUTES: readonly FeatureRoute[] = [
+  { method: "GET", pattern: /^\/admin\/requests$/, stage: "launched" },
+  { method: "POST", pattern: /^\/admin\/requests\/[^/]+\/actions$/, stage: "launched" },
+];
+
 const FEATURE_ROUTES: readonly FeatureRoute[] = [
   ...DUMMY_FEATURE_ROUTES,
   ...ME_FEATURES_ROUTES,
   ...DATA_EXPORT_ROUTES,
   ...STREAM_V2_ROUTES,
   ...INACTIVE_ACCOUNTS_ROUTES,
+  ...REQUESTS_ROUTES,
 ];
 
 /** Every feature-route fragment that should be allowed right now, in the given shape --
