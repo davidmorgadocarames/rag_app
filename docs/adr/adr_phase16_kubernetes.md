@@ -1021,3 +1021,58 @@ policy Deny overrides the Admin identity's own actions. See `docs/BACKUP_RESTORE
 "16a-s3-auth" for the full transcript and the new tests (`VerifyAuthEnforcedTest`,
 `DenyPolicyTest`, `PutGetBucketPolicyTest` in `test_s3_objlock.py`;
 `test_k8s_seaweedfs_networkpolicy.py`, a pure YAML-shape test, new file).
+
+### Fix round 1 (2026-12-16, DA-16a-s3-auth-2/-3)
+
+**DA-16a-s3-auth-2 (functional regression, caught before merge).** The `Principal: "*"` Deny
+above also denied `s3:DeleteObject` unconditionally — including once a lock had already
+expired, which would have silently stopped CNPG/Barman Cloud's routine pruning of backups past
+the retention window (contradicting this ADR's own "Retention trade-off" reasoning elsewhere in
+`docs/BACKUP_RESTORE.md`). Fix: `s3:DeleteObject` removed from the Deny entirely. Object Lock's
+own enforcement (independent of any bucket policy) already refuses `DeleteObject` on an in-force
+version for every identity; a new `verify-expired-lock-deletable` command proves, live, that the
+SAME write identity CAN delete the SAME object once its retention date has passed.
+
+**DA-16a-s3-auth-3 (design gap, caught before merge).** The reviewed commit mounted exactly one
+`Admin`-capable identity into every daily job — the same credential embedded in CronJobs/
+`push.sh` could therefore remove its own Deny policy (`Admin` grants
+`PutBucketPolicy`/`DeleteBucketPolicy`), defeating the backstop for DEC-147's own threat model.
+Fix: a real identity split. A WRITE identity (`backup-writer`,
+`Read`/`Write`/`List`/`Tagging`/`GetBucketObjectLockConfiguration`/`GetObjectRetention`, no
+`Admin`) for `push.sh`/`drill.sh`/Barman; an ADMIN identity (`admin`, `Admin`) used only by
+`init-bucket` at install time, never mounted into a recurring Job/CronJob/Pod. The Deny policy's
+`Principal` now names the write identity specifically.
+
+**Self-reported boundary (the design actually tried, and why it changed).** The original intent
+was a `NotPrincipal` Deny ("everyone except the admin identity") — generic, and automatically
+correct if a third identity were ever added. Confirmed LIVE against the pinned SeaweedFS 4.55
+digest that this build rejects a bucket policy using `NotPrincipal` alone
+(`400 InvalidPolicyDocument`), and confirmed from source
+(`weed/s3api/policy_engine/bucket_policy.go::ValidateBucketPolicy` requires `Principal` on
+every statement unconditionally; `policy_engine/types.go` separately forbids combining
+`Principal` and `NotPrincipal` in one statement) that `NotPrincipal`-only is not usable for a
+SeaweedFS 4.55 BUCKET policy at all — only for an identity's own ATTACHED policy, a different,
+advanced-IAM-only feature this project does not use. Naming the write identity directly by
+`Principal` is equivalent for this deployment (exactly two identities exist), but is NOT
+automatically correct if a third non-admin identity is ever added — it would need adding to the
+Deny's `Principal` list by hand. This is recorded here, not just in the senior's report, per the
+project's own "an ADR section must document any self-reported boundary" rule.
+
+**Kubernetes secret rotation (F43).** `objlock-init-job.yaml` now reads a NEW
+`seaweedfs-admin-credentials` Secret; `seaweedfs-s3-config` must contain both identities.
+Regenerating real, cluster-bound credentials is not something an agent does (F43) —
+`scripts/k8s/seal-seaweedfs-identities.sh` is a new script a human runs against the live
+cluster (generates both identities with `openssl rand`, seals each with `kubeseal`, writes only
+ciphertext into `deploy/k8s/overlays/local/sealed-secrets.yaml`). Until it is run, the committed
+local-overlay SealedSecrets for `seaweedfs-credentials`/`seaweedfs-s3-config` are the PRE-split
+shape and `backup-objlock-init` cannot start (`seaweedfs-admin-credentials` does not exist) —
+intentional: a k8s secret rotation needs a human in the loop.
+
+**Verification evidence (live, 2026-12-16, throwaway containers, pinned digest).**
+`verify-expired-lock-deletable` and `verify-bucket-config-denied` (both new) proven against real
+servers with the real two-identity shape: the write identity's `DeleteObject` refused while a
+lock is in force and allowed once it expires; the same write identity refused all five
+bucket-config actions; the admin identity unaffected and able to heal (re-apply) the Deny
+policy. 10 new unit tests (`VerifyExpiredLockDeletableTest`, `VerifyBucketConfigDeniedTest`), 40
+total in `test_s3_objlock.py`, all pass, no network. See `docs/BACKUP_RESTORE.md` "16a-s3-auth
+fix round 1" for the full transcript.

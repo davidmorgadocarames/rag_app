@@ -112,10 +112,72 @@ Usage:
       above) rather than per-identity `actions`, which this build has never been shown to
       enforce reliably.
 
+      16a-s3-auth fix round 1 (DA-16a-s3-auth-2/-3, orchestrator 2026-12-16 06:32 decision):
+      two changes to the Deny policy and to WHO it applies to, both verified live against the
+      pinned digest (source read from seaweedfs/seaweedfs tag 4.55,
+      weed/s3api/s3api_bucket_policy_engine.go + policy_engine/types.go +
+      policy_engine/bucket_policy.go):
+      (1) `s3:DeleteObject` is NO LONGER in the Deny statement. Object Lock itself (the lock
+      subsystem, independent of any bucket policy) already refuses deleting an IN-FORCE locked
+      version for every identity -- proven in 16a-backup-iam and re-proven here against an
+      expired lock (see `verify-expired-lock-deletable` below). The old blanket Deny on
+      DeleteObject refused that call UNCONDITIONALLY, including once the lock had expired, which
+      would have silently stopped CNPG/Barman Cloud's own routine pruning of backups older than
+      the retention window (the exact claim `docs/BACKUP_RESTORE.md`'s "Retention trade-off"
+      section makes) -- a real functional regression DA-16a-s3-auth-2 caught before merge.
+      (2) the four remaining destructive actions
+      (`PutBucketObjectLockConfiguration`/`PutBucketVersioning`/`DeleteBucket`) plus
+      `PutBucketPolicy`/`DeleteBucketPolicy` (DA-16a-s3-auth-3: the policy must also protect
+      itself, or the one credential embedded in CronJobs/push.sh could just remove the Deny) are
+      now denied for a named WRITE identity specifically, via the policy's `Principal` element
+      naming that identity's ARN. The design originally tried here was `NotPrincipal` (deny
+      everyone EXCEPT a named admin identity) -- rejected live by THIS pinned build with
+      `400 InvalidPolicyDocument`, and confirmed from source
+      (`policy_engine/bucket_policy.go::ValidateBucketPolicy` hard-codes "bucket policies must
+      specify a Principal" for every statement, and `types.go` separately forbids combining
+      `Principal` and `NotPrincipal` in one statement, so `NotPrincipal`-only is unusable for a
+      SeaweedFS 4.55 BUCKET policy at all, despite being implemented and tested upstream for an
+      identity's own ATTACHED policy, a different advanced-IAM-only feature this project does
+      not use). Naming the write identity directly works exactly as well for this deployment,
+      because exactly two identities exist: a WRITE identity (`actions: ["Read","Write","List",
+      "Tagging","GetBucketObjectLockConfiguration","GetObjectRetention"]` -- the last two are
+      read-only, needed because `drill` itself calls them (its own default-retention check,
+      DEC-146 option C, and its per-object retention confirmation); no `Admin`) used by
+      push.sh/drill.sh/Barman for routine traffic, and a separate ADMIN identity
+      (`actions: ["Admin"]`) used ONLY by `init-bucket`
+      at install time, never mounted into any daily job/CronJob/Pod. Self-reported boundary: if
+      a THIRD non-admin identity is ever added, it must be added to this Deny's `Principal` list
+      too (see `_deny_policy_json`'s own docstring). See docs/BACKUP_RESTORE.md "16a-s3-auth fix
+      round 1" for the live transcript (both identities, and the rejected NotPrincipal attempt).
+  s3_objlock.py verify-expired-lock-deletable --endpoint URL --bucket NAME [--mode COMPLIANCE|GOVERNANCE]
+      16a-s3-auth fix round 1 (DA-16a-s3-auth-2): proves Object Lock's OWN enforcement -- not the
+      bucket policy -- is what refuses DeleteObject on an in-force version and allows it once the
+      lock has expired. Creates a disposable bucket with Object Lock enabled but NO bucket-wide
+      default retention rule (so a plain PutObject is not auto-locked), writes one test object,
+      then sets that ONE version's retention directly (PutObjectRetention, a few seconds in the
+      future -- the object's first-ever retention, not a shortening of an existing one, so a
+      COMPLIANCE lock accepts it). Confirms DeleteObject is refused while that date is still in
+      the future, waits for it to pass, then confirms the SAME DeleteObject call now succeeds.
+      This is the regression guard for the DA-16a-s3-auth-2 finding above: if a future change
+      ever puts `s3:DeleteObject` back in the Deny policy (or any other unconditional block),
+      this command fails.
+  s3_objlock.py verify-bucket-config-denied --endpoint URL --bucket NAME --admin-access-key-env NAME --admin-secret-key-env NAME
+      16a-s3-auth fix round 1 (DA-16a-s3-auth-3): proves the split actually holds for BOTH
+      identities against the SAME bucket/policy -- the write identity (the credential this
+      command authenticates as, same --access-key-env/--secret-key-env as every other command) is
+      refused `PutBucketObjectLockConfiguration`/`PutBucketVersioning`/`DeleteBucket`/
+      `PutBucketPolicy`/`DeleteBucketPolicy`, while the admin identity (read from
+      --admin-access-key-env/--admin-secret-key-env, used ONLY to prove it is NOT also blocked by
+      its own Deny policy, then immediately re-applies that same policy so the check never leaves
+      the bucket in a weakened state) can still perform them.
+
 Credentials: ACCESS_KEY_ID / SECRET_ACCESS_KEY from the environment (the same key names the
 seaweedfs-credentials Secret already uses for CNPG's Barman Cloud target, deploy/k8s/base/cnpg/
 cluster.yaml) -- never printed, never on argv. --access-key-env/--secret-key-env rename them for
-a different environment (Docker mode's own BACKUP_OBJLOCK_* names).
+a different environment (Docker mode's own BACKUP_OBJLOCK_* names). 16a-s3-auth fix round 1:
+`seaweedfs-credentials`/`BACKUP_OBJLOCK_ACCESS_KEY_ID` now name the WRITE identity only; a
+separate ADMIN identity has its own env vars (`BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID` in Docker mode,
+a new `seaweedfs-admin-credentials` Secret in Kubernetes mode) used only by `init-bucket`.
 """
 from __future__ import annotations
 
@@ -126,6 +188,7 @@ import hmac
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -133,6 +196,29 @@ import uuid
 
 REGION = "us-east-1"  # SeaweedFS ignores the region; any value signs correctly against it
 SERVICE = "s3"
+
+# 16a-s3-auth fix round 1: the two identity names this module's Deny policy assumes by default.
+# "admin" never appears in the policy at all (see `_deny_policy_json`'s docstring for why); it is
+# kept here only as the conventional name init-bucket's own credentials should belong to.
+# `init-bucket --write-identity-name` overrides the write identity's name if a deployment names
+# it differently; every other command still takes the identity it talks AS from
+# --access-key-env/--secret-key-env, same as before.
+DEFAULT_ADMIN_IDENTITY_NAME = "admin"
+DEFAULT_WRITE_IDENTITY_NAME = "backup-writer"
+# SeaweedFS 4.55's own default account id for identities loaded from a flat -s3.config file with
+# no `Account` block configured (weed/s3api/auth_credentials.go's `defaultAccountID`) -- this
+# project's identities file never sets one, so every identity's bucket-policy principal ARN uses
+# this fixed value.
+_SEAWEEDFS_DEFAULT_ACCOUNT_ID = "000000000000"
+
+
+def _principal_arn(identity_name: str) -> str:
+    """Mirrors SeaweedFS 4.55's `generatePrincipalArn` (weed/s3api/auth_credentials.go): every
+    identity loaded from an -s3.config file is addressable in a bucket policy's
+    Principal/NotPrincipal as `arn:aws:iam::<account>:user/<name>`. Verified live against the
+    pinned digest that a NotPrincipal built this way actually excludes that identity from a Deny
+    statement -- see docs/BACKUP_RESTORE.md '16a-s3-auth fix round 1'."""
+    return f"arn:aws:iam::{_SEAWEEDFS_DEFAULT_ACCOUNT_ID}:user/{identity_name}"
 
 
 class S3Error(RuntimeError):
@@ -367,6 +453,25 @@ class S3Client:
                 return mode
         raise S3Error(status, f"no recognisable <Mode> in retention response: {text[:200]}")
 
+    def put_object_retention(self, bucket: str, key: str, version_id: str, mode: str,
+                              retain_until_iso: str) -> tuple[int, str]:
+        """16a-s3-auth fix round 1 (DA-16a-s3-auth-2): sets a SPECIFIC version's own retention
+        directly, bypassing the bucket's default -- used only by
+        `verify-expired-lock-deletable` to give one test object a retention that expires in a
+        few seconds (real S3/SeaweedFS COMPLIANCE/GOVERNANCE semantics only forbid SHORTENING an
+        existing lock; setting the first-ever retention on a version that has none yet is not a
+        shortening). Never called by init-bucket/push/drill, which rely solely on the bucket-wide
+        default (see the module docstring for why)."""
+        xml = (
+            "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            f"<Mode>{mode}</Mode><RetainUntilDate>{retain_until_iso}</RetainUntilDate></Retention>"
+        ).encode()
+        status, _h, body = self._request(
+            "PUT", f"/{bucket}/{key}", {"retention": "", "versionId": version_id}, xml,
+            {"content-type": "application/xml"},
+        )
+        return status, body.decode(errors="replace")
+
     def get_object(self, bucket: str, key: str, version_id: str) -> bytes:
         status, _h, body = self._request("GET", f"/{bucket}/{key}", {"versionId": version_id}, b"", {})
         if status != 200:
@@ -406,27 +511,54 @@ def _client_from_args(args: argparse.Namespace) -> S3Client:
     return S3Client(args.endpoint, access_key, secret_key)
 
 
-def _deny_policy_json(bucket: str) -> bytes:
-    """16a-s3-auth (DEC-146 option A, real): an explicit Deny, for ANY principal, on the four
-    S3 calls that can weaken or destroy the WORM guarantee -- DeleteObject (a locked version is
-    already refused by Object Lock itself, but this also blocks a FUTURE unlocked object),
+def _deny_policy_json(bucket: str, write_identity_name: str = DEFAULT_WRITE_IDENTITY_NAME) -> bytes:
+    """16a-s3-auth (DEC-146 option A, real) + fix round 1 (DA-16a-s3-auth-2/-3): an explicit
+    Deny, targeting the named WRITE identity specifically, on the S3 calls that can weaken or
+    destroy the WORM guarantee or remove this very policy:
     PutBucketObjectLockConfiguration (lower/remove the default retention, DA-16a-backup-2
-    attack-a), PutBucketVersioning (suspend, attack-b) and DeleteBucket (attack-c). Verified
-    live against the pinned SeaweedFS digest that this Deny overrides even the SAME identity's
-    own `actions: ["Admin"]` -- see docs/BACKUP_RESTORE.md '16a-s3-auth'. `Principal: "*"`
-    because 16a-backup-iam found per-identity `actions` are not a reliable boundary on this
-    build; the policy therefore does not rely on distinguishing identities at all."""
+    attack-a), PutBucketVersioning (suspend, attack-b), DeleteBucket (attack-c), and
+    PutBucketPolicy/DeleteBucketPolicy (removing or weakening this Deny itself, DA-16a-s3-auth-3
+    -- otherwise the one write credential embedded in CronJobs/push.sh could just undo it). The
+    admin identity is never named in this policy at all, so it is never matched by this
+    statement and falls through to its own `Admin` action, which allows it.
+
+    `s3:DeleteObject` is deliberately NOT in this list (DA-16a-s3-auth-2): Object Lock itself
+    already refuses deleting an in-force locked version for every identity, independent of this
+    policy, and a blanket Deny on DeleteObject would also block CNPG/Barman's routine pruning of
+    backups whose lock has already expired -- see the module docstring's fix-round-1 note and
+    `verify-expired-lock-deletable`.
+
+    Self-reported boundary (live-verified, not assumed): the original design here used
+    `NotPrincipal` to deny "everyone except admin" generically. Confirmed live against the
+    pinned SeaweedFS digest (and read from this build's own
+    `policy_engine/bucket_policy.go::ValidateBucketPolicy`, which hard-codes "bucket policies
+    must specify a Principal" for EVERY statement, unconditionally) that a bucket policy using
+    `NotPrincipal` alone -- without also setting `Principal`, which `types.go`'s own
+    `CompiledStatement` validation forbids combining with `NotPrincipal` in the same statement --
+    is rejected outright (`400 InvalidPolicyDocument`) on this pinned build. `NotPrincipal` is
+    therefore NOT usable for a SeaweedFS 4.55 bucket policy at all, despite being implemented at
+    the evaluation layer (it IS usable, and tested upstream, for an identity's own ATTACHED
+    policy -- a different, advanced-IAM-only feature this project does not use). This function
+    instead names the write identity explicitly as `Principal`, which this deployment can do
+    safely because exactly two identities exist (`write_identity_name` and the admin identity
+    used only by init-bucket) -- if a THIRD non-admin identity is ever added, it must be added to
+    this Deny's Principal list too, or it CanDo-checks at the identity level alone (which already
+    refuses these five actions to any identity lacking the literal `Admin` action -- see the
+    module docstring) without this policy's backstop. See docs/BACKUP_RESTORE.md '16a-s3-auth
+    fix round 1' for the live transcript (both the rejected NotPrincipal attempt and the working
+    Principal-by-name version)."""
     policy = {
         "Version": "2012-10-17",
         "Statement": [
             {
                 "Effect": "Deny",
-                "Principal": "*",
+                "Principal": {"AWS": _principal_arn(write_identity_name)},
                 "Action": [
-                    "s3:DeleteObject",
                     "s3:PutBucketObjectLockConfiguration",
                     "s3:PutBucketVersioning",
                     "s3:DeleteBucket",
+                    "s3:PutBucketPolicy",
+                    "s3:DeleteBucketPolicy",
                 ],
                 "Resource": [f"arn:aws:s3:::{bucket}", f"arn:aws:s3:::{bucket}/*"],
             }
@@ -435,21 +567,30 @@ def _deny_policy_json(bucket: str) -> bytes:
     return json.dumps(policy).encode()
 
 
-def _apply_deny_policy(client: S3Client, bucket: str) -> None:
+def _apply_deny_policy(client: S3Client, bucket: str, write_identity_name: str = DEFAULT_WRITE_IDENTITY_NAME) -> None:
     """Idempotent: PutBucketPolicy always overwrites, so re-running init-bucket also HEALS a
-    policy an attacker (or an operator) removed or weakened."""
-    client.put_bucket_policy(bucket, _deny_policy_json(bucket))
-    print(f"init-bucket: applied the DeleteObject/object-lock-config/versioning/DeleteBucket "
-          f"Deny policy to {bucket}")
+    policy an attacker (or an operator) removed or weakened. Must be called with a client
+    authenticated AS the admin identity -- the policy this writes denies PutBucketPolicy to the
+    named write identity, which could otherwise undo it."""
+    client.put_bucket_policy(bucket, _deny_policy_json(bucket, write_identity_name))
+    print(f"init-bucket: applied the object-lock-config/versioning/DeleteBucket/PutBucketPolicy/"
+          f"DeleteBucketPolicy Deny policy to {bucket} (targeting write identity "
+          f"'{write_identity_name}')")
 
 
 def cmd_init_bucket(args: argparse.Namespace) -> int:
+    """16a-s3-auth fix round 1: must run with the ADMIN identity's credentials (--access-key-env/
+    --secret-key-env, as always) -- the Deny policy this applies names `--write-identity-name`
+    (the OTHER identity, used by push.sh/drill.sh/Barman) as the one it denies. A write-identity
+    credential could create/lock the bucket (if it even has the Admin-only bucket-creation
+    right, see the module docstring) but could not apply or heal this policy at all, since the
+    policy denies IT PutBucketPolicy."""
     client = _client_from_args(args)
     if client.head_bucket(args.bucket):
         lock_state = client.get_bucket_object_lock_configuration(args.bucket)
         if lock_state == "Enabled":
             print(f"init-bucket: {args.bucket} already exists and is already Object-Lock Enabled -- nothing to do")
-            _apply_deny_policy(client, args.bucket)
+            _apply_deny_policy(client, args.bucket, args.write_identity_name)
             return 0
         print(
             f"init-bucket: WARNING -- {args.bucket} already exists WITHOUT Object Lock "
@@ -458,13 +599,13 @@ def cmd_init_bucket(args: argparse.Namespace) -> int:
             "To fix: recreate this bucket empty (new name or after emptying it) before the "
             "next backup. See docs/BACKUP_RESTORE.md 'Known limitation'."
         )
-        _apply_deny_policy(client, args.bucket)
+        _apply_deny_policy(client, args.bucket, args.write_identity_name)
         return 0
     client.create_bucket_with_lock(args.bucket)
     client.put_bucket_object_lock_configuration(args.bucket, args.retention_days, args.mode)
     print(f"init-bucket: created {args.bucket} with Object Lock Enabled, default retention "
           f"{args.retention_days}d {args.mode}")
-    _apply_deny_policy(client, args.bucket)
+    _apply_deny_policy(client, args.bucket, args.write_identity_name)
     return 0
 
 
@@ -809,11 +950,190 @@ def cmd_verify_auth_enforced(args: argparse.Namespace) -> int:
     return _verify_auth_enforced(real_client, unknown_key_client, wrong_secret_client, anon_status, args.bucket)
 
 
+def _verify_expired_lock_deletable(write_client: S3Client, admin_client: S3Client, bucket: str,
+                                    prefix: str, mode: str, wait_seconds: int) -> int:
+    """16a-s3-auth fix round 1 (DA-16a-s3-auth-2): Object Lock's OWN enforcement -- not the
+    bucket policy, which no longer mentions DeleteObject at all -- must refuse the WRITE
+    identity's DeleteObject while a version's retention is still in force, and allow that SAME
+    identity's DeleteObject once the lock has expired (the exact routine-pruning path
+    CNPG/Barman's own retention policy relies on). `admin_client` only does TEST SETUP (writing
+    the object and giving it a short, first-ever retention via PutObjectRetention -- an action
+    the write identity never needs and does not have in production, since push.sh/drill.sh
+    always rely on the bucket's default retention, never a per-object call); every DeleteObject
+    attempt that is actually being proven here is made by `write_client`, the same identity
+    push.sh/drill.sh/Barman authenticate as. `bucket` must already exist with Object Lock
+    enabled and NO bucket-wide default retention rule (created only via
+    `create_bucket_with_lock`, never followed by `put_bucket_object_lock_configuration`), so a
+    plain PutObject is not auto-locked and the explicit PutObjectRetention below is the object's
+    first-ever retention, not a shortening."""
+
+    def fail(msg: str) -> int:
+        print(f"verify-expired-lock-deletable: FAIL -- {msg}")
+        return 1
+
+    ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+    key = f"{prefix}{ts}-expiry.test"
+    try:
+        version_id = admin_client.put_object(bucket, key, os.urandom(64))
+    except S3Error as e:
+        return fail(f"could not write the test object: {e}")
+
+    retain_until = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=wait_seconds)
+    retain_until_iso = retain_until.strftime("%Y-%m-%dT%H:%M:%SZ")
+    status, body = admin_client.put_object_retention(bucket, key, version_id, mode, retain_until_iso)
+    if status != 200:
+        return fail(f"could not set the object's own retention (HTTP {status}: {body[:150]})")
+    print(f"  ok: set {key} (version {version_id}) to expire in {wait_seconds}s")
+
+    status, _body = write_client.delete_object(bucket, key, version_id)
+    if status in (200, 204):
+        return fail("the WRITE identity's DeleteObject SUCCEEDED while the retention was still "
+                     "in the future -- Object Lock did not refuse it")
+    print(f"  ok: the write identity's DeleteObject refused while the lock is in force (HTTP {status})")
+
+    time.sleep(wait_seconds + 2)
+
+    status, body = write_client.delete_object(bucket, key, version_id)
+    if status not in (200, 204):
+        return fail(
+            f"the WRITE identity's DeleteObject was STILL refused (HTTP {status}: {body[:150]}) "
+            "after the retention date passed -- this would block CNPG/Barman's routine pruning "
+            "of expired backups, exactly the regression DA-16a-s3-auth-2 found in the old "
+            "blanket DeleteObject Deny"
+        )
+    print(f"  ok: the write identity's DeleteObject succeeded once the retention date passed (HTTP {status})")
+    print("verify-expired-lock-deletable: PASS")
+    return 0
+
+
+def cmd_verify_expired_lock_deletable(args: argparse.Namespace) -> int:
+    write_client = _client_from_args(args)
+    admin_access_key = os.environ.get(args.admin_access_key_env)
+    admin_secret_key = os.environ.get(args.admin_secret_key_env)
+    if not admin_access_key or not admin_secret_key:
+        sys.exit(f"missing admin credentials: ${args.admin_access_key_env} / "
+                  f"${args.admin_secret_key_env} not set")
+    admin_client = S3Client(args.endpoint, admin_access_key, admin_secret_key)
+    # Idempotent, same head_bucket pattern as cmd_init_bucket: create the bucket if it does not
+    # exist yet, WITHOUT a default retention rule (deliberately different from init-bucket's own
+    # contract, which always sets one for real backups) -- this command needs an object with NO
+    # pre-existing lock so its own short-lived PutObjectRetention is a first-ever retention, not
+    # a shortening.
+    if not admin_client.head_bucket(args.bucket):
+        admin_client.create_bucket_with_lock(args.bucket)
+    return _verify_expired_lock_deletable(
+        write_client, admin_client, args.bucket, args.prefix, args.mode, args.wait_seconds
+    )
+
+
+def _verify_bucket_config_denied(write_client: S3Client, admin_client: S3Client, bucket: str,
+                                  write_identity_name: str, retention_days: int, mode: str) -> int:
+    """16a-s3-auth fix round 1 (DA-16a-s3-auth-3): the write identity must be refused the five
+    actions the Deny policy names (it is the one the policy's Principal names); the admin
+    identity, never named in the policy, must NOT be -- otherwise init-bucket itself could never
+    heal/re-apply the policy. The admin identity's own calls are immediately undone/re-applied so
+    this check never leaves the bucket in a changed state (same discipline as
+    `_verify_credential_scope`'s heal)."""
+    failures: list[str] = []
+
+    def denied(label: str, status: int, body: str) -> None:
+        if status in (200, 204):
+            failures.append(f"write identity was ALLOWED to {label} (HTTP {status})")
+        else:
+            print(f"  ok: write identity refused {label} (HTTP {status})")
+
+    lock_cfg_xml = (
+        "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+        "<ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"
+    ).encode()
+    status, body = write_client.put_bucket_object_lock_configuration_raw(bucket, lock_cfg_xml)
+    denied("PutBucketObjectLockConfiguration", status, body)
+
+    status, body = write_client.put_bucket_versioning(bucket, "Suspended")
+    denied("PutBucketVersioning", status, body)
+
+    status, body = write_client.delete_bucket(bucket)
+    denied("DeleteBucket", status, body)
+
+    try:
+        write_client.put_bucket_policy(bucket, b'{"Version":"2012-10-17","Statement":[]}')
+        status, body = 200, "accepted"
+    except S3Error as e:
+        status, body = e.status, e.body
+    denied("PutBucketPolicy", status, body)
+
+    try:
+        _s, _h, rbody = write_client._request("DELETE", f"/{bucket}", {"policy": ""}, b"", {})
+        status, body = _s, rbody.decode(errors="replace")
+    except S3Error as e:
+        status, body = e.status, e.body
+    denied("DeleteBucketPolicy", status, body)
+
+    # The admin identity must not be refused by the POLICY specifically (a 403 AccessDenied) --
+    # PutBucketVersioning(Suspended) is refused for EVERY identity on an Object-Lock-enabled
+    # bucket regardless of policy (real S3/SeaweedFS rule, HTTP 409 InvalidBucketState), so a 409
+    # here is expected and proves nothing about the Deny policy either way; only a 403 would mean
+    # admin was wrongly caught by it.
+    status, body = admin_client.put_bucket_versioning(bucket, "Suspended")
+    if status == 403:
+        failures.append(f"admin identity was DENIED (by the policy) PutBucketVersioning: {body[:150]}")
+    else:
+        print(f"  ok: admin identity's PutBucketVersioning was not refused BY THE POLICY (HTTP {status})")
+    if status == 200:
+        admin_client.put_bucket_versioning(bucket, "Enabled")  # restore if it was actually suspended
+
+    healed_xml = (
+        "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+        "<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>"
+        f"<Mode>{mode}</Mode><Days>{retention_days}</Days></DefaultRetention></Rule>"
+        "</ObjectLockConfiguration>"
+    ).encode()
+    status, body = admin_client.put_bucket_object_lock_configuration_raw(bucket, healed_xml)
+    if status != 200:
+        failures.append(
+            f"admin identity was DENIED PutBucketObjectLockConfiguration while restoring the "
+            f"bucket's default retention (HTTP {status}: {body[:150]})"
+        )
+    else:
+        print("  ok: admin identity can still PutBucketObjectLockConfiguration (default "
+              f"retention restored to {retention_days}d {mode})")
+
+    # Re-apply the Deny policy itself with the admin identity -- proves it can heal its own
+    # policy, and leaves the bucket protected the same way init-bucket would.
+    try:
+        _apply_deny_policy(admin_client, bucket, write_identity_name)
+        print("  ok: admin identity re-applied the Deny policy (heal)")
+    except S3Error as e:
+        failures.append(f"admin identity was DENIED re-applying the Deny policy: {e}")
+
+    if failures:
+        for f in failures:
+            print(f"verify-bucket-config-denied: FAIL -- {f}")
+        return 1
+    print("verify-bucket-config-denied: PASS")
+    return 0
+
+
+def cmd_verify_bucket_config_denied(args: argparse.Namespace) -> int:
+    write_client = _client_from_args(args)
+    admin_access_key = os.environ.get(args.admin_access_key_env)
+    admin_secret_key = os.environ.get(args.admin_secret_key_env)
+    if not admin_access_key or not admin_secret_key:
+        sys.exit(f"missing admin credentials: ${args.admin_access_key_env} / "
+                  f"${args.admin_secret_key_env} not set")
+    admin_client = S3Client(args.endpoint, admin_access_key, admin_secret_key)
+    return _verify_bucket_config_denied(
+        write_client, admin_client, args.bucket, args.write_identity_name,
+        args.retention_days, args.mode,
+    )
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    for name in ("init-bucket", "push", "drill", "verify-credential-scope", "verify-auth-enforced"):
+    for name in ("init-bucket", "push", "drill", "verify-credential-scope", "verify-auth-enforced",
+                 "verify-expired-lock-deletable", "verify-bucket-config-denied"):
         p = sub.add_parser(name)
         p.add_argument("--endpoint", required=True)
         p.add_argument("--bucket", required=True)
@@ -822,6 +1142,12 @@ def main(argv: list[str]) -> int:
 
     sub.choices["init-bucket"].add_argument("--retention-days", type=int, required=True)
     sub.choices["init-bucket"].add_argument("--mode", choices=["COMPLIANCE", "GOVERNANCE"], default="COMPLIANCE")
+    sub.choices["init-bucket"].add_argument(
+        "--write-identity-name", default=DEFAULT_WRITE_IDENTITY_NAME,
+        help="16a-s3-auth fix round 1: identity name the Deny policy this applies targets -- "
+             "must match the name of the OTHER identity (push.sh/drill.sh/Barman's, not the "
+             "one running init-bucket) in the server's -s3.config file."
+    )
     sub.choices["init-bucket"].set_defaults(func=cmd_init_bucket)
 
     push_p = sub.choices["push"]
@@ -850,6 +1176,33 @@ def main(argv: list[str]) -> int:
     vcs_p.set_defaults(func=cmd_verify_credential_scope)
 
     sub.choices["verify-auth-enforced"].set_defaults(func=cmd_verify_auth_enforced)
+
+    veld_p = sub.choices["verify-expired-lock-deletable"]
+    veld_p.add_argument("--prefix", default="expirytest/")
+    veld_p.add_argument("--mode", choices=["COMPLIANCE", "GOVERNANCE"], default="COMPLIANCE")
+    veld_p.add_argument("--wait-seconds", type=int, default=3,
+                         help="how long the test object's own retention lasts before this "
+                              "command expects DeleteObject to start succeeding (default 3s, "
+                              "kept short so this is cheap to run from scripts/gate.sh)")
+    veld_p.add_argument("--admin-access-key-env", default="ADMIN_ACCESS_KEY_ID",
+                         help="admin identity, used only for test setup (writing the object and "
+                              "giving it a short first-ever retention) -- every DeleteObject "
+                              "attempt this command evaluates is made by the WRITE identity "
+                              "(--access-key-env/--secret-key-env)")
+    veld_p.add_argument("--admin-secret-key-env", default="ADMIN_SECRET_ACCESS_KEY")
+    veld_p.set_defaults(func=cmd_verify_expired_lock_deletable)
+
+    vbcd_p = sub.choices["verify-bucket-config-denied"]
+    vbcd_p.add_argument("--admin-access-key-env", default="ADMIN_ACCESS_KEY_ID")
+    vbcd_p.add_argument("--admin-secret-key-env", default="ADMIN_SECRET_ACCESS_KEY")
+    vbcd_p.add_argument("--write-identity-name", default=DEFAULT_WRITE_IDENTITY_NAME,
+                         help="must match the name of the identity authenticated via "
+                              "--access-key-env/--secret-key-env in the server's -s3.config file")
+    vbcd_p.add_argument("--retention-days", type=int, default=7,
+                         help="restored as the bucket's default retention after the check "
+                              "(should match the value init-bucket used for this bucket)")
+    vbcd_p.add_argument("--mode", choices=["COMPLIANCE", "GOVERNANCE"], default="COMPLIANCE")
+    vbcd_p.set_defaults(func=cmd_verify_bucket_config_denied)
 
     args = parser.parse_args(argv)
     return args.func(args)

@@ -107,7 +107,7 @@ for svc in mailpit valkey seaweedfs kube-state-metrics prometheus; do
 done
 
 echo "[smoke-16-1-cluster] SealedSecrets really decrypted"
-for name in app-secrets secrag-db-credentials seaweedfs-credentials seaweedfs-s3-config valkey-credentials; do
+for name in app-secrets secrag-db-credentials seaweedfs-credentials seaweedfs-admin-credentials seaweedfs-s3-config valkey-credentials; do
   n="$(kubectl -n "$NS" get secret "$name" -o jsonpath='{.data}' 2>/dev/null | grep -c ':' || true)"
   if [ "$n" -ge 1 ]; then
     ok "sealed-secret-decrypted-$name"

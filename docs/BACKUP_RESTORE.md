@@ -332,6 +332,126 @@ container (auth enforcement, bucket policy Deny) and the real `compose.backup.ym
 (identity generation from env, `verify-auth-enforced` PASS, `init-bucket`/`drill` still work,
 idempotent re-run).
 
+#### 16a-s3-auth fix round 1 (orchestrator 2026-12-16 06:32 decision, DA-16a-s3-auth-2/-3)
+
+The DA review of the first commit (`a72840e`) found two problems with the Deny policy above
+before it was ever merged.
+
+**DA-16a-s3-auth-2: `s3:DeleteObject` removed from the Deny.** The original policy denied
+`DeleteObject` unconditionally, for `Principal: "*"`. That refused EVERY delete, including one
+on a version whose Object Lock had already expired — which would have silently stopped CNPG/
+Barman Cloud's own routine pruning of backups older than the retention window, contradicting
+this very document's "Retention trade-off" section ("by the time Barman Cloud's ordinary pruning
+deletes a backup older than 14 days, that backup's lock already expired 7 days earlier —
+routine retention pruning is never blocked"). Fixed by removing `s3:DeleteObject` from the Deny
+entirely: Object Lock's OWN enforcement (the lock subsystem, independent of any bucket policy)
+already refuses `DeleteObject` on an in-force version for every identity — proven again here,
+live, specifically for the identity that does routine writes:
+
+```
+$ ACCESS_KEY_ID=<write> SECRET_ACCESS_KEY=<write> ADMIN_ACCESS_KEY_ID=<admin> ADMIN_SECRET_ACCESS_KEY=<admin> \
+    python3 scripts/backup/local/s3_objlock.py verify-expired-lock-deletable \
+    --endpoint http://127.0.0.1:18441 --bucket fix1-exp --wait-seconds 3
+  ok: set expirytest/20261216T064327Z-expiry.test (version 670e571faa6090579c7464665d613ed1) to expire in 3s
+  ok: the write identity's DeleteObject refused while the lock is in force (HTTP 403)
+  ok: the write identity's DeleteObject succeeded once the retention date passed (HTTP 204)
+verify-expired-lock-deletable: PASS
+```
+
+(Throwaway SeaweedFS container, pinned digest, Object Lock enabled with NO bucket-wide default
+retention rule so the test object's own short-lived `PutObjectRetention` is a first-ever lock,
+not a shortening — see `s3_objlock.py`'s `verify-expired-lock-deletable` docstring.)
+
+**DA-16a-s3-auth-3: identity split, for real this time.** The one commit reviewed had a single
+`Admin`-capable identity doing both daily writes (`push.sh`/`drill.sh`/Barman) and holding the
+power to remove its own Deny policy (`PutBucketPolicy`/`DeleteBucketPolicy`, which `Admin`
+grants) — defeating the backstop for the exact threat DEC-147 was written against ("any workload
+that can reach the S3 port can write ... a leaked write credential"). Fixed: two identities now.
+- **WRITE identity** (`backup-writer`, `actions: ["Read","Write","List","Tagging",
+  "GetBucketObjectLockConfiguration","GetObjectRetention"]`, no `Admin`) — used by
+  `push.sh`/`drill.sh`/CNPG's Barman Cloud client for all routine traffic. The last two actions
+  are read-only and needed because `drill`'s own `--expected-retention-days` detective control
+  (16a-backup-iam, DEC-146 option C) and its per-object retention confirmation call them.
+- **ADMIN identity** (`admin`, `actions: ["Admin"]`) — used ONLY by `init_bucket.sh`/
+  `objlock-init-job.yaml`, once, at install time. Never mounted into any recurring
+  Job/CronJob/Pod.
+
+The Deny policy now names the WRITE identity specifically as its `Principal`, instead of the old
+`Principal: "*"` (which denied the admin identity too). **The design originally tried here was
+`NotPrincipal`** (deny everyone EXCEPT the admin identity) — a generic exclusion that would not
+need updating if a third identity were ever added. It was rejected LIVE by the pinned SeaweedFS
+build:
+
+```
+$ curl ... -X PUT '.../bucket?policy' -d '{"Statement":[{"Effect":"Deny","NotPrincipal":{"AWS":"arn:...:user/admin"},...}]}'
+HTTP/1.1 400 Bad Request
+<Error><Code>InvalidPolicyDocument</Code><Message>The content of the policy document is invalid.</Message>...
+```
+
+Confirmed from the pinned build's own source
+(`weed/s3api/policy_engine/bucket_policy.go::ValidateBucketPolicy`): every bucket-policy
+statement must specify `Principal` unconditionally, and a separate check
+(`policy_engine/types.go`) forbids combining `Principal` and `NotPrincipal` in the same
+statement — so `NotPrincipal`-only is not usable for a SeaweedFS 4.55 *bucket* policy at all
+(it IS implemented and tested upstream for an identity's own *attached* policy, a different
+advanced-IAM-only feature this project does not use). Naming the write identity directly by
+`Principal` works exactly as well for this deployment, because exactly two identities exist.
+**Self-reported boundary:** if a third non-admin identity is ever added, it must be added to
+this Deny's `Principal` list too — it is not automatically covered the way a working
+`NotPrincipal` would have been.
+
+Live proof (throwaway container, pinned digest, same two identities the real deployment uses):
+
+```
+$ python3 scripts/backup/local/s3_objlock.py verify-bucket-config-denied \
+    --endpoint http://127.0.0.1:18443 --bucket secrag-gate-objlock-credscope \
+    --write-identity-name gate --retention-days 7
+  ok: write identity refused PutBucketObjectLockConfiguration (HTTP 403)
+  ok: write identity refused PutBucketVersioning (HTTP 403)
+  ok: write identity refused DeleteBucket (HTTP 403)
+  ok: write identity refused PutBucketPolicy (HTTP 403)
+  ok: write identity refused DeleteBucketPolicy (HTTP 403)
+  ok: admin identity's PutBucketVersioning was not refused BY THE POLICY (HTTP 409)
+  ok: admin identity can still PutBucketObjectLockConfiguration (default retention restored to 7d COMPLIANCE)
+  ok: admin identity re-applied the Deny policy (heal)
+verify-bucket-config-denied: PASS
+```
+
+(The admin identity's `PutBucketVersioning(Suspended)` call gets `409 InvalidBucketState`, not
+`200` — a real S3/SeaweedFS rule that refuses suspending versioning on ANY Object-Lock-enabled
+bucket, for every identity, policy or no policy; this is not a policy denial and the check
+treats it as "not refused by the policy", not as a failure.)
+
+**Kubernetes:** `objlock-init-job.yaml` now reads a NEW `seaweedfs-admin-credentials` Secret
+(admin identity) instead of `seaweedfs-credentials` (now the write identity, still what CNPG's
+Barman Cloud client and `objlock-drill-cronjob.yaml` read) and passes
+`--write-identity-name=backup-writer`. The `seaweedfs-s3-config` Secret mounted into the
+SeaweedFS pod itself must contain BOTH identities. Regenerating these three sealed Secrets needs
+real, cluster-bound credentials this project's rules never let an agent generate or print (F43)
+— `scripts/k8s/seal-seaweedfs-identities.sh` is a new script the user/orchestrator runs
+themselves, against the live cluster, to do this (generates both identities with
+`openssl rand`, seals each with `kubeseal`, writes only the resulting ciphertext into
+`deploy/k8s/overlays/local/sealed-secrets.yaml`, never prints a plaintext value). Until that
+script is run, the committed `seaweedfs-credentials`/`seaweedfs-s3-config` SealedSecrets are
+STALE (still the single pre-split identity) and `backup-objlock-init` will fail to start
+(`seaweedfs-admin-credentials` does not exist yet) — this is intentional: a k8s secret rotation
+needs a human in the loop, not a silently-applied agent change.
+
+**Docker:** `deploy/backup/compose.backup.yml`'s `backup-store` now generates BOTH identities
+into the server's `s3_config.json` (`chmod 600`, DA-16a-s3-auth-4) from two separate pairs of
+env vars — `BACKUP_OBJLOCK_ACCESS_KEY_ID`/`SECRET_ACCESS_KEY` (write) and
+`BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID`/`ADMIN_SECRET_ACCESS_KEY` (admin, init-bucket only).
+`init_bucket.sh` now requires the admin pair and passes `--write-identity-name`; `push.sh`/
+`drill.sh` are unchanged (still the write pair only).
+
+Tested: `scripts/backup/local/test_s3_objlock.py`'s `VerifyExpiredLockDeletableTest` (5 tests)
+and `VerifyBucketConfigDeniedTest` (5 tests) — 10 new tests, 40 total in the file, all pass, no
+network (fake clients, `time.sleep` patched to a no-op). Proved red on the old commit (`a72840e`)
+without stashing (F80): copied `git show a72840e:scripts/backup/local/s3_objlock.py` into a
+throwaway directory and ran this fix round's test file against it — 13 failures/errors (exactly
+the new/changed properties this fix addresses, including `test_deny_policy_json_shape` failing
+on the old `Principal: "*"` + `s3:DeleteObject` shape); 40/40 pass against the fixed code.
+
 ### DEC-147 A3: NetworkPolicy (defence in depth on top of the auth fix, Kubernetes only)
 
 Even with S3 auth enforced, `deploy/k8s/base/services/seaweedfs.yaml` now also ships a
@@ -358,16 +478,22 @@ block's report).
 ### Docker mode
 
 ```
+# 16a-s3-auth fix round 1: TWO identities -- the write pair (push.sh/drill.sh) and a separate
+# admin pair (init_bucket.sh only).
 BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
+  BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=... BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=... \
   docker compose -f deploy/backup/compose.backup.yml up -d backup-store   # once
 BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333 BACKUP_OBJLOCK_BUCKET=secrag-backups \
-  BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
-  scripts/backup/local/init_bucket.sh                                   # once, also applies
-                                                                          # the Deny policy above
+  BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=... BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=... \
+  scripts/backup/local/init_bucket.sh                                   # once, ADMIN identity,
+                                                                          # also applies the Deny
+                                                                          # policy above
 
-# periodic (cron / Task Scheduler, DEBT-022):
-scripts/backup/local/push.sh     # backup.sh --file, then uploads the dump, locked
-scripts/backup/local/drill.sh    # backup_drill.sh (unchanged) + the Object Lock proof
+# periodic (cron / Task Scheduler, DEBT-022) -- WRITE identity only:
+BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
+  scripts/backup/local/push.sh     # backup.sh --file, then uploads the dump, locked
+BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
+  scripts/backup/local/drill.sh    # backup_drill.sh (unchanged) + the Object Lock proof
 ```
 
 `deploy/backup/compose.backup.yml`'s `backup-store` service runs the same pinned SeaweedFS

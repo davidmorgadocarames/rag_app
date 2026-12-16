@@ -1002,7 +1002,14 @@ backup_drill_objlock() {
     # gateway with NO `-s3.config` at all, which SeaweedFS runs wide open -- it could never have
     # exercised the auth this step now checks (verify-auth-enforced below). Same test identity
     # ("gate"/"gate") this step already used as the env vars passed to the client scripts.
-    printf '%s' '{"identities":[{"name":"gate","credentials":[{"accessKey":"gate","secretKey":"gate"}],"actions":["Admin"]}]}' > "$cfg"
+    #
+    # 16a-s3-auth fix round 1 (DA-16a-s3-auth-3): TWO identities now, matching the real
+    # deployment's split -- "gate" (Read/Write/List/Tagging, no Admin) is the WRITE identity
+    # every push/drill-style call below already authenticates as; "gate-admin" (Admin) is a
+    # SEPARATE identity used only by the init-bucket calls, never by drill/verify-credential-
+    # scope/verify-auth-enforced. `chmod 600` on the generated file (DA-16a-s3-auth-4).
+    printf '%s' '{"identities":[{"name":"gate-admin","credentials":[{"accessKey":"gate-admin","secretKey":"gate-admin"}],"actions":["Admin"]},{"name":"gate","credentials":[{"accessKey":"gate","secretKey":"gate"}],"actions":["Read","Write","List","Tagging","GetBucketObjectLockConfiguration","GetObjectRetention"]}]}' > "$cfg"
+    chmod 600 "$cfg"
 
     if ! docker run -d --rm --name "$name" -p "127.0.0.1:$port:8333" -v "$dir:/data" -v "$cfg:/etc/seaweedfs/s3_config.json:ro" \
       chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9 \
@@ -1018,9 +1025,10 @@ backup_drill_objlock() {
     done
     [ "$elapsed" -lt 20 ] || { echo "  FAIL: the throwaway SeaweedFS did not start within 20s"; exit 1; }
 
-    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+    ACCESS_KEY_ID=gate-admin SECRET_ACCESS_KEY=gate-admin \
       "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
       --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-drill --retention-days 1 \
+      --write-identity-name gate \
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (rc $rc)"; exit 1; }
@@ -1039,9 +1047,10 @@ backup_drill_objlock() {
     # delete, delete the bucket) -- see docs/BACKUP_RESTORE.md "Verification evidence --
     # credential scope". A fresh bucket is used so the config-weakening calls this makes never
     # touch the bucket the plain drill above just proved.
-    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+    ACCESS_KEY_ID=gate-admin SECRET_ACCESS_KEY=gate-admin \
       "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
       --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-credscope --retention-days 7 \
+      --write-identity-name gate \
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (credscope) (rc $rc)"; exit 1; }
@@ -1063,6 +1072,34 @@ backup_drill_objlock() {
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: verify-auth-enforced (rc $rc)"; exit 1; }
+
+    # 16a-s3-auth fix round 1 (DA-16a-s3-auth-3, orchestrator decision item 2): the WRITE
+    # identity ("gate") must be refused PutBucketObjectLockConfiguration/PutBucketVersioning/
+    # DeleteBucket/PutBucketPolicy/DeleteBucketPolicy; the ADMIN identity ("gate-admin"), never
+    # named in the Deny policy, must NOT be, or init-bucket itself could never heal/re-apply its
+    # own policy. Reuses the credscope bucket from the check above -- no new bucket (volume
+    # budget: this throwaway container's single data node runs out of writable volumes after a
+    # handful of buckets, confirmed live; 3 buckets total in this function is within budget).
+    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate ADMIN_ACCESS_KEY_ID=gate-admin ADMIN_SECRET_ACCESS_KEY=gate-admin \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-bucket-config-denied \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-credscope \
+      --write-identity-name gate --retention-days 7 \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-bucket-config-denied (rc $rc)"; exit 1; }
+
+    # 16a-s3-auth fix round 1 (DA-16a-s3-auth-2, orchestrator decision item 1): the bucket
+    # policy no longer denies s3:DeleteObject at all -- Object Lock's OWN enforcement must
+    # refuse the write identity's DeleteObject while a lock is in force, and allow it once the
+    # lock has expired (the exact routine-pruning path CNPG/Barman's retention policy relies
+    # on). A third, fresh bucket -- verify-expired-lock-deletable creates it itself (Object Lock
+    # enabled, deliberately NO default retention rule, see its own docstring).
+    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate ADMIN_ACCESS_KEY_ID=gate-admin ADMIN_SECRET_ACCESS_KEY=gate-admin \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-expired-lock-deletable \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-expiry --wait-seconds 3 \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-expired-lock-deletable (rc $rc)"; exit 1; }
   )
 }
 
