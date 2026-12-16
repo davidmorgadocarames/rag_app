@@ -218,10 +218,17 @@ would not actually stop it from calling `PutBucketObjectLockConfiguration`/`PutB
 existing bucket. This is a materially **worse** residual risk than DEC-146 originally scoped (it
 assumed identity *actions* were the gate; they are not enforced at all in this configuration).
 
-**Superseded by 16a-s3-auth below for the specific four calls named here:** identity `actions`
-are still not the gate (this finding stands), but a bucket-wide *policy* Deny is a different S3
-mechanism, proven to stop exactly these four calls for ANY caller — see "16a-s3-auth (DEC-147
-root-cause fix + DEC-146 option A, real)" below.
+**Superseded by 16a-s3-auth below, and corrected by its fix round 1.** A bucket-wide *policy*
+Deny is a different S3 mechanism, proven to stop the named calls for ANY caller — see
+"16a-s3-auth (DEC-147 root-cause fix + DEC-146 option A, real)" below. **The "identity `actions`
+are not enforced at all" finding above turned out to be a symptom of the SAME more basic gap
+DEC-147 found and fixed (auth not enforced at all in this test environment, which trivially also
+makes `actions` look unenforced)** — once that root cause was fixed and re-tested with a
+correctly-loaded two-identity config (16a-s3-auth fix round 1), per-identity `actions` DO
+correctly gate `PutBucketObjectLockConfiguration`/`PutBucketVersioning`/`DeleteBucket`/
+`PutBucketPolicy`/`DeleteBucketPolicy` after all — see "16a-s3-auth fix round 1" below for the
+live proof. The bucket-policy Deny is defense-in-depth on top of that, not the only working
+mechanism as first believed.
 
 **Per the senior-engineer workflow's "row is wrong/impossible" rule, option A is not implemented
 as a real control this round.** Options for the orchestrator/user:

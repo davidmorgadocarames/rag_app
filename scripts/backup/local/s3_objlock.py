@@ -82,15 +82,24 @@ Usage:
       permanently unprotected for the writes that follow it.
       16a-backup-iam: the config-mutating calls above were expected to become REFUSED once
       `push.sh`/Barman used a write-only IAM identity instead of the shared admin-capable one
-      (DEC-146 option A). Confirmed NOT achievable on the pinned SeaweedFS build (tag 4.55,
-      the `weed server -s3 -s3.config=` invocation this project's manifests use): per-identity
-      `actions` are not enforced for ANY data-plane or bucket-config S3 call in that setup --
-      even a completely unconfigured access key, a known key with the wrong secret, or a request
-      with no Authorization header at all succeeds. See docs/BACKUP_RESTORE.md "16a-backup-iam"
-      for the full reproduction and the options recorded for the orchestrator/user. This command
-      still correctly reports what IS and ISN'T refused with whatever credential is passed to
-      it -- that reporting is accurate; only the premise that a differently-scoped IAM identity
-      would change the result does not hold today.
+      (DEC-146 option A). Confirmed NOT achievable on the pinned SeaweedFS build at the time
+      (tag 4.55, the `weed server -s3 -s3.config=` invocation this project's manifests use):
+      per-identity `actions` appeared not to be enforced for ANY data-plane or bucket-config S3
+      call -- even a completely unconfigured access key, a known key with the wrong secret, or a
+      request with no Authorization header at all succeeded. See docs/BACKUP_RESTORE.md
+      "16a-backup-iam" for the full reproduction and the options recorded for the orchestrator/
+      user at the time.
+      16a-s3-auth fix round 1: that 16a-backup-iam test environment turned out to have the SAME
+      more basic gap DEC-147 found and fixed below (auth not enforced AT ALL, which trivially
+      also makes `actions` look unenforced -- any key, right or wrong, got through identically).
+      With DEC-147's root cause fixed and a correctly-loaded two-identity config confirmed live,
+      per-identity `actions` DO correctly gate these calls after all: the write identity (lacking
+      the exact literal action strings `PutBucketObjectLockConfiguration`/`PutBucketVersioning`/
+      `DeleteBucket`/`PutBucketPolicy`/`DeleteBucketPolicy`) is refused them by the identity model
+      alone, independent of the bucket-policy Deny below -- see `verify-bucket-config-denied`'s
+      own live proof. The bucket-policy Deny is therefore defense-in-depth (it still refuses
+      these calls even if a future change ever widens the write identity's `actions` by mistake),
+      not the only mechanism, as it was believed to be when this block started.
   s3_objlock.py verify-auth-enforced --endpoint URL --bucket NAME
       16a-s3-auth (DEC-147 root-cause fix): DIFFERENT question from verify-credential-scope
       above -- not "can this identity's own actions be scoped down" but "is anyone even being
