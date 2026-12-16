@@ -1007,7 +1007,14 @@ backup_drill_objlock() {
     # deployment's split -- "gate" (Read/Write/List/Tagging, no Admin) is the WRITE identity
     # every push/drill-style call below already authenticates as; "gate-admin" (Admin) is a
     # SEPARATE identity used only by the init-bucket calls, never by drill/verify-credential-
-    # scope/verify-auth-enforced. `chmod 600` on the generated file (DA-16a-s3-auth-4).
+    # scope/verify-auth-enforced. `chmod 600` on the generated file (DA-16a-s3-auth-4) -- this is
+    # a bind mount (`-v "$cfg:...:ro"`, not written inside the container like
+    # compose.backup.yml's own identities file), so it keeps the HOST user's uid/gid; it stays
+    # readable by this image's `seaweed` user (uid 1000) as long as the host user running
+    # gate.sh is also uid 1000 (true for this project's single-user WSL dev setup, confirmed
+    # live). compose.backup.yml's own `chmod 600` needed an explicit `chown seaweed:seaweed`
+    # instead, because that file is created INSIDE the container by root before `/entrypoint.sh`
+    # drops privileges -- see that file's own comment for the live permission-denied repro.
     printf '%s' '{"identities":[{"name":"gate-admin","credentials":[{"accessKey":"gate-admin","secretKey":"gate-admin"}],"actions":["Admin"]},{"name":"gate","credentials":[{"accessKey":"gate","secretKey":"gate"}],"actions":["Read","Write","List","Tagging","GetBucketObjectLockConfiguration","GetObjectRetention"]}]}' > "$cfg"
     chmod 600 "$cfg"
 

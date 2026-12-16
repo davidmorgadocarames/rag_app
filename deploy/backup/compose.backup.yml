@@ -38,7 +38,11 @@
 # calling PutBucketObjectLockConfiguration/PutBucketVersioning/DeleteBucket/PutBucketPolicy/
 # DeleteBucketPolicy -- see docs/BACKUP_RESTORE.md "16a-s3-auth fix round 1" for the live
 # transcript of both identities against the same bucket. The generated identities file is
-# `chmod 600`ed (DA-16a-s3-auth-4) even though it only exists inside this one container.
+# `chmod 600`ed (DA-16a-s3-auth-4) even though it only exists inside this one container, AND
+# chowned to the `seaweed` user -- this image's own `/entrypoint.sh` runs as root only to fix
+# `/data` ownership, then does `exec su-exec seaweed "$0" "$@"` to drop privileges before
+# actually starting `weed`; a root-owned 600 file would be unreadable by that user (confirmed
+# live: the server crash-looped with "permission denied" until this chown was added).
 #
 # Every credential value is passed as container environment, scoped to this one service, never
 # baked into the command/argv (`$$VAR`, escaped so Compose does not substitute it host-side) and
@@ -72,6 +76,7 @@ services:
         ]}
         CONF
         chmod 600 /etc/seaweedfs/s3_config.json
+        chown seaweed:seaweed /etc/seaweedfs/s3_config.json 2>/dev/null || true
         exec /entrypoint.sh server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3_config.json -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=1024
     environment:
       - BACKUP_OBJLOCK_ACCESS_KEY_ID=${BACKUP_OBJLOCK_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ACCESS_KEY_ID (write identity) before 'docker compose up' -- see this file's header comment}
