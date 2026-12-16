@@ -1775,3 +1775,75 @@ frozen). **T15.5.6 Pinning** — already done: every `uses:` in every workflow i
 and both backend Dockerfiles pin their base by digest
 (`test_the_backend_and_jobs_images_pin_the_same_base_by_digest`). **T15.5.7 CodeQL** — no
 CodeQL workflow/job exists for either Python or JS/TS.
+
+## 15-OSS-migr (2026-12-16) — Migration guard hardening, code-owner approval, email alert
+
+**Scope note (DEC-127, user 2026-12-14 13:13):** the Azure-only parts of T15.12.3 (CD
+backup-before-migrate, `scripts/azure/email_smoke.sh`) are DROPPED. Kept: the
+`migration_guard.py` hardening the DA-15-migr-guard-static re-check asked for, code-owner
+approval for a `# contract: DEC-xxx` migration, and `email_send_failures`
+(`secrag_email_failed_total`) metric/alert.
+
+### Static guard hardening (`scripts/ci/migration_guard.py`)
+
+`15-migr-guard-static`'s own self-reported boundary (confirmed by its DA re-check): a
+fully-qualified receiver (`import alembic` then `alembic.op.drop_table(...)`, or an alias of
+the `alembic` package itself) and an obfuscated callee (`getattr(op, "drop_table")(...)`)
+both went undetected — the guard only ever recognised a bare `ast.Name` receiver and a plain
+`ast.Attribute` call. Fixed by:
+
+- `_is_op_like_receiver()`: walks an `ast.Attribute` chain down to `<alias>.op` (resolving an
+  alias of the `alembic` package via `_collect_alembic_module_aliases()`), not just a flat
+  name — covers `alembic.op.drop_table(...)` and `a.op.drop_column(...)` after
+  `import alembic as a`, and the same fully-qualified form for
+  `with alembic.op.batch_alter_table(...) as batch_op:`.
+- `_getattr_call_target()`: recognises the outer call's `.func` being itself a
+  `getattr(<receiver>, <name>)` call (2-arg form) and routes it through the exact same
+  destructive-call/`alter_column`/`execute` logic as a direct `op.<name>(...)` call. If the
+  attribute name passed to `getattr` is not a literal string (a variable), the guard **fails
+  closed** — reported as a finding needing a `# contract: DEC-xxx` tag, the same stance
+  already used for an unresolved `op.execute(...)` argument.
+
+**Self-reported boundary (still open after this hardening):** a receiver/callee built by
+string concatenation (`getattr(op, "drop_" + "table")(...)`) or indirection through an
+intermediate variable holding the `op` module itself (`m = op; m.drop_table(...)`) is still
+not resolved — these are increasingly contrived obfuscations a static AST pass cannot chase
+indefinitely; a human reviewer is the backstop for anything past this point, same as any
+other static analysis tool.
+
+### Code-owner approval (`owner_approval_gap()`, `migrations_codeowner()`)
+
+The second half of "an owner-approved breaking change": the `# contract: DEC-xxx` tag
+records a human decision, but only `.github/CODEOWNERS` actually makes GitHub require a real
+code owner's review before the PR can merge (once the matching branch-ruleset option is
+enabled). `.github/CODEOWNERS` itself is `15-OSS-gh`'s declared deliverable (not this
+block's, and not yet merged at the time this guard shipped) — so `owner_approval_gap()`
+reports CODEOWNERS' absence as **PENDING** advisory text, never a hard failure of this tool,
+the same "no producer yet, stay silent" convention `deploy/prometheus/alerts/
+{cert,limiter}.yml`'s DORMANT markers already use for a control whose producer has not
+landed. Today (no migration carries a contract tag yet) this prints nothing at all. Once
+`.github/CODEOWNERS` exists, a tagged migration with no rule covering
+`backend/migrations/versions/` is a real governance gap and fails the gate.
+
+Wired into `scripts/gate.sh` as a new, stack-free `migration-guard` step (in `--fast`, `--full`
+and CI's `cheap-checks` job) — `15-migr-guard-static`'s own block file had already confirmed
+this wiring was `15-OSS-migr`'s job, not its own (the static detector moved earlier; the
+gate/CI wiring did not).
+
+### `email_send_failures` metric + alert (X12: Docker + Kubernetes)
+
+`secrag_email_failed_total` (`rag_app.metrics`, T12.4.7) already existed and was already
+incremented by every SMTP failure in `rag_app.emailer._send()` — no code change needed there.
+The only missing piece was the alert rule: `deploy/prometheus/alerts/email.yml`'s
+`EmailSendFailuresHigh` (`increase(secrag_email_failed_total[10m]) >= 3`, `for: 5m`, severity
+`warning`) is picked up by BOTH Prometheus targets for free, since both already glob
+`deploy/prometheus/alerts/*.yml` (Docker's bind mount) / consume the
+`secrag-alert-rules` ConfigMap generated from that same directory (Kubernetes,
+`deploy/k8s/base/alertmanager/kustomization.yaml`, updated to add `email.yml` to the
+generator's file list) — the X12 dual-target pattern T16.7.6 already established. The only
+label the rule can reference is `kind` (verification / already_registered / password_reset /
+password_reset_unknown), never a recipient address. Threshold reasoning: a single transient
+SMTP hiccup (e.g. Mailpit's container not yet accepting connections right after `docker
+compose up`, which `_send()`'s own docstring documents as "never a 500") must not page
+anyone; 3+ failures inside 10 minutes, sustained for 5 minutes, is a real SMTP
+outage/misconfiguration.

@@ -551,3 +551,250 @@ def test_one_tag_does_not_cover_a_second_finding(guard, tmp_path: Path) -> None:
     assert len(result.findings) == 2
     excused = {f.excused for f in result.findings}
     assert excused == {True, False}
+
+
+# --- fully-qualified `alembic.op.<x>` receivers (DA-15-migr-guard-static re-check) ------
+
+
+def test_fully_qualified_attribute_chain_drop_table_is_caught(guard, tmp_path: Path) -> None:
+    """`import alembic` then `alembic.op.drop_table(...)` must be caught exactly like
+    `op.drop_table(...)` -- the receiver is an attribute chain, never assumed to be a flat
+    `ast.Name`."""
+    body = (
+        '"""synthetic"""\nfrom __future__ import annotations\n\n'
+        "import alembic\n\n"
+        'revision = "test"\ndown_revision = None\n\n\n'
+        "def upgrade() -> None:\n"
+        '    alembic.op.drop_table("widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = tmp_path / "0029_fully_qualified.py"
+    path.write_text(body, encoding="utf-8")
+    result = guard.check_file(path)
+    assert not result.ok
+    assert result.findings
+
+
+def test_fully_qualified_attribute_chain_passes_with_contract_tag(guard, tmp_path: Path) -> None:
+    body = (
+        '"""synthetic"""\nfrom __future__ import annotations\n\n'
+        "import alembic\n\n"
+        'revision = "test"\ndown_revision = None\n\n\n'
+        "def upgrade() -> None:\n"
+        "    # contract: DEC-500\n"
+        '    alembic.op.drop_table("widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = tmp_path / "0030_fully_qualified_tagged.py"
+    path.write_text(body, encoding="utf-8")
+    result = guard.check_file(path)
+    assert result.ok
+
+
+def test_alembic_package_import_alias_fully_qualified_is_resolved(guard, tmp_path: Path) -> None:
+    """`import alembic as a` -- `a.op.drop_column(...)` must also be caught."""
+    body = (
+        '"""synthetic"""\nfrom __future__ import annotations\n\n'
+        "import alembic as a\n\n"
+        'revision = "test"\ndown_revision = None\n\n\n'
+        "def upgrade() -> None:\n"
+        '    a.op.drop_column("widgets", "name")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = tmp_path / "0031_alembic_alias.py"
+    path.write_text(body, encoding="utf-8")
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+def test_fully_qualified_batch_alter_table_drop_column_is_caught(guard, tmp_path: Path) -> None:
+    body = (
+        '"""synthetic"""\nfrom __future__ import annotations\n\n'
+        "import alembic\n\n"
+        'revision = "test"\ndown_revision = None\n\n\n'
+        "def upgrade() -> None:\n"
+        '    with alembic.op.batch_alter_table("widgets") as batch_op:\n'
+        '        batch_op.drop_column("name")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = tmp_path / "0032_fully_qualified_batch.py"
+    path.write_text(body, encoding="utf-8")
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+# --- `getattr(op, ...)` obfuscated callees (DA-15-migr-guard-static re-check) -----------
+
+
+def test_getattr_literal_destructive_callee_is_caught(guard, tmp_path: Path) -> None:
+    """`getattr(op, "drop_table")(...)` must be caught exactly like `op.drop_table(...)` --
+    the OUTER call's `.func` is itself a `getattr(...)` call, never a plain attribute
+    access."""
+    body = _body('getattr(op, "drop_table")("widgets")')
+    path = _write(tmp_path, "0033_getattr.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+def test_getattr_literal_destructive_callee_passes_with_contract_tag(guard, tmp_path: Path) -> None:
+    body = _body('getattr(op, "drop_table")("widgets")', tag="# contract: DEC-501")
+    path = _write(tmp_path, "0034_getattr_tagged.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+
+
+def test_getattr_safe_literal_callee_is_not_flagged(guard, tmp_path: Path) -> None:
+    """A getattr-obfuscated call to a non-destructive op method (e.g. `add_column`) is
+    never flagged just because it goes through `getattr`."""
+    body = _body('getattr(op, "add_column")("widgets", "name")')
+    path = _write(tmp_path, "0035_getattr_safe.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+    assert not result.findings
+
+
+def test_getattr_execute_callee_literal_destructive_is_caught(guard, tmp_path: Path) -> None:
+    body = _body('getattr(op, "execute")("DROP TABLE widgets")')
+    path = _write(tmp_path, "0036_getattr_execute.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+def test_getattr_dynamic_callee_name_fails_closed(guard, tmp_path: Path) -> None:
+    """A dynamic (non-literal) attribute name passed to `getattr` cannot be statically
+    resolved -- must fail closed, exactly like an unresolved `op.execute(...)` argument."""
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    method_name = "drop_table"\n'
+        '    getattr(op, method_name)("widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0037_getattr_dynamic.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+    assert not result.has_contract_tag
+
+
+def test_getattr_dynamic_callee_passes_with_contract_tag(guard, tmp_path: Path) -> None:
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    method_name = "drop_table"\n'
+        "    # contract: DEC-502\n"
+        '    getattr(op, method_name)("widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0038_getattr_dynamic_tagged.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+
+
+def test_getattr_with_a_non_op_receiver_is_ignored(guard, tmp_path: Path) -> None:
+    """`getattr` on something that is not the alembic `op` module (or a batch handle) is
+    simply not alembic-related -- never flagged."""
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    config = {"drop_table": "widgets"}\n'
+        '    getattr(config, "get")("drop_table")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0039_getattr_non_op.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+    assert not result.findings
+
+
+# --- code-owner approval / CODEOWNERS (15-OSS-migr, DEC-127) ----------------------------
+
+
+def test_owner_approval_gap_is_none_when_no_migration_is_tagged(guard, tmp_path: Path) -> None:
+    path = _write(tmp_path, "0040_untagged_drop.py", _body('op.drop_table("widgets")'))
+    results = [guard.check_file(path)]
+    assert guard.owner_approval_gap(results, tmp_path / "CODEOWNERS") is None
+
+
+def test_owner_approval_gap_is_pending_when_codeowners_is_absent(guard, tmp_path: Path) -> None:
+    body = _body('op.drop_table("widgets")', tag="# contract: DEC-600")
+    path = _write(tmp_path, "0041_tagged.py", body)
+    results = [guard.check_file(path)]
+    gap = guard.owner_approval_gap(results, tmp_path / "CODEOWNERS")
+    assert gap is not None
+    assert gap.startswith("PENDING")
+
+
+def test_owner_approval_gap_fails_when_codeowners_does_not_cover_migrations(
+    guard, tmp_path: Path
+) -> None:
+    body = _body('op.drop_table("widgets")', tag="# contract: DEC-601")
+    path = _write(tmp_path, "0042_tagged.py", body)
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text("docs/ @docs-team\n", encoding="utf-8")
+    results = [guard.check_file(path)]
+    gap = guard.owner_approval_gap(results, codeowners)
+    assert gap is not None
+    assert gap.startswith("FAIL")
+
+
+def test_owner_approval_gap_is_none_when_codeowners_covers_migrations(
+    guard, tmp_path: Path
+) -> None:
+    body = _body('op.drop_table("widgets")', tag="# contract: DEC-602")
+    path = _write(tmp_path, "0043_tagged.py", body)
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text("backend/migrations/versions/** @db-owner\n", encoding="utf-8")
+    results = [guard.check_file(path)]
+    assert guard.owner_approval_gap(results, codeowners) is None
+
+
+def test_migrations_codeowner_last_matching_pattern_wins(guard, tmp_path: Path) -> None:
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text(
+        "backend/migrations/versions/** @first-owner\n"
+        "backend/migrations/versions/** @second-owner\n",
+        encoding="utf-8",
+    )
+    assert guard.migrations_codeowner(codeowners) == "@second-owner"
+
+
+def test_migrations_codeowner_ignores_comments_and_blank_lines(guard, tmp_path: Path) -> None:
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text(
+        "# migrations zone\n\nbackend/migrations/versions/** @db-owner\n",
+        encoding="utf-8",
+    )
+    assert guard.migrations_codeowner(codeowners) == "@db-owner"
+
+
+def test_migrations_codeowner_is_none_when_file_absent(guard, tmp_path: Path) -> None:
+    assert guard.migrations_codeowner(tmp_path / "CODEOWNERS") is None
+
+
+def test_main_cli_fails_when_a_tagged_migration_has_no_codeowners_coverage(
+    guard, tmp_path: Path
+) -> None:
+    body = _body('op.drop_table("widgets")', tag="# contract: DEC-603")
+    _write(tmp_path, "0044_tagged.py", body)
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text("docs/ @docs-team\n", encoding="utf-8")
+    exit_code = guard.main(["--versions-dir", str(tmp_path), "--codeowners-path", str(codeowners)])
+    assert exit_code == 1
+
+
+def test_main_cli_passes_when_codeowners_covers_migrations(guard, tmp_path: Path) -> None:
+    body = _body('op.drop_table("widgets")', tag="# contract: DEC-604")
+    _write(tmp_path, "0045_tagged.py", body)
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text("backend/migrations/versions/** @db-owner\n", encoding="utf-8")
+    exit_code = guard.main(["--versions-dir", str(tmp_path), "--codeowners-path", str(codeowners)])
+    assert exit_code == 0
+
+
+def test_main_cli_does_not_fail_when_codeowners_is_pending(guard, tmp_path: Path) -> None:
+    """No CODEOWNERS file at all -- a tagged migration still passes the exit code (the
+    static SQL check is excused by its own tag); the owner-approval line is advisory only
+    until 15-OSS-gh lands CODEOWNERS."""
+    body = _body('op.drop_table("widgets")', tag="# contract: DEC-605")
+    _write(tmp_path, "0046_tagged.py", body)
+    exit_code = guard.main(
+        ["--versions-dir", str(tmp_path), "--codeowners-path", str(tmp_path / "CODEOWNERS")]
+    )
+    assert exit_code == 0

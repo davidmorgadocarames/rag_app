@@ -15,6 +15,12 @@ pre-fetching the GET link can never consume it.
 
 T12.4.7: ``EMAIL_SENT_TOTAL``/``EMAIL_FAILED_TOTAL`` (``rag_app.metrics``) count every send
 attempt by ``kind`` -- never by recipient (no PII label).
+
+T15.12.3 (15-OSS-migr, DEC-127): ``EMAIL_FAILED_TOTAL`` (``secrag_email_failed_total``) is
+now also alerted on -- ``deploy/prometheus/alerts/email.yml``'s ``EmailSendFailuresHigh``
+rule, shared verbatim by both the Docker and the Kubernetes Prometheus target (X12), fires
+on 3+ failures inside a 10-minute window. No code here changes: the metric this block alerts
+on already existed from T12.4.7.
 """
 
 from __future__ import annotations

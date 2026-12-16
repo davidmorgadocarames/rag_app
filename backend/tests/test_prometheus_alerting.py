@@ -18,7 +18,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALERTS_DIR = REPO_ROOT / "deploy" / "prometheus" / "alerts"
-RULE_FILES = ["cnpg.yml", "backup.yml", "cert.yml", "limiter.yml"]
+RULE_FILES = ["cnpg.yml", "backup.yml", "cert.yml", "limiter.yml", "email.yml"]
 
 
 def _load_all(path: Path) -> list[dict]:
@@ -65,6 +65,31 @@ def test_dormant_rules_are_marked_pending_and_name_the_contract_metric() -> None
         text = (ALERTS_DIR / name).read_text(encoding="utf-8")
         assert "DORMANT/PENDING" in text, name
         assert metric in text, f"{name} does not mention {metric}"
+
+
+def test_email_rule_is_live_no_dormant_marker_since_the_metric_already_exists() -> None:
+    """T15.12.3 (15-OSS-migr, DEC-127): secrag_email_failed_total (rag_app.metrics, T12.4.7)
+    is already scraped on both targets via the pre-existing `secrag-backend` job -- unlike
+    cert/limiter above, this rule has a real producer from day one, so it is never marked
+    DORMANT/PENDING."""
+    text = (ALERTS_DIR / "email.yml").read_text(encoding="utf-8")
+    assert "DORMANT/PENDING" not in text
+    assert "secrag_email_failed_total" in text
+
+
+def test_email_rule_never_carries_a_recipient_address_label() -> None:
+    """The only label on the counter (and therefore the only label this rule can reference)
+    is `kind`, a small fixed vocabulary -- never an e-mail address (log/metric hygiene,
+    rag_app/emailer.py's own docstring)."""
+    doc = yaml.safe_load((ALERTS_DIR / "email.yml").read_text(encoding="utf-8"))
+    [group] = doc["groups"]
+    assert group["name"] == "secrag-email"
+    [rule] = group["rules"]
+    assert rule["alert"] == "EmailSendFailuresHigh"
+    assert "secrag_email_failed_total" in rule["expr"]
+    assert "to_email" not in rule["expr"] and "address" not in rule["expr"].lower()
+    assert "{{ $labels.kind }}" in rule["annotations"]["description"]
+    assert rule["labels"]["severity"] in {"critical", "warning"}
 
 
 def test_cnpg_rule_is_live_against_the_already_scraped_kube_state_metrics() -> None:
