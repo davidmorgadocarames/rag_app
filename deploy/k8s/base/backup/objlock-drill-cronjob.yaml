@@ -48,6 +48,13 @@ spec:
                 - drill
                 - --endpoint=http://seaweedfs.secrag.svc.cluster.local:8333
                 - --bucket=secrag-backups
+                # 16a-backup-iam (DEC-146 option C): detective control for a changed bucket
+                # default retention (DA-16a-backup-2's attack-a) -- must match
+                # objlock-init-job.yaml's own --retention-days. A drift makes THIS Job fail,
+                # which is the existing kube_job_status_failed{job_name=~"backup-objlock-drill-.*"}
+                # signal (RestoreDrillFailed, deploy/prometheus/alerts/backup.yml) -- no new
+                # metric needed.
+                - --expected-retention-days=7
               env:
                 - name: ACCESS_KEY_ID
                   valueFrom:
