@@ -129,7 +129,9 @@ def test_pii_patterns_worst_case_length_fits_the_streaming_lookbehind_window() -
     from rag_app.guardrails import _CARD_RE, _EMAIL_RE, _IBAN_RE, _PHONE_RE, MAX_PII_MATCH_CHARS
 
     worst_case_candidates = {
-        "email": ("a" * 64) + "@" + ("b" * 62),
+        # DA-gaps-sec-4: the domain half now REQUIRES a literal dot (30 + 1 + 31 = 62,
+        # same total bound) -- a dot-free 62-char domain no longer matches at all.
+        "email": ("a" * 64) + "@" + ("b" * 30) + "." + ("c" * 31),
         "phone": "+" + "1" * 27,  # 1 leading digit + 25-char middle + 1 trailing digit
         "card_or_id_number": "1" * 19,
         "iban": "AA00" + "A" * 30,
@@ -168,6 +170,28 @@ def test_email_and_phone_match_length_is_capped_even_for_an_extremely_long_candi
 
     assert email_match is None or len(email_match.group(0)) <= MAX_PII_MATCH_CHARS
     assert phone_match is None or len(phone_match.group(0)) <= MAX_PII_MATCH_CHARS
+
+
+def test_a_domain_with_no_dot_is_not_redacted_as_an_email() -> None:
+    """DA-gaps-sec-4: fails on the gaps-sec-bounded (but not yet dot-restored) regex, where
+    ``_EMAIL_RE``'s domain half (``[\\w.-]{1,62}``, no required dot) matched `user@localhost`
+    -- a silent widening versus the ORIGINAL, pre-gaps-sec pattern
+    (``[\\w-]+\\.[\\w.-]+``), which always required at least one dot. A domain with no dot at
+    all must not be redacted as an email (this text has no OTHER PII pattern to trigger
+    on)."""
+    text = "ping user@localhost for the on-call rotation"
+    redacted, kinds = redact_personal_data(text)
+    assert redacted == text
+    assert kinds == ()
+
+
+def test_a_domain_with_a_dot_is_still_redacted_as_an_email() -> None:
+    """Sanity check the other way: restoring the dot requirement must not over-narrow a
+    perfectly normal address."""
+    text = "contact user@example.com for details"
+    redacted, kinds = redact_personal_data(text)
+    assert "user@example.com" not in redacted
+    assert kinds == ("email",)
 
 
 def test_email_local_part_longer_than_its_bound_never_matches_past_it() -> None:

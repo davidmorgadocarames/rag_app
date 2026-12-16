@@ -13,6 +13,13 @@ Each of these fails on the pre-fix code two ways: (a) `monkeypatch.setattr` itse
 all, and (b) even patched in by hand, the OLD function bodies never called it, so they would
 proceed into their real logic and raise some OTHER error (or succeed) instead of the
 expected ``HTTPException(503)``.
+
+DA-gaps-sec-3 (2026-12-16): the operator CLI ``rag_app.admin.create_verified_user`` (used by
+``admin create``/``demo-account``) gets the SAME probe -- see
+``test_create_verified_user_refuses_during_a_rotation`` below. Unlike the HTTP routes it
+raises ``rag_app.admin.RotationInProgressError`` (a plain Python exception, not an
+``HTTPException`` -- this module has no HTTP layer), still before touching the database for
+its own ``existing email`` check.
 """
 
 from __future__ import annotations
@@ -114,3 +121,20 @@ def test_register_proceeds_normally_when_no_rotation_is_running(
         )
     # 403 (signup blocked by risk check), never 503 -- the guard let it through.
     assert exc_info.value.status_code == 403
+
+
+def test_create_verified_user_refuses_during_a_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DA-gaps-sec-3: fails on old code -- ``create_verified_user`` never called
+    ``rotation_in_progress`` at all, so it would proceed straight into
+    ``session.scalar(...)`` (the existing-email check) and blow up on the ``None`` session
+    placeholder instead of raising ``RotationInProgressError`` first."""
+    from rag_app import admin
+
+    monkeypatch.setattr(admin, "rotation_in_progress", lambda session: True)
+    with pytest.raises(admin.RotationInProgressError):
+        admin.create_verified_user(
+            session=None,  # type: ignore[arg-type]
+            email="someone@example.test",
+            password="correct horse battery staple",
+            role="user",
+        )

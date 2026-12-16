@@ -39,16 +39,21 @@ Safety (Changes-since-plan note, 15-B2):
   committed but the operator's own connection dropped before they saw the confirmation), the
   tool reports success without touching anything else -- a safe re-run, not a refusal.
 - The row lock (``SELECT ... FOR UPDATE`` on ``master_key_fingerprint``) serialises two
-  concurrent rewrap attempts against EACH OTHER. **gaps-sec fix (2026-12-15):** this tool
-  also takes a Postgres advisory lock (``rag_app.keyrewrap_guard.acquire_rotation_lock``) for
-  the WHOLE of its own transaction, and every write path that can insert a new
-  ``user_keys``/``user_mfa`` row (``POST /auth/register``, the admin-created-account and
-  MFA-enroll routes) now probes that same lock (``rag_app.keyrewrap_guard.
-  rotation_in_progress``) before inserting and fails closed with ``503`` if a rotation is
-  currently running -- no longer only a runbook step ("scale the backend to zero first"),
-  though running with the app scaled to zero (or re-running the idempotent tool once more
-  immediately afterwards to pick up anything the guard still let through in the brief
-  check-then-insert window) remains the belt-and-braces recommendation for a real rotation.
+  concurrent rewrap attempts against EACH OTHER. **gaps-sec fix (2026-12-15), closed for
+  real in DA-gaps-sec-2 (2026-12-16):** this tool also takes a Postgres advisory lock
+  (``rag_app.keyrewrap_guard.acquire_rotation_lock``, EXCLUSIVE) for the WHOLE of its own
+  transaction. Every write path that can insert a new ``user_keys``/``user_mfa`` row
+  (``POST /auth/register``, the admin-created-account and MFA-enroll routes, and the
+  operator CLI ``rag_app.admin``) probes that same lock first (``rag_app.keyrewrap_guard.
+  rotation_in_progress``) for a fast, friendly ``503`` in the common case, and additionally
+  takes a SHARED advisory lock on the same key (``rag_app.keyrewrap_guard.
+  acquire_writer_lock``) for the WHOLE of its own write transaction. Postgres's lock manager
+  genuinely serialises the two lock modes (an EXCLUSIVE request can only be granted once
+  every currently-held SHARED lock's transaction ends, and queues ahead of any LATER SHARED
+  request) -- this is no longer a narrowed, "belt-and-braces" window, it is closed: no write
+  can land between a rotation's lock acquisition and its own snapshot read. No longer only a
+  runbook step ("scale the backend to zero first") either, though scaling to zero for a real
+  rotation remains a reasonable extra precaution, not a requirement.
 """
 
 from __future__ import annotations

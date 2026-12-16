@@ -1,5 +1,5 @@
-"""Mid-rotation write guard (gaps-sec fix, 2026-12-15;
-``docs/adr/adr_phase15_security_advanced.md`` ~865-870's "Self-reported boundary").
+"""Mid-rotation write guard (gaps-sec fix, 2026-12-15, closed for real in the gaps-sec fix
+round, 2026-12-16; ``docs/adr/adr_phase15_security_advanced.md`` ~865-870).
 
 ``rag_app.keyrewrap``'s own row lock (``SELECT ... FOR UPDATE`` on
 ``master_key_fingerprint``) only serialises two concurrent rotation attempts against EACH
@@ -13,27 +13,35 @@ silently escaping the rotation.
 
 **Why a Postgres advisory lock, not a settings flag/DB row.** A flag needs a matching
 "clear it" step an operator could forget (especially after a crash); an advisory lock dies
-with the session/transaction that held it, so there is nothing to leave stuck on. Two
-different, deliberately ASYMMETRIC operations over the SAME fixed lock id:
+with the session/transaction that held it, so there is nothing to leave stuck on. Three
+functions over the SAME fixed lock id, two different lock MODES:
 
 - :func:`acquire_rotation_lock` -- ``keyrewrap.rewrap`` calls this ONCE, right after opening
   its own transaction (before the ``FOR UPDATE`` row lock): ``pg_advisory_xact_lock``
-  BLOCKS until free, then is held for the rest of that transaction, released automatically
-  at COMMIT or ROLLBACK (never a separate unlock call -- nothing to forget). This is the
-  ONLY function that ever actually takes the lock.
-- :func:`rotation_in_progress` -- every write path (``api.auth.register``, ``api.admin``'s
-  admin-created-account and MFA-enroll routes) calls this right before
-  ``session.add(UserKey(...))``/``session.add(UserMfa(...))``. **Fix (same day): this is now
-  a read-only probe of ``pg_locks`` -- it never tries to acquire the lock itself.** An
-  earlier version used ``pg_try_advisory_lock``/``pg_advisory_unlock`` as a "try then
-  release" probe; that is a REAL mutual-exclusion attempt on the SAME key, so two unrelated,
-  perfectly legitimate callers (e.g. two concurrent `/auth/register` requests) probing at the
-  same instant made exactly one of them see "rotation in progress" even though neither one
-  was `keyrewrap` -- confirmed by e2e flakiness (concurrent Playwright workers hitting
-  register/admin-create/MFA-enrol) in this block's own `--full` run. Reading ``pg_locks``
-  (whether someone ELSE holds the lock) can never collide with another caller doing the same
-  read, so legitimate concurrent callers never see each other at all -- only a REAL
-  `keyrewrap` run, which holds the lock for its whole transaction, is ever visible.
+  (EXCLUSIVE) BLOCKS until free, then is held for the rest of that transaction, released
+  automatically at COMMIT or ROLLBACK (never a separate unlock call -- nothing to forget).
+- :func:`rotation_in_progress` -- a cheap, READ-ONLY probe of ``pg_locks`` (never an attempt
+  to acquire the lock itself, so it can never collide with another ordinary caller running
+  the SAME probe -- see its own docstring for the bug this fixed). Every write path calls
+  this FIRST, purely for a fast, friendly 503 in the overwhelmingly common case (no rotation
+  running) instead of silently blocking -- it is NOT what closes the race on its own; see
+  :func:`acquire_writer_lock` below for that.
+- :func:`acquire_writer_lock` (**gaps-sec fix round 1, DA-gaps-sec-2**) -- every write path
+  calls this right before its own ``UserKey``/``UserMfa`` write, in the SAME transaction it
+  goes on to commit: ``pg_advisory_xact_lock_shared`` (SHARED). Unlimited concurrent writers
+  can hold the SHARED lock at once (negligible contention -- the common case is uncontended),
+  but Postgres's lock manager queues a *pending* EXCLUSIVE request (rotation) ahead of any
+  *later* SHARED request (FIFO conflict queueing) and never grants the EXCLUSIVE lock until
+  every CURRENTLY-held SHARED lock's transaction commits or rolls back. This is what actually
+  closes the probe-then-insert TOCTOU window the ADR previously described as only narrowed,
+  not closed (`rotation_in_progress` says "no rotation running", then a rotation starts and
+  takes the lock, THEN the writer inserts and commits under the OLD key): with
+  :func:`acquire_writer_lock` in the same transaction as the insert, that writer's insert
+  cannot land between the rotation's lock acquisition and its own snapshot read -- it either
+  acquires the SHARED lock (and commits, visible to the next rotation) strictly BEFORE the
+  rotation's EXCLUSIVE request is queued, or it BLOCKS until that rotation's transaction ends,
+  then runs against whichever key is current at that point. Either way, no write is ever
+  invisible to a rotation that holds (or is about to hold) the lock.
 """
 
 from __future__ import annotations
@@ -75,3 +83,16 @@ def rotation_in_progress(session: Session) -> bool:
         {"k": MAINTENANCE_LOCK_KEY},
     ).scalar_one()
     return bool(held)
+
+
+def acquire_writer_lock(session: Session) -> None:
+    """DA-gaps-sec-2 fix: call this right before the write it protects
+    (``session.add(UserKey(...))`` / ``session.add(UserMfa(...))``), in the SAME transaction
+    that goes on to commit it -- never earlier in a request that might commit an unrelated,
+    EARLIER transaction first (e.g. a daily-cap reservation), which would release this lock
+    long before the actual write. ``pg_advisory_xact_lock_shared`` normally returns
+    immediately (uncontended); it BLOCKS only while a rotation
+    (:func:`acquire_rotation_lock`) currently holds, or is already queued for, the EXCLUSIVE
+    lock on the same key -- see the module docstring for why this is what actually closes the
+    race :func:`rotation_in_progress` alone only narrows."""
+    session.execute(text("SELECT pg_advisory_xact_lock_shared(:k)"), {"k": MAINTENANCE_LOCK_KEY})

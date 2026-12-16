@@ -155,7 +155,26 @@ def strip_links(text: str) -> str:
 # a 1-char margin verified by `test_guardrails.py::test_pii_patterns_worst_case_length_fits_
 # the_streaming_lookbehind_window`, which fails loudly (not silently) if either module's
 # constant ever drifts out of sync.
-_EMAIL_RE = re.compile(r"\b[\w.+-]{1,64}@[\w.-]{1,62}\b")
+#
+# DA-gaps-sec-4 fix (2026-12-16): the domain half above used to be one class with no
+# required literal dot (`[\w.-]{1,62}`) -- bounding its LENGTH in the gaps-sec fix above did
+# not restore the OLD, pre-bound pattern's separate "a domain has at least one dot"
+# requirement (`[\w-]+\.[\w.-]+`), silently widening what counts as an "email" (e.g.
+# matching `user@localhost`). Safe-side for a redaction filter (over-redaction, never
+# under-redaction), but unintentional and undocumented -- restored here as two bounded
+# groups split by a MANDATORY literal dot, still summing to the same 62-character domain
+# bound (30 + 1 + 31 = 62), so `MAX_PII_MATCH_CHARS` below is unchanged.
+#
+# The second group's lower bound is 0, not 1: `\b` after it must hold, and if the text
+# AFTER the dot is ALL word characters (e.g. a long run of trailing non-PII text glued
+# straight onto the domain, as the streaming guard's own look-behind buffer can produce),
+# no backtracked length from 1..31 ever lands on a boundary either -- the ONLY place `\b`
+# is guaranteed to hold is immediately after the literal dot itself (a non-word -> word
+# transition). Allowing the second group to match zero characters there lets the regex
+# engine fall back to that position instead of failing to match at all -- confirmed by a
+# regression test that glues 300 extra word characters onto a real email (the exact shape
+# `test_generation.py`'s look-behind tests already exercise).
+_EMAIL_RE = re.compile(r"\b[\w.+-]{1,64}@[\w-]{1,30}\.[\w.-]{0,31}\b")
 _PHONE_RE = re.compile(r"(?<!\w)(\+?\d[\d .\-()]{7,25}\d)(?!\w)")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")

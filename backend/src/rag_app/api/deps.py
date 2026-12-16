@@ -403,24 +403,40 @@ RATE_LIMIT_DEPENDENCIES.add(rate_limit_login)
 
 def rate_limit_email(action: str) -> Callable[..., Coroutine[Any, Any, None]]:
     """T12.4.8: a dependency factory (one call site per action -- ``register``,
-    ``resend-verification``, ``forgot-password``) wrapping
+    ``resend-verification``, ``forgot-password``, ``verify``) wrapping
     ``rag_app.email_abuse.EmailAbuseLimiter.allow`` (X10, atomic per bucket). The submitted
     email is read from the raw body (same reasoning as ``rate_limit_login``: a typed body
-    parameter here would duplicate the route's own Pydantic model); a malformed/missing body
-    degrades to IP+global limiting only, and the route's own 422 still covers it."""
+    parameter here would duplicate the route's own Pydantic model).
+
+    **DA-gaps-sec-1 fix (2026-12-16).** A body with no ``email`` field (``VerifyEmailRequest``,
+    used by ``/auth/verify``) used to collapse every caller's recipient/recipient-IP identity
+    to the literal string ``"unknown"`` -- NOT the documented "degrades to IP+global limiting
+    only": the recipient and recipient-IP buckets still engaged, just keyed identically for
+    every caller, turning the pure-recipient bucket into one shared, route-wide 20/hour cap
+    across EVERY caller's verify clicks, not per account (see the DA finding in
+    ``status/blocks/gaps-sec.md`` for the exact lockout scenario). A body with a ``token``
+    field instead now keys on that token -- each verification token belongs to exactly one
+    account, so this restores "per account" semantics without ever storing/logging the raw
+    token: ``EmailAbuseLimiter.allow`` immediately HMACs whatever string it is given with its
+    own per-process salt (``_recipient_digest``) and never keeps the input itself. Only a
+    truly malformed/missing body (fails the route's own 422 anyway) still falls back to the
+    shared ``"unknown"`` key."""
 
     async def _dependency(
         request: Request,
         limiter: Annotated[EmailAbuseLimiter, Depends(get_email_abuse_limiter)],
     ) -> None:
-        email = "unknown"
+        identity = "unknown"
         try:
             payload = await request.json()
-            if isinstance(payload, dict) and isinstance(payload.get("email"), str):
-                email = payload["email"]
+            if isinstance(payload, dict):
+                if isinstance(payload.get("email"), str):
+                    identity = payload["email"]
+                elif isinstance(payload.get("token"), str):
+                    identity = payload["token"]
         except Exception:  # noqa: BLE001 - not JSON / no body: the endpoint's own 422 covers it
             pass
-        if not limiter.allow(action, _client_ip(request), email):
+        if not limiter.allow(action, _client_ip(request), identity):
             metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="email").inc()
             _record_rate_limit_block(action, None, _client_ip(request))
             raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")

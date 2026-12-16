@@ -123,7 +123,7 @@ from rag_app.erasure import (
 from rag_app.eval.gate import BASELINE_PATH, RESULTS_PATH, THRESHOLDS_PATH
 from rag_app.features import REGISTRY, feature_expected_here, run_health_probe
 from rag_app.invites import create_invite, list_invites, revoke_invite
-from rag_app.keyrewrap_guard import rotation_in_progress
+from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
 from rag_app.metrics_backend import MetricsBackend
 from rag_app.mfa import hash_recovery_code
 from rag_app.purger import run_one_in_background
@@ -1167,10 +1167,15 @@ def admin_create_user(
     emergency switch is engaged -- checked first, before the daily-cap reservation below,
     so a frozen period never consumes any of that cap.
 
-    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870):** also refused (503) while a
-    ``rag_app.keyrewrap`` key rotation currently holds the maintenance advisory lock --
-    checked before anything else is reserved/written, same reasoning as the freeze-creation
-    check just above."""
+    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870, closed for real in DA-gaps-sec-2,
+    2026-12-16):** also refused (503) while a ``rag_app.keyrewrap`` key rotation currently
+    holds the maintenance advisory lock -- checked before anything else is
+    reserved/written, same reasoning as the freeze-creation check just above. The actual
+    `UserKey` write further below additionally takes `keyrewrap_guard.acquire_writer_lock`
+    (SHARED), which is what closes the race for real; it is taken AFTER
+    `reserve_new_account` (which commits its own, separate, daily-cap transaction) rather
+    than here, so it is held in the SAME transaction as the real write, not released early
+    by that unrelated commit -- see `keyrewrap_guard`'s module docstring."""
     if rotation_in_progress(session):
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
@@ -1183,6 +1188,11 @@ def admin_create_user(
         audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
         session.commit()
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached")
+
+    # DA-gaps-sec-2: deliberately AFTER reserve_new_account's own commit above (see the
+    # docstring) -- nothing commits between here and this function's own `session.commit()`
+    # below, so the SHARED lock is held for the whole of the real write.
+    acquire_writer_lock(session)
 
     # X10 (no TOCTOU): no upfront "does this email exist" SELECT -- the UNIQUE index on
     # users.email (0002) is what actually decides it, caught below, exactly like
@@ -1510,13 +1520,18 @@ def mfa_enroll(
     ``claim_totp_step`` -- the SAME code cannot be replayed to re-enrol a second time
     either.
 
-    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870):** refused (503) while a
-    ``rag_app.keyrewrap`` rotation holds the maintenance advisory lock -- both the
-    first-enrolment INSERT below and the re-enrolment UPDATE write a
-    ``user_mfa.secret_encrypted`` wrapped under whichever key is CURRENT at that instant, so
-    either one, mid-rotation, risks the same "wrapped under the old key, missed by the
-    rotation that already decided which rows to re-wrap" gap this fix closes for
-    ``user_keys``."""
+    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870, closed for real in DA-gaps-sec-2,
+    2026-12-16):** refused (503) while a ``rag_app.keyrewrap`` rotation holds the
+    maintenance advisory lock -- both the first-enrolment INSERT below and the re-enrolment
+    UPDATE write a ``user_mfa.secret_encrypted`` wrapped under whichever key is CURRENT at
+    that instant, so either one, mid-rotation, risks the same "wrapped under the old key,
+    missed by the rotation that already decided which rows to re-wrap" gap this fix closes
+    for ``user_keys``. The actual write further below additionally takes
+    `keyrewrap_guard.acquire_writer_lock` (SHARED) in the SAME transaction it commits --
+    nothing commits between the probe above and that final commit on this path (the
+    re-enrolment failure branch commits and returns BEFORE reaching the write), so this is
+    what actually closes the race, not just the probe -- see `keyrewrap_guard`'s module
+    docstring."""
     if rotation_in_progress(session):
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
@@ -1553,6 +1568,9 @@ def mfa_enroll(
         if cookie_raw:
             session_service.revoke_all_except(session, user.id, cookie_raw)
 
+    # DA-gaps-sec-2: right before the real write (SAME transaction as this function's own
+    # `session.commit()` below) -- see the docstring above.
+    acquire_writer_lock(session)
     secret = mfa_service.generate_totp_secret()
     if record is None:
         session.add(UserMfa(user_id=user.id, secret_encrypted=wrap_key(secret.encode())))

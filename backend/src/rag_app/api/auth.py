@@ -53,7 +53,7 @@ from rag_app.erasure import (
     request_erasure,
 )
 from rag_app.invites import redeem_invite
-from rag_app.keyrewrap_guard import rotation_in_progress
+from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
 from rag_app.password_policy import validate_password
 from rag_app.request_log.store import record_request_safe
 from rag_app.risk import is_disposable, is_high_risk, signup_risk_score
@@ -265,14 +265,17 @@ def register(
     attacker to time against (``test_register_timing_does_not_distinguish_an_existing_account_
     from_a_new_one``).
 
-    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870):** refused (503) while a
-    ``rag_app.keyrewrap`` rotation currently holds the maintenance advisory lock -- checked
-    right before the actual `UserKey` insert (NOT at the very top of this function): the
-    invite/risk-check work above can refuse a request (disposable email, signup velocity, a
-    closed-signup mode) WITHOUT ever touching the database (T13.0.6's own "first lines, no
-    DB" invariant, ``test_register_with_a_disposable_email_is_blocked_and_counted``) -- a
-    rotation probe that early would have made every one of those DB-free refusals need a
-    live database too."""
+    **gaps-sec fix (2026-12-15, DEBT/ADR ~865-870, closed for real in DA-gaps-sec-2,
+    2026-12-16):** refused (503) while a ``rag_app.keyrewrap`` rotation currently holds the
+    maintenance advisory lock, and the actual `UserKey` insert runs under a SHARED advisory
+    lock on the same key for the rest of this transaction (``keyrewrap_guard.
+    acquire_writer_lock``) -- Postgres serialises the two for real, not just a narrowed
+    window (see that module's docstring). Both checked right before the actual `UserKey`
+    insert (NOT at the very top of this function): the invite/risk-check work above can
+    refuse a request (disposable email, signup velocity, a closed-signup mode) WITHOUT ever
+    touching the database (T13.0.6's own "first lines, no DB" invariant, ``test_register_
+    with_a_disposable_email_is_blocked_and_counted``) -- checking this early would have made
+    every one of those DB-free refusals need a live database too."""
     # T15.9.1 (DEC-072 = E1 + D1): no open public signup in either mode -- checked BEFORE
     # the risk check below, and with the SAME generic 202 the risk check already returns as
     # a 403 (no enumeration -- there is nothing to distinguish; every caller is refused
@@ -352,6 +355,11 @@ def register(
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
         )
+    # DA-gaps-sec-2: the probe above is only the fast path (fails closed in the common case
+    # without blocking); this is what actually closes the race -- nothing commits between
+    # here and this function's own `session.commit()` below, so the SHARED lock is held for
+    # the whole of the real write.
+    acquire_writer_lock(session)
 
     # Paid on EVERY call, whatever the outcome turns out to be below -- same reasoning as
     # login's dummy_password_hash (T12.4.1): an attacker must not be able to time-distinguish
@@ -461,14 +469,14 @@ def verify_email(request: VerifyEmailRequest, session: SessionDep) -> MessageRes
     256-bit token makes the token itself unguessable, but the DB lookup it triggers was
     otherwise unthrottled, same gap `/auth/login`/`/auth/forgot-password` already closed for
     their own tokens/credentials. Reuses `rate_limit_email` (the SAME factory
-    `/auth/resend-verification`/`/auth/forgot-password` already use), its own documented
-    "missing body field degrades to IP+global limiting only" fallback (see that function's
-    docstring): `VerifyEmailRequest` carries only `token`, no `email`, so every caller's
-    per-recipient bucket collapses to one shared ``email="unknown"`` key -- the per-IP and
-    per-(IP, that shared key) buckets still throttle a single attacker's own DB-lookup
-    volume; the shared pure-recipient/global buckets then act as one extra system-wide cap on
-    top of (not a replacement for) the per-IP one, same as they already would for any other
-    route reusing this factory on a body with no `email` field."""
+    `/auth/resend-verification`/`/auth/forgot-password` already use).
+
+    **DA-gaps-sec-1 fix (2026-12-16).** `VerifyEmailRequest` carries only `token`, no
+    `email`; `rate_limit_email` now keys the recipient/recipient-IP buckets by that `token`
+    instead of a shared literal -- each token belongs to one account, so this is "per
+    account" throttling, the same intent the `email`-keyed routes already have, not a
+    route-wide cap shared by every caller (see that function's docstring for the exact
+    scenario this closes)."""
     now = dt.datetime.now(dt.UTC)
     user_id = _consume_email_verification_token(session, request.token, now)
     if user_id is None:

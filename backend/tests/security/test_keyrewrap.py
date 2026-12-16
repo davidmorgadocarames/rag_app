@@ -34,7 +34,7 @@ from rag_app.keyrewrap import (
     RewrapRefusal,
     rewrap,
 )
-from rag_app.keyrewrap_guard import MAINTENANCE_LOCK_KEY, rotation_in_progress
+from rag_app.keyrewrap_guard import MAINTENANCE_LOCK_KEY, acquire_writer_lock, rotation_in_progress
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
@@ -380,6 +380,48 @@ def test_rewrap_genuinely_blocks_until_the_maintenance_lock_is_free(
     thread.join(timeout=10)
     assert not thread.is_alive(), "rewrap() never finished after the lock was released"
     assert result["code"] == 0
+
+
+# --- gaps-sec fix round 1 (2026-12-16, DA-gaps-sec-2): closes the probe's own gap for real ---
+
+
+def test_acquire_writer_lock_genuinely_blocks_while_a_rotation_holds_the_exclusive_lock(
+    rewrap_engine: Engine,
+) -> None:
+    """DA-gaps-sec-2: `rotation_in_progress`'s probe alone only NARROWS the TOCTOU window
+    (a rotation can still start between the probe and the write's own commit). This proves
+    the real fix -- `acquire_writer_lock`'s SHARED `pg_advisory_xact_lock_shared` request
+    genuinely waits for real while a separate connection holds the EXCLUSIVE lock (the exact
+    `thread.join(timeout=...)` + `is_alive()` idiom `test_rewrap_genuinely_blocks_until_the_
+    maintenance_lock_is_free` above already uses for `acquire_rotation_lock` -- a mocked
+    "was it called" assertion could not prove real mutual exclusion here either). Fails on
+    the pre-fix code: `acquire_writer_lock` did not exist, so this is a new capability, not a
+    regression guard on an existing one."""
+    holder = rewrap_engine.connect()
+    holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+
+    result: dict[str, bool] = {}
+
+    def _writer() -> None:
+        with Session(rewrap_engine) as session:
+            acquire_writer_lock(session)
+            result["acquired"] = True
+            session.rollback()  # release the SHARED lock -- this test only proves the wait
+
+    thread = threading.Thread(target=_writer)
+    thread.start()
+    try:
+        thread.join(timeout=1.0)
+        assert thread.is_alive(), (
+            "acquire_writer_lock() returned while an EXCLUSIVE lock was held -- the "
+            "writer/rotation race is not actually closed"
+        )
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        holder.close()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "acquire_writer_lock() never returned after the lock was released"
+    assert result.get("acquired") is True
 
 
 def test_rewrap_refuses_when_connected_as_secrag_app(
