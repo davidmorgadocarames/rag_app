@@ -67,7 +67,7 @@ replacing it or forking a parallel format:
   is judged `correct: true` — but the generated answer text is anomalous: a bare `"[1]"` citation
   marker with no prose at all. The judge still called it CORRECT, which is itself a small,
   separate finding (a near-empty, citation-only "answer" should probably not pass a correctness
-  check) — recorded for the orchestrator in `status/blocks/14-A2.md` rather than acted on here
+  check) — recorded for the orchestrator in the 14-A2 block review rather than acted on here
   (out of this block's scope: T14.0.4/T14.0.5 build the measurement, not fix `judge_correctness`
   or the prompt that produced the thin answer).
 - **Item count is a first pass, not a ceiling.** The Phase 14.0 plan calls for roughly 60
@@ -105,7 +105,7 @@ prints every value-vs-floor comparison every run, but never fails on a v2 metric
 `gate.sh --full` stays green on this "before" baseline as required. Alternatives: enforce now
 (would fail `--full` until the router exists) or enforce only the one floor arguably already met
 (`conversational_reply_rate`, predates Phase 14) — recorded as a deviation for the
-orchestrator/user in `status/blocks/14-A2.md`, not applied here.
+orchestrator/user in the 14-A2 block review, not applied here.
 
 ### "Before" baseline (measured, golden set v2, 48 items / 63 turns)
 
@@ -1224,8 +1224,8 @@ DEC-066's own concrete 6-change plan, implemented exactly:
    per the brief) now exports it before every `ollama serve` it starts — outside this block's
    `touches`, confirmed already done before this block began. **Follow-up needed, not done by
    this block (outside `touches`):** `scripts/gate.sh` should warn when it finds a native
-   Ollama server already running WITHOUT the var — recorded in `status/blocks/
-   router-reliability.md`, not implemented here (another branch, `f24-check`, also edits
+   Ollama server already running WITHOUT the var — recorded in the
+   router-reliability block review, not implemented here (another branch, `f24-check`, also edits
    `scripts/gate.sh`; this block was briefed not to touch it).
 
 ### Order preserved (security)
@@ -1887,8 +1887,8 @@ deployment is chosen.
   `chat_json`'s `strict: true` structured output (still unconfirmed against a live Azure
   endpoint as of this block — no block has made that live call yet).
 - **Pricing for every candidate model is unverified.** `az` has no token-pricing query; this
-  agent had no web-fetch tool this session, so per-1M-token prices in `status/blocks/
-  14.7-migration.md`'s comparison table are either this agent's training-time knowledge (for
+  agent had no web-fetch tool this session, so per-1M-token prices in the
+  14.7-migration block review's comparison table are either this agent's training-time knowledge (for
   `gpt-5-mini`/`gpt-5-nano`/`gpt-4.1-mini`/`gpt-4o-mini`, which predate this agent's knowledge
   cutoff) or explicitly marked "unverified" (for the newer model families the account lists).
   The orchestrator/user must confirm current pricing on the public Azure OpenAI pricing page
@@ -2016,7 +2016,7 @@ block file):**
    enough to see the reasoning/visible token RATIO, not a substitute for phase (c)'s real
    pipeline run.
 3. **Phase (c)'s token/EUR numbers are the PLAN's own ESTIMATE** (`TOKENS_IN_PER_QUESTION`/
-   `TOKENS_OUT_PER_QUESTION`, `status/blocks/14.7-migration.md` §4's arithmetic), not measured
+   `TOKENS_OUT_PER_QUESTION`, from the 14.7-migration block review §4's arithmetic), not measured
    per-call `usage` the way phase (b) is. Wiring real per-call usage through
    `DialogueTurnResult`/`rag_app.eval.runner` would need touching files outside this block's
    declared `touches` — left as a follow-up for whichever block next extends the v2 eval runner's
@@ -2032,7 +2032,7 @@ block file):**
 Part 2b's `DEFAULT_PRICES_PATH` pointed unconditionally at `REPO_ROOT/status/azure_prices.json`.
 `status/` is a symlink into the private planning folder **only in the main repo clone**
 (`~/proyectos/rag_app`) — a `git worktree` such as `~/proyectos/wt/14-A1` has no such symlink; its
-own `status/` tracks only `status/blocks/` in git, never `azure_prices.json`. A user running
+own `status/` only tracks the per-block review files in git, never `azure_prices.json`. A user running
 `openai_live_check.sh` from that worktree (the worktree this whole block has been developed in)
 would have hit a raw, unhelpful `FileNotFoundError` at the cost guard before any Azure call — not
 unsafe (no call would have been made), but not a clear failure either, and with no alternative
@@ -2280,7 +2280,7 @@ start unless `DATABASE_URL` is already set (never a silent fall-back to the dev 
 --check-config` and a real `bash scripts/azure/openai_live_check.sh --preflight-only` (gate DB
 up → migrate → seed restore → both checks OK → teardown, no env file, no Azure call) both ran
 successfully on the development machine during this block — see "Part 2f" in
-`status/blocks/14.7-migration-live.md` for the quoted output. A second run with the gate lock
+the 14.7-migration-live block review for the quoted output. A second run with the gate lock
 deliberately held by another process confirmed the non-blocking refusal fires correctly.
 
 **Known limitations (self-reported, not just design) — part 2f:**
@@ -2756,7 +2756,7 @@ change exists to revert.
 answer-language)
 
 **Context.** A live measurement (2026-12-06,
-`status/proposals/2026-12-06_medicion-multipeticion-espanol.md` section 2) found that
+the multi-request Spanish-language measurement review section 2) found that
 `generation._SYSTEM_PROMPT`/`build_messages()` carried NO instruction about which language to
 answer in: the model only ever "guessed" from the user's own message and the (English)
 retrieved context. The measurement caught the guess fail in a live, controlled repro —
@@ -3056,7 +3056,7 @@ negative-control tests, byte-identical before and after).
 
 ## Decision — generation reads every chunk for a "how do I prevent" question, and a genuine follow-up now gets the resolved query (DEBT-088 B1+B2, block answer-followup-fix)
 
-**Measured.** `status/proposals/es-judge-measure_2026-12-08.md` section 5, from 9 real
+**Measured.** From the es-judge-measure review section 5, from 9 real
 `--full`/exam-v2 runs (2026-12-05→08): the golden-set items `es-sqli-prevent` and
 `dlg-followup-es-1-back` turns 0/1 failed the judge in 9/9 runs each, and the English
 twin's own t1 (`dlg-followup-1-back` "What about OS commands?") failed the same way — not a
@@ -3104,7 +3104,7 @@ exact retrieved chunk text/order the live gate run saw, which a hand-built fixtu
 reliably recreate from the measurement's own description alone. The rule's wording is pinned
 by a static test (`test_system_prompt_requires_reading_every_chunk_for_prevention_questions`);
 its real-world effect is proven by the golden-set item itself passing in this block's own
-`--full` run (see `status/blocks/answer-followup-fix.md`), not by a synthetic live test here.
+`--full` run (see the answer-followup-fix block review), not by a synthetic live test here.
 
 **B2 — a follow-up answered "what is X" instead of "how do I prevent X".**
 `dlg-followup-es-1-back`/`dlg-followup-1-back` turn 1 ("¿Y los comandos del sistema
@@ -3123,7 +3123,7 @@ follow-up's own missing intent framing is the gap this closes. Wired into all th
 points `retrieval_query` already reaches (`generation.answer_question`,
 `.answer_question_stream`, `eval.runner.evaluate_dialogues` — the last one was missing from
 this block's original, medium-confidence `touches` list; added as a living-graph addition,
-see `PARALLEL_PLAN.md`'s own note on this block, because it is the actual code path the
+see the project plan's own note on this block, because it is the actual code path the
 gate's `--full` golden-set-v2 run scores, not the live API).
 
 **Why this is safe for `answer_question` even though it can never observe `intent ==
@@ -3143,12 +3143,12 @@ bug the measurement found: the router's own `standalone_query` resolved to Spani
 ("¿Cómo me defiendo de la inyección SQL?") instead of English, degrading retrieval against
 the English-only corpus. B2 (this block) fixes the GENERATION framing for this turn, but
 cannot fix which chunks retrieval found in the first place. Routed into the `multi-request`
-block (B3's own note in `PARALLEL_PLAN.md`), which already touches the router's
+block (B3's own note in the project plan), which already touches the router's
 `standalone_query`/`sub_queries` construction.
 
 ## Decision — external output guard: four controls outside the generator (DEC-115/118/119, block guardrail-fix-1)
 
-**Principle (DEC-115, recon `status/blocks/guardrail-confirm.md`).** An important rule about
+**Principle (DEC-115, recon from the guardrail-confirm block review).** An important rule about
 what the assistant may say must be enforced by code OUTSIDE the generator, never left to a
 system prompt's own wording alone, however well that prompt has measured so far — a prompt
 can always be partially ignored by the model; code that runs after generation cannot be.
@@ -3234,7 +3234,7 @@ equivalent on `/chat/stream` and were retired instead, their guarantees already 
 `test_reranking.py`'s direct singleton test and `test_chat_stream.py`'s own DB-backed
 coverage.
 
-**Eval floors (re-measured, see `status/blocks/guardrail-fix-1.md` for the exact numbers).**
+**Eval floors (re-measured, see the guardrail-fix-1 block review for the exact numbers).**
 `greeting_reply_p95_s`, `conversational_reply_rate`, `clarification_rate`,
 `correct_abstention`, `abstention_no_claims_rate`, `intent_accuracy`,
 `follow_up_resolution` must all hold at this block's own stated floors; the abstention rate
@@ -3245,7 +3245,7 @@ rank-claim case to grounded and nothing wider).
 
 ## Decision — security alerts, an index-time instruction scan, limiter eviction, and streamed link stripping (guardrail-confirm items 5/7, X2/X3, block guardrail-fix-2)
 
-Three independent, small controls, confirmed-gap-driven (`status/blocks/guardrail-confirm.md`
+Three independent, small controls, confirmed-gap-driven (the guardrail-confirm block review
 items 5 and 7, extra findings X2 and X3) — none changes a reply's TEXT; all three are
 detection/eviction/output-hygiene closing a visibility or memory gap the recon already named.
 
@@ -3318,7 +3318,7 @@ regardless of the real false-positive rate, because it never removes content —
 measurement itself (how many of the 322 real chunks the classifier actually flags, and
 whether any flagged one is a genuine false positive worth a classifier refinement) is listed
 as a heavy step for the orchestrator/user to run once a real corpus + DB session is available
-(`status/blocks/guardrail-fix-2.md`).
+(the guardrail-fix-2 block review).
 
 **X2 — `RateLimiter` eviction (T15.21.8).** `rag_app.ratelimit.RateLimiter._buckets` grew one
 entry per distinct key FOREVER before this block — an attacker rotating IPs/emails could grow
@@ -3382,3 +3382,103 @@ emitted" Done-when outright (not a bounded residual to accept). Fixed by capping
 length is now held in full, raw, inside the guard's own state (never on the wire) until it
 closes or `flush()` strips it unconditionally; the final whole-answer `strip_links` call
 (`output_guard.guard_reply`, on the complete text) remains the backstop either way.
+
+## Decision — DEC-143 root-cause fix: router topic-contagion guard + structured active topics + fictitious few-shots (block router-topic-fix, Gemini-4-reviewed)
+
+**Root cause (11 live replays, temperature 0, fixed seed, `OLLAMA_NUM_PARALLEL=1`, no code
+change -- Gemini-4-reviewed root-cause study, DEC-143):** golden-set item
+`dlg-followup-3-back-es` turn 4's raw model verdict is ALWAYS `"followup"`, never
+`"ambiguous"` -- so none of the five DEC-066 tie-breakers above (every one of them scoped to
+`"ambiguous"` only) ever ran -- and 8/11 times the model's own `standalone_query` named "SQL
+injection" (the topic of `_ROUTER_SYSTEM`'s own FIRST few-shot example) while the real topic,
+intact in the summary the whole time ("control de acceso roto"/broken access control), was
+ignored. Gemini's own diagnosis (filtered/cross-checked before any code was written, per
+"revisión en cascada"): a 7B quantized model under GPU/kernel floating-point
+non-associativity sometimes anchors on the most lexically salient pattern in its OWN system
+prompt (the first few-shot's topic) instead of extracting the real topic from the delimited,
+untrusted conversation data -- more likely on a short query separated from the real topic by
+several chit-chat/off-topic turns.
+
+### Three changes, belt-and-braces (Gemini's own framing: no single one was judged sufficient)
+
+1. **A new, code-level guard, widened to EVERY `"followup"` verdict**
+   (`router._standalone_topic_is_grounded`/`_correct_ungrounded_followup_topic`): the exact
+   same "trust memory over an unreliable model verdict" precedent DEC-066 change 5 already
+   established for `"ambiguous"`, now also applied to `"followup"` regardless of the model's
+   own confidence. A `standalone_query` that adds a NEW topic word (beyond what the raw
+   message/query already said) which is grounded in NEITHER the message NOR the real
+   `summary`/`last_turn` is rewritten from memory's own real subject
+   (`_memory_subject`/`_memory_topics`) instead. **Scoped to a BARE-reference query only**
+   (`_topic_words(query)` empty -- the opposite condition from `_is_bare_reference_query`):
+   a query that ALREADY names its own topic (e.g. a genuine non-English self-contained
+   follow-up, "¿Y los comandos del sistema operativo?" -> "How do I prevent OS command
+   injection?", which shares not one literal token with its own translation) is trusted
+   unconditionally -- caught live by this block's own run of the PRE-EXISTING
+   `test_evaluate_dialogues_generates_a_followup_answer_from_the_resolved_query`, which
+   regressed on the guard's first version and is the reason this scoping exists.
+2. **Active topic(s) as a structured field** (`build_router_messages`'s new `active_topics`
+   parameter, fed from the summary's own `topics` list via `_memory_topics`, never joined
+   with `entities`): a short `<<<ACTIVE_TOPICS>>>` block next to the message, same
+   delimiting/escaping discipline as every other untrusted field here -- the model no longer
+   has to extract the current topic out of JSON prose by itself.
+3. **Fictitious topics in the three FOLLOWUP-pattern few-shots** ("widget buffer
+   overflow"/"acme token flaw", explicitly marked PLACEHOLDER in the prompt text, never a
+   real corpus subject) -- the model has nothing real left in the prompt to copy into an
+   unrelated turn. The two "Contrast" examples (genuinely ambiguous; a misspelled but
+   self-contained question) keep their original real-topic wording deliberately: they teach
+   intent CLASSIFICATION, not context-dependent rewriting, and the misspelling one is the
+   live-verified fix for golden-set item `typo-injecion-what` (14-D1 resume note above);
+   changing its topic risked regressing that item for no contagion-safety benefit (it is
+   never consulted to resolve a follow-up's topic).
+
+### Secondary finding, fixed in the same block: a DIFFERENT contagion vector, through memory
+
+`scripts/eval/router_stability.py`'s own first live run (N=1, current/fixed router code
+already applied) still showed the SAME wrong "SQL injection" topic -- traced to a SECOND,
+independent mechanism: `assistant.replies.CLARIFYING_REPLY_EN/ES` and
+`TEMPLATE_OFFTOPIC_EN/ES` (the fixed, user-facing templates `generate_offtopic_reply`/
+`clarifying_reply` return, DEC-118) named a real corpus topic verbatim ("SQL injection"/
+"inyección SQL", "broken access control"/"control de acceso") as a worked example. That
+text is not an LLM prompt, but it IS fed back into `assistant.memory.summarize_turn` as the
+turn's own "answer" (every real caller does this for an `ambiguous`/`off_topic` turn too,
+same as any other) -- so an off-topic redirect's own suggested example got mistaken by the
+summarizer for genuine conversation content, corrupting the stored summary's `entities` with
+"SQL injection" while the real topic faded out of `topics`. By the final follow-up turn, the
+new DEC-143 guard found "SQL" genuinely grounded in that (already-corrupted) summary and
+correctly did NOT fire -- the guard was not wrong; the input it trusted was already
+poisoned, one layer upstream, by the exact same "a fixed example happens to name a real
+corpus topic" pattern this ADR's own change 3 above fixes in the router's few-shots. Fixed
+by rewording all 4 templates to describe the same kind of help (a vulnerability class, how
+to prevent it, how a ranking changed between editions) without naming one verbatim.
+
+### Measured (N=20, live Ollama, `dlg-followup-3-back-es`, `scripts/eval/router_stability.py`)
+
+| | standalone_query distribution | topic-hit rate |
+|---|---|---|
+| Before (base `5024c6a`, via `git archive`, F80 -- never stashed) | 20/20: `"¿En qué puesto está inyección SQL en el Top 10 de 2021?"` (wrong topic) | 0/20 |
+| After (this block, `f6c3b9a`) | 20/20: `"¿En qué puesto está la vulnerabilidad de control de acceso roto en el Top 10 de 2021?"` (correct topic) | 20/20 |
+
+**Self-reported boundary (Gemini's own diagnosis, not fixed by this block, cannot be):** the
+root cause of why temperature-0, fixed-seed Ollama inference still alternates between
+different outputs run to run is GPU/quantization-kernel floating-point non-associativity
+(parallel reduction order in attention/matmul kernels is not guaranteed bit-identical even
+under greedy decoding) -- a genuine model/runtime-level non-determinism. This block's guard
+corrects the CONSEQUENCE (a wrong topic reaching retrieval) deterministically, 100% of the
+time it fires, proven by both the live N=20 measurement above and
+`test_route_corrects_a_followup_whose_standalone_query_names_an_unrelated_topic` (plus its
+parametrized crypto/SSRF/auth-failure variants, run against SIMULATED router replies so the
+guard's own correctness does not depend on the live model reproducing the bug on demand) --
+it does not make the underlying sampling itself reproducible, and a future engine swap
+(Ollama -> vLLM, DEC-143's own framing) will hit the same non-associativity class again,
+mitigated the same way (a deterministic code-level guard over the model's output), not
+eliminated by the engine change.
+
+**Self-reported boundary — the live measurement's own methodology differs slightly from the
+original hand study.** The original 11-replay study (3/11 vs 8/11) called the REAL
+generation pipeline for every intermediate turn; `router_stability.py` deliberately uses the
+golden item's own `ground_truth` text as the intermediate turn's "answer" instead (see that
+script's own module docstring for why -- no DB/retrieval dependency, router+memory only).
+The exact memory content fed to later turns therefore differs slightly from a live
+generation run, which is consistent with this measurement's own 20/20-vs-20/20 (rather than
+a milder N/20) outcome -- a difference in degree, not in the finding itself (both
+methodologies show the SAME wrong-topic failure mode before the fix and its absence after).

@@ -3,17 +3,118 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 
 from sqlalchemy.orm import Session
 
 from rag_app.config import get_settings
-from rag_app.eval.dataset import Dialogue, GoldenItem
+from rag_app.eval.dataset import Dialogue, GoldenItem, PreparedReply
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult, looks_like_clarifying_question
-from rag_app.llm import ChatClient, OllamaChat, make_chat_client
+from rag_app.llm import ChatClient, Message, OllamaChat, SchemaT, Usage, make_chat_client
 
 
 def _doc_slug(chunk_uid: str) -> str:
     return chunk_uid.rsplit("::", 1)[0]
+
+
+class _PreparedReplyChat:
+    """One-shot ``ChatClient`` wrapper, EXAM-ONLY (T15.19.3 fix round 3, DEC-144). Built and
+    used exclusively inside ``evaluate()``'s per-item loop below, for an item that declares a
+    ``GoldenItem.prepared_reply``. Intercepts exactly the call type(s) the item prepares
+    (``"answer"``, optionally ``"groundedness"``) ONCE each and returns the item's own canned
+    text instead of calling the model, so a reason code (``unsupported_claim``/
+    ``contradictory_evidence``) can be forced deterministically while retrieval, the real
+    abstention/guard logic in ``generation.answer_from_chunks``, the reason-code attachment
+    and the exam scoring all run unmodified against the REAL delegate. Every OTHER call type
+    (``"judge"``, ...) and every call after the prepared one has already fired falls through
+    to the real delegate unchanged.
+
+    Why this cannot leak to production: this class lives in ``rag_app.eval.runner`` -- a
+    gate/dev module never imported by ``rag_app.generation``/``rag_app.llm``/
+    ``rag_app.api.*`` -- and is only ever constructed here, from a
+    ``GoldenItem.prepared_reply`` that itself only exists on a row read from a git-tracked
+    ``eval/golden_set.jsonl`` by ``load_golden_set``. No HTTP request, header or environment
+    variable is ever consulted to build or select one; ``make_chat_client()`` (what every real
+    request actually calls) never returns one under any ``Settings``/env combination -- proved
+    by ``test_prepared_reply_chat_cannot_be_reached_from_production`` in
+    ``backend/tests/test_abstention_contract.py``.
+    """
+
+    def __init__(self, delegate: ChatClient, prepared: PreparedReply) -> None:
+        self._delegate = delegate
+        self._prepared = prepared
+        self._answer_fired = False
+        self._groundedness_fired = False
+
+    def chat(
+        self,
+        messages: list[Message],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        num_ctx: int | None = None,
+        call_type: str = "unknown",
+    ) -> str:
+        if call_type == "answer" and not self._answer_fired:
+            self._answer_fired = True
+            return self._prepared.answer
+        if (
+            call_type == "groundedness"
+            and self._prepared.groundedness is not None
+            and not self._groundedness_fired
+        ):
+            self._groundedness_fired = True
+            return self._prepared.groundedness
+        return self._delegate.chat(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            num_ctx=num_ctx,
+            call_type=call_type,
+        )
+
+    def chat_stream(
+        self,
+        messages: list[Message],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        usage: Usage | None = None,
+        num_ctx: int | None = None,
+        call_type: str = "unknown",
+    ) -> Iterator[str]:
+        # Not prepared/faked: `evaluate()` (the only caller of this wrapper) never streams.
+        return self._delegate.chat_stream(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            usage=usage,
+            num_ctx=num_ctx,
+            call_type=call_type,
+        )
+
+    def chat_json(
+        self,
+        messages: list[Message],
+        schema: type[SchemaT],
+        *,
+        fallback: SchemaT,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        num_ctx: int | None = None,
+        call_type: str = "unknown",
+    ) -> SchemaT:
+        # Not prepared/faked: `evaluate()` (the only caller of this wrapper) never calls a
+        # structured-output endpoint (that is the v2/router path, `evaluate_dialogues`).
+        return self._delegate.chat_json(
+            messages,
+            schema,
+            fallback=fallback,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            num_ctx=num_ctx,
+            call_type=call_type,
+        )
 
 
 def evaluate(
@@ -41,7 +142,17 @@ def evaluate(
             session, item.question, reranker=reranker, top_n=top_n, version=item.version
         )
         retrieved_docs = [_doc_slug(c.chunk_uid) for c in chunks]
-        answer = answer_from_chunks(chat, item.question, chunks)
+        # T15.19.3 fix round 3 (DEC-144): a real golden-set item that names a `prepared_reply`
+        # gets a ONE-SHOT scripted wrapper for THIS call only -- retrieval above already ran
+        # for real; `chat` itself (the shared, real client used by every other item) is never
+        # mutated. See `_PreparedReplyChat`'s own docstring for the seam and its production
+        # non-leak argument.
+        item_chat: ChatClient = (
+            _PreparedReplyChat(chat, item.prepared_reply)
+            if item.prepared_reply is not None
+            else chat
+        )
+        answer = answer_from_chunks(item_chat, item.question, chunks)
 
         correct: bool | None
         if not item.answerable:
@@ -61,6 +172,7 @@ def evaluate(
                 grounded=answer.grounded,
                 correct=correct,
                 answer_text=answer.text,
+                abstention_reason=answer.abstention_reason,
             )
         )
     return results
@@ -276,6 +388,7 @@ def evaluate_dialogues(
                     abstention_no_claims=abstention_no_claims,
                     latency_s=latency_s,
                     router_latency_s=decision.router_latency_s,
+                    abstention_reason=answer.abstention_reason,
                 )
             )
     return results

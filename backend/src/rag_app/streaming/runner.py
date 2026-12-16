@@ -126,6 +126,7 @@ def run_stream_chat_task(
                         "answer": event.answer.text,
                         "abstained": event.answer.abstained,
                         "grounded": event.answer.grounded,
+                        "abstention_reason": event.answer.abstention_reason,
                         "ttft_ms": ttft_ms,
                     },
                 )

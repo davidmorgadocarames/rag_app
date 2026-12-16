@@ -17,7 +17,7 @@
 
 ## Context
 
-PARALLEL_PLAN's `15-reqpanel-be` entry asks for "a metadata-only request log … short
+The project plan's `15-reqpanel-be` entry asks for "a metadata-only request log … short
 retention + purge step, filters API, actions (suspend user, block IP via HMAC list, switch
 off feature)" with actions explicitly instructed to "call the merged 15-switches-be code".
 Two other blocks ran in the same window as this one: `15-switches-wire` (declared touches:
@@ -126,13 +126,13 @@ request it describes finishes exactly as it would without this call existing at 
   `record_request_safe(kind="agent_tool", ...)`.
 
 **`backend/src/rag_app/api/admin.py` was not in this block's original declared `touches`**
-(MFA step-up lives there, not in `auth.py`) — added to `PARALLEL_PLAN.md`'s `touches` for
+(MFA step-up lives there, not in `auth.py`) — added to the project plan's `touches` for
 `reqpanel-wire` before editing it (living graph rule), checked against every currently
 `running` sibling (no collision). `python tools/ops/dag.py validate` then reports exactly
 one new `ERROR` (`reqpanel-wire` ~ `21-B`, both touching `admin.py` verbatim) — `21-B` is
 `status: todo`, deep in Phase 21 behind `21-0`, not scheduled anywhere near this block's own
-short lifetime; see this block's own `status/blocks/reqpanel-wire.md` "Needs the user's
-decision" for the orchestrator's options.
+short lifetime; see this block's own "Needs the user's
+decision" report section for the orchestrator's options.
 
 ### Self-reported boundary (this update)
 

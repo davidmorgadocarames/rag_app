@@ -6,12 +6,13 @@ session's ``mfa_verified_at`` is set DIRECTLY, no TOTP round trip)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session
 
 from rag_app.admin import create_admin
@@ -19,7 +20,7 @@ from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
 from rag_app.config import get_settings
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
-from rag_app.db.models import AdminAction
+from rag_app.db.models import AdminAction, User
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.risk import SignupTracker
 from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
@@ -201,6 +202,111 @@ def test_admin_switches_set_reports_whether_the_switch_is_actually_enforced(
     # run) -- clean up so a later test/parametrize case is never left with something set.
     cleanup = client.delete(f"/admin/switches/{switch_id}", headers=headers)
     assert cleanup.status_code == 200, cleanup.text
+
+
+def _retire_every_live_admin(engine: Engine) -> None:
+    """Test-only clean slate (same pattern as
+    ``backend/tests/security/test_admin_api.py``'s own helper of the same name, DEC-033):
+    this file's ``db_url`` is session-scoped, so earlier tests in this run have already
+    created several admin accounts that are still live -- marked ``deleted_at`` only (never
+    a real erasure) so "only remaining active admin" below is deterministic regardless of
+    execution order."""
+    with Session(engine) as session:
+        session.execute(
+            update(User)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .values(deleted_at=dt.datetime.now(dt.UTC))
+        )
+        session.commit()
+
+
+def test_admin_switches_set_refuses_to_suspend_the_only_remaining_active_admin(
+    db_engine: Engine,
+) -> None:
+    """T15.19.2 fix round 1 (DA finding 3): `accounts:suspend_user:<id>` is the exact same
+    switch `rag_app.accounts.inactivity.run_inactivity_cycle` engages automatically, and that
+    cycle already refuses to deactivate the only remaining active admin (P13-D8) -- this
+    generic route had no equivalent guard. Two live admins, suspend one (allowed, a second
+    active admin remains), then try to suspend the SECOND one too -- the only one left --
+    and it must be refused (409), never silently leaving zero active admins. Fails against
+    the pre-fix-round code (no 409, the switch would be set)."""
+    _retire_every_live_admin(db_engine)
+    client = _client()
+    acting_email = f"switches-lastadmin-acting-{uuid.uuid4().hex[:10]}@example.test"
+    with Session(db_engine) as session:
+        acting_admin = create_admin(session, acting_email, "correct horse battery staple 9")
+        acting_admin_id = acting_admin.id
+        raw = create_session(session, acting_admin)
+        set_mfa_verified(session, raw)
+        other_admin = create_admin(
+            session,
+            f"switches-lastadmin-other-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        other_admin_id = other_admin.id
+        session.commit()
+    csrf = csrf_token(get_settings().csrf_secret, raw)
+    acting_headers = {
+        "Cookie": f"{SESSION_COOKIE_NAME}={raw}; {CSRF_COOKIE_NAME}={csrf}",
+        CSRF_HEADER_NAME: csrf,
+    }
+
+    first = client.post(
+        "/admin/switches",
+        headers=acting_headers,
+        json={
+            "switch_id": f"accounts:suspend_user:{other_admin_id}",
+            "category": "accounts",
+            "mode": "on",
+        },
+    )
+    assert first.status_code == 200, first.text  # the acting admin is still active -> allowed
+
+    second = client.post(
+        "/admin/switches",
+        headers=acting_headers,
+        json={
+            "switch_id": f"accounts:suspend_user:{acting_admin_id}",
+            "category": "accounts",
+            "mode": "on",
+        },
+    )
+    assert second.status_code == 409, second.text
+    assert "only remaining active admin" in second.text
+
+    # Cleanup: this file's db_url is session-scoped (shared across tests).
+    client.delete(f"/admin/switches/accounts:suspend_user:{other_admin_id}", headers=acting_headers)
+
+
+def test_admin_switches_set_allows_suspending_an_admin_when_another_stays_active(
+    db_engine: Engine,
+) -> None:
+    """Negative control for the guard above: suspending an admin is still allowed when at
+    least one OTHER admin stays active -- the guard must not refuse every admin suspension,
+    only the one that would leave zero active admins."""
+    client = _client()
+    acting_headers = _admin_headers(db_engine, stepped_up=True)
+    with Session(db_engine) as session:
+        target_admin = create_admin(
+            session,
+            f"switches-notlast-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        target_id = target_admin.id
+        session.commit()
+
+    response = client.post(
+        "/admin/switches",
+        headers=acting_headers,
+        json={
+            "switch_id": f"accounts:suspend_user:{target_id}",
+            "category": "accounts",
+            "mode": "on",
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    client.delete(f"/admin/switches/accounts:suspend_user:{target_id}", headers=acting_headers)
 
 
 def test_admin_switches_set_rejects_an_invalid_body_with_400(db_engine: Engine) -> None:

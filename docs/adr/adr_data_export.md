@@ -9,7 +9,7 @@
   fragment (`frontend/lib/bffRoutesFeatures.ts`) mirrors the same stage, same "does not exist"
   guarantee at the BFF layer.
 - **Branch:** `blk/dsar-export` (worktree-policy-v2, DEC-074/075).
-- **Related:** `status/proposals/2026-12-05_partes-sin-definir-fase22-revision-en-cascada.md`
+- **Related:** the phase-22-scope cascade review
   sec. 2.1 point 3 (the decision this implements); `docs/adr/adr_phase06_gdpr_erasure.md`
   (crypto-shred, the same per-user data key this block reuses to encrypt the export's own
   ciphertext); `docs/adr/adr_phase15_dormant_mechanism.md` (the `stage`/registry mechanism);

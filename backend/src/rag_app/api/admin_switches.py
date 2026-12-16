@@ -45,9 +45,11 @@ every set/clear. No new Pydantic base lives here beyond ``rag_app.api.schemas.St
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
+from sqlalchemy import select, text
 
 from rag_app.admin_audit import record_admin_action
 from rag_app.api import registry as feature_registry
@@ -56,10 +58,11 @@ from rag_app.api.deps import SessionDep, rate_limit_account
 from rag_app.api.schemas import StrictModel
 from rag_app.authz import require_permission_and_mfa
 from rag_app.csrf import require_csrf
+from rag_app.db.models import User
 from rag_app.features import REGISTRY
 from rag_app.rollout import RolloutValidationError
 from rag_app.switches import store
-from rag_app.switches.store import SwitchValidationError
+from rag_app.switches.store import SwitchValidationError, is_user_suspended
 from rag_app.switches.tools import known_tool_ids
 
 router = APIRouter()
@@ -85,6 +88,54 @@ NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:", "models:", "accoun
 
 def _is_enforced(switch_id: str) -> bool:
     return not switch_id.startswith(NOT_YET_ENFORCED_PREFIXES)
+
+
+# T15.19.2 fix round 1 (DA finding 3, pre-existing gap from block 15-switches-be): this
+# generic route is an ALTERNATE way to engage the exact same `accounts:suspend_user:<id>`
+# switch the inactive-accounts feature's own automatic cycle sets
+# (`rag_app.accounts.inactivity.run_inactivity_cycle`) -- that cycle already refuses to
+# deactivate the only remaining active admin (P13-D8, same `FOR UPDATE`-locked-count guard
+# shape as `rag_app.api.admin.admin_erase_user`'s DEC-033), but an admin manually setting
+# the switch here had no equivalent check. Same guard, same lock shape, applied here too.
+_SUSPEND_USER_PREFIX = "accounts:suspend_user:"
+
+
+def _suspend_user_target_id(switch_id: str) -> uuid.UUID | None:
+    if not switch_id.startswith(_SUSPEND_USER_PREFIX):
+        return None
+    try:
+        return uuid.UUID(switch_id[len(_SUSPEND_USER_PREFIX) :])
+    except ValueError:
+        return None
+
+
+def _guard_last_active_admin(session: SessionDep, switch_id: str, mode: str) -> None:
+    """Refuses (409) to ENGAGE `accounts:suspend_user:<id>` if `<id>` is the only remaining
+    live, non-suspended admin -- mirrors `run_inactivity_cycle`'s own admin-deactivate guard
+    exactly (same row-lock-before-count shape, same "no other active admin left" rule)."""
+    if mode != "on":
+        return
+    target_id = _suspend_user_target_id(switch_id)
+    if target_id is None:
+        return
+    target = session.get(User, target_id)
+    if target is None or target.role != "admin":
+        return
+    session.execute(text("SET LOCAL lock_timeout = '2s'"))
+    session.execute(text("SET LOCAL statement_timeout = '5s'"))
+    live_admin_ids = session.scalars(
+        select(User.id).where(User.role == "admin", User.deleted_at.is_(None)).with_for_update()
+    ).all()
+    active_admin_ids = [
+        admin_id
+        for admin_id in live_admin_ids
+        if admin_id != target_id and not is_user_suspended(session, admin_id)
+    ]
+    if not active_admin_ids:
+        session.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "cannot suspend the only remaining active admin account"
+        )
 
 
 class SwitchOut(BaseModel):
@@ -188,6 +239,7 @@ def admin_switches_set(
     percentage/groups combination, is refused with a 400, never written); audited (both
     ``admin_actions`` and the generic security audit log) in the SAME transaction as the
     write, same discipline as every other mutating ``/admin/*`` route."""
+    _guard_last_active_admin(session, request.switch_id, request.mode)
     try:
         record = store.set_switch(
             session,

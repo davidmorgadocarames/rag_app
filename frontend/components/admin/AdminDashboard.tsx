@@ -52,6 +52,7 @@ import AuditPanel from "./AuditPanel";
 import DefenceLabPanel from "./DefenceLabPanel";
 import ErasurePanel from "./ErasurePanel";
 import FeatureDrawer from "./FeatureDrawer";
+import InactiveAccountsPanel from "./InactiveAccountsPanel";
 import LatencyPanel from "./LatencyPanel";
 import QualityPanel from "./QualityPanel";
 import StatusBadge from "./StatusBadge";
@@ -79,6 +80,7 @@ type Section =
   | "audit"
   | "accounts"
   | "switches"
+  | "inactive"
   | "lab"
   // T15.10.1: the dummy feature's own admin-section fixture (stage "dormant" below) --
   // proves SECTION_DEFS filters a dormant entry out of the nav exactly like a dormant
@@ -99,6 +101,9 @@ const SECTION_DEFS: { key: Section; label: string; stage: Stage }[] = [
   // T15.14.2 (block 15-switches-fe): same "no mockup, append after the existing sections"
   // precedent as Audit/Accounts above -- emergency switches + feature rollout.
   { key: "switches", label: "Switches", stage: "launched" },
+  // T15.19.2 fix round 1 (DA finding 1): same "no mockup, append after the existing
+  // sections" precedent as Audit/Accounts/Switches above -- the "expiring accounts" list.
+  { key: "inactive", label: "Inactive accounts", stage: "launched" },
   { key: "lab", label: "Defence lab", stage: "launched" },
   { key: "dummy-feature", label: "Dummy feature", stage: "dormant" },
 ];
@@ -487,6 +492,10 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
     // above) -- the panel loads its own invite list the first time it is opened.
     accounts: "manage",
     switches: "manage",
+    // T15.19.2 fix round 1: same "fetches its own data, never the hot poll/SSE path"
+    // precedent as accounts/switches above -- the panel loads its own list the first time
+    // it is opened.
+    inactive: "manage",
     lab: "local",
     // T15.10.1: never shown in the normal shape (filtered out below) -- only reachable with
     // previewAll.
@@ -654,6 +663,7 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
           )}
           {section === "accounts" && <AccountsPanel />}
           {section === "switches" && <SwitchesPanel />}
+          {section === "inactive" && <InactiveAccountsPanel />}
           {section === "lab" && <DefenceLabPanel features={features} />}
           {/* T15.10.1: the dummy feature's fixture panel -- stage "dormant", never reachable
               (and never in the nav) outside previewAll; proves the section filter above has

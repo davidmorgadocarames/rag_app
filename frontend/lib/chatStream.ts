@@ -159,3 +159,144 @@ export async function consumeChatStream(
   }
   if (!finished) handlers.onError?.(STREAM_INTERRUPTED, conversationId);
 }
+
+// --- Streaming v2 (T15.13.2, block 15-stream-fe) -------------------------------------------
+//
+// Consumer for the dormant `/stream/v2/*` routes (`backend/src/rag_app/api/features/
+// stream_v2.py`, 15-stream-be). Different framing from v1 above: each SSE frame carries
+// `id:` (the event's `seq`, a plain integer, echoed back as the `Last-Event-ID` request
+// header on reconnect -- see `lib/api/stream.ts`'s `runStreamV2`) and `event:` (the type) as
+// their OWN lines, with `data:` holding only the event's payload (no `type` key inside it,
+// unlike v1's single combined JSON line). DEC-125 (2026-12-13): this stays dormant -- not
+// wired into `app/chat/page.tsx`'s real send flow, and refused at the BFF
+// (`bffRoutesFeatures.ts`) outside the `previewAll` shape -- until stream-v2 launches, when it
+// REPLACES the v1 consumer above entirely (`/chat/stream` retired then, per that decision).
+//
+// Plain TypeScript, no imports, so `node --test` can run it directly (same discipline as v1).
+
+export interface StreamV2Event {
+  seq: number;
+  type: string;
+  data: Record<string, unknown>;
+}
+
+export interface StreamV2Done {
+  answer: string;
+  abstained: boolean;
+  grounded: boolean;
+  ttft_ms: number | null;
+  // Not yet on `next` (lands with blk/abstain-contract) -- read if present, never required: a
+  // server that does not send it simply leaves this `undefined`.
+  abstention_reason?: string;
+}
+
+export interface StreamV2Handlers {
+  onStage?: (stage: string) => void;
+  onStep?: (stage: string, step: string, phase: "start" | "end", detail?: string) => void;
+  onToken?: (text: string) => void;
+  onDone?: (data: StreamV2Done) => void;
+  onStopped?: (text: string) => void;
+  onError?: (code: string) => void;
+}
+
+// Matches `rag_app.streaming.runner.STOPPED_TEXT` exactly (T15.13.1's own done-when: "Stop
+// freezes text" -- the client never invents its own wording for this state).
+export const STOPPED_BY_USER = "stopped by user";
+
+/** Split complete v2 SSE frames (`id:`/`event:`/`data:` lines) off the buffer; returns
+ * [events, rest of the buffer]. A frame missing `id:` or `event:` (a keep-alive comment, or
+ * one this client does not understand) is skipped -- same forward-compat discipline as v1's
+ * `parseFrames`. */
+export function parseV2Frames(buffer: string): [StreamV2Event[], string] {
+  const events: StreamV2Event[] = [];
+  let rest = buffer;
+  let sep: number;
+  while ((sep = rest.indexOf("\n\n")) >= 0) {
+    const frame = rest.slice(0, sep);
+    rest = rest.slice(sep + 2);
+    const lines = frame.split("\n");
+    const idLine = lines.find((l) => l.startsWith("id:"));
+    const eventLine = lines.find((l) => l.startsWith("event:"));
+    const dataLine = lines.find((l) => l.startsWith("data:"));
+    if (!idLine || !eventLine || !dataLine) continue;
+    const seq = Number(idLine.slice(3).trim());
+    const type = eventLine.slice(6).trim();
+    if (!Number.isFinite(seq) || !type) continue;
+    try {
+      const data = JSON.parse(dataLine.slice(5).trim()) as Record<string, unknown>;
+      events.push({ seq, type, data });
+    } catch {
+      // a malformed data line is skipped, same as v1's parseFrames
+    }
+  }
+  return [events, rest];
+}
+
+export interface StreamV2Result {
+  /** The highest `seq` actually dispatched -- the next `Last-Event-ID` to reconnect with. */
+  lastSeq: number;
+  /** `true` once a terminal event (`done`/`stopped`/`error`) was dispatched. `false` means
+   * the connection ended (or never opened) before one arrived -- the caller should reconnect
+   * with `lastSeq`, never treat this alone as a final failure. */
+  finished: boolean;
+}
+
+/** Consumes ONE SSE connection's body, dispatching events in order. Idempotent by `seq`
+ * (T15.13.1's own done-when, "a reconnect replays ... without duplicates"): any event whose
+ * `seq` is not strictly greater than the highest one already dispatched is dropped -- this is
+ * what makes it safe to call this function again, after a reconnect, with the events replayed
+ * from `Last-Event-ID` (which always include the last one already seen). Unlike v1's
+ * `consumeChatStream`, an unterminated stream is NOT reported as an error here: the caller
+ * (`lib/api/stream.ts`'s `runStreamV2`) reconnects instead of giving up immediately. */
+export async function consumeStreamV2(
+  body: ReadableStream<Uint8Array>,
+  handlers: StreamV2Handlers,
+  sinceSeq = 0,
+): Promise<StreamV2Result> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let lastSeq = sinceSeq;
+  let finished = false;
+
+  const dispatch = (event: StreamV2Event) => {
+    if (event.seq <= lastSeq) return; // duplicate/out-of-order replay: dropped, never re-rendered
+    lastSeq = event.seq;
+    if (event.type === "stage") handlers.onStage?.(String(event.data.stage));
+    else if (event.type === "step") {
+      const phase = event.data.phase === "end" ? "end" : "start";
+      const detail = typeof event.data.detail === "string" ? event.data.detail : undefined;
+      handlers.onStep?.(String(event.data.stage), String(event.data.step), phase, detail);
+    } else if (event.type === "token") handlers.onToken?.(String(event.data.text));
+    else if (event.type === "done") {
+      finished = true;
+      handlers.onDone?.(event.data as unknown as StreamV2Done);
+    } else if (event.type === "stopped") {
+      finished = true;
+      handlers.onStopped?.(
+        typeof event.data.text === "string" ? event.data.text : STOPPED_BY_USER,
+      );
+    } else if (event.type === "error") {
+      finished = true;
+      handlers.onError?.(typeof event.data.code === "string" ? event.data.code : "unknown");
+    }
+    // an unrecognised type is ignored -- the same older-client forward-compat rule as v1.
+  };
+
+  try {
+    outer: for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const [events, rest] = parseV2Frames(buffer);
+      buffer = rest;
+      for (const event of events) {
+        if (finished) break outer;
+        dispatch(event);
+      }
+    }
+  } catch {
+    // network error mid-stream: the caller reconnects using `lastSeq`
+  }
+  return { lastSeq, finished };
+}

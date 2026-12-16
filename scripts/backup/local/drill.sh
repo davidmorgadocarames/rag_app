@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# T16.7.5 (16a-backup), Docker mode periodic drill: runs the EXISTING, unchanged
+# scripts/db/backup_drill.sh (full DB-level proof: backup -> erase -> restore -> still erased,
+# T11.2.10) and ALSO proves the new WORM layer end to end (scripts/backup/local/s3_objlock.py
+# drill): a locked object refuses a real delete and survives a real overwrite. Both must pass.
+# Meant to run on a schedule (cron / Task Scheduler, DEBT-022) -- its exit code and the presence
+# of a final "backup-drill: PASS (object lock verified)" line are the "backup/drill failed or
+# overdue" signal for the app notifier (16a-alerting); see docs/BACKUP_RESTORE.md.
+#
+# DRILL_ADMIN_URL / SECRAG_BACKUP_PASSWORD / SECRAG_PURGER_PASSWORD: as backup_drill.sh.
+# BACKUP_OBJLOCK_ENDPOINT / BACKUP_OBJLOCK_BUCKET / BACKUP_OBJLOCK_ACCESS_KEY_ID /
+# BACKUP_OBJLOCK_SECRET_ACCESS_KEY: as push.sh -- the bucket must already be lock-enabled
+# (scripts/backup/local/init_bucket.sh).
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+repo_root="$(cd "$here/../../.." && pwd)"
+
+die() { echo "$(basename "$0"): $*" >&2; exit 1; }
+
+[ -n "${BACKUP_OBJLOCK_ENDPOINT:-}" ] || die "BACKUP_OBJLOCK_ENDPOINT is not set"
+[ -n "${BACKUP_OBJLOCK_BUCKET:-}" ] || die "BACKUP_OBJLOCK_BUCKET is not set"
+[ -n "${BACKUP_OBJLOCK_ACCESS_KEY_ID:-}" ] || die "BACKUP_OBJLOCK_ACCESS_KEY_ID is not set"
+[ -n "${BACKUP_OBJLOCK_SECRET_ACCESS_KEY:-}" ] || die "BACKUP_OBJLOCK_SECRET_ACCESS_KEY is not set"
+
+echo "drill: 1/2 full DB restore drill (scripts/db/backup_drill.sh, unchanged)"
+bash "$repo_root/scripts/db/backup_drill.sh"
+
+echo "drill: 2/2 Object Lock proof (scripts/backup/local/s3_objlock.py drill)"
+ACCESS_KEY_ID="$BACKUP_OBJLOCK_ACCESS_KEY_ID" SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_SECRET_ACCESS_KEY" \
+  python3 "$here/s3_objlock.py" drill \
+  --endpoint "$BACKUP_OBJLOCK_ENDPOINT" --bucket "$BACKUP_OBJLOCK_BUCKET"
+
+echo "backup-drill: PASS (object lock verified)"

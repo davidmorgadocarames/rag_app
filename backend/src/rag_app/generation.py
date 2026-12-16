@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Literal
 from sqlalchemy.orm import Session
 
 from rag_app import metrics, timing
+from rag_app.abstention import AbstentionReason
 from rag_app.assistant.core import (
     generation_query,
     named_owasp_version,
@@ -665,6 +666,12 @@ class Answer:
     citations: list[Citation] = field(default_factory=list)
     abstained: bool = False
     grounded: bool = True
+    # T15.19.3 (block abstain-contract, DEC-092/118): which of the 5 reason codes
+    # (rag_app.abstention.ABSTENTION_REASONS) this abstention is, or None for a
+    # non-abstained answer AND for a pre-retrieval security refusal (jailbreak/canary/
+    # output-guard backstop -- outside this contract, see abstention.py's own module
+    # docstring for why).
+    abstention_reason: AbstentionReason | None = None
 
 
 def build_context(chunks: list[RetrievedChunk]) -> str:
@@ -738,7 +745,15 @@ def parse_answer(raw: str, chunks: list[RetrievedChunk]) -> Answer:
     """Turn a raw model response into an Answer (abstention or cited text)."""
     text = raw.strip()
     if INSUFFICIENT in text:
-        return Answer(text=_ABSTENTION_TEXT, abstained=True, grounded=False)
+        # T15.19.3: the model itself judged the retrieved chunks insufficient to answer --
+        # chunks DID exist (this sentinel is only ever reached with a non-empty `chunks`
+        # list upstream), their relevance/content is simply below what answering needs.
+        return Answer(
+            text=_ABSTENTION_TEXT,
+            abstained=True,
+            grounded=False,
+            abstention_reason="below_threshold",
+        )
 
     markers = sorted(
         {int(d) for group in _BRACKET_RE.findall(text) for d in _DIGITS_RE.findall(group)}
@@ -931,7 +946,9 @@ def answer_from_chunks(
             citation_count=0,
             session=session,
         )
-        return Answer(text=guarded_text, abstained=True, grounded=False)
+        return Answer(
+            text=guarded_text, abstained=True, grounded=False, abstention_reason="no_chunks"
+        )
 
     settings = get_settings()
     max_tokens = settings.effective_bound(settings.max_tokens, "answer")
@@ -1003,7 +1020,14 @@ def answer_from_chunks(
                 citation_count=0,
                 session=session,
             )
-            return Answer(text=guarded_text, abstained=True, grounded=False)
+            # T15.19.3: nothing survives to be a claim at all (citation-only or empty body) --
+            # the same "a claim nothing backs" family as the no-citation case below.
+            return Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="unsupported_claim",
+            )
     if answer.abstained:
         answer.text, _ok = guard_reply(
             _conversational_abstention_text(language),
@@ -1044,7 +1068,12 @@ def answer_from_chunks(
             citation_count=0,
             session=session,
         )
-        return Answer(text=guarded_text, abstained=True, grounded=False)
+        return Answer(
+            text=guarded_text,
+            abstained=True,
+            grounded=False,
+            abstention_reason="unsupported_claim",
+        )
 
     with timing.stage("groundedness"):
         answer.grounded = check_groundedness(chat, answer.text, chunks)
@@ -1057,7 +1086,15 @@ def answer_from_chunks(
             citation_count=0,
             session=session,
         )
-        return Answer(text=guarded_text, abstained=True, grounded=False)
+        # T15.19.3: the model cited real chunks, but the independent groundedness judge
+        # decided the claim is not actually supported by them -- the citation points
+        # somewhere that contradicts (or simply does not back) what was claimed.
+        return Answer(
+            text=guarded_text,
+            abstained=True,
+            grounded=False,
+            abstention_reason="contradictory_evidence",
+        )
     # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
     # stripping + a canary/citation-validity backstop) now runs for the grounded path too,
     # through the SAME call every other reply kind goes through -- the generator has no
@@ -1070,6 +1107,8 @@ def answer_from_chunks(
         session=session,
     )
     if not passed:
+        # T15.19.3: a security backstop (canary/citation-validity), not one of the 5 reason
+        # codes -- see abstention.py's own module docstring for why this stays uncoded.
         return Answer(text=guarded_text, abstained=True, grounded=False)
     answer.text = guarded_text
     return answer
@@ -2059,7 +2098,12 @@ def answer_question_stream(
                 session=session,
             )
             yield StreamResult(
-                answer=Answer(text=guarded_text, abstained=True, grounded=False),
+                answer=Answer(
+                    text=guarded_text,
+                    abstained=True,
+                    grounded=False,
+                    abstention_reason="no_chunks",
+                ),
                 usage=usage,
                 intent=decision.intent,
             )
@@ -2195,7 +2239,13 @@ def answer_question_stream(
                 citation_count=0,
                 session=session,
             )
-            answer = Answer(text=guarded_text, abstained=True, grounded=False)
+            # T15.19.3: same "citation-only or empty" family as the non-streaming path.
+            answer = Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="unsupported_claim",
+            )
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
         if answer.abstained:
@@ -2228,7 +2278,12 @@ def answer_question_stream(
                 citation_count=0,
                 session=session,
             )
-            answer = Answer(text=guarded_text, abstained=True, grounded=False)
+            answer = Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="unsupported_claim",
+            )
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
 
@@ -2244,7 +2299,12 @@ def answer_question_stream(
                 citation_count=0,
                 session=session,
             )
-            answer = Answer(text=guarded_text, abstained=True, grounded=False)
+            answer = Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="contradictory_evidence",
+            )
         else:
             # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
             # stripping + a canary/citation-validity backstop) now runs here too, through the
