@@ -62,3 +62,35 @@ def test_a_path_reintroduced_into_a_previously_grandfathered_adr_file_fails(
     hits = private_names.check_file(doc)
     assert len(hits) == 1
     assert private_names.main([str(doc)]) == 1
+
+
+def test_names_widened_by_da_gaps_docs_1_are_caught(tmp_path: Path) -> None:
+    """DA-gaps-docs-1: `PARALLEL_PLAN` (and the rest of the Concurrency C2 single-writer list
+    -- `DEBT_SUMMARY`, `ROADMAP_VIEW`, `TASKS_STATUS`, `COLA_DE_MERGES` -- plus the
+    `status/token_ledger.jsonl` ledger and `status/RELAY_*` session-relay files) were missing
+    from `_BARE_NAMES`/`_PATTERNS` before this fix; a doc naming any of them must fail."""
+    doc = _write(
+        tmp_path / "doc.md",
+        "See PARALLEL_PLAN.md for the graph entry.\n"
+        "DEBT_SUMMARY regenerated after the tick.\n"
+        "ROADMAP_VIEW folded the new dates in.\n"
+        "TASKS_STATUS regenerated too.\n"
+        "Queue state lives in COLA_DE_MERGES.\n"
+        "The reservation is tracked in status/token_ledger.jsonl.\n"
+        "See status/RELAY_2026-12-15_evening.md for the session.\n",
+    )
+    hits = private_names.check_file(doc)
+    assert [h.line for h in hits] == [1, 2, 3, 4, 5, 6, 7]
+    assert private_names.main([str(doc)]) == 1
+
+
+def test_roadmap_and_documentation_bare_words_are_not_flagged(tmp_path: Path) -> None:
+    """`ROADMAP` and `DOCUMENTATION` are common English words (checked against the real
+    private folder before this fix: no current `ROADMAP.md` or `DOCUMENTATION.md` file exists
+    -- `ROADMAP.md` was superseded by `ROADMAP_VIEW.md`) -- ordinary prose using them must not
+    false-positive."""
+    doc = _write(
+        tmp_path / "doc.md",
+        "See the project roadmap for upcoming phases and the API documentation for details.\n",
+    )
+    assert private_names.check_file(doc) == []

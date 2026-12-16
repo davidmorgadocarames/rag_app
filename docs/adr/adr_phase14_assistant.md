@@ -3123,7 +3123,7 @@ follow-up's own missing intent framing is the gap this closes. Wired into all th
 points `retrieval_query` already reaches (`generation.answer_question`,
 `.answer_question_stream`, `eval.runner.evaluate_dialogues` — the last one was missing from
 this block's original, medium-confidence `touches` list; added as a living-graph addition,
-see `PARALLEL_PLAN.md`'s own note on this block, because it is the actual code path the
+see the project plan's own note on this block, because it is the actual code path the
 gate's `--full` golden-set-v2 run scores, not the live API).
 
 **Why this is safe for `answer_question` even though it can never observe `intent ==
@@ -3143,7 +3143,7 @@ bug the measurement found: the router's own `standalone_query` resolved to Spani
 ("¿Cómo me defiendo de la inyección SQL?") instead of English, degrading retrieval against
 the English-only corpus. B2 (this block) fixes the GENERATION framing for this turn, but
 cannot fix which chunks retrieval found in the first place. Routed into the `multi-request`
-block (B3's own note in `PARALLEL_PLAN.md`), which already touches the router's
+block (B3's own note in the project plan), which already touches the router's
 `standalone_query`/`sub_queries` construction.
 
 ## Decision — external output guard: four controls outside the generator (DEC-115/118/119, block guardrail-fix-1)

@@ -209,6 +209,6 @@ not changed (low severity, rare).
 
 - `AZ-cycle` (teardown/recreate scripts + drill), `AZ-video` (recorded demo), later `AZ-delete`
   (final encrypted backup, restore locally, delete the costly resources, keep identities) —
-  all `depends_on`/soft-depend on this block, per `PARALLEL_PLAN.md`.
+  all `depends_on`/soft-depend on this block, per the project plan's dependency graph.
 - `END-promo` picks up the amended description ("merge `AZ-freeze` + `private-names-py` to
   `main`") in place of the dropped `END-keyless`/original `END-promo` text.

@@ -2,13 +2,16 @@
 file (DEBT-026).
 
 ``PHASE_PLANNING.md``, ``PHASE_STATUS.md``, ``PHASE_TASKS.md``, ``DEBT_REGISTER.md``,
-``HANDOFF.md``, ``ORCHESTRATION.md``, ``RUNBOOK_AZURE.md`` and ``ROADMAP.md`` are private
-(git-excluded; ORCHESTRATION.md §1) — some live only on the orchestrator's machine. A public
-doc that names one (even just "see PHASE_STATUS" or a path like ``status/phase-11a.md``) tells
-a reader private planning material exists and roughly what it is about, for no benefit: the
-*reasoning* behind a decision belongs in public docs, reworded in public terms; the private
-file's name never needs to appear there (11b's ADR named eight of these before DEBT-026 fixed
-it — this step is the regression test for that).
+``DEBT_SUMMARY.md``, ``HANDOFF.md``, ``ORCHESTRATION.md``, ``RUNBOOK_AZURE.md``,
+``PARALLEL_PLAN.md``, ``ROADMAP_VIEW.md``, ``TASKS_STATUS.md``, ``COLA_DE_MERGES.md`` and
+``ROADMAP.md`` are private (git-excluded; ORCHESTRATION.md §1 and the Concurrency C2
+single-writer list) — some live only on the orchestrator's machine. A public doc that names one
+(even just "see PHASE_STATUS" or a path like ``status/phase-11a.md``) tells a reader private
+planning material exists and roughly what it is about, for no benefit: the *reasoning* behind a
+decision belongs in public docs, reworded in public terms; the private file's name never needs
+to appear there (11b's ADR named eight of these before DEBT-026 fixed it — this step is the
+regression test for that; DA-gaps-docs-1 found ``PARALLEL_PLAN`` itself leaking in 4 public ADRs
+because the checker had never been widened past the original eight).
 
     python -m rag_app.devtools.private_names [--root REPO] [FILE ...]
 
@@ -31,18 +34,34 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-# Private, git-excluded planning files (ORCHESTRATION.md §1) a public doc must never name.
+# Private, git-excluded planning files (ORCHESTRATION.md §1 table + the Concurrency C2
+# single-writer list) a public doc must never name. DA-gaps-docs-1: widened past the original
+# eight to every file either list names (PARALLEL_PLAN/DEBT_SUMMARY/ROADMAP_VIEW were missing;
+# TASKS_STATUS and COLA_DE_MERGES are the same class of private status/ artifact). ROADMAP and
+# DOCUMENTATION were checked and left out: neither is a current private filename (ROADMAP.md was
+# superseded by ROADMAP_VIEW.md; no DOCUMENTATION.md exists) and both are common English words
+# that would false-positive on ordinary prose.
 _BARE_NAMES = (
     "DEBT_REGISTER",
+    "DEBT_SUMMARY",
     "PHASE_STATUS",
     "PHASE_PLANNING",
     "PHASE_TASKS",
     "HANDOFF",
     "ORCHESTRATION",
     "RUNBOOK_AZURE",
+    "PARALLEL_PLAN",
+    "ROADMAP_VIEW",
+    "TASKS_STATUS",
+    "COLA_DE_MERGES",
 )
 _PATTERNS = [re.compile(rf"\b{name}\b") for name in _BARE_NAMES] + [
     re.compile(r"\bROADMAP\.md\b"),
+    # status/token_ledger.jsonl (the token reservation ledger) and the status/RELAY_* session
+    # logs / status/RELAY_READY control file: snake_case/underscore-prefixed, not ordinary
+    # prose, so no trailing \b needed after the leading boundary.
+    re.compile(r"\btoken_ledger\b"),
+    re.compile(r"\bRELAY_"),
     # DA-22-attack-inventory-2: widened from the single `status/phase-` shape to the whole
     # private `status/` tree's known subfolders (status/ itself is a symlink into the private
     # rag_ia folder in every real checkout -- ORCHESTRATION.md §1). Does NOT match plain
