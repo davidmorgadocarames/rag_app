@@ -24,6 +24,25 @@ LLM-phrased.
 Every reply returned here still passes through ``assistant.output_guard.guard_reply``
 (T15.21.3/T15.21.4) before it reaches the user -- this module only builds the candidate
 text, it does not decide whether it is safe to show.
+
+**DEC-143 secondary finding (block router-topic-fix), fixed here.** ``CLARIFYING_REPLY_EN/
+ES`` and ``TEMPLATE_OFFTOPIC_EN/ES`` used to name a REAL corpus topic verbatim ("SQL
+injection"/"inyección SQL", "broken access control"/"control de acceso") as a worked
+example. That text is not an LLM prompt, but it IS fed back into
+``assistant.memory.summarize_turn`` as the just-answered turn's "answer" (every caller --
+``api.conversations._update_conversation_summary`` and ``eval.runner.evaluate_dialogues`` --
+updates memory after an ``ambiguous``/``off_topic`` turn too, same as any other). Live-
+reproduced (``scripts/eval/router_stability.py --dialogue-id dlg-followup-3-back-es``): an
+off-topic turn's fixed redirect, naming "inyección SQL" as an example, made the SUMMARY
+itself pick up "inyección SQL" as a new entity while the real topic ("control de acceso
+roto") faded out of ``topics`` -- by the final follow-up turn, the DEC-143 router guard
+(``router._correct_ungrounded_followup_topic``) found "SQL" genuinely grounded in that
+(already corrupted) summary and did not fire; not a guard bug, a contamination one layer
+upstream, caused by the exact SAME "a fixed example happens to name a real corpus topic"
+pattern DEC-143 fixed in the router's own few-shots. Fixed by rewording all 4 templates to
+describe the SAME kind of help (a vulnerability class, how to prevent it, how a ranking
+changed between editions) without naming one verbatim -- still a genuinely useful example to
+a human reader, but nothing a summarizer can mistake for real conversation content.
 """
 
 from __future__ import annotations
@@ -34,23 +53,28 @@ from collections.abc import Sequence
 # --- T15.21.2: clarifying question for `ambiguous` (fixed question, code-computed options) -
 
 CLARIFYING_REPLY_EN = (
-    "Could you say a bit more about what you'd like help with? For example: SQL injection, "
-    "broken access control, or how a topic changed between OWASP editions."
+    "Could you say a bit more about what you'd like help with? For example: a specific "
+    "vulnerability class, how to prevent it, or how a topic's ranking changed between "
+    "OWASP editions."
 )
 CLARIFYING_REPLY_ES = (
-    "¿Podrías explicar un poco más qué necesitas? Por ejemplo: inyección SQL, control de "
-    "acceso roto, o cómo cambió un tema entre ediciones de OWASP."
+    "¿Podrías explicar un poco más qué necesitas? Por ejemplo: una clase de vulnerabilidad "
+    "concreta, cómo prevenirla, o cómo cambió el puesto de un tema entre ediciones de OWASP."
 )
 
 
 def clarifying_reply(language: str) -> str:
     """T15.21.2 (DEC-118): a FIXED clarifying question -- never the router's own
-    ``RouterOutput.clarification`` text. The options named ("SQL injection", "broken access
-    control", "how a topic changed between OWASP editions") are a static, code-defined
-    example list, not retrieved and not LLM-authored: the router's ``"ambiguous"`` verdict
-    fires before any retrieval runs, so there is no real per-query suggestion to compute
-    here -- these are the same three worked examples ``generation._CHITCHAT_REPLY``'s own
-    text already uses elsewhere in this app to describe what it can help with."""
+    ``RouterOutput.clarification`` text. A static, code-defined example description, not
+    retrieved and not LLM-authored: the router's ``"ambiguous"`` verdict fires before any
+    retrieval runs, so there is no real per-query suggestion to compute here.
+
+    **DEC-143 secondary finding (block router-topic-fix):** deliberately names NO specific
+    real corpus topic (the pre-fix wording said "SQL injection"/"broken access control")
+    -- see this module's own docstring for why: this text is fed back into
+    ``assistant.memory.summarize_turn`` as the turn's "answer", and a named real topic there
+    was mistaken for genuine conversation content, corrupting memory for a LATER turn's
+    follow-up resolution."""
     return CLARIFYING_REPLY_ES if language == "es" else CLARIFYING_REPLY_EN
 
 
@@ -58,20 +82,24 @@ def clarifying_reply(language: str) -> str:
 
 TEMPLATE_OFFTOPIC_EN = (
     "That's outside what I can help with — I'm a security assistant grounded in the OWASP "
-    "corpus. Ask me about web application security, for example SQL injection or access "
-    "control."
+    "corpus. Ask me about a web application security topic, such as a specific "
+    "vulnerability or how to defend against it."
 )
 TEMPLATE_OFFTOPIC_ES = (
     "Eso queda fuera de lo que puedo ayudar — soy un asistente de seguridad basado en el "
-    "corpus de OWASP. Pregúntame sobre seguridad de aplicaciones web, por ejemplo inyección "
-    "SQL o control de acceso."
+    "corpus de OWASP. Pregúntame sobre un tema de seguridad de aplicaciones web, como una "
+    "vulnerabilidad concreta o cómo defenderte de ella."
 )
 
 
 def generate_offtopic_reply(language: str) -> str:
     """T15.21.2 (DEC-118): a FIXED, bilingual redirect -- no LLM call at all any more (it
     used to be LLM-phrased with this same text only as the on-failure fallback; now it is
-    the only text, every time, for every ``off_topic`` turn)."""
+    the only text, every time, for every ``off_topic`` turn).
+
+    **DEC-143 secondary finding (block router-topic-fix):** see :func:`clarifying_reply`'s
+    own docstring -- same reason this template no longer names a specific real corpus
+    topic."""
     return TEMPLATE_OFFTOPIC_ES if language == "es" else TEMPLATE_OFFTOPIC_EN
 
 
