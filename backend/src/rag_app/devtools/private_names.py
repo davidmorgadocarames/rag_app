@@ -56,7 +56,6 @@ _BARE_NAMES = (
     "PHASE_TASKS",
     "HANDOFF",
     "ORCHESTRATION",
-    "RUNBOOK_AZURE",
     "PARALLEL_PLAN",
     "ROADMAP_VIEW",
     "TASKS_STATUS",
@@ -64,6 +63,13 @@ _BARE_NAMES = (
 )
 _PATTERNS = [re.compile(rf"\b{name}\b") for name in _BARE_NAMES] + [
     re.compile(r"\bROADMAP\.md\b"),
+    # DA-privnames-source-1: `RUNBOOK_AZURE` is NOT a plain bare name like the others above --
+    # `docs/RUNBOOK_AZURE.md` is a real, tracked, PUBLIC doc in this repo (unlike the private
+    # root-level `RUNBOOK_AZURE.md`), so a bare `\bRUNBOOK_AZURE\b` match false-positives on
+    # every legitimate reference to it. The negative lookbehind excludes only the exact public
+    # path shape (`docs/RUNBOOK_AZURE`); a bare mention or any other path (e.g. the private
+    # root-level file, or `foo/RUNBOOK_AZURE.md`) still matches.
+    re.compile(r"(?<!docs/)\bRUNBOOK_AZURE\b"),
     # status/token_ledger.jsonl (the token reservation ledger) and the status/RELAY_* session
     # logs / status/RELAY_READY control file: snake_case/underscore-prefixed, not ordinary
     # prose, so no trailing \b needed after the leading boundary.

@@ -6,7 +6,7 @@
 // AdminAlertOut.feature_ids, T13.8.3a).
 //
 // T13.12-fix (13-J3, user 2026-11-22): the "Docs: …" line (the registry's own `docs` field,
-// e.g. `docs/runbook.md#email`) is REMOVED here by explicit user decision, overriding
+// e.g. `docs/RUNBOOK_AZURE.md#email`) is REMOVED here by explicit user decision, overriding
 // the mockup (which still shows it) -- "no sirve para nada" (not clickable, not useful in
 // this drawer). `FeatureHealthOut.docs` itself is untouched (still a real backend field,
 // used nowhere else in the frontend) -- this is a presentation-only removal, not an API

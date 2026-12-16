@@ -162,3 +162,29 @@ def test_the_checker_module_and_its_own_test_files_are_exempt_from_the_name_chec
     )
     assert private_names.tracked_source(repo) == []
     assert private_names.main(["--root", str(repo)]) == 0
+
+
+# --- DA-privnames-source-1: docs/RUNBOOK_AZURE.md is a real PUBLIC file -----------------------
+
+
+def test_the_public_docs_runbook_azure_path_is_not_flagged(tmp_path: Path) -> None:
+    """`docs/RUNBOOK_AZURE.md` is a real, tracked, public doc (unlike the private root-level
+    `RUNBOOK_AZURE.md`) -- a legitimate reference to it, in prose or as a `docs:` field value,
+    must not be treated as naming the private file."""
+    doc = _write(
+        tmp_path / "doc.md",
+        "See docs/RUNBOOK_AZURE.md#email for the operator runbook entry.\n",
+    )
+    assert private_names.check_file(doc) == []
+
+
+def test_a_bare_or_non_public_runbook_azure_mention_still_fails(tmp_path: Path) -> None:
+    """A bare `RUNBOOK_AZURE` mention, or the private root-level `RUNBOOK_AZURE.md` (no
+    `docs/` prefix), still names the private planning file and must keep failing."""
+    doc = _write(
+        tmp_path / "doc.md",
+        "See RUNBOOK_AZURE.md for the Azure secret-rotation steps.\n"
+        "Also see other/RUNBOOK_AZURE.md, which is not the public docs/ copy.\n",
+    )
+    hits = private_names.check_file(doc)
+    assert [h.line for h in hits] == [1, 2]
