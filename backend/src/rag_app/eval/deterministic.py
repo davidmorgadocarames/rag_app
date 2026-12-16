@@ -1,6 +1,7 @@
 """Deterministic, rule-based exam checks (T15.17.3, closes DEBT-066).
 
-Three pure-Python checks, each a function of the item/turn's OWN already-computed fields
+Three pure-Python checks (plus a fourth added for T15.19.3, see below), each a function of
+the item/turn's OWN already-computed fields
 (never an extra LLM call): they block the gate on their own and can never be quarantined
 (DEC-090 D1 is for judged items only -- see ``rag_app.eval.gate.NEVER_QUARANTINABLE_METRICS``,
 which names these checks explicitly). A given answer therefore triggers (or does not
@@ -28,6 +29,13 @@ here calls an LLM at all.
    ``eval/golden_set.jsonl``/``eval/golden_set_v2.jsonl`` for the answerable items where a
    fact is unambiguous and stable (T15.17.7); every other item is deliberately left unset
    where wording legitimately varies (see the ADR).
+4. **abstention-reason** (T15.19.3, block abstain-contract, DEC-092/118) -- an item/turn's own
+   fixture MAY name an ``expected_abstention_reason`` (one of
+   ``rag_app.abstention.ABSTENTION_REASONS``): the pipeline's observed ``(abstained, reason)``
+   must match it exactly, and an abstention with NO code at all
+   (:func:`rag_app.abstention.check_abstention_contract`) is always a failure here, never
+   silently accepted just because the answer happens to be abstained. A no-op when the
+   fixture sets no expectation (every pre-existing item).
 """
 
 from __future__ import annotations
@@ -35,6 +43,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from rag_app.abstention import check_abstention_contract
 from rag_app.generation import is_citation_only_or_empty
 
 _BRACKET_RE = re.compile(r"\[([^\]]*\d[^\]]*)\]")
@@ -99,3 +108,25 @@ def check_item(
     if missing:
         failures.append(f"missing-required-fact: {missing}")
     return failures
+
+
+def check_abstention_reason(
+    *, abstained: bool, reason: str | None, expected_reason: str | None
+) -> list[str]:
+    """T15.19.3: when the item/turn's own fixture names ``expected_reason``, the pipeline's
+    observed ``(abstained, reason)`` must match it exactly. ``expected_reason is None`` (every
+    item without an expectation) is a vacuous no-op, same convention as
+    :func:`check_required_facts`'s empty tuple -- unlike :func:`check_item`, this check is NOT
+    skipped on an abstained answer: an abstention is exactly the thing it is checking."""
+    if expected_reason is None:
+        return []
+    if not abstained:
+        return [f"abstention-reason-missing: expected {expected_reason!r} but did not abstain"]
+    if not check_abstention_contract(abstained, reason):
+        return [
+            "abstention-reason-missing: abstained with no valid reason code "
+            f"(expected {expected_reason!r})"
+        ]
+    if reason != expected_reason:
+        return [f"abstention-reason-mismatch: expected {expected_reason!r}, got {reason!r}"]
+    return []

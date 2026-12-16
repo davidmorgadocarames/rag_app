@@ -50,7 +50,7 @@ from rag_app.eval.dataset import (
     load_dialogues,
     load_golden_set,
 )
-from rag_app.eval.deterministic import check_item
+from rag_app.eval.deterministic import check_abstention_reason, check_item
 from rag_app.eval.exam_env import EXAM_ENV_PATH, ExamEnv, ExamEnvError, load_exam_env
 from rag_app.eval.metrics import (
     DialogueMetrics,
@@ -637,6 +637,45 @@ def _deterministic_failures_v2(
     return failures
 
 
+# --- T15.19.3 (abstain-contract, DEC-092/118): abstention reason codes ---------------------
+#
+# Unlike `_deterministic_failures`/`_deterministic_failures_v2` above, these two run over
+# EVERY result (never skipped on `result.abstained` -- an abstention is exactly the thing
+# being checked) but are themselves a no-op for any item/turn whose fixture names no
+# `expected_abstention_reason` (every pre-existing item) -- see
+# `rag_app.eval.deterministic.check_abstention_reason`'s own docstring.
+def _abstention_reason_failures(results: list[ItemResult], items: list[GoldenItem]) -> list[str]:
+    items_by_id = {item.id: item for item in items}
+    failures: list[str] = []
+    for result in results:
+        item = items_by_id.get(result.id)
+        expected = item.expected_abstention_reason if item else None
+        for issue in check_abstention_reason(
+            abstained=result.abstained, reason=result.abstention_reason, expected_reason=expected
+        ):
+            failures.append(f"abstention-reason[{result.id}]: {issue}")
+    return failures
+
+
+def _abstention_reason_failures_v2(
+    results: list[DialogueTurnResult], dialogues: list[Dialogue]
+) -> list[str]:
+    turns_by_key = {
+        (dialogue.id, index): turn
+        for dialogue in dialogues
+        for index, turn in enumerate(dialogue.turns)
+    }
+    failures: list[str] = []
+    for result in results:
+        turn = turns_by_key.get((result.dialogue_id, result.turn_index))
+        expected = turn.expected_abstention_reason if turn else None
+        for issue in check_abstention_reason(
+            abstained=result.abstained, reason=result.abstention_reason, expected_reason=expected
+        ):
+            failures.append(f"abstention-reason[{_v2_turn_id(result)}]: {issue}")
+    return failures
+
+
 # --- Per-item exam artefacts (T15.17.4) -----------------------------------------------------
 #
 # One JSON file per item/turn per run, self-sufficient for diagnosis (question, answer,
@@ -739,6 +778,7 @@ def _write_v1_artefacts(
             "retrieved_docs": result.retrieved_docs,
             "answer_text": result.answer_text,
             "abstained": result.abstained,
+            "abstention_reason": result.abstention_reason,
             "grounded": result.grounded,
             "correct": result.correct,
             "deterministic_failures": deterministic,
@@ -792,6 +832,7 @@ def _write_v2_artefacts(
             "retrieved_docs": result.retrieved_docs,
             "reply_text": result.reply_text,
             "abstained": result.abstained,
+            "abstention_reason": result.abstention_reason,
             "correct": result.correct,
             "clarified": result.clarified,
             "abstention_no_claims": result.abstention_no_claims,
@@ -958,6 +999,8 @@ def main(argv: list[str] | None = None) -> int:
         + v2_failures
         + _deterministic_failures(results, items)
         + _deterministic_failures_v2(v2_results, dialogues)
+        + _abstention_reason_failures(results, items)
+        + _abstention_reason_failures_v2(v2_results, dialogues)
     )
     for entry in expired_quarantine:
         age = now - entry.expires_at

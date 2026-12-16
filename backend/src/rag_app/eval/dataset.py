@@ -31,6 +31,30 @@ ALLOWED_LANGUAGES = frozenset({"en", "es"})
 
 
 @dataclass(frozen=True)
+class PreparedReply:
+    """T15.19.3 fix round 3 (DEC-144): a PREPARED, fault-injected, deterministic model reply
+    ONE exam item declares for itself -- the only way the DA-flagged ``unsupported_claim``/
+    ``contradictory_evidence`` reason codes get a REAL golden-set item instead of staying at
+    the contract-test level only. Consumed ONLY by ``rag_app.eval.runner.evaluate``'s
+    per-item loop (see that module's ``_PreparedReplyChat`` for the injection seam, and why
+    it can never be reached from a live request/env): ``answer`` replaces the single
+    ``chat(..., call_type="answer")`` reply for this item; ``groundedness`` (optional)
+    replaces the single ``chat(..., call_type="groundedness")`` verdict too -- only consumed
+    if the pipeline's own real logic actually reaches that call (an ``unsupported_claim``
+    item's uncited ``answer`` makes ``generation.answer_from_chunks`` abstain BEFORE the
+    groundedness judge is ever invoked, so it is left unset there). Retrieval, the abstention/
+    guard logic and the reason-code attachment all still run for real against whatever
+    ``retrieve()`` actually returns for the item's own ``question``/``version`` -- only the
+    model's own wording is replaced, and only for this one item.
+
+    v1 golden set (`GoldenItem`) only, by design (DEC-144 scope): `Turn`/`load_dialogues`
+    below are untouched."""
+
+    answer: str
+    groundedness: str | None = None
+
+
+@dataclass(frozen=True)
 class GoldenItem:
     id: str
     question: str
@@ -44,6 +68,22 @@ class GoldenItem:
     # never hard-coded anywhere in code. Defaults to `()` (no-op) so every existing fixture row
     # without the key keeps loading unchanged.
     required_facts: tuple[str, ...] = ()
+    # T15.19.3 (abstain-contract, DEC-092/118): the abstention reason code
+    # (`rag_app.abstention.ABSTENTION_REASONS`) this item expects when the pipeline abstains --
+    # `None` (the default, every pre-existing fixture row) means "no expectation", never
+    # checked (`rag_app.eval.deterministic.check_abstention_reason`'s own no-op rule).
+    expected_abstention_reason: str | None = None
+    # T15.19.3 fix round 3 (DEC-144): see `PreparedReply`'s own docstring. `None` (every
+    # pre-existing row, and every item that does not need one) is a no-op: `evaluate()` calls
+    # the REAL chat client unchanged.
+    prepared_reply: PreparedReply | None = None
+
+
+def _prepared_reply_from_row(row: dict[str, Any]) -> PreparedReply | None:
+    prepared = row.get("prepared_reply")
+    if prepared is None:
+        return None
+    return PreparedReply(answer=prepared["answer"], groundedness=prepared.get("groundedness"))
 
 
 def load_golden_set(path: Path = DEFAULT_GOLDEN_SET) -> list[GoldenItem]:
@@ -64,6 +104,8 @@ def load_golden_set(path: Path = DEFAULT_GOLDEN_SET) -> list[GoldenItem]:
                     version=row.get("version"),
                     answerable=bool(row["answerable"]),
                     required_facts=tuple(row.get("required_facts", ())),
+                    expected_abstention_reason=row.get("expected_abstention_reason"),
+                    prepared_reply=_prepared_reply_from_row(row),
                 )
             )
     return items
@@ -90,6 +132,9 @@ class Turn:
     # T15.17.7 (exam-v2-facts): same meaning as `GoldenItem.required_facts` above, for a v2
     # turn. Defaults to `()`.
     required_facts: tuple[str, ...] = ()
+    # T15.19.3 (abstain-contract): same meaning as `GoldenItem.expected_abstention_reason`
+    # above, for a v2 turn. Defaults to `None` (no-op).
+    expected_abstention_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.expected_intent not in ALLOWED_INTENTS:
@@ -130,6 +175,7 @@ def _turn_from_row(row: dict[str, Any]) -> Turn:
         answerable=row.get("answerable"),
         ground_truth=row.get("ground_truth"),
         required_facts=tuple(row.get("required_facts", ())),
+        expected_abstention_reason=row.get("expected_abstention_reason"),
     )
 
 
@@ -148,6 +194,7 @@ def _wrap_legacy_row(row: dict[str, Any]) -> Dialogue:
         answerable=bool(row["answerable"]),
         ground_truth=row.get("ground_truth"),
         required_facts=tuple(row.get("required_facts", ())),
+        expected_abstention_reason=row.get("expected_abstention_reason"),
     )
     return Dialogue(id=row["id"], turns=(turn,))
 
