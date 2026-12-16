@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from typing import cast
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -102,7 +103,9 @@ def _target_user(session: SessionDep, user_id: str) -> User:
 )
 def admin_doc_bucket_get(user_id: str, session: SessionDep) -> DocBucketsResponse:
     target = _target_user(session, user_id)
-    buckets = [_out(doc_bucket.peek(session, target.id, channel)) for channel in doc_bucket.CHANNELS]
+    buckets = [
+        _out(doc_bucket.peek(session, target.id, channel)) for channel in doc_bucket.CHANNELS
+    ]
     return DocBucketsResponse(user_id=user_id, buckets=buckets)
 
 
@@ -132,11 +135,15 @@ def admin_doc_bucket_set(
     target = _target_user(session, user_id)
     if channel not in doc_bucket.CHANNELS:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such channel")
+    # mypy cannot narrow a `str` to `doc_bucket.Channel` from an `in <tuple variable>` check
+    # alone (only a literal tuple/list spelled inline narrows) -- the check just above already
+    # proved it, this cast only tells the type checker what is already guaranteed at runtime.
+    validated_channel = cast(doc_bucket.Channel, channel)
     try:
         bucket_status = doc_bucket.admin_set_limits(
             session,
             target.id,
-            channel,  # type: ignore[arg-type]  -- validated against CHANNELS just above
+            validated_channel,
             capacity=request.capacity,
             refill_seconds=request.refill_seconds,
         )

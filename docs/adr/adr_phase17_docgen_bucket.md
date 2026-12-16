@@ -6,10 +6,10 @@
   route or shows the section — the only planned consumers, `17-doc-gen`'s enqueue path and
   `17-mcp-docgen`'s MCP tool, are not built yet.
 - **Branch:** `blk/docgen-bucket` (from `next` @ `cbff7d4`).
-- **Related:** `PHASE_PLANNING.md` §17.3b ("Token bucket" item); `PARALLEL_PLAN.md` block
-  `docgen-bucket`; `rag_app.quota.doc_bucket`'s own module docstring (full formula); the
-  future `17-doc-gen` (enqueue check) and `17-mcp-docgen` (MCP tool) blocks, both declared
-  as hard dependents on this one.
+- **Related:** the phase 17 document-generator plan's "Token bucket" item;
+  `rag_app.quota.doc_bucket`'s own module docstring (full formula); the future `17-doc-gen`
+  (enqueue check) and `17-mcp-docgen` (MCP tool) blocks, both declared as hard dependents on
+  this one.
 
 ## Context
 
@@ -30,7 +30,7 @@ promotion flips the registration.
 
 **Two independent buckets per account**, keyed `(user_id, channel)` with `channel ∈
 {"web", "mcp"}` — never one shared counter. A burst through one channel cannot touch the
-other (PARALLEL_PLAN's own acceptance test for this block).
+other (this block's own acceptance test).
 
 **Atomicity without a row lock the caller manages.** `rag_app.quota.doc_bucket.consume()`
 is one SQL statement — `INSERT ... ON CONFLICT (user_id, channel) DO UPDATE ... WHERE
@@ -52,10 +52,10 @@ fractional interval already in progress is never lost. Nothing runs on a timer; 
 purely a function of two stored timestamps and `now`.
 
 **Defaults by account type are code constants** (`demo`: 5 tokens, +1 every 5h; `normal`:
-20 tokens, +1 every 72 min — PHASE_PLANNING's own numbers), used only the first time a row
-is created. `21-B` (the demo-department account-type signal) is a soft, not-yet-landed
-dependency: every caller gets the `normal` profile until it lands — a documented limitation,
-not a silent gap (PARALLEL_PLAN's own note on this block already says so).
+20 tokens, +1 every 72 min — the plan's own numbers for this block), used only the first
+time a row is created. `21-B` (the demo-department account-type signal) is a soft,
+not-yet-landed dependency: every caller gets the `normal` profile until it lands — a
+documented limitation, not a silent gap (this block's own plan already says so).
 
 **Admin override is a plain upsert that never resets usage.** `PUT
 /admin/doc-bucket/{user_id}/{channel}` sets `capacity`/`refill_seconds` directly — creating
@@ -92,7 +92,7 @@ never a security record) — defence in depth alongside `ON DELETE CASCADE`, sam
 - **No real account-type signal yet.** Every account gets the `normal` profile's defaults
   (20 tokens, 72 min) until `21-B` lands and threads the demo-department flag through
   `consume()`'s `account_type` parameter — not a bug, the documented soft dependency this
-  block was built against (PARALLEL_PLAN's own note).
+  block was built against (this block's own plan note).
 - **No "reset to default" admin action.** An admin can only set NEW, explicit limits — to
   revert to the account type's defaults, they re-enter the known numbers (20/4320 for
   `normal`, 5/18000 for `demo`). Ladder reasoning (DEC-100): nothing in T17.3b.6's Done-when

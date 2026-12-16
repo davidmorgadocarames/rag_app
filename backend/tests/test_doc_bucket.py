@@ -163,9 +163,7 @@ def test_consume_lazy_refill_from_timestamps_no_cron(db_engine: Engine) -> None:
     user_id = _make_user(db_engine)
     t0 = dt.datetime(2026, 12, 16, 12, 0, tzinfo=dt.UTC)
     with Session(db_engine) as session:
-        doc_bucket.admin_set_limits(
-            session, user_id, "web", capacity=2, refill_seconds=100, now=t0
-        )
+        doc_bucket.admin_set_limits(session, user_id, "web", capacity=2, refill_seconds=100, now=t0)
         session.commit()
         doc_bucket.consume(session, user_id, "web", now=t0)  # 2 -> 1
         doc_bucket.consume(session, user_id, "web", now=t0)  # 1 -> 0
@@ -186,7 +184,9 @@ def test_web_and_mcp_buckets_are_independent(db_engine: Engine) -> None:
     user_id = _make_user(db_engine)
     now = dt.datetime(2026, 12, 16, 12, 0, tzinfo=dt.UTC)
     with Session(db_engine) as session:
-        doc_bucket.admin_set_limits(session, user_id, "mcp", capacity=1, refill_seconds=3600, now=now)
+        doc_bucket.admin_set_limits(
+            session, user_id, "mcp", capacity=1, refill_seconds=3600, now=now
+        )
         session.commit()
         doc_bucket.consume(session, user_id, "mcp", now=now)  # drains the MCP bucket
         mcp_blocked = doc_bucket.consume(session, user_id, "mcp", now=now)
@@ -201,9 +201,7 @@ def test_admin_override_persists_across_later_consume_calls(db_engine: Engine) -
     user_id = _make_user(db_engine)
     now = dt.datetime(2026, 12, 16, 12, 0, tzinfo=dt.UTC)
     with Session(db_engine) as session:
-        doc_bucket.admin_set_limits(
-            session, user_id, "web", capacity=7, refill_seconds=42, now=now
-        )
+        doc_bucket.admin_set_limits(session, user_id, "web", capacity=7, refill_seconds=42, now=now)
         session.commit()
         result = doc_bucket.consume(session, user_id, "web", account_type="demo", now=now)
     # The admin's limits win over the "demo" defaults passed to consume() -- an admin edit is
@@ -220,7 +218,9 @@ def test_admin_set_limits_validates_inputs(db_engine: Engine) -> None:
         with pytest.raises(ValueError):
             doc_bucket.admin_set_limits(session, user_id, "web", capacity=5, refill_seconds=0)
         with pytest.raises(ValueError):
-            doc_bucket.admin_set_limits(session, user_id, "carrier-pigeon", capacity=5, refill_seconds=10)  # type: ignore[arg-type]
+            doc_bucket.admin_set_limits(
+                session, user_id, "carrier-pigeon", capacity=5, refill_seconds=10
+            )  # type: ignore[arg-type]
 
 
 # --- atomicity under real concurrency (no race, no overdraw) -----------------------------------

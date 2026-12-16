@@ -257,6 +257,7 @@ def consume(
             next_token_at=None,
         )
     existing = session.execute(_SELECT_SQL, {"user_id": user_id, "channel": channel}).first()
+    next_token_at: dt.datetime | None
     if existing is None:
         # Defensive only -- the conflict path above only runs when a row already exists.
         capacity, retry_after = defaults.capacity, defaults.refill_seconds
