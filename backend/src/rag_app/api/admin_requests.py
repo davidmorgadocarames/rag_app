@@ -26,13 +26,14 @@ ALREADY-enforced ``accounts:suspend_user:*``/``rollout:*`` switches, calling str
 ``rag_app.switches.store`` without changing that module at all -- it is owned by the
 concurrently-running block ``15-switches-wire`` at the time this block was written,
 the orchestration rules' "Concurrency": never edit another running block's declared files). "block
-IP" sets an ``accounts:block_ip:<ip_hmac>`` switch through the SAME ``set_switch`` call (the
-id string is built HERE, not in ``rag_app.switches.store``, for that same reason) but
-nothing in a request path checks it yet, and ``/admin/switches``' own ``enforced`` field
-cannot yet say so honestly either (``rag_app.api.admin_switches.
-NOT_YET_ENFORCED_PREFIXES`` is also outside this block's reach right now) -- both are
-follow-ups for whichever block next legitimately owns those two files (see this block's own
-report)."""
+IP" sets an ``accounts:block_ip:<ip_hmac>`` switch through the SAME ``set_switch`` call.
+
+**DEBT-104 (block ``block-ip-enforce``): now enforced for real.** The switch id is built by
+``rag_app.switches.store.accounts_block_ip_id`` (moved there once that module was free to
+edit -- see its own docstring), the request-path enforcement lives in a global middleware
+(``rag_app.api.app``, runs before auth/rate limiting/handlers on every route), and
+``rag_app.api.deps.refresh_block_ip_cache`` is called with this route's own session right
+after the commit below so the block takes effect on the very next request."""
 
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ from pydantic import BaseModel
 from rag_app.admin_audit import record_admin_action
 from rag_app.api import registry as feature_registry
 from rag_app.api.auth import CurrentUserDep
-from rag_app.api.deps import SessionDep, rate_limit_account
+from rag_app.api.deps import SessionDep, rate_limit_account, refresh_block_ip_cache
 from rag_app.api.schemas import StrictModel
 from rag_app.authz import require_permission_and_mfa
 from rag_app.csrf import require_csrf
@@ -61,15 +62,6 @@ router = APIRouter()
 # controls would let ?limit=1000000 force a huge, unbounded query.
 MAX_LIST_LIMIT = 200
 DEFAULT_LIST_LIMIT = 50
-
-
-def _accounts_block_ip_switch_id(ip_hmac: str) -> str:
-    """Builds the switch id INLINE rather than in ``rag_app.switches.store`` (see this
-    module's own docstring: that file is declared by the concurrently-running block
-    ``15-switches-wire``). Same ``"accounts:" + sub-key`` shape as
-    ``rag_app.switches.store.accounts_suspend_user_id`` -- a future block can move this one
-    line into that module once it is free to edit it, with no behaviour change."""
-    return f"accounts:block_ip:{ip_hmac}"
 
 
 class RequestLogOut(BaseModel):
@@ -194,7 +186,7 @@ def admin_requests_action(
     elif body.action == "block_ip":
         if row.ip_hmac is None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "this request has no IP to block")
-        switch_id = _accounts_block_ip_switch_id(row.ip_hmac)
+        switch_id = switch_store.accounts_block_ip_id(row.ip_hmac)
         category, mode = "accounts", "on"
     else:  # "switch_off_feature"
         if not body.feature_id:
@@ -224,6 +216,10 @@ def admin_requests_action(
         session, admin.id, f"request_action:{body.action}", target=str(request_id), result=mode
     )
     session.commit()
+    if body.action == "block_ip":
+        # DEBT-104: the next request from this IP must see the block immediately -- reuses
+        # this SAME (already-committed) session, no extra connection.
+        refresh_block_ip_cache(session)
     return RequestActionResponse(detail="Action applied.", switch_id=switch_id)
 
 
