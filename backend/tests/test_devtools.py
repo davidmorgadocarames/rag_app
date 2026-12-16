@@ -841,6 +841,91 @@ def test_schema_check_rejects_an_empty_string_fact(tmp_path: Path) -> None:
     assert schema_check.main(["--root", str(tmp_path)]) == 1
 
 
+# --- T20.0.2/T20.0.3 (block 20-A): backend/eval/code_golden_set.json ------------------------
+
+
+def _code_golden_item(**overrides: Any) -> dict[str, Any]:
+    item = {
+        "id": "sqli-py-01",
+        "language": "python",
+        "dialect": None,
+        "category": "sql_injection",
+        "cwe": "CWE-89",
+        "vulnerable_snippet": "cur.execute('SELECT * FROM t WHERE x = %s' % x)",
+        "reference_fix": "cur.execute('SELECT * FROM t WHERE x = ?', (x,))",
+        "explanation": "String formatting lets an attacker change the query.",
+        "source": "original",
+        "licence": "MIT",
+    }
+    item.update(overrides)
+    return item
+
+
+def test_repository_code_golden_set_has_at_least_5_per_category_per_language() -> None:
+    """Fails on pre-20-A code: the file does not exist yet."""
+    data = json.loads(
+        (REPO_ROOT / "backend" / "eval" / "code_golden_set.json").read_text(encoding="utf-8")
+    )
+    counts: dict[tuple[str, str], int] = {}
+    for row in data["items"]:
+        key = (row["category"], row["language"])
+        counts[key] = counts.get(key, 0) + 1
+    for category in schema_check.CODE_GOLDEN_CATEGORIES:
+        for language in schema_check.CODE_GOLDEN_LANGUAGES:
+            assert counts.get((category, language), 0) >= 5, (category, language)
+
+
+def test_schema_check_accepts_a_minimal_code_golden_set(tmp_path: Path) -> None:
+    """Fails on pre-20-A code: `check_code_golden` does not exist."""
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item()]}), encoding="utf-8"
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 0
+
+
+def test_schema_check_rejects_a_code_golden_item_with_unknown_category(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item(category="not_a_real_category")]}),
+        encoding="utf-8",
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_duplicate_code_golden_id(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item(), _code_golden_item()]}), encoding="utf-8"
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_javascript_item_without_a_dialect(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps(
+            {"items": [_code_golden_item(id="xss-js-01", language="javascript", dialect=None)]}
+        ),
+        encoding="utf-8",
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_skips_code_golden_set_when_file_absent(tmp_path: Path) -> None:
+    """No backend/eval/ at all (the other schema-check tmp_path fixtures): not an error."""
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 0
+
+
 # --- gate project isolation -----------------------------------------------------------
 
 
