@@ -517,6 +517,28 @@ step_parity() {
 # -- the project-wide exceptions, see that file's own header) + the T16.1.2 "aks has no dev-only
 # flag" assertion. No cluster needed (fast tier + CI's cheap-checks job). Delegates to
 # scripts/k8s/smoke-16-1.sh so the same check runs identically from a developer's shell.
+#
+# gate_replicas_preflight (gaps-ops, THREAT_MODEL.md:332-338): the in-memory rate limiters
+# (ratelimit.py) are correct only for exactly ONE live replica -- a multi-IP flood could bypass
+# them entirely the moment a second replica runs, each with its own independent buckets. The
+# shared store that would make this safe (16-D/DEBT-097, Valkey-backed) has not landed, and
+# nothing in the repo proves it exists yet. Rather than trust every future manifest edit to
+# remember that, the gate itself refuses any rendered Deployment/ScaledObject whose
+# `replicas`/`maxReplicaCount` is > 1 -- fails loudly, names the overlay and the exact line, and
+# points at 16-D. Pulled out as its own re-entrant `--check-replicas-preflight <file>` entry
+# point (same pattern as --resolve-seed-files) so it is unit-testable on a plain YAML fixture,
+# with no kustomize/kubeconform/kube-linter toolchain required.
+gate_check_replicas_preflight() {
+  local file="$1" overlay="${2:-overlay}" bad_lines
+  bad_lines="$(grep -nE '^[[:space:]]*(replicas|maxReplicaCount):[[:space:]]*[2-9][0-9]*[[:space:]]*$' "$file" || true)"
+  if [ -n "$bad_lines" ]; then
+    echo "FAIL: $overlay sets replicas/maxReplicaCount > 1, but the shared rate-limiter store (16-D, DEBT-097) is not proven yet -- in-memory limiters (ratelimit.py) are correct for exactly one live replica (THREAT_MODEL.md). Land 16-D (Valkey-backed shared store) before raising this."
+    echo "$bad_lines"
+    return 1
+  fi
+  return 0
+}
+
 step_manifests() {
   command -v kustomize >/dev/null \
     || { missing_tool "kustomize (scripts/k8s/install-tools.sh kustomize)"; return; }
@@ -524,7 +546,17 @@ step_manifests() {
     || { missing_tool "kubeconform (scripts/k8s/install-tools.sh kubeconform)"; return; }
   command -v kube-linter >/dev/null \
     || { missing_tool "kube-linter (scripts/k8s/install-tools.sh kube-linter)"; return; }
-  bash "$REPO_ROOT/scripts/k8s/smoke-16-1.sh"
+  bash "$REPO_ROOT/scripts/k8s/smoke-16-1.sh" || return 1
+  local overlay rendered rc=0
+  for overlay in local aks; do
+    rendered="$(mktemp)"
+    if kustomize build --load-restrictor LoadRestrictionsNone \
+        "$REPO_ROOT/deploy/k8s/overlays/$overlay" > "$rendered" 2>/dev/null; then
+      gate_check_replicas_preflight "$rendered" "$overlay" || rc=1
+    fi
+    rm -f "$rendered"
+  done
+  return $rc
 }
 
 # --- --k8s mode steps (T16.1.8) ----------------------------------------------------------
@@ -2393,6 +2425,14 @@ case "${1:-}" in
     # exercises migrations_chain12() directly, no Docker/DB/lock/log needed.
     migrations_chain12
     exit 0
+    ;;
+  --check-replicas-preflight)
+    # Test-only re-entrant entry point (gaps-ops), same shape as --resolve-seed-files:
+    # exercises gate_check_replicas_preflight() directly on a plain YAML fixture file, no
+    # kustomize/kubeconform/kube-linter/Docker/lock/log needed.
+    shift
+    gate_check_replicas_preflight "$1" "${2:-overlay}"
+    exit $?
     ;;
 esac
 

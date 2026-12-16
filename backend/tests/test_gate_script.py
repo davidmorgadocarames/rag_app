@@ -980,6 +980,65 @@ def test_migrations_chain12_is_stable_across_different_absolute_paths(tmp_path: 
     assert len(chains[0]) == 12
 
 
+# ---------------------------------------------------------------------------
+# gate_check_replicas_preflight (gaps-ops, THREAT_MODEL.md:332-338): in-memory rate limiters
+# are correct only for exactly one live replica until the shared store (16-D/DEBT-097) lands --
+# the gate refuses any rendered manifest whose replicas/maxReplicaCount is > 1. Exercised via
+# the --check-replicas-preflight re-entrant entry point on a plain YAML fixture file, same
+# shape as --resolve-seed-files/--migrations-chain12 above: no kustomize/kubeconform/
+# kube-linter toolchain needed. These tests fail on the pre-fix gate.sh, which has neither the
+# flag nor the function and would simply print "unknown option".
+# ---------------------------------------------------------------------------
+
+
+def _check_replicas_preflight(
+    repo: Path, fixture: Path, overlay: str = "overlay"
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(repo / "scripts" / "gate.sh"), "--check-replicas-preflight", str(fixture), overlay],
+        cwd=repo,
+        env=_gate_env(repo),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@needs_tools
+def test_replicas_preflight_passes_on_replicas_1(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    fixture = tmp_path / "rendered.yaml"
+    fixture.write_text("kind: Deployment\nspec:\n  replicas: 1\n", encoding="utf-8")
+    proc = _check_replicas_preflight(repo, fixture, "local")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@needs_tools
+def test_replicas_preflight_fails_on_replicas_above_1(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    fixture = tmp_path / "rendered.yaml"
+    fixture.write_text("kind: Deployment\nspec:\n  replicas: 3\n", encoding="utf-8")
+    proc = _check_replicas_preflight(repo, fixture, "aks")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "FAIL: aks sets replicas/maxReplicaCount > 1" in proc.stdout
+    assert "16-D" in proc.stdout
+    assert "replicas: 3" in proc.stdout
+
+
+@needs_tools
+def test_replicas_preflight_fails_on_scaledobject_max_replica_count_above_1(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    fixture = tmp_path / "rendered.yaml"
+    fixture.write_text(
+        "kind: ScaledObject\nspec:\n  maxReplicaCount: 5\n", encoding="utf-8"
+    )
+    proc = _check_replicas_preflight(repo, fixture)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "maxReplicaCount: 5" in proc.stdout
+
+
 @needs_tools
 def test_the_legacy_top_level_seed_is_used_when_it_matches_the_head(tmp_path: Path) -> None:
     """Backward compatibility (F31): a tree that predates the per-head layout still works
