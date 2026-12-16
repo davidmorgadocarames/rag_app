@@ -12,11 +12,27 @@
 // note (DEBT-104) in both the confirm step and after a successful call, asserted below too.
 //
 // Seed data (E2E_REQPANEL_USER_EMAIL, its own throwaway account): one real successful login
-// (to learn its own user id via /auth/me, then logged out again) followed by 5 wrong
-// passwords (free, under LOCKOUT_THRESHOLD=5) and a 6th that trips the lock -- driven
-// directly against the real `/auth/login` route via `page.request`, never through the UI and
-// never `registerAndReachChat` (DA-14-D2-2's signup-velocity budget), exactly the real
-// traffic shape `rag_app.api.auth.login`'s own `request_log` writes are built for.
+// (to learn its own user id via /auth/me, then logged out again) followed by
+// LOCKOUT_THRESHOLD free wrong passwords (all 401, no lock yet), the suspend real-effect
+// check, and ONLY THEN two more wrong passwords that actually trip the lock (401, then 429)
+// -- driven directly against the real `/auth/login` route via `page.request`, never through
+// the UI and never `registerAndReachChat` (DA-14-D2-2's signup-velocity budget), exactly the
+// real traffic shape `rag_app.api.auth.login`'s own `request_log` writes are built for.
+//
+// Fix round 2: two bugs, not one. (1) The login lockout is NOT "threshold-th failure gets
+// 429" -- it is off-by-one in a second way on top of reqpanel-wire's own MFA off-by-one note
+// (status/blocks/reqpanel-wire.md): `rag_app.api.auth.login` reads `lockout.locked_until`
+// ONCE at the TOP of the request, before the current attempt's own
+// `lockout.record_failed_login` call runs. So the failure that actually sets `locked_until`
+// (the (LOCKOUT_THRESHOLD + 1)-th, per `rag_app/lockout.py`'s own
+// `failed_count + 1 > :threshold` CASE) still gets an ordinary 401 for ITSELF -- only the
+// NEXT request, which reads the now-set `locked_until` at its own top, gets 429. (2) Once
+// (1) was fixed and the lock really did trip right after the free failures, the later
+// suspend real-effect check (a correct-password login, expecting 403) started getting 429
+// instead -- the SAME account was still locked (60s: LOCKOUT_BASE_SECONDS * 2^1) when that
+// check ran a few seconds later, since the lock check runs BEFORE the suspended check. Fixed
+// by sequencing, not by waiting out the lock: the lock-tripping attempts now run AFTER the
+// suspend check, never before it (see "trip the lock" below).
 import { expect, test, type Page } from "@playwright/test";
 
 import { enrolAndStepUpMfa, loginAndReachChat } from "./helpers.ts";
@@ -33,6 +49,18 @@ test.skip(
 
 const WRONG_PASSWORD = `${ADMIN_PASSWORD}-wrong`;
 const CSRF_COOKIE_NAME = "__Host-secrag_csrf"; // must stay in sync with lib/api.ts
+
+// backend/src/rag_app/lockout.py `LOCKOUT_THRESHOLD` -- not exposed over any API, so named
+// here to match the one source of truth (not configurable via settings/env; same value in
+// every stack, incl. the gate's e2e one). The first LOCKOUT_THRESHOLD wrong passwords cost
+// nothing; the NEXT one (LOCKOUT_THRESHOLD + 1-th) is the failure whose own atomic upsert
+// sets `locked_until` -- see the file header comment for why even THAT attempt still gets a
+// plain 401, and only the one after it (LOCKOUT_THRESHOLD + 2-th overall) gets 429.
+const LOCKOUT_THRESHOLD = 5;
+// 1 real success + LOCKOUT_THRESHOLD free wrong-password `invalid_credentials` rows, BEFORE
+// the lock is ever tripped (see the "trip the lock" comment below for why that step is
+// deliberately done LATER, after the suspend real-effect check, not here).
+const USER_ROWS_COUNT = LOCKOUT_THRESHOLD + 1;
 
 // A real, launched, non-dev_only, rollout-eligible feature id -- DISTINCT from
 // switches.spec.ts's own "admin-api" target, so the two specs' rollout mutations can never
@@ -89,14 +117,18 @@ test("an admin filters the live request log and applies suspend/block/switch-off
     headers: { "X-CSRF-Token": logoutCsrf ?? "" },
   });
 
-  // 5 free failures, then a 6th that trips the lock -- `locked`'s own request_log row never
-  // carries a user_id (rag_app.api.auth.login's locked branch never looks the user up).
-  for (let i = 0; i < 5; i++) {
+  // LOCKOUT_THRESHOLD free failures -- none of these trips the lock yet (see the
+  // LOCKOUT_THRESHOLD comment above). Deliberately stops HERE, below the threshold: the
+  // actual lock is tripped much later (see "trip the lock" below), AFTER the suspend
+  // real-effect check, never before it -- `locked_until` on this same account would
+  // otherwise still be in the future (lock duration 60s: LOCKOUT_BASE_SECONDS * 2^1) when
+  // that check runs a correct-password login a few seconds later, turning its expected 403
+  // into an unrelated 429 (fix round 2 found this the hard way: the OLD code tripped the
+  // lock here, before the suspend check, and that is exactly what broke it).
+  for (let i = 0; i < LOCKOUT_THRESHOLD; i++) {
     const resp = await attemptLogin(page, USER_EMAIL as string, WRONG_PASSWORD);
     expect(resp.status()).toBe(401);
   }
-  const lockedResp = await attemptLogin(page, USER_EMAIL as string, WRONG_PASSWORD);
-  expect(lockedResp.status()).toBe(429);
 
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
@@ -113,10 +145,10 @@ test("an admin filters the live request log and applies suspend/block/switch-off
     const rows = panel.locator("tbody tr[data-testid^='request-row-']");
 
     // Filter by this exact user's own id (a real UUID, exclusive to this throwaway
-    // account) -- 1 success + 5 invalid_credentials = 6 rows.
+    // account) -- USER_ROWS_COUNT rows (see its own comment above).
     await filters.getByLabel("User id").fill(userId);
     await filters.getByRole("button", { name: "Apply" }).click();
-    await expect(rows).toHaveCount(6);
+    await expect(rows).toHaveCount(USER_ROWS_COUNT);
     await page.screenshot({
       path: "test-results/requests-screens/02-filtered-user.png",
       fullPage: true,
@@ -124,9 +156,10 @@ test("an admin filters the live request log and applies suspend/block/switch-off
 
     // DA-15-reqpanel-fe-1: `since`/`until` really narrow the table (combined with the same
     // user_id filter) -- a `since` in the future (after every one of this run's own rows)
-    // narrows to 0; a `since` well in the past still shows all 6. Same for `until` from the
-    // other side. Left set to a wide [farPast, farFuture] window afterwards (never narrows
-    // anything further below), so the rest of this test is unaffected.
+    // narrows to 0; a `since` well in the past still shows all USER_ROWS_COUNT again. Same
+    // for `until` from the other side. Left set to a wide [farPast, farFuture] window
+    // afterwards (never narrows anything further below), so the rest of this test is
+    // unaffected.
     const farFuture = toDatetimeLocal(new Date(Date.now() + 60 * 60 * 1000));
     const farPast = toDatetimeLocal(new Date(Date.now() - 60 * 60 * 1000));
     await filters.getByLabel("Since").fill(farFuture);
@@ -134,13 +167,13 @@ test("an admin filters the live request log and applies suspend/block/switch-off
     await expect(rows).toHaveCount(0);
     await filters.getByLabel("Since").fill(farPast);
     await filters.getByRole("button", { name: "Apply" }).click();
-    await expect(rows).toHaveCount(6);
+    await expect(rows).toHaveCount(USER_ROWS_COUNT);
     await filters.getByLabel("Until").fill(farPast);
     await filters.getByRole("button", { name: "Apply" }).click();
     await expect(rows).toHaveCount(0);
     await filters.getByLabel("Until").fill(farFuture);
     await filters.getByRole("button", { name: "Apply" }).click();
-    await expect(rows).toHaveCount(6);
+    await expect(rows).toHaveCount(USER_ROWS_COUNT);
 
     // "Suspend user" on one of this user's own invalid_credentials rows.
     const suspendRow = rows.filter({ hasText: "invalid_credentials" }).first();
@@ -149,11 +182,25 @@ test("an admin filters the live request log and applies suspend/block/switch-off
     await expect(suspendRow.getByRole("button", { name: "Confirm suspend?" })).toHaveCount(0);
 
     // Proves the suspend is REAL (not just a UI click): the same account, even with its
-    // correct password, is now refused with 403 "account suspended".
+    // correct password, is now refused with 403 "account suspended". Must run BEFORE the
+    // lock is tripped below (not just before the earlier LOCKOUT_THRESHOLD free failures) --
+    // see the "LOCKOUT_THRESHOLD free failures" comment above for why.
     const afterSuspend = await attemptLogin(page, USER_EMAIL as string, ADMIN_PASSWORD as string);
     expect(afterSuspend.status()).toBe(403);
 
-    // Filter by kind+result -- exclusive to this spec's own 6-failure drill (no other spec
+    // Trip the lock now (safe to do so only after the suspend check above): one more wrong
+    // password (the (LOCKOUT_THRESHOLD + 1)-th overall) is the failure whose own atomic
+    // upsert sets `locked_until` -- its own response is still an ordinary 401 (the route's
+    // locked_until check runs BEFORE that failure is recorded). The account being suspended
+    // by now does not change this: a wrong password is rejected before the suspended check
+    // is ever reached. Only the NEXT request (LOCKOUT_THRESHOLD + 2-th overall) reads the
+    // now-set `locked_until` at its own top and gets 429.
+    const stillWrong = await attemptLogin(page, USER_EMAIL as string, WRONG_PASSWORD);
+    expect(stillWrong.status()).toBe(401);
+    const lockedResp = await attemptLogin(page, USER_EMAIL as string, WRONG_PASSWORD);
+    expect(lockedResp.status()).toBe(429);
+
+    // Filter by kind+result -- exclusive to this spec's own lockout drill (no other spec
     // in this shared gate run intentionally locks a LOGIN account; MFA's own lockout is a
     // different `kind`).
     await filters.getByLabel("User id").fill("");
