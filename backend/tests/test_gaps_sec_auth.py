@@ -8,6 +8,15 @@ DA-gaps-sec-1 fix (2026-12-16): `VerifyEmailRequest` has no `email` field, so `r
 now keys the recipient/recipient-IP buckets by the submitted `token` instead of a shared literal
 -- see `test_auth_verify_rate_limits_do_not_collapse_different_callers_into_one_bucket` below for
 the exact lockout scenario this closes, and the DA finding in the gaps-sec block review.
+
+F111 fix (lifespan-db-fix, 2026-12-16): `/auth/verify`'s `rate_limit_email` dependency is the
+FIRST real 429 this file drives -- same as `test_wake.py`'s/`test_csp_report.py`'s own routes,
+the 429 path synchronously calls `_record_rate_limit_block` (`rag_app.api.deps`), which opens
+its OWN engine via `make_engine()` (`rag_app.db.session`), reading `DATABASE_URL` straight from
+the environment (`JobSettings`) -- NOT affected by this file's `get_session`/
+`get_email_abuse_limiter` dependency overrides, which only replace what FastAPI's own DI
+resolves. See `_no_live_database` below for why every test here pins that URL to a
+deliberately unreachable address.
 """
 
 from __future__ import annotations
@@ -31,6 +40,29 @@ from rag_app.email_abuse import (
 BASE_URL = "https://testserver"
 CLIENT_IP_KEY = "k" * 36
 PATH = "/auth/verify"
+
+
+@pytest.fixture(autouse=True)
+def _no_live_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F111 (DEBT-104 fix, same shape `test_wake.py`'s/`test_csp_report.py`'s own
+    `_no_live_database`): `test_auth_verify_is_rate_limited_per_ip`/
+    `test_auth_verify_single_attacker_varying_the_token_is_still_rate_limited` below each
+    drive their bucket to a real 429, which calls `_record_rate_limit_block`
+    (`rag_app.api.deps`) -- it opens a REAL engine from `DATABASE_URL` at call time, with no
+    marker/fixture enforcing isolation the way `@pytest.mark.db` tests get
+    (`backend/tests/conftest.py`'s `_db_tests_use_the_harness_database` explicitly SKIPS
+    non-`db` tests). Plain `pytest` (this file's own gate step, no `db` marker) never sets
+    `DATABASE_URL` on its own, but when it runs as ONE step inside a single
+    `scripts/gate.sh --only ...` invocation that ALSO brings up the real gate stack for an
+    EARLIER step (`db-tests`, `security-suite`, ...), that stack's own `DATABASE_URL` stays
+    exported globally for every LATER step too -- so this file's 429 would silently SUCCEED
+    instead of failing closed, writing a real `rate_limit_block` audit row into the SHARED
+    `secrag_gate` database and tripping the DA-B-3 guard (reproduced for real: F111). A
+    deliberately unreachable, well-formed URL (never an unset/deleted env var, which would
+    fall back to `Settings.database_url`'s own dev-Postgres default and could just as easily
+    write into a DEVELOPER'S REAL local database instead) restores this file's "no DB needed"
+    guarantee regardless of what else happens to be up when it runs."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://x:x@127.0.0.1:1/x")
 
 
 @pytest.fixture()

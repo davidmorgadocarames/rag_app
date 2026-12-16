@@ -305,6 +305,12 @@ def test_the_api_lifespan_warms_up_the_shared_reranker(monkeypatch: pytest.Monke
     monkeypatch.setattr(app_module, "get_settings", lambda: _settings())
     monkeypatch.setattr(app_module, "check_master_key_fingerprint", lambda *_a: "match")
     monkeypatch.setattr(app_module.reranking, "get_shared_reranker", lambda: _FakeReranker())
+    # F111 (DEBT-104 fix): `load_block_ip_cache_at_startup` builds its OWN engine from
+    # `DATABASE_URL`/`JobSettings` (`rag_app.api.deps`/`rag_app.db.session`) -- a SEPARATE
+    # settings read from the `get_settings` patched above, and cached in a process-wide
+    # singleton once built for real. Same fix as `test_env_guard.py`'s own
+    # `_no_block_ip_cache_load`.
+    monkeypatch.setattr(app_module, "load_block_ip_cache_at_startup", lambda: None)
     with TestClient(create_app()):
         pass
     assert calls == [True]
@@ -332,6 +338,8 @@ def test_the_api_lifespan_fires_the_background_ollama_warm_up_before_the_reranke
     monkeypatch.setattr(app_module, "check_master_key_fingerprint", lambda *_a: "match")
     monkeypatch.setattr(app_module.reranking, "get_shared_reranker", lambda: _FakeReranker())
     monkeypatch.setattr(app_module.warmup, "trigger_warm_up", lambda: calls.append("ollama"))
+    # F111 (DEBT-104 fix): same reasoning as the test above -- see that one's comment.
+    monkeypatch.setattr(app_module, "load_block_ip_cache_at_startup", lambda: None)
     with TestClient(create_app()):
         pass
     assert calls == ["ollama", "reranker"]
@@ -368,6 +376,8 @@ def test_the_api_lifespan_passes_the_configured_bind_addr_to_the_metrics_server(
     monkeypatch.setattr(app_module, "check_master_key_fingerprint", lambda *_a: "match")
     monkeypatch.setattr(app_module.metrics, "start_metrics_server", _fake_start)
     monkeypatch.setattr(app_module.reranking, "get_shared_reranker", lambda: _NoopReranker())
+    # F111 (DEBT-104 fix): same reasoning as the two tests above -- see the first one's comment.
+    monkeypatch.setattr(app_module, "load_block_ip_cache_at_startup", lambda: None)
     with TestClient(create_app()):
         pass
     assert calls == [(9100, "127.0.0.1")]
