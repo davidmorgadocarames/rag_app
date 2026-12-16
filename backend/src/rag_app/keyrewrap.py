@@ -39,10 +39,21 @@ Safety (Changes-since-plan note, 15-B2):
   committed but the operator's own connection dropped before they saw the confirmation), the
   tool reports success without touching anything else -- a safe re-run, not a refusal.
 - The row lock (``SELECT ... FOR UPDATE`` on ``master_key_fingerprint``) serialises two
-  concurrent rewrap attempts against EACH OTHER, but this tool takes no lock against the
-  live API inserting a NEW ``user_keys``/``user_mfa`` row mid-rotation (self-reported
-  boundary, see the ADR): run rotation with the app stopped, or accept re-running it once
-  more immediately afterwards (idempotent, see above) to pick up anything created meanwhile.
+  concurrent rewrap attempts against EACH OTHER. **gaps-sec fix (2026-12-15), closed for
+  real in DA-gaps-sec-2 (2026-12-16):** this tool also takes a Postgres advisory lock
+  (``rag_app.keyrewrap_guard.acquire_rotation_lock``, EXCLUSIVE) for the WHOLE of its own
+  transaction. Every write path that can insert a new ``user_keys``/``user_mfa`` row
+  (``POST /auth/register``, the admin-created-account and MFA-enroll routes, and the
+  operator CLI ``rag_app.admin``) probes that same lock first (``rag_app.keyrewrap_guard.
+  rotation_in_progress``) for a fast, friendly ``503`` in the common case, and additionally
+  takes a SHARED advisory lock on the same key (``rag_app.keyrewrap_guard.
+  acquire_writer_lock``) for the WHOLE of its own write transaction. Postgres's lock manager
+  genuinely serialises the two lock modes (an EXCLUSIVE request can only be granted once
+  every currently-held SHARED lock's transaction ends, and queues ahead of any LATER SHARED
+  request) -- this is no longer a narrowed, "belt-and-braces" window, it is closed: no write
+  can land between a rotation's lock acquisition and its own snapshot read. No longer only a
+  runbook step ("scale the backend to zero first") either, though scaling to zero for a real
+  rotation remains a reasonable extra precaution, not a requirement.
 """
 
 from __future__ import annotations
@@ -56,6 +67,7 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import Connection
 
 from rag_app.keycheck import FINGERPRINT_ALGORITHM, fingerprint
+from rag_app.keyrewrap_guard import acquire_rotation_lock
 
 DATABASE_URL_ENV = "KEY_REWRAP_DATABASE_URL"
 OLD_KEY_ENV = "OLD_DATA_MASTER_KEY"
@@ -146,6 +158,12 @@ def rewrap(*, dry_run: bool) -> int:
         conn = engine.connect()
         trans = conn.begin()
         try:
+            # gaps-sec fix (2026-12-15, docs/adr/adr_phase15_security_advanced.md ~865-870):
+            # blocks until free, then held for the rest of THIS transaction (auto-released at
+            # commit/rollback below) -- every write path's own `rotation_in_progress` probe
+            # now sees a real rotation as "in progress" for its whole run, not just the
+            # row-lock window the FOR UPDATE select below already covers.
+            acquire_rotation_lock(conn)
             stored = conn.execute(
                 text(
                     "SELECT fingerprint, algorithm FROM master_key_fingerprint WHERE id = 1"

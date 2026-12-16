@@ -137,10 +137,18 @@ must call
 
 ## Self-reported boundaries (not hidden)
 
-- `rag_app.security_signoff.feature_code_hash`: a route-only feature (no `modules` listed)
-  falls back to a stable identity string rather than hashing its actual route handler code
-  -- a change to such a feature's code today does not invalidate its sign-off automatically.
-  Giving every route-backed feature a `modules` entry is a reasonable follow-up.
+- **Fixed (gaps-sec, 2026-12-15 -- was a self-reported boundary).**
+  `rag_app.security_signoff.feature_code_hash` used to fall back to a stable identity string
+  for a route-only feature (no `modules` listed), so a change to its actual route handler
+  code never invalidated its sign-off automatically. Every REGISTRY entry that declares
+  `router_tags` now ALSO declares `modules` naming the real file(s) that define its routes
+  (e.g. `identity-registration-verification` -> `rag_app.api.auth`, `admin-api` ->
+  `rag_app.api.admin`) -- the fallback string is now only ever used for entries with
+  NEITHER `router_tags` nor `modules` (a handful of narrative/documentation-only entries
+  that have no single backing module to hash at all, e.g. `rag-rerank`). The fallback
+  itself is unchanged for that narrower, genuinely-code-free case.
+  `backend/tests/test_dormant_security_signoff.py` proves a route-only entry's hash now
+  changes when its module's source changes.
 - `isFeatureVisible` (`frontend/lib/features.ts`) treats `"percentage"`/`"groups"` rollout as
   visible -- the PER-USER evaluation of those two modes (e.g. "is THIS user in the rolled-out
   10%") is `15-switches-be`'s own server-side answer, not built here.
