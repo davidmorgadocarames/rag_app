@@ -11,7 +11,7 @@
 - **Branch:** `blk/exam-v2-gate` (worktree-policy-v2, from `next`); `blk/exam-v2-facts` for
   T15.17.7.
 - **Related:** the exam/IaC cascading review (the
-  cascading review this whole exam-v2 sub-phase implements, DEC-090); `docs/adr/` phase 14's
+  decision this whole exam-v2 sub-phase implements, DEC-090); `docs/adr/` phase 14's
   `adr_phase14_assistant.md` (DEC-064's seed-42/temperature-0 determinism story this block
   extends); the exam-quarantine block review (the quarantine mechanism this block's
   deterministic checks are deliberately excluded from); the F79-investigate block review
