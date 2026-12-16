@@ -4,8 +4,15 @@ Checks, without any stack:
 
 - ``eval/golden_set.jsonl`` — one JSON object per line with exactly the keys the loader and the
   runner use (plus the OPTIONAL ``required_facts`` key, T15.17.7, block exam-v2-facts: a list
-  of non-empty strings naming codes/terms a correct answer must contain, absent on most rows);
-  unique ids; answerable items name an ``expected_doc``, negative ones do not;
+  of non-empty strings naming codes/terms a correct answer must contain, absent on most rows;
+  the OPTIONAL ``expected_abstention_reason`` key, T15.19.3, block abstain-contract: one of
+  ``rag_app.abstention.ABSTENTION_REASONS``, only on a negative item; and the OPTIONAL
+  ``prepared_reply`` key, T15.19.3 fix round 3/DEC-144: ``{"answer": "...", "groundedness":
+  "..."}`` — a PREPARED, fault-injected model reply only valid on a negative item whose
+  ``expected_abstention_reason`` is ``unsupported_claim``/``contradictory_evidence``, the two
+  codes a real local model cannot be reliably steered into on its own, see
+  ``rag_app.eval.runner._PreparedReplyChat``); unique ids; answerable items name an
+  ``expected_doc``, negative ones do not;
 - ``eval/judge_labels.jsonl`` — the judge-validation labels (keys, unique ids, known buckets);
 - ``eval/thresholds.json`` / ``eval/baseline_metrics.json`` — every gated metric present, a
   number in [0, 1];
@@ -25,11 +32,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rag_app.abstention import ABSTENTION_REASONS
+
 METRICS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
 GOLDEN_KEYS = {"id", "question", "ground_truth", "expected_doc", "version", "answerable"}
 # T15.17.7 (exam-v2-facts): OPTIONAL -- most rows have no `required_facts` key at all; only
 # the items whose correct answer names a stable, unambiguous code/term set it.
-GOLDEN_OPTIONAL_KEYS = {"required_facts"}
+# T15.19.3 (abstain-contract): OPTIONAL -- `expected_abstention_reason`, only on the negative
+# items this block's own exam check (`rag_app.eval.deterministic.check_abstention_reason`)
+# names a reason for.
+# T15.19.3 fix round 3 (DEC-144): OPTIONAL -- `prepared_reply`, only on the two negative items
+# whose `expected_abstention_reason` is `unsupported_claim`/`contradictory_evidence`.
+GOLDEN_OPTIONAL_KEYS = {"required_facts", "expected_abstention_reason", "prepared_reply"}
+_PREPARED_REPLY_REASONS = {"unsupported_claim", "contradictory_evidence"}
 LABEL_KEYS = {"id", "bucket", "question", "reference", "candidate", "label"}
 LABEL_BUCKETS = {"found", "edge", "abstain"}
 
@@ -99,6 +114,41 @@ def check_golden(path: Path, corpus_docs: set[str] | None, errors: list[str]) ->
                 isinstance(fact, str) and fact for fact in facts
             ):
                 errors.append(f"{where}: required_facts must be a list of non-empty strings")
+        if "expected_abstention_reason" in row:
+            reason = row["expected_abstention_reason"]
+            if reason not in ABSTENTION_REASONS:
+                errors.append(
+                    f"{where}: expected_abstention_reason must be one of "
+                    f"{sorted(ABSTENTION_REASONS)}"
+                )
+            if row["answerable"] is not False:
+                errors.append(
+                    f"{where}: expected_abstention_reason only applies to a negative item"
+                )
+        if "prepared_reply" in row:
+            prepared = row["prepared_reply"]
+            reason = row.get("expected_abstention_reason")
+            if reason not in _PREPARED_REPLY_REASONS:
+                errors.append(
+                    f"{where}: prepared_reply only applies when expected_abstention_reason is "
+                    f"one of {sorted(_PREPARED_REPLY_REASONS)}"
+                )
+            if not isinstance(prepared, dict) or not (set(prepared) <= {"answer", "groundedness"}):
+                errors.append(
+                    f"{where}: prepared_reply must be an object with only 'answer' and "
+                    "optional 'groundedness' keys"
+                )
+            else:
+                if not isinstance(prepared.get("answer"), str) or not prepared["answer"].strip():
+                    errors.append(f"{where}: prepared_reply.answer must be a non-empty string")
+                if "groundedness" in prepared and prepared["groundedness"] not in (
+                    "GROUNDED",
+                    "NOT_GROUNDED",
+                ):
+                    errors.append(
+                        f"{where}: prepared_reply.groundedness must be 'GROUNDED' or "
+                        "'NOT_GROUNDED'"
+                    )
     return len(rows)
 
 

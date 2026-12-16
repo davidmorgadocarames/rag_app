@@ -62,7 +62,7 @@ This block's own declared file is `rag_app.api.admin_switches` (not under the
 auto-discovered package); `rag_app.api.features.switches` is a one-line
 `from rag_app.api import admin_switches` shim so `discover_feature_modules()` still picks
 it up with zero edits to `rag_app.api.app` (owned by `guardrail-fix-1` throughout this
-block's run) — see "Deviations" in `status/blocks/15-switches-be.md` for why this extra
+block's run) — see "Deviations" in the 15-switches-be block review for why this extra
 file was not pre-declared.
 
 **Fix round 1 (DA-15-switches-be-1): suspension is checked at login AND per-request.**

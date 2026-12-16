@@ -121,16 +121,15 @@ def test_reworded_public_text_passes(tmp_path: Path) -> None:
 
 
 def test_repository_docs_never_name_a_private_file() -> None:
-    """Same scan `private_names.main()` runs: pass each file's repo-relative path so the
-    (file, exact line text) grandfather list (pre-existing status/blocks|proposals/
-    citations predating the DA-22-attack-inventory-2 widening, see private_names.py) applies
-    -- a brand-new occurrence anywhere, or an edit to a grandfathered line, still fails here."""
+    """Same scan `private_names.main()` runs over every tracked public doc (DEBT-102: the
+    38 pre-existing ADR citations of a private planning path were reworded to neutral prose
+    and the exact-text grandfather list dropped, so this is now a plain, unconditional scan)."""
     if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
         pytest.skip("not a git checkout")
     hits = [
         h
         for path in private_names.tracked_markdown(REPO_ROOT)
-        for h in private_names.check_file(path, path.relative_to(REPO_ROOT).as_posix())
+        for h in private_names.check_file(path)
     ]
     assert hits == []
 
@@ -724,6 +723,66 @@ def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
     # None of the real ciphertext values (712-936 chars each, see the ADR) were ever flagged
     # -- only our short injected secret was.
     assert all(len(s) < 300 for s in secrets_found)
+
+
+# --- DEBT-042: mailbox-leak rule actually fires -----------------------------------------
+
+
+def _mailbox_fixture() -> str:
+    """A real-shaped free-mail address, built from parts at CALL time so no commit of this
+    file ever contains the contiguous literal gitleaks' own `secrag-real-sender-mailbox`
+    rule looks for (F107, 2026-12-16): worktrees share one git object store, so even an
+    unpushed commit's objects are reachable from every OTHER worktree's own gitleaks run
+    (its pre-push hook scans history with ITS OWN `.gitleaks.toml`, which would not have any
+    allowlist entry this branch might add) -- breaking other blocks' pushes before this
+    branch ever reaches origin. Never give this value its own top-level literal; only build
+    it inside a function body, and never write it to a path git tracks."""
+    return "leaked.sender" + "@" + "gmail.com"
+
+
+def test_real_sender_mailbox_rule_matches_a_real_address_not_the_documented_placeholders() -> None:
+    rule = _gitleaks_rule("secrag-real-sender-mailbox")
+    assert rule.search(f"SMTP_FROM={_mailbox_fixture()}")
+    # .env.example's own documented placeholder and GitHub's noreply format must never fire.
+    assert not rule.search("SMTP_FROM=no-reply@example.com")
+    assert not rule.search("123456+user@users.noreply.github.com")
+
+
+@needs_gitleaks_binary
+def test_real_sender_mailbox_rule_fires_under_the_real_gitleaks_binary(tmp_path: Path) -> None:
+    """DEBT-042 end-to-end: the real `gitleaks` binary + the project's real `.gitleaks.toml`
+    actually flag a realistic sender address -- written only to a throwaway `tmp_path` file
+    that is never part of this (or any) git history, so this test needs no allowlist entry
+    at all (see `_mailbox_fixture`'s docstring for why embedding the literal in a tracked
+    file instead would be unsafe here). Fails on the old rule-less config."""
+    leaked = tmp_path / "leaked.py"
+    leaked.write_text(f'FIXTURE = "{_mailbox_fixture()}"\n', encoding="utf-8")
+    report_path = tmp_path / "report.json"
+    gitleaks = _find_gitleaks_binary()
+    assert gitleaks is not None
+    subprocess.run(
+        [
+            str(gitleaks),
+            "dir",
+            ".",
+            "--config",
+            str(REPO_ROOT / ".gitleaks.toml"),
+            "--report-format",
+            "json",
+            "--report-path",
+            str(report_path),
+            "--exit-code",
+            "0",
+            "--no-banner",
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    findings = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
+    assert any(f["RuleID"] == "secrag-real-sender-mailbox" for f in findings), findings
 
 
 # --- schema-check ---------------------------------------------------------------------
