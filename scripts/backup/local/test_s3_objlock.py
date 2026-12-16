@@ -185,9 +185,14 @@ class GetBucketDefaultRetentionTest(unittest.TestCase):
         mode, days = self._client_with_response(200, body).get_bucket_default_retention("b")
         self.assertEqual((mode, days), (None, None))
 
-    def test_non_200_returns_none_none(self) -> None:
-        mode, days = self._client_with_response(404, "").get_bucket_default_retention("b")
-        self.assertEqual((mode, days), (None, None))
+    def test_non_200_raises_s3_error(self) -> None:
+        # 16a-backup-iam fix round 1 (DA finding 1): a non-200 response (403/404/500) must NOT
+        # be reported the same way as a confirmed-absent rule -- it raises, so the caller
+        # (cmd_drill) can tell "could not verify" apart from "confirmed drift".
+        client = self._client_with_response(403, "AccessDenied")
+        with self.assertRaises(s3_objlock.S3Error) as ctx:
+            client.get_bucket_default_retention("b")
+        self.assertEqual(ctx.exception.status, 403)
 
 
 class DrillRetentionDriftTest(unittest.TestCase):
@@ -253,6 +258,34 @@ class DrillRetentionDriftTest(unittest.TestCase):
         self.assertNotIn("RETENTION DRIFT", out)
         self.assertEqual(rc, 1)
         self.assertIn("stopped-after-retention-check", out)
+
+    def _run_with_retention_check_raising(self, exc: BaseException, expected_days: int = 7):
+        args = self._Args(expected_days)
+        client = s3_objlock._client_from_args(args)
+        client.get_bucket_default_retention = lambda bucket: (_ for _ in ()).throw(exc)  # type: ignore[method-assign]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), unittest.mock.patch.object(
+            s3_objlock, "_client_from_args", return_value=client
+        ):
+            rc = s3_objlock.cmd_drill(args)
+        return rc, buf.getvalue()
+
+    def test_non_200_while_checking_retention_is_inconclusive_not_drift(self) -> None:
+        # 16a-backup-iam fix round 1 (DA finding 1): a 403/404/500 fetching the live default
+        # retention must get its OWN message/exit code -- never "RETENTION DRIFT" (which would
+        # read as a confirmed security incident). Same `cmd_drill` code path runs identically on
+        # Docker (drill.sh) and Kubernetes (objlock-drill-cronjob.yaml) -- X12 parity, one test.
+        rc, out = self._run_with_retention_check_raising(s3_objlock.S3Error(403, "AccessDenied"))
+        self.assertNotIn("RETENTION DRIFT", out)
+        self.assertIn("FAIL (could not verify)", out)
+        self.assertIn("HTTP 403", out)
+        self.assertEqual(rc, 2)
+
+    def test_network_error_while_checking_retention_is_inconclusive_not_drift(self) -> None:
+        rc, out = self._run_with_retention_check_raising(TimeoutError("timed out"))
+        self.assertNotIn("RETENTION DRIFT", out)
+        self.assertIn("FAIL (could not verify)", out)
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

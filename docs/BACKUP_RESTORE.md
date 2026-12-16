@@ -188,6 +188,22 @@ set — see below):
    test harness side), and confirmed for `DeleteObject` too (204) against a plain, non-locked
    test bucket.
 
+**Fix round 1 (16a-backup-iam, DA finding 2): the one case that most directly tests the
+"undeletable ... including an administrator" claim under this same no-auth-enforced finding —
+`DeleteObject` with no/wrong credentials against an ALREADY-LOCKED object version — was missing
+above and has now been run, against a fresh throwaway container (same pinned digest, no project
+volume, torn down after):** a baseline object was written and locked under a 1-day `COMPLIANCE`
+default retention; `DeleteObject` on that exact locked version was then tried three ways —
+the real credential (`403 AccessDenied`, as already known), a **known access key with the wrong
+secret** (`403 AccessDenied`), and a **raw `DELETE` with no `Authorization` header at all**
+(`403 AccessDenied`) — all three refused identically, and a re-read afterwards confirmed the
+object's bytes are unchanged. **This CONFIRMS the claim holds for `DeleteObject` specifically,
+even without correct auth**: SeaweedFS's Object Lock refusal on an already-locked version is
+enforced by the lock itself, not by identity, so the complete absence of auth enforcement found
+above does not open a path to delete a locked version. The claim above still does NOT cover the
+*bucket's configuration* (point 1 of this section) — only the per-version delete path was
+re-verified here.
+
 Only ONE thing is genuinely gated by identity in this setup: `-autoCreateBucket`'s own
 admin-only rule (an unauthenticated `PUT` that would auto-create a bucket is refused, 403) — this
 is a bucket-*creation*-time check, unrelated to reads/writes/deletes on a bucket that already
@@ -241,6 +257,23 @@ makes the next `drill` run print `RETENTION DRIFT` and exit 1, where it previous
 - Unit-tested without a server: `scripts/backup/local/test_s3_objlock.py`'s
   `GetBucketDefaultRetentionTest` (XML parsing) and `DrillRetentionDriftTest` (the drill's
   early-fail branch) — 7 new tests, all independent of the IAM-enforcement finding above.
+
+**Fix round 1 (DA finding 1): "RETENTION DRIFT" vs "could not verify" are now DISTINCT.**
+`get_bucket_default_retention()` used to return the same `(None, None)` both when the bucket
+genuinely has no default-retention rule (a real drift) AND on any non-200 response (a 403 from a
+momentarily-wrong credential, a 500 server error, or — if the request fails at the socket level
+— a connection timeout). `cmd_drill` reported both identically as "RETENTION DRIFT", which would
+send an on-call responder chasing a security-incident theory for what may just be a transient
+blip. Now: a non-200 response raises (the caller sees the real HTTP status/body) and a
+network-level failure propagates as the underlying `OSError`/`URLError`; `drill` catches both
+and prints a **separate** `"FAIL (could not verify)"` message with **exit code 2** (vs exit 1
+for a confirmed drift) — still fail-closed (the drill still fails either way, so the existing
+`RestoreDrillFailed` alert still fires), but the message/exit code now tells the two cases
+apart. 2 new unit tests (`test_non_200_while_checking_retention_is_inconclusive_not_drift`,
+`test_network_error_while_checking_retention_is_inconclusive_not_drift`) plus the updated
+`get_bucket_default_retention` test cover this; the same `cmd_drill` code path runs on both
+Docker (`drill.sh`) and Kubernetes (`objlock-drill-cronjob.yaml`), so one set of tests covers
+both (X12 parity).
 
 ### Docker mode
 

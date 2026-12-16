@@ -936,3 +936,31 @@ signal 16a-alerting already wired — no new metric invented), and both of `scri
 default-retention rule makes the next `drill` run print `RETENTION DRIFT` and exit 1, where it
 previously printed `PASS`. 7 new unit tests in `test_s3_objlock.py` cover the XML parsing and the
 drill's early-fail branch without a server.
+
+**Fix round 1 (2026-12-16, DA review of 2150ce7, findings 1 and 2).**
+
+- **Finding 1 — drift vs. inconclusive.** `get_bucket_default_retention` used to return
+  `(None, None)` both for a confirmed-absent default-retention rule and for ANY non-200 response
+  (transient 403/500/network failure), so `cmd_drill` reported both as the same alarming
+  "RETENTION DRIFT". Fixed: a non-200 response now raises `S3Error` (same convention every other
+  `S3Client` method already uses) and a socket-level failure propagates as the underlying
+  `OSError`; `cmd_drill` catches both separately and reports `"FAIL (could not verify)"` with
+  exit code 2, distinct from `"RETENTION DRIFT"`'s exit code 1 — still fail-closed either way
+  (both fail the drill and still trip the existing `RestoreDrillFailed` alert), only the
+  message/exit code now lets an on-call responder tell a transient failure apart from a
+  confirmed configuration change. Covered on both Docker and Kubernetes by the same
+  `cmd_drill` code path (X12 parity, one test suite); see `docs/BACKUP_RESTORE.md`
+  "16a-backup-iam" for the test names.
+- **Finding 2 — the locked-version delete gap.** The original reproduction generalized "every S3
+  call tested is accepted/refused on its own merits, never on identity" to `DeleteObject` too,
+  but had only tried that specific call against a plain, non-locked bucket. Re-run against a
+  fresh throwaway container (same pinned digest, no project volume, torn down after): a baseline
+  object was written and locked under a 1-day `COMPLIANCE` default retention, then `DeleteObject`
+  on that exact locked version was tried with the real credential, a known key with the wrong
+  secret, and a raw `DELETE` with no `Authorization` header at all — **all three refused
+  identically (`403 AccessDenied`)**, content unchanged on re-read. This confirms, rather than
+  weakens, the "undeletable ... including an administrator" claim for `DeleteObject`: the Object
+  Lock refusal on an already-locked version is enforced by the lock mechanism itself, independent
+  of identity, so the total absence of auth enforcement found elsewhere in this ADR section does
+  not open a delete path for an already-locked version. The claim still does not cover the
+  bucket's *configuration* path (unchanged from the original finding).
