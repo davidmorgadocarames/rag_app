@@ -54,7 +54,7 @@ from sqlalchemy import select, text
 from rag_app.admin_audit import record_admin_action
 from rag_app.api import registry as feature_registry
 from rag_app.api.auth import CurrentUserDep
-from rag_app.api.deps import SessionDep, rate_limit_account
+from rag_app.api.deps import SessionDep, rate_limit_account, refresh_block_ip_cache
 from rag_app.api.schemas import StrictModel
 from rag_app.authz import require_permission_and_mfa
 from rag_app.csrf import require_csrf
@@ -78,12 +78,17 @@ router = APIRouter()
 # either switch outside tests (confirmed: no real, non-test caller of
 # `is_tool_switched_off`/`is_model_retired` exists yet).
 #
-# T15.15.1 fix round 1 (DA-15-reqpanel-be-2): `/admin/requests`' "block IP" action (block
-# 15-reqpanel-be) sets an `accounts:block_ip:<ip_hmac>` switch via the same `set_switch` --
-# nothing in a request path checks it yet (that is a separate, not-yet-assigned follow-up,
-# `api/deps.py`), so this prefix must stay listed here until that check exists, for the same
-# honesty reason the two above are listed.
-NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:", "models:", "accounts:block_ip:")
+# T15.15.1 fix round 1 (DA-15-reqpanel-be-2) listed `"accounts:block_ip:"` here too: `/admin/
+# requests`' "block IP" action (block 15-reqpanel-be) sets an `accounts:block_ip:<ip_hmac>`
+# switch via the same `set_switch`, but nothing in a request path checked it yet. DEBT-104
+# (block `block-ip-enforce`): now enforced for real (`rag_app.api.app`'s global middleware,
+# `rag_app.api.deps.request_ip_is_blocked`) -- removed from this tuple.
+NOT_YET_ENFORCED_PREFIXES: tuple[str, ...] = ("agent_tools:", "models:")
+
+# DEBT-104: the request-path enforcement middleware's cache (`rag_app.api.deps`) must learn
+# about a block_ip switch write immediately (`refresh_block_ip_cache`, called below) -- same
+# prefix the switch id itself is built from (`rag_app.switches.store.accounts_block_ip_id`).
+_ACCOUNTS_BLOCK_IP_PREFIX = "accounts:block_ip:"
 
 
 def _is_enforced(switch_id: str) -> bool:
@@ -258,6 +263,9 @@ def admin_switches_set(
         session, admin.id, "switch_set", target=request.switch_id, result=request.mode
     )
     session.commit()
+    if request.switch_id.startswith(_ACCOUNTS_BLOCK_IP_PREFIX):
+        # DEBT-104: immediate effect -- reuses this SAME (already-committed) session.
+        refresh_block_ip_cache(session)
     return SwitchActionResponse(detail="Switch set.", switch=_out(record))
 
 
@@ -288,6 +296,9 @@ def admin_switches_clear(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such switch is currently set")
     record_admin_action(session, admin.id, "switch_clear", target=switch_id, result="cleared")
     session.commit()
+    if switch_id.startswith(_ACCOUNTS_BLOCK_IP_PREFIX):
+        # DEBT-104: an admin unblocking an IP must take effect immediately too.
+        refresh_block_ip_cache(session)
     return ClearSwitchResponse(detail="Switch cleared.", switch_id=switch_id)
 
 

@@ -40,6 +40,10 @@ REQUIRE_ENV = "SECRAG_REQUIRE_DB_TESTS"
 APP_ENGINE_CACHES = (
     ("rag_app.api.deps", "_session_factory"),
     ("rag_app.api.conversations", "_stream_sessions"),
+    # DEBT-104: the block-ip enforcement cache holds hmacs read through whichever
+    # DATABASE_URL was active when it last refreshed -- reset alongside `_session_factory`
+    # so one db test's cached block list never leaks into a later test's different database.
+    ("rag_app.api.deps", "_block_ip_cache"),
 )
 
 

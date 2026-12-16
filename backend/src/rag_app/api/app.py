@@ -6,13 +6,14 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from rag_app import __version__, authz, csp_report, metrics, reranking, timing, wake, warmup
 from rag_app.api import admin, auth, conversations, me_features
 from rag_app.api import registry as feature_registry
-from rag_app.api.deps import SessionDep
+from rag_app.api.deps import SessionDep, load_block_ip_cache_at_startup, request_ip_is_blocked
 from rag_app.api.schemas import HealthResponse
 from rag_app.config import Settings, check_dev_only_flags, get_settings, validate_api_settings
 from rag_app.db.session import make_engine
@@ -70,9 +71,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     of the dormant-code guarantee; its router is the other half, see ``create_app`` below).
     One feature's task failing is logged, never raised: a bug in one feature's own start-up
     work must not take the whole API down.
+
+    DEBT-104: ``load_block_ip_cache_at_startup`` runs right after ``startup_checks`` (which
+    has already proven the DB reachable) -- a process that was already blocking an IP before
+    it restarted/scaled back up must not "forget" that block until an admin touches the
+    switches API again. A ``TestClient`` used without ``with`` never runs this coroutine at
+    all (Starlette only starts a lifespan on ``__enter__``), so every existing non-DB test
+    keeps working unchanged -- see ``rag_app.api.deps``'s own module comment for the full
+    "no DB hit per request" design.
     """
     settings = get_settings()
     startup_checks(settings)
+    load_block_ip_cache_at_startup()
     metrics.start_metrics_server(settings.metrics_port, addr=settings.metrics_bind_addr)
     warmup.trigger_warm_up()
     reranking.get_shared_reranker().warm_up()
@@ -83,6 +93,42 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 - one feature's task must never abort the API start
             logger.exception("lifespan task failed for feature_id=%s", reg.feature_id)
     yield
+
+
+# DEBT-104: the two k8s probe paths (`deploy/k8s/base/backend/deployment.yaml`'s own
+# `readinessProbe`/`livenessProbe`, same unprefixed paths in Docker) -- kubelet/compose hit
+# these directly, from the pod's own internal address, to decide whether to route traffic to
+# or restart this process; they are an infrastructure concern, not a user-facing one, and an
+# admin blocking an unrelated IP must never also decide whether this pod stays in the
+# Service. `/health` never touches the DB at all (T16.2.1's own "liveness never checks
+# dependencies" rule) -- exempting it here keeps that true unconditionally too.
+_HEALTH_PROBE_PATHS = frozenset({"/health", "/health/ready"})
+
+
+def _add_ip_block_enforcement(app: FastAPI) -> None:
+    """DEBT-104: refuses a request from a currently-blocked IP with a plain 403 BEFORE
+    authentication, rate limiting or any route handler runs -- added to the middleware stack
+    before ``_add_security_headers`` below (Starlette's ``add_middleware`` inserts at the
+    FRONT of its own list, so the LAST one added ends up OUTERMOST): this one must be the
+    inner of the two, so a blocked response still passes back up through the security-headers
+    middleware and carries the exact same headers every other response does, rather than
+    bypassing it. Applies to every route mounted on this app, including a dormant feature
+    only reachable in the preview-all test shape (``POST /stream/v2/chat``) -- it runs before
+    FastAPI routing even decides whether a route exists, so "every route" needs no per-router
+    wiring and nothing a future feature module registers can ever skip it."""
+
+    @app.middleware("http")
+    async def enforce_ip_block(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if request.url.path in _HEALTH_PROBE_PATHS:
+            return await call_next(request)
+        if request_ip_is_blocked(request):
+            # Generic body, no detail leak (never confirms to a caller which check refused
+            # it, or that IP-blocking exists at all) -- same shape as every other refusal in
+            # this codebase (`authz.require_permission`'s own plain "forbidden").
+            return JSONResponse({"detail": "forbidden"}, status_code=status.HTTP_403_FORBIDDEN)
+        return await call_next(request)
 
 
 def _add_security_headers(app: FastAPI) -> None:
@@ -140,6 +186,10 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
         openapi_url="/openapi.json" if docs_enabled else None,
     )
     app.state.preview_all = preview_all
+    # DEBT-104: registered BEFORE `_add_security_headers` so it ends up the INNER of the two
+    # (see `_add_ip_block_enforcement`'s own docstring) -- a blocked response still gets the
+    # same security headers every other response does.
+    _add_ip_block_enforcement(app)
     _add_security_headers(app)
     # T12.5.3: CORS removed entirely (the BFF-based frontend is the only caller, same-origin
     # server-to-server, never a browser preflight) -- the legacy Bearer-only frontend that
