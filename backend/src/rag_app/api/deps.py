@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import threading
 import time
@@ -22,7 +23,7 @@ from rag_app.metrics_backend import MetricsBackend
 from rag_app.metrics_backend import get_metrics_backend as _get_metrics_backend
 from rag_app.ratelimit import RateLimiter
 from rag_app.risk import SignupTracker
-from rag_app.switches.store import is_chat_paused_for
+from rag_app.switches.store import active_blocked_ip_hmacs, is_chat_paused_for
 
 logger = logging.getLogger("rag_app.api.deps")
 
@@ -123,6 +124,85 @@ def _client_ip(request: Request) -> str:
         return client_ip
     logger.warning("client IP signature %s; using the connection address", result)
     return _connection_ip(request)
+
+
+# --- DEBT-104: accounts:block_ip:* enforcement, checked on EVERY route (rag_app.api.app's --
+# global middleware), unlike every other switch (read straight off the DB inside whichever
+# route already needed a session open for other reasons). A DB hit on literally every request
+# -- including every health probe (exempt by path instead) and every 404 -- would be a real
+# regression (it would also violate this test suite's own global rule that a non-`db` test
+# never reaches a live database, `backend/tests/conftest.py`'s
+# `_non_db_tests_never_reach_a_live_database`), so this is the one switch category with its
+# own small in-process cache, refreshed ONLY in response to an actual change -- never
+# per-request, never on a timer:
+#
+# - "on switch change": the write routes (`rag_app.api.admin_requests`/`admin_switches`)
+#   call `refresh_block_ip_cache` with the SAME session they just committed on, right after
+#   the commit -- no extra connection, immediate effect, no polling needed because nothing
+#   else ever writes this category.
+# - "on expiry": an entry's own `expires_at` is compared against ``now`` at LOOKUP time
+#   (`request_ip_is_blocked` below) -- expiry needs no cache refresh to take effect either.
+# - at process start, `load_block_ip_cache_at_startup` (called once from
+#   `rag_app.api.app.lifespan`, AFTER `startup_checks` has already proven the DB reachable)
+#   loads whatever was already blocked before this process existed -- a `TestClient` used
+#   without ``with`` never runs the lifespan (same note `test_security_headers.py` already
+#   relies on), so a plain unit test's cache simply stays empty/unset, exactly the "fail
+#   open, never touch the DB" state every non-`db` test needs.
+#
+# A failure at either of the two real-DB call sites above (a transient outage) logs and
+# leaves the cache exactly as it was -- consistent with `_record_rate_limit_block`'s own
+# best-effort trade above: a problem reading this one, non-authentication gate must never
+# turn into every request failing closed.
+_block_ip_cache: dict[str, dt.datetime | None] | None = None
+_block_ip_cache_lock = threading.Lock()
+
+
+def refresh_block_ip_cache(session: Session) -> None:
+    """Recomputes the cache from ``session`` (the caller's own, already-open/committed
+    session -- see the module comment above). Called by every route that writes an
+    ``accounts:block_ip:*`` switch, right after its own commit."""
+    global _block_ip_cache
+    try:
+        hmacs = active_blocked_ip_hmacs(session)
+    except Exception:  # noqa: BLE001 - best-effort refresh, never fails the caller's response
+        logger.warning("block-ip cache refresh failed; keeping the last known block list")
+        return
+    with _block_ip_cache_lock:
+        _block_ip_cache = hmacs
+
+
+def load_block_ip_cache_at_startup() -> None:
+    """Called once from ``rag_app.api.app.lifespan``, after ``startup_checks`` already
+    proved the DB reachable -- loads whatever was blocked before this process started.
+    Never raises: a failure here is logged and leaves the cache unset (fail open), the same
+    trade every other lifespan feature task already makes (one feature's start-up problem
+    must not take the whole API down)."""
+    try:
+        factory = get_session_factory()
+        with factory() as session:
+            refresh_block_ip_cache(session)
+    except Exception:  # noqa: BLE001 - never abort start-up over this one cache load
+        logger.exception("block-ip cache load at startup failed")
+
+
+def request_ip_is_blocked(request: Request) -> bool:
+    """The enforcement middleware's (``rag_app.api.app``) one check -- pure cache read, NO
+    DB access (see the module comment above). Resolves the client IP the SAME way every
+    rate limiter here already does (``_client_ip`` -- trusted only once freshly, correctly
+    HMAC-signed by the BFF; a spoofed ``X-Forwarded-For`` from an untrusted hop never
+    reaches this far, see ``_client_ip``'s own docstring), HMACs it the SAME way the
+    "block IP" admin action built the switch id
+    (``rag_app.switches.store.accounts_block_ip_id``), and checks it against the cache --
+    expiry-aware at lookup time (an entry's own ``expires_at`` is compared against ``now``
+    here, so an expiry needs no cache refresh to take effect)."""
+    client_ip = _client_ip(request)
+    ip_hmac_value = audit.ip_hmac(get_settings().lockout_hmac_secret, client_ip)
+    with _block_ip_cache_lock:
+        cache = _block_ip_cache
+    if cache is None or ip_hmac_value not in cache:
+        return False
+    expires_at = cache[ip_hmac_value]
+    return expires_at is None or expires_at > dt.datetime.now(dt.UTC)
 
 
 # 15-C-fix3: the ``rate_limit_block`` action string `rate_limit_wake_narrow` passes to
@@ -413,8 +493,8 @@ def rate_limit_email(action: str) -> Callable[..., Coroutine[Any, Any, None]]:
     to the literal string ``"unknown"`` -- NOT the documented "degrades to IP+global limiting
     only": the recipient and recipient-IP buckets still engaged, just keyed identically for
     every caller, turning the pure-recipient bucket into one shared, route-wide 20/hour cap
-    across EVERY caller's verify clicks, not per account (see the DA finding in
-    ``status/blocks/gaps-sec.md`` for the exact lockout scenario). A body with a ``token``
+    across EVERY caller's verify clicks, not per account (see the gaps-sec block's DA
+    finding for the exact lockout scenario). A body with a ``token``
     field instead now keys on that token -- each verification token belongs to exactly one
     account, so this restores "per account" semantics without ever storing/logging the raw
     token: ``EmailAbuseLimiter.allow`` immediately HMACs whatever string it is given with its

@@ -210,6 +210,25 @@ def _no_reranker_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("rag_app.api.app.reranking.get_shared_reranker", lambda: _Stub())
 
 
+@pytest.fixture()
+def _no_block_ip_cache_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F111 (DEBT-104 fix): same shape as `_no_fingerprint_db`/`_no_reranker_warmup` above --
+    `load_block_ip_cache_at_startup` (`rag_app.api.deps`, called from `lifespan` right after
+    `startup_checks`) is unit-tested directly in `test_block_ip_enforce.py` (which monkeypatches
+    `get_session_factory` to avoid a real engine); stubbing `get_session_factory`/pinning
+    `DATABASE_URL` here instead would NOT be enough, because `get_session_factory` caches its
+    sessionmaker in a process-wide `rag_app.api.deps._session_factory` singleton -- once an
+    EARLIER, alphabetically-preceding test file in the same `pytest -m "not db"` run has built
+    it for real (while the gate stack's own `DATABASE_URL` was ambient and reachable, exported
+    by `scripts/gate.sh`'s `stack_up` before the `pytest` step even starts), it stays bound to
+    that real engine for the rest of the process -- a later `monkeypatch.setenv("DATABASE_URL",
+    ...)` in THIS test cannot retroactively change an already-built `Engine`'s connection
+    (reproduced for real: F111). Stubbing the call itself, like the two fixtures above, sidesteps
+    that cache entirely and keeps this test's only job (the registry lifespan task actually
+    runs) unaffected."""
+    monkeypatch.setattr("rag_app.api.app.load_block_ip_cache_at_startup", lambda: None)
+
+
 @pytest.mark.usefixtures("_no_fingerprint_db")
 def test_api_lifespan_refuses_to_start_with_a_dev_flag_in_prod(
     monkeypatch: pytest.MonkeyPatch,
@@ -222,7 +241,7 @@ def test_api_lifespan_refuses_to_start_with_a_dev_flag_in_prod(
         pass
 
 
-@pytest.mark.usefixtures("_no_fingerprint_db", "_no_reranker_warmup")
+@pytest.mark.usefixtures("_no_fingerprint_db", "_no_reranker_warmup", "_no_block_ip_cache_load")
 def test_api_lifespan_starts_with_the_real_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = _valid(Settings)
     monkeypatch.setattr("rag_app.api.app.get_settings", lambda: settings)

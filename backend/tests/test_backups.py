@@ -886,3 +886,218 @@ def test_blob_tombstone_exports_upload_and_prune(tmp_path: Path) -> None:
     client.blobs[f"tombstones/{_tomb(45)}"] = (b"", now)
     deleted, problems = backup_blob.prune_tombstone_exports(client, now)
     assert deleted == [] and problems and f"tombstones/{_tomb(45)}" in client.blobs
+
+
+# --- DEC-145 = A (2026-12-16, block gaps-ops): the Docker-mode backup/drill metric ---------
+# scripts/backup/local/metrics.sh's secrag_backup_write_metric(), sourced and called directly
+# below, plus push.sh/drill.sh's own EXIT trap wiring against stubbed dependencies (never the
+# real scripts/db/backup.sh, backup_drill.sh or s3_objlock.py -- no DB, no S3 endpoint). Fails
+# on the pre-fix scripts, which write no metric at all.
+
+LOCAL_SCRIPTS = REPO / "scripts" / "backup" / "local"
+
+
+def _metric_values(prom_file: Path, job: str) -> tuple[str, str]:
+    text = prom_file.read_text(encoding="utf-8")
+    (success,) = re.findall(
+        rf'secrag_backup_last_success_timestamp_seconds\{{job="{job}"\}} (\S+)', text
+    )
+    (failure,) = re.findall(
+        rf'secrag_backup_last_failure_timestamp_seconds\{{job="{job}"\}} (\S+)', text
+    )
+    return success, failure
+
+
+@needs_bash
+def test_metrics_sh_writes_the_metric_file_on_success_and_on_failure(tmp_path: Path) -> None:
+    metrics_dir = tmp_path / "textfile-collector"
+    script = (
+        f'set -euo pipefail\nrepo_root="{tmp_path}"\n'
+        f'source "{LOCAL_SCRIPTS / "metrics.sh"}"\n'
+        f'secrag_backup_write_metric drill success\n'
+    )
+    subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "BACKUP_METRICS_DIR": str(metrics_dir)},
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    prom_file = metrics_dir / "secrag_backup_drill.prom"
+    assert prom_file.is_file()
+    success, failure = _metric_values(prom_file, "drill")
+    assert success != "0" and int(success) > 0
+    assert failure == "0"
+
+    script = (
+        f'set -euo pipefail\nrepo_root="{tmp_path}"\n'
+        f'source "{LOCAL_SCRIPTS / "metrics.sh"}"\n'
+        f'secrag_backup_write_metric drill failure\n'
+    )
+    subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "BACKUP_METRICS_DIR": str(metrics_dir)},
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    success_2, failure_2 = _metric_values(prom_file, "drill")
+    assert success_2 == success  # a failure write never erases the prior success
+    assert failure_2 != "0" and int(failure_2) >= int(success)
+
+
+@needs_bash
+def test_metrics_sh_write_is_atomic_no_stray_temp_files(tmp_path: Path) -> None:
+    metrics_dir = tmp_path / "textfile-collector"
+    script = (
+        f'set -euo pipefail\nrepo_root="{tmp_path}"\n'
+        f'source "{LOCAL_SCRIPTS / "metrics.sh"}"\n'
+        f'secrag_backup_write_metric push success\n'
+    )
+    subprocess.run(
+        ["bash", "-c", script],
+        env={**os.environ, "BACKUP_METRICS_DIR": str(metrics_dir)},
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert [p.name for p in metrics_dir.iterdir()] == ["secrag_backup_push.prom"]
+
+
+def _make_backup_tree(tmp_path: Path, *, backup_rc: int, objlock_rc: int) -> Path:
+    """A throwaway copy of push.sh/drill.sh/metrics.sh at the SAME relative layout they
+    expect (repo_root/scripts/backup/local/*.sh), with scripts/db/backup.sh,
+    scripts/db/backup_drill.sh and s3_objlock.py replaced by tiny stubs -- never the real DB/
+    age/S3 tooling."""
+    root = tmp_path / "repo"
+    local_dir = root / "scripts" / "backup" / "local"
+    db_dir = root / "scripts" / "db"
+    local_dir.mkdir(parents=True)
+    db_dir.mkdir(parents=True)
+    for name in ("push.sh", "drill.sh", "metrics.sh"):
+        shutil.copy(LOCAL_SCRIPTS / name, local_dir / name)
+        (local_dir / name).chmod(0o755)
+    backup_sh = db_dir / "backup.sh"
+    backup_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        f"[ {backup_rc} -eq 0 ] || exit {backup_rc}\n"
+        'dir="$3"\nmkdir -p "$dir"\ntouch "$dir/fakedump.age"\n'
+        'echo "backup: wrote $dir/fakedump.age (fake)"\n',
+        encoding="utf-8",
+    )
+    backup_sh.chmod(0o755)
+    (db_dir / "backup_drill.sh").write_text(
+        f"#!/usr/bin/env bash\nexit {backup_rc}\n", encoding="utf-8"
+    )
+    (db_dir / "backup_drill.sh").chmod(0o755)
+    objlock_py = local_dir / "s3_objlock.py"
+    if objlock_rc == 0:
+        objlock_py.write_text(
+            "#!/usr/bin/env python3\nimport sys\nprint('fake-version-id')\nsys.exit(0)\n",
+            encoding="utf-8",
+        )
+    else:
+        objlock_py.write_text(
+            f"#!/usr/bin/env python3\nimport sys\nsys.exit({objlock_rc})\n", encoding="utf-8"
+        )
+    objlock_py.chmod(0o755)
+    return root
+
+
+def _backup_env(root: Path) -> dict[str, str]:
+    return {
+        **os.environ,
+        "BACKUP_OBJLOCK_ENDPOINT": "http://127.0.0.1:0",
+        "BACKUP_OBJLOCK_BUCKET": "test-bucket",
+        "BACKUP_OBJLOCK_ACCESS_KEY_ID": "test-key-id",
+        "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": "test-secret-value",
+        "BACKUP_DIR": str(root / "dumps"),
+    }
+
+
+@needs_bash
+def test_push_sh_writes_a_success_metric_when_everything_succeeds(tmp_path: Path) -> None:
+    root = _make_backup_tree(tmp_path, backup_rc=0, objlock_rc=0)
+    proc = subprocess.run(
+        ["bash", str(root / "scripts" / "backup" / "local" / "push.sh")],
+        env=_backup_env(root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    prom = root / "deploy" / "prometheus" / "textfile-collector" / "secrag_backup_push.prom"
+    assert prom.is_file()
+    success, failure = _metric_values(prom, "push")
+    assert success != "0" and failure == "0"
+
+
+@needs_bash
+def test_push_sh_writes_a_failure_metric_when_the_db_dump_fails(tmp_path: Path) -> None:
+    root = _make_backup_tree(tmp_path, backup_rc=1, objlock_rc=0)
+    proc = subprocess.run(
+        ["bash", str(root / "scripts" / "backup" / "local" / "push.sh")],
+        env=_backup_env(root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode != 0
+    prom = root / "deploy" / "prometheus" / "textfile-collector" / "secrag_backup_push.prom"
+    assert prom.is_file()
+    success, failure = _metric_values(prom, "push")
+    assert success == "0" and failure != "0"
+
+
+@needs_bash
+def test_push_sh_writes_a_failure_metric_when_the_objlock_upload_fails(tmp_path: Path) -> None:
+    root = _make_backup_tree(tmp_path, backup_rc=0, objlock_rc=1)
+    proc = subprocess.run(
+        ["bash", str(root / "scripts" / "backup" / "local" / "push.sh")],
+        env=_backup_env(root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode != 0
+    prom = root / "deploy" / "prometheus" / "textfile-collector" / "secrag_backup_push.prom"
+    assert prom.is_file()
+    _success, failure = _metric_values(prom, "push")
+    assert failure != "0"
+
+
+@needs_bash
+def test_drill_sh_writes_a_success_metric_when_everything_passes(tmp_path: Path) -> None:
+    root = _make_backup_tree(tmp_path, backup_rc=0, objlock_rc=0)
+    proc = subprocess.run(
+        ["bash", str(root / "scripts" / "backup" / "local" / "drill.sh")],
+        env=_backup_env(root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    prom = root / "deploy" / "prometheus" / "textfile-collector" / "secrag_backup_drill.prom"
+    assert prom.is_file()
+    success, failure = _metric_values(prom, "drill")
+    assert success != "0" and failure == "0"
+
+
+@needs_bash
+def test_drill_sh_writes_a_failure_metric_when_the_restore_drill_fails(tmp_path: Path) -> None:
+    root = _make_backup_tree(tmp_path, backup_rc=1, objlock_rc=0)
+    proc = subprocess.run(
+        ["bash", str(root / "scripts" / "backup" / "local" / "drill.sh")],
+        env=_backup_env(root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode != 0
+    prom = root / "deploy" / "prometheus" / "textfile-collector" / "secrag_backup_drill.prom"
+    assert prom.is_file()
+    success, failure = _metric_values(prom, "drill")
+    assert success == "0" and failure != "0"

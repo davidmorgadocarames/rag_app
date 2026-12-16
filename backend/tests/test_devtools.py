@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
 import tomllib
 from pathlib import Path
@@ -131,6 +132,29 @@ def test_repository_docs_never_name_a_private_file() -> None:
         for path in private_names.tracked_markdown(REPO_ROOT)
         for h in private_names.check_file(path)
     ]
+    assert hits == []
+
+
+def test_repository_source_files_never_use_denylisted_wording() -> None:
+    """T15.10.4 fix round 1: the neutrality wording denylist (`private_names.check_wording`,
+    see that module for the full word list and rationale) also scans every tracked source
+    file, not only Markdown -- confirmed clean end to end over the real repo (own module/own
+    test file exempt)."""
+    if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = (*private_names.tracked_markdown(REPO_ROOT), *private_names.tracked_source(REPO_ROOT))
+    hits = [h for path in tracked for h in private_names.check_wording(path)]
+    assert hits == []
+
+
+def test_repository_source_files_never_name_a_private_planning_file() -> None:
+    """DEBT-105: the private-name check (`check_file`) also scans every tracked source file,
+    not only Markdown -- confirmed clean end to end over the real repo (own module/own test
+    files exempt, see `private_names._SOURCE_SELF_EXEMPT`)."""
+    if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = private_names.tracked_source(REPO_ROOT)
+    hits = [h for path in tracked for h in private_names.check_file(path)]
     assert hits == []
 
 
@@ -564,6 +588,16 @@ def _gitleaks_rule(rule_id: str) -> re.Pattern[str]:
     return re.compile(rule["regex"])
 
 
+def _find_allowlist_entry(regex_fragment: str) -> dict:
+    """DEBT-086(1): `.gitleaks.toml` now has many `[[allowlists]]` tables (plural), each
+    scoped to its own small set of paths, instead of one global `[allowlist]` table -- finds
+    the one whose `regexes` contains `regex_fragment`."""
+    for entry in GITLEAKS_CONFIG["allowlists"]:
+        if any(regex_fragment in r for r in entry.get("regexes", [])):
+            return entry
+    raise AssertionError(f"no [[allowlists]] entry has a regex containing {regex_fragment!r}")
+
+
 def test_no_custom_gitleaks_rule_uses_lookaround() -> None:
     """gitleaks' regexp engine is Go's RE2 (confirmed with a real `gitleaks detect` panic
     while writing the DEBT-028 rules below: "invalid or unsupported Perl syntax: `(?!`") --
@@ -605,33 +639,98 @@ def test_jwt_secret_rule_matches_a_real_value_not_the_live_min_length_setting() 
 
 def test_docker_compose_is_no_longer_path_allow_listed_whole() -> None:
     """DEBT-028 (1): only the two dev-placeholder regexes stay allow-listed; the path entry
-    that used to exempt the whole file is gone."""
-    paths = GITLEAKS_CONFIG["allowlist"]["paths"]
-    assert not any("docker-compose" in p for p in paths)
-    regexes = GITLEAKS_CONFIG["allowlist"]["regexes"]
-    assert any("rag:rag@" in r for r in regexes)
-    assert any("POSTGRES_PASSWORD" in r for r in regexes)
+    that used to exempt the whole file is gone -- docker-compose.yml is never listed in an
+    allowlist entry that has no `regexes` (a bare path exemption)."""
+    for entry in GITLEAKS_CONFIG["allowlists"]:
+        if any("docker-compose" in p for p in entry.get("paths", [])):
+            assert entry.get("regexes"), "docker-compose.yml must never be path-exempted whole"
+    rag_entry = _find_allowlist_entry("rag:rag@")
+    assert any("docker-compose" in p for p in rag_entry["paths"])
+    pg_entry = _find_allowlist_entry("POSTGRES_PASSWORD")
+    assert any("docker-compose" in p for p in pg_entry["paths"])
+
+
+def test_fixture_allowlist_entries_are_scoped_per_path_not_global() -> None:
+    """DEBT-086(1): every fixture-literal allowlist entry (everything except the
+    SealedSecret ciphertext VALUE-SHAPE rule, which is deliberately shape-based, and the
+    bare `.env.example` whole-file exemption) must use `condition = "and"` with a non-empty
+    `paths` OR `commits` list -- the bug this fixes is a single global `[allowlist]` table
+    whose default "OR" condition let any of its `regexes` through at ANY path in the repo.
+    A `commits`-scoped entry (one historical placeholder-credential commit in the key-
+    recovery test file) is scoped even narrower than by path, on purpose: it never has to
+    spell out that file's name in this allowlist at all (test_key_recovery.py's own
+    `test_gitleaks_allowlist_is_not_widened_for_recovery` guards exactly that)."""
+    scoped_exceptions = {"{300,}", r"\.env\.example$"}
+    checked = 0
+    for entry in GITLEAKS_CONFIG["allowlists"]:
+        regexes = entry.get("regexes", [])
+        if not regexes or any(marker in r for r in regexes for marker in scoped_exceptions):
+            continue
+        assert entry.get("condition") == "and", entry
+        assert entry.get("paths") or entry.get("commits"), entry
+        checked += 1
+    assert checked >= 10  # sanity: the real fixture entries were actually iterated
 
 
 # --- DA-15-E2-1 fix round: sealed-secrets allow-list is field-targeted, not path-wide -----
 
 
+def _pinned_gitleaks_rev() -> str | None:
+    """The exact gitleaks version THIS repo pins (`.pre-commit-config.yaml`'s `rev:` for the
+    gitleaks repo) -- used by `_find_gitleaks_binary` below to find the matching cached
+    build, never a stale cache entry from an unrelated project/past revision."""
+    config = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    match = re.search(r"repo:\s*https://github\.com/gitleaks/gitleaks\s*\n\s*rev:\s*(\S+)", config)
+    return match.group(1) if match else None
+
+
 def _find_gitleaks_binary() -> Path | None:
     """Locate the real `gitleaks` binary pre-commit already built from `.pre-commit-config.yaml`
     (the golang hook) for THIS machine -- it is never on PATH and never installed system-wide.
-    CI's "Backend" job (this test file's own job) never builds it, only the separate
-    gitleaks-action job does (see `.github/workflows/ci.yml`'s `gitleaks` job) -- same
+    DEBT-086(1) fix round: a developer machine can carry MULTIPLE pre-commit-built gitleaks
+    caches from other projects/past revisions -- globbing and picking the alphabetically-first
+    one is non-deterministic and can silently run the WRONG gitleaks version (confirmed live:
+    one machine's cache held v8.21.2/v8.24.3/v8.30.1 side by side; the old glob picked v8.24.3
+    even though this repo pins v8.30.1, and that older build's default ruleset flagged the
+    real `encryptedData` ciphertext this project's own value-shape allow-list regex is
+    supposed to suppress -- a false failure that had nothing to do with this repo's config).
+    Queries pre-commit's own `db.db` (repo, rev) -> cache-path mapping for the EXACT pinned
+    rev instead. CI's "Backend" job (this test file's own job) never builds it, only the
+    separate gitleaks-action job does (see `.github/workflows/ci.yml`'s `gitleaks` job) -- same
     `needs_tools`/`_node_meets_floor` pattern as `test_gate_script.py`: skip cleanly where an
     optional heavy tool is absent, never weaken the assertion when it is present."""
     found = shutil.which("gitleaks")
     if found:
         return Path(found)
-    for candidate in sorted(
-        Path.home().glob(".cache/pre-commit/repo*/golangenv-default/bin/gitleaks")
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
+    rev = _pinned_gitleaks_rev()
+    db_path = Path.home() / ".cache" / "pre-commit" / "db.db"
+    if rev and db_path.is_file():
+        row = None
+        try:
+            con = sqlite3.connect(str(db_path))
+            try:
+                row = con.execute(
+                    "SELECT path FROM repos WHERE repo = ? AND ref = ?",
+                    ("https://github.com/gitleaks/gitleaks", rev),
+                ).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            row = None
+        if row:
+            candidate = Path(row[0]) / "golangenv-default" / "bin" / "gitleaks"
+            if candidate.is_file():
+                return candidate
+    # Fallback (pre-commit's db schema changed, or the exact pin was never built locally):
+    # the most RECENTLY built cache entry is a better guess than an alphabetically-sorted one.
+    candidates = [
+        c
+        for c in Path.home().glob(".cache/pre-commit/repo*/golangenv-default/bin/gitleaks")
+        if c.is_file()
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda c: c.stat().st_mtime)
 
 
 needs_gitleaks_binary = pytest.mark.skipif(
@@ -639,22 +738,87 @@ needs_gitleaks_binary = pytest.mark.skipif(
     reason="real gitleaks binary not built locally (pre-commit golang cache) in this job",
 )
 
+
+@needs_gitleaks_binary
+def test_find_gitleaks_binary_picks_the_rev_this_repo_actually_pins() -> None:
+    """DEBT-086(1) fix round: with several pre-commit-built gitleaks caches on the SAME
+    machine (confirmed live: v8.21.2/v8.24.3/v8.30.1 side by side), the chosen binary's own
+    `--version`-independent fingerprint (its cache path) must come from pre-commit's `db.db`
+    lookup for the exact pinned rev -- never an alphabetically-first glob match, which this
+    machine's real cache layout proves picks the WRONG one."""
+    rev = _pinned_gitleaks_rev()
+    assert rev, "could not read the pinned gitleaks rev from .pre-commit-config.yaml"
+    db_path = Path.home() / ".cache" / "pre-commit" / "db.db"
+    if not db_path.is_file():
+        pytest.skip("pre-commit's db.db does not exist in this job")
+    con = sqlite3.connect(str(db_path))
+    try:
+        row = con.execute(
+            "SELECT path FROM repos WHERE repo = ? AND ref = ?",
+            ("https://github.com/gitleaks/gitleaks", rev),
+        ).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        pytest.skip(f"gitleaks {rev} was never built locally by pre-commit in this job")
+    expected = Path(row[0]) / "golangenv-default" / "bin" / "gitleaks"
+    assert _find_gitleaks_binary() == expected
+
+
+def _ci_gitleaks_pinned_version() -> str | None:
+    """The gitleaks release CI's own `gitleaks` job (`.github/workflows/ci.yml`) downloads
+    and runs -- F109: gitleaks/gitleaks-action@v3 is a self-contained compiled bundle with
+    no input to pin its OWN internal gitleaks binary (confirmed: its action.yml has no
+    version input), so it silently ran whatever version ships inside it (v8.24.3) while
+    this repo's `.gitleaks.toml` uses a TOML schema (global `[[allowlists]]`, plural,
+    DEBT-086(1)) that version's config parser drops entirely -- every allow-listed fixture
+    literal was flagged as a leak (CI run 49725259838). The job now downloads+verifies the
+    SAME release `.pre-commit-config.yaml` pins instead of trusting the action's bundled
+    binary; this reads the `GITLEAKS_VERSION` env var it pins."""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    job_match = re.search(r"\n  gitleaks:\n(.*?)(?=\n  \S)", workflow, re.DOTALL)
+    if not job_match:
+        return None
+    version_match = re.search(r'GITLEAKS_VERSION:\s*"([^"]+)"', job_match.group(1))
+    return version_match.group(1) if version_match else None
+
+
+def test_ci_gitleaks_job_pins_the_same_gitleaks_version_as_pre_commit() -> None:
+    """F109 (recurrence count 2, escalated): local pre-commit's gitleaks hook and CI's
+    `gitleaks` job must run the IDENTICAL gitleaks release, or a config feature the newer
+    one understands (here: global `[[allowlists]]`, DEBT-086(1)) can silently no-op on the
+    older one and flag an allow-listed dev placeholder as a real leak -- passing locally,
+    failing only in CI. Fails on the pre-fix CI workflow (gitleaks-action@v3 pins nothing
+    at all, so `_ci_gitleaks_pinned_version()` returns None here) and would also fail the
+    moment someone bumps one pin without the other."""
+    pinned_rev = _pinned_gitleaks_rev()
+    assert pinned_rev, "could not read the pinned gitleaks rev from .pre-commit-config.yaml"
+    ci_version = _ci_gitleaks_pinned_version()
+    assert (
+        ci_version
+    ), "could not read GITLEAKS_VERSION from .github/workflows/ci.yml's gitleaks job"
+    assert f"v{ci_version}" == pinned_rev, (
+        f"CI pins gitleaks v{ci_version} but .pre-commit-config.yaml pins {pinned_rev} -- "
+        "bump both together (F109)"
+    )
+
+
 SEALED_SECRETS_MANIFEST = (
     REPO_ROOT / "deploy" / "k8s" / "overlays" / "local" / "sealed-secrets.yaml"
 )
 
 
 def _sealed_secrets_value_shape_regex() -> re.Pattern[str]:
-    regexes = GITLEAKS_CONFIG["allowlist"]["regexes"]
-    (pattern,) = (r for r in regexes if "{300,}" in r)
+    entry = _find_allowlist_entry("{300,}")
+    (pattern,) = (r for r in entry["regexes"] if "{300,}" in r)
     return re.compile(pattern)
 
 
 def test_sealed_secrets_is_no_longer_path_allow_listed_whole() -> None:
     """DA-15-E2-1: the blanket, unanchored path exemption (`sealed-secrets.*\\.yaml$`) is
     gone -- the exact whole-file pattern DEBT-028 point (1) removed for docker-compose.yml."""
-    paths = GITLEAKS_CONFIG["allowlist"]["paths"]
-    assert not any("sealed-secret" in p for p in paths)
+    all_paths = [p for entry in GITLEAKS_CONFIG["allowlists"] for p in entry.get("paths", [])]
+    assert not any("sealed-secret" in p for p in all_paths)
 
 
 def test_sealed_secrets_allowlist_regex_matches_every_real_ciphertext_value() -> None:
@@ -723,6 +887,50 @@ def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
     # None of the real ciphertext values (712-936 chars each, see the ADR) were ever flagged
     # -- only our short injected secret was.
     assert all(len(s) < 300 for s in secrets_found)
+
+
+@needs_gitleaks_binary
+def test_gitleaks_still_catches_the_dev_placeholder_shape_outside_its_allowlisted_paths(
+    tmp_path: Path,
+) -> None:
+    """DEBT-086(1): the SAME 'rag:rag@'-shaped dev placeholder that is allow-listed in
+    docker-compose.yml etc. must still be caught as a real secret-shaped match when it
+    appears in an UNRELATED file -- proving the allowlist is scoped by path (condition="and"),
+    not global. Runs the REAL gitleaks binary against the project's real `.gitleaks.toml`,
+    the way `scripts/gate.sh`'s `step_gitleaks` does. Fails on the pre-fix config: the old
+    single `[allowlist]` table's `regexes` list applied with the default "OR" condition, so
+    `rag:rag@` was allowed at ANY path in the repo, including this one."""
+    target_dir = tmp_path / "scan"
+    (target_dir / "some_other_module").mkdir(parents=True)
+    (target_dir / "some_other_module" / "settings.py").write_text(
+        'DATABASE_URL = "postgresql://rag:rag@unexpected-host/db"\n', encoding="utf-8"
+    )
+    report_path = tmp_path / "report.json"
+    gitleaks = _find_gitleaks_binary()
+    assert gitleaks is not None
+    subprocess.run(
+        [
+            str(gitleaks),
+            "dir",
+            str(target_dir),
+            "--config",
+            str(REPO_ROOT / ".gitleaks.toml"),
+            "--report-format",
+            "json",
+            "--report-path",
+            str(report_path),
+            "--exit-code",
+            "0",
+            "--no-banner",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    findings = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
+    secrets_found = [f["Secret"] for f in findings]
+    assert any("rag:rag@" in s for s in secrets_found), secrets_found
 
 
 # --- DEBT-042: mailbox-leak rule actually fires -----------------------------------------
@@ -839,6 +1047,202 @@ def test_schema_check_rejects_an_empty_string_fact(tmp_path: Path) -> None:
     rows[0]["required_facts"] = [""]
     golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+# --- T20.0.2/T20.0.3 (block 20-A): backend/eval/code_golden_set.json ------------------------
+
+
+def _code_golden_item(**overrides: Any) -> dict[str, Any]:
+    item = {
+        "id": "sqli-py-01",
+        "language": "python",
+        "dialect": None,
+        "category": "sql_injection",
+        "cwe": "CWE-89",
+        "vulnerable_snippet": "cur.execute('SELECT * FROM t WHERE x = %s' % x)",
+        "reference_fix": "cur.execute('SELECT * FROM t WHERE x = ?', (x,))",
+        "explanation": "String formatting lets an attacker change the query.",
+        "source": "original",
+        "licence": "MIT",
+    }
+    item.update(overrides)
+    return item
+
+
+def test_repository_code_golden_set_has_at_least_5_per_category_per_language() -> None:
+    """Fails on pre-20-A code: the file does not exist yet."""
+    data = json.loads(
+        (REPO_ROOT / "backend" / "eval" / "code_golden_set.json").read_text(encoding="utf-8")
+    )
+    counts: dict[tuple[str, str], int] = {}
+    for row in data["items"]:
+        key = (row["category"], row["language"])
+        counts[key] = counts.get(key, 0) + 1
+    for category in schema_check.CODE_GOLDEN_CATEGORIES:
+        for language in schema_check.CODE_GOLDEN_LANGUAGES:
+            assert counts.get((category, language), 0) >= 5, (category, language)
+
+
+def test_schema_check_accepts_a_minimal_code_golden_set(tmp_path: Path) -> None:
+    """Fails on pre-20-A code: `check_code_golden` does not exist."""
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item()]}), encoding="utf-8"
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 0
+
+
+def test_schema_check_rejects_a_code_golden_item_with_unknown_category(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item(category="not_a_real_category")]}),
+        encoding="utf-8",
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_duplicate_code_golden_id(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item(), _code_golden_item()]}), encoding="utf-8"
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_javascript_item_without_a_dialect(tmp_path: Path) -> None:
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps(
+            {"items": [_code_golden_item(id="xss-js-01", language="javascript", dialect=None)]}
+        ),
+        encoding="utf-8",
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_code_golden_item_with_an_unknown_language(
+    tmp_path: Path,
+) -> None:
+    """DA-20-A-3: "rust" is not in `CODE_GOLDEN_LANGUAGES` ({"python", "javascript"})."""
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "code_golden_set.json").write_text(
+        json.dumps({"items": [_code_golden_item(language="rust", dialect=None)]}),
+        encoding="utf-8",
+    )
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_a_code_golden_item_missing_a_key(tmp_path: Path) -> None:
+    """DA-20-A-3: a required key (``cwe``) absent entirely, not just empty."""
+    eval_dir = tmp_path / "backend" / "eval"
+    eval_dir.mkdir(parents=True)
+    item = _code_golden_item()
+    del item["cwe"]
+    (eval_dir / "code_golden_set.json").write_text(json.dumps({"items": [item]}), encoding="utf-8")
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_skips_code_golden_set_when_file_absent(tmp_path: Path) -> None:
+    """No backend/eval/ at all (the other schema-check tmp_path fixtures): not an error."""
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    assert schema_check.main(["--root", str(tmp_path)]) == 0
+
+
+def _typescript_module_path() -> Path | None:
+    """The frontend's own `typescript` package (never installed for backend tests) -- the
+    same parser a downstream sandbox (T20.3) would use on these snippets."""
+    candidate = REPO_ROOT / "frontend" / "node_modules" / "typescript"
+    return candidate if (candidate / "package.json").is_file() else None
+
+
+needs_node_and_typescript = pytest.mark.skipif(
+    shutil.which("node") is None or _typescript_module_path() is None,
+    reason="needs node + the frontend's typescript package (npm ci) to parse js/ts snippets",
+)
+
+# Parses every javascript golden-set snippet/fix under its own declared `dialect` with the
+# TypeScript compiler API, the same way a downstream sandbox (T20.3) would. Reports JSON on
+# stdout instead of a process exit code so the Python test can assert on the full failure list.
+_DIALECT_PARSE_SCRIPT = r"""
+const ts = require(process.argv[2]);
+const fs = require("fs");
+const data = JSON.parse(fs.readFileSync(process.argv[3], "utf-8"));
+const kindFor = {
+  js: ts.ScriptKind.JS,
+  ts: ts.ScriptKind.TS,
+  tsx: ts.ScriptKind.TSX,
+  jsx: ts.ScriptKind.JSX,
+};
+const failures = [];
+let checked = 0;
+for (const item of data.items) {
+  if (item.language !== "javascript") continue;
+  const kind = kindFor[item.dialect];
+  for (const key of ["vulnerable_snippet", "reference_fix"]) {
+    checked += 1;
+    const sourceFile = ts.createSourceFile(
+      `${item.id}-${key}.${item.dialect}`,
+      item[key],
+      ts.ScriptTarget.Latest,
+      false,
+      kind
+    );
+    const diagnostics = sourceFile.parseDiagnostics || [];
+    if (diagnostics.length) {
+      failures.push(
+        `${item.id} ${key} (dialect ${item.dialect}): ` +
+          diagnostics.map((d) => d.messageText).join("; ")
+      );
+    }
+  }
+}
+process.stdout.write(JSON.stringify({ checked, failures }));
+"""
+
+
+@needs_node_and_typescript
+def test_repository_code_golden_set_js_items_parse_under_their_declared_dialect(
+    tmp_path: Path,
+) -> None:
+    """Fails on pre-fix-round-1 code: `xss-js-02`/`bac-js-05` were tagged `dialect: "ts"` but
+    contain real JSX (`<div dangerouslySetInnerHTML …/>`, `<AdminPanel />`); the frontend's own
+    `typescript` package rejects both under `ScriptKind.TS` (DA-20-A-1). Every javascript golden
+    item's snippet and fix must parse clean under the dialect it declares."""
+    data = json.loads(
+        (REPO_ROOT / "backend" / "eval" / "code_golden_set.json").read_text(encoding="utf-8")
+    )
+    expected_checked = 2 * sum(1 for row in data["items"] if row["language"] == "javascript")
+    script = tmp_path / "parse_check.js"
+    script.write_text(_DIALECT_PARSE_SCRIPT, encoding="utf-8")
+    ts_module = _typescript_module_path()
+    assert ts_module is not None
+    result = subprocess.run(
+        [
+            "node",
+            str(script),
+            str(ts_module),
+            str(REPO_ROOT / "backend" / "eval" / "code_golden_set.json"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["failures"] == [], report["failures"]
+    assert report["checked"] == expected_checked
+    assert report["checked"] > 0
 
 
 # --- gate project isolation -----------------------------------------------------------

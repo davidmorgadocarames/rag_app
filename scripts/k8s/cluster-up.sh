@@ -57,7 +57,7 @@
 #
 # the `secrag` namespace, the hand-managed Ollama Service/EndpointSlice/NetworkPolicy
 # (T16.0.4, reusing the T11.0.12 compose pattern for reaching the host's native Ollama), and
-# (T16.1.3/T16.1.4, 16-B living-graph deviation -- see status/blocks/16-B.md) three pinned Helm
+# (T16.1.3/T16.1.4, 16-B living-graph deviation -- see the 16-B block review) three pinned Helm
 # controller installs: Envoy Gateway, Sealed Secrets, CloudNativePG. These are cluster-level
 # infrastructure (same category as the registry/Traefik-disable above), not application
 # manifests -- kept OUT of deploy/k8s/base so `kustomize build` stays deterministic and
@@ -133,6 +133,32 @@ else
   for ((i = 0; i < AGENTS; i++)); do
     docker update --memory="${AGENT_MEM_MIB}m" --memory-swap="${AGENT_MEM_MIB}m" "k3d-$CLUSTER-agent-$i" >/dev/null
   done
+fi
+
+# DEBT-093 (2026-12-10 19:55, F67/F84 knock-on): build + push the CNPG pgvector image
+# (deploy/k8s/images/cnpg-postgres-pgvector) into the local registry here, idempotently.
+# Previously this was done BY HAND after every cluster re-create: a fresh/recreated cluster's
+# registry starts empty while deploy/k8s/base/cnpg/cluster.yaml already references the image,
+# so CNPG's initdb hits ImagePullBackOff until someone notices and pushes it manually (F67, and
+# again at F84 after an unrelated cluster recreate). Skipped entirely when the tag is already
+# present in the registry (a plain `k3d cluster start` on an existing cluster keeps the
+# registry's own data volume, so this is a fast no-op there; only a true recreate needs the
+# real build+push again).
+pgvector_image_ref="$(sed -n 's#.*imageName: secrag-registry:5050/\(.*\)#\1#p' \
+  "$REPO_ROOT/deploy/k8s/base/cnpg/cluster.yaml" | head -n 1)"
+[ -n "$pgvector_image_ref" ] \
+  || die "could not read the CNPG pgvector imageName from deploy/k8s/base/cnpg/cluster.yaml"
+pgvector_repo="${pgvector_image_ref%:*}"
+pgvector_tag="${pgvector_image_ref##*:}"
+log "checking the local registry for ${pgvector_image_ref}"
+if curl -fsS "http://localhost:5050/v2/${pgvector_repo}/tags/list" 2>/dev/null \
+    | grep -q "\"${pgvector_tag}\""; then
+  log "${pgvector_image_ref} already in the local registry — skipping build+push"
+else
+  log "building + pushing ${pgvector_image_ref} into the local registry"
+  docker build -t "localhost:5050/${pgvector_image_ref}" \
+    "$REPO_ROOT/deploy/k8s/images/cnpg-postgres-pgvector"
+  docker push "localhost:5050/${pgvector_image_ref}"
 fi
 
 log "waiting for all nodes to be Ready"

@@ -7,9 +7,10 @@
   and three admin actions (`POST /admin/requests/{id}/actions`: suspend user, block IP,
   switch off a feature), admin-only, step-up (MFA) gated, audited, 7-day retention
   (DEC-106). **Updated by block `reqpanel-wire` (T15.15.3, DEC-129, see below):** chat,
-  login and MFA step-up now write rows through the real routes; the "block IP" action's
-  switch is still not enforced anywhere — see "Self-reported boundaries" below, written at
-  the same time as the design, not after.
+  login and MFA step-up now write rows through the real routes. **Updated by block
+  `block-ip-enforce` (DEBT-104, see below): "block IP" is now enforced for real** in a
+  global request-path middleware — the gap this ADR's "Self-reported boundaries" section
+  originally flagged is closed.
 - **Branch:** `blk/15-reqpanel-be` (worktree-policy-v2, from `next` @ `85b073b`).
 - **Related:** `docs/adr/adr_phase15_switches.md` (the machinery every action here reuses);
   `rag_app.db.models.RequestLog`'s own docstring (full schema rationale);
@@ -61,18 +62,13 @@ is the declared file, `rag_app.api.features.reqpanel` is the one-line
 
 ## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
 
-- **"Block IP" has no real-request-path enforcement yet.** The action sets
+- **"Block IP" has no real-request-path enforcement yet.** ~~The action sets
   `accounts:block_ip:<ip_hmac>` (a real write, a real audit row) but nothing in a request
-  path checks it — `api/deps.py`'s client-IP resolution is the natural call site, and it is
-  not in this block's own declared touches (and may be another block's at any given time).
-  A follow-up block wires the real check once that file is free to edit, same deferral
-  shape `15-switches-be` itself used for Chat/General.
-- **`/admin/switches`' own `enforced` field cannot say so yet either.** Honestly reporting
-  "block IP" as not-yet-enforced (the same `enforced: bool` field `15-switches-be`'s fix
-  round 1 added) needs one line in `rag_app.api.admin_switches.NOT_YET_ENFORCED_PREFIXES`
-  — that file is `15-switches-wire`'s right now. Recommended next step: `15-switches-wire`
-  (already touching exactly that file/tuple for Chat/General) adds
-  `"accounts:block_ip:"` to the tuple as part of its own close-out.
+  path checks it~~ **Closed by DEBT-104 (block `block-ip-enforce`) — see the "Update
+  (DEBT-104)" section below.**
+- **`/admin/switches`' own `enforced` field cannot say so yet either.** ~~Honestly reporting
+  "block IP" as not-yet-enforced~~ **Closed alongside the point above — `accounts:block_ip:`
+  removed from `NOT_YET_ENFORCED_PREFIXES`, `enforced: true` for real now.**
 - **No request path writes a `request_log` row yet.** This block ships the store, the API
   and the retention sweep — populating the log from real chat/login/etc. traffic means
   touching each of those request paths' own files, none of which are in this block's
@@ -194,3 +190,181 @@ one test each for `blocked` (daily answer cap), `key_unavailable`, `storage_fail
 `retrieval_failed`, `generation_failed` and `interrupted` — each reusing the exact failure
 injection `test_chat_stream.py` already proved for that failure, checked at the
 `request_log` row level instead of the SSE error-event level.
+
+## Update (T15.15.2, block 15-reqpanel-fe) — the admin "Requests" section
+
+No mockup exists for this panel (same "no mockup, reuse the existing style" precedent
+Audit/Accounts/Switches/Inactive accounts already set): `RequestsPanel.tsx` reuses their
+exact `Th`/`ErrorLine`/`StatusBadge`/table/confirm-button shapes. A filter form exposes
+exactly the six filters `GET /admin/requests` accepts (kind, result, user_id,
+suspicious_only, since, until); each row offers only the actions the backend can actually
+apply to it ("Suspend user" only when `user_id` is set, "Block IP" only when `ip_hmac` is
+set — both honestly hidden rather than offered and then 400ing; "Switch off feature" is
+always offered, with its own inline feature-id field), each confirm-then-act, same shape as
+`SwitchesPanel.tsx`'s own "Clear" button. `resultTone` (`lib/adminRequests.ts`) never masks
+a flagged row: any row with a `suspicion_reason` always reads "crit", whatever its `result`
+text says — the panel's one honesty rule, mirroring `enforced`'s own "read verbatim, never
+re-derive" discipline in the Switches section.
+
+**Live refresh (DEC-123, 2026-12-13 17:41: "Azure frozen = final, only hermetic close" —
+drop the Azure-polling fallback; SSE only).** This panel has no dedicated backend SSE
+endpoint of its own (self-reported boundary: out of this block's declared, frontend-only
+touches — adding one is backend scope). Rather than add a `setInterval` poll, it reuses the
+SAME generic `/admin/stream` connection `AdminDashboard.tsx` already opens
+(`rag_app.api.admin.admin_stream`, already on the BFF allow-list, already running in SSE
+mode for every local/e2e stack) purely as a liveness "tick": a `snapshot`/`heartbeat` frame
+(its own features/erasure/alerts payload is ignored entirely here) triggers a fresh
+`GET /admin/requests` with whatever filters are current. This is a SEPARATE `EventSource`
+from `AdminDashboard.tsx`'s own one, opened only while the Requests section is mounted and
+closed on unmount/navigation away — `admin_stream`'s own `max_connections` cap (10) easily
+covers one admin having both open at once. On any error or a server-sent `closed` event
+(session/role/MFA step-up lost), the connection is torn down and reopened after an
+EXPLICIT, increasing backoff (`reconnectDelayMs`, `lib/adminRequests.ts`:
+1s/2s/5s/10s/15s, then holds) — never the browser's own constant ~3s default retry, so a
+genuinely lost session can never hammer the backend with constant reconnect attempts.
+
+**A real request-log-specific SSE endpoint remains a reasonable follow-up, not built here**
+(same "self-reported, not a blocker" shape as this ADR's own earlier boundaries): it would
+let the backend push only a CHANGED row instead of the client re-fetching the whole
+filtered page on every tick, at the cost of a new backend route this block's own,
+frontend-only touches never covered.
+
+**Unit tests + e2e.** The pure, DOM-free logic (`filtersToQuery`, `resultTone`,
+`reconnectDelayMs`) lives in `lib/adminRequests.ts` + `lib/adminRequests.test.ts`, the same
+C5 extraction pattern `lib/adminSwitches.ts` already established — `lib/api/requests.ts`
+itself stays thin network wiring, same shape as `lib/api/inactiveAccounts.ts`. The real
+rendering/clicking/SSE wiring is proven by `frontend/e2e/requests-panel.spec.ts`: a
+dedicated e2e admin + throwaway user (never shared with another spec's own real MFA
+enrolment/login traffic, DEBT-051/DEC-041), seeded request rows generated by driving the
+real `/auth/login` route directly (5 free failures + a 6th that trips the lockout,
+`suspicion_reason="repeated_failures"`), filtered by the exact user id and by
+kind+result, then all three actions exercised for real (including proving the suspend is
+real: a subsequent correct-password login attempt is refused 403 afterwards).
+
+## Update (fix round 1) — since/until actually wired, "Block IP" honesty note (DEBT-104)
+
+**DA-15-reqpanel-fe-1 (high) — fixed.** The "Update (T15.15.2)" section above, and this
+block's own block file, claimed a filter form exposing "exactly the six filters" including
+`since`/`until` — true of `RequestLogFilters`/`filtersToQuery`/the backend contract, but
+`FiltersForm` never actually rendered a `since`/`until` input, so the claim was false at the
+time it was written. Fixed: two `datetime-local` inputs ("Since"/"Until"), wired through the
+already-tested `filtersToQuery` via `lib/adminSwitches.ts`'s own generic
+`expiryInputToIso`/`isoToExpiryInput` helpers (reused, not duplicated — they are local-time
+`datetime-local`<->ISO converters, not switches-specific despite living in that file).
+`requests-panel.spec.ts` now asserts a `since` set to the future narrows a 6-row result to
+0, and back to 6 once set to the past; same for `until` from the other side — proving the
+inputs are really wired through, not merely accepted and silently ignored.
+
+**DA-15-reqpanel-fe-2 (medium) — fixed.** "Block IP" is a real, audited
+`switches.store.set_switch` write, but `accounts:block_ip:*` is explicitly in
+`admin_switches.NOT_YET_ENFORCED_PREFIXES` (15-reqpanel-be's own fix) — nothing in a request
+path checks it yet. The panel used to show the same generic "Confirm block?" → success flow
+as the REAL "Suspend user" action, giving an admin no way to learn this from the panel
+itself (the same dishonesty shape 15-reqpanel-be's own ADR already flagged once, reproduced
+one layer up in the UI). Fixed: reusing `SwitchesPanel.tsx`'s own `enforcedTone`/
+`enforcedLabel` honesty badge (`tone="off"`, `label="Not yet enforced"` — the exact
+convention the Switches section already uses for this same, real gap) plus a short neutral
+note ("Recorded for audit only — not yet enforced in any request path."), shown in the
+confirm step AND left visible after a successful call. Tracked for the real enforcement as
+DEBT-104 (`api/deps.py`, not this block's touches). `requests-panel.spec.ts` asserts the
+note's exact text in both places.
+
+## Update (DEBT-104, block `block-ip-enforce`) — request-path enforcement, for real
+
+**Where it sits.** A global ASGI middleware (`rag_app.api.app._add_ip_block_enforcement`),
+registered so it runs BEFORE `_add_security_headers` is reached on the way out (i.e. it is
+the INNER of the two — a blocked response still carries the same security headers every
+other response does) and, more importantly, before FastAPI routing, authentication, rate
+limiting or any handler on every mounted route — including a `stage="dormant"` route
+(`POST /stream/v2/chat`), since the middleware runs before the router decides a route even
+exists. The two k8s/Docker probe paths (`/health`, `/health/ready`) are exempt by literal
+path match: an admin blocking an unrelated IP must never affect whether kubelet/compose
+decides to keep routing traffic to this pod.
+
+**Resolving the IP and building the switch id.** The client IP is resolved via the EXISTING
+trusted-proxy mechanism, `rag_app.api.deps._client_ip` (reused unchanged — not
+re-implemented): once `CLIENT_IP_HMAC_KEYS` is configured, only a fresh, correctly
+HMAC-signed `X-SecRAG-Client-IP` (the BFF's own signature over `client_ip|method|path|
+timestamp`) is trusted; a missing, forged or stale signature falls back to the raw
+connection address. A plain `X-Forwarded-For` header is never read directly anywhere in
+this backend — an untrusted hop cannot evade its own block (claiming to be some unblocked
+IP) or frame another IP (claiming to be a genuinely-blocked one), because the resolved
+identity never depends on that header at all. The resolved IP is then HMAC'd the exact same
+way the switch id itself was built (`rag_app.switches.store.accounts_block_ip_id`, moved
+there from `rag_app.api.admin_requests` once that module was free to edit — no behaviour
+change, see that function's own docstring), so the check and the write agree on the id by
+construction, not by convention.
+
+**Caching: refreshed on change and on expiry, never per request.** Checking a DB-backed
+switch on literally every request (including every 404 and every health probe) would be a
+real regression — it would also violate this codebase's own global test-suite rule that a
+non-`db`-marked test never reaches a live database
+(`backend/tests/conftest.py::_non_db_tests_never_reach_a_live_database`). Unlike every other
+switch (read straight off the DB inside whichever route already had a session open for
+other reasons), this one keeps a small in-process `dict[ip_hmac, expires_at]` in
+`rag_app.api.deps`, refreshed in exactly three places, never on a timer:
+
+1. **On switch change:** `rag_app.api.admin_requests`'s "block IP" action and
+   `rag_app.api.admin_switches`'s generic set/clear routes (an admin can also block/unblock
+   through the plain Switches panel, not only the Requests panel) call
+   `refresh_block_ip_cache(session)` with their OWN already-committed session right after
+   the commit — no extra connection, immediate effect for the very next request.
+2. **On expiry:** an entry's own `expires_at` is compared against `datetime.now()` at LOOKUP
+   time (`request_ip_is_blocked`) — an expiry needs no cache refresh to take effect.
+3. **At process start:** `load_block_ip_cache_at_startup`, called once from the app's
+   `lifespan`, right after `startup_checks` has already proven the DB reachable — a process
+   that restarts (or scales back up from zero on Azure) must not "forget" a block that was
+   already active before it existed. `TestClient` used without `with` never runs the
+   lifespan at all (Starlette only starts it on `__enter__`, the same fact
+   `test_security_headers.py`'s own module docstring already relies on), so a plain unit
+   test's cache simply never gets populated from a real database — exactly the "touch
+nothing, fail open" state every non-`db` test needs; `backend/tests/test_block_ip_
+enforce.py` seeds/clears the cache directly instead, the same pattern `test_wake.py`'s
+own `_reset_wake_rate_limiter` fixture already uses for a different process-wide
+singleton in the same module.
+
+A refresh failure at either of the two real-DB call sites (a transient outage) is logged and
+leaves the cache exactly as it was — the same "never turn an availability problem into every
+request failing closed" trade `_record_rate_limit_block`'s own best-effort audit write
+already makes in this file.
+
+**Self-reported boundary, concurrent multi-replica (DA-block-ip-enforce-1, fix round 1).**
+This same cache has no shared state ACROSS multiple backend processes running at once, not
+only across a restart — on a future multi-replica bump (16-D/KEDA, already forward-looking
+in `deploy/k8s/base/backend/deployment.yaml`'s own comments) a block written via one
+replica's write path would be invisible to the N-1 other replicas actually serving requests,
+silently enforcing on only one of them. No live bug today: every target (Azure
+`secrag-backend`, the k8s overlay, `backend/Dockerfile`'s `uvicorn` with no `--workers`)
+runs exactly one replica, and no code change is needed — the gate's own
+`gate_check_replicas_preflight` step already fails `step_manifests` loudly if either k8s
+overlay is rendered above one replica, the same structural backstop RISK-03/DEBT-010 rely on.
+Added to `docs/security/THREAT_MODEL.md`'s single-replica-limitation list alongside
+`RateLimiter`/`SignupTracker`/`EmailAbuseLimiter`/`spray_guard`.
+
+**Self-reported boundary: an admin can lock themselves out.** Enforcement runs before
+authentication, so an admin who blocks the IP they are currently connecting from (directly,
+or indirectly if several admins share a NAT/VPN egress address) cannot reach `/admin/switches`
+or `/admin/requests` from that address to undo it either — the same global check refuses
+every route, admin ones included, with no exemption. Mitigations: (1) always set
+`expires_at` when blocking an IP from the Requests panel (both the panel and this ADR
+recommend it; a permanent block has no self-service recovery path); (2) the generic
+recovery, if one is needed, is a direct database statement run by whoever holds DB access —
+`DELETE FROM switches WHERE switch_id = 'accounts:block_ip:<hmac>';` (or `UPDATE switches
+SET mode = 'off' WHERE switch_id = ...`) — same shape as any other switch an admin locks
+themselves out of (e.g. `general:lockdown`, which exempts the admin role instead; `block_ip`
+deliberately does not, because an IP-level block has no notion of "role" to exempt — it runs
+before `CurrentUserDep` resolves one at all). Recorded as a runbook follow-up (not yet a
+written runbook step) rather than a code change: weakening "every route, no exceptions" to
+add a self-unblock path would reopen exactly the kind of bypass an IP block exists to close.
+
+**Tests:** `backend/tests/test_block_ip_enforce.py` — blocked IP refused (generic `{"detail":
+"forbidden"}` body, no detail leak) on `/auth/login`, `/chat/stream`, `/admin/switches`
+(incl. with no credentials at all, proving the block runs before authentication) and the
+dormant `/stream/v2/chat` (preview-all shape); an unrelated IP and a never-blocked IP pass
+through to real routing; an expired entry passes, a not-yet-expired one still blocks; both
+health probes stay reachable even when the probe's own connection address is blocked; a
+forged `X-Forwarded-For` can neither evade nor frame; the cache's refresh/startup-load
+functions are unit-tested directly (success, DB-failure-keeps-last-known-set, never-raises);
+and one `db`-marked end-to-end test blocks and then unblocks a real IP through the generic
+`/admin/switches` API against a real database, with no manual cache seeding anywhere in that
+test.

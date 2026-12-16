@@ -147,7 +147,7 @@ def _sanitize_related_topic(topic: str) -> str:
 
 def generate_abstention_reply(language: str, *, related_topics: Sequence[str] = ()) -> str:
     """T15.21.2 (DEC-118): the conversational abstention -- a FIXED, bilingual template, no
-    LLM call at all any more (PHASE_PLANNING.md 14.3's "an honest 'I don't know'" framing is
+    LLM call at all any more (the project plan's 14.3 "an honest 'I don't know'" framing is
     unchanged; only the wording source changed, from an LLM phrasing of it to a literal
     sentence). ``related_topics`` (T14.3.4's own rule, unchanged): the headings of chunks
     retrieval actually found but did not ground an answer in -- real, code-computed from

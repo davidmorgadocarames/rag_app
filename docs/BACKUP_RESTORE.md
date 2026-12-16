@@ -537,7 +537,16 @@ Wiring `objlock-init-job.yaml` into `scripts/k8s/deploy-local.sh`'s apply-and-wa
 | Backup failed | Kubernetes | `cnpg_collector_last_failed_backup_timestamp` (CNPG's own exporter, port 9187) rising, or `cnpg_collector_last_available_backup_timestamp` not advancing | Already scraped, verified live on this cluster — no new code |
 | Drill overdue | Kubernetes | `time() - kube_cronjob_status_last_successful_time{namespace="secrag",cronjob="backup-objlock-drill"} > <period>` | `kube-state-metrics` already runs in this cluster |
 | Drill failed (incl. a retention drift, 16a-backup-iam) | Kubernetes | `kube_job_status_failed{namespace="secrag",job_name=~"backup-objlock-drill-.*"} > 0` | same source; the drill Job now also fails if `s3_objlock.py drill --expected-retention-days` detects the bucket's default retention no longer matches `objlock-init-job.yaml`'s value — see "16a-backup-iam" above |
-| Backup/drill failed or overdue (incl. a retention drift) | Docker | exit code of `scripts/backup/local/push.sh` / `drill.sh`, and the absence of a fresh `backup-drill: PASS (object lock verified)` line | no Prometheus assumed on a single-server install; the app notifier reads the script's exit status/log, per T16.7.6 |
+| Backup push failed/overdue | Docker | `secrag_backup_last_failure_timestamp_seconds{job="push"}` / `secrag_backup_last_success_timestamp_seconds{job="push"}` | **DEC-145 = A (2026-12-16, block gaps-ops), X12 parity:** `push.sh` now writes a node-exporter textfile-collector metric on every run (atomic write, `scripts/backup/local/metrics.sh`); scraped by the new `node-exporter` compose service (`deploy/prometheus/alerts/backup.yml`'s `secrag-backup-docker` group: `SecragBackupPushFailed`/`SecragBackupPushTooOld`) |
+| Drill failed/overdue (incl. a retention drift) | Docker | `secrag_backup_last_failure_timestamp_seconds{job="drill"}` / `secrag_backup_last_success_timestamp_seconds{job="drill"}` | Same mechanism, written by `drill.sh` (`SecragBackupDrillFailed`/`SecragBackupDrillOverdue`); `drill.sh` also runs `s3_objlock.py drill --expected-retention-days` (16a-backup-iam, DEC-146 option C), so a retention-drift failure surfaces through this same metric; the `backup-drill: PASS (object lock verified)` log line and the script's own exit code remain the signal for anyone reading logs by hand, unchanged |
+
+**DEC-145 = A implementation note:** the metric file lives in `./deploy/prometheus/textfile-collector`
+(not tracked in git; the directory and the `.prom` files in it are created on demand by
+`metrics.sh`'s own `mkdir -p` — a `.gitignore` entry for this throwaway runtime directory is
+recommended as a follow-up, see the block's own report), mounted **read-only** into the
+`node-exporter` service — no host-wide mount, no other collector enabled
+(`--collector.disable-defaults --collector.textfile` only). A metrics-write failure never fails
+the backup/drill itself (best-effort).
 
 ## Restore
 

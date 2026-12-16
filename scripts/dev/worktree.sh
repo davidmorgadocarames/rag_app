@@ -15,7 +15,7 @@
 #     effect (reused unchanged when the worktree's pins match the main venv, built once
 #     into the shared cache otherwise -- see gate.sh's resolve_venv/build_venv).
 #
-# `add --base <ref>` (T13.20.3, Par-C; ORCHESTRATION Concurrency C4): the orchestrator's own
+# `add --base <ref>` (T13.20.3, Par-C; the orchestration rules' Concurrency C4): the orchestrator's own
 # way to create `blk/<block>` from the integration branch (normally `--base next`). Unlike
 # the plain `add <block> [<branch>]` form:
 #   - the branch defaults to `blk/<block>` (not `<block>`), and must NOT already exist --

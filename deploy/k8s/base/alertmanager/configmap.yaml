@@ -6,7 +6,7 @@
 # follows this convention). Routes to the same Mailpit SMTP sink the backend's own notifier
 # uses -- never a real relay or a literal secret. The on-prem production overlay must patch
 # smtp_smarthost/to with a real relay + recipient (SealedSecret) before go-live -- left to
-# 16a-overlay/16a-install (tracked in status/blocks/16a-alerting.md).
+# 16a-overlay/16a-install (tracked in the 16a-alerting block review).
 apiVersion: v1
 kind: ConfigMap
 metadata:

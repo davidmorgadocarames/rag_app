@@ -1,5 +1,5 @@
 # Frontend Deployment (T16.1.1). No HPA (KEDA/T16.3 owns it, CPU-based for the frontend per
-# PHASE_PLANNING 16.3). Image is a PLACEHOLDER, same convention as backend/deployment.yaml.
+# the project plan's 16.3). Image is a PLACEHOLDER, same convention as backend/deployment.yaml.
 #
 # Probes (T16.2.1): startup and readiness both hit /api/health (the BFF's own proxy of the
 # backend's /health -- a real DEPENDENCY check, generous on startup for the same reason as

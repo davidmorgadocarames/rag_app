@@ -40,7 +40,7 @@ ADR 11 decision 10) plus the local development stack.
 flowchart TB
     subgraph Internet["Public internet"]
         Browser["Browser"]
-        Interviewer["Interviewer / demo user"]
+        DemoUser["Demo user"]
     end
 
     subgraph GH["GitHub"]
@@ -66,7 +66,7 @@ flowchart TB
     DG["demo-guard workflow\n(hourly scale-down backstop)"]
 
     Browser -->|HTTPS| FE
-    Interviewer -->|HTTPS, demo account DEC-007| FE
+    DemoUser -->|HTTPS, demo account DEC-007| FE
     FE -->|cookie-forwarded, allow-listed\n/api/... incl. /api/health| BE
     BE --> PG
     BE -->|internal ingress| OLL
@@ -100,7 +100,7 @@ flowchart TB
 
 | ID | Boundary | Crosses from → to | Notes |
 |---|---|---|---|
-| TB1 | Public internet ↔ frontend/BFF | Browser / Interviewer → `frontend` app | Only boundary exposed to anonymous traffic. CSRF, CSP, cookie, rate-limit and auth controls concentrate here. |
+| TB1 | Public internet ↔ frontend/BFF | Browser / Demo user → `frontend` app | Only boundary exposed to anonymous traffic. CSRF, CSP, cookie, rate-limit and auth controls concentrate here. |
 | TB2 | BFF ↔ backend | `frontend` route handlers → `backend` app | Same Container Apps environment; backend reachable by its in-environment name (`BACKEND_URL`) regardless of ingress visibility (12a public, 12b internal). Cookie forwarded; the legacy Bearer rollback path (12a only) was removed entirely in 12b (T12.5.3) — cookie authentication is the only path left. |
 | TB3 | Backend ↔ Postgres | `backend` / Jobs → Flexible Server | TLS required; least-privilege DB roles (app/purger/backup/retention) per migration grants (X4); firewall allows Azure-internal traffic (DEBT-016, accepted risk, §5.4). |
 | TB4 | Backend ↔ Ollama | `backend` → `ollama` app (internal ingress only) / native Ollama locally | Never internet-reachable; no authentication layer of its own — relies on network isolation. |
@@ -331,11 +331,18 @@ in any log line built from one.
 
 **Single-replica limitation (DA-12bC-3).** `EmailAbuseLimiter`'s buckets, like every other
 in-memory limiter in this family (`rag_app.ratelimit.RateLimiter`, the chat rate limiter;
-`rag_app.risk.SignupTracker`), live in ONE process's memory — correct only while the backend
-runs a single replica, exactly the constraint RISK-03/DEBT-010 (§5.4 below) already documents
-for the reranker concurrency cap. Multi-replica support (16.3, KEDA autoscaling) must back
-this whole family with a shared store (e.g. Redis) before the backend can run more than one
-replica; this is not a new gap, just the same one restated for a second subsystem.
+`rag_app.risk.SignupTracker`; `rag_app.spray_guard`; `rag_app.api.deps._block_ip_cache`,
+DA-block-ip-enforce-1, DEBT-104), live in ONE process's memory — correct only while the
+backend runs a single replica, exactly the constraint RISK-03/DEBT-010 (§5.4 below) already
+documents for the reranker concurrency cap. Multi-replica support (16.3, KEDA autoscaling)
+must back this whole family with a shared store (e.g. Redis) before the backend can run more
+than one replica; this is not a new gap, just the same one restated for a second subsystem.
+Unlike the others in this family (defense-in-depth signals that merely degrade on a reset),
+`_block_ip_cache` backs an explicit admin directive ("block this IP"), so on a future
+multi-replica bump the block would silently enforce on only 1-of-N replicas — the existing
+`gate_check_replicas_preflight` step (fails `step_manifests` loudly if either k8s overlay is
+rendered above `replicas: 1`/`maxReplicaCount: 1`) is the structural backstop until 16-D
+lands a shared store.
 
 **Unbounded growth (T15.21.8, block guardrail-fix-2, guardrail-confirm X2, fixed).**
 Before this block, `RateLimiter._buckets` grew one entry per distinct key FOREVER — an

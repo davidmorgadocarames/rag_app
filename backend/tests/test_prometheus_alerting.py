@@ -81,7 +81,6 @@ def test_backup_rules_are_live_on_kubernetes_with_real_metric_names() -> None:
     real producers (its CronJob manifest + docs/BACKUP_RESTORE.md "Signals for alerting"),
     never an invented `secrag_backup_*` gauge nobody implements."""
     text = (ALERTS_DIR / "backup.yml").read_text(encoding="utf-8")
-    assert "secrag_backup_last_success_timestamp_seconds" not in text
     assert "secrag_backup_drill_last_run_timestamp_seconds" not in text
     for metric in [
         "cnpg_collector_last_failed_backup_timestamp",
@@ -91,17 +90,71 @@ def test_backup_rules_are_live_on_kubernetes_with_real_metric_names() -> None:
         'kube_job_status_failed{namespace="secrag", job_name=~"backup-objlock-drill-.*"}',
     ]:
         assert metric in text, metric
-    # DEC-145 (open): Docker mode has no equivalent metric yet -- must stay documented, not
-    # invented.
     assert "DEC-145" in text
     doc = yaml.safe_load(text)
-    [group] = doc["groups"]
-    assert {rule["alert"] for rule in group["rules"]} == {
+    [k8s_group, _docker_group] = doc["groups"]
+    assert k8s_group["name"] == "secrag-backup"
+    assert {rule["alert"] for rule in k8s_group["rules"]} == {
         "CNPGBackupFailed",
         "CNPGBackupTooOld",
         "RestoreDrillOverdue",
         "RestoreDrillFailed",
     }
+
+
+def test_docker_backup_rules_use_the_real_node_exporter_textfile_metric() -> None:
+    """DEC-145 = A (2026-12-16, block gaps-ops): the Docker-mode group is the X12 parity
+    counterpart of the Kubernetes group above, driven by the SAME metric name
+    push.sh/drill.sh actually write (secrag_backup_write_metric in
+    scripts/backup/local/metrics.sh), labelled by job -- never an invented gauge."""
+    text = (ALERTS_DIR / "backup.yml").read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    [_k8s_group, docker_group] = doc["groups"]
+    assert docker_group["name"] == "secrag-backup-docker"
+    assert {rule["alert"] for rule in docker_group["rules"]} == {
+        "SecragBackupPushFailed",
+        "SecragBackupPushTooOld",
+        "SecragBackupDrillOverdue",
+        "SecragBackupDrillFailed",
+    }
+    for rule in docker_group["rules"]:
+        assert "secrag_backup_last_success_timestamp_seconds" in rule["expr"]
+        assert rule["labels"]["severity"] in {"critical", "warning"}
+    push_failed = next(r for r in docker_group["rules"] if r["alert"] == "SecragBackupPushFailed")
+    assert 'job="push"' in push_failed["expr"]
+    drill_failed = next(r for r in docker_group["rules"] if r["alert"] == "SecragBackupDrillFailed")
+    assert 'job="drill"' in drill_failed["expr"]
+
+
+def test_compose_has_a_node_exporter_service_scraping_the_textfile_collector_dir() -> None:
+    """DEC-145 = A: node-exporter scrapes ONLY the textfile-collector directory
+    push.sh/drill.sh write into, mounted read-only -- never the host's real filesystem/
+    processes/network (--collector.disable-defaults, same minimal-surface convention as the
+    rest of this compose file)."""
+    services = _compose_services()
+    ne = services["node-exporter"]
+    assert ne["image"].split("@", 1)[0] == "prom/node-exporter"
+    assert ne["image"].split("@", 1)[1].startswith("sha256:")
+    assert "--collector.disable-defaults" in ne["command"]
+    assert "--collector.textfile" in ne["command"]
+    textfile_dir_arg = next(
+        c for c in ne["command"] if c.startswith("--collector.textfile.directory=")
+    )
+    container_dir = textfile_dir_arg.split("=", 1)[1]
+    ro_mount = next(
+        v for v in ne["volumes"] if v.endswith(":ro") and v.split(":")[1] == container_dir
+    )
+    assert ro_mount.startswith("./deploy/prometheus/textfile-collector")
+
+
+def test_prometheus_scrapes_the_node_exporter_service() -> None:
+    config = yaml.safe_load(
+        (REPO_ROOT / "deploy" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
+    )
+    job = next(
+        j for j in config["scrape_configs"] if j["job_name"] == "secrag-backup-node-exporter"
+    )
+    assert job["static_configs"][0]["targets"] == ["node-exporter:9100"]
 
 
 def test_cnpg_backup_too_old_stays_silent_on_a_fresh_cluster() -> None:
@@ -111,8 +164,8 @@ def test_cnpg_backup_too_old_stays_silent_on_a_fresh_cluster() -> None:
     which is wrong -- there has been no backup to be "too old" yet. The rule must guard
     against the gauge being exactly 0."""
     doc = yaml.safe_load((ALERTS_DIR / "backup.yml").read_text(encoding="utf-8"))
-    [group] = doc["groups"]
-    rule = next(r for r in group["rules"] if r["alert"] == "CNPGBackupTooOld")
+    [k8s_group, _docker_group] = doc["groups"]
+    rule = next(r for r in k8s_group["rules"] if r["alert"] == "CNPGBackupTooOld")
     assert "unless" in rule["expr"]
     assert "cnpg_collector_last_available_backup_timestamp == 0" in rule["expr"]
     assert "fresh cluster" in rule["annotations"]["description"].lower()

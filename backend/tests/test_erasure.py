@@ -112,6 +112,10 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # T15.19.1 (0020, block dsar-export, dormant/X13): a real, direct FK to users.id,
         # same "still explicit" shape as sessions/user_mfa/mfa_lockouts above.
         "data_exports",
+        # T17.3b.6 (0023, block docgen-bucket, dormant/X13): same "still explicit" shape as
+        # data_exports/daily_token_budget above -- a pure usage counter (web/mcp token-bucket
+        # state), before users.
+        "doc_token_buckets",
         "users",
     ]
     for step in erasure.PURGE_STEPS:
@@ -641,6 +645,9 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "daily_token_budget": 0,
         # T15.19.1 (0020, block dsar-export): this user never requested an export.
         "data_exports": 0,
+        # T17.3b.6 (0023, block docgen-bucket, dormant/X13): this user never made a document
+        # request, so no doc_token_buckets row exists for them either.
+        "doc_token_buckets": 0,
         "users": 1,
     }
     assert result.batches >= 8 + 1 + 1 + 1 and result.max_transaction_seconds < 2
@@ -661,6 +668,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "request_log",
         "daily_token_budget",
         "data_exports",
+        "doc_token_buckets",
         "users",
     ]
     gone = _counts(db_engine, user_id)

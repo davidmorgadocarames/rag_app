@@ -463,10 +463,31 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Gitleaks
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
+      # F109 (recurrence 2, escalated): gitleaks/gitleaks-action@v3 is a self-contained,
+      # compiled action bundle with no input to pin its OWN internal gitleaks binary
+      # (confirmed: its action.yml exposes no version input) -- it silently ran v8.24.3,
+      # whose config parser has no top-level `Allowlists []...` field at all (only the old
+      # singular `[allowlist]` table, plus per-RULE `[[rules.allowlists]]`), so every
+      # global `[[allowlists]]` entry DEBT-086(1) added to .gitleaks.toml was dropped and a
+      # deliberately allow-listed dev placeholder (rag:rag@) was flagged as a real leak
+      # (CI run 49725259838) although the SAME config scans clean under the locally pinned
+      # v8.30.1. Fix: download and run that exact pinned release ourselves -- local and CI
+      # now always execute the identical gitleaks binary. GITLEAKS_VERSION here and
+      # .pre-commit-config.yaml's gitleaks `rev:` must always match; a drift between them
+      # fails test_ci_gitleaks_job_pins_the_same_gitleaks_version_as_pre_commit
+      # (backend/tests/test_devtools.py).
+      - name: gitleaks (pinned, checksum-verified; same release as .pre-commit-config.yaml)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          chmod +x gitleaks
+          ./gitleaks version | grep -qx "$GITLEAKS_VERSION"
+          ./gitleaks git --redact --no-banner .
 
   # Server-side backstop for the local pre-push gate (DA-B-1, DA-B-5, D-2026-09-27-7 a):
   # the same gate.sh steps, so a push that skipped the hook still shows these results.

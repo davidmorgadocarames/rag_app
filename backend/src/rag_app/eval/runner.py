@@ -223,7 +223,7 @@ def evaluate_dialogues(
     THIRD entry point ``generation.answer_question``/``.answer_question_stream``'s own B2
     fix already covers, and the REAL golden-set-v2 eval path this gate's ``--full`` run
     actually scores; it was missing from this block's original touches list, see
-    ``PARALLEL_PLAN.md``'s own note on this block): ``answer_from_chunks`` below now
+    the block graph's own note on this block): ``answer_from_chunks`` below now
     receives ``generation_query(decision, turn.message)`` instead of always the turn's raw
     ``message`` -- identical to before for every intent except a genuine ``followup``,
     where it is the router's own resolved ``standalone_query`` instead. Without this change

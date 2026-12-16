@@ -56,7 +56,9 @@ def test_prometheus_scrapes_the_metrics_port_with_7_day_retention_on_loopback(
         (COMPOSE.parent / "deploy" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
     )
     targets = [t for job in config["scrape_configs"] for t in job["static_configs"][0]["targets"]]
-    assert targets == ["backend:9100"]
+    # DEC-145 = A (2026-12-16, block gaps-ops): node-exporter:9100 joined the backend's own
+    # metrics port -- the Docker-mode backup/drill signal (see test_prometheus_alerting.py).
+    assert targets == ["backend:9100", "node-exporter:9100"]
 
 
 def test_containerised_ollama_is_only_in_the_ci_profile(services: dict) -> None:

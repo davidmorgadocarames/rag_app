@@ -32,13 +32,19 @@
 # `unless ... == 0` guard below keeps a fresh cluster silent until the first backup lands;
 # CNPGBackupFailed/CNPGBackupTooOld take over normal duty from then on.
 #
-# Docker mode has NO equivalent metric (DEC-145, open user decision, as of this fix round):
-# the Docker-only backup path (scripts/backup/local/push.sh/drill.sh) has no Prometheus
-# exporter and docker-compose.yml's Prometheus does not scrape anything backup-related.
-# Nothing in this file applies on Docker; per docs/BACKUP_RESTORE.md "Signals for alerting",
-# the Docker-mode signal today is the wrapper scripts' own exit status/log line, read by the
-# app notifier, not Prometheus -- DEC-145 is whether/how to add a Docker-side gauge later. No
-# metric name is invented here for that case.
+# DEC-145 = A (user 2026-12-16, block gaps-ops), X12 parity: Docker mode now has its OWN
+# equivalent metric. `scripts/backup/local/push.sh`/`drill.sh` each write a node-exporter
+# textfile-collector metric (secrag_backup_last_success_timestamp_seconds /
+# secrag_backup_last_failure_timestamp_seconds, labelled `job="push"`/`job="drill"`) on every
+# run, atomically (temp file + `mv` in the same directory), to the directory
+# docker-compose.yml's new `node-exporter` service scrapes read-only
+# (deploy/prometheus/textfile-collector). The `secrag-backup-docker` group below is the Docker
+# analogue of the four Kubernetes rules above: `SecragBackupPushFailed`/`SecragBackupPushTooOld`
+# mirror `CNPGBackupFailed`/`CNPGBackupTooOld` and `SecragBackupDrillFailed`/
+# `SecragBackupDrillOverdue` mirror `RestoreDrillFailed`/`RestoreDrillOverdue`. These rules are
+# scoped to the `job="push"`/`job="drill"` labels these two scripts alone produce, so they never
+# fire on Kubernetes (where that metric name is simply absent -- same "silent until the
+# producer exists" convention the k8s rules above already follow for a not-yet-run CronJob).
 groups:
   - name: secrag-backup
     rules:
@@ -74,3 +80,47 @@ groups:
         annotations:
           summary: "The backup-objlock-drill Job failed"
           description: "kube_job_status_failed{job_name=~\"backup-objlock-drill-.*\"} is > 0. 16a-backup-iam (DEC-146 option C): this now also fires if the bucket's default Object Lock retention has drifted from the configured value (scripts/backup/local/s3_objlock.py drill --expected-retention-days, run first inside the same Job) -- see docs/BACKUP_RESTORE.md \"16a-backup-iam\"."
+  # DEC-145 = A (2026-12-16, block gaps-ops): Docker-mode equivalent of the group above --
+  # see the header comment. No "unless ... == 0" guard is needed here (unlike CNPGBackupTooOld
+  # above): CNPG's own exporter always exposes its gauge from pod start, default 0, even
+  # before any backup ever ran, so that rule needs the guard to stay silent on a truly fresh
+  # cluster. A node-exporter textfile metric does not exist at all until push.sh/drill.sh
+  # write it ONCE -- a brand-new install with no metric FILE yet has no SERIES at all (Prometheus
+  # has nothing to evaluate), the same silence CNPGBackupTooOld's guard achieves, for free. If
+  # the metric file DOES exist with success==0, that means the very first run already failed
+  # (the write function only ever sets success to a real timestamp on an actual success) --
+  # exactly the case that must alert, not be suppressed.
+  - name: secrag-backup-docker
+    rules:
+      - alert: SecragBackupPushFailed
+        expr: secrag_backup_last_failure_timestamp_seconds{job="push"} > secrag_backup_last_success_timestamp_seconds{job="push"}
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The Docker-mode backup push (scripts/backup/local/push.sh) failed"
+          description: "secrag_backup_last_failure_timestamp_seconds{job=\"push\"} is newer than secrag_backup_last_success_timestamp_seconds{job=\"push\"}."
+      - alert: SecragBackupPushTooOld
+        expr: time() - secrag_backup_last_success_timestamp_seconds{job="push"} > 86400 + 7200
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful Docker-mode backup push in over 26 hours"
+          description: "secrag_backup_last_success_timestamp_seconds{job=\"push\"} is more than 26h old. No series at all (silent) before the first ever push.sh run writes the metric file."
+      - alert: SecragBackupDrillOverdue
+        expr: time() - secrag_backup_last_success_timestamp_seconds{job="drill"} > 86400 * 8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No successful Docker-mode backup drill in over 8 days"
+          description: "secrag_backup_last_success_timestamp_seconds{job=\"drill\"} is more than 8d old (DEBT-022: the drill is a manual/scheduled task, not yet an automated weekly job)."
+      - alert: SecragBackupDrillFailed
+        expr: secrag_backup_last_failure_timestamp_seconds{job="drill"} > secrag_backup_last_success_timestamp_seconds{job="drill"}
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The Docker-mode backup drill (scripts/backup/local/drill.sh) failed"
+          description: "secrag_backup_last_failure_timestamp_seconds{job=\"drill\"} is newer than secrag_backup_last_success_timestamp_seconds{job=\"drill\"}."

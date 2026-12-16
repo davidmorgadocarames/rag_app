@@ -2,7 +2,7 @@
 // the same CSRF/wake-retry/same-origin-cookie machinery as every call in lib/api.ts (that
 // file's own `request` export is written for exactly this -- see its own comment), rather
 // than growing the shared lib/api.ts module itself (owned by a concurrently-running block at
-// the time this was written -- ORCHESTRATION Concurrency C4).
+// the time this was written -- the orchestration rules' Concurrency C4).
 
 import { request, type WakeHooks } from "@/lib/api";
 

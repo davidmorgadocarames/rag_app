@@ -1,5 +1,6 @@
 """``private-names`` gate step: no public, tracked Markdown file names a private planning
-file (DEBT-026).
+file (DEBT-026), or uses CV/portfolio/academic wording that reveals this project was built as
+a personal portfolio piece or a university assignment (T15.10.4, DEC-123).
 
 ``PHASE_PLANNING.md``, ``PHASE_STATUS.md``, ``PHASE_TASKS.md``, ``DEBT_REGISTER.md``,
 ``DEBT_SUMMARY.md``, ``HANDOFF.md``, ``ORCHESTRATION.md``, ``RUNBOOK_AZURE.md``,
@@ -21,8 +22,14 @@ ordinary prose) plus the path-shaped names that are not safe as bare words on th
 ``status/phase-...``/``status/blocks/...``/``status/proposals/...``/``status/sessions/...``
 path: the whole ``status/`` tree is the same private, git-excluded planning folder, only
 ``status/phase-`` was ever matched until now — DA-22-attack-inventory-2 found a doc heading
-that named ``status/blocks/21-0.md`` and the gate did not catch it). Exit code: 0 no hit, 1 at
-least one.
+that named ``status/blocks/21-0.md`` and the gate did not catch it). DEBT-105: this check runs
+over every tracked Markdown file AND every tracked ``*.py``/``*.sh``/``*.ts``/``*.tsx``/
+``*.yaml``/``*.yml``/``*.toml`` source file (comments and strings are public too) -- ~27
+tracked source files were found naming a private planning file in a comment and reworded. The
+wording denylist (below) is a second, independent check folded into the same step, scanning the
+same Markdown + source files. Both checks exempt this module's own file and the handful of its
+own regression-test files that must literally name the denylisted words/private names to
+define/exercise the lists (see ``_SOURCE_SELF_EXEMPT``). Exit code: 0 no hit, 1 at least one.
 """
 
 from __future__ import annotations
@@ -49,7 +56,6 @@ _BARE_NAMES = (
     "PHASE_TASKS",
     "HANDOFF",
     "ORCHESTRATION",
-    "RUNBOOK_AZURE",
     "PARALLEL_PLAN",
     "ROADMAP_VIEW",
     "TASKS_STATUS",
@@ -57,6 +63,13 @@ _BARE_NAMES = (
 )
 _PATTERNS = [re.compile(rf"\b{name}\b") for name in _BARE_NAMES] + [
     re.compile(r"\bROADMAP\.md\b"),
+    # DA-privnames-source-1: `RUNBOOK_AZURE` is NOT a plain bare name like the others above --
+    # `docs/RUNBOOK_AZURE.md` is a real, tracked, PUBLIC doc in this repo (unlike the private
+    # root-level `RUNBOOK_AZURE.md`), so a bare `\bRUNBOOK_AZURE\b` match false-positives on
+    # every legitimate reference to it. The negative lookbehind excludes only the exact public
+    # path shape (`docs/RUNBOOK_AZURE`); a bare mention or any other path (e.g. the private
+    # root-level file, or `foo/RUNBOOK_AZURE.md`) still matches.
+    re.compile(r"(?<!docs/)\bRUNBOOK_AZURE\b"),
     # status/token_ledger.jsonl (the token reservation ledger) and the status/RELAY_* session
     # logs / status/RELAY_READY control file: snake_case/underscore-prefixed, not ordinary
     # prose, so no trailing \b needed after the leading boundary.
@@ -69,6 +82,62 @@ _PATTERNS = [re.compile(rf"\b{name}\b") for name in _BARE_NAMES] + [
     # attempts") -- those have no `phase-`/`blocks/`/`proposals/`/`sessions/` after the slash.
     re.compile(r"\bstatus/(phase-|blocks/|proposals/|sessions/)"),
 ]
+
+# Neutrality wording denylist (T15.10.4, DEC-123): a public doc read by a future employer must
+# never reveal that this project was built as a personal portfolio/CV piece, a university
+# assignment or for a job interview -- the repo speaks only of "the project" / "the cloud
+# option" (DEC-103 wording). Case-insensitive whole-word matches (ordinary English prose, not
+# all-caps tokens like `_BARE_NAMES` above). Each word was checked against real use in this
+# repository before being added, and two candidates from the original brief were deliberately
+# LEFT OUT because they have a real, current, non-revealing technical meaning here:
+#   - "CV": used throughout as the product's own document type/feature name (curriculum-vitae
+#     upload and generation, e.g. `17-cv-upload`, the MR-03/MR-04 attack-inventory rows) -- a
+#     domain term, not a reveal that the author has a CV on this repo.
+#   - "university": used throughout as a deployment-profile/customer type (the "university
+#     install" target, the `uni-golden` eval set) -- a real planned feature, not a reveal of
+#     where the author studied.
+# "student" is also NOT a bare entry for the same reason (checked, not assumed): the PRD's
+# "Target users" section legitimately lists "Students / juniors learning the OWASP Top 10" and
+# the attack inventory legitimately describes a university install's own "personal records" --
+# only the specific funding phrase ("student credit"/"student budget", revealing this project's
+# funding) was denylisted, narrowly, so those two legitimate lines keep passing.
+_DENYLIST_WORDS = (
+    "portfolio",
+    "coursework",
+    "recruiter",
+    "TFM",
+    "TFG",
+)
+_DENYLIST_PATTERNS = [
+    re.compile(rf"\b{re.escape(word)}\b", re.IGNORECASE) for word in _DENYLIST_WORDS
+] + [
+    # Catches interview/interviews/interviewer/interviewers; no legitimate use found in this
+    # repo (no user-research or job-interview feature exists here).
+    re.compile(r"\binterview", re.IGNORECASE),
+    # Narrow phrase, not the bare word -- see the rationale above.
+    re.compile(r"\bstudent[ -](credit|budget)\b", re.IGNORECASE),
+]
+
+# Source file extensions both the private-name check and the wording denylist scan
+# (comments/docstrings/strings in source are just as public as a Markdown doc; DEBT-105
+# extended the private-name check from Markdown-only to this same source-file set).
+_SOURCE_GLOBS = ("*.py", "*.sh", "*.ts", "*.tsx", "*.yaml", "*.yml", "*.toml")
+
+# This module's own file names every denylisted word/private name (to define the lists); its
+# own regression-test files deliberately contain fixture lines that must match (to prove the
+# positive case). All are excluded from the source scan for the same reason `_BARE_NAMES` is
+# never scanned against this module itself: a checker is allowed to name the things it checks
+# for. (`test_devtools.py` carries a handful of `private_names`-specific fixture lines among its
+# many unrelated devtools tests -- excluding the whole file is simpler and no less safe than
+# splitting those few lines into their own file.)
+_SOURCE_SELF_EXEMPT = frozenset(
+    {
+        "backend/src/rag_app/devtools/private_names.py",
+        "backend/tests/test_private_names_wording_denylist.py",
+        "backend/tests/test_private_names_status_paths.py",
+        "backend/tests/test_devtools.py",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -90,6 +159,15 @@ def check_file(path: Path) -> list[PrivateNameHit]:
     return hits
 
 
+def check_wording(path: Path) -> list[PrivateNameHit]:
+    """Every line of ``path`` that uses denylisted CV/portfolio/academic-reveal wording."""
+    hits: list[PrivateNameHit] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if any(pattern.search(line) for pattern in _DENYLIST_PATTERNS):
+            hits.append(PrivateNameHit(path, number, line))
+    return hits
+
+
 def tracked_markdown(root: Path) -> list[Path]:
     out = subprocess.run(
         ["git", "-C", str(root), "ls-files", "-z", "--", "*.md"],
@@ -99,22 +177,53 @@ def tracked_markdown(root: Path) -> list[Path]:
     return [root / name for name in out.split("\0") if name and (root / name).is_file()]
 
 
+def tracked_source(root: Path) -> list[Path]:
+    """Every tracked source file both the private-name check and the wording denylist also
+    scan -- excludes this module and its own regression-test files (see
+    `_SOURCE_SELF_EXEMPT`)."""
+    out = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--", *_SOURCE_GLOBS],
+        check=True,
+        capture_output=True,
+    ).stdout.decode("utf-8")
+    return [
+        root / name
+        for name in out.split("\0")
+        if name and name not in _SOURCE_SELF_EXEMPT and (root / name).is_file()
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Public docs must never name a private planning file (DEBT-026)."
     )
     parser.add_argument("--root", type=Path, default=Path.cwd())
-    parser.add_argument("files", nargs="*", type=Path, help="default: every tracked *.md")
+    parser.add_argument(
+        "files", nargs="*", type=Path, help="default: every tracked *.md plus source files"
+    )
     args = parser.parse_args(argv)
 
-    files = args.files or tracked_markdown(args.root)
-    hits: list[PrivateNameHit] = []
-    for path in files:
-        hits.extend(check_file(path))
-    print(f"private-names: {len(files)} Markdown files checked")
-    for hit in hits:
+    md_files = args.files or tracked_markdown(args.root)
+    source_files: list[Path] = [] if args.files else tracked_source(args.root)
+
+    name_hits: list[PrivateNameHit] = []
+    wording_hits: list[PrivateNameHit] = []
+    for path in md_files:
+        name_hits.extend(check_file(path))
+        wording_hits.extend(check_wording(path))
+    for path in source_files:
+        name_hits.extend(check_file(path))
+        wording_hits.extend(check_wording(path))
+
+    print(
+        f"private-names: {len(md_files)} Markdown files checked, "
+        f"{len(source_files)} source files checked"
+    )
+    for hit in name_hits:
         print(f"  NAMED {hit}", file=sys.stderr)
-    return 1 if hits else 0
+    for hit in wording_hits:
+        print(f"  DENYLISTED {hit}", file=sys.stderr)
+    return 1 if (name_hits or wording_hits) else 0
 
 
 if __name__ == "__main__":

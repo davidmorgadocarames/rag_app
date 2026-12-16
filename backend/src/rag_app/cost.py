@@ -6,7 +6,7 @@ module never even looks at ``azure_openai_cost_per_1k_*`` for any provider other
 a documented, deliberately approximate default (see ``config.Settings``'s own comment) --
 **never** read from the private ``status/azure_prices.json`` file: that file is private
 planning material outside this repo and must never be opened by the running application
-(PHASE_PLANNING 14.5 / the ADR's own rule). An operator overrides the defaults via env vars
+(the project plan 14.5 / the ADR's own rule). An operator overrides the defaults via env vars
 for an accurate estimate; a wrong default only ever skews the chat footer/admin dashboard's
 own ESTIMATE, never a real Azure invoice.
 """

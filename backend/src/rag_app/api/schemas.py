@@ -237,7 +237,7 @@ class MfaStepUpRequest(StrictModel):
 
 
 # --- Admin dashboard API (T13.1.1-T13.1.8) -----------------------------------------------
-# Every response model below is aggregate/system state only (PHASE_PLANNING Phase 13
+# Every response model below is aggregate/system state only (the project plan's Phase 13
 # "Privacy rule") -- never conversation content, an email address or any other value a
 # client submitted verbatim (T13.1.7). A request model's own field (e.g. the target email
 # on the erase-account action) is never echoed back in the response.

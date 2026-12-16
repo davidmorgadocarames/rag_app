@@ -1,4 +1,4 @@
-"""Fail-closed ownership coverage walker (DA-15-A-1 fix): PHASE_PLANNING.md section 15.1
+"""Fail-closed ownership coverage walker (DA-15-A-1 fix): the project plan's section 15.1
 (~line 1314) specifies "Ownership suite generated from the route walker (every route with an
 object ID ... new routes picked up automatically)". `rag_app.authz.OWNED_OBJECT_ROUTES` /
 `declare_owned_route` (T15.1.1) is, by itself, a purely OPT-IN registry: `test_ownership_suite.py`
@@ -80,6 +80,13 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # which user/IP/feature the action targets; there is no "owner" among admins to
         # compare against.
         ("POST", "/admin/requests/{request_id}/actions"),
+        # T17.3b.6 (block docgen-bucket, dormant/X13): admin-only view/edit of ANY account's
+        # document-request token bucket, same shape as the reactivate/switch actions above --
+        # `admin:read`/`admin:users` (+ MFA step-up, + CSRF on the PUT) gates WHO may call it,
+        # not WHICH `user_id`; `user_id` names the TARGET account being configured, never the
+        # requester's own resource, so there is no "owner" among admins to compare against.
+        ("GET", "/admin/doc-bucket/{user_id}"),
+        ("PUT", "/admin/doc-bucket/{user_id}/{channel}"),
     }
 )
 

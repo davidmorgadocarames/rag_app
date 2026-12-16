@@ -1,6 +1,6 @@
 # Audit retention CronJob (T16.1.6) -- KNOWN BOUNDARY, self-reported per the orchestrator's
 # instruction (DEC-051's same spirit): Phase 15's "audit log = append-only Postgres table"
-# (D15.2, PHASE_PLANNING 15.2) has NOT merged to `main` yet as of this branch's base (confirmed:
+# (D15.2, the project plan's 15.2) has NOT merged to `main` yet as of this branch's base (confirmed:
 # no audit_log table in backend/src/rag_app/db/models.py, no retention CLI command anywhere in
 # backend/src/rag_app -- grepped the real repo, read-only, before writing this file). There is
 # today no table to retain and no command to run against it. `suspend: true` ships the manifest

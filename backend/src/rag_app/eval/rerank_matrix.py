@@ -48,7 +48,7 @@ V2M3_MODEL = "BAAI/bge-reranker-v2-m3"
 V2M3_REVISION = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
 BASE_MODEL = "BAAI/bge-reranker-base"
 # Hub HEAD at measurement time (2026-10-05); MIT licence, read via the HF Hub API
-# (https://huggingface.co/api/models/BAAI/bge-reranker-base) — portfolio use allowed.
+# (https://huggingface.co/api/models/BAAI/bge-reranker-base) — any use allowed.
 BASE_REVISION = "2cfc18c9415c912f9d8155881c133215df768a70"
 
 # Frozen baseline (eval/latency_baseline.json, T11.3.5/ADR decision 8): rerank_inference
@@ -101,7 +101,7 @@ def _cells(family: str, model_name: str, revision: str, *, quantize: bool) -> li
 # The grid actually run (T11.5.1 + the 11b block F extension — see the module docstring and
 # the ADR for why bge-reranker-base int8 is an ADDED family beyond the task's literal three
 # variants: fp32 v2-m3/int8 v2-m3/fp32 base alone turned out, once measured, not to contain
-# any cell meeting the absolute 1.5 s floor — see "Stage 1" in PHASE_STATUS.md).
+# any cell meeting the absolute 1.5 s floor — see "Stage 1" in the phase status notes).
 MATRIX: list[Cell] = [
     *_cells("v2m3_fp32", V2M3_MODEL, V2M3_REVISION, quantize=False),
     *_cells("v2m3_int8", V2M3_MODEL, V2M3_REVISION, quantize=True),

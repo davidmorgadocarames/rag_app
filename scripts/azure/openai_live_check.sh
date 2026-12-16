@@ -119,8 +119,8 @@
 # (gate DB bring-up/seed/teardown adds roughly a minute either side of the ~5-10 minutes mostly
 # spent waiting on the two Azure OpenAI deployments).
 #
-# Expected cost: at most --max-eur (default 0.30 EUR, matching this block's PARALLEL_PLAN.md
-# budget line) -- the Python module hard-stops BEFORE any call that would push the running total
+# Expected cost: at most --max-eur (default 0.30 EUR, matching this block's own
+# budget line in the block graph) -- the Python module hard-stops BEFORE any call that would push the running total
 # over that cap, and says so instead of making the call. The preflight (DB/Ollama, step 1 above)
 # runs before ANY Azure call, so a DB/Ollama problem costs EUR 0, always.
 #

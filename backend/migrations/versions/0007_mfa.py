@@ -28,7 +28,7 @@ is defence in depth for the one secret that is not itself ciphertext of user con
 hash_token``, same convention as e-mail verification/session tokens) -- the plaintext codes
 are shown to the user exactly once, at confirm time, and never stored or logged.
 
-Grants follow PHASE_PLANNING's migration map (X4), same leaf-table triple as 0005/0006:
+Grants follow the project plan's migration map (X4), same leaf-table triple as 0005/0006:
 ``secrag_purger`` gets ``SELECT, DELETE, UPDATE (id)`` (the ``UPDATE (id)`` is for the row
 lock ``FOR UPDATE SKIP LOCKED`` takes in the purge-step batch delete); ``secrag_backup``
 reads both via the default privileges from ``db/roles.sql`` (W16) -- the explicit grant below

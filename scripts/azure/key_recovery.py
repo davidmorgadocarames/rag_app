@@ -35,7 +35,7 @@ environment: every error prints only an exception CLASS name; a malformed candid
 "candidate #j: not a valid Fernet key", a line that is not UTF-8 "candidate #j: unreadable".
 ``check`` runs in a READ ONLY transaction.
 
-``rewrap`` (PHASE_TASKS row 40, after the row-40 ``pg_dump``): in ONE transaction, locks
+``rewrap`` (task list row 40, after the row-40 ``pg_dump``): in ONE transaction, locks
 account I's key row, refuses unless the current key cannot unwrap it and candidate J can,
 unwraps with J, wraps the same data key under the CURRENT master key, verifies, and — only
 with ``--apply --i-have-a-pg-dump`` — updates exactly that one row. Without ``--apply`` it
