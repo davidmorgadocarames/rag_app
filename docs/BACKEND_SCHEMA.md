@@ -467,3 +467,34 @@ update-merge time (DEC-075 — the merge script assigns the real number, never b
 
 **Downgrade.** Always safe (`DROP COLUMN`) — `last_login_at` is a derived operational
 signal (recomputed from the next login), never data that must outlive the column.
+
+## 15. Migration 0023_doc_token_buckets (block docgen-bucket, T17.3b.6) — dormant (X13);
+written against `next`'s head at the time this block started (0022_last_login);
+number/`down_revision` renumbered onto `next`'s actual head at merge time if needed (DEC-075)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `doc_token_buckets` (0023) | `user_id` uuid NOT NULL → `users` (CASCADE) · `channel` text CHECK (`web`/`mcp`) · `capacity` int CHECK (≥ 0) · `refill_seconds` int CHECK (≥ 1) · `tokens` int · `refill_anchor` timestamptz · `updated_at` timestamptz default `now()` · PK `(user_id, channel)` | Per-account, per-channel token bucket for document-generation requests (web and MCP are two independent rows). `tokens`/`refill_anchor` implement a LAZY refill: every read/write computes `floor((now - refill_anchor) / refill_seconds)` whole intervals, clamps to `capacity`, and (on a write) advances `refill_anchor` by exactly that many whole intervals — nothing runs on a timer. `capacity`/`refill_seconds` start from account-type defaults (demo 5/18000s, normal 20/4320s — code constants, `rag_app.quota.doc_bucket.DEFAULTS`) on first use, or from an admin override (`PUT /admin/doc-bucket/{user_id}/{channel}`); an override never resets `tokens`/`refill_anchor`. Atomic consume: one `INSERT ... ON CONFLICT (user_id, channel) DO UPDATE ... WHERE ... RETURNING` statement (same template as `rag_app.usage_cap.reserve_answer`) — no race under concurrent requests, proved with real threads in `test_doc_bucket.py`. See `docs/adr/adr_phase17_docgen_bucket.md` for the full design. |
+
+**Erasure (X3).** `user_id` is a real, direct FK to `users.id` — `rag_app.erasure.PURGE_STEPS`
+carries an explicit leaf-first DELETE step (same "still explicit, defence in depth with `ON
+DELETE CASCADE`" shape as `daily_token_budget`'s own step), right before `users`.
+
+**Grants (0023).** `secrag_app`'s default-privilege `DELETE` is explicitly **revoked** (same
+narrowing shape as 0020's `data_exports`) — the app only ever upserts its own/admin-edited
+rows (consume, admin override), never deletes one; the X3 purge step is the only deleter.
+`secrag_purger` gets `SELECT, DELETE, UPDATE (user_id)` — same triple as `data_exports`' own
+0020 grant. `secrag_backup` needs nothing new. 0023 checks that `secrag_purger` exists first
+(same existence-check precedent as 0005 onward).
+
+**Dormant (X13).** `rag_app.api.features.doc_bucket`'s router is registered `stage="dormant"`
+— neither `GET /admin/doc-bucket/{user_id}` nor `PUT /admin/doc-bucket/{user_id}/{channel}`
+exists in the normal (prod) shape; the frontend's own BFF allow-list fragment
+(`bffRoutesFeatures.ts`'s `DOC_BUCKET_ROUTES`) and admin-dashboard nav entry
+(`AdminDashboard.tsx`'s `"doc-bucket"` section) are dormant the same way. See
+`docs/adr/adr_phase17_docgen_bucket.md` for the full design and self-reported boundaries.
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — a token-bucket row is pure,
+reproducible operational state (worst case, an account gets a fresh full bucket after a
+restore), never data that must outlive the table (same reasoning as 0010's
+`daily_token_budget`/0020's `data_exports`).
