@@ -14,7 +14,7 @@ freshness window (replay of an old header on a different route, or after the win
 (backend wake + the frontend's own cold start can together exceed 30 s before the first
 request completes), so a perfectly genuine first request was indistinguishable from a replay
 and silently fell back to the shared connection address -- defeating per-account/per-IP
-limiting exactly when a demo/interview needed it most. Widened to 300 s: still far too short
+limiting exactly when a demo session needed it most. Widened to 300 s: still far too short
 for a captured header to be useful to an attacker (no state changes on GET; a 429/403 is the
 worst a replayed header buys on a mutating route), comfortably longer than any realistic cold
 start. ``classify_client_ip_header`` returns WHICH of the three failure shapes happened

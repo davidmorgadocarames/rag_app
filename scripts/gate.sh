@@ -744,7 +744,7 @@ step_k8s-backup-objlock() {
 
     ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
       "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" drill \
-      --endpoint "http://127.0.0.1:$port" --bucket "$bucket" \
+      --endpoint "http://127.0.0.1:$port" --bucket "$bucket" --expected-retention-days 1 \
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: drill against the in-cluster seaweedfs (rc $rc)"; exit 1; }
@@ -1009,6 +1009,7 @@ backup_drill_objlock() {
     ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
       "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" drill \
       --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-drill \
+      --expected-retention-days 1 \
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: drill (rc $rc)"; exit 1; }

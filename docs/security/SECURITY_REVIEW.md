@@ -1,4 +1,4 @@
-# SecRAG — Security review (portfolio summary)
+# SecRAG — Security review (summary)
 
 > Written for a reader who wants a quick, honest account of this project's security work
 > without reading the full catalogue. For the complete STRIDE analysis, trust boundaries and

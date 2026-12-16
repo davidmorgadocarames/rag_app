@@ -15,6 +15,7 @@ pytest session has already seeded into that one shared database. Connects as the
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from collections.abc import Iterator
 
@@ -22,6 +23,7 @@ import pytest
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session
 
 from db_harness import apply_roles, create_database, drop_database, migrate
 from rag_app.keycheck import MasterKeyMismatchError, check_master_key_fingerprint, fingerprint
@@ -32,6 +34,7 @@ from rag_app.keyrewrap import (
     RewrapRefusal,
     rewrap,
 )
+from rag_app.keyrewrap_guard import MAINTENANCE_LOCK_KEY, acquire_writer_lock, rotation_in_progress
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
@@ -285,6 +288,181 @@ def test_rewrap_says_which_role_it_connects_as(
     assert rewrap(dry_run=False) == 0
     out = capsys.readouterr().out
     assert "connected as role:" in out
+
+
+# --- gaps-sec fix (2026-12-15, DEBT/ADR ~865-870): mid-rotation write guard ------------------
+
+
+def test_rotation_in_progress_reflects_a_held_lock_and_never_acquires_it_itself(
+    rewrap_engine: Engine,
+) -> None:
+    """``rotation_in_progress`` must fail on the pre-fix code (the function/module did not
+    exist at all): a held lock on ``MAINTENANCE_LOCK_KEY`` makes the probe report ``True``,
+    releasing it makes the probe report ``False`` again -- and, since this is a read-only
+    ``pg_locks`` check (fix, 2026-12-15: an earlier `pg_try_advisory_lock`/
+    `pg_advisory_unlock` version DID briefly acquire it), the probe itself never shows up as
+    a holder: a SECOND, concurrent probe (a fresh session) run while the first one's query is
+    conceptually "in flight" sees the SAME answer, never interfering with it."""
+    holder = rewrap_engine.connect()
+    holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+    try:
+        with Session(rewrap_engine) as probe_session, Session(rewrap_engine) as probe_session_2:
+            assert rotation_in_progress(probe_session) is True
+            assert rotation_in_progress(probe_session_2) is True
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        holder.close()
+    with Session(rewrap_engine) as probe_session:
+        assert rotation_in_progress(probe_session) is False
+
+
+def test_two_concurrent_probes_never_make_each_other_see_a_rotation(
+    rewrap_engine: Engine,
+) -> None:
+    """Regression test for the exact bug a live gate `--full` run caught (2026-12-15): the
+    FIRST version of `rotation_in_progress` used `pg_try_advisory_lock`/
+    `pg_advisory_unlock` as a "try then release" probe -- a REAL mutual-exclusion attempt on
+    the SAME key, so two unrelated callers probing at the same instant could make ONE of them
+    see "rotation in progress" even though no rotation was running (confirmed by e2e
+    flakiness: concurrent register/admin-create/MFA-enrol requests colliding with each
+    other). With NO rotation running, many concurrent probes (here, a thread per probe,
+    hammering the check at once) must ALL report ``False`` -- not even one false positive."""
+    results: list[bool] = []
+    lock = threading.Lock()
+
+    def _probe() -> None:
+        with Session(rewrap_engine) as probe_session:
+            result = rotation_in_progress(probe_session)
+        with lock:
+            results.append(result)
+
+    threads = [threading.Thread(target=_probe) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert len(results) == 20
+    assert all(
+        result is False for result in results
+    ), "a probe with no rotation running reported `True` -- the exact collision bug"
+
+
+def test_rewrap_genuinely_blocks_until_the_maintenance_lock_is_free(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEBT/ADR ~865-870 fix: ``rewrap`` must take the SAME maintenance advisory lock a write
+    path probes, for the whole of its own transaction -- proven by holding that lock
+    ourselves (a separate connection) and watching the tool genuinely wait until we release
+    it (a mocked "was it called" assertion could not prove real mutual exclusion; this uses a
+    background thread and a real Postgres lock)."""
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+
+    holder = rewrap_engine.connect()
+    holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+
+    result: dict[str, int] = {}
+
+    def _run() -> None:
+        result["code"] = rewrap(dry_run=False)
+
+    thread = threading.Thread(target=_run)
+    thread.start()
+    try:
+        thread.join(timeout=1.0)
+        assert thread.is_alive(), "rewrap() returned without waiting for the held lock"
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        holder.close()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "rewrap() never finished after the lock was released"
+    assert result["code"] == 0
+
+
+# --- gaps-sec fix round 1 (2026-12-16, DA-gaps-sec-2): closes the probe's own gap for real ---
+
+
+def test_acquire_writer_lock_genuinely_blocks_while_a_rotation_holds_the_exclusive_lock(
+    rewrap_engine: Engine,
+) -> None:
+    """DA-gaps-sec-2: `rotation_in_progress`'s probe alone only NARROWS the TOCTOU window
+    (a rotation can still start between the probe and the write's own commit). This proves
+    the real fix -- `acquire_writer_lock`'s SHARED `pg_advisory_xact_lock_shared` request
+    genuinely waits for real while a separate connection holds the EXCLUSIVE lock (the exact
+    `thread.join(timeout=...)` + `is_alive()` idiom `test_rewrap_genuinely_blocks_until_the_
+    maintenance_lock_is_free` above already uses for `acquire_rotation_lock` -- a mocked
+    "was it called" assertion could not prove real mutual exclusion here either). Fails on
+    the pre-fix code: `acquire_writer_lock` did not exist, so this is a new capability, not a
+    regression guard on an existing one."""
+    holder = rewrap_engine.connect()
+    holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+
+    result: dict[str, bool] = {}
+
+    def _writer() -> None:
+        with Session(rewrap_engine) as session:
+            acquire_writer_lock(session)
+            result["acquired"] = True
+            session.rollback()  # release the SHARED lock -- this test only proves the wait
+
+    thread = threading.Thread(target=_writer)
+    thread.start()
+    try:
+        thread.join(timeout=1.0)
+        assert thread.is_alive(), (
+            "acquire_writer_lock() returned while an EXCLUSIVE lock was held -- the "
+            "writer/rotation race is not actually closed"
+        )
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        holder.close()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "acquire_writer_lock() never returned after the lock was released"
+    assert result.get("acquired") is True
+
+
+# --- gaps-sec fix round 2 (2026-12-16, DA-gaps-sec-r1-1): probe must ignore SHARED holders --
+
+
+def test_rotation_in_progress_ignores_shared_writer_locks_but_still_sees_an_exclusive_rotation(
+    rewrap_engine: Engine,
+) -> None:
+    """DA-gaps-sec-r1-1 fix: two ordinary concurrent writers holding the SHARED
+    ``acquire_writer_lock`` (gaps-sec fix round 1) -- no rotation running at all -- must never
+    make ``rotation_in_progress`` report ``True``. Fails on the pre-fix code: the probe's
+    ``granted`` check matched ANY lock mode on the key, including ``ShareLock``, so two
+    unrelated concurrent writers alone (confirmed directly against Postgres by the DA's
+    re-check) made every OTHER caller's probe wrongly see "rotation in progress". An
+    EXCLUSIVE rotation holder must still report ``True`` -- the ``mode`` filter narrows what
+    counts as "a rotation", it does not blind the probe to a real one."""
+    writer_1 = rewrap_engine.connect()
+    writer_2 = rewrap_engine.connect()
+    writer_1.execute(text("SELECT pg_advisory_lock_shared(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+    writer_2.execute(text("SELECT pg_advisory_lock_shared(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+    try:
+        with Session(rewrap_engine) as probe_session:
+            # Checked twice -- session-level advisory locks stay held until explicitly
+            # released below, so both reads are deterministically "throughout" the window
+            # both SHARED holders are held; no sleep-as-sync needed.
+            assert rotation_in_progress(probe_session) is False
+            assert rotation_in_progress(probe_session) is False
+    finally:
+        writer_1.execute(text("SELECT pg_advisory_unlock_shared(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        writer_2.execute(text("SELECT pg_advisory_unlock_shared(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        writer_1.close()
+        writer_2.close()
+
+    rotation_holder = rewrap_engine.connect()
+    rotation_holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+    try:
+        with Session(rewrap_engine) as probe_session:
+            assert rotation_in_progress(probe_session) is True
+    finally:
+        rotation_holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": MAINTENANCE_LOCK_KEY})
+        rotation_holder.close()
 
 
 def test_rewrap_refuses_when_connected_as_secrag_app(

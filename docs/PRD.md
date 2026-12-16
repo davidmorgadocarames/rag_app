@@ -11,8 +11,8 @@ The product exists to solve a problem that generic chatbots handle badly: securi
 outdated answer can cause a vulnerability). SecRAG is designed to answer **from cited, current sources**
 and to **abstain** when it does not know, instead of hallucinating.
 
-It is also a portfolio project: it demonstrates a full, production-shaped workflow — authentication,
-abuse defense, evaluation gates, and CI/CD — not just a retrieval script.
+It also demonstrates a full, production-shaped workflow — authentication, abuse defense,
+evaluation gates, and CI/CD — not just a retrieval script.
 
 ## 2. Target users
 

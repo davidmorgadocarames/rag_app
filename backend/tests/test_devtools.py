@@ -134,6 +134,18 @@ def test_repository_docs_never_name_a_private_file() -> None:
     assert hits == []
 
 
+def test_repository_source_files_never_use_denylisted_wording() -> None:
+    """T15.10.4 fix round 1: the neutrality wording denylist (`private_names.check_wording`,
+    see that module for the full word list and rationale) also scans every tracked source
+    file, not only Markdown -- confirmed clean end to end over the real repo (own module/own
+    test file exempt)."""
+    if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = (*private_names.tracked_markdown(REPO_ROOT), *private_names.tracked_source(REPO_ROOT))
+    hits = [h for path in tracked for h in private_names.check_wording(path)]
+    assert hits == []
+
+
 # --- threat-catalogue (T12.0.5) ---------------------------------------------------------
 
 _CATALOGUE_HEADER = (
@@ -723,6 +735,66 @@ def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
     # None of the real ciphertext values (712-936 chars each, see the ADR) were ever flagged
     # -- only our short injected secret was.
     assert all(len(s) < 300 for s in secrets_found)
+
+
+# --- DEBT-042: mailbox-leak rule actually fires -----------------------------------------
+
+
+def _mailbox_fixture() -> str:
+    """A real-shaped free-mail address, built from parts at CALL time so no commit of this
+    file ever contains the contiguous literal gitleaks' own `secrag-real-sender-mailbox`
+    rule looks for (F107, 2026-12-16): worktrees share one git object store, so even an
+    unpushed commit's objects are reachable from every OTHER worktree's own gitleaks run
+    (its pre-push hook scans history with ITS OWN `.gitleaks.toml`, which would not have any
+    allowlist entry this branch might add) -- breaking other blocks' pushes before this
+    branch ever reaches origin. Never give this value its own top-level literal; only build
+    it inside a function body, and never write it to a path git tracks."""
+    return "leaked.sender" + "@" + "gmail.com"
+
+
+def test_real_sender_mailbox_rule_matches_a_real_address_not_the_documented_placeholders() -> None:
+    rule = _gitleaks_rule("secrag-real-sender-mailbox")
+    assert rule.search(f"SMTP_FROM={_mailbox_fixture()}")
+    # .env.example's own documented placeholder and GitHub's noreply format must never fire.
+    assert not rule.search("SMTP_FROM=no-reply@example.com")
+    assert not rule.search("123456+user@users.noreply.github.com")
+
+
+@needs_gitleaks_binary
+def test_real_sender_mailbox_rule_fires_under_the_real_gitleaks_binary(tmp_path: Path) -> None:
+    """DEBT-042 end-to-end: the real `gitleaks` binary + the project's real `.gitleaks.toml`
+    actually flag a realistic sender address -- written only to a throwaway `tmp_path` file
+    that is never part of this (or any) git history, so this test needs no allowlist entry
+    at all (see `_mailbox_fixture`'s docstring for why embedding the literal in a tracked
+    file instead would be unsafe here). Fails on the old rule-less config."""
+    leaked = tmp_path / "leaked.py"
+    leaked.write_text(f'FIXTURE = "{_mailbox_fixture()}"\n', encoding="utf-8")
+    report_path = tmp_path / "report.json"
+    gitleaks = _find_gitleaks_binary()
+    assert gitleaks is not None
+    subprocess.run(
+        [
+            str(gitleaks),
+            "dir",
+            ".",
+            "--config",
+            str(REPO_ROOT / ".gitleaks.toml"),
+            "--report-format",
+            "json",
+            "--report-path",
+            str(report_path),
+            "--exit-code",
+            "0",
+            "--no-banner",
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    findings = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
+    assert any(f["RuleID"] == "secrag-real-sender-mailbox" for f in findings), findings
 
 
 # --- schema-check ---------------------------------------------------------------------

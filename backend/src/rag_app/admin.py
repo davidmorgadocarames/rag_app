@@ -12,13 +12,13 @@ list) and never logged. The email may be passed with ``--email`` (not a secret) 
 when prompted.
 
 ``demo-account`` (T12.4.11, DEC-007) is a thin extension of the same bootstrap for the
-interview/demo friction problem (12b requires a verified email + idles out after 30 min):
+demo friction problem (12b requires a verified email + idles out after 30 min):
 ONE already-verified ``role='user'`` account, password a strong random value GENERATED
 here (never prompted, never an argument, never logged) and printed to stdout exactly once
 for the operator to copy -- erase it afterwards through the normal `DELETE /account` path
 (or the admin CLI has no special-case deletion of its own). Full demo-account tooling
 (self-service, multiple accounts, reset-on-demand) stays in 18.1.2; this is only the
-pre-interview "create one" step the 12b runbook procedure drives.
+"create one before a demo" step the 12b runbook procedure drives.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from sqlalchemy.orm import Session
 from rag_app import audit
 from rag_app.crypto import generate_user_key, wrap_key
 from rag_app.db.models import User, UserKey
+from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
 from rag_app.password_policy import validate_password
 from rag_app.security import hash_password
 
@@ -50,14 +51,35 @@ class AdminCreateError(RuntimeError):
     """A problem creating the admin/demo account. The message never carries the password."""
 
 
+class RotationInProgressError(AdminCreateError):
+    """DA-gaps-sec-3: raised instead of writing a `UserKey` row while a `rag_app.keyrewrap`
+    rotation currently holds the maintenance advisory lock -- the exact write shape
+    `api/auth.py::register` / `api/admin.py::admin_create_user` already guard (DA-gaps-sec-2:
+    `rag_app.keyrewrap_guard`). This CLI is a second, independent writer of that same row
+    shape (operator-run `admin create` / `demo-account`), unguarded before this fix -- nothing
+    stopped an operator running it for an unrelated reason while someone else runs a
+    rotation."""
+
+
 def create_verified_user(session: Session, email: str, password: str, *, role: str) -> User:
     """Create a new, already-verified account with ``role`` (so it can log in immediately
     without an e-mail round trip). Raises ``AdminCreateError`` if ``email`` is already
-    registered. Caller commits (this function commits internally, matching ``register``'s
-    own transaction boundary)."""
+    registered, or ``RotationInProgressError`` (a subclass) while a key rotation holds the
+    maintenance lock. Caller commits (this function commits internally, matching
+    ``register``'s own transaction boundary).
+
+    DA-gaps-sec-2/3 (2026-12-16): the probe is the fast path only; the real `UserKey` write
+    below additionally takes `keyrewrap_guard.acquire_writer_lock` (SHARED) in the SAME
+    transaction as this function's own `session.commit()` -- what actually closes the race,
+    same reasoning as the HTTP routes (see `keyrewrap_guard`'s module docstring)."""
+    if rotation_in_progress(session):
+        raise RotationInProgressError(
+            "maintenance: key rotation in progress -- retry after it finishes"
+        )
     existing = session.scalar(select(User).where(User.email == email))
     if existing is not None:
         raise AdminCreateError("a user with that email already exists")
+    acquire_writer_lock(session)
     user = User(
         email=email,
         password_hash=hash_password(password),

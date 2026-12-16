@@ -77,6 +77,17 @@ const REQUESTS_ROUTES: readonly FeatureRoute[] = [
   { method: "POST", pattern: /^\/admin\/requests\/[^/]+\/actions$/, stage: "launched" },
 ];
 
+// T17.3b.6 (block docgen-bucket, dormant/X13): admin view/edit of ANY account's
+// document-request token bucket (web/mcp, independent) -- `stage: "dormant"` until a
+// document-generation consumer exists (17-doc-gen/17-mcp-docgen) and a promotion flips
+// `backend/src/rag_app/api/features/doc_bucket.py`'s own registration to `"launched"`; same
+// "does not exist" guarantee in the normal shape as the data-export/stream-v2 fragments
+// above.
+const DOC_BUCKET_ROUTES: readonly FeatureRoute[] = [
+  { method: "GET", pattern: /^\/admin\/doc-bucket\/[^/]+$/, stage: "dormant" },
+  { method: "PUT", pattern: /^\/admin\/doc-bucket\/[^/]+\/[^/]+$/, stage: "dormant" },
+];
+
 const FEATURE_ROUTES: readonly FeatureRoute[] = [
   ...DUMMY_FEATURE_ROUTES,
   ...ME_FEATURES_ROUTES,
@@ -84,6 +95,7 @@ const FEATURE_ROUTES: readonly FeatureRoute[] = [
   ...STREAM_V2_ROUTES,
   ...INACTIVE_ACCOUNTS_ROUTES,
   ...REQUESTS_ROUTES,
+  ...DOC_BUCKET_ROUTES,
 ];
 
 /** Every feature-route fragment that should be allowed right now, in the given shape --

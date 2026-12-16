@@ -113,6 +113,100 @@ def test_detect_personal_data_matches_what_redact_would_redact() -> None:
     assert detect_personal_data("what is broken access control") is False
 
 
+# --- gaps-sec fix (2026-12-15): PII regexes are now bounded, same as the streaming
+# look-behind window requires (adr_phase15_security_advanced.md ~1340-1345) -------------------
+
+
+def test_pii_patterns_worst_case_length_fits_the_streaming_lookbehind_window() -> None:
+    """Every ``_PII_PATTERNS`` quantifier is now bounded (previously the email local-
+    part/domain and the phone pattern's ``{7,}`` middle run were open-ended). The computed
+    worst-case match length for each pattern must equal ``MAX_PII_MATCH_CHARS`` and stay
+    under ``generation._LOOKBEHIND_CHARS`` -- fails loudly, not silently, if a future regex
+    edit widens a bound without updating both together (the exact bug this fix closes: a
+    pattern whose worst case exceeds the look-behind window can leak its earliest characters
+    before ``_StreamGuard`` ever sees the full match)."""
+    from rag_app.generation import _LOOKBEHIND_CHARS
+    from rag_app.guardrails import _CARD_RE, _EMAIL_RE, _IBAN_RE, _PHONE_RE, MAX_PII_MATCH_CHARS
+
+    worst_case_candidates = {
+        # DA-gaps-sec-4: the domain half now REQUIRES a literal dot (30 + 1 + 31 = 62,
+        # same total bound) -- a dot-free 62-char domain no longer matches at all.
+        "email": ("a" * 64) + "@" + ("b" * 30) + "." + ("c" * 31),
+        "phone": "+" + "1" * 27,  # 1 leading digit + 25-char middle + 1 trailing digit
+        "card_or_id_number": "1" * 19,
+        "iban": "AA00" + "A" * 30,
+    }
+    patterns = {
+        "email": _EMAIL_RE,
+        "phone": _PHONE_RE,
+        "card_or_id_number": _CARD_RE,
+        "iban": _IBAN_RE,
+    }
+    worst = 0
+    for kind, candidate in worst_case_candidates.items():
+        match = patterns[kind].search(candidate)
+        assert match is not None, f"{kind}'s own worst-case candidate does not even match"
+        worst = max(worst, len(match.group(0)))
+    assert worst == MAX_PII_MATCH_CHARS
+    assert worst < _LOOKBEHIND_CHARS
+
+
+def test_email_and_phone_match_length_is_capped_even_for_an_extremely_long_candidate() -> None:
+    """Fails on the pre-fix regexes: before this fix, ``_EMAIL_RE`` (``[\\w.+-]+`` local-
+    part/domain) and ``_PHONE_RE`` (``{7,}`` middle run) had no hard upper bound, so a
+    SINGLE scan of a long-enough candidate produced an arbitrarily long match (confirmed by
+    a live repro against the pre-fix patterns: a 300-character local part / digit run each
+    produced a 300+-character match). Growing the candidate to 1000 characters must never
+    grow the match past ``MAX_PII_MATCH_CHARS`` on the current, bounded patterns -- this is
+    the literal property ``adr_phase15_security_advanced.md`` ~1340-1345 named as missing
+    ("no hard upper bound in the regex itself")."""
+    from rag_app.guardrails import _EMAIL_RE, _PHONE_RE, MAX_PII_MATCH_CHARS
+
+    huge_email = ("a" * 1000) + "@" + ("b" * 20) + ".com"
+    huge_phone = "+" + ("1" * 1000) + "9"
+
+    email_match = _EMAIL_RE.search(huge_email)
+    phone_match = _PHONE_RE.search(huge_phone)
+
+    assert email_match is None or len(email_match.group(0)) <= MAX_PII_MATCH_CHARS
+    assert phone_match is None or len(phone_match.group(0)) <= MAX_PII_MATCH_CHARS
+
+
+def test_a_domain_with_no_dot_is_not_redacted_as_an_email() -> None:
+    """DA-gaps-sec-4: fails on the gaps-sec-bounded (but not yet dot-restored) regex, where
+    ``_EMAIL_RE``'s domain half (``[\\w.-]{1,62}``, no required dot) matched `user@localhost`
+    -- a silent widening versus the ORIGINAL, pre-gaps-sec pattern
+    (``[\\w-]+\\.[\\w.-]+``), which always required at least one dot. A domain with no dot at
+    all must not be redacted as an email (this text has no OTHER PII pattern to trigger
+    on)."""
+    text = "ping user@localhost for the on-call rotation"
+    redacted, kinds = redact_personal_data(text)
+    assert redacted == text
+    assert kinds == ()
+
+
+def test_a_domain_with_a_dot_is_still_redacted_as_an_email() -> None:
+    """Sanity check the other way: restoring the dot requirement must not over-narrow a
+    perfectly normal address."""
+    text = "contact user@example.com for details"
+    redacted, kinds = redact_personal_data(text)
+    assert "user@example.com" not in redacted
+    assert kinds == ("email",)
+
+
+def test_email_local_part_longer_than_its_bound_never_matches_past_it() -> None:
+    """A single greedy match can never exceed the bound checked above -- not just on this
+    constructed worst case, but on an even LONGER run: the regex's own ``{1,64}``/``{1,62}``
+    caps make a longer value simply not match as an email at all (consistent with how
+    ``_CARD_RE``/``_IBAN_RE`` already treat an over-length digit/alnum run), never a partial
+    match whose length creeps past the documented bound."""
+    from rag_app.guardrails import _EMAIL_RE
+
+    oversized = ("a" * 150) + "@example.com"
+    match = _EMAIL_RE.search(oversized)
+    assert match is None or len(match.group(0)) <= 127
+
+
 # --- DEC-023: input / jailbreak classifier ---------------------------------------------------
 
 

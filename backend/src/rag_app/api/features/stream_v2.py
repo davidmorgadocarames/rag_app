@@ -42,6 +42,7 @@ from starlette.types import Receive, Scope, Send
 
 from rag_app.api import registry
 from rag_app.api.auth import CurrentUserDep
+from rag_app.api.conversations import ERROR_MESSAGES, _reserve_stream_answer
 from rag_app.api.deps import (
     SessionDep,
     rate_limit_account,
@@ -55,6 +56,8 @@ from rag_app.db.models import Conversation
 from rag_app.db.session import make_session_factory
 from rag_app.streaming.events import EventStore, PostgresEventStore, StreamTaskRecord
 from rag_app.streaming.runner import run_stream_chat_task
+from rag_app.token_budget import DAILY_TOKEN_BUDGET_CODE
+from rag_app.usage_cap import DAILY_CAP_CODE
 
 FEATURE_ID = "streaming-v2"
 CHAT_PATH = "/stream/v2/chat"
@@ -63,6 +66,10 @@ STOP_PATH = "/stream/v2/{task_id}/stop"
 
 logger = logging.getLogger("rag_app.api.features.stream_v2")
 router = APIRouter()
+
+# DEBT-098 (gaps-sec): the two refusal codes `_reserve_stream_answer` can return that are a
+# cost control, not an infra failure -- a 429 (try later), never a 503.
+_BUDGET_CODES = frozenset({DAILY_CAP_CODE, DAILY_TOKEN_BUDGET_CODE})
 
 # A dormant feature's own worker threads/SSE generators outlive the request-scoped session
 # (same reasoning as `api.conversations._stream_session_factory`) -- one engine/factory per
@@ -139,13 +146,33 @@ def start_chat_task(
     """Creates a conversation (if ``conversation_id`` is absent) and a new durable task for
     this turn; the actual pipeline run happens on a worker thread with its OWN session (see
     ``_session_factory`` above) -- this request returns as soon as the task row exists, the
-    client then opens the SSE stream (``GET /stream/v2/{task_id}``) to watch it run."""
+    client then opens the SSE stream (``GET /stream/v2/{task_id}``) to watch it run.
+
+    **DEBT-098 fix (gaps-sec).** Before a task is created, this reuses the SAME per-user
+    daily token budget + global answer reservation `POST /chat/stream` checks at request
+    start (`api.conversations._reserve_stream_answer`, which itself wraps
+    `token_budget.within_daily_token_budget` and `usage_cap.reserve_answer`) -- never
+    duplicated here. `/chat/stream` reports a refusal as an SSE `error` event because it has
+    already opened the stream by the time it knows; this route has not started anything yet,
+    so it refuses with a plain HTTP error instead, before any worker thread -- and therefore
+    any LLM call -- exists. Dormant (X13): unreachable outside the preview-all test shape
+    until this feature launches, but the Denial-of-Wallet hole DEBT-098 named would otherwise
+    exist the instant it does."""
     if request.conversation_id is not None:
         conv = _owned_conversation(session, user.id, request.conversation_id)
     else:
         conv = Conversation(user_id=user.id)
         session.add(conv)
         session.commit()
+
+    blocked, _counted = _reserve_stream_answer(session, user.id, request.question)
+    if blocked is not None:
+        code = (
+            status.HTTP_429_TOO_MANY_REQUESTS
+            if blocked in _BUDGET_CODES
+            else status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        raise HTTPException(code, ERROR_MESSAGES[blocked])
 
     store: EventStore = PostgresEventStore(session)
     task = store.create_task(conversation_id=conv.id, kind="chat")

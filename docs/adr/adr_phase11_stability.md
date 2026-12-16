@@ -870,7 +870,7 @@ Decisions 1–7, 9 and 10 landed in 11a (the italic notes say where); decisions 
 
    **T11.5.3 adoption.** New `config.py` defaults: `reranker_model=BAAI/bge-reranker-base`,
    `reranker_revision=2cfc18c9415c912f9d8155881c133215df768a70` (MIT licence, checked via the
-   HF Hub API — portfolio use allowed; the Hub HEAD at measurement time, pinned per DA-B-7),
+   HF Hub API; the Hub HEAD at measurement time, pinned per DA-B-7),
    `reranker_max_length=256` (new `Settings` field; `reranking.RERANKER_MAX_LENGTH` stays 512
    as the module-level, non-quantized default), `reranker_quantize=True` (new `Settings`
    field), `top_k=10`. `backend/Dockerfile` needed NO change — its download step already
@@ -1941,7 +1941,7 @@ row 40, a regional/Data Zone deployment costs slightly more):
 Worst case: 14,900 × $0.40/1M + 1,040 × $1.60/1M = $0.00596 + $0.00166 = $0.0076. The
 30-day columns assume the cap is **exhausted every day** (sustained abuse); the per-IP rate
 limiter and the deployment's 10K TPM quota do not bind first (300 × 15K ≈ 4.5M tokens/day is
-below 10K TPM × 1,440 min ≈ 14.4M). Against the $86 student credit, 300/day at the worst case
+below 10K TPM × 1,440 min ≈ 14.4M). Against the $86 budget, 300/day at the worst case
 is ~80 % of it in 30 days; 150/day is ~40 %. **Decision (D-2026-10-01-1): 150/day** on
 Azure, which is also the code default (a lost env var cannot raise it); demo traffic is far
 below it, and raising it later is one change of the existing variable plus a check in the
