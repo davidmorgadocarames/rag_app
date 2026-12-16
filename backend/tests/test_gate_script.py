@@ -1043,6 +1043,71 @@ def test_replicas_preflight_fails_on_scaledobject_max_replica_count_above_1(
     assert "maxReplicaCount: 5" in proc.stdout
 
 
+# ---------------------------------------------------------------------------
+# gate_render_overlay_or_fail (DA-gaps-ops-1): step_manifests' replicas pre-flight loop did a
+# SECOND, redundant `kustomize build` per overlay with no `else` branch -- if it failed (even
+# though smoke-16-1.sh, above it, already rendered the same overlay once successfully), `rc`
+# was never set and nothing was printed: a silent skip of the pre-flight, exactly what its own
+# Done-when forbids ("fails loudly, names the overlay... never a fake PASS"). These tests
+# fail on the pre-fix gate.sh, which has neither the flag nor the function and would simply
+# print "unknown argument: --render-overlay-or-fail".
+# ---------------------------------------------------------------------------
+
+
+def _render_overlay_or_fail(
+    repo: Path, directory: Path, out: Path, overlay: str = "overlay", **env: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts" / "gate.sh"),
+            "--render-overlay-or-fail",
+            str(directory),
+            str(out),
+            overlay,
+        ],
+        cwd=repo,
+        env=_gate_env(repo, **env),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@needs_tools
+def test_render_overlay_or_fail_passes_when_kustomize_succeeds(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    stub_bin = tmp_path / "stubbin"
+    stub_bin.mkdir()
+    stub = stub_bin / "kustomize"
+    stub.write_text("#!/usr/bin/env bash\necho 'kind: Deployment'\n", encoding="utf-8")
+    stub.chmod(0o755)
+    out = tmp_path / "rendered.yaml"
+    proc = _render_overlay_or_fail(
+        repo, tmp_path, out, "local", PATH=f"{stub_bin}:{os.environ.get('PATH', '')}"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert out.read_text(encoding="utf-8").strip() == "kind: Deployment"
+
+
+@needs_tools
+def test_render_overlay_or_fail_fails_loudly_instead_of_silently_skipping(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    stub_bin = tmp_path / "stubbin"
+    stub_bin.mkdir()
+    stub = stub_bin / "kustomize"
+    stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    out = tmp_path / "rendered.yaml"
+    proc = _render_overlay_or_fail(
+        repo, tmp_path, out, "aks", PATH=f"{stub_bin}:{os.environ.get('PATH', '')}"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "FAIL: could not render aks for the replicas pre-flight" in proc.stdout
+
+
 @needs_tools
 def test_the_legacy_top_level_seed_is_used_when_it_matches_the_head(tmp_path: Path) -> None:
     """Backward compatibility (F31): a tree that predates the per-head layout still works

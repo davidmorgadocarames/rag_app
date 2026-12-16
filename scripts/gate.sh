@@ -539,6 +539,22 @@ gate_check_replicas_preflight() {
   return 0
 }
 
+# DA-gaps-ops-1: renders one overlay for the replicas pre-flight below. smoke-16-1.sh (called
+# first in step_manifests) already rendered this same overlay once; a failure HERE, on an
+# identical second build, is unexpected but must never be a silent skip -- fail loudly and name
+# the overlay instead of letting the loop fall through with `rc` untouched. Pulled out as its
+# own re-entrant `--render-overlay-or-fail <dir> <out-file> [overlay-name]` entry point (same
+# pattern as --check-replicas-preflight) so the failure path is unit-testable with a stub
+# `kustomize` on PATH, no real overlays tree required.
+gate_render_overlay_or_fail() {
+  local dir="$1" out="$2" overlay="${3:-overlay}"
+  if kustomize build --load-restrictor LoadRestrictionsNone "$dir" > "$out" 2>/dev/null; then
+    return 0
+  fi
+  echo "  FAIL: could not render $overlay for the replicas pre-flight (second kustomize build)"
+  return 1
+}
+
 step_manifests() {
   command -v kustomize >/dev/null \
     || { missing_tool "kustomize (scripts/k8s/install-tools.sh kustomize)"; return; }
@@ -550,9 +566,10 @@ step_manifests() {
   local overlay rendered rc=0
   for overlay in local aks; do
     rendered="$(mktemp)"
-    if kustomize build --load-restrictor LoadRestrictionsNone \
-        "$REPO_ROOT/deploy/k8s/overlays/$overlay" > "$rendered" 2>/dev/null; then
+    if gate_render_overlay_or_fail "$REPO_ROOT/deploy/k8s/overlays/$overlay" "$rendered" "$overlay"; then
       gate_check_replicas_preflight "$rendered" "$overlay" || rc=1
+    else
+      rc=1
     fi
     rm -f "$rendered"
   done
@@ -2432,6 +2449,14 @@ case "${1:-}" in
     # kustomize/kubeconform/kube-linter/Docker/lock/log needed.
     shift
     gate_check_replicas_preflight "$1" "${2:-overlay}"
+    exit $?
+    ;;
+  --render-overlay-or-fail)
+    # Test-only re-entrant entry point (DA-gaps-ops-1), same shape as --check-replicas-
+    # preflight: exercises gate_render_overlay_or_fail() directly against a stubbed
+    # `kustomize` on PATH, no real deploy/k8s/overlays tree or kubeconform/kube-linter needed.
+    shift
+    gate_render_overlay_or_fail "$1" "$2" "${3:-overlay}"
     exit $?
     ;;
 esac
