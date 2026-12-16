@@ -964,3 +964,60 @@ drill's early-fail branch without a server.
   of identity, so the total absence of auth enforcement found elsewhere in this ADR section does
   not open a delete path for an already-locked version. The claim still does not cover the
   bucket's *configuration* path (unchanged from the original finding).
+
+## 16a-s3-auth (2026-12-16): DEC-147 root-cause fix (Docker-mode SeaweedFS ran with no S3 identity config at all) + DEC-146 option A made real via a bucket-policy Deny; DEC-147 A3 NetworkPolicy
+
+**Design.** DEC-147 asked for A1 (find/fix the invocation that enforces S3 auth) + A3 (a network
+boundary so only backup jobs reach the S3 port). Step 1 (mandatory): probe the REAL running
+stores, never guess. Live `kubectl port-forward` to the in-cluster `seaweedfs` Service showed it
+**already** refused an anonymous request, an unknown access key and a known-key-wrong-secret
+request (`403 AccessDenied`) — `deploy/k8s/base/services/seaweedfs.yaml` already mounted a
+correctly-formed identities file via the `seaweedfs-s3-config` sealed Secret, unchanged by this
+block. The gap was Docker-mode only: `deploy/backup/compose.backup.yml`'s `backup-store` service
+and `scripts/gate.sh`'s own throwaway `backup_drill_objlock` container both started `weed server
+-s3` with **no `-s3.config` at all** — confirmed live that this runs the S3 gateway fully open
+(anonymous `ListBuckets`/`CreateBucket`/`PutObject`/`GetObject`/`DeleteObject` all succeeded with
+no `Authorization` header). Fix: both now generate an identities file from the same
+access/secret pair the client scripts already require, then pass `-s3.config=<file>` — the same
+shape the k8s manifest already used. `scripts/backup/local/s3_objlock.py verify-auth-enforced`
+(new command) proves, against a real server, that anonymous/unknown-key/wrong-secret are refused
+and the real credential still works; wired into both gate steps (the k8s one as a regression
+guard for the side that was already correct).
+
+For DEC-146 option A, the 16a-backup-iam finding above (per-identity `actions` not enforced)
+still holds — this fix does not retest or reverse it. Instead, a **bucket POLICY** (a different
+S3 mechanism) with an explicit `Deny` for `Principal: "*"` on `DeleteObject`/
+`PutBucketObjectLockConfiguration`/`PutBucketVersioning`/`DeleteBucket` was proven live to
+override even the writing identity's own `actions: ["Admin"]`. `init-bucket` now applies this
+policy on every branch (idempotent — a re-run also heals a removed/weakened policy), so the
+existing `backup-objlock-init` Job enforces it automatically with no manifest change needed.
+
+For A3, `deploy/k8s/base/services/seaweedfs.yaml` gained a `seaweedfs-ingress` NetworkPolicy:
+ingress to the S3 port (8333) is allowed only from CNPG's own pods
+(`cnpg.io/cluster: secrag-pg`), the `backup-objlock-init` Job and the `backup-objlock-drill`
+CronJob; a separate, unrestricted-port rule allows SeaweedFS's own pod as a source, because this
+single pod's master/volume/filer/S3 sub-components register with each other via the **pod's own
+IP**, confirmed live in the container's own logs (`+ s3@<pod-ip>:18333 noticed .filer
+<pod-ip>:8888.18888`), not only loopback.
+
+**Self-reported boundary.** A3's Docker-compose half (restricting which containers on the
+compose network can reach `backup-store`) is explicitly **not built by this block** — it is a
+separate decision (a doc-only note vs. an actual internal-only Docker network) that the plan
+left for the user; `docs/BACKUP_RESTORE.md` and this block's report record it as open. The
+16a-backup-iam per-identity `actions` finding is unchanged and still stands on its own (the
+bucket-policy Deny only covers the four named actions, not a general authorization model).
+
+**Verification evidence (live, 2026-12-16).** k8s: `kubectl port-forward` anonymous/unknown-key/
+wrong-key probes against the real cluster (refused, before any change); after applying the
+NetworkPolicy, the `seaweedfs` Deployment stayed `1/1 Available` (no restart), a disposable check
+from the existing `mailpit` pod to `seaweedfs:8333` was refused (`nc -zv` exit 1), and a check
+from the real `secrag-pg-1` CNPG pod to the same address succeeded. Docker: the real
+`compose.backup.yml` stack generated the identity file from env vars correctly (confirmed via
+`docker compose exec … cat /etc/seaweedfs/s3_config.json`), the running process's argv showed no
+credential (`docker compose top`), `verify-auth-enforced` printed `PASS`, and `init-bucket`/
+`drill` still succeeded end-to-end, including a second idempotent `init-bucket` run re-applying
+the Deny policy. A throwaway container (pinned digest, no project volume) proved the bucket
+policy Deny overrides the Admin identity's own actions. See `docs/BACKUP_RESTORE.md`
+"16a-s3-auth" for the full transcript and the new tests (`VerifyAuthEnforcedTest`,
+`DenyPolicyTest`, `PutGetBucketPolicyTest` in `test_s3_objlock.py`;
+`test_k8s_seaweedfs_networkpolicy.py`, a pure YAML-shape test, new file).

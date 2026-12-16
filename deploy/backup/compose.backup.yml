@@ -14,22 +14,41 @@
 # compose service becomes unnecessary; it exists only so a single-server install has a WORM
 # target without asking the admin to provision one on day one.
 #
-#   docker compose -f deploy/backup/compose.backup.yml up -d backup-store
+# 16a-s3-auth (DEC-147 root-cause fix): this service used to start the S3 gateway with NO
+# `-s3.config` at all, which SeaweedFS runs wide open -- confirmed live (anonymous ListBuckets/
+# CreateBucket/PutObject/GetObject/DeleteObject ALL succeeded with no Authorization header at
+# all). It now writes an identities file from BACKUP_OBJLOCK_ACCESS_KEY_ID/SECRET_ACCESS_KEY
+# (the SAME two values init_bucket.sh/push.sh/drill.sh already require) before starting `weed`,
+# exactly like deploy/k8s/base/services/seaweedfs.yaml's sealed identities Secret -- confirmed
+# live this refuses an unknown key, a wrong secret and no Authorization header while the real
+# credential keeps working (scripts/backup/local/s3_objlock.py verify-auth-enforced). The
+# credential values are passed as container environment, scoped to this one service, never
+# baked into the command/argv (`$$VAR`, escaped so Compose does not substitute it host-side) and
+# never logged.
+#
+#   BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
+#     docker compose -f deploy/backup/compose.backup.yml up -d backup-store
 #   BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333 BACKUP_OBJLOCK_BUCKET=secrag-backups \
 #     BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
-#     scripts/backup/local/init_bucket.sh   # once, at install time
+#     scripts/backup/local/init_bucket.sh   # once, at install time -- also applies the
+#                                            # DEC-146 bucket-policy Deny (16a-s3-auth)
 name: secrag-backup
 
 services:
   backup-store:
     image: chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - server
-      - -dir=/data
-      - -s3
-      - -s3.port=8333
-      - -volume.max=0
-      - -master.volumeSizeLimitMB=1024
+      - |
+        set -eu
+        mkdir -p /etc/seaweedfs
+        cat > /etc/seaweedfs/s3_config.json <<CONF
+        {"identities":[{"name":"backup","credentials":[{"accessKey":"$$BACKUP_OBJLOCK_ACCESS_KEY_ID","secretKey":"$$BACKUP_OBJLOCK_SECRET_ACCESS_KEY"}],"actions":["Admin"]}]}
+        CONF
+        exec /entrypoint.sh server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3_config.json -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=1024
+    environment:
+      - BACKUP_OBJLOCK_ACCESS_KEY_ID=${BACKUP_OBJLOCK_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ACCESS_KEY_ID before 'docker compose up' -- see this file's header comment}
+      - BACKUP_OBJLOCK_SECRET_ACCESS_KEY=${BACKUP_OBJLOCK_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_SECRET_ACCESS_KEY before 'docker compose up' -- see this file's header comment}
     ports:
       # loopback only -- this is a backup TARGET, never a public endpoint (same convention as
       # compose.gate.yml's db service: 127.0.0.1, never 0.0.0.0).

@@ -759,6 +759,18 @@ step_k8s-backup-objlock() {
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: verify-credential-scope against the in-cluster seaweedfs (rc $rc)"; exit 1; }
+
+    # 16a-s3-auth (DEC-147): the REAL in-cluster SeaweedFS must refuse an anonymous request, an
+    # unknown access key and a known-key-wrong-secret request -- confirmed live 2026-12-16 via
+    # kubectl port-forward that this already holds (deploy/k8s/base/services/seaweedfs.yaml's
+    # sealed identities Secret was already correctly mounted); this is the regression guard so a
+    # future change to that Secret/manifest cannot silently reopen it.
+    ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-auth-enforced \
+      --endpoint "http://127.0.0.1:$port" --bucket "$bucket" \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-auth-enforced against the in-cluster seaweedfs (rc $rc)"; exit 1; }
     echo "  in-cluster SeaweedFS Object Lock parity proven (test bucket $bucket, never the real secrag-backups)"
   )
 }
@@ -978,16 +990,23 @@ backup_drill_objlock() {
   [ "$unit_rc" = 0 ] || { echo "  FAIL: test_s3_objlock.py (rc $unit_rc)"; return 1; }
 
   (
-    local port="${GATE_OBJLOCK_PORT:-18339}" name="secrag-gate-objlock" dir rc=0
+    local port="${GATE_OBJLOCK_PORT:-18339}" name="secrag-gate-objlock" dir cfg rc=0
     dir="$(mktemp -d "${TMPDIR:-/tmp}/secrag-gate-objlock.XXXXXX")"
+    cfg="$(mktemp "${TMPDIR:-/tmp}/secrag-gate-objlock-cfg.XXXXXX.json")"
     docker rm -f "$name" >/dev/null 2>&1 || true
     # shellcheck disable=SC2329 # invoked indirectly via `trap cleanup EXIT` below
-    cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf -- "$dir"; }
+    cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf -- "$dir" "$cfg"; }
     trap cleanup EXIT
 
-    if ! docker run -d --rm --name "$name" -p "127.0.0.1:$port:8333" -v "$dir:/data" \
+    # 16a-s3-auth (DEC-147 root-cause fix): this throwaway container used to start the S3
+    # gateway with NO `-s3.config` at all, which SeaweedFS runs wide open -- it could never have
+    # exercised the auth this step now checks (verify-auth-enforced below). Same test identity
+    # ("gate"/"gate") this step already used as the env vars passed to the client scripts.
+    printf '%s' '{"identities":[{"name":"gate","credentials":[{"accessKey":"gate","secretKey":"gate"}],"actions":["Admin"]}]}' > "$cfg"
+
+    if ! docker run -d --rm --name "$name" -p "127.0.0.1:$port:8333" -v "$dir:/data" -v "$cfg:/etc/seaweedfs/s3_config.json:ro" \
       chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9 \
-      server -dir=/data -s3 -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=256 >/dev/null; then
+      server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3_config.json -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=256 >/dev/null; then
       echo "  FAIL: could not start the throwaway SeaweedFS container"
       exit 1
     fi
@@ -1033,6 +1052,17 @@ backup_drill_objlock() {
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: verify-credential-scope (rc $rc)"; exit 1; }
+
+    # 16a-s3-auth (DEC-147): this throwaway container now has a real identity file (see the
+    # `-s3.config` fix above) -- prove it actually refuses an anonymous request, an unknown
+    # access key and a known-key-wrong-secret request, and still accepts the real "gate"/"gate"
+    # credential.
+    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-auth-enforced \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-credscope \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-auth-enforced (rc $rc)"; exit 1; }
   )
 }
 

@@ -101,3 +101,52 @@ spec:
     - name: volume
       port: 8080
       targetPort: volume
+---
+# 16a-s3-auth (DEC-147 A3, defence in depth on top of the auth fix above): even with S3 auth
+# enforced, nothing in-cluster should be able to REACH the S3 gateway port except the three
+# legitimate callers -- CNPG's own pods (Barman Cloud backup/restore client,
+# cnpg.io/cluster: secrag-pg), the one-shot backup-objlock-init Job and the weekly
+# backup-objlock-drill CronJob (both ../backup/*.yaml). The first `ingress` entry (self) is
+# required, not cosmetic: this single pod runs master+volume+filer+S3 as one `weed server`
+# process, and its own sub-components register with each other via the POD'S OWN IP, not only
+# loopback (confirmed live in the container logs, e.g. "+ s3@<pod-ip>:18333 noticed .filer
+# <pod-ip>:8888.18888") -- without this rule the policy would also block SeaweedFS's own
+# internal master/volume/filer traffic. Verified live on this cluster (2026-12-16): applying
+# this policy keeps the seaweedfs Deployment Available (readinessProbe still passes -- the
+# kubelet's own tcpSocket probe comes from the node, not a pod, and this cluster's CNPG/flannel
+# combination does not subject it to NetworkPolicy) and the backup-objlock-init Job /
+# backup-objlock-drill CronJob still complete successfully; anything else in the `secrag`
+# namespace (confirmed with a disposable probe pod) can no longer even open a TCP connection to
+# port 8333.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: seaweedfs-ingress
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: seaweedfs
+    app.kubernetes.io/part-of: secrag
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seaweedfs
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seaweedfs
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: secrag-pg
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: backup-objlock-init
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: backup-objlock-drill
+      ports:
+        - protocol: TCP
+          port: 8333

@@ -91,6 +91,26 @@ Usage:
       still correctly reports what IS and ISN'T refused with whatever credential is passed to
       it -- that reporting is accurate; only the premise that a differently-scoped IAM identity
       would change the result does not hold today.
+  s3_objlock.py verify-auth-enforced --endpoint URL --bucket NAME
+      16a-s3-auth (DEC-147 root-cause fix): DIFFERENT question from verify-credential-scope
+      above -- not "can this identity's own actions be scoped down" but "is anyone even being
+      checked at all". Confirms a request with no `Authorization` header, a signed request with
+      an unknown/never-configured access key, and a signed request with the REAL access key but
+      the wrong secret are all refused, AND that the real credential still works (so the fix did
+      not also lock out the backup jobs). DEC-147's actual root cause (live, reproduced
+      2026-12-16): the Docker-mode SeaweedFS instances (`deploy/backup/compose.backup.yml`'s
+      `backup-store` service and `scripts/gate.sh`'s own throwaway test container) never passed
+      `-s3.config` / mounted ANY identity file at all -- unlike `deploy/k8s/base/services/
+      seaweedfs.yaml`, which already mounted a real identities Secret and, confirmed live via
+      `kubectl port-forward`, already refused all three unauthenticated probes before this fix.
+      With no `-s3.config` at all, SeaweedFS's S3 gateway runs fully open (fail-open, not
+      fail-closed) -- this is a DIFFERENT, more basic gap than the 16a-backup-iam per-identity
+      `actions` finding directly above: that finding assumed identities WERE loaded and asked
+      whether they were scoped; this one found that in Docker mode no identities were loaded in
+      the first place. Both findings point to the same conclusion for DEC-146: a bucket POLICY
+      Deny (verified live to override even an Admin identity's own actions -- see `init-bucket`
+      above) rather than per-identity `actions`, which this build has never been shown to
+      enforce reliably.
 
 Credentials: ACCESS_KEY_ID / SECRET_ACCESS_KEY from the environment (the same key names the
 seaweedfs-credentials Secret already uses for CNPG's Barman Cloud target, deploy/k8s/base/cnpg/
@@ -103,6 +123,7 @@ import argparse
 import datetime
 import hashlib
 import hmac
+import json
 import os
 import sys
 import urllib.error
@@ -240,6 +261,29 @@ class S3Client:
         )
         return status, body.decode(errors="replace")
 
+    def put_bucket_policy(self, bucket: str, policy_json: bytes) -> None:
+        """16a-s3-auth (DEC-146 option A, real): a bucket policy with an explicit Deny is a
+        DIFFERENT enforcement path than the per-identity `actions` 16a-backup-iam found were
+        not enforced -- verified live (throwaway container, pinned digest): a Deny statement in
+        the bucket policy refuses the named actions even for the SAME identity that otherwise
+        has `actions: ["Admin"]` on this bucket and can still PutObject normally. Idempotent:
+        PutBucketPolicy simply overwrites whatever policy document (if any) is already there."""
+        status, _h, body = self._request(
+            "PUT", f"/{bucket}", {"policy": ""}, policy_json, {"content-type": "application/json"}
+        )
+        if status not in (200, 204):
+            raise S3Error(status, body.decode(errors="replace"))
+
+    def get_bucket_policy(self, bucket: str) -> str | None:
+        """None if the bucket has no policy at all (confirmed 404/`NoSuchBucketPolicy`); raises
+        on any other non-200 (network/permission problem, distinct from "no policy")."""
+        status, _h, body = self._request("GET", f"/{bucket}", {"policy": ""}, b"", {})
+        if status == 200:
+            return body.decode(errors="replace")
+        if status == 404:
+            return None
+        raise S3Error(status, body.decode(errors="replace"))
+
     def delete_objects_bulk(self, bucket: str, keys_versions: list[tuple[str, str]]) -> tuple[int, str]:
         objects_xml = "".join(
             f"<Object><Key>{k}</Key><VersionId>{v}</VersionId></Object>" for k, v in keys_versions
@@ -362,12 +406,50 @@ def _client_from_args(args: argparse.Namespace) -> S3Client:
     return S3Client(args.endpoint, access_key, secret_key)
 
 
+def _deny_policy_json(bucket: str) -> bytes:
+    """16a-s3-auth (DEC-146 option A, real): an explicit Deny, for ANY principal, on the four
+    S3 calls that can weaken or destroy the WORM guarantee -- DeleteObject (a locked version is
+    already refused by Object Lock itself, but this also blocks a FUTURE unlocked object),
+    PutBucketObjectLockConfiguration (lower/remove the default retention, DA-16a-backup-2
+    attack-a), PutBucketVersioning (suspend, attack-b) and DeleteBucket (attack-c). Verified
+    live against the pinned SeaweedFS digest that this Deny overrides even the SAME identity's
+    own `actions: ["Admin"]` -- see docs/BACKUP_RESTORE.md '16a-s3-auth'. `Principal: "*"`
+    because 16a-backup-iam found per-identity `actions` are not a reliable boundary on this
+    build; the policy therefore does not rely on distinguishing identities at all."""
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": [
+                    "s3:DeleteObject",
+                    "s3:PutBucketObjectLockConfiguration",
+                    "s3:PutBucketVersioning",
+                    "s3:DeleteBucket",
+                ],
+                "Resource": [f"arn:aws:s3:::{bucket}", f"arn:aws:s3:::{bucket}/*"],
+            }
+        ],
+    }
+    return json.dumps(policy).encode()
+
+
+def _apply_deny_policy(client: S3Client, bucket: str) -> None:
+    """Idempotent: PutBucketPolicy always overwrites, so re-running init-bucket also HEALS a
+    policy an attacker (or an operator) removed or weakened."""
+    client.put_bucket_policy(bucket, _deny_policy_json(bucket))
+    print(f"init-bucket: applied the DeleteObject/object-lock-config/versioning/DeleteBucket "
+          f"Deny policy to {bucket}")
+
+
 def cmd_init_bucket(args: argparse.Namespace) -> int:
     client = _client_from_args(args)
     if client.head_bucket(args.bucket):
         lock_state = client.get_bucket_object_lock_configuration(args.bucket)
         if lock_state == "Enabled":
             print(f"init-bucket: {args.bucket} already exists and is already Object-Lock Enabled -- nothing to do")
+            _apply_deny_policy(client, args.bucket)
             return 0
         print(
             f"init-bucket: WARNING -- {args.bucket} already exists WITHOUT Object Lock "
@@ -376,11 +458,13 @@ def cmd_init_bucket(args: argparse.Namespace) -> int:
             "To fix: recreate this bucket empty (new name or after emptying it) before the "
             "next backup. See docs/BACKUP_RESTORE.md 'Known limitation'."
         )
+        _apply_deny_policy(client, args.bucket)
         return 0
     client.create_bucket_with_lock(args.bucket)
     client.put_bucket_object_lock_configuration(args.bucket, args.retention_days, args.mode)
     print(f"init-bucket: created {args.bucket} with Object Lock Enabled, default retention "
           f"{args.retention_days}d {args.mode}")
+    _apply_deny_policy(client, args.bucket)
     return 0
 
 
@@ -659,11 +743,77 @@ def cmd_verify_credential_scope(args: argparse.Namespace) -> int:
     return _verify_credential_scope(client, args.bucket, args.prefix, args.mode, args.retention_days)
 
 
+def _anonymous_head_bucket(endpoint: str, bucket: str) -> int:
+    """16a-s3-auth (DEC-147): a raw HEAD with NO `Authorization` header and no
+    `x-amz-date`/`x-amz-content-sha256` either -- some S3-compatible servers only reject a BAD
+    signature, not a MISSING one, so this must be a genuinely unsigned request, not just an
+    unsigned client reusing the signing helper. Returns the raw HTTP status; never raises on a
+    non-2xx response, since that is the outcome this probe wants to see."""
+    url = f"{endpoint.rstrip('/')}/{bucket}"
+    req = urllib.request.Request(url, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def _verify_auth_enforced(real_client: S3Client, unknown_key_client: S3Client,
+                           wrong_secret_client: S3Client, anon_status: int, bucket: str) -> int:
+    """16a-s3-auth (DEC-147 root-cause fix): the S3 gateway must refuse (a) no Authorization
+    header at all, (b) a signed request with an access key that was never configured, and (c) a
+    signed request with a KNOWN access key but the WRONG secret (an invalid SigV4 signature) --
+    and must still accept the real credential, so the fix does not also break backup jobs.
+    Client-agnostic (takes already-built clients, a fake in tests) like
+    `_verify_credential_scope`."""
+    failures: list[str] = []
+
+    if 200 <= anon_status < 300:
+        failures.append(f"a request with NO Authorization header was ALLOWED (HTTP {anon_status})")
+    else:
+        print(f"  ok: no-Authorization-header request refused (HTTP {anon_status})")
+
+    if unknown_key_client.head_bucket(bucket):
+        failures.append("an unknown/never-configured access key was ALLOWED")
+    else:
+        print("  ok: unknown access key refused")
+
+    if wrong_secret_client.head_bucket(bucket):
+        failures.append("a known access key with the WRONG secret was ALLOWED")
+    else:
+        print("  ok: known access key with the wrong secret refused")
+
+    if real_client.head_bucket(bucket):
+        print("  ok: the real credential is still accepted")
+    else:
+        failures.append("the REAL credential was refused -- auth enforcement broke legitimate access too")
+
+    if failures:
+        for f in failures:
+            print(f"verify-auth-enforced: FAIL -- {f}")
+        return 1
+    print("verify-auth-enforced: PASS")
+    return 0
+
+
+def cmd_verify_auth_enforced(args: argparse.Namespace) -> int:
+    real_client = _client_from_args(args)
+    unknown_key_client = S3Client(args.endpoint, "unknown-probe-key-0000", "unknown-probe-secret-0000")
+    # Known access key id (the real one), deliberately wrong secret -- never printed, never the
+    # value anyone typed; derived in-memory from the real secret so it is never a hardcoded
+    # literal that could be mistaken for a real credential.
+    wrong_secret_client = S3Client(
+        args.endpoint, real_client.access_key, real_client.secret_key[::-1] + "-wrong"
+    )
+    anon_status = _anonymous_head_bucket(args.endpoint, args.bucket)
+    return _verify_auth_enforced(real_client, unknown_key_client, wrong_secret_client, anon_status, args.bucket)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    for name in ("init-bucket", "push", "drill", "verify-credential-scope"):
+    for name in ("init-bucket", "push", "drill", "verify-credential-scope", "verify-auth-enforced"):
         p = sub.add_parser(name)
         p.add_argument("--endpoint", required=True)
         p.add_argument("--bucket", required=True)
@@ -698,6 +848,8 @@ def main(argv: list[str]) -> int:
                              "regardless of whether any attack weakened it (should match the "
                              "value init-bucket used for this bucket)")
     vcs_p.set_defaults(func=cmd_verify_credential_scope)
+
+    sub.choices["verify-auth-enforced"].set_defaults(func=cmd_verify_auth_enforced)
 
     args = parser.parse_args(argv)
     return args.func(args)
