@@ -13,7 +13,7 @@
 - **Branch:** `blk/15-stream-be` (`next`-based worktree, DEC-074/075).
 - **Related:** `docs/adr/adr_phase15_security_advanced.md` (the canary/PII streaming
   look-behind fix, DA-15-D-1/-2); `docs/security/THREAT_MODEL.md` LLM-02; `docs/
-  BACKEND_SCHEMA.md` §8 (migration 0015); PARALLEL_PLAN.md's `15-stream-be`/DEC-085 (17-D1
+  BACKEND_SCHEMA.md` §8 (migration 0015); the project plan's `15-stream-be`/DEC-085 (17-D1
   owns the single Postgres job queue — this block's durable-task/lease shape is designed so
   17-D1 and 17-D3 can reuse the SAME contract, never a second, competing queue); 16b-0's req
   F (format-versioned envelopes from day one, `v` on every event/task).
@@ -160,7 +160,7 @@ launches.
 - **Branch:** `blk/15-stream-fe` (`next`-based worktree, DEC-074/075).
 - **Related:** this file's own 15-stream-be section above (the backend contract this block
   consumes); `docs/DORMANT_FEATURES.md`; DEC-125 (2026-12-13: stream-v2 REPLACES v1 when
-  launched, not before); PARALLEL_PLAN.md's `15-stream-fe` entry.
+  launched, not before); the project plan's `15-stream-fe` entry.
 
 ## Decision
 

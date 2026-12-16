@@ -9,6 +9,8 @@ argument and could call an LLM.
 
 from __future__ import annotations
 
+import pytest
+
 from rag_app.assistant.replies import (
     CLARIFYING_REPLY_EN,
     CLARIFYING_REPLY_ES,
@@ -45,6 +47,39 @@ def test_generate_offtopic_reply_is_the_fixed_english_template() -> None:
 
 def test_generate_offtopic_reply_is_the_fixed_spanish_template() -> None:
     assert generate_offtopic_reply("es") == TEMPLATE_OFFTOPIC_ES
+
+
+# --- DEC-143 secondary finding (block router-topic-fix): neither the clarifying question --
+# nor the off-topic redirect may name a REAL corpus topic verbatim -- that text is fed back -
+# into `assistant.memory.summarize_turn` as the turn's "answer", and a named real topic there
+# was live-reproduced corrupting memory for a LATER follow-up turn (see replies.py's own
+# module docstring for the full trace). **Fails on the pre-fix wording** ("SQL injection"/
+# "inyección SQL", "broken access control"/"control de acceso" used to appear verbatim in
+# these 4 templates).
+_BANNED_REAL_TOPIC_SUBSTRINGS = (
+    "sql injection",
+    "inyección sql",
+    "inyeccion sql",
+    "broken access control",
+    "control de acceso",
+    "os command",
+    "comandos del sistema",
+)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        CLARIFYING_REPLY_EN,
+        CLARIFYING_REPLY_ES,
+        TEMPLATE_OFFTOPIC_EN,
+        TEMPLATE_OFFTOPIC_ES,
+    ],
+)
+def test_fixed_templates_never_name_a_real_corpus_topic(template: str) -> None:
+    lowered = template.lower()
+    for banned in _BANNED_REAL_TOPIC_SUBSTRINGS:
+        assert banned not in lowered, f"{banned!r} found in {template!r}"
 
 
 # --- generate_abstention_reply (T15.21.2/T15.21.1): fixed template + code-computed topics -

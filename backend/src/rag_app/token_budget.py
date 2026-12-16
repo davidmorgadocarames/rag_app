@@ -7,13 +7,22 @@ authors exactly one migration; this module is the code 15-D adds to read/write i
 table/day key is meant to be shared with Phase 17's future background workers (PHASE_TASKS
 T15.4.6's own wording) -- not built yet, nothing here assumes a particular caller.
 
-**Wired into ``/chat/stream`` only** (``api.conversations._reserve_stream_answer`` checks the
+**Wired into ``/chat/stream``** (``api.conversations._reserve_stream_answer`` checks the
 budget before the pipeline runs and ``_chat_events`` adds the turn's real usage afterwards)
--- the real, and now ONLY, production chat entry point. The legacy, non-streaming
-``POST /chat`` (``generation.answer_question`` called directly, with no ``Usage``
-accounting of its own) was removed entirely (T15.21.5, guardrail-fix-1, DEC-119) -- the gap
-this docstring used to call "deferred" no longer exists because the route it would have
-applied to does not either.
+-- the real production chat entry point. The legacy, non-streaming ``POST /chat``
+(``generation.answer_question`` called directly, with no ``Usage`` accounting of its own)
+was removed entirely (T15.21.5, guardrail-fix-1, DEC-119) -- the gap this docstring used to
+call "deferred" no longer exists because the route it would have applied to does not either.
+
+**DEBT-098 fix (gaps-sec).** The dormant stream-v2 start route
+(``api.features.stream_v2.start_chat_task``) reuses the SAME ``_reserve_stream_answer`` call
+before it ever creates a task, closing the Denial-of-Wallet hole it would otherwise ship
+with -- but ``streaming.runner.run_stream_chat_task`` (the worker that actually drives the
+pipeline for that route) does not yet call ``add_user_tokens`` with the turn's real usage
+once it finishes, unlike ``/chat/stream``'s own ``_chat_events``. A dormant turn is therefore
+checked against the budget at the door but its real spend is not added back to it -- a
+documented follow-up for whoever promotes stream-v2 out of ``stage="dormant"``, not a silent
+gap: nothing here assumes every caller keeps this symmetry.
 
 **Enforcement shape: check-before / add-after, not one atomic statement (X10 note).**
 ``within_daily_token_budget`` reads today's running total before the pipeline starts;

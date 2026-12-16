@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Literal
 from sqlalchemy.orm import Session
 
 from rag_app import metrics, timing
+from rag_app.abstention import AbstentionReason
 from rag_app.assistant.core import (
     generation_query,
     named_owasp_version,
@@ -47,6 +48,7 @@ from rag_app.embeddings import OllamaEmbedder
 from rag_app.guardrails import (
     CANARY_BLOCKED_TEXT,
     INSTRUCTION_HIERARCHY_RULE,
+    MAX_PII_MATCH_CHARS,
     canary_leak_log_fields,
     canary_system_suffix,
     classify_jailbreak,
@@ -664,6 +666,12 @@ class Answer:
     citations: list[Citation] = field(default_factory=list)
     abstained: bool = False
     grounded: bool = True
+    # T15.19.3 (block abstain-contract, DEC-092/118): which of the 5 reason codes
+    # (rag_app.abstention.ABSTENTION_REASONS) this abstention is, or None for a
+    # non-abstained answer AND for a pre-retrieval security refusal (jailbreak/canary/
+    # output-guard backstop -- outside this contract, see abstention.py's own module
+    # docstring for why).
+    abstention_reason: AbstentionReason | None = None
 
 
 def build_context(chunks: list[RetrievedChunk]) -> str:
@@ -737,7 +745,15 @@ def parse_answer(raw: str, chunks: list[RetrievedChunk]) -> Answer:
     """Turn a raw model response into an Answer (abstention or cited text)."""
     text = raw.strip()
     if INSUFFICIENT in text:
-        return Answer(text=_ABSTENTION_TEXT, abstained=True, grounded=False)
+        # T15.19.3: the model itself judged the retrieved chunks insufficient to answer --
+        # chunks DID exist (this sentinel is only ever reached with a non-empty `chunks`
+        # list upstream), their relevance/content is simply below what answering needs.
+        return Answer(
+            text=_ABSTENTION_TEXT,
+            abstained=True,
+            grounded=False,
+            abstention_reason="below_threshold",
+        )
 
     markers = sorted(
         {int(d) for group in _BRACKET_RE.findall(text) for d in _DIGITS_RE.findall(group)}
@@ -930,7 +946,9 @@ def answer_from_chunks(
             citation_count=0,
             session=session,
         )
-        return Answer(text=guarded_text, abstained=True, grounded=False)
+        return Answer(
+            text=guarded_text, abstained=True, grounded=False, abstention_reason="no_chunks"
+        )
 
     settings = get_settings()
     max_tokens = settings.effective_bound(settings.max_tokens, "answer")
@@ -1002,7 +1020,14 @@ def answer_from_chunks(
                 citation_count=0,
                 session=session,
             )
-            return Answer(text=guarded_text, abstained=True, grounded=False)
+            # T15.19.3: nothing survives to be a claim at all (citation-only or empty body) --
+            # the same "a claim nothing backs" family as the no-citation case below.
+            return Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="unsupported_claim",
+            )
     if answer.abstained:
         answer.text, _ok = guard_reply(
             _conversational_abstention_text(language),
@@ -1043,7 +1068,12 @@ def answer_from_chunks(
             citation_count=0,
             session=session,
         )
-        return Answer(text=guarded_text, abstained=True, grounded=False)
+        return Answer(
+            text=guarded_text,
+            abstained=True,
+            grounded=False,
+            abstention_reason="unsupported_claim",
+        )
 
     with timing.stage("groundedness"):
         answer.grounded = check_groundedness(chat, answer.text, chunks)
@@ -1056,7 +1086,15 @@ def answer_from_chunks(
             citation_count=0,
             session=session,
         )
-        return Answer(text=guarded_text, abstained=True, grounded=False)
+        # T15.19.3: the model cited real chunks, but the independent groundedness judge
+        # decided the claim is not actually supported by them -- the citation points
+        # somewhere that contradicts (or simply does not back) what was claimed.
+        return Answer(
+            text=guarded_text,
+            abstained=True,
+            grounded=False,
+            abstention_reason="contradictory_evidence",
+        )
     # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
     # stripping + a canary/citation-validity backstop) now runs for the grounded path too,
     # through the SAME call every other reply kind goes through -- the generator has no
@@ -1069,6 +1107,8 @@ def answer_from_chunks(
         session=session,
     )
     if not passed:
+        # T15.19.3: a security backstop (canary/citation-validity), not one of the 5 reason
+        # codes -- see abstention.py's own module docstring for why this stays uncoded.
         return Answer(text=guarded_text, abstained=True, grounded=False)
     answer.text = guarded_text
     return answer
@@ -1531,18 +1571,27 @@ StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 
 # DA-15-D-1 (2026-12-04, block 15-stream-be): how many trailing characters
 # ``_StreamGuard`` always holds back before releasing anything as a ``StreamToken``. Must
-# cover the canary token (``secrets.token_hex(16)`` = 32 hex chars, ``config.py``) and the
-# longest BOUNDED ``guardrails.redact_personal_data`` pattern (IBAN ~34, card-or-id ~37) with
-# margin -- derived (not guessed): 128 is more than 3x the longest bounded pattern (37), so a
-# bounded pattern can never be more than one delta's width into the released prefix once
-# ``feed`` checks the whole held buffer (see DA-15-stream-be-1 below) before slicing anything
-# off it. **Residual, documented limitation:** the phone pattern's ``{7,}`` repetition and an
-# email's local-part/domain have no hard upper bound in the regex itself -- a pathological
-# reply with a single PII-shaped run longer than this window could still have its EARLIEST
-# characters released before the full match is recognised. This is accepted as a bounded,
-# realistic-case fix (see the ADR's "Known limitations"), not a claim of a mathematically
-# exhaustive one; the existing whole-answer check below is the backstop either way.
+# cover the canary token (``secrets.token_hex(16)`` = 32 hex chars, ``config.py``) and
+# ``guardrails.MAX_PII_MATCH_CHARS`` (127, derivation in ``guardrails.py``) with margin --
+# derived (not guessed): 128 is more than 3x the longest bounded pattern (card-or-id, 38), so
+# a pattern can never be more than one delta's width into the released prefix once ``feed``
+# checks the whole held buffer (see DA-15-stream-be-1 below) before slicing anything off it.
+# **gaps-sec fix (2026-12-15):** every ``guardrails`` PII regex quantifier is now itself
+# bounded (previously the email local-part/domain and the phone pattern's ``{7,}`` middle run
+# had no upper bound, so a PII-shaped run longer than this window could leak its earliest
+# characters before the match was recognised -- confirmed by a live repro and closed, not
+# merely narrowed; see ``guardrails.py``'s own comment for the exact bound derivation and
+# ``test_guardrails.py::test_pii_patterns_worst_case_length_fits_the_streaming_lookbehind_
+# window``, which fails loudly if either constant ever drifts). ``MAX_PII_MATCH_CHARS <
+# _LOOKBEHIND_CHARS`` is therefore no longer merely a realistic-case design choice -- every
+# PII pattern's own worst case is PROVABLY inside the window, the same guarantee the canary
+# token already had. The existing whole-answer check below remains the backstop either way.
 _LOOKBEHIND_CHARS = 128
+# Fails at import time, not just in a test, if a future regex edit widens
+# ``guardrails.MAX_PII_MATCH_CHARS`` past this window without updating both.
+assert (
+    MAX_PII_MATCH_CHARS < _LOOKBEHIND_CHARS
+), "guardrails.MAX_PII_MATCH_CHARS must stay under generation._LOOKBEHIND_CHARS"
 
 # T15.21.8 (block guardrail-fix-2, guardrail-confirm X3): ``guardrails._BARE_URL_RE`` is
 # ``https?://\S+`` -- unbounded (no closing delimiter other than whitespace/end-of-string),
@@ -2049,7 +2098,12 @@ def answer_question_stream(
                 session=session,
             )
             yield StreamResult(
-                answer=Answer(text=guarded_text, abstained=True, grounded=False),
+                answer=Answer(
+                    text=guarded_text,
+                    abstained=True,
+                    grounded=False,
+                    abstention_reason="no_chunks",
+                ),
                 usage=usage,
                 intent=decision.intent,
             )
@@ -2185,7 +2239,13 @@ def answer_question_stream(
                 citation_count=0,
                 session=session,
             )
-            answer = Answer(text=guarded_text, abstained=True, grounded=False)
+            # T15.19.3: same "citation-only or empty" family as the non-streaming path.
+            answer = Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="unsupported_claim",
+            )
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
         if answer.abstained:
@@ -2218,7 +2278,12 @@ def answer_question_stream(
                 citation_count=0,
                 session=session,
             )
-            answer = Answer(text=guarded_text, abstained=True, grounded=False)
+            answer = Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="unsupported_claim",
+            )
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
 
@@ -2234,7 +2299,12 @@ def answer_question_stream(
                 citation_count=0,
                 session=session,
             )
-            answer = Answer(text=guarded_text, abstained=True, grounded=False)
+            answer = Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="contradictory_evidence",
+            )
         else:
             # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
             # stripping + a canary/citation-validity backstop) now runs here too, through the

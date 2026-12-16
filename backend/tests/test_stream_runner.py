@@ -71,10 +71,20 @@ class _FakeChat:
     def __init__(self, deltas: list[str]) -> None:
         self._deltas = deltas
 
-    def chat_stream(self, *_a: object, usage: Usage | None = None, **_kw: object) -> Iterator[str]:
-        yield from self._deltas
+    def chat_stream(
+        self, *_a: object, usage: Usage | None = None, call_type: str | None = None, **_kw: object
+    ) -> Iterator[str]:
+        # The SAME chat_stream call also drives the groundedness-judge call
+        # (`call_type="groundedness"`): answer "GROUNDED" there so the fixture's own answer
+        # text (never itself containing that word) is not mistaken for ungrounded -- keeps
+        # this fixture's turn genuinely non-abstained, matching what it has always been used
+        # to mean in the two other tests below.
         if usage is not None:
             usage.add(Usage(prompt_tokens=10, completion_tokens=len(self._deltas)))
+        if call_type == "groundedness":
+            yield "GROUNDED"
+            return
+        yield from self._deltas
 
     def chat_json(
         self, _messages: object, _schema: object, *, fallback: object, **_kw: object
@@ -117,11 +127,34 @@ def test_run_stream_chat_task_emits_batched_tokens_then_done(
     assert done.data["ttft_ms"] is not None
     assert done.data["ttft_ms"] >= 0
     assert store.status == "done"
+    # DA review finding 1 (14e4ba2): a normal, non-abstained turn's "done" event must carry
+    # `abstention_reason`, null -- the SAME field/semantics the live `/chat/stream` "done"
+    # event already uses (api/conversations.py).
+    assert done.data["abstention_reason"] is None
     # The full answer text is present somewhere across the token events, unmodified.
     assert (
         "".join(e.data["text"] for e in store.events if e.type == "token")
         == "Use parameterized queries [1]"
     )
+
+
+def test_run_stream_chat_task_done_event_carries_abstention_reason_when_abstained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA review finding 1 (14e4ba2): the dormant stream-v2 "done" event omitted
+    `abstention_reason`, unlike the live `/chat/stream` "done" event in api/conversations.py
+    which already carries it. An empty retrieval (`hybrid_search` -> []) abstains with the
+    deterministic `no_chunks` code; the "done" event must carry that exact code."""
+    _patch_pipeline(monkeypatch, _FakeChat(["unused"]))
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [])
+    store = _FakeEventStore(task_id=uuid.uuid4())
+
+    run_stream_chat_task(store, session=None, task_id=store.task_id, query="q")  # type: ignore[arg-type]
+
+    done = store.events[-1]
+    assert done.type == "done"
+    assert done.data["abstained"] is True
+    assert done.data["abstention_reason"] == "no_chunks"
 
 
 def test_run_stream_chat_task_freezes_text_and_marks_stopped_on_cancel(

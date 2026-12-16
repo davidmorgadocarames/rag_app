@@ -181,6 +181,11 @@ class MessageOut(BaseModel):
     citations: list[CitationOut] = []
     abstained: bool = False
     grounded: bool = True
+    # T15.19.3 (abstain-contract): which reason code (rag_app.abstention.ABSTENTION_REASONS)
+    # this abstention is, or None (a non-abstained message, a pre-this-block stored message,
+    # or a security refusal outside the 5-code contract -- see abstention.py's own docstring).
+    # New, optional field (backwards compatible): an older client simply ignores it.
+    abstention_reason: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     created_at: dt.datetime

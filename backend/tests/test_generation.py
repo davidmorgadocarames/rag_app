@@ -275,6 +275,63 @@ def test_stream_guard_never_emits_a_raw_email_fragment_past_the_lookbehind_windo
     assert items[-1] == "".join(deltas)
 
 
+# --- gaps-sec fix (2026-12-15): bounded PII regexes -- no leak even past 128 raw chars -------
+#
+# The actual regex-level proof that the fix closes the ADR's literal complaint ("no hard
+# upper bound in the regex itself") lives in `test_guardrails.py::test_email_and_phone_
+# match_length_is_capped_even_for_an_extremely_long_candidate` -- feeding the OLD (pre-fix)
+# patterns a 1000-character candidate produces a 1000+-character match (confirmed by a live
+# repro against the pre-fix regex), while the NEW patterns cap at `MAX_PII_MATCH_CHARS`
+# regardless of input size. The two tests below are streaming-level sanity checks, not the
+# red/green proof: a near-RFC-max (but still realistic) email must still be fully redacted
+# with no raw fragment reaching the wire (no over-blocking from the new bound), and a value
+# that exceeds even the bounded regex's own worst case is honestly NOT claimed to be PII at
+# all (same category `_CARD_RE`/`_IBAN_RE` already had for an over-length digit/alnum run,
+# so the streaming guard and the whole-answer backstop always agree with each other).
+
+
+@pytest.mark.parametrize("delta_size", [1, 3])
+def test_stream_guard_redacts_a_near_bound_email_without_leaking_a_raw_fragment(
+    delta_size: int,
+) -> None:
+    """A 64-char local part (the new, RFC 5321-derived cap -- `MAX_PII_MATCH_CHARS` in
+    ``guardrails.py``) padded well past ``_LOOKBEHIND_CHARS`` on both sides, fed one/three
+    characters at a time: still fully redacted, proving the bound does not under-protect a
+    realistic (if unusually long) email."""
+    local_part = "a" * 64
+    email = f"{local_part}@example.com"
+    text = "x" * 150 + email + "y" * 300
+    deltas = _chunks_of(text, delta_size)
+    chat = _FakeChat(deltas)
+    usage = Usage()
+
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = [i for i in items if isinstance(i, StreamToken)]
+
+    running = ""
+    for t in tokens:
+        running += t.text
+        assert email not in running, "a raw email fragment leaked before the stream ended"
+        assert local_part not in running, "the local part itself leaked raw"
+    assert "[REDACTED:email]" in running
+    assert items[-1] == "".join(deltas)
+
+
+def test_a_pii_value_longer_than_its_own_bound_is_not_claimed_to_be_redacted() -> None:
+    """A value so long it exceeds even the bounded regex's own worst case (127 chars for
+    email) is no longer classified as PII at all -- same category as an over-length digit
+    run already was for ``_CARD_RE``/``_IBAN_RE`` before this fix. This documents that the
+    fix closes the LEAK (a recognised match's earliest characters escaping), not a claim
+    that every arbitrarily long string is redacted -- the whole-answer backstop and the
+    streaming guard now agree with each other either way (neither recognises it)."""
+    from rag_app.guardrails import redact_personal_data
+
+    oversized_local_part = "a" * 150 + "@example.com"
+    redacted, kinds = redact_personal_data(oversized_local_part)
+    assert redacted == oversized_local_part
+    assert kinds == ()
+
+
 # --- T15.21.8 (block guardrail-fix-2, guardrail-confirm X3): streamed link stripping ------
 
 

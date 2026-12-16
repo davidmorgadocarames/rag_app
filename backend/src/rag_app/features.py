@@ -514,6 +514,11 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=route_probe("GET", "/health"),
         router_tags=("stack",),
+        # gaps-sec fix (2026-12-15, DORMANT_FEATURES.md ~140-143): a route-only feature with
+        # no `modules` fell back to a stable identity string in `security_signoff.
+        # feature_code_hash` -- a code change never invalidated its sign-off. `/health` is
+        # defined directly in `api.app`.
+        modules=("rag_app.api.app",),
         docs="docs/TRD.md",
     ),
     FeatureEntry(
@@ -524,6 +529,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         health_probe=route_probe("GET", "/wake"),
         metrics=("secrag_ollama_warmup_total",),
         router_tags=("stack",),
+        # gaps-sec fix (2026-12-15): see the note on `stack-health-endpoint` above -- `/wake`
+        # is defined in `rag_app.wake`.
+        modules=("rag_app.wake",),
         docs="docs/TRD.md",
     ),
     FeatureEntry(
@@ -592,6 +600,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=module_probe("rag_app.retrieval", "hybrid_search"),
         router_tags=("rag",),
+        # gaps-sec fix (2026-12-15): the `rag` tag's own routes live in `api.conversations`
+        # (same note as `stack-health-endpoint` above) -- `rag_app.retrieval` is ALSO hashed
+        # since the health probe above names it directly as this entry's real backing code.
+        modules=("rag_app.api.conversations", "rag_app.retrieval"),
         docs="docs/TRD.md",
     ),
     FeatureEntry(
@@ -764,6 +776,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=route_probe("POST", "/auth/register"),
         router_tags=("identity",),
+        # gaps-sec fix (2026-12-15): see the note on `stack-health-endpoint` above --
+        # `/auth/register` is defined in `api.auth`.
+        modules=("rag_app.api.auth",),
         docs="docs/adr/adr_phase12_security_baseline.md",
     ),
     FeatureEntry(
@@ -874,6 +889,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
             "secrag_erasure_failures_total",
         ),
         router_tags=("privacy",),
+        # gaps-sec fix (2026-12-15): see the note on `stack-health-endpoint` above --
+        # `DELETE /account` is defined in `api.auth`.
+        modules=("rag_app.api.auth",),
         docs="docs/adr/adr_phase06_gdpr_erasure.md",
     ),
     FeatureEntry(
@@ -901,6 +919,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         health_probe=route_probe("POST", "/csp-report"),
         metrics=("secrag_csp_reports_total",),
         router_tags=("browser-security",),
+        # gaps-sec fix (2026-12-15): see the note on `stack-health-endpoint` above --
+        # `/csp-report` is defined in `rag_app.csp_report`.
+        modules=("rag_app.csp_report",),
         docs="docs/TRD.md",
     ),
     FeatureEntry(
@@ -929,6 +950,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=route_probe("GET", "/admin/ping"),
         router_tags=("admin",),
+        # gaps-sec fix (2026-12-15): see the note on `stack-health-endpoint` above --
+        # `/admin/ping` and the rest of the admin surface are defined in `api.admin`.
+        modules=("rag_app.api.admin",),
         docs="docs/adr/adr_phase13_dashboard.md",
     ),
     # --- Defence lab (13-D, local only -- DEC-028) --------------------------------------
@@ -963,6 +987,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
             "REC-12",
         ),  # fmt: skip
         router_tags=("admin-lab",),
+        # gaps-sec fix (2026-12-15): see the note on `stack-health-endpoint` above --
+        # `/admin/lab/runs` is defined in `api.lab`.
+        modules=("rag_app.api.lab",),
         dev_only=True,
         # T13.8.9 (DEBT-053): a running process can only ever have LAB_ENABLED=True with
         # ENV != "prod" (check_dev_only_flags refuses the combination at startup) -- the
@@ -980,6 +1007,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         health_probe=route_probe("POST", "/admin/users"),
         metrics=("secrag_signup_blocked_total",),
         router_tags=("admin", "identity"),
+        # gaps-sec fix (2026-12-15): see the note on `stack-health-endpoint` above --
+        # `POST /admin/users` (`admin_create_user`) is defined in `api.admin`.
+        modules=("rag_app.api.admin",),
         docs="docs/security/THREAT_MODEL.md",
     ),
 )
@@ -1489,7 +1519,8 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         " question still retrieves+cites as before; a misclassified/invalid router reply"
         " degrades to the same grounded security path (never bypasses retrieval/citation)."
         " T14.2.5/T14.2.6 (block 14-C1): a follow-up in the SAME conversation (``/chat/"
-        "stream`` only -- `POST /chat` has no conversation) now has the previous turn and a"
+        "stream``, the only chat entry point today -- it carries the conversation) now has"
+        " the previous turn and a"
         " bounded structured summary available to the router, written back after every"
         " answered turn except an exact fast-path greeting/thanks/farewell (14-C1-fix: that"
         " case is already exempt from the daily cap and must not cost a second LLM call;"

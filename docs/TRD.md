@@ -474,7 +474,7 @@ improvement), and the greeting-typo fast path's own known false-positive risk.
 ### 6.4e Generation gets the resolved query too, but only for a follow-up (DEBT-088 B2, block answer-followup-fix)
 
 **What changed.** §6.4's own "generation is unchanged" rule had a measured gap (real
-golden-set failure, `status/proposals/es-judge-measure_2026-12-08.md` section 5): a
+golden-set failure, found during the es-judge-measure review): a
 follow-up's raw message ("¿Y los comandos del sistema operativo?") carries no
 "prevent"/intent framing on its own, so even though §6.4's `retrieval_query` already found
 the right chunk, generation answered "what is X" instead of "how do I prevent X".

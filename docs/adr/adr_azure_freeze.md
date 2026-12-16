@@ -8,7 +8,7 @@
   14.5 $/month plus disk) against an 86 $ student credit. Keeping three fully-parity targets
   (Azure Container Apps, Docker, Kubernetes) alive and tested for the rest of the project taxes
   nearly every later block with an Azure-specific sub-task it will mostly never be demoed with.
-  Full analysis: `status/proposals/2026-12-05_azure-congelado-revision-en-cascada.md` (option
+  Full analysis in the Azure-freeze cascade review (option
   P1, amended by the user's A1 on 2026-12-05 16:55).
 
 ## Decision
@@ -135,7 +135,7 @@ cost-comparison tooling with no local/CI caller, but removing it would also requ
 `backend/src/rag_app/eval/azure_side_by_side.py` and `backend/src/rag_app/config.py`
 (`effective_bound`), neither of which this block touches, plus retiring a ~3000-line ADR
 narrative (`adr_phase14_assistant.md`). Recorded as a deviation in
-`status/blocks/AZ-freeze-fix.md` for a dedicated later block or the next phase close.
+the AZ-freeze-fix block review for a dedicated later block or the next phase close.
 
 **DA-AZ-freeze-1 resolved:** `.github/workflows/demo-guard.yml` logs into Azure (OIDC) and
 scales Container Apps down on an hourly `schedule` — confirmed Azure-only, no gating, no local
@@ -209,6 +209,6 @@ not changed (low severity, rare).
 
 - `AZ-cycle` (teardown/recreate scripts + drill), `AZ-video` (recorded demo), later `AZ-delete`
   (final encrypted backup, restore locally, delete the costly resources, keep identities) —
-  all `depends_on`/soft-depend on this block, per `PARALLEL_PLAN.md`.
+  all `depends_on`/soft-depend on this block, per the project plan's dependency graph.
 - `END-promo` picks up the amended description ("merge `AZ-freeze` + `private-names-py` to
   `main`") in place of the dropped `END-keyless`/original `END-promo` text.
