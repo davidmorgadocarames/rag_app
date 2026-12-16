@@ -74,11 +74,24 @@ def rotation_in_progress(session: Session) -> bool:
     lock itself, so it can never collide with another ordinary caller running the SAME probe
     (see the module docstring's fix note). ``objsubid = 1`` is what Postgres uses for the
     single-bigint-argument advisory lock functions (``pg_advisory_xact_lock(bigint)`` /
-    ``pg_advisory_lock(bigint)``), distinguishing them from the two-int32-argument form."""
+    ``pg_advisory_lock(bigint)``), distinguishing them from the two-int32-argument form.
+
+    **``mode = 'ExclusiveLock'`` (DA-gaps-sec-r1-1 fix, 2026-12-16).** An unfiltered
+    ``granted`` check matches ANY granted lock on this key, including the SHARED
+    ``pg_advisory_xact_lock_shared`` lock ordinary writers now hold via
+    :func:`acquire_writer_lock` for the whole of their own transaction (gaps-sec fix round
+    1). Without this filter, two ordinary concurrent writers with NO rotation running at all
+    would make a third caller's probe wrongly report ``True`` -- the same class of false
+    positive the 2026-12-15 fix already closed once for the probe-vs-probe case, reintroduced
+    here because the probe itself did not distinguish SHARED from EXCLUSIVE holders.
+    ``acquire_rotation_lock`` is the only caller that ever takes the EXCLUSIVE mode on this
+    key, so filtering to it keeps the probe true to its name: "a rotation", not "any
+    writer"."""
     held = session.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'"
-            " AND classid = 0 AND objid = :k AND objsubid = 1 AND granted)"
+            " AND classid = 0 AND objid = :k AND objsubid = 1 AND granted"
+            " AND mode = 'ExclusiveLock')"
         ),
         {"k": MAINTENANCE_LOCK_KEY},
     ).scalar_one()
