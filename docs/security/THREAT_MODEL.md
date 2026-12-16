@@ -40,7 +40,7 @@ ADR 11 decision 10) plus the local development stack.
 flowchart TB
     subgraph Internet["Public internet"]
         Browser["Browser"]
-        Interviewer["Interviewer / demo user"]
+        DemoUser["Demo user"]
     end
 
     subgraph GH["GitHub"]
@@ -66,7 +66,7 @@ flowchart TB
     DG["demo-guard workflow\n(hourly scale-down backstop)"]
 
     Browser -->|HTTPS| FE
-    Interviewer -->|HTTPS, demo account DEC-007| FE
+    DemoUser -->|HTTPS, demo account DEC-007| FE
     FE -->|cookie-forwarded, allow-listed\n/api/... incl. /api/health| BE
     BE --> PG
     BE -->|internal ingress| OLL
@@ -100,7 +100,7 @@ flowchart TB
 
 | ID | Boundary | Crosses from → to | Notes |
 |---|---|---|---|
-| TB1 | Public internet ↔ frontend/BFF | Browser / Interviewer → `frontend` app | Only boundary exposed to anonymous traffic. CSRF, CSP, cookie, rate-limit and auth controls concentrate here. |
+| TB1 | Public internet ↔ frontend/BFF | Browser / Demo user → `frontend` app | Only boundary exposed to anonymous traffic. CSRF, CSP, cookie, rate-limit and auth controls concentrate here. |
 | TB2 | BFF ↔ backend | `frontend` route handlers → `backend` app | Same Container Apps environment; backend reachable by its in-environment name (`BACKEND_URL`) regardless of ingress visibility (12a public, 12b internal). Cookie forwarded; the legacy Bearer rollback path (12a only) was removed entirely in 12b (T12.5.3) — cookie authentication is the only path left. |
 | TB3 | Backend ↔ Postgres | `backend` / Jobs → Flexible Server | TLS required; least-privilege DB roles (app/purger/backup/retention) per migration grants (X4); firewall allows Azure-internal traffic (DEBT-016, accepted risk, §5.4). |
 | TB4 | Backend ↔ Ollama | `backend` → `ollama` app (internal ingress only) / native Ollama locally | Never internet-reachable; no authentication layer of its own — relies on network isolation. |

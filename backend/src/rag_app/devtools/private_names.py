@@ -1,5 +1,6 @@
 """``private-names`` gate step: no public, tracked Markdown file names a private planning
-file (DEBT-026).
+file (DEBT-026), or uses CV/portfolio/academic wording that reveals this project was built as
+a personal portfolio piece or a university assignment (T15.10.4, DEC-123).
 
 ``PHASE_PLANNING.md``, ``PHASE_STATUS.md``, ``PHASE_TASKS.md``, ``DEBT_REGISTER.md``,
 ``DEBT_SUMMARY.md``, ``HANDOFF.md``, ``ORCHESTRATION.md``, ``RUNBOOK_AZURE.md``,
@@ -21,7 +22,8 @@ ordinary prose) plus the path-shaped names that are not safe as bare words on th
 ``status/phase-...``/``status/blocks/...``/``status/proposals/...``/``status/sessions/...``
 path: the whole ``status/`` tree is the same private, git-excluded planning folder, only
 ``status/phase-`` was ever matched until now — DA-22-attack-inventory-2 found a doc heading
-that named ``status/blocks/21-0.md`` and the gate did not catch it). Exit code: 0 no hit, 1 at
+that named ``status/blocks/21-0.md`` and the gate did not catch it). The wording denylist
+(below) is a second, independent check folded into the same step. Exit code: 0 no hit, 1 at
 least one.
 """
 
@@ -70,6 +72,41 @@ _PATTERNS = [re.compile(rf"\b{name}\b") for name in _BARE_NAMES] + [
     re.compile(r"\bstatus/(phase-|blocks/|proposals/|sessions/)"),
 ]
 
+# Neutrality wording denylist (T15.10.4, DEC-123): a public doc read by a future employer must
+# never reveal that this project was built as a personal portfolio/CV piece, a university
+# assignment or for a job interview -- the repo speaks only of "the project" / "the cloud
+# option" (DEC-103 wording). Case-insensitive whole-word matches (ordinary English prose, not
+# all-caps tokens like `_BARE_NAMES` above). Each word was checked against real use in this
+# repository before being added, and two candidates from the original brief were deliberately
+# LEFT OUT because they have a real, current, non-revealing technical meaning here:
+#   - "CV": used throughout as the product's own document type/feature name (curriculum-vitae
+#     upload and generation, e.g. `17-cv-upload`, the MR-03/MR-04 attack-inventory rows) -- a
+#     domain term, not a reveal that the author has a CV on this repo.
+#   - "university": used throughout as a deployment-profile/customer type (the "university
+#     install" target, the `uni-golden` eval set) -- a real planned feature, not a reveal of
+#     where the author studied.
+# "student" is also NOT a bare entry for the same reason (checked, not assumed): the PRD's
+# "Target users" section legitimately lists "Students / juniors learning the OWASP Top 10" and
+# the attack inventory legitimately describes a university install's own "personal records" --
+# only the specific funding phrase ("student credit"/"student budget", revealing this project's
+# funding) was denylisted, narrowly, so those two legitimate lines keep passing.
+_DENYLIST_WORDS = (
+    "portfolio",
+    "coursework",
+    "recruiter",
+    "TFM",
+    "TFG",
+)
+_DENYLIST_PATTERNS = [
+    re.compile(rf"\b{re.escape(word)}\b", re.IGNORECASE) for word in _DENYLIST_WORDS
+] + [
+    # Catches interview/interviews/interviewer/interviewers; no legitimate use found in this
+    # repo (no user-research or job-interview feature exists here).
+    re.compile(r"\binterview", re.IGNORECASE),
+    # Narrow phrase, not the bare word -- see the rationale above.
+    re.compile(r"\bstudent[ -](credit|budget)\b", re.IGNORECASE),
+]
+
 
 @dataclass(frozen=True)
 class PrivateNameHit:
@@ -86,6 +123,15 @@ def check_file(path: Path) -> list[PrivateNameHit]:
     hits: list[PrivateNameHit] = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if any(pattern.search(line) for pattern in _PATTERNS):
+            hits.append(PrivateNameHit(path, number, line))
+    return hits
+
+
+def check_wording(path: Path) -> list[PrivateNameHit]:
+    """Every line of ``path`` that uses denylisted CV/portfolio/academic-reveal wording."""
+    hits: list[PrivateNameHit] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if any(pattern.search(line) for pattern in _DENYLIST_PATTERNS):
             hits.append(PrivateNameHit(path, number, line))
     return hits
 
@@ -108,13 +154,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     files = args.files or tracked_markdown(args.root)
-    hits: list[PrivateNameHit] = []
+    name_hits: list[PrivateNameHit] = []
+    wording_hits: list[PrivateNameHit] = []
     for path in files:
-        hits.extend(check_file(path))
+        name_hits.extend(check_file(path))
+        wording_hits.extend(check_wording(path))
     print(f"private-names: {len(files)} Markdown files checked")
-    for hit in hits:
+    for hit in name_hits:
         print(f"  NAMED {hit}", file=sys.stderr)
-    return 1 if hits else 0
+    for hit in wording_hits:
+        print(f"  DENYLISTED {hit}", file=sys.stderr)
+    return 1 if (name_hits or wording_hits) else 0
 
 
 if __name__ == "__main__":

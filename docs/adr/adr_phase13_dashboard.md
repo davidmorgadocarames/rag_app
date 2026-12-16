@@ -218,7 +218,7 @@ project).
 Prometheus/Grafana (or a self-run Prometheus container/sidecar) is real extra cost and
 operational surface — another resource to provision, secure and keep patched — for a
 single-replica, scale-to-zero demo app where "this replica's current numbers" is already
-enough signal for an admin to act on; the $86 student-credit budget (DEBT-021) has no room
+enough signal for an admin to act on; the $86 budget (DEBT-021) has no room
 for it either. Decision: **no managed Prometheus, no sidecar, on Azure** — `rag_app.
 metrics_backend.MetricsBackend` has two implementations instead, contract-tested to return
 the exact same shape for the same input (`test_metrics_backend.py::
