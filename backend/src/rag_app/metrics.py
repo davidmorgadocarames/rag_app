@@ -7,7 +7,7 @@ app in ``rag_app.api.app`` never registers a ``/metrics`` route itself.
 
 Histograms carry only the ``stage`` label (a small, fixed vocabulary: classify, embed,
 hybrid_search, rerank_load, rerank_inference, generate, groundedness, total, ttft) — never
-a user id, IP, question text or answer text (see PHASE_PLANNING appendix "Prometheus in
+a user id, IP, question text or answer text (see the project plan's appendix "Prometheus in
 one page"). The in-flight gauge has no labels at all.
 
 T13.8.1 adds a SECOND histogram, ``secrag_chat_step_seconds``, labelled ``stage``+``step``
@@ -185,7 +185,7 @@ OLLAMA_WARMUP_TOTAL = Counter(
 )
 
 # T14.5.2: assistant/router telemetry -- intent distribution, rewrite rate, clarification
-# rate and router fallback rate (PHASE_PLANNING 14.5), every one labelled ONLY ``intent``.
+# rate and router fallback rate (the project plan's 14.5), every one labelled ONLY ``intent``.
 # ``ALLOWED_INTENTS`` mirrors ``rag_app.assistant.router.Intent`` (not imported -- this
 # module has no dependency on ``assistant`` today and this is the one small, stable, already
 # fully-reviewed vocabulary that needs it); :func:`_checked_intent` rejects anything outside
@@ -365,7 +365,7 @@ def observe_answer_cache_provider_usage(cached_tokens: int, prompt_tokens: int) 
 
 # T14.5.4: the aggregate estimated token cost for every answered turn (chat footer + admin
 # dashboard), unlabelled by design -- an aggregate, process-wide total, never per-user/
-# per-conversation (PHASE_PLANNING 14.5's own "aggregate, no per-user data" rule). Local
+# per-conversation (the project plan's 14.5 own "aggregate, no per-user data" rule). Local
 # Ollama answers always add 0.0 (see rag_app.cost.estimate_cost) -- this counter only ever
 # grows on a real Azure OpenAI answer.
 ESTIMATED_COST_TOTAL = Counter(

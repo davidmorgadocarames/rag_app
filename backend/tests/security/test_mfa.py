@@ -609,7 +609,7 @@ def test_concurrent_claims_of_the_same_recovery_code_let_exactly_one_through(
 
 def test_claim_recovery_code_is_a_single_atomic_statement() -> None:
     """Cheap, deterministic companion to the threaded race test above (12b-A phase 2 note,
-    PHASE_STATUS.md): the DA-12bA-3 race only reproduces in ~1/30 runs of the threaded test
+    the phase status notes): the DA-12bA-3 race only reproduces in ~1/30 runs of the threaded test
     (confirmed by temporarily reverting to a naive SELECT-then-UPDATE and looping the gate),
     so a future regression could easily slip through on a lucky run. This structural check
     is deterministic every single run: ``claim_recovery_code`` must issue exactly ONE

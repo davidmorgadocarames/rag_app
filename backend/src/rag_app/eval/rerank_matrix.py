@@ -101,7 +101,7 @@ def _cells(family: str, model_name: str, revision: str, *, quantize: bool) -> li
 # The grid actually run (T11.5.1 + the 11b block F extension — see the module docstring and
 # the ADR for why bge-reranker-base int8 is an ADDED family beyond the task's literal three
 # variants: fp32 v2-m3/int8 v2-m3/fp32 base alone turned out, once measured, not to contain
-# any cell meeting the absolute 1.5 s floor — see "Stage 1" in PHASE_STATUS.md).
+# any cell meeting the absolute 1.5 s floor — see "Stage 1" in the phase status notes).
 MATRIX: list[Cell] = [
     *_cells("v2m3_fp32", V2M3_MODEL, V2M3_REVISION, quantize=False),
     *_cells("v2m3_int8", V2M3_MODEL, V2M3_REVISION, quantize=True),

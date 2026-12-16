@@ -305,7 +305,7 @@ test("the seeded dashboard matches the mockup's palette across every section (vi
         dev_only: false,
         azure_only: false,
         expected_here: true,
-        docs: "docs/RUNBOOK_AZURE.md#email",
+        docs: "docs/runbook.md#email",
         stage: "launched",
       },
       {

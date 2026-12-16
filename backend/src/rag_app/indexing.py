@@ -208,7 +208,7 @@ def activate_corpus_version(session: Session, version: int) -> None:
     (``ix_chunks_embedding_active``, migration 0018) to match it -- a stale partial index
     scoped to the OLD active version would silently return zero ANN results for the new
     one. "Rollback of any corpus change = activate the previous version"
-    (``PHASE_PLANNING.md`` Sec 17.pre): calling this with the previous version IS the
+    (the project plan Sec 17.pre): calling this with the previous version IS the
     rollback -- no chunk/document data is touched, only which version is searched.
     """
     exists = session.execute(

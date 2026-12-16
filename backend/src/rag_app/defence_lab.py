@@ -2,7 +2,7 @@
 
 Every probe is keyed by a real ``docs/security/THREAT_MODEL.md`` catalogue id. Rather than
 duplicating the assertion a security-suite test already makes (one implementation,
-``status/phase-13-changes-since-plan.md`` item A2), a "catalogue probe" re-runs that EXACT
+the phase-13 changes-since-plan note, item A2), a "catalogue probe" re-runs that EXACT
 test -- ``rag_app.devtools.threat_catalogue.extract_rows`` (the SAME parser the
 ``threat-catalogue`` gate step uses, never a second drifting reader) resolves the catalogue
 entry's own **Test ID** cell to a ``path::test_function``, and this module drives every probe

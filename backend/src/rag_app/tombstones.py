@@ -16,7 +16,7 @@ The ids are opaque (no email, no name). They are still pseudonymous personal dat
 to the rows of backups up to 14 days old), so exports are private files kept only as long as
 needed. A line that does not match the format fails the whole read (a restore never guesses).
 
-What an export holds (PHASE_PLANNING 11.2b): every tombstone EXCEPT those ``done`` for more
+What an export holds (the project plan's 11.2b): every tombstone EXCEPT those ``done`` for more
 than ``TOMBSTONE_EXPORT_DONE_DAYS`` (no backup copy is old enough to revive them). Which
 exports are kept (DA-F-8): each export is the full list, so exports whose NAME time is older
 than ``TOMBSTONE_EXPORT_RETENTION_DAYS`` are pruned (by the purger: Blob ``tombstones/`` and

@@ -3,7 +3,7 @@ future backend feature uses instead of editing ``rag_app.api.app`` by hand.
 
 **Before this module**, mounting a new router meant adding an ``app.include_router(...)``
 line to ``create_app()`` directly -- a hot file almost every feature block touched (the
-reason this block exists at all, PARALLEL_PLAN's "req A2"). **After this module**, a new
+reason this block exists at all, this block's own "req A2"). **After this module**, a new
 feature:
 
 1. creates one new file under the ``rag_app.api.features`` package (any module name);

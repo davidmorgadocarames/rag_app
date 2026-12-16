@@ -466,7 +466,7 @@ class Switch(Base):
 
     One generic table for two related, admin-only controls, deliberately not two tables --
     the dormant-code cascade's own follow-up note (``rag_app.rollout``'s module docstring,
-    ``PARALLEL_PLAN.md``'s 15-dormant entry: "rollout rows live in the switches table") asks
+    the block graph's 15-dormant entry: "rollout rows live in the switches table") asks
     for exactly this, to avoid a second, drifting schema for the same "admin flips something
     off/on, audited, maybe time-boxed" shape:
 

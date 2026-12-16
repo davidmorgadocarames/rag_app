@@ -13,7 +13,7 @@
 # - INTERIM entries expire with the block that fixes them. None are left: cryptography, PyJWT,
 #   pytest and setuptools were bumped in the block B fix block (D-6 a1); FastAPI/starlette
 #   (0.142.2 / 1.7.0) and sentence-transformers/transformers (6.1.0 / 5.17.0) in the deps
-#   block, PHASE_TASKS row 37d (D-6 a2). The two formerly PERMANENT transformers entries
+#   block, task list row 37d (D-6 a2). The two formerly PERMANENT transformers entries
 #   (PYSEC-2025-217, PYSEC-2026-2290) are no longer reported for 5.17.0 and were removed.
 # - PERMANENT entries (no fixed version, or no fixed version in every record) carry a
 #   reachability reason and a re-review date six months out.

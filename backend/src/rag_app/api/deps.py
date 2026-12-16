@@ -413,8 +413,8 @@ def rate_limit_email(action: str) -> Callable[..., Coroutine[Any, Any, None]]:
     to the literal string ``"unknown"`` -- NOT the documented "degrades to IP+global limiting
     only": the recipient and recipient-IP buckets still engaged, just keyed identically for
     every caller, turning the pure-recipient bucket into one shared, route-wide 20/hour cap
-    across EVERY caller's verify clicks, not per account (see the DA finding in
-    ``status/blocks/gaps-sec.md`` for the exact lockout scenario). A body with a ``token``
+    across EVERY caller's verify clicks, not per account (see the gaps-sec block's DA
+    finding for the exact lockout scenario). A body with a ``token``
     field instead now keys on that token -- each verification token belongs to exactly one
     account, so this restores "per account" semantics without ever storing/logging the raw
     token: ``EmailAbuseLimiter.allow`` immediately HMACs whatever string it is given with its

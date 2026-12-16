@@ -388,7 +388,7 @@ def admin_features(
 )
 def admin_metrics(session: SessionDep, metrics_backend: MetricsBackendDep) -> AdminMetricsResponse:
     """Every metric name any registry entry declares, queried through ``MetricsBackend``
-    (never Prometheus exposed through the BFF directly, PHASE_PLANNING 13.1) -- unlabelled
+    (never Prometheus exposed through the BFF directly, the project plan's phase 13.1) -- unlabelled
     counters/gauges only; the latency panel's per-stage histogram is a 13-C concern with its
     own query shape.
 
@@ -1421,7 +1421,7 @@ def admin_erase_user(
     above runs BEFORE the lookup, so a match is always ALSO erased on the same request --
     there is no way to silently check many emails without actually deleting every hit, which
     substantially limits real-world abuse of the oracle (see DA-13-B-2 / DEC-032 in
-    ``DEBT_REGISTER.md`` for the full analysis).
+    the debt register for the full analysis).
 
     **DEC-033 = A:** refuses (409, no identifying detail) to erase the target if it is the
     ONLY remaining non-erased ``role='admin'`` account -- erasing every admin would leave no

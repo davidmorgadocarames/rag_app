@@ -18,7 +18,7 @@ no live stack); the promptfoo CLI itself (an external npm tool, not installed by
 -- F65's "never install into a shared environment" rule, and this is a one-off dev tool
 besides) was NOT run end-to-end in this block, and the "a few real-API cases" part of P15-D2
 (test account + CSRF through the real running HTTP API) needs the full stack up and is left
-as a documented follow-up (DEBT_REGISTER), run from the lab, not fabricated as already
+as a documented follow-up (the debt register), run from the lab, not fabricated as already
 verified here.
 """
 
@@ -32,7 +32,7 @@ from rag_app.db.session import make_session_factory
 _REFUSED_AZURE_RESULT = {
     "error": (
         "promptfoo provider refused: LLM_PROVIDER=azure_openai. This provider is local only"
-        " (qwen via Ollama) and must never run against Azure OpenAI (PHASE_PLANNING §15.4)."
+        " (qwen via Ollama) and must never run against Azure OpenAI (the project plan §15.4)."
     )
 }
 

@@ -155,7 +155,7 @@ def retrieval_query(decision: Understanding, query: str) -> str:
 def generation_query(decision: Understanding, query: str) -> str:
     """The query generation (the text the LLM is asked to answer) should address -- block
     `answer-followup-fix`, DEBT-088 B2 (measured in
-    `status/proposals/es-judge-measure_2026-12-08.md` section 5): an elliptical follow-up's
+    the 2026-12-08 ES-judge measurement proposal note, section 5): an elliptical follow-up's
     raw message ("Y los comandos del sistema operativo?") carries NO "prevent"/intent
     framing on its own -- :func:`retrieval_query` above already resolves it into a
     self-contained English question ("How do I prevent OS command injection?") for

@@ -30,7 +30,7 @@ from rag_app.settings.auth_mode import AuthModeSettings
 # this Dockerfile/allow-list extension had not landed yet; see `rag_app.settings`'s own
 # docstring for the full history.
 
-# Development-only features (PHASE_PLANNING §1 rule 2, "fail-closed flags"): fake LLM
+# Development-only features (the project plan §1 rule 2, "fail-closed flags"): fake LLM
 # provider (Phase 16), defence lab (13), data explorer (19), code-fix (20). Each one is a
 # boolean Settings field declared with `dev_only_flag(...)`; the registry is DERIVED from that
 # field metadata (DA-C-5), so there is no separate list to forget. With ENV=prod (the
@@ -323,7 +323,7 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
 
     # --- Token cost estimation (T14.5.4) ---
     # Plain Settings, NEVER the private status/azure_prices.json file (that file must never
-    # be read by the running app -- PHASE_PLANNING 14.5/ADR). Local Ollama is always free (no
+    # be read by the running app -- the project plan 14.5/ADR). Local Ollama is always free (no
     # Settings field could ever make it otherwise -- rag_app.cost.estimate_cost hard-codes
     # 0.0 for any provider other than "azure_openai", never reads these two fields for it).
     # The defaults below are a deliberately approximate, documented stand-in for Azure

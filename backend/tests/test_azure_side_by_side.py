@@ -577,9 +577,9 @@ def test_retry_after_seconds_falls_back_to_the_default_when_no_header_is_present
 # --- resolve_prices_path: resolution order (part 2c, F22-class worktree bug) ----------------
 #
 # The bug this part fixes: a worktree's own status/ (e.g. ~/proyectos/wt/14-A1/status/) has no
-# status symlink and so holds only status/blocks/, never azure_prices.json -- the old
-# DEFAULT_PRICES_PATH pointed unconditionally at REPO_ROOT/status/azure_prices.json, which is
-# exactly this missing path from a worktree.
+# status symlink and so holds only the tracked block-review files, never azure_prices.json --
+# the old DEFAULT_PRICES_PATH pointed unconditionally at REPO_ROOT/status/azure_prices.json,
+# which is exactly this missing path from a worktree.
 
 
 def test_resolve_prices_path_prefers_explicit_over_every_fallback(
@@ -621,8 +621,8 @@ def test_resolve_prices_path_falls_back_to_main_repo_when_worktree_status_is_bar
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The exact worktree bug this part fixes: REPO_ROOT/status/ exists (e.g. only
-    status/blocks/, like a real worktree) but has no azure_prices.json -- must fall through to
-    the main-repo fallback, not raise."""
+    the tracked block-review files, like a real worktree) but has no azure_prices.json -- must
+    fall through to the main-repo fallback, not raise."""
     monkeypatch.delenv(sbs.SECRAG_AZURE_PRICES_ENV, raising=False)
     worktree_root = tmp_path / "worktree"
     (worktree_root / "status" / "blocks").mkdir(parents=True)  # no azure_prices.json here

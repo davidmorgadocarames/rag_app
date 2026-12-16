@@ -3,10 +3,16 @@
 and `status/sessions/` are the same private, git-excluded `status/` tree (ORCHESTRATION.md
 §1). Each test here reproduces exactly the leak the DA found (a doc naming
 `status/blocks/21-0.md`) and fails on the pre-widening pattern set.
+
+DEBT-105 adds: the private-name check (`check_file`) is extended from Markdown-only to the
+same tracked source files (`*.py`/`*.sh`/`*.ts`/`*.tsx`/`*.yaml`/`*.yml`/`*.toml`) the
+wording denylist already scans (`tracked_source`) -- a comment/docstring in source is just as
+public as a Markdown doc.
 """
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from rag_app.devtools import private_names
@@ -16,6 +22,16 @@ def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def _git_repo_with(tmp_path: Path, files: dict[str, str]) -> Path:
+    """A minimal git repo (init + add, no commit needed for `git ls-files`) so
+    `tracked_source` sees exactly the given tracked files."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    for rel, text in files.items():
+        _write(tmp_path / rel, text)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    return tmp_path
 
 
 def test_status_blocks_proposals_sessions_are_caught_in_a_new_file(tmp_path: Path) -> None:
@@ -94,3 +110,55 @@ def test_roadmap_and_documentation_bare_words_are_not_flagged(tmp_path: Path) ->
         "See the project roadmap for upcoming phases and the API documentation for details.\n",
     )
     assert private_names.check_file(doc) == []
+
+
+# --- DEBT-105: the private-name check also scans tracked source files -----------------------
+
+
+def test_a_private_name_in_a_source_comment_fails(tmp_path: Path) -> None:
+    """Reproduces the exact pre-fix leaks this repo carried: a private planning file named in
+    a `.py`/`.sh` comment, invisible to the Markdown-only check."""
+    repo = _git_repo_with(
+        tmp_path,
+        {
+            "scripts/example.sh": "#!/usr/bin/env bash\n# see PARALLEL_PLAN.md for the graph\n",
+            "backend/src/rag_app/example.py": "# per PHASE_PLANNING's migration map\n",
+        },
+    )
+    tracked = private_names.tracked_source(repo)
+    hits = [h for path in tracked for h in private_names.check_file(path)]
+    assert len(hits) == 2
+    assert private_names.main(["--root", str(repo)]) == 1
+
+
+def test_legitimate_source_comment_passes_the_name_check(tmp_path: Path) -> None:
+    """Ordinary technical comments (no private planning file named) over tracked source files
+    keep passing."""
+    repo = _git_repo_with(
+        tmp_path,
+        {
+            "scripts/example.sh": "#!/usr/bin/env bash\n# see the project plan for the graph\n",
+            "backend/src/rag_app/example.py": "# per the project plan's migration map\n",
+        },
+    )
+    assert private_names.main(["--root", str(repo)]) == 0
+
+
+def test_the_checker_module_and_its_own_test_files_are_exempt_from_the_name_check(
+    tmp_path: Path,
+) -> None:
+    """`private_names.py` and its own regression-test files must name every private planning
+    file/pattern (to define/exercise the check) without failing their own source scan."""
+    repo = _git_repo_with(
+        tmp_path,
+        {
+            "backend/src/rag_app/devtools/private_names.py": (
+                "PARALLEL_PLAN PHASE_PLANNING DEBT_REGISTER status/blocks/x.md\n"
+            ),
+            "backend/tests/test_private_names_status_paths.py": "PARALLEL_PLAN DEBT_REGISTER\n",
+            "backend/tests/test_private_names_wording_denylist.py": "portfolio recruiter\n",
+            "backend/tests/test_devtools.py": "PHASE_STATUS RUNBOOK_AZURE\n",
+        },
+    )
+    assert private_names.tracked_source(repo) == []
+    assert private_names.main(["--root", str(repo)]) == 0
