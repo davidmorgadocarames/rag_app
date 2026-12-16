@@ -896,9 +896,23 @@ in the common case, but Postgres's lock manager cannot grant the EXCLUSIVE rotat
 while any SHARED lock is held, and queues it strictly ahead of any LATER shared request
 (FIFO conflict queueing) — so a write either commits (and is visible) strictly before a
 pending rotation acquires the lock, or blocks until that rotation's transaction ends and then
-runs against whichever key is current. No write can land in the gap any more. `backend/
+runs against whichever key is current. No write can land in the gap any more.
+
+**DA-gaps-sec-r1-1 fix (2026-12-16, fix round 2).** Adding `acquire_writer_lock`'s SHARED lock
+above reintroduced the exact class of false positive the 2026-12-15 fix had already closed
+once, via a different mechanism: `rotation_in_progress`'s probe matched ANY granted lock on
+the key regardless of mode, so once ordinary writers started holding the SHARED lock, two of
+them overlapping (no rotation at all) made a third caller's probe wrongly report "rotation in
+progress". Confirmed directly against Postgres (throwaway container) before the fix landed.
+The probe now filters on `mode = 'ExclusiveLock'` — the only mode `acquire_rotation_lock` ever
+takes on this key — so it reports a rotation specifically, not "any holder".
+
+`backend/
 tests/security/test_keyrewrap.py` proves the probe's own collision-safety (many concurrent
-probes with no rotation running must all report `False`) and, in the same file,
+probes with no rotation running must all report `False`), that it still ignores concurrent
+SHARED writer-lock holders while still seeing a real EXCLUSIVE rotation holder
+(`test_rotation_in_progress_ignores_shared_writer_locks_but_still_sees_an_exclusive_rotation`),
+and, in the same file,
 `test_acquire_writer_lock_genuinely_blocks_while_a_rotation_holds_the_exclusive_lock` proves
 a writer's SHARED-lock acquisition genuinely blocks/waits for real while a rotation holds
 the EXCLUSIVE lock, using two separate DB connections and a bounded `thread.join()`/
