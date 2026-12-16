@@ -1227,6 +1227,16 @@ E2E_SWITCHES_ADMIN_EMAIL="e2e-switches-admin@example.test"
 E2E_INACTIVE_ADMIN_EMAIL="e2e-inactive-admin@example.test"
 E2E_INACTIVE_WARN_EMAIL="e2e-inactive-warn@example.test"
 E2E_INACTIVE_DEACTIVATED_EMAIL="e2e-inactive-deactivated@example.test"
+# T15.15.2 (block 15-reqpanel-fe): requests-panel.spec.ts's own admin -- separate from every
+# other E2E_*_ADMIN_EMAIL above for the SAME DEBT-051/DEC-041 reason: this spec enrols MFA
+# for real to reach the new "Requests" tab, never sharing an account another spec's own real
+# MFA enrolment touched. E2E_REQPANEL_USER_EMAIL is a plain, non-admin fixture this spec logs
+# real (a few wrong, then one correct) login attempts against directly via `page.request.
+# post("/auth/login")` to generate its own request_log rows -- never through
+# `registerAndReachChat` (same DA-13-C-1 signup-velocity-budget reasoning as every other
+# directly-seeded fixture in this file).
+E2E_REQPANEL_ADMIN_EMAIL="e2e-reqpanel-admin@example.test"
+E2E_REQPANEL_USER_EMAIL="e2e-reqpanel-user@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -1437,7 +1447,13 @@ e2e_seed_admin() {
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_inactive_accounts \
-      --warn-email "$E2E_INACTIVE_WARN_EMAIL" --deactivated-email "$E2E_INACTIVE_DEACTIVATED_EMAIL")
+      --warn-email "$E2E_INACTIVE_WARN_EMAIL" --deactivated-email "$E2E_INACTIVE_DEACTIVATED_EMAIL") \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_ADMIN_EMAIL" --role admin) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_USER_EMAIL" --role user)
 }
 
 step_e2e() {
@@ -1519,6 +1535,12 @@ step_e2e() {
   # was unreachable from the real nav before this fix round), through its own seeded
   # E2E_INACTIVE_ADMIN_EMAIL admin + the warned/deactivated fixtures `e2e_seed_inactive_
   # accounts` seeds above.
+  # requests-panel.spec.ts (T15.15.2, block 15-reqpanel-fe): added to this explicit list for
+  # the SAME reason -- the admin "Requests" tab (metadata-only live request log, filters,
+  # the three actions), through its own seeded E2E_REQPANEL_ADMIN_EMAIL admin + the
+  # E2E_REQPANEL_USER_EMAIL plain user the spec itself drives a few real login attempts
+  # against (never shared with another spec's own real MFA enrolment/login traffic, same
+  # DEBT-051/DEC-041 reasoning as every other admin fixture above).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -1534,11 +1556,13 @@ step_e2e() {
     E2E_INACTIVE_ADMIN_EMAIL="$E2E_INACTIVE_ADMIN_EMAIL" \
     E2E_INACTIVE_WARN_EMAIL="$E2E_INACTIVE_WARN_EMAIL" \
     E2E_INACTIVE_DEACTIVATED_EMAIL="$E2E_INACTIVE_DEACTIVATED_EMAIL" \
+    E2E_REQPANEL_ADMIN_EMAIL="$E2E_REQPANEL_ADMIN_EMAIL" \
+    E2E_REQPANEL_USER_EMAIL="$E2E_REQPANEL_USER_EMAIL" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
-      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts)
+      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
