@@ -1734,6 +1734,30 @@ ever flag (by design, since those are never literal values either); gitleaks is 
 the project's defence-in-depth (pre-commit, gate history scan, CI, GitHub secret scanning +
 push protection), never the only one.
 
+### DEBT-042 — mailbox-leak rule test (gaps-supply, 2026-12-16)
+
+The `secrag-real-sender-mailbox` rule above already existed (13-E) but had no test proving it
+actually fires, and `.env.example`'s `SMTP_*` placeholders were already documented. This block
+added `test_real_sender_mailbox_rule_matches_a_real_address_not_the_documented_placeholders`
+(regex-only) and `test_real_sender_mailbox_rule_fires_under_the_real_gitleaks_binary` (real
+`gitleaks` binary) in `backend/tests/test_devtools.py`. The fixture value (a real-shaped
+free-mail address) is built by `_mailbox_fixture()` from string parts **inside a function
+body** and is only ever written to a `tmp_path` file (outside git, deleted after the test) —
+it never appears as a contiguous literal anywhere in a tracked file, so the rule needs no
+allowlist entry at all.
+
+**Self-reported boundary found while writing this (F107, 2026-12-16):** the first version of
+this fix embedded the fixture as a top-level literal in `test_devtools.py` and added a
+per-rule, per-path `.gitleaks.toml` allowlist entry for it — correct in isolation (verified
+with the real binary that the allowlist stayed scoped to this one file/rule), but wrong for
+this repo's worktree layout: `~/proyectos/wt/*` are git worktrees sharing **one** object
+store, so the unpushed commit's objects were already reachable from every other worktree's
+own `gitleaks` run (each using *its own* branch's `.gitleaks.toml`, which does not carry this
+branch's allowlist addition) — `abstain-contract`'s merge push failed on this block's own
+fixture before this block ever pushed anything. The fix is the rule above: never let a
+literal matching value exist in any commit in the first place; an allowlist is not a
+substitute for that when multiple worktrees share history.
+
 ### T15.5.3–T15.5.7 — not implemented in this block (orchestrator's call)
 
 Checked in CI/the Dockerfiles as of this block (2026-12-14), to let the orchestrator plan
