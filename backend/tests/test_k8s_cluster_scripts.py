@@ -227,8 +227,7 @@ def test_pgvector_image_is_built_and_pushed_when_missing_from_the_registry(
     assert result.returncode == 0, result.stderr
     log = log_file.read_text(encoding="utf-8")
     assert any(
-        line.startswith("docker build") and _PGVECTOR_IMAGE_REF in line
-        for line in log.splitlines()
+        line.startswith("docker build") and _PGVECTOR_IMAGE_REF in line for line in log.splitlines()
     ), f"expected a 'docker build ... {_PGVECTOR_IMAGE_REF}' call, got:\n{log}"
     assert any(
         line.startswith("docker push") and f"localhost:5050/{_PGVECTOR_IMAGE_REF}" in line

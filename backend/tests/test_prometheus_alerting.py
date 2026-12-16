@@ -137,9 +137,13 @@ def test_compose_has_a_node_exporter_service_scraping_the_textfile_collector_dir
     assert ne["image"].split("@", 1)[1].startswith("sha256:")
     assert "--collector.disable-defaults" in ne["command"]
     assert "--collector.textfile" in ne["command"]
-    textfile_dir_arg = next(c for c in ne["command"] if c.startswith("--collector.textfile.directory="))
+    textfile_dir_arg = next(
+        c for c in ne["command"] if c.startswith("--collector.textfile.directory=")
+    )
     container_dir = textfile_dir_arg.split("=", 1)[1]
-    ro_mount = next(v for v in ne["volumes"] if v.endswith(":ro") and v.split(":")[1] == container_dir)
+    ro_mount = next(
+        v for v in ne["volumes"] if v.endswith(":ro") and v.split(":")[1] == container_dir
+    )
     assert ro_mount.startswith("./deploy/prometheus/textfile-collector")
 
 
@@ -147,7 +151,9 @@ def test_prometheus_scrapes_the_node_exporter_service() -> None:
     config = yaml.safe_load(
         (REPO_ROOT / "deploy" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
     )
-    job = next(j for j in config["scrape_configs"] if j["job_name"] == "secrag-backup-node-exporter")
+    job = next(
+        j for j in config["scrape_configs"] if j["job_name"] == "secrag-backup-node-exporter"
+    )
     assert job["static_configs"][0]["targets"] == ["node-exporter:9100"]
 
 

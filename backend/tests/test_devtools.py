@@ -658,9 +658,7 @@ def _pinned_gitleaks_rev() -> str | None:
     gitleaks repo) -- used by `_find_gitleaks_binary` below to find the matching cached
     build, never a stale cache entry from an unrelated project/past revision."""
     config = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
-    match = re.search(
-        r"repo:\s*https://github\.com/gitleaks/gitleaks\s*\n\s*rev:\s*(\S+)", config
-    )
+    match = re.search(r"repo:\s*https://github\.com/gitleaks/gitleaks\s*\n\s*rev:\s*(\S+)", config)
     return match.group(1) if match else None
 
 

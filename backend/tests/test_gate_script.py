@@ -995,7 +995,13 @@ def _check_replicas_preflight(
     repo: Path, fixture: Path, overlay: str = "overlay"
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", str(repo / "scripts" / "gate.sh"), "--check-replicas-preflight", str(fixture), overlay],
+        [
+            "bash",
+            str(repo / "scripts" / "gate.sh"),
+            "--check-replicas-preflight",
+            str(fixture),
+            overlay,
+        ],
         cwd=repo,
         env=_gate_env(repo),
         capture_output=True,
@@ -1031,9 +1037,7 @@ def test_replicas_preflight_fails_on_scaledobject_max_replica_count_above_1(
 ) -> None:
     repo = _make_repo(tmp_path)
     fixture = tmp_path / "rendered.yaml"
-    fixture.write_text(
-        "kind: ScaledObject\nspec:\n  maxReplicaCount: 5\n", encoding="utf-8"
-    )
+    fixture.write_text("kind: ScaledObject\nspec:\n  maxReplicaCount: 5\n", encoding="utf-8")
     proc = _check_replicas_preflight(repo, fixture)
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "maxReplicaCount: 5" in proc.stdout
