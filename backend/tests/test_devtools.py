@@ -754,6 +754,44 @@ def test_find_gitleaks_binary_picks_the_rev_this_repo_actually_pins() -> None:
     assert _find_gitleaks_binary() == expected
 
 
+def _ci_gitleaks_pinned_version() -> str | None:
+    """The gitleaks release CI's own `gitleaks` job (`.github/workflows/ci.yml`) downloads
+    and runs -- F109: gitleaks/gitleaks-action@v3 is a self-contained compiled bundle with
+    no input to pin its OWN internal gitleaks binary (confirmed: its action.yml has no
+    version input), so it silently ran whatever version ships inside it (v8.24.3) while
+    this repo's `.gitleaks.toml` uses a TOML schema (global `[[allowlists]]`, plural,
+    DEBT-086(1)) that version's config parser drops entirely -- every allow-listed fixture
+    literal was flagged as a leak (CI run 49725259838). The job now downloads+verifies the
+    SAME release `.pre-commit-config.yaml` pins instead of trusting the action's bundled
+    binary; this reads the `GITLEAKS_VERSION` env var it pins."""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    job_match = re.search(r"\n  gitleaks:\n(.*?)(?=\n  \S)", workflow, re.DOTALL)
+    if not job_match:
+        return None
+    version_match = re.search(r'GITLEAKS_VERSION:\s*"([^"]+)"', job_match.group(1))
+    return version_match.group(1) if version_match else None
+
+
+def test_ci_gitleaks_job_pins_the_same_gitleaks_version_as_pre_commit() -> None:
+    """F109 (recurrence count 2, escalated): local pre-commit's gitleaks hook and CI's
+    `gitleaks` job must run the IDENTICAL gitleaks release, or a config feature the newer
+    one understands (here: global `[[allowlists]]`, DEBT-086(1)) can silently no-op on the
+    older one and flag an allow-listed dev placeholder as a real leak -- passing locally,
+    failing only in CI. Fails on the pre-fix CI workflow (gitleaks-action@v3 pins nothing
+    at all, so `_ci_gitleaks_pinned_version()` returns None here) and would also fail the
+    moment someone bumps one pin without the other."""
+    pinned_rev = _pinned_gitleaks_rev()
+    assert pinned_rev, "could not read the pinned gitleaks rev from .pre-commit-config.yaml"
+    ci_version = _ci_gitleaks_pinned_version()
+    assert (
+        ci_version
+    ), "could not read GITLEAKS_VERSION from .github/workflows/ci.yml's gitleaks job"
+    assert f"v{ci_version}" == pinned_rev, (
+        f"CI pins gitleaks v{ci_version} but .pre-commit-config.yaml pins {pinned_rev} -- "
+        "bump both together (F109)"
+    )
+
+
 SEALED_SECRETS_MANIFEST = (
     REPO_ROOT / "deploy" / "k8s" / "overlays" / "local" / "sealed-secrets.yaml"
 )

@@ -1589,6 +1589,10 @@ def test_github_actions_are_pinned_to_a_release_on_the_node24_runtime() -> None:
     # "docker/login-action", "azure/cli" and "azure/login" dropped (DEC-098, AZ-freeze-fix,
     # 2026-12-10): their only users, cd.yml and demo-guard.yml, were removed from next/main --
     # both actions now live only on the read-only `azure` branch, which this test never reads.
+    # "gitleaks/gitleaks-action" dropped (F109, 2026-12-16): the `gitleaks` job no longer
+    # uses that action at all -- it downloads+checksum-verifies the same pinned gitleaks
+    # release `.pre-commit-config.yaml` pins directly (see that job's own comment), so there
+    # is no `uses:` line, and no bundled-binary Node runtime, left to track here.
     min_node24_major = {
         "actions/checkout": 5,
         "actions/setup-node": 5,
@@ -1596,7 +1600,6 @@ def test_github_actions_are_pinned_to_a_release_on_the_node24_runtime() -> None:
         "actions/cache": 5,
         "docker/build-push-action": 7,
         "docker/setup-buildx-action": 4,
-        "gitleaks/gitleaks-action": 3,
     }
     uses_re = re.compile(
         r"uses:\s*(?P<name>[\w.-]+/[\w.-]+)@(?P<ref>[0-9a-f]{40}|v?\d[\w.-]*)"

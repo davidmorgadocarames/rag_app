@@ -30,11 +30,19 @@ repos:
   # (released upstream 2026-03-21, confirmed via `gh release view`). DA-15-E2-3: the two
   # dates above are different KINDS of date (SecRAG's own pin date vs. gitleaks' upstream
   # release date) -- worded this way so they never again read as an impossible chronology
-  # (a newer version "released" before an older one). CI's gitleaks-action@v3 is a
-  # separately-released, self-contained action (its own compiled JS bundle) with no input
-  # to pin the underlying gitleaks binary version -- only this local pre-commit hook (built
-  # from source at this git tag) is independently pinnable; keeping gitleaks-action itself
-  # current is covered by test_github_actions_are_pinned_to_a_release_on_the_node24_runtime.
+  # (a newer version "released" before an older one).
+  # F109 (2026-12-16): gitleaks/gitleaks-action@v3 is a separately-released, self-contained
+  # action (its own compiled Node bundle) with no input to pin the underlying gitleaks
+  # binary version -- it silently ran v8.24.3, whose config parser lacks the global
+  # `[[allowlists]]` (plural) schema DEBT-086(1) relies on, flagging an allow-listed dev
+  # placeholder as a real leak although this same config is clean under this rev. CI's
+  # `gitleaks` job (.github/workflows/ci.yml) no longer trusts the action's own bundled
+  # binary: it downloads and checksum-verifies this EXACT rev itself, so local and CI
+  # always run the identical gitleaks. Bumping this `rev:` now also needs that job's
+  # `GITLEAKS_VERSION`/`GITLEAKS_SHA256` updated to match -- enforced by
+  # test_ci_gitleaks_job_pins_the_same_gitleaks_version_as_pre_commit
+  # (backend/tests/test_devtools.py); keeping gitleaks-action's own Node runtime current is
+  # still covered by test_github_actions_are_pinned_to_a_release_on_the_node24_runtime.
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1
     hooks:

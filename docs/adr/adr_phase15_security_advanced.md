@@ -1679,9 +1679,15 @@ of the old file, per the no-stash rule — never a `git stash`).
    is SecRAG's own pin date, not v8.24.3's upstream release date) to v8.30.1, the latest
    release as of 2026-12-14 (released upstream 2026-03-21, confirmed via `gh release view`
    — DA-15-E2-3: worded to keep the two different kinds of date from reading as an
-   impossible chronology). CI's `gitleaks-action@v3` has no input to pin the underlying
-   binary version (self-contained compiled action) — only the local hook is independently
-   pinnable.
+   impossible chronology). `gitleaks/gitleaks-action@v3` has no input to pin its own
+   internal binary version (self-contained compiled action) — it silently ran the stale
+   v8.24.3, whose config parser drops this file's later global `[[allowlists]]` (plural)
+   tables entirely, flagging an allow-listed dev placeholder as a real leak in CI although
+   local, pinned v8.30.1 stayed clean (F109, 2026-12-16; CI run 49725259838). Fixed in the
+   `gitleaks` CI job itself (`.github/workflows/ci.yml`), not here: it now downloads and
+   checksum-verifies the exact same pinned release this hook uses, instead of trusting the
+   action's bundled binary — a boundary worth noting since this ADR section had already
+   (wrongly) asserted "only the local hook is independently pinnable".
 
 **Pitfalls found while writing the rules (real, caught with the actual `gitleaks` binary,
 not assumed):**
