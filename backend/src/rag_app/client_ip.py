@@ -1,4 +1,4 @@
-"""Signed client IP (T12.1.6, T5/V7, PHASE_PLANNING "Client IP"; window widened to ~300 s and
+"""Signed client IP (T12.1.6, T5/V7, the project plan's "Client IP"; window widened to ~300 s and
 the fallback reasons split out in T12.3.0a, DEBT-038).
 
 Once the BFF is in front (12a-D, T12.1.7), the backend only ever sees the frontend's

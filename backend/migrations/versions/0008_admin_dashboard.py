@@ -17,7 +17,7 @@ which nulls it before the admin's own ``users`` row is removed -- same split as 
 for the defence lab (13-D implements the probes that write to it; the table is created now so
 13-D needs no further migration) -- no personal data, never a purge step.
 
-Grants follow PHASE_PLANNING's migration map (X4), same leaf-table convention as 0005/0007:
+Grants follow the project plan's migration map (X4), same leaf-table convention as 0005/0007:
 ``secrag_purger`` gets ``SELECT, UPDATE (admin_user_id)`` on ``admin_actions`` (the
 ``UPDATE`` is for both the pseudonymisation itself and the row lock ``FOR UPDATE SKIP
 LOCKED`` takes in the purge-step batch -- never ``DELETE``, this step never removes a row);

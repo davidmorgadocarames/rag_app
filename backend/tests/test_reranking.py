@@ -107,7 +107,7 @@ def test_rerank_scores_only_the_chunk_text_never_its_heading(
 ) -> None:
     """DEC-099/DEBT-090 fix round 1 (block fusion-pool-fix): the fusion-pool block's variant
     1 (prefixing ``candidate.heading`` to the text scored) is reverted -- the real `--full`
-    gate found it regresses two live items (status/blocks/fusion-pool.md, "Fix round 1";
+    gate found it regresses two live items (the fusion-pool block review, "Fix round 1";
     docs/adr/adr_phase11_stability.md's "fusion-pool fix round 1" section): a generic cheat
     sheet's one-line pointer section, whose heading happens to literally repeat the query's
     own words, out-scored the specific document's substantive chunk; and a same-document
@@ -133,7 +133,7 @@ def test_rerank_scores_only_the_chunk_text_never_its_heading(
     assert model.calls == [("q", "Avoid calling OS commands directly.")]
 
 
-# --- pinned revision + offline loading (DA-B-7, PHASE_TASKS row 37d) ---------------------
+# --- pinned revision + offline loading (DA-B-7, task list row 37d) ---------------------
 
 PINNED = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
 

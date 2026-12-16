@@ -91,7 +91,7 @@ def test_generate_abstention_reply_is_the_fixed_template_with_no_related_topics(
 
 
 def test_generate_abstention_reply_appends_related_topics_when_retrieval_found_some() -> None:
-    """PHASE_PLANNING.md 14.3: "related topics only if retrieval found them" -- the headings
+    """The project plan's 14.3: "related topics only if retrieval found them" -- the headings
     of chunks retrieval actually found (but did not ground an answer in) are appended
     verbatim, never invented by this function itself."""
     reply = generate_abstention_reply(

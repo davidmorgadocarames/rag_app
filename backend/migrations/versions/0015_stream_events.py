@@ -39,7 +39,7 @@ Grants (X4 migration map):
   removed only via the ``ON DELETE CASCADE`` from ``conversations`` above, which does not
   need an explicit app-side DELETE grant on either table).
 - ``secrag_purger``: no grant yet -- this block ships no dedicated age-based retention sweep
-  for these two tables (a documented follow-up; see the block report / DEBT_REGISTER),
+  for these two tables (a documented follow-up; see the block report / the debt register),
   relying on the erasure cascade above and the feature's own dormant stage in the meantime.
 - ``secrag_backup``: already covered by its own ``ALTER DEFAULT PRIVILEGES`` (SELECT) on
   both tables -- no explicit grant needed, same as every table since 0005.

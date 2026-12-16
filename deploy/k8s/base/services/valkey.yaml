@@ -1,6 +1,6 @@
 # In-cluster Valkey (T16.1.5, D16.3/P16-D3): shared abuse-limiter state behind the
 # `LimiterStore` interface (actual wiring is T16.3, block 16-D -- this row only deploys the
-# store itself). No persistence by design (PHASE_PLANNING 16.1: "atomic token bucket via Lua,
+# store itself). No persistence by design (the project plan's 16.1: "atomic token bucket via Lua,
 # TTL keys, password, no persistence") -- a plain Deployment with an emptyDir, never a
 # StatefulSet/PVC: losing the bucket state on a restart just means every limiter resets, which
 # is the documented degrade-safe behaviour, not data loss. Password from valkey-credentials

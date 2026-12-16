@@ -14,7 +14,7 @@ Extension points are the data tables below (``NEW_TABLES``, ``PURGER_GRANTS``,
 ``BACKUP_TABLES``): add a table/column with its grant there and in ``downgrade`` and keep
 ``migrations-roundtrip`` green.
 
-Grants follow PHASE_PLANNING's migration map (X4). The roles come from ``db/roles.sql``,
+Grants follow the project plan's migration map (X4). The roles come from ``db/roles.sql``,
 which runs before every migrate; a missing role fails the upgrade with a clear message. The
 app still runs as the database owner, so the map's "app role" grant on ``usage_daily`` has no
 role to go to yet (a restricted app role arrives with 0010).

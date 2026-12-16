@@ -57,7 +57,7 @@
 #
 # the `secrag` namespace, the hand-managed Ollama Service/EndpointSlice/NetworkPolicy
 # (T16.0.4, reusing the T11.0.12 compose pattern for reaching the host's native Ollama), and
-# (T16.1.3/T16.1.4, 16-B living-graph deviation -- see status/blocks/16-B.md) three pinned Helm
+# (T16.1.3/T16.1.4, 16-B living-graph deviation -- see the 16-B block review) three pinned Helm
 # controller installs: Envoy Gateway, Sealed Secrets, CloudNativePG. These are cluster-level
 # infrastructure (same category as the registry/Traefik-disable above), not application
 # manifests -- kept OUT of deploy/k8s/base so `kustomize build` stays deterministic and

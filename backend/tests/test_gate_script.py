@@ -694,7 +694,7 @@ def test_eval_and_latency_steps_proceed_past_the_check_with_num_parallel_one(
 def test_eval_step_fails_closed_when_no_native_server_and_no_container_is_found(
     tmp_path: Path, step: str
 ) -> None:
-    """Fails on pre-exam-quarantine-fix code (DA finding 3, status/blocks/exam-quarantine.md):
+    """Fails on pre-exam-quarantine-fix code (DA finding 3, the exam-quarantine block review):
     the old code treated "no native pid" as unconditionally "remote Ollama, fine" and let the
     step proceed straight to its own unrelated missing-venv FAIL. Nothing here proves
     OLLAMA_NUM_PARALLEL=1 anywhere any more, so it now fails closed instead -- never a silent

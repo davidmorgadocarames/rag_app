@@ -1110,7 +1110,7 @@ PROMOTION_ORDER: tuple[str, ...] = (
 )
 
 # The last promotion that has actually shipped as of this commit -- 15-P has not (see
-# PARALLEL_PLAN.md's own promotion nodes); bump this ONE line forward at each real promotion.
+# the block graph's own promotion nodes); bump this ONE line forward at each real promotion.
 CURRENT_PROMOTION: str = "14-close"
 
 
@@ -1802,7 +1802,7 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
             "backend/src/rag_app/invites.py",
             "backend/src/rag_app/config.py",
         ),
-        # No e2e yet -- the admin "Accounts" UI and its spec are 15-G3's job (PHASE_TASKS
+        # No e2e yet -- the admin "Accounts" UI and its spec are 15-G3's job (the task list
         # T15.9.5-6); covered today by backend/tests/security/test_auth_modes.py and
         # backend/tests/security/test_invites.py only.
         e2e=(),

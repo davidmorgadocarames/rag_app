@@ -240,7 +240,7 @@ def test_add_symlinks_status_from_the_main_tree(tmp_path: Path) -> None:
     assert link.resolve() == (repo / "status").resolve()
 
 
-# --- T13.20.3 `add --base <ref>` (Par-C, ORCHESTRATION Concurrency C4) ------------------
+# --- T13.20.3 `add --base <ref>` (Par-C, orchestration rules Concurrency C4) ------------------
 
 
 def _make_main_repo_with_origin(tmp_path: Path) -> tuple[Path, Path, str]:

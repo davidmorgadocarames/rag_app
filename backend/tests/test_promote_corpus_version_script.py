@@ -28,8 +28,8 @@ needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash
 
 
 def test_the_header_comment_never_names_a_private_planning_file() -> None:
-    """DA-17-B-3: the header comment used to cite ``PHASE_TASKS.md`` (a private, git-excluded
-    planning file, DEBT-026) alongside the task id -- the gate's own ``private-names`` step
+    """DA-17-B-3: the header comment used to cite the private, git-excluded task-list
+    planning file (DEBT-026) alongside the task id -- the gate's own ``private-names`` step
     only globs ``*.md`` and so structurally cannot see a hit in this ``.sh`` file. Reworded to
     keep the task id (``T17.pre.5``) without the private filename; this test is the regression
     guard for this one file since the gate step itself never reaches it."""

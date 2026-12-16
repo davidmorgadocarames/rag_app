@@ -180,7 +180,7 @@ def test_consume_lazy_refill_from_timestamps_no_cron(db_engine: Engine) -> None:
 
 def test_web_and_mcp_buckets_are_independent(db_engine: Engine) -> None:
     """Fails on old code (no bucket at all): an empty MCP bucket must leave web intact, and
-    vice versa -- PARALLEL_PLAN's own acceptance test for this block."""
+    vice versa -- this block's own acceptance test in the block graph."""
     user_id = _make_user(db_engine)
     now = dt.datetime(2026, 12, 16, 12, 0, tzinfo=dt.UTC)
     with Session(db_engine) as session:

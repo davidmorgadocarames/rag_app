@@ -110,7 +110,7 @@ def _valid_entry(
     return {
         "id": id,
         "metric": metric,
-        "evidence": ["status/blocks/eval-flake-2025.md"],
+        "evidence": ["eval-flake-2025 block review"],
         "debt_row": debt_row,
         "added_by": "orchestrator",
         "added_at": added_at.isoformat(),

@@ -45,7 +45,7 @@ it is NOT YET called from the live request path: ``generation.answer_question`` 
 and a generated answer to cache) live in ``generation.py``, owned by block 15-D, which is
 not done this phase (Changes-since-plan item (1) of block cache-A's brief). Wiring
 :func:`answer_cache_lookup`/:func:`answer_cache_store` below into those two functions is
-tracked as a follow-up for 15-D in ``status/blocks/cache-A.md`` -- not silently dropped.
+tracked as a follow-up for 15-D in the cache-A block review -- not silently dropped.
 This is a correctness control (never serving an answer across a permission boundary), so it
 is deliberately *inert* rather than partially wired: an unfinished integration would be far
 worse than none.
@@ -771,7 +771,7 @@ def extract_provider_cache_usage(usage_payload: Mapping[str, object]) -> tuple[i
     chat client, which is not in this block's touches -- calling this function from there,
     and reordering the system prompt into a stable prefix as T15.7.4 also asks for, is
     15-D's follow-up (``generation.py``/``llm.py`` owner), recorded in
-    ``status/blocks/cache-A.md``. This function and its test prove the extraction/metric
+    the cache-A block review. This function and its test prove the extraction/metric
     logic in isolation, against a synthetic payload shaped like Azure's real one.
     """
     prompt_tokens_raw = usage_payload.get("prompt_tokens", 0)
@@ -789,7 +789,7 @@ def extract_provider_cache_usage(usage_payload: Mapping[str, object]) -> tuple[i
 #
 # `generation.py`'s own call site and the three UNCONDITIONAL invalidate_all() hooks (corpus
 # re-index, admin purge; model switch has no code yet to hook into, see
-# status/blocks/15-D.md) all need to reach the SAME cache instance -- a process-wide
+# the 15-D block review) all need to reach the SAME cache instance -- a process-wide
 # singleton, built lazily from Settings on first use, same "module-level, built once"
 # pattern as api.conversations._stream_session_factory.
 

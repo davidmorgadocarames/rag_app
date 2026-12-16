@@ -16,7 +16,7 @@ statically enforced that ``config.py`` (and ``__init__.py``) imported NOTHING el
 ``rag_app`` at all. ``15-H-alerts`` (2026-12-04) discovered this importing its own
 ``AlertsSettings`` mixin, and shipped a same-shape "target contract" class instead (never
 inherited), with ``test_settings_alerts.py`` keeping ``Settings``'s duplicated fields in sync
-by comparing field specs — see ``status/blocks/15-H-alerts.md`` for the full account.
+by comparing field specs — see the 15-H-alerts block review for the full account.
 ``15-invite`` (2026-12-14, DEBT-077 option A) landed the actual fix: the Dockerfile's narrow
 COPY now also stages the whole ``rag_app/settings/`` directory, and the allow-list test now
 lets ``config.py`` import ``rag_app.settings.*`` specifically (never a blanket ``rag_app.*``

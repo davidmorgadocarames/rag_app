@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phase gate: enforce the project's Definition of Done (docs/DEFINITION_OF_DONE.md).
-# Non-zero exit == blocked. Modes (PHASE_PLANNING §1 rule 4, T11.0.5):
+# Non-zero exit == blocked. Modes (the project plan §1 rule 4, T11.0.5):
 #
 #   scripts/gate.sh [--fast]          fast steps only, no stack needed (default; pre-push
 #                                     on phase branches)
@@ -583,7 +583,7 @@ K8S_NS=secrag
 
 k8s_cluster_reachable() { kubectl get namespace >/dev/null 2>&1; }
 
-# k8s-chaos (T16.2.4 generalises the single T16.1.8 check into the full drill set PHASE_TASKS
+# k8s-chaos (T16.2.4 generalises the single T16.1.8 check into the full drill set the task list
 # 16.2 names). Deploys the local overlay in the project's own enforced order
 # (scripts/k8s/deploy-local.sh, DA-16-B-1) with short stage timeouts -- APPLY_FOUNDATION
 # (Valkey, PDBs, same category as every other in-cluster service/policy) happens before CNPG/
@@ -594,7 +594,7 @@ k8s_cluster_reachable() { kubectl get namespace >/dev/null 2>&1; }
 # (marker row survives a primary deletion + promotion). Drills that need a real backend/
 # frontend image are an explicit, named SKIP (see the end of this function) -- never a fake
 # PASS; this block manually verified them once with hand-built local images instead (recorded
-# in status/blocks/16-C2.md, never scripted here).
+# in the 16-C2 block review, never scripted here).
 step_k8s-chaos() {
   command -v kubectl >/dev/null || { missing_tool "kubectl (scripts/k8s/install-tools.sh kubectl)"; return; }
   k8s_cluster_reachable || { echo "  FAIL: no k3d cluster reachable -- run scripts/k8s/cluster-up.sh first"; return 1; }
@@ -653,7 +653,7 @@ step_k8s-chaos() {
   # Manually verified once with hand-built local images pushed to the k3d registry (never
   # scripted, per this block's instructions) instead: pod-kill recovery, the rolling-update
   # manifest fields and the node-drain/PDB interaction all behaved correctly -- see
-  # status/blocks/16-C2.md and the ADR for that evidence. Never a fake PASS here.
+  # the 16-C2 block review and the ADR for that evidence. Never a fake PASS here.
   echo "  SKIP (needs 16-D/16-F): backend/frontend pod-kill traffic-continuity -- no scripted image build+push pipeline, and >=2 live backend replicas do not fit the local 8GB k3d memory budget at this block's measured sizing (confirmed live)"
   echo "  SKIP (needs 16-D/16-F): rolling update under k6 with zero failed requests -- same boundary (no scripted image pipeline)"
   echo "  SKIP (needs 16-D/16-E/jobs-image): backup -> restore + replay_deletions -- needs the jobs image and Phase 15's GDPR erasure/replay_deletions integration against a restored cluster, beyond this block's time budget"

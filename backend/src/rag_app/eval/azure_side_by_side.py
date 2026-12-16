@@ -7,7 +7,7 @@ built. Every real Azure OpenAI call only happens when the USER runs
 ``scripts/azure/openai_live_check.sh`` in their own terminal, with the key sourced into THAT
 shell's environment only (never on this module's argv, never logged). See F43 in
 ``status/failures.md`` and the "Part 2a"/"Part 2b" sections of
-``status/blocks/14.7-migration-live.md`` for why this module cannot be run by an agent: the
+the 14.7-migration-live block review for why this module cannot be run by an agent: the
 permission system denies any agent command that so much as references
 ``~/.config/secrag/azure-openai.env`` (even a read-only existence check), by design -- the user's
 own secret boundary.
@@ -28,7 +28,7 @@ call is made (never after):
     current ``settings.effective_bound``-derived provisional bounds (part 2g, config.py --
     replaces the old flat 3072/512 fields).
 (c) **side-by-side eval** -- unless ``--smoke-only``, runs Option B
-    (``status/blocks/14.7-migration.md`` §4: fresh baseline + candidate re-run on the same golden
+    (the 14.7-migration block review §4: fresh baseline + candidate re-run on the same golden
     set v2 Azure subset) against both deployments, reusing
     ``rag_app.eval.runner.evaluate_dialogues``/``metrics``/``judge``, one DIALOGUE at a time (see
     :func:`run_side_by_side`'s own docstring for why this is behaviourally identical to one call
@@ -110,8 +110,8 @@ Cost guard (:class:`CostGuard`): estimates EUR from ``status/azure_prices.json``
 DataZoneStandard-only; pricing both deployments on that tier keeps the side-by-side comparison
 apples-to-apples with the SKU the candidate will actually run on) BEFORE each reservation, adds it
 to the running total, and raises :class:`CostCapExceeded` -- **no call is made** -- rather than
-ever letting the running total exceed ``--max-eur`` (default 0.30, this block's
-``PARALLEL_PLAN.md`` budget line).
+ever letting the running total exceed ``--max-eur`` (default 0.30, this block's own
+budget line in the block graph).
 
 Output discipline (never violated anywhere in this module): the report this module builds and
 prints/writes contains only ids, call types, status codes, exception CLASS NAMES (never
@@ -121,7 +121,7 @@ figures. It never contains an endpoint, an API key, or full prompt/response text
 **Part 2c fix (worktree prices-file bug, F22-class).** ``status/`` is a symlink into the
 private planning folder only in the MAIN repo clone (``~/proyectos/rag_app``); a `git worktree`
 such as ``~/proyectos/wt/14-A1`` has no such symlink -- its own ``status/`` holds only the
-tracked ``status/blocks/`` directory, never ``azure_prices.json``. :func:`resolve_prices_path`
+tracked block-review files, never ``azure_prices.json``. :func:`resolve_prices_path`
 tries, in order, stopping at the first path that exists: the explicit ``--prices`` CLI flag, the
 ``SECRAG_AZURE_PRICES`` env var, ``REPO_ROOT/status/azure_prices.json`` (works from the main repo
 clone), then ``~/proyectos/rag_app/status/azure_prices.json`` (the hard-coded main-repo fallback,
@@ -354,8 +354,8 @@ GA_API_VERSION_PROBE_ORDER: tuple[str, ...] = (
     "2024-02-01",
 )
 
-# The "Azure subset" golden_set_v2.jsonl's dialogues eval against (status/blocks/
-# 14.7-migration.md §4). No subset is defined anywhere else in code today -- per this block's own
+# The "Azure subset" golden_set_v2.jsonl's dialogues eval against (the 14.7-migration
+# block review §4). No subset is defined anywhere else in code today -- per this block's own
 # instructions, documented here as the first AZURE_SUBSET_SIZE dialogues in file order,
 # deterministically (azure_subset()).
 AZURE_SUBSET_SIZE = 30
@@ -1671,7 +1671,7 @@ def format_preflight(checks: list[PreflightCheck]) -> list[str]:
 
 
 def azure_subset(dialogues: list[Dialogue], size: int = AZURE_SUBSET_SIZE) -> list[Dialogue]:
-    """The "Azure subset" ``status/blocks/14.7-migration.md`` §4 budgets the eval for. No subset
+    """The "Azure subset" the 14.7-migration block review §4 budgets the eval for. No subset
     is defined anywhere else in code today -- documented here, per this block's own
     instructions, as the first ``size`` dialogues in ``eval/golden_set_v2.jsonl``'s own file
     order, deterministically."""

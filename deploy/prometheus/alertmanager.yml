@@ -4,7 +4,7 @@
 # docker-compose.yml's `mailpit`/`backend` services); never a real relay or a literal secret
 # here. The on-prem production overlay must patch smtp_smarthost/to with a real relay +
 # recipient (SealedSecret) before go-live -- left to 16a-overlay/16a-install (tracked in
-# status/blocks/16a-alerting.md, outside this block's touches).
+# the 16a-alerting block review, outside this block's touches).
 global:
   smtp_smarthost: "mailpit:1025"
   smtp_from: "alertmanager@secrag.localtest.me"

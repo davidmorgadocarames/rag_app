@@ -18,7 +18,7 @@ unchanged history, see `docs/adr/adr_phase11_stability.md`.)
 
 A failure prints "error (<exception class>)" in place of a value (never the message, which
 may echo a setting); when the settings cannot even be loaded, the remaining check prints
-"unknown" (not evaluated), never KO. Classification (PHASE_PLANNING 11.1), with the
+"unknown" (not evaluated), never KO. Classification (the project plan's 11.1), with the
 db-tunnel counts: users gone → (a) data gone; KO > 0 → (b) unreadable, key changed; N > 0
 and KO = 0 → (c) session only.
 
