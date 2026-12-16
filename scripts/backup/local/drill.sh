@@ -43,8 +43,14 @@ echo "drill: 1/2 full DB restore drill (scripts/db/backup_drill.sh, unchanged)"
 bash "$repo_root/scripts/db/backup_drill.sh"
 
 echo "drill: 2/2 Object Lock proof (scripts/backup/local/s3_objlock.py drill)"
+# 16a-backup-iam (DEC-146 option C): --expected-retention-days makes the drill also a detective
+# control for a changed bucket default retention (DA-16a-backup-2's attack-a) -- same value
+# init_bucket.sh used (BACKUP_OBJLOCK_RETENTION_DAYS, default 7). Docker mode has no Prometheus
+# exporter yet (DEC-145, open): the drill's own exit status + this "RETENTION DRIFT" line in the
+# log IS the signal here, same convention as every other Docker-mode backup check.
 ACCESS_KEY_ID="$BACKUP_OBJLOCK_ACCESS_KEY_ID" SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_SECRET_ACCESS_KEY" \
   python3 "$here/s3_objlock.py" drill \
-  --endpoint "$BACKUP_OBJLOCK_ENDPOINT" --bucket "$BACKUP_OBJLOCK_BUCKET"
+  --endpoint "$BACKUP_OBJLOCK_ENDPOINT" --bucket "$BACKUP_OBJLOCK_BUCKET" \
+  --expected-retention-days "${BACKUP_OBJLOCK_RETENTION_DAYS:-7}"
 
 echo "backup-drill: PASS (object lock verified)"

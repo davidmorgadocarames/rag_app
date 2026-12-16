@@ -25,6 +25,9 @@ class ItemResult:
     # Default "" (not required) so every pre-existing ItemResult(...) construction site in
     # the test suite keeps working unchanged; rag_app.eval.runner.evaluate always sets it.
     answer_text: str = ""
+    # T15.19.3 (abstain-contract): the observed abstention reason code, or None for a
+    # non-abstained answer / a pre-existing construction site that predates this field.
+    abstention_reason: str | None = None
 
 
 @dataclass
@@ -98,6 +101,9 @@ class DialogueTurnResult:
     # Wall time of the LLM router call ALONE (block 14-B2); ``None`` when the exact fast path
     # matched (no router call happened to time) -- never 0.0 as a stand-in for "not measured".
     router_latency_s: float | None = None
+    # T15.19.3 (abstain-contract): the observed abstention reason code, or None for a
+    # non-abstained turn / a pre-existing construction site that predates this field.
+    abstention_reason: str | None = None
 
 
 @dataclass

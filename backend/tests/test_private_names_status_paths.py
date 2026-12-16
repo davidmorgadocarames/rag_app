@@ -25,7 +25,7 @@ def test_status_blocks_proposals_sessions_are_caught_in_a_new_file(tmp_path: Pat
         "Full analysis in status/proposals/2026-12-05_x.md.\n"
         "See status/sessions/2026-12-15.md for the session log.\n",
     )
-    hits = private_names.check_file(doc, "docs/some_new_doc.md")
+    hits = private_names.check_file(doc)
     assert [h.line for h in hits] == [1, 2, 3]
     assert private_names.main([str(doc)]) == 1
 
@@ -39,40 +39,58 @@ def test_plain_english_status_slash_is_not_a_false_positive(tmp_path: Path) -> N
         "The task's status/cancel flag and its status/progress/attempts/last error columns"
         " are updated on every event.\n",
     )
-    assert private_names.check_file(doc, "docs/some_new_doc.md") == []
+    assert private_names.check_file(doc) == []
 
 
-def test_grandfathered_pre_existing_adr_citation_still_passes() -> None:
-    """A citation already in the grandfather list (pre-existing, already-shipped ADR text)
-    is suppressed when scanned with its real repo-relative path -- it is not a NEW leak."""
-    rel, text = next(iter(private_names._GRANDFATHERED))
-    assert any(p.search(text) for p in private_names._PATTERNS)  # the pattern does match it
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as td:
-        doc = _write(Path(td) / "x.md", text + "\n")
-        assert private_names.check_file(doc, rel) == []  # grandfathered: no hit
+def test_no_grandfather_list_remains(tmp_path: Path) -> None:
+    """DEBT-102: the exact-text allowlist for pre-existing ADR citations was dropped once
+    those 38 lines were reworded to neutral prose (no literal private path left) -- there is
+    no longer any grandfathering mechanism to bypass."""
+    assert not hasattr(private_names, "_GRANDFATHERED")
 
 
-def test_a_grandfathered_line_edited_is_no_longer_exempt() -> None:
-    """Editing a grandfathered line (even by one character) drops it off the exact-text
-    allowlist -- it is treated as a fresh occurrence, same as any other new leak."""
-    rel, text = next(iter(private_names._GRANDFATHERED))
-    edited = text + " (edited)"
-    import tempfile
+def test_a_path_reintroduced_into_a_previously_grandfathered_adr_file_fails(
+    tmp_path: Path,
+) -> None:
+    """Re-adding a `status/blocks/...`-style private path to one of the ADR files that used
+    to carry a grandfathered citation (e.g. `adr_phase14_assistant.md`) is caught like any
+    other new leak -- there is no per-file or per-line exemption left (DEBT-102)."""
+    doc = _write(
+        tmp_path / "adr_phase14_assistant.md",
+        "Recorded for the orchestrator in `status/blocks/14-A2.md` rather than acted on here.\n",
+    )
+    hits = private_names.check_file(doc)
+    assert len(hits) == 1
+    assert private_names.main([str(doc)]) == 1
 
-    with tempfile.TemporaryDirectory() as td:
-        doc = _write(Path(td) / "x.md", edited + "\n")
-        assert private_names.check_file(doc, rel) != []
+
+def test_names_widened_by_da_gaps_docs_1_are_caught(tmp_path: Path) -> None:
+    """DA-gaps-docs-1: `PARALLEL_PLAN` (and the rest of the Concurrency C2 single-writer list
+    -- `DEBT_SUMMARY`, `ROADMAP_VIEW`, `TASKS_STATUS`, `COLA_DE_MERGES` -- plus the
+    `status/token_ledger.jsonl` ledger and `status/RELAY_*` session-relay files) were missing
+    from `_BARE_NAMES`/`_PATTERNS` before this fix; a doc naming any of them must fail."""
+    doc = _write(
+        tmp_path / "doc.md",
+        "See PARALLEL_PLAN.md for the graph entry.\n"
+        "DEBT_SUMMARY regenerated after the tick.\n"
+        "ROADMAP_VIEW folded the new dates in.\n"
+        "TASKS_STATUS regenerated too.\n"
+        "Queue state lives in COLA_DE_MERGES.\n"
+        "The reservation is tracked in status/token_ledger.jsonl.\n"
+        "See status/RELAY_2026-12-15_evening.md for the session.\n",
+    )
+    hits = private_names.check_file(doc)
+    assert [h.line for h in hits] == [1, 2, 3, 4, 5, 6, 7]
+    assert private_names.main([str(doc)]) == 1
 
 
-def test_a_new_status_path_in_an_otherwise_grandfathered_file_still_fails() -> None:
-    """The grandfather list is keyed by (file, EXACT line text), not by file alone -- a brand
-    new leak added to one of the already-grandfathered ADR files is still caught."""
-    rel, _existing_text = next(iter(private_names._GRANDFATHERED))
-    new_leak = "A brand new reference to status/blocks/some-other-block.md here."
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as td:
-        doc = _write(Path(td) / "x.md", new_leak + "\n")
-        assert private_names.check_file(doc, rel) != []
+def test_roadmap_and_documentation_bare_words_are_not_flagged(tmp_path: Path) -> None:
+    """`ROADMAP` and `DOCUMENTATION` are common English words (checked against the real
+    private folder before this fix: no current `ROADMAP.md` or `DOCUMENTATION.md` file exists
+    -- `ROADMAP.md` was superseded by `ROADMAP_VIEW.md`) -- ordinary prose using them must not
+    false-positive."""
+    doc = _write(
+        tmp_path / "doc.md",
+        "See the project roadmap for upcoming phases and the API documentation for details.\n",
+    )
+    assert private_names.check_file(doc) == []

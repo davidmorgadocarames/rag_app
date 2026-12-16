@@ -148,6 +148,18 @@ are a human/agent checklist.
   expected filenames (computed from the golden-set definitions themselves) — a file for an id
   removed/renamed from the golden set is gone after the very next run, instead of
   accumulating in the directory forever.
+- **Abstention reason codes, a FOURTH P3 check (T15.19.3, block abstain-contract, gap G-b,
+  DEC-092/118).** `rag_app.abstention` defines five codes (`no_chunks`, `below_threshold`,
+  `contradictory_evidence`, `unsupported_claim`, `loop_limit` — see
+  `docs/ABSTENTION_CONTRACT.md` for the full contract); every real abstention branch in
+  `rag_app.generation` attaches the matching one to `Answer.abstention_reason` (`None` for a
+  pre-retrieval security refusal — jailbreak/canary/output-guard — which is a different kind of
+  thing, outside this contract). `rag_app.eval.deterministic.check_abstention_reason` is the
+  fourth rule-based check: an item/turn whose fixture names an `expected_abstention_reason`
+  must get exactly that code, and an abstention with no code at all is always a failure, never
+  accepted just because the answer happens to be abstained — likewise never quarantinable.
+  `loop_limit` is dormant: no code produces it yet (T17.1.2/T20.2.1 land later), stated plainly
+  rather than left as a silent gap.
 - **Phase 10 (cloud, HISTORICAL — Azure frozen DEC-091, CD removed from `next`/`main` DEC-098,
   `docs/adr/adr_azure_freeze.md`)** — the deployed Azure URL responded to a health check —
   automated from 11b (block D): CD's `deploy` job polled the frontend's `/` and, since 12b

@@ -79,7 +79,7 @@ groups:
           severity: critical
         annotations:
           summary: "The backup-objlock-drill Job failed"
-          description: "kube_job_status_failed{job_name=~\"backup-objlock-drill-.*\"} is > 0."
+          description: "kube_job_status_failed{job_name=~\"backup-objlock-drill-.*\"} is > 0. 16a-backup-iam (DEC-146 option C): this now also fires if the bucket's default Object Lock retention has drifted from the configured value (scripts/backup/local/s3_objlock.py drill --expected-retention-days, run first inside the same Job) -- see docs/BACKUP_RESTORE.md \"16a-backup-iam\"."
   # DEC-145 = A (2026-12-16, block gaps-ops): Docker-mode equivalent of the group above --
   # see the header comment. No "unless ... == 0" guard is needed here (unlike CNPGBackupTooOld
   # above): CNPG's own exporter always exposes its gauge from pod start, default 0, even

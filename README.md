@@ -843,7 +843,6 @@ start, ever) was costed and **not approved** — see ADR 11, decision 11.
 | `POST /auth/verify` · `POST /auth/resend-verification` | Email verification (POST with the token in the body, T12.4.5) |
 | `POST /auth/forgot-password` · `POST /auth/reset` | Password reset request (enumeration-safe) and consume (single-use, 30 min, T12.4.6) |
 | `POST /chat/stream` | Authenticated SSE stream: pipeline stages, answer tokens, citations, token usage; once the daily answer cap is reached, an `error` event (`daily_cap_reached`) |
-| `POST /chat` | Authenticated one-shot, non-persisting answer with citations and `abstained`/`grounded` flags; `429` + `Retry-After` (until UTC midnight) once the daily answer cap is reached |
 | `GET/PATCH/DELETE /conversations…` | Encrypted conversation history |
 | `DELETE /account` | GDPR erasure, **202 Accepted**: crypto-shred + PII scrub at once; the rows are purged within 24 h, backup copies expire within 14 days |
 
