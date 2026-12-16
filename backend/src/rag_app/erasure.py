@@ -331,6 +331,24 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM data_exports WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM data_exports WHERE user_id = :uid",
     ),
+    # doc_token_buckets (0023, T17.3b.6, block docgen-bucket, dormant/X13): a real, direct FK
+    # to users.id, same "still explicit, defence in depth with ON DELETE CASCADE" shape as
+    # daily_token_budget's own 0010 step -- a pure usage counter (web/mcp token-bucket state),
+    # never a security record, deleted outright, leaf-first, before users. Composite key
+    # (user_id, channel), same "(col, col) IN (SELECT ...)" batching shape as
+    # daily_token_budget's own (user_id, day) step.
+    PurgeStep(
+        name="doc_token_buckets",
+        table="doc_token_buckets",
+        delete_batch="""
+            WITH victim AS (
+                SELECT user_id, channel FROM doc_token_buckets WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM doc_token_buckets WHERE (user_id, channel) IN (
+                SELECT user_id, channel FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM doc_token_buckets WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM doc_token_buckets WHERE user_id = :uid",
+    ),
     # Lockout rows join here when 12b-B adds its table.
     PurgeStep(
         name="users",

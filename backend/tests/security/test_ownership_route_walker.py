@@ -80,6 +80,13 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # which user/IP/feature the action targets; there is no "owner" among admins to
         # compare against.
         ("POST", "/admin/requests/{request_id}/actions"),
+        # T17.3b.6 (block docgen-bucket, dormant/X13): admin-only view/edit of ANY account's
+        # document-request token bucket, same shape as the reactivate/switch actions above --
+        # `admin:read`/`admin:users` (+ MFA step-up, + CSRF on the PUT) gates WHO may call it,
+        # not WHICH `user_id`; `user_id` names the TARGET account being configured, never the
+        # requester's own resource, so there is no "owner" among admins to compare against.
+        ("GET", "/admin/doc-bucket/{user_id}"),
+        ("PUT", "/admin/doc-bucket/{user_id}/{channel}"),
     }
 )
 
