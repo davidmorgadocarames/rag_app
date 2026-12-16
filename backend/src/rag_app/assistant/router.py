@@ -591,15 +591,19 @@ def _topic_words(text: str) -> set[str]:
     return _content_words(text) - _BARE_REFERENCE_STOPWORDS
 
 
-_TOPIC_SEGMENT_SPLIT_RE = re.compile(r"\b(?:and|y)\b", re.IGNORECASE)
+_TOPIC_SEGMENT_SPLIT_RE = re.compile(
+    r"[,;]|\b(?:and|or|plus|as\s+well\s+as|tambi[eé]n|y|e|o|u)\b", re.IGNORECASE
+)
 
 
 def _standalone_topic_is_grounded(query: str, standalone_query: str, context: str) -> bool:
-    """``True`` when EVERY topic ``standalone_query`` names beyond the raw ``query`` is
-    grounded somewhere real -- in the message itself or in ``context`` (``summary``/
-    ``last_turn`` concatenated). ``standalone_query`` is split into segments on a coordinating
-    conjunction (``"and"``/``"y"``) and each segment is checked independently: a segment with
-    at least one of its own added topic words grounded is accepted AS A WHOLE (the deliberate
+    """``True`` when every topic ``standalone_query`` names beyond the raw ``query``, AS LONG
+    AS IT IS JOINED TO ANOTHER BY ONE OF :data:`_TOPIC_SEGMENT_SPLIT_RE`'s RECOGNISED JOINERS
+    (comma, semicolon, ``"and"``/``"or"``/``"plus"``/``"as well as"``, Spanish ``"y"``/``"e"``/
+    ``"o"``/``"u"``/``"tambien"``), is grounded somewhere real -- in the message itself or in
+    ``context`` (``summary``/``last_turn`` concatenated). ``standalone_query`` is split on that
+    joiner list into segments and each segment is checked independently: a segment with at
+    least one of its own added topic words grounded is accepted AS A WHOLE (the deliberate
     "any" leniency below), but a segment where NONE of its added words are grounded anywhere
     fails the check, even when an EARLIER, unrelated segment is genuinely grounded. ``True``
     (safe, "nothing to contradict") when a segment adds no new topic word at all -- a rewrite
@@ -608,6 +612,17 @@ def _standalone_topic_is_grounded(query: str, standalone_query: str, context: st
     in NEITHER the message NOR the real context is the exact few-shot-contagion signature this
     block's 11-replay study found: the model named a topic nothing in the real conversation
     supports.
+
+    **Self-reported boundary (DA re-check, b3b1902, finding 1):** this is a FIXED, literal
+    joiner list, not a general multi-topic detector. Two topics named with NO joiner at all
+    (plain apposition, e.g. ``"broken access control SQL injection"``) are NOT split and are
+    NOT caught -- a real per-topic-phrase boundary would need actual phrase segmentation this
+    function deliberately does not attempt (a heuristic splitter risks fragmenting a single,
+    legitimate multi-word topic like "broken access control" into "broken" / "access control"
+    and flagging IT as ungrounded instead, which would be worse than the gap it closes). A
+    joiner outside this list (some other language's conjunction, an uncommon connector this
+    list does not enumerate) also still slips through, same residual gap as before this
+    round, now narrower but not zero.
 
     **DA-router-topic-fix-1 fix (self-caught, ``test_eval_dialogue_runner.py``'s own existing
     ``test_evaluate_dialogues_generates_a_followup_answer_from_the_resolved_query``):** when
@@ -635,11 +650,21 @@ def _standalone_topic_is_grounded(query: str, standalone_query: str, context: st
     ``test_standalone_topic_is_grounded_detects_an_ungrounded_addition``'s "broken access
     control" / "control de acceso" case, and
     ``test_route_overrides_ambiguous_to_followup_for_a_spanish_followup_grounded_in_context``'s
-    Spanish-context case). Splitting on the conjunction and requiring EVERY SEGMENT (not every
-    word) to have at least one grounded word keeps that per-topic leniency while still catching
-    the real contagion case, where the fabricated topic is its OWN segment with nothing of its
+    Spanish-context case). Splitting on a joiner and requiring EVERY SEGMENT (not every word)
+    to have at least one grounded word keeps that per-topic leniency while still catching the
+    real contagion case, where the fabricated topic is its OWN segment with nothing of its
     own grounded; see
-    ``test_route_corrects_a_followup_mixing_one_grounded_word_with_one_hallucinated_word``."""
+    ``test_route_corrects_a_followup_mixing_one_grounded_word_with_one_hallucinated_word``.
+
+    **DA re-check (b3b1902) finding 1 fix:** the first version of this split only recognised
+    ``"and"``/``"y"`` -- every OTHER joiner an LLM might use between two named topics (comma,
+    semicolon, ``"or"``, ``"plus"``, ``"as well as"``, Spanish ``"o"``/``"u"``/``"e"``/
+    ``"tambien"``) left the fabricated half inside the SAME segment as the real one, so the
+    bypass this round set out to close was only closed for one specific wording. Widened
+    :data:`_TOPIC_SEGMENT_SPLIT_RE` to the full joiner list above; see
+    ``test_route_corrects_a_followup_mixing_real_and_fabricated_topics_across_joiners`` (one
+    parametrised case per joiner). Plain apposition (no joiner at all) remains a known,
+    documented gap -- see this function's own "Self-reported boundary" paragraph above."""
     if _topic_words(query):
         return True
     grounded_elsewhere = _topic_words(query) | _topic_words(context)

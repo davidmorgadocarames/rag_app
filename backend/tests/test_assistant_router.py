@@ -933,6 +933,81 @@ def test_route_corrects_a_followup_mixing_one_grounded_word_with_one_hallucinate
     assert "broken access control" in out.standalone_query
 
 
+@pytest.mark.parametrize(
+    ("joiner_label", "standalone_query"),
+    [
+        (
+            "comma",
+            "What rank does broken access control, SQL injection have in the 2021 OWASP "
+            "Top 10?",
+        ),
+        (
+            "semicolon",
+            "What rank does broken access control; SQL injection have in the 2021 OWASP "
+            "Top 10?",
+        ),
+        (
+            "or",
+            "What rank does broken access control or SQL injection have in the 2021 OWASP "
+            "Top 10?",
+        ),
+        (
+            "spanish_o",
+            "What rank does broken access control o SQL injection have in the 2021 OWASP "
+            "Top 10?",
+        ),
+        (
+            "spanish_u",
+            "What rank does broken access control u SQL injection have in the 2021 OWASP "
+            "Top 10?",
+        ),
+        (
+            "spanish_e",
+            "What rank does broken access control e SQL injection have in the 2021 OWASP "
+            "Top 10?",
+        ),
+        (
+            "plus",
+            "What rank does broken access control plus SQL injection have in the 2021 "
+            "OWASP Top 10?",
+        ),
+        (
+            "as_well_as",
+            "What rank does broken access control as well as SQL injection have in the "
+            "2021 OWASP Top 10?",
+        ),
+        (
+            "tambien",
+            "What rank does broken access control también SQL injection have in the 2021 "
+            "OWASP Top 10?",
+        ),
+    ],
+)
+def test_route_corrects_a_followup_mixing_real_and_fabricated_topics_across_joiners(
+    joiner_label: str, standalone_query: str
+) -> None:
+    """DA re-check (b3b1902) finding 1: the per-segment split must not be narrowly tailored to
+    only "and"/"y" -- every joiner an LLM might plausibly use between two named topics must
+    also split the rewrite into independently-graded segments. **Fails before this round's
+    widened split** (the pre-round ``_TOPIC_SEGMENT_SPLIT_RE = r"\\b(?:and|y)\\b"``): none of
+    these 9 joiners are recognised, so "control" alone marks the WHOLE rewrite grounded and
+    the fabricated "SQL injection" half survives uncorrected."""
+    del joiner_label  # parametrize id only, not asserted on directly
+    contagious = RouterOutput(
+        intent="followup", language="en", standalone_query=standalone_query, clarification=None
+    )
+    chat = _FakeChat(result=contagious)
+    out = route(
+        chat,
+        "Where does it rank in the 2021 Top 10?",
+        summary='{"topics":["broken access control"],"entities":[]}',
+        last_turn="User: Tell me a joke.\nAssistant: That is outside what I can help with.",
+    )
+    assert out.intent == "followup"
+    assert "injection" not in out.standalone_query.lower()
+    assert "broken access control" in out.standalone_query
+
+
 def test_route_leaves_a_followup_alone_when_the_new_topic_is_named_in_the_current_message() -> None:
     """Negative control: a genuine topic switch named INSIDE the current message itself
     (never copied from a few-shot/anywhere else) must stay untouched -- the guard only
