@@ -17,7 +17,7 @@ point that genuinely HAS a conversation:
   not a real account).
 
 ``generation.answer_question`` (``POST /chat``) is deliberately NOT wired: it has no
-conversation at all (TF24, PHASE_TASKS.md 14.2) -- stateless by design, nothing to read or
+conversation at all (TF24, the task list's 14.2) -- stateless by design, nothing to read or
 write. This is a documented scope boundary, not an oversight.
 
 Read: ``summary``/``last_turn`` are both passed, unchanged, into

@@ -32,8 +32,8 @@
 // real traffic shape `rag_app.api.auth.login`'s own `request_log` writes are built for.
 //
 // Fix round 2: two bugs, not one. (1) The login lockout is NOT "threshold-th failure gets
-// 429" -- it is off-by-one in a second way on top of reqpanel-wire's own MFA off-by-one note
-// (status/blocks/reqpanel-wire.md): `rag_app.api.auth.login` reads `lockout.locked_until`
+// 429" -- it is off-by-one in a second way on top of the MFA off-by-one note from
+// the reqpanel-wire review: `rag_app.api.auth.login` reads `lockout.locked_until`
 // ONCE at the TOP of the request, before the current attempt's own
 // `lockout.record_failed_login` call runs. So the failure that actually sets `locked_until`
 // (the (LOCKOUT_THRESHOLD + 1)-th, per `rag_app/lockout.py`'s own

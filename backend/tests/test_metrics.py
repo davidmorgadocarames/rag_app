@@ -241,7 +241,7 @@ def test_step_histogram_has_exactly_the_stage_and_step_labels() -> None:
 
 
 def test_step_allowlist_matches_the_approved_pipeline() -> None:
-    """Pins the exact (stage, step) vocabulary agreed in the 13-G mockup/HANDOFF -- any
+    """Pins the exact (stage, step) vocabulary agreed in the 13-G mockup/handoff notes -- any
     future change to it is a deliberate, reviewed edit of this test too."""
     assert metrics.STEP_ALLOWLIST == (
         ("classifying", ("classify_intent",)),

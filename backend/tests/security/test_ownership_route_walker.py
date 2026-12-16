@@ -1,4 +1,4 @@
-"""Fail-closed ownership coverage walker (DA-15-A-1 fix): PHASE_PLANNING.md section 15.1
+"""Fail-closed ownership coverage walker (DA-15-A-1 fix): the project plan's section 15.1
 (~line 1314) specifies "Ownership suite generated from the route walker (every route with an
 object ID ... new routes picked up automatically)". `rag_app.authz.OWNED_OBJECT_ROUTES` /
 `declare_owned_route` (T15.1.1) is, by itself, a purely OPT-IN registry: `test_ownership_suite.py`

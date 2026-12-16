@@ -12,7 +12,7 @@ Written for 12a (T12.1.1); 12b (T12.3.4, migration 0007) must NOT edit this file
 its own tables (TOTP secret, recovery codes, lockout, reset tokens) in 0007. ``mfa_verified_at``
 is added here, empty, so 0007's step-up flow has a column to set without touching 0006.
 
-Grants follow PHASE_PLANNING's migration map (X4), same pattern as 0005: ``secrag_purger``
+Grants follow the project plan's migration map (X4), same pattern as 0005: ``secrag_purger``
 gets the leaf-table triple (``SELECT, DELETE, UPDATE (id)`` — the ``UPDATE (id)`` is for the
 row lock taken by ``FOR UPDATE SKIP LOCKED`` in the purge-step batch delete, same as
 ``messages``/``conversations``/``email_verification_tokens``); ``secrag_backup`` reads it via
@@ -22,7 +22,7 @@ the default privileges from ``db/roles.sql`` (W16) — the explicit grant below 
 Downgrade refuses while any user has a non-default ``role`` (losing an admin assignment would
 be a real data loss, not just an inconvenience); it is never a rollback path once such data
 exists — roll back images instead (ADR phase 11, Rollback; 0006 stays after the 12a rollback
-per PHASE_TASKS T12.6a.2).
+per task T12.6a.2).
 """
 
 from __future__ import annotations

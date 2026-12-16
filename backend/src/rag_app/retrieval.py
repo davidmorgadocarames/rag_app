@@ -5,7 +5,7 @@ merged with Reciprocal Rank Fusion (RRF), which needs no score calibration betwe
 the very different scales of cosine distance and ts_rank.
 
 **T14.2.9 (block 14-C3, DEC-062):** two fixes to the chunk-dominance failure DEC-062
-diagnosed (status/blocks/14-C2.md + DA-14-C2.md, re-derived live against the dev corpus
+diagnosed (the 14-C2 block review + DA-14-C2.md, re-derived live against the dev corpus
 with ``docker exec ... psql`` -- see the ADR's "14-C3 decision" section for the full
 evidence):
 
@@ -93,7 +93,7 @@ def doc_slug(chunk_uid: str) -> str:
 _RAW_OVERSAMPLE = 3
 
 # DEC-099/DEBT-090 fix round 1 (block fusion-pool-fix, variant 2a of the fusion-pool
-# matrix, status/blocks/fusion-pool.md Stage 1b): trusts the dense vector list over the
+# matrix, the fusion-pool block review Stage 1b): trusts the dense vector list over the
 # lexical BM25 list for [vector_uids, bm25_uids]'s fusion -- measured against the same
 # 54-query regression corpus the fusion-pool block built: 0 regressions on the full v1/v2
 # golden set (unlike variant 1, the chunk-heading prefix that block shipped first, which

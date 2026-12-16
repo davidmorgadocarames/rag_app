@@ -4,7 +4,7 @@
 # scripts/gate.sh, runs right before `eval`/`latency`): a mismatch fails the gate BEFORE a
 # single exam question is asked (T15.17.2's own Done-when). REGISTERED fields are recorded
 # for information only and are NEVER enforced -- red-team finding R2
-# (status/proposals/2026-12-04_examen-e-iac-revision-en-cascada.md §6) warned that pinning a
+# (the 2026-12-04 exam/IaC scope-review proposal note, §6) warned that pinning a
 # GPU driver/CUDA version would block the whole exam on the next routine Windows Update; this
 # file deliberately keeps that class of fact out of the FIXED set.
 #
@@ -34,7 +34,7 @@ digest = "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e"
 # FIXED: `engine` is "ollama" today; a "vllm" profile is added by 16b-vllm for the
 # termometer run only (vLLM request-batching makes it non-deterministic by default -- the
 # BLOCKING exam stays on Ollama until/unless vLLM's own "batch-invariant" mode is verified,
-# status/proposals/2026-12-04_examen-e-iac-revision-en-cascada.md §4).
+# the 2026-12-04 exam/IaC scope-review proposal note, §4).
 # FIXED: `num_parallel` must be 1 (DEC-089 A) -- concurrent requests race inside Ollama's own
 # runner and break the deterministic, seed-42 exam (DEC-064).
 engine = "ollama"

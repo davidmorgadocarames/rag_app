@@ -97,7 +97,7 @@ def test_retention_sweep_deletes_only_rows_older_than_the_cutoff(db_engine: Engi
 
 def test_retention_sweep_default_is_at_least_a_month() -> None:
     """A documentation-level floor, not a precise figure: GDPR retention periods are a
-    product/legal decision (PHASE_PLANNING 15.3), this only guards against an accidental
+    product/legal decision (the project plan's 15.3), this only guards against an accidental
     near-zero default that would silently wipe recent, still-useful audit history."""
     assert audit.AUDIT_RETENTION_DAYS >= 30
 

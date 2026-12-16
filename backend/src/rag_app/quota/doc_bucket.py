@@ -30,7 +30,7 @@ refill is entirely a function of the two stored timestamps and `now`.
 row is created (by `consume()` or by an admin override) -- once a row exists, its own
 `capacity`/`refill_seconds` columns are authoritative (an admin edit never resets on the next
 request). `21-B` (the demo-department account-type signal) is a soft, not-yet-landed
-dependency (PARALLEL_PLAN's own note on this block): every caller gets `DEFAULT_ACCOUNT_TYPE`
+dependency (this block's own note in the block graph): every caller gets `DEFAULT_ACCOUNT_TYPE`
 ("normal") until it lands -- not a silent gap, the soft dependency this module was built
 against.
 
@@ -77,7 +77,7 @@ class BucketDefaults:
     refill_seconds: int
 
 
-# PARALLEL_PLAN.md (block docgen-bucket) / PHASE_PLANNING.md 17.3b: demo 5 tokens, +1 every
+# The block graph (block docgen-bucket) / the project plan 17.3b: demo 5 tokens, +1 every
 # 5h; normal 20 tokens, +1 every 72 min.
 DEFAULTS: dict[AccountType, BucketDefaults] = {
     "demo": BucketDefaults(capacity=5, refill_seconds=5 * 3600),

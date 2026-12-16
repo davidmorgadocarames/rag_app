@@ -21,7 +21,7 @@ that runs with no concurrent traffic (``scripts/azure/key_recovery.py``). The AP
 ``*_user_id``, ``admin_id``, ``*_hmac``) needs a step in ``PURGE_STEPS`` or a documented entry
 in ``X3_EXEMPTIONS``; ``uncovered_user_columns`` scans ``information_schema`` and a test fails
 on anything unregistered. A new table adds its step here (leaf-first: before ``users``) and
-its purger grants in its migration (PHASE_PLANNING migration map).
+its purger grants in its migration (the project plan's migration map).
 
     python -m rag_app.erasure purge [--batch-size N] [--max-seconds S] [--no-export]
     python -m rag_app.erasure purge-now <request-id>
@@ -67,7 +67,7 @@ try:  # T13.0.6: the slim jobs image (requirements-jobs.txt) has no prometheus_c
 except ImportError:  # pragma: no cover - exercised by the jobs image, not this venv
     _metrics = None
 
-# The promise of the 202 message (PHASE_PLANNING 11.2b): the purger removes the remaining
+# The promise of the 202 message (the project plan 11.2b): the purger removes the remaining
 # encrypted rows within this many hours (an hourly Job, well inside the deadline).
 PURGE_DEADLINE_HOURS = 24
 
@@ -364,7 +364,7 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
     ),
 )
 
-# (table, column) → why it has no purge step (X3; PHASE_PLANNING migration map, 0005).
+# (table, column) → why it has no purge step (X3; the project plan's migration map, 0005).
 X3_EXEMPTIONS: dict[tuple[str, str], str] = {
     ("deletion_requests", "user_id"): "the opaque tombstone kept for replay after a restore",
     ("user_keys", "user_id"): "deleted in the request path's short transaction"

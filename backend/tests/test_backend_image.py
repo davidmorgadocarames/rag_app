@@ -12,9 +12,9 @@ needs (``rag_app/__init__.py``, ``rag_app/config.py``), copied BEFORE the full `
 cache is sequential (an earlier cache miss invalidates every later layer regardless of its
 own inputs), so getting this order wrong silently turns "bake the model once" into
 "re-download the ~2.1-2.3 GB snapshot on every code-only build" again, in both a local
-``docker build`` and CI. Confirmed live (PHASE_STATUS block D): a code-only change elsewhere
-under ``src/`` reuses the cached download layer; a ``reranker_model``/``reranker_revision``
-change or a change to either copied file does not.
+``docker build`` and CI. Confirmed live (the phase status notes, block D): a code-only change
+elsewhere under ``src/`` reuses the cached download layer; a ``reranker_model``/
+``reranker_revision`` change or a change to either copied file does not.
 """
 
 from __future__ import annotations

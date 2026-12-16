@@ -15,7 +15,7 @@ image never reads or writes it.
 See `rag_app.quota.doc_bucket` for the full read/write shape. One row per (user, channel):
 
 - `channel`: `'web'` or `'mcp'` -- two INDEPENDENT buckets per account, so a stolen MCP PAT (or
-  a burst from the chat UI) can never drain the other channel's allowance (PARALLEL_PLAN's own
+  a burst from the chat UI) can never drain the other channel's allowance (this block's own
   "an empty MCP bucket leaves the web bucket intact" acceptance test).
 - `capacity`/`refill_seconds`: admin-editable (default by account type, code constants in
   `rag_app.quota.doc_bucket`, never stored here until a row exists) -- a row persists whatever

@@ -9,7 +9,7 @@ from the ``User-Agent`` header at session-creation time by
 ``rag_app.sessions.device_hint_from_user_agent`` -- never the raw header string, never an
 IP address. Powers ``GET /account/sessions`` ("which of my devices is this").
 
-Authored here, early, as the FIRST piece of migration 0010 (PARALLEL_PLAN.md 15-B notes):
+Authored here, early, as the FIRST piece of migration 0010 (the 15-B block notes):
 block 15-C (T15.3.1, the security audit log) extends this SAME file with its own
 ``audit_events``/retention additions once it starts -- do not bump the revision number for
 that; append to this file instead, same discipline as any other multi-task migration this
@@ -51,7 +51,7 @@ expand-only discipline this migration map already follows for every other table)
 
 ``daily_token_budget``: per-user, per-day token counter for 15-D's LLM cost cap -- created
 here (not in 15-D's own migration) because Phase 15 authors exactly one migration (0010,
-per PHASE_PLANNING's migration map); 15-D adds the code that reads/writes it. ``user_id`` HAS
+per the project plan's migration map); 15-D adds the code that reads/writes it. ``user_id`` HAS
 a real FK (``ON DELETE CASCADE``) here, unlike ``audit_events`` -- it is a pure usage
 counter, never a security record, so there is no reason to keep it once the account is gone;
 the cascade is defence in depth, and the batched purge step below (leaf-first, before

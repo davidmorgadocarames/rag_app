@@ -129,7 +129,7 @@ def pinned_revision(model_name: str, revision: str | None) -> str:
     """The Hub commit to load: explicit, or the configured one for the configured model.
 
     Only a full commit hash is accepted — a branch or tag (``main``) is mutable and would let
-    the Hub repo change what runs (DA-B-7, PHASE_TASKS row 37d).
+    the Hub repo change what runs (DA-B-7, task list row 37d).
     """
     settings = get_settings()
     if revision is None and model_name == settings.reranker_model:
@@ -289,7 +289,7 @@ class CrossEncoderReranker:
         # the query's words, out-scoring the specific document's substantive chunk; and a
         # same-document chunk reorder that broke generation's own heading-code rank
         # extraction for a chunk that WAS already retrieved) -- see the ADR's "fusion-pool
-        # fix round 1" section and status/blocks/fusion-pool.md for the measured evidence.
+        # fix round 1" section and the fusion-pool block review for the measured evidence.
         # DEBT-090 is now fixed one layer down instead, in `retrieval.hybrid_search`'s own
         # RRF weighting (`_RRF_WEIGHTS`, variant 2a) -- measured with 0 regressions.
         pairs = [(query, candidate.text) for candidate in candidates]

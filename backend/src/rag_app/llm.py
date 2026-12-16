@@ -499,7 +499,7 @@ def parse_azure_chat_response(data: dict[str, Any], *, reasoning_model: bool = F
 # imported FROM production code (the dependency must only ever point eval -> production,
 # never the reverse), so this is an independent, production copy rather than a shared
 # import; both are intentionally kept parallel, not merged, until a real third caller would
-# justify extracting a shared module (not done here, see DEBT_REGISTER for the dedup
+# justify extracting a shared module (not done here, see the debt register for the dedup
 # follow-up). Unlike the eval tool's version, there is no cost-guard reservation here -- just
 # pacing and retry, around the SAME ``httpx.post``/``httpx.stream`` calls ``chat``/
 # ``chat_json``/``chat_stream`` already made.

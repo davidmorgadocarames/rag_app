@@ -1,6 +1,6 @@
 """``MetricsBackend`` (T13.1.3, P13-D3 follow-on): the admin dashboard reads CURRENT metric
 values through this interface, never Prometheus directly -- the Prometheus container is
-never exposed through the BFF (PHASE_PLANNING 13.1). Two implementations are planned across
+never exposed through the BFF (the project plan's 13.1). Two implementations are planned across
 Phase 13:
 
 * **local** (this module, T13.1.3): queries the compose ``prometheus`` container over its

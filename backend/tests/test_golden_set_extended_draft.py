@@ -1,6 +1,6 @@
 """T17.pre.4 (block 17-B): draft golden items for the extended corpus content (Cheat
 Sheets beyond today's curated set + ASVS), awaiting the USER's review -- see
-``eval/golden_set_extended_draft.jsonl`` and ``status/blocks/17-B.md``. This file is
+``eval/golden_set_extended_draft.jsonl`` and the 17-B block review. This file is
 STRUCTURALLY valid (same ``rag_app.eval.dataset`` loader every other golden set uses) but
 is never read by ``rag_app.eval.gate`` -- it must not become part of the gating golden set
 without the user importing it explicitly.

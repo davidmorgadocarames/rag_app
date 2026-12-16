@@ -22,12 +22,14 @@ ordinary prose) plus the path-shaped names that are not safe as bare words on th
 ``status/phase-...``/``status/blocks/...``/``status/proposals/...``/``status/sessions/...``
 path: the whole ``status/`` tree is the same private, git-excluded planning folder, only
 ``status/phase-`` was ever matched until now — DA-22-attack-inventory-2 found a doc heading
-that named ``status/blocks/21-0.md`` and the gate did not catch it). The wording denylist
-(below) is a second, independent check folded into the same step: it runs over every tracked
-Markdown file AND every tracked ``*.py``/``*.sh``/``*.ts``/``*.tsx``/``*.yaml``/``*.yml``/
-``*.toml`` source file (comments and strings are public too), except this module's own file
-and its own regression test (both must literally name the denylisted words). Exit code: 0 no
-hit, 1 at least one.
+that named ``status/blocks/21-0.md`` and the gate did not catch it). DEBT-105: this check runs
+over every tracked Markdown file AND every tracked ``*.py``/``*.sh``/``*.ts``/``*.tsx``/
+``*.yaml``/``*.yml``/``*.toml`` source file (comments and strings are public too) -- ~27
+tracked source files were found naming a private planning file in a comment and reworded. The
+wording denylist (below) is a second, independent check folded into the same step, scanning the
+same Markdown + source files. Both checks exempt this module's own file and the handful of its
+own regression-test files that must literally name the denylisted words/private names to
+define/exercise the lists (see ``_SOURCE_SELF_EXEMPT``). Exit code: 0 no hit, 1 at least one.
 """
 
 from __future__ import annotations
@@ -54,7 +56,6 @@ _BARE_NAMES = (
     "PHASE_TASKS",
     "HANDOFF",
     "ORCHESTRATION",
-    "RUNBOOK_AZURE",
     "PARALLEL_PLAN",
     "ROADMAP_VIEW",
     "TASKS_STATUS",
@@ -62,6 +63,13 @@ _BARE_NAMES = (
 )
 _PATTERNS = [re.compile(rf"\b{name}\b") for name in _BARE_NAMES] + [
     re.compile(r"\bROADMAP\.md\b"),
+    # DA-privnames-source-1: `RUNBOOK_AZURE` is NOT a plain bare name like the others above --
+    # `docs/RUNBOOK_AZURE.md` is a real, tracked, PUBLIC doc in this repo (unlike the private
+    # root-level `RUNBOOK_AZURE.md`), so a bare `\bRUNBOOK_AZURE\b` match false-positives on
+    # every legitimate reference to it. The negative lookbehind excludes only the exact public
+    # path shape (`docs/RUNBOOK_AZURE`); a bare mention or any other path (e.g. the private
+    # root-level file, or `foo/RUNBOOK_AZURE.md`) still matches.
+    re.compile(r"(?<!docs/)\bRUNBOOK_AZURE\b"),
     # status/token_ledger.jsonl (the token reservation ledger) and the status/RELAY_* session
     # logs / status/RELAY_READY control file: snake_case/underscore-prefixed, not ordinary
     # prose, so no trailing \b needed after the leading boundary.
@@ -110,19 +118,24 @@ _DENYLIST_PATTERNS = [
     re.compile(r"\bstudent[ -](credit|budget)\b", re.IGNORECASE),
 ]
 
-# Source file extensions the wording denylist also scans (comments/docstrings/strings in
-# source are just as public as a Markdown doc). Not extended to `_PATTERNS` (the private
-# planning-file-name check) -- that one stays Markdown-only, unchanged.
+# Source file extensions both the private-name check and the wording denylist scan
+# (comments/docstrings/strings in source are just as public as a Markdown doc; DEBT-105
+# extended the private-name check from Markdown-only to this same source-file set).
 _SOURCE_GLOBS = ("*.py", "*.sh", "*.ts", "*.tsx", "*.yaml", "*.yml", "*.toml")
 
-# This module's own file names every denylisted word (to define the list); its own regression
-# test deliberately contains fixture lines that must match (to prove the positive case). Both
-# are excluded from the wording scan for the same reason `_BARE_NAMES` is never scanned against
-# this module itself: a checker is allowed to name the things it checks for.
-_WORDING_SELF_EXEMPT = frozenset(
+# This module's own file names every denylisted word/private name (to define the lists); its
+# own regression-test files deliberately contain fixture lines that must match (to prove the
+# positive case). All are excluded from the source scan for the same reason `_BARE_NAMES` is
+# never scanned against this module itself: a checker is allowed to name the things it checks
+# for. (`test_devtools.py` carries a handful of `private_names`-specific fixture lines among its
+# many unrelated devtools tests -- excluding the whole file is simpler and no less safe than
+# splitting those few lines into their own file.)
+_SOURCE_SELF_EXEMPT = frozenset(
     {
         "backend/src/rag_app/devtools/private_names.py",
         "backend/tests/test_private_names_wording_denylist.py",
+        "backend/tests/test_private_names_status_paths.py",
+        "backend/tests/test_devtools.py",
     }
 )
 
@@ -165,8 +178,9 @@ def tracked_markdown(root: Path) -> list[Path]:
 
 
 def tracked_source(root: Path) -> list[Path]:
-    """Every tracked source file the wording denylist (but not the private-name check) also
-    scans -- excludes this module and its own regression test (see `_WORDING_SELF_EXEMPT`)."""
+    """Every tracked source file both the private-name check and the wording denylist also
+    scan -- excludes this module and its own regression-test files (see
+    `_SOURCE_SELF_EXEMPT`)."""
     out = subprocess.run(
         ["git", "-C", str(root), "ls-files", "-z", "--", *_SOURCE_GLOBS],
         check=True,
@@ -175,7 +189,7 @@ def tracked_source(root: Path) -> list[Path]:
     return [
         root / name
         for name in out.split("\0")
-        if name and name not in _WORDING_SELF_EXEMPT and (root / name).is_file()
+        if name and name not in _SOURCE_SELF_EXEMPT and (root / name).is_file()
     ]
 
 
@@ -198,11 +212,12 @@ def main(argv: list[str] | None = None) -> int:
         name_hits.extend(check_file(path))
         wording_hits.extend(check_wording(path))
     for path in source_files:
+        name_hits.extend(check_file(path))
         wording_hits.extend(check_wording(path))
 
     print(
         f"private-names: {len(md_files)} Markdown files checked, "
-        f"{len(source_files)} source files checked for wording"
+        f"{len(source_files)} source files checked"
     )
     for hit in name_hits:
         print(f"  NAMED {hit}", file=sys.stderr)

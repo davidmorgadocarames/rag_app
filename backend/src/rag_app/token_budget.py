@@ -4,8 +4,8 @@ Distinct from ``rag_app.usage_cap`` (a GLOBAL, per-UTC-day answer-COUNT cap shar
 user together, ``usage_daily``): this module caps real LLM token SPEND per ACCOUNT, per UTC
 day, in the ``daily_token_budget`` table (migration 0010, T15.3.1 -- created early so Phase 15
 authors exactly one migration; this module is the code 15-D adds to read/write it). The same
-table/day key is meant to be shared with Phase 17's future background workers (PHASE_TASKS
-T15.4.6's own wording) -- not built yet, nothing here assumes a particular caller.
+table/day key is meant to be shared with Phase 17's future background workers (the task list's
+T15.4.6 own wording) -- not built yet, nothing here assumes a particular caller.
 
 **Wired into ``/chat/stream``** (``api.conversations._reserve_stream_answer`` checks the
 budget before the pipeline runs and ``_chat_events`` adds the turn's real usage afterwards)

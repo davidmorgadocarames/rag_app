@@ -7,7 +7,7 @@ was).
 DA-gaps-sec-1 fix (2026-12-16): `VerifyEmailRequest` has no `email` field, so `rate_limit_email`
 now keys the recipient/recipient-IP buckets by the submitted `token` instead of a shared literal
 -- see `test_auth_verify_rate_limits_do_not_collapse_different_callers_into_one_bucket` below for
-the exact lockout scenario this closes, and the DA finding in `status/blocks/gaps-sec.md`.
+the exact lockout scenario this closes, and the DA finding in the gaps-sec block review.
 """
 
 from __future__ import annotations

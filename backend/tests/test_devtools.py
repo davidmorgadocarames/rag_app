@@ -147,6 +147,17 @@ def test_repository_source_files_never_use_denylisted_wording() -> None:
     assert hits == []
 
 
+def test_repository_source_files_never_name_a_private_planning_file() -> None:
+    """DEBT-105: the private-name check (`check_file`) also scans every tracked source file,
+    not only Markdown -- confirmed clean end to end over the real repo (own module/own test
+    files exempt, see `private_names._SOURCE_SELF_EXEMPT`)."""
+    if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = private_names.tracked_source(REPO_ROOT)
+    hits = [h for path in tracked for h in private_names.check_file(path)]
+    assert hits == []
+
+
 # --- threat-catalogue (T12.0.5) ---------------------------------------------------------
 
 _CATALOGUE_HEADER = (

@@ -6,7 +6,7 @@
 # place) so an interrupted run is never mistaken for a finished install.
 #
 # Tools: k3d, kubectl, helm, kustomize, k6, kubeconform, kube-linter, cosign, kubeseal (T16.1.3,
-# 16-B living-graph deviation -- see status/blocks/16-B.md: needed to seal the local overlay's
+# 16-B living-graph deviation -- see the 16-B block review: needed to seal the local overlay's
 # app secrets against the live Sealed Secrets controller; pinned to the SAME release as the
 # controller chart's app version, 0.41.2).
 #

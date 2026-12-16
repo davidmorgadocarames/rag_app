@@ -162,7 +162,7 @@ _SYSTEM_PROMPT = (
 )
 
 # answer-language block (measured 2026-12-06,
-# status/proposals/2026-12-06_medicion-multipeticion-espanol.md section 2): `_SYSTEM_PROMPT`
+# the 2026-12-06 multi-turn-Spanish measurement proposal note, section 2): `_SYSTEM_PROMPT`
 # above carried NO instruction about which language to answer in -- the model only ever
 # "guessed" from the user's message/the (English) retrieved context, and the live measurement
 # caught it guessing wrong (same thread, same topic, two different languages across two
@@ -784,7 +784,7 @@ def parse_groundedness(raw: str) -> bool:
 # answerable item with citation markers only -- "[1] [2]" / "[1]" -- no explanatory text at
 # all. `check_groundedness` happily says GROUNDED (every cited chunk IS the real source) and
 # `parse_answer` does no truncation -- this is the raw model output, confirmed directly
-# (block eval-flake-2025's `status/blocks/eval-flake-2025.md`, "Fix (option B)" section,
+# (block eval-flake-2025's own block review, "Fix (option B)" section,
 # step 1). A guard independent of root cause: a user must never see a reply made only of
 # citation brackets.
 _TRAILING_PUNCTUATION = " \t\r\n.,;:!?-—–"
@@ -1204,7 +1204,7 @@ def answer_question(
     ``query`` -- instead of always the original message.
 
     B2 (block answer-followup-fix, DEBT-088, superseding part of the T14.2.7 note above --
-    live-verified real failure, ``status/proposals/es-judge-measure_2026-12-08.md`` section
+    live-verified real failure, the ES-judge measurement proposal note (2026-12-08) section
     5): generation (``answer_from_chunks``) now receives
     ``rag_app.assistant.core.generation_query(decision, query)`` instead of always the raw
     ``query``. For every intent OTHER than ``followup`` this is identical to the ORIGINAL
@@ -1941,7 +1941,7 @@ def answer_question_stream(
     for every intent except a genuine ``followup``, where it is the router's own resolved
     ``standalone_query`` instead (D14.1 unchanged for the non-followup case; a follow-up's
     missing "prevent"/intent framing is the gap this closes, live-verified in
-    ``status/proposals/es-judge-measure_2026-12-08.md`` section 5).
+    the ES-judge measurement proposal note (2026-12-08) section 5).
 
     T11.3.1: one JSON timing record per answer (classify, embed, hybrid search, rerank
     load/inference, time to first token, total) plus the same durations into the
@@ -2007,7 +2007,7 @@ def answer_question_stream(
         if decision.intent in ("ambiguous", "off_topic"):
             # T14.3.1/T14.3.3 (block 14-D1): a clarifying question (ambiguous) or a polite
             # redirect (off_topic) -- never retrieval, never an uncited answer
-            # (PHASE_PLANNING.md 14.3). Reuses the SAME "responding"/"stream_canned_reply"
+            # (the project plan's 14.3). Reuses the SAME "responding"/"stream_canned_reply"
             # stage/step pair the chit-chat branch above already emits -- no new mechanism.
             yield StreamStage(stage="responding")
             with timing.stage("responding"):

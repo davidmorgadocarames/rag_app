@@ -25,7 +25,7 @@ parameter a caller could put request/response content through either.
 ALREADY-enforced ``accounts:suspend_user:*``/``rollout:*`` switches, calling straight into
 ``rag_app.switches.store`` without changing that module at all -- it is owned by the
 concurrently-running block ``15-switches-wire`` at the time this block was written,
-ORCHESTRATION.md "Concurrency": never edit another running block's declared files). "block
+the orchestration rules' "Concurrency": never edit another running block's declared files). "block
 IP" sets an ``accounts:block_ip:<ip_hmac>`` switch through the SAME ``set_switch`` call.
 
 **DEBT-104 (block ``block-ip-enforce``): now enforced for real.** The switch id is built by

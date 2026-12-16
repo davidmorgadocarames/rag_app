@@ -7,8 +7,8 @@ artefacts, settings, consents, the user's **own** audit actions, MFA metadata (o
 those are ever read by this module. ``artefacts``/``settings``/``consents`` are empty today (no
 such feature exists yet in this codebase) and ``traces`` is empty, filled later by
 ``16-TX-store`` if trace text is ever approved -- the SAME "declare the category, ship it empty
-until the feature exists" shape the plan already uses for ``traces`` (status/proposals/
-2026-12-05_partes-sin-definir-fase22-revision-en-cascada.md sec. 2.1 point 3), extended here to
+until the feature exists" shape the plan already uses for ``traces`` (the 2026-12-05
+phase-22 scope-review proposal note, sec. 2.1 point 3), extended here to
 the other two categories that do not exist yet either; the schema test checks every category
 KEY is present, not that it is non-empty.
 
