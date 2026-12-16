@@ -938,13 +938,11 @@ def test_route_corrects_a_followup_mixing_one_grounded_word_with_one_hallucinate
     [
         (
             "comma",
-            "What rank does broken access control, SQL injection have in the 2021 OWASP "
-            "Top 10?",
+            "What rank does broken access control, SQL injection have in the 2021 OWASP " "Top 10?",
         ),
         (
             "semicolon",
-            "What rank does broken access control; SQL injection have in the 2021 OWASP "
-            "Top 10?",
+            "What rank does broken access control; SQL injection have in the 2021 OWASP " "Top 10?",
         ),
         (
             "or",
