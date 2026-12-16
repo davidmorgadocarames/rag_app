@@ -2,9 +2,14 @@
 // reqpanel-wire): the admin "Requests" section, end to end -- login as the e2e-seeded admin
 // (scripts/gate.sh's own E2E_REQPANEL_ADMIN_EMAIL, never shared with another spec's own real
 // MFA enrolment, same DEBT-051/DEC-041 reasoning as every other admin spec), enrol + step up
-// MFA for real through the UI, filter the live request log by user id and by
+// MFA for real through the UI, filter the live request log by user id, by since/until and by
 // kind+result, and apply all three real actions the backend exposes (suspend user, block
 // IP, switch off a feature) -- against the real backend, no mocked routes.
+//
+// Fix round 1 (DA-15-reqpanel-fe-1/2): `since`/`until` now have real form inputs (were
+// documented but not actually wired to any field) -- asserted below to really narrow the
+// table, not just be accepted silently; "Block IP" now shows an honest "not yet enforced"
+// note (DEBT-104) in both the confirm step and after a successful call, asserted below too.
 //
 // Seed data (E2E_REQPANEL_USER_EMAIL, its own throwaway account): one real successful login
 // (to learn its own user id via /auth/me, then logged out again) followed by 5 wrong
@@ -37,6 +42,16 @@ const ROLLOUT_SWITCH_ID = `rollout:${SWITCH_OFF_FEATURE_ID}`;
 
 async function attemptLogin(page: Page, email: string, password: string) {
   return page.request.post("/api/auth/login", { data: { email, password } });
+}
+
+/** `datetime-local`'s own value shape (local time, no seconds/offset) -- matches
+ * lib/adminSwitches.ts's own `isoToExpiryInput` format exactly. */
+function toDatetimeLocal(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+  );
 }
 
 async function csrfToken(page: Page): Promise<string | null> {
@@ -107,6 +122,26 @@ test("an admin filters the live request log and applies suspend/block/switch-off
       fullPage: true,
     });
 
+    // DA-15-reqpanel-fe-1: `since`/`until` really narrow the table (combined with the same
+    // user_id filter) -- a `since` in the future (after every one of this run's own rows)
+    // narrows to 0; a `since` well in the past still shows all 6. Same for `until` from the
+    // other side. Left set to a wide [farPast, farFuture] window afterwards (never narrows
+    // anything further below), so the rest of this test is unaffected.
+    const farFuture = toDatetimeLocal(new Date(Date.now() + 60 * 60 * 1000));
+    const farPast = toDatetimeLocal(new Date(Date.now() - 60 * 60 * 1000));
+    await filters.getByLabel("Since").fill(farFuture);
+    await filters.getByRole("button", { name: "Apply" }).click();
+    await expect(rows).toHaveCount(0);
+    await filters.getByLabel("Since").fill(farPast);
+    await filters.getByRole("button", { name: "Apply" }).click();
+    await expect(rows).toHaveCount(6);
+    await filters.getByLabel("Until").fill(farPast);
+    await filters.getByRole("button", { name: "Apply" }).click();
+    await expect(rows).toHaveCount(0);
+    await filters.getByLabel("Until").fill(farFuture);
+    await filters.getByRole("button", { name: "Apply" }).click();
+    await expect(rows).toHaveCount(6);
+
     // "Suspend user" on one of this user's own invalid_credentials rows.
     const suspendRow = rows.filter({ hasText: "invalid_credentials" }).first();
     await suspendRow.getByRole("button", { name: "Suspend user" }).click();
@@ -136,12 +171,15 @@ test("an admin filters the live request log and applies suspend/block/switch-off
     // This row has no user id -- "Suspend user" must never be offered for it.
     await expect(lockedRow.getByRole("button", { name: "Suspend user" })).toHaveCount(0);
 
-    // "Block IP" -- a real, audited switches.store write (not yet enforced anywhere in a
-    // request path, self-reported boundary -- this spec only proves the UI calls the real
-    // action and it succeeds).
+    // "Block IP" -- a real, audited switches.store write. DA-15-reqpanel-fe-2/DEBT-104: not
+    // yet enforced anywhere in a request path -- the UI must say so honestly, both in the
+    // confirm step and after the call succeeds, never just a generic "Action applied.".
+    const notEnforcedNote = "Recorded for audit only -- not yet enforced in any request path.";
     await lockedRow.getByRole("button", { name: "Block IP" }).click();
+    await expect(lockedRow).toContainText(notEnforcedNote);
     await lockedRow.getByRole("button", { name: "Confirm block?" }).click();
     await expect(lockedRow.getByRole("button", { name: "Confirm block?" })).toHaveCount(0);
+    await expect(lockedRow).toContainText(notEnforcedNote);
 
     // "Switch off feature" -- a real rollout:off write for a launched, non-dev_only id.
     await lockedRow.getByRole("button", { name: "Switch off feature" }).click();

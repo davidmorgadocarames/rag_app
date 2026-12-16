@@ -244,3 +244,31 @@ real `/auth/login` route directly (5 free failures + a 6th that trips the lockou
 `suspicion_reason="repeated_failures"`), filtered by the exact user id and by
 kind+result, then all three actions exercised for real (including proving the suspend is
 real: a subsequent correct-password login attempt is refused 403 afterwards).
+
+## Update (fix round 1) — since/until actually wired, "Block IP" honesty note (DEBT-104)
+
+**DA-15-reqpanel-fe-1 (high) — fixed.** The "Update (T15.15.2)" section above, and this
+block's own block file, claimed a filter form exposing "exactly the six filters" including
+`since`/`until` — true of `RequestLogFilters`/`filtersToQuery`/the backend contract, but
+`FiltersForm` never actually rendered a `since`/`until` input, so the claim was false at the
+time it was written. Fixed: two `datetime-local` inputs ("Since"/"Until"), wired through the
+already-tested `filtersToQuery` via `lib/adminSwitches.ts`'s own generic
+`expiryInputToIso`/`isoToExpiryInput` helpers (reused, not duplicated — they are local-time
+`datetime-local`<->ISO converters, not switches-specific despite living in that file).
+`requests-panel.spec.ts` now asserts a `since` set to the future narrows a 6-row result to
+0, and back to 6 once set to the past; same for `until` from the other side — proving the
+inputs are really wired through, not merely accepted and silently ignored.
+
+**DA-15-reqpanel-fe-2 (medium) — fixed.** "Block IP" is a real, audited
+`switches.store.set_switch` write, but `accounts:block_ip:*` is explicitly in
+`admin_switches.NOT_YET_ENFORCED_PREFIXES` (15-reqpanel-be's own fix) — nothing in a request
+path checks it yet. The panel used to show the same generic "Confirm block?" → success flow
+as the REAL "Suspend user" action, giving an admin no way to learn this from the panel
+itself (the same dishonesty shape 15-reqpanel-be's own ADR already flagged once, reproduced
+one layer up in the UI). Fixed: reusing `SwitchesPanel.tsx`'s own `enforcedTone`/
+`enforcedLabel` honesty badge (`tone="off"`, `label="Not yet enforced"` — the exact
+convention the Switches section already uses for this same, real gap) plus a short neutral
+note ("Recorded for audit only — not yet enforced in any request path."), shown in the
+confirm step AND left visible after a successful call. Tracked for the real enforcement as
+DEBT-104 (`api/deps.py`, not this block's touches). `requests-panel.spec.ts` asserts the
+note's exact text in both places.
