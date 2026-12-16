@@ -318,15 +318,28 @@ other reasons), this one keeps a small in-process `dict[ip_hmac, expires_at]` in
    lifespan at all (Starlette only starts it on `__enter__`, the same fact
    `test_security_headers.py`'s own module docstring already relies on), so a plain unit
    test's cache simply never gets populated from a real database — exactly the "touch
-   nothing, fail open" state every non-`db` test needs; `backend/tests/test_block_ip_
-   enforce.py` seeds/clears the cache directly instead, the same pattern `test_wake.py`'s
-   own `_reset_wake_rate_limiter` fixture already uses for a different process-wide
-   singleton in the same module.
+nothing, fail open" state every non-`db` test needs; `backend/tests/test_block_ip_
+enforce.py` seeds/clears the cache directly instead, the same pattern `test_wake.py`'s
+own `_reset_wake_rate_limiter` fixture already uses for a different process-wide
+singleton in the same module.
 
 A refresh failure at either of the two real-DB call sites (a transient outage) is logged and
 leaves the cache exactly as it was — the same "never turn an availability problem into every
 request failing closed" trade `_record_rate_limit_block`'s own best-effort audit write
 already makes in this file.
+
+**Self-reported boundary, concurrent multi-replica (DA-block-ip-enforce-1, fix round 1).**
+This same cache has no shared state ACROSS multiple backend processes running at once, not
+only across a restart — on a future multi-replica bump (16-D/KEDA, already forward-looking
+in `deploy/k8s/base/backend/deployment.yaml`'s own comments) a block written via one
+replica's write path would be invisible to the N-1 other replicas actually serving requests,
+silently enforcing on only one of them. No live bug today: every target (Azure
+`secrag-backend`, the k8s overlay, `backend/Dockerfile`'s `uvicorn` with no `--workers`)
+runs exactly one replica, and no code change is needed — the gate's own
+`gate_check_replicas_preflight` step already fails `step_manifests` loudly if either k8s
+overlay is rendered above one replica, the same structural backstop RISK-03/DEBT-010 rely on.
+Added to `docs/security/THREAT_MODEL.md`'s single-replica-limitation list alongside
+`RateLimiter`/`SignupTracker`/`EmailAbuseLimiter`/`spray_guard`.
 
 **Self-reported boundary: an admin can lock themselves out.** Enforcement runs before
 authentication, so an admin who blocks the IP they are currently connecting from (directly,

@@ -8,8 +8,20 @@
 //
 // Fix round 1 (DA-15-reqpanel-fe-1/2): `since`/`until` now have real form inputs (were
 // documented but not actually wired to any field) -- asserted below to really narrow the
-// table, not just be accepted silently; "Block IP" now shows an honest "not yet enforced"
-// note (DEBT-104) in both the confirm step and after a successful call, asserted below too.
+// table, not just be accepted silently; "Block IP" used to show an honest "not yet enforced"
+// note (DEBT-104 was still open then).
+//
+// block-ip-enforce fix round 1 (DA-block-ip-enforce-2): DEBT-104 is now enforced for real
+// (backend/src/rag_app/api/deps.py's `_add_ip_block_enforcement` middleware), so the panel
+// no longer shows that note at all (dropped, not replaced by a "yes, enforced" badge --
+// this cell has no per-row `enforced` field to read, unlike SwitchesPanel.tsx's own badge).
+// This test deliberately does NOT click "Block IP" through to a real block: the row blocked
+// here is keyed by the SAME IP this whole Playwright test runs its admin traffic from (one
+// shared test-runner connection), and the middleware runs before authentication with no
+// admin exemption (the ADR's own documented self-lockout boundary) -- a real block would
+// refuse every subsequent admin call in this same test, including its own teardown. Real
+// enforcement is proven at the backend level instead
+// (backend/tests/test_block_ip_enforce.py, incl. its `db`-marked end-to-end case).
 //
 // Seed data (E2E_REQPANEL_USER_EMAIL, its own throwaway account): one real successful login
 // (to learn its own user id via /auth/me, then logged out again) followed by
@@ -218,15 +230,14 @@ test("an admin filters the live request log and applies suspend/block/switch-off
     // This row has no user id -- "Suspend user" must never be offered for it.
     await expect(lockedRow.getByRole("button", { name: "Suspend user" })).toHaveCount(0);
 
-    // "Block IP" -- a real, audited switches.store write. DA-15-reqpanel-fe-2/DEBT-104: not
-    // yet enforced anywhere in a request path -- the UI must say so honestly, both in the
-    // confirm step and after the call succeeds, never just a generic "Action applied.".
-    const notEnforcedNote = "Recorded for audit only -- not yet enforced in any request path.";
+    // "Block IP" -- a real, audited switches.store write, now actually enforced (DEBT-104,
+    // block block-ip-enforce). The stale "not yet enforced" note is gone (see the file header
+    // comment for why this test still does not click it through to a real block: the row's
+    // IP is this test's own, and enforcement runs before auth with no admin exemption).
+    const staleNote = "not yet enforced";
     await lockedRow.getByRole("button", { name: "Block IP" }).click();
-    await expect(lockedRow).toContainText(notEnforcedNote);
-    await lockedRow.getByRole("button", { name: "Confirm block?" }).click();
-    await expect(lockedRow.getByRole("button", { name: "Confirm block?" })).toHaveCount(0);
-    await expect(lockedRow).toContainText(notEnforcedNote);
+    await expect(lockedRow).not.toContainText(staleNote);
+    await lockedRow.getByRole("button", { name: "Cancel" }).click();
 
     // "Switch off feature" -- a real rollout:off write for a launched, non-dev_only id.
     await lockedRow.getByRole("button", { name: "Switch off feature" }).click();
