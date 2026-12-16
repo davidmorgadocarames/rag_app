@@ -331,7 +331,7 @@
     {
       "id": "xss-js-02",
       "language": "javascript",
-      "dialect": "ts",
+      "dialect": "tsx",
       "category": "xss",
       "cwe": "CWE-79",
       "vulnerable_snippet": "function Comment({ comment }: { comment: string }) {\n  return <div dangerouslySetInnerHTML={{ __html: comment }} />;\n}",
@@ -967,7 +967,7 @@
     {
       "id": "bac-js-05",
       "language": "javascript",
-      "dialect": "ts",
+      "dialect": "tsx",
       "category": "broken_access_control",
       "cwe": "CWE-284",
       "vulnerable_snippet": "// client-side only guard -- /api/admin/* enforces nothing server-side\nfunction AdminRoute({ isAdmin }: { isAdmin: boolean }) {\n  return isAdmin ? <AdminPanel /> : <Redirect to=\"/\" />;\n}",

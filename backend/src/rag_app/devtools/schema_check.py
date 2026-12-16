@@ -51,7 +51,10 @@ CODE_GOLDEN_CATEGORIES = {
     "broken_access_control",
 }
 CODE_GOLDEN_LANGUAGES = {"python", "javascript"}
-CODE_GOLDEN_DIALECTS = {"js", "ts"}
+# "tsx" added for DA-20-A-1: 2 items (xss-js-02, bac-js-05) are JSX components with TS type
+# annotations -- real JSX, not valid under plain "ts" (ts.createSourceFile fails to parse them
+# with ScriptKind.TS). No item in the golden set needs plain "jsx" (JSX without TS types).
+CODE_GOLDEN_DIALECTS = {"js", "ts", "tsx"}
 CODE_GOLDEN_KEYS = {
     "id",
     "language",
