@@ -22,3 +22,8 @@ scrape_configs:
   - job_name: secrag-backend
     static_configs:
       - targets: ["backend:9100"]
+  # DEC-145 = A (2026-12-16, block gaps-ops): the Docker-mode backup/drill metric
+  # push.sh/drill.sh write into the node-exporter textfile collector (see docker-compose.yml).
+  - job_name: secrag-backup-node-exporter
+    static_configs:
+      - targets: ["node-exporter:9100"]

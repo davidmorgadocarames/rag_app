@@ -49,10 +49,16 @@ def _make_stub(bin_dir: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def _stub_path(tmp_path: Path, *, k3d_body: str) -> tuple[Path, Path]:
-    """Builds a PATH dir with logging stubs for k3d/docker/kubectl/helm. Returns (bin_dir,
-    log_file). The real PATH is kept AFTER the stub dir so bash/awk/grep/envsubst/coreutils
-    still resolve normally."""
+def _stub_path(
+    tmp_path: Path, *, k3d_body: str, registry_tags: str | None = None
+) -> tuple[Path, Path]:
+    """Builds a PATH dir with logging stubs for k3d/docker/kubectl/helm/curl. Returns (bin_dir,
+    log_file). The real PATH is kept AFTER the stub dir so bash/awk/grep/sed/envsubst/coreutils
+    still resolve normally.
+
+    registry_tags (DEBT-093): the body `curl .../tags/list` prints, simulating what is already
+    in the local registry -- None (default) simulates an empty/fresh registry (the tag is
+    never present), matching the common "just recreated the cluster" case these tests cover."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log_file = tmp_path / "invocations.log"
@@ -101,6 +107,17 @@ esac
     )
     _make_stub(
         bin_dir, "helm", f'cat > /dev/null 2>&1 || true\necho "helm $*" >> "{log_file}"\nexit 0\n'
+    )
+    # DEBT-093: a deterministic stand-in for the local registry's own API (never a real
+    # network call in a test) -- `registry_tags` is literally what tags/list would answer.
+    registry_body = registry_tags if registry_tags is not None else '{"tags":[]}'
+    _make_stub(
+        bin_dir,
+        "curl",
+        f"""echo "curl $*" >> "{log_file}"
+printf '%s' '{registry_body}'
+exit 0
+""",
     )
     return bin_dir, log_file
 
@@ -190,6 +207,51 @@ def test_create_path_applies_real_memory_caps_via_docker_update(tmp_path: Path) 
     assert server_updates and "--memory=2048m" in server_updates[0], update_lines
     assert agent0_updates and "--memory=3072m" in agent0_updates[0], update_lines
     assert agent1_updates and "--memory=3072m" in agent1_updates[0], update_lines
+
+
+# ---------------------------------------------------------------------------
+# DEBT-093 (2026-12-10 19:55, F67/F84 knock-on): cluster-up.sh must build + push the CNPG
+# pgvector image into the local registry itself, idempotently -- these tests fail on the
+# pre-fix script, which never calls `docker build`/`docker push` for this image at all (it had
+# to be done by hand after every cluster re-create).
+# ---------------------------------------------------------------------------
+
+_PGVECTOR_IMAGE_REF = "secrag/cnpg-postgres-pgvector:16.10-pgvector0.8.7"
+
+
+def test_pgvector_image_is_built_and_pushed_when_missing_from_the_registry(
+    tmp_path: Path,
+) -> None:
+    bin_dir, log_file = _stub_path(tmp_path, k3d_body=_CREATE_K3D_BODY, registry_tags=None)
+    result = _run(CLUSTER_UP, bin_dir)
+    assert result.returncode == 0, result.stderr
+    log = log_file.read_text(encoding="utf-8")
+    assert any(
+        line.startswith("docker build") and _PGVECTOR_IMAGE_REF in line for line in log.splitlines()
+    ), f"expected a 'docker build ... {_PGVECTOR_IMAGE_REF}' call, got:\n{log}"
+    assert any(
+        line.startswith("docker push") and f"localhost:5050/{_PGVECTOR_IMAGE_REF}" in line
+        for line in log.splitlines()
+    ), f"expected a 'docker push localhost:5050/{_PGVECTOR_IMAGE_REF}' call, got:\n{log}"
+
+
+def test_pgvector_image_build_and_push_are_skipped_when_tag_already_in_the_registry(
+    tmp_path: Path,
+) -> None:
+    bin_dir, log_file = _stub_path(
+        tmp_path,
+        k3d_body=_CREATE_K3D_BODY,
+        registry_tags='{"name":"secrag/cnpg-postgres-pgvector","tags":["16.10-pgvector0.8.7"]}',
+    )
+    result = _run(CLUSTER_UP, bin_dir)
+    assert result.returncode == 0, result.stderr
+    log = log_file.read_text(encoding="utf-8")
+    assert not any(
+        line.startswith("docker build") for line in log.splitlines()
+    ), f"must skip the build when the tag is already in the registry, got:\n{log}"
+    assert not any(
+        line.startswith("docker push") for line in log.splitlines()
+    ), f"must skip the push when the tag is already in the registry, got:\n{log}"
 
 
 # ---------------------------------------------------------------------------

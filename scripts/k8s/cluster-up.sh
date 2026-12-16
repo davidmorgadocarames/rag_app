@@ -135,6 +135,32 @@ else
   done
 fi
 
+# DEBT-093 (2026-12-10 19:55, F67/F84 knock-on): build + push the CNPG pgvector image
+# (deploy/k8s/images/cnpg-postgres-pgvector) into the local registry here, idempotently.
+# Previously this was done BY HAND after every cluster re-create: a fresh/recreated cluster's
+# registry starts empty while deploy/k8s/base/cnpg/cluster.yaml already references the image,
+# so CNPG's initdb hits ImagePullBackOff until someone notices and pushes it manually (F67, and
+# again at F84 after an unrelated cluster recreate). Skipped entirely when the tag is already
+# present in the registry (a plain `k3d cluster start` on an existing cluster keeps the
+# registry's own data volume, so this is a fast no-op there; only a true recreate needs the
+# real build+push again).
+pgvector_image_ref="$(sed -n 's#.*imageName: secrag-registry:5050/\(.*\)#\1#p' \
+  "$REPO_ROOT/deploy/k8s/base/cnpg/cluster.yaml" | head -n 1)"
+[ -n "$pgvector_image_ref" ] \
+  || die "could not read the CNPG pgvector imageName from deploy/k8s/base/cnpg/cluster.yaml"
+pgvector_repo="${pgvector_image_ref%:*}"
+pgvector_tag="${pgvector_image_ref##*:}"
+log "checking the local registry for ${pgvector_image_ref}"
+if curl -fsS "http://localhost:5050/v2/${pgvector_repo}/tags/list" 2>/dev/null \
+    | grep -q "\"${pgvector_tag}\""; then
+  log "${pgvector_image_ref} already in the local registry — skipping build+push"
+else
+  log "building + pushing ${pgvector_image_ref} into the local registry"
+  docker build -t "localhost:5050/${pgvector_image_ref}" \
+    "$REPO_ROOT/deploy/k8s/images/cnpg-postgres-pgvector"
+  docker push "localhost:5050/${pgvector_image_ref}"
+fi
+
 log "waiting for all nodes to be Ready"
 kubectl wait --for=condition=Ready nodes --all --timeout=180s
 
