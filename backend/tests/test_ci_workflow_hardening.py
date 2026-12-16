@@ -77,7 +77,12 @@ def test_no_pull_request_target_trigger_and_only_github_token_is_used() -> None:
     )
     assert "pull_request" in on
     secret_refs = set(re.findall(r"secrets\.(\w+)", text))
-    assert secret_refs == {"GITHUB_TOKEN"}, (
+    # F109 (2026-12-16): the `gitleaks` job used to be the only `secrets.GITHUB_TOKEN`
+    # reference (gitleaks-action needed it); it now downloads+runs a pinned gitleaks
+    # binary directly and needs no secret at all, so `secret_refs` can legitimately be
+    # empty -- a strict `== {"GITHUB_TOKEN"}` would wrongly fail on that STRICTER (fewer
+    # secrets touched), not weaker, state. The real requirement is "never anything else".
+    assert secret_refs <= {"GITHUB_TOKEN"}, (
         f"ci.yml references secrets other than GITHUB_TOKEN: {secret_refs - {'GITHUB_TOKEN'}} "
         "-- a fork PR must never be able to reach a repository secret"
     )

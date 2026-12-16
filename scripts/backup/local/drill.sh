@@ -16,6 +16,22 @@ set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 repo_root="$(cd "$here/../../.." && pwd)"
 
+# DEC-145 = A: records this run's outcome as a node-exporter textfile metric no matter how
+# the script exits (an early `die`, a failing backup_drill.sh/s3_objlock.py drill, or the
+# normal end) -- see metrics.sh's own header.
+# shellcheck source=scripts/backup/local/metrics.sh
+source "$here/metrics.sh"
+_secrag_backup_drill_on_exit() {
+  local rc=$?
+  if [ "$rc" -eq 0 ]; then
+    secrag_backup_write_metric drill success
+  else
+    secrag_backup_write_metric drill failure
+  fi
+  exit "$rc"
+}
+trap _secrag_backup_drill_on_exit EXIT
+
 die() { echo "$(basename "$0"): $*" >&2; exit 1; }
 
 [ -n "${BACKUP_OBJLOCK_ENDPOINT:-}" ] || die "BACKUP_OBJLOCK_ENDPOINT is not set"

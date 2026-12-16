@@ -517,6 +517,44 @@ step_parity() {
 # -- the project-wide exceptions, see that file's own header) + the T16.1.2 "aks has no dev-only
 # flag" assertion. No cluster needed (fast tier + CI's cheap-checks job). Delegates to
 # scripts/k8s/smoke-16-1.sh so the same check runs identically from a developer's shell.
+#
+# gate_replicas_preflight (gaps-ops, THREAT_MODEL.md:332-338): the in-memory rate limiters
+# (ratelimit.py) are correct only for exactly ONE live replica -- a multi-IP flood could bypass
+# them entirely the moment a second replica runs, each with its own independent buckets. The
+# shared store that would make this safe (16-D/DEBT-097, Valkey-backed) has not landed, and
+# nothing in the repo proves it exists yet. Rather than trust every future manifest edit to
+# remember that, the gate itself refuses any rendered Deployment/ScaledObject whose
+# `replicas`/`maxReplicaCount` is > 1 -- fails loudly, names the overlay and the exact line, and
+# points at 16-D. Pulled out as its own re-entrant `--check-replicas-preflight <file>` entry
+# point (same pattern as --resolve-seed-files) so it is unit-testable on a plain YAML fixture,
+# with no kustomize/kubeconform/kube-linter toolchain required.
+gate_check_replicas_preflight() {
+  local file="$1" overlay="${2:-overlay}" bad_lines
+  bad_lines="$(grep -nE '^[[:space:]]*(replicas|maxReplicaCount):[[:space:]]*[2-9][0-9]*[[:space:]]*$' "$file" || true)"
+  if [ -n "$bad_lines" ]; then
+    echo "FAIL: $overlay sets replicas/maxReplicaCount > 1, but the shared rate-limiter store (16-D, DEBT-097) is not proven yet -- in-memory limiters (ratelimit.py) are correct for exactly one live replica (THREAT_MODEL.md). Land 16-D (Valkey-backed shared store) before raising this."
+    echo "$bad_lines"
+    return 1
+  fi
+  return 0
+}
+
+# DA-gaps-ops-1: renders one overlay for the replicas pre-flight below. smoke-16-1.sh (called
+# first in step_manifests) already rendered this same overlay once; a failure HERE, on an
+# identical second build, is unexpected but must never be a silent skip -- fail loudly and name
+# the overlay instead of letting the loop fall through with `rc` untouched. Pulled out as its
+# own re-entrant `--render-overlay-or-fail <dir> <out-file> [overlay-name]` entry point (same
+# pattern as --check-replicas-preflight) so the failure path is unit-testable with a stub
+# `kustomize` on PATH, no real overlays tree required.
+gate_render_overlay_or_fail() {
+  local dir="$1" out="$2" overlay="${3:-overlay}"
+  if kustomize build --load-restrictor LoadRestrictionsNone "$dir" > "$out" 2>/dev/null; then
+    return 0
+  fi
+  echo "  FAIL: could not render $overlay for the replicas pre-flight (second kustomize build)"
+  return 1
+}
+
 step_manifests() {
   command -v kustomize >/dev/null \
     || { missing_tool "kustomize (scripts/k8s/install-tools.sh kustomize)"; return; }
@@ -524,7 +562,18 @@ step_manifests() {
     || { missing_tool "kubeconform (scripts/k8s/install-tools.sh kubeconform)"; return; }
   command -v kube-linter >/dev/null \
     || { missing_tool "kube-linter (scripts/k8s/install-tools.sh kube-linter)"; return; }
-  bash "$REPO_ROOT/scripts/k8s/smoke-16-1.sh"
+  bash "$REPO_ROOT/scripts/k8s/smoke-16-1.sh" || return 1
+  local overlay rendered rc=0
+  for overlay in local aks; do
+    rendered="$(mktemp)"
+    if gate_render_overlay_or_fail "$REPO_ROOT/deploy/k8s/overlays/$overlay" "$rendered" "$overlay"; then
+      gate_check_replicas_preflight "$rendered" "$overlay" || rc=1
+    else
+      rc=1
+    fi
+    rm -f "$rendered"
+  done
+  return $rc
 }
 
 # --- --k8s mode steps (T16.1.8) ----------------------------------------------------------
@@ -1227,6 +1276,16 @@ E2E_SWITCHES_ADMIN_EMAIL="e2e-switches-admin@example.test"
 E2E_INACTIVE_ADMIN_EMAIL="e2e-inactive-admin@example.test"
 E2E_INACTIVE_WARN_EMAIL="e2e-inactive-warn@example.test"
 E2E_INACTIVE_DEACTIVATED_EMAIL="e2e-inactive-deactivated@example.test"
+# T15.15.2 (block 15-reqpanel-fe): requests-panel.spec.ts's own admin -- separate from every
+# other E2E_*_ADMIN_EMAIL above for the SAME DEBT-051/DEC-041 reason: this spec enrols MFA
+# for real to reach the new "Requests" tab, never sharing an account another spec's own real
+# MFA enrolment touched. E2E_REQPANEL_USER_EMAIL is a plain, non-admin fixture this spec logs
+# real (a few wrong, then one correct) login attempts against directly via `page.request.
+# post("/auth/login")` to generate its own request_log rows -- never through
+# `registerAndReachChat` (same DA-13-C-1 signup-velocity-budget reasoning as every other
+# directly-seeded fixture in this file).
+E2E_REQPANEL_ADMIN_EMAIL="e2e-reqpanel-admin@example.test"
+E2E_REQPANEL_USER_EMAIL="e2e-reqpanel-user@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -1437,7 +1496,13 @@ e2e_seed_admin() {
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_inactive_accounts \
-      --warn-email "$E2E_INACTIVE_WARN_EMAIL" --deactivated-email "$E2E_INACTIVE_DEACTIVATED_EMAIL")
+      --warn-email "$E2E_INACTIVE_WARN_EMAIL" --deactivated-email "$E2E_INACTIVE_DEACTIVATED_EMAIL") \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_ADMIN_EMAIL" --role admin) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_USER_EMAIL" --role user)
 }
 
 step_e2e() {
@@ -1519,6 +1584,12 @@ step_e2e() {
   # was unreachable from the real nav before this fix round), through its own seeded
   # E2E_INACTIVE_ADMIN_EMAIL admin + the warned/deactivated fixtures `e2e_seed_inactive_
   # accounts` seeds above.
+  # requests-panel.spec.ts (T15.15.2, block 15-reqpanel-fe): added to this explicit list for
+  # the SAME reason -- the admin "Requests" tab (metadata-only live request log, filters,
+  # the three actions), through its own seeded E2E_REQPANEL_ADMIN_EMAIL admin + the
+  # E2E_REQPANEL_USER_EMAIL plain user the spec itself drives a few real login attempts
+  # against (never shared with another spec's own real MFA enrolment/login traffic, same
+  # DEBT-051/DEC-041 reasoning as every other admin fixture above).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -1534,11 +1605,13 @@ step_e2e() {
     E2E_INACTIVE_ADMIN_EMAIL="$E2E_INACTIVE_ADMIN_EMAIL" \
     E2E_INACTIVE_WARN_EMAIL="$E2E_INACTIVE_WARN_EMAIL" \
     E2E_INACTIVE_DEACTIVATED_EMAIL="$E2E_INACTIVE_DEACTIVATED_EMAIL" \
+    E2E_REQPANEL_ADMIN_EMAIL="$E2E_REQPANEL_ADMIN_EMAIL" \
+    E2E_REQPANEL_USER_EMAIL="$E2E_REQPANEL_USER_EMAIL" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
-      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts)
+      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
@@ -2394,6 +2467,22 @@ case "${1:-}" in
     # exercises migrations_chain12() directly, no Docker/DB/lock/log needed.
     migrations_chain12
     exit 0
+    ;;
+  --check-replicas-preflight)
+    # Test-only re-entrant entry point (gaps-ops), same shape as --resolve-seed-files:
+    # exercises gate_check_replicas_preflight() directly on a plain YAML fixture file, no
+    # kustomize/kubeconform/kube-linter/Docker/lock/log needed.
+    shift
+    gate_check_replicas_preflight "$1" "${2:-overlay}"
+    exit $?
+    ;;
+  --render-overlay-or-fail)
+    # Test-only re-entrant entry point (DA-gaps-ops-1), same shape as --check-replicas-
+    # preflight: exercises gate_render_overlay_or_fail() directly against a stubbed
+    # `kustomize` on PATH, no real deploy/k8s/overlays tree or kubeconform/kube-linter needed.
+    shift
+    gate_render_overlay_or_fail "$1" "$2" "${3:-overlay}"
+    exit $?
     ;;
 esac
 

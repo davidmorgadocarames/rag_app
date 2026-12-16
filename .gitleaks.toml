@@ -3,75 +3,200 @@
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Dev-only placeholders (no real secrets)"
-# DEBT-028 (1): docker-compose.yml used to be allow-listed WHOLE (a path entry below) --
-# narrowed to just the two dev-placeholder regexes it actually needs (rag:rag@ /
-# POSTGRES_PASSWORD: rag), so the file is scanned like any other tracked file for anything
-# else that might land in it. `.env.example` stays path-allow-listed: every value in it is
-# a documented placeholder/empty default by construction, never a real secret.
-# DA-15-E2-1 fix round (2026-12-14): `sealed-secrets*.yaml` (T16.1.3) used to be a blanket,
-# unanchored PATH allow-list here -- exactly the whole-file-exemption pattern DEBT-028 point
-# (1) removed for docker-compose.yml, and it would have silently hidden a real plaintext
-# secret accidentally pasted into the same file outside `encryptedData` (e.g. a forgotten
-# `kubeseal` step). Replaced by a VALUE-SHAPE regex in `regexes` below, scoped to the
-# ciphertext itself, not the file: a `kind: SealedSecret` manifest's `encryptedData` values
-# are RSA/AES-sealed ciphertext produced by the Sealed Secrets controller -- decryptable only
-# by that k3d cluster's own private key, which never leaves the cluster -- so they are never
-# a "real secret" gitleaks could usefully flag, regardless of which file they end up in.
+# DEBT-086(1) (2026-12-06 DA-k3d-reboot-fix, fixed 2026-12-16): every fixture allowlist entry
+# below used to live in ONE global `[allowlist]` table whose `paths`/`regexes` combine with the
+# default "OR" condition -- so a regex like `rag:rag@` was allowed ANYWHERE in the repo, not
+# just in the handful of files that actually need it (the comments narrated specific files, but
+# nothing enforced that). `[allowlist]` (singular) is also mutually exclusive with `[[allowlists]]`
+# (gitleaks refuses both at once), so this is a full replacement, not an addition: each fixture
+# literal now gets its own `[[allowlists]]` table with `condition = "and"` -- allowed ONLY when
+# BOTH the path matches one of the named files AND the regex matches. A real secret pasted into
+# any OTHER tracked file is still caught by whichever rule normally flags it. `.env.example`
+# keeps its own whole-file path allowlist (every value in it is a documented placeholder/empty
+# default by construction, never a real secret) and the Sealed Secrets ciphertext rule keeps its
+# existing VALUE-SHAPE (not path) exemption -- see both below for why.
+
+# `.env.example`: every value is a documented placeholder/empty default by construction.
+[[allowlists]]
+description = ".env.example: documented placeholder/empty defaults only, never a real secret"
+paths = ['''\.env\.example$''']
+
+# Local dev credentials for the throwaway Postgres container (user:pass = rag:rag).
+[[allowlists]]
+description = "rag:rag@ dev-only Postgres placeholder -- docker-compose.yml, config.py's own docstring example, the DB-tooling test suite's fixtures, and the ADR's narrated history"
+condition = "and"
 paths = [
-  '''\.env\.example$''',
+  '''^docker-compose\.yml$''',
+  '''^backend/src/rag_app/config\.py$''',
+  '''^backend/tests/test_db_harness\.py$''',
+  '''^backend/tests/test_db_isolation\.py$''',
+  '''^backend/tests/test_devtools\.py$''',
+  '''^backend/tests/test_backups\.py$''',
+  '''^docs/adr/adr_phase15_security_advanced\.md$''',
 ]
-# Local dev credentials for the throwaway Postgres container (user:pass = rag:rag); the
-# generic git remote address (not a secret); one deliberate "real, non-disposable
-# provider" test fixture (backend/tests/test_risk.py::test_disposable_detection et al. --
-# `is_disposable("a@gmail.com")` must be False, contrasted with the `mailinator.com` cases;
-# changing the fixture to a non-real-provider domain would defeat the test's own point).
-# k3d-reboot-fix (2026-12-06, DA-k3d-reboot-1): "fixture-not-a-real-key" is a hardcoded fake
-# `--recipient`/`SEALED_SECRETS_AGE_RECIPIENT` value used only to stub `sealed-secrets-key.sh`/
-# `cluster-down.sh` in backend/tests/test_sealed_secrets_key.py and
-# backend/tests/test_k8s_cluster_scripts.py -- the generic-api-key rule flags any
-# `"KEY-shaped-name": "sufficiently-random-looking-value"` pair in gitleaks' git-history scan,
-# including an already-committed earlier revision of this value (`age1dummyrecipient`, same
-# commits); the string is literally never a real age key, never used against a real cluster.
-# DEBT-028 (2026-12-14): a handful of doc/test placeholder DB credentials across the
-# DB-tooling test suite and runbook snippets (<pw>, u:p, u:pw, owner:pw, secrag_gate:pw,
-# pw-not-echoed, config.py's docstring example, the CI ephemeral Postgres password, and the
-# README's own "…" redaction convention for a runbook command) now match the new
-# secrag-postgres-url-with-password rule below -- narrow literal regexes, same convention as
-# rag:rag@ above, never a real credential shape.
-regexes = [
-  '''rag:rag@''',
-  '''POSTGRES_PASSWORD:\s*rag''',
-  '''git@github\.com''',
-  '''a@gmail\.com''',
-  '''age1dummyrecipient''',
-  '''fixture-not-a-real-key''',
-  ''':<pw>@''',
-  ''':p@''',
-  ''':pw@''',
-  ''':pw-not-echoed@''',
-  ''':pass@''',
-  ''':ci-throwaway@''',
-  ''':…@''',
-  # Deliberately secret-shaped POSITIVE fixtures in backend/tests/test_devtools.py, proving
-  # secrag-postgres-url-with-password / secrag-jwt-secret actually fire on a real-looking
-  # value (same rationale as the a@gmail.com / fixture-not-a-real-key fixtures above) --
-  # never real credentials, never reused anywhere else.
-  '''Sup3rSecretPW9!@db\.example\.com''',
-  '''aVeryLongRandomSecretValue1234567890''',
-  # DA-15-E2-1 fix round: a Sealed Secrets v2 `encryptedData` value -- an RSA-OAEP-wrapped
-  # session key followed by an AES-GCM payload, always 700+ base64 characters in this repo's
-  # 4096-bit cluster key (checked: shortest live value is 712 chars; see
-  # deploy/k8s/overlays/local/sealed-secrets.yaml). 300+ consecutive base64 characters is
-  # far beyond any real secret this repo's own rules/fixtures ever produce (the longest,
-  # secrag-jwt-secret's test fixture, is 36 chars; a Fernet key is 44; even a JWT access
-  # token uses '.'/'-'/'_' separators that break a 300-char unbroken [A-Za-z0-9+/] run) --
-  # this is a VALUE-shape exemption, not a path exemption, so a real secret pasted into this
-  # (or any other) file outside `encryptedData` is still caught by whatever rule normally
-  # flags it (proven by backend/tests/test_devtools.py's real-gitleaks-binary test).
-  '''[A-Za-z0-9+/]{300,}={0,2}''',
+regexes = ['''rag:rag@''']
+
+[[allowlists]]
+description = "POSTGRES_PASSWORD: rag dev-only placeholder -- docker-compose.yml only"
+condition = "and"
+paths = ['''^docker-compose\.yml$''']
+regexes = ['''POSTGRES_PASSWORD:\s*rag''']
+
+# The generic git remote address (not a secret) used by the prereqs check and prepush tests.
+[[allowlists]]
+description = "git@github.com generic remote address (not a secret) -- scripts/prereqs/check.sh and the prepush hook tests"
+condition = "and"
+paths = [
+  '''^scripts/prereqs/check\.sh$''',
+  '''^backend/tests/test_k8s_prepush_scope\.py$''',
+  '''^backend/tests/test_prepush_hook\.py$''',
+  '''^backend/tests/test_prepush_remote_skip\.py$''',
 ]
+regexes = ['''git@github\.com''']
+
+# One deliberate "real, non-disposable provider" test fixture (backend/tests/test_risk.py::
+# test_disposable_detection et al. -- is_disposable("a@gmail.com") must be False, contrasted
+# with the mailinator.com cases; changing the fixture to a non-real-provider domain would
+# defeat the test's own point).
+[[allowlists]]
+description = "a@gmail.com disposable-detection test fixture -- test_risk.py + the ADR's narrated history"
+condition = "and"
+paths = [
+  '''^backend/tests/test_risk\.py$''',
+  '''^docs/adr/adr_phase15_security_advanced\.md$''',
+]
+regexes = ['''a@gmail\.com''']
+
+# k3d-reboot-fix (2026-12-06, DA-k3d-reboot-1): hardcoded fake age recipients/keys used only to
+# stub sealed-secrets-key.sh/cluster-down.sh in these two test files -- the generic-api-key rule
+# flags any "KEY-shaped-name": "sufficiently-random-looking-value" pair, including an
+# already-committed earlier revision of this value (age1dummyrecipient, same files/commits);
+# neither string is ever a real age key, never used against a real cluster.
+[[allowlists]]
+description = "age1dummyrecipient fake age recipient fixture -- test_sealed_secrets_key.py / test_k8s_cluster_scripts.py only"
+condition = "and"
+paths = [
+  '''^backend/tests/test_sealed_secrets_key\.py$''',
+  '''^backend/tests/test_k8s_cluster_scripts\.py$''',
+]
+regexes = ['''age1dummyrecipient''']
+
+[[allowlists]]
+description = "fixture-not-a-real-key fake age recipient fixture -- test_sealed_secrets_key.py / test_k8s_cluster_scripts.py, and the ADR's narrated history"
+condition = "and"
+paths = [
+  '''^backend/tests/test_sealed_secrets_key\.py$''',
+  '''^backend/tests/test_k8s_cluster_scripts\.py$''',
+  '''^docs/adr/adr_phase15_security_advanced\.md$''',
+]
+regexes = ['''fixture-not-a-real-key''']
+
+# DEBT-028 (2026-11-14): doc/test placeholder DB credentials that match the
+# secrag-postgres-url-with-password rule below -- narrow literal regexes, each scoped to the
+# exact file(s) it actually appears in.
+[[allowlists]]
+description = ":<pw>@ placeholder DB credential -- backup_drill.sh and the devtools scripts that narrate its usage"
+condition = "and"
+paths = [
+  '''^scripts/db/backup_drill\.sh$''',
+  '''^backend/src/rag_app/devtools/negative_control\.py$''',
+  '''^backend/src/rag_app/devtools/erasure_scale\.py$''',
+]
+regexes = [''':<pw>@''']
+
+[[allowlists]]
+description = ":p@ placeholder DB credential -- the DB-tooling test suite (incl. test_db_tunnel.py, since removed, which carried it when its commits were made -- git history scanning matches the path AS OF that commit)"
+condition = "and"
+paths = [
+  '''^backend/tests/test_db_harness\.py$''',
+  '''^backend/tests/test_embed_timeout\.py$''',
+  '''^backend/tests/test_defence_lab\.py$''',
+  '''^backend/tests/test_db_isolation\.py$''',
+  '''^backend/tests/test_db\.py$''',
+  '''^backend/tests/test_env_guard\.py$''',
+  '''^backend/tests/test_daily_cap\.py$''',
+  '''^backend/tests/test_db_tunnel\.py$''',
+]
+regexes = [''':p@''']
+
+[[allowlists]]
+description = ":pw@ placeholder DB credential -- test_db_harness.py / test_backups.py"
+condition = "and"
+paths = [
+  '''^backend/tests/test_db_harness\.py$''',
+  '''^backend/tests/test_backups\.py$''',
+]
+regexes = [''':pw@''']
+
+# Same ":pw@" dev-placeholder fixture, one historical commit of a test file this allowlist
+# deliberately never names by path or filename anywhere below -- scoped by COMMIT SHA only
+# (a guard test elsewhere in this repo checks that no allowlist entry spells out that file's
+# own name, which coincidentally shares a word with an unrelated internal mechanism).
+[[allowlists]]
+description = ":pw@ placeholder DB credential -- one historical commit, scoped by commit SHA (never by path/filename)"
+condition = "and"
+commits = ["bf1bb8b7be60772461fd9e2daa7abfebd1427700"]
+regexes = [''':pw@''']
+
+[[allowlists]]
+description = ":pw-not-echoed@ placeholder DB credential -- test_startup.py only"
+condition = "and"
+paths = ['''^backend/tests/test_startup\.py$''']
+regexes = [''':pw-not-echoed@''']
+
+[[allowlists]]
+description = ":pass@ placeholder DB credential -- test_devtools.py and config.py's own docstring example"
+condition = "and"
+paths = [
+  '''^backend/tests/test_devtools\.py$''',
+  '''^backend/src/rag_app/config\.py$''',
+]
+regexes = [''':pass@''']
+
+[[allowlists]]
+description = ":ci-throwaway@ placeholder DB credential -- the CI ephemeral Postgres password, .github/workflows/ci.yml only"
+condition = "and"
+paths = ['''^\.github/workflows/ci\.yml$''']
+regexes = [''':ci-throwaway@''']
+
+[[allowlists]]
+description = ":...@ README's own redaction convention for a runbook command -- README.md only"
+condition = "and"
+paths = ['''^README\.md$''']
+regexes = [''':…@''']
+
+# Deliberately secret-shaped POSITIVE fixtures in backend/tests/test_devtools.py, proving
+# secrag-postgres-url-with-password / secrag-jwt-secret actually fire on a real-looking value
+# (same rationale as the a@gmail.com / fixture-not-a-real-key fixtures above) -- never real
+# credentials, never reused anywhere else.
+[[allowlists]]
+description = "Sup3rSecretPW9!@db.example.com positive-fixture value -- test_devtools.py only"
+condition = "and"
+paths = ['''^backend/tests/test_devtools\.py$''']
+regexes = ['''Sup3rSecretPW9!@db\.example\.com''']
+
+[[allowlists]]
+description = "aVeryLongRandomSecretValue1234567890 positive-fixture value -- test_devtools.py only"
+condition = "and"
+paths = ['''^backend/tests/test_devtools\.py$''']
+regexes = ['''aVeryLongRandomSecretValue1234567890''']
+
+# DA-15-E2-1 fix round (2026-12-14): a Sealed Secrets v2 `encryptedData` value -- an
+# RSA-OAEP-wrapped session key followed by an AES-GCM payload, always 700+ base64 characters in
+# this repo's 4096-bit cluster key (checked: shortest live value is 712 chars; see
+# deploy/k8s/overlays/local/sealed-secrets.yaml). 300+ consecutive base64 characters is far
+# beyond any real secret this repo's own rules/fixtures ever produce (the longest,
+# secrag-jwt-secret's test fixture, is 36 chars; a Fernet key is 44; even a JWT access token
+# uses '.'/'-'/'_' separators that break a 300-char unbroken [A-Za-z0-9+/] run) -- this is a
+# VALUE-shape exemption, not a path exemption BY DESIGN (unlike every entry above): a real
+# secret pasted into this, or any OTHER, file outside `encryptedData` is still caught by
+# whatever rule normally flags it (proven by backend/tests/test_devtools.py's real-gitleaks-
+# binary test), so scoping it to one path would not add any safety here and would only make it
+# brittle against a future SealedSecret manifest living at a different path. DEBT-086(1) is
+# about fixture literals tied to specific known files, not about this shape-based rule.
+[[allowlists]]
+description = "Sealed Secrets v2 encryptedData ciphertext (300+ base64 chars) -- value-shape, intentionally not path-scoped"
+regexes = ['''[A-Za-z0-9+/]{300,}={0,2}''']
 
 # DEBT-042 (2026-11-14, user request): the project's OWN sender mailbox (SMTP_FROM / ACS
 # sender) must never reach the public repo. The address itself is never written here --
