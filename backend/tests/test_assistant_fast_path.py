@@ -45,6 +45,22 @@ def test_match_fast_path_exact_greetings_thanks_farewells(query: str, language: 
 
 
 @pytest.mark.parametrize(
+    "query",
+    [
+        "¡Gracias!",  # DEC-143 secondary finding -- the opening "¡" used to miss this path
+        "¡Muchas gracias!",
+        "¿Gracias?",  # the opposite opening mark is also accepted (harmless, not wrong Spanish)
+    ],
+)
+def test_match_fast_path_accepts_a_leading_spanish_punctuation_mark_on_thanks(
+    query: str,
+) -> None:
+    """Fails on the pre-fix regex (``^\\s*(gracias|...)``, no ``[¡¿]?``): "¡Gracias!" fell
+    through to the LLM router instead of exiting here with no LLM call at all."""
+    assert match_fast_path(query) == "es"
+
+
+@pytest.mark.parametrize(
     ("query", "language"),
     [
         ("hol", "es"),  # typo of "hola" (DEC-066 change 1, golden-set "typo-hol-greeting")
