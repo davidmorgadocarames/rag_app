@@ -6,8 +6,15 @@
   the one boundary this ADR self-reported below** — `required_facts` is now wired into the
   real `eval/golden_set.jsonl`/`eval/golden_set_v2.jsonl` for the items whose correct answer
   names a stable, unambiguous code, and DA-exam-v2-gate-1 (stale artefact files) is fixed; see
-  the new "exam-v2-facts decision" section near the end. `exam-v2-quality` (T15.17.5/T15.17.6
-  — groundedness-label guard, thermometer) is a later block.
+  the new "exam-v2-facts decision" section near the end. **T15.19.3 (block abstain-contract,
+  added 2026-12-15) adds a FOURTH deterministic P3 check** — the abstention reason code — see
+  the new "abstain-contract decision" section near the end; `docs/ABSTENTION_CONTRACT.md` has
+  the full contract. **Fix round 3 (DEC-144, 2026-12-15)** replaces the `unsupported_claim`/
+  `contradictory_evidence` contract-level substitution the "abstain-contract decision" section
+  originally proposed with two REAL golden-set items, via a PREPARED, fault-injected model
+  reply — see the "abstain-contract fix round 3 (DEC-144)" section near the end.
+  `exam-v2-quality` (T15.17.5/T15.17.6 — groundedness-label guard, thermometer) is a later
+  block.
 - **Branch:** `blk/exam-v2-gate` (worktree-policy-v2, from `next`); `blk/exam-v2-facts` for
   T15.17.7.
 - **Related:** the exam/IaC cascading review (the
@@ -170,3 +177,116 @@ closed in the same block:
 `eval/quarantine.json` (DEBT-080, the `sqli-prepared`/`correctness` judge-flip entry) is
 untouched by this block — a judged-metric quarantine entry is an orchestrator-only concern,
 unrelated to these deterministic, never-quarantinable checks.
+
+## abstain-contract decision (T15.19.3, block `abstain-contract`, 2026-12-15, DEC-092/118)
+
+A FOURTH P3 check, `rag_app.eval.deterministic.check_abstention_reason`: an item/turn whose
+fixture names an `expected_abstention_reason` (one of `rag_app.abstention.ABSTENTION_REASONS`
+— `no_chunks`/`below_threshold`/`contradictory_evidence`/`unsupported_claim`/`loop_limit`)
+must get that EXACT code from the pipeline, and an abstention with no code at all is always a
+failure, never accepted just because the answer happens to be abstained
+(`rag_app.abstention.check_abstention_contract`'s own invariant). See
+`docs/ABSTENTION_CONTRACT.md` for the full contract, the reason-to-producer mapping, and the
+dormant `loop_limit` boundary.
+
+**Which items/turns carry an expectation, and why (same "verify before committing as final"
+discipline the `exam-v2-facts` decision above already used for `required_facts`):**
+
+- `no_chunks` is exercised by a NEW v1 item, `neg-no-chunks` — an otherwise-answerable
+  question filtered to a `version` string matching no document in the corpus, so
+  `retrieve()`/`hybrid_search` return `[]` by a plain SQL filter miss, with ZERO dependence on
+  what the model says. This is the one code that needs no live-run verification at all: it is
+  forced at the retrieval layer, before any LLM call.
+- `below_threshold` reuses the five pre-existing out-of-corpus items this gate already scored
+  as `correct_abstention` hits before this block (`neg-cisco`/`neg-capital`/`neg-nginx`/
+  `neg-iam` in v1, `abstain-en-cisco`/`abstain-en-aws-iam`/`abstain-en-k8s`/`abstain-es-nginx`/
+  `abstain-es-malware` in v2) rather than new fixtures: chunks ARE retrieved for an
+  out-of-corpus question (the corpus always returns its top-k regardless of relevance) and
+  `generation._SYSTEM_PROMPT` explicitly instructs the model to reply with the literal
+  `INSUFFICIENT_CONTEXT` sentinel when the context does not answer — the ONLY instruction given
+  for a "no answer" case, so this is the real producer these items already exercise, not a
+  guess. **Verification status:** confirmed by code inspection (the sentinel instruction is the
+  only "cannot answer" path offered to the model) and by `backend/tests/test_abstention_
+  contract.py`'s own unit test for the identical code path with a scripted model reply; the
+  block's own `--full` run (this block's report names the SHA/timing) is the live-model
+  confirmation — if any of these nine items had actually produced a different reason, the new
+  `abstention-reason[...]` gate failure would have named exactly which one and what it got
+  instead, which is a strictly more informative failure than "silently wrong" would have been.
+- `unsupported_claim`/`contradictory_evidence` originally stayed at the CONTRACT level only
+  (`backend/tests/test_abstention_contract.py`, both the plain and stream path) rather than a
+  golden-set item, reasoning that a real local model's exact wording for "cite nothing" / "cite
+  something that contradicts" is not reliably reproducible turn to turn the way "retrieve
+  nothing" or "say the fixed sentinel" are. **The user did not accept this as satisfying the
+  row's literal Done-when (DEC-144, 2026-12-15) — see the next section.**
+- `loop_limit` has no real producer anywhere in this repo yet (T17.1.2/T20.2.1 land later) —
+  stated plainly in `docs/ABSTENTION_CONTRACT.md` rather than left as a silent gap; exercised
+  only by one contract-level test constructing the `Answer` directly. Its real exam item
+  arrives together with its producer (T17.1.2/T20.2.1), not before.
+
+## abstain-contract fix round 3 (DEC-144, 2026-12-15)
+
+DEC-144 (DA review finding 2, the abstain-contract DA review "DA review (14e4ba2)")
+decided: the contract-level substitution above does not satisfy the row's own Done-when ("each
+reason has >= 1 EXAM item that passes only with the right code") literally. Fix: real
+`eval/golden_set.jsonl` items for `unsupported_claim`/`contradictory_evidence` too, using a
+PREPARED (fault-injected, deterministic) model reply for THOSE TWO ITEMS ONLY — retrieval, the
+real abstention/guard logic, the reason-code attachment and the exam scoring all still run
+unmodified.
+
+**The injection seam:** `GoldenItem.prepared_reply` (`rag_app.eval.dataset.PreparedReply`,
+`{"answer": str, "groundedness": str | None}`) is an OPTIONAL field on a golden-set row, loaded
+by the existing `load_golden_set` (v1 only — the v2 `Turn`/`load_dialogues` path is untouched,
+narrower scope than the rest of this contract on purpose, DEC-144). `rag_app.eval.runner.
+_PreparedReplyChat` wraps the REAL shared chat client for exactly ONE item's call to
+`answer_from_chunks`, inside `evaluate()`'s own per-item loop: it intercepts the ONE
+`chat(..., call_type="answer")` call (and, only if the item also prepared one, the ONE
+`chat(..., call_type="groundedness")` call) and returns the item's own canned text instead of
+calling the model — every other call type, and the same call type again after it has already
+fired once, falls straight through to the real delegate. `evaluate()`'s shared `chat` object
+(reused across every item in the run) is never itself mutated; only a disposable one-shot
+wrapper is built, per item, when that item declares a `prepared_reply`.
+
+**Why it cannot leak to production:** `_PreparedReplyChat`/`PreparedReply` live in
+`rag_app.eval` (a gate/dev-only module tree); `backend/tests/test_abstention_contract.py::
+test_prepared_reply_chat_cannot_be_reached_from_production` greps every OTHER production `.py`
+file in the package (everything outside `eval/`/`devtools/`, the two gate-only trees) and
+asserts none references the seam at all — not merely "unused", genuinely absent from the
+import graph. `test_make_chat_client_never_returns_the_prepared_reply_wrapper` additionally
+proves the ONE factory a live request actually calls (`rag_app.llm.make_chat_client`) only ever
+reads `Settings.llm_provider` and only ever returns a real `OllamaChat`/`AzureOpenAIChat`
+instance, under either provider setting — there is no header, env var or request field that
+selects the wrapper, because nothing in the production call graph ever asks for one.
+
+**Why the two new items fail with a wrong/no code, not just pass with the right one
+(DEC-144's own requirement):** `backend/tests/test_abstention_contract.py::
+test_prepared_reply_items_fail_the_exam_when_the_mapping_is_broken` monkeypatches
+`generation.answer_from_chunks` (never stashes/reverts a file, F80) to wrap the REAL function
+and then overwrite its returned `abstention_reason` with a wrong code, then with no code at
+all — both runs are fed back through the real `rag_app.eval.gate._abstention_reason_failures`,
+which flags a `mismatch`/`no valid reason code` failure in each case. Combined with the two
+positive tests (`test_evaluate_attaches_unsupported_claim_from_a_prepared_reply`/
+`..._contradictory_evidence_from_a_prepared_reply`, which assert the REAL, unmodified
+`generation.py` code attaches the matching code from the prepared reply and the real delegate
+chat client is never reached, `chat.calls == 0`) this proves the items genuinely discriminate,
+not that they vacuously pass whatever comes back.
+
+**The items themselves** (`eval/golden_set.jsonl`): both reuse the already-answerable
+`"How do I prevent SQL injection?"` question (real retrieval, real non-empty chunks, same
+corpus the passing `sqli-prevent` item already uses) with `answerable: false` and a
+`prepared_reply`:
+
+- `neg-unsupported-claim` — a prepared answer with no `[n]` citation marker at all ("I believe
+  this is handled somewhere, though I am not certain exactly how.") — `answer_from_chunks`'s
+  own "no citations" branch abstains with `unsupported_claim`, independent of chunk content.
+- `neg-contradictory-evidence` — a prepared answer that DOES cite `[1]` (so the "no citations"
+  branch is skipped) plus a prepared `groundedness: "NOT_GROUNDED"` verdict — forces the
+  independent groundedness judge's "not grounded" branch, which abstains with
+  `contradictory_evidence`.
+
+`schema_check.py`'s `check_golden` validates the new optional `prepared_reply` key (an object
+with only `answer`/optional `groundedness`, `groundedness` one of `GROUNDED`/`NOT_GROUNDED`,
+and only legal when `expected_abstention_reason` is one of these two codes) — the same
+"OPTIONAL key, value-validated" pattern `required_facts`/`expected_abstention_reason` already
+use. `eval/golden_set.jsonl` is now 17 items (14 original + `neg-no-chunks` + these two);
+`backend/tests/test_eval_dialogue.py`'s two hard-coded counts are updated to match (same
+pattern as the previous `14 -> 15` fix in `c646ec2`).
