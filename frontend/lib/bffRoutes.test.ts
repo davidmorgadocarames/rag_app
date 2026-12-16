@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import * as api from "./api.ts";
 import * as dataExportApi from "./api/dataExport.ts";
+import * as docBucketApi from "./api/docBucket.ts";
 import * as streamApi from "./api/stream.ts";
 import { isAllowedUpstreamPath } from "./bffRoutes.ts";
 
@@ -408,5 +409,59 @@ test(
     assert.ok(seen.includes("POST /stream/v2/chat"));
     assert.ok(seen.includes("POST /stream/v2/task-1/stop"));
     assert.ok(seen.includes("GET /stream/v2/task-1"));
+  },
+);
+
+// --- T17.3b.6 (block docgen-bucket): the same DEBT-073-style guard, for lib/api/docBucket.ts
+//
+// Same reasoning as the dataExport/stream guards above, scoped to the two admin doc-bucket
+// routes -- `previewAll=true` since they are `stage: "dormant"` (fails on the old code:
+// before this test existed, nothing tied `docBucket.ts` to `bffRoutesFeatures.ts` at all).
+
+const DOC_BUCKET_ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
+  adminDocBucketGet: () => docBucketApi.adminDocBucketGet("user-1"),
+  adminDocBucketSet: () =>
+    docBucketApi.adminDocBucketSet("user-1", "web", { capacity: 5, refill_seconds: 60 }),
+};
+
+test(
+  "T17.3b.6 guard, part 1: every callable docBucket.ts export is accounted for (fail-closed)",
+  () => {
+    const callable = Object.keys(docBucketApi).filter(
+      (k) => typeof (docBucketApi as unknown as Record<string, unknown>)[k] === "function",
+    );
+    for (const name of callable) {
+      assert.ok(
+        name in DOC_BUCKET_ROUTE_CALLS,
+        `lib/api/docBucket.ts exports a callable "${name}" this guard does not know about -- ` +
+          "add it to DOC_BUCKET_ROUTE_CALLS in bffRoutes.test.ts",
+      );
+    }
+  },
+);
+
+test(
+  "T17.3b.6 guard, part 2: every route lib/api/docBucket.ts actually calls is on " +
+    "bffRoutesFeatures.ts's DOC_BUCKET_ROUTES allow-list (previewAll=true), and stays " +
+    "refused while dormant (previewAll=false)",
+  async () => {
+    const seen: string[] = [];
+    for (const [name, invoke] of Object.entries(DOC_BUCKET_ROUTE_CALLS)) {
+      const call = await captureRoute(invoke);
+      seen.push(`${call.method} ${call.path}`);
+      assert.ok(
+        isAllowedUpstreamPath(call.method, call.path, true),
+        `docBucket.ts's ${name}() calls ${call.method} ${call.path}, which is NOT on ` +
+          "bffRoutesFeatures.ts's DOC_BUCKET_ROUTES allow-list (previewAll=true)",
+      );
+      assert.equal(
+        isAllowedUpstreamPath(call.method, call.path, false),
+        false,
+        `${name}()'s route must stay refused in the normal (non-preview) shape while dormant`,
+      );
+    }
+    assert.ok(seen.length === 2, "DOC_BUCKET_ROUTE_CALLS looks suspiciously small/large");
+    assert.ok(seen.includes("GET /admin/doc-bucket/user-1"));
+    assert.ok(seen.includes("PUT /admin/doc-bucket/user-1/web"));
   },
 );

@@ -67,6 +67,11 @@ _NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # T15.15.1 (block 15-reqpanel-be): see test_ownership_route_walker.py's own copy of
         # this entry for the full reason (admin-only, no per-requester owner).
         ("POST", "/admin/requests/{request_id}/actions"),
+        # T17.3b.6 (block docgen-bucket, dormant/X13): see test_ownership_route_walker.py's
+        # own copy of these two entries for the full reason (admin-only, no per-requester
+        # owner -- `user_id` names the target account being configured, never the requester).
+        ("GET", "/admin/doc-bucket/{user_id}"),
+        ("PUT", "/admin/doc-bucket/{user_id}/{channel}"),
     }
 )
 
