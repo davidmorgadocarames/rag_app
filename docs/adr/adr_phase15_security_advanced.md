@@ -862,12 +862,65 @@ describes. Every test uses its OWN freshly created and migrated database, never 
 shared session database, so this tool's own singleton row (`master_key_fingerprint`,
 `id = 1`) cannot collide with every other test file's accounts.
 
-**Self-reported boundary.** The row lock the tool takes (`SELECT ... FOR UPDATE` on
-`master_key_fingerprint`) serialises two concurrent rewrap attempts against each other, but
-takes no lock against the live API inserting a NEW `user_keys`/`user_mfa` row mid-rotation.
-The runbook step (below, for 15-P to transcribe into the private Azure runbook) therefore
-says to run rotation with the app scaled to zero, or to accept re-running the tool once more
-immediately afterwards (idempotent, see above) to pick up anything created meanwhile.
+**Fix (gaps-sec, 2026-12-15 — was a self-reported boundary, narrowed; closed for real in the
+gaps-sec fix round, 2026-12-16, DA-gaps-sec-2).** The row lock the tool takes (`SELECT ...
+FOR UPDATE` on `master_key_fingerprint`) serialises two concurrent rewrap attempts against
+each other; it previously took no lock against the live API inserting a NEW
+`user_keys`/`user_mfa` row mid-rotation, so such a row (wrapped under the OLD key, written
+after `keyrewrap` had already decided which rows to re-wrap) could be silently missed and
+stay unreadable once the fingerprint flipped to the NEW key. A fixed Postgres advisory lock
+(`rag_app.keyrewrap_guard`) now closes this: `keyrewrap.rewrap` holds `pg_advisory_xact_lock`
+(EXCLUSIVE) for the whole of its own transaction (auto-released at commit/rollback --
+nothing to forget), and every write path that can insert a new `user_keys`/`user_mfa` row
+(`POST /auth/register`, the admin-created-account and MFA-enroll routes in `api/admin.py`,
+and the operator CLI `rag_app.admin`) probes the same lock (`rag_app.keyrewrap_guard.
+rotation_in_progress`) right before its own insert for a fast, friendly `503` in the common
+case. The probe is a READ-ONLY `pg_locks` check, never an attempt to acquire the lock itself
+-- an earlier version used `pg_try_advisory_lock`/`pg_advisory_unlock` as a "try then
+release" probe, which is a real mutual-exclusion attempt on the same key: two unrelated,
+legitimate callers probing at the same instant could make one of them see "rotation in
+progress" even though neither was a rotation, confirmed by e2e flakiness (concurrent
+register/admin-create/MFA-enrol requests colliding with each other) in this block's own
+`--full` run, and fixed the same day.
+
+**The probe alone only narrowed the window, as this section originally (and honestly)
+said — a DA review (2026-12-15) found the probe-then-insert gap was not actually closed:
+a rotation could still start, take the lock, and run its snapshot read between the probe
+returning "no rotation running" and the write's own commit, silently missing that row.**
+DA-gaps-sec-2 (2026-12-16) closes it for real: every write path now ALSO takes a SHARED
+advisory lock on the same key (`rag_app.keyrewrap_guard.acquire_writer_lock`), held for the
+rest of its own transaction, right before the actual insert/update (never earlier than any
+unrelated commit the request makes first, e.g. a daily-cap reservation — see that module's
+docstring). Unlimited writers hold the SHARED lock concurrently with negligible contention
+in the common case, but Postgres's lock manager cannot grant the EXCLUSIVE rotation lock
+while any SHARED lock is held, and queues it strictly ahead of any LATER shared request
+(FIFO conflict queueing) — so a write either commits (and is visible) strictly before a
+pending rotation acquires the lock, or blocks until that rotation's transaction ends and then
+runs against whichever key is current. No write can land in the gap any more.
+
+**DA-gaps-sec-r1-1 fix (2026-12-16, fix round 2).** Adding `acquire_writer_lock`'s SHARED lock
+above reintroduced the exact class of false positive the 2026-12-15 fix had already closed
+once, via a different mechanism: `rotation_in_progress`'s probe matched ANY granted lock on
+the key regardless of mode, so once ordinary writers started holding the SHARED lock, two of
+them overlapping (no rotation at all) made a third caller's probe wrongly report "rotation in
+progress". Confirmed directly against Postgres (throwaway container) before the fix landed.
+The probe now filters on `mode = 'ExclusiveLock'` — the only mode `acquire_rotation_lock` ever
+takes on this key — so it reports a rotation specifically, not "any holder".
+
+`backend/
+tests/security/test_keyrewrap.py` proves the probe's own collision-safety (many concurrent
+probes with no rotation running must all report `False`), that it still ignores concurrent
+SHARED writer-lock holders while still seeing a real EXCLUSIVE rotation holder
+(`test_rotation_in_progress_ignores_shared_writer_locks_but_still_sees_an_exclusive_rotation`),
+and, in the same file,
+`test_acquire_writer_lock_genuinely_blocks_while_a_rotation_holds_the_exclusive_lock` proves
+a writer's SHARED-lock acquisition genuinely blocks/waits for real while a rotation holds
+the EXCLUSIVE lock, using two separate DB connections and a bounded `thread.join()`/
+`is_alive()` check (the SAME idiom the file's `rewrap`-side blocking test already uses), not
+a sleep-based guess. The runbook step (below, for
+15-P to transcribe into the private Azure runbook) now recommends scaling the app to zero
+before a real rotation only as an extra precaution (shorter rotations, no in-flight requests
+to wait out), not because the guard leaves a gap.
 
 **Runbook step (orchestrator note for 15-P — not written into Azure or the private runbook
 by this block):**
@@ -1680,6 +1733,30 @@ expression in source (not a literal) is outside what `secrag-postgres-url-with-p
 ever flag (by design, since those are never literal values either); gitleaks is one layer of
 the project's defence-in-depth (pre-commit, gate history scan, CI, GitHub secret scanning +
 push protection), never the only one.
+
+### DEBT-042 — mailbox-leak rule test (gaps-supply, 2026-12-16)
+
+The `secrag-real-sender-mailbox` rule above already existed (13-E) but had no test proving it
+actually fires, and `.env.example`'s `SMTP_*` placeholders were already documented. This block
+added `test_real_sender_mailbox_rule_matches_a_real_address_not_the_documented_placeholders`
+(regex-only) and `test_real_sender_mailbox_rule_fires_under_the_real_gitleaks_binary` (real
+`gitleaks` binary) in `backend/tests/test_devtools.py`. The fixture value (a real-shaped
+free-mail address) is built by `_mailbox_fixture()` from string parts **inside a function
+body** and is only ever written to a `tmp_path` file (outside git, deleted after the test) —
+it never appears as a contiguous literal anywhere in a tracked file, so the rule needs no
+allowlist entry at all.
+
+**Self-reported boundary found while writing this (F107, 2026-12-16):** the first version of
+this fix embedded the fixture as a top-level literal in `test_devtools.py` and added a
+per-rule, per-path `.gitleaks.toml` allowlist entry for it — correct in isolation (verified
+with the real binary that the allowlist stayed scoped to this one file/rule), but wrong for
+this repo's worktree layout: `~/proyectos/wt/*` are git worktrees sharing **one** object
+store, so the unpushed commit's objects were already reachable from every other worktree's
+own `gitleaks` run (each using *its own* branch's `.gitleaks.toml`, which does not carry this
+branch's allowlist addition) — `abstain-contract`'s merge push failed on this block's own
+fixture before this block ever pushed anything. The fix is the rule above: never let a
+literal matching value exist in any commit in the first place; an allowlist is not a
+substitute for that when multiple worktrees share history.
 
 ### T15.5.3–T15.5.7 — not implemented in this block (orchestrator's call)
 
