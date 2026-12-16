@@ -10,11 +10,11 @@
   — groundedness-label guard, thermometer) is a later block.
 - **Branch:** `blk/exam-v2-gate` (worktree-policy-v2, from `next`); `blk/exam-v2-facts` for
   T15.17.7.
-- **Related:** `status/proposals/2026-12-04_examen-e-iac-revision-en-cascada.md` (the
+- **Related:** the exam/IaC cascading review (the
   cascading review this whole exam-v2 sub-phase implements, DEC-090); `docs/adr/` phase 14's
   `adr_phase14_assistant.md` (DEC-064's seed-42/temperature-0 determinism story this block
-  extends); `status/blocks/exam-quarantine.md` (the quarantine mechanism this block's
-  deterministic checks are deliberately excluded from); `status/blocks/F79-investigate.md`
+  extends); the exam-quarantine block review (the quarantine mechanism this block's
+  deterministic checks are deliberately excluded from); the F79-investigate block review
   (the judge-flip investigation that led to DEC-090 D1's first real quarantine entry — the
   motivating case for "never trust the judge alone" this block's P3 checks generalise).
 
@@ -132,7 +132,7 @@ exactly as before this block, without requiring `exam-env` to have run first.
 
 ## exam-v2-facts decision (T15.17.7, block `exam-v2-facts`, 2026-12-05)
 
-Two follow-ups from the DA review of `exam-v2-gate` (`status/blocks/exam-v2-gate.md`), both
+Two follow-ups from the DA review of `exam-v2-gate` (its block review), both
 closed in the same block:
 
 1. **`required_facts` filled, conservatively — and corrected by a real run.** The first

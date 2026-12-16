@@ -1598,7 +1598,7 @@ accepted cost of reverting to pre-11.5 code, exactly as DA-11bF review's own not
 
 ## Decision — chunk dominance re-investigated, no safe general fix found (block retrieval-rank-fix, DEBT-090)
 
-**Scope.** `answer-followup-fix`'s own measurement (status/blocks/answer-followup-fix.md,
+**Scope.** `answer-followup-fix`'s own measurement (its block review,
 2026-12-09) found `dlg-followup-es-1-back` turn 1 ("¿Y los comandos del sistema operativo?",
 resolved by the router to `"How do I prevent OS command injection?"`) still fails the judge:
 the OS-command-specific cheat sheet (`cs-os-command-injection-defense`) ranks 4th of 4 in the
@@ -1711,11 +1711,11 @@ eval-baseline-relevant setting changed; `eval/baselines/**` is accordingly untou
 
 ## Decision — fusion-pool measured matrix fixes DEBT-090 (variant 1: heading prefix, DEC-099)
 
-**Scope.** DEC-099 (= package P1', `status/proposals/2026-12-09_debt-090-ruta-revision-en-cascada.md`
-Ronda 2 + Gemini's reply `status/proposals/contestacion_gemini_debt090_busqueda.md`): measure, in
+**Scope.** DEC-099 (= package P1', from the DEBT-090 path cascade review
+round 2 and the follow-up external reply it collected): measure, in
 order, stopping at the first variant that meets the rule on the EXISTING v1/v2 golden corpus (a new,
 user-reviewed focused set is measured too but does not gate this decision — see
-`status/blocks/fusion-pool_revision-usuario.md`): (1) hierarchical heading prefixed to the text the
+the fusion-pool user-review block review): (1) hierarchical heading prefixed to the text the
 cross-encoder scores; (2) weighted RRF / lower `k0`; (3) quota pool (4/4/2, 5/3/2).
 
 **Method.** A throwaway, isolated Postgres project (`secrag-fusionpool-diag`, its own
@@ -1791,7 +1791,7 @@ sensitive to batching/threading for a single, unbatched embed call) is a reasona
 attempted here (out of this block's scope and budget).
 
 **New, user-reviewed regression set (`eval/golden_set_v2_fusion_focus.jsonl`,
-`status/blocks/fusion-pool_revision-usuario.md`) — measured, not gating.** 1 of its 6 brand-new
+from the fusion-pool user-review block review) — measured, not gating.** 1 of its 6 brand-new
 items (`focus-oscmd-paraphrase-noliteral`, a paraphrase of the OS-command prevention question
 with none of the corpus's own words) still misses doc-level with the WINNING variant 1 (fixed
 instead by variant 2a and both quota variants, none of which won); the other 5 items (copies of

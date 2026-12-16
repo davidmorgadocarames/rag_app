@@ -121,16 +121,15 @@ def test_reworded_public_text_passes(tmp_path: Path) -> None:
 
 
 def test_repository_docs_never_name_a_private_file() -> None:
-    """Same scan `private_names.main()` runs: pass each file's repo-relative path so the
-    (file, exact line text) grandfather list (pre-existing status/blocks|proposals/
-    citations predating the DA-22-attack-inventory-2 widening, see private_names.py) applies
-    -- a brand-new occurrence anywhere, or an edit to a grandfathered line, still fails here."""
+    """Same scan `private_names.main()` runs over every tracked public doc (DEBT-102: the
+    38 pre-existing ADR citations of a private planning path were reworded to neutral prose
+    and the exact-text grandfather list dropped, so this is now a plain, unconditional scan)."""
     if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
         pytest.skip("not a git checkout")
     hits = [
         h
         for path in private_names.tracked_markdown(REPO_ROOT)
-        for h in private_names.check_file(path, path.relative_to(REPO_ROOT).as_posix())
+        for h in private_names.check_file(path)
     ]
     assert hits == []
 

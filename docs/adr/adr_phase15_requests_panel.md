@@ -131,8 +131,8 @@ request it describes finishes exactly as it would without this call existing at 
 `running` sibling (no collision). `python tools/ops/dag.py validate` then reports exactly
 one new `ERROR` (`reqpanel-wire` ~ `21-B`, both touching `admin.py` verbatim) — `21-B` is
 `status: todo`, deep in Phase 21 behind `21-0`, not scheduled anywhere near this block's own
-short lifetime; see this block's own `status/blocks/reqpanel-wire.md` "Needs the user's
-decision" for the orchestrator's options.
+short lifetime; see this block's own review "Needs the user's
+decision" section for the orchestrator's options.
 
 ### Self-reported boundary (this update)
 
