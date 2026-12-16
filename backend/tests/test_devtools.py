@@ -134,6 +134,18 @@ def test_repository_docs_never_name_a_private_file() -> None:
     assert hits == []
 
 
+def test_repository_source_files_never_use_denylisted_wording() -> None:
+    """T15.10.4 fix round 1: the neutrality wording denylist (`private_names.check_wording`,
+    see that module for the full word list and rationale) also scans every tracked source
+    file, not only Markdown -- confirmed clean end to end over the real repo (own module/own
+    test file exempt)."""
+    if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = (*private_names.tracked_markdown(REPO_ROOT), *private_names.tracked_source(REPO_ROOT))
+    hits = [h for path in tracked for h in private_names.check_wording(path)]
+    assert hits == []
+
+
 # --- threat-catalogue (T12.0.5) ---------------------------------------------------------
 
 _CATALOGUE_HEADER = (

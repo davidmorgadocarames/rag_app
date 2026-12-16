@@ -12,13 +12,13 @@ list) and never logged. The email may be passed with ``--email`` (not a secret) 
 when prompted.
 
 ``demo-account`` (T12.4.11, DEC-007) is a thin extension of the same bootstrap for the
-interview/demo friction problem (12b requires a verified email + idles out after 30 min):
+demo friction problem (12b requires a verified email + idles out after 30 min):
 ONE already-verified ``role='user'`` account, password a strong random value GENERATED
 here (never prompted, never an argument, never logged) and printed to stdout exactly once
 for the operator to copy -- erase it afterwards through the normal `DELETE /account` path
 (or the admin CLI has no special-case deletion of its own). Full demo-account tooling
 (self-service, multiple accounts, reset-on-demand) stays in 18.1.2; this is only the
-pre-interview "create one" step the 12b runbook procedure drives.
+"create one before a demo" step the 12b runbook procedure drives.
 """
 
 from __future__ import annotations

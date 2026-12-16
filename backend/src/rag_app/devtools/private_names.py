@@ -23,8 +23,11 @@ ordinary prose) plus the path-shaped names that are not safe as bare words on th
 path: the whole ``status/`` tree is the same private, git-excluded planning folder, only
 ``status/phase-`` was ever matched until now — DA-22-attack-inventory-2 found a doc heading
 that named ``status/blocks/21-0.md`` and the gate did not catch it). The wording denylist
-(below) is a second, independent check folded into the same step. Exit code: 0 no hit, 1 at
-least one.
+(below) is a second, independent check folded into the same step: it runs over every tracked
+Markdown file AND every tracked ``*.py``/``*.sh``/``*.ts``/``*.tsx``/``*.yaml``/``*.yml``/
+``*.toml`` source file (comments and strings are public too), except this module's own file
+and its own regression test (both must literally name the denylisted words). Exit code: 0 no
+hit, 1 at least one.
 """
 
 from __future__ import annotations
@@ -107,6 +110,22 @@ _DENYLIST_PATTERNS = [
     re.compile(r"\bstudent[ -](credit|budget)\b", re.IGNORECASE),
 ]
 
+# Source file extensions the wording denylist also scans (comments/docstrings/strings in
+# source are just as public as a Markdown doc). Not extended to `_PATTERNS` (the private
+# planning-file-name check) -- that one stays Markdown-only, unchanged.
+_SOURCE_GLOBS = ("*.py", "*.sh", "*.ts", "*.tsx", "*.yaml", "*.yml", "*.toml")
+
+# This module's own file names every denylisted word (to define the list); its own regression
+# test deliberately contains fixture lines that must match (to prove the positive case). Both
+# are excluded from the wording scan for the same reason `_BARE_NAMES` is never scanned against
+# this module itself: a checker is allowed to name the things it checks for.
+_WORDING_SELF_EXEMPT = frozenset(
+    {
+        "backend/src/rag_app/devtools/private_names.py",
+        "backend/tests/test_private_names_wording_denylist.py",
+    }
+)
+
 
 @dataclass(frozen=True)
 class PrivateNameHit:
@@ -145,21 +164,46 @@ def tracked_markdown(root: Path) -> list[Path]:
     return [root / name for name in out.split("\0") if name and (root / name).is_file()]
 
 
+def tracked_source(root: Path) -> list[Path]:
+    """Every tracked source file the wording denylist (but not the private-name check) also
+    scans -- excludes this module and its own regression test (see `_WORDING_SELF_EXEMPT`)."""
+    out = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--", *_SOURCE_GLOBS],
+        check=True,
+        capture_output=True,
+    ).stdout.decode("utf-8")
+    return [
+        root / name
+        for name in out.split("\0")
+        if name and name not in _WORDING_SELF_EXEMPT and (root / name).is_file()
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Public docs must never name a private planning file (DEBT-026)."
     )
     parser.add_argument("--root", type=Path, default=Path.cwd())
-    parser.add_argument("files", nargs="*", type=Path, help="default: every tracked *.md")
+    parser.add_argument(
+        "files", nargs="*", type=Path, help="default: every tracked *.md plus source files"
+    )
     args = parser.parse_args(argv)
 
-    files = args.files or tracked_markdown(args.root)
+    md_files = args.files or tracked_markdown(args.root)
+    source_files: list[Path] = [] if args.files else tracked_source(args.root)
+
     name_hits: list[PrivateNameHit] = []
     wording_hits: list[PrivateNameHit] = []
-    for path in files:
+    for path in md_files:
         name_hits.extend(check_file(path))
         wording_hits.extend(check_wording(path))
-    print(f"private-names: {len(files)} Markdown files checked")
+    for path in source_files:
+        wording_hits.extend(check_wording(path))
+
+    print(
+        f"private-names: {len(md_files)} Markdown files checked, "
+        f"{len(source_files)} source files checked for wording"
+    )
     for hit in name_hits:
         print(f"  NAMED {hit}", file=sys.stderr)
     for hit in wording_hits:

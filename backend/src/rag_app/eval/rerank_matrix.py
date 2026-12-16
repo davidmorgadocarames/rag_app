@@ -48,7 +48,7 @@ V2M3_MODEL = "BAAI/bge-reranker-v2-m3"
 V2M3_REVISION = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
 BASE_MODEL = "BAAI/bge-reranker-base"
 # Hub HEAD at measurement time (2026-10-05); MIT licence, read via the HF Hub API
-# (https://huggingface.co/api/models/BAAI/bge-reranker-base) — portfolio use allowed.
+# (https://huggingface.co/api/models/BAAI/bge-reranker-base) — any use allowed.
 BASE_REVISION = "2cfc18c9415c912f9d8155881c133215df768a70"
 
 # Frozen baseline (eval/latency_baseline.json, T11.3.5/ADR decision 8): rerank_inference
