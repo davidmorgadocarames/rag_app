@@ -10,7 +10,7 @@
 
 | Item | Result | Evidence |
 |---|---|---|
-| 10.5.1 Anonymous `POST /chat` | Closed: the endpoint now requires login (kept because the README documents it); tests for 401 / 200 / 422 | `53ee198`, merge `74b2314`; on Azure an anonymous `POST /chat` returns 401 |
+| 10.5.1 Anonymous `POST /chat` (route itself removed later, T15.21.5/DEC-119) | Closed: the endpoint required login (kept because the README documented it at the time); tests for 401 / 200 / 422 | `53ee198`, merge `74b2314`; on Azure an anonymous `POST /chat` returned 401 |
 | 10.5.2 Scale rule | Every Container App create/recreate uses `--min-replicas 0 --max-replicas 1`, followed by a scale check (private runbook) | Runbook |
 | 10.5.3 Resource providers | Compute, ContainerService, Communication, Monitor and KeyVault registered; quotas recorded | Runbook |
 | 10.5.4 Budget | Budget of €40 (annual grain) with actual-cost alerts at €10 / €20 / €30 / €40 and a forecast alert | Azure Cost Management |

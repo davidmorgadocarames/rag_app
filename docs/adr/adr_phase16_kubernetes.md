@@ -617,7 +617,7 @@ live-FAIL CNPG failover timeout need the room). `scripts/gate.sh --k8s` real run
 never committed, the manifests stay `:placeholder`): **PASS, 268s** (Valkey pod-kill,
 crash-loop back-off, CNPG failover all real PASSes; the three image-dependent drills an
 explicit, named SKIP). `gate.sh --fast`/`--full` and CI results are in
-`status/blocks/16-C2.md`.
+the 16-C2 block review.
 
 ## k3d-reboot (2026-12-06): the cluster did not survive a PC/Docker Desktop restart
 

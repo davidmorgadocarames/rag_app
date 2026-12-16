@@ -67,7 +67,7 @@ replacing it or forking a parallel format:
   is judged `correct: true` — but the generated answer text is anomalous: a bare `"[1]"` citation
   marker with no prose at all. The judge still called it CORRECT, which is itself a small,
   separate finding (a near-empty, citation-only "answer" should probably not pass a correctness
-  check) — recorded for the orchestrator in `status/blocks/14-A2.md` rather than acted on here
+  check) — recorded for the orchestrator in the 14-A2 block review rather than acted on here
   (out of this block's scope: T14.0.4/T14.0.5 build the measurement, not fix `judge_correctness`
   or the prompt that produced the thin answer).
 - **Item count is a first pass, not a ceiling.** The Phase 14.0 plan calls for roughly 60
@@ -105,7 +105,7 @@ prints every value-vs-floor comparison every run, but never fails on a v2 metric
 `gate.sh --full` stays green on this "before" baseline as required. Alternatives: enforce now
 (would fail `--full` until the router exists) or enforce only the one floor arguably already met
 (`conversational_reply_rate`, predates Phase 14) — recorded as a deviation for the
-orchestrator/user in `status/blocks/14-A2.md`, not applied here.
+orchestrator/user in the 14-A2 block review, not applied here.
 
 ### "Before" baseline (measured, golden set v2, 48 items / 63 turns)
 
@@ -1224,8 +1224,8 @@ DEC-066's own concrete 6-change plan, implemented exactly:
    per the brief) now exports it before every `ollama serve` it starts — outside this block's
    `touches`, confirmed already done before this block began. **Follow-up needed, not done by
    this block (outside `touches`):** `scripts/gate.sh` should warn when it finds a native
-   Ollama server already running WITHOUT the var — recorded in `status/blocks/
-   router-reliability.md`, not implemented here (another branch, `f24-check`, also edits
+   Ollama server already running WITHOUT the var — recorded in the
+   router-reliability block review, not implemented here (another branch, `f24-check`, also edits
    `scripts/gate.sh`; this block was briefed not to touch it).
 
 ### Order preserved (security)
@@ -1887,8 +1887,8 @@ deployment is chosen.
   `chat_json`'s `strict: true` structured output (still unconfirmed against a live Azure
   endpoint as of this block — no block has made that live call yet).
 - **Pricing for every candidate model is unverified.** `az` has no token-pricing query; this
-  agent had no web-fetch tool this session, so per-1M-token prices in `status/blocks/
-  14.7-migration.md`'s comparison table are either this agent's training-time knowledge (for
+  agent had no web-fetch tool this session, so per-1M-token prices in the
+  14.7-migration block review's comparison table are either this agent's training-time knowledge (for
   `gpt-5-mini`/`gpt-5-nano`/`gpt-4.1-mini`/`gpt-4o-mini`, which predate this agent's knowledge
   cutoff) or explicitly marked "unverified" (for the newer model families the account lists).
   The orchestrator/user must confirm current pricing on the public Azure OpenAI pricing page
@@ -2016,7 +2016,7 @@ block file):**
    enough to see the reasoning/visible token RATIO, not a substitute for phase (c)'s real
    pipeline run.
 3. **Phase (c)'s token/EUR numbers are the PLAN's own ESTIMATE** (`TOKENS_IN_PER_QUESTION`/
-   `TOKENS_OUT_PER_QUESTION`, `status/blocks/14.7-migration.md` §4's arithmetic), not measured
+   `TOKENS_OUT_PER_QUESTION`, from the 14.7-migration block review §4's arithmetic), not measured
    per-call `usage` the way phase (b) is. Wiring real per-call usage through
    `DialogueTurnResult`/`rag_app.eval.runner` would need touching files outside this block's
    declared `touches` — left as a follow-up for whichever block next extends the v2 eval runner's
@@ -2032,7 +2032,7 @@ block file):**
 Part 2b's `DEFAULT_PRICES_PATH` pointed unconditionally at `REPO_ROOT/status/azure_prices.json`.
 `status/` is a symlink into the private planning folder **only in the main repo clone**
 (`~/proyectos/rag_app`) — a `git worktree` such as `~/proyectos/wt/14-A1` has no such symlink; its
-own `status/` tracks only `status/blocks/` in git, never `azure_prices.json`. A user running
+own `status/` only tracks the per-block review files in git, never `azure_prices.json`. A user running
 `openai_live_check.sh` from that worktree (the worktree this whole block has been developed in)
 would have hit a raw, unhelpful `FileNotFoundError` at the cost guard before any Azure call — not
 unsafe (no call would have been made), but not a clear failure either, and with no alternative
@@ -2280,7 +2280,7 @@ start unless `DATABASE_URL` is already set (never a silent fall-back to the dev 
 --check-config` and a real `bash scripts/azure/openai_live_check.sh --preflight-only` (gate DB
 up → migrate → seed restore → both checks OK → teardown, no env file, no Azure call) both ran
 successfully on the development machine during this block — see "Part 2f" in
-`status/blocks/14.7-migration-live.md` for the quoted output. A second run with the gate lock
+the 14.7-migration-live block review for the quoted output. A second run with the gate lock
 deliberately held by another process confirmed the non-blocking refusal fires correctly.
 
 **Known limitations (self-reported, not just design) — part 2f:**
@@ -2756,7 +2756,7 @@ change exists to revert.
 answer-language)
 
 **Context.** A live measurement (2026-12-06,
-`status/proposals/2026-12-06_medicion-multipeticion-espanol.md` section 2) found that
+the multi-request Spanish-language measurement review section 2) found that
 `generation._SYSTEM_PROMPT`/`build_messages()` carried NO instruction about which language to
 answer in: the model only ever "guessed" from the user's own message and the (English)
 retrieved context. The measurement caught the guess fail in a live, controlled repro —
@@ -3056,7 +3056,7 @@ negative-control tests, byte-identical before and after).
 
 ## Decision — generation reads every chunk for a "how do I prevent" question, and a genuine follow-up now gets the resolved query (DEBT-088 B1+B2, block answer-followup-fix)
 
-**Measured.** `status/proposals/es-judge-measure_2026-12-08.md` section 5, from 9 real
+**Measured.** From the es-judge-measure review section 5, from 9 real
 `--full`/exam-v2 runs (2026-12-05→08): the golden-set items `es-sqli-prevent` and
 `dlg-followup-es-1-back` turns 0/1 failed the judge in 9/9 runs each, and the English
 twin's own t1 (`dlg-followup-1-back` "What about OS commands?") failed the same way — not a
@@ -3104,7 +3104,7 @@ exact retrieved chunk text/order the live gate run saw, which a hand-built fixtu
 reliably recreate from the measurement's own description alone. The rule's wording is pinned
 by a static test (`test_system_prompt_requires_reading_every_chunk_for_prevention_questions`);
 its real-world effect is proven by the golden-set item itself passing in this block's own
-`--full` run (see `status/blocks/answer-followup-fix.md`), not by a synthetic live test here.
+`--full` run (see the answer-followup-fix block review), not by a synthetic live test here.
 
 **B2 — a follow-up answered "what is X" instead of "how do I prevent X".**
 `dlg-followup-es-1-back`/`dlg-followup-1-back` turn 1 ("¿Y los comandos del sistema
@@ -3123,7 +3123,7 @@ follow-up's own missing intent framing is the gap this closes. Wired into all th
 points `retrieval_query` already reaches (`generation.answer_question`,
 `.answer_question_stream`, `eval.runner.evaluate_dialogues` — the last one was missing from
 this block's original, medium-confidence `touches` list; added as a living-graph addition,
-see `PARALLEL_PLAN.md`'s own note on this block, because it is the actual code path the
+see the project plan's own note on this block, because it is the actual code path the
 gate's `--full` golden-set-v2 run scores, not the live API).
 
 **Why this is safe for `answer_question` even though it can never observe `intent ==
@@ -3143,12 +3143,12 @@ bug the measurement found: the router's own `standalone_query` resolved to Spani
 ("¿Cómo me defiendo de la inyección SQL?") instead of English, degrading retrieval against
 the English-only corpus. B2 (this block) fixes the GENERATION framing for this turn, but
 cannot fix which chunks retrieval found in the first place. Routed into the `multi-request`
-block (B3's own note in `PARALLEL_PLAN.md`), which already touches the router's
+block (B3's own note in the project plan), which already touches the router's
 `standalone_query`/`sub_queries` construction.
 
 ## Decision — external output guard: four controls outside the generator (DEC-115/118/119, block guardrail-fix-1)
 
-**Principle (DEC-115, recon `status/blocks/guardrail-confirm.md`).** An important rule about
+**Principle (DEC-115, recon from the guardrail-confirm block review).** An important rule about
 what the assistant may say must be enforced by code OUTSIDE the generator, never left to a
 system prompt's own wording alone, however well that prompt has measured so far — a prompt
 can always be partially ignored by the model; code that runs after generation cannot be.
@@ -3234,7 +3234,7 @@ equivalent on `/chat/stream` and were retired instead, their guarantees already 
 `test_reranking.py`'s direct singleton test and `test_chat_stream.py`'s own DB-backed
 coverage.
 
-**Eval floors (re-measured, see `status/blocks/guardrail-fix-1.md` for the exact numbers).**
+**Eval floors (re-measured, see the guardrail-fix-1 block review for the exact numbers).**
 `greeting_reply_p95_s`, `conversational_reply_rate`, `clarification_rate`,
 `correct_abstention`, `abstention_no_claims_rate`, `intent_accuracy`,
 `follow_up_resolution` must all hold at this block's own stated floors; the abstention rate
@@ -3245,7 +3245,7 @@ rank-claim case to grounded and nothing wider).
 
 ## Decision — security alerts, an index-time instruction scan, limiter eviction, and streamed link stripping (guardrail-confirm items 5/7, X2/X3, block guardrail-fix-2)
 
-Three independent, small controls, confirmed-gap-driven (`status/blocks/guardrail-confirm.md`
+Three independent, small controls, confirmed-gap-driven (the guardrail-confirm block review
 items 5 and 7, extra findings X2 and X3) — none changes a reply's TEXT; all three are
 detection/eviction/output-hygiene closing a visibility or memory gap the recon already named.
 
@@ -3318,7 +3318,7 @@ regardless of the real false-positive rate, because it never removes content —
 measurement itself (how many of the 322 real chunks the classifier actually flags, and
 whether any flagged one is a genuine false positive worth a classifier refinement) is listed
 as a heavy step for the orchestrator/user to run once a real corpus + DB session is available
-(`status/blocks/guardrail-fix-2.md`).
+(the guardrail-fix-2 block review).
 
 **X2 — `RateLimiter` eviction (T15.21.8).** `rag_app.ratelimit.RateLimiter._buckets` grew one
 entry per distinct key FOREVER before this block — an attacker rotating IPs/emails could grow

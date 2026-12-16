@@ -124,7 +124,7 @@ question/chunk/user text, added to `SAFE_METRIC_LABELS`/the `rag_app.features` r
 ## cache-A-fix: A-1/M-1/M-3 (2026-12-05 audit of block cache-A)
 
 Block 15-D wired the cache into `generation.py`/`ingestion.py`/`purger.py` as planned above; a
-read-only audit of the result (`status/proposals/2026-12-05_auditoria-cache-A.md`) found one real
+read-only audit of the result (the cache-A audit review) found one real
 **thread-safety bug (A-1)**, one real **cross-process invalidation gap (M-1)** and one real
 **config-robustness gap (M-3)** — fixed in this follow-up block, `cache-A-fix`, per the project
 rule that a confirmed bug is fixed in the next block, never parked. The hardening items the same

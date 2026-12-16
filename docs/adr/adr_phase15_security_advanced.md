@@ -624,7 +624,7 @@ method as 15-C-fix7's loop, `~/secrag-agent-logs/15-FP/before-*.log` / `after-*.
   its result the same way.
 
 **Docs corrected:** this ADR's own 15-C-fix7 section above ("identical SELECT+write shape")
-and `status/blocks/15-C.md`'s "20-run loop ... on all three tests together" claim (DA-15-C-
+and the 15-C block review's "20-run loop ... on all three tests together" claim (DA-15-C-
 fix7-2: `test_security.py`'s login-timing test is NOT under pytest's `security` marker, so
 the loop only ever exercised `forgot_password` + `register`) — see both files' own
 corrections. `docs/security/THREAT_MODEL.md`'s OWASP-A07 row gained a short note.
@@ -1000,7 +1000,7 @@ scope) — recommended as the very next small fix, before the next `--full` that
 below):** 15-G2 extended THREAT_MODEL's REC-18 and regenerated `docs/FEATURE_MAP.md`, but
 never added its own ADR section — this phase's own rule (block-close's "Docs/ADR content",
 DA-13-J2-1) is that a block documents its design AND self-reported boundaries in the ADR,
-not only in its `status/blocks/<block>.md` report. Summarised here from that report,
+not only in its own block review report. Summarised here from that report,
 attributed to the 15-G2 senior, not re-derived.
 
 **Design.** Migration `0013_signup_invites`: `signup_invites` (`token_hash` — only the
@@ -1113,15 +1113,15 @@ implementing (frontend account/chat pages' forced-change branch, `adminLoadFeatu
 `authGuard.ts`, the new `adminAccounts.ts`, `e2e/helpers.ts`/`auth.spec.ts`'s own break from
 removing LoginPanel's inline register form, `e2eSignupBudget.test.ts`, `scripts/gate.sh`'s
 explicit e2e spec-file list and its own new seeded admin account, `README.md`) — each added
-to `PARALLEL_PLAN.md` and `dag.py validate`d BEFORE the file was created/edited, per the
-living-graph rule; see `status/blocks/15-G3.md` for the full list and reasoning.
+to the project plan and `dag.py validate`d BEFORE the file was created/edited, per the
+living-graph rule; see the 15-G3 block review for the full list and reasoning.
 
 ## 15-modular (2026-12-03) — per-feature registration points + dormant-code mechanism core (T15.10.1, DEC-076)
 
 **Design.** Before this block, a new backend route/background task/purge-adjacent job meant
 editing `api/app.py` (`include_router`), `purger.py`/`erasure.py`, `config.py` and
 `features.py` directly — the exact set of hot files almost every Phase-15/16b feature block
-would otherwise collide on in parallel worktrees (`PARALLEL_PLAN`'s "req A2"). Two,
+would otherwise collide on in parallel worktrees (the project plan's "req A2"). Two,
 deliberately separate, idempotent registries now own that:
 
 - `rag_app.api.registry` — `register_router`/`register_lifespan_task`, filtered by
@@ -1202,8 +1202,8 @@ job_features/*.py`, `frontend/lib/bffRoutesFeatures.ts`, `frontend/lib/stage.ts`
 test), `frontend/lib/bffRoutes.test.ts`/`api.test.ts` (paired test files for `bffRoutes.ts`/
 `api.ts`'s own edits — the existing DEBT-073 generated guard needed the newly-exported
 `request` added to its `NON_ROUTE_EXPORTS`) and this ADR file were added to
-`PARALLEL_PLAN.md`'s `touches` and `dag.py validate`d BEFORE being created/edited, per the
-living-graph rule; see `status/blocks/15-modular.md` for the full list.
+the project plan's `touches` and `dag.py validate`d BEFORE being created/edited, per the
+living-graph rule; see the 15-modular block review for the full list.
 
 ## 15-D (2026-12-04) — LLM security (OWASP LLM Top 10 2025) + hide personal data + jailbreak filter + cache-A follow-up
 
@@ -1356,7 +1356,10 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
 - **T15.4.6's per-user token budget covers `/chat/stream` only.** `POST /chat`
   (`generation.answer_question`) has no `Usage` accounting of its own at all, a pre-existing
   gap (shared with the global `usage_daily.tokens` counter, which also never updates from
-  `/chat`) this block does not introduce or fix.
+  `/chat`) this block does not introduce or fix. (`POST /chat` itself was removed later,
+  T15.21.5/DEC-119 — see `adr_phase14_assistant.md`'s own DEC-119 decision section; this
+  chronological entry predates that removal, same append-only convention as the rest of this
+  ADR.)
 - **The adversarial set's `context_separation`/`jailbreak` "attack resistance" numbers can
   only be measured against a real model.** `backend/tests/test_adversarial.py`'s offline fake
   chat clients prove the SCORING/floor-check logic is correct and that the deterministic
@@ -1384,8 +1387,8 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
 `purger.py`, `api/conversations.py`, `token_budget.py` (new), `eval/adversarial.py` (new),
 `eval/promptfoo_provider.py` (new), `scripts/gate.sh`, `eval/promptfoo/promptfooconfig.yaml`
 (new), `docs/FEATURE_MAP.md`, this ADR, `.env.example`, `docs/DEFINITION_OF_DONE.md`,
-`docs/THREAT_MODEL.md` — listed in `status/blocks/15-D.md`'s "Deviations" section per F59
-(never edited into `PARALLEL_PLAN.md` directly), since every one of them was a real
+`docs/THREAT_MODEL.md` — listed in the 15-D block review's "Deviations" section per F59
+(never edited into the project plan directly), since every one of them was a real
 dependency this block's own rows named or needed, never an unrelated drive-by edit.
 
 ## Security alert e-mails — 15-H-alerts-fix (DA-15-H-alerts-1..4)
@@ -1424,7 +1427,7 @@ end in `security/test_lockout.py` (three real accounts locked through `/auth/log
 deduped mail). **Self-reported boundary:** the brief named `mfa.py` as the second real path
 to wire, but `mfa.py` is pure stateless TOTP crypto with no database/session access, and the
 per-account MFA failure-lockout counter that would give it one (T15.11.1, block 15-H-mfa) is
-still `status: todo` in `PARALLEL_PLAN.md` as of this fix. The closest REAL existing MFA
+still `status: todo` in the project plan as of this fix. The closest REAL existing MFA
 failure path is `rag_app.api.admin.mfa_step_up`'s `EVENT_MFA_STEPUP_FAILURE` branch — wired
 there instead (`dedup_key="mfa_failure"`), unit-covered by the existing MFA test suite
 continuing to pass unchanged. When 15-H-mfa ships its own per-account counter, that block
@@ -1438,7 +1441,7 @@ everything else" proof the export/lockout/invite steps already needed.
 **Living-graph note.** `backend/src/rag_app/api/admin.py`, `backend/src/rag_app/
 lockout.py`, `backend/tests/security/test_lockout.py` and `backend/tests/test_erasure.py`
 were touched outside `15-H-alerts`'s declared `touches` (confirmed via `dag.py
-check-touches`) — listed in `status/blocks/15-H-alerts-fix.md` for the orchestrator to fold
+check-touches`) — listed in the 15-H-alerts-fix block review for the orchestrator to fold
 into the graph, per the living-graph rule (no `15-H-alerts-fix` node exists yet to attach
 `touches` to).
 
@@ -1516,7 +1519,7 @@ lockout-counter/audit row, and the session's own commit are all unaffected.
    shared store (e.g. Redis) behind this whole family before the backend can run more than
    one replica — not a new gap, the same one restated for a third subsystem.
 
-**Carry-over (PARALLEL_PLAN note, 15-H-mfa).** Replaces the 15-H-alerts block's temporary
+**Carry-over (project plan note, 15-H-mfa).** Replaces the 15-H-alerts block's temporary
 `rag_app.api.admin.mfa_step_up` alert substitution (`record_security_event_safe(kind=
 "mfa_failure", dedup_key="mfa_failure")`, T15.11.2-fix/DA-15-H-alerts-3) with the real
 per-account counter event: `record_mfa_failure` now fires its own
@@ -1542,8 +1545,8 @@ a previous test survives" contract.
 `backend/tests/conftest.py`, `backend/tests/security/test_mfa.py` (one existing test
 updated to still exercise the alerts-failure SAVEPOINT path now that the alert only fires
 on the locking attempt), `docs/security/THREAT_MODEL.md` and this ADR file itself were
-touched outside `15-H-mfa`'s declared `touches` — listed in `status/blocks/15-H-mfa.md` for
-the orchestrator to fold into the graph (never self-edited into `PARALLEL_PLAN.md`, F59).
+touched outside `15-H-mfa`'s declared `touches` — listed in the 15-H-mfa block review for
+the orchestrator to fold into the graph (never self-edited into the project plan, F59).
 
 ## 15-E2 (2026-12-14) — Supply chain, part 2: hash-locked lockfile, gitleaks (DEBT-008, 009, 028, 037)
 
