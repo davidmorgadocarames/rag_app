@@ -332,6 +332,7 @@ services:
     depends_on:
       - backend
       - alertmanager
+      - node-exporter
 
   # Alertmanager (T16.7.6, DEC-P4 A): receives Prometheus's alerts and sends them over SMTP to
   # the same local Mailpit sink the backend's own notifier uses (no auth/TLS, 127.0.0.1-only --
@@ -348,6 +349,28 @@ services:
       - "127.0.0.1:${DEV_ALERTMANAGER_PORT:-9093}:9093"
     depends_on:
       - mailpit
+
+  # DEC-145 = A (2026-12-16, block gaps-ops): Docker-mode equivalent of the k8s CNPG/
+  # kube-state-metrics backup signals (X12 parity, deploy/prometheus/alerts/backup.yml's
+  # `secrag-backup-docker` group) -- scripts/backup/local/push.sh/drill.sh (run on the HOST,
+  # outside any container, per DEBT-022) write their own metric atomically into
+  # ./deploy/prometheus/textfile-collector; this service only ever READS that one directory
+  # (`:ro`, --collector.disable-defaults + --collector.textfile only -- never the host's real
+  # filesystem/processes/network, no host-wide mount). Internal-only like the backend's own
+  # METRICS_PORT above (`expose`, never `ports`): only the `prometheus` service (same compose
+  # network) ever needs to reach it, so there is no host port to collide across worktrees
+  # (scripts/dev/worktree_env.sh derives a per-worktree block only for ports that ARE
+  # published).
+  node-exporter:
+    image: prom/node-exporter@sha256:d00a542e409ee618a4edc67da14dd48c5da66726bbd5537ab2af9c1dfc442c8a
+    command:
+      - --collector.disable-defaults
+      - --collector.textfile
+      - --collector.textfile.directory=/secrag-backup-metrics
+    volumes:
+      - ./deploy/prometheus/textfile-collector:/secrag-backup-metrics:ro
+    expose:
+      - "9100"
 
 volumes:
   # The development database lives in ONE fixed, external volume (T11.2.1). Before, `pgdata`

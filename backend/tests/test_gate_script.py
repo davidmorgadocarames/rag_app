@@ -980,6 +980,134 @@ def test_migrations_chain12_is_stable_across_different_absolute_paths(tmp_path: 
     assert len(chains[0]) == 12
 
 
+# ---------------------------------------------------------------------------
+# gate_check_replicas_preflight (gaps-ops, THREAT_MODEL.md:332-338): in-memory rate limiters
+# are correct only for exactly one live replica until the shared store (16-D/DEBT-097) lands --
+# the gate refuses any rendered manifest whose replicas/maxReplicaCount is > 1. Exercised via
+# the --check-replicas-preflight re-entrant entry point on a plain YAML fixture file, same
+# shape as --resolve-seed-files/--migrations-chain12 above: no kustomize/kubeconform/
+# kube-linter toolchain needed. These tests fail on the pre-fix gate.sh, which has neither the
+# flag nor the function and would simply print "unknown option".
+# ---------------------------------------------------------------------------
+
+
+def _check_replicas_preflight(
+    repo: Path, fixture: Path, overlay: str = "overlay"
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts" / "gate.sh"),
+            "--check-replicas-preflight",
+            str(fixture),
+            overlay,
+        ],
+        cwd=repo,
+        env=_gate_env(repo),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@needs_tools
+def test_replicas_preflight_passes_on_replicas_1(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    fixture = tmp_path / "rendered.yaml"
+    fixture.write_text("kind: Deployment\nspec:\n  replicas: 1\n", encoding="utf-8")
+    proc = _check_replicas_preflight(repo, fixture, "local")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@needs_tools
+def test_replicas_preflight_fails_on_replicas_above_1(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    fixture = tmp_path / "rendered.yaml"
+    fixture.write_text("kind: Deployment\nspec:\n  replicas: 3\n", encoding="utf-8")
+    proc = _check_replicas_preflight(repo, fixture, "aks")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "FAIL: aks sets replicas/maxReplicaCount > 1" in proc.stdout
+    assert "16-D" in proc.stdout
+    assert "replicas: 3" in proc.stdout
+
+
+@needs_tools
+def test_replicas_preflight_fails_on_scaledobject_max_replica_count_above_1(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    fixture = tmp_path / "rendered.yaml"
+    fixture.write_text("kind: ScaledObject\nspec:\n  maxReplicaCount: 5\n", encoding="utf-8")
+    proc = _check_replicas_preflight(repo, fixture)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "maxReplicaCount: 5" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# gate_render_overlay_or_fail (DA-gaps-ops-1): step_manifests' replicas pre-flight loop did a
+# SECOND, redundant `kustomize build` per overlay with no `else` branch -- if it failed (even
+# though smoke-16-1.sh, above it, already rendered the same overlay once successfully), `rc`
+# was never set and nothing was printed: a silent skip of the pre-flight, exactly what its own
+# Done-when forbids ("fails loudly, names the overlay... never a fake PASS"). These tests
+# fail on the pre-fix gate.sh, which has neither the flag nor the function and would simply
+# print "unknown argument: --render-overlay-or-fail".
+# ---------------------------------------------------------------------------
+
+
+def _render_overlay_or_fail(
+    repo: Path, directory: Path, out: Path, overlay: str = "overlay", **env: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "bash",
+            str(repo / "scripts" / "gate.sh"),
+            "--render-overlay-or-fail",
+            str(directory),
+            str(out),
+            overlay,
+        ],
+        cwd=repo,
+        env=_gate_env(repo, **env),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@needs_tools
+def test_render_overlay_or_fail_passes_when_kustomize_succeeds(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    stub_bin = tmp_path / "stubbin"
+    stub_bin.mkdir()
+    stub = stub_bin / "kustomize"
+    stub.write_text("#!/usr/bin/env bash\necho 'kind: Deployment'\n", encoding="utf-8")
+    stub.chmod(0o755)
+    out = tmp_path / "rendered.yaml"
+    proc = _render_overlay_or_fail(
+        repo, tmp_path, out, "local", PATH=f"{stub_bin}:{os.environ.get('PATH', '')}"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert out.read_text(encoding="utf-8").strip() == "kind: Deployment"
+
+
+@needs_tools
+def test_render_overlay_or_fail_fails_loudly_instead_of_silently_skipping(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    stub_bin = tmp_path / "stubbin"
+    stub_bin.mkdir()
+    stub = stub_bin / "kustomize"
+    stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    out = tmp_path / "rendered.yaml"
+    proc = _render_overlay_or_fail(
+        repo, tmp_path, out, "aks", PATH=f"{stub_bin}:{os.environ.get('PATH', '')}"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "FAIL: could not render aks for the replicas pre-flight" in proc.stdout
+
+
 @needs_tools
 def test_the_legacy_top_level_seed_is_used_when_it_matches_the_head(tmp_path: Path) -> None:
     """Backward compatibility (F31): a tree that predates the per-head layout still works
@@ -1461,6 +1589,10 @@ def test_github_actions_are_pinned_to_a_release_on_the_node24_runtime() -> None:
     # "docker/login-action", "azure/cli" and "azure/login" dropped (DEC-098, AZ-freeze-fix,
     # 2026-12-10): their only users, cd.yml and demo-guard.yml, were removed from next/main --
     # both actions now live only on the read-only `azure` branch, which this test never reads.
+    # "gitleaks/gitleaks-action" dropped (F109, 2026-12-16): the `gitleaks` job no longer
+    # uses that action at all -- it downloads+checksum-verifies the same pinned gitleaks
+    # release `.pre-commit-config.yaml` pins directly (see that job's own comment), so there
+    # is no `uses:` line, and no bundled-binary Node runtime, left to track here.
     min_node24_major = {
         "actions/checkout": 5,
         "actions/setup-node": 5,
@@ -1468,7 +1600,6 @@ def test_github_actions_are_pinned_to_a_release_on_the_node24_runtime() -> None:
         "actions/cache": 5,
         "docker/build-push-action": 7,
         "docker/setup-buildx-action": 4,
-        "gitleaks/gitleaks-action": 3,
     }
     uses_re = re.compile(
         r"uses:\s*(?P<name>[\w.-]+/[\w.-]+)@(?P<ref>[0-9a-f]{40}|v?\d[\w.-]*)"

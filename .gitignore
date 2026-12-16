@@ -95,3 +95,8 @@ Thumbs.db
 
 # --- Gate state (seed dump for the isolated gate project; scripts/gate.sh --make-seed) ---
 .gate/
+
+# --- Backup/drill metrics (DEC-145 = A, gaps-ops): scripts/backup/local/metrics.sh creates
+# this at runtime (mkdir -p) and docker-compose.yml's node-exporter mounts it read-only --
+# no placeholder file needed, nothing here is ever tracked.
+deploy/prometheus/textfile-collector/
