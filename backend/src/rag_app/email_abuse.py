@@ -52,7 +52,7 @@ import secrets
 from rag_app.ratelimit import RateLimiter
 
 # (capacity, refill_per_second): `capacity` requests let through immediately, then refills
-# at the steady-state rate below. Deliberately small -- this is a portfolio-scale app, not a
+# at the steady-state rate below. Deliberately small -- this is a small-scale app, not a
 # mail relay.
 _IP_CAPACITY = 20.0
 _IP_REFILL_PER_SECOND = _IP_CAPACITY / 3600  # 20 per hour per real IP

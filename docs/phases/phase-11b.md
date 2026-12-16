@@ -119,7 +119,7 @@ Apps, Postgres Flexible Server, Storage, Log Analytics) **€0.00** — Containe
 shows €0 in the standard `secrag-cae` environment, most likely the monthly free grant now
 covering this subscription's usage (open question, not assumed permanent). **11b total
 ≈ €0.025** against the ≈€0.15–0.35 estimate and the €1 cap. Subscription total since
-2026-09-01: **€6.17 of the €40** student budget. See
+2026-09-01: **€6.17 of the €40** budget. See
 [ADR 11 — Costs](../adr/adr_phase11_stability.md#costs) for the 11a row-43 figure (€0.0534 on
 2026-10-01) folded in at this close.
 

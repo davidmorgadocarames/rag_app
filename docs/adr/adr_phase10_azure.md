@@ -30,7 +30,7 @@
 
 - Runtime secrets (`DATABASE_URL`, `JWT_SECRET`, `DATA_MASTER_KEY`, `AZURE_OPENAI_*`) are
   supplied as **Container Apps built-in secrets** — escalate to Key Vault only if a real
-  need shows up; a portfolio-scale deployment doesn't warrant it yet.
+  need shows up; this scale of deployment doesn't warrant it yet.
 - CD authenticates to Azure with **OIDC federated credentials** (`azure/login`), so no
   long-lived Azure secret is stored in the repo. This extends norm #2 (no secrets
   committed); it does not add a new mechanism.
@@ -44,7 +44,7 @@
   unchanged and the default.
 - **Real per-token cost.** Azure OpenAI calls cost money per token, unlike local Ollama.
   The existing cost-aware rate limiting and per-user quotas bound request *volume*, which
-  is the main abuse lever — but they don't cap absolute spend. For a portfolio-scale
+  is the main abuse lever — but they don't cap absolute spend. For this scale of
   deployment we therefore **also set a hard monthly Azure budget alert** as a backstop;
   rate limiting alone is not treated as sufficient cost control.
 - **The eval gate still guards the deploy.** The pre-push gate (`scripts/gate.sh`) runs
