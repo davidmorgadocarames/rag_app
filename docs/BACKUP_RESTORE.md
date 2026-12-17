@@ -538,14 +538,26 @@ Cloud client itself, once a real `seal-seaweedfs-identities.sh` run restarted th
 and its `emptyDir` storage lost every bucket including `secrag-backups`. The second one left a
 real primary switchover stuck 30+ minutes retrying `barman-cloud-wal-archive` with the same
 `403 AccessDenied` on `CreateBucket`. Since `backup-objlock-init` cannot run as a real in-cluster
-Job yet (same `jobs`-image boundary as the paragraph above), a new `k8s_ensure_backup_bucket()`
-in `scripts/gate.sh`, called at the top of `step_k8s-chaos`, runs the admin identity against
-`secrag-backups` with the same arguments that Job already hard-codes — idempotent, so it is a
-no-op once that Job exists and runs for real. Verified live: this healed the already-stuck
-cluster from `1/2 ready` to `Cluster in healthy state` `2/2` in ~50s; `gate.sh --k8s` then
-PASSed both `k8s-chaos` and `k8s-backup-objlock`. See the ADR's "Fix round 2" section for the
-full write-up, including the residual risk this does not close (a SeaweedFS restart between
-`--k8s` gate runs still needs one of those runs, or an operator, to re-create the bucket).
+Job yet (same `jobs`-image boundary as the paragraph above), fix round 2 added
+`k8s_ensure_backup_bucket()` to `scripts/gate.sh`, called at the top of `step_k8s-chaos`, which
+runs the admin identity against `secrag-backups` with the same arguments that Job already
+hard-codes — idempotent, so it is a no-op once that Job exists and runs for real. Verified live:
+this healed the already-stuck cluster from `1/2 ready` to `Cluster in healthy state` `2/2` in
+~50s; `gate.sh --k8s` then PASSed both `k8s-chaos` and `k8s-backup-objlock`.
+
+**k8s-tooling-fix, fix round 3 (2026-12-17): the bucket-ensure step moved into
+`scripts/k8s/deploy-local.sh` itself, closing the "only a gate run re-creates it" residual.**
+Fix round 2 left an explicit residual: `secrag-backups` was only re-created when `gate.sh --k8s`
+happened to run (or an operator ran the same command by hand) — a real bring-up on its own
+still left CNPG's Barman Cloud client stuck after a SeaweedFS restart. `k8s_ensure_backup_bucket()`
+moved from `scripts/gate.sh` into `scripts/k8s/deploy-local.sh` (`stage_backup_bucket`, a new
+ordering stage between `APPLY_FOUNDATION` and `APPLY_CNPG`, `EXIT_BACKUP_BUCKET_FAILED=8` on
+failure) so **every** real bring-up re-creates the bucket idempotently — this is also the one
+place the logic now lives (removes the duplication DA-16a-s3-auth-r2-1 flagged).
+`step_k8s-chaos` no longer calls it separately; it relies on the `deploy-local.sh` call it
+already makes. See the ADR's "Fix round 3" section for the full write-up, including the
+residual risk still NOT closed (a SeaweedFS restart with no bring-up in between still needs the
+same `jobs`-image-dependent structural fix as 16a-k8s-prep/16-D).
 
 Wiring `objlock-init-job.yaml` into `scripts/k8s/deploy-local.sh`'s apply-and-wait ordering
 (it must complete before CNPG's first `ScheduledBackup` run) is left for whoever lands the real

@@ -17,6 +17,10 @@
 #      CronJobs, the Gateway/HTTPRoute stack) -- none of these has a correctness dependency on
 #      the stages below, so they are applied together right after the controllers are confirmed
 #      ready
+#   3b. ensure the real `secrag-backups` bucket exists (admin identity, idempotent) -- see
+#      k8s_ensure_backup_bucket() below (k8s-tooling-fix, 2026-12-17: moved here from
+#      scripts/gate.sh so every bring-up re-creates it, not only a `gate.sh --k8s` run; must run
+#      before step 4 applies the CNPG Cluster, which starts archiving WAL into it immediately)
 #   4. apply the CNPG `Cluster` + `ScheduledBackup`; wait for the Cluster to be Ready, THEN wait
 #      for CNPG to report its declaratively-managed `rag` role as reconciled (DEBT-078: closes
 #      the race where the roles Job below could otherwise run before `rag` actually has
@@ -37,7 +41,8 @@
 # documented X1 outcome today, not a smoke failure.
 #
 # Idempotent: safe to re-run against an already-deployed cluster (every `kubectl apply` and
-# `kubectl wait`/`kubectl rollout status` call is itself idempotent).
+# `kubectl wait`/`kubectl rollout status` call is itself idempotent, and so is
+# k8s_ensure_backup_bucket()'s own `s3_objlock.py init-bucket`).
 #
 # Usage:
 #   scripts/k8s/deploy-local.sh                 # real run against the current kube context
@@ -73,6 +78,7 @@ EXIT_CNPG_NOT_HEALTHY=4
 EXIT_ROLES_JOB_FAILED=5
 EXIT_MIGRATE_JOB_FAILED=6
 EXIT_ROLLOUT_FAILED=7
+EXIT_BACKUP_BUCKET_FAILED=8
 
 DRY_RUN=0
 TRACE_FILE=""
@@ -205,6 +211,75 @@ stage_foundation() {
   do_apply FOUNDATION "${files[@]}"
 }
 
+# k8s-tooling-fix (2026-12-17), moved here from scripts/gate.sh's `k8s_ensure_backup_bucket()`
+# (16a-s3-auth fix round 2) so every real bring-up -- not only a `gate.sh --k8s` run -- re-
+# creates the bucket, avoiding the duplication flagged as DA-16a-s3-auth-r2-1. Ensures the REAL
+# backup bucket (`secrag-backups`, CNPG's own Barman Cloud target -- cnpg/cluster.yaml's
+# `destinationPath`) exists with Object Lock enabled, using the ADMIN identity, before CNPG's
+# Cluster (stage_cnpg, right after this) ever tries to archive a WAL into it.
+# `deploy/k8s/base/services/seaweedfs.yaml`'s SeaweedFS pod has only `emptyDir` storage (by
+# design, see that manifest's own comment -- losing backup history, never live app data): a pod
+# restart wipes every bucket, and CNPG's Barman Cloud client only has the WRITE identity
+# (`seaweedfs-credentials`), which SeaweedFS refuses CreateBucket to (DEC-146: only the ADMIN
+# identity can -- confirmed live, 403 AccessDenied) -- without this, Barman's WAL archiving gets
+# stuck in a permanent retry loop, which left a real primary switchover stuck >30min waiting for
+# the old primary to finish archiving its last WAL segment (reproduced live, 2026-12-17). Same
+# host-side port-forward + `s3_objlock.py` workaround `step_k8s-backup-objlock` (scripts/gate.sh)
+# already uses, for the same reason: `objlock-init-job.yaml` (the REAL in-cluster Job that
+# should do this once, at install time) cannot run yet -- its `jobs` image is still
+# `:placeholder`/`ImagePullBackOff` (16a-k8s-prep/16-D boundary, unchanged by this fix). Runs the
+# EXACT same arguments (`--bucket=secrag-backups --retention-days=7
+# --write-identity-name=backup-writer`) that Job's manifest hard-codes, against the SAME
+# `seaweedfs-admin-credentials` Secret -- once a real `jobs` image lands and that Job starts
+# completing on its own, this becomes a no-op (init-bucket is idempotent), not a conflicting
+# second writer. Never touches the write identity's own policy/credentials. The Secret and the
+# `seaweedfs` Service/Deployment were both just applied moments earlier in THIS SAME run
+# (stage_foundation, above) -- unlike the old gate.sh call site (which ran long after a previous
+# deploy had already finished), the SealedSecrets controller may not have decrypted the Secret
+# yet, so this polls for it instead of checking once.
+k8s_ensure_backup_bucket() {
+  local waited=0
+  while ! kubectl -n "$NS" get secret seaweedfs-admin-credentials >/dev/null 2>&1; do
+    waited=$((waited + 2))
+    [ "$waited" -ge 20 ] \
+      && { log "FAIL: seaweedfs-admin-credentials Secret not found after ${waited}s -- run scripts/k8s/seal-seaweedfs-identities.sh"; return 1; }
+    sleep 2
+  done
+  kubectl -n "$NS" wait --for=condition=Available deployment/seaweedfs --timeout=60s \
+    || { log "FAIL: seaweedfs Deployment never became Available"; return 1; }
+  local admin_key admin_secret
+  admin_key="$(kubectl -n "$NS" get secret seaweedfs-admin-credentials -o jsonpath='{.data.ACCESS_KEY_ID}' | base64 -d)"
+  admin_secret="$(kubectl -n "$NS" get secret seaweedfs-admin-credentials -o jsonpath='{.data.SECRET_ACCESS_KEY}' | base64 -d)"
+  [ -n "$admin_key" ] && [ -n "$admin_secret" ] \
+    || { log "FAIL: seaweedfs-admin-credentials Secret has no ACCESS_KEY_ID/SECRET_ACCESS_KEY"; return 1; }
+  (
+    local port=18338 pf_pid rc=0 elapsed=0
+    kubectl -n "$NS" port-forward svc/seaweedfs "$port:8333" >/dev/null 2>&1 &
+    pf_pid=$!
+    # shellcheck disable=SC2329 # invoked indirectly via `trap cleanup EXIT` below
+    cleanup() { kill "$pf_pid" >/dev/null 2>&1 || true; wait "$pf_pid" 2>/dev/null || true; }
+    trap cleanup EXIT
+    while [ "$elapsed" -lt 15 ] && ! kill -0 "$pf_pid" 2>/dev/null; do sleep 1; elapsed=$((elapsed + 1)); done
+    sleep 2   # port-forward needs a moment after the process starts before it accepts connections
+    ACCESS_KEY_ID="$admin_key" SECRET_ACCESS_KEY="$admin_secret" \
+      python3 "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-backups --retention-days 7 \
+      --write-identity-name backup-writer \
+      2>&1 | sed 's/^/[deploy-local]   /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "[deploy-local] FAIL: init-bucket (admin identity) on secrag-backups (rc $rc)"; exit 1; }
+    echo "[deploy-local]   secrag-backups bucket ready (admin identity, idempotent) -- Barman Cloud can archive WAL"
+  )
+}
+
+stage_backup_bucket() {
+  log "ensure: BACKUP_BUCKET"
+  trace "ENSURE_BACKUP_BUCKET"
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  k8s_ensure_backup_bucket \
+    || fail_closed "$EXIT_BACKUP_BUCKET_FAILED" "BACKUP_BUCKET could not ensure the secrag-backups bucket (admin identity) -- CNPG's Barman Cloud WAL archiving would get stuck"
+}
+
 stage_cnpg() {
   local files=()
   if [ "$DRY_RUN" -eq 0 ]; then
@@ -308,6 +383,7 @@ main() {
   stage_namespace
   stage_controllers_ready
   stage_foundation
+  stage_backup_bucket
   stage_cnpg
   stage_roles_job
   stage_migrate_job

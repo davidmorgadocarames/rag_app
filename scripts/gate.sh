@@ -591,57 +591,6 @@ K8S_NS=secrag
 
 k8s_cluster_reachable() { kubectl get namespace >/dev/null 2>&1; }
 
-# 16a-s3-auth fix round 2: ensures the REAL backup bucket (`secrag-backups`, CNPG's own Barman
-# Cloud target -- cnpg/cluster.yaml's `destinationPath`) exists with Object Lock enabled, using
-# the ADMIN identity, before anything tries to archive a WAL into it. Needed on this shared,
-# persistent k3d cluster because `deploy/k8s/base/services/seaweedfs.yaml`'s SeaweedFS pod only
-# has `emptyDir` storage (by design, see that manifest's own comment): a pod recreate (e.g.
-# `seal-seaweedfs-identities.sh` rotating the mounted Secret) wipes every bucket, and CNPG's
-# Barman Cloud client only has the WRITE identity (`seaweedfs-credentials`), which SeaweedFS
-# refuses CreateBucket to (DEC-146: only the ADMIN identity can -- confirmed live, 403
-# AccessDenied) -- without this, Barman's WAL archiving gets stuck in a permanent retry loop,
-# which left a real switchover stuck >30min waiting for the old primary to finish archiving its
-# last WAL segment (reproduced live, 2026-12-17: `kubectl logs secrag-pg-1 -c postgres` showed
-# "AccessDenied) when calling the CreateBucket operation" on every barman-cloud-wal-archive
-# retry). Same host-side port-forward + `s3_objlock.py` workaround `step_k8s-backup-objlock`
-# below already uses, for the same reason: `objlock-init-job.yaml` (the REAL in-cluster Job
-# that should do this once, at install time) cannot run yet -- its `jobs` image is still
-# `:placeholder`/`ImagePullBackOff` (16a-k8s-prep/16-D boundary, unchanged by this fix). Runs
-# the EXACT same arguments (`--bucket=secrag-backups --retention-days=7
-# --write-identity-name=backup-writer`) that Job's manifest hard-codes, against the SAME
-# `seaweedfs-admin-credentials` Secret -- once a real `jobs` image lands and that Job starts
-# completing on its own, this becomes a no-op (init-bucket is idempotent), not a conflicting
-# second writer. Never touches the write identity's own policy/credentials.
-k8s_ensure_backup_bucket() {
-  kubectl -n "$K8S_NS" get secret seaweedfs-admin-credentials >/dev/null 2>&1 \
-    || { echo "  FAIL: seaweedfs-admin-credentials Secret not found -- run scripts/k8s/seal-seaweedfs-identities.sh"; return 1; }
-  kubectl -n "$K8S_NS" wait --for=condition=Available deployment/seaweedfs --timeout=60s \
-    || { echo "  FAIL: seaweedfs Deployment never became Available"; return 1; }
-  local admin_key admin_secret
-  admin_key="$(kubectl -n "$K8S_NS" get secret seaweedfs-admin-credentials -o jsonpath='{.data.ACCESS_KEY_ID}' | base64 -d)"
-  admin_secret="$(kubectl -n "$K8S_NS" get secret seaweedfs-admin-credentials -o jsonpath='{.data.SECRET_ACCESS_KEY}' | base64 -d)"
-  [ -n "$admin_key" ] && [ -n "$admin_secret" ] \
-    || { echo "  FAIL: seaweedfs-admin-credentials Secret has no ACCESS_KEY_ID/SECRET_ACCESS_KEY"; return 1; }
-  (
-    local port=18338 pf_pid rc=0 elapsed=0
-    kubectl -n "$K8S_NS" port-forward svc/seaweedfs "$port:8333" >/dev/null 2>&1 &
-    pf_pid=$!
-    # shellcheck disable=SC2329 # invoked indirectly via `trap cleanup EXIT` below
-    cleanup() { kill "$pf_pid" >/dev/null 2>&1 || true; wait "$pf_pid" 2>/dev/null || true; }
-    trap cleanup EXIT
-    while [ "$elapsed" -lt 15 ] && ! kill -0 "$pf_pid" 2>/dev/null; do sleep 1; elapsed=$((elapsed + 1)); done
-    sleep 2   # port-forward needs a moment after the process starts before it accepts connections
-    ACCESS_KEY_ID="$admin_key" SECRET_ACCESS_KEY="$admin_secret" \
-      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
-      --endpoint "http://127.0.0.1:$port" --bucket secrag-backups --retention-days 7 \
-      --write-identity-name backup-writer \
-      2>&1 | sed 's/^/  /'
-    rc="${PIPESTATUS[0]}"
-    [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (admin identity) on secrag-backups (rc $rc)"; exit 1; }
-    echo "  secrag-backups bucket ready (admin identity, idempotent) -- Barman Cloud can archive WAL"
-  )
-}
-
 # k8s-chaos (T16.2.4 generalises the single T16.1.8 check into the full drill set the task list
 # 16.2 names). Deploys the local overlay in the project's own enforced order
 # (scripts/k8s/deploy-local.sh, DA-16-B-1) with short stage timeouts -- APPLY_FOUNDATION
@@ -654,12 +603,16 @@ k8s_ensure_backup_bucket() {
 # frontend image are an explicit, named SKIP (see the end of this function) -- never a fake
 # PASS; this block manually verified them once with hand-built local images instead (recorded
 # in the 16-C2 block review, never scripted here).
+#
+# k8s-tooling-fix (2026-12-17): the admin-identity `secrag-backups` bucket-ensure step (16a-s3-
+# auth fix round 2's `k8s_ensure_backup_bucket()`) moved from here into
+# `scripts/k8s/deploy-local.sh` itself (`stage_backup_bucket`, between APPLY_FOUNDATION and
+# APPLY_CNPG) so every real bring-up recreates it, not only a `gate.sh --k8s` run -- see that
+# script and docs/adr/adr_phase16_kubernetes.md's "Fix round 2"/"Fix round 3" sections. That is
+# why `deploy_rc`'s own exit code (below) now also covers `EXIT_BACKUP_BUCKET_FAILED`.
 step_k8s-chaos() {
   command -v kubectl >/dev/null || { missing_tool "kubectl (scripts/k8s/install-tools.sh kubectl)"; return; }
   k8s_cluster_reachable || { echo "  FAIL: no k3d cluster reachable -- run scripts/k8s/cluster-up.sh first"; return 1; }
-
-  echo "  ensuring the real secrag-backups bucket exists (admin identity, 16a-s3-auth fix round 2)"
-  k8s_ensure_backup_bucket || return 1
 
   echo "  applying the local overlay (deploy-local.sh, short stage timeouts)"
   local deploy_rc=0
@@ -668,6 +621,9 @@ step_k8s-chaos() {
   case "$deploy_rc" in
     0 | 4 | 5 | 6 | 7)
       echo "  deploy-local.sh exit $deploy_rc (APPLY_FOUNDATION reached -- see that script's own exit codes)" ;;
+    8)
+      echo "  FAIL: deploy-local.sh exited 8 -- could not ensure the secrag-backups bucket (admin identity) before CNPG's Cluster was applied (see output above)"
+      return 1 ;;
     *)
       echo "  FAIL: deploy-local.sh exited $deploy_rc before APPLY_FOUNDATION (no cluster / controllers not ready)"
       return 1 ;;
@@ -755,6 +711,37 @@ k8s_chaos_crash_loop_backoff() {
   fi
 }
 
+# F112 (2026-12-17, k8s-tooling-fix): back-to-back --k8s runs (or a --k8s run right after this
+# very drill already ran once) can start this drill while CNPG is still rebuilding from the
+# PREVIOUS run's own failover -- reproduced live: deploy-local's own CNPG_HEALTHY check already
+# timed out (FAIL-CLOSED, tolerated by step_k8s-chaos's own exit-code handling), and the drill
+# then deleted a primary that was not actually stable, so "no new primary was promoted within
+# 240s" fired -- a true but MISLEADING message, since the real problem was that there was no
+# healthy cluster to drill in the first place. Bounded (<=5 min, same order of magnitude as the
+# drill's own 240s promotion wait): waits for CNPG to report BOTH `phase == "Cluster in healthy
+# state"` AND `readyInstances == instances` (>0) before ever touching the primary; refuses with
+# a clear, specific message instead of proceeding into a misleading drill failure.
+k8s_wait_cnpg_healthy_before_drill() {
+  # Overridable only for the test re-entrant entry point below (--k8s-wait-cnpg-healthy) --
+  # a real run always uses the 300s/5s default.
+  local timeout_s="${K8S_CHAOS_HEALTHY_WAIT_TIMEOUT:-300}" step="${K8S_CHAOS_HEALTHY_WAIT_POLL:-5}"
+  local waited=0 phase="" ready=0 total=0
+  while true; do
+    phase="$(kubectl -n "$K8S_NS" get cluster secrag-pg -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    ready="$(kubectl -n "$K8S_NS" get cluster secrag-pg -o jsonpath='{.status.readyInstances}' 2>/dev/null || true)"
+    total="$(kubectl -n "$K8S_NS" get cluster secrag-pg -o jsonpath='{.status.instances}' 2>/dev/null || true)"
+    if [ "$phase" = "Cluster in healthy state" ] && [ -n "$ready" ] && [ "$ready" = "$total" ] && [ "$ready" -gt 0 ] 2>/dev/null; then
+      echo "  CNPG cluster healthy before the drill (phase='$phase', readyInstances=$ready/$total, waited ${waited}s)"
+      return 0
+    fi
+    [ "$waited" -ge "$timeout_s" ] && break
+    sleep "$step"
+    waited=$((waited + step))
+  done
+  echo "  FAIL: CNPG cluster secrag-pg was not healthy before the failover drill after ${waited}s (phase='$phase' readyInstances=${ready:-?}/${total:-?}) -- refusing to delete the primary; this is a still-rebuilding/unhealthy cluster (e.g. from a previous run), not a drill failure"
+  return 1
+}
+
 # T16.2.4: writes a marker row through the CURRENT primary (local trust-authenticated `psql`
 # inside the pod, CNPG's own convention -- never the app's own credentials), deletes that
 # primary pod, waits for CNPG to promote the replica and for the cluster to report healthy
@@ -762,6 +749,7 @@ k8s_chaos_crash_loop_backoff() {
 # itself and that no data was lost.
 k8s_chaos_cnpg_failover() {
   echo "  CNPG failover drill: marker row -> delete the primary -> expect promotion, no data lost"
+  k8s_wait_cnpg_healthy_before_drill || return 1
   local old_primary marker
   old_primary="$(kubectl -n "$K8S_NS" get cluster secrag-pg -o jsonpath='{.status.currentPrimary}' 2>/dev/null)"
   [ -n "$old_primary" ] || { echo "  FAIL: could not read CNPG's current primary"; return 1; }
@@ -2627,6 +2615,14 @@ case "${1:-}" in
     # `kustomize` on PATH, no real deploy/k8s/overlays tree or kubeconform/kube-linter needed.
     shift
     gate_render_overlay_or_fail "$1" "$2" "${3:-overlay}"
+    exit $?
+    ;;
+  --k8s-wait-cnpg-healthy)
+    # Test-only re-entrant entry point (F112, k8s-tooling-fix): exercises
+    # k8s_wait_cnpg_healthy_before_drill() directly against a stubbed `kubectl` on PATH, no
+    # cluster/lock/log needed. K8S_CHAOS_HEALTHY_WAIT_TIMEOUT/_POLL (env) let a test shrink the
+    # real 300s/5s bounds so the FAIL path does not take 5 minutes to prove.
+    k8s_wait_cnpg_healthy_before_drill
     exit $?
     ;;
 esac
