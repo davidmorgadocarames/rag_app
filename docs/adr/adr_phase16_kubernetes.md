@@ -1183,7 +1183,16 @@ fix round 2 version. **Residual risk, still not fully closed:** this now covers 
 fix (a real in-cluster `backup-objlock-init` Job that reconciles continuously) still waits on
 the same `jobs`-image boundary as 16a-k8s-prep/16-D, unchanged by this block.
 
-Verified live is not claimed for this round (no cluster was available to this block at the time
-of writing — see the block's own report for the `gate.sh --k8s` run it did/did not get to run);
-all three fixes are proven by the stubbed-tool tests named above, each failing on the pre-fix
-scripts (commit `cc46bc4`).
+**Verified live, 2026-12-17** (`gate.sh --k8s` on the real, orchestrator-owned cluster, SHA
+`63bb83a`, PASS in 76s, `k8s-pass` marker recorded): the F112 wait and the bucket-ensure move
+were both exercised live and behaved exactly as designed — `k8s-chaos`'s own log shows
+`stage_backup_bucket` running inside `deploy-local.sh` between `apply: FOUNDATION` and
+`apply: CNPG`, finding `secrag-backups` already present and idempotently re-applying its Object
+Lock policy; and `k8s_chaos_cnpg_failover()` logging `CNPG cluster healthy before the drill
+(phase='Cluster in healthy state', readyInstances=2/2, waited 0s)` right before deleting the
+primary. F105 was **not** reproduced live this session (the serverlb was never actually stale)
+— it is proven only by the stubbed-tool test (`backend/tests/test_k8s_cluster_start.py`) and
+the original incident report. All three fixes also fail on the pre-fix scripts (commit
+`cc46bc4`) via the stubbed-tool/re-entrant-flag tests named above (proven without stashing: old
+file contents read via `git show cc46bc4:<path>` / `git archive cc46bc4` into a throwaway tree,
+new tests run against them).
