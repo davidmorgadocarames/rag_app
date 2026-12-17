@@ -8,12 +8,20 @@ never replaces, the real end-to-end proof `scripts/gate.sh`'s `backup-drill` /
 `k8s-backup-objlock` steps already run against real servers (see docs/BACKUP_RESTORE.md
 "Verification evidence -- credential scope").
 
+16a-s3-auth: also covers `_verify_auth_enforced` (DEC-147, the no-identity-config root cause
+fix) and the DEC-146 option A bucket-policy Deny (`_deny_policy_json`/`put_bucket_policy`/
+`get_bucket_policy`) -- same pure-stdlib, no-network discipline; the real end-to-end proof
+(anonymous/unknown-key/wrong-secret refused, a Deny policy overriding the identity's own Admin
+actions) was run live against throwaway/compose SeaweedFS containers, see
+docs/BACKUP_RESTORE.md "16a-s3-auth".
+
 Run directly: python3 scripts/backup/local/test_s3_objlock.py
 """
 from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import sys
 import unittest
@@ -286,6 +294,377 @@ class DrillRetentionDriftTest(unittest.TestCase):
         self.assertNotIn("RETENTION DRIFT", out)
         self.assertIn("FAIL (could not verify)", out)
         self.assertEqual(rc, 2)
+
+
+class _FakeHeadBucketClient:
+    """Minimal fake: only `head_bucket` matters to `_verify_auth_enforced`."""
+
+    def __init__(self, allowed: bool) -> None:
+        self.allowed = allowed
+
+    def head_bucket(self, bucket: str) -> bool:
+        return self.allowed
+
+
+class VerifyAuthEnforcedTest(unittest.TestCase):
+    """16a-s3-auth (DEC-147): `_verify_auth_enforced` is client-agnostic (takes already-built
+    clients, same convention as `_verify_credential_scope`) so this can be proven without any
+    network/Docker -- the real HTTP-level proof (anon/unknown-key/wrong-secret all refused by a
+    real SeaweedFS, the real credential still accepted) was run live, see
+    docs/BACKUP_RESTORE.md "16a-s3-auth"."""
+
+    def _run(self, anon_status: int, unknown_allowed: bool, wrong_allowed: bool, real_allowed: bool):
+        real = _FakeHeadBucketClient(real_allowed)
+        unknown = _FakeHeadBucketClient(unknown_allowed)
+        wrong = _FakeHeadBucketClient(wrong_allowed)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = s3_objlock._verify_auth_enforced(real, unknown, wrong, anon_status, "bucket")
+        return rc, buf.getvalue()
+
+    def test_everything_refused_and_real_credential_works_passes(self) -> None:
+        rc, out = self._run(anon_status=403, unknown_allowed=False, wrong_allowed=False, real_allowed=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("verify-auth-enforced: PASS", out)
+
+    def test_anonymous_access_allowed_fails(self) -> None:
+        rc, out = self._run(anon_status=200, unknown_allowed=False, wrong_allowed=False, real_allowed=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("NO Authorization header was ALLOWED", out)
+
+    def test_unknown_access_key_allowed_fails(self) -> None:
+        rc, out = self._run(anon_status=403, unknown_allowed=True, wrong_allowed=False, real_allowed=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown/never-configured access key was ALLOWED", out)
+
+    def test_wrong_secret_allowed_fails(self) -> None:
+        rc, out = self._run(anon_status=403, unknown_allowed=False, wrong_allowed=True, real_allowed=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("WRONG secret was ALLOWED", out)
+
+    def test_real_credential_refused_fails(self) -> None:
+        """The fix must not also lock out legitimate backup jobs."""
+        rc, out = self._run(anon_status=403, unknown_allowed=False, wrong_allowed=False, real_allowed=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("REAL credential was refused", out)
+
+    def test_every_failure_is_reported_at_once(self) -> None:
+        """If everything is broken, every reason is printed -- not just the first one found."""
+        rc, out = self._run(anon_status=200, unknown_allowed=True, wrong_allowed=True, real_allowed=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("NO Authorization header was ALLOWED", out)
+        self.assertIn("unknown/never-configured access key was ALLOWED", out)
+        self.assertIn("WRONG secret was ALLOWED", out)
+        self.assertIn("REAL credential was refused", out)
+
+
+class DenyPolicyTest(unittest.TestCase):
+    """16a-s3-auth (DEC-146 option A, real) + fix round 1 (DA-16a-s3-auth-2/-3): the Deny policy
+    document itself, and that `init-bucket` applies it on every branch (new bucket,
+    already-locked, already-unlocked) so re-running it also heals a removed/weakened policy."""
+
+    def test_deny_policy_json_shape(self) -> None:
+        policy = json.loads(s3_objlock._deny_policy_json("my-bucket", "backup-writer"))
+        self.assertEqual(policy["Version"], "2012-10-17")
+        statement = policy["Statement"][0]
+        self.assertEqual(statement["Effect"], "Deny")
+        # DA-16a-s3-auth-2: s3:DeleteObject must NOT be denied -- Object Lock itself refuses an
+        # in-force delete; a blanket Deny here would also block routine pruning of EXPIRED
+        # backups (see verify-expired-lock-deletable / VerifyExpiredLockDeletableTest below).
+        self.assertNotIn("s3:DeleteObject", statement["Action"])
+        # DA-16a-s3-auth-3: the policy must also protect itself (PutBucketPolicy/
+        # DeleteBucketPolicy), or the one write credential could remove the Deny.
+        self.assertEqual(
+            set(statement["Action"]),
+            {
+                "s3:PutBucketObjectLockConfiguration",
+                "s3:PutBucketVersioning",
+                "s3:DeleteBucket",
+                "s3:PutBucketPolicy",
+                "s3:DeleteBucketPolicy",
+            },
+        )
+        self.assertEqual(
+            set(statement["Resource"]),
+            {"arn:aws:s3:::my-bucket", "arn:aws:s3:::my-bucket/*"},
+        )
+        # Targets the WRITE identity by name (Principal), not the old blanket "*" -- NotPrincipal
+        # was tried and rejected live by this pinned build (400 InvalidPolicyDocument, see the
+        # module docstring); "Principal": "*" would also have denied the admin identity.
+        self.assertEqual(statement["Principal"], {"AWS": "arn:aws:iam::000000000000:user/backup-writer"})
+        self.assertNotIn("NotPrincipal", statement)
+
+    def test_deny_policy_json_default_write_identity_name(self) -> None:
+        policy = json.loads(s3_objlock._deny_policy_json("my-bucket"))
+        self.assertEqual(
+            policy["Statement"][0]["Principal"],
+            {"AWS": f"arn:aws:iam::000000000000:user/{s3_objlock.DEFAULT_WRITE_IDENTITY_NAME}"},
+        )
+
+    def test_apply_deny_policy_calls_put_bucket_policy(self) -> None:
+        calls: list[tuple] = []
+
+        class _FakeClient:
+            def put_bucket_policy(self, bucket: str, policy_json: bytes) -> None:
+                calls.append((bucket, policy_json))
+
+        s3_objlock._apply_deny_policy(_FakeClient(), "my-bucket", "backup-writer")  # type: ignore[arg-type]
+        self.assertEqual(len(calls), 1)
+        bucket, policy_json = calls[0]
+        self.assertEqual(bucket, "my-bucket")
+        self.assertEqual(json.loads(policy_json)["Statement"][0]["Effect"], "Deny")
+
+    def _init_bucket_args(self) -> "TestS3InitBucketArgs":
+        os.environ["FAKE_AK2"] = "ak"
+        os.environ["FAKE_SK2"] = "sk"
+        return TestS3InitBucketArgs()
+
+    def test_init_bucket_applies_deny_policy_on_every_branch(self) -> None:
+        """Covers all three cmd_init_bucket branches: newly created, already-locked, and
+        already-unlocked -- the Deny policy must be (re)applied on every one of them."""
+        for lock_state, head_bucket_exists in (
+            (None, False),       # bucket does not exist yet -> created fresh
+            ("Enabled", True),   # already exists, already locked
+            ("Disabled", True),  # already exists, NOT locked (warning path)
+        ):
+            with self.subTest(lock_state=lock_state, exists=head_bucket_exists):
+                args = self._init_bucket_args()
+                client = s3_objlock._client_from_args(args)
+                client.head_bucket = lambda b, e=head_bucket_exists: e  # type: ignore[method-assign]
+                client.get_bucket_object_lock_configuration = (  # type: ignore[method-assign]
+                    lambda b, s=lock_state: s
+                )
+                client.create_bucket_with_lock = lambda b: None  # type: ignore[method-assign]
+                client.put_bucket_object_lock_configuration = lambda b, d, m: None  # type: ignore[method-assign]
+                policy_calls: list[tuple] = []
+                client.put_bucket_policy = lambda b, p: policy_calls.append((b, p))  # type: ignore[method-assign]
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), unittest.mock.patch.object(
+                    s3_objlock, "_client_from_args", return_value=client
+                ):
+                    rc = s3_objlock.cmd_init_bucket(args)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(policy_calls), 1, "the Deny policy must be applied exactly once")
+
+
+class TestS3InitBucketArgs:
+    def __init__(self) -> None:
+        self.endpoint = "http://example.invalid"
+        self.bucket = "b"
+        self.access_key_env = "FAKE_AK2"
+        self.secret_key_env = "FAKE_SK2"
+        self.retention_days = 7
+        self.mode = "COMPLIANCE"
+        self.write_identity_name = "backup-writer"
+
+
+class PutGetBucketPolicyTest(unittest.TestCase):
+    """S3Client.put_bucket_policy/get_bucket_policy status handling, no network (same
+    `_request`-stubbing convention as GetBucketDefaultRetentionTest)."""
+
+    def _client_with_response(self, status: int, body: str):
+        client = s3_objlock.S3Client("http://example.invalid", "ak", "sk")
+        client._request = lambda *a, **kw: (status, {}, body.encode())  # type: ignore[method-assign]
+        return client
+
+    def test_put_bucket_policy_raises_on_failure(self) -> None:
+        client = self._client_with_response(403, "AccessDenied")
+        with self.assertRaises(s3_objlock.S3Error):
+            client.put_bucket_policy("b", b"{}")
+
+    def test_put_bucket_policy_accepts_200_and_204(self) -> None:
+        self._client_with_response(200, "").put_bucket_policy("b", b"{}")
+        self._client_with_response(204, "").put_bucket_policy("b", b"{}")
+
+    def test_get_bucket_policy_returns_none_when_absent(self) -> None:
+        client = self._client_with_response(404, "NoSuchBucketPolicy")
+        self.assertIsNone(client.get_bucket_policy("b"))
+
+    def test_get_bucket_policy_returns_body_when_present(self) -> None:
+        client = self._client_with_response(200, '{"Version":"2012-10-17"}')
+        self.assertEqual(client.get_bucket_policy("b"), '{"Version":"2012-10-17"}')
+
+    def test_get_bucket_policy_raises_on_other_errors(self) -> None:
+        client = self._client_with_response(500, "boom")
+        with self.assertRaises(s3_objlock.S3Error):
+            client.get_bucket_policy("b")
+
+
+class _FakeExpiredLockAdminClient:
+    """Test-setup-only fake: write_object + put_object_retention, same subset
+    `_verify_expired_lock_deletable` actually calls on its admin client."""
+
+    def __init__(self, put_object_retention_status: int = 200, put_object_raises: bool = False):
+        self.put_object_retention_status = put_object_retention_status
+        self.put_object_raises = put_object_raises
+
+    def put_object(self, bucket: str, key: str, data: bytes) -> str:
+        if self.put_object_raises:
+            raise s3_objlock.S3Error(500, "could not write")
+        return "admin-version-1"
+
+    def put_object_retention(self, bucket: str, key: str, version_id: str, mode: str,
+                              retain_until_iso: str) -> tuple[int, str]:
+        return self.put_object_retention_status, "ok" if self.put_object_retention_status == 200 else "denied"
+
+
+class _FakeExpiredLockWriteClient:
+    """Test-subject fake: only `delete_object` matters -- the one call
+    `_verify_expired_lock_deletable` actually evaluates."""
+
+    def __init__(self, delete_responses: list[tuple[int, str]]):
+        self.delete_responses = list(delete_responses)
+
+    def delete_object(self, bucket: str, key: str, version_id: str) -> tuple[int, str]:
+        return self.delete_responses.pop(0)
+
+
+class VerifyExpiredLockDeletableTest(unittest.TestCase):
+    """16a-s3-auth fix round 1 (DA-16a-s3-auth-2): no network, no real wait -- `time.sleep` is
+    patched to a no-op so this proves the DECISION LOGIC (refused while in force, allowed once
+    expired) instantly. The real timed proof against a throwaway SeaweedFS container is
+    documented in docs/BACKUP_RESTORE.md '16a-s3-auth fix round 1'."""
+
+    def _run(self, write_client, admin_client):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), unittest.mock.patch.object(s3_objlock.time, "sleep"):
+            rc = s3_objlock._verify_expired_lock_deletable(
+                write_client, admin_client, "bucket", "expirytest/", "COMPLIANCE", 1
+            )
+        return rc, buf.getvalue()
+
+    def test_refused_then_allowed_passes(self) -> None:
+        write_client = _FakeExpiredLockWriteClient([(403, "refused"), (204, "deleted")])
+        rc, out = self._run(write_client, _FakeExpiredLockAdminClient())
+        self.assertEqual(rc, 0)
+        self.assertIn("verify-expired-lock-deletable: PASS", out)
+
+    def test_delete_succeeding_while_in_force_fails(self) -> None:
+        write_client = _FakeExpiredLockWriteClient([(204, "deleted!")])
+        rc, out = self._run(write_client, _FakeExpiredLockAdminClient())
+        self.assertEqual(rc, 1)
+        self.assertIn("SUCCEEDED while the retention was still in the future", out)
+
+    def test_still_refused_after_expiry_fails(self) -> None:
+        write_client = _FakeExpiredLockWriteClient([(403, "refused"), (403, "still refused")])
+        rc, out = self._run(write_client, _FakeExpiredLockAdminClient())
+        self.assertEqual(rc, 1)
+        self.assertIn("STILL refused", out)
+        self.assertIn("DA-16a-s3-auth-2", out)
+
+    def test_setup_put_object_retention_failure_fails(self) -> None:
+        write_client = _FakeExpiredLockWriteClient([])
+        admin_client = _FakeExpiredLockAdminClient(put_object_retention_status=403)
+        rc, out = self._run(write_client, admin_client)
+        self.assertEqual(rc, 1)
+        self.assertIn("could not set the object's own retention", out)
+
+    def test_setup_put_object_failure_fails(self) -> None:
+        write_client = _FakeExpiredLockWriteClient([])
+        admin_client = _FakeExpiredLockAdminClient(put_object_raises=True)
+        rc, out = self._run(write_client, admin_client)
+        self.assertEqual(rc, 1)
+        self.assertIn("could not write the test object", out)
+
+
+class _FakeBucketConfigWriteClient:
+    """Every bucket-config call denied (403) by default -- the correct/expected outcome for the
+    write identity."""
+
+    def __init__(self, **overrides):
+        self.responses = {
+            "lock_cfg": (403, "denied"),
+            "versioning": (403, "denied"),
+            "delete_bucket": (403, "denied"),
+            "put_policy": s3_objlock.S3Error(403, "denied"),
+            "delete_policy": (403, "denied"),
+        }
+        self.responses.update(overrides)
+
+    def put_bucket_object_lock_configuration_raw(self, bucket, xml_body):
+        return self.responses["lock_cfg"]
+
+    def put_bucket_versioning(self, bucket, status_value):
+        return self.responses["versioning"]
+
+    def delete_bucket(self, bucket):
+        return self.responses["delete_bucket"]
+
+    def put_bucket_policy(self, bucket, policy_json):
+        r = self.responses["put_policy"]
+        if isinstance(r, BaseException):
+            raise r
+
+    def _request(self, method, path, query, body, headers):
+        status, msg = self.responses["delete_policy"]
+        return status, {}, msg.encode()
+
+
+class _FakeBucketConfigAdminClient:
+    """Every bucket-config call allowed (200) by default -- the correct/expected outcome for the
+    admin identity (never named in the Deny policy)."""
+
+    def __init__(self, **overrides):
+        self.responses = {"versioning": (200, "ok"), "lock_cfg": (200, "ok")}
+        self.responses.update(overrides)
+        self.policy_calls: list[tuple] = []
+
+    def put_bucket_versioning(self, bucket, status_value):
+        return self.responses["versioning"]
+
+    def put_bucket_object_lock_configuration_raw(self, bucket, xml_body):
+        return self.responses["lock_cfg"]
+
+    def put_bucket_policy(self, bucket, policy_json):
+        self.policy_calls.append((bucket, policy_json))
+
+
+class VerifyBucketConfigDeniedTest(unittest.TestCase):
+    """16a-s3-auth fix round 1 (DA-16a-s3-auth-3): no network -- proves the decision logic (write
+    identity denied, admin identity allowed and heals) against fake clients. The real live proof
+    (both identities against the same bucket/policy) is in docs/BACKUP_RESTORE.md '16a-s3-auth
+    fix round 1'."""
+
+    def _run(self, write_client, admin_client):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = s3_objlock._verify_bucket_config_denied(
+                write_client, admin_client, "bucket", "backup-writer", 7, "COMPLIANCE"
+            )
+        return rc, buf.getvalue()
+
+    def test_write_denied_admin_allowed_passes(self) -> None:
+        admin_client = _FakeBucketConfigAdminClient()
+        rc, out = self._run(_FakeBucketConfigWriteClient(), admin_client)
+        self.assertEqual(rc, 0)
+        self.assertIn("verify-bucket-config-denied: PASS", out)
+        self.assertEqual(len(admin_client.policy_calls), 1, "admin must re-apply (heal) the Deny policy")
+
+    def test_write_allowed_on_one_action_fails(self) -> None:
+        write_client = _FakeBucketConfigWriteClient(versioning=(200, "ok"))
+        rc, out = self._run(write_client, _FakeBucketConfigAdminClient())
+        self.assertEqual(rc, 1)
+        self.assertIn("write identity was ALLOWED to PutBucketVersioning", out)
+
+    def test_admin_denied_lock_config_fails(self) -> None:
+        admin_client = _FakeBucketConfigAdminClient(lock_cfg=(403, "denied"))
+        rc, out = self._run(_FakeBucketConfigWriteClient(), admin_client)
+        self.assertEqual(rc, 1)
+        self.assertIn("admin identity was DENIED PutBucketObjectLockConfiguration", out)
+
+    def test_admin_denied_by_policy_on_versioning_fails(self) -> None:
+        # A 409 (InvalidBucketState, object-lock buckets refuse Suspended for EVERYONE) must NOT
+        # be treated as a policy denial; only a 403 should fail this check.
+        admin_client = _FakeBucketConfigAdminClient(versioning=(409, "InvalidBucketState"))
+        rc, out = self._run(_FakeBucketConfigWriteClient(), admin_client)
+        self.assertEqual(rc, 0)
+        self.assertIn("not refused BY THE POLICY (HTTP 409)", out)
+
+    def test_admin_denied_versioning_by_policy_fails(self) -> None:
+        admin_client = _FakeBucketConfigAdminClient(versioning=(403, "denied"))
+        rc, out = self._run(_FakeBucketConfigWriteClient(), admin_client)
+        self.assertEqual(rc, 1)
+        self.assertIn("admin identity was DENIED (by the policy) PutBucketVersioning", out)
 
 
 if __name__ == "__main__":

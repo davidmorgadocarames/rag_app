@@ -14,22 +14,75 @@
 # compose service becomes unnecessary; it exists only so a single-server install has a WORM
 # target without asking the admin to provision one on day one.
 #
-#   docker compose -f deploy/backup/compose.backup.yml up -d backup-store
+# 16a-s3-auth (DEC-147 root-cause fix): this service used to start the S3 gateway with NO
+# `-s3.config` at all, which SeaweedFS runs wide open -- confirmed live (anonymous ListBuckets/
+# CreateBucket/PutObject/GetObject/DeleteObject ALL succeeded with no Authorization header at
+# all). It now writes an identities file before starting `weed`, exactly like
+# deploy/k8s/base/services/seaweedfs.yaml's sealed identities Secret -- confirmed live this
+# refuses an unknown key, a wrong secret and no Authorization header while the real credentials
+# keep working (scripts/backup/local/s3_objlock.py verify-auth-enforced).
+#
+# 16a-s3-auth fix round 1 (DA-16a-s3-auth-3): TWO identities now, not one, matching DEC-146's
+# original split -- BACKUP_OBJLOCK_ACCESS_KEY_ID/SECRET_ACCESS_KEY name the WRITE identity
+# ("backup-writer", actions Read/Write/List/Tagging/GetBucketObjectLockConfiguration/
+# GetObjectRetention (the last two are what drill's own --expected-retention-days check and its
+# normal per-object retention confirmation read, DEC-146 option C -- both read-only, so they
+# are fine on the write identity), no Admin) that push.sh/drill.sh use for
+# routine traffic; BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID/ADMIN_SECRET_ACCESS_KEY name a SEPARATE
+# admin identity ("admin", actions Admin) used ONLY by init_bucket.sh at install time -- it is
+# never passed to push.sh/drill.sh and is not needed again once the bucket exists and its Deny
+# policy is applied. Both credential pairs must still be given to THIS service (it generates the
+# server's own identities file, which has to know both), but only the write pair is ever handed
+# to a recurring/scheduled job. The bucket-policy Deny (scripts/backup/local/s3_objlock.py
+# `_deny_policy_json`, applied by init_bucket.sh) is what actually stops the write identity from
+# calling PutBucketObjectLockConfiguration/PutBucketVersioning/DeleteBucket/PutBucketPolicy/
+# DeleteBucketPolicy -- see docs/BACKUP_RESTORE.md "16a-s3-auth fix round 1" for the live
+# transcript of both identities against the same bucket. The generated identities file is
+# `chmod 600`ed (DA-16a-s3-auth-4) even though it only exists inside this one container, AND
+# chowned to the `seaweed` user -- this image's own `/entrypoint.sh` runs as root only to fix
+# `/data` ownership, then does `exec su-exec seaweed "$0" "$@"` to drop privileges before
+# actually starting `weed`; a root-owned 600 file would be unreadable by that user (confirmed
+# live: the server crash-looped with "permission denied" until this chown was added).
+#
+# Every credential value is passed as container environment, scoped to this one service, never
+# baked into the command/argv (`$$VAR`, escaped so Compose does not substitute it host-side) and
+# never logged.
+#
+#   BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
+#   BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=... BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=... \
+#     docker compose -f deploy/backup/compose.backup.yml up -d backup-store
+#   BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333 BACKUP_OBJLOCK_BUCKET=secrag-backups \
+#     BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=... BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=... \
+#     scripts/backup/local/init_bucket.sh   # once, at install time -- runs AS the admin
+#                                            # identity; also applies the DEC-146 bucket-policy
+#                                            # Deny targeting the write identity (16a-s3-auth)
 #   BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333 BACKUP_OBJLOCK_BUCKET=secrag-backups \
 #     BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
-#     scripts/backup/local/init_bucket.sh   # once, at install time
+#     scripts/backup/local/push.sh / drill.sh   # routine runs -- the WRITE identity only
 name: secrag-backup
 
 services:
   backup-store:
     image: chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - server
-      - -dir=/data
-      - -s3
-      - -s3.port=8333
-      - -volume.max=0
-      - -master.volumeSizeLimitMB=1024
+      - |
+        set -eu
+        mkdir -p /etc/seaweedfs
+        cat > /etc/seaweedfs/s3_config.json <<CONF
+        {"identities":[
+          {"name":"admin","credentials":[{"accessKey":"$$BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID","secretKey":"$$BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY"}],"actions":["Admin"]},
+          {"name":"backup-writer","credentials":[{"accessKey":"$$BACKUP_OBJLOCK_ACCESS_KEY_ID","secretKey":"$$BACKUP_OBJLOCK_SECRET_ACCESS_KEY"}],"actions":["Read","Write","List","Tagging","GetBucketObjectLockConfiguration","GetObjectRetention"]}
+        ]}
+        CONF
+        chmod 600 /etc/seaweedfs/s3_config.json
+        chown seaweed:seaweed /etc/seaweedfs/s3_config.json 2>/dev/null || true
+        exec /entrypoint.sh server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3_config.json -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=1024
+    environment:
+      - BACKUP_OBJLOCK_ACCESS_KEY_ID=${BACKUP_OBJLOCK_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ACCESS_KEY_ID (write identity) before 'docker compose up' -- see this file's header comment}
+      - BACKUP_OBJLOCK_SECRET_ACCESS_KEY=${BACKUP_OBJLOCK_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_SECRET_ACCESS_KEY (write identity) before 'docker compose up' -- see this file's header comment}
+      - BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=${BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID (admin identity, init-bucket only) before 'docker compose up' -- see this file's header comment}
+      - BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=${BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY (admin identity, init-bucket only) before 'docker compose up' -- see this file's header comment}
     ports:
       # loopback only -- this is a backup TARGET, never a public endpoint (same convention as
       # compose.gate.yml's db service: 127.0.0.1, never 0.0.0.0).

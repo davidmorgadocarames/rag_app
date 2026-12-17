@@ -583,6 +583,57 @@ K8S_NS=secrag
 
 k8s_cluster_reachable() { kubectl get namespace >/dev/null 2>&1; }
 
+# 16a-s3-auth fix round 2: ensures the REAL backup bucket (`secrag-backups`, CNPG's own Barman
+# Cloud target -- cnpg/cluster.yaml's `destinationPath`) exists with Object Lock enabled, using
+# the ADMIN identity, before anything tries to archive a WAL into it. Needed on this shared,
+# persistent k3d cluster because `deploy/k8s/base/services/seaweedfs.yaml`'s SeaweedFS pod only
+# has `emptyDir` storage (by design, see that manifest's own comment): a pod recreate (e.g.
+# `seal-seaweedfs-identities.sh` rotating the mounted Secret) wipes every bucket, and CNPG's
+# Barman Cloud client only has the WRITE identity (`seaweedfs-credentials`), which SeaweedFS
+# refuses CreateBucket to (DEC-146: only the ADMIN identity can -- confirmed live, 403
+# AccessDenied) -- without this, Barman's WAL archiving gets stuck in a permanent retry loop,
+# which left a real switchover stuck >30min waiting for the old primary to finish archiving its
+# last WAL segment (reproduced live, 2026-12-17: `kubectl logs secrag-pg-1 -c postgres` showed
+# "AccessDenied) when calling the CreateBucket operation" on every barman-cloud-wal-archive
+# retry). Same host-side port-forward + `s3_objlock.py` workaround `step_k8s-backup-objlock`
+# below already uses, for the same reason: `objlock-init-job.yaml` (the REAL in-cluster Job
+# that should do this once, at install time) cannot run yet -- its `jobs` image is still
+# `:placeholder`/`ImagePullBackOff` (16a-k8s-prep/16-D boundary, unchanged by this fix). Runs
+# the EXACT same arguments (`--bucket=secrag-backups --retention-days=7
+# --write-identity-name=backup-writer`) that Job's manifest hard-codes, against the SAME
+# `seaweedfs-admin-credentials` Secret -- once a real `jobs` image lands and that Job starts
+# completing on its own, this becomes a no-op (init-bucket is idempotent), not a conflicting
+# second writer. Never touches the write identity's own policy/credentials.
+k8s_ensure_backup_bucket() {
+  kubectl -n "$K8S_NS" get secret seaweedfs-admin-credentials >/dev/null 2>&1 \
+    || { echo "  FAIL: seaweedfs-admin-credentials Secret not found -- run scripts/k8s/seal-seaweedfs-identities.sh"; return 1; }
+  kubectl -n "$K8S_NS" wait --for=condition=Available deployment/seaweedfs --timeout=60s \
+    || { echo "  FAIL: seaweedfs Deployment never became Available"; return 1; }
+  local admin_key admin_secret
+  admin_key="$(kubectl -n "$K8S_NS" get secret seaweedfs-admin-credentials -o jsonpath='{.data.ACCESS_KEY_ID}' | base64 -d)"
+  admin_secret="$(kubectl -n "$K8S_NS" get secret seaweedfs-admin-credentials -o jsonpath='{.data.SECRET_ACCESS_KEY}' | base64 -d)"
+  [ -n "$admin_key" ] && [ -n "$admin_secret" ] \
+    || { echo "  FAIL: seaweedfs-admin-credentials Secret has no ACCESS_KEY_ID/SECRET_ACCESS_KEY"; return 1; }
+  (
+    local port=18338 pf_pid rc=0 elapsed=0
+    kubectl -n "$K8S_NS" port-forward svc/seaweedfs "$port:8333" >/dev/null 2>&1 &
+    pf_pid=$!
+    # shellcheck disable=SC2329 # invoked indirectly via `trap cleanup EXIT` below
+    cleanup() { kill "$pf_pid" >/dev/null 2>&1 || true; wait "$pf_pid" 2>/dev/null || true; }
+    trap cleanup EXIT
+    while [ "$elapsed" -lt 15 ] && ! kill -0 "$pf_pid" 2>/dev/null; do sleep 1; elapsed=$((elapsed + 1)); done
+    sleep 2   # port-forward needs a moment after the process starts before it accepts connections
+    ACCESS_KEY_ID="$admin_key" SECRET_ACCESS_KEY="$admin_secret" \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-backups --retention-days 7 \
+      --write-identity-name backup-writer \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (admin identity) on secrag-backups (rc $rc)"; exit 1; }
+    echo "  secrag-backups bucket ready (admin identity, idempotent) -- Barman Cloud can archive WAL"
+  )
+}
+
 # k8s-chaos (T16.2.4 generalises the single T16.1.8 check into the full drill set the task list
 # 16.2 names). Deploys the local overlay in the project's own enforced order
 # (scripts/k8s/deploy-local.sh, DA-16-B-1) with short stage timeouts -- APPLY_FOUNDATION
@@ -598,6 +649,9 @@ k8s_cluster_reachable() { kubectl get namespace >/dev/null 2>&1; }
 step_k8s-chaos() {
   command -v kubectl >/dev/null || { missing_tool "kubectl (scripts/k8s/install-tools.sh kubectl)"; return; }
   k8s_cluster_reachable || { echo "  FAIL: no k3d cluster reachable -- run scripts/k8s/cluster-up.sh first"; return 1; }
+
+  echo "  ensuring the real secrag-backups bucket exists (admin identity, 16a-s3-auth fix round 2)"
+  k8s_ensure_backup_bucket || return 1
 
   echo "  applying the local overlay (deploy-local.sh, short stage timeouts)"
   local deploy_rc=0
@@ -768,11 +822,19 @@ step_k8s-backup-objlock() {
   kubectl -n "$K8S_NS" wait --for=condition=Available deployment/seaweedfs --timeout=60s \
     || { echo "  FAIL: seaweedfs Deployment never became Available"; return 1; }
 
-  local access_key secret_key
+  local access_key secret_key admin_access_key admin_secret_key
   access_key="$(kubectl -n "$K8S_NS" get secret seaweedfs-credentials -o jsonpath='{.data.ACCESS_KEY_ID}' | base64 -d)"
   secret_key="$(kubectl -n "$K8S_NS" get secret seaweedfs-credentials -o jsonpath='{.data.SECRET_ACCESS_KEY}' | base64 -d)"
   [ -n "$access_key" ] && [ -n "$secret_key" ] \
     || { echo "  FAIL: seaweedfs-credentials Secret has no ACCESS_KEY_ID/SECRET_ACCESS_KEY"; return 1; }
+  # 16a-s3-auth fix round 2: CreateBucket needs the ADMIN identity (SeaweedFS refuses it to the
+  # write identity -- confirmed live, 403 AccessDenied on CreateBucket), exactly like
+  # objlock-init-job.yaml/init_bucket.sh already do for the real bucket. Using the write
+  # identity here (fix round 1's gap) made this step 403 the instant auth was really enforced.
+  admin_access_key="$(kubectl -n "$K8S_NS" get secret seaweedfs-admin-credentials -o jsonpath='{.data.ACCESS_KEY_ID}' | base64 -d)"
+  admin_secret_key="$(kubectl -n "$K8S_NS" get secret seaweedfs-admin-credentials -o jsonpath='{.data.SECRET_ACCESS_KEY}' | base64 -d)"
+  [ -n "$admin_access_key" ] && [ -n "$admin_secret_key" ] \
+    || { echo "  FAIL: seaweedfs-admin-credentials Secret has no ACCESS_KEY_ID/SECRET_ACCESS_KEY -- run scripts/k8s/seal-seaweedfs-identities.sh"; return 1; }
 
   (
     local port=18339 pf_pid rc=0 bucket="secrag-gate-k8s-objlock-test" elapsed=0
@@ -784,12 +846,13 @@ step_k8s-backup-objlock() {
     while [ "$elapsed" -lt 15 ] && ! kill -0 "$pf_pid" 2>/dev/null; do sleep 1; elapsed=$((elapsed + 1)); done
     sleep 2   # port-forward needs a moment after the process starts before it accepts connections
 
-    ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
+    ACCESS_KEY_ID="$admin_access_key" SECRET_ACCESS_KEY="$admin_secret_key" \
       "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
       --endpoint "http://127.0.0.1:$port" --bucket "$bucket" --retention-days 1 \
+      --write-identity-name backup-writer \
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
-    [ "$rc" = 0 ] || { echo "  FAIL: init-bucket against the in-cluster seaweedfs (rc $rc)"; exit 1; }
+    [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (admin identity) against the in-cluster seaweedfs (rc $rc)"; exit 1; }
 
     ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
       "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" drill \
@@ -808,6 +871,18 @@ step_k8s-backup-objlock() {
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: verify-credential-scope against the in-cluster seaweedfs (rc $rc)"; exit 1; }
+
+    # 16a-s3-auth (DEC-147): the REAL in-cluster SeaweedFS must refuse an anonymous request, an
+    # unknown access key and a known-key-wrong-secret request -- confirmed live 2026-12-16 via
+    # kubectl port-forward that this already holds (deploy/k8s/base/services/seaweedfs.yaml's
+    # sealed identities Secret was already correctly mounted); this is the regression guard so a
+    # future change to that Secret/manifest cannot silently reopen it.
+    ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-auth-enforced \
+      --endpoint "http://127.0.0.1:$port" --bucket "$bucket" \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-auth-enforced against the in-cluster seaweedfs (rc $rc)"; exit 1; }
     echo "  in-cluster SeaweedFS Object Lock parity proven (test bucket $bucket, never the real secrag-backups)"
   )
 }
@@ -1027,16 +1102,37 @@ backup_drill_objlock() {
   [ "$unit_rc" = 0 ] || { echo "  FAIL: test_s3_objlock.py (rc $unit_rc)"; return 1; }
 
   (
-    local port="${GATE_OBJLOCK_PORT:-18339}" name="secrag-gate-objlock" dir rc=0
+    local port="${GATE_OBJLOCK_PORT:-18339}" name="secrag-gate-objlock" dir cfg rc=0
     dir="$(mktemp -d "${TMPDIR:-/tmp}/secrag-gate-objlock.XXXXXX")"
+    cfg="$(mktemp "${TMPDIR:-/tmp}/secrag-gate-objlock-cfg.XXXXXX.json")"
     docker rm -f "$name" >/dev/null 2>&1 || true
     # shellcheck disable=SC2329 # invoked indirectly via `trap cleanup EXIT` below
-    cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf -- "$dir"; }
+    cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf -- "$dir" "$cfg"; }
     trap cleanup EXIT
 
-    if ! docker run -d --rm --name "$name" -p "127.0.0.1:$port:8333" -v "$dir:/data" \
+    # 16a-s3-auth (DEC-147 root-cause fix): this throwaway container used to start the S3
+    # gateway with NO `-s3.config` at all, which SeaweedFS runs wide open -- it could never have
+    # exercised the auth this step now checks (verify-auth-enforced below). Same test identity
+    # ("gate"/"gate") this step already used as the env vars passed to the client scripts.
+    #
+    # 16a-s3-auth fix round 1 (DA-16a-s3-auth-3): TWO identities now, matching the real
+    # deployment's split -- "gate" (Read/Write/List/Tagging, no Admin) is the WRITE identity
+    # every push/drill-style call below already authenticates as; "gate-admin" (Admin) is a
+    # SEPARATE identity used only by the init-bucket calls, never by drill/verify-credential-
+    # scope/verify-auth-enforced. `chmod 600` on the generated file (DA-16a-s3-auth-4) -- this is
+    # a bind mount (`-v "$cfg:...:ro"`, not written inside the container like
+    # compose.backup.yml's own identities file), so it keeps the HOST user's uid/gid; it stays
+    # readable by this image's `seaweed` user (uid 1000) as long as the host user running
+    # gate.sh is also uid 1000 (true for this project's single-user WSL dev setup, confirmed
+    # live). compose.backup.yml's own `chmod 600` needed an explicit `chown seaweed:seaweed`
+    # instead, because that file is created INSIDE the container by root before `/entrypoint.sh`
+    # drops privileges -- see that file's own comment for the live permission-denied repro.
+    printf '%s' '{"identities":[{"name":"gate-admin","credentials":[{"accessKey":"gate-admin","secretKey":"gate-admin"}],"actions":["Admin"]},{"name":"gate","credentials":[{"accessKey":"gate","secretKey":"gate"}],"actions":["Read","Write","List","Tagging","GetBucketObjectLockConfiguration","GetObjectRetention"]}]}' > "$cfg"
+    chmod 600 "$cfg"
+
+    if ! docker run -d --rm --name "$name" -p "127.0.0.1:$port:8333" -v "$dir:/data" -v "$cfg:/etc/seaweedfs/s3_config.json:ro" \
       chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9 \
-      server -dir=/data -s3 -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=256 >/dev/null; then
+      server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3_config.json -s3.port=8333 -volume.max=0 -master.volumeSizeLimitMB=256 >/dev/null; then
       echo "  FAIL: could not start the throwaway SeaweedFS container"
       exit 1
     fi
@@ -1048,9 +1144,10 @@ backup_drill_objlock() {
     done
     [ "$elapsed" -lt 20 ] || { echo "  FAIL: the throwaway SeaweedFS did not start within 20s"; exit 1; }
 
-    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+    ACCESS_KEY_ID=gate-admin SECRET_ACCESS_KEY=gate-admin \
       "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
       --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-drill --retention-days 1 \
+      --write-identity-name gate \
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (rc $rc)"; exit 1; }
@@ -1069,9 +1166,10 @@ backup_drill_objlock() {
     # delete, delete the bucket) -- see docs/BACKUP_RESTORE.md "Verification evidence --
     # credential scope". A fresh bucket is used so the config-weakening calls this makes never
     # touch the bucket the plain drill above just proved.
-    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+    ACCESS_KEY_ID=gate-admin SECRET_ACCESS_KEY=gate-admin \
       "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" init-bucket \
       --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-credscope --retention-days 7 \
+      --write-identity-name gate \
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: init-bucket (credscope) (rc $rc)"; exit 1; }
@@ -1082,6 +1180,45 @@ backup_drill_objlock() {
       2>&1 | sed 's/^/  /'
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: verify-credential-scope (rc $rc)"; exit 1; }
+
+    # 16a-s3-auth (DEC-147): this throwaway container now has a real identity file (see the
+    # `-s3.config` fix above) -- prove it actually refuses an anonymous request, an unknown
+    # access key and a known-key-wrong-secret request, and still accepts the real "gate"/"gate"
+    # credential.
+    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-auth-enforced \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-credscope \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-auth-enforced (rc $rc)"; exit 1; }
+
+    # 16a-s3-auth fix round 1 (DA-16a-s3-auth-3, orchestrator decision item 2): the WRITE
+    # identity ("gate") must be refused PutBucketObjectLockConfiguration/PutBucketVersioning/
+    # DeleteBucket/PutBucketPolicy/DeleteBucketPolicy; the ADMIN identity ("gate-admin"), never
+    # named in the Deny policy, must NOT be, or init-bucket itself could never heal/re-apply its
+    # own policy. Reuses the credscope bucket from the check above -- no new bucket (volume
+    # budget: this throwaway container's single data node runs out of writable volumes after a
+    # handful of buckets, confirmed live; 3 buckets total in this function is within budget).
+    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate ADMIN_ACCESS_KEY_ID=gate-admin ADMIN_SECRET_ACCESS_KEY=gate-admin \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-bucket-config-denied \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-credscope \
+      --write-identity-name gate --retention-days 7 \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-bucket-config-denied (rc $rc)"; exit 1; }
+
+    # 16a-s3-auth fix round 1 (DA-16a-s3-auth-2, orchestrator decision item 1): the bucket
+    # policy no longer denies s3:DeleteObject at all -- Object Lock's OWN enforcement must
+    # refuse the write identity's DeleteObject while a lock is in force, and allow it once the
+    # lock has expired (the exact routine-pruning path CNPG/Barman's retention policy relies
+    # on). A third, fresh bucket -- verify-expired-lock-deletable creates it itself (Object Lock
+    # enabled, deliberately NO default retention rule, see its own docstring).
+    ACCESS_KEY_ID=gate SECRET_ACCESS_KEY=gate ADMIN_ACCESS_KEY_ID=gate-admin ADMIN_SECRET_ACCESS_KEY=gate-admin \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" verify-expired-lock-deletable \
+      --endpoint "http://127.0.0.1:$port" --bucket secrag-gate-objlock-expiry --wait-seconds 3 \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: verify-expired-lock-deletable (rc $rc)"; exit 1; }
   )
 }
 

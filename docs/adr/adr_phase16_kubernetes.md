@@ -964,3 +964,159 @@ drill's early-fail branch without a server.
   of identity, so the total absence of auth enforcement found elsewhere in this ADR section does
   not open a delete path for an already-locked version. The claim still does not cover the
   bucket's *configuration* path (unchanged from the original finding).
+
+## 16a-s3-auth (2026-12-16): DEC-147 root-cause fix (Docker-mode SeaweedFS ran with no S3 identity config at all) + DEC-146 option A made real via a bucket-policy Deny; DEC-147 A3 NetworkPolicy
+
+**Design.** DEC-147 asked for A1 (find/fix the invocation that enforces S3 auth) + A3 (a network
+boundary so only backup jobs reach the S3 port). Step 1 (mandatory): probe the REAL running
+stores, never guess. Live `kubectl port-forward` to the in-cluster `seaweedfs` Service showed it
+**already** refused an anonymous request, an unknown access key and a known-key-wrong-secret
+request (`403 AccessDenied`) — `deploy/k8s/base/services/seaweedfs.yaml` already mounted a
+correctly-formed identities file via the `seaweedfs-s3-config` sealed Secret, unchanged by this
+block. The gap was Docker-mode only: `deploy/backup/compose.backup.yml`'s `backup-store` service
+and `scripts/gate.sh`'s own throwaway `backup_drill_objlock` container both started `weed server
+-s3` with **no `-s3.config` at all** — confirmed live that this runs the S3 gateway fully open
+(anonymous `ListBuckets`/`CreateBucket`/`PutObject`/`GetObject`/`DeleteObject` all succeeded with
+no `Authorization` header). Fix: both now generate an identities file from the same
+access/secret pair the client scripts already require, then pass `-s3.config=<file>` — the same
+shape the k8s manifest already used. `scripts/backup/local/s3_objlock.py verify-auth-enforced`
+(new command) proves, against a real server, that anonymous/unknown-key/wrong-secret are refused
+and the real credential still works; wired into both gate steps (the k8s one as a regression
+guard for the side that was already correct).
+
+For DEC-146 option A, the 16a-backup-iam finding above (per-identity `actions` not enforced)
+still holds — this fix does not retest or reverse it. Instead, a **bucket POLICY** (a different
+S3 mechanism) with an explicit `Deny` for `Principal: "*"` on `DeleteObject`/
+`PutBucketObjectLockConfiguration`/`PutBucketVersioning`/`DeleteBucket` was proven live to
+override even the writing identity's own `actions: ["Admin"]`. `init-bucket` now applies this
+policy on every branch (idempotent — a re-run also heals a removed/weakened policy), so the
+existing `backup-objlock-init` Job enforces it automatically with no manifest change needed.
+
+For A3, `deploy/k8s/base/services/seaweedfs.yaml` gained a `seaweedfs-ingress` NetworkPolicy:
+ingress to the S3 port (8333) is allowed only from CNPG's own pods
+(`cnpg.io/cluster: secrag-pg`), the `backup-objlock-init` Job and the `backup-objlock-drill`
+CronJob; a separate, unrestricted-port rule allows SeaweedFS's own pod as a source, because this
+single pod's master/volume/filer/S3 sub-components register with each other via the **pod's own
+IP**, confirmed live in the container's own logs (`+ s3@<pod-ip>:18333 noticed .filer
+<pod-ip>:8888.18888`), not only loopback.
+
+**Self-reported boundary.** A3's Docker-compose half (restricting which containers on the
+compose network can reach `backup-store`) is explicitly **not built by this block** — it is a
+separate decision (a doc-only note vs. an actual internal-only Docker network) that the plan
+left for the user; `docs/BACKUP_RESTORE.md` and this block's report record it as open. The
+16a-backup-iam per-identity `actions` finding is unchanged and still stands on its own (the
+bucket-policy Deny only covers the four named actions, not a general authorization model).
+
+**Verification evidence (live, 2026-12-16).** k8s: `kubectl port-forward` anonymous/unknown-key/
+wrong-key probes against the real cluster (refused, before any change); after applying the
+NetworkPolicy, the `seaweedfs` Deployment stayed `1/1 Available` (no restart), a disposable check
+from the existing `mailpit` pod to `seaweedfs:8333` was refused (`nc -zv` exit 1), and a check
+from the real `secrag-pg-1` CNPG pod to the same address succeeded. Docker: the real
+`compose.backup.yml` stack generated the identity file from env vars correctly (confirmed via
+`docker compose exec … cat /etc/seaweedfs/s3_config.json`), the running process's argv showed no
+credential (`docker compose top`), `verify-auth-enforced` printed `PASS`, and `init-bucket`/
+`drill` still succeeded end-to-end, including a second idempotent `init-bucket` run re-applying
+the Deny policy. A throwaway container (pinned digest, no project volume) proved the bucket
+policy Deny overrides the Admin identity's own actions. See `docs/BACKUP_RESTORE.md`
+"16a-s3-auth" for the full transcript and the new tests (`VerifyAuthEnforcedTest`,
+`DenyPolicyTest`, `PutGetBucketPolicyTest` in `test_s3_objlock.py`;
+`test_k8s_seaweedfs_networkpolicy.py`, a pure YAML-shape test, new file).
+
+### Fix round 1 (2026-12-16, DA-16a-s3-auth-2/-3)
+
+**DA-16a-s3-auth-2 (functional regression, caught before merge).** The `Principal: "*"` Deny
+above also denied `s3:DeleteObject` unconditionally — including once a lock had already
+expired, which would have silently stopped CNPG/Barman Cloud's routine pruning of backups past
+the retention window (contradicting this ADR's own "Retention trade-off" reasoning elsewhere in
+`docs/BACKUP_RESTORE.md`). Fix: `s3:DeleteObject` removed from the Deny entirely. Object Lock's
+own enforcement (independent of any bucket policy) already refuses `DeleteObject` on an in-force
+version for every identity; a new `verify-expired-lock-deletable` command proves, live, that the
+SAME write identity CAN delete the SAME object once its retention date has passed.
+
+**DA-16a-s3-auth-3 (design gap, caught before merge).** The reviewed commit mounted exactly one
+`Admin`-capable identity into every daily job — the same credential embedded in CronJobs/
+`push.sh` could therefore remove its own Deny policy (`Admin` grants
+`PutBucketPolicy`/`DeleteBucketPolicy`), defeating the backstop for DEC-147's own threat model.
+Fix: a real identity split. A WRITE identity (`backup-writer`,
+`Read`/`Write`/`List`/`Tagging`/`GetBucketObjectLockConfiguration`/`GetObjectRetention`, no
+`Admin`) for `push.sh`/`drill.sh`/Barman; an ADMIN identity (`admin`, `Admin`) used only by
+`init-bucket` at install time, never mounted into a recurring Job/CronJob/Pod. The Deny policy's
+`Principal` now names the write identity specifically.
+
+**Self-reported boundary (the design actually tried, and why it changed).** The original intent
+was a `NotPrincipal` Deny ("everyone except the admin identity") — generic, and automatically
+correct if a third identity were ever added. Confirmed LIVE against the pinned SeaweedFS 4.55
+digest that this build rejects a bucket policy using `NotPrincipal` alone
+(`400 InvalidPolicyDocument`), and confirmed from source
+(`weed/s3api/policy_engine/bucket_policy.go::ValidateBucketPolicy` requires `Principal` on
+every statement unconditionally; `policy_engine/types.go` separately forbids combining
+`Principal` and `NotPrincipal` in one statement) that `NotPrincipal`-only is not usable for a
+SeaweedFS 4.55 BUCKET policy at all — only for an identity's own ATTACHED policy, a different,
+advanced-IAM-only feature this project does not use. Naming the write identity directly by
+`Principal` is equivalent for this deployment (exactly two identities exist), but is NOT
+automatically correct if a third non-admin identity is ever added — it would need adding to the
+Deny's `Principal` list by hand. This is recorded here, not just in the senior's report, per the
+project's own "an ADR section must document any self-reported boundary" rule.
+
+**Kubernetes secret rotation (F43).** `objlock-init-job.yaml` now reads a NEW
+`seaweedfs-admin-credentials` Secret; `seaweedfs-s3-config` must contain both identities.
+Regenerating real, cluster-bound credentials is not something an agent does (F43) —
+`scripts/k8s/seal-seaweedfs-identities.sh` is a new script a human runs against the live
+cluster (generates both identities with `openssl rand`, seals each with `kubeseal`, writes only
+ciphertext into `deploy/k8s/overlays/local/sealed-secrets.yaml`). Until it is run, the committed
+local-overlay SealedSecrets for `seaweedfs-credentials`/`seaweedfs-s3-config` are the PRE-split
+shape and `backup-objlock-init` cannot start (`seaweedfs-admin-credentials` does not exist) —
+intentional: a k8s secret rotation needs a human in the loop.
+
+**Verification evidence (live, 2026-12-16, throwaway containers, pinned digest).**
+`verify-expired-lock-deletable` and `verify-bucket-config-denied` (both new) proven against real
+servers with the real two-identity shape: the write identity's `DeleteObject` refused while a
+lock is in force and allowed once it expires; the same write identity refused all five
+bucket-config actions; the admin identity unaffected and able to heal (re-apply) the Deny
+policy. 10 new unit tests (`VerifyExpiredLockDeletableTest`, `VerifyBucketConfigDeniedTest`), 40
+total in `test_s3_objlock.py`, all pass, no network. See `docs/BACKUP_RESTORE.md` "16a-s3-auth
+fix round 1" for the full transcript.
+
+### Fix round 2 (2026-12-17, two consequences of the fix round 1 identity split going live)
+
+**Self-reported boundary, confirmed by what actually broke.** Fix round 1 added the design
+(write identity cannot `CreateBucket`); this round is what happened the first time that design
+ran against a REAL cluster, after a human ran `seal-seaweedfs-identities.sh` and the SeaweedFS
+pod restarted to pick up the new mounted identities. `deploy/k8s/base/services/seaweedfs.yaml`'s
+pod has only `emptyDir` storage (documented there already, for a different reason — losing
+backup history, never live app data) — a restart wipes every bucket, including
+`secrag-backups`, CNPG's own Barman Cloud target. The next WAL archive attempt used the WRITE
+identity against a bucket that no longer existed and got the same `403 AccessDenied` on
+`CreateBucket` this ADR's fix round 1 section predicts — reproduced live, `kubectl logs
+secrag-pg-1 -c postgres` showing `barman-cloud-wal-archive` retrying that exact error for 30+
+minutes while a real primary switchover sat stuck waiting for the old primary to finish
+archiving its last WAL segment.
+
+**Second, independent bug in the same area: the gate's own regression test used the wrong
+identity too.** `step_k8s-backup-objlock` (fix round 1's own "real in-cluster parity evidence"
+step) called `init-bucket` with the WRITE identity (`seaweedfs-credentials`) on its disposable
+test bucket — the exact same mistake, just never exercised against a cluster with auth fully
+enforced and the bucket actually missing until this round.
+
+**Fix.** `step_k8s-backup-objlock` now fetches `seaweedfs-admin-credentials` and uses it only
+for `init-bucket`; `drill`/`verify-credential-scope`/`verify-auth-enforced` keep using the write
+identity (unchanged — they deliberately test ITS restrictions). A new
+`k8s_ensure_backup_bucket()`, called at the top of `step_k8s-chaos`, runs the admin identity
+against `secrag-backups` with the exact bucket/retention/write-identity-name arguments
+`objlock-init-job.yaml` already hard-codes — same host-side port-forward workaround
+`step_k8s-backup-objlock` already uses, for the same still-unresolved reason
+(`backup-objlock-init` cannot run as a real in-cluster Job until the `jobs` image stops being
+`:placeholder`, 16a-k8s-prep/16-D). `init-bucket` is idempotent, so once that Job can run for
+real this call becomes a no-op rather than a conflicting second writer.
+
+**Residual risk, unchanged by this fix:** on THIS shared, persistent cluster, `secrag-backups`
+is re-created only when `gate.sh --k8s`'s `k8s-chaos` step runs (or an operator runs the same
+command by hand) — a SeaweedFS pod restart between those runs still leaves CNPG's Barman Cloud
+client stuck in the same retry loop until the next one. The structural fix (a real
+`backup-objlock-init` Job that runs automatically on every SeaweedFS/cluster bring-up) is the
+same `jobs`-image boundary already tracked for 16a-k8s-prep/16-D, not a new gap.
+
+**Verified live, 2026-12-17:** manually running the admin-identity `init-bucket` against the
+real, already-broken cluster healed CNPG from `1/2 ready` (`secrag-pg-1` stuck mid-switchover)
+to `Cluster in healthy state` `2/2` within ~50s, with no other change. `gate.sh --k8s` then
+PASSed both `k8s-chaos` (105s, includes the CNPG failover drill) and `k8s-backup-objlock` (4s).

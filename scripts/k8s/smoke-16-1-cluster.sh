@@ -107,7 +107,7 @@ for svc in mailpit valkey seaweedfs kube-state-metrics prometheus; do
 done
 
 echo "[smoke-16-1-cluster] SealedSecrets really decrypted"
-for name in app-secrets secrag-db-credentials seaweedfs-credentials seaweedfs-s3-config valkey-credentials; do
+for name in app-secrets secrag-db-credentials seaweedfs-credentials seaweedfs-admin-credentials seaweedfs-s3-config valkey-credentials; do
   n="$(kubectl -n "$NS" get secret "$name" -o jsonpath='{.data}' 2>/dev/null | grep -c ':' || true)"
   if [ "$n" -ge 1 ]; then
     ok "sealed-secret-decrypted-$name"
@@ -124,14 +124,18 @@ else
   bad "prometheus-scrapes-kube-state-metrics" "kube-state-metrics target not healthy"
 fi
 
-echo "[smoke-16-1-cluster] SeaweedFS S3 gateway answers (auth-enforced, not plumbing-broken)"
-s3_code="$(kubectl -n "$NS" run smoke-s3-"$$" --image=curlimages/curl:8.11.1 --restart=Never --rm -i --command -- \
-  curl -s -o /dev/null -w '%{http_code}\n' http://seaweedfs.secrag.svc.cluster.local:8333/ 2>/dev/null \
-  | grep -oE '^[0-9]{3}$' | head -1)"
-if [ "$s3_code" = "403" ] || [ "$s3_code" = "200" ]; then
-  ok "seaweedfs-s3-reachable (HTTP $s3_code)"
+# 16a-s3-auth (DEC-147 A3): this probe pod has none of the three allowed labels
+# (cnpg.io/cluster: secrag-pg, backup-objlock-init, backup-objlock-drill), so the
+# seaweedfs-ingress NetworkPolicy must now refuse it at the NETWORK layer -- it should never
+# even get an HTTP response. (Whether the S3 gateway itself enforces auth for a LEGITIMATE
+# caller is proven separately, via port-forward which bypasses NetworkPolicy by design: see
+# scripts/gate.sh's step_k8s-backup-objlock / verify-auth-enforced.)
+echo "[smoke-16-1-cluster] SeaweedFS S3 gateway: a non-whitelisted pod is blocked at the network layer (DEC-147 A3)"
+if kubectl -n "$NS" run smoke-s3-"$$" --image=curlimages/curl:8.11.1 --restart=Never --rm -i --command -- \
+  curl -s -o /dev/null --max-time 5 http://seaweedfs.secrag.svc.cluster.local:8333/ >/dev/null 2>&1; then
+  bad "seaweedfs-s3-networkpolicy-blocks-others" "a non-whitelisted pod reached the S3 port -- NetworkPolicy regression"
 else
-  bad "seaweedfs-s3-reachable" "unexpected HTTP $s3_code"
+  ok "seaweedfs-s3-networkpolicy-blocks-others (connection refused/timed out, as expected)"
 fi
 
 echo "----"
