@@ -921,9 +921,7 @@ def test_owner_approval_gap_is_none_when_codeowners_covers_bare_parent_directory
     assert guard.owner_approval_gap(results, codeowners) is None
 
 
-def test_migrations_codeowner_matches_grandparent_directory_pattern(
-    guard, tmp_path: Path
-) -> None:
+def test_migrations_codeowner_matches_grandparent_directory_pattern(guard, tmp_path: Path) -> None:
     """`backend/**` is broader still, and must also resolve to an owner."""
     codeowners = tmp_path / "CODEOWNERS"
     codeowners.write_text("backend/** @db-owner\n", encoding="utf-8")
