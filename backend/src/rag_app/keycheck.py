@@ -1,4 +1,4 @@
-"""Master-key fingerprint check at API start-up (T11.2.4, PHASE_PLANNING 11.2, R5-5).
+"""Master-key fingerprint check at API start-up (T11.2.4, the project plan's 11.2, R5-5).
 
 The database remembers WHICH ``DATA_MASTER_KEY`` wrapped its users' data keys, as a
 one-row table ``master_key_fingerprint`` (migration 0005). At every API start:

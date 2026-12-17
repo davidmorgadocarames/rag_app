@@ -39,7 +39,7 @@ from typing import Any
 from rag_app.abstention import ABSTENTION_REASONS
 
 METRICS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
-# T20.0.2 (block 20-A): the 8 code-fix categories, exactly as named in PHASE_TASKS.md §20.0.
+# T20.0.2 (block 20-A): the 8 code-fix categories, exactly as named in the phase 20 task list.
 CODE_GOLDEN_CATEGORIES = {
     "sql_injection",
     "os_command_injection",

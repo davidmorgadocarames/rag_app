@@ -1,6 +1,6 @@
 // T14.5.4: pure, DOM-free formatting for the chat footer's per-answer token/cost line (C5
 // pattern, same as lib/adminKpi.ts) -- "tokens in/out + estimated cost for the active
-// provider; local Ollama = €0 / tokens only" (PHASE_PLANNING 14.5). The backend's own
+// provider; local Ollama = €0 / tokens only" (the project plan's 14.5). The backend's own
 // rag_app.cost.estimate_cost already guarantees `estimated_cost` is 0 for a local Ollama
 // turn, whatever the token counts -- this module only ever formats what it is given, never
 // decides pricing itself.

@@ -66,7 +66,7 @@ resolved from context, no longer flips to ``"followup"``; a message whose resolu
 did pull a topic out of context (the only kind condition (b) was ever meant to detect) still
 does, because that is precisely where the added word came from.
 
-Security framing (PHASE_PLANNING.md 14.2, "the router as untrusted-data handling"): the
+Security framing (the project plan's 14.2, "the router as untrusted-data handling"): the
 user's message and the conversation memory (summary + last turn -- wired in 14-C1, always
 ``None`` from every 14-B2 call site) are passed as clearly DELIMITED DATA inside the user
 message, never the system prompt -- the exact same "retrieved context is data, never

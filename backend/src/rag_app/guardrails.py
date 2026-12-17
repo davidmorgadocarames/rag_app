@@ -134,8 +134,8 @@ def strip_links(text: str) -> str:
 # --- DEC-023: output PII redaction ---------------------------------------------------------
 
 # gaps-sec fix (2026-12-15, streaming look-behind gap named in
-# adr_phase15_security_advanced.md ~1340-1345 / status/proposals/2026-12-15_barrido-huecos-
-# documentados.md): every quantifier below is now bounded, so each pattern's own worst-case
+# adr_phase15_security_advanced.md ~1340-1345 / the 2026-12-15 gap-sweep proposal note):
+# every quantifier below is now bounded, so each pattern's own worst-case
 # match length is a fixed, computable number -- never open-ended. `generation._StreamGuard`
 # holds back `_LOOKBEHIND_CHARS` (128) trailing characters specifically so a pattern that has
 # just finished forming is still fully inside that window; that argument only holds if NO

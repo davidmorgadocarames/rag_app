@@ -3,7 +3,7 @@
 # the SCHEDULE INTERVAL Dependabot polls on -- it does not change how/when a PR is reviewed
 # or merged. Effective once this lands on `main` (15.6); from then on a Dependabot branch is
 # merged locally into the phase branch currently in progress (X8) rather than merged directly,
-# except security-update PRs, which stay separate light promotions (PHASE_TASKS T15.5.1).
+# except security-update PRs, which stay separate light promotions (task T15.5.1).
 #
 # GitHub's native Dependabot *security alerts* (the ones DEBT-003/DEBT-039 track) are a
 # separate, repo-settings feature and keep working independently of this file; this file only

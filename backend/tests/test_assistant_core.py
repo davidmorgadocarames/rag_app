@@ -65,7 +65,7 @@ def test_non_exact_message_calls_the_router_and_measures_its_latency() -> None:
 
 
 def test_a_lone_greeting_typo_is_now_fast_pathed_too() -> None:
-    """router-reliability (DEC-066 change 1), supersedes the old PHASE_PLANNING.md 14.2
+    """router-reliability (DEC-066 change 1), supersedes the old project-plan 14.2
     wording ("a lone 'hol'/'hell' is not exact -> router"): a lone greeting-typo word now
     skips the router entirely too (``assistant.fast_path.match_fast_path``'s own fuzzy
     match) -- this fixed the golden-set's deterministic ``off_topic`` misses for exactly
@@ -219,7 +219,7 @@ def test_retrieval_query_matches_the_original_on_the_security_fallback_path() ->
 
 # --- generation_query (block answer-followup-fix, DEBT-088 B2) -----------------------------
 #
-# Live-verified real bug (status/proposals/es-judge-measure_2026-12-08.md section 5): an
+# Live-verified real bug (the ES-judge measurement proposal note, 2026-12-08, section 5): an
 # elliptical follow-up's raw message carries no "prevent"/intent framing on its own --
 # `retrieval_query` above already resolves it for RETRIEVAL, but `answer_from_chunks`/
 # `_stream_answer_tokens` kept getting the raw message for GENERATION too, so the model

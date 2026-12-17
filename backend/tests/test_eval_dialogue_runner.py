@@ -723,7 +723,7 @@ def test_evaluate_dialogues_generates_a_followup_answer_from_the_resolved_query(
     (``generation.answer_question``/``.answer_question_stream`` have their own identical
     tests in ``test_generation.py``) -- it is also the REAL golden-set-v2 path the gate's
     own ``--full`` scores, so the fix must reach it too (living-graph addition, see
-    ``PARALLEL_PLAN.md``'s own note on this block). Fails on pre-block code: generation
+    the block graph's own note on this block). Fails on pre-block code: generation
     always got the raw, elliptical ``turn.message``."""
     router_output = RouterOutput(
         intent="followup", language="es", standalone_query="How do I prevent OS command injection?"

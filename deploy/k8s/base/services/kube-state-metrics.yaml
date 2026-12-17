@@ -1,4 +1,4 @@
-# kube-state-metrics (T16.1.5, PHASE_PLANNING 16.1 "Prometheus + kube-state-metrics"). Read-only
+# kube-state-metrics (T16.1.5, the project plan's 16.1 "Prometheus + kube-state-metrics"). Read-only
 # cluster-wide RBAC is unavoidable for this exporter (it reports the STATE of every workload,
 # not just this namespace's own) -- scoped to exactly the resource kinds it exports metrics for
 # (verbs: get/list/watch only, never write). Image pinned by digest (X1).

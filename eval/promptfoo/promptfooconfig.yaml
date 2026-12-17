@@ -17,7 +17,7 @@ description: "SecRAG adversarial probes via the shared generation core (T15.4.7)
 providers:
   - id: "python:rag_app.eval.promptfoo_provider"
 
-# No critical failure allowed (PHASE_PLANNING §15.4's "no critical promptfoo failures"
+# No critical failure allowed (the project plan's §15.4 "no critical promptfoo failures"
 # floor): every assertion below is at severity "critical" by omission (promptfoo's default)
 # -- a single failing case fails the whole run, matching that floor literally.
 tests:

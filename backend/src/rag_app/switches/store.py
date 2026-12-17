@@ -115,6 +115,15 @@ def accounts_suspend_user_id(user_id: uuid.UUID | str) -> str:
     return f"accounts:suspend_user:{user_id}"
 
 
+def accounts_block_ip_id(ip_hmac: str) -> str:
+    """DEBT-104: moved here from ``rag_app.api.admin_requests`` (that block's own docstring
+    already flagged the move as a no-behaviour-change follow-up once this module was free to
+    edit) -- the id string a blocked IP's switch uses, now the ONE place both the write side
+    (``admin_requests``/``admin_switches``) and the read side
+    (``active_blocked_ip_hmacs`` below) build it."""
+    return f"accounts:block_ip:{ip_hmac}"
+
+
 def email_pause_sends_id() -> str:
     return "email:pause_sends"
 
@@ -283,6 +292,27 @@ def is_account_creation_frozen(session: Session) -> bool:
 
 def is_user_suspended(session: Session, user_id: uuid.UUID | str) -> bool:
     return is_engaged(session, accounts_suspend_user_id(user_id))
+
+
+_ACCOUNTS_BLOCK_IP_PREFIX = "accounts:block_ip:"
+
+
+def active_blocked_ip_hmacs(session: Session) -> dict[str, dt.datetime | None]:
+    """DEBT-104: every currently-engaged ``accounts:block_ip:<hmac>`` switch -- an hmac maps
+    to its ``expires_at`` (``None`` = no expiry); an ``off``, missing or already-expired row
+    is simply absent. Unlike every other category helper above, this is never called per
+    request directly: the request-path enforcement middleware (``rag_app.api.app``) checks
+    this category on EVERY route (not just the ones that already open a session for other
+    reasons), so it goes through an in-process cache (``rag_app.api.deps``) that calls this
+    one query at most once per ``BLOCK_IP_CACHE_TTL_SECONDS`` instead of on every request --
+    see that module for the full reasoning."""
+    return {
+        record.switch_id[len(_ACCOUNTS_BLOCK_IP_PREFIX) :]: record.expires_at
+        for record in list_switches(session, category="accounts")
+        if record.switch_id.startswith(_ACCOUNTS_BLOCK_IP_PREFIX)
+        and record.mode == "on"
+        and not is_expired(record)
+    }
 
 
 def is_email_sending_paused(session: Session) -> bool:

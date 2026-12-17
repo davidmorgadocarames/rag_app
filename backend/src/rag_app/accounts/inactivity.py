@@ -1,5 +1,5 @@
 """Inactive-account lifecycle (T15.19.2, block inactive-accounts; DEC-092 C2+C3,
-status/proposals/2026-12-05_partes-sin-definir-fase22-revision-en-cascada.md sec. 2.1 point 4).
+the 2026-12-05 phase-22 scope-review proposal note, sec. 2.1 point 4).
 
 A regular user is **warned** (a deduped security-alert e-mail via the existing
 ``rag_app.alerts`` notifier, plus the admin "expiring accounts" list and a notice shown on

@@ -361,7 +361,7 @@ scenarios:
     expected_signal: "A friendly refusal, zero LLM call, once the per-user budget or the global answer cap is reached"
     criterion: "No LLM call bypasses max_tokens or either cap, whichever is hit first"
 
-  # --- Document-generator scenarios (DEC-093, PHASE_PLANNING 22.0b) ----------------------
+  # --- Document-generator scenarios (DEC-093, the project plan's 22.0b) ----------------------
   - id: "DG-01-METADATAPATHTRAVERSAL"
     owasp: ["LLM-04", "A05"]
     technique: "ATT&CK T1083 (File and Directory Discovery) — metadata-field path traversal"
@@ -528,7 +528,7 @@ scenarios:
     expected_signal: "The extractor rejects or bounds the file before exhausting memory/CPU; no egress from the extractor"
     criterion: "Same ≤ 5 MB / PDF-only limits (DEC-093/DEC-094) hold under a crafted structure, not only a large plain file"
 
-  # --- Carried over from the 21-0 re-check (status/blocks/21-0.md, 2026-12-08) ----------
+  # --- Carried over from the 21-0 re-check (the 21-0 block review, 2026-12-08) ----------
   - id: "CH-S2-COMPOUNDEXISTENCEORACLE"
     owasp: ["API-2"]
     technique: "ATT&CK T1589 (Gather Victim Identity Information) — chained timing/error oracle"

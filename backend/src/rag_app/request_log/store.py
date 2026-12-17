@@ -27,7 +27,7 @@ below (``python -m rag_app.request_log retain|loop``, run as ``secrag_retention`
 batched, own-lock/statement-timeout shape as ``rag_app.audit.retention_sweep``. Not yet
 wired into a compose service or a k8s CronJob (self-reported boundary, see this block's own
 report): ``rag_app.purger.py`` already belongs to a concurrently-running sibling block at
-the time this one was written (ORCHESTRATION.md "Concurrency": never edit another running
+the time this one was written (the orchestration rules' "Concurrency": never edit another running
 block's declared files), so the sweep ships as its own CLI/role first, the same way
 ``audit-retention-cronjob.yaml`` shipped suspended ahead of ``audit_events`` existing.
 

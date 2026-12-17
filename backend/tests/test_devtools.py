@@ -147,6 +147,17 @@ def test_repository_source_files_never_use_denylisted_wording() -> None:
     assert hits == []
 
 
+def test_repository_source_files_never_name_a_private_planning_file() -> None:
+    """DEBT-105: the private-name check (`check_file`) also scans every tracked source file,
+    not only Markdown -- confirmed clean end to end over the real repo (own module/own test
+    files exempt, see `private_names._SOURCE_SELF_EXEMPT`)."""
+    if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = private_names.tracked_source(REPO_ROOT)
+    hits = [h for path in tracked for h in private_names.check_file(path)]
+    assert hits == []
+
+
 # --- threat-catalogue (T12.0.5) ---------------------------------------------------------
 
 _CATALOGUE_HEADER = (
@@ -812,10 +823,22 @@ def test_sealed_secrets_is_no_longer_path_allow_listed_whole() -> None:
 
 def test_sealed_secrets_allowlist_regex_matches_every_real_ciphertext_value() -> None:
     """The new value-shape regex allow-lists exactly what the old path exemption allowed:
-    every live `encryptedData` ciphertext value in the real manifest."""
+    every live `encryptedData` ciphertext value in the real manifest.
+
+    16a-s3-auth fix round 2: parses real YAML (`spec.encryptedData` per SealedSecret document)
+    instead of a bare 4-space-indent `key: value` regex over the raw text -- the old regex also
+    matched unrelated 4-space-indented fields that happen to share that indent by coincidence
+    (e.g. a SealedSecret's own `template.type: Opaque`, present on the 3 SealedSecrets
+    `scripts/k8s/seal-seaweedfs-identities.sh` generates but not on the 2 pre-existing ones),
+    which is never ciphertext and was never meant to be checked against this rule."""
     rule = _sealed_secrets_value_shape_regex()
     manifest = SEALED_SECRETS_MANIFEST.read_text(encoding="utf-8")
-    values = re.findall(r"^ {4}[\w.\-]+:\s+([A-Za-z0-9+/=]+)\s*$", manifest, re.MULTILINE)
+    values = [
+        v
+        for doc in yaml.safe_load_all(manifest)
+        if doc
+        for v in doc.get("spec", {}).get("encryptedData", {}).values()
+    ]
     assert len(values) >= 10  # sanity: the manifest's 5 SealedSecrets were actually parsed
     assert all(rule.search(v) for v in values)
 

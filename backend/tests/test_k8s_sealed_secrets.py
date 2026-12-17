@@ -7,7 +7,7 @@ with-edits "structural-check half of D"): every YAML document in such a file mus
 (a merge mistake, a wrong ``kubeseal`` invocation, a future edit to the wrong file) would be a
 real leak even if gitleaks' own heuristic ever missed it or were disabled. This is a
 deterministic YAML-shape assertion, independent of the DEC-055 gitleaks-allowlist decision
-(status/blocks/DA-16-B.md): it is needed whatever the user picks for that.
+(the DA-16-B block review): it is needed whatever the user picks for that.
 
 Wired into the ``pytest`` gate step (no ``db`` marker -- runs under ``--fast`` and CI, no
 cluster/kustomize needed, pure YAML parsing)."""

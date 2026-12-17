@@ -8,6 +8,14 @@
 # jobs/purge-cronjob.yaml (slim `jobs` image, python3 + the repo's own scripts, no new image to
 # build/maintain for an S3-only feature). Idempotent (see s3_objlock.py's own docstring): safe
 # to re-apply, never touches an already-existing bucket's lock state.
+#
+# 16a-s3-auth fix round 1 (DA-16a-s3-auth-3): runs with the `seaweedfs-admin-credentials`
+# Secret (the ADMIN identity), NOT `seaweedfs-credentials` (the WRITE identity CNPG's Barman
+# Cloud client and objlock-drill-cronjob.yaml use) -- the Deny policy this Job applies targets
+# the write identity by name, and only the admin identity can apply/heal it (a write-identity
+# credential would be denied PutBucketPolicy by the very policy it is trying to write). The
+# admin identity is never mounted into any recurring Job/CronJob/Pod, only this one-off
+# install-time Job.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -42,16 +50,21 @@ spec:
             # refuses an EARLY delete (accidental or malicious) within the first week. See
             # docs/BACKUP_RESTORE.md "Retention trade-off".
             - --retention-days=7
+            # 16a-s3-auth fix round 1: must match the identity NAME the write identity has in
+            # the seaweedfs-s3-config sealed Secret's identities file (see
+            # scripts/k8s/seal-seaweedfs-identities.sh), so the Deny policy this applies
+            # targets the right principal.
+            - --write-identity-name=backup-writer
           env:
             - name: ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
-                  name: seaweedfs-credentials
+                  name: seaweedfs-admin-credentials
                   key: ACCESS_KEY_ID
             - name: SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: seaweedfs-credentials
+                  name: seaweedfs-admin-credentials
                   key: SECRET_ACCESS_KEY
           volumeMounts:
             - name: objlock-script

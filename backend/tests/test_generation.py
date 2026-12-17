@@ -1792,7 +1792,7 @@ def test_answer_question_abstention_is_conversational_when_no_chunks_are_retriev
 def test_answer_question_abstention_passes_the_detected_language_and_related_topics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PHASE_PLANNING.md 14.3's own wording: "related topics only if retrieval found them" --
+    """The project plan's 14.3 own wording: "related topics only if retrieval found them" --
     a NOT_GROUNDED verdict (retrieval found something, just not enough to ground an answer)
     passes the found chunks' headings through; the message's own language (detected by
     `guess_language` on the router's conservative fallback) reaches the abstention call.
@@ -2593,7 +2593,7 @@ def test_answer_from_chunks_live_model_states_current_rank_not_stale_prose_numbe
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """eval-flake-2025-fix4: reproduces the gate's own `--full` failure on `bac-rank-2021`
-    (status/blocks/eval-flake-2025.md fix4 section) end-to-end through
+    (the eval-flake-2025 block review, fix4 section) end-to-end through
     `answer_from_chunks` -- not just `check_groundedness` with a hand-written answer, like
     the live test above. Captured evidence (controlled repro, 2+ runs each, temperature 0):
     with F70's "write in full sentences" rule alone (pre-fix4 prompt) the real model states
@@ -2641,7 +2641,7 @@ def test_answer_from_chunks_live_model_states_current_rank_not_stale_prose_numbe
 
 # --- B1 (block answer-followup-fix, DEBT-088): read every chunk, not only the first one ---
 #
-# Live-verified real failure (status/proposals/es-judge-measure_2026-12-08.md section 5,
+# Live-verified real failure (the ES-judge measurement proposal note, 2026-12-08, section 5,
 # ``es-sqli-prevent``/``dlg-followup-es-1-back`` t0, 9/9 real gate runs): asked "How do I
 # prevent SQL injection?" with the cheat sheet's own correct document retrieved at ranks 1
 # and 3 of 4, the real model answered ONLY from the earlier, descriptive chunk and never
@@ -2668,7 +2668,7 @@ def test_system_prompt_requires_reading_every_chunk_for_prevention_questions() -
 # The real failure evidently depends on the EXACT retrieved chunk text/order the live gate
 # run saw, which a hand-built fixture could not reliably recreate. The authoritative proof
 # for this fix is the real golden-set item itself passing in the block's own ``--full`` run
-# (see status/blocks/answer-followup-fix.md) -- not a synthetic live round-trip here.
+# (see the answer-followup-fix block review) -- not a synthetic live round-trip here.
 
 
 # --- F70 (block answer-empty-citations): citation-only/empty-answer guard ------------------
@@ -3262,7 +3262,7 @@ def test_build_messages_carries_the_canary_token_in_the_system_message() -> None
 
 # --- block answer-language: the answer must be forced into the detected language ----------
 #
-# Measured 2026-12-06 (status/proposals/2026-12-06_medicion-multipeticion-espanol.md section
+# Measured 2026-12-06 (the 2026-12-06 multi-turn-Spanish measurement proposal note, section
 # 2): `_SYSTEM_PROMPT` carried no language instruction at all -- "Que es XSS?" was answered in
 # English, the very next turn in the SAME thread in Spanish. These tests fail on pre-block
 # code: `build_messages`/`_stream_answer_tokens` had no `language` parameter at all.

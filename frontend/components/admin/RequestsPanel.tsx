@@ -30,16 +30,10 @@ import {
 } from "@/lib/api/requests";
 import { closedReasonMessage, parseAdminStreamData } from "@/lib/adminStream";
 import { filtersToQuery, reconnectDelayMs, resultTone } from "@/lib/adminRequests";
-// `expiryInputToIso`/`isoToExpiryInput` + `enforcedTone`/`enforcedLabel` are generic
-// datetime-local<->ISO and honest-enforcement-badge helpers, not switches-specific despite
-// living in this file (SwitchesPanel.tsx's own expiry picker + `enforced` badge) -- reused
-// here rather than duplicated (DEC-100).
-import {
-  enforcedLabel,
-  enforcedTone,
-  expiryInputToIso,
-  isoToExpiryInput,
-} from "@/lib/adminSwitches";
+// `expiryInputToIso`/`isoToExpiryInput` are generic datetime-local<->ISO helpers, not
+// switches-specific despite living in this file (SwitchesPanel.tsx's own expiry picker) --
+// reused here rather than duplicated (DEC-100).
+import { expiryInputToIso, isoToExpiryInput } from "@/lib/adminSwitches";
 import { formatCompletedAt } from "@/lib/adminTime";
 
 import StatusBadge from "./StatusBadge";
@@ -219,11 +213,6 @@ function RequestActionsCell({
   const [featureId, setFeatureId] = useState("");
   const [acting, setActing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // DA-15-reqpanel-fe-2 / DEBT-104: "Block IP" is a real, audited switches.store write, but
-  // `accounts:block_ip:*` is explicitly in `admin_switches.NOT_YET_ENFORCED_PREFIXES` --
-  // nothing in a request path checks it yet. Tracked so the note below still shows after a
-  // successful call (the row itself never changes, so there is nothing else to re-render).
-  const [blockIpApplied, setBlockIpApplied] = useState(false);
 
   async function act(action: RequestAction) {
     setError(null);
@@ -235,7 +224,6 @@ function RequestActionsCell({
       });
       setConfirming(null);
       setFeatureId("");
-      if (action === "block_ip") setBlockIpApplied(true);
       onDone();
     } catch (err) {
       setError(stepUpAwareMessage(err));
@@ -243,17 +231,6 @@ function RequestActionsCell({
       setActing(false);
     }
   }
-
-  // Same honesty discipline resultTone's "never mask a flagged row" rule already applies to
-  // the table itself -- the backend's own `enforced: false` fact (SwitchesPanel.tsx's own
-  // badge, same `NOT_YET_ENFORCED_PREFIXES` entry) is shown here too, never hidden behind a
-  // generic "Action applied." success message (DA-15-reqpanel-fe-2).
-  const blockIpNote = (
-    <span className="flex items-center gap-1.5 text-xs text-vault-text-muted">
-      <StatusBadge tone={enforcedTone(false)} label={enforcedLabel(false)} />
-      Recorded for audit only -- not yet enforced in any request path.
-    </span>
-  );
 
   if (confirming === "switch_off_feature") {
     return (
@@ -292,7 +269,6 @@ function RequestActionsCell({
     const label = confirming === "suspend_user" ? "Confirm suspend?" : "Confirm block?";
     return (
       <span className="flex flex-col items-end gap-1">
-        {confirming === "block_ip" && blockIpNote}
         <span className="flex items-center gap-1.5">
           <button
             type="button"
@@ -344,7 +320,6 @@ function RequestActionsCell({
           Switch off feature
         </button>
       </span>
-      {blockIpApplied && blockIpNote}
       <ErrorLine error={error} />
     </span>
   );
