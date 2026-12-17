@@ -1076,3 +1076,47 @@ bucket-config actions; the admin identity unaffected and able to heal (re-apply)
 policy. 10 new unit tests (`VerifyExpiredLockDeletableTest`, `VerifyBucketConfigDeniedTest`), 40
 total in `test_s3_objlock.py`, all pass, no network. See `docs/BACKUP_RESTORE.md` "16a-s3-auth
 fix round 1" for the full transcript.
+
+### Fix round 2 (2026-12-17, two consequences of the fix round 1 identity split going live)
+
+**Self-reported boundary, confirmed by what actually broke.** Fix round 1 added the design
+(write identity cannot `CreateBucket`); this round is what happened the first time that design
+ran against a REAL cluster, after a human ran `seal-seaweedfs-identities.sh` and the SeaweedFS
+pod restarted to pick up the new mounted identities. `deploy/k8s/base/services/seaweedfs.yaml`'s
+pod has only `emptyDir` storage (documented there already, for a different reason — losing
+backup history, never live app data) — a restart wipes every bucket, including
+`secrag-backups`, CNPG's own Barman Cloud target. The next WAL archive attempt used the WRITE
+identity against a bucket that no longer existed and got the same `403 AccessDenied` on
+`CreateBucket` this ADR's fix round 1 section predicts — reproduced live, `kubectl logs
+secrag-pg-1 -c postgres` showing `barman-cloud-wal-archive` retrying that exact error for 30+
+minutes while a real primary switchover sat stuck waiting for the old primary to finish
+archiving its last WAL segment.
+
+**Second, independent bug in the same area: the gate's own regression test used the wrong
+identity too.** `step_k8s-backup-objlock` (fix round 1's own "real in-cluster parity evidence"
+step) called `init-bucket` with the WRITE identity (`seaweedfs-credentials`) on its disposable
+test bucket — the exact same mistake, just never exercised against a cluster with auth fully
+enforced and the bucket actually missing until this round.
+
+**Fix.** `step_k8s-backup-objlock` now fetches `seaweedfs-admin-credentials` and uses it only
+for `init-bucket`; `drill`/`verify-credential-scope`/`verify-auth-enforced` keep using the write
+identity (unchanged — they deliberately test ITS restrictions). A new
+`k8s_ensure_backup_bucket()`, called at the top of `step_k8s-chaos`, runs the admin identity
+against `secrag-backups` with the exact bucket/retention/write-identity-name arguments
+`objlock-init-job.yaml` already hard-codes — same host-side port-forward workaround
+`step_k8s-backup-objlock` already uses, for the same still-unresolved reason
+(`backup-objlock-init` cannot run as a real in-cluster Job until the `jobs` image stops being
+`:placeholder`, 16a-k8s-prep/16-D). `init-bucket` is idempotent, so once that Job can run for
+real this call becomes a no-op rather than a conflicting second writer.
+
+**Residual risk, unchanged by this fix:** on THIS shared, persistent cluster, `secrag-backups`
+is re-created only when `gate.sh --k8s`'s `k8s-chaos` step runs (or an operator runs the same
+command by hand) — a SeaweedFS pod restart between those runs still leaves CNPG's Barman Cloud
+client stuck in the same retry loop until the next one. The structural fix (a real
+`backup-objlock-init` Job that runs automatically on every SeaweedFS/cluster bring-up) is the
+same `jobs`-image boundary already tracked for 16a-k8s-prep/16-D, not a new gap.
+
+**Verified live, 2026-12-17:** manually running the admin-identity `init-bucket` against the
+real, already-broken cluster healed CNPG from `1/2 ready` (`secrag-pg-1` stuck mid-switchover)
+to `Cluster in healthy state` `2/2` within ~50s, with no other change. `gate.sh --k8s` then
+PASSed both `k8s-chaos` (105s, includes the CNPG failover drill) and `k8s-backup-objlock` (4s).

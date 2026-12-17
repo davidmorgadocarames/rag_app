@@ -524,8 +524,29 @@ scripted build+push step yet (16a-k8s-prep, T16.7.11) — on today's cluster the
 kubeconform/kube-linter clean (`scripts/k8s/smoke-16-1.sh`). The gate's `step_k8s-backup-objlock`
 works around this by proving the mechanism a different way: it port-forwards to the **live**
 in-cluster `seaweedfs` Service and runs `s3_objlock.py` directly with the real
-`seaweedfs-credentials` Secret, against a disposable test bucket (never `secrag-backups`, the
-real Barman Cloud target) — real in-cluster parity evidence without needing the real image.
+`seaweedfs-credentials` Secret (fix round 2: `init-bucket` itself now uses
+`seaweedfs-admin-credentials` instead — see below), against a disposable test bucket (never
+`secrag-backups`, the real Barman Cloud target) — real in-cluster parity evidence without
+needing the real image.
+
+**16a-s3-auth fix round 2 (2026-12-17): CreateBucket needs the admin identity, and the real
+bucket does not survive a SeaweedFS pod restart.** Fix round 1 split the single identity into
+write/admin ones but left two call sites still using the write identity for `CreateBucket`,
+which SeaweedFS refuses it (403 AccessDenied): `step_k8s-backup-objlock`'s own `init-bucket`
+call (now fixed to use `seaweedfs-admin-credentials`), and — more seriously — CNPG's Barman
+Cloud client itself, once a real `seal-seaweedfs-identities.sh` run restarted the SeaweedFS pod
+and its `emptyDir` storage lost every bucket including `secrag-backups`. The second one left a
+real primary switchover stuck 30+ minutes retrying `barman-cloud-wal-archive` with the same
+`403 AccessDenied` on `CreateBucket`. Since `backup-objlock-init` cannot run as a real in-cluster
+Job yet (same `jobs`-image boundary as the paragraph above), a new `k8s_ensure_backup_bucket()`
+in `scripts/gate.sh`, called at the top of `step_k8s-chaos`, runs the admin identity against
+`secrag-backups` with the same arguments that Job already hard-codes — idempotent, so it is a
+no-op once that Job exists and runs for real. Verified live: this healed the already-stuck
+cluster from `1/2 ready` to `Cluster in healthy state` `2/2` in ~50s; `gate.sh --k8s` then
+PASSed both `k8s-chaos` and `k8s-backup-objlock`. See the ADR's "Fix round 2" section for the
+full write-up, including the residual risk this does not close (a SeaweedFS restart between
+`--k8s` gate runs still needs one of those runs, or an operator, to re-create the bucket).
+
 Wiring `objlock-init-job.yaml` into `scripts/k8s/deploy-local.sh`'s apply-and-wait ordering
 (it must complete before CNPG's first `ScheduledBackup` run) is left for whoever lands the real
 `jobs` image, since the Job cannot actually run until then.
