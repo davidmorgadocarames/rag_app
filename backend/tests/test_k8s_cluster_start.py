@@ -40,7 +40,9 @@ _RESET_ERROR = (
 _OTHER_ERROR = "Unable to connect to the server: some other unrelated kubectl error"
 
 
-def _stub_path(tmp_path: Path, *, fail_count: int, error_message: str = _RESET_ERROR) -> tuple[Path, Path]:
+def _stub_path(
+    tmp_path: Path, *, fail_count: int, error_message: str = _RESET_ERROR
+) -> tuple[Path, Path]:
     """bin_dir has k3d/docker/kubectl stubs that let cluster-start.sh reach the "wait for nodes
     Ready" step cleanly. The `kubectl wait --for=condition=Ready nodes ...` call fails with
     `error_message` the first `fail_count` times it is invoked, then succeeds. Returns

@@ -1695,7 +1695,9 @@ def test_the_five_required_ci_job_names_exist_verbatim() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _kubectl_cluster_stub(bin_dir: Path, *, healthy_after: int, ready: int = 3, total: int = 3) -> None:
+def _kubectl_cluster_stub(
+    bin_dir: Path, *, healthy_after: int, ready: int = 3, total: int = 3
+) -> None:
     """A kubectl stub answering `get cluster secrag-pg -o jsonpath='{.status.X}'`. Counts
     `status.phase` queries only (one per polling round) in a counter file next to the stub:
     rounds < healthy_after answer "Cluster in Not Ready"/0 ready; from round healthy_after on,
@@ -1730,7 +1732,9 @@ exit 0
     stub.chmod(0o755)
 
 
-def _k8s_wait_cnpg_healthy(repo: Path, bin_dir: Path, **env: str) -> subprocess.CompletedProcess[str]:
+def _k8s_wait_cnpg_healthy(
+    repo: Path, bin_dir: Path, **env: str
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(repo / "scripts" / "gate.sh"), "--k8s-wait-cnpg-healthy"],
         cwd=repo,
