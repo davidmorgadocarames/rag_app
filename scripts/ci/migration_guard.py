@@ -27,6 +27,55 @@ top-level ``op.*`` call, the standard Alembic idiom for column drops/renames. An
 direct ``op.execute(...)`` call: the receiver does not change whether the SQL text itself is
 destructive.
 
+Receiver resolution, round 2 (DA-15-migr-guard-static re-check, 15-OSS-migr): a
+fully-qualified receiver -- ``import alembic`` then ``alembic.op.drop_table(...)``, or an
+alias of the ``alembic`` package itself (``import alembic as a`` -> ``a.op.drop_table(...)``)
+-- is walked down to the same ``op``-like identity as a bare ``op``/alias ``ast.Name``
+(``_is_op_like_receiver``), never assumed to be a flat name. A call whose CALLEE is itself
+obfuscated through ``getattr(op, "drop_table")(...)`` is detected the same way the direct
+call would be; if the attribute name passed to ``getattr`` is not a literal string (e.g. a
+variable), it is reported as a finding needing a contract tag rather than silently treated
+as safe -- the same fail-closed stance as an unresolved ``op.execute(...)`` argument.
+
+Obfuscation round 3 (DA-15-OSS-migr-1, DA review of 15-OSS-migr): three more constructs
+were silently invisible (zero findings, not even the fail-closed fallback) and are now
+handled:
+
+- ``op.__getattribute__("drop_table")(...)`` -- the dunder equivalent of
+  ``getattr(op, "drop_table")(...)``, resolved by ``_dunder_getattribute_call_target`` the
+  same way: a literal attribute name is resolved like a direct call, a non-literal one fails
+  closed.
+- ``operator.methodcaller("drop_table", ...)(op)`` -- the mere CONSTRUCTION of a
+  ``methodcaller`` bound to ``operator``/an import alias is flagged unconditionally wherever
+  it appears inside ``upgrade()``, regardless of how its result is later called; this repo's
+  migrations never legitimately need ``operator.methodcaller``, so there is no additive use
+  case to preserve.
+- a bare ``exec(...)``/``eval(...)`` call anywhere inside ``upgrade()`` is flagged
+  unconditionally -- a migration has no legitimate reason to dynamically execute/evaluate
+  code, and these are exactly the primitives obfuscation would reach for once every
+  attribute-based trick above is closed.
+
+Self-reported boundary unchanged: a receiver/callee built by STRING CONCATENATION
+(``getattr(op, "drop_" + "table")``) or through an intermediate variable bound to the ``op``
+module itself (``m = op; m.drop_table(...)``) is still not resolved -- a human reviewer
+remains the backstop past this point, same as any other static analysis tool.
+
+Code-owner approval (15-OSS-migr, kept in scope by DEC-127 while the Azure-only parts of
+this row are dropped): ``owner_approval_gap()`` checks that, once a migration file carries
+a ``# contract: DEC-xxx`` tag, `.github/CODEOWNERS` assigns an owner to the migrations
+directory -- the second half of "an owner-approved breaking change": the tag records a
+human decision, CODEOWNERS is what actually makes GitHub require a real code owner's review
+before the PR can merge (once the matching ruleset option is enabled, 15-OSS-gh). CODEOWNERS
+itself is `.github/CODEOWNERS`, a SEPARATE block's deliverable (15-OSS-gh, not yet merged at
+the time this guard shipped) -- its absence is reported as PENDING advisory text, never a
+hard failure of this tool, the same "no producer yet, stay silent" convention already used by
+``deploy/prometheus/alerts/{cert,limiter}.yml``'s DORMANT markers. Once CODEOWNERS exists,
+a tagged migration with no rule covering the migrations directory is a real gap and fails.
+Coverage is not limited to a pattern naming ``backend/migrations/versions`` exactly -- a
+pattern naming a PARENT directory (``backend/migrations/**``, ``backend/migrations/``, or
+even ``backend/**``) also counts, since it legitimately covers the ``versions/``
+subdirectory too (DA-15-OSS-migr-2, ``_covers_migrations_path``).
+
 Scope, deliberately narrow (see docs/DORMANT_FEATURES.md, "Migrations of dormant features
 are still expand-only"): only ``upgrade()`` is scanned. ``downgrade()`` legitimately reverses
 an additive change (e.g. ``DROP COLUMN`` to undo an ``ADD COLUMN``) and is never run against a
@@ -258,10 +307,42 @@ def _collect_op_aliases(tree: ast.Module) -> set[str]:
     return aliases
 
 
-def _collect_batch_aliases(func: ast.FunctionDef, op_aliases: set[str]) -> set[str]:
-    """``with op.batch_alter_table(...) as <name>:`` -- ``<name>`` is a batch-operations
-    handle whose ``drop_column``/``alter_column``/``drop_constraint``/etc. calls are exactly
-    as destructive as the equivalent top-level ``op.*`` call: the standard Alembic idiom for
+def _collect_alembic_module_aliases(tree: ast.Module) -> set[str]:
+    """Names bound to the ``alembic`` PACKAGE itself (never the ``op`` submodule): the
+    default ``alembic`` (``import alembic`` / ``import alembic.op`` both bind the top-level
+    name ``alembic``) plus ``import alembic as <alias>``. Needed to resolve a
+    fully-qualified receiver like ``alembic.op.drop_table(...)`` -- DA-15-migr-guard-static
+    re-check: a receiver was never required to be a bare ``op``/alias ``ast.Name``; walking
+    the attribute chain down to ``<alembic-alias>.op`` closes that gap."""
+    aliases = {"alembic"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "alembic" and alias.asname:
+                    aliases.add(alias.asname)
+    return aliases
+
+
+def _is_op_like_receiver(node: ast.AST, op_like_names: set[str], module_aliases: set[str]) -> bool:
+    """True if ``node`` refers to the alembic ``op`` module either directly (a bare name
+    bound to ``op``/one of its aliases, or a batch-operations handle) or through a
+    fully-qualified attribute chain (``alembic.op``, or an alias of the ``alembic`` package
+    itself) -- DA-15-migr-guard-static re-check: a destructive-call receiver is never
+    required to be a flat ``ast.Name``."""
+    if isinstance(node, ast.Name):
+        return node.id in op_like_names
+    if isinstance(node, ast.Attribute) and node.attr == "op" and isinstance(node.value, ast.Name):
+        return node.value.id in module_aliases
+    return False
+
+
+def _collect_batch_aliases(
+    func: ast.FunctionDef, op_aliases: set[str], module_aliases: set[str]
+) -> set[str]:
+    """``with op.batch_alter_table(...) as <name>:`` (or the fully-qualified
+    ``alembic.op.batch_alter_table(...)``) -- ``<name>`` is a batch-operations handle whose
+    ``drop_column``/``alter_column``/``drop_constraint``/etc. calls are exactly as
+    destructive as the equivalent top-level ``op.*`` call: the standard Alembic idiom for
     column drops/renames, previously invisible to this guard (DA-15-migr-guard-static
     blocker 1)."""
     aliases: set[str] = set()
@@ -274,12 +355,103 @@ def _collect_batch_aliases(func: ast.FunctionDef, op_aliases: set[str]) -> set[s
                 isinstance(call, ast.Call)
                 and isinstance(call.func, ast.Attribute)
                 and call.func.attr == "batch_alter_table"
-                and isinstance(call.func.value, ast.Name)
-                and call.func.value.id in op_aliases
+                and _is_op_like_receiver(call.func.value, op_aliases, module_aliases)
                 and isinstance(item.optional_vars, ast.Name)
             ):
                 aliases.add(item.optional_vars.id)
     return aliases
+
+
+def _getattr_call_target(node: ast.expr) -> tuple[ast.expr, ast.expr] | None:
+    """If ``node`` is a call to the builtin ``getattr(<receiver>, <name>)`` (the 2-arg
+    form, no default), return ``(<receiver>, <name>)``; else ``None``. Covers
+    ``getattr(op, "drop_table")(...)``-style obfuscated callees (DA-15-migr-guard-static
+    re-check) -- the OUTER call's ``.func`` is itself this ``getattr(...)`` call, never a
+    plain ``ast.Attribute``, so it was previously invisible to this guard entirely."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) == 2
+        and not node.keywords
+    ):
+        return node.args[0], node.args[1]
+    return None
+
+
+def _dunder_getattribute_call_target(node: ast.expr) -> tuple[ast.expr, ast.expr] | None:
+    """If ``node`` is a call to ``<receiver>.__getattribute__(<name>)`` (the dunder
+    equivalent of the builtin ``getattr(<receiver>, <name>)``), return
+    ``(<receiver>, <name>)``; else ``None``. Covers
+    ``op.__getattribute__("drop_table")(...)``-style obfuscated callees (DA-15-OSS-migr-1) --
+    exactly as invisible to the plain-``ast.Attribute`` callee check as
+    ``getattr(op, "drop_table")(...)`` was before ``_getattr_call_target`` existed."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "__getattribute__"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        return node.func.value, node.args[0]
+    return None
+
+
+def _collect_operator_aliases(tree: ast.Module) -> set[str]:
+    """Names bound to the ``operator`` module (``import operator`` -- always included -- or
+    ``import operator as <alias>``), for recognising ``operator.methodcaller(...)``
+    (DA-15-OSS-migr-1)."""
+    aliases = {"operator"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "operator" and alias.asname:
+                    aliases.add(alias.asname)
+    return aliases
+
+
+def _collect_methodcaller_aliases(tree: ast.Module) -> set[str]:
+    """Names bound directly to ``operator.methodcaller`` itself via
+    ``from operator import methodcaller [as <alias>]`` (DA-15-OSS-migr-1)."""
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "operator":
+            for alias in node.names:
+                if alias.name == "methodcaller":
+                    aliases.add(alias.asname or alias.name)
+    return aliases
+
+
+def _is_methodcaller_construction(
+    node: ast.expr, operator_aliases: set[str], methodcaller_aliases: set[str]
+) -> bool:
+    """True if ``node`` is a call that CONSTRUCTS an ``operator.methodcaller(...)`` bound
+    method object -- ``operator.methodcaller("drop_table", ...)`` or a
+    ``from operator import methodcaller`` alias called directly. Flagged unconditionally
+    wherever it appears in ``upgrade()``: this repo's migrations have no legitimate need for
+    it, and the alternative (tracing how its result is later called, possibly stored in a
+    variable, possibly applied to ``op`` far away) is exactly the kind of indirection static
+    analysis cannot chase reliably (DA-15-OSS-migr-1)."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "methodcaller":
+        return isinstance(func.value, ast.Name) and func.value.id in operator_aliases
+    if isinstance(func, ast.Name):
+        return func.id in methodcaller_aliases
+    return False
+
+
+def _is_exec_or_eval_call(node: ast.expr) -> bool:
+    """True if ``node`` is a bare ``exec(...)``/``eval(...)`` call -- the builtin names,
+    never shadowed by this guard's own alembic/operator alias tracking. A migration has no
+    legitimate reason to dynamically execute/evaluate code; flagged unconditionally
+    (DA-15-OSS-migr-1)."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("exec", "eval")
+    )
 
 
 def _contract_tag_lines(source: str) -> set[int]:
@@ -337,6 +509,7 @@ def destructive_findings(path: Path) -> list[Finding]:
     tree = ast.parse(source, filename=str(path))
     symbols = _collect_module_symbols(tree)
     op_aliases = _collect_op_aliases(tree)
+    module_aliases = _collect_alembic_module_aliases(tree)
     upgrade_func = next(
         (
             node
@@ -348,34 +521,168 @@ def destructive_findings(path: Path) -> list[Finding]:
     if upgrade_func is None:
         return [Finding(1, "no upgrade() function found in this migration")]
     loop_vars = _collect_loop_var_strings(upgrade_func, symbols)
-    batch_aliases = _collect_batch_aliases(upgrade_func, op_aliases)
+    batch_aliases = _collect_batch_aliases(upgrade_func, op_aliases, module_aliases)
     op_like = op_aliases | batch_aliases
+    operator_aliases = _collect_operator_aliases(tree)
+    methodcaller_aliases = _collect_methodcaller_aliases(tree)
     findings: list[Finding] = []
     for node in ast.walk(upgrade_func):
         if not isinstance(node, ast.Call):
             continue
-        if not isinstance(node.func, ast.Attribute):
+
+        if _is_methodcaller_construction(node, operator_aliases, methodcaller_aliases):
+            findings.append(
+                Finding(
+                    node.lineno,
+                    "operator.methodcaller(...) cannot be statically resolved to a safe"
+                    " call -- treated as potentially destructive (fail closed)",
+                )
+            )
             continue
-        name = node.func.attr
-        receiver = node.func.value
+        if _is_exec_or_eval_call(node):
+            findings.append(
+                Finding(
+                    node.lineno,
+                    "exec(...)/eval(...) call cannot be statically analyzed -- treated as"
+                    " potentially destructive (fail closed)",
+                )
+            )
+            continue
+
+        receiver: ast.expr
+        name: str | None
+        if isinstance(node.func, ast.Attribute):
+            # A direct call, `<receiver>.<name>(...)` -- `<receiver>` may itself be an
+            # attribute chain (`alembic.op`), never assumed to be a flat `ast.Name`.
+            name = node.func.attr
+            receiver = node.func.value
+        else:
+            getattr_target = _getattr_call_target(node.func) or _dunder_getattribute_call_target(
+                node.func
+            )
+            if getattr_target is None:
+                continue
+            # An obfuscated callee, `getattr(<receiver>, <name>)(...)` or
+            # `<receiver>.__getattribute__(<name>)(...)`.
+            receiver, name_node = getattr_target
+            if isinstance(name_node, ast.Constant) and isinstance(name_node.value, str):
+                name = name_node.value
+            else:
+                name = None  # a dynamic attribute name -- resolved below, fail closed
 
         if name in ("execute", "exec_driver_sql"):
             # Checked regardless of receiver: op.execute(...), an alias's, a batch handle's,
-            # op.get_bind().execute(...) (receiver is a Call), or conn.exec_driver_sql(...)
-            # via `conn = op.get_bind()` (receiver is an unresolved Name) -- the receiver
-            # does not change whether the SQL text itself is destructive (DA-15-migr-guard-
-            # static blocker 1).
+            # op.get_bind().execute(...) (receiver is a Call), conn.exec_driver_sql(...) via
+            # `conn = op.get_bind()` (receiver is an unresolved Name), or a fully-qualified
+            # `alembic.op.execute(...)` -- the receiver does not change whether the SQL text
+            # itself is destructive (DA-15-migr-guard-static blocker 1).
             findings.extend(_execute_findings(node, symbols, loop_vars))
             continue
 
-        if not (isinstance(receiver, ast.Name) and receiver.id in op_like):
+        if not _is_op_like_receiver(receiver, op_like, module_aliases):
             continue
 
-        if name in DESTRUCTIVE_OP_CALLS:
+        if name is None:
+            # `getattr(<op-like receiver>, <dynamic name>)(...)` -- cannot tell whether the
+            # resolved callee is destructive or not; fail closed rather than silently pass
+            # (DA-15-migr-guard-static re-check).
+            findings.append(
+                Finding(
+                    node.lineno,
+                    "getattr(op, ...) callee name cannot be statically resolved --"
+                    " treated as potentially destructive (fail closed)",
+                )
+            )
+        elif name in DESTRUCTIVE_OP_CALLS:
             findings.append(Finding(node.lineno, f"op.{name}(...) is destructive"))
         elif name == "alter_column":
             findings.extend(_alter_column_findings(node))
     return findings
+
+
+CODEOWNERS_DEFAULT_PATH = REPO_ROOT / ".github" / "CODEOWNERS"
+MIGRATIONS_PATH = "backend/migrations/versions"
+
+
+def _normalise_codeowners_pattern(pattern: str) -> str:
+    """Strip CODEOWNERS'/``.gitignore``-style glob decoration (a leading ``/`` anchors a
+    pattern at the repo root; a trailing ``/**``, ``/*`` or bare ``/`` means "everything
+    under this directory") down to a plain path, for a simple directory-level match --
+    this repo's own CODEOWNERS zones (15-OSS-gh) are directory patterns, not a deep glob
+    specific to migrations."""
+    normalised = pattern.strip().lstrip("/")
+    for suffix in ("/**", "/*", "/"):
+        if normalised.endswith(suffix):
+            normalised = normalised[: -len(suffix)]
+    return normalised
+
+
+def _covers_migrations_path(normalised_pattern: str) -> bool:
+    """True if a normalised CODEOWNERS pattern covers ``MIGRATIONS_PATH``
+    (``backend/migrations/versions``) -- either naming it exactly, or naming a PARENT
+    directory (``backend/migrations``, ``backend/migrations/**``, ``backend`` all legitimate
+    GitHub CODEOWNERS patterns that cover the ``versions/`` subdirectory too) (DA-15-OSS-migr-2:
+    an exact-string match was too narrow and would wrongly report FAIL for a broader, still-
+    covering pattern)."""
+    if not normalised_pattern:
+        return False
+    return normalised_pattern == MIGRATIONS_PATH or MIGRATIONS_PATH.startswith(
+        normalised_pattern + "/"
+    )
+
+
+def migrations_codeowner(codeowners_path: Path = CODEOWNERS_DEFAULT_PATH) -> str | None:
+    """The first owner `.github/CODEOWNERS` assigns to the migrations directory, or
+    ``None`` if the file does not exist yet, or exists but has no rule covering it.
+    CODEOWNERS syntax: ``<pattern> <owner> [<owner> ...]``, one per non-comment, non-blank
+    line; the LAST matching pattern wins (GitHub's own rule, mirrored here). A pattern that
+    names a PARENT directory of the migrations path (e.g. ``backend/migrations/**`` or
+    ``backend/migrations/``), not just the exact ``backend/migrations/versions`` path, also
+    counts as coverage (``_covers_migrations_path``, DA-15-OSS-migr-2)."""
+    if not codeowners_path.exists():
+        return None
+    owner: str | None = None
+    for raw in codeowners_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        pattern, owners = parts[0], parts[1:]
+        if _covers_migrations_path(_normalise_codeowners_pattern(pattern)):
+            owner = owners[0]
+    return owner
+
+
+def owner_approval_gap(
+    results: list[CheckResult], codeowners_path: Path = CODEOWNERS_DEFAULT_PATH
+) -> str | None:
+    """``None`` if nothing needs code-owner approval (no migration carries a
+    ``# contract: DEC-xxx`` tag yet) or if `.github/CODEOWNERS` already assigns an owner to
+    the migrations directory; otherwise a message describing why the governance control is
+    not fully wired, for ``main()`` to report. An owner-approved breaking change is only as
+    good as someone with real authority actually reviewing it, so a TAGGED migration with
+    no code owner in place is a genuine gap once CODEOWNERS exists -- but CODEOWNERS itself
+    is a SEPARATE block's deliverable (15-OSS-gh, DEC-127 split: this tool only consumes
+    it), so its outright absence is reported as PENDING, not a failure of this check (same
+    "no producer yet, stay silent/advisory" convention as
+    ``deploy/prometheus/alerts/{cert,limiter}.yml``'s DORMANT markers) -- the caller decides
+    whether PENDING blocks the exit code; today (no tagged migration, no CODEOWNERS) this
+    returns ``None`` and never prints anything."""
+    if not any(r.has_contract_tag for r in results):
+        return None
+    if not codeowners_path.exists():
+        return (
+            "PENDING: .github/CODEOWNERS does not exist yet (15-OSS-gh) -- code-owner"
+            f" approval for {MIGRATIONS_PATH}/ cannot be enforced until it lands"
+        )
+    if migrations_codeowner(codeowners_path) is None:
+        return (
+            "FAIL: .github/CODEOWNERS exists but has no rule covering"
+            f" {MIGRATIONS_PATH}/ -- a `# contract: DEC-xxx` migration needs a code owner"
+        )
+    return None
 
 
 def check_file(path: Path) -> CheckResult:
@@ -390,9 +697,7 @@ def check_file(path: Path) -> CheckResult:
         )
         for f in raw_findings
     ]
-    return CheckResult(
-        path=path, findings=findings, has_contract_tag=bool(contract_lines)
-    )
+    return CheckResult(path=path, findings=findings, has_contract_tag=bool(contract_lines))
 
 
 def check_directory(versions_dir: Path) -> list[CheckResult]:
@@ -407,6 +712,13 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=DEFAULT_VERSIONS_DIR,
         help="directory of alembic migration files (default: backend/migrations/versions)",
+    )
+    parser.add_argument(
+        "--codeowners-path",
+        type=Path,
+        default=CODEOWNERS_DEFAULT_PATH,
+        help="path to the CODEOWNERS file checked for migrations-directory ownership"
+        " (default: .github/CODEOWNERS)",
     )
     args = parser.parse_args(argv)
     results = check_directory(args.versions_dir)
@@ -423,15 +735,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{result.path.name}: {status}")
         for finding in result.findings:
             print(f"  {finding}")
-    print(
-        f"migration_guard: {len(results)} migration(s) checked, {len(failed)} failing"
-    )
+    print(f"migration_guard: {len(results)} migration(s) checked, {len(failed)} failing")
     if failed:
         print(
             "Add a `# contract: DEC-xxx` comment to the migration file to acknowledge an"
             " owner-approved breaking change, or make the change expand-only instead."
         )
-    return 1 if failed else 0
+    gap = owner_approval_gap(results, args.codeowners_path)
+    owner_approval_failed = False
+    if gap is not None:
+        print(f"owner-approval: {gap}")
+        owner_approval_failed = gap.startswith("FAIL")
+    return 1 if (failed or owner_approval_failed) else 0
 
 
 if __name__ == "__main__":

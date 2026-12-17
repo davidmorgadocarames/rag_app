@@ -14,5 +14,6 @@ configMapGenerator:
       - backup.yml=../../../prometheus/alerts/backup.yml
       - cert.yml=../../../prometheus/alerts/cert.yml
       - limiter.yml=../../../prometheus/alerts/limiter.yml
+      - email.yml=../../../prometheus/alerts/email.yml
 generatorOptions:
   disableNameSuffixHash: true

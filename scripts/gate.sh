@@ -186,6 +186,7 @@ registry         - 60
 dormant          - 20
 parity           - 30
 manifests        - 90
+migration-guard  - 20
 frontend         - 600
 dependency-audit - 240
 db-tests         db 300
@@ -512,6 +513,13 @@ step_dormant() {
 step_parity() {
   need_venv && bash "$REPO_ROOT/scripts/gate/parity.sh"
 }
+
+# T15.12.3 (15-OSS-migr, on top of 15-migr-guard-static's detector): every migration under
+# backend/migrations/versions runs through the static destructive-op scan (already covered
+# by `pytest`'s own test_migration_guard_existing.py, but never as a NAMED step with its own
+# PASS/FAIL line until now) plus the code-owner-approval/CODEOWNERS check. Stack-free, safe
+# for --fast and CI's cheap-checks job.
+step_migration-guard() { need_venv && "$PY" "$REPO_ROOT/scripts/ci/migration_guard.py"; }
 
 # T16.1.7: kustomize build both overlays + kubeconform + kube-linter (deploy/k8s/.kube-linter.yaml
 # -- the project-wide exceptions, see that file's own header) + the T16.1.2 "aks has no dev-only

@@ -586,7 +586,7 @@ jobs:
           kubeconform -v | grep -q "0.8.0"
           kube-linter version | grep -q "0.8.3"
           actionlint --version | grep -qx "1.7.7"
-      - name: gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests
+      - name: gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard
         env:
           GATE_VENV: ${{ github.workspace }}/backend/.venv
-        run: bash scripts/gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests
+        run: bash scripts/gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard

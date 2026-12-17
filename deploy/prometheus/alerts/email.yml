@@ -1,0 +1,25 @@
+# T15.12.3 (15-OSS-migr, DEC-127): secrag_email_failed_total (rag_app.emailer / rag_app.metrics,
+# T12.4.7) is already a LIVE, scraped counter on BOTH targets -- the same `secrag-backend`
+# scrape job prometheus.yml / the prometheus-config ConfigMap already define, no new metric,
+# no new scrape target, no DORMANT marker needed. Only this alert rule was missing. The `kind`
+# label is a small fixed vocabulary (verification / already_registered / password_reset /
+# password_reset_unknown / account_created / security_alert -- every `kind=` call site in
+# rag_app/emailer.py, DA-15-OSS-migr-3: this list was stale, missing the last two) -- never a
+# recipient address, so this alert never carries PII.
+#
+# Threshold: `increase(...[10m]) >= 3` held for 5m, severity warning -- a single transient SMTP
+# hiccup (e.g. Mailpit's container not yet accepting connections right after `docker compose
+# up`, the exact scenario rag_app/emailer.py's own `_send()` docstring documents as "never a
+# 500") must not page anyone; three or more failures inside 10 minutes, sustained, is a real
+# SMTP outage/misconfiguration worth a human looking at it.
+groups:
+  - name: secrag-email
+    rules:
+      - alert: EmailSendFailuresHigh
+        expr: increase(secrag_email_failed_total[10m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated e-mail send failures"
+          description: "secrag_email_failed_total increased by 3 or more in the last 10 minutes (kind={{ $labels.kind }}) -- SMTP may be unreachable or misconfigured."
