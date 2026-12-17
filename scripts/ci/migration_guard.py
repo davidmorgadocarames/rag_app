@@ -37,6 +37,29 @@ call would be; if the attribute name passed to ``getattr`` is not a literal stri
 variable), it is reported as a finding needing a contract tag rather than silently treated
 as safe -- the same fail-closed stance as an unresolved ``op.execute(...)`` argument.
 
+Obfuscation round 3 (DA-15-OSS-migr-1, DA review of 15-OSS-migr): three more constructs
+were silently invisible (zero findings, not even the fail-closed fallback) and are now
+handled:
+
+- ``op.__getattribute__("drop_table")(...)`` -- the dunder equivalent of
+  ``getattr(op, "drop_table")(...)``, resolved by ``_dunder_getattribute_call_target`` the
+  same way: a literal attribute name is resolved like a direct call, a non-literal one fails
+  closed.
+- ``operator.methodcaller("drop_table", ...)(op)`` -- the mere CONSTRUCTION of a
+  ``methodcaller`` bound to ``operator``/an import alias is flagged unconditionally wherever
+  it appears inside ``upgrade()``, regardless of how its result is later called; this repo's
+  migrations never legitimately need ``operator.methodcaller``, so there is no additive use
+  case to preserve.
+- a bare ``exec(...)``/``eval(...)`` call anywhere inside ``upgrade()`` is flagged
+  unconditionally -- a migration has no legitimate reason to dynamically execute/evaluate
+  code, and these are exactly the primitives obfuscation would reach for once every
+  attribute-based trick above is closed.
+
+Self-reported boundary unchanged: a receiver/callee built by STRING CONCATENATION
+(``getattr(op, "drop_" + "table")``) or through an intermediate variable bound to the ``op``
+module itself (``m = op; m.drop_table(...)``) is still not resolved -- a human reviewer
+remains the backstop past this point, same as any other static analysis tool.
+
 Code-owner approval (15-OSS-migr, kept in scope by DEC-127 while the Azure-only parts of
 this row are dropped): ``owner_approval_gap()`` checks that, once a migration file carries
 a ``# contract: DEC-xxx`` tag, `.github/CODEOWNERS` assigns an owner to the migrations
@@ -48,6 +71,10 @@ the time this guard shipped) -- its absence is reported as PENDING advisory text
 hard failure of this tool, the same "no producer yet, stay silent" convention already used by
 ``deploy/prometheus/alerts/{cert,limiter}.yml``'s DORMANT markers. Once CODEOWNERS exists,
 a tagged migration with no rule covering the migrations directory is a real gap and fails.
+Coverage is not limited to a pattern naming ``backend/migrations/versions`` exactly -- a
+pattern naming a PARENT directory (``backend/migrations/**``, ``backend/migrations/``, or
+even ``backend/**``) also counts, since it legitimately covers the ``versions/``
+subdirectory too (DA-15-OSS-migr-2, ``_covers_migrations_path``).
 
 Scope, deliberately narrow (see docs/DORMANT_FEATURES.md, "Migrations of dormant features
 are still expand-only"): only ``upgrade()`` is scanned. ``downgrade()`` legitimately reverses
@@ -352,6 +379,81 @@ def _getattr_call_target(node: ast.expr) -> tuple[ast.expr, ast.expr] | None:
     return None
 
 
+def _dunder_getattribute_call_target(node: ast.expr) -> tuple[ast.expr, ast.expr] | None:
+    """If ``node`` is a call to ``<receiver>.__getattribute__(<name>)`` (the dunder
+    equivalent of the builtin ``getattr(<receiver>, <name>)``), return
+    ``(<receiver>, <name>)``; else ``None``. Covers
+    ``op.__getattribute__("drop_table")(...)``-style obfuscated callees (DA-15-OSS-migr-1) --
+    exactly as invisible to the plain-``ast.Attribute`` callee check as
+    ``getattr(op, "drop_table")(...)`` was before ``_getattr_call_target`` existed."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "__getattribute__"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        return node.func.value, node.args[0]
+    return None
+
+
+def _collect_operator_aliases(tree: ast.Module) -> set[str]:
+    """Names bound to the ``operator`` module (``import operator`` -- always included -- or
+    ``import operator as <alias>``), for recognising ``operator.methodcaller(...)``
+    (DA-15-OSS-migr-1)."""
+    aliases = {"operator"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "operator" and alias.asname:
+                    aliases.add(alias.asname)
+    return aliases
+
+
+def _collect_methodcaller_aliases(tree: ast.Module) -> set[str]:
+    """Names bound directly to ``operator.methodcaller`` itself via
+    ``from operator import methodcaller [as <alias>]`` (DA-15-OSS-migr-1)."""
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "operator":
+            for alias in node.names:
+                if alias.name == "methodcaller":
+                    aliases.add(alias.asname or alias.name)
+    return aliases
+
+
+def _is_methodcaller_construction(
+    node: ast.expr, operator_aliases: set[str], methodcaller_aliases: set[str]
+) -> bool:
+    """True if ``node`` is a call that CONSTRUCTS an ``operator.methodcaller(...)`` bound
+    method object -- ``operator.methodcaller("drop_table", ...)`` or a
+    ``from operator import methodcaller`` alias called directly. Flagged unconditionally
+    wherever it appears in ``upgrade()``: this repo's migrations have no legitimate need for
+    it, and the alternative (tracing how its result is later called, possibly stored in a
+    variable, possibly applied to ``op`` far away) is exactly the kind of indirection static
+    analysis cannot chase reliably (DA-15-OSS-migr-1)."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "methodcaller":
+        return isinstance(func.value, ast.Name) and func.value.id in operator_aliases
+    if isinstance(func, ast.Name):
+        return func.id in methodcaller_aliases
+    return False
+
+
+def _is_exec_or_eval_call(node: ast.expr) -> bool:
+    """True if ``node`` is a bare ``exec(...)``/``eval(...)`` call -- the builtin names,
+    never shadowed by this guard's own alembic/operator alias tracking. A migration has no
+    legitimate reason to dynamically execute/evaluate code; flagged unconditionally
+    (DA-15-OSS-migr-1)."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("exec", "eval")
+    )
+
+
 def _contract_tag_lines(source: str) -> set[int]:
     """Line numbers carrying a real ``# contract: DEC-xxx`` comment TOKEN -- via
     ``tokenize``, never a bare substring match over the raw source text, so a docstring or
@@ -421,9 +523,30 @@ def destructive_findings(path: Path) -> list[Finding]:
     loop_vars = _collect_loop_var_strings(upgrade_func, symbols)
     batch_aliases = _collect_batch_aliases(upgrade_func, op_aliases, module_aliases)
     op_like = op_aliases | batch_aliases
+    operator_aliases = _collect_operator_aliases(tree)
+    methodcaller_aliases = _collect_methodcaller_aliases(tree)
     findings: list[Finding] = []
     for node in ast.walk(upgrade_func):
         if not isinstance(node, ast.Call):
+            continue
+
+        if _is_methodcaller_construction(node, operator_aliases, methodcaller_aliases):
+            findings.append(
+                Finding(
+                    node.lineno,
+                    "operator.methodcaller(...) cannot be statically resolved to a safe"
+                    " call -- treated as potentially destructive (fail closed)",
+                )
+            )
+            continue
+        if _is_exec_or_eval_call(node):
+            findings.append(
+                Finding(
+                    node.lineno,
+                    "exec(...)/eval(...) call cannot be statically analyzed -- treated as"
+                    " potentially destructive (fail closed)",
+                )
+            )
             continue
 
         receiver: ast.expr
@@ -434,10 +557,13 @@ def destructive_findings(path: Path) -> list[Finding]:
             name = node.func.attr
             receiver = node.func.value
         else:
-            getattr_target = _getattr_call_target(node.func)
+            getattr_target = _getattr_call_target(node.func) or _dunder_getattribute_call_target(
+                node.func
+            )
             if getattr_target is None:
                 continue
-            # An obfuscated callee, `getattr(<receiver>, <name>)(...)`.
+            # An obfuscated callee, `getattr(<receiver>, <name>)(...)` or
+            # `<receiver>.__getattribute__(<name>)(...)`.
             receiver, name_node = getattr_target
             if isinstance(name_node, ast.Constant) and isinstance(name_node.value, str):
                 name = name_node.value
@@ -491,11 +617,28 @@ def _normalise_codeowners_pattern(pattern: str) -> str:
     return normalised
 
 
+def _covers_migrations_path(normalised_pattern: str) -> bool:
+    """True if a normalised CODEOWNERS pattern covers ``MIGRATIONS_PATH``
+    (``backend/migrations/versions``) -- either naming it exactly, or naming a PARENT
+    directory (``backend/migrations``, ``backend/migrations/**``, ``backend`` all legitimate
+    GitHub CODEOWNERS patterns that cover the ``versions/`` subdirectory too) (DA-15-OSS-migr-2:
+    an exact-string match was too narrow and would wrongly report FAIL for a broader, still-
+    covering pattern)."""
+    if not normalised_pattern:
+        return False
+    return normalised_pattern == MIGRATIONS_PATH or MIGRATIONS_PATH.startswith(
+        normalised_pattern + "/"
+    )
+
+
 def migrations_codeowner(codeowners_path: Path = CODEOWNERS_DEFAULT_PATH) -> str | None:
     """The first owner `.github/CODEOWNERS` assigns to the migrations directory, or
     ``None`` if the file does not exist yet, or exists but has no rule covering it.
     CODEOWNERS syntax: ``<pattern> <owner> [<owner> ...]``, one per non-comment, non-blank
-    line; the LAST matching pattern wins (GitHub's own rule, mirrored here)."""
+    line; the LAST matching pattern wins (GitHub's own rule, mirrored here). A pattern that
+    names a PARENT directory of the migrations path (e.g. ``backend/migrations/**`` or
+    ``backend/migrations/``), not just the exact ``backend/migrations/versions`` path, also
+    counts as coverage (``_covers_migrations_path``, DA-15-OSS-migr-2)."""
     if not codeowners_path.exists():
         return None
     owner: str | None = None
@@ -507,7 +650,7 @@ def migrations_codeowner(codeowners_path: Path = CODEOWNERS_DEFAULT_PATH) -> str
         if len(parts) < 2:
             continue
         pattern, owners = parts[0], parts[1:]
-        if _normalise_codeowners_pattern(pattern) == MIGRATIONS_PATH:
+        if _covers_migrations_path(_normalise_codeowners_pattern(pattern)):
             owner = owners[0]
     return owner
 

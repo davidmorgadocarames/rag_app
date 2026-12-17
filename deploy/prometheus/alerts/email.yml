@@ -3,8 +3,9 @@
 # scrape job prometheus.yml / the prometheus-config ConfigMap already define, no new metric,
 # no new scrape target, no DORMANT marker needed. Only this alert rule was missing. The `kind`
 # label is a small fixed vocabulary (verification / already_registered / password_reset /
-# password_reset_unknown, rag_app/emailer.py's own docstring) -- never a recipient address, so
-# this alert never carries PII.
+# password_reset_unknown / account_created / security_alert -- every `kind=` call site in
+# rag_app/emailer.py, DA-15-OSS-migr-3: this list was stale, missing the last two) -- never a
+# recipient address, so this alert never carries PII.
 #
 # Threshold: `increase(...[10m]) >= 3` held for 5m, severity warning -- a single transient SMTP
 # hiccup (e.g. Mailpit's container not yet accepting connections right after `docker compose

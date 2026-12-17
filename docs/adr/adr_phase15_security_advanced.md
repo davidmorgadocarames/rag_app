@@ -1811,6 +1811,29 @@ not resolved — these are increasingly contrived obfuscations a static AST pass
 indefinitely; a human reviewer is the backstop for anything past this point, same as any
 other static analysis tool.
 
+**Fix round 1 (2026-12-17, DA-15-OSS-migr-1):** the DA review found three more constructs
+that were not merely unresolved-but-fail-closed, but completely SILENT (zero findings, not
+even the fail-closed fallback) — a real regression against the guard's own "an unresolvable
+construct fails closed, never silently passes" principle: `op.__getattribute__("drop_table")
+(...)` (the dunder equivalent of `getattr`), `operator.methodcaller("drop_table", ...)(op)`,
+and a bare `exec(...)`/`eval(...)` call. All three are now caught, not just documented:
+`_dunder_getattribute_call_target()` resolves `__getattribute__` exactly like
+`_getattr_call_target()` resolves `getattr` (literal name → resolved as a direct call;
+non-literal → fails closed); `operator.methodcaller(...)` construction (via the `operator`
+module or a `from operator import methodcaller` alias) and any `exec(...)`/`eval(...)` call
+are flagged unconditionally wherever they appear inside `upgrade()` — this repo's migrations
+have no legitimate use for any of the three, so there is no additive case to preserve.
+
+### Fix round 2 (2026-12-17, DA-15-OSS-migr-2): broader CODEOWNERS pattern coverage
+
+`migrations_codeowner()`'s exact-string match against `backend/migrations/versions` was too
+narrow: a legitimate, still-covering CODEOWNERS pattern naming a PARENT directory
+(`backend/migrations/**`, `backend/migrations/`, or `backend/**`) would wrongly report a
+`FAIL` gap. `_covers_migrations_path()` now accepts an exact match OR a normalised pattern
+that is a path-prefix of `backend/migrations/versions` — the minimal fix the DA review itself
+proposed. Resolves open item 1 under "Needs the orchestrator's decision" for whichever
+directory-level pattern `15-OSS-gh` ends up using.
+
 ### Code-owner approval (`owner_approval_gap()`, `migrations_codeowner()`)
 
 The second half of "an owner-approved breaking change": the `# contract: DEC-xxx` tag
@@ -1842,7 +1865,9 @@ The only missing piece was the alert rule: `deploy/prometheus/alerts/email.yml`'
 `deploy/k8s/base/alertmanager/kustomization.yaml`, updated to add `email.yml` to the
 generator's file list) — the X12 dual-target pattern T16.7.6 already established. The only
 label the rule can reference is `kind` (verification / already_registered / password_reset /
-password_reset_unknown), never a recipient address. Threshold reasoning: a single transient
+password_reset_unknown / account_created / security_alert — every `kind=` call site in
+`rag_app/emailer.py`; fix round 1, 2026-12-17, DA-15-OSS-migr-3: this list was stale, missing
+the last two), never a recipient address. Threshold reasoning: a single transient
 SMTP hiccup (e.g. Mailpit's container not yet accepting connections right after `docker
 compose up`, which `_send()`'s own docstring documents as "never a 500") must not page
 anyone; 3+ failures inside 10 minutes, sustained for 5 minutes, is a real SMTP

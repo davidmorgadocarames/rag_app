@@ -788,6 +788,158 @@ def test_main_cli_passes_when_codeowners_covers_migrations(guard, tmp_path: Path
     assert exit_code == 0
 
 
+# --- obfuscation round 3 (DA-15-OSS-migr-1, fix round 1) ---------------------------------
+
+
+def test_dunder_getattribute_literal_destructive_callee_is_caught(guard, tmp_path: Path) -> None:
+    """`op.__getattribute__("drop_table")(...)` -- the dunder equivalent of
+    `getattr(op, "drop_table")(...)` -- must be caught, not silently skipped."""
+    body = _body('op.__getattribute__("drop_table")("widgets")')
+    path = _write(tmp_path, "0047_dunder_getattribute.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+    assert result.findings
+
+
+def test_dunder_getattribute_passes_with_contract_tag(guard, tmp_path: Path) -> None:
+    body = _body('op.__getattribute__("drop_table")("widgets")', tag="# contract: DEC-700")
+    path = _write(tmp_path, "0048_dunder_getattribute_tagged.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+
+
+def test_dunder_getattribute_dynamic_name_fails_closed(guard, tmp_path: Path) -> None:
+    body = (
+        "\n\ndef upgrade() -> None:\n"
+        '    method_name = "drop_table"\n'
+        '    op.__getattribute__(method_name)("widgets")\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0049_dunder_getattribute_dynamic.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+    assert not result.has_contract_tag
+
+
+def test_dunder_getattribute_safe_literal_callee_is_not_flagged(guard, tmp_path: Path) -> None:
+    body = _body('op.__getattribute__("add_column")("widgets", "name")')
+    path = _write(tmp_path, "0050_dunder_getattribute_safe.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+    assert not result.findings
+
+
+def test_operator_methodcaller_is_caught(guard, tmp_path: Path) -> None:
+    """`operator.methodcaller("drop_table", "foo")(op)` must be caught -- the mere
+    construction of a methodcaller bound to `operator` is flagged unconditionally."""
+    body = (
+        "\n\nimport operator\n\n"
+        "def upgrade() -> None:\n"
+        '    operator.methodcaller("drop_table", "widgets")(op)\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0051_methodcaller.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+    assert result.findings
+
+
+def test_operator_methodcaller_passes_with_contract_tag(guard, tmp_path: Path) -> None:
+    body = (
+        "\n\nimport operator\n\n"
+        "def upgrade() -> None:\n"
+        "    # contract: DEC-701\n"
+        '    operator.methodcaller("drop_table", "widgets")(op)\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0052_methodcaller_tagged.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+
+
+def test_operator_methodcaller_from_import_alias_is_caught(guard, tmp_path: Path) -> None:
+    """`from operator import methodcaller` -- a direct alias, no `operator.` prefix."""
+    body = (
+        "\n\nfrom operator import methodcaller\n\n"
+        "def upgrade() -> None:\n"
+        '    methodcaller("drop_table", "widgets")(op)\n\n\n'
+        "def downgrade() -> None:\n    pass\n"
+    )
+    path = _write(tmp_path, "0053_methodcaller_from_import.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+
+
+def test_exec_call_is_caught(guard, tmp_path: Path) -> None:
+    body = _body('exec("op.drop_table(\\"widgets\\")")')
+    path = _write(tmp_path, "0054_exec.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+    assert result.findings
+
+
+def test_exec_call_passes_with_contract_tag(guard, tmp_path: Path) -> None:
+    body = _body('exec("op.drop_table(\\"widgets\\")")', tag="# contract: DEC-702")
+    path = _write(tmp_path, "0055_exec_tagged.py", body)
+    result = guard.check_file(path)
+    assert result.ok
+
+
+def test_eval_call_is_caught(guard, tmp_path: Path) -> None:
+    body = _body('eval("op.drop_table(\\"widgets\\")")')
+    path = _write(tmp_path, "0056_eval.py", body)
+    result = guard.check_file(path)
+    assert not result.ok
+    assert result.findings
+
+
+# --- broader CODEOWNERS pattern coverage (DA-15-OSS-migr-2, fix round 1) ------------------
+
+
+def test_owner_approval_gap_is_none_when_codeowners_covers_parent_directory(
+    guard, tmp_path: Path
+) -> None:
+    """`backend/migrations/**` names a PARENT directory, not the exact `versions` path --
+    still legitimately covers it."""
+    body = _body('op.drop_table("widgets")', tag="# contract: DEC-800")
+    path = _write(tmp_path, "0057_tagged.py", body)
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text("backend/migrations/** @db-owner\n", encoding="utf-8")
+    results = [guard.check_file(path)]
+    assert guard.owner_approval_gap(results, codeowners) is None
+
+
+def test_owner_approval_gap_is_none_when_codeowners_covers_bare_parent_directory(
+    guard, tmp_path: Path
+) -> None:
+    """`backend/migrations/` (trailing slash, no glob) also covers `versions/`."""
+    body = _body('op.drop_table("widgets")', tag="# contract: DEC-801")
+    path = _write(tmp_path, "0058_tagged.py", body)
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text("backend/migrations/ @db-owner\n", encoding="utf-8")
+    results = [guard.check_file(path)]
+    assert guard.owner_approval_gap(results, codeowners) is None
+
+
+def test_migrations_codeowner_matches_grandparent_directory_pattern(
+    guard, tmp_path: Path
+) -> None:
+    """`backend/**` is broader still, and must also resolve to an owner."""
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text("backend/** @db-owner\n", encoding="utf-8")
+    assert guard.migrations_codeowner(codeowners) == "@db-owner"
+
+
+def test_migrations_codeowner_does_not_match_unrelated_sibling_directory(
+    guard, tmp_path: Path
+) -> None:
+    """`backend/migrations_archive/**` is NOT a parent of `backend/migrations/versions` --
+    must not match just because it shares a string prefix."""
+    codeowners = tmp_path / "CODEOWNERS"
+    codeowners.write_text("backend/migrations_archive/** @other-owner\n", encoding="utf-8")
+    assert guard.migrations_codeowner(codeowners) is None
+
+
 def test_main_cli_does_not_fail_when_codeowners_is_pending(guard, tmp_path: Path) -> None:
     """No CODEOWNERS file at all -- a tagged migration still passes the exit code (the
     static SQL check is excused by its own tag); the owner-approval line is advisory only
