@@ -50,7 +50,24 @@ start_out="$(k3d_start_cluster_with_hint "$CLUSTER")"
 echo "$start_out"
 
 log "waiting for all nodes to be Ready"
-kubectl wait --for=condition=Ready nodes --all --timeout=180s
+# F105 (2026-12-16): after a Docker Desktop restart the k3d server node can come back with a
+# new IP, but k3d-${CLUSTER}-serverlb (the nginx load balancer every kubectl call actually
+# talks to) keeps proxying to the OLD one -- every API call fails with "connection reset by
+# peer" until the serverlb container itself is restarted (confirmed live:
+# `docker restart k3d-secrag-serverlb` immediately fixed it). Bounded: restart it at most ONCE
+# and re-check, never loop.
+wait_rc=0
+wait_out="$(kubectl wait --for=condition=Ready nodes --all --timeout=180s 2>&1)" || wait_rc=$?
+if [ "$wait_rc" -ne 0 ] && grep -qiE "connection reset by peer|connection refused" <<<"$wait_out"; then
+  log "API check failed (connection reset/refused) -- matches the stale k3d-${CLUSTER}-serverlb upstream bug after a Docker Desktop restart (F105); restarting it once and re-checking"
+  echo "$wait_out" >&2
+  docker restart "k3d-${CLUSTER}-serverlb" >/dev/null
+  sleep 5
+  wait_rc=0
+  wait_out="$(kubectl wait --for=condition=Ready nodes --all --timeout=180s 2>&1)" || wait_rc=$?
+fi
+echo "$wait_out"
+[ "$wait_rc" -eq 0 ] || die "kubectl could not reach the cluster API while waiting for nodes Ready (see output above)"
 
 log "cluster ready:"
 kubectl get nodes -o wide

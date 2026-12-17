@@ -16,7 +16,15 @@ on separate loops, so the roles Job could previously run before `rag` actually h
 and PG16 has no SQL-level way to repair a role created without the self-granted ADMIN OPTION
 (verified live against a real k3d cluster: a CREATEROLE holder cannot GRANT/ALTER/DROP a role it
 did not itself create, even with CREATEROLE). This test fails on the pre-fix code because that
-keyword is simply absent from the trace."""
+keyword is simply absent from the trace.
+
+``ENSURE_BACKUP_BUCKET`` (k8s-tooling-fix, 2026-12-17: 16a-s3-auth residual (b)) added between
+APPLY_FOUNDATION and APPLY_CNPG: the real `secrag-backups` bucket lives on SeaweedFS `emptyDir`
+storage and does not survive a pod restart, so every real bring-up -- not only a `gate.sh --k8s`
+run -- must idempotently re-create it (admin identity) before CNPG's Cluster starts archiving
+WAL into it. Moved here from `scripts/gate.sh`'s `k8s_ensure_backup_bucket()` (16a-s3-auth fix
+round 2). These tests fail on the pre-fix code because that keyword is simply absent from the
+trace."""
 
 from __future__ import annotations
 
@@ -31,6 +39,7 @@ EXPECTED_ORDER = [
     "APPLY_NAMESPACE",
     "CHECK_CONTROLLERS_READY",
     "APPLY_FOUNDATION",
+    "ENSURE_BACKUP_BUCKET",
     "APPLY_CNPG",
     "CHECK_CNPG_HEALTHY",
     "CHECK_CNPG_ROLES_RECONCILED",
@@ -90,6 +99,21 @@ def test_cnpg_roles_are_checked_reconciled_before_roles_job_is_applied() -> None
     trace = _run_trace()
     assert trace.index("CHECK_CNPG_HEALTHY") < trace.index("CHECK_CNPG_ROLES_RECONCILED")
     assert trace.index("CHECK_CNPG_ROLES_RECONCILED") < trace.index("APPLY_ROLES_JOB")
+
+
+def test_backup_bucket_is_ensured_after_foundation_is_applied() -> None:
+    """k8s-tooling-fix: the `seaweedfs-admin-credentials` SealedSecret and the `seaweedfs`
+    Service/Deployment are applied as part of APPLY_FOUNDATION -- the bucket-ensure step needs
+    them to already exist, so it must run strictly after."""
+    trace = _run_trace()
+    assert trace.index("APPLY_FOUNDATION") < trace.index("ENSURE_BACKUP_BUCKET")
+
+
+def test_backup_bucket_is_ensured_before_cnpg_is_applied() -> None:
+    """The Done-when this fix exists for: CNPG's Cluster must never be applied (and start
+    archiving WAL) before the real backup bucket has been idempotently re-created."""
+    trace = _run_trace()
+    assert trace.index("ENSURE_BACKUP_BUCKET") < trace.index("APPLY_CNPG")
 
 
 def test_dry_run_never_touches_a_cluster_or_needs_kustomize() -> None:

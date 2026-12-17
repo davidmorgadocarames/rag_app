@@ -1677,3 +1677,111 @@ def test_the_five_required_ci_job_names_exist_verbatim() -> None:
         " branch ruleset's required status checks; update the ruleset FIRST (orchestrator +"
         " user, GitHub settings) before renaming a job here"
     )
+
+
+# ---------------------------------------------------------------------------
+# k8s_wait_cnpg_healthy_before_drill (F112, k8s-tooling-fix, status/failures.md): the CNPG
+# failover drill (step_k8s-chaos -> k8s_chaos_cnpg_failover) must never delete the primary
+# before CNPG is confirmed healthy (phase "Cluster in healthy state" AND readyInstances ==
+# instances) — a still-rebuilding cluster from a PREVIOUS --k8s run got its primary deleted
+# anyway, producing the misleading "no new primary was promoted within 240s" message instead
+# of a clear one about the pre-existing unhealthy state. Exercised via the test-only
+# --k8s-wait-cnpg-healthy re-entrant entry point (same shape as --check-replicas-preflight),
+# against a logging `kubectl` stub on PATH — no cluster/lock/log needed.
+#
+# These tests fail on the pre-fix gate.sh (cc46bc4): it has neither the flag nor the
+# k8s_wait_cnpg_healthy_before_drill() function, so gate.sh prints "unknown argument" and
+# exits 1 regardless of the kubectl stub's answers.
+# ---------------------------------------------------------------------------
+
+
+def _kubectl_cluster_stub(bin_dir: Path, *, healthy_after: int, ready: int = 3, total: int = 3) -> None:
+    """A kubectl stub answering `get cluster secrag-pg -o jsonpath='{.status.X}'`. Counts
+    `status.phase` queries only (one per polling round) in a counter file next to the stub:
+    rounds < healthy_after answer "Cluster in Not Ready"/0 ready; from round healthy_after on,
+    answers "Cluster in healthy state" with `ready`/`total`. healthy_after=0 means healthy on
+    the very first check."""
+    counter = bin_dir / "phase-polls.count"
+    counter.write_text("0", encoding="utf-8")
+    stub = bin_dir / "kubectl"
+    stub.write_text(
+        f"""#!/usr/bin/env bash
+case "$*" in
+  *"status.phase"*)
+    n=$(($(cat "{counter}") + 1))
+    echo "$n" > "{counter}"
+    if [ "$n" -gt {healthy_after} ]; then
+      echo "Cluster in healthy state"
+    else
+      echo "Cluster in Not Ready"
+    fi
+    ;;
+  *"status.readyInstances"*)
+    n=$(cat "{counter}")
+    if [ "$n" -gt {healthy_after} ]; then echo {ready}; else echo 0; fi
+    ;;
+  *"status.instances"*) echo {total} ;;
+  *) exit 0 ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+
+def _k8s_wait_cnpg_healthy(repo: Path, bin_dir: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(repo / "scripts" / "gate.sh"), "--k8s-wait-cnpg-healthy"],
+        cwd=repo,
+        env=_gate_env(repo, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}", **env),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+@needs_tools
+def test_cnpg_failover_drill_waits_and_passes_once_the_cluster_becomes_healthy(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    bin_dir = tmp_path / "stubbin"
+    bin_dir.mkdir()
+    _kubectl_cluster_stub(bin_dir, healthy_after=2)
+    proc = _k8s_wait_cnpg_healthy(
+        repo, bin_dir, K8S_CHAOS_HEALTHY_WAIT_TIMEOUT="30", K8S_CHAOS_HEALTHY_WAIT_POLL="0"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "CNPG cluster healthy before the drill" in proc.stdout
+
+
+@needs_tools
+def test_cnpg_failover_drill_refuses_with_a_clear_message_when_never_healthy(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    bin_dir = tmp_path / "stubbin"
+    bin_dir.mkdir()
+    _kubectl_cluster_stub(bin_dir, healthy_after=999)  # never becomes healthy
+    proc = _k8s_wait_cnpg_healthy(
+        repo, bin_dir, K8S_CHAOS_HEALTHY_WAIT_TIMEOUT="2", K8S_CHAOS_HEALTHY_WAIT_POLL="1"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "was not healthy before the failover drill" in proc.stdout
+    assert "not a drill failure" in proc.stdout
+    # the old, misleading message this fix replaces must never appear here
+    assert "no new primary was promoted" not in proc.stdout
+
+
+@needs_tools
+def test_cnpg_failover_drill_passes_immediately_when_already_healthy(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    bin_dir = tmp_path / "stubbin"
+    bin_dir.mkdir()
+    _kubectl_cluster_stub(bin_dir, healthy_after=0)
+    proc = _k8s_wait_cnpg_healthy(
+        repo, bin_dir, K8S_CHAOS_HEALTHY_WAIT_TIMEOUT="30", K8S_CHAOS_HEALTHY_WAIT_POLL="0"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "waited 0s" in proc.stdout

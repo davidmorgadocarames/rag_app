@@ -1120,3 +1120,70 @@ same `jobs`-image boundary already tracked for 16a-k8s-prep/16-D, not a new gap.
 real, already-broken cluster healed CNPG from `1/2 ready` (`secrag-pg-1` stuck mid-switchover)
 to `Cluster in healthy state` `2/2` within ~50s, with no other change. `gate.sh --k8s` then
 PASSed both `k8s-chaos` (105s, includes the CNPG failover drill) and `k8s-backup-objlock` (4s).
+
+### Fix round 3 — `k8s-tooling-fix` block (2026-12-17): F112 chaos-drill ordering, F105
+serverlb staleness, and the backup-bucket residual (b) left open by fix round 2
+
+Three small, independent tooling fixes, each reproduced live first (status/failures.md F112,
+F105) or named as a residual by the fix round 2 report.
+
+**F112 — the CNPG failover drill must never delete a primary before CNPG is confirmed
+healthy.** Reproduced live during a `wt_merge` `--k8s` run (`status/failures.md` F112):
+`k8s-chaos` started while CNPG was still rebuilding from a PREVIOUS `--k8s` run's own failover
+(`secrag-pg-1` had restarted 12 minutes earlier) — `deploy-local.sh`'s own `CNPG_HEALTHY` check
+timed out (fail-closed, but tolerated by `step_k8s-chaos`'s own exit-code handling, by design,
+since that exit code also covers the expected X1 placeholder-image timeouts), and the drill then
+deleted a primary that was never actually stable, producing the TRUE but MISLEADING "no new
+primary was promoted within 240s" — the real problem (an already-unhealthy cluster) never
+appeared in that message. **Fix:** a new `k8s_wait_cnpg_healthy_before_drill()` in
+`scripts/gate.sh`, called as the first thing `k8s_chaos_cnpg_failover()` does, polls CNPG's
+`Cluster` for BOTH `status.phase == "Cluster in healthy state"` AND `status.readyInstances ==
+status.instances` (> 0), bounded at 300s (same order of magnitude as the drill's own 240s
+promotion wait) — on timeout it refuses with a specific message naming the still-unhealthy
+state instead of proceeding into the drill at all. A test-only `--k8s-wait-cnpg-healthy`
+re-entrant entry point (same shape as the pre-existing `--check-replicas-preflight`/
+`--render-overlay-or-fail`) lets `backend/tests/test_gate_script.py` exercise the function
+directly against a stubbed `kubectl` on PATH, with the 300s/5s bounds shrunk via
+`K8S_CHAOS_HEALTHY_WAIT_TIMEOUT`/`_POLL` env vars (test-only; a real run always uses the
+defaults).
+
+**F105 — `k3d-secrag-serverlb` keeps a stale upstream after a Docker Desktop restart.**
+Reproduced live (`status/failures.md` F105): after Docker Desktop restarted, the k3d server
+node came back with a new IP, but `k3d-secrag-serverlb` (the nginx load balancer every
+`kubectl` call actually talks to, not the server node directly) kept proxying to the OLD one —
+every API call failed with "connection reset by peer" until `docker restart
+k3d-secrag-serverlb` was run by hand. **Fix:** `scripts/k8s/cluster-start.sh`'s node-readiness
+wait now catches exactly that failure signature (`connection reset by peer` / `connection
+refused`, never any other kubectl error) on the first `kubectl wait --for=condition=Ready nodes`
+call, restarts `k3d-<cluster>-serverlb` **once**, and retries the same wait **once** — bounded,
+never a loop. Any other kubectl error, or a reset that persists after the restart, still fails
+the script (no silent masking). Kept local to `cluster-start.sh` (not moved into the shared
+`cluster-start-common.sh`) since this is the smallest change that fixes the named row; a second
+occurrence in `cluster-up.sh`'s own "already exists" start branch would be the point to dedup it,
+not pre-emptively. Verified against a logging `k3d`/`docker`/`kubectl` stub on PATH
+(`backend/tests/test_k8s_cluster_start.py`) — no real cluster, no Docker required.
+
+**16a-s3-auth residual (b) — the real bucket only got re-created by a `gate.sh --k8s` run.**
+Fix round 2 (above) left this explicit residual: `secrag-backups` only came back after a
+SeaweedFS restart when `k8s-chaos` happened to run (or an operator ran the same command by
+hand) — a real bring-up on its own left CNPG's Barman Cloud client stuck. **Fix:**
+`k8s_ensure_backup_bucket()` moved from `scripts/gate.sh` into `scripts/k8s/deploy-local.sh`
+itself (as `stage_backup_bucket`, a new ordering stage between `APPLY_FOUNDATION` and
+`APPLY_CNPG` — `backend/tests/test_k8s_deploy_order.py` now asserts
+`ENSURE_BACKUP_BUCKET` sits exactly there), so **every** real bring-up re-creates the bucket
+idempotently, not only a gate run — this closes the duplication DA-16a-s3-auth-r2-1 flagged
+(the logic now lives in exactly one place) and the residual itself: `step_k8s-chaos` no longer
+calls it separately, it simply relies on the `deploy-local.sh` call it already makes. A new
+`EXIT_BACKUP_BUCKET_FAILED=8` exit code gives `step_k8s-chaos`'s own exit-code handling a
+specific, named FAIL instead of folding it into the generic "before APPLY_FOUNDATION" case.
+Credentials stay env-scoped to the `init-bucket` subshell only (never argv/logs), same as the
+fix round 2 version. **Residual risk, still not fully closed:** this now covers every
+`deploy-local.sh` run, but a SeaweedFS pod restart that happens BETWEEN `deploy-local.sh` runs
+(with no new bring-up in between) still leaves the gap open until the next one — the structural
+fix (a real in-cluster `backup-objlock-init` Job that reconciles continuously) still waits on
+the same `jobs`-image boundary as 16a-k8s-prep/16-D, unchanged by this block.
+
+Verified live is not claimed for this round (no cluster was available to this block at the time
+of writing — see the block's own report for the `gate.sh --k8s` run it did/did not get to run);
+all three fixes are proven by the stubbed-tool tests named above, each failing on the pre-fix
+scripts (commit `cc46bc4`).
