@@ -275,3 +275,26 @@ ingested (step 1 above is also not run in this block, same rule).
   API compatibility with every existing caller/test of `hybrid_search` and friends (see the
   "Retrieval" section above for the exact semantics). Accepted as-is, cosmetic only -- a
   later block (17-B) must use these same two names, never introduce a third.
+- **(corpus-eval-process, DEC-151) The shadow exam's "active" side can be stale.** By
+  default `rag_app.eval.shadow.run_shadow_exam` reads the ACTIVE version's results from the
+  last real gate run's cached `eval/results.json`/`eval/golden_set_v2_results.json` rather
+  than re-running it (half the heavy LLM calls, and that run already IS the active
+  version's own, already-verified result) -- if those files are stale (edited golden set,
+  code change, or simply old), the diff compares against an outdated baseline. `--rerun-active`
+  forces a fresh pass when that matters; `promote_corpus_version.sh` does not pass it by
+  default, so a human reviewing `eval/shadow_report.json` should check its own freshness
+  (the gate always overwrites these two files on every run) before trusting the diff.
+- **(corpus-eval-process) `scripts/ci/check_ollama_num_parallel.sh` only inspects a NATIVE
+  `ollama serve` process** (no `docker inspect` fallback for a containerised Ollama, unlike
+  `gate.sh`'s own `require_ollama_num_parallel`) -- this project's documented dev workflow
+  always runs Ollama natively; a containerised-Ollama dev setup would need the same
+  fallback added (see the script's own docstring for why it cannot simply source
+  `gate.sh`'s copy instead).
+- **(corpus-eval-process) Version-scoped golden labels (`Turn.corpus_min_version`/
+  `effective()`) exist only on `eval/golden_set_v2.jsonl`'s `Turn`, not on v1's
+  `GoldenItem`.** No v1 item needed scoping in this block (`expected_docs`, the other new
+  v1 field, is corpus-version-agnostic by construction: a listed doc simply never resolves
+  in a corpus that lacks it, which is already handled). If a future v1 item needs the same
+  "answerable only from version N" scoping, the same pattern (current fields + `*_min_version`
+  + `pre_version_*` fallback + an `effective()` resolved against a concrete corpus version)
+  should be added to `GoldenItem` too, rather than inventing a different mechanism.

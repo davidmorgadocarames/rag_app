@@ -8,9 +8,9 @@
 
 ## Why this document exists
 
-DEC-151's cascade (`status/proposals/2026-12-18_corpus-v2-eval-revision-en-cascada.md` §4 F2)
-found that "out of scope" was defined once for v1's 9 documents and never revisited when the
-corpus grew to 172 -- the Kubernetes hardening question (`abstain-en-k8s`) stayed labelled
+DEC-151's review found that "out of scope" was defined once for v1's 9 documents and never
+revisited when the corpus grew to 172 -- the Kubernetes hardening question (`abstain-en-k8s`)
+stayed labelled
 "must abstain" long after v2 added a full Kubernetes Security Cheat Sheet. This sheet is the
 fix: a living list of what v2 covers and what still is NOT covered, checked by
 `rag_app.eval.preflight.check_golden_docs_resolve` (every answerable golden item/turn's

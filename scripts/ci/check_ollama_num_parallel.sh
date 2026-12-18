@@ -4,9 +4,9 @@
 # requests (DEC-089 A) -- scripts/gate.sh's step_eval/step_exam-env already enforce this hard
 # fail for a `gate.sh` run (its own `require_ollama_num_parallel`), but
 # scripts/promote_corpus_version.sh calls `rag_app.eval.gate`/the pre-flight checks directly,
-# never through gate.sh -- this is the cascade's own hypothesis (status/proposals/
-# 2026-12-18_corpus-v2-eval-revision-en-cascada.md §4 F6) for why "capital of France" failed
-# in a real exam run but not in a direct probe (the probe went through neither check either).
+# never through gate.sh -- this is DEC-151's own hypothesis for why "capital of France"
+# failed in a real exam run but not in a direct probe (the probe went through neither check
+# either).
 #
 # Deliberately a SEPARATE, standalone script rather than a second sourced copy of gate.sh's
 # own `require_ollama_num_parallel`: gate.sh takes its own repo-wide lock unconditionally at

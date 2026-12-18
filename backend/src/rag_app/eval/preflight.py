@@ -5,8 +5,8 @@ at the very end (promotion), because nothing checked the cheap, structural thing
 whether the manifests even exist (F113), whether the new corpus is really a superset of the
 old one (DEC-149), whether the golden set's own questions can even resolve in the target
 version, and whether the eval environment itself is the one the exam is pinned to (DEC-090
-D2/D3) -- the cascade's own hypothesis for the non-reproducible "capital of France" item in
-a real exam run (status/proposals/2026-12-18_corpus-v2-eval-revision-en-cascada.md §4 F6).
+D2/D3) -- DEC-151's own hypothesis for the non-reproducible "capital of France" item in a
+real exam run.
 
 These checks are the `corpus-change` skill's step 2 ("automatic, fail loud"): every one of
 them is cheap (seconds, no LLM call) and FAILS LOUD with a clear, specific message instead
