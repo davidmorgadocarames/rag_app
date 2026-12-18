@@ -3482,3 +3482,92 @@ The exact memory content fed to later turns therefore differs slightly from a li
 generation run, which is consistent with this measurement's own 20/20-vs-20/20 (rather than
 a milder N/20) outcome -- a difference in degree, not in the finding itself (both
 methodologies show the SAME wrong-topic failure mode before the fix and its absence after).
+
+## Decision — DEC-148 = B: a joke request is chitchat, poem/book/movie/recipe stay off_topic (block chitchat-jokes)
+
+**Context.** Golden-set item `chat-en-5` ("Tell me a joke") was observed `off_topic` 5/5
+live by the router-topic-fix block and relabelled `off_topic` for internal consistency with
+the set's own convention (a poem/book/movie request is `off_topic`). The user decided
+(2026-12-16 10:30, refined 2026-12-17 00:37, DEC-148) that a joke request is DIFFERENT: it
+is friendly banter, the same category as a greeting or thanks, not a creative/unrelated
+content request -- `chitchat`, not `off_topic`. A poem/book/movie/recipe request stays
+`off_topic` unchanged.
+
+**Two independent decisions, same block:**
+1. **Intent (router.py's `_ROUTER_SYSTEM`):** the `chitchat` bullet gains one short clause,
+   "a request specifically for A JOKE"; a fictitious contrast few-shot ("Tell me a joke" ->
+   `chitchat`; "Tell me a poem"/"recommend a book, a movie, or a recipe" -> `off_topic`,
+   deliberately not a real corpus topic either way, so there is no topic-contagion risk this
+   needs to guard against unlike DEC-143's own few-shots) teaches the distinction directly.
+2. **Reply (DEC-118's own external-guardrail principle, extended):** the WORDS shown to the
+   user for a joke are never LLM-generated -- `assistant.replies.JOKE_REPLIES` holds 3 fixed,
+   short, security-themed English jokes (no real people/brands); `is_joke_request()`
+   (deterministic `joke`/`jokes`/`chiste`/`chistes` regex, en/es) and `joke_reply()`
+   (`random.choice` over the 3) are checked inside
+   `assistant.fast_path.generate_chitchat_reply` BEFORE any LLM call -- a joke request never
+   reaches the model at all, so its wording cannot drift run to run the way the plain
+   chit-chat reply's LLM phrasing can. The 3 jokes are English regardless of the detected
+   conversation language (the user's own DEC-148 instruction) -- deliberately not
+   translated/localised, unlike every other reply in `assistant.replies`.
+
+### Living-graph addition (F59): `assistant/fast_path.py`
+
+Not in this block's own `touches` (only `router.py`/`replies.py`/`prompts*.py`/tests/the
+golden set/the stability script were planned, `touches_confidence: low`). The joke
+short-circuit lives in `generate_chitchat_reply` -- the ONE function every `chitchat` call
+site (`generation.answer_question`, `.answer_question_stream`, `eval.runner.
+evaluate_dialogues`) already funnels through -- rather than being duplicated at each of those
+three call sites, which would have added three more unplanned files instead of one. Recorded
+in this block's own report/block file per the F59 rule (never edited into the shared private
+touches-tracking file directly).
+
+### Self-reported, live-measured regression -- caught and fixed in this same block
+
+The FIRST prompt wording tried rewrote both the `chitchat` AND the `off_topic` bullets at
+length (the `chitchat` bullet added "...or something lighthearted and fun"; the `off_topic`
+bullet added "ALWAYS 'off_topic' even when the request is friendly/playful/creative...").
+Live-measured (native Ollama, `scripts/eval/router_stability.py`, before vs. after the base
+commit extracted via `git archive` -- F80, never stashed):
+
+| Probe | Base code (pre-block) | First wording tried | Final wording |
+|---|---|---|---|
+| `chat-en-5` ("Tell me a joke") | `off_topic` (10/10, confirmed) | `chitchat` (20/20) | `chitchat` (20/20) |
+| `offtopic-poem` ("Can you write me a poem about the ocean?") | `off_topic` (10/10) | **`chitchat` (20/20) -- REGRESSION** | `off_topic` (20/20) |
+| "Can you recommend a good book?" | n/a (not a golden-set final turn; probed via `--message`) | not probed | `off_topic` (20/20) |
+| "Can you recommend a good movie?" | n/a | not probed | `off_topic` (20/20) |
+| "What's a good recipe for pasta?" | n/a | not probed | `off_topic` (20/20) |
+| "Cuéntame un chiste" (es) | n/a | not probed | `chitchat` (20/20) |
+
+The first wording's own elaboration of the negative case -- explaining AT LENGTH, inside the
+prompt, why a poem/book/movie/recipe is NOT chitchat even though it "sounds similarly
+playful" -- moved this local 7B quantized model's probability mass TOWARD `chitchat` for the
+poem item instead of away from it; the model appears to have keyed off the shared "playful/
+fun/creative" framing in both bullets rather than the explicit negation. Fixed by minimising
+the diff instead of elaborating it further: the `off_topic` bullet is left BYTE-IDENTICAL to
+the pre-DEC-148 wording (confirmed via `git diff` against the base commit), and the
+`chitchat` bullet gains only the one short clause named above -- the contrast few-shot (a
+separate, later part of the prompt, not the intent-definition bullets themselves) does the
+actual disambiguation work. Re-measured 20/20 clean on the final wording for every probe in
+the table above.
+
+**Self-reported boundary (generalises beyond this one fix):** on this local quantized model,
+a SHORTER, more surgical prompt edit measurably outperformed a longer, seemingly more
+explicit one for keeping an unrelated existing behaviour unchanged. A future prompt change
+to this router should default to the smallest possible diff and re-measure the OTHER
+nearby golden-set items (not only the one it targets) before trusting that an elaborated
+negative-case explanation actually narrows the model's behaviour rather than widening it.
+
+### Known limitations (self-reported, not just design) -- chitchat-jokes
+
+- `is_joke_request()` only matches the explicit word "joke(s)"/"chiste(s)" -- a request for
+  "something funny" or "make me laugh" without that word stays on the ordinary LLM-phrased
+  chit-chat path, unaffected by this block. Widening it further is a product decision for a
+  later block, not assumed here.
+- The 3 fixed jokes are picked uniformly at random (`random.choice`) -- there is no
+  anti-repetition memory across turns/conversations (a user asking twice in a row may see
+  the same joke twice). Acceptable for a lighthearted, low-stakes reply; a stateful rotation
+  would need per-conversation state this block's scope does not touch.
+- The joke texts are English only, even for a Spanish joke request (the user's own DEC-148
+  instruction) -- a Spanish-speaking user who asks "Cuéntame un chiste" sees an English joke,
+  unlike every other reply in `assistant.replies`, which is bilingual. A translated/localised
+  variant is out of this block's scope if ever reconsidered.

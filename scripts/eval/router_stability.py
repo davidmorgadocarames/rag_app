@@ -147,7 +147,24 @@ def replay_once(chat: object, dialogue: object) -> tuple[str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dialogue-id", required=True, help="eval/golden_set_v2.jsonl item id")
+    id_group = parser.add_mutually_exclusive_group(required=True)
+    id_group.add_argument("--dialogue-id", help="eval/golden_set_v2.jsonl item id")
+    # DEC-148 (block chitchat-jokes): some probes (a poem/book/movie/recipe request as a
+    # standalone, single-turn message) do not exist in the golden set as a dialogue's OWN
+    # final turn -- they sit mid-dialogue (e.g. `dlg-followup-3-back-bac-en` turn 2), which
+    # this script never measures (`replay_once` only returns the LAST turn, by design -- see
+    # its own docstring). `--message` replays a bare, memory-free one-turn probe directly, no
+    # golden-set entry required.
+    id_group.add_argument(
+        "--message", help="a bare message to replay directly, no golden-set entry required"
+    )
+    parser.add_argument(
+        "--language",
+        default="en",
+        choices=("en", "es"),
+        help="language hint for --message's own topic-word extraction (default en; ignored "
+        "with --dialogue-id, which uses the dialogue's own first turn)",
+    )
     parser.add_argument("--n", type=int, default=20, help="number of repetitions (default 20)")
     parser.add_argument(
         "--max-loadavg",
@@ -157,14 +174,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    from rag_app.eval.dataset import load_dialogues
+    from rag_app.eval.dataset import Dialogue, Turn, load_dialogues
     from rag_app.llm import make_chat_client
 
-    dialogues = {d.id: d for d in load_dialogues()}
-    if args.dialogue_id not in dialogues:
-        print(f"router_stability: unknown dialogue id {args.dialogue_id!r}", file=sys.stderr)
-        return 2
-    dialogue = dialogues[args.dialogue_id]
+    if args.message is not None:
+        dialogue = Dialogue(
+            id="adhoc",
+            turns=(Turn(message=args.message, expected_intent="chitchat", language=args.language),),
+        )
+        probe_label = f"--message {args.message!r}"
+    else:
+        dialogues = {d.id: d for d in load_dialogues()}
+        if args.dialogue_id not in dialogues:
+            print(f"router_stability: unknown dialogue id {args.dialogue_id!r}", file=sys.stderr)
+            return 2
+        dialogue = dialogues[args.dialogue_id]
+        probe_label = args.dialogue_id
     real_topic_words = _topic_words(dialogue.turns[0].message)
 
     chat = make_chat_client()
@@ -186,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  run {i + 1}/{args.n}: intent={intent!r} hit={hit} query={standalone_query!r}")
 
     total = sum(intents.values())
-    print(f"\n--- {args.dialogue_id} ({total}/{args.n} completed runs) ---")
+    print(f"\n--- {probe_label} ({total}/{args.n} completed runs) ---")
     print("intent distribution:")
     for intent, count in intents.most_common():
         print(f"  {intent}: {count}/{total}")

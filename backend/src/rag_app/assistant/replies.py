@@ -43,10 +43,23 @@ pattern DEC-143 fixed in the router's own few-shots. Fixed by rewording all 4 te
 describe the SAME kind of help (a vulnerability class, how to prevent it, how a ranking
 changed between editions) without naming one verbatim -- still a genuinely useful example to
 a human reader, but nothing a summarizer can mistake for real conversation content.
-"""
+
+**DEC-148 = B (block chitchat-jokes):** a joke request is friendly chitchat (router.py's own
+``_ROUTER_SYSTEM`` now says so), but it is never answered by the LLM -- same DEC-118
+principle as every other reply in this module: the app picks ONE of :data:`JOKE_REPLIES`
+(:func:`joke_reply`), never a model. :func:`is_joke_request` is the deterministic, code-level
+detector :func:`rag_app.assistant.fast_path.generate_chitchat_reply` checks BEFORE making any
+LLM call, so a joke request never reaches the model at all. The 3 jokes are fixed, short,
+security-themed, bilingual-app-neutral ENGLISH text (the project's reply-authoring language,
+per the user's own DEC-148 instruction) regardless of the detected conversation language --
+deliberately not translated, unlike every other reply here, because there is nothing to
+localise: a joke chosen from a short, curated, pre-approved set is either one of these three
+exact strings or it is not one of them at all (the point of the golden-set check in
+``eval/golden_set_v2.jsonl``'s ``chat-en-5`` item)."""
 
 from __future__ import annotations
 
+import random
 import re
 from collections.abc import Sequence
 
@@ -101,6 +114,38 @@ def generate_offtopic_reply(language: str) -> str:
     own docstring -- same reason this template no longer names a specific real corpus
     topic."""
     return TEMPLATE_OFFTOPIC_ES if language == "es" else TEMPLATE_OFFTOPIC_EN
+
+
+# --- DEC-148 (block chitchat-jokes): a joke request is chitchat, answered by the app's own --
+# fixed pick, never the LLM -------------------------------------------------------------------
+
+JOKE_REPLIES: tuple[str, str, str] = (
+    "Why do security engineers make terrible comedians? Every punchline gets flagged as an "
+    "unvalidated input.",
+    "I tried to tell a joke about injection attacks, but it kept escaping the delivery.",
+    "My password manager told me a joke once. I still haven't cracked it.",
+)
+
+_JOKE_REQUEST_RE = re.compile(r"\bjokes?\b|\bchistes?\b", re.IGNORECASE)
+
+
+def is_joke_request(query: str) -> bool:
+    """``True`` when ``query`` asks for a joke, in English ("joke"/"jokes") or Spanish
+    ("chiste"/"chistes") -- a deterministic, language-agnostic detector, checked by
+    :func:`rag_app.assistant.fast_path.generate_chitchat_reply` BEFORE any LLM call (DEC-148).
+    Deliberately narrow (only the explicit word, never generic "something funny"/"make me
+    laugh" small talk): widening it further is a product decision for a later block, not
+    assumed here."""
+    return bool(_JOKE_REQUEST_RE.search(query))
+
+
+def joke_reply() -> str:
+    """ONE of the 3 fixed :data:`JOKE_REPLIES`, picked by the app -- never generated or
+    phrased by an LLM (DEC-148, same external-guardrail principle as DEC-118). Which of the
+    3 is returned is not meant to be predictable call to call (``random.choice``); every
+    golden-set/test check on this function's output is on MEMBERSHIP in ``JOKE_REPLIES``,
+    never on a specific one of them."""
+    return random.choice(JOKE_REPLIES)
 
 
 # --- T15.21.2/T15.21.1: conversational abstention (fixed template + code-computed topics) --

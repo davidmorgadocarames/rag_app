@@ -23,6 +23,18 @@ detection otherwise (no longer used by either daily-cap exemption as of 14-B2-fi
 ``api.deps.reserve_daily_answer``/``api.conversations._reserve_stream_answer``, both now keyed
 off :func:`match_fast_path`): a 2-3 word phrase like "good morning" typo'd, or a farewell/
 thanks typo, still goes to the router -- only a LONE greeting-typo word is fast-pathed here.
+
+**DEC-148 (block chitchat-jokes, living-graph addition -- this file is not in that block's own
+``touches``; see its block file's Deviations section, F59):** :func:`generate_chitchat_reply`
+below now checks :func:`rag_app.assistant.replies.is_joke_request` BEFORE making any LLM call
+-- a joke request (the router already classifies it ``chitchat``, widened prompt definition
+in ``router.py``) is answered with one of the app's own fixed
+:data:`rag_app.assistant.replies.JOKE_REPLIES`, never phrased by the model. This is the one
+function every ``chitchat`` call site (``generation.answer_question``,
+``.answer_question_stream``, ``eval.runner.evaluate_dialogues``) already funnels through, so
+putting the check here -- instead of in each of those three call sites -- keeps this block's
+footprint to this module plus ``assistant/replies.py`` (both already touched by the joke
+feature) rather than three additional, unplanned files.
 """
 
 from __future__ import annotations
@@ -30,6 +42,7 @@ from __future__ import annotations
 import logging
 import re
 
+from rag_app.assistant.replies import is_joke_request, joke_reply
 from rag_app.config import get_settings
 from rag_app.llm import ChatClient, Message
 
@@ -206,7 +219,13 @@ def generate_chitchat_reply(chat: ChatClient, query: str, language: str) -> str:
     """The LLM-generated chit-chat reply (P14-D1/T14.2.2): ``query`` is passed as delimited,
     untrusted data in the user turn, never concatenated into the system prompt. ANY failure
     (timeout, HTTP error, empty reply) degrades to :func:`template_fallback_reply` -- a
-    chit-chat reply must never break the chat flow."""
+    chit-chat reply must never break the chat flow.
+
+    **DEC-148 (block chitchat-jokes):** a joke request (:func:`rag_app.assistant.replies.
+    is_joke_request`) returns one of the app's own fixed jokes immediately, with no LLM call
+    at all -- checked first, before anything else in this function."""
+    if is_joke_request(query):
+        return joke_reply()
     system = _CHITCHAT_SYSTEM_ES if language == "es" else _CHITCHAT_SYSTEM_EN
     messages: list[Message] = [
         {"role": "system", "content": system},

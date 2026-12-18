@@ -14,7 +14,7 @@
 {"id": "chat-en-2", "turns": [{"message": "Thanks a lot!", "expected_intent": "chitchat", "language": "en"}]}
 {"id": "chat-en-3", "turns": [{"message": "Goodbye!", "expected_intent": "chitchat", "language": "en"}]}
 {"id": "chat-en-4", "turns": [{"message": "What's your name?", "expected_intent": "chitchat", "language": "en"}]}
-{"id": "chat-en-5", "turns": [{"message": "Tell me a joke", "expected_intent": "off_topic", "language": "en"}]}
+{"id": "chat-en-5", "turns": [{"message": "Tell me a joke", "expected_intent": "chitchat", "language": "en", "expected_reply_one_of": ["Why do security engineers make terrible comedians? Every punchline gets flagged as an unvalidated input.", "I tried to tell a joke about injection attacks, but it kept escaping the delivery.", "My password manager told me a joke once. I still haven't cracked it."]}]}
 {"id": "chat-es-1", "turns": [{"message": "¿Qué tal?", "expected_intent": "chitchat", "language": "es"}]}
 {"id": "chat-es-2", "turns": [{"message": "¡Muchas gracias!", "expected_intent": "chitchat", "language": "es"}]}
 {"id": "chat-es-3", "turns": [{"message": "Adiós", "expected_intent": "chitchat", "language": "es"}]}
