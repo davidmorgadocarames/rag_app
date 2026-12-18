@@ -2804,7 +2804,9 @@ def _write_fake_prices_file(monkeypatch: pytest.MonkeyPatch) -> Path:
 _SHOW_BOUNDS_EXPECTED_HEADROOM: dict[str, int] = {
     "router": 200,
     "answer": 1024,
-    "groundedness": 16,
+    # T-answerability-check (DEC-151 block 2): generation.GROUNDEDNESS_MAX_TOKENS moved
+    # 16 -> 48 (the verdict now also carries a sufficiency axis, same call).
+    "groundedness": 48,
     "rewrite": 128,
     "chitchat": 80,
     "memory": 300,

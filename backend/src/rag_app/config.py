@@ -383,7 +383,7 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # Explicit so a request is never silently truncated by Ollama's small built-in default
     # (2048): worst case today is rerank_top_n (4) chunks of up to chunk_size + chunk_overlap
     # (~1350 chars each) plus the system prompt, the question and the output budget
-    # (max_tokens=1024 for the answer, GROUNDEDNESS_MAX_TOKENS=16 for groundedness) comes
+    # (max_tokens=1024 for the answer, GROUNDEDNESS_MAX_TOKENS=48 for groundedness) comes
     # close to or over 2048 tokens already. Measured on the development machine (RTX 4060,
     # qwen2.5:7b-instruct-q4_K_M + bge-m3 both resident): num_ctx 2048/4096/8192 cost
     # ~4.53/4.64/4.87 GiB VRAM for qwen alone (bge-m3 adds ~0.74 GiB) — comfortably under the

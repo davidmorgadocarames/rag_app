@@ -4,7 +4,8 @@
   ``max_tokens`` (a new call without it fails here).
 - Behaviour: both answer paths (``answer_from_chunks`` for ``/chat``, ``answer_question_stream``
   for ``/chat/stream``) call the client with a bound: generation ``Settings.max_tokens``
-  (1024), the groundedness check ``GROUNDEDNESS_MAX_TOKENS`` (16).
+  (1024), the groundedness check ``GROUNDEDNESS_MAX_TOKENS`` (48, T-answerability-check DEC-151
+  block 2 -- bumped from 16 once the verdict also carries a sufficiency axis).
 """
 
 from __future__ import annotations
@@ -170,9 +171,13 @@ def test_stream_path_bounds_generation_and_groundedness(monkeypatch: pytest.Monk
 
 
 def test_the_bounds_are_the_documented_values() -> None:
-    """ADR 11 "Costs" computes the worst case per answer from these two numbers."""
+    """ADR 11 "Costs" computes the worst case per answer from these two numbers.
+
+    T-answerability-check (DEC-151 block 2): ``GROUNDEDNESS_MAX_TOKENS`` moved 16 -> 48 --
+    see ``generation.py``'s own comment on the constant for why (the verdict now also
+    carries a sufficiency axis, in the same call)."""
     assert Settings.model_fields["max_tokens"].default == 1024
-    assert GROUNDEDNESS_MAX_TOKENS == 16
+    assert GROUNDEDNESS_MAX_TOKENS == 48
 
 
 # --- 14.7-migration-live part 2a: DA-14.7-migration-2, reasoning-path token re-tune. These
