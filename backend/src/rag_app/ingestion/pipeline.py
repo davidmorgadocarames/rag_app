@@ -109,11 +109,16 @@ def run_ingestion(
     the colliding item's ``title``/``url`` are IDENTICAL to the default manifest's own
     entry (proof it is the same document, not an accidental rename); any OTHER mismatch
     still raises exactly as before. For every chunk of a colliding slug, the id is
-    namespaced with this manifest's own file stem (``f"{slug}::{manifest_path.stem}::
+    namespaced with this manifest's own file stem (``f"{slug}::{manifest_path.stem}-
     {ordinal}"`` instead of ``f"{slug}::{ordinal}"``) so it can never collide with the
     GLOBALLY-unique ``chunk_uid`` the default manifest's own chunks already use in the
     database (migration 0001's constraint is kept, not dropped -- see
-    docs/corpus/CORPUS_VERSIONS.md).
+    docs/corpus/CORPUS_VERSIONS.md). **EXACTLY ONE ``::`` overall, by design**
+    (DA-corpus-v2-superset-1 fix round 2): every consumer that recovers a chunk's
+    document slug from ``chunk_uid`` (``retrieval.doc_slug``, ``agentic._doc_slug``,
+    ``features.py``, ``eval.benchmark._doc_slug``, ``eval.runner._doc_slug``) assumes a
+    SINGLE ``"<doc_slug>::<ordinal>"`` shape via ``rsplit("::", 1)[0]`` -- a second
+    ``::`` would make that return ``"<slug>::<stem>"`` instead of the real slug.
     """
     manifest_path = manifest_path or (data_dir / "corpus_manifest.json")
     raw_md_dir = raw_md_dir or (data_dir / "raw_md")
@@ -146,6 +151,12 @@ def run_ingestion(
             # DEC-149: the opt-in is only for a PROVEN-identical document -- a colliding
             # slug whose title/url differ from the default manifest's own entry is still
             # refused, exactly as DA-17-B-1 intended.
+            # DA-corpus-v2-superset-3 (low, fix round 2): compares `title`/`url` (the
+            # manifest item's own field names); `indexing._upsert_document`'s identical
+            # opt-in check compares `title`/`source` (the `documents` table's column
+            # names) for the SAME underlying value (this function writes
+            # `record["source"] = item.get("url")` below). Cross-referenced in both
+            # files on purpose; keep them in sync.
             this_items = {item["slug"]: item for item in manifest.get("items", [])}
             default_items = _manifest_items_by_slug(default_manifest_path)
             mismatched = sorted(
@@ -182,16 +193,29 @@ def run_ingestion(
         slug = item["slug"]
         (markdown_dir / f"{slug}.md").write_text(markdown, encoding="utf-8")
 
-        # DEC-149: only a slug that actually collides with the default manifest gets a
-        # namespaced id -- every other id (the overwhelming majority, including every
-        # default-manifest ingestion ever) is completely unchanged.
-        id_prefix = f"{slug}::{manifest_path.stem}" if slug in collision_slugs else slug
+        # DEC-149 (fix round 2, DA-corpus-v2-superset-1 BLOCKER): only a slug that
+        # actually collides with the default manifest gets a namespaced id -- every other
+        # id (the overwhelming majority, including every default-manifest ingestion
+        # ever) is completely unchanged. EXACTLY ONE "::" separator overall: every
+        # consumer that recovers a chunk's document slug from `chunk_uid` assumes a
+        # SINGLE "<doc_slug>::<ordinal>" shape via `rsplit("::", 1)[0]`
+        # (`retrieval.doc_slug`, `agentic._doc_slug`, `features.py`'s 2 inline uses,
+        # `eval.benchmark._doc_slug`, `eval.runner._doc_slug`) -- an id with TWO "::"
+        # (the fix-round-1 shape, `f"{slug}::{stem}::{ordinal}"`) made `rsplit` return
+        # `"<slug>::<stem>"`, never the real slug, breaking retrieval_recall for exactly
+        # the v1-overlap documents DEC-149 exists to fix. The ordinal is never parsed
+        # back out of `chunk_uid` anywhere in this codebase (it is always read from its
+        # own `ordinal` column/record field instead), so folding it into a non-numeric,
+        # hyphenated suffix alongside the namespace is safe for every consumer above --
+        # see `test_ingestion_pipeline.py`'s round-trip test against the REAL
+        # `retrieval.doc_slug`/`eval.runner._doc_slug` helpers.
+        namespace = f"{manifest_path.stem}-" if slug in collision_slugs else ""
 
         chunks = chunk_markdown(markdown, chunk_size=chunk_size, overlap=chunk_overlap)
         for chunk in chunks:
             records.append(
                 {
-                    "id": f"{id_prefix}::{chunk.ordinal}",
+                    "id": f"{slug}::{namespace}{chunk.ordinal}",
                     "doc_slug": slug,
                     "source": item.get("url"),
                     "title": item.get("title"),

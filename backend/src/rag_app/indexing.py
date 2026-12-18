@@ -177,6 +177,13 @@ def _upsert_document(
                 text("SELECT title, source FROM documents WHERE slug = :slug"),
                 {"slug": record["doc_slug"]},
             ).first()
+        # DA-corpus-v2-superset-3 (low, fix round 2): this compares `title`/`source`
+        # (the `documents` table's own column names); `ingestion.pipeline.run_ingestion`'s
+        # identical opt-in check compares `title`/`url` (the manifest item's own field
+        # name). They line up today because `run_ingestion` writes `record["source"] =
+        # item.get("url")` -- the SAME value under two different names -- but a future
+        # rename of one side without the other would silently widen or narrow either
+        # opt-in. Cross-referenced in both files on purpose; keep them in sync.
         same_document = existing is not None and (
             existing.title == record.get("title") and existing.source == record.get("source")
         )

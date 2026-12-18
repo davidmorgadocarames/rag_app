@@ -109,18 +109,36 @@ now opt-in, narrow escape hatches (default `False`, every existing caller unaffe
   IDENTICAL to the default manifest's own entry (proof it is the same document, not an
   accidental rename -- any other mismatch still raises `SlugCollisionError`, unchanged).
   Every chunk of a COLLIDING slug gets its id namespaced with the manifest's own file stem
-  (`f"{slug}::{manifest_path.stem}::{ordinal}"`) so it can never collide with the default
-  manifest's own `chunk_uid` values in the database; a non-colliding slug's id is
-  completely unchanged.
+  (`f"{slug}::{manifest_path.stem}-{ordinal}"` -- **EXACTLY ONE `::`**, see
+  DA-corpus-v2-superset-1 below) so it can never collide with the default manifest's own
+  `chunk_uid` values in the database; a non-colliding slug's id is completely unchanged.
 - `indexing.index_chunks(..., allow_cross_version_slug_reuse=True)` /
   `python -m rag_app.indexing --allow-cross-version-slug-reuse`: lets `_upsert_document`
   reuse a slug that already has chunks under a different corpus version, but ONLY when the
   EXISTING document row's `title`/`source` are IDENTICAL to the new record's -- otherwise
-  `CorpusVersionSlugCollisionError` still raises exactly as before.
+  `CorpusVersionSlugCollisionError` still raises exactly as before. (DA-corpus-v2-superset-3,
+  low: this compares `title`/`source`; `run_ingestion`'s check above compares `title`/`url`
+  -- the SAME value under the manifest's vs. the `documents` table's own field name;
+  cross-referenced in both files' source, kept in sync on purpose.)
 
 Both checks are symmetric and narrow on purpose: they let through a PROVEN-identical
 document reuse (the only thing DEC-149 asks for) while still catching a genuine
 accidental collision exactly as DA-17-B-1 originally intended.
+
+**DA-corpus-v2-superset-1 (BLOCKER, caught in review, fixed same day).** The first version
+of the namespaced id used TWO `::` separators (`f"{slug}::{manifest_path.stem}::
+{ordinal}"`). Every consumer that recovers a chunk's document slug from `chunk_uid`
+assumes EXACTLY one `::` (`chunk_uid.rsplit("::", 1)[0]` -- `retrieval.doc_slug`,
+`agentic._doc_slug`, `features.py`'s 2 inline uses, `eval.benchmark._doc_slug`,
+`eval.runner._doc_slug`, which feeds `retrieval_recall`/`noisy_recall`/
+`follow_up_resolution`); with 2 separators, `rsplit` returned `"<slug>::<stem>"`, never the
+real slug -- reproducing DEC-149's own motivating eval failure for exactly the 9
+v1-overlap documents it exists to fix. Fixed to EXACTLY one `::`
+(`f"{slug}::{manifest_path.stem}-{ordinal}"`, a hyphen joins the namespace and the
+ordinal instead of a second `::`) -- safe because the ordinal is never parsed back out of
+`chunk_uid` anywhere in this codebase (always read from its own `ordinal` field/column
+instead). Proven against the REAL `retrieval.doc_slug`/`eval.runner._doc_slug` helpers in
+`test_ingestion_pipeline.py::test_namespaced_chunk_id_still_recovers_the_real_slug_through_every_consumer`.
 
 ## Ingesting a second corpus version (T17.pre.3, block 17-B; DEC-149 updates step 1-3)
 

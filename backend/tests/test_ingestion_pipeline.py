@@ -275,9 +275,78 @@ def test_run_ingestion_allows_an_identical_slug_overlap_when_opted_in(tmp_path: 
 
     extended_chunks = (data_dir / "chunks_extended" / "chunks.jsonl").read_text(encoding="utf-8")
     # Namespaced id (never "doc-a::0", which is the GLOBALLY-unique chunk_uid the default
-    # corpus's own re-indexed chunk for "doc-a" would use in the database).
-    assert '"id": "doc-a::corpus_manifest_extended::0"' in extended_chunks
+    # corpus's own re-indexed chunk for "doc-a" would use in the database). EXACTLY ONE
+    # "::" (DA-corpus-v2-superset-1 fix round 2) -- see the round-trip test below.
+    assert '"id": "doc-a::corpus_manifest_extended-0"' in extended_chunks
     assert '"doc_slug": "doc-a"' in extended_chunks  # document identity still shared
+
+
+def test_namespaced_chunk_id_still_recovers_the_real_slug_through_every_consumer(
+    tmp_path: Path,
+) -> None:
+    """DA-corpus-v2-superset-1 (BLOCKER, fix round 2): every consumer that recovers a
+    chunk's document slug from ``chunk_uid`` assumes EXACTLY one "::" separator
+    (``rsplit("::", 1)[0]``) -- the fix-round-1 namespaced id
+    (``f"{slug}::{stem}::{ordinal}"``) broke this for every v1-overlap document,
+    reproducing DEC-149's own motivating eval failure. Proven here against the REAL
+    helpers (not a reimplementation), both in ``retrieval`` (used by
+    ``diversify_candidates``/the admin probes) and ``eval.runner`` (feeds
+    ``retrieval_recall``/``noisy_recall``/``follow_up_resolution``)."""
+    from rag_app.eval.runner import _doc_slug as eval_doc_slug
+    from rag_app.retrieval import doc_slug as retrieval_doc_slug
+
+    data_dir = _make_data_dir(tmp_path)  # default manifest has slug "doc-a"
+    (data_dir / "raw_md_extended").mkdir(parents=True)
+    (data_dir / "raw_md_extended" / "doc-a.md").write_text(
+        "# Heading\n\nSome genuine security content about SQL injection.\n",
+        encoding="utf-8",
+    )
+    superset_manifest = {
+        "items": [
+            {
+                "slug": "doc-a",
+                "kind": "md",
+                "filename": "doc-a.md",
+                "title": "Doc A",
+                "version": "2021",
+                "url": "https://example.com/doc-a",
+                "effective_date": None,
+                "category_rank": 1,
+            }
+        ]
+    }
+    (data_dir / "corpus_manifest_extended.json").write_text(
+        json.dumps(superset_manifest), encoding="utf-8"
+    )
+
+    run_ingestion(
+        data_dir,
+        chunk_size=500,
+        chunk_overlap=0,
+        manifest_path=data_dir / "corpus_manifest_extended.json",
+        raw_md_dir=data_dir / "raw_md_extended",
+        markdown_dir=data_dir / "markdown_extended",
+        chunks_dir=data_dir / "chunks_extended",
+        allow_default_slug_overlap=True,
+    )
+
+    records = [
+        json.loads(line)
+        for line in (data_dir / "chunks_extended" / "chunks.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert records, "expected at least one namespaced chunk record"
+    for record in records:
+        chunk_uid = record["id"]
+        assert "::" in chunk_uid
+        assert retrieval_doc_slug(chunk_uid) == record["doc_slug"] == "doc-a"
+        assert eval_doc_slug(chunk_uid) == record["doc_slug"] == "doc-a"
+
+    # The old, pre-fix-round-1 shape (a plain "slug::ordinal") must keep resolving too.
+    assert retrieval_doc_slug("doc-c::0") == "doc-c"
+    assert eval_doc_slug("doc-c::0") == "doc-c"
 
 
 def test_run_ingestion_still_refuses_a_slug_overlap_with_different_metadata_even_when_opted_in(
