@@ -459,7 +459,7 @@ throwaway directory and ran this fix round's test file against it — 13 failure
 the new/changed properties this fix addresses, including `test_deny_policy_json_shape` failing
 on the old `Principal: "*"` + `s3:DeleteObject` shape); 40/40 pass against the fixed code.
 
-### DEC-147 A3: NetworkPolicy (defence in depth on top of the auth fix, Kubernetes only)
+### DEC-147 A3: NetworkPolicy (defence in depth on top of the auth fix, Kubernetes)
 
 Even with S3 auth enforced, `deploy/k8s/base/services/seaweedfs.yaml` now also ships a
 `seaweedfs-ingress` NetworkPolicy so nothing in the `secrag` namespace can even open a TCP
@@ -477,10 +477,49 @@ the policy kept the `seaweedfs` Deployment `1/1 Available` with no pod restart (
 `tcpSocket` readiness probe, which originates from the node rather than a pod, was unaffected);
 a disposable check from an existing `mailpit` pod (no matching label) to
 `seaweedfs.secrag.svc.cluster.local:8333` timed out/refused (`nc -zv` exit 1), while a check from
-the real `secrag-pg-1` CNPG pod to the same address succeeded. The Docker-mode network boundary
-(A3's compose half) is explicitly **out of this block's scope** — it waits for the user's choice
-between a doc-only note and an actual internal Docker network (recorded as a deviation in this
-block's report).
+the real `secrag-pg-1` CNPG pod to the same address succeeded.
+
+**Docker (A3's compose half, built in the `backup-net-docker` block, 2026-12-18): real
+isolation, not a doc-only note.** `deploy/backup/compose.backup.yml`'s `backup-store` now sits
+on its own dedicated `backup-net` compose network (explicit, not the implicit per-project
+default) — nothing else is a member of it today, so a future containerised consumer
+(`16a-docker`, not landed yet) would have to opt in on purpose rather than inheriting broad
+reachability by accident. `internal: true` was tried live and rejected: Compose silently
+refuses to publish a host port at all on an internal network (`docker port` shows nothing), and
+a host-reachable port is genuinely needed here — `push.sh`/`drill.sh`/`init_bucket.sh` run as
+plain HOST scripts (cron/Task Scheduler, see "Docker mode" below), never as containers, so the
+only way they can reach `backup-store` at all is the published `127.0.0.1` port.
+
+**Verified live (throwaway project/credentials/host port, pinned `curlimages/curl` digest,
+everything removed after — same proof `backend/tests/test_compose_dev.py::
+test_backup_store_network_isolation_live` now runs on every gate):** a container explicitly
+joined to `backup-net` opens a TCP connection to `backup-store:8333` by its Compose DNS name
+(gets a `403` — S3 auth, fixed separately by `16a-s3-auth`, still refuses it); a container that
+is NOT a member of that network cannot even resolve the name (`Resolving timed out`).
+
+**Self-reported boundary, widened by DA review (DA-backup-net-docker-1, live-proven; see
+`compose.backup.yml`'s own header comment for the full transcript):** on Docker Desktop for
+Windows/WSL2 — this project's dev platform — `host.docker.internal` is proxied by vpnkit to the
+Windows host's network stack, which DOES reach a `127.0.0.1`-published port from **any container
+on this host, with or without `extra_hosts`/`--add-host` — no opt-in required.** Confirmed live
+with three throwaway probe containers on the plain default `bridge` network, no `extra_hosts`,
+no shared network or name with this compose project at all: every one resolved
+`host.docker.internal` with zero configuration and got a `403` from `backup-store`'s published
+port despite it being loopback-only. (An earlier version of this note wrongly said the bypass
+needed a container to carry `host.docker.internal:host-gateway` in its own `extra_hosts`, and
+wrongly singled out `docker-compose.yml`'s `backend` service as *the* one exposed container —
+on this platform every container is.) The `backup-net` network this block built only restricts
+resolution of the Compose DNS name `backup-store`; it does nothing against this
+`host.docker.internal` route. **Closing it fully is an open user decision, not done by this
+block:** the only option that removes the host port entirely is running
+push.sh/drill.sh/init_bucket.sh as containers on `backup-net` instead of host scripts (a small
+follow-up, not built here). This is believed to be a
+Docker-Desktop-only quirk (a native Linux host's `host-gateway` resolves to the bridge
+interface, which a loopback-only bind never answers on) but was **not verified on Linux**.
+Either way, S3 auth (`16a-s3-auth`) and the DEC-146 bucket-policy Deny still gate every actual
+read/write/delete, so reaching the port this way cannot act as a legitimate identity — the
+network boundary is explicit defence in depth, the same framing as the Kubernetes NetworkPolicy
+above, not the only thing standing between an attacker and the bucket.
 
 ### Docker mode
 

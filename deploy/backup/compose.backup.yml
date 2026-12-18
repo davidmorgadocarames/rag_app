@@ -44,6 +44,46 @@
 # actually starting `weed`; a root-owned 600 file would be unreadable by that user (confirmed
 # live: the server crash-looped with "permission denied" until this chown was added).
 #
+# DEC-147 A3 (Docker part, this block): `backup-store` is now attached to its OWN dedicated
+# `backup-net` network (below), not the implicit per-project default -- an explicit boundary a
+# future containerised consumer has to opt into on purpose (there is none yet; push.sh/drill.sh/
+# init_bucket.sh still run as HOST processes, see below). Proven live (throwaway stack, pinned
+# curlimages/curl digest, removed after): a container joined to `backup-net` reaches
+# `backup-store:8333` by its Compose DNS name; a container NOT joined to it cannot even resolve
+# that name (`Resolving timed out`) -- see test_backup_store_network_isolation_live in
+# backend/tests/test_compose_dev.py for the same proof, run live by the gate.
+#
+# The host port stays published, loopback-only, by necessity: push.sh/drill.sh/init_bucket.sh
+# are plain host scripts invoked by cron/Task Scheduler (docs/BACKUP_RESTORE.md "Docker mode"),
+# never containers, so a host-reachable port is the only way they can reach `backup-store` at
+# all -- this is the "operator genuinely needs one" case, not an oversight. `127.0.0.1` blocks
+# every other machine on the LAN and an ordinary bridge-network container (a container's own
+# loopback is its own network namespace, not the host's).
+#
+# SELF-REPORTED BOUNDARY, widened by DA review (DA-backup-net-docker-1, live-proven): on Docker
+# Desktop for Windows/WSL2 -- this project's dev platform -- `host.docker.internal` is proxied by
+# vpnkit to the Windows host's network stack, which (unlike a native Linux Docker host's
+# bridge-gateway IP) DOES reach a `127.0.0.1`-published port from ANY container on this host, WITH
+# OR WITHOUT `extra_hosts`/`--add-host` -- confirmed live with three throwaway probe containers on
+# the plain default `bridge` network, no `extra_hosts`, no shared network/name with this compose
+# project at all: every one resolved `host.docker.internal` with zero configuration and got a
+# reply (403, i.e. TCP-reachable) from `backup-store`'s published port despite it being
+# `127.0.0.1`-only. This is NOT limited to containers that opt into `host-gateway` (an earlier
+# version of this note wrongly said so, and wrongly singled out `docker-compose.yml`'s `backend`
+# service as *the* exposed one) -- on this platform EVERY container can reach the port. The
+# `backup-net` network built by this block only restricts resolution of the Compose DNS name
+# `backup-store`; it does nothing against this `host.docker.internal` route, which needs no opt-in
+# at all here. Closing this fully is an OPEN USER DECISION, not done by this block: the only
+# option that removes the host port entirely is running push.sh/drill.sh/init_bucket.sh as
+# containers on `backup-net` instead of host scripts (a small follow-up, not built here). This is
+# believed to be a Docker-Desktop-only quirk (on a native Linux production host, `host-gateway`
+# resolves to the bridge interface, which a `127.0.0.1`-only bind never answers on) but was not
+# verified on Linux -- not asserted as fact.
+# Either way, S3 auth (16a-s3-auth, DEC-147 A1) and the bucket-policy Deny (DEC-146) still gate
+# every actual S3 call, so reaching the port this way still cannot read/write/delete anything as a
+# legitimate identity -- the same defence-in-depth framing as the Kubernetes NetworkPolicy, not the
+# only thing standing between an attacker and the bucket.
+#
 # Every credential value is passed as container environment, scoped to this one service, never
 # baked into the command/argv (`$$VAR`, escaped so Compose does not substitute it host-side) and
 # never logged.
@@ -83,9 +123,13 @@ services:
       - BACKUP_OBJLOCK_SECRET_ACCESS_KEY=${BACKUP_OBJLOCK_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_SECRET_ACCESS_KEY (write identity) before 'docker compose up' -- see this file's header comment}
       - BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=${BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID:?set BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID (admin identity, init-bucket only) before 'docker compose up' -- see this file's header comment}
       - BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=${BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY:?set BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY (admin identity, init-bucket only) before 'docker compose up' -- see this file's header comment}
+    networks:
+      - backup-net
     ports:
       # loopback only -- this is a backup TARGET, never a public endpoint (same convention as
-      # compose.gate.yml's db service: 127.0.0.1, never 0.0.0.0).
+      # compose.gate.yml's db service: 127.0.0.1, never 0.0.0.0). Needed because push.sh/
+      # drill.sh/init_bucket.sh run as HOST scripts (see the header comment, DEC-147 A3) --
+      # not an oversight.
       - "127.0.0.1:${BACKUP_OBJLOCK_HOST_PORT:-8333}:8333"
     volumes:
       - backup_store_data:/data
@@ -93,3 +137,13 @@ services:
 
 volumes:
   backup_store_data:
+
+networks:
+  # DEC-147 A3: a dedicated network, not the per-project implicit default -- makes the
+  # boundary explicit (deliberate, not an accident of there being only one service in this
+  # file today) and gives a future containerised backup job (16a-docker, not landed yet) one
+  # network to join on purpose instead of inheriting broad reachability. NOT `internal: true`:
+  # tried live, Compose refuses to publish a host port at all on an internal network (the
+  # `ports:` mapping above silently never appears in `docker port`) -- and the host port is
+  # genuinely needed (see above), so `internal: true` is not usable here.
+  backup-net: {}
