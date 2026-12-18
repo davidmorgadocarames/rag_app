@@ -364,8 +364,10 @@ EVAL_DIR = REPO_ROOT / "eval"
 
 
 def _all_golden_expected_docs() -> set[str]:
-    """Every ``expected_doc`` (top-level or nested in a dialogue's ``turns``) across every
-    ``eval/golden_set*.jsonl`` file -- the exact glob DEC-149's Done-when names."""
+    """Every ``expected_doc``/``expected_docs`` (top-level or nested in a dialogue's
+    ``turns``) across every ``eval/golden_set*.jsonl`` file -- the exact glob DEC-149's
+    Done-when names. ``expected_docs`` (T-corpus-eval-process, DEC-151 Q4) is a list of
+    SEVERAL valid supporting documents for one item -- every one of them must resolve too."""
     docs: set[str] = set()
     for path in sorted(EVAL_DIR.glob("golden_set*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -375,9 +377,11 @@ def _all_golden_expected_docs() -> set[str]:
             row = json.loads(line)
             if row.get("expected_doc"):
                 docs.add(row["expected_doc"])
+            docs.update(row.get("expected_docs", ()))
             for turn in row.get("turns", []):
                 if turn.get("expected_doc"):
                     docs.add(turn["expected_doc"])
+                docs.update(turn.get("expected_docs", ()))
     return docs
 
 
@@ -420,6 +424,11 @@ _SUPERSET_CHEATSHEET_LISTING = [
     {"name": "Secrets_Management_Cheat_Sheet.md", "type": "file"},
     {"name": "File_Upload_Cheat_Sheet.md", "type": "file"},
     {"name": "Server_Side_Request_Forgery_Prevention_Cheat_Sheet.md", "type": "file"},
+    # T-corpus-eval-process (DEC-151 Q2): the k8s golden item's relabel (answerable from
+    # corpus_min_version=2) names this real document as its expected_doc.
+    {"name": "Kubernetes_Security_Cheat_Sheet.md", "type": "file"},
+    # T-corpus-eval-process (DEC-151 Q4): sqli-prevent's second valid expected_docs entry.
+    {"name": "Query_Parameterization_Cheat_Sheet.md", "type": "file"},
     # Collide with v1's curated SOURCES by (normalised) slug -- must be deduped, v1 wins.
     {"name": "SQL_Injection_Prevention_Cheat_Sheet.md", "type": "file"},
     {"name": "OS_Command_Injection_Defense_Cheat_Sheet.md", "type": "file"},
