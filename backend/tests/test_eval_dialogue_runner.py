@@ -862,6 +862,55 @@ def test_evaluate_dialogues_never_scopes_retrieval_when_no_edition_is_named(
     assert seen_versions == [None]
 
 
+# --- T-corpus-eval-process (DEC-151): corpus_version threaded into retrieve() -------------
+
+
+def test_evaluate_dialogues_forwards_an_explicit_corpus_version_to_retrieve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-corpus-eval-process code: `retrieve()` was never passed a
+    `corpus_version` at all, so the shadow exam could not search an explicit, INACTIVE
+    corpus version without activating it."""
+    router_output = RouterOutput(
+        intent="security", language="en", standalone_query="How do I prevent SQL injection?"
+    )
+    seen_corpus_versions: list[int | None] = []
+
+    def fake_retrieve(
+        _session: object,
+        _query: str,
+        *,
+        reranker: object,
+        top_n: int | None = None,
+        version: str | None = None,
+        corpus_version: int | None = None,
+    ) -> list[RetrievedChunk]:
+        seen_corpus_versions.append(corpus_version)
+        return [_chunk("docA::1")]
+
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr("rag_app.reranking.retrieve", fake_retrieve)
+
+    dialogue = Dialogue(
+        id="dlg-security",
+        turns=(
+            Turn(
+                message="how do I prevent SQL injection?",
+                expected_intent="security",
+                language="en",
+                expected_doc="docA",
+                answerable=True,
+                ground_truth="truth",
+            ),
+        ),
+    )
+    chat = _FakeChatWithRouterOutput(router_output, "Use prepared statements [1].")
+
+    evaluate_dialogues(None, [dialogue], chat=chat, corpus_version=2)  # type: ignore[arg-type]
+
+    assert seen_corpus_versions == [2]
+
+
 # --- gate._check_v2: PER-METRIC floor enforcement (T14.2.8, block 14-C2) -------------------
 
 

@@ -28,6 +28,10 @@ class ItemResult:
     # T15.19.3 (abstain-contract): the observed abstention reason code, or None for a
     # non-abstained answer / a pre-existing construction site that predates this field.
     abstention_reason: str | None = None
+    # T-corpus-eval-process (DEC-151 Q4): mirrors `GoldenItem.expected_docs` -- `()` (every
+    # pre-existing construction site) is a no-op, `compute_metrics` below then falls back to
+    # `expected_doc` alone, exactly as before.
+    expected_docs: tuple[str, ...] = ()
 
 
 @dataclass
@@ -47,14 +51,24 @@ def _ratio(numerator: int, denominator: int) -> float:
     return numerator / denominator if denominator else 1.0
 
 
+def _recall_hit(result: ItemResult) -> bool:
+    """A retrieval "hit" for one item (T-corpus-eval-process, DEC-151 Q4): `expected_docs`,
+    when non-empty, names EVERY valid supporting document for this question (e.g.
+    `sqli-prevent`'s own Cheat Sheet, or the dedicated Query Parameterization Cheat Sheet --
+    both are a correct citation in a 172-document corpus) -- ANY of them being retrieved is
+    a hit. Falls back to the single `expected_doc` exactly as before whenever
+    `expected_docs` is empty (every pre-existing item)."""
+    if result.expected_docs:
+        return any(doc in result.retrieved_docs for doc in result.expected_docs)
+    return bool(result.expected_doc) and result.expected_doc in result.retrieved_docs
+
+
 def compute_metrics(results: list[ItemResult]) -> Metrics:
     """Aggregate per-item results into the gate metrics."""
     answerable = [r for r in results if r.answerable]
     negative = [r for r in results if not r.answerable]
 
-    recall_hits = sum(
-        1 for r in answerable if r.expected_doc and r.expected_doc in r.retrieved_docs
-    )
+    recall_hits = sum(1 for r in answerable if _recall_hit(r))
     answered = [r for r in answerable if not r.abstained]
     faithful_hits = sum(1 for r in answered if r.grounded)
     correct_hits = sum(1 for r in answerable if r.correct is True)

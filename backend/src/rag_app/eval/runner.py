@@ -123,8 +123,15 @@ def evaluate(
     *,
     chat: OllamaChat | None = None,
     top_n: int | None = None,
+    corpus_version: int | None = None,
 ) -> list[ItemResult]:
-    """Evaluate each golden item end-to-end (retrieve -> rerank -> answer -> judge)."""
+    """Evaluate each golden item end-to-end (retrieve -> rerank -> answer -> judge).
+
+    ``corpus_version`` (T-corpus-eval-process, DEC-151): ``None`` (every caller before this
+    block, and the live gate today) keeps searching whichever ``corpus_versions`` row is
+    ``active`` -- unchanged. An explicit version is the shadow exam's own entry point
+    (:mod:`rag_app.eval.shadow`): it searches that version WITHOUT ever activating it.
+    """
     from rag_app.eval.judge import judge_correctness
     from rag_app.generation import answer_from_chunks
     from rag_app.reranking import get_shared_reranker, retrieve
@@ -139,7 +146,12 @@ def evaluate(
     results: list[ItemResult] = []
     for item in items:
         chunks = retrieve(
-            session, item.question, reranker=reranker, top_n=top_n, version=item.version
+            session,
+            item.question,
+            reranker=reranker,
+            top_n=top_n,
+            version=item.version,
+            corpus_version=corpus_version,
         )
         retrieved_docs = [_doc_slug(c.chunk_uid) for c in chunks]
         # T15.19.3 fix round 3 (DEC-144): a real golden-set item that names a `prepared_reply`
@@ -173,6 +185,7 @@ def evaluate(
                 correct=correct,
                 answer_text=answer.text,
                 abstention_reason=answer.abstention_reason,
+                expected_docs=item.expected_docs,
             )
         )
     return results
@@ -184,6 +197,7 @@ def evaluate_dialogues(
     *,
     chat: ChatClient | None = None,
     top_n: int | None = None,
+    corpus_version: int | None = None,
 ) -> list[DialogueTurnResult]:
     """Replay golden-set v2 dialogues through the REAL shared understanding step
     (T14.2.1-T14.2.3, block 14-B2): each turn calls ``rag_app.assistant.core.understand`` --
@@ -258,6 +272,16 @@ def evaluate_dialogues(
     single-turn) rather than a new schema field — self-reported limitation: this convention
     would need a real per-turn flag if a future noisy item is added inside a multi-turn dialogue
     at a turn other than the first.
+
+    ``corpus_version`` (T-corpus-eval-process, DEC-151): threaded into every ``retrieve()``
+    call below, same meaning/default as :func:`evaluate`'s own parameter. It is also resolved
+    to a CONCRETE version number (:func:`rag_app.indexing.get_active_corpus_version` when
+    ``None``) and passed to each turn's own :meth:`~rag_app.eval.dataset.Turn.effective` --
+    version-scoped labels (``Turn.corpus_min_version``) need a real number to compare
+    against, not "whichever is active" left unresolved. The live gate (``corpus_version=
+    None``, v1 active today) resolves to ``1``, so every version-scoped turn's
+    ``pre_version_*`` fields are what the live gate still sees -- a relabel for a NEWER
+    corpus version can never regress today's run.
     """
     from rag_app.assistant.core import (
         generation_query,
@@ -271,12 +295,24 @@ def evaluate_dialogues(
     from rag_app.assistant.replies import clarifying_reply, generate_offtopic_reply
     from rag_app.eval.judge import judge_correctness, judge_no_claims
     from rag_app.generation import Answer, answer_from_chunks
+    from rag_app.indexing import get_active_corpus_version
     from rag_app.reranking import get_shared_reranker, retrieve
 
     settings = get_settings()
     top_n = top_n or settings.rerank_top_n
     chat = chat or make_chat_client()
     reranker = get_shared_reranker()
+    # Resolve a concrete version number ONLY when at least one turn is actually
+    # version-scoped (`Turn.corpus_min_version`) -- every pre-existing caller/test (none of
+    # which ever sets it, several of which pass `session=None`) never pays for or needs this
+    # extra DB round trip; `Turn.effective` is a no-op for an unscoped turn regardless of
+    # what `resolved_corpus_version` ends up being.
+    needs_resolution = corpus_version is None and any(
+        turn.corpus_min_version is not None for dialogue in dialogues for turn in dialogue.turns
+    )
+    resolved_corpus_version = (
+        get_active_corpus_version(session) if needs_resolution else corpus_version
+    )
 
     results: list[DialogueTurnResult] = []
     for dialogue in dialogues:
@@ -289,7 +325,11 @@ def evaluate_dialogues(
         # reset per dialogue same as the memory above -- see `router.route`'s own docstring
         # for why this is tracked explicitly here rather than guessed from `last_turn` text.
         previous_intent: str | None = None
-        for index, turn in enumerate(dialogue.turns):
+        for index, raw_turn in enumerate(dialogue.turns):
+            # T-corpus-eval-process (DEC-151 Q2): resolve THIS turn's expectation for the
+            # corpus version actually being searched below -- see `Turn.effective`'s own
+            # docstring (a no-op for every turn that has never been version-scoped).
+            turn = raw_turn.effective(resolved_corpus_version)
             start = time.perf_counter()
             decision = understand(
                 chat,
@@ -333,7 +373,12 @@ def evaluate_dialogues(
                 # same rule as `generation.answer_question`'s identical comment.
                 search_version = named_owasp_version(search_query)
                 chunks = retrieve(
-                    session, search_query, reranker=reranker, top_n=top_n, version=search_version
+                    session,
+                    search_query,
+                    reranker=reranker,
+                    top_n=top_n,
+                    version=search_version,
+                    corpus_version=corpus_version,
                 )
                 retrieved_docs = [_doc_slug(c.chunk_uid) for c in chunks]
                 gen_query = generation_query(decision, turn.message)

@@ -390,13 +390,26 @@ def retrieve(
     candidate_k: int | None = None,
     top_n: int | None = None,
     version: str | None = None,
+    corpus_version: int | None = None,
 ) -> list[RetrievedChunk]:
-    """Hybrid retrieve a candidate pool, then rerank down to ``top_n``."""
+    """Hybrid retrieve a candidate pool, then rerank down to ``top_n``.
+
+    ``corpus_version`` (T-corpus-eval-process, DEC-151): forwarded to
+    :func:`rag_app.retrieval.hybrid_search` unchanged -- ``None`` (every caller before this
+    block) searches whichever ``corpus_versions`` row is ``active``; an explicit version
+    searches that one WITHOUT activating it (the shadow exam's own entry point,
+    :mod:`rag_app.eval.shadow`). ``version`` keeps meaning the separate OWASP edition filter.
+    """
     settings = get_settings()
     candidate_k = candidate_k or settings.top_k
     top_n = top_n or settings.rerank_top_n
     candidates = hybrid_search(
-        session, query, top_k=candidate_k, candidate_k=candidate_k, version=version
+        session,
+        query,
+        top_k=candidate_k,
+        candidate_k=candidate_k,
+        version=version,
+        corpus_version=corpus_version,
     )
     return reranker.rerank(query, candidates, top_n)
 

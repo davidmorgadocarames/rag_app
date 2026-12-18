@@ -77,6 +77,15 @@ class GoldenItem:
     # pre-existing row, and every item that does not need one) is a no-op: `evaluate()` calls
     # the REAL chat client unchanged.
     prepared_reply: PreparedReply | None = None
+    # T-corpus-eval-process (DEC-151 Q4): with 172 documents (corpus v2), a question can have
+    # SEVERAL valid supporting documents (e.g. `sqli-prevent`'s own Cheat Sheet, or the
+    # dedicated Query Parameterization Cheat Sheet -- both are a correct citation). `()` (the
+    # default, every pre-existing row) is a no-op: `expected_doc` keeps being the single
+    # source of truth, exactly as before. When non-empty, `rag_app.eval.metrics.compute_metrics`
+    # counts a retrieval "hit" if ANY of these slugs was retrieved, instead of requiring the
+    # one slug in `expected_doc` -- never the other way around (both fields present is not an
+    # error, but only `expected_docs` is then consulted for the hit check).
+    expected_docs: tuple[str, ...] = ()
 
 
 def _prepared_reply_from_row(row: dict[str, Any]) -> PreparedReply | None:
@@ -106,6 +115,7 @@ def load_golden_set(path: Path = DEFAULT_GOLDEN_SET) -> list[GoldenItem]:
                     required_facts=tuple(row.get("required_facts", ())),
                     expected_abstention_reason=row.get("expected_abstention_reason"),
                     prepared_reply=_prepared_reply_from_row(row),
+                    expected_docs=tuple(row.get("expected_docs", ())),
                 )
             )
     return items
@@ -135,6 +145,22 @@ class Turn:
     # T15.19.3 (abstain-contract): same meaning as `GoldenItem.expected_abstention_reason`
     # above, for a v2 turn. Defaults to `None` (no-op).
     expected_abstention_reason: str | None = None
+    # T-corpus-eval-process (DEC-151 Q2, version-scoped labels): a corpus change can make a
+    # question answerable that genuinely was not before (the Kubernetes hardening question
+    # has no answer in v1's 9 documents, but a full Cheat Sheet in v2's 172) -- re-labelling
+    # it `answerable=True` outright would make the SAME row regress the moment it is
+    # evaluated against v1 (today's active corpus, which stays active through this block),
+    # since v1 genuinely has no source for it. `corpus_min_version` names the first
+    # `corpus_version` this turn's own `answerable`/`expected_doc`/`ground_truth`/
+    # `required_facts` fields hold for; evaluated against an OLDER corpus version, the
+    # `pre_version_*` fields below override them instead -- see `effective()`. `None` (every
+    # pre-existing turn) is a no-op: `effective()` always returns `self` unchanged.
+    corpus_min_version: int | None = None
+    # Only consulted when `corpus_min_version` is set AND the evaluated corpus_version is
+    # below it (see `effective()`) -- the turn's expectation AS IT WAS before the corpus
+    # grew to cover it. `None`/`()` defaults are never read otherwise.
+    pre_version_answerable: bool | None = None
+    pre_version_expected_abstention_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.expected_intent not in ALLOWED_INTENTS:
@@ -148,6 +174,37 @@ class Turn:
             )
         if self.answerable and not self.ground_truth:
             raise ValueError("an answerable turn needs a ground_truth")
+
+    def effective(self, corpus_version: int | None) -> Turn:
+        """Resolve this turn's expectation for a specific, CONCRETE ``corpus_version`` (a
+        resolved int, e.g. from :func:`rag_app.indexing.get_active_corpus_version` -- never
+        ``None``'s own "whichever is active" meaning left unresolved here, since this
+        function has to compare it against ``corpus_min_version`` as a plain number).
+
+        A no-op (returns ``self`` unchanged) whenever ``corpus_min_version`` is ``None``
+        (every pre-existing turn, and every turn no corpus change has ever touched) or
+        ``corpus_version is None`` (an explicit "I do not know/do not care which corpus
+        this is" from a caller that never resolved it) or ``corpus_version >=
+        corpus_min_version`` (the turn's own fields already describe this corpus
+        correctly). Otherwise returns a COPY with ``answerable``/``expected_doc``/
+        ``ground_truth``/``required_facts``/``expected_abstention_reason`` replaced by the
+        `pre_version_*` ones -- e.g. the Kubernetes item evaluated against v1 reverts to
+        "not answerable, below_threshold", exactly its pre-relabel behaviour, so v1's own
+        results never regress because of a later corpus's relabel."""
+        if self.corpus_min_version is None or corpus_version is None:
+            return self
+        if corpus_version >= self.corpus_min_version:
+            return self
+        import dataclasses
+
+        return dataclasses.replace(
+            self,
+            answerable=self.pre_version_answerable,
+            expected_doc=None,
+            ground_truth=None,
+            required_facts=(),
+            expected_abstention_reason=self.pre_version_expected_abstention_reason,
+        )
 
 
 @dataclass(frozen=True)
@@ -176,6 +233,9 @@ def _turn_from_row(row: dict[str, Any]) -> Turn:
         ground_truth=row.get("ground_truth"),
         required_facts=tuple(row.get("required_facts", ())),
         expected_abstention_reason=row.get("expected_abstention_reason"),
+        corpus_min_version=row.get("corpus_min_version"),
+        pre_version_answerable=row.get("pre_version_answerable"),
+        pre_version_expected_abstention_reason=row.get("pre_version_expected_abstention_reason"),
     )
 
 
