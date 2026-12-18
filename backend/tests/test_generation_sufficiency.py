@@ -1,9 +1,9 @@
 """T-answerability-check (DEC-151 block 2, phase 17): the verifier now also judges whether the
 retrieved CONTEXT actually answers the QUESTION (not just whether the model's claims are backed
-by it) -- fixing the nginx/AWS IAM/malware/Cisco real defects the cascade
-(status/proposals/2026-12-18_corpus-v2-eval-revision-en-cascada.md) found: every chunk a reply
-like that cites IS genuinely real and on-topic (``grounded`` was already True), the context
-simply never answers the specific procedure asked for. Also covers the partial-coverage answer
+by it) -- fixing the nginx/AWS IAM/malware/Cisco real defects the cascade review (2026-12-18,
+corpus v2 eval) found: every chunk a reply like that cites IS genuinely real and on-topic
+(``grounded`` was already True), the context simply never answers the specific procedure asked
+for. Also covers the partial-coverage answer
 (DEC-094: answer the covered part, state clearly what is not covered) and the deterministic
 "what is left to explain?" follow-up (user amendment Q5), which reuses the EXISTING
 conversation-memory ``last_turn`` mechanism -- no new persistence.
