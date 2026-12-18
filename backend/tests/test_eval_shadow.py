@@ -1,0 +1,243 @@
+"""Unit tests for the shadow exam (T-corpus-eval-process, DEC-151, `corpus-change` skill
+step 3). No live database/Ollama: `evaluate`/`evaluate_dialogues` are monkeypatched so these
+tests exercise only the diff/classification/caching logic, never a real pipeline run. Every
+test here fails on pre-corpus-eval-process code: this module did not exist.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from rag_app.eval import shadow
+from rag_app.eval.metrics import DialogueTurnResult, ItemResult
+
+# --- _item_passed / _turn_passed (pure, per-item pass/fail verdict) -----------------------
+
+
+def test_item_passed_requires_correct_grounded_and_a_recall_hit() -> None:
+    passing = ItemResult(
+        id="a",
+        answerable=True,
+        retrieved_docs=["docA"],
+        expected_doc="docA",
+        abstained=False,
+        grounded=True,
+        correct=True,
+    )
+    assert shadow._item_passed(passing) is True
+
+    wrong_doc = ItemResult(
+        id="a",
+        answerable=True,
+        retrieved_docs=["docB"],
+        expected_doc="docA",
+        abstained=False,
+        grounded=True,
+        correct=True,
+    )
+    assert shadow._item_passed(wrong_doc) is False
+
+
+def test_item_passed_for_a_negative_is_whether_it_abstained() -> None:
+    abstained = ItemResult(
+        id="neg",
+        answerable=False,
+        retrieved_docs=[],
+        expected_doc=None,
+        abstained=True,
+        grounded=False,
+        correct=None,
+    )
+    assert shadow._item_passed(abstained) is True
+    answered = ItemResult(
+        id="neg",
+        answerable=False,
+        retrieved_docs=["docX"],
+        expected_doc=None,
+        abstained=False,
+        grounded=True,
+        correct=None,
+    )
+    assert shadow._item_passed(answered) is False
+
+
+def _turn(**overrides: object) -> DialogueTurnResult:
+    base: dict[str, object] = {
+        "dialogue_id": "d",
+        "turn_index": 0,
+        "expected_intent": "security",
+        "observed_intent": "security",
+        "is_noisy": False,
+        "retrieved_docs": ["docA"],
+        "expected_doc": "docA",
+        "answerable": True,
+        "abstained": False,
+        "reply_text": "answer",
+        "correct": True,
+        "clarified": False,
+        "abstention_no_claims": None,
+        "latency_s": 0.1,
+    }
+    base.update(overrides)
+    return DialogueTurnResult(**base)  # type: ignore[arg-type]
+
+
+def test_turn_passed_abstention_reason_tracked_separately_from_pass_fail() -> None:
+    assert shadow._turn_passed(_turn()) is True
+    assert shadow._turn_passed(_turn(answerable=False, abstained=True, correct=None)) is True
+    assert shadow._turn_passed(_turn(answerable=False, abstained=False, correct=None)) is False
+
+
+# --- _classify ------------------------------------------------------------------------------
+
+
+def test_classify_pass_to_fail_and_fail_to_pass() -> None:
+    assert shadow._classify(True, False, _turn(), _turn()) == "pass_to_fail"
+    assert shadow._classify(False, True, _turn(), _turn()) == "fail_to_pass"
+
+
+def test_classify_abstention_reason_changed() -> None:
+    active = _turn(
+        answerable=False, abstained=True, correct=None, abstention_reason="below_threshold"
+    )
+    candidate = _turn(
+        answerable=False, abstained=True, correct=None, abstention_reason="contradictory_evidence"
+    )
+    assert shadow._classify(True, True, active, candidate) == "abstention_reason_changed"
+
+
+def test_classify_unchanged_when_nothing_differs() -> None:
+    assert shadow._classify(True, True, _turn(), _turn()) == "unchanged"
+
+
+# --- run_shadow_exam: caching + diff wiring -------------------------------------------------
+
+
+def _item(item_id: str, *, doc: str, correct: bool = True) -> ItemResult:
+    return ItemResult(
+        id=item_id,
+        answerable=True,
+        retrieved_docs=[doc],
+        expected_doc="docA",
+        abstained=False,
+        grounded=True,
+        correct=correct,
+    )
+
+
+def test_run_shadow_exam_uses_the_cached_active_results_without_rerunning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails on pre-corpus-eval-process code: this module did not exist. The cached
+    `eval/results.json` is read as the active version's own results -- `evaluate()` is only
+    ever called ONCE (for the candidate), never a second time for the active version, when a
+    fresh cache exists."""
+    results_path = tmp_path / "results.json"
+    results_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "sqli-prevent",
+                        "answerable": True,
+                        "retrieved_docs": ["docA"],
+                        "expected_doc": "docA",
+                        "abstained": False,
+                        "grounded": True,
+                        "correct": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    v2_results_path = tmp_path / "golden_set_v2_results.json"
+    v2_results_path.write_text(json.dumps({"turns": []}), encoding="utf-8")
+
+    monkeypatch.setattr(shadow, "RESULTS_PATH", results_path)
+    monkeypatch.setattr(shadow, "V2_RESULTS_PATH", v2_results_path)
+    monkeypatch.setattr(shadow, "load_golden_set", lambda _path: [])
+    monkeypatch.setattr(shadow, "load_dialogues", lambda _path: [])
+
+    evaluate_calls: list[int | None] = []
+
+    def fake_evaluate(
+        _session: object, _items: object, *, corpus_version: int | None = None
+    ) -> list[ItemResult]:
+        evaluate_calls.append(corpus_version)
+        return [_item("sqli-prevent", doc="docB", correct=False)]  # candidate: now fails
+
+    monkeypatch.setattr(shadow, "evaluate", fake_evaluate)
+    monkeypatch.setattr(shadow, "evaluate_dialogues", lambda *_a, **_kw: [])
+
+    report = shadow.run_shadow_exam(None, candidate_version=2, active_version=1)  # type: ignore[arg-type]
+
+    assert evaluate_calls == [2]  # never called for the active version (cache hit)
+    assert report.active_version == 1
+    assert report.candidate_version == 2
+    diff = next(i for i in report.items if i.id == "sqli-prevent")
+    assert diff.classification == "pass_to_fail"
+
+
+def test_run_shadow_exam_reruns_the_active_version_when_rerun_active_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results_path = tmp_path / "results.json"
+    results_path.write_text(json.dumps({"items": []}), encoding="utf-8")
+    v2_results_path = tmp_path / "golden_set_v2_results.json"
+    v2_results_path.write_text(json.dumps({"turns": []}), encoding="utf-8")
+
+    monkeypatch.setattr(shadow, "RESULTS_PATH", results_path)
+    monkeypatch.setattr(shadow, "V2_RESULTS_PATH", v2_results_path)
+    monkeypatch.setattr(shadow, "load_golden_set", lambda _path: [])
+    monkeypatch.setattr(shadow, "load_dialogues", lambda _path: [])
+
+    evaluate_calls: list[int | None] = []
+
+    def fake_evaluate(
+        _session: object, _items: object, *, corpus_version: int | None = None
+    ) -> list[ItemResult]:
+        evaluate_calls.append(corpus_version)
+        return []
+
+    monkeypatch.setattr(shadow, "evaluate", fake_evaluate)
+    monkeypatch.setattr(shadow, "evaluate_dialogues", lambda *_a, **_kw: [])
+
+    shadow.run_shadow_exam(
+        None,  # type: ignore[arg-type]
+        candidate_version=2,
+        active_version=1,
+        rerun_active=True,
+    )
+
+    assert sorted(v for v in evaluate_calls if v is not None) == [1, 2]  # active + candidate
+
+
+def test_run_shadow_exam_resolves_active_version_from_the_db_when_not_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shadow, "RESULTS_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(shadow, "V2_RESULTS_PATH", tmp_path / "missing2.json")
+    monkeypatch.setattr(shadow, "load_golden_set", lambda _path: [])
+    monkeypatch.setattr(shadow, "load_dialogues", lambda _path: [])
+    monkeypatch.setattr(shadow, "get_active_corpus_version", lambda _session: 1)
+    monkeypatch.setattr(shadow, "evaluate", lambda *_a, **_kw: [])
+    monkeypatch.setattr(shadow, "evaluate_dialogues", lambda *_a, **_kw: [])
+
+    report = shadow.run_shadow_exam(None, candidate_version=2)  # type: ignore[arg-type]
+    assert report.active_version == 1
+
+
+def test_write_shadow_report_writes_valid_json(tmp_path: Path) -> None:
+    report = shadow.ShadowReport(
+        active_version=1, candidate_version=2, generated_at="now", items=[]
+    )
+    out = tmp_path / "nested" / "shadow_report.json"
+    shadow.write_shadow_report(report, out)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["active_version"] == 1
+    assert data["candidate_version"] == 2
+    assert data["summary"] == {}

@@ -2,14 +2,20 @@
 
 > T17.pre.0 / T17.pre.0a / T17.pre.0b / T17.pre.0c / T17.pre.2 (block `17-A`); T17.pre.3 /
 > T17.pre.5 (block `17-B`, ingest + activate + promotion procedure); DEC-149 = A (block
-> `corpus-v2-superset`, corpus v2 rebuilt as a superset of v1). Code:
+> `corpus-v2-superset`, corpus v2 rebuilt as a superset of v1); DEC-151 (block
+> `corpus-eval-process`, pre-flight + shadow exam + version-scoped golden labels, `docs/
+> corpus/SCOPE_v2.md`, skill `corpus-change`). Code:
 > `backend/migrations/versions/0019_corpus_versions.py`, `backend/src/rag_app/indexing.py`,
 > `backend/src/rag_app/retrieval.py`, `backend/src/rag_app/ingestion/pipeline.py`,
 > `backend/src/rag_app/ingestion/__main__.py`, `scripts/fetch_corpus.py`,
-> `scripts/promote_corpus_version.sh`. Tests: `backend/tests/test_corpus_versions.py`,
-> `backend/tests/test_indexing.py`, `backend/tests/test_retrieval.py`,
-> `backend/tests/test_fetch_corpus_extended.py`, `backend/tests/test_ingestion_pipeline.py`,
-> `backend/tests/test_ingestion_main.py`.
+> `scripts/promote_corpus_version.sh`, `backend/src/rag_app/eval/preflight.py`,
+> `backend/src/rag_app/eval/shadow.py`, `scripts/ci/check_ollama_num_parallel.sh`. Tests:
+> `backend/tests/test_corpus_versions.py`, `backend/tests/test_indexing.py`,
+> `backend/tests/test_retrieval.py`, `backend/tests/test_fetch_corpus_extended.py`,
+> `backend/tests/test_ingestion_pipeline.py`, `backend/tests/test_ingestion_main.py`,
+> `backend/tests/test_eval_preflight.py`, `backend/tests/test_eval_shadow.py`,
+> `backend/tests/test_check_ollama_num_parallel_script.py`,
+> `backend/tests/test_promote_corpus_version_script.py`.
 
 ## Why
 
@@ -170,7 +176,8 @@ PYTHONPATH=src python -m rag_app.indexing \
   --corpus-version 2
 ```
 
-## Promotion procedure (T17.pre.5, block 17-B)
+## Promotion procedure (T17.pre.5, block 17-B; pre-flight + shadow exam added by
+block `corpus-eval-process`, DEC-151)
 
 Activating a new corpus version must never happen before the SAME eval gate every other
 block runs (the existing golden sets, testing TODAY's questions) still passes against it --
@@ -182,6 +189,24 @@ are never touched by any of this -- only which version `corpus_versions.active` 
 On PASS the script prints, but does NOT itself run, the command to write the new baseline
 (`--update-baseline --update-v2-baseline`) -- accepting a new baseline is a deliberate,
 reviewed step, never an automatic side effect of a script a human might re-run.
+
+**Before any of that** (DEC-151, F114/`corpus-change` skill: a corpus change used to reveal
+its problems one at a time, at the very end), the script now runs:
+
+1. **Pre-flight** (`python -m rag_app.eval.preflight --corpus-version <new_version>
+   --require-stack`, seconds, no LLM call): both manifests present (F113), every v1 slug a
+   subset of v2 (DEC-149), every golden `expected_doc(s)` resolves in `<new_version>`'s own
+   indexed chunks, and the exam environment (`eval/exam_env.toml` + the live Ollama digest).
+   `scripts/ci/check_ollama_num_parallel.sh` (a standalone script, not a second copy of
+   `gate.sh`'s own lock-holding `require_ollama_num_parallel` -- see its own docstring for
+   why) verifies `OLLAMA_NUM_PARALLEL=1` on the native Ollama process. **A FAIL here refuses
+   to activate** -- `<new_version>` is never touched.
+2. **Shadow exam** (`python -m rag_app.eval.shadow --candidate-version <new_version>
+   --active-version <rollback_version> --out eval/shadow_report.json`): runs the eval
+   against `<new_version>` explicitly, WITHOUT activating it, and writes a per-item diff vs
+   the active version's own last results (`pass_to_fail`/`fail_to_pass`/
+   `abstention_reason_changed`/`unchanged`) for human review. A failure to even RUN it (not
+   a finding IN its diff) also refuses to activate.
 
 ```bash
 scripts/promote_corpus_version.sh 2 1
@@ -250,3 +275,26 @@ ingested (step 1 above is also not run in this block, same rule).
   API compatibility with every existing caller/test of `hybrid_search` and friends (see the
   "Retrieval" section above for the exact semantics). Accepted as-is, cosmetic only -- a
   later block (17-B) must use these same two names, never introduce a third.
+- **(corpus-eval-process, DEC-151) The shadow exam's "active" side can be stale.** By
+  default `rag_app.eval.shadow.run_shadow_exam` reads the ACTIVE version's results from the
+  last real gate run's cached `eval/results.json`/`eval/golden_set_v2_results.json` rather
+  than re-running it (half the heavy LLM calls, and that run already IS the active
+  version's own, already-verified result) -- if those files are stale (edited golden set,
+  code change, or simply old), the diff compares against an outdated baseline. `--rerun-active`
+  forces a fresh pass when that matters; `promote_corpus_version.sh` does not pass it by
+  default, so a human reviewing `eval/shadow_report.json` should check its own freshness
+  (the gate always overwrites these two files on every run) before trusting the diff.
+- **(corpus-eval-process) `scripts/ci/check_ollama_num_parallel.sh` only inspects a NATIVE
+  `ollama serve` process** (no `docker inspect` fallback for a containerised Ollama, unlike
+  `gate.sh`'s own `require_ollama_num_parallel`) -- this project's documented dev workflow
+  always runs Ollama natively; a containerised-Ollama dev setup would need the same
+  fallback added (see the script's own docstring for why it cannot simply source
+  `gate.sh`'s copy instead).
+- **(corpus-eval-process) Version-scoped golden labels (`Turn.corpus_min_version`/
+  `effective()`) exist only on `eval/golden_set_v2.jsonl`'s `Turn`, not on v1's
+  `GoldenItem`.** No v1 item needed scoping in this block (`expected_docs`, the other new
+  v1 field, is corpus-version-agnostic by construction: a listed doc simply never resolves
+  in a corpus that lacks it, which is already handled). If a future v1 item needs the same
+  "answerable only from version N" scoping, the same pattern (current fields + `*_min_version`
+  + `pre_version_*` fallback + an `effective()` resolved against a concrete corpus version)
+  should be added to `GoldenItem` too, rather than inventing a different mechanism.

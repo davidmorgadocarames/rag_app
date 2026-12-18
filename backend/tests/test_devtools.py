@@ -1061,6 +1061,72 @@ def test_schema_check_rejects_an_empty_string_fact(tmp_path: Path) -> None:
     assert schema_check.main(["--root", str(tmp_path)]) == 1
 
 
+# --- T-corpus-eval-process (DEC-151 Q4): `expected_docs` is an OPTIONAL golden-set key -----
+
+
+def test_schema_check_accepts_a_row_with_expected_docs(tmp_path: Path) -> None:
+    """Fails on pre-corpus-eval-process code: GOLDEN_KEYS required an exact key-set match,
+    so a row naming `expected_docs` (even a valid one) was rejected as an 'extra' key --
+    exactly the real `sqli-prevent` row this block adds it to."""
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    rows[0]["expected_docs"] = [rows[0]["expected_doc"], "cs-query-parameterization"]
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert schema_check.main(["--root", str(tmp_path)]) == 0
+
+
+def test_schema_check_rejects_a_non_list_expected_docs(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    rows[0]["expected_docs"] = "cs-sql-injection-prevention"  # a string, not a list
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_rejects_expected_docs_on_a_negative_item(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    negative = next(r for r in rows if r["answerable"] is False)
+    negative["expected_docs"] = ["some-doc"]
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert schema_check.main(["--root", str(tmp_path)]) == 1
+
+
+def test_schema_check_accepts_expected_docs_when_any_one_resolves(tmp_path: Path) -> None:
+    """Same "ANY, not ALL" rule as rag_app.eval.metrics._recall_hit: expected_docs can span
+    several corpus versions on purpose (sqli-prevent's own real row lists a v2-only Cheat
+    Sheet alongside its v1 one) -- a doc THIS corpus does not have yet is not an error."""
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    real_docs = {r["expected_doc"] for r in rows if r.get("expected_doc")}
+    chunks = tmp_path / "chunks.jsonl"
+    chunks.write_text(
+        "\n".join(json.dumps({"doc_slug": d}) for d in real_docs) + "\n", encoding="utf-8"
+    )
+    rows[0]["expected_docs"] = [rows[0]["expected_doc"], "not-indexed-in-this-corpus-yet"]
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert schema_check.main(["--root", str(tmp_path), "--chunks", str(chunks)]) == 0
+
+
+def test_schema_check_rejects_expected_docs_when_none_resolve(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    real_docs = {r["expected_doc"] for r in rows if r.get("expected_doc")}
+    chunks = tmp_path / "chunks.jsonl"
+    chunks.write_text(
+        "\n".join(json.dumps({"doc_slug": d}) for d in real_docs) + "\n", encoding="utf-8"
+    )
+    rows[0]["expected_docs"] = ["not-a-real-doc-1", "not-a-real-doc-2"]
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    result = schema_check.main(["--root", str(tmp_path), "--chunks", str(chunks)])
+    assert result == 1
+
+
 # --- T20.0.2/T20.0.3 (block 20-A): backend/eval/code_golden_set.json ------------------------
 
 

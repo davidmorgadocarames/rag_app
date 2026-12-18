@@ -196,3 +196,87 @@ def test_golden_set_v2_has_abstention_in_both_languages() -> None:
     ]
     assert any(t.language == "en" for t in abstentions)
     assert any(t.language == "es" for t in abstentions)
+
+
+# --- T-corpus-eval-process (DEC-151 Q2): version-scoped labels (Turn.effective) -----------
+
+
+def _scoped_turn() -> Turn:
+    return Turn(
+        message="How do I harden a Kubernetes cluster?",
+        expected_intent="security",
+        language="en",
+        expected_doc="cs-kubernetes-security",
+        answerable=True,
+        ground_truth="Follow the Kubernetes Security Cheat Sheet.",
+        corpus_min_version=2,
+        pre_version_answerable=False,
+        pre_version_expected_abstention_reason="below_threshold",
+    )
+
+
+def test_effective_is_a_no_op_for_an_unscoped_turn() -> None:
+    """Fails on pre-corpus-eval-process code (no `effective` method at all): every
+    pre-existing turn (`corpus_min_version=None`) must be returned completely unchanged,
+    regardless of the corpus version asked about."""
+    turn = Turn(message="hi", expected_intent="chitchat", language="en")
+    assert turn.effective(1) is turn
+    assert turn.effective(2) is turn
+    assert turn.effective(None) is turn
+
+
+def test_effective_reverts_to_the_pre_version_expectation_below_the_minimum() -> None:
+    """A scoped turn (k8s, DEC-151 Q2) evaluated against v1 (today's active corpus) must
+    still behave exactly as it did before the relabel -- v1's own results never regress."""
+    turn = _scoped_turn()
+    pre = turn.effective(1)
+    assert pre.answerable is False
+    assert pre.expected_doc is None
+    assert pre.ground_truth is None
+    assert pre.expected_abstention_reason == "below_threshold"
+    # The turn's own identity (message/intent/language) is never touched.
+    assert pre.message == turn.message
+
+
+def test_effective_keeps_the_own_fields_at_or_above_the_minimum_version() -> None:
+    turn = _scoped_turn()
+    for version in (2, 3):
+        current = turn.effective(version)
+        assert current.answerable is True
+        assert current.expected_doc == "cs-kubernetes-security"
+        assert current.ground_truth == turn.ground_truth
+
+
+def test_effective_is_a_no_op_when_corpus_version_is_none() -> None:
+    """A caller that never resolved a concrete corpus version gets the turn's own (current)
+    fields -- never silently reverted to the pre-version ones."""
+    turn = _scoped_turn()
+    assert turn.effective(None) is turn
+
+
+def test_real_golden_set_v2_k8s_item_is_version_scoped_per_dec_151() -> None:
+    """The real `eval/golden_set_v2.jsonl` k8s relabel (DEC-151 Q2): answerable in v2, but
+    reverts to v1's original abstain-must behaviour below corpus_min_version=2 -- proves v1's
+    own exam run is never regressed by this block's relabel."""
+    dialogues = load_dialogues(DEFAULT_GOLDEN_SET_V2)
+    k8s = next(d for d in dialogues if d.id == "abstain-en-k8s")
+    turn = k8s.turns[0]
+    assert turn.corpus_min_version == 2
+    v1_view = turn.effective(1)
+    assert v1_view.answerable is False
+    assert v1_view.expected_abstention_reason == "below_threshold"
+    v2_view = turn.effective(2)
+    assert v2_view.answerable is True
+    assert v2_view.expected_doc == "cs-kubernetes-security"
+
+
+def test_real_golden_set_v2_has_a_new_should_abstain_item_replacing_k8s() -> None:
+    dialogues = load_dialogues(DEFAULT_GOLDEN_SET_V2)
+    replacement = next(d for d in dialogues if d.id == "abstain-en-cisco-vlan")
+    assert replacement.turns[0].answerable is False
+
+
+def test_real_golden_set_sqli_prevent_has_several_expected_docs() -> None:
+    items = load_golden_set(DEFAULT_GOLDEN_SET)
+    sqli = next(i for i in items if i.id == "sqli-prevent")
+    assert sqli.expected_docs == ("cs-sql-injection-prevention", "cs-query-parameterization")

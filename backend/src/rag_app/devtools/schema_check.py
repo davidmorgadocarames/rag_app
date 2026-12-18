@@ -75,7 +75,15 @@ GOLDEN_KEYS = {"id", "question", "ground_truth", "expected_doc", "version", "ans
 # names a reason for.
 # T15.19.3 fix round 3 (DEC-144): OPTIONAL -- `prepared_reply`, only on the two negative items
 # whose `expected_abstention_reason` is `unsupported_claim`/`contradictory_evidence`.
-GOLDEN_OPTIONAL_KEYS = {"required_facts", "expected_abstention_reason", "prepared_reply"}
+# T-corpus-eval-process (DEC-151 Q4): OPTIONAL -- `expected_docs`, only on an answerable item
+# with SEVERAL valid supporting documents (e.g. `sqli-prevent`'s own Cheat Sheet or the
+# dedicated Query Parameterization one, both correct in a 172-document corpus).
+GOLDEN_OPTIONAL_KEYS = {
+    "required_facts",
+    "expected_abstention_reason",
+    "prepared_reply",
+    "expected_docs",
+}
 _PREPARED_REPLY_REASONS = {"unsupported_claim", "contradictory_evidence"}
 LABEL_KEYS = {"id", "bucket", "question", "reference", "candidate", "label"}
 LABEL_BUCKETS = {"found", "edge", "abstain"}
@@ -140,6 +148,18 @@ def check_golden(path: Path, corpus_docs: set[str] | None, errors: list[str]) ->
             errors.append(f"{where}: expected_doc {doc!r} is not a document of the corpus")
         if row["version"] is not None and not isinstance(row["version"], str):
             errors.append(f"{where}: version must be a string or null")
+        if "expected_docs" in row:
+            docs = row["expected_docs"]
+            if not isinstance(docs, list) or not all(isinstance(d, str) and d for d in docs):
+                errors.append(f"{where}: expected_docs must be a list of non-empty strings")
+            elif row["answerable"] is not True:
+                errors.append(f"{where}: expected_docs only applies to an answerable item")
+            elif corpus_docs is not None and not any(d in corpus_docs for d in docs):
+                # Same "ANY, not ALL" rule as rag_app.eval.metrics._recall_hit: expected_docs
+                # can legitimately span several corpus versions (e.g. sqli-prevent's second
+                # entry is v2-only) -- a doc this version simply does not have yet is not an
+                # error, only every listed doc being absent from THIS corpus is.
+                errors.append(f"{where}: none of expected_docs {docs} is a document of the corpus")
         if "required_facts" in row:
             facts = row["required_facts"]
             if not isinstance(facts, list) or not all(

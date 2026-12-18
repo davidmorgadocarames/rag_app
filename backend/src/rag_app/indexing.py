@@ -234,6 +234,19 @@ def register_corpus_version(session: Session, version: int, *, active: bool = Fa
     session.commit()
 
 
+def get_active_corpus_version(session: Session) -> int:
+    """The ``corpus_versions.version`` currently ``active`` (T-corpus-eval-process,
+    DEC-151): used wherever a caller needs a CONCRETE version number rather than
+    ``retrieval``'s own ``COALESCE(:corpus_version, (SELECT version FROM corpus_versions
+    WHERE active LIMIT 1))`` left unresolved in SQL (e.g. comparing it against a golden-set
+    turn's own ``corpus_min_version``, see ``rag_app.eval.dataset.Turn.effective``). ``1``
+    when no ``corpus_versions`` row is active yet (a fresh database before migration 0018's
+    backfill/any corpus has ever been indexed) -- matches ``retrieval``'s own pre-T17.pre.0a
+    behaviour of implicitly being "whatever today's only corpus is"."""
+    row = session.execute(text("SELECT version FROM corpus_versions WHERE active LIMIT 1")).first()
+    return int(row[0]) if row is not None else 1
+
+
 def activate_corpus_version(session: Session, version: int) -> None:
     """Switch which corpus version answers retrieval (T17.pre.0c): sets exactly one
     ``corpus_versions`` row ``active`` and rebuilds the partial HNSW index

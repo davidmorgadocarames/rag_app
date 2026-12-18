@@ -32,6 +32,7 @@ from typing import Any
 
 import httpx
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from rag_app.config import get_settings
 from rag_app.db.session import make_engine, make_session_factory
@@ -309,6 +310,33 @@ def _quarantined_ids_by_metric(active: list[QuarantineEntry]) -> dict[str, set[s
     for entry in active:
         by_metric.setdefault(entry.metric, set()).add(entry.id)
     return by_metric
+
+
+def _effective_dialogues(
+    session: Session, dialogues: list[Dialogue], corpus_version: int | None
+) -> list[Dialogue]:
+    """Resolve every turn's version-scoped expectation (``Turn.effective``, T-corpus-eval-
+    process, DEC-151 Q2) against a CONCRETE corpus version -- ``None`` resolves to whichever
+    version is active (:func:`rag_app.indexing.get_active_corpus_version`), the SAME
+    resolution ``runner.evaluate_dialogues`` itself does internally for the same
+    ``corpus_version``. Used so this gate's own deterministic/abstention-reason checks and
+    per-item artefacts agree with what was actually searched/answered, never a relabelled
+    turn's pre-relabel fields (or vice versa) just because this module loaded the golden set
+    a second time independently."""
+    from rag_app.indexing import get_active_corpus_version
+
+    # Same "only resolve if it could possibly matter" guard as
+    # `runner.evaluate_dialogues` -- every pre-existing gate test's fixture dialogues never
+    # set `corpus_min_version`, and several stub a `session` that has no real `.execute`
+    # beyond what the test itself monkeypatches; this never calls it for them.
+    needs_resolution = corpus_version is None and any(
+        turn.corpus_min_version is not None for dialogue in dialogues for turn in dialogue.turns
+    )
+    resolved = get_active_corpus_version(session) if needs_resolution else corpus_version
+    return [
+        Dialogue(id=dialogue.id, turns=tuple(turn.effective(resolved) for turn in dialogue.turns))
+        for dialogue in dialogues
+    ]
 
 
 def _v2_turn_id(result: DialogueTurnResult) -> str:
@@ -932,6 +960,11 @@ def main(argv: list[str] | None = None) -> int:
         with _patched_azure_calls(cost_guard):
             with session_factory() as v2_session:
                 v2_results = evaluate_dialogues(v2_session, dialogues)
+                # T-corpus-eval-process (DEC-151 Q2): resolve version-scoped labels against
+                # the SAME corpus version `evaluate_dialogues` just searched, so the
+                # deterministic/abstention-reason checks and artefacts below agree with it
+                # (see `_effective_dialogues`'s own docstring).
+                dialogues = _effective_dialogues(v2_session, dialogues, corpus_version=None)
     except CostCapExceeded as exc:
         print(f"eval gate: FAIL — {exc}")
         return 1

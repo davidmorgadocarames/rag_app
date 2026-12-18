@@ -435,3 +435,55 @@ def test_run_ingestion_does_not_namespace_non_colliding_slugs_even_when_opted_in
 
     extended_chunks = (data_dir / "chunks_extended" / "chunks.jsonl").read_text(encoding="utf-8")
     assert '"id": "doc-c::0"' in extended_chunks
+
+
+# --- F113 (corpus-eval-process, DEC-151): missing default manifest must fail loud --------
+
+
+def test_run_ingestion_fails_loud_when_allow_overlap_is_set_but_default_manifest_is_missing(
+    tmp_path: Path,
+) -> None:
+    """Fails on pre-F113 code: with no ``data/corpus_manifest.json`` at all (a fresh
+    worktree that never fetched the default corpus), ``_manifest_slugs`` on the missing
+    file returned ``set()``, so ``this_slugs & set()`` was always empty and the overlap
+    check passed vacuously -- v1-slug chunks were ingested completely UN-namespaced
+    (``namespace`` is only ever non-empty for a slug actually in ``collision_slugs``),
+    later colliding with the real default corpus's ``chunk_uid`` values at indexing time
+    (2026-12-18 corpus v2 rebuild, status/failures.md F113). Must raise here instead,
+    before a single chunk is written."""
+    data_dir = tmp_path / "data"
+    # No corpus_manifest.json at all -- the exact F113 scenario.
+    (data_dir / "raw_md_extended").mkdir(parents=True)
+    (data_dir / "raw_md_extended" / "doc-a.md").write_text(
+        "# Heading\n\nSame slug as v1 would use, different manifest.\n", encoding="utf-8"
+    )
+    extended_manifest = {
+        "items": [
+            {
+                "slug": "doc-a",
+                "kind": "md",
+                "filename": "doc-a.md",
+                "title": "Doc A",
+                "version": "current",
+                "url": "https://example.com/doc-a",
+                "effective_date": None,
+                "category_rank": None,
+            }
+        ]
+    }
+    (data_dir / "corpus_manifest_extended.json").write_text(
+        json.dumps(extended_manifest), encoding="utf-8"
+    )
+
+    with pytest.raises(SlugCollisionError, match="F113"):
+        run_ingestion(
+            data_dir,
+            chunk_size=500,
+            chunk_overlap=0,
+            manifest_path=data_dir / "corpus_manifest_extended.json",
+            raw_md_dir=data_dir / "raw_md_extended",
+            markdown_dir=data_dir / "markdown_extended",
+            chunks_dir=data_dir / "chunks_extended",
+            allow_default_slug_overlap=True,
+        )
+    assert not (data_dir / "chunks_extended").exists()

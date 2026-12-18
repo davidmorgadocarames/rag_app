@@ -98,3 +98,110 @@ def test_eval_gate_skips_or_fails_when_the_stack_is_down(
     monkeypatch.setattr(gate, "_stack_available", lambda: False)
     assert gate.main([]) == 0  # by hand: SKIP
     assert gate.main(["--require-stack"]) == 1  # gate --full: FAIL
+
+
+# --- T-corpus-eval-process (DEC-151 Q4): expected_docs (several valid supporting docs) ----
+
+
+def test_recall_hit_falls_back_to_expected_doc_when_expected_docs_is_empty() -> None:
+    """Fails on pre-corpus-eval-process code (no `expected_docs` field at all): every
+    pre-existing item (empty `expected_docs`) must keep being scored by `expected_doc`
+    alone, unchanged."""
+    result = _answerable("doc1", ["doc1"], correct=True)
+    assert result.expected_docs == ()
+    m = compute_metrics([result])
+    assert m.retrieval_recall == 1.0
+
+
+def test_recall_hit_counts_any_of_several_expected_docs() -> None:
+    """`sqli-prevent`'s own motivating case (DEC-151): with 172 documents a question can
+    have several valid supporting documents -- retrieving EITHER one is a hit."""
+    hit_on_second = ItemResult(
+        id="sqli-prevent",
+        answerable=True,
+        retrieved_docs=["cs-query-parameterization"],
+        expected_doc="cs-sql-injection-prevention",
+        abstained=False,
+        grounded=True,
+        correct=True,
+        expected_docs=("cs-sql-injection-prevention", "cs-query-parameterization"),
+    )
+    m = compute_metrics([hit_on_second])
+    assert m.retrieval_recall == 1.0
+
+
+def test_recall_miss_when_none_of_several_expected_docs_was_retrieved() -> None:
+    miss = ItemResult(
+        id="sqli-prevent",
+        answerable=True,
+        retrieved_docs=["cs-laravel", "cs-graphql"],
+        expected_doc="cs-sql-injection-prevention",
+        abstained=False,
+        grounded=True,
+        correct=True,
+        expected_docs=("cs-sql-injection-prevention", "cs-query-parameterization"),
+    )
+    m = compute_metrics([miss])
+    assert m.retrieval_recall == 0.0
+
+
+def test_evaluate_forwards_an_explicit_corpus_version_to_retrieve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-corpus-eval-process code: `rag_app.eval.runner.evaluate` never passed a
+    `corpus_version` to `retrieve()` at all -- the shadow exam could not search an explicit,
+    INACTIVE corpus version without activating it first."""
+    from rag_app.eval.dataset import GoldenItem
+    from rag_app.eval.runner import evaluate
+    from rag_app.generation import Answer
+    from rag_app.retrieval import RetrievedChunk
+
+    seen_corpus_versions: list[int | None] = []
+
+    def fake_retrieve(
+        _session: object,
+        _query: str,
+        *,
+        reranker: object,
+        top_n: int | None = None,
+        version: str | None = None,
+        corpus_version: int | None = None,
+    ) -> list[RetrievedChunk]:
+        seen_corpus_versions.append(corpus_version)
+        return [
+            RetrievedChunk(
+                chunk_uid="cs-sql-injection-prevention::0",
+                heading="",
+                text="Use parameterized queries.",
+                version="current",
+                effective_date=None,
+                score=1.0,
+            )
+        ]
+
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr("rag_app.reranking.retrieve", fake_retrieve)
+    monkeypatch.setattr(
+        "rag_app.generation.answer_from_chunks",
+        lambda *_a, **_kw: Answer(
+            text="Use parameterized queries [1].", abstained=False, grounded=True
+        ),
+    )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
+
+    item = GoldenItem(
+        id="sqli-prevent",
+        question="How do I prevent SQL injection?",
+        ground_truth="Use parameterized queries.",
+        expected_doc="cs-sql-injection-prevention",
+        version="current",
+        answerable=True,
+    )
+
+    class _FakeChat:
+        def chat(self, *_a: object, **_kw: object) -> str:
+            raise AssertionError("not used by this test")
+
+    evaluate(None, [item], chat=_FakeChat(), corpus_version=2)  # type: ignore[arg-type]
+
+    assert seen_corpus_versions == [2]
