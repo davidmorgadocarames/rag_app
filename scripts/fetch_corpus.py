@@ -16,10 +16,12 @@ Usage:
     python scripts/fetch_corpus.py              # download everything (skip existing)
     python scripts/fetch_corpus.py --force      # re-download even if present
     python scripts/fetch_corpus.py --only md    # only markdown  (or: --only pdf)
-    python scripts/fetch_corpus.py --extended   # T17.pre.2: full Cheat Sheet Series +
-                                                 # ASVS instead of the curated set above,
-                                                 # written to a SEPARATE manifest/raw dir
-                                                 # (does not touch the default corpus)
+    python scripts/fetch_corpus.py --extended   # T17.pre.2 / DEC-149: the curated set
+                                                 # above PLUS the full Cheat Sheet Series +
+                                                 # ASVS (a SUPERSET, no duplicate
+                                                 # documents, v1's slug scheme), written to
+                                                 # a SEPARATE manifest/raw dir (does not
+                                                 # touch the default corpus)
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -49,11 +51,14 @@ MANIFEST_PATH = DATA_DIR / "corpus_manifest.json"
 # `python scripts/fetch_corpus.py` command (README.md, the curated corpus_version-1
 # demo corpus) is completely unaffected.
 EXTENDED_MD_DIR = DATA_DIR / "raw_md_extended"
+# T-corpus-v2-superset (DEC-149 = A): the --extended fetch is now a SUPERSET of the
+# curated default corpus (every SOURCES item, rebased here, PLUS the full Cheat Sheet
+# Series/ASVS) -- the curated set's own 2 PDFs need an extended-side destination too, see
+# `superset_sources`.
+EXTENDED_PDF_DIR = DATA_DIR / "raw_pdfs_extended"
 EXTENDED_MANIFEST_PATH = DATA_DIR / "corpus_manifest_extended.json"
 
-USER_AGENT = (
-    "SecRAG-corpus-fetcher/0.1 (+https://github.com/davidmorgadocarames/rag_app)"
-)
+USER_AGENT = "SecRAG-corpus-fetcher/0.1 (+https://github.com/davidmorgadocarames/rag_app)"
 TIMEOUT_SECONDS = 90
 
 RAW = "https://raw.githubusercontent.com/OWASP"
@@ -66,9 +71,7 @@ CHEATSHEETS = f"{RAW}/CheatSheetSeries/master/cheatsheets"
 GITHUB_API = "https://api.github.com"
 CHEATSHEET_SERIES_REPO = "OWASP/CheatSheetSeries"
 ASVS_REPO = "OWASP/ASVS"
-CHEATSHEETS_SERIES_LISTING = (
-    f"{GITHUB_API}/repos/{CHEATSHEET_SERIES_REPO}/contents/cheatsheets"
-)
+CHEATSHEETS_SERIES_LISTING = f"{GITHUB_API}/repos/{CHEATSHEET_SERIES_REPO}/contents/cheatsheets"
 ASVS_LISTING = f"{GITHUB_API}/repos/{ASVS_REPO}/contents/4.0/en"
 GITHUB_ACCEPT = "application/vnd.github+json"
 
@@ -247,14 +250,31 @@ def _list_github_dir(api_url: str) -> list[dict[str, Any]]:
     with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
         data = json.loads(response.read().decode("utf-8"))
     if not isinstance(data, list):
-        raise ValueError(
-            f"unexpected GitHub API response for {api_url}: not a directory listing"
-        )
+        raise ValueError(f"unexpected GitHub API response for {api_url}: not a directory listing")
     return data
 
 
 def _title_from_filename(name: str) -> str:
     return name[:-3].replace("_", " ").replace("-", " ").strip()
+
+
+# T-corpus-v2-superset (DEC-149 = A): every real OWASP Cheat Sheet Series filename ends in
+# "..._Cheat_Sheet.md", so the naive slug built from the filename alone duplicated that
+# suffix (e.g. "cs-sql-injection-prevention-cheat-sheet") -- it never matched the curated
+# default corpus's OWN, shorter slug for the SAME document ("cs-sql-injection-prevention",
+# SOURCES above). 0 of the golden set's 6 expected cheat-sheet slugs resolved in corpus
+# version 2 because of exactly this mismatch (evidence:
+# ~/secrag-agent-logs/corpus-promote-v2-20261218.log). The "cs-" prefix already says "this
+# is a cheat sheet" -- stripping the redundant suffix makes every extended cheat sheet use
+# v1's own naming scheme, not just the ones DEC-149 happened to name.
+_CHEAT_SHEET_SLUG_SUFFIX = "-cheat-sheet"
+
+
+def _cheat_sheet_slug(stem: str) -> str:
+    slug = f"cs-{stem.lower().replace('_', '-')}"
+    if slug.endswith(_CHEAT_SHEET_SLUG_SUFFIX):
+        slug = slug[: -len(_CHEAT_SHEET_SLUG_SUFFIX)]
+    return slug
 
 
 def _is_safe_listing_name(name: str) -> bool:
@@ -286,9 +306,7 @@ def _resolve_ref(repo: str, ref: str = DEFAULT_REF) -> str:
         # cache anomaly) must never be trusted blindly -- it would otherwise be embedded
         # verbatim in every listing/raw-file URL for the run and recorded as the
         # manifest's ``pinned_ref``.
-        raise ValueError(
-            f"could not resolve ref {ref!r} for {repo}: invalid sha {sha!r}"
-        )
+        raise ValueError(f"could not resolve ref {ref!r} for {repo}: invalid sha {sha!r}")
     return sha
 
 
@@ -310,7 +328,7 @@ def cheatsheet_series_sources(ref: str | None = None) -> list[Source]:
         stem = name[:-3]
         sources.append(
             Source(
-                slug=f"cs-{stem.lower().replace('_', '-')}",
+                slug=_cheat_sheet_slug(stem),
                 url=f"{RAW}/CheatSheetSeries/{resolved}/cheatsheets/{name}",
                 filename=f"cheatsheet_{stem.lower()}.md",
                 kind="markdown",
@@ -355,6 +373,40 @@ def asvs_sources(ref: str | None = None) -> list[Source]:
     return sources
 
 
+def _rebase_to_extended(source: Source, base_dir: Path) -> Source:
+    """Clone ``source`` pointing its download destination at ``base_dir`` instead of the
+    curated default corpus's own ``MD_DIR``/``PDF_DIR`` (T-corpus-v2-superset, DEC-149) --
+    used only to fold ``SOURCES`` into the ``--extended`` superset fetch below, so
+    ``run_ingestion`` can read every superset item from ONE pair of raw dirs."""
+    return replace(source, base_dir=base_dir)
+
+
+def _dedupe_by_slug(primary: list[Source], secondary: list[Source]) -> list[Source]:
+    """``primary`` wins any slug collision (T-corpus-v2-superset, DEC-149): every item in
+    ``secondary`` whose slug already appears in ``primary`` is DROPPED, never duplicated --
+    the curated default corpus's own metadata/URL is authoritative for a document both
+    lists happen to cover, so the merged result has no duplicate documents."""
+    primary_slugs = {s.slug for s in primary}
+    return primary + [s for s in secondary if s.slug not in primary_slugs]
+
+
+def superset_sources(
+    cheatsheet_ref: str | None = None, asvs_ref: str | None = None
+) -> list[Source]:
+    """T-corpus-v2-superset (DEC-149 = A): the full ``--extended`` fetch is now a SUPERSET
+    of the curated default corpus -- every ``SOURCES`` item (rebased into the extended
+    dirs) PLUS every Cheat Sheet Series/ASVS chapter not already covered by it (by slug,
+    after :func:`_cheat_sheet_slug`'s normalisation) -- so corpus version 2 can be indexed
+    as a fully self-contained corpus whose golden-set slugs (OWASP Top 10 editions
+    included) resolve exactly like version 1's do. See docs/corpus/CORPUS_VERSIONS.md."""
+    rebased_default = [
+        _rebase_to_extended(source, EXTENDED_PDF_DIR if source.kind == "pdf" else EXTENDED_MD_DIR)
+        for source in SOURCES
+    ]
+    extended = cheatsheet_series_sources(cheatsheet_ref) + asvs_sources(asvs_ref)
+    return _dedupe_by_slug(rebased_default, extended)
+
+
 def _encode_url(url: str) -> str:
     """Percent-encode the path (handles spaces/parentheses in OWASP filenames)."""
     parts = urllib.parse.urlsplit(url)
@@ -370,9 +422,7 @@ def _download(url: str, *, max_bytes: int | None = None) -> bytes:
     :class:`DownloadTooLargeError`) the moment the running total exceeds it, rather than
     reading the whole -- possibly huge -- body into memory first and checking only
     afterwards."""
-    request = urllib.request.Request(
-        _encode_url(url), headers={"User-Agent": USER_AGENT}
-    )
+    request = urllib.request.Request(_encode_url(url), headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
         chunks: list[bytes] = []
         total = 0
@@ -457,9 +507,7 @@ def write_manifest(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Download the SecRAG OWASP corpus.")
-    parser.add_argument(
-        "--force", action="store_true", help="re-download even if present"
-    )
+    parser.add_argument("--force", action="store_true", help="re-download even if present")
     parser.add_argument(
         "--only",
         choices=["pdf", "md"],
@@ -470,9 +518,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--extended",
         action="store_true",
         help=(
-            "T17.pre.2: fetch the full Cheat Sheet Series + ASVS instead of the curated"
-            f" default set, into {EXTENDED_MD_DIR} / {EXTENDED_MANIFEST_PATH} (never"
-            " touches the default corpus)."
+            "T17.pre.2 / DEC-149: fetch the curated default set PLUS the full Cheat Sheet"
+            " Series + ASVS (a SUPERSET, v1's slug scheme, no duplicate documents -- see"
+            f" superset_sources()), into {EXTENDED_MD_DIR} / {EXTENDED_MANIFEST_PATH}"
+            " (never touches the default corpus's own manifest)."
         ),
     )
     return parser.parse_args(argv)
@@ -483,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
     kind_filter = {"pdf": "pdf", "md": "markdown"}.get(args.only or "")
 
     if args.extended:
-        sources = cheatsheet_series_sources() + asvs_sources()
+        sources = superset_sources()
         manifest_path = EXTENDED_MANIFEST_PATH
     else:
         sources = SOURCES

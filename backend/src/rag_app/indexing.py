@@ -122,7 +122,13 @@ def _embed_all(embedder: OllamaEmbedder, texts: list[str]) -> list[list[float]]:
     return vectors
 
 
-def _upsert_document(session: Session, record: dict[str, Any], corpus_version: int) -> uuid.UUID:
+def _upsert_document(
+    session: Session,
+    record: dict[str, Any],
+    corpus_version: int,
+    *,
+    allow_cross_version_slug_reuse: bool = False,
+) -> uuid.UUID:
     """Get-or-create a document row by slug (T17.pre.0a, block 17-A).
 
     Before this, a re-index WIPED every document (``session.query(Document).delete()``),
@@ -142,6 +148,15 @@ def _upsert_document(session: Session, record: dict[str, Any], corpus_version: i
     before upserting, checks whether this slug already has chunks under a DIFFERENT
     ``corpus_version`` and raises :class:`CorpusVersionSlugCollisionError` rather than
     silently overwriting that other version's metadata on the same document row.
+
+    ``allow_cross_version_slug_reuse`` (T-corpus-v2-superset, DEC-149 = A, default
+    ``False`` -- every existing caller is unaffected): corpus version 2 is now a
+    deliberate SUPERSET of version 1 (``docs/corpus/CORPUS_VERSIONS.md``), so some slugs
+    (e.g. v1's cheat sheets/Top 10 docs) are EXPECTED to already have chunks under a
+    different corpus version. Passing ``True`` only bypasses the guard when the EXISTING
+    document row's ``title``/``source`` are IDENTICAL to this record's -- proof it is the
+    SAME document, not an accidental slug collision -- otherwise it still raises exactly
+    as before.
     """
     other_versions = list(
         session.execute(
@@ -156,11 +171,28 @@ def _upsert_document(session: Session, record: dict[str, Any], corpus_version: i
         .all()
     )
     if other_versions:
-        raise CorpusVersionSlugCollisionError(
-            f"document slug {record['doc_slug']!r} already has chunks under corpus "
-            f"version(s) {sorted(other_versions)} -- refusing to upsert its metadata "
-            f"from corpus version {corpus_version} (DA-17-B-1)"
+        existing = None
+        if allow_cross_version_slug_reuse:
+            existing = session.execute(
+                text("SELECT title, source FROM documents WHERE slug = :slug"),
+                {"slug": record["doc_slug"]},
+            ).first()
+        # DA-corpus-v2-superset-3 (low, fix round 2): this compares `title`/`source`
+        # (the `documents` table's own column names); `ingestion.pipeline.run_ingestion`'s
+        # identical opt-in check compares `title`/`url` (the manifest item's own field
+        # name). They line up today because `run_ingestion` writes `record["source"] =
+        # item.get("url")` -- the SAME value under two different names -- but a future
+        # rename of one side without the other would silently widen or narrow either
+        # opt-in. Cross-referenced in both files on purpose; keep them in sync.
+        same_document = existing is not None and (
+            existing.title == record.get("title") and existing.source == record.get("source")
         )
+        if not same_document:
+            raise CorpusVersionSlugCollisionError(
+                f"document slug {record['doc_slug']!r} already has chunks under corpus "
+                f"version(s) {sorted(other_versions)} -- refusing to upsert its metadata "
+                f"from corpus version {corpus_version} (DA-17-B-1)"
+            )
 
     new_id = uuid.uuid4()
     row = session.execute(
@@ -238,9 +270,13 @@ def index_chunks(
     *,
     corpus_version: int = 1,
     manifest: dict[str, str] | None = None,
+    allow_cross_version_slug_reuse: bool = False,
 ) -> int:
     """Refresh one corpus version's documents/chunks from records; returns the number of
     chunks written.
+
+    ``allow_cross_version_slug_reuse`` (T-corpus-v2-superset, DEC-149 = A, default
+    ``False``): forwarded to :func:`_upsert_document` -- see its own docstring.
 
     ``corpus_version`` (T17.pre.0a, block 17-A, DEFAULT 1 -- today's only corpus):
     scopes the whole refresh to ONE version. Only that version's chunks are replaced
@@ -294,7 +330,12 @@ def index_chunks(
     session.flush()
 
     doc_ids: dict[str, uuid.UUID] = {
-        slug: _upsert_document(session, record, corpus_version)
+        slug: _upsert_document(
+            session,
+            record,
+            corpus_version,
+            allow_cross_version_slug_reuse=allow_cross_version_slug_reuse,
+        )
         for slug, record in documents.items()
     }
     session.flush()
@@ -399,6 +440,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--allow-cross-version-slug-reuse",
+        action="store_true",
+        help=(
+            "T-corpus-v2-superset (DEC-149): allow indexing a document slug that already"
+            " has chunks under a DIFFERENT corpus version, PROVIDED its title/source are"
+            " identical to the existing document row (the same document, e.g. v1's"
+            " cheat sheets/Top 10 docs kept under v1's slug in the v2 superset) -- any"
+            " other collision still refuses (CorpusVersionSlugCollisionError)."
+        ),
+    )
+    parser.add_argument(
         "--activate",
         type=int,
         default=None,
@@ -444,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
             OllamaEmbedder(),
             corpus_version=args.corpus_version,
             manifest=manifest,
+            allow_cross_version_slug_reuse=args.allow_cross_version_slug_reuse,
         )
 
     print(f"\nIndexed {count} chunks from {args.chunks}\n")

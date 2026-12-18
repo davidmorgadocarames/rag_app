@@ -32,6 +32,27 @@ def main(argv: list[str] | None = None) -> int:
         help="raw Markdown source dir (default: <data-dir>/raw_md)",
     )
     parser.add_argument(
+        "--raw-pdf-dir",
+        type=Path,
+        default=None,
+        help=(
+            "T-corpus-v2-superset (DEC-149): raw PDF source dir (default: <data-dir>/"
+            "raw_pdfs). Use a SEPARATE directory (e.g. <data-dir>/raw_pdfs_extended) when"
+            " a non-default manifest's own PDF items (the superset's 2 curated PDFs,"
+            " rebased by scripts/fetch_corpus.py) were fetched there."
+        ),
+    )
+    parser.add_argument(
+        "--allow-default-slug-overlap",
+        action="store_true",
+        help=(
+            "T-corpus-v2-superset (DEC-149): allow this manifest to share slugs with the"
+            " default corpus manifest, PROVIDED the colliding item's title/url are"
+            " identical (the same document, e.g. corpus_manifest_extended.json's"
+            " deliberate v1-superset items) -- any other collision still refuses."
+        ),
+    )
+    parser.add_argument(
         "--markdown-out",
         type=Path,
         default=None,
@@ -55,8 +76,10 @@ def main(argv: list[str] | None = None) -> int:
         chunk_overlap=args.chunk_overlap,
         manifest_path=args.manifest,
         raw_md_dir=args.raw_md_dir,
+        raw_pdf_dir=args.raw_pdf_dir,
         markdown_dir=args.markdown_out,
         chunks_dir=args.chunks_out,
+        allow_default_slug_overlap=args.allow_default_slug_overlap,
     )
 
     print(f"\nIngestion complete -> {args.data_dir}\n")
