@@ -397,7 +397,14 @@ def test_backup_store_network_isolation_live() -> None:
     `backup-store:8333` by its Compose DNS name (gets a reply -- S3 auth, fixed in 16a-s3-auth,
     is a separate layer); a container that is NOT a member of that network cannot even resolve
     the name. Throwaway project + credentials + host port, no project volume, everything
-    removed afterwards."""
+    removed afterwards.
+
+    Does NOT cover the `host.docker.internal` route (DA-backup-net-docker-2): on Docker Desktop,
+    ANY container -- on or off `backup-net`, with or without `extra_hosts` -- can still reach the
+    loopback-published host port via `http://host.docker.internal:<port>/`; see
+    compose.backup.yml's header comment and docs/BACKUP_RESTORE.md for the live proof and the
+    open follow-up decision (running the backup jobs as containers on `backup-net`, no host
+    port, would close this)."""
     project = f"secrag-backup-nettest-{uuid.uuid4().hex[:8]}"
     host_port = 20000 + (int(uuid.uuid4().hex[:4], 16) % 5000)
     network = f"{project}_backup-net"

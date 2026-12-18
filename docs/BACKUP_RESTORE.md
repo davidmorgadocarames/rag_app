@@ -497,21 +497,29 @@ joined to `backup-net` opens a TCP connection to `backup-store:8333` by its Comp
 (gets a `403` — S3 auth, fixed separately by `16a-s3-auth`, still refuses it); a container that
 is NOT a member of that network cannot even resolve the name (`Resolving timed out`).
 
-**Self-reported boundary (found live while building this, not assumed; see
+**Self-reported boundary, widened by DA review (DA-backup-net-docker-1, live-proven; see
 `compose.backup.yml`'s own header comment for the full transcript):** on Docker Desktop for
 Windows/WSL2 — this project's dev platform — `host.docker.internal` is proxied by vpnkit to the
-Windows host's network stack, which DOES reach a `127.0.0.1`-published port from inside a
-container that carries `host.docker.internal:host-gateway` in its own `extra_hosts` (confirmed:
-a probe container with that `extra_hosts` entry got a `403` from `backup-store`'s published
-port, even though the port is loopback-only). `docker-compose.yml`'s own `backend` service
-already carries that exact entry (for the native Ollama, unrelated to backups), so on this
-platform it could also open a TCP connection to this port. This is believed to be a
+Windows host's network stack, which DOES reach a `127.0.0.1`-published port from **any container
+on this host, with or without `extra_hosts`/`--add-host` — no opt-in required.** Confirmed live
+with three throwaway probe containers on the plain default `bridge` network, no `extra_hosts`,
+no shared network or name with this compose project at all: every one resolved
+`host.docker.internal` with zero configuration and got a `403` from `backup-store`'s published
+port despite it being loopback-only. (An earlier version of this note wrongly said the bypass
+needed a container to carry `host.docker.internal:host-gateway` in its own `extra_hosts`, and
+wrongly singled out `docker-compose.yml`'s `backend` service as *the* one exposed container —
+on this platform every container is.) The `backup-net` network this block built only restricts
+resolution of the Compose DNS name `backup-store`; it does nothing against this
+`host.docker.internal` route. **Closing it fully is an open user decision, not done by this
+block:** the only option that removes the host port entirely is running
+push.sh/drill.sh/init_bucket.sh as containers on `backup-net` instead of host scripts (recorded
+as a follow-up in `status/blocks/backup-net-docker.md`). This is believed to be a
 Docker-Desktop-only quirk (a native Linux host's `host-gateway` resolves to the bridge
-interface, which a loopback-only bind never answers on) but was **not verified on Linux** by
-this block. Either way, S3 auth (`16a-s3-auth`) and the DEC-146 bucket-policy Deny still gate
-every actual read/write/delete, so reaching the port this way cannot act as a legitimate
-identity — the network boundary is explicit defence in depth, the same framing as the
-Kubernetes NetworkPolicy above, not the only thing standing between an attacker and the bucket.
+interface, which a loopback-only bind never answers on) but was **not verified on Linux**.
+Either way, S3 auth (`16a-s3-auth`) and the DEC-146 bucket-policy Deny still gate every actual
+read/write/delete, so reaching the port this way cannot act as a legitimate identity — the
+network boundary is explicit defence in depth, the same framing as the Kubernetes NetworkPolicy
+above, not the only thing standing between an attacker and the bucket.
 
 ### Docker mode
 

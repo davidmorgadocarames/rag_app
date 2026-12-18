@@ -60,23 +60,29 @@
 # every other machine on the LAN and an ordinary bridge-network container (a container's own
 # loopback is its own network namespace, not the host's).
 #
-# SELF-REPORTED BOUNDARY (found live while building this, not assumed): on Docker Desktop for
-# Windows/WSL2 -- this project's dev platform -- `host.docker.internal` is proxied by vpnkit to
-# the Windows host's network stack, which (unlike a native Linux Docker host's bridge-gateway
-# IP) DOES reach a `127.0.0.1`-published port from inside a container that has
-# `host.docker.internal:host-gateway` in its own `extra_hosts` -- confirmed live:
-# `docker run --rm --add-host=host.docker.internal:host-gateway curlimages/curl ... http://host.docker.internal:<published port>/` got a reply (403, i.e. TCP-reachable) even though the
-# port is `127.0.0.1`-only. `docker-compose.yml`'s own `backend` service already carries that
-# exact `extra_hosts` entry (for the native Ollama, unrelated to backups) and is therefore ALSO
-# able to open a TCP connection to this port on this platform, bypassing the dedicated-network
-# boundary above. This is believed to be a Docker-Desktop-only quirk (on a native Linux
-# production host, `host-gateway` resolves to the bridge interface, which a `127.0.0.1`-only
-# bind never answers on) but was not verified on Linux by this block -- not asserted as fact.
+# SELF-REPORTED BOUNDARY, widened by DA review (DA-backup-net-docker-1, live-proven): on Docker
+# Desktop for Windows/WSL2 -- this project's dev platform -- `host.docker.internal` is proxied by
+# vpnkit to the Windows host's network stack, which (unlike a native Linux Docker host's
+# bridge-gateway IP) DOES reach a `127.0.0.1`-published port from ANY container on this host, WITH
+# OR WITHOUT `extra_hosts`/`--add-host` -- confirmed live with three throwaway probe containers on
+# the plain default `bridge` network, no `extra_hosts`, no shared network/name with this compose
+# project at all: every one resolved `host.docker.internal` with zero configuration and got a
+# reply (403, i.e. TCP-reachable) from `backup-store`'s published port despite it being
+# `127.0.0.1`-only. This is NOT limited to containers that opt into `host-gateway` (an earlier
+# version of this note wrongly said so, and wrongly singled out `docker-compose.yml`'s `backend`
+# service as *the* exposed one) -- on this platform EVERY container can reach the port. The
+# `backup-net` network built by this block only restricts resolution of the Compose DNS name
+# `backup-store`; it does nothing against this `host.docker.internal` route, which needs no opt-in
+# at all here. Closing this fully is an OPEN USER DECISION, not done by this block: the only
+# option that removes the host port entirely (running push.sh/drill.sh/init_bucket.sh as
+# containers on `backup-net` instead of host scripts) is recorded as a follow-up in
+# status/blocks/backup-net-docker.md. This is believed to be a Docker-Desktop-only quirk (on a
+# native Linux production host, `host-gateway` resolves to the bridge interface, which a
+# `127.0.0.1`-only bind never answers on) but was not verified on Linux -- not asserted as fact.
 # Either way, S3 auth (16a-s3-auth, DEC-147 A1) and the bucket-policy Deny (DEC-146) still gate
-# every actual S3 call, so reaching the port this way still cannot read/write/delete anything
-# as a legitimate identity -- this network boundary is explicit defence in depth, matching the
-# Kubernetes NetworkPolicy's own framing ("even with auth enforced, nothing should even open a
-# TCP connection"), not the only thing standing between an attacker and the bucket.
+# every actual S3 call, so reaching the port this way still cannot read/write/delete anything as a
+# legitimate identity -- the same defence-in-depth framing as the Kubernetes NetworkPolicy, not the
+# only thing standing between an attacker and the bucket.
 #
 # Every credential value is passed as container environment, scoped to this one service, never
 # baked into the command/argv (`$$VAR`, escaped so Compose does not substitute it host-side) and

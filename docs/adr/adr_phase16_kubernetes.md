@@ -1227,22 +1227,28 @@ pre-fix file (`git show 66b7b41:deploy/backup/compose.backup.yml` into a throwaw
 without stashing, F80) — `KeyError: 'networks'`, confirming the old file had no network key at
 all.
 
-**Self-reported boundary — Docker Desktop's `host.docker.internal` (found live while building
-this, not assumed).** On Docker Desktop for Windows/WSL2 — this project's dev platform —
-`host.docker.internal` is proxied by vpnkit to the Windows host's network stack, which DOES
-reach a `127.0.0.1`-published port from inside a container that carries
-`host.docker.internal:host-gateway` in its own `extra_hosts`: confirmed live, a probe container
-given that `extra_hosts` entry got a `403` reply from `backup-store`'s published port despite
-the port being loopback-only. `docker-compose.yml`'s own `backend` service already carries that
-exact entry (added for the native Ollama, unrelated to backups), so on this specific platform it
-could also open a TCP connection to the backup port. This is believed to be a Docker-Desktop-
-only artefact — on a native Linux host, `host-gateway` resolves to the bridge interface, which a
-process bound only to loopback never answers on — but that was **not verified on Linux** by this
-block; recorded as a belief, not a proven fact, either way. The mitigation is layered, not
-single-point: S3 auth (`16a-s3-auth`, DEC-147 A1) and the DEC-146 bucket-policy Deny still gate
-every actual read/write/delete regardless of how the TCP connection was opened, so this
-boundary does not let an attacker act as a legitimate identity even in the worst case on this
-platform.
+**Self-reported boundary — Docker Desktop's `host.docker.internal`, widened by DA review
+(DA-backup-net-docker-1, live-proven).** On Docker Desktop for Windows/WSL2 — this project's dev
+platform — `host.docker.internal` is proxied by vpnkit to the Windows host's network stack,
+which DOES reach a `127.0.0.1`-published port from **any container on this host, with or
+without `extra_hosts`/`--add-host` — no opt-in required.** Confirmed live with three throwaway
+probe containers on the plain default `bridge` network, no `extra_hosts`, no shared network or
+name with this compose project at all: every one resolved `host.docker.internal` with zero
+configuration and got a `403` reply from `backup-store`'s published port despite the port being
+loopback-only. (An earlier version of this section wrongly said the bypass needed a container to
+carry `host.docker.internal:host-gateway` in its own `extra_hosts`, and wrongly singled out
+`docker-compose.yml`'s `backend` service as *the* one exposed container — on this platform every
+container is.) The `backup-net` network built by this block restricts only the Compose DNS name
+`backup-store`'s resolution; it does nothing against this route. **Closing it fully is an open
+user decision**, not done by this block — the only option that removes the host port entirely
+(running push.sh/drill.sh/init_bucket.sh as containers on `backup-net` instead of host scripts)
+is recorded as a follow-up in `status/blocks/backup-net-docker.md`. This is believed to be a
+Docker-Desktop-only artefact — on a native Linux host, `host-gateway` resolves to the bridge
+interface, which a process bound only to loopback never answers on — but that was **not verified
+on Linux**; recorded as a belief, not a proven fact. The mitigation is layered, not single-point:
+S3 auth (`16a-s3-auth`, DEC-147 A1) and the DEC-146 bucket-policy Deny still gate every actual
+read/write/delete regardless of how the TCP connection was opened, so this boundary does not let
+an attacker act as a legitimate identity even in the worst case on this platform.
 
 **Not touched.** `docker-compose.yml` (the main app stack) — nothing in it references
 `backup-store` or port 8333 today, confirmed by `git grep`; no change was needed there. The
