@@ -1001,11 +1001,12 @@ IP**, confirmed live in the container's own logs (`+ s3@<pod-ip>:18333 noticed .
 <pod-ip>:8888.18888`), not only loopback.
 
 **Self-reported boundary.** A3's Docker-compose half (restricting which containers on the
-compose network can reach `backup-store`) is explicitly **not built by this block** — it is a
-separate decision (a doc-only note vs. an actual internal-only Docker network) that the plan
-left for the user; `docs/BACKUP_RESTORE.md` and this block's report record it as open. The
-16a-backup-iam per-identity `actions` finding is unchanged and still stands on its own (the
-bucket-policy Deny only covers the four named actions, not a general authorization model).
+compose network can reach `backup-store`) was explicitly **not built by this block** — it was a
+separate decision (a doc-only note vs. an actual internal-only Docker network) left for the
+user; built in the `backup-net-docker` block below (DEC-147 A3, user decision 2026-12-16 = A3,
+real isolation). The 16a-backup-iam per-identity `actions` finding is unchanged and still stands
+on its own (the bucket-policy Deny only covers the four named actions, not a general
+authorization model).
 
 **Verification evidence (live, 2026-12-16).** k8s: `kubectl port-forward` anonymous/unknown-key/
 wrong-key probes against the real cluster (refused, before any change); after applying the
@@ -1196,3 +1197,55 @@ the original incident report. All three fixes also fail on the pre-fix scripts (
 `cc46bc4`) via the stubbed-tool/re-entrant-flag tests named above (proven without stashing: old
 file contents read via `git show cc46bc4:<path>` / `git archive cc46bc4` into a throwaway tree,
 new tests run against them).
+
+## backup-net-docker (2026-12-18): DEC-147 A3, Docker-compose half (real isolation, not doc-only)
+
+**Design.** `deploy/backup/compose.backup.yml`'s `backup-store` now sits on its own dedicated
+`backup-net` compose network, named explicitly rather than relying on the implicit per-project
+default — nobody else is a member of it today, by design: a future containerised consumer
+(`16a-docker`, soft-dependency, not landed) would have to opt in on purpose. `internal: true`
+was tried first and rejected on live evidence: Compose silently refuses to publish a host port
+on an internal network at all (`docker port` showed nothing for the mapping that is in the
+file), and a host-reachable port is genuinely needed — `push.sh`/`drill.sh`/`init_bucket.sh`
+are plain HOST scripts (cron/Task Scheduler, per `docs/BACKUP_RESTORE.md` "Docker mode"), never
+containers, so the published `127.0.0.1` port is their only path to `backup-store`. This mirrors
+the k8s `seaweedfs-ingress` NetworkPolicy's own framing above ("even with auth enforced, nothing
+should even open a TCP connection except the legitimate callers") as closely as Docker Compose's
+primitives allow — Compose has no equivalent of a NetworkPolicy's per-source allow-list; a
+dedicated network with explicit, deliberate membership is the nearest equivalent.
+
+**Verification evidence (live, 2026-12-18, throwaway project/credentials/host port, pinned
+`curlimages/curl@sha256:83a5…9dbb`, nothing kept — same proof now runs as
+`backend/tests/test_compose_dev.py::test_backup_store_network_isolation_live` on every gate):**
+a container explicitly joined to `backup-net` opened a TCP connection to `backup-store:8333` by
+its Compose DNS name (got a `403` — S3 auth, a separate layer fixed by `16a-s3-auth`, still
+refuses it); a container that was NOT a member of that network could not even resolve the name
+(`curl: (28) Resolving timed out`). Two new static tests
+(`test_backup_store_is_on_its_own_dedicated_non_internal_network`,
+`test_backup_store_host_port_is_loopback_only`) assert the YAML shape; proved red on the
+pre-fix file (`git show 66b7b41:deploy/backup/compose.backup.yml` into a throwaway tree,
+without stashing, F80) — `KeyError: 'networks'`, confirming the old file had no network key at
+all.
+
+**Self-reported boundary — Docker Desktop's `host.docker.internal` (found live while building
+this, not assumed).** On Docker Desktop for Windows/WSL2 — this project's dev platform —
+`host.docker.internal` is proxied by vpnkit to the Windows host's network stack, which DOES
+reach a `127.0.0.1`-published port from inside a container that carries
+`host.docker.internal:host-gateway` in its own `extra_hosts`: confirmed live, a probe container
+given that `extra_hosts` entry got a `403` reply from `backup-store`'s published port despite
+the port being loopback-only. `docker-compose.yml`'s own `backend` service already carries that
+exact entry (added for the native Ollama, unrelated to backups), so on this specific platform it
+could also open a TCP connection to the backup port. This is believed to be a Docker-Desktop-
+only artefact — on a native Linux host, `host-gateway` resolves to the bridge interface, which a
+process bound only to loopback never answers on — but that was **not verified on Linux** by this
+block; recorded as a belief, not a proven fact, either way. The mitigation is layered, not
+single-point: S3 auth (`16a-s3-auth`, DEC-147 A1) and the DEC-146 bucket-policy Deny still gate
+every actual read/write/delete regardless of how the TCP connection was opened, so this
+boundary does not let an attacker act as a legitimate identity even in the worst case on this
+platform.
+
+**Not touched.** `docker-compose.yml` (the main app stack) — nothing in it references
+`backup-store` or port 8333 today, confirmed by `git grep`; no change was needed there. The
+push/drill/init-bucket scripts under `scripts/backup/local/` are unchanged — they still reach
+`backup-store` via the same loopback endpoint as before, now documented as the deliberate
+reason the host port stays published.

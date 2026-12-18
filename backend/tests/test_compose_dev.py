@@ -1,12 +1,15 @@
 """docker-compose.yml hygiene (T11.0.11/T11.0.12/T11.0.13): loopback-only ports, native Ollama
 by default (containerised one only in the `ci` profile), roles before the backend starts;
-fixed external dev volume (T11.2.1), migrate one-shot + slim jobs image (T11.2.5, T11.2.12)."""
+fixed external dev volume (T11.2.1), migrate one-shot + slim jobs image (T11.2.5, T11.2.12).
+Also deploy/backup/compose.backup.yml hygiene (DEC-147 A3, backup-net-docker): the backup
+object store sits on its own dedicated, non-internal compose network."""
 
 from __future__ import annotations
 
 import os
 import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -14,6 +17,7 @@ import pytest
 import yaml
 
 COMPOSE = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+BACKUP_COMPOSE = Path(__file__).resolve().parents[2] / "deploy" / "backup" / "compose.backup.yml"
 
 
 @pytest.fixture(scope="module")
@@ -353,3 +357,126 @@ def test_jobs_requirements_are_pinned_like_the_backend_and_have_no_torch() -> No
     assert {"sqlalchemy", "alembic", "psycopg", "cryptography", "pydantic"} <= shared
     assert {name: jobs[name] for name in shared} == {name: runtime[name] for name in shared}
     assert {"azure-storage-blob", "azure-identity"} <= set(jobs)
+
+
+# --- deploy/backup/compose.backup.yml (DEC-147 A3, backup-net-docker) -----------------------
+#
+# The backup object store (backup-net-docker block, 2026-12-18): real network isolation, not
+# a doc-only note. Pinned digest matches the throwaway probe the senior used to prove this live
+# before writing the fix (see compose.backup.yml's own header comment for the full finding,
+# including the Docker-Desktop host.docker.internal self-reported boundary).
+BACKUP_PROBE_IMAGE = (
+    "curlimages/curl@sha256:83a505ba2ba62f208ed6e410c268b7b9aa48f0f7b403c8108b9773b44199dbba"
+)
+
+
+@pytest.fixture(scope="module")
+def backup_services() -> dict:
+    return yaml.safe_load(BACKUP_COMPOSE.read_text(encoding="utf-8"))["services"]
+
+
+def test_backup_store_is_on_its_own_dedicated_non_internal_network(backup_services: dict) -> None:
+    """DEC-147 A3: an explicit, dedicated boundary -- not the implicit per-project default,
+    and not `internal: true` (tried live: Compose silently refuses to publish a host port on
+    an internal network, and the host port is needed -- see compose.backup.yml's header)."""
+    doc = yaml.safe_load(BACKUP_COMPOSE.read_text(encoding="utf-8"))
+    assert backup_services["backup-store"]["networks"] == ["backup-net"]
+    assert doc["networks"] == {"backup-net": {}}
+    assert set(backup_services) == {"backup-store"}  # nobody else is a member of it yet
+
+
+def test_backup_store_host_port_is_loopback_only(backup_services: dict) -> None:
+    assert backup_services["backup-store"]["ports"] == [
+        "127.0.0.1:${BACKUP_OBJLOCK_HOST_PORT:-8333}:8333"
+    ]
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
+def test_backup_store_network_isolation_live() -> None:
+    """DEC-147 A3, live proof: a container joined to `backup-net` opens a TCP connection to
+    `backup-store:8333` by its Compose DNS name (gets a reply -- S3 auth, fixed in 16a-s3-auth,
+    is a separate layer); a container that is NOT a member of that network cannot even resolve
+    the name. Throwaway project + credentials + host port, no project volume, everything
+    removed afterwards."""
+    project = f"secrag-backup-nettest-{uuid.uuid4().hex[:8]}"
+    host_port = 20000 + (int(uuid.uuid4().hex[:4], 16) % 5000)
+    network = f"{project}_backup-net"
+    container = f"{project}-backup-store-1"
+    env = {
+        **os.environ,
+        "BACKUP_OBJLOCK_ACCESS_KEY_ID": "nettest-write",
+        "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": "nettest-write-secret",
+        "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID": "nettest-admin",
+        "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY": "nettest-admin-secret",
+        "BACKUP_OBJLOCK_HOST_PORT": str(host_port),
+    }
+    compose_cmd = ["docker", "compose", "-p", project, "-f", str(BACKUP_COMPOSE)]
+    try:
+        up = subprocess.run(
+            [*compose_cmd, "up", "-d", "backup-store"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert up.returncode == 0, up.stderr
+
+        deadline = time.monotonic() + 40
+        started = False
+        while time.monotonic() < deadline:
+            # SeaweedFS's glog writes to the container's STDERR, not stdout (confirmed live --
+            # checking .stdout alone never matches); merge both like `docker logs 2>&1` does.
+            proc = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
+            if "Start Seaweed S3 API Server" in proc.stdout + proc.stderr:
+                started = True
+                break
+            time.sleep(1)
+        assert started, "backup-store did not start within 40s"
+
+        on_net = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                network,
+                BACKUP_PROBE_IMAGE,
+                "-sS",
+                "-m",
+                "3",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "http://backup-store:8333/",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert on_net.returncode == 0 and on_net.stdout.strip() == "403", on_net.stderr
+
+        off_net = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                BACKUP_PROBE_IMAGE,
+                "-sS",
+                "-m",
+                "3",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "http://backup-store:8333/",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert off_net.returncode != 0  # DNS resolution fails -- not a network member
+    finally:
+        subprocess.run(
+            [*compose_cmd, "down", "-v"], env=env, capture_output=True, text=True, timeout=60
+        )
