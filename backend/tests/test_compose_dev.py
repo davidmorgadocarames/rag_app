@@ -2,7 +2,9 @@
 by default (containerised one only in the `ci` profile), roles before the backend starts;
 fixed external dev volume (T11.2.1), migrate one-shot + slim jobs image (T11.2.5, T11.2.12).
 Also deploy/backup/compose.backup.yml hygiene (DEC-147 A3, backup-net-docker): the backup
-object store sits on its own dedicated, non-internal compose network."""
+object store sits on its own dedicated, non-internal compose network. DEC-150
+(backup-jobs-in-net): `backup-store` has NO host port at all any more -- push.sh/drill.sh/
+init_bucket.sh reach it only via a one-shot `objlock-job` container on `backup-net`."""
 
 from __future__ import annotations
 
@@ -376,19 +378,65 @@ def backup_services() -> dict:
 
 
 def test_backup_store_is_on_its_own_dedicated_non_internal_network(backup_services: dict) -> None:
-    """DEC-147 A3: an explicit, dedicated boundary -- not the implicit per-project default,
-    and not `internal: true` (tried live: Compose silently refuses to publish a host port on
-    an internal network, and the host port is needed -- see compose.backup.yml's header)."""
+    """DEC-147 A3: an explicit, dedicated boundary -- not the implicit per-project default.
+    DEC-150 (backup-jobs-in-net): `backup-net` stays NOT `internal: true` on purpose -- the
+    one-shot `objlock-job` service (added by this block) must also be able to reach an
+    operator-chosen EXTERNAL S3 endpoint (NAS/cloud), which `internal: true` would block (see
+    compose.backup.yml's header for the full reasoning)."""
     doc = yaml.safe_load(BACKUP_COMPOSE.read_text(encoding="utf-8"))
     assert backup_services["backup-store"]["networks"] == ["backup-net"]
+    assert backup_services["objlock-job"]["networks"] == ["backup-net"]
     assert doc["networks"] == {"backup-net": {}}
-    assert set(backup_services) == {"backup-store"}  # nobody else is a member of it yet
+    assert set(backup_services) == {"backup-store", "objlock-job"}
 
 
-def test_backup_store_host_port_is_loopback_only(backup_services: dict) -> None:
-    assert backup_services["backup-store"]["ports"] == [
-        "127.0.0.1:${BACKUP_OBJLOCK_HOST_PORT:-8333}:8333"
-    ]
+def test_backup_store_has_no_host_port(backup_services: dict) -> None:
+    """DEC-150 (backup-jobs-in-net): closes DA-backup-net-docker-1 fully -- `backup-store` used
+    to publish a loopback-only host port (needed because push.sh/drill.sh/init_bucket.sh ran as
+    plain host scripts); it does not any more, because those scripts now reach it only through
+    the `objlock-job` one-shot container on `backup-net` (no host port involved at all)."""
+    assert "ports" not in backup_services["backup-store"]
+
+
+def test_objlock_job_is_a_one_shot_container_never_started_by_bare_up(
+    backup_services: dict,
+) -> None:
+    """DEC-150: pure-stdlib s3_objlock.py bind-mounted read-only (no new image to build/
+    maintain), pinned to the SAME base image/digest as backend/Dockerfile.jobs (X1 parity), and
+    `restart: "no"` -- it is only ever meant to be invoked via `docker compose run --rm
+    objlock-job <cmd> ...` from push.sh/drill.sh/init_bucket.sh, never by a bare `up`."""
+    job = backup_services["objlock-job"]
+    assert job["image"].split("@", 1)[0] == "python:3.12-slim"
+    assert job["image"].split("@", 1)[1].startswith("sha256:")
+    assert job["entrypoint"] == ["python3", "/s3_objlock.py"]
+    assert job["restart"] == "no"
+    assert job["volumes"] == ["../../scripts/backup/local/s3_objlock.py:/s3_objlock.py:ro"]
+    # X12 parity (X1): same pinned base image as the slim `jobs` image -- no second image to
+    # track/rebuild separately.
+    backend_dir = BACKUP_COMPOSE.parent.parent.parent / "backend"
+    dockerfile_jobs = (backend_dir / "Dockerfile.jobs").read_text(encoding="utf-8")
+    jobs_pin = next(
+        line.split("FROM ", 1)[1].strip()
+        for line in dockerfile_jobs.splitlines()
+        if line.startswith("FROM ")
+    )
+    assert job["image"] == jobs_pin
+
+
+def test_backup_scripts_never_put_the_credential_value_on_the_docker_compose_run_argv() -> None:
+    """DA-backup-jobs-in-net-1 (blocker): `-e NAME=value` puts the secret in THIS process's own
+    argv, visible to any other user on the host via `ps` -- a regression vs. the pre-DEC-150
+    env-prefix form (`ACCESS_KEY_ID="$X" python3 ...`), which never put the value in argv
+    either. push.sh/drill.sh/init_bucket.sh must `export` the two credential variables and pass
+    a BARE `-e NAME` (no `=`) to `docker compose run`, which forwards the value from this
+    process's own environment instead."""
+    scripts_dir = BACKUP_COMPOSE.parent.parent.parent / "scripts" / "backup" / "local"
+    for name in ("push.sh", "drill.sh", "init_bucket.sh"):
+        text = (scripts_dir / name).read_text(encoding="utf-8")
+        for var in ("ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
+            assert f"-e {var}=" not in text, f"{name}: -e {var}= would expose the value via ps"
+            assert f"-e {var}" in text, f"{name}: expected a bare `-e {var}` flag"
+            assert f"export {var}=" in text, f"{name}: expected `export {var}=...` before the run"
 
 
 @pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
@@ -396,17 +444,13 @@ def test_backup_store_network_isolation_live() -> None:
     """DEC-147 A3, live proof: a container joined to `backup-net` opens a TCP connection to
     `backup-store:8333` by its Compose DNS name (gets a reply -- S3 auth, fixed in 16a-s3-auth,
     is a separate layer); a container that is NOT a member of that network cannot even resolve
-    the name. Throwaway project + credentials + host port, no project volume, everything
-    removed afterwards.
+    the name. Throwaway project + credentials, no project volume, everything removed afterwards.
 
-    Does NOT cover the `host.docker.internal` route (DA-backup-net-docker-2): on Docker Desktop,
-    ANY container -- on or off `backup-net`, with or without `extra_hosts` -- can still reach the
-    loopback-published host port via `http://host.docker.internal:<port>/`; see
-    compose.backup.yml's header comment and docs/BACKUP_RESTORE.md for the live proof and the
-    open follow-up decision (running the backup jobs as containers on `backup-net`, no host
-    port, would close this)."""
+    DEC-150 (backup-jobs-in-net) removed the host port entirely -- see
+    test_backup_store_has_no_host_port_and_host_docker_internal_cannot_reach_it_live below for
+    the proof that the `host.docker.internal` bypass this test's own docstring used to flag
+    (DA-backup-net-docker-2) is now gone, not merely narrowed."""
     project = f"secrag-backup-nettest-{uuid.uuid4().hex[:8]}"
-    host_port = 20000 + (int(uuid.uuid4().hex[:4], 16) % 5000)
     network = f"{project}_backup-net"
     container = f"{project}-backup-store-1"
     env = {
@@ -415,7 +459,6 @@ def test_backup_store_network_isolation_live() -> None:
         "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": "nettest-write-secret",
         "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID": "nettest-admin",
         "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY": "nettest-admin-secret",
-        "BACKUP_OBJLOCK_HOST_PORT": str(host_port),
     }
     compose_cmd = ["docker", "compose", "-p", project, "-f", str(BACKUP_COMPOSE)]
     try:
@@ -483,6 +526,203 @@ def test_backup_store_network_isolation_live() -> None:
             timeout=30,
         )
         assert off_net.returncode != 0  # DNS resolution fails -- not a network member
+    finally:
+        subprocess.run(
+            [*compose_cmd, "down", "-v"], env=env, capture_output=True, text=True, timeout=60
+        )
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
+def test_backup_store_has_no_host_port_and_host_docker_internal_cannot_reach_it_live() -> None:
+    """DEC-150 (backup-jobs-in-net), proof (a): closes DA-backup-net-docker-1 fully, not just
+    the Compose-DNS-name half backup-net-docker built. The predecessor block found that ANY
+    container on the host -- on Docker Desktop, with or without `extra_hosts` -- reached
+    `backup-store`'s loopback-published port via `http://host.docker.internal:8333/` and got a
+    403 (TCP-reachable, no opt-in needed). That port is gone now: even a container that
+    EXPLICITLY opts in (`--add-host host.docker.internal:host-gateway`, the worst case, so this
+    also holds on a native-Linux runner where Docker Desktop's automatic vpnkit proxying does
+    not exist) gets a connection failure, not a reply -- while `backup-store` is up and running
+    throughout (not merely absent)."""
+    project = f"secrag-backup-noportest-{uuid.uuid4().hex[:8]}"
+    container = f"{project}-backup-store-1"
+    env = {
+        **os.environ,
+        "BACKUP_OBJLOCK_ACCESS_KEY_ID": "noport-write",
+        "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": "noport-write-secret",
+        "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID": "noport-admin",
+        "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY": "noport-admin-secret",
+    }
+    compose_cmd = ["docker", "compose", "-p", project, "-f", str(BACKUP_COMPOSE)]
+    try:
+        up = subprocess.run(
+            [*compose_cmd, "up", "-d", "backup-store"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert up.returncode == 0, up.stderr
+
+        deadline = time.monotonic() + 40
+        started = False
+        while time.monotonic() < deadline:
+            proc = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
+            if "Start Seaweed S3 API Server" in proc.stdout + proc.stderr:
+                started = True
+                break
+            time.sleep(1)
+        assert started, "backup-store did not start within 40s"
+
+        probe = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--add-host",
+                "host.docker.internal:host-gateway",
+                BACKUP_PROBE_IMAGE,
+                "-sS",
+                "-m",
+                "3",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "http://host.docker.internal:8333/",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert probe.returncode != 0, (
+            "host.docker.internal:8333 should refuse the connection -- no host port exists "
+            f"any more; got exit {probe.returncode}, stdout {probe.stdout!r}, "
+            f"stderr {probe.stderr!r}"
+        )
+    finally:
+        subprocess.run(
+            [*compose_cmd, "down", "-v"], env=env, capture_output=True, text=True, timeout=60
+        )
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
+def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Path) -> None:
+    """DEC-150 (backup-jobs-in-net), proof (b): init-bucket -> push -> drill all run as
+    one-shot `docker compose run --rm objlock-job ...` containers on `backup-net` -- the exact
+    invocation shape push.sh/drill.sh/init_bucket.sh now use internally (see their own diffs)
+    -- and the full WORM lifecycle still works end to end with no host port at all."""
+    project = f"secrag-objlockjob-{uuid.uuid4().hex[:8]}"
+    bucket = "objlockjob-e2e-test"
+    container = f"{project}-backup-store-1"
+    write_access, write_secret = "e2e-writer", "e2e-writer-secret"
+    admin_access, admin_secret = "e2e-admin", "e2e-admin-secret"
+    env = {
+        **os.environ,
+        "BACKUP_OBJLOCK_ACCESS_KEY_ID": write_access,
+        "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": write_secret,
+        "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID": admin_access,
+        "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY": admin_secret,
+    }
+    compose_cmd = ["docker", "compose", "-p", project, "-f", str(BACKUP_COMPOSE)]
+
+    def run_job(access_key: str, secret_key: str, *args: str):
+        # DA-backup-jobs-in-net-1: bare `-e NAME` (no `=value`), matching push.sh/drill.sh/
+        # init_bucket.sh's own fix -- `docker compose run` forwards the value from THIS
+        # process's own environment, never argv (no `ps` exposure of the credential).
+        job_env = {**env, "ACCESS_KEY_ID": access_key, "SECRET_ACCESS_KEY": secret_key}
+        return subprocess.run(
+            [
+                *compose_cmd,
+                "run",
+                "--rm",
+                "-T",
+                "-e",
+                "ACCESS_KEY_ID",
+                "-e",
+                "SECRET_ACCESS_KEY",
+                *args,
+            ],
+            env=job_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    try:
+        up = subprocess.run(
+            [*compose_cmd, "up", "-d", "backup-store"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert up.returncode == 0, up.stderr
+
+        deadline = time.monotonic() + 40
+        started = False
+        while time.monotonic() < deadline:
+            proc = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
+            if "Start Seaweed S3 API Server" in proc.stdout + proc.stderr:
+                started = True
+                break
+            time.sleep(1)
+        assert started, "backup-store did not start within 40s"
+
+        # init_bucket.sh's own invocation, via the ADMIN identity.
+        init = run_job(
+            admin_access,
+            admin_secret,
+            "objlock-job",
+            "init-bucket",
+            "--endpoint",
+            "http://backup-store:8333",
+            "--bucket",
+            bucket,
+            "--retention-days",
+            "1",
+            "--write-identity-name",
+            "backup-writer",
+        )
+        assert init.returncode == 0, init.stderr
+
+        # push.sh's own invocation, via the WRITE identity, uploading a throwaway file bind-
+        # mounted at `run` time exactly like push.sh mounts the real dump.
+        dump = tmp_path / "dump.txt"
+        dump.write_text("throwaway content for this live proof, not a real database dump")
+        push = run_job(
+            write_access,
+            write_secret,
+            "-v",
+            f"{dump}:/dump.age:ro",
+            "objlock-job",
+            "push",
+            "--endpoint",
+            "http://backup-store:8333",
+            "--bucket",
+            bucket,
+            "--file",
+            "/dump.age",
+            "--key",
+            "backups/dump.txt",
+        )
+        assert push.returncode == 0, push.stderr
+        assert push.stdout.strip(), "push did not print a version id"
+
+        # drill.sh's own invocation, via the WRITE identity.
+        drill = run_job(
+            write_access,
+            write_secret,
+            "objlock-job",
+            "drill",
+            "--endpoint",
+            "http://backup-store:8333",
+            "--bucket",
+            bucket,
+            "--expected-retention-days",
+            "1",
+        )
+        assert drill.returncode == 0, drill.stderr
+        assert "FAIL" not in drill.stdout
     finally:
         subprocess.run(
             [*compose_cmd, "down", "-v"], env=env, capture_output=True, text=True, timeout=60

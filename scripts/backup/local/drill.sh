@@ -11,6 +11,14 @@
 # BACKUP_OBJLOCK_ENDPOINT / BACKUP_OBJLOCK_BUCKET / BACKUP_OBJLOCK_ACCESS_KEY_ID /
 # BACKUP_OBJLOCK_SECRET_ACCESS_KEY: as push.sh -- the bucket must already be lock-enabled
 # (scripts/backup/local/init_bucket.sh).
+#
+# DEC-150 (backup-jobs-in-net): step 1/2 (backup_drill.sh) still runs AS a host script,
+# unrelated to backup-store's network. Step 2/2 (the Object Lock proof) now runs as a one-shot
+# `objlock-job` container on `backup-net` (`docker compose run --rm`, see
+# deploy/backup/compose.backup.yml) instead of a bare `python3` process reaching a
+# host-published port -- there is no such port any more. BACKUP_OBJLOCK_ENDPOINT for the local
+# target is now `http://backup-store:8333` (the Compose DNS name), not `http://127.0.0.1:8333`;
+# an endpoint pointing at a real external S3-compatible service is unaffected.
 set -euo pipefail
 
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -48,8 +56,15 @@ echo "drill: 2/2 Object Lock proof (scripts/backup/local/s3_objlock.py drill)"
 # init_bucket.sh used (BACKUP_OBJLOCK_RETENTION_DAYS, default 7). Docker mode has no Prometheus
 # exporter yet (DEC-145, open): the drill's own exit status + this "RETENTION DRIFT" line in the
 # log IS the signal here, same convention as every other Docker-mode backup check.
-ACCESS_KEY_ID="$BACKUP_OBJLOCK_ACCESS_KEY_ID" SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_SECRET_ACCESS_KEY" \
-  python3 "$here/s3_objlock.py" drill \
+# DA-backup-jobs-in-net-1: `-e NAME=value` would put the secret in THIS process's own argv,
+# visible to any other user via `ps` -- export the two vars instead and pass bare `-e NAME`
+# (docker compose run then forwards the value from this process's environment, never argv;
+# DA confirmed live this works with no ps exposure).
+export ACCESS_KEY_ID="$BACKUP_OBJLOCK_ACCESS_KEY_ID"
+export SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_SECRET_ACCESS_KEY"
+docker compose -f "$repo_root/deploy/backup/compose.backup.yml" run --rm -T \
+  -e ACCESS_KEY_ID -e SECRET_ACCESS_KEY \
+  objlock-job drill \
   --endpoint "$BACKUP_OBJLOCK_ENDPOINT" --bucket "$BACKUP_OBJLOCK_BUCKET" \
   --expected-retention-days "${BACKUP_OBJLOCK_RETENTION_DAYS:-7}"
 

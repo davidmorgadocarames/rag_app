@@ -967,16 +967,61 @@ def test_metrics_sh_write_is_atomic_no_stray_temp_files(tmp_path: Path) -> None:
     assert [p.name for p in metrics_dir.iterdir()] == ["secrag_backup_push.prom"]
 
 
+# DEC-150 (backup-jobs-in-net): push.sh/drill.sh/init_bucket.sh now reach s3_objlock.py
+# through `docker compose -f <repo>/deploy/backup/compose.backup.yml run --rm ... objlock-job
+# <cmd> <args...>` instead of a bare `python3` call. DA-backup-jobs-in-net-1 fix round: those
+# three scripts now `export` the credential, then pass a BARE `-e NAME` (no `=value`) -- the
+# real `docker compose run` forwards the value from the CALLING process's own environment,
+# never argv (closes the `ps`-visibility finding). This fake `docker` (put on PATH ahead of the
+# real one by `_backup_env`) intercepts ONLY that one invocation shape and runs the throwaway
+# s3_objlock.py stub directly -- a bare `-e NAME` needs no translation at all here, since this
+# fake script is itself a child process of push.sh/drill.sh/init_bucket.sh and already inherits
+# whatever they exported (the `*=*` case below only exists to also tolerate the OLD
+# `-e NAME=value` shape, in case anything still uses it) -- so this test never needs a real
+# Docker daemon or a real compose.backup.yml file.
+# DA-backup-jobs-in-net-2 (low): this stub never validates that the `-f <file>` path actually
+# exists, and discards `-v HOST:CONTAINER:MODE` entirely (mounts nothing) -- it is only a
+# metrics-writing/exit-code harness for push.sh/drill.sh, never a proof that the real compose
+# shape or the real file upload work; that live proof is
+# test_compose_dev.py::test_objlock_job_push_and_drill_work_end_to_end_via_compose_run.
+_FAKE_DOCKER_SCRIPT = """#!/usr/bin/env bash
+set -euo pipefail
+[ "${1:-}" = compose ] || { echo "fake docker: unsupported command: $*" >&2; exit 90; }
+shift
+compose_file=""
+cmd_args=()
+in_service=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) shift; compose_file="$1" ;;
+    run|--rm|-T) ;;
+    -e) shift; case "$1" in *=*) export "$1" ;; esac ;;
+    -v) shift ;;
+    objlock-job) in_service=1 ;;
+    *) [ "$in_service" = 1 ] && cmd_args+=("$1") ;;
+  esac
+  shift
+done
+repo_root="${compose_file%/deploy/backup/compose.backup.yml}"
+exec python3 "$repo_root/scripts/backup/local/s3_objlock.py" "${cmd_args[@]}"
+"""
+
+
 def _make_backup_tree(tmp_path: Path, *, backup_rc: int, objlock_rc: int) -> Path:
     """A throwaway copy of push.sh/drill.sh/metrics.sh at the SAME relative layout they
     expect (repo_root/scripts/backup/local/*.sh), with scripts/db/backup.sh,
     scripts/db/backup_drill.sh and s3_objlock.py replaced by tiny stubs -- never the real DB/
-    age/S3 tooling."""
+    age/S3 tooling -- plus a fake `docker` (see _FAKE_DOCKER_SCRIPT) standing in for the real
+    Docker daemon push.sh/drill.sh now shell out to for the Object Lock step (DEC-150)."""
     root = tmp_path / "repo"
     local_dir = root / "scripts" / "backup" / "local"
     db_dir = root / "scripts" / "db"
+    fakebin = root / "fakebin"
     local_dir.mkdir(parents=True)
     db_dir.mkdir(parents=True)
+    fakebin.mkdir(parents=True)
+    (fakebin / "docker").write_text(_FAKE_DOCKER_SCRIPT, encoding="utf-8")
+    (fakebin / "docker").chmod(0o755)
     for name in ("push.sh", "drill.sh", "metrics.sh"):
         shutil.copy(LOCAL_SCRIPTS / name, local_dir / name)
         (local_dir / name).chmod(0o755)
@@ -1010,7 +1055,10 @@ def _make_backup_tree(tmp_path: Path, *, backup_rc: int, objlock_rc: int) -> Pat
 def _backup_env(root: Path) -> dict[str, str]:
     return {
         **os.environ,
-        "BACKUP_OBJLOCK_ENDPOINT": "http://127.0.0.1:0",
+        # DEC-150: the fake `docker` (root/fakebin/docker) must come first on PATH so
+        # push.sh/drill.sh's `docker compose run ...` call hits it, never a real Docker daemon.
+        "PATH": f"{root / 'fakebin'}{os.pathsep}{os.environ.get('PATH', '')}",
+        "BACKUP_OBJLOCK_ENDPOINT": "http://backup-store:8333",
         "BACKUP_OBJLOCK_BUCKET": "test-bucket",
         "BACKUP_OBJLOCK_ACCESS_KEY_ID": "test-key-id",
         "BACKUP_OBJLOCK_SECRET_ACCESS_KEY": "test-secret-value",
