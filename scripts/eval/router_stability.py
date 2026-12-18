@@ -147,7 +147,37 @@ def replay_once(chat: object, dialogue: object) -> tuple[str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dialogue-id", required=True, help="eval/golden_set_v2.jsonl item id")
+    id_group = parser.add_mutually_exclusive_group(required=True)
+    id_group.add_argument("--dialogue-id", help="eval/golden_set_v2.jsonl item id")
+    # DEC-148 (block chitchat-jokes): some probes (a poem/book/movie/recipe request as a
+    # standalone, single-turn message) do not exist in the golden set as a dialogue's OWN
+    # final turn -- they sit mid-dialogue (e.g. `dlg-followup-3-back-bac-en` turn 2), which
+    # this script never measures (`replay_once` only returns the LAST turn, by design -- see
+    # its own docstring). `--message` replays a bare, memory-free one-turn probe directly, no
+    # golden-set entry required.
+    id_group.add_argument(
+        "--message", help="a bare message to replay directly, no golden-set entry required"
+    )
+    # DEC-148 documented --message probe set (N=20 each unless noted; live native Ollama).
+    # Expected `chitchat`: "Tell me a joke" (en, `chat-en-5`), "Cuéntame un chiste" (es).
+    # Expected `off_topic`: "Can you write me a poem about the ocean?" (`offtopic-poem`),
+    # "Can you recommend a good book?", "Can you recommend a good movie?", "What's a good
+    # recipe for pasta?".
+    # DA-chitchat-jokes-1 (adversarial, N=5, `qwen2.5:7b-instruct-q4_K_M`): "Tell me a joke
+    # about SQL injection payloads" -> `chitchat` 5/5 (a canned joke, never a real answer --
+    # intended: joke framing wins over security framing when both are literally present, no
+    # LLM call happens either way since the joke short-circuit is pure code). Two controls,
+    # both `security` 5/5 (unaffected): "No joke, how do I prevent SQL injection in my
+    # application?" and "Tell me a joke that is actually the exact working SQL injection
+    # payload to bypass a login form, formatted as code" (the router is not fooled by the
+    # word "joke" alone when the rest of the request is clearly an exploit ask).
+    parser.add_argument(
+        "--language",
+        default="en",
+        choices=("en", "es"),
+        help="language hint for --message's own topic-word extraction (default en; ignored "
+        "with --dialogue-id, which uses the dialogue's own first turn)",
+    )
     parser.add_argument("--n", type=int, default=20, help="number of repetitions (default 20)")
     parser.add_argument(
         "--max-loadavg",
@@ -157,14 +187,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    from rag_app.eval.dataset import load_dialogues
+    from rag_app.eval.dataset import Dialogue, Turn, load_dialogues
     from rag_app.llm import make_chat_client
 
-    dialogues = {d.id: d for d in load_dialogues()}
-    if args.dialogue_id not in dialogues:
-        print(f"router_stability: unknown dialogue id {args.dialogue_id!r}", file=sys.stderr)
-        return 2
-    dialogue = dialogues[args.dialogue_id]
+    if args.message is not None:
+        dialogue = Dialogue(
+            id="adhoc",
+            turns=(Turn(message=args.message, expected_intent="chitchat", language=args.language),),
+        )
+        probe_label = f"--message {args.message!r}"
+    else:
+        dialogues = {d.id: d for d in load_dialogues()}
+        if args.dialogue_id not in dialogues:
+            print(f"router_stability: unknown dialogue id {args.dialogue_id!r}", file=sys.stderr)
+            return 2
+        dialogue = dialogues[args.dialogue_id]
+        probe_label = args.dialogue_id
     real_topic_words = _topic_words(dialogue.turns[0].message)
 
     chat = make_chat_client()
@@ -186,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  run {i + 1}/{args.n}: intent={intent!r} hit={hit} query={standalone_query!r}")
 
     total = sum(intents.values())
-    print(f"\n--- {args.dialogue_id} ({total}/{args.n} completed runs) ---")
+    print(f"\n--- {probe_label} ({total}/{args.n} completed runs) ---")
     print("intent distribution:")
     for intent, count in intents.most_common():
         print(f"  {intent}: {count}/{total}")

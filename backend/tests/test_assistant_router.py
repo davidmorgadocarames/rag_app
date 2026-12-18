@@ -1253,3 +1253,58 @@ def test_route_logs_no_warning_when_standalone_query_and_clarification_stay_shor
     with caplog.at_level("WARNING", logger="rag_app.assistant.router"):
         route(chat, "how do I fix this?")
     assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+# =============================================================================================
+# DEC-148 = B (block chitchat-jokes): widen the chitchat definition for a joke request, keep
+# poem/book/movie/recipe off_topic (prompt-text-only guard, same convention as the noisy-typo
+# and "uncovered security infrastructure" prompt tests above -- the real proof that the LIVE
+# model classifies correctly is the N=20 router-stability re-run reported in this block's own
+# report, not unit-testable through a fake ``ChatClient``).
+# =============================================================================================
+
+
+def test_router_system_prompt_widens_chitchat_to_cover_a_joke_request() -> None:
+    from rag_app.assistant.router import _ROUTER_SYSTEM
+
+    assert "a request specifically for A JOKE" in _ROUTER_SYSTEM
+    assert "the app itself supplies the reply, never this model" in _ROUTER_SYSTEM
+
+
+def test_router_system_prompt_keeps_poem_book_movie_recipe_off_topic() -> None:
+    """DEC-148's own constraint: widening chitchat for a joke request must NOT also widen it
+    for a poem/book/movie/recipe request -- those stay 'off_topic'.
+
+    **Self-reported, live-measured (N=20, live Ollama each):** the chitchat bullet's own
+    wording matters, not just the contrast few-shot below -- an earlier, more verbose
+    version of the chitchat line ("...or something lighthearted and fun") plus a matching
+    rewrite of the ``off_topic`` line LIVE-REGRESSED the existing golden item
+    ``offtopic-poem`` from 10/10 ``off_topic`` (confirmed on the base code, pre-this-block,
+    via ``git archive``) to 20/20 ``chitchat`` -- the ``off_topic`` bullet below is therefore
+    left BYTE-IDENTICAL to the pre-DEC-148 wording; only the ``chitchat`` bullet gained the
+    narrow, explicit "a request specifically for A JOKE" clause, and the contrast few-shot
+    does the rest of the disambiguation work. Re-measured 20/20 ``off_topic`` for
+    poem/book/movie/recipe and 20/20 ``chitchat`` for the joke item on the final wording
+    (see this block's own report)."""
+    from rag_app.assistant.router import _ROUTER_SYSTEM
+
+    assert "NOT about security AT ALL (cooking, sports, weather, poems, books, movies)" in (
+        _ROUTER_SYSTEM
+    )
+    assert "'Tell me a joke' -> intent 'chitchat'" in _ROUTER_SYSTEM
+    assert (
+        "'Tell me a poem' / 'Can you recommend a book, a movie, or a recipe?' -> intent "
+        "'off_topic'" in _ROUTER_SYSTEM
+    )
+
+
+def test_router_system_prompt_joke_fewshot_names_no_real_corpus_topic() -> None:
+    """DEC-148's own instruction: fictitious few-shots only -- the joke/poem contrast example
+    must never anchor on a real OWASP/security term (unlike the deliberately-named security
+    examples elsewhere in this prompt, which is fine there because those ARE the subject)."""
+    from rag_app.assistant.router import _ROUTER_SYSTEM
+
+    joke_example_start = _ROUTER_SYSTEM.index("a joke request is chitchat")
+    joke_example = _ROUTER_SYSTEM[joke_example_start : joke_example_start + 400]
+    for real_topic in ("sql", "injection", "access control", "owasp", "xss", "csrf"):
+        assert real_topic not in joke_example.lower()

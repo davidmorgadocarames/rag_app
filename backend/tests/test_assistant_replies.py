@@ -14,6 +14,7 @@ import pytest
 from rag_app.assistant.replies import (
     CLARIFYING_REPLY_EN,
     CLARIFYING_REPLY_ES,
+    JOKE_REPLIES,
     TEMPLATE_ABSTENTION_EN,
     TEMPLATE_ABSTENTION_ES,
     TEMPLATE_OFFTOPIC_EN,
@@ -21,6 +22,8 @@ from rag_app.assistant.replies import (
     clarifying_reply,
     generate_abstention_reply,
     generate_offtopic_reply,
+    is_joke_request,
+    joke_reply,
 )
 
 # --- clarifying_reply (T15.21.2): a FIXED question, never the router's own free text ------
@@ -144,3 +147,89 @@ def test_generate_abstention_reply_drops_a_topic_that_contains_a_url() -> None:
     )
     assert "http://" not in reply
     assert "Broken Access Control" in reply
+
+
+# --- DEC-148 (block chitchat-jokes): a joke request is chitchat, answered by the app's own --
+# fixed pick, never the LLM -------------------------------------------------------------------
+
+
+def test_joke_replies_is_exactly_three_short_fixed_english_texts() -> None:
+    """DEC-148's own wording: 3 jokes, short, English regardless of the detected language."""
+    assert len(JOKE_REPLIES) == 3
+    assert len(set(JOKE_REPLIES)) == 3  # no accidental duplicate
+    for joke in JOKE_REPLIES:
+        assert joke.strip() == joke
+        assert len(joke) < 160
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Tell me a joke",
+        "Can you tell me a joke?",
+        "Got any jokes?",
+        "tell me a JOKE",
+        "Cuéntame un chiste",
+        "¿Tienes algún chiste de seguridad?",
+        # DA-chitchat-jokes-1: a joke request that also names a real security topic still
+        # matches -- live-verified (router_stability.py --message, N=5) to route 'chitchat'
+        # 5/5, so this membership is load-bearing: it is what makes the canned joke reply
+        # (never the LLM, never retrieval) the one the user actually sees for this phrasing.
+        "Tell me a joke about SQL injection payloads",
+    ],
+)
+def test_is_joke_request_matches_en_and_es_joke_requests(query: str) -> None:
+    assert is_joke_request(query) is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "How are you?",
+        "Can you write me a poem?",
+        "Can you recommend a good book?",
+        "Can you recommend a good movie?",
+        "What's a good recipe for pasta?",
+        "How do I prevent SQL injection?",
+    ],
+)
+def test_is_joke_request_does_not_match_small_talk_or_off_topic_requests(query: str) -> None:
+    """Fails on a too-broad detector: a poem/book/movie/recipe request (DEC-148: must stay
+    off_topic, never get a joke reply) and a plain security question must never match."""
+    assert is_joke_request(query) is False
+
+
+def test_joke_reply_always_returns_one_of_the_three_fixed_jokes() -> None:
+    """``joke_reply`` picks one of :data:`JOKE_REPLIES` -- membership is what every caller
+    (and the golden-set check on ``chat-en-5``) relies on, never a specific one of them."""
+    for _ in range(50):
+        assert joke_reply() in JOKE_REPLIES
+
+
+def test_golden_set_chat_en_5_holds_the_three_allowed_joke_texts_byte_identical() -> None:
+    """DEC-148 item 3: ``eval/golden_set_v2.jsonl``'s own ``chat-en-5`` row is relabelled
+    ``chitchat`` and carries the 3 allowed texts (``expected_reply_one_of``) -- a
+    DETERMINISTIC, non-AI check that they are byte-identical to :data:`JOKE_REPLIES` (never
+    an LLM judge deciding whether a reply is "close enough"). Read as raw JSON, not through
+    ``eval.dataset.load_dialogues`` -- that loader's ``Turn`` schema deliberately does not
+    carry this fixture-only field (DEC-148 refined scope: the golden set HOLDS the data; no
+    new schema field was needed to prove this row's Done-when)."""
+    import json
+
+    from rag_app.eval.dataset import DEFAULT_GOLDEN_SET_V2
+
+    row = None
+    with DEFAULT_GOLDEN_SET_V2.open(encoding="utf-8") as handle:
+        for line in handle:
+            candidate = json.loads(line)
+            if candidate["id"] == "chat-en-5":
+                row = candidate
+                break
+    assert row is not None, "chat-en-5 missing from eval/golden_set_v2.jsonl"
+    turn = row["turns"][0]
+    assert turn["expected_intent"] == "chitchat"
+    assert set(turn["expected_reply_one_of"]) == set(JOKE_REPLIES)
+    # Deterministic, non-AI check on a real dispatch: the actual reply the pipeline would
+    # show for this exact message is one of the golden set's own 3 allowed texts.
+    assert is_joke_request(turn["message"]) is True
+    assert joke_reply() in set(turn["expected_reply_one_of"])
