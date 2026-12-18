@@ -413,9 +413,8 @@ def test_objlock_job_is_a_one_shot_container_never_started_by_bare_up(
     assert job["volumes"] == ["../../scripts/backup/local/s3_objlock.py:/s3_objlock.py:ro"]
     # X12 parity (X1): same pinned base image as the slim `jobs` image -- no second image to
     # track/rebuild separately.
-    dockerfile_jobs = (BACKUP_COMPOSE.parent.parent.parent / "backend" / "Dockerfile.jobs").read_text(
-        encoding="utf-8"
-    )
+    backend_dir = BACKUP_COMPOSE.parent.parent.parent / "backend"
+    dockerfile_jobs = (backend_dir / "Dockerfile.jobs").read_text(encoding="utf-8")
     jobs_pin = next(
         line.split("FROM ", 1)[1].strip()
         for line in dockerfile_jobs.splitlines()
