@@ -11,6 +11,18 @@
 # Steps (run under the SAME repo-wide lock scripts/gate.sh uses -- DA-17-B-2, block 17-B fix
 # round 1 -- so this never races a concurrent gate.sh/with-lock.sh run touching the active
 # flag / HNSW index):
+#   0. PRE-FLIGHT (T-corpus-eval-process, DEC-151, `corpus-change` skill step 2): fails loud,
+#      in seconds, BEFORE touching the active flag at all -- manifests present (F113),
+#      v1 slugs subset of v2 (DEC-149), every golden expected_doc(s) resolves in
+#      <new_version>, and the eval environment itself (`rag_app.eval.exam_env` +
+#      `scripts/ci/check_ollama_num_parallel.sh`, F6: this script used to call
+#      `rag_app.eval.gate` directly, skipping both). A pre-flight FAIL refuses to activate
+#      at all -- <new_version> is never touched.
+#   0b. SHADOW EXAM (skill step 3): runs the eval against <new_version> WITHOUT activating
+#       it and writes a per-item diff report vs <rollback_version>'s own last results
+#       (`eval/shadow_report.json`) -- for human review before continuing (same "deliberate,
+#       reviewed step" discipline as the baseline write below); a failure to even RUN the
+#       shadow exam refuses to activate, same as a pre-flight FAIL.
 #   1. activates <new_version> (rebuilds the partial HNSW index to match it)
 #   2. runs the eval gate (--require-stack) against the now-active <new_version> -- the SAME
 #      default golden sets (eval/golden_set.jsonl, eval/golden_set_v2.jsonl) every other gate
@@ -69,6 +81,29 @@ rollback_on_interrupt() {
   exit 130
 }
 trap rollback_on_interrupt INT TERM
+
+# T-corpus-eval-process (DEC-151, `corpus-change` skill step 2): fails loud, before
+# <new_version> is ever activated. Never wrapped in the interrupt trap above -- nothing has
+# touched the active flag yet, so a FAIL/interrupt here needs no rollback at all.
+echo "== pre-flight checks for corpus version $NEW_VERSION =="
+if ! (cd "$ROOT/backend" && "$PY" -m rag_app.eval.preflight --corpus-version "$NEW_VERSION" --require-stack); then
+  echo "== pre-flight FAIL: refusing to activate corpus version $NEW_VERSION =="
+  exit 1
+fi
+if ! "$ROOT/scripts/ci/check_ollama_num_parallel.sh"; then
+  echo "== pre-flight FAIL (OLLAMA_NUM_PARALLEL): refusing to activate corpus version $NEW_VERSION =="
+  exit 1
+fi
+
+# Skill step 3: the shadow exam searches <new_version> explicitly WITHOUT activating it --
+# the active flag is still untouched at this point. A failure to even RUN it (not a finding
+# IN its diff, which is for human review) also refuses to activate.
+echo "== shadow exam: corpus version $NEW_VERSION vs active results (rollback target $ROLLBACK_VERSION) =="
+if ! (cd "$ROOT/backend" && "$PY" -m rag_app.eval.shadow --candidate-version "$NEW_VERSION" --active-version "$ROLLBACK_VERSION" --out "$ROOT/eval/shadow_report.json"); then
+  echo "== shadow exam FAILED TO RUN: refusing to activate corpus version $NEW_VERSION =="
+  exit 1
+fi
+echo "Review the shadow report above (and $ROOT/eval/shadow_report.json) before continuing."
 
 echo "== activating corpus version $NEW_VERSION =="
 (cd "$ROOT/backend" && "$PY" -m rag_app.indexing --activate "$NEW_VERSION")

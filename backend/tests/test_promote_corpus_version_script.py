@@ -38,11 +38,18 @@ def test_the_header_comment_never_names_a_private_planning_file() -> None:
     assert check_file(SCRIPT) == []
 
 
-def _make_fake_venv(tmp_path: Path, *, activate_exit: int = 0, eval_exit: int = 0) -> Path:
+def _make_fake_venv(
+    tmp_path: Path,
+    *,
+    activate_exit: int = 0,
+    eval_exit: int = 0,
+    preflight_exit: int = 0,
+    shadow_exit: int = 0,
+) -> Path:
     """A fake venv (``<dir>/bin/python``) that logs every invocation to ``<dir>/log.txt``
-    and exits ``activate_exit``/``eval_exit`` depending on which module it was asked to
-    run -- enough to drive the shell script's own if/else and trap logic without any real
-    Postgres/Ollama/DB."""
+    and exits ``activate_exit``/``eval_exit``/``preflight_exit``/``shadow_exit`` depending
+    on which module it was asked to run -- enough to drive the shell script's own if/else
+    and trap logic without any real Postgres/Ollama/DB."""
     venv = tmp_path / "fake-venv"
     bin_dir = venv / "bin"
     bin_dir.mkdir(parents=True)
@@ -51,7 +58,11 @@ def _make_fake_venv(tmp_path: Path, *, activate_exit: int = 0, eval_exit: int = 
     stub.write_text(
         "#!/usr/bin/env bash\n"
         f'echo "$@" >> "{log_path}"\n'
-        'if [[ "$*" == *"rag_app.eval.gate"* ]]; then\n'
+        'if [[ "$*" == *"rag_app.eval.preflight"* ]]; then\n'
+        f"  exit {preflight_exit}\n"
+        'elif [[ "$*" == *"rag_app.eval.shadow"* ]]; then\n'
+        f"  exit {shadow_exit}\n"
+        'elif [[ "$*" == *"rag_app.eval.gate"* ]]; then\n'
         f'  sleep "${{FAKE_EVAL_SLEEP:-0}}"\n'
         f"  exit {eval_exit}\n"
         "fi\n"
@@ -62,7 +73,15 @@ def _make_fake_venv(tmp_path: Path, *, activate_exit: int = 0, eval_exit: int = 
     return venv
 
 
-def _env(tmp_path: Path, venv: Path, **extra: str) -> dict[str, str]:
+def _make_fake_ollama(tmp_path: Path) -> subprocess.Popen[bytes]:
+    """A real, short-lived ``sleep`` subprocess with ``OLLAMA_NUM_PARALLEL=1`` in its own
+    env -- ``scripts/ci/check_ollama_num_parallel.sh`` (the script's own pre-flight step)
+    inspects a REAL pid's ``/proc/<pid>/environ``, so every test below must give it one that
+    passes, via the script's own test-only ``CHECK_OLLAMA_PID_FOR_TEST`` override."""
+    return subprocess.Popen(["sleep", "30"], env={**os.environ, "OLLAMA_NUM_PARALLEL": "1"})
+
+
+def _env(tmp_path: Path, venv: Path, *, ollama_pid: int, **extra: str) -> dict[str, str]:
     base = {
         k: v
         for k, v in os.environ.items()
@@ -74,6 +93,7 @@ def _env(tmp_path: Path, venv: Path, **extra: str) -> dict[str, str]:
         **base,
         "HOME": str(scratch_home),  # isolates $HOME/.cache/secrag/gate.lock
         "GATE_VENV": str(venv),
+        "CHECK_OLLAMA_PID_FOR_TEST": str(ollama_pid),
         **extra,
     }
 
@@ -88,15 +108,19 @@ def test_passes_under_the_shared_repo_lock_and_activates_the_new_version_on_eval
     works end to end."""
     venv = _make_fake_venv(tmp_path, activate_exit=0, eval_exit=0)
     log_path = tmp_path / "log.txt"
-
-    result = subprocess.run(
-        ["bash", str(SCRIPT), "2", "1"],
-        cwd=REPO_ROOT,
-        env=_env(tmp_path, venv),
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    ollama = _make_fake_ollama(tmp_path)
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2", "1"],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, venv, ollama_pid=ollama.pid),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        ollama.terminate()
+        ollama.wait(timeout=10)
 
     assert result.returncode == 0, result.stderr
     assert "eval PASS" in result.stdout
@@ -110,15 +134,19 @@ def test_passes_under_the_shared_repo_lock_and_activates_the_new_version_on_eval
 def test_rolls_back_to_the_previous_version_on_eval_fail(tmp_path: Path) -> None:
     venv = _make_fake_venv(tmp_path, activate_exit=0, eval_exit=1)
     log_path = tmp_path / "log.txt"
-
-    result = subprocess.run(
-        ["bash", str(SCRIPT), "2", "1"],
-        cwd=REPO_ROOT,
-        env=_env(tmp_path, venv),
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    ollama = _make_fake_ollama(tmp_path)
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2", "1"],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, venv, ollama_pid=ollama.pid),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        ollama.terminate()
+        ollama.wait(timeout=10)
 
     assert result.returncode != 0
     assert "eval FAIL" in result.stdout
@@ -128,6 +156,111 @@ def test_rolls_back_to_the_previous_version_on_eval_fail(tmp_path: Path) -> None
         "-m rag_app.indexing --activate 2",
         "-m rag_app.indexing --activate 1",
     ]  # new, then rollback
+
+
+# --- T-corpus-eval-process (DEC-151, corpus-change skill step 2/3): pre-flight + shadow ---
+
+
+@needs_bash
+def test_refuses_to_activate_when_preflight_fails(tmp_path: Path) -> None:
+    """Fails on pre-corpus-eval-process code (no pre-flight step at all): a pre-flight FAIL
+    must refuse to activate -- <new_version> is never touched."""
+    venv = _make_fake_venv(tmp_path, activate_exit=0, eval_exit=0, preflight_exit=1)
+    log_path = tmp_path / "log.txt"
+    ollama = _make_fake_ollama(tmp_path)
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2", "1"],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, venv, ollama_pid=ollama.pid),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        ollama.terminate()
+        ollama.wait(timeout=10)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "pre-flight FAIL" in result.stdout
+    log_lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert not any("rag_app.eval.shadow" in line for line in log_lines)
+    assert not any("--activate" in line for line in log_lines)  # never reached activate
+
+
+@needs_bash
+def test_refuses_to_activate_when_the_ollama_num_parallel_check_fails(tmp_path: Path) -> None:
+    """Fails on pre-corpus-eval-process code: this script never ran this check at all
+    (F6)."""
+    venv = _make_fake_venv(tmp_path, activate_exit=0, eval_exit=0)
+    bad_ollama = subprocess.Popen(["sleep", "30"], env={**os.environ, "OLLAMA_NUM_PARALLEL": "4"})
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2", "1"],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, venv, ollama_pid=bad_ollama.pid),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        bad_ollama.terminate()
+        bad_ollama.wait(timeout=10)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "pre-flight FAIL (OLLAMA_NUM_PARALLEL)" in result.stdout
+
+
+@needs_bash
+def test_refuses_to_activate_when_the_shadow_exam_fails_to_run(tmp_path: Path) -> None:
+    """A failure to even RUN the shadow exam (never a finding IN its diff, which is for
+    human review) also refuses to activate -- same discipline as the pre-flight step."""
+    venv = _make_fake_venv(tmp_path, activate_exit=0, eval_exit=0, shadow_exit=1)
+    log_path = tmp_path / "log.txt"
+    ollama = _make_fake_ollama(tmp_path)
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2", "1"],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, venv, ollama_pid=ollama.pid),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        ollama.terminate()
+        ollama.wait(timeout=10)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "shadow exam FAILED TO RUN" in result.stdout
+    log_lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert not any("--activate" in line for line in log_lines)  # never reached activate
+
+
+@needs_bash
+def test_runs_preflight_and_shadow_before_activating_on_the_happy_path(tmp_path: Path) -> None:
+    venv = _make_fake_venv(tmp_path, activate_exit=0, eval_exit=0)
+    log_path = tmp_path / "log.txt"
+    ollama = _make_fake_ollama(tmp_path)
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2", "1"],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, venv, ollama_pid=ollama.pid),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        ollama.terminate()
+        ollama.wait(timeout=10)
+
+    assert result.returncode == 0, result.stderr
+    log_lines = log_path.read_text(encoding="utf-8").splitlines()
+    preflight_idx = next(i for i, line in enumerate(log_lines) if "rag_app.eval.preflight" in line)
+    shadow_idx = next(i for i, line in enumerate(log_lines) if "rag_app.eval.shadow" in line)
+    activate_idx = next(i for i, line in enumerate(log_lines) if "--activate 2" in line)
+    assert preflight_idx < shadow_idx < activate_idx
 
 
 @needs_bash
@@ -140,25 +273,30 @@ def test_interrupt_before_the_eval_verdict_rolls_back_too(tmp_path: Path) -> Non
     about -- the lock-wrapping itself is proven separately, by the two tests above."""
     venv = _make_fake_venv(tmp_path, activate_exit=0, eval_exit=0)
     log_path = tmp_path / "log.txt"
-
-    proc = subprocess.Popen(
-        ["bash", str(SCRIPT), "2", "1"],
-        cwd=REPO_ROOT,
-        env=_env(
-            tmp_path,
-            venv,
-            PROMOTE_CORPUS_VERSION_LOCKED="1",  # bypass the with-lock.sh re-exec
-            FAKE_EVAL_SLEEP="5",  # long enough to interrupt mid-eval, reliably
-        ),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    # Give the script time to reach (and log) "activate 2" and start the (sleeping) fake
-    # eval gate call before interrupting it.
-    time.sleep(1)
-    proc.send_signal(signal.SIGINT)
-    stdout, stderr = proc.communicate(timeout=30)
+    ollama = _make_fake_ollama(tmp_path)
+    try:
+        proc = subprocess.Popen(
+            ["bash", str(SCRIPT), "2", "1"],
+            cwd=REPO_ROOT,
+            env=_env(
+                tmp_path,
+                venv,
+                ollama_pid=ollama.pid,
+                PROMOTE_CORPUS_VERSION_LOCKED="1",  # bypass the with-lock.sh re-exec
+                FAKE_EVAL_SLEEP="5",  # long enough to interrupt mid-eval, reliably
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # Give the script time to reach (and log) "activate 2" and start the (sleeping) fake
+        # eval gate call before interrupting it.
+        time.sleep(1)
+        proc.send_signal(signal.SIGINT)
+        stdout, stderr = proc.communicate(timeout=30)
+    finally:
+        ollama.terminate()
+        ollama.wait(timeout=10)
 
     assert proc.returncode == 130, f"stdout={stdout!r} stderr={stderr!r}"
     assert "interrupted" in stdout
