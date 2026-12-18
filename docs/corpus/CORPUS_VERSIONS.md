@@ -1,7 +1,8 @@
 # Corpus versions: multi-corpus coexistence + the extended fetch
 
 > T17.pre.0 / T17.pre.0a / T17.pre.0b / T17.pre.0c / T17.pre.2 (block `17-A`); T17.pre.3 /
-> T17.pre.5 (block `17-B`, ingest + activate + promotion procedure). Code:
+> T17.pre.5 (block `17-B`, ingest + activate + promotion procedure); DEC-149 = A (block
+> `corpus-v2-superset`, corpus v2 rebuilt as a superset of v1). Code:
 > `backend/migrations/versions/0019_corpus_versions.py`, `backend/src/rag_app/indexing.py`,
 > `backend/src/rag_app/retrieval.py`, `backend/src/rag_app/ingestion/pipeline.py`,
 > `backend/src/rag_app/ingestion/__main__.py`, `scripts/fetch_corpus.py`,
@@ -71,26 +72,81 @@ now validates every item's `title`/`notes`/`url` through `rag_app.corpus.metadat
 (`DEFAULT_PROFILE.attribution`) once at the manifest's top level -- the wiring
 `docs/corpus/CORPUS_PROFILE.md`'s own "self-reported boundaries" named as not done yet.
 
-## Ingesting a second corpus version (T17.pre.3, block 17-B)
+### `--extended` is a SUPERSET of v1, not a disjoint corpus (DEC-149 = A)
+
+**Problem (evidence `~/secrag-agent-logs/corpus-promote-v2-20261218.log`).** The first
+real promotion attempt of corpus version 2 failed the eval gate with
+`retrieval_recall=0.000`: 0 of the golden set's 6 expected `expected_doc` slugs existed in
+v2 at all. Two separate gaps: (1) `cheatsheet_series_sources()`'s naive slug
+(`cs-<filename>`) duplicated the `-cheat-sheet` suffix every real OWASP Cheat Sheet Series
+filename already has (`cs-sql-injection-prevention-cheat-sheet` vs. v1's own
+`cs-sql-injection-prevention`); (2) the extended fetch never included v1's documents at
+all (the OWASP Top 10 editions, the 2 curated PDFs).
+
+**Fix.** `scripts/fetch_corpus.py`:
+
+- `_cheat_sheet_slug()` strips a trailing `-cheat-sheet` suffix from every extended cheat
+  sheet slug -- the `cs-` prefix already says "this is a cheat sheet", so every extended
+  slug now uses v1's own naming scheme, not just the ones DEC-149 happened to name.
+- `superset_sources()` = v1's `SOURCES` (rebased into `EXTENDED_MD_DIR`/`EXTENDED_PDF_DIR`
+  via `dataclasses.replace`) + every Cheat Sheet Series/ASVS item NOT already covered by a
+  v1 slug (`_dedupe_by_slug`; v1's curated, `master`-pinned metadata wins any collision --
+  never duplicated). `--extended`'s manifest IS this superset now; the plain default
+  command (no `--extended`) is completely unaffected.
+
+**The `chunk_uid`/document-slug collision this creates, and how it is avoided.**
+`chunk_uid` stays GLOBALLY unique (migration 0001, kept by 0019 on purpose -- see "Schema"
+above). Re-chunking the SAME document under its SAME v1 slug would reproduce the exact
+`f"{slug}::{ordinal}"` ids v1's own chunks already own in the database, and
+`indexing._upsert_document`'s DA-17-B-1 guard (`CorpusVersionSlugCollisionError`) was
+written specifically to refuse a document slug that already has chunks under a different
+corpus version -- exactly the situation a deliberate superset creates on purpose. Both are
+now opt-in, narrow escape hatches (default `False`, every existing caller unaffected):
+
+- `ingestion.pipeline.run_ingestion(..., allow_default_slug_overlap=True)` /
+  `python -m rag_app.ingestion --allow-default-slug-overlap`: lets a manifest share slugs
+  with the default corpus manifest, but ONLY when the colliding item's `title`/`url` are
+  IDENTICAL to the default manifest's own entry (proof it is the same document, not an
+  accidental rename -- any other mismatch still raises `SlugCollisionError`, unchanged).
+  Every chunk of a COLLIDING slug gets its id namespaced with the manifest's own file stem
+  (`f"{slug}::{manifest_path.stem}::{ordinal}"`) so it can never collide with the default
+  manifest's own `chunk_uid` values in the database; a non-colliding slug's id is
+  completely unchanged.
+- `indexing.index_chunks(..., allow_cross_version_slug_reuse=True)` /
+  `python -m rag_app.indexing --allow-cross-version-slug-reuse`: lets `_upsert_document`
+  reuse a slug that already has chunks under a different corpus version, but ONLY when the
+  EXISTING document row's `title`/`source` are IDENTICAL to the new record's -- otherwise
+  `CorpusVersionSlugCollisionError` still raises exactly as before.
+
+Both checks are symmetric and narrow on purpose: they let through a PROVEN-identical
+document reuse (the only thing DEC-149 asks for) while still catching a genuine
+accidental collision exactly as DA-17-B-1 originally intended.
+
+## Ingesting a second corpus version (T17.pre.3, block 17-B; DEC-149 updates step 1-3)
 
 The extended fetch's manifest is now wired into the ingestion pipeline, into its OWN
 output directories so it never overwrites the default corpus (version 1):
 
 ```bash
-# 1. fetch (heavy: real network, ~100+ files) -- already covered by block 17-A
+# 1. fetch (heavy: real network, ~100+ files) -- now the v1-superset (DEC-149)
 python scripts/fetch_corpus.py --extended
 
-# 2. ingest into separate dirs (never touches data/markdown or data/chunks)
+# 2. ingest into separate dirs (never touches data/markdown or data/chunks); the v1
+#    overlap is deliberate (DEC-149), hence --allow-default-slug-overlap
 cd backend && PYTHONPATH=src python -m rag_app.ingestion \
   --data-dir ../data \
   --manifest ../data/corpus_manifest_extended.json \
   --raw-md-dir ../data/raw_md_extended \
+  --raw-pdf-dir ../data/raw_pdfs_extended \
   --markdown-out ../data/markdown_extended \
-  --chunks-out ../data/chunks_extended
+  --chunks-out ../data/chunks_extended \
+  --allow-default-slug-overlap
 
 # 3. index as corpus version 2, NOT active yet (register_corpus_version is automatic,
-#    active=False by default -- see indexing.main)
+#    active=False by default -- see indexing.main); --allow-cross-version-slug-reuse for
+#    the same deliberate v1 overlap (DEC-149)
 PYTHONPATH=src python -m rag_app.indexing \
+  --allow-cross-version-slug-reuse \
   --chunks ../data/chunks_extended/chunks.jsonl \
   --manifest ../data/chunks_extended/chunks.manifest.json \
   --corpus-version 2
@@ -129,6 +185,12 @@ ingested (step 1 above is also not run in this block, same rule).
   slug reused by two simultaneously-active corpus versions is not specially handled -- it
   would upsert the later version's metadata onto the same document row. Explicit document
   removal (`corpus-retire`) is a separate, later block.
+  **Amended by DEC-149 (block `corpus-v2-superset`):** the convention is now deliberately
+  VIOLATED on purpose for v1/v2's overlapping documents (v2 is a superset of v1, same
+  slug, same document) -- see the "`--extended` is a SUPERSET of v1" section above for the
+  narrow, identity-checked opt-ins (`allow_default_slug_overlap` /
+  `allow_cross_version_slug_reuse`) that make this safe without reopening the door to an
+  accidental collision.
 - **Partial HNSW index, not `pgvector`'s `hnsw.iterative_scan`.** The iterative-scan GUC
   (a WHERE-filtered-ANN alternative needing no index rebuild on activation) was
   considered, but this repo's pinned `pgvector/pgvector:pg16` image was not checked to
@@ -149,14 +211,21 @@ ingested (step 1 above is also not run in this block, same rule).
   (their `expected_doc` slugs are best-effort from the public OWASP Cheat Sheet Series/ASVS
   filenames known at the time of writing -- they MUST be cross-checked against the actual
   `corpus_manifest_extended.json` once that heavy fetch runs, before any item moves into
-  the gating golden set).
+  the gating golden set). **DEC-149 (block `corpus-v2-superset`):** every draft item's
+  `expected_doc` was renormalised (the `-cheat-sheet` suffix dropped) to match the fixed
+  slug scheme -- still a best-effort filename guess, still not cross-checked against a
+  REAL manifest (that heavy fetch has still not run).
 - **`chunk_uid` MUST stay globally unique even across two different corpus versions**
   (the pre-existing global unique constraint was deliberately kept, not dropped, to keep
   migration 0019 expand-only) -- relies on the convention that different corpora produce
   different document slugs (so different `chunk_uid` strings too); see `indexing.
   _upsert_document`'s own docstring. Retiring the now-redundant global constraint/index is
   left to a later, explicitly owner-approved migration, once it is a real maintenance/cost
-  concern.
+  concern. **Amended by DEC-149:** for the v1/v2 superset's intentionally-shared document
+  slugs, `ingestion.pipeline.run_ingestion`'s `allow_default_slug_overlap` namespaces
+  those specific chunk ids with the manifest's own file stem instead, so this global
+  uniqueness constraint is still satisfied without relying on the (now intentionally
+  broken, for those slugs only) "different corpora, different slugs" convention.
 - **`version` (OWASP edition filter) vs. `corpus_version` (which loaded corpus) are the two
   real concepts; `version` was NOT renamed to `edition` (DA-17-A-4).** T17.pre.0b's plan
   text named the API parameter `edition`; this block kept `version` instead, for backward

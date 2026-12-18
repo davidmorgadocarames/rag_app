@@ -228,3 +228,141 @@ def test_run_ingestion_on_the_default_manifest_itself_never_checks_for_collision
     run_ingestion(data_dir, chunk_size=500, chunk_overlap=0)  # must not raise
 
     assert (data_dir / "chunks" / "chunks.jsonl").exists()
+
+
+# --- T-corpus-v2-superset (DEC-149 = A): allow_default_slug_overlap -------------------
+
+
+def test_run_ingestion_allows_an_identical_slug_overlap_when_opted_in(tmp_path: Path) -> None:
+    """DEC-149 = A: fails on pre-fix code -- ``allow_default_slug_overlap`` does not
+    exist, so a deliberate v1-superset manifest (same slug, same title/url -- the SAME
+    document kept under v1's slug on purpose) was refused exactly like a genuine
+    accidental collision."""
+    data_dir = _make_data_dir(tmp_path)  # default manifest has slug "doc-a"
+    (data_dir / "raw_md_extended").mkdir(parents=True)
+    (data_dir / "raw_md_extended" / "doc-a.md").write_text(
+        "# Heading\n\nSome genuine security content about SQL injection.\n",
+        encoding="utf-8",
+    )
+    superset_manifest = {
+        "items": [
+            {
+                "slug": "doc-a",  # same slug, same title/url: the SAME document as v1's
+                "kind": "md",
+                "filename": "doc-a.md",
+                "title": "Doc A",
+                "version": "2021",
+                "url": "https://example.com/doc-a",
+                "effective_date": None,
+                "category_rank": 1,
+            }
+        ]
+    }
+    (data_dir / "corpus_manifest_extended.json").write_text(
+        json.dumps(superset_manifest), encoding="utf-8"
+    )
+
+    run_ingestion(  # must not raise
+        data_dir,
+        chunk_size=500,
+        chunk_overlap=0,
+        manifest_path=data_dir / "corpus_manifest_extended.json",
+        raw_md_dir=data_dir / "raw_md_extended",
+        markdown_dir=data_dir / "markdown_extended",
+        chunks_dir=data_dir / "chunks_extended",
+        allow_default_slug_overlap=True,
+    )
+
+    extended_chunks = (data_dir / "chunks_extended" / "chunks.jsonl").read_text(encoding="utf-8")
+    # Namespaced id (never "doc-a::0", which is the GLOBALLY-unique chunk_uid the default
+    # corpus's own re-indexed chunk for "doc-a" would use in the database).
+    assert '"id": "doc-a::corpus_manifest_extended::0"' in extended_chunks
+    assert '"doc_slug": "doc-a"' in extended_chunks  # document identity still shared
+
+
+def test_run_ingestion_still_refuses_a_slug_overlap_with_different_metadata_even_when_opted_in(
+    tmp_path: Path,
+) -> None:
+    """DEC-149 = A: the opt-in only ever lets through a PROVEN-identical document -- a
+    colliding slug with a DIFFERENT title/url is still refused, same as DA-17-B-1's
+    original intent (never silently overwrite a different document's metadata)."""
+    data_dir = _make_data_dir(tmp_path)  # default manifest's doc-a has title "Doc A"
+    (data_dir / "raw_md_extended").mkdir(parents=True)
+    (data_dir / "raw_md_extended" / "doc-a.md").write_text(
+        "# Heading\n\nColliding slug, genuinely different content.\n", encoding="utf-8"
+    )
+    colliding_manifest = {
+        "items": [
+            {
+                "slug": "doc-a",
+                "kind": "md",
+                "filename": "doc-a.md",
+                "title": "Doc A (extended, DIFFERENT)",
+                "version": "current",
+                "url": "https://example.com/doc-a-extended",
+                "effective_date": None,
+                "category_rank": None,
+            }
+        ]
+    }
+    (data_dir / "corpus_manifest_extended.json").write_text(
+        json.dumps(colliding_manifest), encoding="utf-8"
+    )
+
+    with pytest.raises(SlugCollisionError, match="doc-a"):
+        run_ingestion(
+            data_dir,
+            chunk_size=500,
+            chunk_overlap=0,
+            manifest_path=data_dir / "corpus_manifest_extended.json",
+            raw_md_dir=data_dir / "raw_md_extended",
+            markdown_dir=data_dir / "markdown_extended",
+            chunks_dir=data_dir / "chunks_extended",
+            allow_default_slug_overlap=True,
+        )
+    assert not (data_dir / "chunks_extended").exists()
+
+
+def test_run_ingestion_does_not_namespace_non_colliding_slugs_even_when_opted_in(
+    tmp_path: Path,
+) -> None:
+    """DEC-149 = A: ``allow_default_slug_overlap=True`` must not change the id of a chunk
+    whose slug never collided with the default manifest in the first place -- today's
+    already-shipped plain ``--extended`` (no v1 overlap) ingestion keeps its exact id
+    shape."""
+    data_dir = _make_data_dir(tmp_path)  # default manifest has slug "doc-a" only
+    (data_dir / "raw_md_extended").mkdir(parents=True)
+    (data_dir / "raw_md_extended" / "doc-c.md").write_text(
+        "# Heading\n\nNo collision here.\n", encoding="utf-8"
+    )
+    disjoint_manifest = {
+        "items": [
+            {
+                "slug": "doc-c",
+                "kind": "md",
+                "filename": "doc-c.md",
+                "title": "Doc C",
+                "version": "current",
+                "url": "https://example.com/doc-c",
+                "effective_date": None,
+                "category_rank": None,
+            }
+        ]
+    }
+    (data_dir / "corpus_manifest_extended.json").write_text(
+        json.dumps(disjoint_manifest), encoding="utf-8"
+    )
+
+    run_ingestion(
+        data_dir,
+        chunk_size=500,
+        chunk_overlap=0,
+        manifest_path=data_dir / "corpus_manifest_extended.json",
+        raw_md_dir=data_dir / "raw_md_extended",
+        markdown_dir=data_dir / "markdown_extended",
+        chunks_dir=data_dir / "chunks_extended",
+        allow_default_slug_overlap=True,
+    )
+
+    extended_chunks = (data_dir / "chunks_extended" / "chunks.jsonl").read_text(encoding="utf-8")
+    assert '"id": "doc-c::0"' in extended_chunks
