@@ -14,8 +14,8 @@ exactly one of them to the returned `Answer.abstention_reason`:
 | Code | Meaning | Real producer today |
 |---|---|---|
 | `no_chunks` | Retrieval returned zero chunks — nothing to even try to answer from. | `generation.answer_from_chunks` / `.answer_question_stream`, the `if not chunks:` branch. |
-| `below_threshold` | Chunks were retrieved, but the model itself judged them insufficient (`INSUFFICIENT_CONTEXT` sentinel). | `generation.parse_answer`. |
-| `contradictory_evidence` | The answer cited real chunks, but the independent groundedness judge found the claim is NOT actually supported by them. | `generation.check_groundedness` / `._check_groundedness_counted`, the "not grounded" branch. |
+| `below_threshold` | Chunks were retrieved, but either the model itself judged them insufficient (`INSUFFICIENT_CONTEXT` sentinel), OR (T-answerability-check, DEC-151 block 2) the independent verifier judged the CONTEXT does not actually answer the QUESTION at all — a real chunk can be genuinely on-topic and still never address the specific procedure asked for (nginx/AWS IAM/malware/Cisco: see below). | `generation.parse_answer` (the model's own sentinel) and `generation.check_groundedness` / `._check_groundedness_counted`'s new `sufficiency == "insufficient"` branch (takes priority over "not grounded" — see next row). |
+| `contradictory_evidence` | The answer cited real chunks, but the independent groundedness judge found the claim is NOT actually supported by them (the context DOES answer the question; the claim just misreads/contradicts it). | `generation.check_groundedness` / `._check_groundedness_counted`, the "not grounded AND sufficiency != insufficient" branch. |
 | `unsupported_claim` | A claim with no valid citation at all (T15.21.1 sufficiency control, DEC-118), or no real claim at all (citation-markers-only/empty body, the F70 retry guard) — both are "a claim nothing backs". | The "no citations" branch and the "still citation-only/empty after retry" branch, both in `answer_from_chunks`/`answer_question_stream`. |
 | `loop_limit` | An iterative task (the Phase 17/20 writer-reviewer loop, DEC-092 C1) exhausted its max rounds with no accepted result. | **None yet — see "Self-reported boundary" below.** |
 
@@ -88,6 +88,58 @@ not an LLM judge).
   tests (`backend/tests/test_abstention_contract.py`, both the plain and stream path, a
   scripted fake chat client) still exist unchanged — they cover the SAME codes at the unit
   level, with zero DB/retrieval, as a cheap/fast complement to the real exam items.
+
+## Sufficiency check (T-answerability-check, DEC-151 block 2)
+
+The cascade review (status/proposals, 2026-12-18, corpus v2 eval) found that `below_threshold`
+depended ONLY on the model's own willingness to say `INSUFFICIENT_CONTEXT` — there was no
+check anywhere for "does the retrieved CONTEXT actually answer THIS question", as opposed to
+"is every claim in the answer backed by some chunk". With a large corpus (v2, 172 documents)
+almost any question finds SOME real, on-topic chunk, so the model answered with genuinely
+real citations that never actually explained the specific procedure asked for (nginx reverse
+proxy setup, AWS IAM key rotation, Linux malware detection, Cisco switch hardening — all
+"neighbour" topics the corpus mentions in passing but does not cover).
+
+`generation.check_groundedness` / `._check_groundedness_counted` now ask the SAME verifier LLM
+call (0 extra calls, cascade option C) a second, independent question in the SAME reply:
+`GroundednessVerdict.sufficiency` is one of `"sufficient"` / `"partial"` / `"insufficient"`.
+Mapping, in priority order:
+
+1. `sufficiency == "insufficient"` → full abstention, `below_threshold` — regardless of
+   `grounded` (the nginx/AWS IAM/malware/Cisco fix; also DEC-151 point 3: the malware item's
+   old `contradictory_evidence` mismatch was the SAME root cause, not a separate bug).
+2. `not grounded` (and sufficiency is not `"insufficient"`) → `contradictory_evidence`,
+   unchanged from before this block.
+3. `sufficiency == "partial"` → **not** an abstention. The answer is returned as-is (the
+   covered part, unchanged) with a clearly stated gap appended
+   (`assistant.replies.partial_coverage_note`, e.g. "Not covered by the corpus: <X>.") — DEC-094's
+   "answer the covered part, state clearly what is not covered", extended from compound
+   questions to a single question the corpus only partly covers.
+4. `sufficiency == "sufficient"` and grounded → the normal, unchanged answer.
+
+**Self-reported boundary:** the verdict is still a small, bounded LLM call (qwen2.5:7b locally)
+— it is not infallible, and a PARTIAL verdict with no parseable `UNCOVERED:` phrase downgrades
+to `"insufficient"` rather than showing a reply with a missing gap statement (see
+`generation._parse_groundedness_verdict`'s own docstring). The streaming path shows raw
+preview tokens to the user BEFORE this check runs (the SAME pre-existing architectural
+boundary the groundedness check already had — see `docs/adr/adr_phase14_assistant.md`), not a
+new gap this block introduces.
+
+## "What is left to explain?" follow-up (user amendment Q5)
+
+A user who received a PARTIAL answer can ask a follow-up naming the gap ("what is left to
+explain?" / "¿qué falta por explicar?", a small fixed set of phrasings,
+`assistant.replies.match_coverage_followup_language`). This is resolved deterministically —
+never retrieval, never an LLM call, never the router's classification — by reusing the
+EXISTING conversation-memory mechanism: `last_turn` (`assistant.memory.format_last_turn`,
+already read by every conversational entry point since block `14-C1`) literally contains the
+previous answer's own `partial_coverage_note` line; `assistant.replies.extract_uncovered_note`
+reads it back out, and `generation._coverage_followup_answer` returns the fixed "here is what
+my previous answer did not cover: X" reply. `None` (falls through to the normal pipeline)
+whenever there is no `last_turn`, the phrasing does not match, or the previous turn was not a
+partial-coverage answer. Wired only into `generation.answer_question_stream` (the one entry
+point with real conversation memory — `answer_question`/`POST /chat` is deliberately stateless,
+see `assistant.memory`'s own module docstring).
 
 ## Self-reported boundary: `loop_limit` is dormant
 
