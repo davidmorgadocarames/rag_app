@@ -2,6 +2,11 @@
 curated default ``SOURCES`` list) and wiring the corpus-profile metadata validator
 (T17.pre.6) into the manifest writer. No real network: every ``urllib`` call is mocked,
 same convention ``test_corpus_profile.py`` already uses for loading this script.
+
+DEC-149 = A (block ``corpus-v2-superset``): ``--extended`` is now a SUPERSET of the
+curated default corpus (every v1 document, v1's slug scheme, no duplicate documents) --
+see ``superset_sources``/``_cheat_sheet_slug``/``_dedupe_by_slug`` and the tests near the
+bottom of this file.
 """
 
 from __future__ import annotations
@@ -102,7 +107,11 @@ def test_cheatsheet_series_sources_parses_the_github_listing_and_skips_non_markd
 
     assert len(sources) == 1  # the dir entry and the .html entry were skipped
     source = sources[0]
-    assert source.slug == "cs-sql-injection-prevention-cheat-sheet"
+    # DEC-149 = A (corpus-v2-superset): normalised slug drops the redundant
+    # "-cheat-sheet" suffix so it matches v1's own "cs-sql-injection-prevention"
+    # (docs/corpus/CORPUS_VERSIONS.md) -- this is the exact bug the evidence log
+    # (~/secrag-agent-logs/corpus-promote-v2-20261218.log) names.
+    assert source.slug == "cs-sql-injection-prevention"
     expected_url = (
         f"{module.RAW}/CheatSheetSeries/{RESOLVED_SHA}/cheatsheets/"
         "SQL_Injection_Prevention_Cheat_Sheet.md"
@@ -144,7 +153,7 @@ def test_cheatsheet_series_sources_skips_an_unsafe_listing_name(
     sources = module.cheatsheet_series_sources()
 
     assert len(sources) == 1
-    assert sources[0].slug == "cs-normal-cheat-sheet"
+    assert sources[0].slug == "cs-normal"  # DEC-149: "-cheat-sheet" suffix stripped
 
 
 def test_asvs_sources_reuses_a_provided_ref_without_resolving(
@@ -181,6 +190,10 @@ def test_extended_fetch_writes_its_own_manifest_with_attribution(
     extended_manifest = tmp_path / "corpus_manifest_extended.json"
     monkeypatch.setattr(module, "EXTENDED_MD_DIR", extended_dir)
     monkeypatch.setattr(module, "EXTENDED_MANIFEST_PATH", extended_manifest)
+    # DEC-149 (corpus-v2-superset): --extended is now a SUPERSET of SOURCES too -- empty
+    # it out here to isolate this test to the Cheat Sheet Series/ASVS listing behaviour
+    # alone (the merge itself has its own dedicated tests below).
+    monkeypatch.setattr(module, "SOURCES", [])
     monkeypatch.setattr(
         module.urllib.request,
         "urlopen",
@@ -329,6 +342,7 @@ def test_extended_run_stops_early_once_the_total_cap_is_reached(
     extended_manifest = tmp_path / "corpus_manifest_extended.json"
     monkeypatch.setattr(module, "EXTENDED_MD_DIR", extended_dir)
     monkeypatch.setattr(module, "EXTENDED_MANIFEST_PATH", extended_manifest)
+    monkeypatch.setattr(module, "SOURCES", [])  # DEC-149: isolate from the v1 merge
     listing = [
         {"name": "One_Cheat_Sheet.md", "type": "file"},
         {"name": "Two_Cheat_Sheet.md", "type": "file"},
@@ -342,3 +356,155 @@ def test_extended_run_stops_early_once_the_total_cap_is_reached(
     assert statuses.count("downloaded") == 1  # the first source alone exceeds the cap
     assert "skipped" in statuses  # every later source stopped early, not downloaded
     assert exit_code == 0  # "skipped" is not a failure
+
+
+# --- DEC-149 = A (block corpus-v2-superset): v2 is a SUPERSET of v1 --------------------
+
+EVAL_DIR = REPO_ROOT / "eval"
+
+
+def _all_golden_expected_docs() -> set[str]:
+    """Every ``expected_doc`` (top-level or nested in a dialogue's ``turns``) across every
+    ``eval/golden_set*.jsonl`` file -- the exact glob DEC-149's Done-when names."""
+    docs: set[str] = set()
+    for path in sorted(EVAL_DIR.glob("golden_set*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if row.get("expected_doc"):
+                docs.add(row["expected_doc"])
+            for turn in row.get("turns", []):
+                if turn.get("expected_doc"):
+                    docs.add(turn["expected_doc"])
+    return docs
+
+
+def _fake_urlopen_for_superset(
+    cheatsheet_listing: list[dict[str, Any]],
+    asvs_listing: list[dict[str, Any]],
+    file_body: bytes,
+    *,
+    resolved_sha: str = RESOLVED_SHA,
+):
+    """Like ``_fake_urlopen_factory`` but routes the Cheat Sheet Series and ASVS listing
+    calls to DIFFERENT fixtures (needed to prove the merge covers both collections with
+    realistic, distinct filenames, not just whichever one a single shared listing
+    happens to be)."""
+
+    def _fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:  # noqa: ARG001
+        url = request.full_url if hasattr(request, "full_url") else request
+        if "/commits/" in url:
+            return _FakeResponse(json.dumps({"sha": resolved_sha}).encode("utf-8"))
+        if "CheatSheetSeries" in url and "api.github.com" in url:
+            return _FakeResponse(json.dumps(cheatsheet_listing).encode("utf-8"))
+        if "ASVS" in url and "api.github.com" in url:
+            return _FakeResponse(json.dumps(asvs_listing).encode("utf-8"))
+        return _FakeResponse(file_body)
+
+    return _fake_urlopen
+
+
+# A realistic-shaped extended listing: every filename the project's own draft golden set
+# (``eval/golden_set_extended_draft.jsonl``) expects, PLUS 2 cheat sheets that collide
+# with v1's curated set by slug (same real OWASP filenames) -- proves both the "every
+# golden expected_doc resolves" and the "no duplicate documents" halves of DEC-149 at once.
+_SUPERSET_CHEATSHEET_LISTING = [
+    {"name": "Cross_Site_Scripting_Prevention_Cheat_Sheet.md", "type": "file"},
+    {"name": "Cross_Site_Request_Forgery_Prevention_Cheat_Sheet.md", "type": "file"},
+    {"name": "Authentication_Cheat_Sheet.md", "type": "file"},
+    {"name": "Session_Management_Cheat_Sheet.md", "type": "file"},
+    {"name": "Password_Storage_Cheat_Sheet.md", "type": "file"},
+    {"name": "Input_Validation_Cheat_Sheet.md", "type": "file"},
+    {"name": "Secrets_Management_Cheat_Sheet.md", "type": "file"},
+    {"name": "File_Upload_Cheat_Sheet.md", "type": "file"},
+    {"name": "Server_Side_Request_Forgery_Prevention_Cheat_Sheet.md", "type": "file"},
+    # Collide with v1's curated SOURCES by (normalised) slug -- must be deduped, v1 wins.
+    {"name": "SQL_Injection_Prevention_Cheat_Sheet.md", "type": "file"},
+    {"name": "OS_Command_Injection_Defense_Cheat_Sheet.md", "type": "file"},
+]
+_SUPERSET_ASVS_LISTING = [
+    {"name": "0x10-V1-Architecture.md", "type": "file"},
+    {"name": "0x11-V2-Authentication.md", "type": "file"},
+    {"name": "0x12-V4-Access-Control.md", "type": "file"},
+]
+
+
+def test_every_v1_document_slug_is_a_subset_of_the_superset(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEC-149 = A: fails on pre-fix code (``superset_sources`` does not exist; the plain
+    ``--extended`` fetch never included v1's documents at all, e.g. the OWASP Top 10
+    editions -- see docs/corpus/CORPUS_VERSIONS.md)."""
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        _fake_urlopen_for_superset([], [], b"# x"),
+    )
+
+    sources = module.superset_sources()
+
+    v1_slugs = {s.slug for s in module.SOURCES}
+    superset_slugs = {s.slug for s in sources}
+    assert v1_slugs <= superset_slugs
+
+
+def test_superset_sources_has_no_duplicate_slugs_and_v1_wins_collisions(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEC-149 = A: a cheat sheet present in BOTH v1's curated set and the full Cheat
+    Sheet Series listing (e.g. SQL Injection Prevention) must appear exactly ONCE in the
+    superset, keeping v1's own (curated, ``master``-pinned) ``Source`` -- never the
+    extended listing's duplicate. Fails on pre-fix code: there was no dedup at all, or the
+    slugs never matched in the first place (the suffix bug), so this never had a chance to
+    be tested."""
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        _fake_urlopen_for_superset(_SUPERSET_CHEATSHEET_LISTING, _SUPERSET_ASVS_LISTING, b"# x"),
+    )
+
+    sources = module.superset_sources()
+
+    slugs = [s.slug for s in sources]
+    assert len(slugs) == len(set(slugs))  # no duplicate slugs anywhere in the superset
+
+    v1_sql_injection = next(s for s in module.SOURCES if s.slug == "cs-sql-injection-prevention")
+    superset_sql_injection = next(s for s in sources if s.slug == "cs-sql-injection-prevention")
+    # v1's Source metadata won the collision, unchanged except for its rebased dest dir.
+    assert superset_sql_injection.url == v1_sql_injection.url
+    assert superset_sql_injection.title == v1_sql_injection.title
+    assert superset_sql_injection.base_dir == module.EXTENDED_MD_DIR
+
+
+def test_every_golden_expected_doc_is_a_subset_of_the_superset(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DEC-149 = A: fails on pre-fix code -- evidence
+    ~/secrag-agent-logs/corpus-promote-v2-20261218.log recorded 0 of the golden set's 6
+    expected_doc slugs resolving in corpus version 2."""
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        _fake_urlopen_for_superset(_SUPERSET_CHEATSHEET_LISTING, _SUPERSET_ASVS_LISTING, b"# x"),
+    )
+
+    sources = module.superset_sources()
+
+    slugs = {s.slug for s in sources}
+    golden_docs = _all_golden_expected_docs()
+    assert golden_docs, "expected at least one golden expected_doc to check against"
+    missing = golden_docs - slugs
+    assert (
+        not missing
+    ), f"golden expected_doc slug(s) missing from the v2 superset: {sorted(missing)}"
+
+
+def test_cheat_sheet_slug_strips_only_a_trailing_cheat_sheet_suffix(module: ModuleType) -> None:
+    """Direct unit test of the normalisation DEC-149 relies on -- a filename that does NOT
+    end in "Cheat_Sheet" is left alone (no over-eager stripping)."""
+    assert module._cheat_sheet_slug("SQL_Injection_Prevention_Cheat_Sheet") == (
+        "cs-sql-injection-prevention"
+    )
+    assert module._cheat_sheet_slug("Some_Other_Document") == "cs-some-other-document"

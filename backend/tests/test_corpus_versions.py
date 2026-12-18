@@ -39,8 +39,8 @@ class _ConstEmbedder:
         return [list(_CONST_VECTOR) for _ in texts]
 
 
-def _record(uid: str, slug: str, text_: str) -> dict[str, Any]:
-    return {"id": uid, "doc_slug": slug, "text": text_, "ordinal": 0, "version": "2021"}
+def _record(uid: str, slug: str, text_: str, **extra: Any) -> dict[str, Any]:
+    return {"id": uid, "doc_slug": slug, "text": text_, "ordinal": 0, "version": "2021", **extra}
 
 
 def test_corpus_versions_table_backfilled_as_version_1_active(db_engine: Engine) -> None:
@@ -139,6 +139,98 @@ def test_upsert_document_refuses_a_slug_that_already_belongs_to_a_different_corp
         ).scalar_one()
     assert v2_chunk_count == 0
     assert v1_text == "v1 text"
+
+
+def test_upsert_document_allows_the_same_slug_across_versions_when_opted_in_and_identical(
+    db_engine: Engine,
+) -> None:
+    """T-corpus-v2-superset (DEC-149 = A): fails on pre-fix code --
+    ``allow_cross_version_slug_reuse`` does not exist, so a deliberate v2-superset reuse of
+    a v1 slug (same title/source: the SAME document, kept under v1's slug on purpose) was
+    refused exactly like an accidental collision."""
+    with Session(db_engine) as session:
+        register_corpus_version(session, 2)
+        index_chunks(
+            session,
+            [
+                _record(
+                    "shared2::0",
+                    "shared-doc-2",
+                    "v1 text",
+                    title="Shared Doc",
+                    source="https://example.com/shared",
+                )
+            ],
+            _ConstEmbedder(),
+            corpus_version=1,
+        )
+
+        index_chunks(  # must not raise
+            session,
+            [
+                _record(
+                    "shared2::v2::0",
+                    "shared-doc-2",
+                    "v2 text",
+                    title="Shared Doc",
+                    source="https://example.com/shared",
+                )
+            ],
+            _ConstEmbedder(),
+            corpus_version=2,
+            allow_cross_version_slug_reuse=True,
+        )
+
+        v2_text = session.execute(
+            text("SELECT text FROM chunks WHERE chunk_uid = 'shared2::v2::0'")
+        ).scalar_one()
+        v1_text = session.execute(
+            text("SELECT text FROM chunks WHERE chunk_uid = 'shared2::0'")
+        ).scalar_one()
+    assert v2_text == "v2 text"
+    assert v1_text == "v1 text"  # v1's own chunk untouched by v2's refresh
+
+
+def test_upsert_document_still_refuses_a_slug_reuse_with_different_metadata_even_when_opted_in(
+    db_engine: Engine,
+) -> None:
+    """T-corpus-v2-superset (DEC-149 = A): the opt-in only ever lets through a
+    PROVEN-identical document -- a colliding slug with a DIFFERENT title/source is still
+    refused, same as DA-17-B-1's original intent."""
+    with Session(db_engine) as session:
+        register_corpus_version(session, 2)
+        index_chunks(
+            session,
+            [
+                _record(
+                    "shared3::0",
+                    "shared-doc-3",
+                    "v1 text",
+                    title="Shared Doc",
+                    source="https://example.com/shared",
+                )
+            ],
+            _ConstEmbedder(),
+            corpus_version=1,
+        )
+
+        with pytest.raises(CorpusVersionSlugCollisionError, match="shared-doc-3"):
+            index_chunks(
+                session,
+                [
+                    _record(
+                        "shared3::v2::0",
+                        "shared-doc-3",
+                        "v2 text",
+                        title="A DIFFERENT title",
+                        source="https://example.com/shared",
+                    )
+                ],
+                _ConstEmbedder(),
+                corpus_version=2,
+                allow_cross_version_slug_reuse=True,
+            )
+        session.rollback()
 
 
 def test_reindexing_one_corpus_version_leaves_another_untouched(db_engine: Engine) -> None:

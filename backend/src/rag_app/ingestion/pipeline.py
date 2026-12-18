@@ -47,6 +47,16 @@ def _manifest_slugs(path: Path) -> set[str]:
     return {item["slug"] for item in data.get("items", []) if item.get("slug")}
 
 
+def _manifest_items_by_slug(path: Path) -> dict[str, dict[str, Any]]:
+    """Like :func:`_manifest_slugs` but keyed to the full item (T-corpus-v2-superset,
+    DEC-149) -- needed to prove an ``allow_default_slug_overlap`` collision is the SAME
+    document (identical ``title``/``url``), not an accidental rename."""
+    if not path.exists():
+        return {}
+    data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return {item["slug"]: item for item in data.get("items", []) if item.get("slug")}
+
+
 @dataclass
 class IngestStats:
     """Summary of an ingestion run."""
@@ -77,6 +87,7 @@ def run_ingestion(
     raw_pdf_dir: Path | None = None,
     markdown_dir: Path | None = None,
     chunks_dir: Path | None = None,
+    allow_default_slug_overlap: bool = False,
 ) -> IngestStats:
     """Run the full ingestion over a corpus manifest.
 
@@ -89,6 +100,25 @@ def run_ingestion(
     (``markdown_extended/``, ``chunks_extended/``), so it never overwrites the default
     corpus's ``chunks/chunks.jsonl`` that ``rag_app.indexing``'s own default/the gate's
     ``--make-seed`` step reads for corpus version 1.
+
+    ``allow_default_slug_overlap`` (T-corpus-v2-superset, DEC-149 = A, default ``False``
+    -- EVERY existing caller is unaffected): the extended fetch is now a SUPERSET of the
+    default corpus (``scripts/fetch_corpus.py``'s ``superset_sources``), so its manifest
+    intentionally shares some slugs with the default one (the same document, kept under
+    v1's slug). Passing ``True`` lets those SPECIFIC collisions through -- but only when
+    the colliding item's ``title``/``url`` are IDENTICAL to the default manifest's own
+    entry (proof it is the same document, not an accidental rename); any OTHER mismatch
+    still raises exactly as before. For every chunk of a colliding slug, the id is
+    namespaced with this manifest's own file stem (``f"{slug}::{manifest_path.stem}-
+    {ordinal}"`` instead of ``f"{slug}::{ordinal}"``) so it can never collide with the
+    GLOBALLY-unique ``chunk_uid`` the default manifest's own chunks already use in the
+    database (migration 0001's constraint is kept, not dropped -- see
+    docs/corpus/CORPUS_VERSIONS.md). **EXACTLY ONE ``::`` overall, by design**
+    (DA-corpus-v2-superset-1 fix round 2): every consumer that recovers a chunk's
+    document slug from ``chunk_uid`` (``retrieval.doc_slug``, ``agentic._doc_slug``,
+    ``features.py``, ``eval.benchmark._doc_slug``, ``eval.runner._doc_slug``) assumes a
+    SINGLE ``"<doc_slug>::<ordinal>"`` shape via ``rsplit("::", 1)[0]`` -- a second
+    ``::`` would make that return ``"<slug>::<stem>"`` instead of the real slug.
     """
     manifest_path = manifest_path or (data_dir / "corpus_manifest.json")
     raw_md_dir = raw_md_dir or (data_dir / "raw_md")
@@ -105,15 +135,42 @@ def run_ingestion(
     # manifest -- fail loudly here, before a single chunk is written, rather than letting
     # indexing silently overwrite the default corpus's document metadata later.
     default_manifest_path = data_dir / "corpus_manifest.json"
+    collision_slugs: set[str] = set()
     if manifest_path != default_manifest_path:
         this_slugs = {item["slug"] for item in manifest.get("items", []) if item.get("slug")}
-        collisions = this_slugs & _manifest_slugs(default_manifest_path)
-        if collisions:
+        collision_slugs = this_slugs & _manifest_slugs(default_manifest_path)
+        if collision_slugs and not allow_default_slug_overlap:
             raise SlugCollisionError(
-                f"{manifest_path} shares {len(collisions)} slug(s) with the default "
+                f"{manifest_path} shares {len(collision_slugs)} slug(s) with the default "
                 f"corpus manifest {default_manifest_path} (DA-17-B-1): "
-                f"{sorted(collisions)} -- rename the colliding slug(s) before ingesting."
+                f"{sorted(collision_slugs)} -- rename the colliding slug(s) before"
+                " ingesting, or pass allow_default_slug_overlap=True if this is an"
+                " intentional superset (DEC-149)."
             )
+        if collision_slugs:
+            # DEC-149: the opt-in is only for a PROVEN-identical document -- a colliding
+            # slug whose title/url differ from the default manifest's own entry is still
+            # refused, exactly as DA-17-B-1 intended.
+            # DA-corpus-v2-superset-3 (low, fix round 2): compares `title`/`url` (the
+            # manifest item's own field names); `indexing._upsert_document`'s identical
+            # opt-in check compares `title`/`source` (the `documents` table's column
+            # names) for the SAME underlying value (this function writes
+            # `record["source"] = item.get("url")` below). Cross-referenced in both
+            # files on purpose; keep them in sync.
+            this_items = {item["slug"]: item for item in manifest.get("items", [])}
+            default_items = _manifest_items_by_slug(default_manifest_path)
+            mismatched = sorted(
+                slug
+                for slug in collision_slugs
+                if this_items[slug].get("title") != default_items[slug].get("title")
+                or this_items[slug].get("url") != default_items[slug].get("url")
+            )
+            if mismatched:
+                raise SlugCollisionError(
+                    f"{manifest_path} shares {len(mismatched)} slug(s) with the default "
+                    f"corpus manifest {default_manifest_path}, but with DIFFERENT "
+                    f"title/url (not the same document, DA-17-B-1): {mismatched}"
+                )
 
     markdown_dir.mkdir(parents=True, exist_ok=True)
     chunks_dir.mkdir(parents=True, exist_ok=True)
@@ -136,11 +193,29 @@ def run_ingestion(
         slug = item["slug"]
         (markdown_dir / f"{slug}.md").write_text(markdown, encoding="utf-8")
 
+        # DEC-149 (fix round 2, DA-corpus-v2-superset-1 BLOCKER): only a slug that
+        # actually collides with the default manifest gets a namespaced id -- every other
+        # id (the overwhelming majority, including every default-manifest ingestion
+        # ever) is completely unchanged. EXACTLY ONE "::" separator overall: every
+        # consumer that recovers a chunk's document slug from `chunk_uid` assumes a
+        # SINGLE "<doc_slug>::<ordinal>" shape via `rsplit("::", 1)[0]`
+        # (`retrieval.doc_slug`, `agentic._doc_slug`, `features.py`'s 2 inline uses,
+        # `eval.benchmark._doc_slug`, `eval.runner._doc_slug`) -- an id with TWO "::"
+        # (the fix-round-1 shape, `f"{slug}::{stem}::{ordinal}"`) made `rsplit` return
+        # `"<slug>::<stem>"`, never the real slug, breaking retrieval_recall for exactly
+        # the v1-overlap documents DEC-149 exists to fix. The ordinal is never parsed
+        # back out of `chunk_uid` anywhere in this codebase (it is always read from its
+        # own `ordinal` column/record field instead), so folding it into a non-numeric,
+        # hyphenated suffix alongside the namespace is safe for every consumer above --
+        # see `test_ingestion_pipeline.py`'s round-trip test against the REAL
+        # `retrieval.doc_slug`/`eval.runner._doc_slug` helpers.
+        namespace = f"{manifest_path.stem}-" if slug in collision_slugs else ""
+
         chunks = chunk_markdown(markdown, chunk_size=chunk_size, overlap=chunk_overlap)
         for chunk in chunks:
             records.append(
                 {
-                    "id": f"{slug}::{chunk.ordinal}",
+                    "id": f"{slug}::{namespace}{chunk.ordinal}",
                     "doc_slug": slug,
                     "source": item.get("url"),
                     "title": item.get("title"),
