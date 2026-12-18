@@ -1255,3 +1255,98 @@ an attacker act as a legitimate identity even in the worst case on this platform
 push/drill/init-bucket scripts under `scripts/backup/local/` are unchanged — they still reach
 `backup-store` via the same loopback endpoint as before, now documented as the deliberate
 reason the host port stays published.
+
+(Superseded by DEC-150/`backup-jobs-in-net` below: the host port described above no longer
+exists.)
+
+## backup-jobs-in-net (2026-12-18): DEC-150, close the host-port bypass fully
+
+**Decision.** DA-backup-net-docker-1 found that `backup-net-docker`'s network boundary did
+nothing against the `host.docker.internal` route: on Docker Desktop, ANY container on the host
+reached `backup-store`'s loopback-only port, no opt-in required. The user decided (DEC-150 =
+option 1, 2026-12-18 08:43) to close this fully: run `push.sh`/`drill.sh`/`init_bucket.sh` as
+one-shot containers on `backup-net` instead of accepting the residual, adding a host firewall
+rule, or trying another loopback alias.
+
+**Design.** `backup-store`'s `ports:` mapping is removed entirely — nothing publishes anything
+to the host any more. A new one-shot service, `objlock-job`, joins `backup-net` and runs
+`scripts/backup/local/s3_objlock.py` (bind-mounted read-only; pure stdlib, no app code, no
+second image to build/maintain) with the same pinned base image/digest as
+`backend/Dockerfile.jobs`'s slim `jobs` image (X1 parity — one less image to version-track).
+`push.sh`/`drill.sh`/`init_bucket.sh` keep their names, paths and cron/Task Scheduler
+invocation unchanged (the brief's "host entry points must keep working" requirement); what
+changed inside each is only the ONE line that used to run `python3 s3_objlock.py ...` directly
+against the host port — it now runs `docker compose -f deploy/backup/compose.backup.yml run
+--rm -T -e ACCESS_KEY_ID=... -e SECRET_ACCESS_KEY=... objlock-job <cmd> ...` instead. Credentials
+reach `objlock-job` exactly the way they reached the bare `python3` process before: as
+environment variables on that one process/container, never written to a file, never logged
+(unchanged `-e`/env convention, just moved from a bare subprocess env to a `docker compose run
+-e` flag). `push.sh` additionally bind-mounts the age-encrypted dump it just produced
+(`-v $dump:/dump.age:ro`) so `objlock-job` can read it without the dump itself ever being baked
+into an image or living inside the container's own filesystem.
+
+**Design choice NOT made: containerising `scripts/db/backup.sh`/`backup_drill.sh` too.** The
+DEC-150 title phrase "push.sh/drill.sh/init_bucket.sh as one-shot containers" could be read as
+moving the WHOLE script into a container, including the DB-facing parts
+(`scripts/db/backup.sh`'s `pg_dump`, `scripts/db/backup_drill.sh`'s full throwaway-database
+restore drill). Rejected: those parts have nothing to do with `backup-store`'s network
+boundary (the thing DEC-150 is about) and `backup_drill.sh` itself hard-refuses any
+`DRILL_ADMIN_URL` host that is not `127.0.0.1`/`localhost`/`::1` — a safety check against
+accidentally running its throwaway-database-creation logic against a remote server, unrelated
+to this block, and not something this block should weaken to make a container's view of
+"local" match. `backup.sh`/`backup_drill.sh` keep running as host processes exactly as before;
+only the part that actually dials `backup-store` moved into a container. This is also the
+smaller, touches-respecting change: it needed no change to `backend/Dockerfile.jobs`,
+`scripts/db/backup.sh` or `scripts/db/backup_drill.sh` at all.
+
+**`backup-net` stays NOT `internal: true` — checked live reasoning, not left unexamined.**
+`compose.backup.yml`'s own header comment (unchanged by this block) already documents that
+`BACKUP_OBJLOCK_ENDPOINT` may point at ANY S3-compatible endpoint, not only the bundled
+`backup-store` (a NAS, a second host, a cloud bucket). `objlock-job` must be able to reach such
+an external endpoint too, which an `internal: true` network would block (it disables all
+outbound egress for every member). A non-internal Compose bridge network already gives every
+member normal outbound internet access by default — only `internal: true` removes it — so
+`objlock-job` keeps reaching both `backup-store` (Compose DNS name, over `backup-net`) and an
+external endpoint (normal egress) with the same single network membership. `internal: true`
+is therefore the wrong knob for this requirement, not merely untried.
+
+**Verification evidence (live, 2026-12-18, throwaway projects/credentials, nothing kept):**
+- `test_backup_store_has_no_host_port_and_host_docker_internal_cannot_reach_it_live`: with
+  `backup-store` up and running, a container that EXPLICITLY opts in (`--add-host
+  host.docker.internal:host-gateway` — the worst case, covering a native-Linux host too, where
+  Docker Desktop's automatic vpnkit proxying does not exist) gets a connection refusal from
+  `http://host.docker.internal:8333/`, not the `403` the predecessor block's probe got. Proved
+  red on the pre-fix file (`git show 1f36a88:deploy/backup/compose.backup.yml` into a
+  throwaway tree, without stashing, F80): the old file still had the `ports:` mapping, so the
+  probe connected and got `403` instead of failing — this new test FAILED against it as
+  expected, confirming it exercises the actual fix.
+- `test_objlock_job_push_and_drill_work_end_to_end_via_compose_run`: `init-bucket` → `push` →
+  `drill`, each invoked as `docker compose run --rm objlock-job ...` exactly like the scripts
+  now do internally, complete the full WORM lifecycle (bucket created with Object Lock, a
+  throwaway file uploaded, the drill's lock/retention checks pass) with no host port involved
+  at all.
+- Three static tests assert the YAML shape (`backup-net` membership of both services, no
+  `ports:` key on `backup-store`, `objlock-job`'s pinned image/entrypoint/mount, and that its
+  image digest literally matches `backend/Dockerfile.jobs`'s pin). All proved red the same way
+  (old file: `KeyError`/missing-key assertions failed as expected; 5 of 6 selected tests red on
+  the old file, the 6th — the pre-existing DNS-name isolation test, unchanged in substance —
+  stayed green on both, as expected since nothing about it changed).
+
+**X12 parity note vs. the Kubernetes NetworkPolicy (`16a-s3-auth`).** The Kubernetes
+`seaweedfs-ingress` NetworkPolicy already achieves the equivalent end state by a different
+mechanism: it allow-lists the legitimate callers (CNPG, the init Job, the drill CronJob) at the
+kernel/CNI level, so nothing else in the namespace can even open a TCP connection to the S3
+port — there was never an "ingress from outside the cluster" host-port-style route to begin
+with on that side, so Kubernetes never had this specific bypass. Docker's own primitive (a
+named bridge network with deliberate membership) could not fully replicate a NetworkPolicy's
+allow-list semantics while a host port existed (DA-backup-net-docker-1's finding); removing the
+host port entirely, rather than trying to emulate an allow-list on top of Compose, is what
+brings the Docker target to the same practical end state as the Kubernetes one: nothing outside
+the intended callers can reach the S3 port, on either target, through any route tested so far.
+
+**Not touched.** `backend/Dockerfile.jobs`, `scripts/db/backup.sh`, `scripts/db/backup_drill.sh`
+— see "Design choice NOT made" above. `deploy/k8s/base/backup/*.yaml` and the Kubernetes
+`seaweedfs-ingress` NetworkPolicy — unrelated to this Docker-only block, already closed by
+`16a-s3-auth`. The gate's own `step_backup-drill`/`backup_drill_objlock` (a standalone `weed`
+binary on the host, never through `compose.backup.yml`) — untouched and unaffected, since it
+never used `backup-store`'s host port to begin with.

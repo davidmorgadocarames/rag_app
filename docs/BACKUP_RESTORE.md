@@ -479,47 +479,52 @@ a disposable check from an existing `mailpit` pod (no matching label) to
 `seaweedfs.secrag.svc.cluster.local:8333` timed out/refused (`nc -zv` exit 1), while a check from
 the real `secrag-pg-1` CNPG pod to the same address succeeded.
 
-**Docker (A3's compose half, built in the `backup-net-docker` block, 2026-12-18): real
-isolation, not a doc-only note.** `deploy/backup/compose.backup.yml`'s `backup-store` now sits
-on its own dedicated `backup-net` compose network (explicit, not the implicit per-project
-default) — nothing else is a member of it today, so a future containerised consumer
-(`16a-docker`, not landed yet) would have to opt in on purpose rather than inheriting broad
-reachability by accident. `internal: true` was tried live and rejected: Compose silently
-refuses to publish a host port at all on an internal network (`docker port` shows nothing), and
-a host-reachable port is genuinely needed here — `push.sh`/`drill.sh`/`init_bucket.sh` run as
-plain HOST scripts (cron/Task Scheduler, see "Docker mode" below), never as containers, so the
-only way they can reach `backup-store` at all is the published `127.0.0.1` port.
+**Docker (A3's compose half):** `deploy/backup/compose.backup.yml`'s `backup-store` sits on
+its own dedicated `backup-net` compose network (explicit, not the implicit per-project
+default). `internal: true` is still not used for `backup-net` — now because the
+`objlock-job` service below (not `backup-store`'s own egress) must also be able to reach an
+operator-chosen EXTERNAL S3 endpoint (NAS/cloud), which an internal network would block; the
+original "the host port needs it" reason (below) no longer applies, there is no host port any
+more.
 
-**Verified live (throwaway project/credentials/host port, pinned `curlimages/curl` digest,
-everything removed after — same proof `backend/tests/test_compose_dev.py::
-test_backup_store_network_isolation_live` now runs on every gate):** a container explicitly
+**Verified live (throwaway project/credentials, pinned `curlimages/curl` digest, everything
+removed after — same proof `backend/tests/test_compose_dev.py::
+test_backup_store_network_isolation_live` runs on every gate):** a container explicitly
 joined to `backup-net` opens a TCP connection to `backup-store:8333` by its Compose DNS name
 (gets a `403` — S3 auth, fixed separately by `16a-s3-auth`, still refuses it); a container that
 is NOT a member of that network cannot even resolve the name (`Resolving timed out`).
 
-**Self-reported boundary, widened by DA review (DA-backup-net-docker-1, live-proven; see
-`compose.backup.yml`'s own header comment for the full transcript):** on Docker Desktop for
-Windows/WSL2 — this project's dev platform — `host.docker.internal` is proxied by vpnkit to the
-Windows host's network stack, which DOES reach a `127.0.0.1`-published port from **any container
-on this host, with or without `extra_hosts`/`--add-host` — no opt-in required.** Confirmed live
-with three throwaway probe containers on the plain default `bridge` network, no `extra_hosts`,
-no shared network or name with this compose project at all: every one resolved
-`host.docker.internal` with zero configuration and got a `403` from `backup-store`'s published
-port despite it being loopback-only. (An earlier version of this note wrongly said the bypass
-needed a container to carry `host.docker.internal:host-gateway` in its own `extra_hosts`, and
-wrongly singled out `docker-compose.yml`'s `backend` service as *the* one exposed container —
-on this platform every container is.) The `backup-net` network this block built only restricts
-resolution of the Compose DNS name `backup-store`; it does nothing against this
-`host.docker.internal` route. **Closing it fully is an open user decision, not done by this
-block:** the only option that removes the host port entirely is running
-push.sh/drill.sh/init_bucket.sh as containers on `backup-net` instead of host scripts (a small
-follow-up, not built here). This is believed to be a
-Docker-Desktop-only quirk (a native Linux host's `host-gateway` resolves to the bridge
-interface, which a loopback-only bind never answers on) but was **not verified on Linux**.
-Either way, S3 auth (`16a-s3-auth`) and the DEC-146 bucket-policy Deny still gate every actual
-read/write/delete, so reaching the port this way cannot act as a legitimate identity — the
-network boundary is explicit defence in depth, the same framing as the Kubernetes NetworkPolicy
-above, not the only thing standing between an attacker and the bucket.
+**DEC-150 (`backup-jobs-in-net` block, 2026-12-18): the host-port bypass found by DA review
+(DA-backup-net-docker-1, live-proven) is now closed fully, not just narrowed.** The earlier
+version of `backup-store` ALSO published a `127.0.0.1`-only host port because
+`push.sh`/`drill.sh`/`init_bucket.sh` ran as plain HOST scripts. Live-proven on Docker
+Desktop/WSL2 (this project's dev platform): `host.docker.internal` is proxied by vpnkit to the
+Windows host's network stack, which reached that port from **any container on the host, with
+or without `extra_hosts`/`--add-host` — no opt-in required** (confirmed with three throwaway
+probe containers on the plain default `bridge` network, unrelated to this compose project,
+every one got a `403`). The user decided (DEC-150 = option 1, 2026-12-18 08:43) to close this
+fully rather than accept it, add a firewall rule, or use another loopback alias. Fix: there is
+now **no host port at all**. `push.sh`/`drill.sh`/`init_bucket.sh` (same cron/Task Scheduler
+entry points, unchanged names/paths) now reach `backup-store` only through a one-shot
+`objlock-job` container on `backup-net` (`docker compose -f deploy/backup/compose.backup.yml
+run --rm objlock-job <init-bucket|push|drill> ...`, see each script's own diff and the "Docker
+mode" commands below) — nothing on the host needs to resolve or dial `backup-store` directly
+any more. `objlock-job` is pinned to the same base image/digest as `backend/Dockerfile.jobs`'s
+slim `jobs` image (X1); `scripts/backup/local/s3_objlock.py` is pure stdlib, bind-mounted
+read-only, so there is no second image to build or maintain.
+
+**Verified live (`backend/tests/test_compose_dev.py::
+test_backup_store_has_no_host_port_and_host_docker_internal_cannot_reach_it_live`):** with
+`backup-store` up and running, a container that EXPLICITLY opts in
+(`--add-host host.docker.internal:host-gateway`, the worst case, so this also covers a
+native-Linux host where Docker Desktop's automatic vpnkit proxying does not exist) gets a
+connection refusal from `http://host.docker.internal:8333/`, not a reply — the bypass that used
+to get a `403` now cannot connect at all. **Verified end to end
+(`test_objlock_job_push_and_drill_work_end_to_end_via_compose_run`):** `init-bucket` → `push` →
+`drill`, each a one-shot `docker compose run --rm objlock-job ...`, still complete the full WORM
+lifecycle (create a locked bucket, upload an object, drill confirms the lock and the retention)
+with no host port involved. S3 auth (`16a-s3-auth`) and the DEC-146 bucket-policy Deny remain
+as defence in depth regardless.
 
 ### Docker mode
 
@@ -529,18 +534,28 @@ above, not the only thing standing between an attacker and the bucket.
 BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
   BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=... BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=... \
   docker compose -f deploy/backup/compose.backup.yml up -d backup-store   # once
-BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333 BACKUP_OBJLOCK_BUCKET=secrag-backups \
+BACKUP_OBJLOCK_ENDPOINT=http://backup-store:8333 BACKUP_OBJLOCK_BUCKET=secrag-backups \
   BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=... BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=... \
   scripts/backup/local/init_bucket.sh                                   # once, ADMIN identity,
                                                                           # also applies the Deny
                                                                           # policy above
 
 # periodic (cron / Task Scheduler, DEBT-022) -- WRITE identity only:
-BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
-  scripts/backup/local/push.sh     # backup.sh --file, then uploads the dump, locked
-BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
-  scripts/backup/local/drill.sh    # backup_drill.sh (unchanged) + the Object Lock proof
+BACKUP_OBJLOCK_ENDPOINT=http://backup-store:8333 BACKUP_OBJLOCK_ACCESS_KEY_ID=... \
+  BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... scripts/backup/local/push.sh
+    # backup.sh --file runs on the host as before; the upload itself now runs as a one-shot
+    # `docker compose run --rm objlock-job push ...` container on backup-net (DEC-150)
+BACKUP_OBJLOCK_ENDPOINT=http://backup-store:8333 BACKUP_OBJLOCK_ACCESS_KEY_ID=... \
+  BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... scripts/backup/local/drill.sh
+    # backup_drill.sh (unchanged, host) + the Object Lock proof, now also an objlock-job run
 ```
+
+**Migration note (DEC-150):** an existing install that set
+`BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333` for this local target must change it to
+`http://backup-store:8333` (the Compose DNS name) — the host port no longer exists, so
+`127.0.0.1` no longer resolves to anything from inside `objlock-job`. An endpoint pointing at a
+real external S3-compatible service (NAS/cloud) is unaffected: it was never `127.0.0.1` and
+still works unchanged, since `backup-net` keeps normal outbound egress.
 
 `deploy/backup/compose.backup.yml`'s `backup-store` service runs the same pinned SeaweedFS
 digest **on the same Docker host** by default — this protects against accidental/malicious
