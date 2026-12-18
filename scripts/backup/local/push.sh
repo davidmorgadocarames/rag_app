@@ -68,9 +68,15 @@ dump="$(sed -n 's#^backup: wrote \(.*\) (.*#\1#p' <<<"$backup_out" | head -n 1)"
 dump="$(readlink -f "$dump")"  # absolute path: needed as a `docker compose run -v` bind mount
 
 echo "push: uploading $(basename "$dump") to the Object Lock bucket $BACKUP_OBJLOCK_BUCKET"
+# DA-backup-jobs-in-net-1: `-e NAME=value` would put the secret in THIS process's own argv,
+# visible to any other user via `ps` -- export the two vars instead and pass bare `-e NAME`
+# (docker compose run then forwards the value from this process's environment, never argv;
+# DA confirmed live this works with no ps exposure).
+export ACCESS_KEY_ID="$BACKUP_OBJLOCK_ACCESS_KEY_ID"
+export SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_SECRET_ACCESS_KEY"
 version_id="$(
   docker compose -f "$repo_root/deploy/backup/compose.backup.yml" run --rm -T \
-    -e ACCESS_KEY_ID="$BACKUP_OBJLOCK_ACCESS_KEY_ID" -e SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_SECRET_ACCESS_KEY" \
+    -e ACCESS_KEY_ID -e SECRET_ACCESS_KEY \
     -v "$dump:/dump.age:ro" \
     objlock-job push \
     --endpoint "$BACKUP_OBJLOCK_ENDPOINT" --bucket "$BACKUP_OBJLOCK_BUCKET" \

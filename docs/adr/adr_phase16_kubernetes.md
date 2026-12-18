@@ -1276,12 +1276,19 @@ second image to build/maintain) with the same pinned base image/digest as
 `push.sh`/`drill.sh`/`init_bucket.sh` keep their names, paths and cron/Task Scheduler
 invocation unchanged (the brief's "host entry points must keep working" requirement); what
 changed inside each is only the ONE line that used to run `python3 s3_objlock.py ...` directly
-against the host port — it now runs `docker compose -f deploy/backup/compose.backup.yml run
---rm -T -e ACCESS_KEY_ID=... -e SECRET_ACCESS_KEY=... objlock-job <cmd> ...` instead. Credentials
-reach `objlock-job` exactly the way they reached the bare `python3` process before: as
-environment variables on that one process/container, never written to a file, never logged
-(unchanged `-e`/env convention, just moved from a bare subprocess env to a `docker compose run
--e` flag). `push.sh` additionally bind-mounts the age-encrypted dump it just produced
+against the host port — it now `export`s the credential variable(s) and runs `docker compose -f
+deploy/backup/compose.backup.yml run --rm -T -e ACCESS_KEY_ID -e SECRET_ACCESS_KEY objlock-job
+<cmd> ...` instead (bare `-e NAME`, no `=value`). **DA-backup-jobs-in-net-1 (blocker, fixed
+before this shipped):** the first version of this used `-e ACCESS_KEY_ID="$VAR" -e
+SECRET_ACCESS_KEY="$VAR"` — DA live-proved that form puts the credential value in THIS
+process's own argv, visible to any other user on the host via `ps`, a regression against the
+pre-DEC-150 env-prefix form (`ACCESS_KEY_ID="$X" python3 ...`), which never put the value in
+argv either. Fixed by exporting the two variables first and passing bare `-e NAME` instead:
+`docker compose run` then forwards the value from the CALLING process's own environment into
+the container, never from argv — DA confirmed this live with no `ps` exposure. A static test
+(`test_backup_scripts_never_put_the_credential_value_on_the_docker_compose_run_argv`) asserts
+none of the three scripts ever contains `-e ACCESS_KEY_ID=` / `-e SECRET_ACCESS_KEY=` again.
+`push.sh` additionally bind-mounts the age-encrypted dump it just produced
 (`-v $dump:/dump.age:ro`) so `objlock-job` can read it without the dump itself ever being baked
 into an image or living inside the container's own filesystem.
 

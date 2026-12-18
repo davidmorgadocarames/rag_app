@@ -39,9 +39,14 @@ die() { echo "$(basename "$0"): $*" >&2; exit 1; }
 days="${BACKUP_OBJLOCK_RETENTION_DAYS:-7}"
 write_identity_name="${BACKUP_OBJLOCK_WRITE_IDENTITY_NAME:-backup-writer}"
 
+# DA-backup-jobs-in-net-1: `-e NAME=value` would put the secret in THIS process's own argv,
+# visible to any other user via `ps` -- export the two vars instead and pass bare `-e NAME`
+# (docker compose run then forwards the value from this process's environment, never argv;
+# DA confirmed live this works with no ps exposure).
+export ACCESS_KEY_ID="$BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID"
+export SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY"
 docker compose -f "$repo_root/deploy/backup/compose.backup.yml" run --rm -T \
-  -e ACCESS_KEY_ID="$BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID" \
-  -e SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY" \
+  -e ACCESS_KEY_ID -e SECRET_ACCESS_KEY \
   objlock-job init-bucket \
   --endpoint "$BACKUP_OBJLOCK_ENDPOINT" --bucket "$BACKUP_OBJLOCK_BUCKET" --retention-days "$days" \
   --write-identity-name "$write_identity_name"

@@ -56,8 +56,14 @@ echo "drill: 2/2 Object Lock proof (scripts/backup/local/s3_objlock.py drill)"
 # init_bucket.sh used (BACKUP_OBJLOCK_RETENTION_DAYS, default 7). Docker mode has no Prometheus
 # exporter yet (DEC-145, open): the drill's own exit status + this "RETENTION DRIFT" line in the
 # log IS the signal here, same convention as every other Docker-mode backup check.
+# DA-backup-jobs-in-net-1: `-e NAME=value` would put the secret in THIS process's own argv,
+# visible to any other user via `ps` -- export the two vars instead and pass bare `-e NAME`
+# (docker compose run then forwards the value from this process's environment, never argv;
+# DA confirmed live this works with no ps exposure).
+export ACCESS_KEY_ID="$BACKUP_OBJLOCK_ACCESS_KEY_ID"
+export SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_SECRET_ACCESS_KEY"
 docker compose -f "$repo_root/deploy/backup/compose.backup.yml" run --rm -T \
-  -e ACCESS_KEY_ID="$BACKUP_OBJLOCK_ACCESS_KEY_ID" -e SECRET_ACCESS_KEY="$BACKUP_OBJLOCK_SECRET_ACCESS_KEY" \
+  -e ACCESS_KEY_ID -e SECRET_ACCESS_KEY \
   objlock-job drill \
   --endpoint "$BACKUP_OBJLOCK_ENDPOINT" --bucket "$BACKUP_OBJLOCK_BUCKET" \
   --expected-retention-days "${BACKUP_OBJLOCK_RETENTION_DAYS:-7}"

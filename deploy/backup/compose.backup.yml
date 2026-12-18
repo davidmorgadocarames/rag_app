@@ -76,8 +76,13 @@
 # an external endpoint (normal egress) with the same network membership.
 #
 # Every credential value is passed as container environment, scoped to one container at a time,
-# never baked into the command/argv (`$$VAR`, escaped so Compose does not substitute it
-# host-side for backup-store; `-e`/env for objlock-job) and never logged.
+# never baked into the command/argv and never logged. backup-store: `$$VAR`, escaped so Compose
+# does not substitute it host-side. objlock-job: push.sh/drill.sh/init_bucket.sh `export` the
+# two credential variables, then pass a BARE `-e ACCESS_KEY_ID -e SECRET_ACCESS_KEY` (no
+# `=value`) to `docker compose run` -- which forwards the value from THAT process's own
+# environment into the container, never from its own argv (DA-backup-jobs-in-net-1: an earlier
+# version of this used `-e NAME=value`, which DOES put the value in the calling process's argv,
+# visible to any other user via `ps` -- fixed before this ever shipped).
 #
 #   BACKUP_OBJLOCK_ACCESS_KEY_ID=... BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... \
 #   BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID=... BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY=... \

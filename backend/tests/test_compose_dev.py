@@ -423,6 +423,22 @@ def test_objlock_job_is_a_one_shot_container_never_started_by_bare_up(
     assert job["image"] == jobs_pin
 
 
+def test_backup_scripts_never_put_the_credential_value_on_the_docker_compose_run_argv() -> None:
+    """DA-backup-jobs-in-net-1 (blocker): `-e NAME=value` puts the secret in THIS process's own
+    argv, visible to any other user on the host via `ps` -- a regression vs. the pre-DEC-150
+    env-prefix form (`ACCESS_KEY_ID="$X" python3 ...`), which never put the value in argv
+    either. push.sh/drill.sh/init_bucket.sh must `export` the two credential variables and pass
+    a BARE `-e NAME` (no `=`) to `docker compose run`, which forwards the value from this
+    process's own environment instead."""
+    scripts_dir = BACKUP_COMPOSE.parent.parent.parent / "scripts" / "backup" / "local"
+    for name in ("push.sh", "drill.sh", "init_bucket.sh"):
+        text = (scripts_dir / name).read_text(encoding="utf-8")
+        for var in ("ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
+            assert f"-e {var}=" not in text, f"{name}: -e {var}= would expose the value via ps"
+            assert f"-e {var}" in text, f"{name}: expected a bare `-e {var}` flag"
+            assert f"export {var}=" in text, f"{name}: expected `export {var}=...` before the run"
+
+
 @pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
 def test_backup_store_network_isolation_live() -> None:
     """DEC-147 A3, live proof: a container joined to `backup-net` opens a TCP connection to
@@ -610,6 +626,10 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
     compose_cmd = ["docker", "compose", "-p", project, "-f", str(BACKUP_COMPOSE)]
 
     def run_job(access_key: str, secret_key: str, *args: str):
+        # DA-backup-jobs-in-net-1: bare `-e NAME` (no `=value`), matching push.sh/drill.sh/
+        # init_bucket.sh's own fix -- `docker compose run` forwards the value from THIS
+        # process's own environment, never argv (no `ps` exposure of the credential).
+        job_env = {**env, "ACCESS_KEY_ID": access_key, "SECRET_ACCESS_KEY": secret_key}
         return subprocess.run(
             [
                 *compose_cmd,
@@ -617,12 +637,12 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
                 "--rm",
                 "-T",
                 "-e",
-                f"ACCESS_KEY_ID={access_key}",
+                "ACCESS_KEY_ID",
                 "-e",
-                f"SECRET_ACCESS_KEY={secret_key}",
+                "SECRET_ACCESS_KEY",
                 *args,
             ],
-            env=env,
+            env=job_env,
             capture_output=True,
             text=True,
             timeout=30,
