@@ -1,0 +1,290 @@
+"""Shadow exam: run the eval against an explicit, INACTIVE corpus version, without ever
+activating it, and diff the result against the ACTIVE version's own last recorded run
+(T-corpus-eval-process, DEC-151, `corpus-change` skill step 3).
+
+"Shadow" means the database's ``corpus_versions.active`` flag is never touched by anything
+in this module -- ``runner.evaluate``/``evaluate_dialogues`` are called with an explicit
+``corpus_version=<candidate>``, which only changes what ``WHERE corpus_version = ...``
+retrieval searches, never which version answers a live request. The active version's own
+side of the diff is read from the LAST real gate run's own output files
+(``eval/results.json``/``eval/golden_set_v2_results.json``, written by every
+``rag_app.eval.gate`` run) rather than re-running it a second time -- that run already IS the
+active version's own, real, already-verified result; re-running it would cost the same
+heavy LLM calls for no new information. A caller that wants a FRESH active-version run
+instead (e.g. because the cached files are stale) can pass ``rerun_active=True``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from sqlalchemy.orm import Session
+
+from rag_app.eval.dataset import (
+    DEFAULT_GOLDEN_SET,
+    DEFAULT_GOLDEN_SET_V2,
+    load_dialogues,
+    load_golden_set,
+)
+from rag_app.eval.gate import RESULTS_PATH, V2_RESULTS_PATH
+from rag_app.eval.metrics import DialogueTurnResult, ItemResult
+from rag_app.eval.runner import evaluate, evaluate_dialogues
+from rag_app.indexing import get_active_corpus_version
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+DEFAULT_SHADOW_REPORT_PATH = REPO_ROOT / "eval" / "shadow_report.json"
+
+Classification = Literal["unchanged", "pass_to_fail", "fail_to_pass", "abstention_reason_changed"]
+
+
+@dataclass(frozen=True)
+class ShadowDiffItem:
+    id: str
+    kind: Literal["v1", "v2"]
+    active_passed: bool | None
+    candidate_passed: bool | None
+    active_abstention_reason: str | None
+    candidate_abstention_reason: str | None
+    classification: Classification
+
+
+def _item_passed(result: ItemResult) -> bool:
+    """A v1 item "passed" if: answerable -> correctly answered, grounded and the expected
+    doc(s) were retrieved; negative -> abstained. Mirrors exactly what
+    ``rag_app.eval.metrics.compute_metrics`` counts as a hit for each category, but at the
+    single-item level (the aggregate metric has no per-item verdict of its own)."""
+    from rag_app.eval.metrics import _recall_hit
+
+    if not result.answerable:
+        return result.abstained
+    return bool(result.correct) and result.grounded and _recall_hit(result)
+
+
+def _turn_passed(result: DialogueTurnResult) -> bool:
+    """Same rule as :func:`_item_passed`, for a v2 dialogue turn -- only turns with a known
+    ``answerable`` (security/followup turns; conversational turns carry ``None``, see
+    ``rag_app.eval.dataset.Turn``'s own docstring) have a meaningful pass/fail verdict."""
+    if result.answerable is None:
+        return result.observed_intent == result.expected_intent
+    if not result.answerable:
+        return result.abstained
+    hit = bool(result.expected_doc) and result.expected_doc in result.retrieved_docs
+    return bool(result.correct) and hit
+
+
+def _classify(
+    active: bool | None, candidate: bool | None, active_r: Any, candidate_r: Any
+) -> Classification:
+    if active is True and candidate is False:
+        return "pass_to_fail"
+    if active is False and candidate is True:
+        return "fail_to_pass"
+    active_reason = getattr(active_r, "abstention_reason", None)
+    candidate_reason = getattr(candidate_r, "abstention_reason", None)
+    if (
+        getattr(active_r, "abstained", False)
+        and getattr(candidate_r, "abstained", False)
+        and active_reason != candidate_reason
+    ):
+        return "abstention_reason_changed"
+    return "unchanged"
+
+
+def _load_cached_v1(path: Path) -> dict[str, ItemResult] | None:
+    if not path.exists():
+        return None
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    results = {}
+    for row in raw.get("items", []):
+        results[row["id"]] = ItemResult(
+            id=row["id"],
+            answerable=row["answerable"],
+            retrieved_docs=row["retrieved_docs"],
+            expected_doc=row.get("expected_doc"),
+            abstained=row["abstained"],
+            grounded=row["grounded"],
+            correct=row.get("correct"),
+            answer_text=row.get("answer_text", ""),
+            abstention_reason=row.get("abstention_reason"),
+            expected_docs=tuple(row.get("expected_docs", ())),
+        )
+    return results
+
+
+def _load_cached_v2(path: Path) -> dict[str, DialogueTurnResult] | None:
+    if not path.exists():
+        return None
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    results = {}
+    for row in raw.get("turns", []):
+        turn_id = f"{row['dialogue_id']}#{row['turn_index']}"
+        results[turn_id] = DialogueTurnResult(
+            dialogue_id=row["dialogue_id"],
+            turn_index=row["turn_index"],
+            expected_intent=row["expected_intent"],
+            observed_intent=row["observed_intent"],
+            is_noisy=row["is_noisy"],
+            retrieved_docs=row["retrieved_docs"],
+            expected_doc=row.get("expected_doc"),
+            answerable=row.get("answerable"),
+            abstained=row["abstained"],
+            reply_text=row.get("reply_text", ""),
+            correct=row.get("correct"),
+            clarified=row.get("clarified", False),
+            abstention_no_claims=row.get("abstention_no_claims"),
+            latency_s=row.get("latency_s", 0.0),
+            router_latency_s=row.get("router_latency_s"),
+            abstention_reason=row.get("abstention_reason"),
+        )
+    return results
+
+
+@dataclass
+class ShadowReport:
+    active_version: int
+    candidate_version: int
+    generated_at: str
+    items: list[ShadowDiffItem]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "active_version": self.active_version,
+            "candidate_version": self.candidate_version,
+            "generated_at": self.generated_at,
+            "items": [asdict(item) for item in self.items],
+            "summary": self.summary(),
+        }
+
+    def summary(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for item in self.items:
+            counts[item.classification] = counts.get(item.classification, 0) + 1
+        return counts
+
+
+def run_shadow_exam(
+    session: Session,
+    *,
+    candidate_version: int,
+    active_version: int | None = None,
+    golden_path: Path = DEFAULT_GOLDEN_SET,
+    v2_path: Path = DEFAULT_GOLDEN_SET_V2,
+    rerun_active: bool = False,
+) -> ShadowReport:
+    """Run the eval against ``candidate_version`` (NEVER activating it -- see the module
+    docstring) and diff it per-item against the active version's results.
+
+    ``active_version``'s own results come from the last real gate run's cached JSON files
+    (``eval/results.json``/``eval/golden_set_v2_results.json``) unless ``rerun_active=True``
+    or no cache exists yet, in which case a fresh pass is run with an EXPLICIT
+    ``corpus_version=active_version`` (never ``None`` -- this module never relies on
+    whatever happens to be active in the database changing mid-run)."""
+    items = load_golden_set(golden_path)
+    dialogues = load_dialogues(v2_path)
+    resolved_active = (
+        active_version if active_version is not None else get_active_corpus_version(session)
+    )
+
+    cached_v1 = None if rerun_active else _load_cached_v1(RESULTS_PATH)
+    if cached_v1 is not None:
+        active_v1 = cached_v1
+    else:
+        active_v1 = {r.id: r for r in evaluate(session, items, corpus_version=resolved_active)}
+
+    cached_v2 = None if rerun_active else _load_cached_v2(V2_RESULTS_PATH)
+    if cached_v2 is not None:
+        active_v2 = cached_v2
+    else:
+        active_v2 = {
+            f"{r.dialogue_id}#{r.turn_index}": r
+            for r in evaluate_dialogues(session, dialogues, corpus_version=resolved_active)
+        }
+
+    candidate_v1 = {r.id: r for r in evaluate(session, items, corpus_version=candidate_version)}
+    candidate_v2 = {
+        f"{r.dialogue_id}#{r.turn_index}": r
+        for r in evaluate_dialogues(session, dialogues, corpus_version=candidate_version)
+    }
+
+    diff_items: list[ShadowDiffItem] = []
+    for item_id, candidate_r in candidate_v1.items():
+        active_r = active_v1.get(item_id)
+        active_passed = _item_passed(active_r) if active_r is not None else None
+        candidate_passed = _item_passed(candidate_r)
+        diff_items.append(
+            ShadowDiffItem(
+                id=item_id,
+                kind="v1",
+                active_passed=active_passed,
+                candidate_passed=candidate_passed,
+                active_abstention_reason=active_r.abstention_reason if active_r else None,
+                candidate_abstention_reason=candidate_r.abstention_reason,
+                classification=_classify(active_passed, candidate_passed, active_r, candidate_r),
+            )
+        )
+    for turn_id, candidate_turn in candidate_v2.items():
+        active_turn = active_v2.get(turn_id)
+        active_turn_passed = _turn_passed(active_turn) if active_turn is not None else None
+        candidate_turn_passed = _turn_passed(candidate_turn)
+        diff_items.append(
+            ShadowDiffItem(
+                id=turn_id,
+                kind="v2",
+                active_passed=active_turn_passed,
+                candidate_passed=candidate_turn_passed,
+                active_abstention_reason=active_turn.abstention_reason if active_turn else None,
+                candidate_abstention_reason=candidate_turn.abstention_reason,
+                classification=_classify(
+                    active_turn_passed, candidate_turn_passed, active_turn, candidate_turn
+                ),
+            )
+        )
+
+    return ShadowReport(
+        active_version=resolved_active,
+        candidate_version=candidate_version,
+        generated_at=dt.datetime.now(dt.UTC).isoformat(),
+        items=diff_items,
+    )
+
+
+def write_shadow_report(report: ShadowReport, path: Path = DEFAULT_SHADOW_REPORT_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report.as_dict(), indent=2, sort_keys=True), encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the corpus-change shadow exam (DEC-151, corpus-change skill step 3)."
+    )
+    parser.add_argument("--candidate-version", type=int, required=True)
+    parser.add_argument("--active-version", type=int, default=None)
+    parser.add_argument("--rerun-active", action="store_true")
+    parser.add_argument("--out", type=Path, default=DEFAULT_SHADOW_REPORT_PATH)
+    args = parser.parse_args(argv)
+
+    from rag_app.db.session import make_session_factory
+
+    session_factory = make_session_factory()
+    with session_factory() as session:
+        report = run_shadow_exam(
+            session,
+            candidate_version=args.candidate_version,
+            active_version=args.active_version,
+            rerun_active=args.rerun_active,
+        )
+    write_shadow_report(report, args.out)
+    print(f"shadow exam: active={report.active_version} candidate={report.candidate_version}")
+    print(f"  written -> {args.out}")
+    for classification, count in sorted(report.summary().items()):
+        print(f"  {classification}: {count}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
