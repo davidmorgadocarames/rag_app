@@ -74,11 +74,11 @@
 # `backup-net` network built by this block only restricts resolution of the Compose DNS name
 # `backup-store`; it does nothing against this `host.docker.internal` route, which needs no opt-in
 # at all here. Closing this fully is an OPEN USER DECISION, not done by this block: the only
-# option that removes the host port entirely (running push.sh/drill.sh/init_bucket.sh as
-# containers on `backup-net` instead of host scripts) is recorded as a follow-up in
-# status/blocks/backup-net-docker.md. This is believed to be a Docker-Desktop-only quirk (on a
-# native Linux production host, `host-gateway` resolves to the bridge interface, which a
-# `127.0.0.1`-only bind never answers on) but was not verified on Linux -- not asserted as fact.
+# option that removes the host port entirely is running push.sh/drill.sh/init_bucket.sh as
+# containers on `backup-net` instead of host scripts (a small follow-up, not built here). This is
+# believed to be a Docker-Desktop-only quirk (on a native Linux production host, `host-gateway`
+# resolves to the bridge interface, which a `127.0.0.1`-only bind never answers on) but was not
+# verified on Linux -- not asserted as fact.
 # Either way, S3 auth (16a-s3-auth, DEC-147 A1) and the bucket-policy Deny (DEC-146) still gate
 # every actual S3 call, so reaching the port this way still cannot read/write/delete anything as a
 # legitimate identity -- the same defence-in-depth framing as the Kubernetes NetworkPolicy, not the

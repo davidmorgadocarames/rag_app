@@ -1241,8 +1241,8 @@ carry `host.docker.internal:host-gateway` in its own `extra_hosts`, and wrongly 
 container is.) The `backup-net` network built by this block restricts only the Compose DNS name
 `backup-store`'s resolution; it does nothing against this route. **Closing it fully is an open
 user decision**, not done by this block — the only option that removes the host port entirely
-(running push.sh/drill.sh/init_bucket.sh as containers on `backup-net` instead of host scripts)
-is recorded as a follow-up in `status/blocks/backup-net-docker.md`. This is believed to be a
+is running push.sh/drill.sh/init_bucket.sh as containers on `backup-net` instead of host scripts
+(a small follow-up, not built here). This is believed to be a
 Docker-Desktop-only artefact — on a native Linux host, `host-gateway` resolves to the bridge
 interface, which a process bound only to loopback never answers on — but that was **not verified
 on Linux**; recorded as a belief, not a proven fact. The mitigation is layered, not single-point:

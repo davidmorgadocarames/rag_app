@@ -512,8 +512,8 @@ on this platform every container is.) The `backup-net` network this block built 
 resolution of the Compose DNS name `backup-store`; it does nothing against this
 `host.docker.internal` route. **Closing it fully is an open user decision, not done by this
 block:** the only option that removes the host port entirely is running
-push.sh/drill.sh/init_bucket.sh as containers on `backup-net` instead of host scripts (recorded
-as a follow-up in `status/blocks/backup-net-docker.md`). This is believed to be a
+push.sh/drill.sh/init_bucket.sh as containers on `backup-net` instead of host scripts (a small
+follow-up, not built here). This is believed to be a
 Docker-Desktop-only quirk (a native Linux host's `host-gateway` resolves to the bridge
 interface, which a loopback-only bind never answers on) but was **not verified on Linux**.
 Either way, S3 auth (`16a-s3-auth`) and the DEC-146 bucket-policy Deny still gate every actual
