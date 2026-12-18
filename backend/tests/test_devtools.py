@@ -1095,18 +1095,33 @@ def test_schema_check_rejects_expected_docs_on_a_negative_item(tmp_path: Path) -
     assert schema_check.main(["--root", str(tmp_path)]) == 1
 
 
-def test_schema_check_rejects_an_unknown_document_inside_expected_docs(tmp_path: Path) -> None:
+def test_schema_check_accepts_expected_docs_when_any_one_resolves(tmp_path: Path) -> None:
+    """Same "ANY, not ALL" rule as rag_app.eval.metrics._recall_hit: expected_docs can span
+    several corpus versions on purpose (sqli-prevent's own real row lists a v2-only Cheat
+    Sheet alongside its v1 one) -- a doc THIS corpus does not have yet is not an error."""
     shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
     golden = tmp_path / "eval" / "golden_set.jsonl"
     rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
-    # Every OTHER row's own `expected_doc` must still resolve, so the chunks fixture names
-    # all of them -- isolating the failure to the one unknown slug injected below.
     real_docs = {r["expected_doc"] for r in rows if r.get("expected_doc")}
     chunks = tmp_path / "chunks.jsonl"
     chunks.write_text(
         "\n".join(json.dumps({"doc_slug": d}) for d in real_docs) + "\n", encoding="utf-8"
     )
-    rows[0]["expected_docs"] = [rows[0]["expected_doc"], "not-a-real-doc"]
+    rows[0]["expected_docs"] = [rows[0]["expected_doc"], "not-indexed-in-this-corpus-yet"]
+    golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert schema_check.main(["--root", str(tmp_path), "--chunks", str(chunks)]) == 0
+
+
+def test_schema_check_rejects_expected_docs_when_none_resolve(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "eval", tmp_path / "eval")
+    golden = tmp_path / "eval" / "golden_set.jsonl"
+    rows = [json.loads(line) for line in golden.read_text().splitlines() if line.strip()]
+    real_docs = {r["expected_doc"] for r in rows if r.get("expected_doc")}
+    chunks = tmp_path / "chunks.jsonl"
+    chunks.write_text(
+        "\n".join(json.dumps({"doc_slug": d}) for d in real_docs) + "\n", encoding="utf-8"
+    )
+    rows[0]["expected_docs"] = ["not-a-real-doc-1", "not-a-real-doc-2"]
     golden.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     result = schema_check.main(["--root", str(tmp_path), "--chunks", str(chunks)])
     assert result == 1

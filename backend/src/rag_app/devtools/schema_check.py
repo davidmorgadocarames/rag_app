@@ -154,12 +154,12 @@ def check_golden(path: Path, corpus_docs: set[str] | None, errors: list[str]) ->
                 errors.append(f"{where}: expected_docs must be a list of non-empty strings")
             elif row["answerable"] is not True:
                 errors.append(f"{where}: expected_docs only applies to an answerable item")
-            elif corpus_docs is not None:
-                unknown = sorted(d for d in docs if d not in corpus_docs)
-                if unknown:
-                    errors.append(
-                        f"{where}: expected_docs {unknown} are not documents of the corpus"
-                    )
+            elif corpus_docs is not None and not any(d in corpus_docs for d in docs):
+                # Same "ANY, not ALL" rule as rag_app.eval.metrics._recall_hit: expected_docs
+                # can legitimately span several corpus versions (e.g. sqli-prevent's second
+                # entry is v2-only) -- a doc this version simply does not have yet is not an
+                # error, only every listed doc being absent from THIS corpus is.
+                errors.append(f"{where}: none of expected_docs {docs} is a document of the corpus")
         if "required_facts" in row:
             facts = row["required_facts"]
             if not isinstance(facts, list) or not all(
