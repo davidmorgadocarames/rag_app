@@ -137,6 +137,26 @@ def run_ingestion(
     default_manifest_path = data_dir / "corpus_manifest.json"
     collision_slugs: set[str] = set()
     if manifest_path != default_manifest_path:
+        # F113 (corpus-eval-process, DEC-151): ``allow_default_slug_overlap=True`` means the
+        # caller is DECLARING an intentional overlap with the default corpus (DEC-149) -- if
+        # the default manifest does not exist, ``_manifest_slugs`` below silently returns
+        # ``set()`` and every overlap check that follows passes vacuously, even though the
+        # overlap is real. That is exactly what happened on 2026-12-18: a worktree missing
+        # ``data/corpus_manifest.json`` ingested v1-slug chunks un-namespaced (the
+        # ``namespace`` computed below is only ever non-empty for a slug IN
+        # ``collision_slugs``), later hitting a ``chunks_chunk_uid_key`` UniqueViolation at
+        # indexing time instead of failing loudly, here, before a single chunk is written.
+        # Fails loud now instead of silently finding no overlap.
+        if allow_default_slug_overlap and not default_manifest_path.exists():
+            raise SlugCollisionError(
+                f"allow_default_slug_overlap=True but the default corpus manifest "
+                f"{default_manifest_path} does not exist (F113): without it, no overlap "
+                "can ever be detected, so colliding slugs would be ingested un-namespaced "
+                "and collide with the default corpus's chunk_uid values at indexing time. "
+                "Fetch/copy the default corpus_manifest.json first (e.g. "
+                "`python scripts/fetch_corpus.py` or copy it from another checkout), or "
+                "pass allow_default_slug_overlap=False if no overlap is actually intended."
+            )
         this_slugs = {item["slug"] for item in manifest.get("items", []) if item.get("slug")}
         collision_slugs = this_slugs & _manifest_slugs(default_manifest_path)
         if collision_slugs and not allow_default_slug_overlap:
