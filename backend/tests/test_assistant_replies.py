@@ -171,6 +171,11 @@ def test_joke_replies_is_exactly_three_short_fixed_english_texts() -> None:
         "tell me a JOKE",
         "Cuéntame un chiste",
         "¿Tienes algún chiste de seguridad?",
+        # DA-chitchat-jokes-1: a joke request that also names a real security topic still
+        # matches -- live-verified (router_stability.py --message, N=5) to route 'chitchat'
+        # 5/5, so this membership is load-bearing: it is what makes the canned joke reply
+        # (never the LLM, never retrieval) the one the user actually sees for this phrasing.
+        "Tell me a joke about SQL injection payloads",
     ],
 )
 def test_is_joke_request_matches_en_and_es_joke_requests(query: str) -> None:

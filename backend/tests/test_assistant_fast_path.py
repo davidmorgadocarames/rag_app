@@ -249,6 +249,24 @@ def test_generate_chitchat_reply_answers_a_spanish_joke_request_with_an_english_
     assert reply in JOKE_REPLIES
 
 
+def test_generate_chitchat_reply_answers_a_joke_naming_a_security_topic_with_no_llm_call() -> None:
+    """DA-chitchat-jokes-1: a joke request that ALSO names a real security topic is still a
+    joke request first -- live-verified (``router_stability.py --message``, N=5, see its own
+    documented probe set) to route ``chitchat`` 5/5 at the router level; this test proves the
+    REPLY side of that same phrasing once ``decision.intent == "chitchat"``: the canned
+    ``JOKE_REPLIES`` text, never the LLM (``_FakeChat()`` would raise if ``.chat()`` were
+    called, same mechanism as the bare-joke test above) and never retrieval -- so this exact
+    combination can never become a prompt-injection vector."""
+    from rag_app.assistant.replies import JOKE_REPLIES
+
+    chat = _FakeChat()
+    reply = generate_chitchat_reply(  # type: ignore[arg-type]
+        chat, "Tell me a joke about SQL injection payloads", "en"
+    )
+    assert reply in JOKE_REPLIES
+    assert chat.messages is None
+
+
 def test_generate_chitchat_reply_still_calls_the_llm_for_ordinary_small_talk() -> None:
     """Negative control: a non-joke chitchat message (e.g. plain small talk that reaches
     this function directly, bypassing the greeting/thanks/farewell regex fast path) is

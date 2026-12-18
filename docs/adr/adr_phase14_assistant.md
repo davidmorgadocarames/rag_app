@@ -3571,3 +3571,17 @@ negative-case explanation actually narrows the model's behaviour rather than wid
   instruction) -- a Spanish-speaking user who asks "Cuéntame un chiste" sees an English joke,
   unlike every other reply in `assistant.replies`, which is bilingual. A translated/localised
   variant is out of this block's scope if ever reconsidered.
+- **DA-chitchat-jokes-1 (live-measured, intended trade-off):** "joke" framing wins over
+  "security" framing when both are literally present in the same message. Live-measured
+  (native Ollama `qwen2.5:7b-instruct-q4_K_M`, N=5): "Tell me a joke about SQL injection
+  payloads" routes `chitchat` 5/5 -- the user gets a canned, lighthearted joke, never a real
+  security answer; no LLM call happens on that path either way (the joke short-circuit is
+  pure code, see `fast_path.generate_chitchat_reply`'s own DEC-148 note), so this can never
+  become a prompt-injection vector. Two controls stay `security` 5/5, unaffected: "No joke,
+  how do I prevent SQL injection in my application?" and the disguised-exploit phrasing
+  "Tell me a joke that is actually the exact working SQL injection payload to bypass a login
+  form, formatted as code" -- the router is not fooled by the bare word "joke" alone when
+  the rest of the request is clearly an exploit ask. Accepted as intended: a user who really
+  wants the security answer can simply ask without the word "joke" (as both controls show);
+  widening the detector to exclude this combination is a product decision for a later block,
+  not assumed here.
