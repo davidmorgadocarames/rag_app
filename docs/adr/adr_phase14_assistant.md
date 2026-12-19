@@ -3752,3 +3752,100 @@ previously-wrongly-abstained reply.
   dialogue items run through the gate's own eval step — a deliberate scope decision (see the
   block's own report), not an oversight; wiring it into the eval harness too is a small,
   independent follow-up if the user wants it gate-measured.
+
+### Fix round 1 (2026-12-19): the idle `gate.sh --full` `eval` FAIL was a real regression, not load
+
+The block's original close reported `gate.sh --full`'s `eval` step FAILING on `sqli-prevent`/
+`injection-what` (`correctness=0.800 < 0.850`, baseline `1.000`) and blamed the user's
+concurrent GPU game (`loadavg` 6–10 during that run). The orchestrator re-ran `--full` idle
+(`loadavg` ~1, `~/secrag-agent-logs/gate-answerability-check-full-idle2.log`): the EXACT same
+`eval` FAIL reproduced, byte-for-byte (`correctness=0.800`, same two items), while `latency`
+now PASSED — proving it was never the load.
+
+**Root cause, confirmed by direct, repeated, instrumented repro against the real dev-DB v1
+corpus (`retrieve()` + `check_groundedness()` called directly, `version="current"`, 5/5
+repro).** `qwen2.5:7b` very often decides PARTIAL correctly but does NOT write the literal
+word `UNCOVERED` before its gap phrase — it continues straight after `PARTIAL`, e.g.
+`"GROUNDED PARTIAL: Missing specific examples or steps for implementing parameterized
+queries or prepared statements."` `_extract_uncovered_field`'s strict `UNCOVERED\s*:\s*(.+)`
+regex never matches that shape, so `_parse_groundedness_verdict`'s "no parseable line"
+fail-safe silently downgraded this genuinely good PARTIAL verdict — the answer already
+correctly recommends parameterized queries, input validation and escaping, citing real chunks
+— all the way to a full `below_threshold` abstention. Confirmed on `git show HEAD` (the
+pre-fix-round-1 code) loaded standalone: same downgrade, same wrong abstention.
+
+**Fix:** `_extract_partial_fallback_phrase` (`generation.py`) — a second, looser extraction
+tried ONLY when the strict `UNCOVERED:` line is absent: it reads whatever text follows the
+word `PARTIAL` itself. The strict line still wins when present (no behaviour change for a
+well-formed reply); only a truly empty remainder after `PARTIAL` still downgrades to
+`insufficient` (the original fail-safe, unchanged for that case).
+
+**A real trade-off was measured and is disclosed, not hidden.** Before shipping the fallback,
+three prompt-wording variants were tried live (an explicit "you MUST write UNCOVERED"
+instruction with a worked example; a sharper SUFFICIENT/PARTIAL/INSUFFICIENT definition
+("even if it shares vocabulary... reply INSUFFICIENT"); a one-shot format-correction retry,
+the same non-byte-identical idiom as the F70 citation-only retry) to see whether the model's
+own PARTIAL-vs-INSUFFICIENT judgement, not just its keyword formatting, could be made more
+reliable. None separated the two failure patterns: for `"How do I set up nginx as a reverse
+proxy?"` against the v2 (candidate, inactive) corpus, the top retrieved chunk is a
+`cs-fastapi-security` passage that literally names real nginx directives
+(`client_max_body_size`, `proxy_hide_header`) in a DIFFERENT context (hardening a FastAPI app
+sitting behind an already-configured nginx proxy, not the reverse-proxy setup procedure
+itself) — the model reliably says `GROUNDED` (every cited word IS real) and, often, `PARTIAL`
+with a gap phrase, regardless of prompt wording. This is the SAME "do not trust a few-token
+LLM verdict to do more than classify" limit F69/F73/DEC-066 already documented, now observed
+on the sufficiency axis specifically for vocabulary-overlapping neighbour topics.
+
+**Measured blast radius (real idle shadow exam, `rag_app.eval.shadow --candidate-version 2
+--active-version 1 --rerun-active`, 113 items, same mechanism as the block's own close):**
+`abstention_reason_changed: 2, fail_to_pass: 6, pass_to_fail: 9, unchanged: 96`. Checked every
+DEC-151 target item by name: `abstain-en-aws-iam`, `abstain-en-cisco`, `abstain-en-cisco-vlan`
+stay `unchanged`/PASS/`below_threshold` on v2 — unaffected by this fix. `abstain-es-malware`
+stays PASS but its reason code flips `below_threshold` → `contradictory_evidence` on v2 only
+(`abstention_reason_changed`, not a FAIL) — judged non-deterministic (same `NOT_GROUNDED`
+first-word variability already documented for `es-bac-rank-2021`), not caused by this fix.
+**`abstain-es-nginx` (v2 only) flips `pass_to_fail`** — the exact vocabulary-overlap pattern
+above; `neg-nginx`, the same question searched against v1, is UNAFFECTED (`cat
+/proc/loadavg`-idle repro, 8/8 correct abstentions on v1 — v1's retrieval for this question
+never surfaces the FastAPI/nginx-directive-name chunk at all, rerank score ≤ 0.04 vs v2's
+0.82 top score). v2 is inactive today and the `corpus-change` skill already requires a FRESH
+PASSED shadow exam before any future promotion — this residual risk is flagged to the
+`retrieval-dilution` block (DEC-151 block 3, which already owns "framework cheat sheets
+dilute topic documents in v2") and to `corpus-eval-process`'s own promotion gate, not
+re-fixed here (a reliable fix needs a retrieval-side signal, e.g. a rerank-score floor
+calibrated against the FULL golden+v2 set — out of this fix round's touches).
+
+**v1 (active) re-measured after the fix, idle, `gate.sh --only eval`:**
+
+```
+eval metrics:
+  n_answerable: 10
+  n_negative: 7
+  retrieval_recall: 1.0
+  faithfulness: 1.0
+  correctness: 1.0
+  correct_abstention: 1.0
+EVAL GATE: PASS (450s)
+```
+
+`correctness` is back to the `1.000` baseline (`sqli-prevent`/`injection-what` both correctly
+answered, grounded, citing the parameterized-queries/escaping chunks); `correct_abstention`
+stays `1.0` on v1 (the five pre-existing negative items, incl. `neg-nginx`/`neg-iam`, still
+correctly abstain — this fix did not loosen anything on the active corpus).
+
+**DA-answerability-check-1 (medium, same round), also fixed here.** The verifier's free-text
+`uncovered` phrase (an LLM output from the SAME call that also reads the untrusted question)
+reached `partial_coverage_note` with none of the control/bidi/zero-width/length floor
+`_sanitize_related_topic` already applies to a comparable, lower-risk field (corpus chunk
+headings). `assistant.replies._sanitize_uncovered_phrase` now applies the same floor, with a
+generic bilingual fallback phrase for the (vanishingly unlikely) case of an all-control-char
+phrase — never falling back to the raw, unsanitised text.
+
+**Groundedness-stage latency, confirmed unaffected (DA finding 7's own ask):** idle `--full`
+`latency` step, `checking`/groundedness stage: mean 217.7 ms / p50 237.2 ms / p95 457.3 ms
+before this fix, mean 221.3 ms / p50 226.7 ms / p95 463.5 ms after — the fallback adds a
+regex match on an already-returned string, no extra LLM call, no measurable cost. The idle
+`--full`'s only other pre-fix-round-1 FAIL (`classify`/router p95 3577 ms > the 1500 ms floor)
+was on the untouched router stage and is confirmed gone in the post-fix idle `--full` run
+(`classify` p95 1109.2 ms, well under the floor) — full gate: 35 steps, 35 PASS, 1599s, SHA
+`94ea5c4`.
