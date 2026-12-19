@@ -840,6 +840,22 @@ class GroundednessVerdict:
 
 _UNCOVERED_FIELD_RE = re.compile(r"UNCOVERED\s*:\s*(.+)", re.IGNORECASE)
 
+# Fix round 1 (idle `gate.sh --full` regression, confirmed via direct repro against the real
+# dev-DB corpus, qwen2.5:7b): the live model frequently does NOT write the literal word
+# "UNCOVERED" before its gap phrase -- it continues straight after ``PARTIAL`` instead, e.g.
+# "GROUNDED PARTIAL: Missing specific examples or steps for implementing parameterized
+# queries." (the exact, reproducible `sqli-prevent` case; `injection-what` flakes the same
+# way on an unlucky retrieval order). `_UNCOVERED_FIELD_RE` alone never matches that shape, so
+# a genuinely good PARTIAL verdict -- with a real, honest gap statement -- was silently
+# downgraded all the way to a full abstention by the "no parseable line" fail-safe below,
+# which is wrong here: the model DID state the gap, just without the exact keyword. This
+# fallback reads everything after the word ``PARTIAL`` itself when no ``UNCOVERED:`` line is
+# found; the strict `_UNCOVERED_FIELD_RE` is tried FIRST and always wins when present (no
+# behaviour change for a well-formed reply). Only a truly empty remainder (e.g. a bare
+# "GROUNDED PARTIAL") still downgrades to ``"insufficient"`` -- the fail-safe this function's
+# own docstring describes is unchanged for that genuinely empty case.
+_PARTIAL_FALLBACK_RE = re.compile(r"\bPARTIAL\b\s*[:\-–—.,]*\s*(.+)", re.IGNORECASE)
+
 
 def _extract_uncovered_field(raw: str) -> str | None:
     """The free-text phrase after an ``UNCOVERED:`` line (``_GROUNDEDNESS_SYSTEM``'s own
@@ -855,6 +871,18 @@ def _extract_uncovered_field(raw: str) -> str | None:
     return text or None
 
 
+def _extract_partial_fallback_phrase(raw: str) -> str | None:
+    """Fix round 1: the gap phrase the model wrote directly after ``PARTIAL`` when it skipped
+    the literal ``UNCOVERED:`` keyword -- see :data:`_PARTIAL_FALLBACK_RE`'s own comment. Only
+    the FIRST line of whatever follows is kept (a verdict that somehow continued onto a second
+    line is still a single short phrase, never a second verdict-shaped sentence)."""
+    match = _PARTIAL_FALLBACK_RE.search(raw)
+    if not match:
+        return None
+    text = match.group(1).splitlines()[0].strip().strip(_TRAILING_PUNCTUATION)
+    return text or None
+
+
 def _parse_groundedness_verdict(raw: str) -> GroundednessVerdict:
     """Parse one ``_GROUNDEDNESS_SYSTEM``-shaped reply into a :class:`GroundednessVerdict`.
 
@@ -867,11 +895,12 @@ def _parse_groundedness_verdict(raw: str) -> GroundednessVerdict:
     is checked BEFORE ``PARTIAL``/``SUFFICIENT`` because it is not a substring of either of
     the other two keywords (unlike ``"SUFFICIENT"``, which IS a substring of
     ``"INSUFFICIENT"`` -- never checked as the first branch for that reason). A ``PARTIAL``
-    verdict with NO parseable ``UNCOVERED:`` line (a bounded reply budget/model noise cutting
-    the third line) downgrades to ``"insufficient"`` instead -- DEC-094 requires STATING
-    clearly what is not covered; a partial answer this function cannot honestly describe the
-    gap for is safer treated as a full abstention than shown with a missing/placeholder gap
-    statement."""
+    verdict tries the strict ``UNCOVERED:`` line first, then (fix round 1) the looser
+    "whatever follows the word PARTIAL" fallback (:func:`_extract_partial_fallback_phrase`) --
+    only when NEITHER yields any text does it downgrade to ``"insufficient"`` instead: DEC-094
+    requires STATING clearly what is not covered; a partial answer this function truly cannot
+    describe the gap for (a bare "GROUNDED PARTIAL", no phrase at all) is safer treated as a
+    full abstention than shown with a missing/placeholder gap statement."""
     grounded = parse_groundedness(raw)
     upper = raw.upper()
     sufficiency: Literal["sufficient", "partial", "insufficient"]
@@ -879,7 +908,7 @@ def _parse_groundedness_verdict(raw: str) -> GroundednessVerdict:
     if "INSUFFICIENT" in upper:
         sufficiency = "insufficient"
     elif "PARTIAL" in upper:
-        uncovered = _extract_uncovered_field(raw)
+        uncovered = _extract_uncovered_field(raw) or _extract_partial_fallback_phrase(raw)
         sufficiency = "partial" if uncovered is not None else "insufficient"
     else:
         sufficiency = "sufficient"

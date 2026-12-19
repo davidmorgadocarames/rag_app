@@ -118,12 +118,17 @@ Mapping, in priority order:
 4. `sufficiency == "sufficient"` and grounded → the normal, unchanged answer.
 
 **Self-reported boundary:** the verdict is still a small, bounded LLM call (qwen2.5:7b locally)
-— it is not infallible, and a PARTIAL verdict with no parseable `UNCOVERED:` phrase downgrades
-to `"insufficient"` rather than showing a reply with a missing gap statement (see
-`generation._parse_groundedness_verdict`'s own docstring). The streaming path shows raw
-preview tokens to the user BEFORE this check runs (the SAME pre-existing architectural
-boundary the groundedness check already had — see `docs/adr/adr_phase14_assistant.md`), not a
-new gap this block introduces.
+— it is not infallible. **Fix round 1** (idle `gate.sh --full` regression, 2026-12-19): the live
+model frequently skips the literal `UNCOVERED:` keyword and continues straight after `PARTIAL`
+instead (e.g. `"GROUNDED PARTIAL: Missing specific examples..."`) — `_parse_groundedness_verdict`
+now also accepts that shape (`_extract_partial_fallback_phrase`, tried only when the strict
+`UNCOVERED:` line is absent), so a genuine PARTIAL verdict with a real gap statement is no
+longer silently downgraded to a full abstention just because the model phrased the gap
+differently. Only a truly empty reply after `PARTIAL` (nothing at all) still downgrades to
+`"insufficient"` — see `generation._parse_groundedness_verdict`'s own docstring. The streaming
+path shows raw preview tokens to the user BEFORE this check runs (the SAME pre-existing
+architectural boundary the groundedness check already had — see
+`docs/adr/adr_phase14_assistant.md`), not a new gap this block introduces.
 
 ## "What is left to explain?" follow-up (user amendment Q5)
 

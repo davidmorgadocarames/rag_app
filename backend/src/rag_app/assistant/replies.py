@@ -178,13 +178,21 @@ _TOPIC_URL_RE = re.compile(r"https?://|www\.\S+", re.IGNORECASE)
 _TOPIC_MAX_CHARS = 80
 
 
+def _strip_control_bidi_zero_width(text: str) -> str:
+    """Control-char strip (incl. a bare ``\\n``/``\\r``) + bidi-override/zero-width strip +
+    whitespace collapse -- the common part of the floor :func:`_sanitize_related_topic`
+    applies, factored out so :func:`_sanitize_uncovered_phrase` (fix round 1,
+    DA-answerability-check-1) can reuse it verbatim instead of duplicating the two regexes."""
+    cleaned = _TOPIC_CONTROL_CHARS_RE.sub(" ", text)
+    cleaned = _TOPIC_BIDI_ZERO_WIDTH_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
+
+
 def _sanitize_related_topic(topic: str) -> str:
     """One related-topic heading, sanitised for this template -- see the module-level
     comment above for why. Returns ``""`` (dropped by the caller) when the topic contains a
     URL or is empty/whitespace-only after cleaning."""
-    cleaned = _TOPIC_CONTROL_CHARS_RE.sub(" ", topic)
-    cleaned = _TOPIC_BIDI_ZERO_WIDTH_RE.sub("", cleaned)
-    cleaned = " ".join(cleaned.split())
+    cleaned = _strip_control_bidi_zero_width(topic)
     if not cleaned or _TOPIC_URL_RE.search(cleaned):
         return ""
     return cleaned[:_TOPIC_MAX_CHARS]
@@ -221,14 +229,40 @@ def generate_abstention_reply(language: str, *, related_topics: Sequence[str] = 
 _UNCOVERED_MARKER_EN = "Not covered by the corpus:"
 _UNCOVERED_MARKER_ES = "No cubierto por el corpus:"
 
+# DA-answerability-check-1 (fix round 1, medium): unlike ``related_topics`` above (trusted
+# corpus chunk headings), ``uncovered`` is LLM free text from the groundedness/sufficiency
+# verifier call -- the SAME call that also reads the untrusted QUESTION (wrapped, but wrapping
+# reduces rather than eliminates prompt-injection risk). It used to reach this template with
+# none of the control/bidi/zero-width/length floor `_sanitize_related_topic` already applies
+# to a lower-risk field. `GROUNDEDNESS_MAX_TOKENS=48` bounds the worst case to a short string
+# and the module-level `guard_reply` every reply kind goes through still strips URLs/PII
+# afterwards, so this was never an open exploit -- but it is a free-text surface that
+# deserves the same floor, not a weaker one. No URL check here (unlike topics): `guard_reply`
+# already strips URLs from the WHOLE answer text this note is appended to, so duplicating
+# that check would be dead code, not extra safety.
+_UNCOVERED_MAX_CHARS = 160
+
+
+def _sanitize_uncovered_phrase(uncovered: str) -> str:
+    """``uncovered`` sanitised with the same control/bidi/zero-width/length floor
+    :func:`_sanitize_related_topic` applies to chunk headings -- see the comment above."""
+    cleaned = _strip_control_bidi_zero_width(uncovered)
+    return cleaned[:_UNCOVERED_MAX_CHARS]
+
 
 def partial_coverage_note(language: str, uncovered: str) -> str:
     """The sentence appended to a PARTIAL-coverage answer's own text (DEC-094: "answer the
     covered part... state clearly what is not covered"). ``uncovered`` is the verifier's own
     short phrase (``generation.GroundednessVerdict.uncovered``) -- real, code-computed from
-    this turn's own verification call, never invented here."""
+    this turn's own verification call, never invented here, sanitised before use (see
+    ``_sanitize_uncovered_phrase``'s own comment)."""
     marker = _UNCOVERED_MARKER_ES if language == "es" else _UNCOVERED_MARKER_EN
-    return f"{marker} {uncovered}."
+    # Never falls back to the RAW, unsanitised phrase (that would defeat the point of the
+    # floor): the only fallback is a generic, still-honest placeholder for the vanishingly
+    # unlikely case where the whole phrase was control/bidi/zero-width characters.
+    fallback = "algunos detalles" if language == "es" else "some details"
+    cleaned = _sanitize_uncovered_phrase(uncovered) or fallback
+    return f"{marker} {cleaned}."
 
 
 _UNCOVERED_EXTRACT_RE = re.compile(

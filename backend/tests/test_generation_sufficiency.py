@@ -49,9 +49,31 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
             "partial",
             "how to rotate IAM keys",
         ),
-        # A PARTIAL verdict with no parseable UNCOVERED line downgrades to insufficient --
-        # DEC-094 requires STATING clearly what is not covered; this function cannot honestly
-        # build a partial-coverage note with nothing to put in it.
+        # Fix round 1 (idle `gate.sh --full` regression, reproduced live against the real
+        # dev-DB corpus, qwen2.5:7b): the model very often skips the literal "UNCOVERED:"
+        # keyword and continues straight after PARTIAL instead -- the EXACT, reproducible
+        # `sqli-prevent` verdict text. Must still parse to "partial" with the real gap
+        # phrase, not silently downgrade to a full abstention.
+        (
+            "GROUNDED PARTIAL: Missing specific examples or steps for implementing "
+            "parameterized queries or prepared statements.",
+            True,
+            "partial",
+            "Missing specific examples or steps for implementing parameterized queries or "
+            "prepared statements",
+        ),
+        # Same fallback, no colon at all (also observed live, same item).
+        (
+            "GROUNDED PARTIAL Missing specific mention of parameterized queries or prepared "
+            "statements.",
+            True,
+            "partial",
+            "Missing specific mention of parameterized queries or prepared statements",
+        ),
+        # A PARTIAL verdict with no parseable UNCOVERED line AND nothing at all after the
+        # word PARTIAL still downgrades to insufficient -- DEC-094 requires STATING clearly
+        # what is not covered; this function cannot honestly build a partial-coverage note
+        # with nothing to put in it.
         ("GROUNDED PARTIAL", True, "insufficient", None),
     ],
 )
