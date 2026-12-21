@@ -7,6 +7,14 @@ committed, even in a test.
 
 from __future__ import annotations
 
+import base64
+import builtins
+import hashlib
+import logging
+import socket
+import tempfile
+from collections.abc import Callable
+
 import pytest
 from cryptography.fernet import Fernet
 
@@ -148,6 +156,102 @@ def test_a_non_secret_assignment_is_left_untouched() -> None:
     redacted, categories = redact_secrets(snippet)
     assert redacted == snippet
     assert categories == []
+
+
+def _entropy_only_hex_secret() -> str:
+    # 40 random-looking hex chars with no vendor prefix, built at runtime (F107/F109).
+    return hashlib.sha1(b"secrag 20-A2 entropy-only test value").hexdigest()
+
+
+def _entropy_only_base64_secret() -> str:
+    digest = hashlib.sha256(b"secrag 20-A2 base64 test value").digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+@pytest.mark.parametrize(
+    ("make_secret", "expected_category"),
+    [
+        (_entropy_only_hex_secret, "hex_high_entropy_string"),
+        (_entropy_only_base64_secret, "base64_high_entropy_string"),
+    ],
+)
+def test_entropy_only_secret_is_caught_by_detect_secrets(
+    make_secret: Callable[[], str], expected_category: str
+) -> None:
+    """A secret with no recognisable name or shape -- the case the named-shape rules alone
+    missed -- is caught by detect-secrets' entropy plugins (P20-D2) and redacted."""
+    planted = make_secret()
+    snippet = f'blob = "{planted}"\nclient = make_client(blob)\n'
+    redacted, categories = redact_secrets(snippet)
+    assert planted not in redacted
+    assert expected_category in categories
+    assert "client = make_client(blob)\n" in redacted  # the rest of the code is kept
+
+
+def test_shape_rules_and_detect_secrets_findings_are_both_redacted() -> None:
+    aws = "AKIA" + "ZYXWVUTSRQPONMLK"
+    entropy_only = _entropy_only_hex_secret()
+    snippet = f'key_id = "{aws}"\nseed = "{entropy_only}"\n'
+    redacted, categories = redact_secrets(snippet)
+    assert aws not in redacted
+    assert entropy_only not in redacted
+    assert "aws_access_key_id" in categories
+    assert "hex_high_entropy_string" in categories
+    assert redacted.count("\n") == snippet.count("\n")
+
+
+def test_ordinary_code_is_not_redacted_by_the_entropy_plugins() -> None:
+    snippet = (
+        "import os, sys\n"
+        "def compute_total(items, discount):\n"
+        '    return render_template("index.html", total=sum(items) - discount)\n'
+    )
+    redacted, categories = redact_secrets(snippet)
+    assert redacted == snippet
+    assert categories == []
+
+
+def test_detect_secrets_never_makes_a_network_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its optional verify step calls vendor APIs; redaction must never send a secret out."""
+
+    def _no_network(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("network access during secret redaction")
+
+    monkeypatch.setattr(socket.socket, "connect", _no_network)
+    monkeypatch.setattr(socket, "create_connection", _no_network)
+    aws = "AKIA" + "ABCDEFGHIJKLMNOP"
+    slack = "xox" + "b-" + "1234567890-" + "abcdefghijklmnop"
+    redacted, categories = redact_secrets(
+        f'key_id = "{aws}"\nslack = "{slack}"\nseed = "{_entropy_only_hex_secret()}"\n'
+    )
+    assert aws not in redacted
+    assert slack not in redacted
+    assert categories
+
+
+def test_detect_secrets_writes_no_file_with_the_snippet(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scan is in-process on the text: no temporary file with the user's code on disk."""
+    redact_secrets("warm_up = 1\n")  # first call may lazily import detect-secrets plugins
+
+    def _no_file(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("file opened during secret redaction")
+
+    monkeypatch.setattr(builtins, "open", _no_file)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", _no_file)
+    monkeypatch.setattr(tempfile, "mkstemp", _no_file)
+    planted = _entropy_only_hex_secret()
+    redacted, _ = redact_secrets(f'seed = "{planted}"\n')
+    assert planted not in redacted
+
+
+def test_no_planted_secret_reaches_any_log_record(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="detect-secrets")
+    planted = _entropy_only_hex_secret()
+    aws = "AKIA" + "QRSTUVWXYZ012345"
+    prepare_code_input(f'seed = "{planted}"\nkey_id = "{aws}"\n')
+    assert planted not in caplog.text
+    assert aws not in caplog.text
 
 
 def test_prepare_code_input_warns_when_a_secret_is_redacted() -> None:

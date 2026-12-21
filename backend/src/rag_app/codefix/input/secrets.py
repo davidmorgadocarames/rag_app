@@ -1,18 +1,22 @@
 """T20.1.3 -- secret detection + redaction (P20-D2).
 
-The project plan names ``detect-secrets`` (the PyPI package) for this row. It is not an
-installed dependency of this backend (checked: ``pip show detect-secrets`` -- not found) and
-adding it means touching ``backend/requirements*.txt``/``requirements*.lock.txt``, which are
-outside this block's own scope (``backend/src/rag_app/codefix/__init__.py``,
-``codefix/input/**``, ``backend/tests/test_codefix_input*.py``) -- a dependency change like
-that needs sign-off before it is added, not a unilateral add. Favouring the standard library
-over a new dependency where it already covers the Done-when, this module is a dependency-free,
-in-process redactor covering the same two detect-secrets plugin families that matter here --
-named high-confidence patterns (AWS key IDs, PEM private key blocks, JWTs, GitHub/Slack/Google
-tokens, credentials embedded in a connection string) and keyword-plus-assignment detection
-(``API_KEY = "..."``, ``"PASSWORD": "..."``) for the hard-coded-secret shape the golden set
-also uses. Recorded as a deviation pending a decision on whether this satisfies P20-D2 or the
-real dependency should be added in a follow-up.
+Two detectors run and every finding of EITHER one is redacted (union):
+
+1. Named-shape regex rules in this module (AWS key IDs, PEM private-key blocks, JWTs,
+   GitHub/Slack/Google tokens, credentials in a connection string, keyword-plus-assignment such
+   as ``API_KEY = "..."``). They run first because a PEM block spans several lines and must be
+   removed as one unit -- detect-secrets is line-based and would only flag its header line.
+2. The ``detect-secrets`` library (P20-D2, the primary detector) on what is left, line by line,
+   in-process on the text through its ad-hoc ``scan_line`` API -- no temporary file with the
+   user's code is ever written. It adds what the shape rules cannot see: high-entropy strings
+   (base64/hex) with no recognisable name or prefix, plus its own vendor-token plugins.
+
+``scan_line`` is meant for ad-hoc reporting and, unlike a file scan, also surfaces high-entropy
+candidates BELOW the plugin's limit (it shows why they were not flagged); those are dropped here
+with the plugin's own ``entropy_limit`` -- the same cut-off a normal file scan applies --
+otherwise every ordinary identifier would be redacted. detect-secrets' optional online
+"verify" step (it calls vendor APIs) is explicitly disabled for every scan, so redaction never
+makes a network call, and its settings are process-global, so scans are serialised by a lock.
 
 Nothing in this module logs or returns the raw, unredacted snippet -- only the redacted text
 and a list of category names (never the matched value itself) leave :func:`redact_secrets`.
@@ -21,7 +25,18 @@ and a list of category names (never the matched value itself) leave :func:`redac
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
+
+from detect_secrets.core.scan import scan_line
+from detect_secrets.plugins.high_entropy_strings import HighEntropyStringsPlugin
+from detect_secrets.settings import default_settings, get_plugins, get_settings
+
+# detect-secrets runs this filter only when it is configured; it calls each plugin's verify(),
+# i.e. the vendor's API. Disabled for every scan below (no network, no secret sent anywhere).
+_VERIFY_FILTER = "detect_secrets.filters.common.is_ignored_due_to_verification_policies"
+_DETECT_SECRETS_LOCK = threading.Lock()
+_PLACEHOLDER_PREFIX = "[REDACTED:"
 
 
 def _placeholder(category: str) -> str:
@@ -111,4 +126,44 @@ def redact_secrets(snippet: str) -> tuple[str, list[str]]:
         return f"{full[:value_start]}{_placeholder('assigned_secret')}{full[value_end:]}"
 
     redacted = _ASSIGNMENT_RE.sub(_sub_assignment, redacted)
+    redacted = _redact_with_detect_secrets(redacted, categories)
     return redacted, categories
+
+
+def _category_from_secret_type(secret_type: str) -> str:
+    # "Hex High Entropy String" -> "hex_high_entropy_string"
+    return re.sub(r"[^a-z0-9]+", "_", secret_type.lower()).strip("_")
+
+
+def _redact_with_detect_secrets(text: str, categories: list[str]) -> str:
+    lines = text.splitlines(keepends=True)
+    with _DETECT_SECRETS_LOCK, default_settings():
+        get_settings().disable_filters(_VERIFY_FILTER)
+        entropy_plugins = {
+            plugin.secret_type: plugin
+            for plugin in get_plugins()
+            if isinstance(plugin, HighEntropyStringsPlugin)
+        }
+        for index, line in enumerate(lines):
+            body = line.rstrip("\r\n")
+            found: dict[str, str] = {}  # value -> category (the value never leaves this loop)
+            for finding in scan_line(body):
+                value = finding.secret_value
+                if not value or _PLACEHOLDER_PREFIX in value:
+                    continue  # already redacted by a shape rule above
+                entropy_plugin = entropy_plugins.get(finding.type)
+                if (
+                    entropy_plugin is not None
+                    and entropy_plugin.calculate_shannon_entropy(value)
+                    <= entropy_plugin.entropy_limit
+                ):
+                    continue  # ad-hoc below-limit candidate, not a finding (module docstring)
+                category = _category_from_secret_type(finding.type)
+                found.setdefault(value, category)
+                categories.append(category)
+            # Longest first, so a value that contains another one is replaced whole. Scoped to
+            # this line: a short flagged value never rewrites unrelated text elsewhere.
+            for value in sorted(found, key=len, reverse=True):
+                body = body.replace(value, _placeholder(found[value]))
+            lines[index] = body + line[len(line.rstrip("\r\n")) :]
+    return "".join(lines)
