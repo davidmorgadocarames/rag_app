@@ -33,6 +33,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+from rag_app import tracing
+
 logger = logging.getLogger("rag_app.timing")
 
 OnStage = Callable[[str, float], None]
@@ -121,12 +123,16 @@ def recorder(
     """Open one timing recorder for the current answer and emit it on exit (always —
     partial data from a failed/interrupted answer is still useful and still carries no PII)."""
     rec = TimingRecorder(streaming=streaming, on_stage=on_stage, on_step=on_step)
-    token = _current.set(rec)
-    try:
-        yield rec
-    finally:
-        _current.reset(token)
-        rec.emit()
+    # T16.5.4: the same recorder is the trace's root span (a no-op while tracing is off).
+    with tracing.span(tracing.ROOT_SPAN, {"secrag.streaming": streaming}):
+        token = _current.set(rec)
+        try:
+            yield rec
+        finally:
+            _current.reset(token)
+            rec.emit()
+            if rec.ttft_s is not None:
+                tracing.set_attributes({"secrag.ttft_ms": round(rec.ttft_s * 1000, 1)})
 
 
 @contextmanager
@@ -136,11 +142,12 @@ def stage(name: str) -> Iterator[None]:
     if rec is None:
         yield
         return
-    start = time.perf_counter()
-    try:
-        yield
-    finally:
-        rec.add(name, time.perf_counter() - start)
+    with tracing.span(tracing.stage_span_name(name), {"secrag.stage": name}):
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            rec.add(name, time.perf_counter() - start)
 
 
 def record(name: str, elapsed_s: float) -> None:
@@ -148,6 +155,7 @@ def record(name: str, elapsed_s: float) -> None:
     rec = _current.get()
     if rec is not None:
         rec.add(name, elapsed_s)
+        tracing.record_span(tracing.stage_span_name(name), elapsed_s, {"secrag.stage": name})
 
 
 @contextmanager
@@ -171,19 +179,20 @@ def step(stage_name: str, step_name: str) -> Iterator[None]:
     if rec is None:
         yield
         return
-    start = time.perf_counter()
-    try:
-        yield
-    except BaseException:
+    with tracing.span(step_name, {"secrag.step_stage": stage_name}):
+        start = time.perf_counter()
         try:
+            yield
+        except BaseException:
+            try:
+                rec.add_step(stage_name, step_name, time.perf_counter() - start)
+            except Exception:
+                logger.exception(
+                    "rag_app.timing.step: failed to record step (%r, %r)", stage_name, step_name
+                )
+            raise
+        else:
             rec.add_step(stage_name, step_name, time.perf_counter() - start)
-        except Exception:
-            logger.exception(
-                "rag_app.timing.step: failed to record step (%r, %r)", stage_name, step_name
-            )
-        raise
-    else:
-        rec.add_step(stage_name, step_name, time.perf_counter() - start)
 
 
 def record_step(stage_name: str, step_name: str, elapsed_s: float) -> None:
@@ -192,6 +201,7 @@ def record_step(stage_name: str, step_name: str, elapsed_s: float) -> None:
     rec = _current.get()
     if rec is not None:
         rec.add_step(stage_name, step_name, elapsed_s)
+        tracing.record_span(step_name, elapsed_s, {"secrag.step_stage": stage_name})
 
 
 def mark_first_token() -> None:
