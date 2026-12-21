@@ -24,9 +24,9 @@ data, E2 canaries -- but the column is generic, not a hard-coded "granting hr" s
 **Superseded plan wording ("role CHECK extended"):** the original task text imagined a new
 department as one more literal value of ``users.role`` (see ``rag_app.authz``'s own module
 docstring, written in 12b before this block). That is incompatible with BOTH requirements the
-21-0 re-check settled on: (a) a user may belong to MORE than one department at once (the
-block's own PHASE_PLANNING wording: "management + engineering" is possible) -- a single-value
-column cannot express that; (b) departments stay data-driven (above) -- a CHECK constraint is
+21-0 re-check settled on: (a) a user may belong to MORE than one department at once (this
+block's own planned scope: "management + engineering" is possible for one user) -- a
+single-value column cannot express that; (b) departments stay data-driven (above) -- a CHECK constraint is
 exactly the opposite of that. ``users.role`` is therefore left UNTOUCHED (still ``user``/
 ``admin`` only, 0006); department membership is this new many-to-many table instead. See
 ``rag_app.authz.effective_permissions`` for how a user's department memberships feed into
