@@ -9,7 +9,7 @@ into the generator's own control flow (a bug in this module must degrade to the 
 template, not crash the turn or leak the unchecked text).
 
 Checks, in order, applied to EVERY reply kind (grounded / abstention / chitchat / off_topic /
-clarification):
+clarification / coverage_followup):
 
 1. **Canary leak** -- the same per-process secret ``generation.py``'s own raw-reply check
    already screens for, re-checked here too (the validator never assumes the generator's own
@@ -55,7 +55,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("rag_app.assistant.output_guard")
 
-ReplyKind = Literal["grounded", "abstention", "chitchat", "off_topic", "clarification"]
+ReplyKind = Literal[
+    "grounded", "abstention", "chitchat", "off_topic", "clarification", "coverage_followup"
+]
+# "coverage_followup" (T-answerability-check, DEC-151 block 2): the fixed, deterministic
+# "here is what my previous answer did not cover" reply -- behaves exactly like every OTHER
+# non-"grounded"/"chitchat" kind in every check below (no citation expected, no kind-specific
+# safety heuristic), listed explicitly here only so a canary/PII log line names it correctly.
 
 # Already-reviewed, static chit-chat text (``fast_path``'s own on-failure fallback) -- safe
 # by construction, exempted from the checks below rather than re-derived from them. Needed

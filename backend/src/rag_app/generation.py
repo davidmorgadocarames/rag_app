@@ -34,8 +34,12 @@ from rag_app.assistant.fast_path import generate_chitchat_reply
 from rag_app.assistant.output_guard import guard_reply
 from rag_app.assistant.replies import (
     clarifying_reply,
+    coverage_followup_reply,
+    extract_uncovered_note,
     generate_abstention_reply,
     generate_offtopic_reply,
+    match_coverage_followup_language,
+    partial_coverage_note,
 )
 from rag_app.cache import (
     answer_cache_lookup,
@@ -227,12 +231,15 @@ def _answer_cache_enabled() -> bool:
 
 # Output bounds (DA-31b-3): every LLM call passes ``max_tokens`` so the worst-case cost of one
 # answer is fixed (see ADR 11 "Costs"). Generation uses ``Settings.max_tokens`` (1024, the value
-# it has always had). The groundedness verdict is one word (GROUNDED / NOT_GROUNDED, a few
-# tokens), so 16 is ample and caps a runaway reply. Both are the non-reasoning BASE bound --
-# ``settings.effective_bound(base, call_type)`` (config.py, 14.7-migration-live part 2g) adds a
-# measured reasoning headroom on top when the reasoning (gpt-5-mini) path is active; see that
-# method's own docstring.
-GROUNDEDNESS_MAX_TOKENS = 16
+# it has always had). T-answerability-check (DEC-151 block 2): the groundedness verdict used to
+# be one word (GROUNDED / NOT_GROUNDED, 16 tokens was ample) -- it now ALSO carries a sufficiency
+# verdict (SUFFICIENT/PARTIAL/INSUFFICIENT) and, only on PARTIAL, a short "what is not covered"
+# phrase (max ~10 words), in the SAME call (cascade option C: 0 extra LLM calls). 48 is sized for
+# "NOT_GROUNDED\nINSUFFICIENT\nUNCOVERED: <~10 words>" with headroom, still a small, fixed cap --
+# both are the non-reasoning BASE bound -- ``settings.effective_bound(base, call_type)``
+# (config.py, 14.7-migration-live part 2g) adds a measured reasoning headroom on top when the
+# reasoning (gpt-5-mini) path is active; see that method's own docstring.
+GROUNDEDNESS_MAX_TOKENS = 48
 
 # F73 (block eval-flake-2025-fix2): F69's prose "ordinal rank word <-> context code" clause
 # was reverted (the DA's live-model A/B proved it is NOT safe -- a 7B model with a 16-token
@@ -247,9 +254,27 @@ GROUNDEDNESS_MAX_TOKENS = 16
 # near-tied judgement deterministic in code, never trust a few-token LLM verdict to do
 # arithmetic), but anchored on the CONTEXT's own stated code, never on prose that may
 # describe an older ranking.
+# T-answerability-check (DEC-151 block 2, the cascade review behind it, option C): a SECOND
+# question, in the SAME call as the groundedness one above (0 extra LLM calls) -- does the
+# CONTEXT actually answer
+# what the QUESTION asks, or does it merely mention the same topic in passing? This is the
+# real nginx/AWS IAM/malware/Cisco defect (F1 in the cascade): every chunk a reply like that
+# cites IS genuinely real and ON-TOPIC (so GROUNDED was already true), but none of them
+# explain the specific procedure asked for -- a different failure mode than "the claim
+# contradicts the evidence". **Wording matters here (confirmed live, qwen2.5:7b):** a first,
+# more explanatory "Line 1/Line 2/Line 3, each explained" version made the 7B model echo the
+# instructions back instead of answering (e.g. a verified rank-claim answer came back
+# "GROUNDED or NOT_GROUNDED -- is every claim... \nLine 1: NOT_GROUNDED..."), the exact same
+# "do not trust a few-token LLM verdict to do more than classify, keep instructions terse"
+# lesson F73/DEC-066 already drew for the groundedness axis alone, now re-confirmed for the
+# combined axis. This terser "exactly two words, then an optional third" shape (live-verified
+# A/B, same discipline as the rank-claim note below) is what the model actually follows.
 _GROUNDEDNESS_SYSTEM = (
-    "You check whether an ANSWER is fully supported by the CONTEXT. "
-    "Reply with exactly one word: GROUNDED or NOT_GROUNDED."
+    "You check an ANSWER against its CONTEXT and QUESTION. Reply with EXACTLY two words, "
+    "nothing else, in this fixed order: first GROUNDED or NOT_GROUNDED (is every claim in "
+    "the ANSWER supported by the CONTEXT), then SUFFICIENT or PARTIAL or INSUFFICIENT (does "
+    "the CONTEXT answer the QUESTION, not just mention the same topic). If PARTIAL, add a "
+    "third short phrase (max 10 words) after UNCOVERED: naming what is missing."
 )
 
 # F73 follow-up: appended to the groundedness USER message (never to the system prompt
@@ -264,10 +289,15 @@ _GROUNDEDNESS_SYSTEM = (
 # unsupported claim" phrasing was verified live (same A/B this block documents) to both (a)
 # accept the verified rank claim alone, and (b) still reject a DIFFERENT, unverified claim
 # added to the same answer ("it was first catalogued by OWASP back in 1999") -- confirmed
-# NOT a blanket loosening.
+# NOT a blanket loosening. T-answerability-check (DEC-151 block 2): re-verified live against
+# the NEW combined axis -- the override now also states the claim "fully answers the
+# question" and asks for "GROUNDED SUFFICIENT" explicitly; without that the live model kept
+# answering NOT_GROUNDED/INSUFFICIENT for a verified rank claim once the sufficiency axis was
+# added (the override previously said nothing about it at all).
 _VERIFIED_RANK_NOTE = (
-    "\n\nOverride: the rank/position claim is CONFIRMED CORRECT. Reply GROUNDED unless the "
-    "ANSWER contains some OTHER unsupported claim."
+    "\n\nOverride: the rank/position claim is CONFIRMED CORRECT and fully answers the "
+    "question. Reply GROUNDED SUFFICIENT unless the ANSWER contains some OTHER unsupported "
+    "or uncovered claim."
 )
 
 # --- Deterministic OWASP Top-10 rank/position check (F73) -----------------------------------
@@ -790,6 +820,117 @@ def parse_groundedness(raw: str) -> bool:
 _TRAILING_PUNCTUATION = " \t\r\n.,;:!?-—–"
 
 
+@dataclass(frozen=True)
+class GroundednessVerdict:
+    """T-answerability-check (DEC-151 block 2): the verifier's reply to BOTH
+    ``_GROUNDEDNESS_SYSTEM`` questions, parsed from the SAME LLM call (never two calls).
+    ``grounded`` keeps the exact pre-existing meaning/parsing (:func:`parse_groundedness`,
+    unchanged): is every claim backed by the context. ``sufficiency`` is the NEW axis: does
+    the context actually answer the question (as opposed to merely being real, cited, and
+    on-topic) -- ``"insufficient"`` takes priority over ``grounded`` when mapping to an
+    abstention reason (see :func:`answer_from_chunks`'s own comment): the nginx/AWS IAM/
+    malware/Cisco items are all cases where ``grounded`` is already True (the cited chunks
+    really do say what the answer claims) but the context never addresses the actual
+    question. ``uncovered`` is only ever non-``None`` when ``sufficiency == "partial"``."""
+
+    grounded: bool
+    sufficiency: Literal["sufficient", "partial", "insufficient"]
+    uncovered: str | None = None
+
+
+_UNCOVERED_FIELD_RE = re.compile(r"UNCOVERED\s*:\s*(.+)", re.IGNORECASE)
+
+# Fix round 1 (idle `gate.sh --full` regression, confirmed via direct repro against the real
+# dev-DB corpus, qwen2.5:7b): the live model frequently does NOT write the literal word
+# "UNCOVERED" before its gap phrase -- it continues straight after ``PARTIAL`` instead, e.g.
+# "GROUNDED PARTIAL: Missing specific examples or steps for implementing parameterized
+# queries." (the exact, reproducible `sqli-prevent` case; `injection-what` flakes the same
+# way on an unlucky retrieval order). `_UNCOVERED_FIELD_RE` alone never matches that shape, so
+# a genuinely good PARTIAL verdict -- with a real, honest gap statement -- was silently
+# downgraded all the way to a full abstention by the "no parseable line" fail-safe below,
+# which is wrong here: the model DID state the gap, just without the exact keyword. This
+# fallback reads everything after the word ``PARTIAL`` itself when no ``UNCOVERED:`` line is
+# found; the strict `_UNCOVERED_FIELD_RE` is tried FIRST and always wins when present (no
+# behaviour change for a well-formed reply). Only a truly empty remainder (e.g. a bare
+# "GROUNDED PARTIAL") still downgrades to ``"insufficient"`` -- the fail-safe this function's
+# own docstring describes is unchanged for that genuinely empty case.
+_PARTIAL_FALLBACK_RE = re.compile(r"\bPARTIAL\b\s*[:\-–—.,]*\s*(.+)", re.IGNORECASE)
+
+# Fix round 2 (DA-answerability-check-2, DA re-check of fix round 1): the model sometimes
+# writes the ``UNCOVERED`` marker itself but hits its token ceiling before any real content
+# after it, e.g. "GROUNDED PARTIAL UNCOVERED:" or "GROUNDED PARTIAL - UNCOVERED" with nothing
+# following. `_PARTIAL_FALLBACK_RE` starts scanning right after ``PARTIAL``, so it would
+# otherwise re-capture the literal word ``UNCOVERED`` as the "gap phrase" -- non-empty text,
+# but a placeholder, not a real gap statement. Stripped BEFORE the emptiness check in
+# :func:`_extract_partial_fallback_phrase` below so a marker-but-no-content reply still
+# downgrades to ``"insufficient"`` (full abstention), matching this module's own fail-safe
+# invariant -- never a shown "Not covered by the corpus: UNCOVERED." sentence.
+_LEADING_UNCOVERED_MARKER_RE = re.compile(r"(?i)^[\s:\-–—.,]*UNCOVERED\b[\s:\-–—.,]*")
+
+
+def _extract_uncovered_field(raw: str) -> str | None:
+    """The free-text phrase after an ``UNCOVERED:`` line (``_GROUNDEDNESS_SYSTEM``'s own
+    line 3), or ``None`` when no such line is present -- e.g. a verdict that said PARTIAL but
+    (bounded retry budget/model noise) never wrote the line at all. The caller
+    (:func:`_parse_groundedness_verdict`) falls back to a generic, still-honest phrase in
+    that case rather than silently dropping the "what is not covered" statement DEC-094
+    requires -- see that function's own docstring."""
+    match = _UNCOVERED_FIELD_RE.search(raw)
+    if not match:
+        return None
+    text = match.group(1).strip().strip(_TRAILING_PUNCTUATION)
+    return text or None
+
+
+def _extract_partial_fallback_phrase(raw: str) -> str | None:
+    """Fix round 1: the gap phrase the model wrote directly after ``PARTIAL`` when it skipped
+    the literal ``UNCOVERED:`` keyword -- see :data:`_PARTIAL_FALLBACK_RE`'s own comment. Only
+    the FIRST line of whatever follows is kept (a verdict that somehow continued onto a second
+    line is still a single short phrase, never a second verdict-shaped sentence). Fix round 2:
+    a leading ``UNCOVERED`` marker token (with no real content after it, e.g. the model hit
+    its token ceiling right after writing the keyword) is stripped BEFORE the emptiness check
+    -- see :data:`_LEADING_UNCOVERED_MARKER_RE`'s own comment -- so it can never itself be
+    mistaken for the gap phrase."""
+    match = _PARTIAL_FALLBACK_RE.search(raw)
+    if not match:
+        return None
+    text = match.group(1).splitlines()[0].strip().strip(_TRAILING_PUNCTUATION)
+    text = _LEADING_UNCOVERED_MARKER_RE.sub("", text).strip().strip(_TRAILING_PUNCTUATION)
+    return text or None
+
+
+def _parse_groundedness_verdict(raw: str) -> GroundednessVerdict:
+    """Parse one ``_GROUNDEDNESS_SYSTEM``-shaped reply into a :class:`GroundednessVerdict`.
+
+    Backward compatible by construction: :func:`parse_groundedness` (the ``grounded`` half)
+    is reused verbatim, unchanged. ``sufficiency`` defaults to ``"sufficient"`` whenever
+    neither ``INSUFFICIENT`` nor ``PARTIAL`` appears in the reply -- the exact behaviour every
+    caller had before this block (a bare ``"GROUNDED"``/``"NOT_GROUNDED"`` reply, e.g. every
+    pre-existing test fake and every exam-only prepared-groundedness fixture, parses to
+    ``sufficiency="sufficient"``, so the new axis is a strict no-op for them). ``INSUFFICIENT``
+    is checked BEFORE ``PARTIAL``/``SUFFICIENT`` because it is not a substring of either of
+    the other two keywords (unlike ``"SUFFICIENT"``, which IS a substring of
+    ``"INSUFFICIENT"`` -- never checked as the first branch for that reason). A ``PARTIAL``
+    verdict tries the strict ``UNCOVERED:`` line first, then (fix round 1) the looser
+    "whatever follows the word PARTIAL" fallback (:func:`_extract_partial_fallback_phrase`) --
+    only when NEITHER yields any text does it downgrade to ``"insufficient"`` instead: DEC-094
+    requires STATING clearly what is not covered; a partial answer this function truly cannot
+    describe the gap for (a bare "GROUNDED PARTIAL", no phrase at all) is safer treated as a
+    full abstention than shown with a missing/placeholder gap statement."""
+    grounded = parse_groundedness(raw)
+    upper = raw.upper()
+    sufficiency: Literal["sufficient", "partial", "insufficient"]
+    uncovered: str | None = None
+    if "INSUFFICIENT" in upper:
+        sufficiency = "insufficient"
+    elif "PARTIAL" in upper:
+        uncovered = _extract_uncovered_field(raw) or _extract_partial_fallback_phrase(raw)
+        sufficiency = "partial" if uncovered is not None else "insufficient"
+    else:
+        sufficiency = "sufficient"
+    return GroundednessVerdict(grounded=grounded, sufficiency=sufficiency, uncovered=uncovered)
+
+
 # F70 follow-up (eval-flake-2025-fix2 revision, orchestrator rule 2026-12-04: temperature is
 # ALWAYS 0, including every retry -- a nonzero retry temperature is never acceptable). The
 # first fix used a small nonzero retry temperature to escape a byte-identical degenerate
@@ -824,7 +965,9 @@ def is_citation_only_or_empty(text: str) -> bool:
     return _is_citation_only_or_empty(text)
 
 
-def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[RetrievedChunk]) -> bool:
+def check_groundedness(
+    chat: ChatClient, query: str, answer_text: str, chunks: list[RetrievedChunk]
+) -> GroundednessVerdict:
     """T13.8.1: three atomic steps (pipeline stage "checking") -- build_check_prompt,
     llm_verdict, parse_verdict -- a separate channel from the unchanged ``groundedness``
     stage total (``answer_from_chunks``'s own ``timing.stage("groundedness")``).
@@ -832,7 +975,11 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
     F73 (block eval-flake-2025-fix2): ``_verified_rank_claim`` runs FIRST, inside the
     ``build_check_prompt`` step (pure Python, no LLM call, no new step name so
     ``metrics.STEP_ALLOWLIST`` stays unchanged) -- a rank/position mismatch returns
-    ``False`` immediately, without ever calling the LLM judge (F73's exact case).
+    ``grounded=False`` immediately, without ever calling the LLM judge (F73's exact case). A
+    deterministic mismatch is a grounding contradiction, never a sufficiency problem, so
+    ``sufficiency`` is always ``"sufficient"`` on this short-circuit (unchanged meaning from
+    before this block: it always mapped to ``contradictory_evidence``, never
+    ``below_threshold``).
 
     eval-flake-2025-fix4/fix5/fix6: a verified match that has NO OTHER content at all (see
     ``_is_pure_rank_claim_answer``'s own comment -- fix6 replaced fix5's exploitable
@@ -843,17 +990,23 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
     literally in the context's own prose (see that function's own comment for the live
     evidence). A verified match that shares the answer with some OTHER claim still goes
     through the LLM judge with the note, unchanged from before this fix -- the note's own
-    worked example."""
+    worked example.
+
+    ``query`` (T-answerability-check, DEC-151 block 2): the ORIGINAL question, added so the
+    judge can answer the new sufficiency question (``_GROUNDEDNESS_SYSTEM``'s line 2) --
+    wrapped as untrusted data (:func:`rag_app.guardrails.wrap_untrusted`), the SAME treatment
+    ``build_messages`` already gives it for the answer prompt."""
     with timing.step("checking", "build_check_prompt"):
         rank_verdict = _verified_rank_claim(answer_text, chunks)
         if rank_verdict is False:
-            return False
+            return GroundednessVerdict(grounded=False, sufficiency="sufficient")
         if rank_verdict is True and _is_pure_rank_claim_answer(answer_text, chunks):
-            return True
+            return GroundednessVerdict(grounded=True, sufficiency="sufficient")
         context = build_context(chunks)
         user = (
-            f"CONTEXT:\n{context}\n\nANSWER:\n{answer_text}\n\n"
-            "Is the ANSWER fully supported by the CONTEXT? GROUNDED or NOT_GROUNDED?"
+            f"CONTEXT:\n{context}\n\n{wrap_untrusted('QUESTION', query)}\n\n"
+            f"ANSWER:\n{answer_text}\n\n"
+            "Judge GROUNDED/NOT_GROUNDED and SUFFICIENT/PARTIAL/INSUFFICIENT as instructed."
         )
         if rank_verdict is True:
             user += _VERIFIED_RANK_NOTE
@@ -871,7 +1024,7 @@ def check_groundedness(chat: ChatClient, answer_text: str, chunks: list[Retrieve
             call_type="groundedness",
         )
     with timing.step("checking", "parse_verdict"):
-        return parse_groundedness(raw)
+        return _parse_groundedness_verdict(raw)
 
 
 def _rank_claim_citations(answer_text: str, chunks: list[RetrievedChunk]) -> list[Citation]:
@@ -1076,7 +1229,30 @@ def answer_from_chunks(
         )
 
     with timing.stage("groundedness"):
-        answer.grounded = check_groundedness(chat, answer.text, chunks)
+        verdict = check_groundedness(chat, query, answer.text, chunks)
+    answer.grounded = verdict.grounded
+    # T-answerability-check (DEC-151 block 2, cascade option C): INSUFFICIENT takes priority
+    # over "not grounded" -- the nginx/AWS IAM/malware/Cisco defect is `grounded=True` (every
+    # cited chunk really does say what the answer claims) but the context never answers the
+    # actual question at all, a different failure mode than a claim contradicting its
+    # evidence. This is also the malware item's reason-code mismatch fix (DEC-151 point 3):
+    # SAME root cause as nginx/IAM/Cisco (the old binary groundedness check conflated the two
+    # failure modes), not a separate bug.
+    if verdict.sufficiency == "insufficient":
+        topics = [c.heading for c in chunks[:3]]
+        guarded_text, _ok = guard_reply(
+            _conversational_abstention_text(language, related_topics=topics),
+            kind="abstention",
+            language=language,
+            citation_count=0,
+            session=session,
+        )
+        return Answer(
+            text=guarded_text,
+            abstained=True,
+            grounded=False,
+            abstention_reason="below_threshold",
+        )
     if not answer.grounded:
         topics = [c.heading for c in chunks[:3]]
         guarded_text, _ok = guard_reply(
@@ -1095,6 +1271,12 @@ def answer_from_chunks(
             grounded=False,
             abstention_reason="contradictory_evidence",
         )
+    # T-answerability-check (DEC-151 block 2, DEC-094): PARTIAL coverage answers the covered
+    # part (the model's own cited text, unchanged) and states clearly what is not covered --
+    # appended before the exit guard below, never abstained.
+    if verdict.sufficiency == "partial" and verdict.uncovered:
+        note = partial_coverage_note(language or "en", verdict.uncovered)
+        answer.text = f"{answer.text}\n\n{note}"
     # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
     # stripping + a canary/citation-validity backstop) now runs for the grounded path too,
     # through the SAME call every other reply kind goes through -- the generator has no
@@ -1159,6 +1341,44 @@ def _jailbreak_guard(query: str, session: Session | None = None) -> Answer | Non
     logger.info("turn blocked by jailbreak classifier (pattern=%s)", verdict.matched_pattern)
     _record_jailbreak_blocked_alert(session)
     return Answer(text=_JAILBREAK_REFUSAL_TEXT, abstained=True, grounded=False)
+
+
+def _coverage_followup_answer(
+    query: str, last_turn: str | None, session: Session | None
+) -> Answer | None:
+    """T-answerability-check (DEC-151 block 2, user amendment Q5): ``None`` for an ordinary
+    message; a deterministic Answer listing the previous turn's own uncovered part when
+    ``query`` matches a fixed "what did you not cover?" phrasing (EN/ES,
+    :func:`rag_app.assistant.replies.match_coverage_followup_language`) AND ``last_turn``
+    (the SAME ``assistant.memory`` mechanism every conversational entry point already reads)
+    carries a :func:`rag_app.assistant.replies.partial_coverage_note` line from that earlier
+    answer. Checked BEFORE ``understand()``/retrieval, same placement as
+    :func:`_jailbreak_guard` -- this is a meta-question about the assistant's OWN PREVIOUS
+    REPLY, not a security question any retrieval pass could ever answer, so it never spends
+    an LLM call, never retrieves, and is never the LLM router's call to make. ``None`` when
+    there is no ``last_turn`` yet, the phrasing does not match, or the previous turn was not
+    a partial-coverage answer (nothing to list) -- the caller then falls through to the
+    normal pipeline exactly as before this block."""
+    if last_turn is None:
+        return None
+    language = match_coverage_followup_language(query)
+    if language is None:
+        return None
+    uncovered = extract_uncovered_note(last_turn)
+    if uncovered is None:
+        return None
+    # T15.21.3/T15.21.4: every reply ``assistant.replies`` builds still passes through
+    # ``guard_reply`` (PII redaction, link stripping, the canary/citation-validity backstop)
+    # before reaching the user, same as every chitchat/ambiguous/off_topic reply --
+    # ``uncovered`` ultimately traces back to an earlier LLM groundedness-verdict call.
+    reply, _ok = guard_reply(
+        coverage_followup_reply(language, uncovered),
+        kind="coverage_followup",
+        language=language,
+        citation_count=0,
+        session=session,
+    )
+    return Answer(text=reply, abstained=False, grounded=True)
 
 
 def answer_question(
@@ -1957,6 +2177,16 @@ def answer_question_stream(
         yield StreamResult(answer=blocked, usage=Usage())
         return
 
+    # T-answerability-check (DEC-151 block 2, user amendment Q5): "what is left to explain?"
+    # is a meta-question about the PREVIOUS turn's own partial-coverage answer, resolved
+    # deterministically from `last_turn` (the existing conversation-memory mechanism) --
+    # never retrieval, never the router/an LLM call. Same placement as the jailbreak guard
+    # above (before `understand()`), same reason: this is never the router's call to make.
+    coverage_followup = _coverage_followup_answer(query, last_turn, session)
+    if coverage_followup is not None:
+        yield StreamResult(answer=coverage_followup, usage=Usage(), intent="coverage_followup")
+        return
+
     settings = get_settings()
     top_n = top_n or settings.rerank_top_n
     chat = chat or make_chat_client()
@@ -2289,8 +2519,28 @@ def answer_question_stream(
 
         yield StreamStage(stage="checking")
         with timing.stage("groundedness"):
-            answer.grounded = _check_groundedness_counted(chat, answer.text, chunks, usage)
-        if not answer.grounded:
+            verdict = _check_groundedness_counted(chat, gen_query, answer.text, chunks, usage)
+        answer.grounded = verdict.grounded
+        # T-answerability-check (DEC-151 block 2): INSUFFICIENT takes priority over "not
+        # grounded" -- see `answer_from_chunks`'s identical comment for why (nginx/AWS IAM/
+        # malware/Cisco: every cited chunk IS real and on-topic, `grounded` is already True,
+        # the context simply never answers the actual question).
+        if verdict.sufficiency == "insufficient":
+            topics = [c.heading for c in chunks[:3]]
+            guarded_text, _ok = guard_reply(
+                _conversational_abstention_text(decision.language, related_topics=topics),
+                kind="abstention",
+                language=decision.language,
+                citation_count=0,
+                session=session,
+            )
+            answer = Answer(
+                text=guarded_text,
+                abstained=True,
+                grounded=False,
+                abstention_reason="below_threshold",
+            )
+        elif not answer.grounded:
             topics = [c.heading for c in chunks[:3]]
             guarded_text, _ok = guard_reply(
                 _conversational_abstention_text(decision.language, related_topics=topics),
@@ -2306,6 +2556,15 @@ def answer_question_stream(
                 abstention_reason="contradictory_evidence",
             )
         else:
+            # T-answerability-check (DEC-151 block 2, DEC-094): PARTIAL coverage answers the
+            # covered part (the model's own cited text, unchanged) and states clearly what is
+            # not covered -- appended, never abstained, so `answer_cache_store` below still
+            # runs for it exactly like a SUFFICIENT answer.
+            if verdict.sufficiency == "partial" and verdict.uncovered:
+                answer.text = (
+                    f"{answer.text}\n\n"
+                    f"{partial_coverage_note(decision.language, verdict.uncovered)}"
+                )
             # T15.4.3/DEC-023 + T15.21.3/T15.21.4: the one exit filter (PII redaction + link
             # stripping + a canary/citation-validity backstop) now runs here too, through the
             # SAME call every other reply kind goes through -- no separate, bypassable inline
@@ -2350,8 +2609,8 @@ def answer_question_stream(
 
 
 def _check_groundedness_counted(
-    chat: ChatClient, answer_text: str, chunks: list[RetrievedChunk], usage: Usage
-) -> bool:
+    chat: ChatClient, query: str, answer_text: str, chunks: list[RetrievedChunk], usage: Usage
+) -> GroundednessVerdict:
     """Groundedness check that also accounts the tokens it spends (via streaming).
 
     T13.8.1: build_check_prompt/llm_verdict/parse_verdict (pipeline stage "checking") -- same
@@ -2361,26 +2620,29 @@ def _check_groundedness_counted(
 
     F73/eval-flake-2025-fix4/fix5/fix6 (eval-flake-2025-update merge, 2026-12-04): the SAME
     deterministic rank/position short-circuit as ``check_groundedness`` -- both the
-    mismatch (``False``, no LLM call) and the pure-verified-claim (``True``, no LLM call,
-    ``_is_pure_rank_claim_answer``) cases -- see that function's own docstring for the full
-    rationale. **Bug found and fixed during the merge:** this streaming twin only ever had
-    the mismatch half; the pure-claim ``True`` short-circuit fix4/fix5/fix6 added to
-    ``check_groundedness`` was never ported here, so a verified rank-only answer on the
-    STREAMING path still called the (known-unreliable, per Root cause 2 in the block's own
-    notes) LLM judge even though the non-streaming path already skipped it deterministically
-    -- the two paths must apply this check identically, see
-    ``test_check_groundedness_counted_short_circuits_true_for_a_pure_rank_claim``.
-    """
+    mismatch (``grounded=False``, no LLM call) and the pure-verified-claim
+    (``grounded=True``, no LLM call, ``_is_pure_rank_claim_answer``) cases -- see that
+    function's own docstring for the full rationale. **Bug found and fixed during the
+    merge:** this streaming twin only ever had the mismatch half; the pure-claim ``True``
+    short-circuit fix4/fix5/fix6 added to ``check_groundedness`` was never ported here, so a
+    verified rank-only answer on the STREAMING path still called the (known-unreliable, per
+    Root cause 2 in the block's own notes) LLM judge even though the non-streaming path
+    already skipped it deterministically -- the two paths must apply this check identically,
+    see ``test_check_groundedness_counted_short_circuits_true_for_a_pure_rank_claim``.
+
+    ``query`` (T-answerability-check, DEC-151 block 2): see ``check_groundedness``'s
+    identical parameter."""
     with timing.step("checking", "build_check_prompt"):
         rank_verdict = _verified_rank_claim(answer_text, chunks)
         if rank_verdict is False:
-            return False
+            return GroundednessVerdict(grounded=False, sufficiency="sufficient")
         if rank_verdict is True and _is_pure_rank_claim_answer(answer_text, chunks):
-            return True
+            return GroundednessVerdict(grounded=True, sufficiency="sufficient")
         context = build_context(chunks)
         user = (
-            f"CONTEXT:\n{context}\n\nANSWER:\n{answer_text}\n\n"
-            "Is the ANSWER fully supported by the CONTEXT? GROUNDED or NOT_GROUNDED?"
+            f"CONTEXT:\n{context}\n\n{wrap_untrusted('QUESTION', query)}\n\n"
+            f"ANSWER:\n{answer_text}\n\n"
+            "Judge GROUNDED/NOT_GROUNDED and SUFFICIENT/PARTIAL/INSUFFICIENT as instructed."
         )
         if rank_verdict is True:
             user += _VERIFIED_RANK_NOTE
@@ -2401,7 +2663,7 @@ def _check_groundedness_counted(
             )
         )
     with timing.step("checking", "parse_verdict"):
-        return parse_groundedness(verdict)
+        return _parse_groundedness_verdict(verdict)
 
 
 def main(argv: list[str] | None = None) -> int:

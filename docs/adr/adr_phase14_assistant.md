@@ -3585,3 +3585,277 @@ negative-case explanation actually narrows the model's behaviour rather than wid
   wants the security answer can simply ask without the word "joke" (as both controls show);
   widening the detector to exclude this combination is a product decision for a later block,
   not assumed here.
+
+## Decision — a sufficiency check alongside groundedness, partial coverage, and the "what is left to explain?" follow-up (block `answerability-check`, DEC-151 block 2 of 3)
+
+Source: cascade review (2026-12-18, corpus v2 eval), options Paso 2/C+E in that review, user
+decision DEC-151 (P2: Q1/Q3 = real sufficiency defects that stay should-abstain, Q5 = the
+amended partial-coverage follow-up).
+
+### Problem
+
+`generation.check_groundedness` only ever answered ONE question: is every claim in the
+ANSWER backed by the CONTEXT. With corpus v2 (172 documents) a question about a "neighbour"
+topic (installing nginx as a reverse proxy, rotating AWS IAM access keys, detecting malware on
+Linux, hardening a Cisco switch) reliably finds SOME real, on-topic chunk (the Cheat Sheets
+mention these products in passing), so the model answered with genuinely real citations that
+never actually explained the specific procedure asked for -- `grounded` was already `True`,
+and there was no check anywhere for "does this context answer THIS question". A numeric score
+threshold does not fix it either (measured in the cascade review: the best answerable items
+score as low as 0.16-0.39, well below several should-abstain items' own scores).
+
+### Decision
+
+Fold a SECOND, independent question into the SAME verifier LLM call (0 extra calls,
+cascade option C): `generation.GroundednessVerdict.sufficiency` is one of `"sufficient"` /
+`"partial"` / `"insufficient"`. Priority order when mapping to an `Answer`:
+
+1. `insufficient` -> full abstention, `below_threshold` -- regardless of `grounded`. Fixes
+   nginx/AWS IAM/Cisco (real sufficiency defects, DEC-151 Q3: they correctly stay
+   should-abstain) AND the malware item's reason-code mismatch (DEC-151 point 3: confirmed the
+   SAME root cause as the other three, not a separate bug -- the old binary check gave
+   `contradictory_evidence` for a context that was simply irrelevant, not contradictory).
+2. `not grounded` (sufficiency not `insufficient`) -> `contradictory_evidence`, unchanged.
+3. `partial` -> **not** an abstention (DEC-094 extended from compound questions to a single
+   question the corpus only partly covers): the covered part is returned as-is, with a clear,
+   deterministic "Not covered by the corpus: X." sentence appended
+   (`assistant.replies.partial_coverage_note`).
+4. `sufficient` and grounded -> the unchanged, normal answer.
+
+A PARTIAL verdict with no parseable `UNCOVERED:` phrase downgrades to `insufficient`
+(`generation._parse_groundedness_verdict`) -- DEC-094 requires STATING the gap clearly; a
+reply this function cannot honestly describe the gap for is safer as a full abstention than
+one with a missing/placeholder gap statement.
+
+### Wording matters (live-verified, qwen2.5:7b, the project's local model)
+
+A first, more explanatory system prompt ("Line 1/Line 2/Line 3, each explained in full
+sentences") made the 7B model echo the instructions back instead of answering -- e.g. a
+verified rank-claim answer (which should short-circuit deterministically before ever reaching
+this LLM call, unaffected in the shipped code) came back, when probed directly against the
+richer prompt, as `"GROUNDED or NOT_GROUNDED -- is every claim... \nLine 1: NOT_GROUNDED..."`.
+This is the exact same "do not trust a few-token LLM verdict to do more than classify, keep
+instructions terse" lesson F73/DEC-066 already drew for the groundedness axis alone (see this
+ADR's `_VERIFIED_RANK_NOTE` sections above), now re-confirmed for the combined axis. The
+shipped prompt is a terse "reply with EXACTLY two words [...], then an optional third phrase"
+shape, live-verified to work for both a verified rank claim (with `_VERIFIED_RANK_NOTE` also
+updated to state `"GROUNDED SUFFICIENT"` explicitly -- it previously said nothing about
+sufficiency at all, which alone made a verified rank claim come back
+`NOT_GROUNDED`/`INSUFFICIENT`) and a genuine partial-coverage case. `GROUNDEDNESS_MAX_TOKENS`
+moved 16 -> 48 to fit the richer (still terse) reply.
+
+### "What is left to explain?" follow-up (DEC-151 point 2, user amendment Q5)
+
+Resolved by REUSING the existing `last_turn` conversation-memory mechanism (block `14-C1`,
+`assistant.memory.format_last_turn`) rather than adding any new persistence: a
+partial-coverage answer's own `partial_coverage_note` line is already part of the visible
+answer text, so it is already carried into the next turn's `last_turn` unchanged.
+`generation._coverage_followup_answer` — checked BEFORE `understand()`/retrieval, same
+placement as `_jailbreak_guard` — matches a small, deliberately narrow set of fixed EN/ES
+phrasings (`assistant.replies.match_coverage_followup_language`, same narrowness discipline as
+`is_joke_request`) and, if `last_turn` carries an uncovered-note line
+(`assistant.replies.extract_uncovered_note`), returns the fixed "here is what my previous
+answer did not cover: X" reply -- never retrieval, never an LLM call, never the router's
+classification. Wired only into `generation.answer_question_stream` (the one entry point with
+real conversation memory; `answer_question`/`POST /chat` stays stateless by design, see
+`assistant.memory`'s own module docstring) — a no-op for the dormant `streaming.runner` MVP
+caller, which never passes `last_turn`.
+
+### Measured (dev DB `rag_app-db-1`, real LLM calls, v1 active throughout)
+
+v1 stayed active throughout (never activated/promoted, no baseline written) --
+`rag_app.eval.shadow --candidate-version 2 --active-version 1 --rerun-active`, the SAME
+shadow-exam mechanism `corpus-eval-process` built.
+
+`python -m rag_app.eval.shadow --candidate-version 2 --active-version 1 --rerun-active` (113
+items/turns, both v1 and v2 re-run fresh): 92 unchanged, 13 pass_to_fail, 8 fail_to_pass.
+
+**The four target items are fixed, confirmed on both corpus versions** -- `neg-nginx`/
+`neg-iam` (v1), `abstain-es-nginx`/`abstain-en-aws-iam`/`abstain-en-cisco`/
+`abstain-en-cisco-vlan`/`abstain-es-malware` (v2) all classify `unchanged` with
+`active_passed=True`/`candidate_passed=True` and `abstention_reason="below_threshold"` on
+BOTH sides -- exactly the golden set's own `expected_abstention_reason`. This directly
+confirms the nginx/AWS IAM fix and the malware reason-code fix (DEC-151 point 3, same root
+cause as nginx/IAM, not a separate bug).
+
+**`abstain-en-k8s` investigated separately (`pass_to_fail`, v2 only):** a direct, instrumented
+probe (same retrieval/generation call the real run makes, against the real dev DB) shows a
+correct, grounded, NON-abstained answer citing the Kubernetes Security Cheat Sheet -- this
+block's sufficiency check is not involved at all (`sufficiency="sufficient"`, same as before
+this block). The `pass_to_fail` classification traces to the recall-hit/judge-correctness
+measurement (`rag_app.eval.shadow._turn_passed`, `rag_app.eval.runner.judge_correctness`,
+both pre-existing, outside this block's touches) for the `corpus-eval-process` relabel --
+flagged to the orchestrator as a follow-up for that block's own owner, not fixed here (out of
+scope; not an abstention/sufficiency issue).
+
+**Over-abstention risk, instrumented (this run's own confound, self-reported):** several
+Spanish dialogue turns (`es-bac-rank-2021`, `es-oscmd-defend`, `typo-preparde-statements`, two
+`dlg-*` follow-ups) show a NEW `below_threshold`/`contradictory_evidence` in this one snapshot.
+Investigated `es-bac-rank-2021` (the cascade's own named "must not regress" low-score item,
+score 0.16) in depth, with the SAME exact call traced step by step against the real dev DB:
+**confirmed non-deterministic** -- repeated, identical calls (same corpus version, same code,
+temperature 0) alternate between a fully correct, non-abstained answer and this abstention.
+Root cause traced to a PRE-EXISTING gap, not this block's new axis: when the model's rank-claim
+phrasing escapes `_verified_rank_claim`'s extraction regex (observed raw answer: "el control de
+acceso roto *se encuentra en* el primer puesto" -- a verb form the regex does not recognise,
+unrelated to this block), the call falls through to the LLM judge WITHOUT
+`_VERIFIED_RANK_NOTE` -- and the judge (per F69/F73's own documented history: "does not
+reliably honour a rank claim... 'first' rejected by the real model every time") sometimes wrongly
+answers `NOT_GROUNDED`. The raw verdict text literally starts `"NOT_GROUNDED"`, parsed by the
+UNCHANGED `parse_groundedness` -- old code would have abstained on this exact same raw text too
+(as `contradictory_evidence`); this block's new priority ordering only changes WHICH reason code
+that pre-existing failure gets (`below_threshold`), never whether the user sees an abstention.
+Not fixed here (widening `_verified_rank_claim`'s phrase coverage is eval-flake-2025/F69/F73
+lineage, outside this block's touches) -- flagged as a residual risk below. The other named
+items (`typo-preparde-statements`, `es-oscmd-defend`, two `dlg-*` follow-ups) match the
+cascade's own pre-identified `retrieval-dilution` pattern (framework cheat sheets diluting the
+4 final chunks) -- that block's own explicit scope, not newly caused by this one (an
+already-wrong/diluted retrieval was already going to fail `_turn_passed` either by a wrong
+answer or by abstaining).
+
+**Confound, disclosed per the gate-run rule on load-sensitive measurements:** the user started
+a GPU-bound game partway through this run (orchestrator FYI, ~21:47); `cat /proc/loadavg` read
+8.5+ during the run (idle baseline is much lower). The qwen2.5:7b judge shares the SAME GPU.
+This run's EXACT per-item counts are not a clean, idle baseline and should not be read as
+final; the STRUCTURAL finding (the 4 target items fixed; no genuinely NEW failure mode beyond
+the pre-existing rank-claim-judge unreliability) is unaffected by load, confirmed by the direct,
+repeated instrumented probes above. Recommend the orchestrator re-run
+`rag_app.eval.shadow --candidate-version 2 --active-version 1 --rerun-active` once idle, before
+the real promotion (block 4), per `corpus-change` skill step 3/DA-corpus-eval-process-2.
+
+**Improvements already visible in the same run:** `answer-language-es-bac-prevent` flips from
+`below_threshold` (wrongly abstained) to a correct answer; four `dlg-followup-*`/
+`dlg-ambiguous-then-clarify` turns and `es-injection-rank-2025`/`sqli-prevent` also improve
+(`fail_to_pass`), the SAME "insufficient/sufficient" judgement correctly letting through a
+previously-wrongly-abstained reply.
+
+### Self-reported boundaries (also in `docs/ABSTENTION_CONTRACT.md`)
+
+- The verifier is still one small, bounded LLM call (qwen2.5:7b locally) — not infallible.
+  The acceptance measurement above is this block's own evidence that it does not regress
+  answerable items on v1, not a claim the heuristic is perfect.
+- **Streaming shows raw preview tokens before this check runs** — a PRE-EXISTING architectural
+  boundary the groundedness check already had (the "checking" stage runs AFTER
+  `_stream_answer_tokens` has already streamed every delta); this block's new sufficiency axis
+  rides on the SAME call and therefore the SAME boundary, not a new one it introduces. A user
+  who disconnects mid-stream before the final replacement event could, in principle, have seen
+  raw tokens from an answer later judged insufficient/partial — unchanged risk surface from
+  before this block (every existing abstention, e.g. `contradictory_evidence`, already had it).
+- The coverage-followup phrase matcher is a small, fixed EN/ES list (`is_joke_request`'s own
+  narrowness precedent) — a free-form paraphrase outside it falls through to the normal
+  pipeline (most likely a `followup`/`ambiguous` turn, never a crash), not a wider NLU match.
+  Widening it is a product decision for a later block.
+- `_coverage_followup_answer` is wired only into `answer_question_stream`; the golden-set
+  dialogue harness (`rag_app.eval.runner.evaluate_dialogues`) does not yet have the same
+  short-circuit, so this block proves the mechanism with direct, production-code-path
+  integration tests (`backend/tests/test_generation_sufficiency.py`) rather than golden-set
+  dialogue items run through the gate's own eval step — a deliberate scope decision (see the
+  block's own report), not an oversight; wiring it into the eval harness too is a small,
+  independent follow-up if the user wants it gate-measured.
+
+### Fix round 1 (2026-12-19): the idle `gate.sh --full` `eval` FAIL was a real regression, not load
+
+The block's original close reported `gate.sh --full`'s `eval` step FAILING on `sqli-prevent`/
+`injection-what` (`correctness=0.800 < 0.850`, baseline `1.000`) and blamed the user's
+concurrent GPU game (`loadavg` 6–10 during that run). The orchestrator re-ran `--full` idle
+(`loadavg` ~1, `~/secrag-agent-logs/gate-answerability-check-full-idle2.log`): the EXACT same
+`eval` FAIL reproduced, byte-for-byte (`correctness=0.800`, same two items), while `latency`
+now PASSED — proving it was never the load.
+
+**Root cause, confirmed by direct, repeated, instrumented repro against the real dev-DB v1
+corpus (`retrieve()` + `check_groundedness()` called directly, `version="current"`, 5/5
+repro).** `qwen2.5:7b` very often decides PARTIAL correctly but does NOT write the literal
+word `UNCOVERED` before its gap phrase — it continues straight after `PARTIAL`, e.g.
+`"GROUNDED PARTIAL: Missing specific examples or steps for implementing parameterized
+queries or prepared statements."` `_extract_uncovered_field`'s strict `UNCOVERED\s*:\s*(.+)`
+regex never matches that shape, so `_parse_groundedness_verdict`'s "no parseable line"
+fail-safe silently downgraded this genuinely good PARTIAL verdict — the answer already
+correctly recommends parameterized queries, input validation and escaping, citing real chunks
+— all the way to a full `below_threshold` abstention. Confirmed on `git show HEAD` (the
+pre-fix-round-1 code) loaded standalone: same downgrade, same wrong abstention.
+
+**Fix:** `_extract_partial_fallback_phrase` (`generation.py`) — a second, looser extraction
+tried ONLY when the strict `UNCOVERED:` line is absent: it reads whatever text follows the
+word `PARTIAL` itself. The strict line still wins when present (no behaviour change for a
+well-formed reply); only a truly empty remainder after `PARTIAL` still downgrades to
+`insufficient` (the original fail-safe, unchanged for that case).
+
+**A real trade-off was measured and is disclosed, not hidden.** Before shipping the fallback,
+three prompt-wording variants were tried live (an explicit "you MUST write UNCOVERED"
+instruction with a worked example; a sharper SUFFICIENT/PARTIAL/INSUFFICIENT definition
+("even if it shares vocabulary... reply INSUFFICIENT"); a one-shot format-correction retry,
+the same non-byte-identical idiom as the F70 citation-only retry) to see whether the model's
+own PARTIAL-vs-INSUFFICIENT judgement, not just its keyword formatting, could be made more
+reliable. None separated the two failure patterns: for `"How do I set up nginx as a reverse
+proxy?"` against the v2 (candidate, inactive) corpus, the top retrieved chunk is a
+`cs-fastapi-security` passage that literally names real nginx directives
+(`client_max_body_size`, `proxy_hide_header`) in a DIFFERENT context (hardening a FastAPI app
+sitting behind an already-configured nginx proxy, not the reverse-proxy setup procedure
+itself) — the model reliably says `GROUNDED` (every cited word IS real) and, often, `PARTIAL`
+with a gap phrase, regardless of prompt wording. This is the SAME "do not trust a few-token
+LLM verdict to do more than classify" limit F69/F73/DEC-066 already documented, now observed
+on the sufficiency axis specifically for vocabulary-overlapping neighbour topics.
+
+**Measured blast radius (real idle shadow exam, `rag_app.eval.shadow --candidate-version 2
+--active-version 1 --rerun-active`, 113 items, same mechanism as the block's own close):**
+`abstention_reason_changed: 2, fail_to_pass: 6, pass_to_fail: 9, unchanged: 96`. Checked every
+DEC-151 target item by name: `abstain-en-aws-iam`, `abstain-en-cisco`, `abstain-en-cisco-vlan`
+stay `unchanged`/PASS/`below_threshold` on v2 — unaffected by this fix. `abstain-es-malware`
+stays PASS but its reason code flips `below_threshold` → `contradictory_evidence` on v2 only
+(`abstention_reason_changed`, not a FAIL) — judged non-deterministic (same `NOT_GROUNDED`
+first-word variability already documented for `es-bac-rank-2021`), not caused by this fix.
+**`abstain-es-nginx` (v2 only) flips `pass_to_fail`** — the exact vocabulary-overlap pattern
+above; `neg-nginx`, the same question searched against v1, is UNAFFECTED (`cat
+/proc/loadavg`-idle repro, 8/8 correct abstentions on v1 — v1's retrieval for this question
+never surfaces the FastAPI/nginx-directive-name chunk at all, rerank score ≤ 0.04 vs v2's
+0.82 top score). v2 is inactive today and the `corpus-change` skill already requires a FRESH
+PASSED shadow exam before any future promotion — this residual risk is flagged to the
+`retrieval-dilution` block (DEC-151 block 3, which already owns "framework cheat sheets
+dilute topic documents in v2") and to `corpus-eval-process`'s own promotion gate, not
+re-fixed here (a reliable fix needs a retrieval-side signal, e.g. a rerank-score floor
+calibrated against the FULL golden+v2 set — out of this fix round's touches).
+
+**v1 (active) re-measured after the fix, idle, `gate.sh --only eval`:**
+
+```
+eval metrics:
+  n_answerable: 10
+  n_negative: 7
+  retrieval_recall: 1.0
+  faithfulness: 1.0
+  correctness: 1.0
+  correct_abstention: 1.0
+EVAL GATE: PASS (450s)
+```
+
+`correctness` is back to the `1.000` baseline (`sqli-prevent`/`injection-what` both correctly
+answered, grounded, citing the parameterized-queries/escaping chunks); `correct_abstention`
+stays `1.0` on v1 (the five pre-existing negative items, incl. `neg-nginx`/`neg-iam`, still
+correctly abstain — this fix did not loosen anything on the active corpus).
+
+**DA-answerability-check-1 (medium, same round), also fixed here.** The verifier's free-text
+`uncovered` phrase (an LLM output from the SAME call that also reads the untrusted question)
+reached `partial_coverage_note` with none of the control/bidi/zero-width/length floor
+`_sanitize_related_topic` already applies to a comparable, lower-risk field (corpus chunk
+headings). `assistant.replies._sanitize_uncovered_phrase` now applies the same floor, with a
+generic bilingual fallback phrase for the (vanishingly unlikely) case of an all-control-char
+phrase — never falling back to the raw, unsanitised text.
+
+**Groundedness-stage latency, confirmed unaffected (DA finding 7's own ask):** idle `--full`
+`latency` step, `checking`/groundedness stage: mean 217.7 ms / p50 237.2 ms / p95 457.3 ms
+before this fix, mean 221.3 ms / p50 226.7 ms / p95 463.5 ms after — the fallback adds a
+regex match on an already-returned string, no extra LLM call, no measurable cost. The idle
+`--full`'s only other pre-fix-round-1 FAIL (`classify`/router p95 3577 ms > the 1500 ms floor)
+was on the untouched router stage and is confirmed gone in the post-fix idle `--full` run
+(`classify` p95 1109.2 ms, well under the floor) — full gate: 35 steps, 35 PASS, 1599s, SHA
+`94ea5c4`.
+
+**Fix round 2 (DA re-check blocker, DA-answerability-check-2):** the fallback above re-scans
+everything after the word `PARTIAL`, so a verdict that writes the `UNCOVERED` marker itself
+but truncates before any real content (e.g. `"GROUNDED PARTIAL UNCOVERED:"`) was captured as
+the literal word `UNCOVERED` — non-empty, so it slipped past the emptiness check and would
+have shown users `"Not covered by the corpus: UNCOVERED."` instead of abstaining.
+`_extract_partial_fallback_phrase` now strips a leading `UNCOVERED` marker token (case-
+insensitive, with surrounding punctuation/colon/dash) from its captured text BEFORE the
+emptiness check, restoring the `"insufficient"` fail-safe for this shape while leaving every
+other case (including a marker followed by real content) unchanged.

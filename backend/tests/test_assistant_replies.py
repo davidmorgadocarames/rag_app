@@ -24,6 +24,7 @@ from rag_app.assistant.replies import (
     generate_offtopic_reply,
     is_joke_request,
     joke_reply,
+    partial_coverage_note,
 )
 
 # --- clarifying_reply (T15.21.2): a FIXED question, never the router's own free text ------
@@ -147,6 +148,41 @@ def test_generate_abstention_reply_drops_a_topic_that_contains_a_url() -> None:
     )
     assert "http://" not in reply
     assert "Broken Access Control" in reply
+
+
+# --- partial_coverage_note (DA-answerability-check-1, fix round 1): the verifier's free-text --
+# "uncovered" phrase gets the SAME control/bidi/zero-width/length floor as a related-topic
+# heading above, even though it is untrusted LLM text rather than trusted corpus metadata --
+# every test below fails on the pre-fix-round-1 code, which inserted ``uncovered`` verbatim.
+
+
+def test_partial_coverage_note_strips_control_and_zero_width_characters() -> None:
+    dirty = "how to rotate\x07​ IAM keys"
+    note = partial_coverage_note("en", dirty)
+    assert "\x07" not in note
+    assert "​" not in note
+    assert "how to rotate IAM keys" in note
+
+
+def test_partial_coverage_note_strips_a_newline() -> None:
+    note = partial_coverage_note("en", "how to rotate\nIAM keys")
+    assert "\n" not in note
+    assert "how to rotate IAM keys" in note
+
+
+def test_partial_coverage_note_caps_an_overlong_phrase() -> None:
+    note = partial_coverage_note("en", "A" * 300)
+    assert "A" * 300 not in note
+
+
+def test_partial_coverage_note_falls_back_to_a_generic_phrase_when_sanitising_leaves_nothing() -> (
+    None
+):
+    """A phrase made ONLY of control/bidi/zero-width characters sanitises to empty -- the
+    note must still read as a real, honest sentence, never a bare "Not covered by the
+    corpus: .", and never fall back to the unsanitised raw text either."""
+    note = partial_coverage_note("en", "\x07\x08​")
+    assert note == "Not covered by the corpus: some details."
 
 
 # --- DEC-148 (block chitchat-jokes): a joke request is chitchat, answered by the app's own --

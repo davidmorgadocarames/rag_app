@@ -178,13 +178,21 @@ _TOPIC_URL_RE = re.compile(r"https?://|www\.\S+", re.IGNORECASE)
 _TOPIC_MAX_CHARS = 80
 
 
+def _strip_control_bidi_zero_width(text: str) -> str:
+    """Control-char strip (incl. a bare ``\\n``/``\\r``) + bidi-override/zero-width strip +
+    whitespace collapse -- the common part of the floor :func:`_sanitize_related_topic`
+    applies, factored out so :func:`_sanitize_uncovered_phrase` (fix round 1,
+    DA-answerability-check-1) can reuse it verbatim instead of duplicating the two regexes."""
+    cleaned = _TOPIC_CONTROL_CHARS_RE.sub(" ", text)
+    cleaned = _TOPIC_BIDI_ZERO_WIDTH_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
+
+
 def _sanitize_related_topic(topic: str) -> str:
     """One related-topic heading, sanitised for this template -- see the module-level
     comment above for why. Returns ``""`` (dropped by the caller) when the topic contains a
     URL or is empty/whitespace-only after cleaning."""
-    cleaned = _TOPIC_CONTROL_CHARS_RE.sub(" ", topic)
-    cleaned = _TOPIC_BIDI_ZERO_WIDTH_RE.sub("", cleaned)
-    cleaned = " ".join(cleaned.split())
+    cleaned = _strip_control_bidi_zero_width(topic)
     if not cleaned or _TOPIC_URL_RE.search(cleaned):
         return ""
     return cleaned[:_TOPIC_MAX_CHARS]
@@ -205,3 +213,115 @@ def generate_abstention_reply(language: str, *, related_topics: Sequence[str] = 
         return template
     suffix = _RELATED_TOPICS_SUFFIX_ES if language == "es" else _RELATED_TOPICS_SUFFIX_EN
     return template + suffix.format(topics=", ".join(sanitized))
+
+
+# --- T-answerability-check (DEC-151 block 2): partial coverage (DEC-094) + the "what is left
+# to explain?" follow-up -- both FIXED, deterministic templates (same DEC-118 principle: an
+# important behaviour is code outside the generator, never prompt-only), never an extra LLM
+# call. The SAME marker pair is used to BUILD the partial-coverage sentence appended to a
+# turn's own answer text (``partial_coverage_note``) and to EXTRACT it back out of
+# ``last_turn`` on a later turn (``extract_uncovered_note``) -- the "existing mechanism" the
+# follow-up reuses is ``assistant.memory``'s own ``last_turn`` (the previous Q+A pair, already
+# read by ``understand()``/threaded into every conversational entry point since block
+# 14-C1): the uncovered statement is part of the visible answer text, so it is already
+# carried forward with no new persistence. ----------------------------------------------------
+
+_UNCOVERED_MARKER_EN = "Not covered by the corpus:"
+_UNCOVERED_MARKER_ES = "No cubierto por el corpus:"
+
+# DA-answerability-check-1 (fix round 1, medium): unlike ``related_topics`` above (trusted
+# corpus chunk headings), ``uncovered`` is LLM free text from the groundedness/sufficiency
+# verifier call -- the SAME call that also reads the untrusted QUESTION (wrapped, but wrapping
+# reduces rather than eliminates prompt-injection risk). It used to reach this template with
+# none of the control/bidi/zero-width/length floor `_sanitize_related_topic` already applies
+# to a lower-risk field. `GROUNDEDNESS_MAX_TOKENS=48` bounds the worst case to a short string
+# and the module-level `guard_reply` every reply kind goes through still strips URLs/PII
+# afterwards, so this was never an open exploit -- but it is a free-text surface that
+# deserves the same floor, not a weaker one. No URL check here (unlike topics): `guard_reply`
+# already strips URLs from the WHOLE answer text this note is appended to, so duplicating
+# that check would be dead code, not extra safety.
+_UNCOVERED_MAX_CHARS = 160
+
+
+def _sanitize_uncovered_phrase(uncovered: str) -> str:
+    """``uncovered`` sanitised with the same control/bidi/zero-width/length floor
+    :func:`_sanitize_related_topic` applies to chunk headings -- see the comment above."""
+    cleaned = _strip_control_bidi_zero_width(uncovered)
+    return cleaned[:_UNCOVERED_MAX_CHARS]
+
+
+def partial_coverage_note(language: str, uncovered: str) -> str:
+    """The sentence appended to a PARTIAL-coverage answer's own text (DEC-094: "answer the
+    covered part... state clearly what is not covered"). ``uncovered`` is the verifier's own
+    short phrase (``generation.GroundednessVerdict.uncovered``) -- real, code-computed from
+    this turn's own verification call, never invented here, sanitised before use (see
+    ``_sanitize_uncovered_phrase``'s own comment)."""
+    marker = _UNCOVERED_MARKER_ES if language == "es" else _UNCOVERED_MARKER_EN
+    # Never falls back to the RAW, unsanitised phrase (that would defeat the point of the
+    # floor): the only fallback is a generic, still-honest placeholder for the vanishingly
+    # unlikely case where the whole phrase was control/bidi/zero-width characters.
+    fallback = "algunos detalles" if language == "es" else "some details"
+    cleaned = _sanitize_uncovered_phrase(uncovered) or fallback
+    return f"{marker} {cleaned}."
+
+
+_UNCOVERED_EXTRACT_RE = re.compile(
+    rf"(?:{re.escape(_UNCOVERED_MARKER_EN)}|{re.escape(_UNCOVERED_MARKER_ES)})\s*(.+?)\.?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def extract_uncovered_note(last_turn: str) -> str | None:
+    """The uncovered phrase a PREVIOUS turn's own :func:`partial_coverage_note` line carries
+    inside ``last_turn`` (``assistant.memory.format_last_turn``'s ``"User: ...\\nAssistant:
+    ..."`` text -- the answer half, verbatim), or ``None`` when the previous turn carried no
+    such line (it was not a partial-coverage answer). Matched on the LAST such line in the
+    text (``re.MULTILINE`` + a non-greedy capture anchored to end-of-line) so a question that
+    happens to echo the marker text is never mistaken for the real, trailing one the answer
+    itself appended."""
+    matches = list(_UNCOVERED_EXTRACT_RE.finditer(last_turn))
+    if not matches:
+        return None
+    text = matches[-1].group(1).strip()
+    return text or None
+
+
+_COVERAGE_FOLLOWUP_RE_EN = re.compile(
+    r"what(?:'s| is| was) (?:left|not covered|missing)"
+    r"|what (?:else )?(?:is|was) (?:not covered|missing)"
+    r"|what did(?:n'?t) (?:you|it) cover"
+    r"|what did (?:you|it) not cover",
+    re.IGNORECASE,
+)
+_COVERAGE_FOLLOWUP_RE_ES = re.compile(
+    r"qu[ée] (?:falta|queda) por (?:explicar|cubrir)"
+    r"|qu[ée] no (?:cubriste|cubri[oó]|se cubri[oó])"
+    r"|qu[ée] (?:te )?falta (?:por )?(?:cubrir|explicar)",
+    re.IGNORECASE,
+)
+
+
+def match_coverage_followup_language(query: str) -> str | None:
+    """``"en"``/``"es"`` when ``query`` is one of a SMALL, deliberately narrow set of fixed
+    "what did you not cover?" phrasings (same narrowness discipline as
+    :func:`is_joke_request` -- widening it to free-form paraphrases is a product decision for
+    a later block, not assumed here), else ``None``. Deliberately independent of the LLM
+    router: this is a meta-question about the ASSISTANT's OWN PREVIOUS REPLY, not a security
+    question a retrieval pass could ever answer, so it is resolved the same way the chit-chat
+    fast path is -- before any model call."""
+    if _COVERAGE_FOLLOWUP_RE_EN.search(query):
+        return "en"
+    if _COVERAGE_FOLLOWUP_RE_ES.search(query):
+        return "es"
+    return None
+
+
+_COVERAGE_FOLLOWUP_REPLY_EN = "Here is what my previous answer did not cover: {uncovered}."
+_COVERAGE_FOLLOWUP_REPLY_ES = "Esto es lo que mi respuesta anterior no cubrió: {uncovered}."
+
+
+def coverage_followup_reply(language: str, uncovered: str) -> str:
+    """The FIXED reply to a matched coverage-followup question -- lists the uncovered part
+    ``extract_uncovered_note`` found in the previous turn, never retrieval/an LLM call."""
+    template = _COVERAGE_FOLLOWUP_REPLY_ES if language == "es" else _COVERAGE_FOLLOWUP_REPLY_EN
+    return template.format(uncovered=uncovered)

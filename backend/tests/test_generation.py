@@ -1830,12 +1830,13 @@ def test_answer_question_abstention_passes_the_detected_language_and_related_top
 
 
 def test_groundedness_system_prompt_is_the_original_strict_wording() -> None:
-    """The F69 ordinal<->code clause must be gone -- the whole point of this fix (F73)."""
+    """The F69 ordinal<->code clause must be gone -- the whole point of this fix (F73). Still
+    pins the groundedness axis's own strict wording (T-answerability-check, DEC-151 block 2,
+    added the sufficiency axis alongside it, in the same call -- see that block's own ADR
+    section)."""
     assert "ordinal" not in generation._GROUNDEDNESS_SYSTEM.lower()
-    assert generation._GROUNDEDNESS_SYSTEM == (
-        "You check whether an ANSWER is fully supported by the CONTEXT. "
-        "Reply with exactly one word: GROUNDED or NOT_GROUNDED."
-    )
+    assert "GROUNDED or NOT_GROUNDED" in generation._GROUNDEDNESS_SYSTEM
+    assert "supported by the CONTEXT" in generation._GROUNDEDNESS_SYSTEM
 
 
 def _a05_injection_chunk() -> RetrievedChunk:
@@ -2014,11 +2015,12 @@ def test_check_groundedness_rejects_a_mismatched_rank_claim_without_calling_the_
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
+        "q",
         "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
         [_a01_broken_access_control_2021_chunk()],
     )
 
-    assert result is False
+    assert result.grounded is False
     assert chat.calls == 0, "the deterministic mismatch must short-circuit before any LLM call"
 
 
@@ -2036,12 +2038,13 @@ def test_check_groundedness_rejects_a_sentence_naming_both_the_current_and_a_pri
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
+        "q",
         "Broken Access Control ranks first in the 2021 OWASP Top 10, moving up from the "
         "fifth position [1].",
         [_a01_broken_access_control_2021_chunk()],
     )
 
-    assert result is False
+    assert result.grounded is False
     assert chat.calls == 0
 
 
@@ -2252,9 +2255,9 @@ def test_check_groundedness_short_circuits_every_owasp_2021_category_name(rank: 
     text = f"{name} ranks {_OWASP_2021_ORDINALS[rank]} in the 2021 OWASP Top 10 [1]."
     chat = _FixedVerdictJudge("NOT_GROUNDED")
 
-    result = generation.check_groundedness(chat, text, chunks)  # type: ignore[arg-type]
+    result = generation.check_groundedness(chat, "q", text, chunks)  # type: ignore[arg-type]
 
-    assert result is True
+    assert result.grounded is True
     assert chat.calls == 0
 
 
@@ -2292,12 +2295,13 @@ def test_check_groundedness_accepts_a_verified_rank_claim_via_the_judge_note() -
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
+        "q",
         "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1]. "
         "It is one of the categories tracked by the OWASP Top 10 project [1].",
         [_a05_injection_chunk()],
     )
 
-    assert result is True
+    assert result.grounded is True
     assert chat.calls == 1, "a verified rank claim alongside another claim still calls the LLM"
 
 
@@ -2315,11 +2319,12 @@ def test_check_groundedness_short_circuits_true_for_a_pure_rank_claim() -> None:
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
+        "q",
         "Broken Access Control ranks first in the 2021 OWASP Top 10 [1].",
         [_a01_broken_access_control_2021_chunk()],
     )
 
-    assert result is True
+    assert result.grounded is True
     assert chat.calls == 0, "a pure verified rank claim must skip the LLM"
 
 
@@ -2354,11 +2359,12 @@ def test_check_groundedness_calls_the_llm_for_a_rank_claim_with_a_smuggled_extra
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
+        "q",
         answer_text,
         [_a01_broken_access_control_2021_chunk()] * 4,
     )
 
-    assert result is False, "the unrelated claim must not be accepted for free"
+    assert result.grounded is False, "the unrelated claim must not be accepted for free"
     assert chat.calls == 1, "a claim beyond the verified rank must still reach the LLM judge"
 
 
@@ -2389,11 +2395,12 @@ def test_check_groundedness_unchanged_when_the_answer_makes_no_rank_claim(
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
+        "q",
         "Use parameterized queries [1].",
         [_chunk()],
     )
 
-    assert result is expected
+    assert result.grounded is expected
     assert chat.calls == 1
 
 
@@ -2413,12 +2420,13 @@ def test_check_groundedness_verified_rank_note_never_forces_true() -> None:
 
     result = generation.check_groundedness(
         chat,  # type: ignore[arg-type]
+        "q",
         "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1]. "
         "It was first catalogued by OWASP back in 1999 [1].",
         [_a05_injection_chunk()],
     )
 
-    assert result is False
+    assert result.grounded is False
     assert chat.calls == 1
 
 
@@ -2555,6 +2563,7 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
     try:
         wrong = generation.check_groundedness(
             chat,
+            "What rank is Broken Access Control in the 2021 OWASP Top 10?",
             "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
             [_a01_broken_access_control_2021_chunk()],
         )
@@ -2563,17 +2572,22 @@ def test_check_groundedness_live_model_rejects_wrong_rank_accepts_right_one(
         # only a slow-but-reachable timeout -- e.g. a reachable-at-the-check,
         # refused-at-the-real-call `httpx.ConnectError` must also skip, not fail.
         pytest.skip("live Ollama reachable but unresponsive (host under load)")
-    assert wrong is False, "a hallucinated/stale rank must still be rejected by the real model"
+    assert (
+        wrong.grounded is False
+    ), "a hallucinated/stale rank must still be rejected by the real model"
 
     try:
         right = generation.check_groundedness(
             chat,
+            "What rank is Injection in the 2025 OWASP Top 10?",
             "Injection is A05 (fifth) in the 2025 OWASP Top 10 [1].",
             [_a05_injection_chunk()],
         )
     except httpx.TransportError:
         pytest.skip("live Ollama reachable but unresponsive (host under load)")
-    assert right is True, "a rank claim verified by the deterministic check must be accepted"
+    assert (
+        right.grounded is True
+    ), "a rank claim verified by the deterministic check must be accepted"
 
 
 def test_system_prompt_distinguishes_current_rank_code_from_prior_prose_number() -> None:
@@ -3081,12 +3095,13 @@ def test_check_groundedness_counted_short_circuits_true_for_a_pure_rank_claim() 
 
     result = generation._check_groundedness_counted(
         chat,  # type: ignore[arg-type]
+        "q",
         "Broken Access Control ranks first in the 2021 OWASP Top 10 [1].",
         [_a01_broken_access_control_2021_chunk()],
         usage,
     )
 
-    assert result is True
+    assert result.grounded is True
     assert chat.calls == 0, "a pure verified rank claim must skip the LLM on the streaming path"
 
 
@@ -3101,12 +3116,13 @@ def test_check_groundedness_counted_still_rejects_a_rank_mismatch_without_callin
 
     result = generation._check_groundedness_counted(
         chat,  # type: ignore[arg-type]
+        "q",
         "Broken Access Control ranks fifth in the 2021 OWASP Top 10 [1].",
         [_a01_broken_access_control_2021_chunk()],
         usage,
     )
 
-    assert result is False
+    assert result.grounded is False
     assert chat.calls == 0
 
 
