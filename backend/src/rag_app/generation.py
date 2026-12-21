@@ -879,9 +879,7 @@ _PARTIAL_FALLBACK_RE = re.compile(r"\bPARTIAL\b\s*[:\-–—.,]*\s*(.+)", re.IGN
 # :func:`_extract_partial_fallback_phrase`), fixes it: "UNCOVERED" / "UNCOVERED:" / "UNCOVERED
 # :  " (nothing real following) still strip to empty; "Uncovered ports scanning procedure" (a
 # real word immediately after, no separator) is now left untouched, keeping the "Uncovered".
-_LEADING_UNCOVERED_MARKER_RE = re.compile(
-    r"(?i)^[\s:\-–—.,]*UNCOVERED\b\s*(?:[:\-–—.,]+\s*|$)"
-)
+_LEADING_UNCOVERED_MARKER_RE = re.compile(r"(?i)^[\s:\-–—.,]*UNCOVERED\b\s*(?:[:\-–—.,]+\s*|$)")
 
 
 def _extract_uncovered_field(raw: str) -> str | None:
