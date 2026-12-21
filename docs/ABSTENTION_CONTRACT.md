@@ -146,6 +146,28 @@ partial-coverage answer. Wired only into `generation.answer_question_stream` (th
 point with real conversation memory — `answer_question`/`POST /chat` is deliberately stateless,
 see `assistant.memory`'s own module docstring).
 
+### How the gate measures the follow-up (block `coverage-followup-eval`)
+
+The SAME deterministic check above is also wired into `rag_app.eval.runner.evaluate_dialogues`
+— a FOURTH entry point, checked at the same place (before `understand()`/retrieval) — so the
+"what is left to explain?" / "¿qué falta por explicar?" mechanism is exercised by the gate's
+own golden-set v2 run (`gate.sh --only eval` / `--full`) on every run, not only by the
+production-code-path integration tests in `test_generation_sufficiency.py`. A new intent,
+`"coverage_followup"`, was added to `eval/dataset.py`'s `ALLOWED_INTENTS` for a turn that
+expects the short-circuit to fire; `Turn` gained the same `prepared_reply` field `GoldenItem`
+already had (DEC-144) — the live model's own wording for the sufficiency axis is not reliably
+reproducible run to run (confirmed live: the identical question, temperature 0, alternated
+between a partial-coverage note and a plain answer across repeated calls), so the real
+golden-set items in `eval/golden_set_v2.jsonl` (`coverage-followup-oscmd`,
+`es-coverage-followup-oscmd`) script the first turn's own model reply to force a genuine
+`sufficiency="partial"` verdict deterministically, while retrieval and every downstream guard/
+abstention rule still run for real. The follow-up turn itself is NEVER scripted — it is the
+real `_coverage_followup_answer` short-circuit, proven byte-identical across repeated runs
+against the real dev DB/model. `coverage-followup-negative` is the negative case: a fully
+sufficient first turn, so the SAME follow-up phrasing correctly falls through to the real
+router (`observed_intent="followup"`, never `"coverage_followup"`) — proving the short-circuit
+is keyed on `last_turn`'s own content, not on phrasing alone.
+
 ## Self-reported boundary: `loop_limit` is dormant
 
 No code in this repo produces `loop_limit` yet — the iterative writer-reviewer loop itself
