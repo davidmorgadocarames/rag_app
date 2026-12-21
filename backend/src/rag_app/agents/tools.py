@@ -13,9 +13,20 @@ context in this codebase (T15.4.1).
 
 ``search_corpus`` delegates to ``rag_app.reranking.retrieve`` -- the SAME shared-reranker
 path ``rag_app.agentic.answer_agentic`` already uses (T11.4.1: one process-wide instance,
-never a fresh load per call). The other three query ``documents``/``chunks`` directly via
-``session.execute(text(...))`` (the same convention ``rag_app.retrieval`` already uses) --
-no schema change.
+never a fresh load per call); ``verify_content_against_corpus`` uses the same path. Both
+inherit the active-corpus filter of ``rag_app.retrieval`` (and, later, the principal filter
+21-C adds to ``hybrid_search``). ``get_document_section`` and ``compare_corpus_versions`` read
+``documents``/``chunks`` with SQL -- and **every** such read goes through ONE seam,
+:func:`_scoped_chunk_rows` (DEC-153 H3), which requires a :class:`ToolScope` (fail closed:
+no scope -> :class:`ToolScopeMissingError`, never an unfiltered read). Today the seam applies
+the only scope rule that exists for corpus rows -- the active ``corpus_versions`` row, the
+same filter ``rag_app.retrieval`` uses -- and its :func:`_department_clause` hook is where
+21-B/21-C plug the department filter, without touching any tool. No schema change.
+
+**Exposure (DEC-153 H2):** every :class:`ToolSpec` carries ``exposure`` =
+``"internal"`` (default -- fail closed: only our own in-process agent may see it) or
+``"external"`` (also listable by external MCP clients over ``/api/mcp``, block 17-F, through
+:func:`rag_app.agents.registry.external_tool_names`).
 
 **Residual risk (disclosed, not hidden):** this block's tests exercise the tool CONTRACT
 (registration, untrusted wrapping, refusal) with fakes, not a DB-backed integration test
@@ -27,15 +38,16 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
 from sqlalchemy.orm import Session
 
 from rag_app import reranking as reranking_mod
 from rag_app.guardrails import wrap_untrusted
+from rag_app.retrieval import _ACTIVE_CORPUS_VERSION_SQL
 from rag_app.switches.tools import register_switchable_tool
 
 if TYPE_CHECKING:
@@ -43,7 +55,9 @@ if TYPE_CHECKING:
 
 SOURCE_NOT_AVAILABLE = "source not available"
 
-# Per-tool "simple" flag (DEC-092 C5): the demo department only ever sees simple tools.
+Exposure = Literal["internal", "external"]
+EXPOSURES: tuple[str, ...] = ("internal", "external")
+
 SEARCH_CORPUS = "search_corpus"
 GET_DOCUMENT_SECTION = "get_document_section"
 COMPARE_CORPUS_VERSIONS = "compare_corpus_versions"
@@ -59,6 +73,34 @@ class ToolSpec:
     description: str
     simple: bool  # DEC-092 C5: demo department only ever gets simple=True tools.
     run: Callable[..., str]
+    # DEC-153 H2: default internal (fail closed) -- a tool is listed to external MCP clients
+    # only when its entry says so explicitly.
+    exposure: Exposure = "internal"
+
+    def __post_init__(self) -> None:
+        # The Literal is not enforced at runtime; a typo must not silently become a third,
+        # unchecked exposure value.
+        if self.exposure not in EXPOSURES:
+            raise ValueError(f"tool {self.name!r}: unknown exposure {self.exposure!r}")
+
+
+@dataclass(frozen=True)
+class ToolScope:
+    """Whose rows a DB-reading tool may see (DEC-153 H3). Built by the caller's code from
+    the authenticated principal -- never from a model-supplied argument.
+
+    ``department`` is carried now so 21-B/21-C only change :func:`_department_clause`; no
+    corpus row carries a department yet, so today it does not narrow anything (every
+    principal reads the same active corpus; the demo department's narrower view is the
+    allow-list's simple-tools rule). ``corpus_version=None`` means the active
+    ``corpus_versions`` row."""
+
+    department: str | None
+    corpus_version: int | None = None
+
+
+class ToolScopeMissingError(RuntimeError):
+    """A DB-reading tool was called without a :class:`ToolScope` (fail closed)."""
 
 
 @dataclass
@@ -71,6 +113,37 @@ class ToolContext:
     reranker: CrossEncoderReranker | None = None
     top_n: int | None = None
     version: str | None = None
+    scope: ToolScope | None = None  # required by every SQL read (fail closed, DEC-153 H3)
+
+
+def _department_clause(scope: ToolScope) -> tuple[str, dict[str, Any]]:
+    """The ONE place the department filter goes (21-B adds the signal, 21-C enforces it):
+    returns an extra ``AND ...`` SQL fragment over ``c``/``d`` plus its bound params. Empty
+    today because no corpus row carries a department yet -- see :class:`ToolScope`."""
+    return "", {}
+
+
+def _scoped_chunk_rows(
+    ctx: ToolContext, columns: str, where: str, params: Mapping[str, Any], tail: str = ""
+) -> Sequence[RowMapping]:
+    """Every SQL read a tool makes over ``chunks``/``documents`` (aliases ``c``/``d``).
+    ``columns``/``where``/``tail`` are fixed code fragments, never user text (user values go
+    in ``params`` as bound parameters). Adds the active-corpus filter and the department
+    hook; a missing scope raises instead of reading unfiltered."""
+    scope = ctx.scope
+    if scope is None:
+        raise ToolScopeMissingError("a DB-reading tool needs a ToolScope")
+    session = ctx.session
+    if session is None:
+        return []
+    department_sql, department_params = _department_clause(scope)
+    sql = (
+        f"SELECT {columns} FROM chunks c JOIN documents d ON d.id = c.document_id "  # noqa: S608
+        f"WHERE c.corpus_version = {_ACTIVE_CORPUS_VERSION_SQL} AND ({where}){department_sql} "
+        f"{tail}"
+    )
+    bound = {**params, **department_params, "corpus_version": scope.corpus_version}
+    return session.execute(text(sql), bound).mappings().all()
 
 
 def _max_snippet(text_value: str, limit: int = 400) -> str:
@@ -97,21 +170,12 @@ def get_document_section(ctx: ToolContext, document: str, section: str) -> str:
     matches ``section`` (case-insensitive substring). Non-existent document and
     non-matching section both return the SAME ``SOURCE_NOT_AVAILABLE`` text (T17.3b.1's
     convention: a forbidden and a non-existent source must be indistinguishable)."""
-    session = ctx.session
-    if session is None:
-        return wrap_untrusted(GET_DOCUMENT_SECTION, SOURCE_NOT_AVAILABLE)
-    rows = (
-        session.execute(
-            text(
-                "SELECT c.heading, c.text FROM chunks c "
-                "JOIN documents d ON d.id = c.document_id "
-                "WHERE d.slug = :slug AND c.heading ILIKE :section "
-                "ORDER BY c.ordinal LIMIT 5"
-            ),
-            {"slug": document, "section": f"%{section}%"},
-        )
-        .mappings()
-        .all()
+    rows = _scoped_chunk_rows(
+        ctx,
+        "c.heading, c.text",
+        "d.slug = :slug AND c.heading ILIKE :section",
+        {"slug": document, "section": f"%{section}%"},
+        "ORDER BY c.ordinal LIMIT 5",
     )
     if not rows:
         return wrap_untrusted(GET_DOCUMENT_SECTION, SOURCE_NOT_AVAILABLE)
@@ -125,21 +189,14 @@ def compare_corpus_versions(
     """A plain text diff of ``document_or_topic``'s chunks between two existing
     ``chunks.version`` tag values (domain-agnostic: whatever edition/revision labels the
     loaded corpus itself uses; no document slug or version label is hard-coded here)."""
-    session = ctx.session
-    if session is None:
-        return wrap_untrusted(COMPARE_CORPUS_VERSIONS, SOURCE_NOT_AVAILABLE)
 
     def _text_for(version: str) -> str:
-        rows = (
-            session.execute(
-                text(
-                    "SELECT c.text FROM chunks c JOIN documents d ON d.id = c.document_id "
-                    "WHERE d.slug = :slug AND c.version = :version ORDER BY c.ordinal"
-                ),
-                {"slug": document_or_topic, "version": version},
-            )
-            .mappings()
-            .all()
+        rows = _scoped_chunk_rows(
+            ctx,
+            "c.text",
+            "d.slug = :slug AND c.version = :version",
+            {"slug": document_or_topic, "version": version},
+            "ORDER BY c.ordinal",
         )
         return "\n".join(row["text"] for row in rows)
 
@@ -205,24 +262,28 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         "Hybrid search + rerank over the active corpus.",
         simple=True,
         run=search_corpus,
+        exposure="external",
     ),
     GET_DOCUMENT_SECTION: ToolSpec(
         GET_DOCUMENT_SECTION,
         "Fetch one section of a known document by slug + heading.",
         simple=True,
         run=get_document_section,
+        exposure="external",
     ),
     COMPARE_CORPUS_VERSIONS: ToolSpec(
         COMPARE_CORPUS_VERSIONS,
         "Diff a document/topic between two corpus editions.",
         simple=False,
         run=compare_corpus_versions,
+        exposure="external",
     ),
     VERIFY_CONTENT_AGAINST_CORPUS: ToolSpec(
         VERIFY_CONTENT_AGAINST_CORPUS,
         "Verdict each claim in a text as supported/unsupported by the corpus.",
         simple=False,
         run=verify_content_against_corpus,
+        exposure="external",
     ),
 }
 

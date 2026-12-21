@@ -77,15 +77,42 @@ Every capability is a `ToolSpec` registered once in `rag_app.agents.tools.TOOL_S
 `verify_content_against_corpus` — DEC-093 names; `generate_document`/`draft_document` are
 added by their own later blocks as one more dict entry, never a change to the registry
 logic). `rag_app.agents.registry.build_allow_list(intent, department)` is CODE, never the
-model, deciding at most 5 visible tool names from the intent and department:
+model, returning one row of a code-owned visibility table, intent × department → **named**
+tools (DEC-153):
 
+- a tool is visible only where a row names it: registering a new tool makes it visible
+  nowhere until its own block adds it to a row (no auto-inclusion);
+- no row is ever sliced: `validate_registry()` runs at import time (so in every test run
+  and in CI) and raises `ToolTableError` when a row names more than 5 tools, names an
+  unregistered tool or the same tool twice, or when a demo row names a non-`simple` tool
+  (DEC-092 C5);
 - the `chat` intent gets **zero** tools (DEC-094: "the plain chat never gets model-chosen
   retrieval" — the existing deterministic retrieve → answer → groundedness pipeline is
   untouched by this block);
-- the `artifact_request` intent gets every registered tool, except the demo department
-  (DEC-092 C5), which only ever sees `simple=True` tools;
+- `artifact_request` names the four corpus tools for any department, and only
+  `search_corpus` + `get_document_section` for the demo department, which never falls back
+  to the any-department row;
 - an unknown intent gets zero tools — fail closed, the same convention
   `rag_app.authz`'s "an unknown permission denies every role" already uses.
+
+**Exposure (DEC-153).** Every `ToolSpec` has `exposure` = `internal` (the default — fail
+closed) or `external`; an unknown value raises at construction. Only `external` tools may
+be listed to external MCP clients: `registry.external_tool_names()` is the function block
+17-F's `tools/list` uses (17-F narrows it further per principal, never widens it). The cap
+of 5 applies to **our** model per request; external clients choose with their own model, so
+the external list has its own cap of 8 (`MAX_EXTERNAL_TOOLS`, checked by
+`validate_registry()`). The four corpus tools are `external` (DEC-153 inventory rows 1–4).
+
+**Scope seam for tool SQL (DEC-153).** `get_document_section` and `compare_corpus_versions`
+read `documents`/`chunks` only through `tools._scoped_chunk_rows`, which requires a
+`ToolScope` built by code from the principal (missing → `ToolScopeMissingError`, never an
+unfiltered read) and adds the active-corpus filter the retrieval path already uses (before
+this fix both tools read every loaded corpus version). Its `_department_clause(scope)` hook
+is the single place 21-B/21-C plug the department filter; it is empty today because no
+corpus row carries a department yet. A static test fails if any `execute` call in the tools
+module sits outside the seam. `search_corpus`/`verify_content_against_corpus` go through
+`rag_app.reranking.retrieve` and get the department filter where 21-C adds it to
+`hybrid_search`.
 
 `call_tool` refuses a name outside the current allow-list (including one that is not
 registered at all) and, when a real `Session` is supplied, a tool the admin's per-tool
@@ -98,8 +125,8 @@ Every tool's return value is wrapped with `rag_app.guardrails.wrap_untrusted` (T
 tool output is untrusted data, same as any other retrieved context.
 
 **Residual risk (disclosed):** `search_corpus` delegates to the real, shared-reranker
-`rag_app.reranking.retrieve`; the other three tools run real SQL against `documents`/
-`chunks` (no schema change) but this block's own tests exercise their CONTRACT with a fake
+`rag_app.reranking.retrieve` (so does `verify_content_against_corpus`); the other two run
+real SQL against `documents`/`chunks` through the scope seam (no schema change) but this block's own tests exercise their CONTRACT with a fake
 session, not a live-Postgres integration test — nothing calls them from a live endpoint yet
 (see Decision 4), so this is deferred rather than hidden.
 `verify_content_against_corpus`'s in-process variant here is a cheap, deterministic

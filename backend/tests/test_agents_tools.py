@@ -11,15 +11,19 @@ serves is not fixed to one domain, so neither the registry nor its tests should 
 
 from __future__ import annotations
 
+import ast
+import inspect
 from collections.abc import Callable
 
 import pytest
 
 from rag_app import reranking as reranking_mod
 from rag_app.agents import tools as agent_tools
-from rag_app.agents.tools import ToolContext
+from rag_app.agents.tools import ToolContext, ToolScope
 from rag_app.retrieval import RetrievedChunk
 from rag_app.switches.tools import known_tool_ids
+
+_SCOPE = ToolScope(department=None)
 
 
 def _chunk(chunk_uid: str, heading: str, text_value: str, score: float = 0.9) -> RetrievedChunk:
@@ -103,14 +107,14 @@ def test_search_corpus_with_no_session_returns_an_empty_wrapped_block() -> None:
 def test_get_document_section_returns_the_matching_chunk() -> None:
     row = {"heading": "Overview", "text": "Water the plants every morning."}
     session = _FakeSession(lambda _params: [row])
-    ctx = ToolContext(session=session)  # type: ignore[arg-type]
+    ctx = ToolContext(session=session, scope=_SCOPE)  # type: ignore[arg-type]
     result = agent_tools.get_document_section(ctx, "handbook", "overview")
     assert "Water the plants every morning." in result
 
 
 def test_get_document_section_missing_section_says_source_not_available() -> None:
     session = _FakeSession(lambda _params: [])
-    ctx = ToolContext(session=session)  # type: ignore[arg-type]
+    ctx = ToolContext(session=session, scope=_SCOPE)  # type: ignore[arg-type]
     result = agent_tools.get_document_section(ctx, "handbook", "no-such-section")
     assert agent_tools.SOURCE_NOT_AVAILABLE in result
 
@@ -120,7 +124,7 @@ def test_get_document_section_nonexistent_document_is_the_same_as_a_missing_sect
     indistinguishable (T17.3b.1's convention, reused here) -- both are an empty row set
     from the same JOIN query, so this is true by construction; asserted explicitly."""
     session = _FakeSession(lambda _params: [])
-    ctx = ToolContext(session=session)  # type: ignore[arg-type]
+    ctx = ToolContext(session=session, scope=_SCOPE)  # type: ignore[arg-type]
     missing_doc = agent_tools.get_document_section(ctx, "no-such-document", "overview")
     missing_section = agent_tools.get_document_section(ctx, "handbook", "no-such-section")
     assert missing_doc == missing_section
@@ -136,7 +140,7 @@ def test_compare_corpus_versions_diffs_the_two_editions() -> None:
         return [{"text": "Water the plants daily (revised)."}]
 
     session = _FakeSession(rows_fn)
-    ctx = ToolContext(session=session)  # type: ignore[arg-type]
+    ctx = ToolContext(session=session, scope=_SCOPE)  # type: ignore[arg-type]
     result = agent_tools.compare_corpus_versions(ctx, "handbook", "v1", "v2")
     assert "Water the plants weekly." in result
     assert "Water the plants daily (revised)." in result
@@ -144,7 +148,7 @@ def test_compare_corpus_versions_diffs_the_two_editions() -> None:
 
 def test_compare_corpus_versions_both_empty_says_source_not_available() -> None:
     session = _FakeSession(lambda _params: [])
-    ctx = ToolContext(session=session)  # type: ignore[arg-type]
+    ctx = ToolContext(session=session, scope=_SCOPE)  # type: ignore[arg-type]
     result = agent_tools.compare_corpus_versions(ctx, "no-such-document", "v1", "v2")
     assert agent_tools.SOURCE_NOT_AVAILABLE in result
 
@@ -203,3 +207,115 @@ def test_verify_content_against_corpus_with_no_session_marks_every_claim_unsuppo
     ctx = ToolContext(session=None)
     result = agent_tools.verify_content_against_corpus(ctx, "Any claim at all.")
     assert "unsupported" in result
+
+
+# --- DEC-153 H3: the single scope/filter seam for tool SQL ----------------------------------
+
+
+class _RecordingSession:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def execute(self, stmt: object, params: dict[str, object] | None = None) -> _FakeResult:
+        self.calls.append((str(stmt), dict(params or {})))
+        return _FakeResult([])
+
+
+_SQL_TOOL_CALLS = [
+    pytest.param(
+        lambda ctx: agent_tools.get_document_section(ctx, "handbook", "overview"),
+        id="get_document_section",
+    ),
+    pytest.param(
+        lambda ctx: agent_tools.compare_corpus_versions(ctx, "handbook", "v1", "v2"),
+        id="compare_corpus_versions",
+    ),
+]
+
+
+@pytest.mark.parametrize("call", _SQL_TOOL_CALLS)
+def test_sql_tools_without_a_scope_fail_closed_and_never_query(
+    call: Callable[[ToolContext], str],
+) -> None:
+    session = _RecordingSession()
+    ctx = ToolContext(session=session)  # type: ignore[arg-type]
+    with pytest.raises(agent_tools.ToolScopeMissingError):
+        call(ctx)
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("call", _SQL_TOOL_CALLS)
+def test_sql_tools_read_only_the_scoped_active_corpus(
+    call: Callable[[ToolContext], str],
+) -> None:
+    """The seam adds the active-corpus filter the retrieval path already applies (before
+    this fix the two SQL tools read every loaded corpus version) and binds the scope."""
+    session = _RecordingSession()
+    scope = ToolScope(department=None, corpus_version=7)
+    ctx = ToolContext(session=session, scope=scope)  # type: ignore[arg-type]
+    call(ctx)
+    assert session.calls
+    for sql, params in session.calls:
+        assert "c.corpus_version = COALESCE(:corpus_version" in sql
+        assert params["corpus_version"] == 7
+
+
+def test_the_department_hook_reaches_every_sql_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """21-B/21-C plug the department filter into ONE function; both SQL tools pick it up."""
+    seen: list[str | None] = []
+
+    def fake_clause(scope: ToolScope) -> tuple[str, dict[str, object]]:
+        seen.append(scope.department)
+        return " AND d.department = :department", {"department": scope.department}
+
+    monkeypatch.setattr(agent_tools, "_department_clause", fake_clause)
+    session = _RecordingSession()
+    ctx = ToolContext(session=session, scope=ToolScope(department="team-a"))  # type: ignore[arg-type]
+    agent_tools.get_document_section(ctx, "handbook", "overview")
+    agent_tools.compare_corpus_versions(ctx, "handbook", "v1", "v2")
+    assert len(session.calls) == 3  # one section read + two version reads
+    for sql, params in session.calls:
+        assert "AND d.department = :department" in sql
+        assert params["department"] == "team-a"
+    assert seen == ["team-a"] * 3
+
+
+def test_every_sql_execute_in_the_tools_module_is_inside_the_seam() -> None:
+    """Static guard: a new tool cannot bypass the scope seam with its own session.execute."""
+    tree = ast.parse(inspect.getsource(agent_tools))
+    owners: list[str] = []
+    for func in ast.walk(tree):
+        if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        for node in ast.walk(func):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "execute"
+            ):
+                owners.append(func.name)
+    assert owners == ["_scoped_chunk_rows"]
+
+
+# --- DEC-153 H2: exposure flag ---------------------------------------------------------------
+
+
+def test_exposure_defaults_to_internal() -> None:
+    spec = agent_tools.ToolSpec("new_tool", "d", simple=True, run=lambda _ctx: "")
+    assert spec.exposure == "internal"
+
+
+def test_an_unknown_exposure_value_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown exposure"):
+        agent_tools.ToolSpec(
+            "new_tool",
+            "d",
+            simple=True,
+            run=lambda _ctx: "",
+            exposure="public",  # type: ignore[arg-type]
+        )
+
+
+def test_every_registered_tool_has_a_valid_exposure() -> None:
+    for spec in agent_tools.TOOL_SPECS.values():
+        assert spec.exposure in agent_tools.EXPOSURES

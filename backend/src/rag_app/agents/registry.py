@@ -9,8 +9,11 @@ intent and the user's department; **the plain chat never reaches this module at 
 retrieval there stays the deterministic retrieve -> answer -> groundedness pipeline (DEC-094:
 "the plain chat never gets model-chosen retrieval").
 
-DEC-092 C5: the **demo department** sees only ``simple=True`` tools (:data:`rag_app.agents.
-tools.ToolSpec.simple`).
+DEC-153 (user 2026-12-21): a tool is visible only where the code-owned table
+``_VISIBLE_TOOLS`` names it (intent x department); a row over the cap fails at import
+instead of being sliced. DEC-092 C5: a **demo department** row may name only
+``simple=True`` tools. External MCP clients see only ``exposure="external"`` tools
+(:func:`external_tool_names`, cap :data:`MAX_EXTERNAL_TOOLS`).
 
 Nothing calls :func:`build_allow_list`/:func:`call_tool` from the live router yet (X13
 dormant -- see the ADR): the ``artifact_request`` intent below is not emitted by
@@ -24,46 +27,120 @@ import logging
 
 from sqlalchemy.orm import Session
 
-from rag_app.agents.tools import TOOL_SPECS, ToolContext, ToolSpec
+from rag_app.agents.tools import (
+    COMPARE_CORPUS_VERSIONS,
+    GET_DOCUMENT_SECTION,
+    SEARCH_CORPUS,
+    TOOL_SPECS,
+    VERIFY_CONTENT_AGAINST_CORPUS,
+    ToolContext,
+    ToolSpec,
+)
 from rag_app.switches import store as switches_store
 
 logger = logging.getLogger("rag_app.agents")
 
+# DEC-094: what OUR model may see per request. Applies to the in-process agent only.
 MAX_VISIBLE_TOOLS = 5
+# DEC-153 H5 (user 2026-12-21): external MCP clients choose with their own model, so
+# `/api/mcp` may list up to 8 `exposure="external"` tools -- a separate, larger cap.
+MAX_EXTERNAL_TOOLS = 8
 
-# The chat intent never gets any tool (deterministic pipeline, DEC-094). The one agentic
-# intent this block's graph serves today; future intents (e.g. `draft`, `code_fix`) are
-# added by their own blocks as one more dict entry here, never a change to this module's
-# logic.
 CHAT_INTENT = "chat"
 ARTIFACT_REQUEST_INTENT = "artifact_request"
 
 DEMO_DEPARTMENT = "demo"
+# Table key for "any department without its own row". The demo department never falls
+# back to it (fail closed): demo sees only what a demo row names.
+ANY_DEPARTMENT = "*"
 
-_INTENT_TOOLS: dict[str, tuple[str, ...]] = {
-    CHAT_INTENT: (),
-    ARTIFACT_REQUEST_INTENT: tuple(TOOL_SPECS),
+# DEC-153 H1: the code-owned visibility table, intent x department -> NAMED tools. A tool
+# is visible only where a row names it -- registering a tool in TOOL_SPECS makes it
+# visible nowhere until its own block adds it here. No row is ever sliced: a row longer
+# than MAX_VISIBLE_TOOLS fails `validate_registry()` at import time (so in every test run
+# and in CI), it is never truncated at request time.
+_VISIBLE_TOOLS: dict[tuple[str, str], tuple[str, ...]] = {
+    # The chat never gets a tool (deterministic pipeline, DEC-094).
+    (CHAT_INTENT, ANY_DEPARTMENT): (),
+    (CHAT_INTENT, DEMO_DEPARTMENT): (),
+    (ARTIFACT_REQUEST_INTENT, ANY_DEPARTMENT): (
+        SEARCH_CORPUS,
+        GET_DOCUMENT_SECTION,
+        COMPARE_CORPUS_VERSIONS,
+        VERIFY_CONTENT_AGAINST_CORPUS,
+    ),
+    # DEC-092 C5: demo rows may name only simple=True tools (checked by validate_registry).
+    (ARTIFACT_REQUEST_INTENT, DEMO_DEPARTMENT): (SEARCH_CORPUS, GET_DOCUMENT_SECTION),
 }
+
+
+class ToolTableError(ValueError):
+    """The visibility table or the registry breaks a cap/invariant (raised at import)."""
 
 
 class ToolNotAllowedError(RuntimeError):
     """A tool outside the current request's allow-list was called."""
 
 
+def validate_tool_table(
+    table: dict[tuple[str, str], tuple[str, ...]], specs: dict[str, ToolSpec]
+) -> None:
+    """Every row: registered names only, no duplicates, at most MAX_VISIBLE_TOOLS, and a
+    demo row names only simple tools. Raises :class:`ToolTableError` -- never trims."""
+    for (intent, department), names in table.items():
+        row = f"({intent!r}, {department!r})"
+        unknown = [name for name in names if name not in specs]
+        if unknown:
+            raise ToolTableError(f"{row} names unregistered tools {unknown}")
+        if len(set(names)) != len(names):
+            raise ToolTableError(f"{row} names a tool twice")
+        if len(names) > MAX_VISIBLE_TOOLS:
+            raise ToolTableError(f"{row} names {len(names)} tools; the cap is {MAX_VISIBLE_TOOLS}")
+        if department == DEMO_DEPARTMENT:
+            not_simple = [name for name in names if not specs[name].simple]
+            if not_simple:
+                raise ToolTableError(f"{row} names non-simple tools {not_simple}")
+
+
+def external_tool_names(specs: dict[str, ToolSpec] | None = None) -> tuple[str, ...]:
+    """The hook block 17-F's ``tools/list`` uses: registered tools with
+    ``exposure="external"`` only (internal ones are never listed to external clients).
+    17-F still narrows this per principal (e.g. demo) on top; it never widens it."""
+    registry = TOOL_SPECS if specs is None else specs
+    return tuple(name for name, spec in registry.items() if spec.exposure == "external")
+
+
+def validate_registry(
+    table: dict[tuple[str, str], tuple[str, ...]] | None = None,
+    specs: dict[str, ToolSpec] | None = None,
+) -> None:
+    """Runs at import time; raises :class:`ToolTableError` when a cap is exceeded."""
+    registry = TOOL_SPECS if specs is None else specs
+    validate_tool_table(_VISIBLE_TOOLS if table is None else table, registry)
+    external = external_tool_names(registry)
+    if len(external) > MAX_EXTERNAL_TOOLS:
+        raise ToolTableError(
+            f"{len(external)} external tools; the external cap is {MAX_EXTERNAL_TOOLS}"
+        )
+
+
+validate_registry()
+
+
 def known_intents() -> tuple[str, ...]:
-    return tuple(_INTENT_TOOLS)
+    return tuple(dict.fromkeys(intent for intent, _department in _VISIBLE_TOOLS))
 
 
 def build_allow_list(intent: str, department: str | None = None) -> tuple[str, ...]:
-    """At most :data:`MAX_VISIBLE_TOOLS` tool names, decided by code (never the model) from
-    ``intent`` and ``department``. An unknown intent gets no tools (fail closed, same
-    convention as ``rag_app.authz``'s "an unknown permission denies every role")."""
-    candidates = _INTENT_TOOLS.get(intent, ())
+    """The tool names the table row for ``intent`` x ``department`` names -- decided by
+    code, never the model. An unknown intent gets no tools, and the demo department gets
+    no tools unless a demo row exists (fail closed, same convention as ``rag_app.authz``'s
+    "an unknown permission denies every role")."""
+    if department is not None and (intent, department) in _VISIBLE_TOOLS:
+        return _VISIBLE_TOOLS[(intent, department)]
     if department == DEMO_DEPARTMENT:
-        candidates = tuple(name for name in candidates if TOOL_SPECS[name].simple)
-    allow_list = candidates[:MAX_VISIBLE_TOOLS]
-    assert len(allow_list) <= MAX_VISIBLE_TOOLS
-    return allow_list
+        return ()
+    return _VISIBLE_TOOLS.get((intent, ANY_DEPARTMENT), ())
 
 
 def call_tool(
