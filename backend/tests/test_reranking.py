@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from rag_app.reranking import is_low_value_heading, order_by_scores
+from rag_app.reranking import is_framework_document, is_low_value_heading, order_by_scores
 from rag_app.retrieval import RetrievedChunk
 
 
@@ -56,6 +56,92 @@ def test_is_low_value_heading_does_not_match_substantive_sections() -> None:
     assert not is_low_value_heading("A03:2021 – Injection > Overview")
     assert not is_low_value_heading("A05:2025 Injection > Background.")
     assert not is_low_value_heading("A03:2021 – Injection > How to Prevent")
+
+
+# --- is_framework_document (DEC-151 block 3, retrieval-dilution) --------------------------
+
+
+def test_is_framework_document_matches_the_confirmed_v2_dilution_slugs() -> None:
+    """Fails on pre-retrieval-dilution code: the function does not exist. Slugs confirmed
+    live against the real (inactive) v2 corpus -- see this block's ADR section."""
+    assert is_framework_document("cs-laravel")
+    assert is_framework_document("cs-symfony")
+    assert is_framework_document("cs-fastapi-security")
+    assert is_framework_document("cs-graphql")
+
+
+def test_is_framework_document_does_not_match_generic_topic_docs() -> None:
+    """A document family name alone is not enough -- a topic doc merely scoped to a
+    language (``cs-injection-prevention-in-java``) is NOT a framework/usage guide, and must
+    keep competing on its own topical merits."""
+    assert not is_framework_document("cs-os-command-injection-defense")
+    assert not is_framework_document("cs-injection-prevention")
+    assert not is_framework_document("cs-injection-prevention-in-java")
+    assert not is_framework_document("cs-third-party-javascript-management")
+
+
+class _FakeFrameworkDilutionModel:
+    """Reproduces the live DEC-151 evidence: a framework chunk (``cs-laravel``) outscores
+    the dedicated topic doc (``cs-os-command-injection-defense``) on the RAW cross-encoder
+    score (0.28 > 0.21, see the ADR's real numbers)."""
+
+    def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        return [0.28 if "laravel" in text else 0.21 for _, text in pairs]
+
+
+def test_rerank_prefers_a_topic_document_over_a_framework_one_at_a_close_score(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end through ``CrossEncoderReranker.rerank``: on the raw score the framework
+    chunk would win -- the configured penalty must flip the final order. Fails on pre-fix
+    code (no framework-aware down-weighting at all, default penalty 1.0 is a no-op)."""
+    import rag_app.reranking as reranking
+
+    monkeypatch.setattr(
+        reranking, "load_cross_encoder", lambda *_a, **_k: _FakeFrameworkDilutionModel()
+    )
+    reranker = reranking.CrossEncoderReranker(
+        model_name="BAAI/bge-reranker-v2-m3",
+        revision="953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+        quantize=False,
+        framework_score_penalty=0.2,
+    )
+    framework_chunk = _chunk("cs-laravel::3", heading="Laravel Cheat Sheet > Command Injection")
+    framework_chunk.text = "laravel-specific guidance"
+    topic_chunk = _chunk(
+        "cs-os-command-injection-defense::0",
+        heading="OS Command Injection Defense Cheat Sheet > Primary Defenses",
+    )
+    topic_chunk.text = "the dedicated defense guidance"
+
+    ranked = reranker.rerank("q", [framework_chunk, topic_chunk], top_n=2)
+    assert [c.chunk_uid for c in ranked] == ["cs-os-command-injection-defense::0", "cs-laravel::3"]
+
+
+def test_rerank_framework_penalty_defaults_to_a_no_op(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``framework_score_penalty=None`` (every caller before this block) falls back to
+    ``Settings.retrieval_framework_score_penalty`` -- with the setting at its own default
+    (0.2) the raw-score winner still flips, proving the constructor's default is live, not
+    bypassed."""
+    import rag_app.reranking as reranking
+
+    monkeypatch.setattr(
+        reranking, "load_cross_encoder", lambda *_a, **_k: _FakeFrameworkDilutionModel()
+    )
+    reranker = reranking.CrossEncoderReranker(
+        model_name="BAAI/bge-reranker-v2-m3",
+        revision="953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+        quantize=False,
+    )
+    framework_chunk = _chunk("cs-laravel::3")
+    framework_chunk.text = "laravel-specific guidance"
+    topic_chunk = _chunk("cs-os-command-injection-defense::0")
+    topic_chunk.text = "the dedicated defense guidance"
+
+    ranked = reranker.rerank("q", [framework_chunk, topic_chunk], top_n=2)
+    assert ranked[0].chunk_uid == "cs-os-command-injection-defense::0"
 
 
 class _FakePredictModel:
