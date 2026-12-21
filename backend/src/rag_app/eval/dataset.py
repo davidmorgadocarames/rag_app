@@ -26,7 +26,13 @@ DEFAULT_GOLDEN_SET_V2 = REPO_ROOT / "eval" / "golden_set_v2.jsonl"
 
 # Router intents a golden-set v2 turn can expect (T14.2.3's `{intent, ...}` shape; "greeting" is
 # not a separate intent — a lone greeting is `chitchat`, fast-pathed by regex before the router).
-ALLOWED_INTENTS = frozenset({"security", "chitchat", "followup", "ambiguous", "off_topic"})
+# "coverage_followup" (block `coverage-followup-eval`): the SAME fixed, non-router intent
+# `generation._coverage_followup_answer`/`StreamResult.intent` already uses for the "what is
+# left to explain?" follow-up -- never produced by the router itself (see
+# `rag_app.eval.runner.evaluate_dialogues`'s own dispatch, checked BEFORE `understand()`).
+ALLOWED_INTENTS = frozenset(
+    {"security", "chitchat", "followup", "ambiguous", "off_topic", "coverage_followup"}
+)
 ALLOWED_LANGUAGES = frozenset({"en", "es"})
 
 
@@ -35,20 +41,23 @@ class PreparedReply:
     """T15.19.3 fix round 3 (DEC-144): a PREPARED, fault-injected, deterministic model reply
     ONE exam item declares for itself -- the only way the DA-flagged ``unsupported_claim``/
     ``contradictory_evidence`` reason codes get a REAL golden-set item instead of staying at
-    the contract-test level only. Consumed ONLY by ``rag_app.eval.runner.evaluate``'s
-    per-item loop (see that module's ``_PreparedReplyChat`` for the injection seam, and why
-    it can never be reached from a live request/env): ``answer`` replaces the single
-    ``chat(..., call_type="answer")`` reply for this item; ``groundedness`` (optional)
+    the contract-test level only. Consumed by ``rag_app.eval.runner.evaluate``'s per-item
+    loop AND (block `coverage-followup-eval`) ``evaluate_dialogues``'s per-turn loop, for a
+    `Turn` that names one (see that module's ``_PreparedReplyChat`` for the injection seam,
+    and why it can never be reached from a live request/env): ``answer`` replaces the single
+    ``chat(..., call_type="answer")`` reply for this item/turn; ``groundedness`` (optional)
     replaces the single ``chat(..., call_type="groundedness")`` verdict too -- only consumed
     if the pipeline's own real logic actually reaches that call (an ``unsupported_claim``
     item's uncited ``answer`` makes ``generation.answer_from_chunks`` abstain BEFORE the
     groundedness judge is ever invoked, so it is left unset there). Retrieval, the abstention/
     guard logic and the reason-code attachment all still run for real against whatever
-    ``retrieve()`` actually returns for the item's own ``question``/``version`` -- only the
-    model's own wording is replaced, and only for this one item.
+    ``retrieve()`` actually returns for the item/turn's own question/message -- only the
+    model's own wording is replaced, and only for this one item/turn.
 
-    v1 golden set (`GoldenItem`) only, by design (DEC-144 scope): `Turn`/`load_dialogues`
-    below are untouched."""
+    Originally v1 golden set (`GoldenItem`) only (DEC-144 scope); `Turn` below gained the
+    same `prepared_reply` field for the same reason (a real golden-set item needing a
+    deterministic model reply the live model does not reliably reproduce) -- see `Turn`'s own
+    comment on its field."""
 
     answer: str
     groundedness: str | None = None
@@ -161,6 +170,18 @@ class Turn:
     # grew to cover it. `None`/`()` defaults are never read otherwise.
     pre_version_answerable: bool | None = None
     pre_version_expected_abstention_reason: str | None = None
+    # Block `coverage-followup-eval`: the SAME `PreparedReply` mechanism `GoldenItem` (DEC-144)
+    # already uses, extended to a v2 `Turn` for the SAME reason -- a real golden-set item
+    # needs a REAL `sufficiency="partial"` verdict with a REAL, stated gap, but the live
+    # model's own wording for that axis is not reliably reproducible run to run (observed
+    # directly: the SAME question flips between a partial-coverage note and a plain answer
+    # across repeated temperature-0 calls -- a live retrieval/router call is deterministic,
+    # the verifier's few-token wording is not). `None` (every pre-existing turn) is a no-op:
+    # `evaluate_dialogues` calls the real chat client unchanged, exactly as before this
+    # block. Only consumed for a `security`/`followup` turn's `answer_from_chunks` call (see
+    # that function's own comment); retrieval and the real abstention/guard logic still run
+    # unmodified against whatever `retrieve()` actually returns for this turn's own message.
+    prepared_reply: PreparedReply | None = None
 
     def __post_init__(self) -> None:
         if self.expected_intent not in ALLOWED_INTENTS:
@@ -236,6 +257,7 @@ def _turn_from_row(row: dict[str, Any]) -> Turn:
         corpus_min_version=row.get("corpus_min_version"),
         pre_version_answerable=row.get("pre_version_answerable"),
         pre_version_expected_abstention_reason=row.get("pre_version_expected_abstention_reason"),
+        prepared_reply=_prepared_reply_from_row(row),
     )
 
 

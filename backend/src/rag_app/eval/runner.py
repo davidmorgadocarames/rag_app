@@ -18,25 +18,30 @@ def _doc_slug(chunk_uid: str) -> str:
 
 
 class _PreparedReplyChat:
-    """One-shot ``ChatClient`` wrapper, EXAM-ONLY (T15.19.3 fix round 3, DEC-144). Built and
-    used exclusively inside ``evaluate()``'s per-item loop below, for an item that declares a
-    ``GoldenItem.prepared_reply``. Intercepts exactly the call type(s) the item prepares
+    """One-shot ``ChatClient`` wrapper, EXAM-ONLY (T15.19.3 fix round 3, DEC-144; extended to
+    a v2 ``Turn`` by block `coverage-followup-eval`). Built and used exclusively inside
+    ``evaluate()``'s per-item loop and ``evaluate_dialogues``'s per-turn loop below, for an
+    item/turn that declares a ``prepared_reply`` (``GoldenItem.prepared_reply`` /
+    ``Turn.prepared_reply``). Intercepts exactly the call type(s) the item/turn prepares
     (``"answer"``, optionally ``"groundedness"``) ONCE each and returns the item's own canned
     text instead of calling the model, so a reason code (``unsupported_claim``/
-    ``contradictory_evidence``) can be forced deterministically while retrieval, the real
-    abstention/guard logic in ``generation.answer_from_chunks``, the reason-code attachment
-    and the exam scoring all run unmodified against the REAL delegate. Every OTHER call type
-    (``"judge"``, ...) and every call after the prepared one has already fired falls through
+    ``contradictory_evidence``) or a specific sufficiency verdict (a genuine partial-coverage
+    gap statement, for the "what is left to explain?" follow-up) can be forced
+    deterministically while retrieval, the real abstention/guard logic in
+    ``generation.answer_from_chunks``, the reason-code attachment and the exam scoring all
+    run unmodified against the REAL delegate. Every OTHER call type (``"judge"``, the router's
+    ``chat_json``, ...) and every call after the prepared one has already fired falls through
     to the real delegate unchanged.
 
     Why this cannot leak to production: this class lives in ``rag_app.eval.runner`` -- a
     gate/dev module never imported by ``rag_app.generation``/``rag_app.llm``/
     ``rag_app.api.*`` -- and is only ever constructed here, from a
-    ``GoldenItem.prepared_reply`` that itself only exists on a row read from a git-tracked
-    ``eval/golden_set.jsonl`` by ``load_golden_set``. No HTTP request, header or environment
-    variable is ever consulted to build or select one; ``make_chat_client()`` (what every real
-    request actually calls) never returns one under any ``Settings``/env combination -- proved
-    by ``test_prepared_reply_chat_cannot_be_reached_from_production`` in
+    ``GoldenItem.prepared_reply``/``Turn.prepared_reply`` that itself only exists on a row
+    read from a git-tracked ``eval/golden_set.jsonl``/``eval/golden_set_v2.jsonl`` by
+    ``load_golden_set``/``load_dialogues``. No HTTP request, header or environment variable is
+    ever consulted to build or select one; ``make_chat_client()`` (what every real request
+    actually calls) never returns one under any ``Settings``/env combination -- proved by
+    ``test_prepared_reply_chat_cannot_be_reached_from_production`` in
     ``backend/tests/test_abstention_contract.py``.
     """
 
@@ -294,7 +299,7 @@ def evaluate_dialogues(
     from rag_app.assistant.output_guard import guard_reply
     from rag_app.assistant.replies import clarifying_reply, generate_offtopic_reply
     from rag_app.eval.judge import judge_correctness, judge_no_claims
-    from rag_app.generation import Answer, answer_from_chunks
+    from rag_app.generation import Answer, _coverage_followup_answer, answer_from_chunks
     from rag_app.indexing import get_active_corpus_version
     from rag_app.reranking import get_shared_reranker, retrieve
 
@@ -331,68 +336,103 @@ def evaluate_dialogues(
             # docstring (a no-op for every turn that has never been version-scoped).
             turn = raw_turn.effective(resolved_corpus_version)
             start = time.perf_counter()
-            decision = understand(
-                chat,
-                turn.message,
-                summary=summary_text,
-                last_turn=last_turn_text,
-                previous_intent=previous_intent,
-            )
-            previous_intent = decision.intent
 
-            # T14.3.1/T14.3.3/T14.3.4 (block 14-D1): the THIRD entry point for the
-            # chitchat/ambiguous/off_topic conversational replies -- same dispatch as
-            # `generation.answer_question`/`.answer_question_stream`. Only `security`/
-            # `followup` (and, as a conservative fallback, a router error) still retrieve.
-            if decision.intent == "chitchat":
-                reply = generate_chitchat_reply(chat, turn.message, decision.language)
-                reply, _ok = guard_reply(
-                    reply, kind="chitchat", language=decision.language, citation_count=0
-                )
-                answer: Answer = Answer(text=reply, abstained=False, grounded=True)
+            # Block `coverage-followup-eval`: the FOURTH entry point for the deterministic
+            # "what is left to explain?" short-circuit (`generation._coverage_followup_answer`,
+            # already wired into `answer_question_stream`, checked BEFORE `understand()`/
+            # retrieval -- same placement here). Previously proven only by direct,
+            # production-code-path integration tests (`test_generation_sufficiency.py`); this
+            # is what makes the gate's own golden-set v2 run (`--only eval`/`--full`) actually
+            # measure it. `session` may be `None` (several existing callers pass it); the
+            # function already tolerates that (no DB alert to record).
+            coverage_followup = _coverage_followup_answer(turn.message, last_turn_text, session)
+            if coverage_followup is not None:
+                answer: Answer = coverage_followup
                 retrieved_docs: list[str] = []
-            elif decision.intent == "ambiguous":
-                # T15.21.2 (guardrail-fix-1, DEC-118): a FIXED question, no LLM call any
-                # more -- see `assistant.replies.clarifying_reply`'s own docstring.
-                reply = clarifying_reply(decision.language)
-                reply, _ok = guard_reply(
-                    reply, kind="clarification", language=decision.language, citation_count=0
-                )
-                answer = Answer(text=reply, abstained=False, grounded=True)
-                retrieved_docs = []
-            elif decision.intent == "off_topic":
-                reply = generate_offtopic_reply(decision.language)
-                reply, _ok = guard_reply(
-                    reply, kind="off_topic", language=decision.language, citation_count=0
-                )
-                answer = Answer(text=reply, abstained=False, grounded=True)
-                retrieved_docs = []
+                observed_intent = "coverage_followup"
+                used_fast_path = False
+                router_latency_s: float | None = None
             else:
-                search_query = retrieval_query(decision, turn.message)
-                # T14.2.9 (DEC-062): the THIRD entry point for the named-edition filter --
-                # same rule as `generation.answer_question`'s identical comment.
-                search_version = named_owasp_version(search_query)
-                chunks = retrieve(
-                    session,
-                    search_query,
-                    reranker=reranker,
-                    top_n=top_n,
-                    version=search_version,
-                    corpus_version=corpus_version,
+                decision = understand(
+                    chat,
+                    turn.message,
+                    summary=summary_text,
+                    last_turn=last_turn_text,
+                    previous_intent=previous_intent,
                 )
-                retrieved_docs = [_doc_slug(c.chunk_uid) for c in chunks]
-                gen_query = generation_query(decision, turn.message)
-                answer = answer_from_chunks(chat, gen_query, chunks, language=decision.language)
+                observed_intent = decision.intent
+                used_fast_path = decision.used_fast_path
+                router_latency_s = decision.router_latency_s
+
+                # T14.3.1/T14.3.3/T14.3.4 (block 14-D1): the THIRD entry point for the
+                # chitchat/ambiguous/off_topic conversational replies -- same dispatch as
+                # `generation.answer_question`/`.answer_question_stream`. Only `security`/
+                # `followup` (and, as a conservative fallback, a router error) still retrieve.
+                if decision.intent == "chitchat":
+                    reply = generate_chitchat_reply(chat, turn.message, decision.language)
+                    reply, _ok = guard_reply(
+                        reply, kind="chitchat", language=decision.language, citation_count=0
+                    )
+                    answer = Answer(text=reply, abstained=False, grounded=True)
+                    retrieved_docs = []
+                elif decision.intent == "ambiguous":
+                    # T15.21.2 (guardrail-fix-1, DEC-118): a FIXED question, no LLM call any
+                    # more -- see `assistant.replies.clarifying_reply`'s own docstring.
+                    reply = clarifying_reply(decision.language)
+                    reply, _ok = guard_reply(
+                        reply, kind="clarification", language=decision.language, citation_count=0
+                    )
+                    answer = Answer(text=reply, abstained=False, grounded=True)
+                    retrieved_docs = []
+                elif decision.intent == "off_topic":
+                    reply = generate_offtopic_reply(decision.language)
+                    reply, _ok = guard_reply(
+                        reply, kind="off_topic", language=decision.language, citation_count=0
+                    )
+                    answer = Answer(text=reply, abstained=False, grounded=True)
+                    retrieved_docs = []
+                else:
+                    search_query = retrieval_query(decision, turn.message)
+                    # T14.2.9 (DEC-062): the THIRD entry point for the named-edition filter --
+                    # same rule as `generation.answer_question`'s identical comment.
+                    search_version = named_owasp_version(search_query)
+                    chunks = retrieve(
+                        session,
+                        search_query,
+                        reranker=reranker,
+                        top_n=top_n,
+                        version=search_version,
+                        corpus_version=corpus_version,
+                    )
+                    retrieved_docs = [_doc_slug(c.chunk_uid) for c in chunks]
+                    gen_query = generation_query(decision, turn.message)
+                    # Block `coverage-followup-eval`: a turn that names its own
+                    # `prepared_reply` (see `Turn`'s own comment) gets a ONE-SHOT scripted
+                    # wrapper for THIS call only -- retrieval above already ran for real;
+                    # `chat` itself (shared across the whole dialogue/every other turn) is
+                    # never mutated. Same seam `evaluate()` already uses for a v1 item.
+                    turn_chat: ChatClient = (
+                        _PreparedReplyChat(chat, turn.prepared_reply)
+                        if turn.prepared_reply is not None
+                        else chat
+                    )
+                    answer = answer_from_chunks(
+                        turn_chat, gen_query, chunks, language=decision.language
+                    )
             latency_s = time.perf_counter() - start
+            previous_intent = observed_intent
 
             # DA-14-C1 finding 1 fix (14-C1-fix, HIGH): the same gap as /chat/stream's
             # ``_update_conversation_summary`` -- a fast-path chit-chat turn
-            # (``decision.used_fast_path``) has nothing worth summarizing and must not add a
-            # second, uncounted LLM call on top of the chit-chat reply. ``last_turn_text`` is
+            # (``used_fast_path``) has nothing worth summarizing and must not add a
+            # second, uncounted LLM call on top of the chit-chat reply. A coverage-followup
+            # turn (`used_fast_path=False` above, matching the live `StreamResult` this
+            # mirrors -- see `generation.answer_question_stream`'s own call site) DOES still
+            # write memory, same as the real stream path. ``last_turn_text`` is
             # still carried forward unconditionally: it reflects whatever the turn actually
             # was (fast path or not), same as the real stream's DB-backed memory read always
             # picks up the last stored turn regardless of how it was answered.
-            if not decision.used_fast_path:
+            if not used_fast_path:
                 new_summary = summarize_turn(
                     chat,
                     previous_summary=summary_text,
@@ -421,7 +461,7 @@ def evaluate_dialogues(
                     dialogue_id=dialogue.id,
                     turn_index=index,
                     expected_intent=turn.expected_intent,
-                    observed_intent=decision.intent,
+                    observed_intent=observed_intent,
                     is_noisy=is_noisy,
                     retrieved_docs=retrieved_docs,
                     expected_doc=turn.expected_doc,
@@ -432,7 +472,7 @@ def evaluate_dialogues(
                     clarified=looks_like_clarifying_question(answer.text, bool(answer.citations)),
                     abstention_no_claims=abstention_no_claims,
                     latency_s=latency_s,
-                    router_latency_s=decision.router_latency_s,
+                    router_latency_s=router_latency_s,
                     abstention_reason=answer.abstention_reason,
                 )
             )
