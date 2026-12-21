@@ -170,8 +170,8 @@ export default function DepartmentsAdmin({
         Users &amp; departments
       </h1>
       <p className="text-xs text-vault-text-muted">
-        A department (``hr`` in this demo needs a second admin&apos;s approval) controls which
-        company documents and tools an account may use. An admin may not change their own
+        A department (&quot;hr&quot; in this demo needs a second admin&apos;s approval) controls
+        which company documents and tools an account may use. An admin may not change their own
         department.
       </p>
       {refreshError && <p className="text-xs text-vault-danger-text">{refreshError}</p>}
