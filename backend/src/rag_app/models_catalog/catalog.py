@@ -1,0 +1,172 @@
+"""The model catalogue (T15.16.1, block 15-model-be): one reviewed, git-tracked file
+(``catalogue.yaml``, loaded once and cached) lists every model the product COULD offer for a
+conversation's per-turn model choice.
+
+A model is actually OFFERED (:func:`available_models`) only when ALL THREE hold:
+
+1. ``enabled: true`` -- a human opted it in (same "changed only by a reviewed commit"
+   discipline as ``rag_app.stage``'s own ``stage`` field);
+2. ``eval_passed: true`` WITH non-empty evidence -- :func:`validate_catalogue_eval_claims`
+   (called from ``eval.gate``'s own deterministic checks, so a bare/undocumented claim fails
+   the REAL gate, not merely a unit test) refuses a claim that carries no ``exam_date``/
+   ``report``; an entry that has never been evaluated (``eval_passed: false``, the default)
+   is never offered, full stop -- this is T15.16.1's own done-when;
+3. it is not currently retired -- ``rag_app.switches.store.is_model_retired`` (the
+   ``models:retire:<id>`` switch built by 15-switches-be; this module is its first REAL
+   caller -- see that switch's own id builder for the history).
+
+Provider/engine details (``engine_model_name``) are internal only -- never serialised to an
+API response (``rag_app.api.models``'s ``ModelSummary`` carries ``id``/``label`` only); the
+actual engine (Ollama today, vLLM later -- 16b-vllm) stays invisible to a caller, the same
+"engine never shown" rule 16b-vllm's own plan note states, enforced here by construction:
+:func:`build_chat_client` is the ONLY function that ever reads ``engine_model_name``, and it
+returns a plain ``ChatClient`` -- never the name itself.
+
+Dormant (X13): this is a plain-Python module -- nothing here for ``rag_app.stage.is_mounted``
+to gate (that only governs routes/lifespan tasks/job steps, see that module's own docstring).
+``rag_app.api.models``'s router is what ships ``stage="dormant"``; this module's own
+availability logic runs the same in every shape, and its tests do not need ``preview_all``.
+"""
+
+from __future__ import annotations
+
+import functools
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml  # dev + prod (transitive via uvicorn[standard], requirements.lock.txt) -- same
+
+# untyped-import precedent as rag_app.devtools.scenario_catalogue (pyproject.toml's existing
+# mypy override for the "yaml" module already covers this file too).
+from sqlalchemy.orm import Session
+
+from rag_app.llm import ChatClient, make_chat_client
+from rag_app.switches.store import is_model_retired
+
+CATALOGUE_PATH = Path(__file__).resolve().parent / "catalogue.yaml"
+
+_REQUIRED_EVIDENCE_KEYS: tuple[str, ...] = ("exam_date", "report")
+
+
+class CatalogueError(ValueError):
+    """A malformed ``catalogue.yaml`` -- fails loudly (never silently offers nothing, and
+    never silently offers everything)."""
+
+
+@dataclass(frozen=True)
+class ModelLimits:
+    """Declared per-model limits (T15.16.1's "per-model limits"). Metadata only in this
+    block -- nothing in the live generation pipeline reads these yet (that wiring, and the
+    frontend picker, are later blocks; DEC-123 scopes this block to "backend + API only,
+    dormant-safe"). A future caller passes these straight into ``ChatClient.chat``'s own
+    ``max_tokens``/``num_ctx`` parameters."""
+
+    max_tokens: int | None = None
+    num_ctx: int | None = None
+
+
+@dataclass(frozen=True)
+class ModelEntry:
+    id: str
+    label: str
+    engine_model_name: str  # internal only -- never put in an API response
+    enabled: bool
+    eval_passed: bool
+    evidence: dict[str, str] = field(default_factory=dict)
+    limits: ModelLimits = field(default_factory=ModelLimits)
+
+
+def _parse_limits(raw: dict[str, Any] | None) -> ModelLimits:
+    raw = raw or {}
+    return ModelLimits(max_tokens=raw.get("max_tokens"), num_ctx=raw.get("num_ctx"))
+
+
+def _parse_entry(raw: dict[str, Any]) -> ModelEntry:
+    try:
+        return ModelEntry(
+            id=str(raw["id"]),
+            label=str(raw["label"]),
+            engine_model_name=str(raw["engine_model_name"]),
+            enabled=bool(raw.get("enabled", False)),
+            eval_passed=bool(raw.get("eval_passed", False)),
+            evidence={str(k): str(v) for k, v in (raw.get("evidence") or {}).items()},
+            limits=_parse_limits(raw.get("limits")),
+        )
+    except KeyError as exc:
+        raise CatalogueError(f"catalogue entry missing required field {exc}") from exc
+
+
+def validate_catalogue_eval_claims(entries: tuple[ModelEntry, ...]) -> list[str]:
+    """Every ``eval_passed: true`` entry must carry non-empty evidence (``exam_date``,
+    ``report``) -- a bare boolean flip is never enough to offer a model (T15.16.1's own
+    done-when: "an un-evaluated model is never offered"). Called from ``eval.gate``'s
+    deterministic checks, so a malformed claim fails the real gate (``--full``/CI), not only
+    a unit test here."""
+    failures: list[str] = []
+    for entry in entries:
+        if not entry.eval_passed:
+            continue
+        missing = [key for key in _REQUIRED_EVIDENCE_KEYS if not entry.evidence.get(key)]
+        if missing:
+            failures.append(
+                f"models_catalog: {entry.id!r} claims eval_passed=true with no evidence {missing}"
+            )
+    return failures
+
+
+@functools.lru_cache(maxsize=8)
+def _load_cached(path_str: str) -> tuple[ModelEntry, ...]:
+    raw_text = Path(path_str).read_text(encoding="utf-8")
+    raw = yaml.safe_load(raw_text) or {}
+    raw_models = raw.get("models")
+    if not isinstance(raw_models, list):
+        raise CatalogueError(f"{path_str}: 'models' must be a list")
+    entries = tuple(_parse_entry(m) for m in raw_models)
+    ids = [entry.id for entry in entries]
+    if len(ids) != len(set(ids)):
+        raise CatalogueError(f"{path_str}: duplicate model id")
+    return entries
+
+
+def load_catalogue(path: Path = CATALOGUE_PATH) -> tuple[ModelEntry, ...]:
+    """Loaded once per distinct ``path`` and cached (a reviewed, rarely-changing file read on
+    every request would otherwise be wasteful). :func:`reset_catalogue_cache_for_tests`
+    clears the cache for a test that writes a fresh fixture file to the SAME path."""
+    return _load_cached(str(path))
+
+
+def reset_catalogue_cache_for_tests() -> None:
+    _load_cached.cache_clear()
+
+
+def available_models(session: Session, path: Path = CATALOGUE_PATH) -> list[ModelEntry]:
+    """Enabled + eval_passed + not retired -- the ONE function every caller (the picker API,
+    a future generation-pipeline wiring) must go through; never hand-roll this filter
+    elsewhere (same "one place decides" discipline as ``rag_app.switches.store.is_engaged``'s
+    own docstring)."""
+    return [
+        entry
+        for entry in load_catalogue(path)
+        if entry.enabled and entry.eval_passed and not is_model_retired(session, entry.id)
+    ]
+
+
+def get_available_model(
+    session: Session, model_id: str, path: Path = CATALOGUE_PATH
+) -> ModelEntry | None:
+    """``None`` for anything not currently offered -- a disabled, un-evaluated, retired or
+    unknown id are all indistinguishable to a caller (no existence leak: the picker API 404s
+    the same way for all four, never a 403)."""
+    for entry in available_models(session, path):
+        if entry.id == model_id:
+            return entry
+    return None
+
+
+def build_chat_client(entry: ModelEntry) -> ChatClient:
+    """Builds a chat client for ``entry``'s underlying engine/model. The PROVIDER still comes
+    from ``LLM_PROVIDER`` (``rag_app.llm.make_chat_client``'s own dispatch, unchanged); only
+    the model/deployment name is overridden -- so a caller never needs to know, or branch on,
+    which engine is actually running."""
+    return make_chat_client(model_override=entry.engine_model_name)

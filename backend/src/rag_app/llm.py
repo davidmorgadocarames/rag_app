@@ -886,12 +886,23 @@ class AzureOpenAIChat:
         return _chat_json_with_retry(_call, schema, fallback, call_type=call_type)
 
 
-def make_chat_client(settings: Settings | None = None) -> ChatClient:
-    """Return the chat client selected by ``LLM_PROVIDER`` (default: local Ollama)."""
+def make_chat_client(
+    settings: Settings | None = None, *, model_override: str | None = None
+) -> ChatClient:
+    """Return the chat client selected by ``LLM_PROVIDER`` (default: local Ollama).
+
+    ``model_override`` (T15.16.1, block 15-model-be): picks a specific model/deployment name
+    for whichever provider ``LLM_PROVIDER`` already selects -- e.g. the model catalogue's
+    ``rag_app.models_catalog.catalog.build_chat_client`` passes a catalogue entry's own
+    ``engine_model_name`` here. The PROVIDER itself is never inferred from the override
+    string (an override can only pick a model/deployment WITHIN the already-configured
+    provider); ``None`` (the default) keeps today's exact behaviour -- each client falls back
+    to ``settings.llm_model``/``settings.azure_openai_deployment`` as before.
+    """
     settings = settings or get_settings()
     provider = settings.llm_provider
     if provider == "ollama":
-        return OllamaChat()
+        return OllamaChat(model=model_override)
     if provider == "azure_openai":
-        return AzureOpenAIChat()
+        return AzureOpenAIChat(deployment=model_override)
     raise ValueError(f"unknown LLM_PROVIDER: {provider!r} (expected 'ollama' or 'azure_openai')")
