@@ -1,0 +1,154 @@
+# ADR phase 17 — Agent orchestrator (task catalogue + tools + allow-list)
+
+- **Status:** In progress. Created at block **17-C1** (task catalogue + agent orchestrator:
+  T17.1.1–T17.1.4, T17.1.6, T17.1.8). T17.1.5 (checkpointer storage, its own Alembic
+  migration) and T17.1.7 (OTel agent spans to Langfuse Cloud) are added by **17-C2**. Wiring
+  a live caller (job worker, router intent) is added by 17-C2/17-D1. Do not read this file
+  as a complete phase-17 agents ADR until those blocks land.
+- **Branch:** `blk/17-C1`.
+- **Related:** `docs/ABSTENTION_CONTRACT.md` (the `loop_limit` reason code this block's loop
+  attaches on exhaustion); `docs/adr/adr_phase17_docgen_bucket.md`; `PARALLEL_PLAN.md` 17-C1/
+  17-C2 notes (DEC-094, DEC-092 C1/C5); `PHASE_TASKS.md` §17.1.
+
+## Context
+
+Phase 17 needs an agent orchestrator for multi-step tasks (study notes, a 2021-vs-2025
+report, a stack checklist, a threat model draft, later `code_fix` and document generation) —
+a writer that drafts, a reviewer that checks, and a bounded rework loop, backed by read-only
+corpus tools. Two separate design questions had to be answered before writing the graph:
+**(1)** what runs the graph (T17.1.1's spike) and **(2)** how a tool call is exposed and
+constrained so neither a compromised prompt nor an over-eager model can retrieve data or run
+a tool the current request should never see (DEC-094, LLM06).
+
+## Decision 1 (T17.1.1) — plain Python graph, not LangGraph, in this block
+
+The spike's two candidates were: (a) LangGraph with its Postgres checkpointer, persisting
+full graph state after every node; (b) a small custom, in-memory step runner, with its own
+checkpointer schema compared against LangGraph's `setup()` output in a temporary DB.
+
+**Finding:** T17.1.5 (checkpointer **storage**, its own Alembic migration) is explicitly a
+different block (17-C2) in this plan — 17-C1 has nothing to persist to Postgres yet. Adding
+`langgraph` + `langgraph-checkpoint-postgres` as new third-party dependencies in THIS block
+would mean: a new hash-locked lock-file entry (`requirements-dev.lock.txt`, DEBT-008's
+`--require-hashes` discipline), a cached-venv rebuild (DA-B-4) for every tree that touches
+this package until the main venv picks it up, and a Postgres `setup()` schema this block
+cannot even exercise against a real DB tier within its own `--fast` gate — all to support a
+checkpointer nothing calls yet.
+
+**Decision:** build the graph as plain Python (`rag_app.agents.graph`): a
+`run_writer_reviewer_loop` function + an `AgentStep`/`LoopResult` dataclass trajectory, no
+new runtime dependency. The trajectory is the in-memory shape a future persistence layer
+(17-C2) serialises; its fields are metadata only (role, round number, tool names called, a
+draft hash, accept/reject) — the SAME "no plain user text in checkpoints" property a
+LangGraph Postgres checkpointer would also have to satisfy, proven here structurally
+(`test_the_trajectory_never_carries_plain_draft_or_user_text`, asserting the exact
+`dataclasses.fields` of `AgentStep`). If 17.5's evaluation harness later finds the graph
+needs LangGraph's own scheduling/branching power (e.g. conditional edges beyond a linear
+rework loop), that is a 17-C2 decision with its own spike, not a retrofit here.
+
+**Self-reported boundary:** this graph is linear (planner → researcher → writer ⇄ reviewer);
+it does not implement LangGraph's conditional-edge/parallel-branch model. T17.0's user-facing
+tasks (study notes, 2021-vs-2025 report, checklist, threat model) are themselves linear
+single-document tasks, so this is not a known gap today — only a boundary to watch if a
+future task genuinely needs branching.
+
+## Decision 2 (T17.1.2) — loop limits are DATA, not code (DEC-092 C1)
+
+`rag_app.agents.catalogue.max_rounds_for(task_kind)` returns 3 by default, 2 for a "quick"
+task kind, 4 only for `code_fix`, clamped to a hard cap of 4 regardless. The loop
+(`run_writer_reviewer_loop`) stops the moment a draft repeats byte-for-byte as the previous
+one ("no progress", a SHA-256 hash comparison, never a text diff that could be fooled by
+whitespace) — this is checked BEFORE the round counter, so an endlessly-identical reviewer
+rejection cannot exhaust rounds it was never going to use productively. Exhaustion — by cap
+or by "no progress" — always returns `abstention_reason="loop_limit"`
+(`rag_app.abstention`, T15.19.3), checked at the point of return with
+`check_abstention_contract`, never a generic error or a result indistinguishable from an
+accepted draft.
+
+**Self-reported boundary:** `loop_limit` had zero real producers before this block
+(`docs/ABSTENTION_CONTRACT.md`'s own "Self-reported boundary" section already said so,
+2026-12-19). This block is the first real producer for the agent-loop half of that
+boundary; T20.2.1 (`code_fix`) remains the second, not yet built.
+
+## Decision 3 (T17.1.8, DEC-094 F1) — single tool registry + per-request allow-list
+
+Every capability is a `ToolSpec` registered once in `rag_app.agents.tools.TOOL_SPECS`
+(`search_corpus`, `get_document_section`, `compare_corpus_versions`,
+`verify_content_against_corpus` — DEC-093 names; `generate_document`/`draft_document` are
+added by their own later blocks as one more dict entry, never a change to the registry
+logic). `rag_app.agents.registry.build_allow_list(intent, department)` is CODE, never the
+model, deciding at most 5 visible tool names from the intent and department:
+
+- the `chat` intent gets **zero** tools (DEC-094: "the plain chat never gets model-chosen
+  retrieval" — the existing deterministic retrieve → answer → groundedness pipeline is
+  untouched by this block);
+- the `artifact_request` intent gets every registered tool, except the demo department
+  (DEC-092 C5), which only ever sees `simple=True` tools;
+- an unknown intent gets zero tools — fail closed, the same convention
+  `rag_app.authz`'s "an unknown permission denies every role" already uses.
+
+`call_tool` refuses a name outside the current allow-list (including one that is not
+registered at all) and, when a real `Session` is supplied, a tool the admin's per-tool
+emergency switch (`rag_app.switches.store.is_tool_switched_off`, T15.14.1) has switched off
+— the switch-registry registration itself happens at import time
+(`register_switchable_tool`), so the admin "Agent tools" panel lists these four the moment
+this module is imported, with zero code change to that panel.
+
+Every tool's return value is wrapped with `rag_app.guardrails.wrap_untrusted` (T15.4.1) —
+tool output is untrusted data, same as any other retrieved context.
+
+**Residual risk (disclosed):** `search_corpus` delegates to the real, shared-reranker
+`rag_app.reranking.retrieve`; the other three tools run real SQL against `documents`/
+`chunks` (no schema change) but this block's own tests exercise their CONTRACT with a fake
+session, not a live-Postgres integration test — nothing calls them from a live endpoint yet
+(see Decision 4), so this is deferred rather than hidden.
+`verify_content_against_corpus`'s in-process variant here is a cheap, deterministic
+word-overlap heuristic (supported/unsupported only, no "contradicted" verdict) — the richer,
+LLM-judged three-verdict version T17.4.7 (block 17-F) exposes over MCP is a SEPARATE,
+compatible implementation behind the same tool name, not a change to this one.
+
+## Decision 4 — ships dormant (X13): no router wiring in this block
+
+T17.1.2 names a router intent `artifact_request`. Changing
+`rag_app.assistant.router` is outside this block's `touches`
+(`backend/src/rag_app/agents/**` only, confidence low) and was flagged to the orchestrator
+before any file was created (`status/blocks/17-C1.md`). Nothing in this block mounts a
+route, a job, or a router branch that reaches `rag_app.agents.graph.run_agent_task` from a
+live request — it is exercised only by this block's own unit tests. This is deliberate X13
+dormant shipping, not an oversight: the job worker that will actually invoke the
+orchestrator entry point is 17-D1/17-C2's job (PARALLEL_PLAN's own note: "the worker runs
+the orchestrator entry point; the agents themselves are not needed to build the queue").
+Consequently the router's p95 ≤ 1.5 s floor (§14) is untouched by this block — nothing was
+added to the router's intent enum.
+
+## Decision 5 — "audit per step" is a log line here, not a persisted event (T17.1.4)
+
+`rag_app.audit`'s `EVENT_TYPES` vocabulary lives outside this block's touches. Each tool
+call and each writer/reviewer round emits one `logging.getLogger("rag_app.agents")`
+structured log line (tool name, round number, accept/reject — never a query, a claim, or a
+draft's text). A durable, persisted `audit_events` row with a new event type is deferred to
+17-C2, which already touches a migration and can add the event type in the same block.
+
+## Guardrails (T17.1.4)
+
+- **Allow-list:** see Decision 3.
+- **Max steps:** the writer/reviewer loop is capped by the task catalogue (Decision 2); the
+  researcher step (`rag_app.agents.graph.research`) is capped by `GraphLimits.
+  max_tool_calls`, raising `StepBudgetExceededError` once exceeded.
+- **Timeout:** `GraphLimits.timeout_s`, checked before each tool call in `research`.
+- **Budget before enqueue:** `rag_app.agents.graph.check_budget_before_enqueue(estimated,
+  remaining)` — a future job-creation endpoint must call this BEFORE a task starts, not
+  discover the shortfall mid-run.
+- **Token budget per LLM call:** NOT re-implemented here. `write_fn`/`review_fn` are
+  caller-injected (the fake-LLM seam these tests use); a future real implementation uses
+  `Settings.effective_bound`, the same convention every other LLM call site in this codebase
+  already follows (e.g. `rag_app.agentic.reformulate`) — re-deriving that bound here would
+  duplicate, not add, a control.
+
+## What is NOT in this block
+
+T17.0.1/T17.0.2 (the user-facing task catalogue: study notes, 2021-vs-2025 report, stack
+checklist, threat model, golden tasks) — no block owns this yet in `PARALLEL_PLAN.md`.
+T17.1.5 (checkpointer persistence + its migration) and T17.1.7 (OTel spans to Langfuse) —
+17-C2. A live router/job caller — 17-C2/17-D1 (Decision 4). The MCP-exposed, LLM-judged
+`verify_content_against_corpus` with a "contradicted" verdict — T17.4.7 (block 17-F).
