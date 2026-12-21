@@ -19,7 +19,10 @@ wrapped as untrusted data.
 ## Decision
 
 - **Limits:** empty input and anything over 20,000 characters / 1,000 lines is rejected
-  (`CodeInputError` with a machine-readable `reason`).
+  (`CodeInputError` with a machine-readable `reason`). A trailing newline does not count as an
+  extra line. The limits apply to the text as pasted, before redaction; a placeholder can be
+  longer than the value it replaces, so the redacted text can slightly exceed 20,000 characters
+  and the prompt builder (fix agent) has to budget for that.
 - **Language:** a heuristic pre-fills the selector (`python` / `javascript`, the two languages
   of the golden set); an explicit user choice always wins; ambiguous input defaults to Python.
 - **Secret detection + redaction:** two detectors, and every finding of either one is replaced
@@ -61,8 +64,24 @@ pre-commit hook, pure Python and adds only `requests` (already used by dev tooli
 - **No network at scan time.** detect-secrets has an optional "verify" step that calls the
   vendor's API with the candidate secret. It only runs when its verification filter is
   configured; `redact_secrets` explicitly disables that filter on every scan, and a test fails if
-  any socket connection is attempted during redaction. Importing the library still imports
-  `requests` (unused here).
+  any socket connection is attempted during redaction, or if `verify()` is reached even with
+  the filter switched on in the scan settings. Importing the library still imports `requests`
+  (unused here).
+- **An allowlist pragma never suppresses redaction.** detect-secrets drops every finding on a
+  line that carries `pragma: allowlist secret` (a default filter, for repositories that mark
+  accepted test values). In this feature that comment is part of the untrusted paste, so the
+  filter is disabled for every scan.
+- **Unquoted search on every line.** In ad-hoc mode an entropy plugin only tries its unquoted
+  search when its quoted search returned nothing, so a harmless quoted token on the same line
+  (`call("prod")  # key <base64>`) hid an unquoted secret. `redact_secrets` runs the unquoted
+  search on every line itself, with the same `entropy_limit`. This raises over-redaction a
+  little (an unquoted random-looking token is now redacted on lines that also contain a quoted
+  string — the same behaviour lines without quotes already had).
+- **Overlapping findings.** When a detect-secrets finding overlaps a placeholder left by a shape
+  rule, the placeholder is kept and every other part of that value is redacted.
+- **Private-key blocks.** Any `-----BEGIN <words> PRIVATE KEY-----` label is matched (RSA, EC,
+  OPENSSH, ENCRYPTED, `PGP PRIVATE KEY BLOCK`). A BEGIN line with no END line (truncated
+  paste) is redacted to the end of the snippet, so any code after it is lost to the fix agent.
 - **Global settings, serialised.** detect-secrets keeps its plugin/filter settings in
   process-global state; scans are serialised by a module lock. Pasted snippets are small
   (≤ 20,000 chars), so contention is negligible, but two simultaneous redactions do not run in

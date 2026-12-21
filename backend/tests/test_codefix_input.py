@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import base64
 import builtins
+import contextlib
 import hashlib
 import logging
 import socket
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import pytest
 from cryptography.fernet import Fernet
+from detect_secrets.plugins import base as ds_plugin_base
+from detect_secrets.settings import Settings, default_settings
 
+import rag_app.codefix.input.secrets as codefix_secrets
 from rag_app.codefix.input import (
     MAX_SNIPPET_CHARS,
     MAX_SNIPPET_LINES,
@@ -51,6 +55,10 @@ def test_oversized_by_lines_is_rejected() -> None:
     with pytest.raises(CodeInputError) as exc_info:
         validate_snippet_size(snippet)
     assert exc_info.value.reason == "snippet_too_large"
+
+
+def test_max_lines_with_a_trailing_newline_is_accepted() -> None:
+    validate_snippet_size("x\n" * MAX_SNIPPET_LINES)  # DA-20-A2-6: not counted as one more line
 
 
 def test_a_normal_snippet_is_accepted() -> None:
@@ -107,6 +115,28 @@ def test_planted_private_key_block_never_appears_in_the_redacted_output() -> Non
     snippet = f"PEM = '''\n{header}\n{body}\n{footer}\n'''\n"
     redacted, categories = redact_secrets(snippet)
     assert body not in redacted
+    assert "private_key_block" in categories
+
+
+def test_encrypted_private_key_block_is_redacted() -> None:
+    label = "ENCRYPTED " + "PRIVATE KEY"
+    body = "M" + "IIFHDBOBgkqhkiG9w0BBQ0w" + "fakebase64body" * 3
+    snippet = f"KEY = '''\n-----BEGIN {label}-----\n{body}\n-----END {label}-----\n'''\n"
+    redacted, categories = redact_secrets(snippet)
+    assert body not in redacted
+    assert "private_key_block" in categories
+
+
+def test_truncated_private_key_block_is_redacted_to_the_end() -> None:
+    """A BEGIN line with no END line (cut-off paste): the low-entropy body lines would pass the
+    per-line entropy check, so everything from BEGIN on is redacted (DA-20-A2-5)."""
+    header = "-----BEGIN " + "RSA PRIVATE KEY" + "-----"
+    body_lines = ["M" + "IIEowIBAAKCAQEA", "abcdabcdabcdabcd", "efghefghefghefgh"]
+    snippet = "load_key('''\n" + header + "\n" + "\n".join(body_lines) + "\n"
+    redacted, categories = redact_secrets(snippet)
+    assert redacted.startswith("load_key('''\n")
+    for line in body_lines:
+        assert line not in redacted
     assert "private_key_block" in categories
 
 
@@ -211,6 +241,44 @@ def test_ordinary_code_is_not_redacted_by_the_entropy_plugins() -> None:
     assert categories == []
 
 
+@pytest.mark.parametrize("make_secret", [_entropy_only_hex_secret, _entropy_only_base64_secret])
+def test_an_allowlist_pragma_in_the_pasted_code_never_suppresses_redaction(
+    make_secret: Callable[[], str],
+) -> None:
+    """detect-secrets' default line filter drops findings on a line with this pragma; the
+    pragma is part of the untrusted paste, so it must not hide the secret (DA-20-A2-1)."""
+    planted = make_secret()
+    pragma = "pragma: " + "allowlist secret"
+    redacted, categories = redact_secrets(f'seed = "{planted}"  # {pragma}\n')
+    assert planted not in redacted
+    assert categories
+
+
+@pytest.mark.parametrize(
+    "template",
+    ['call("prod")  # key {secret}\n', 'export X="a"; Y={secret}\n'],
+)
+def test_unquoted_secret_after_a_quoted_token_is_redacted(template: str) -> None:
+    """detect-secrets' ad-hoc scan skips the unquoted search when the line has any quoted
+    token; the unquoted base64 secret after it must still be redacted (DA-20-A2-2)."""
+    planted = _entropy_only_base64_secret()
+    redacted, categories = redact_secrets(template.format(secret=planted))
+    assert planted not in redacted
+    assert "base64_high_entropy_string" in categories
+
+
+def test_a_finding_overlapping_a_placeholder_has_its_remainder_redacted() -> None:
+    """The keyword plugin flags the whole quoted value, part of which a shape rule already
+    replaced; the rest of that value must not survive (DA-20-A2-3)."""
+    aws = "AKIA" + "QRSTUVWXYZ012345"
+    head, tail = "Zx9Qw8" + "Er7Ty6", "Ui5Op4" + "As3"
+    redacted, categories = redact_secrets(f'db_pass = "{head}-{aws}-{tail}"\n')
+    assert aws not in redacted
+    assert head not in redacted
+    assert tail not in redacted
+    assert "aws_access_key_id" in categories
+
+
 def test_detect_secrets_never_makes_a_network_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """Its optional verify step calls vendor APIs; redaction must never send a secret out."""
 
@@ -219,6 +287,25 @@ def test_detect_secrets_never_makes_a_network_call(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(socket.socket, "connect", _no_network)
     monkeypatch.setattr(socket, "create_connection", _no_network)
+    # The verify filter is off in detect-secrets' defaults, so switch it on inside the settings
+    # redact_secrets scans with (as a future library default could) and fail on any verify()
+    # call: this test then fails if redact_secrets ever stops disabling it (DA-20-A2-4).
+    real_default_settings = default_settings  # what secrets.py imports
+
+    @contextlib.contextmanager
+    def _defaults_with_verify() -> Iterator[Settings]:
+        with real_default_settings() as settings:
+            settings.filters[
+                "detect_secrets.filters.common.is_ignored_due_to_verification_policies"
+            ] = {"min_level": 2}
+            yield settings
+
+    monkeypatch.setattr(codefix_secrets, "default_settings", _defaults_with_verify)
+
+    def _no_verify(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("detect-secrets verify() called during secret redaction")
+
+    monkeypatch.setattr(ds_plugin_base, "call_function_with_arguments", _no_verify)
     aws = "AKIA" + "ABCDEFGHIJKLMNOP"
     slack = "xox" + "b-" + "1234567890-" + "abcdefghijklmnop"
     redacted, categories = redact_secrets(

@@ -5,6 +5,10 @@ once the system prompt, CWE citations and the research tool results (20.2 fix ag
 the same context window; 1,000 lines rejects a whole-repo/whole-file dump that the
 single-snippet CWE/fix flow was never designed to analyse (and that a before/after sandbox
 run, 20.3, could not usefully diff anyway).
+
+The limits apply to the snippet as pasted, before redaction. A ``[REDACTED:<category>]``
+placeholder can be longer than the value it replaces, so the redacted text may slightly exceed
+20,000 characters; whatever builds the model prompt from it must budget for that.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ def validate_snippet_size(snippet: str) -> None:
             "snippet_too_large",
             f"The snippet is too large ({len(snippet)} characters, max {MAX_SNIPPET_CHARS}).",
         )
-    line_count = snippet.count("\n") + 1
+    line_count = len(snippet.splitlines())  # a trailing newline is not an extra line
     if line_count > MAX_SNIPPET_LINES:
         raise CodeInputError(
             "snippet_too_large",
