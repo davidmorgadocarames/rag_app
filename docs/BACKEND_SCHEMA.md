@@ -518,9 +518,11 @@ four-eyes request has no value once either party is erased.
 
 **Grants (0024).** `secrag_app`'s default-privilege CRUD already covers everything (the
 admin API inserts/deletes its own rows directly) — no explicit grant, same as 0018's
-`switches`. `secrag_purger` gets an explicit `SELECT, DELETE` on `user_departments` and
-`department_grants_pending` (0024 checks that `secrag_purger` exists first, same
-existence-check precedent as 0005 onward). `secrag_backup` needs nothing new (default
+`switches`. `secrag_purger` gets an explicit `SELECT, DELETE, UPDATE (user_id)` on
+`user_departments` and `department_grants_pending` (the `UPDATE (user_id)` is for the row
+lock `FOR UPDATE SKIP LOCKED` takes, same shape as `data_exports`'/`doc_token_buckets`' own
+grants; 0024 checks that `secrag_purger` exists first, same existence-check precedent as
+0005 onward). `secrag_backup` needs nothing new (default
 privileges). `departments` carries no user-linked column — no purger grant at all.
 
 **Admin API.** `GET /admin/departments`, `GET /admin/users` (`admin:read`); `POST

@@ -26,8 +26,9 @@ department as one more literal value of ``users.role`` (see ``rag_app.authz``'s 
 docstring, written in 12b before this block). That is incompatible with BOTH requirements the
 21-0 re-check settled on: (a) a user may belong to MORE than one department at once (this
 block's own planned scope: "management + engineering" is possible for one user) -- a
-single-value column cannot express that; (b) departments stay data-driven (above) -- a CHECK constraint is
-exactly the opposite of that. ``users.role`` is therefore left UNTOUCHED (still ``user``/
+single-value column cannot express that; (b) departments stay data-driven (above) -- a
+CHECK constraint is exactly the opposite of that. ``users.role`` is therefore left
+UNTOUCHED (still ``user``/
 ``admin`` only, 0006); department membership is this new many-to-many table instead. See
 ``rag_app.authz.effective_permissions`` for how a user's department memberships feed into
 their permission set without a second ``role``-like column.
@@ -53,9 +54,11 @@ Grants (X4 migration map):
 - ``secrag_app``: `db/roles.sql`'s `ALTER DEFAULT PRIVILEGES` already gives it full CRUD on
   every future table (the admin API inserts/deletes its own rows directly) -- no explicit
   grant needed, same as `switches` (0018).
-- ``secrag_purger``: ``SELECT, DELETE`` on ``user_departments`` and
+- ``secrag_purger``: ``SELECT, DELETE, UPDATE (user_id)`` on ``user_departments`` and
   ``department_grants_pending`` -- the purge steps only ever delete rows (never
-  pseudonymise), unlike ``admin_actions``/``switches``.
+  pseudonymise), unlike ``admin_actions``/``switches``; the ``UPDATE (user_id)`` is for the
+  row lock ``FOR UPDATE SKIP LOCKED`` takes (same shape as ``data_exports``'s 0020 grant and
+  ``doc_token_buckets``'s 0023 grant), never an actual update.
 - ``secrag_backup``: already covered by its own ``ALTER DEFAULT PRIVILEGES`` (SELECT) -- no
   explicit grant needed.
 - ``departments`` itself carries no user-linked column -- no purger grant at all, same
@@ -216,8 +219,13 @@ def upgrade() -> None:
     _seed_departments(bind)
     _backfill_demo_department(bind)
 
-    op.execute("GRANT SELECT, DELETE ON user_departments TO secrag_purger")
-    op.execute("GRANT SELECT, DELETE ON department_grants_pending TO secrag_purger")
+    # UPDATE (<a column>) is required IN ADDITION to SELECT/DELETE -- Postgres's own
+    # ``SELECT ... FOR UPDATE SKIP LOCKED`` row-locking needs UPDATE privilege on at least
+    # one column, same as data_exports' (0020) and doc_token_buckets' (0023) own grants.
+    op.execute("GRANT SELECT, DELETE, UPDATE (user_id) ON user_departments TO secrag_purger")
+    op.execute(
+        "GRANT SELECT, DELETE, UPDATE (user_id) ON department_grants_pending TO secrag_purger"
+    )
 
 
 def downgrade() -> None:
