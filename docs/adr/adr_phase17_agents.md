@@ -7,8 +7,8 @@
   as a complete phase-17 agents ADR until those blocks land.
 - **Branch:** `blk/17-C1`.
 - **Related:** `docs/ABSTENTION_CONTRACT.md` (the `loop_limit` reason code this block's loop
-  attaches on exhaustion); `docs/adr/adr_phase17_docgen_bucket.md`; `PARALLEL_PLAN.md` 17-C1/
-  17-C2 notes (DEC-094, DEC-092 C1/C5); `PHASE_TASKS.md` §17.1.
+  attaches on exhaustion); `docs/adr/adr_phase17_docgen_bucket.md`; DEC-094, DEC-092 C1/C5
+  (the architecture/loop-limit/demo-department decisions this ADR implements).
 
 ## Context
 
@@ -110,16 +110,15 @@ compatible implementation behind the same tool name, not a change to this one.
 ## Decision 4 — ships dormant (X13): no router wiring in this block
 
 T17.1.2 names a router intent `artifact_request`. Changing
-`rag_app.assistant.router` is outside this block's `touches`
-(`backend/src/rag_app/agents/**` only, confidence low) and was flagged to the orchestrator
-before any file was created (`status/blocks/17-C1.md`). Nothing in this block mounts a
-route, a job, or a router branch that reaches `rag_app.agents.graph.run_agent_task` from a
-live request — it is exercised only by this block's own unit tests. This is deliberate X13
-dormant shipping, not an oversight: the job worker that will actually invoke the
-orchestrator entry point is 17-D1/17-C2's job (PARALLEL_PLAN's own note: "the worker runs
-the orchestrator entry point; the agents themselves are not needed to build the queue").
-Consequently the router's p95 ≤ 1.5 s floor (§14) is untouched by this block — nothing was
-added to the router's intent enum.
+`rag_app.assistant.router` is outside this block's declared source-file scope
+(`backend/src/rag_app/agents/**` only, flagged low-confidence ahead of time) and was raised
+with the planning process before any file outside that scope was created. Nothing in this
+block mounts a route, a job, or a router branch that reaches `rag_app.agents.graph.
+run_agent_task` from a live request — it is exercised only by this block's own unit tests.
+This is deliberate X13 dormant shipping, not an oversight: the job worker that will
+actually invoke the orchestrator entry point belongs to a later block (the agents
+themselves are not needed to build the job queue). Consequently the router's p95 ≤ 1.5 s
+floor (§14) is untouched by this block — nothing was added to the router's intent enum.
 
 ## Decision 5 — "audit per step" is a log line here, not a persisted event (T17.1.4)
 
@@ -148,7 +147,7 @@ draft's text). A durable, persisted `audit_events` row with a new event type is 
 ## What is NOT in this block
 
 T17.0.1/T17.0.2 (the user-facing task catalogue: study notes, 2021-vs-2025 report, stack
-checklist, threat model, golden tasks) — no block owns this yet in `PARALLEL_PLAN.md`.
+checklist, threat model, golden tasks) — not yet scheduled as its own block of work.
 T17.1.5 (checkpointer persistence + its migration) and T17.1.7 (OTel spans to Langfuse) —
 17-C2. A live router/job caller — 17-C2/17-D1 (Decision 4). The MCP-exposed, LLM-judged
 `verify_content_against_corpus` with a "contradicted" verdict — T17.4.7 (block 17-F).
