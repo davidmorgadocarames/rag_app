@@ -109,10 +109,28 @@ read `documents`/`chunks` only through `tools._scoped_chunk_rows`, which require
 unfiltered read) and adds the active-corpus filter the retrieval path already uses (before
 this fix both tools read every loaded corpus version). Its `_department_clause(scope)` hook
 is the single place 21-B/21-C plug the department filter; it is empty today because no
-corpus row carries a department yet. A static test fails if any `execute` call in the tools
-module sits outside the seam. `search_corpus`/`verify_content_against_corpus` go through
-`rag_app.reranking.retrieve` and get the department filter where 21-C adds it to
-`hybrid_search`.
+corpus row carries a department yet. A department parameter whose name clashes with a tool
+parameter (or with the seam's own `corpus_version` binding) raises instead of silently
+overwriting one of them. A static test fails if any `execute`/`scalars`/`scalar`/`stream`/
+`exec_driver_sql` call in the tools module sits outside the seam.
+`search_corpus`/`verify_content_against_corpus` go through `rag_app.reranking.retrieve` and
+get the department filter where 21-C adds it to `hybrid_search`.
+
+**`compare_corpus_versions` compares corpus versions.** `from_version`/`to_version` are
+`corpus_versions.version` integers (DEC-153 inventory row 3: one document between
+versions), not the per-document `chunks.version` edition tag — that tag is one value per
+manifest item, so a same-slug diff on it always had one empty side. Each side is one seam
+read with an explicit per-read `corpus_version`; because that value can come from a model
+argument, the seam first checks it against the registered `corpus_versions` rows (a non-int
+or unknown version raises `UnknownCorpusVersionError` before any chunk is read; the tool
+turns it into the same "source not available" text a missing document gets). The
+department hook still applies to both sides. **Boundary (known, accepted):** an explicit
+version may be an *inactive* registered one — that is the point of a comparison (e.g. the
+DEC-149 superset, same slug under corpus versions 1 and 2) — so this tool can show text of a
+corpus version retrieval no longer answers from. Corpus versions are not per-principal
+today; if 21-B/21-C ever make them so, that rule belongs in `_department_clause` (or a
+sibling check in the seam), not in the tool. The registration check is a second small query
+per side; it is not cached.
 
 `call_tool` refuses a name outside the current allow-list (including one that is not
 registered at all) and, when a real `Session` is supplied, a tool the admin's per-tool

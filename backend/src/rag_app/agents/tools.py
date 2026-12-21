@@ -21,7 +21,9 @@ inherit the active-corpus filter of ``rag_app.retrieval`` (and, later, the princ
 no scope -> :class:`ToolScopeMissingError`, never an unfiltered read). Today the seam applies
 the only scope rule that exists for corpus rows -- the active ``corpus_versions`` row, the
 same filter ``rag_app.retrieval`` uses -- and its :func:`_department_clause` hook is where
-21-B/21-C plug the department filter, without touching any tool. No schema change.
+21-B/21-C plug the department filter, without touching any tool. A read may name an
+explicit corpus version instead (``compare_corpus_versions``' two sides); code checks it
+against the registered ``corpus_versions`` rows first (fail closed). No schema change.
 
 **Exposure (DEC-153 H2):** every :class:`ToolSpec` carries ``exposure`` =
 ``"internal"`` (default -- fail closed: only our own in-process agent may see it) or
@@ -93,7 +95,8 @@ class ToolScope:
     corpus row carries a department yet, so today it does not narrow anything (every
     principal reads the same active corpus; the demo department's narrower view is the
     allow-list's simple-tools rule). ``corpus_version=None`` means the active
-    ``corpus_versions`` row."""
+    ``corpus_versions`` row; a single read may name another registered version explicitly
+    (see :func:`_scoped_chunk_rows`)."""
 
     department: str | None
     corpus_version: int | None = None
@@ -101,6 +104,10 @@ class ToolScope:
 
 class ToolScopeMissingError(RuntimeError):
     """A DB-reading tool was called without a :class:`ToolScope` (fail closed)."""
+
+
+class UnknownCorpusVersionError(ValueError):
+    """An explicit per-read corpus version is not a registered ``corpus_versions`` row."""
 
 
 @dataclass
@@ -124,25 +131,53 @@ def _department_clause(scope: ToolScope) -> tuple[str, dict[str, Any]]:
 
 
 def _scoped_chunk_rows(
-    ctx: ToolContext, columns: str, where: str, params: Mapping[str, Any], tail: str = ""
+    ctx: ToolContext,
+    columns: str,
+    where: str,
+    params: Mapping[str, Any],
+    tail: str = "",
+    *,
+    corpus_version: int | None = None,
 ) -> Sequence[RowMapping]:
     """Every SQL read a tool makes over ``chunks``/``documents`` (aliases ``c``/``d``).
     ``columns``/``where``/``tail`` are fixed code fragments, never user text (user values go
-    in ``params`` as bound parameters). Adds the active-corpus filter and the department
-    hook; a missing scope raises instead of reading unfiltered."""
+    in ``params`` as bound parameters). Adds the corpus-version filter and the department
+    hook; a missing scope raises instead of reading unfiltered.
+
+    ``corpus_version`` (DA-17-C1-3): an explicit per-read ``corpus_versions.version`` (e.g.
+    the two sides of :func:`compare_corpus_versions`). It may come from a model argument, so
+    code checks it against the registered corpus versions before any chunk is read -- an
+    unknown or non-int value raises :class:`UnknownCorpusVersionError` (fail closed). Without
+    it the read uses ``scope.corpus_version`` or, if that is ``None``, the active version."""
     scope = ctx.scope
     if scope is None:
         raise ToolScopeMissingError("a DB-reading tool needs a ToolScope")
+    if corpus_version is not None and (
+        isinstance(corpus_version, bool) or not isinstance(corpus_version, int)
+    ):
+        raise UnknownCorpusVersionError("corpus version must be an int")
     session = ctx.session
     if session is None:
         return []
+    if corpus_version is not None:
+        registered = set(session.scalars(text("SELECT version FROM corpus_versions")).all())
+        if corpus_version not in registered:
+            raise UnknownCorpusVersionError("unknown corpus version")
     department_sql, department_params = _department_clause(scope)
+    # DA-17-C1-4: a department param must never silently overwrite (or be overwritten by) a
+    # tool param or the seam's own corpus_version binding.
+    overlap = (set(department_params) & (set(params) | {"corpus_version"})) | (
+        {"corpus_version"} & set(params)
+    )
+    if overlap:
+        raise ValueError(f"scope seam: conflicting bound parameter(s) {sorted(overlap)}")
     sql = (
         f"SELECT {columns} FROM chunks c JOIN documents d ON d.id = c.document_id "  # noqa: S608
         f"WHERE c.corpus_version = {_ACTIVE_CORPUS_VERSION_SQL} AND ({where}){department_sql} "
         f"{tail}"
     )
-    bound = {**params, **department_params, "corpus_version": scope.corpus_version}
+    version = corpus_version if corpus_version is not None else scope.corpus_version
+    bound = {**params, **department_params, "corpus_version": version}
     return session.execute(text(sql), bound).mappings().all()
 
 
@@ -184,32 +219,39 @@ def get_document_section(ctx: ToolContext, document: str, section: str) -> str:
 
 
 def compare_corpus_versions(
-    ctx: ToolContext, document_or_topic: str, from_version: str, to_version: str
+    ctx: ToolContext, document: str, from_version: int, to_version: int
 ) -> str:
-    """A plain text diff of ``document_or_topic``'s chunks between two existing
-    ``chunks.version`` tag values (domain-agnostic: whatever edition/revision labels the
-    loaded corpus itself uses; no document slug or version label is hard-coded here)."""
+    """A plain text diff of one document (a ``documents.slug``) between two CORPUS versions
+    (``corpus_versions.version`` ints, DEC-153 inventory row 3 / DA-17-C1-3) -- e.g. the
+    same slug loaded under corpus versions 1 and 2. Each side is read through the scope seam
+    with that explicit version, which code checks against the registered versions; an
+    unregistered version is refused with the same ``SOURCE_NOT_AVAILABLE`` text and no
+    chunk read. Domain-agnostic: no slug or version is hard-coded here."""
 
-    def _text_for(version: str) -> str:
+    def _text_for(version: int) -> str:
         rows = _scoped_chunk_rows(
             ctx,
             "c.text",
-            "d.slug = :slug AND c.version = :version",
-            {"slug": document_or_topic, "version": version},
+            "d.slug = :slug",
+            {"slug": document},
             "ORDER BY c.ordinal",
+            corpus_version=version,
         )
         return "\n".join(row["text"] for row in rows)
 
-    old_text = _text_for(from_version)
-    new_text = _text_for(to_version)
+    try:
+        old_text = _text_for(from_version)
+        new_text = _text_for(to_version)
+    except UnknownCorpusVersionError:
+        return wrap_untrusted(COMPARE_CORPUS_VERSIONS, SOURCE_NOT_AVAILABLE)
     if not old_text and not new_text:
         return wrap_untrusted(COMPARE_CORPUS_VERSIONS, SOURCE_NOT_AVAILABLE)
     diff = "\n".join(
         difflib.unified_diff(
             old_text.splitlines(),
             new_text.splitlines(),
-            fromfile=from_version,
-            tofile=to_version,
+            fromfile=f"corpus version {from_version}",
+            tofile=f"corpus version {to_version}",
             lineterm="",
         )
     )
@@ -273,7 +315,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     ),
     COMPARE_CORPUS_VERSIONS: ToolSpec(
         COMPARE_CORPUS_VERSIONS,
-        "Diff a document/topic between two corpus editions.",
+        "Diff one document between two corpus versions.",
         simple=False,
         run=compare_corpus_versions,
         exposure="external",

@@ -157,6 +157,19 @@ def test_external_tool_names_lists_only_external_tools(monkeypatch: pytest.Monke
     assert all(TOOL_SPECS[name].exposure == "external" for name in external)
 
 
+def test_the_shipped_external_tools_are_exactly_the_four_corpus_tools() -> None:
+    """DA-17-C1-6: pins the DEC-153 inventory (rows 1-4 external) -- flipping one tool's
+    exposure, or registering a fifth external tool, must be a visible test change."""
+    external = registry.external_tool_names()
+    assert len(external) == 4
+    assert set(external) == {
+        "search_corpus",
+        "get_document_section",
+        "compare_corpus_versions",
+        "verify_content_against_corpus",
+    }
+
+
 def test_more_than_eight_external_tools_fail_at_validation() -> None:
     names = [f"ext_{i}" for i in range(registry.MAX_EXTERNAL_TOOLS + 1)]
     specs = {name: _noop_spec(name, exposure="external") for name in names}
