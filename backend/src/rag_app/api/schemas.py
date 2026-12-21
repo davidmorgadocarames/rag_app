@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -455,9 +456,18 @@ class AdminCreateUserRequest(StrictModel):
     this codebase has one (``test_admin_cli.py::test_no_api_route_ever_sets_role``), so a
     new, always-``role='user'`` account is the only thing this route can ever create. A
     SEPARATE admin account (DEBT-055c, runbook guidance) is still provisioned only through
-    the offline CLI (``rag_app.admin``)."""
+    the offline CLI (``rag_app.admin``).
+
+    ``department_id`` (T21.1.4, block 21-B): mandatory on every admin-created account --
+    there is no "no department" value. Must name a department whose
+    ``requires_approval`` is ``False`` (checked in the route, not here: a Pydantic field
+    cannot see the database) -- a ``requires_approval`` department (``hr`` in this demo)
+    is never granted at account-creation time by a single admin; create the account with
+    any other department first, then request ``hr`` through the four-eyes flow
+    (``POST /admin/users/{id}/departments``)."""
 
     email: str = Field(min_length=3, max_length=255)
+    department_id: uuid.UUID
 
 
 class AdminCreateUserResponse(BaseModel):
@@ -508,6 +518,63 @@ class AdminInvitesResponse(BaseModel):
 
 class AdminRevokeInviteResponse(BaseModel):
     detail: str
+
+
+# --- T21.1.1/T21.1.3: departments + role administration (block 21-B) ----------------------
+
+
+class DepartmentOut(BaseModel):
+    """One department row (0024) -- data-driven, see ``rag_app.db.models.Department``'s own
+    docstring: ``code``/``name`` are never a fixed, hard-coded set."""
+
+    id: str
+    code: str
+    name: str
+    is_demo: bool
+    requires_approval: bool
+
+
+class AdminDepartmentsResponse(BaseModel):
+    departments: list[DepartmentOut]
+
+
+class AdminPendingGrantOut(BaseModel):
+    """One open four-eyes request (T21.1.3) -- ``requested_by_admin_id`` is an opaque id,
+    never an email (same "no PII beyond what the admin panel already shows" discipline as
+    the rest of this file)."""
+
+    department_id: str
+    department_code: str
+    requested_by_admin_id: str
+    requested_at: dt.datetime
+
+
+class AdminUserOut(BaseModel):
+    """One row of the "Users & departments" admin page (T21.1.3) -- ``departments`` is the
+    list of ACTIVE memberships only; ``pending_grants`` are open four-eyes requests still
+    awaiting a second admin (never already counted in ``departments``)."""
+
+    id: str
+    email: str | None
+    role: str
+    departments: list[DepartmentOut]
+    pending_grants: list[AdminPendingGrantOut]
+
+
+class AdminUsersResponse(BaseModel):
+    users: list[AdminUserOut]
+
+
+class AdminAssignDepartmentRequest(StrictModel):
+    department_id: uuid.UUID
+
+
+class AdminDepartmentChangeResponse(BaseModel):
+    detail: str
+    # True once the change is an ACTIVE membership (immediate grant, or an approval); False
+    # while it is still only a pending four-eyes request -- the frontend uses this to decide
+    # whether to show "assigned" or "pending approval" without re-deriving it.
+    active: bool
 
 
 # --- T13.3.5: defence lab (local only, DEC-028) --------------------------------------------

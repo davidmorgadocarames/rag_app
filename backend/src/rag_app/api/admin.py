@@ -61,11 +61,14 @@ from rag_app.api.deps import (
 from rag_app.api.schemas import (
     AdminAlertOut,
     AdminAlertsResponse,
+    AdminAssignDepartmentRequest,
     AdminAuditEventsResponse,
     AdminCreateInviteRequest,
     AdminCreateInviteResponse,
     AdminCreateUserRequest,
     AdminCreateUserResponse,
+    AdminDepartmentChangeResponse,
+    AdminDepartmentsResponse,
     AdminEraseUserRequest,
     AdminEraseUserResponse,
     AdminErasureResponse,
@@ -75,8 +78,12 @@ from rag_app.api.schemas import (
     AdminInvitesResponse,
     AdminLatencyResponse,
     AdminMetricsResponse,
+    AdminPendingGrantOut,
     AdminRevokeInviteResponse,
+    AdminUserOut,
+    AdminUsersResponse,
     AuditEventOut,
+    DepartmentOut,
     ErasureActionResponse,
     ErasureRequestOut,
     EvalMetricOut,
@@ -99,11 +106,14 @@ from rag_app.csrf import require_csrf
 from rag_app.db.models import (
     AuditEvent,
     DeletionRequest,
+    Department,
+    DepartmentGrantPending,
     MfaRecoveryCode,
     PasswordResetToken,
     PurgerRun,
     SignupInvite,
     User,
+    UserDepartment,
     UserKey,
     UserMfa,
 )
@@ -1182,6 +1192,18 @@ def admin_create_user(
         )
     if is_account_creation_frozen(session):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "account creation is frozen")
+    # T21.1.4 (block 21-B): mandatory department, checked before anything is reserved --
+    # a `requires_approval` department (``hr`` in this demo) is never granted by a single
+    # admin at account-creation time (see AdminCreateUserRequest's own docstring).
+    department = session.get(Department, request.department_id)
+    if department is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown department")
+    if department.requires_approval:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "this department requires a second admin's approval -- create the account"
+            " with another department first, then request it",
+        )
     settings = get_settings()
     if not reserve_new_account(session, settings.new_account_daily_cap):
         metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
@@ -1210,6 +1232,10 @@ def admin_create_user(
         session.add(user)
         session.flush()
         session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
+        # T21.1.4: the mandatory department, assigned in the SAME transaction as the
+        # account itself -- "no account left without a department" by construction, never
+        # a follow-up step that could be skipped.
+        session.add(UserDepartment(user_id=user.id, department_id=department.id))
         session.add(
             PasswordResetToken(
                 user_id=user.id,
@@ -1385,6 +1411,263 @@ def admin_revoke_invite(
     record_admin_action(session, admin.id, "revoke_invite", target=str(invite_id), result="success")
     session.commit()
     return AdminRevokeInviteResponse(detail="Invite revoked.")
+
+
+# --- T21.1.1/T21.1.3: departments + role administration (block 21-B) ----------------------
+
+
+def _department_out(department: Department) -> DepartmentOut:
+    return DepartmentOut(
+        id=str(department.id),
+        code=department.code,
+        name=department.name,
+        is_demo=department.is_demo,
+        requires_approval=department.requires_approval,
+    )
+
+
+@router.get(
+    "/admin/departments",
+    response_model=AdminDepartmentsResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission("admin:read", route=("GET", "/admin/departments"))),
+        Depends(rate_limit_account("admin_list_departments")),
+    ],
+)
+def admin_list_departments(session: SessionDep) -> AdminDepartmentsResponse:
+    rows = session.scalars(select(Department).order_by(Department.code)).all()
+    return AdminDepartmentsResponse(departments=[_department_out(d) for d in rows])
+
+
+@router.get(
+    "/admin/users",
+    response_model=AdminUsersResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission("admin:read", route=("GET", "/admin/users"))),
+        Depends(rate_limit_account("admin_list_users")),
+    ],
+)
+def admin_list_users(session: SessionDep) -> AdminUsersResponse:
+    """T21.1.3's "Users & departments" page: every live (non-erased) account with its role,
+    active department memberships and any still-open four-eyes request. No password, MFA
+    secret or session data -- same "admin panel never shows more than it needs to" rule
+    ``GET /admin/invites`` already follows."""
+    users = session.scalars(
+        select(User).where(User.deleted_at.is_(None)).order_by(User.created_at)
+    ).all()
+    pending_by_user: dict[uuid.UUID, list[AdminPendingGrantOut]] = {}
+    for grant, code in session.execute(
+        select(DepartmentGrantPending, Department.code).join(
+            Department, Department.id == DepartmentGrantPending.department_id
+        )
+    ).all():
+        pending_by_user.setdefault(grant.user_id, []).append(
+            AdminPendingGrantOut(
+                department_id=str(grant.department_id),
+                department_code=code,
+                requested_by_admin_id=str(grant.requested_by_admin_id),
+                requested_at=grant.requested_at,
+            )
+        )
+    return AdminUsersResponse(
+        users=[
+            AdminUserOut(
+                id=str(u.id),
+                email=u.email,
+                role=u.role,
+                departments=[_department_out(d) for d in u.departments],
+                pending_grants=pending_by_user.get(u.id, []),
+            )
+            for u in users
+        ]
+    )
+
+
+@router.post(
+    "/admin/users/{user_id}/departments",
+    response_model=AdminDepartmentChangeResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("POST", "/admin/users/{user_id}/departments"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_assign_department")),
+    ],
+)
+def admin_assign_department(
+    user_id: uuid.UUID,
+    request: AdminAssignDepartmentRequest,
+    admin: CurrentUserDep,
+    session: SessionDep,
+) -> AdminDepartmentChangeResponse:
+    """T21.1.3: no self-assignment (403); a ``requires_approval`` department (``hr`` in this
+    demo) is never granted directly -- a pending four-eyes request is created instead,
+    inert until a SECOND, different admin approves it (``admin_approve_department``
+    below). Every change (immediate grant or a new pending request) is audited; sessions
+    are revoked only once access actually changes (an immediate grant), never for a
+    request that grants nothing yet."""
+    if user_id == admin.id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "an admin may not assign their own department"
+        )
+    target = session.get(User, user_id)
+    if target is None or target.deleted_at is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
+    department = session.get(Department, request.department_id)
+    if department is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "department not found")
+    if session.get(UserDepartment, (user_id, department.id)) is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "already a member of that department")
+
+    if department.requires_approval:
+        existing_pending = session.scalar(
+            select(DepartmentGrantPending).where(
+                DepartmentGrantPending.user_id == user_id,
+                DepartmentGrantPending.department_id == department.id,
+            )
+        )
+        if existing_pending is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "already pending approval")
+        session.add(
+            DepartmentGrantPending(
+                user_id=user_id, department_id=department.id, requested_by_admin_id=admin.id
+            )
+        )
+        audit.record_event(
+            session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_requested"
+        )
+        record_admin_action(
+            session, admin.id, "request_department", target=str(user_id), result="success"
+        )
+        session.commit()
+        return AdminDepartmentChangeResponse(
+            detail="Pending a second admin's approval.", active=False
+        )
+
+    session.add(UserDepartment(user_id=user_id, department_id=department.id))
+    audit.record_event(
+        session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_assigned"
+    )
+    record_admin_action(
+        session, admin.id, "assign_department", target=str(user_id), result="success"
+    )
+    session_service.revoke_all(session, user_id)
+    session.commit()
+    return AdminDepartmentChangeResponse(detail="Department assigned.", active=True)
+
+
+@router.post(
+    "/admin/users/{user_id}/departments/{department_id}/approve",
+    response_model=AdminDepartmentChangeResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users",
+                route=("POST", "/admin/users/{user_id}/departments/{department_id}/approve"),
+                matrix=False,
+            )
+        ),
+        Depends(rate_limit_account("admin_approve_department")),
+    ],
+)
+def admin_approve_department(
+    user_id: uuid.UUID, department_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> AdminDepartmentChangeResponse:
+    """T21.1.3 four-eyes: the approving admin must be a DIFFERENT admin from the one who
+    requested it (403 on self-approval, same spirit as "no self-assignment" above)."""
+    if user_id == admin.id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "an admin may not approve their own department"
+        )
+    pending = session.scalar(
+        select(DepartmentGrantPending).where(
+            DepartmentGrantPending.user_id == user_id,
+            DepartmentGrantPending.department_id == department_id,
+        )
+    )
+    if pending is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no pending request for that department")
+    if pending.requested_by_admin_id == admin.id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "a second, different admin must approve this request"
+        )
+    session.delete(pending)
+    session.add(UserDepartment(user_id=user_id, department_id=department_id))
+    audit.record_event(
+        session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_approved"
+    )
+    record_admin_action(
+        session, admin.id, "approve_department", target=str(user_id), result="success"
+    )
+    session_service.revoke_all(session, user_id)
+    session.commit()
+    return AdminDepartmentChangeResponse(detail="Department approved and assigned.", active=True)
+
+
+@router.delete(
+    "/admin/users/{user_id}/departments/{department_id}",
+    response_model=MessageResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users",
+                route=("DELETE", "/admin/users/{user_id}/departments/{department_id}"),
+                matrix=False,
+            )
+        ),
+        Depends(rate_limit_account("admin_remove_department")),
+    ],
+)
+def admin_remove_department(
+    user_id: uuid.UUID, department_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> MessageResponse:
+    """T21.1.3: removes an ACTIVE membership, or cancels a pending request -- whichever
+    exists (never both at once, ``admin_assign_department`` above refuses to create a
+    pending request once a membership already exists). Sessions are revoked only when a
+    real, active membership is removed -- cancelling a mere request changes no access."""
+    if user_id == admin.id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "an admin may not remove their own department"
+        )
+    membership = session.get(UserDepartment, (user_id, department_id))
+    pending = session.scalar(
+        select(DepartmentGrantPending).where(
+            DepartmentGrantPending.user_id == user_id,
+            DepartmentGrantPending.department_id == department_id,
+        )
+    )
+    if membership is None and pending is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no membership or pending request found")
+
+    if membership is not None:
+        session.delete(membership)
+        audit.record_event(
+            session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_removed"
+        )
+        record_admin_action(
+            session, admin.id, "remove_department", target=str(user_id), result="success"
+        )
+        session_service.revoke_all(session, user_id)
+    else:
+        assert pending is not None
+        session.delete(pending)
+        audit.record_event(
+            session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_request_cancelled"
+        )
+        record_admin_action(
+            session, admin.id, "cancel_department_request", target=str(user_id), result="success"
+        )
+    session.commit()
+    return MessageResponse(detail="Department membership updated.")
 
 
 # --- T13.1.8: admin erases another account (DEBT-002) --------------------------------------
