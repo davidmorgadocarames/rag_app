@@ -77,9 +77,7 @@ def list_models(session: SessionDep, user: CurrentUserDep) -> list[ModelSummary]
     tags=[FEATURE_ID],
     dependencies=[
         Depends(
-            require_permission(
-                "user:base", route=("GET", CONVERSATION_MODEL_PATH), matrix=False
-            )
+            require_permission("user:base", route=("GET", CONVERSATION_MODEL_PATH), matrix=False)
         ),
         Depends(rate_limit_account("models_get_conversation_model")),
     ],
@@ -103,9 +101,7 @@ declare_owned_route("GET", CONVERSATION_MODEL_PATH, "conversation_id")
     dependencies=[
         Depends(require_csrf),
         Depends(
-            require_permission(
-                "user:base", route=("PATCH", CONVERSATION_MODEL_PATH), matrix=False
-            )
+            require_permission("user:base", route=("PATCH", CONVERSATION_MODEL_PATH), matrix=False)
         ),
         Depends(rate_limit_account("models_set_conversation_model")),
     ],

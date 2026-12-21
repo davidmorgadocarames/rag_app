@@ -86,7 +86,7 @@ tested function rather than needing to add provider-dispatch logic of its own.
   `GET /admin/switches` under-reports enforcement for that one category (see "Decision"
   above) — a one-line, zero-risk fix outside this block's `touches`.
 
-## Living-graph additions (not in the original `PARALLEL_PLAN.md` `touches`)
+## Living-graph additions (not in this block's original declared `touches`)
 
 - `backend/src/rag_app/api/features/models.py` — the mandatory one-line discovery shim
   every non-core feature router needs (`reqpanel.py`/`stream_v2.py`/`switches.py` are its
