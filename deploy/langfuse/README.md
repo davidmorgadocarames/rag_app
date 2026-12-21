@@ -31,15 +31,20 @@ them):
     "$LANGFUSE_INIT_PROJECT_PUBLIC_KEY" "$LANGFUSE_INIT_PROJECT_SECRET_KEY" ) >> backend/.env
 ```
 
-A backend running in Docker reaches the host as `host.docker.internal`, so use
-`http://host.docker.internal:3100/api/public/otel` there (on Linux Docker Engine the service
-needs `extra_hosts: ["host.docker.internal:host-gateway"]`). Restart the backend.
+Restart the backend. **Native backend only in 16a:** the Docker Compose and k3d backends get
+no `TRACING_*` settings, and this Langfuse listens only on `127.0.0.1:3100`, which a container
+cannot reach.
+
+**Footprint** (measured 2026-12-21): ~1.3 GiB idle, ~1.5 GiB after a traced request (ADR,
+decision 10). Its REST API is v2 (`/api/public/v2/observations?traceId=…`); the v1
+`/api/public/traces` endpoints answer 404.
 
 ## Manual check (T16.5.5)
 
 1. Ask one question in the chat.
 2. In Langfuse → Tracing, open the newest trace: one `request` root with `router`,
-   `retrieval`, `rerank`, `generation`, `groundedness` children and their step spans.
+   `retrieval`, `rerank`, `generation` (and `groundedness` when the check runs) children and
+   their step spans; `retrieval`/`rerank` can appear twice (one span per pipeline stage).
 3. Open any span: only `secrag.*` / `gen_ai.usage.*` attributes, no input/output, no question
    or answer text, no user, e-mail, IP or conversation id.
 

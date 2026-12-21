@@ -15,8 +15,9 @@ bounded in-process queue and a daemon thread POSTs them as OTLP/HTTP JSON to
 network errors with capped backoff (``Retry-After`` honoured); a slow, down or refusing
 collector drops traces and logs the exception CLASS (+ HTTP status) -- it never delays or fails
 a request. Remaining traces are flushed at interpreter exit (``atexit``: normal exit and
-uvicorn's SIGTERM/SIGINT graceful shutdown; a SIGKILL loses them). A forked child (pre-fork
-worker servers) drops the parent's pipeline and builds its own on first use.
+uvicorn's SIGTERM/SIGINT graceful shutdown; a SIGKILL loses them) within one total deadline
+(``_Pipeline.FLUSH_DEADLINE_S``); what is left then is dropped. A forked child (pre-fork worker
+servers) drops the parent's pipeline and its exit flush and builds its own on first use.
 
 **Anonymous metadata only (DEC-071, the plan's "changes since the plan").** Every attribute
 passes a closed allow-list (:data:`ALLOWED_ATTRIBUTES`) keyed by name AND value shape: numbers,
@@ -350,6 +351,7 @@ class _Pipeline:
 
     QUEUE_MAX = 256
     BATCH_MAX = 8  # traces per POST (each <= MAX_SPANS_PER_TRACE spans)
+    FLUSH_DEADLINE_S = 5.0  # total exit-flush budget, below docker's 10 s stop grace
 
     def __init__(self, exporter: Exporter, *, background: bool, model: str = "") -> None:
         self.exporter = exporter
@@ -421,7 +423,24 @@ class _Pipeline:
             self._queue.put_nowait([])  # wake the worker if it is idle
         except queue.Full:
             pass
-        self._thread.join(timeout=2.0)
+        # DA-16-T-1: ONE deadline for the whole flush, not per POST -- a black-holed collector
+        # with a full queue would otherwise cost (queue / BATCH_MAX) x TRACING_TIMEOUT_SECONDS
+        # and outlive the container stop grace (docker 10 s, k8s 30 s) into a SIGKILL. The
+        # flush runs in a daemon thread so a hung POST is abandoned at the deadline.
+        deadline = time.monotonic() + self.FLUSH_DEADLINE_S
+        self._thread.join(timeout=min(2.0, self.FLUSH_DEADLINE_S))
+        flusher = threading.Thread(target=self._flush, name="rag-app-tracing-flush", daemon=True)
+        flusher.start()
+        flusher.join(timeout=max(0.0, deadline - time.monotonic()))
+        if flusher.is_alive():
+            self.dropped_traces += self._queue.qsize()
+            logger.warning(
+                "rag_app.tracing: exit flush deadline (%.0f s) reached -- %d trace(s) dropped",
+                self.FLUSH_DEADLINE_S,
+                self.dropped_traces,
+            )
+
+    def _flush(self) -> None:
         while batch := self._drain():
             self._export(batch)
 
@@ -492,6 +511,10 @@ def _after_fork_in_child() -> None:
     """A forked worker inherits the parent's queue but not its export thread, and possibly a
     lock held mid-fork: forget both, so the child builds its own pipeline on first use."""
     global _pipeline, _configured, _config_lock
+    if _pipeline is not None:
+        # DA-16-T-4: the inherited atexit flush would drain the copied queue (duplicate export)
+        # and could block on a lock held at fork time.
+        atexit.unregister(_pipeline.shutdown)
     _config_lock = threading.Lock()
     _pipeline = None
     _configured = False

@@ -135,6 +135,70 @@ def test_one_question_produces_the_expected_spans_without_user_text(
     assert {k for s in spans for k in s.attributes} <= set(tracing.ALLOWED_ATTRIBUTES)
 
 
+class _FakeEmbedder:
+    def embed_one(self, _text: str) -> list[float]:
+        return [0.0] * 4
+
+
+class _FakeCrossEncoder:
+    def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        return [1.0] * len(pairs)
+
+
+def test_retrieval_and_rerank_produce_their_stage_and_step_spans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-16-T-5: the real ``hybrid_search`` + ``CrossEncoderReranker.rerank`` run (only the
+    embedder, the SQL helpers and the model are faked), so their ``timing`` stages/steps map to
+    ``retrieval``/``rerank`` spans end to end, still without any user text."""
+    from rag_app import reranking, retrieval
+
+    monkeypatch.setattr(retrieval, "OllamaEmbedder", _FakeEmbedder)
+    monkeypatch.setattr(retrieval, "_vector_uids", lambda *_a, **_k: ["c1"])
+    monkeypatch.setattr(retrieval, "_bm25_uids", lambda *_a, **_k: ["c1"])
+    monkeypatch.setattr(retrieval, "_load_chunks", lambda *_a, **_k: {"c1": _chunk()})
+    reranker = reranking.CrossEncoderReranker()
+    reranker._model = _FakeCrossEncoder()  # type: ignore[assignment]
+    exporter = tracing.InMemoryExporter()
+    tracing.configure(exporter)
+
+    answer = generation.answer_question(None, QUESTION, chat=_FakeChat(), reranker=reranker)  # type: ignore[arg-type]
+    assert not answer.abstained
+
+    spans = exporter.spans
+    root = spans[-1]
+    assert root.name == "request" and {s.trace_id for s in spans} == {root.trace_id}
+    assert root.attributes["secrag.chunk_ids"] == ["c1"]
+    stages = [
+        (s.name, s.attributes["secrag.stage"]) for s in spans if s.parent_span_id == root.span_id
+    ]
+    assert stages == [
+        ("router", "classify"),
+        ("retrieval", "embed"),
+        ("retrieval", "hybrid_search"),
+        ("rerank", "rerank_inference"),
+        ("generation", "generate"),
+        ("groundedness", "groundedness"),
+    ]
+    by_id = {s.span_id: s for s in spans}
+    steps = {
+        (by_id[s.parent_span_id].attributes["secrag.stage"], s.name)
+        for s in spans
+        if s.parent_span_id and s.parent_span_id != root.span_id
+    }
+    assert {
+        ("embed", "embed_query"),
+        ("hybrid_search", "vector_search"),
+        ("hybrid_search", "bm25_search"),
+        ("hybrid_search", "rrf_fusion"),
+        ("hybrid_search", "load_chunks"),
+        ("rerank_inference", "wait_slot"),
+        ("rerank_inference", "cross_encoder"),
+        ("rerank_inference", "order_by_scores"),
+    } <= steps
+    assert user_text_found(tracing.otlp_json(spans)) == []
+
+
 def test_streaming_question_records_the_stream_spans_without_user_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

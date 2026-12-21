@@ -284,6 +284,102 @@ def test_a_forked_child_drops_the_parents_pipeline() -> None:
     assert tracing._get_pipeline() is not None  # the parent keeps its own
 
 
+_FORK_SCRIPT = textwrap.dedent(
+    """
+    import os, sys, threading
+    from rag_app import tracing
+
+    release = threading.Event()
+
+    class FileExporter:
+        def export(self, spans):
+            release.wait(10)  # keep the first batch in flight so the rest stays queued
+            with open(sys.argv[1], "a") as f:
+                f.write(f"{os.getpid()} {len(spans)}\\n")
+
+    tracing.configure(FileExporter(), background=True)
+    for _ in range(5):
+        with tracing.span("request"):
+            pass
+    pid = os.fork()
+    if pid == 0:  # child: a normal exit runs atexit
+        ok = tracing._configured is False and tracing._pipeline is None
+        sys.exit(0 if ok else 3)
+    _, status = os.waitpid(pid, 0)
+    print(pid, os.waitstatus_to_exitcode(status), flush=True)
+    release.set()
+    """
+)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX only")
+def test_a_forked_child_drops_the_parents_exit_flush(tmp_path: Path) -> None:
+    """DA-16-T-4: real fork with the BACKGROUND pipeline and a child ``sys.exit`` (atexit runs):
+    the child must not drain the parent's copied queue (duplicate export); the parent still
+    exports every trace exactly once."""
+    out = tmp_path / "exports.txt"
+    env = {**os.environ, "PYTHONPATH": str(BACKEND_SRC)}
+    result = subprocess.run(
+        [sys.executable, "-c", _FORK_SCRIPT, str(out)],
+        env=env,
+        timeout=60,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    child_pid, child_code = result.stdout.split()
+    assert child_code == "0"
+    lines = [line.split() for line in out.read_text().splitlines()]
+    assert all(pid != child_pid for pid, _ in lines), "the child exported the parent's traces"
+    assert sum(int(n) for _, n in lines) == 5
+
+
+_HANG_SCRIPT = textwrap.dedent(
+    """
+    import sys, time
+    from rag_app import tracing
+
+    class HangingExporter:  # a black-holed collector: every POST hangs far past the deadline
+        def export(self, spans):
+            time.sleep(120)
+
+    tracing._Pipeline.FLUSH_DEADLINE_S = float(sys.argv[1])
+    tracing.configure(HangingExporter(), background=True)
+    for _ in range(tracing._Pipeline.QUEUE_MAX):  # a full queue
+        with tracing.span("request"):
+            pass
+    print("started", flush=True)
+    """
+)
+
+
+def test_the_exit_flush_has_one_total_deadline_even_with_a_hanging_collector() -> None:
+    """DA-16-T-1: full queue + every export hanging -> the process still exits right after the
+    deadline (before: one POST per remaining batch, each up to the HTTP timeout, ~minutes)."""
+    deadline = 1.0
+    env = {**os.environ, "PYTHONPATH": str(BACKEND_SRC)}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _HANG_SCRIPT, str(deadline)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    try:
+        assert proc.stdout.readline().strip() == "started"  # imports done: time only the exit
+        start = time.monotonic()
+        _, stderr = proc.communicate(timeout=60)
+        elapsed = time.monotonic() - start
+    finally:
+        proc.kill()
+    assert proc.returncode == 0, stderr[-500:]
+    assert elapsed < deadline + 3.0, elapsed
+    assert "exit flush deadline" in stderr
+    assert tracing._Pipeline.FLUSH_DEADLINE_S < 10  # inside docker's default stop grace
+
+
 # --- ids, context propagation, clock -------------------------------------------------------
 
 
