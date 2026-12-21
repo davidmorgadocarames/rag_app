@@ -1872,3 +1872,91 @@ SMTP hiccup (e.g. Mailpit's container not yet accepting connections right after 
 compose up`, which `_send()`'s own docstring documents as "never a 500") must not page
 anyone; 3+ failures inside 10 minutes, sustained for 5 minutes, is a real SMTP
 outage/misconfiguration.
+
+## 15-H-containers (2026-12-21) — Non-root + read-only containers, `.next` bundle secret scan, `server-only` BFF guards (T15.11.3)
+
+**Non-root images.** `backend/Dockerfile` now creates `secrag` (uid 10001, same convention as
+`Dockerfile.jobs`) and switches to it before `EXPOSE`/`CMD`. The baked Hugging Face reranker
+cache (T11.4.2) moves from its default `/root/.cache/huggingface` to `HF_HOME=/app/.cache/
+huggingface` (set right before the download `RUN` step, so only that ~2.1-2.3 GB layer
+re-downloads once, never the cheaper pip-install layers above it) and the final `RUN
+useradd ... && chown -R secrag:secrag /app` gives the new user read access to it.
+`frontend/Dockerfile` uses `node:22-slim`'s own built-in `node` user (uid 1000) — no
+`useradd` needed there.
+
+**Read-only root FS.** `docker-compose.yml` sets `read_only: true` on `backend`, `frontend`,
+`migrate`, `purger`, `audit-retention` (a `/tmp` tmpfs on each) and on `db-roles` (`user:
+postgres`, no tmpfs — the role script never writes to disk). `purger` additionally keeps its
+pre-existing `./.tombstones` bind mount (the one directory it is actually supposed to write
+to). Verified empirically, not assumed: `docker build` + `docker run --rm --network none
+--read-only --tmpfs /tmp --user 10001:10001` against the real `backend/Dockerfile` still
+reranks offline successfully — the CrossEncoder's own cache-read file lock under
+`HF_HOME/hub/.locks/**` (huggingface_hub takes a lock even on a pure cache READ) did not need
+a NEW write once that lock file already existed from the image build, so no second,
+lock-specific tmpfs mount was needed. `frontend`'s standalone server answers its health
+endpoint the same way (no ISR, no `next/image` optimisation in this app, confirmed by `grep`
+— neither writes to `.next` at run time).
+
+**`.next` built-bundle secret scan (the row's own Done-when).** `step_gitleaks` (and CI's own
+`gitleaks` job) only ever scan TRACKED/staged files — the Next.js build output under
+`frontend/.next` is git-ignored by design and never reaches either. A secret accidentally
+baked into it at build time — most importantly a real value behind a `NEXT_PUBLIC_` variable,
+which Next inlines into the CLIENT bundle (`frontend/.next/static`) and ships to every
+browser — would otherwise never fail the gate. `scripts/gate/bundle_secret_scan.sh <dir>`
+closes that gap: `gitleaks detect --no-git --source <dir>`, reusing the EXACT gitleaks binary
+`pre-commit` already downloaded and pinned for `step_gitleaks` (`.pre-commit-config.yaml`'s
+`rev: v8.30.1`) via its own golang-language cache (`~/.cache/pre-commit/*/golangenv-default/
+bin/gitleaks`) rather than a second, separately-pinned copy — the exact binary-vs-action drift
+class F109 already found once (that file's own comment). Wired into `step_frontend`, right
+after `npm run build`, against the real `frontend/.next`. A real `docker build`/`npm run
+build` of this block's own images, scanned clean; planting a 44-char fake `DATA_MASTER_KEY`-
+shaped value into the built output made the same scan fail (exit 1) — the pytest suite
+(`backend/tests/test_bundle_secret_scan_sh.py`) proves the same thing on a throwaway
+directory, generating the fake key at runtime (never a literal in the tracked test file,
+F107/F109). The scan's own config, `scripts/gate/bundle_secret_scan.gitleaks.toml`, extends
+the repo's `.gitleaks.toml` and allow-lists one class of noise specific to a built `.next`
+tree: Next.js's own internal preview/prerender signing metadata (`prerender-manifest.json`,
+`preview-props.json`, `server-reference-manifest.json`, `.rscinfo`, `.previewinfo`) — a
+random key Next generates itself at every build, unrelated to any app secret, which the
+default `generic-api-key` rule otherwise flags by shape alone; these filenames only exist
+inside `.next` (git-ignored), so the allow-list can never weaken the tracked-file scan.
+
+**`server-only` guards on the BFF modules.** `bffConfig.ts`, `bffProxy.ts`, `bffRoutes.ts`,
+`bffRoutesFeatures.ts` each throw at module-evaluation time when `typeof window !==
+"undefined"` — defence in depth against a future bundler mistake that pulls one of them into
+a client component (which would otherwise risk inlining `BACKEND_URL`/signing-key handling
+into the client bundle). This is a deliberate few-line guard, not the npm `server-only`
+package: these four files are "plain TypeScript, no Next.js imports" by design (their own
+header comments), tested directly with `node --test`; adding the real `server-only` package
+would have added a new `frontend/package.json`/`package-lock.json` dependency outside this
+block's declared `touches` for a guarantee this repo does not otherwise need yet (none of
+these modules is imported by any client component today — confirmed by `grep`). Proven by a
+dedicated test file, `frontend/lib/bffServerOnly.test.ts`, which sets `globalThis.window`
+before a dynamic `import()` of each module (the only place in the test suite where that
+import happens for the first time in-process; every other `*.test.ts` file imports them
+statically with no `window` defined, so it would never exercise the throwing branch).
+
+**Self-reported boundaries.**
+- **Third-party images unchanged.** `db` (pgvector/pgvector), `ollama`, `mailpit`,
+  `prometheus`, `alertmanager`, `node-exporter` keep their own images' default user/FS mode —
+  changing those would mean maintaining a fork of each upstream Dockerfile, outside this
+  block's `touches` and this row's own scope (backend/frontend/jobs images + compose). The one
+  exception fixed here, `db-roles`, was a clear, low-risk gap this block happened to find: it
+  overrides the pgvector image's own entrypoint (which normally re-execs itself as `postgres`
+  via `gosu`) with a plain `bash` call, so without the new `user: postgres` it would have run
+  AS ROOT.
+- **`deploy/k8s/**` untouched by design.** `adr_phase16_kubernetes.md`'s own 16-C section
+  already defers the `run-as-non-root`/`no-read-only-root-fs` kube-linter exceptions to
+  "T16.4.2/16-E" — this block is that prerequisite (non-root, RO-FS-compatible images), never
+  the k8s-level enforcement itself. 16-E still needs to set `securityContext.runAsNonRoot: true`
+  / `readOnlyRootFilesystem: true` (+ matching `fsGroup`/volume mounts for `migrate`'s Job,
+  `purge-cronjob`/`audit-retention-cronjob`) on the manifests and re-run the kube-linter/PSA
+  restricted proof on an actual cluster — not re-proven here (Docker Compose only).
+  `scripts/db/backup_drill.sh`-triggered Jobs and the CNPG/Valkey/Prometheus sidecars are also
+  untouched for the same reason.
+- **`BlobExport`'s own `tempfile.TemporaryDirectory()` (Azure path, `rag_app/purger.py`) not
+  exercised under read-only.** The local compose `purger` service uses the `LocalExport` path
+  (writes straight into the `/tombstones` bind mount); `BlobExport` is reachable only with an
+  Azure Blob client configured, never through local compose. If a future local target ever
+  wires that path in, it will need its own `/tmp` write target — already provided by the
+  `/tmp` tmpfs this block added, but not proven against that specific code path.

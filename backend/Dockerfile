@@ -40,6 +40,13 @@ ENV PYTHONPATH=/app/src
 # (not per-file) so a future feature's own settings module needs no Dockerfile edit either.
 COPY src/rag_app/__init__.py src/rag_app/config.py ./src/rag_app/
 COPY src/rag_app/settings ./src/rag_app/settings
+# T15.11.3 (15-H-containers): the baked snapshot must land under /app (owned by the non-root
+# `secrag` user created near the end of this file), never the default ~/.cache/huggingface —
+# while this RUN step still executes as root (HOME=/root), the runtime CrossEncoder load
+# would otherwise look in /root/.cache, which the non-root USER below cannot read. Placed
+# right before the download RUN step (not earlier) so only this step's own ~2.1-2.3 GB
+# download re-runs when this line changes, never the smaller pip-install layers above it.
+ENV HF_HOME=/app/.cache/huggingface
 # ignore_patterns (T11.5.3, 11b block F) excludes redundant weight formats some Hub repos
 # ship alongside safetensors (bge-reranker-base's own repo carries BOTH a 1.1 GB
 # pytorch_model.bin AND a 1.1 GB model.safetensors for the SAME weights, plus an onnx/
@@ -53,13 +60,26 @@ from rag_app.config import get_settings; \
 s = get_settings(); \
 snapshot_download(s.reranker_model, revision=s.reranker_revision, ignore_patterns=['*.bin', '*.h5', '*.ot', '*.msgpack', 'onnx/*', '*.onnx'])"
 
-ENV HF_HUB_OFFLINE=1
+ENV HF_HUB_OFFLINE=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
 # The rest of the source tree: changes on nearly every commit, but never invalidates the
 # download layer above (already run, from the smaller COPY).
 COPY src ./src
 COPY alembic.ini ./
 COPY migrations ./migrations
+
+# T15.11.3 (15-H-containers): never root at run time (same convention as Dockerfile.jobs).
+# `chown` happens BEFORE the user switch, while this RUN step still runs as root; it covers
+# /app as a whole, including the HF_HOME cache above, so the new user can read it. The root
+# FS stays read-only at the compose level (docker-compose.yml, a /tmp tmpfs only) — confirmed
+# locally that the offline rerank still succeeds under --read-only --tmpfs /tmp alone (the
+# CrossEncoder's own cache-read file locks under hub/.locks/** never need a NEW write once
+# the lock file already exists from this build step; see the block report).
+RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin secrag \
+    && chown -R secrag:secrag /app
+USER 10001
 
 EXPOSE 8000
 
