@@ -1,20 +1,18 @@
 """T20.1.3 -- secret detection + redaction (P20-D2).
 
-PHASE_PLANNING.md names ``detect-secrets`` (the PyPI package) for this row. It is not an
+The project plan names ``detect-secrets`` (the PyPI package) for this row. It is not an
 installed dependency of this backend (checked: ``pip show detect-secrets`` -- not found) and
 adding it means touching ``backend/requirements*.txt``/``requirements*.lock.txt``, which are
-outside this block's ``touches`` (``backend/src/rag_app/codefix/__init__.py``,
-``codefix/input/**``, ``backend/tests/test_codefix_input*.py``) -- per the block brief, a
-file outside ``touches`` means STOP and ask the orchestrator to widen it BEFORE creating it,
-not add it unilaterally. Per DEC-100 (smallest complete solution), the ladder also runs
-"standard library" before "a new dependency": this module is a dependency-free, in-process
-redactor covering the same two detect-secrets plugin families that matter here -- named
-high-confidence patterns (AWS key IDs, PEM private key blocks, JWTs, GitHub/Slack/Google
+outside this block's own scope (``backend/src/rag_app/codefix/__init__.py``,
+``codefix/input/**``, ``backend/tests/test_codefix_input*.py``) -- a dependency change like
+that needs sign-off before it is added, not a unilateral add. Favouring the standard library
+over a new dependency where it already covers the Done-when, this module is a dependency-free,
+in-process redactor covering the same two detect-secrets plugin families that matter here --
+named high-confidence patterns (AWS key IDs, PEM private key blocks, JWTs, GitHub/Slack/Google
 tokens, credentials embedded in a connection string) and keyword-plus-assignment detection
 (``API_KEY = "..."``, ``"PASSWORD": "..."``) for the hard-coded-secret shape the golden set
-(20-A) also uses. Flagged to the orchestrator as a deviation pending the user's OK to either
-accept this as satisfying P20-D2 or widen ``touches`` for the real dependency in a follow-up
-(see ``status/blocks/20-A2.md``).
+also uses. Recorded as a deviation pending a decision on whether this satisfies P20-D2 or the
+real dependency should be added in a follow-up.
 
 Nothing in this module logs or returns the raw, unredacted snippet -- only the redacted text
 and a list of category names (never the matched value itself) leave :func:`redact_secrets`.
