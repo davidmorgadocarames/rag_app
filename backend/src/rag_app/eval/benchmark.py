@@ -95,6 +95,11 @@ def run_pipeline(
                 abstained=answer.abstained,
                 grounded=answer.grounded,
                 correct=correct,
+                # DA-corpus-eval-process-1: without this, a golden item with multiple valid
+                # expected_docs (e.g. `sqli-prevent` post-relabel, DEC-151 Q4) silently lost
+                # the ANY-hit benefit `metrics._recall_hit` gives the real gate, and this
+                # standalone benchmark would under-report its recall.
+                expected_docs=item.expected_docs,
             )
         )
 
