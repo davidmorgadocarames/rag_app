@@ -144,6 +144,17 @@ draft's text). A durable, persisted `audit_events` row with a new event type is 
   already follows (e.g. `rag_app.agentic.reformulate`) — re-deriving that bound here would
   duplicate, not add, a control.
 
+## Self-reported boundary — no answer cache
+
+This agent pipeline never reads or writes the Phase 15 answer cache (the retrieval-keyed
+cache a single-turn chat answer goes through after permission-filtered retrieval): the two
+are structurally disjoint by construction, not by omission — `rag_app.agents.tools.
+search_corpus` calls the SAME retrieval primitive the cache sits in front of, but the agent
+graph calls it from inside a planner→researcher→writer→reviewer loop that produces an
+artifact, never a cached single-turn answer. Stated explicitly here (rather than left
+implicit) per the rule that a design note must name what it deliberately does not do, not
+only what it builds.
+
 ## What is NOT in this block
 
 T17.0.1/T17.0.2 (the user-facing task catalogue: study notes, 2021-vs-2025 report, stack
