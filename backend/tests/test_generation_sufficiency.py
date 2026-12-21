@@ -75,6 +75,17 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
         # what is not covered; this function cannot honestly build a partial-coverage note
         # with nothing to put in it.
         ("GROUNDED PARTIAL", True, "insufficient", None),
+        # Fix round 2 (DA-answerability-check-2): the model writes the UNCOVERED marker
+        # itself but hits its token ceiling before any real content follows. Before fix
+        # round 2 these all captured the literal word "UNCOVERED" as the gap phrase, which
+        # would have shown users a bare "Not covered by the corpus: UNCOVERED." sentence --
+        # must downgrade to a full insufficient/below_threshold abstention instead, same as
+        # a bare "GROUNDED PARTIAL" above.
+        ("GROUNDED PARTIAL UNCOVERED:", True, "insufficient", None),
+        ("GROUNDED PARTIAL UNCOVERED", True, "insufficient", None),
+        ("GROUNDED PARTIAL  UNCOVERED  :   ", True, "insufficient", None),
+        ("GROUNDED PARTIAL: UNCOVERED", True, "insufficient", None),
+        ("GROUNDED PARTIAL - UNCOVERED:", True, "insufficient", None),
     ],
 )
 def test_parse_groundedness_verdict(

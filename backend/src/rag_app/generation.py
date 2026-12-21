@@ -856,6 +856,17 @@ _UNCOVERED_FIELD_RE = re.compile(r"UNCOVERED\s*:\s*(.+)", re.IGNORECASE)
 # own docstring describes is unchanged for that genuinely empty case.
 _PARTIAL_FALLBACK_RE = re.compile(r"\bPARTIAL\b\s*[:\-–—.,]*\s*(.+)", re.IGNORECASE)
 
+# Fix round 2 (DA-answerability-check-2, DA re-check of fix round 1): the model sometimes
+# writes the ``UNCOVERED`` marker itself but hits its token ceiling before any real content
+# after it, e.g. "GROUNDED PARTIAL UNCOVERED:" or "GROUNDED PARTIAL - UNCOVERED" with nothing
+# following. `_PARTIAL_FALLBACK_RE` starts scanning right after ``PARTIAL``, so it would
+# otherwise re-capture the literal word ``UNCOVERED`` as the "gap phrase" -- non-empty text,
+# but a placeholder, not a real gap statement. Stripped BEFORE the emptiness check in
+# :func:`_extract_partial_fallback_phrase` below so a marker-but-no-content reply still
+# downgrades to ``"insufficient"`` (full abstention), matching this module's own fail-safe
+# invariant -- never a shown "Not covered by the corpus: UNCOVERED." sentence.
+_LEADING_UNCOVERED_MARKER_RE = re.compile(r"(?i)^[\s:\-–—.,]*UNCOVERED\b[\s:\-–—.,]*")
+
 
 def _extract_uncovered_field(raw: str) -> str | None:
     """The free-text phrase after an ``UNCOVERED:`` line (``_GROUNDEDNESS_SYSTEM``'s own
@@ -875,11 +886,16 @@ def _extract_partial_fallback_phrase(raw: str) -> str | None:
     """Fix round 1: the gap phrase the model wrote directly after ``PARTIAL`` when it skipped
     the literal ``UNCOVERED:`` keyword -- see :data:`_PARTIAL_FALLBACK_RE`'s own comment. Only
     the FIRST line of whatever follows is kept (a verdict that somehow continued onto a second
-    line is still a single short phrase, never a second verdict-shaped sentence)."""
+    line is still a single short phrase, never a second verdict-shaped sentence). Fix round 2:
+    a leading ``UNCOVERED`` marker token (with no real content after it, e.g. the model hit
+    its token ceiling right after writing the keyword) is stripped BEFORE the emptiness check
+    -- see :data:`_LEADING_UNCOVERED_MARKER_RE`'s own comment -- so it can never itself be
+    mistaken for the gap phrase."""
     match = _PARTIAL_FALLBACK_RE.search(raw)
     if not match:
         return None
     text = match.group(1).splitlines()[0].strip().strip(_TRAILING_PUNCTUATION)
+    text = _LEADING_UNCOVERED_MARKER_RE.sub("", text).strip().strip(_TRAILING_PUNCTUATION)
     return text or None
 
 

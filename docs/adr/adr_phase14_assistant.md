@@ -3849,3 +3849,13 @@ regex match on an already-returned string, no extra LLM call, no measurable cost
 was on the untouched router stage and is confirmed gone in the post-fix idle `--full` run
 (`classify` p95 1109.2 ms, well under the floor) — full gate: 35 steps, 35 PASS, 1599s, SHA
 `94ea5c4`.
+
+**Fix round 2 (DA re-check blocker, DA-answerability-check-2):** the fallback above re-scans
+everything after the word `PARTIAL`, so a verdict that writes the `UNCOVERED` marker itself
+but truncates before any real content (e.g. `"GROUNDED PARTIAL UNCOVERED:"`) was captured as
+the literal word `UNCOVERED` — non-empty, so it slipped past the emptiness check and would
+have shown users `"Not covered by the corpus: UNCOVERED."` instead of abstaining.
+`_extract_partial_fallback_phrase` now strips a leading `UNCOVERED` marker token (case-
+insensitive, with surrounding punctuation/colon/dash) from its captured text BEFORE the
+emptiness check, restoring the `"insufficient"` fail-safe for this shape while leaving every
+other case (including a marker followed by real content) unchanged.
