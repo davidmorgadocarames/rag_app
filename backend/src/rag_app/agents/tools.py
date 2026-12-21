@@ -122,9 +122,9 @@ def get_document_section(ctx: ToolContext, document: str, section: str) -> str:
 def compare_corpus_versions(
     ctx: ToolContext, document_or_topic: str, from_version: str, to_version: str
 ) -> str:
-    """A plain text diff of ``document_or_topic``'s chunks between two ``chunks.version``
-    values (the OWASP-edition filter, e.g. ``"2021"``/``"2025"``) -- the T17.0.1
-    "2021 vs 2025 report" task's own underlying tool."""
+    """A plain text diff of ``document_or_topic``'s chunks between two existing
+    ``chunks.version`` tag values (domain-agnostic: whatever edition/revision labels the
+    loaded corpus itself uses; no document slug or version label is hard-coded here)."""
     session = ctx.session
     if session is None:
         return wrap_untrusted(COMPARE_CORPUS_VERSIONS, SOURCE_NOT_AVAILABLE)

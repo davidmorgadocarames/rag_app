@@ -3,6 +3,10 @@
 No live LLM, no database: the two tools that hit `rag_app.reranking.retrieve` monkeypatch
 it (same seam `test_agentic.py` already uses); the three SQL-based tools get a tiny fake
 ``Session`` whose ``execute(...)`` returns a canned ``.mappings().all()`` row set.
+
+Fixture content is deliberately domain-agnostic (no OWASP/security-specific wording, no
+hard-coded real document slug) -- orchestrator note 2026-12-21: the corpus this registry
+serves is not fixed to one domain, so neither the registry nor its tests should assume one.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ def _chunk(chunk_uid: str, heading: str, text_value: str, score: float = 0.9) ->
         chunk_uid=chunk_uid,
         heading=heading,
         text=text_value,
-        version="2021",
+        version="v1",
         effective_date=None,
         score=score,
     )
@@ -77,14 +81,14 @@ def test_search_corpus_wraps_the_result_as_untrusted_data(
         version: object = None,
     ) -> list[RetrievedChunk]:
         assert reranker is shared
-        return [_chunk("doc::0", "Injection", "Use prepared statements.")]
+        return [_chunk("doc::0", "Overview", "Water the plants every morning.")]
 
     monkeypatch.setattr(reranking_mod, "retrieve", fake_retrieve)
     ctx = ToolContext(session=object())  # type: ignore[arg-type]
-    result = agent_tools.search_corpus(ctx, "How do I prevent SQL injection?")
+    result = agent_tools.search_corpus(ctx, "When should the plants be watered?")
     assert result.startswith(f"<<<{agent_tools.SEARCH_CORPUS}>>>")
     assert "doc::0" in result
-    assert "Use prepared statements." in result
+    assert "Water the plants every morning." in result
 
 
 def test_search_corpus_with_no_session_returns_an_empty_wrapped_block() -> None:
@@ -97,17 +101,17 @@ def test_search_corpus_with_no_session_returns_an_empty_wrapped_block() -> None:
 
 
 def test_get_document_section_returns_the_matching_chunk() -> None:
-    row = {"heading": "Injection", "text": "Use prepared statements."}
+    row = {"heading": "Overview", "text": "Water the plants every morning."}
     session = _FakeSession(lambda _params: [row])
     ctx = ToolContext(session=session)  # type: ignore[arg-type]
-    result = agent_tools.get_document_section(ctx, "owasp-top10-2021", "injection")
-    assert "Use prepared statements." in result
+    result = agent_tools.get_document_section(ctx, "handbook", "overview")
+    assert "Water the plants every morning." in result
 
 
 def test_get_document_section_missing_section_says_source_not_available() -> None:
     session = _FakeSession(lambda _params: [])
     ctx = ToolContext(session=session)  # type: ignore[arg-type]
-    result = agent_tools.get_document_section(ctx, "owasp-top10-2021", "no-such-section")
+    result = agent_tools.get_document_section(ctx, "handbook", "no-such-section")
     assert agent_tools.SOURCE_NOT_AVAILABLE in result
 
 
@@ -117,8 +121,8 @@ def test_get_document_section_nonexistent_document_is_the_same_as_a_missing_sect
     from the same JOIN query, so this is true by construction; asserted explicitly."""
     session = _FakeSession(lambda _params: [])
     ctx = ToolContext(session=session)  # type: ignore[arg-type]
-    missing_doc = agent_tools.get_document_section(ctx, "no-such-document", "injection")
-    missing_section = agent_tools.get_document_section(ctx, "owasp-top10-2021", "no-such-section")
+    missing_doc = agent_tools.get_document_section(ctx, "no-such-document", "overview")
+    missing_section = agent_tools.get_document_section(ctx, "handbook", "no-such-section")
     assert missing_doc == missing_section
 
 
@@ -127,21 +131,21 @@ def test_get_document_section_nonexistent_document_is_the_same_as_a_missing_sect
 
 def test_compare_corpus_versions_diffs_the_two_editions() -> None:
     def rows_fn(params: dict[str, object]) -> list[dict[str, object]]:
-        if params.get("version") == "2021":
-            return [{"text": "A03:2021 Injection"}]
-        return [{"text": "A03:2025 Injection (renamed)"}]
+        if params.get("version") == "v1":
+            return [{"text": "Water the plants weekly."}]
+        return [{"text": "Water the plants daily (revised)."}]
 
     session = _FakeSession(rows_fn)
     ctx = ToolContext(session=session)  # type: ignore[arg-type]
-    result = agent_tools.compare_corpus_versions(ctx, "owasp-top10", "2021", "2025")
-    assert "A03:2021 Injection" in result
-    assert "A03:2025 Injection (renamed)" in result
+    result = agent_tools.compare_corpus_versions(ctx, "handbook", "v1", "v2")
+    assert "Water the plants weekly." in result
+    assert "Water the plants daily (revised)." in result
 
 
 def test_compare_corpus_versions_both_empty_says_source_not_available() -> None:
     session = _FakeSession(lambda _params: [])
     ctx = ToolContext(session=session)  # type: ignore[arg-type]
-    result = agent_tools.compare_corpus_versions(ctx, "no-such-document", "2021", "2025")
+    result = agent_tools.compare_corpus_versions(ctx, "no-such-document", "v1", "v2")
     assert agent_tools.SOURCE_NOT_AVAILABLE in result
 
 
@@ -162,12 +166,12 @@ def test_verify_content_against_corpus_marks_a_well_supported_claim(
         top_n: object = None,
         version: object = None,
     ) -> list[RetrievedChunk]:
-        return [_chunk("doc::0", "Injection", "Use prepared statements to prevent SQL injection.")]
+        return [_chunk("doc::0", "Overview", "Water the plants every morning before 9am.")]
 
     monkeypatch.setattr(reranking_mod, "retrieve", fake_retrieve)
     ctx = ToolContext(session=object())  # type: ignore[arg-type]
     result = agent_tools.verify_content_against_corpus(
-        ctx, "Use prepared statements to prevent SQL injection."
+        ctx, "Water the plants every morning before 9am."
     )
     assert "supported [doc::0]" in result
 
@@ -186,7 +190,7 @@ def test_verify_content_against_corpus_marks_an_unrelated_claim_unsupported(
         top_n: object = None,
         version: object = None,
     ) -> list[RetrievedChunk]:
-        return [_chunk("doc::0", "Injection", "Use prepared statements to prevent SQL injection.")]
+        return [_chunk("doc::0", "Overview", "Water the plants every morning before 9am.")]
 
     monkeypatch.setattr(reranking_mod, "retrieve", fake_retrieve)
     ctx = ToolContext(session=object())  # type: ignore[arg-type]
