@@ -20,6 +20,12 @@ WITHIN a stage (e.g. ``retrieving``/``embed_query``). Unlike ``add()``/``on_stag
 durations are forwarded straight to ``on_step`` and never added to ``durations_s``, so they
 never appear in the per-answer JSON log line -- that line keeps EXACTLY the stage vocabulary
 it already had (see ``test_no_pii_in_the_timing_record``'s allow-list).
+
+T16.5.4 (block 16-T) reuses the same hooks for per-request tracing: ``recorder`` opens the
+trace's ``request`` root span, ``stage``/``record`` a span per stage and ``step``/``record_step``
+a child span per step (``rag_app.tracing``; anonymous metadata only, a no-op while
+``TRACING_ENABLED`` is off). Like the hooks themselves, spans only exist inside an active
+recorder.
 """
 
 from __future__ import annotations
