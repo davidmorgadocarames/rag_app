@@ -27,7 +27,7 @@ from rag_app import metrics
 from rag_app.admin import create_admin
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
-from rag_app.db.models import AuditEvent, SignupInvite, User
+from rag_app.db.models import AuditEvent, Department, SignupInvite, User
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.invites import (
     INVITE_RETENTION_DAYS,
@@ -72,6 +72,14 @@ def _csrf_header(response) -> dict[str, str]:  # noqa: ANN001
     token = response.cookies.get(CSRF_COOKIE_NAME)
     assert token
     return {CSRF_HEADER_NAME: token}
+
+
+def _department_id(engine: Engine, code: str = "engineering") -> str:
+    """T21.1.4 (block 21-B): ``department_id`` is now mandatory on ``POST /admin/users``."""
+    with Session(engine) as session:
+        dept = session.scalar(select(Department).where(Department.code == code))
+        assert dept is not None, f"seed department {code!r} missing"
+        return str(dept.id)
 
 
 def _stepped_up_admin(db_engine: Engine, client: TestClient) -> tuple[dict[str, str], uuid.UUID]:
@@ -397,7 +405,12 @@ def test_daily_new_account_cap_applies_to_invite_redemptions(
 
     # The one slot is spent by an admin-created account first.
     first = client.post(
-        "/admin/users", json={"email": f"cap1-{uuid.uuid4().hex[:8]}@example.test"}, headers=csrf
+        "/admin/users",
+        json={
+            "email": f"cap1-{uuid.uuid4().hex[:8]}@example.test",
+            "department_id": _department_id(api_env),
+        },
+        headers=csrf,
     )
     assert first.status_code == 201
 
