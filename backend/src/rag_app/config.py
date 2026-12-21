@@ -17,6 +17,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from rag_app.settings.alerts import AlertsSettings
 from rag_app.settings.auth_mode import AuthModeSettings
+from rag_app.settings.tracing import TracingSettings, tracing_settings_problems
 
 # DEBT-077 (block 15-H-alerts, option A landed in 15-invite): this file deliberately imports
 # NOTHING ELSE from `rag_app` EXCEPT `rag_app.settings.*` (see `test_backend_image.py::
@@ -114,7 +115,7 @@ class JobSettings(BaseSettings):
         return v
 
 
-class Settings(JobSettings, AuthModeSettings, AlertsSettings):
+class Settings(JobSettings, AuthModeSettings, AlertsSettings, TracingSettings):
     """Application (API) settings, populated from the environment / `.env`.
 
     Constructing them never fails on a missing secret; the API validates them in its
@@ -796,6 +797,8 @@ def validate_api_settings(settings: Settings) -> None:
         problems.append(
             "DAILY_TOKEN_BUDGET_PER_USER must be positive with ENV=prod (0 = off is dev only)"
         )
+    # T16.5.4: tracing on with a missing/unsafe endpoint or keys refuses the start.
+    problems.extend(tracing_settings_problems(settings))
     if problems:
         raise SettingsValidationError(
             "refusing to start — invalid settings: " + "; ".join(problems)

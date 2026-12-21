@@ -2,17 +2,21 @@
 
 One trace per answered request: a ``request`` root span plus one span per pipeline stage
 (``router``, ``retrieval``, ``rerank``, ``generation``, ``groundedness`` ...) and one child span
-per atomic step, all fed by ``rag_app.timing``'s existing ``recorder``/``stage``/``step`` hooks
-(so the pipeline code needs no tracing calls of its own). Later stages (memory, a chat-loop
-iteration, 17-C2's agent nodes) open their own span with :func:`span` under the same rules.
+per atomic step, all fed by ``rag_app.timing``'s existing ``recorder``/``stage``/``step`` hooks.
+``generation.py`` only adds root attributes (intent, chunk ids/scores, token counts). Later
+stages (memory, a chat-loop iteration, 17-C2's agent nodes) open their own span with
+:func:`span` under the same rules.
 
 **Off by default, never required** (X13 spirit: nothing runs unless configured). With
 ``TRACING_ENABLED=false`` -- the default on every target and always in the gate -- :func:`span`
 is a single ``None`` check: no thread, no exporter, no network. Enabled, finished traces go to a
 bounded in-process queue and a daemon thread POSTs them as OTLP/HTTP JSON to
-``TRACING_ENDPOINT`` (self-hosted Langfuse, ``deploy/langfuse/``); a slow, down or refusing
-collector drops traces and logs the exception CLASS -- it never delays or fails a request.
-Remaining traces are flushed at interpreter exit (``atexit``, bounded by the HTTP timeout).
+``TRACING_ENDPOINT`` (self-hosted Langfuse, ``deploy/langfuse/``), retrying 429/502/503/504 and
+network errors with capped backoff (``Retry-After`` honoured); a slow, down or refusing
+collector drops traces and logs the exception CLASS (+ HTTP status) -- it never delays or fails
+a request. Remaining traces are flushed at interpreter exit (``atexit``: normal exit and
+uvicorn's SIGTERM/SIGINT graceful shutdown; a SIGKILL loses them). A forked child (pre-fork
+worker servers) drops the parent's pipeline and builds its own on first use.
 
 **Anonymous metadata only (DEC-071, the plan's "changes since the plan").** Every attribute
 passes a closed allow-list (:data:`ALLOWED_ATTRIBUTES`) keyed by name AND value shape: numbers,
@@ -27,8 +31,8 @@ else, so the traces hold no personal data (no X3 purge step needed; see the ADR)
 attribute is whatever ``LLM_MODEL`` says, and the exporter speaks plain OTLP/HTTP, so any OTLP
 collector can replace Langfuse by changing ``TRACING_ENDPOINT`` and the two keys.
 
-Why a ~100-line exporter instead of the OpenTelemetry SDK: see
-``docs/adr/adr_phase16_tracing.md`` (no new hash-locked dependencies; same wire format).
+Why a small exporter instead of the OpenTelemetry SDK, and the edge-case matrix it is tested
+against: ``docs/adr/adr_phase16_tracing.md``.
 """
 
 from __future__ import annotations
@@ -36,17 +40,21 @@ from __future__ import annotations
 import atexit
 import base64
 import contextvars
+import email.utils
 import logging
 import math
+import os
 import queue
 import re
 import secrets
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+from rag_app import __version__
 
 logger = logging.getLogger("rag_app.tracing")
 
@@ -70,9 +78,10 @@ UNKNOWN_STAGE_SPAN = "stage"
 
 _IDENT = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 _CLASS_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-# Model tags / run ids / hashes: no whitespace, so no sentence of user text can pass.
-_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,95}$")
+# Model tags / chunk ids / run ids / hashes: no whitespace, so no sentence of user text can pass.
+_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+#-]{0,127}$")
 _MAX_LIST = 64
+_INT64 = (-(2**63), 2**63 - 1)  # OTLP intValue is a signed 64-bit integer
 MAX_SPANS_PER_TRACE = 512
 
 # The closed attribute allow-list: key -> value shape. Adding a key is a reviewed code change.
@@ -86,7 +95,7 @@ ALLOWED_ATTRIBUTES: Mapping[str, str] = {
     "secrag.intent": "ident",
     "secrag.model": "label",
     "secrag.loop_iteration": "int",
-    "secrag.chunk_ids": "int_list",
+    "secrag.chunk_ids": "label_list",
     "secrag.chunk_scores": "number_list",
     "secrag.dropped_attributes": "int",
     "secrag.dropped_spans": "int",
@@ -99,11 +108,17 @@ ALLOWED_ATTRIBUTES: Mapping[str, str] = {
 
 
 def _is_int(v: object) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
+    return isinstance(v, int) and not isinstance(v, bool) and _INT64[0] <= v <= _INT64[1]
 
 
 def _is_number(v: object) -> bool:
-    return (_is_int(v) or isinstance(v, float)) and math.isfinite(v)  # type: ignore[arg-type]
+    if _is_int(v):
+        return True
+    return isinstance(v, float) and math.isfinite(v)
+
+
+def _is_label(v: object) -> bool:
+    return isinstance(v, str) and _LABEL.fullmatch(v) is not None
 
 
 def _shape_ok(shape: str, v: object) -> bool:
@@ -113,13 +128,17 @@ def _shape_ok(shape: str, v: object) -> bool:
         return _is_int(v)
     if shape == "number":
         return _is_number(v)
-    if shape in ("ident", "class_name", "label"):
-        pattern = {"ident": _IDENT, "class_name": _CLASS_NAME, "label": _LABEL}[shape]
+    if shape == "label":
+        return _is_label(v)
+    if shape in ("ident", "class_name"):
+        pattern = _IDENT if shape == "ident" else _CLASS_NAME
         return isinstance(v, str) and pattern.fullmatch(v) is not None
-    if shape in ("int_list", "number_list"):
-        check = _is_int if shape == "int_list" else _is_number
+    if shape in ("label_list", "number_list"):
+        check = _is_label if shape == "label_list" else _is_number
         return (
-            isinstance(v, list | tuple) and len(v) <= _MAX_LIST and all(check(item) for item in v)
+            isinstance(v, (list, tuple))  # noqa: UP038 - runtime tuple form, clearer here
+            and len(v) <= _MAX_LIST
+            and all(check(item) for item in v)
         )
     return False
 
@@ -175,9 +194,13 @@ class _ActiveSpan:
     trace: _Trace
     span_id: str
     parent_span_id: str | None
-    start_ns: int
+    start_ns: int  # wall clock (epoch ns) at start
+    start_mono_ns: int  # monotonic clock at start: the duration never depends on wall-clock steps
     attributes: dict[str, Any]
     dropped: int = 0
+
+    def end_ns(self) -> int:
+        return self.start_ns + max(0, time.perf_counter_ns() - self.start_mono_ns)
 
 
 class Exporter(Protocol):
@@ -208,15 +231,17 @@ def _otlp_value(value: Any) -> dict[str, Any]:
 
 def otlp_json(spans: Sequence[FinishedSpan]) -> dict[str, Any]:
     """OTLP/HTTP JSON body (ExportTraceServiceRequest) for ``spans``."""
+    resource = [
+        {"key": "service.name", "value": {"stringValue": SERVICE_NAME}},
+        {"key": "service.version", "value": {"stringValue": __version__}},
+    ]
     return {
         "resourceSpans": [
             {
-                "resource": {
-                    "attributes": [{"key": "service.name", "value": {"stringValue": SERVICE_NAME}}]
-                },
+                "resource": {"attributes": resource},
                 "scopeSpans": [
                     {
-                        "scope": {"name": "rag_app.tracing"},
+                        "scope": {"name": "rag_app.tracing", "version": __version__},
                         "spans": [
                             {
                                 "traceId": s.trace_id,
@@ -241,14 +266,39 @@ def otlp_json(spans: Sequence[FinishedSpan]) -> dict[str, Any]:
     }
 
 
+# OTLP/HTTP spec: only these statuses are retryable; every other 4xx/5xx drops the batch.
+RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+MAX_ATTEMPTS = 3
+MAX_RETRY_DELAY_S = 5.0
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    """``Retry-After`` as seconds (delta-seconds or an HTTP date); None if absent/invalid."""
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, when.timestamp() - time.time())
+
+
 class OtlpHttpExporter:
-    """POSTs OTLP/HTTP JSON to ``<endpoint>/v1/traces`` with HTTP Basic auth (Langfuse keys)."""
+    """POSTs OTLP/HTTP JSON to ``<endpoint>/v1/traces`` with HTTP Basic auth (Langfuse keys).
+
+    TLS is verified (httpx default; there is no option to turn it off) and redirects are NOT
+    followed, so the Authorization header is only ever sent to the configured host.
+    """
 
     def __init__(
         self, endpoint: str, public_key: str, secret_key: str, timeout_seconds: float
     ) -> None:
         import httpx
 
+        self._httpx = httpx
         self._url = endpoint.strip().rstrip("/") + "/v1/traces"
         token = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode()
         self._client = httpx.Client(
@@ -256,10 +306,42 @@ class OtlpHttpExporter:
             follow_redirects=False,
             headers={"Authorization": f"Basic {token}"},
         )
+        self.stop = threading.Event()  # set at shutdown: no more retry waits
+        self._wait: Callable[[float], bool] = self.stop.wait
+        self.rejected_spans = 0
+
+    def __repr__(self) -> str:  # never the headers
+        return f"OtlpHttpExporter(url={self._url!r})"
 
     def export(self, spans: Sequence[FinishedSpan]) -> None:
-        response = self._client.post(self._url, json=otlp_json(spans))
-        response.raise_for_status()
+        httpx = self._httpx
+        body = otlp_json(spans)
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            last = attempt == MAX_ATTEMPTS or self.stop.is_set()
+            try:
+                response = self._client.post(self._url, json=body)
+            except httpx.TransportError:  # connect/read timeouts, refused, reset
+                if last:
+                    raise
+                delay = None
+            else:
+                if response.status_code not in RETRYABLE_STATUS or last:
+                    response.raise_for_status()
+                    self._count_partial_success(response)
+                    return
+                delay = _retry_after_seconds(response.headers.get("retry-after"))
+            backoff = 0.5 * 2 ** (attempt - 1)
+            self._wait(min(MAX_RETRY_DELAY_S, backoff if delay is None else delay))
+
+    def _count_partial_success(self, response: Any) -> None:
+        """OTLP partial success: count rejected spans (the collector's message is not logged)."""
+        try:
+            rejected = int((response.json().get("partialSuccess") or {}).get("rejectedSpans", 0))
+        except Exception:  # noqa: BLE001 - empty/non-JSON success bodies are valid
+            return
+        if rejected > 0:
+            self.rejected_spans += rejected
+            logger.warning("rag_app.tracing: collector rejected %d span(s)", rejected)
 
 
 class _Pipeline:
@@ -267,7 +349,7 @@ class _Pipeline:
     thread (production, so a request never waits on the collector)."""
 
     QUEUE_MAX = 256
-    BATCH_MAX = 32
+    BATCH_MAX = 8  # traces per POST (each <= MAX_SPANS_PER_TRACE spans)
 
     def __init__(self, exporter: Exporter, *, background: bool, model: str = "") -> None:
         self.exporter = exporter
@@ -280,6 +362,7 @@ class _Pipeline:
             self._queue = queue.Queue(maxsize=self.QUEUE_MAX)
             self._thread = threading.Thread(target=self._run, name="rag-app-tracing", daemon=True)
             self._thread.start()
+            atexit.register(self.shutdown)
 
     def submit(self, spans: list[FinishedSpan]) -> None:
         if self._queue is None:
@@ -289,18 +372,27 @@ class _Pipeline:
             self._queue.put_nowait(spans)
         except queue.Full:
             self.dropped_traces += 1
+            if self.dropped_traces == 1 or self.dropped_traces % 100 == 0:
+                logger.warning(
+                    "rag_app.tracing: export queue full -- %d trace(s) dropped so far",
+                    self.dropped_traces,
+                )
 
     def _export(self, spans: list[FinishedSpan]) -> None:
+        if not spans:
+            return
         try:
             self.exporter.export(spans)
         except Exception as exc:  # noqa: BLE001 - tracing never fails the app
-            # Class name only: an HTTP error message could echo the endpoint/headers.
-            logger.warning("rag_app.tracing: export failed (%s)", type(exc).__name__)
+            # Class name (+ status) only: an HTTP error message could echo the endpoint.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            detail = f"{type(exc).__name__} {status}" if status else type(exc).__name__
+            logger.warning("rag_app.tracing: export failed (%s)", detail)
 
-    def _drain(self) -> list[FinishedSpan]:
+    def _drain(self, first: list[FinishedSpan] | None = None) -> list[FinishedSpan]:
         assert self._queue is not None
-        batch: list[FinishedSpan] = []
-        for _ in range(self.BATCH_MAX):
+        batch: list[FinishedSpan] = list(first or [])
+        for _ in range(self.BATCH_MAX - 1):
             try:
                 batch.extend(self._queue.get_nowait())
             except queue.Empty:
@@ -314,13 +406,21 @@ class _Pipeline:
                 first = self._queue.get(timeout=1.0)
             except queue.Empty:
                 continue
-            self._export(first + self._drain())
+            self._export(self._drain(first))
 
     def shutdown(self) -> None:
-        """Stop the worker and flush what is queued (called at interpreter exit)."""
+        """Stop the worker and flush what is queued (at exit, or when replaced)."""
         if self._thread is None or self._queue is None:
             return
+        atexit.unregister(self.shutdown)
         self._stop.set()
+        stop_exporter = getattr(self.exporter, "stop", None)
+        if isinstance(stop_exporter, threading.Event):
+            stop_exporter.set()  # one attempt per remaining batch, no retry waits
+        try:
+            self._queue.put_nowait([])  # wake the worker if it is idle
+        except queue.Full:
+            pass
         self._thread.join(timeout=2.0)
         while batch := self._drain():
             self._export(batch)
@@ -352,9 +452,7 @@ def _from_settings() -> _Pipeline | None:
             settings.tracing_secret_key.get_secret_value(),
             settings.tracing_timeout_seconds,
         )
-        pipeline = _Pipeline(exporter, background=True, model=settings.llm_model)
-        atexit.register(pipeline.shutdown)
-        return pipeline
+        return _Pipeline(exporter, background=True, model=settings.llm_model)
     except Exception as exc:  # noqa: BLE001 - a settings problem leaves tracing off
         logger.warning("rag_app.tracing: disabled -- cannot configure (%s)", type(exc).__name__)
         return None
@@ -370,25 +468,44 @@ def _get_pipeline() -> _Pipeline | None:
     return _pipeline
 
 
+def _replace(pipeline: _Pipeline | None, configured: bool) -> None:
+    global _pipeline, _configured
+    with _config_lock:
+        old, _pipeline, _configured = _pipeline, pipeline, configured
+    if old is not None:
+        old.shutdown()
+
+
 def configure(exporter: Exporter | None, *, background: bool = False, model: str = "") -> None:
     """Install ``exporter`` directly (tests/tools), or ``None`` to turn tracing off. Skips the
     settings; :func:`reset` goes back to reading them on next use."""
-    global _pipeline, _configured
-    with _config_lock:
-        _pipeline = _Pipeline(exporter, background=background, model=model) if exporter else None
-        _configured = True
+    new = _Pipeline(exporter, background=background, model=model) if exporter else None
+    _replace(new, True)
 
 
 def reset() -> None:
-    """Forget the current pipeline; the next span re-reads the settings."""
-    global _pipeline, _configured
-    with _config_lock:
-        _pipeline = None
-        _configured = False
+    """Shut down the current pipeline; the next span re-reads the settings."""
+    _replace(None, False)
+
+
+def _after_fork_in_child() -> None:
+    """A forked worker inherits the parent's queue but not its export thread, and possibly a
+    lock held mid-fork: forget both, so the child builds its own pipeline on first use."""
+    global _pipeline, _configured, _config_lock
+    _config_lock = threading.Lock()
+    _pipeline = None
+    _configured = False
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _new_id(nbytes: int) -> str:
-    return secrets.token_hex(nbytes)
+    while True:  # an all-zero trace/span id is invalid in OTLP
+        value = secrets.token_hex(nbytes)
+        if value.strip("0"):
+            return value
 
 
 def _start(name: str, attributes: Mapping[str, object] | None, pipeline: _Pipeline) -> _ActiveSpan:
@@ -398,7 +515,7 @@ def _start(name: str, attributes: Mapping[str, object] | None, pipeline: _Pipeli
     kept, dropped = filter_attributes(attributes)
     if parent is None:
         trace = _Trace(trace_id=_new_id(16))
-        if pipeline.model and _LABEL.fullmatch(pipeline.model):
+        if _is_label(pipeline.model):
             kept.setdefault("secrag.model", pipeline.model)
     else:
         trace = parent.trace
@@ -408,6 +525,7 @@ def _start(name: str, attributes: Mapping[str, object] | None, pipeline: _Pipeli
         span_id=_new_id(8),
         parent_span_id=parent.span_id if parent else None,
         start_ns=time.time_ns(),
+        start_mono_ns=time.perf_counter_ns(),
         attributes=kept,
         dropped=dropped,
     )
@@ -469,7 +587,7 @@ def span(name: str, attributes: Mapping[str, object] | None = None) -> Iterator[
                         _current.reset(token)
                     except ValueError:  # exited in another context (stream hand-off)
                         _current.set(None)
-                _finish(active, error_type, pipeline, time.time_ns())
+                _finish(active, error_type, pipeline, active.end_ns())
             except Exception as exc:  # noqa: BLE001
                 logger.warning("rag_app.tracing: span end failed (%s)", type(exc).__name__)
 
@@ -483,8 +601,8 @@ def record_span(
     if pipeline is None or parent is None:
         return
     try:
-        end_ns = time.time_ns()
         active = _start(name, attributes, pipeline)
+        end_ns = active.start_ns
         active.start_ns = end_ns - max(0, int(elapsed_s * 1e9))
         _finish(active, None, pipeline, end_ns)
     except Exception as exc:  # noqa: BLE001
@@ -499,3 +617,17 @@ def set_attributes(attributes: Mapping[str, object]) -> None:
     kept, dropped = filter_attributes(attributes)
     active.attributes.update(kept)
     active.dropped += dropped
+
+
+@contextmanager
+def attributes_on_exit(build: Callable[[], Mapping[str, object]]) -> Iterator[None]:
+    """Set ``build()``'s attributes on the current span when the block ends, however it ends
+    (for values only known at the end, e.g. token counts of a stream with many exits)."""
+    try:
+        yield
+    finally:
+        if _current.get() is not None:
+            try:
+                set_attributes(build())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("rag_app.tracing: attributes failed (%s)", type(exc).__name__)

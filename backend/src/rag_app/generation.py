@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy.orm import Session
 
-from rag_app import metrics, timing
+from rag_app import metrics, timing, tracing
 from rag_app.abstention import AbstentionReason
 from rag_app.assistant.core import (
     generation_query,
@@ -1398,6 +1398,22 @@ def _coverage_followup_answer(
     return Answer(text=reply, abstained=False, grounded=True)
 
 
+def _chunk_trace_attributes(chunks: Sequence[RetrievedChunk]) -> dict[str, object]:
+    """T16.5.4: corpus chunk ids + scores for the current trace (metadata, never chunk text)."""
+    return {
+        "secrag.chunk_ids": [c.chunk_uid for c in chunks],
+        "secrag.chunk_scores": [float(c.score) for c in chunks],
+    }
+
+
+def _usage_trace_attributes(usage: Usage) -> dict[str, object]:
+    """T16.5.4: token counts for the current trace."""
+    return {
+        "gen_ai.usage.input_tokens": usage.prompt_tokens,
+        "gen_ai.usage.output_tokens": usage.completion_tokens,
+    }
+
+
 def answer_question(
     session: Session,
     query: str,
@@ -1473,6 +1489,7 @@ def answer_question(
     with timing.recorder(streaming=False, on_stage=observe_stage, on_step=observe_step):
         with timing.stage("classify"):
             decision = understand(chat, query, previous_intent=previous_intent)
+        tracing.set_attributes({"secrag.intent": decision.intent})
         if decision.intent == "chitchat":
             reply = generate_chitchat_reply(chat, query, decision.language)
             guarded, _ok = guard_reply(
@@ -1525,6 +1542,7 @@ def answer_question(
             )
         else:
             chunks = hybrid_search(session, search_query, top_k=top_n, version=search_version)
+        tracing.set_attributes(_chunk_trace_attributes(chunks))
 
         # cache-A follow-up (X13: inert while `rag-answer-cache` is dormant). `used_memory`
         # is always False here -- `answer_question` has no conversation at all (TF24).
@@ -2209,12 +2227,16 @@ def answer_question_stream(
     chat = chat or make_chat_client()
     usage = Usage()
 
-    with timing.recorder(streaming=True, on_stage=observe_stage, on_step=observe_step):
+    with (
+        timing.recorder(streaming=True, on_stage=observe_stage, on_step=observe_step),
+        tracing.attributes_on_exit(lambda: _usage_trace_attributes(usage)),
+    ):
         yield StreamStage(stage="classifying")
         with timing.stage("classify"):
             decision = understand(
                 chat, query, summary=summary, last_turn=last_turn, previous_intent=previous_intent
             )
+        tracing.set_attributes({"secrag.intent": decision.intent})
         # T14.4.1 (block 14-D2): the chat UI's visible-plan panel reuses this SAME StreamStep
         # contract (14-0 re-check #3, DEBT-062) -- "Understood: <intent>/<language>" is
         # emitted for EVERY turn, regardless of intent (chitchat/ambiguous/off_topic included
@@ -2325,6 +2347,7 @@ def answer_question_stream(
             chunks = (reranker or get_shared_reranker()).rerank(search_query, chunks, top_n)
         else:
             chunks = chunks[:top_n]
+        tracing.set_attributes(_chunk_trace_attributes(chunks))
 
         # T14.4.1: "Found N sources" -- the final retrieved chunk count, AFTER rerank (or
         # the plain top_n slice) settles it; emitted even when N is 0 (the abstention

@@ -15,6 +15,7 @@ from collections.abc import Iterator
 import httpx
 import pytest
 
+import rag_app
 from rag_app import timing, tracing
 from rag_app.settings.tracing import TracingSettings, tracing_settings_problems
 
@@ -138,7 +139,7 @@ def test_filter_attributes_keeps_only_allow_listed_keys_of_the_right_shape() -> 
         {
             "secrag.stage": "hybrid_search",
             "secrag.streaming": True,
-            "secrag.chunk_ids": (3, 7),
+            "secrag.chunk_ids": ("asvs-v5-0012", "cwe-79#2"),
             "secrag.chunk_scores": [0.9, 0.5],
             "gen_ai.usage.input_tokens": 120,
             "secrag.exam_run_id": "run-2026-12-21T17:00Z",
@@ -151,24 +152,32 @@ def test_filter_attributes_keeps_only_allow_listed_keys_of_the_right_shape() -> 
             "secrag.ttft_ms": float("nan"),
             "secrag.loop_iteration": "3",
             "secrag.chunk_ids_extra": [1],
+            "secrag.loop_iteration ": 1,
         }
     )
     assert kept == {
         "secrag.stage": "hybrid_search",
         "secrag.streaming": True,
-        "secrag.chunk_ids": [3, 7],
+        "secrag.chunk_ids": ["asvs-v5-0012", "cwe-79#2"],
         "secrag.chunk_scores": [0.9, 0.5],
         "gen_ai.usage.input_tokens": 120,
         "secrag.exam_run_id": "run-2026-12-21T17:00Z",
     }
-    assert dropped == 8
+    assert dropped == 9
 
 
 def test_overlong_lists_and_strings_are_dropped() -> None:
     kept, dropped = tracing.filter_attributes(
-        {"secrag.chunk_ids": list(range(65)), "secrag.stage": "a" * 49}
+        {
+            "secrag.chunk_ids": [f"c{i}" for i in range(65)],
+            "secrag.stage": "a" * 49,
+            "secrag.exam_env_hash": "f" * 129,
+            "secrag.chunk_scores": [0.1, "0.2"],
+            "gen_ai.usage.input_tokens": 2**63,
+            "secrag.ttft_ms": float("inf"),
+        }
     )
-    assert kept == {} and dropped == 2
+    assert kept == {} and dropped == 6
 
 
 def test_set_attributes_drops_text_and_counts_it() -> None:
@@ -275,7 +284,9 @@ def test_background_pipeline_exports_off_the_request_thread_and_flushes_on_shutd
     assert threading.current_thread().name not in seen_threads
 
 
-def test_a_stuck_collector_drops_traces_instead_of_blocking() -> None:
+def test_a_stuck_collector_drops_traces_instead_of_blocking(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     release = threading.Event()
 
     class _Stuck:
@@ -290,6 +301,7 @@ def test_a_stuck_collector_drops_traces_instead_of_blocking() -> None:
             with tracing.span("request"):
                 pass
         assert pipeline.dropped_traces > 0
+        assert "trace(s) dropped so far" in caplog.text
     finally:
         release.set()
         pipeline.shutdown()
@@ -301,18 +313,23 @@ def test_a_stuck_collector_drops_traces_instead_of_blocking() -> None:
 def test_otlp_json_body_shape() -> None:
     exporter = _memory()
     with tracing.span("request", {"secrag.streaming": False}):
-        with tracing.span("rerank", {"secrag.chunk_ids": [4], "secrag.ttft_ms": 1.5}):
+        with tracing.span(
+            "rerank",
+            {"secrag.chunk_ids": ["c4"], "secrag.ttft_ms": 1.5, "secrag.loop_iteration": 2},
+        ):
             pass
     body = tracing.otlp_json(exporter.spans)
     (resource_spans,) = body["resourceSpans"]
     assert resource_spans["resource"]["attributes"] == [
-        {"key": "service.name", "value": {"stringValue": "secrag-backend"}}
+        {"key": "service.name", "value": {"stringValue": "secrag-backend"}},
+        {"key": "service.version", "value": {"stringValue": rag_app.__version__}},
     ]
     child, root = resource_spans["scopeSpans"][0]["spans"]
     assert "parentSpanId" not in root and child["parentSpanId"] == root["spanId"]
     assert root["status"] == {"code": 1} and root["kind"] == 1
     attrs = {a["key"]: a["value"] for a in child["attributes"]}
-    assert attrs["secrag.chunk_ids"] == {"arrayValue": {"values": [{"intValue": "4"}]}}
+    assert attrs["secrag.chunk_ids"] == {"arrayValue": {"values": [{"stringValue": "c4"}]}}
+    assert attrs["secrag.loop_iteration"] == {"intValue": "2"}
     assert attrs["secrag.ttft_ms"] == {"doubleValue": 1.5}
     assert int(child["endTimeUnixNano"]) >= int(child["startTimeUnixNano"])
 
@@ -357,3 +374,35 @@ def test_otlp_http_exporter_raises_on_http_errors_so_the_pipeline_logs_them(
         exporter.export(
             [tracing.FinishedSpan("request", "a" * 32, "b" * 16, None, 1, 2, {}, False)]
         )
+
+
+# --- start-up wiring (config.py) ----------------------------------------------------------
+
+
+def test_settings_inherit_the_tracing_fields_off_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_app.config import Settings
+
+    monkeypatch.delenv("TRACING_ENABLED", raising=False)
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert settings.tracing_enabled is False
+    assert tracing_settings_problems(settings) == []
+
+
+def test_api_start_is_refused_when_tracing_is_on_without_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_app.config import Settings, SettingsValidationError, validate_api_settings
+
+    secret = "s3cr3t-" + "value-for-test"
+    for name in ("TRACING_PUBLIC_KEY", "TRACING_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(  # type: ignore[call-arg]
+        _env_file=None, tracing_enabled=True, tracing_secret_key=secret
+    )
+    with pytest.raises(SettingsValidationError) as caught:
+        validate_api_settings(settings)
+    message = str(caught.value)
+    assert "TRACING_ENDPOINT" in message and "TRACING_PUBLIC_KEY" in message
+    assert secret not in message

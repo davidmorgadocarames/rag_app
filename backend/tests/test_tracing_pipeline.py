@@ -100,6 +100,10 @@ def test_one_question_produces_the_expected_spans_without_user_text(
     root = spans[-1]
     assert root.name == "request" and root.parent_span_id is None
     assert root.attributes["secrag.streaming"] is False
+    assert root.attributes["secrag.intent"] == "security"
+    assert root.attributes["secrag.chunk_ids"] == ["c1"]
+    assert root.attributes["secrag.chunk_scores"] == [1.0]
+    assert "secrag.dropped_attributes" not in root.attributes
     by_id = {s.span_id: s for s in spans}
     stage_spans = [s for s in spans if s.parent_span_id == root.span_id]
     assert [(s.name, s.attributes["secrag.stage"]) for s in stage_spans] == [
@@ -147,6 +151,13 @@ def test_streaming_question_records_the_stream_spans_without_user_text(
     root = spans[-1]
     assert root.name == "request" and root.attributes["secrag.streaming"] is True
     assert "secrag.ttft_ms" in root.attributes
+    assert root.attributes["gen_ai.usage.input_tokens"] > 0
+    assert root.attributes["gen_ai.usage.output_tokens"] > 0
+    assert root.attributes["secrag.intent"] == "security"
+    # One trace, and every parent link resolves inside it (the streaming hand-off path).
+    assert {s.trace_id for s in spans} == {root.trace_id}
+    ids = {s.span_id for s in spans}
+    assert all(s.parent_span_id in ids for s in spans if s is not root)
     names = set(_names(spans))
     assert {"router", "generation", "token_stream"} <= names
     assert user_text_found(tracing.otlp_json(spans)) == []
