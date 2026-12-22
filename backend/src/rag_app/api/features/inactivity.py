@@ -26,9 +26,8 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
-from sqlalchemy import text
 
 from rag_app.accounts.inactivity import (
     account_status,
@@ -88,14 +87,19 @@ def _notice_text(*, role: str, days: float, warn_days: int, deactivate_days: int
         Depends(rate_limit_account("account_inactivity_notice")),
     ],
 )
-def account_inactivity_notice(
-    user: CurrentUserDep, session: SessionDep
-) -> InactivityNoticeResponse:
+def account_inactivity_notice(user: CurrentUserDep, http: Request) -> InactivityNoticeResponse:
     settings = get_settings()
-    reference_at = session.execute(
-        text("SELECT COALESCE(last_login_at, created_at) FROM users WHERE id = :uid"),
-        {"uid": user.id},
-    ).scalar_one()
+    # rag_app.sessions.create_session has already overwritten users.last_login_at with
+    # "now" as part of THIS login, before this
+    # route ever runs -- reading that column directly here (as this used to) always shows 0
+    # days of inactivity, so the notice never shows "on next login" at all. The fix: use the
+    # CURRENT session's own captured prior_login_at (set by get_current_user from
+    # rag_app.sessions.prior_login_at) -- the value last_login_at held BEFORE this login.
+    # None only for an account's first-ever session, which falls back to created_at, same
+    # "never logged in" convention rag_app.accounts.inactivity's own hourly cycle uses.
+    reference_at = http.state.session_prior_login_at
+    if reference_at is None:
+        reference_at = user.created_at
     # A reachable account is never currently suspended (get_current_user already refuses a
     # suspended one before this route body runs) -- status is therefore only ever "ok" or
     # "warn" here, never "deactivated".
