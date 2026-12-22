@@ -303,6 +303,38 @@ def test_rotate_carries_the_old_sessions_device_hint_to_the_new_one(db_engine: E
         assert row is not None and row.device_hint == "Edge on Windows"
 
 
+def test_rotate_carries_the_old_sessions_prior_login_at_to_the_new_one(
+    db_engine: Engine,
+) -> None:
+    """Same "carried across a rotation" shape as
+    ``device_hint`` above, for ``prior_login_at`` -- a step-up must not reset the
+    inactivity notice's reference point to the current login's own, just-stamped
+    ``users.last_login_at``."""
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None
+        t0 = dt.datetime.now(dt.UTC).replace(microsecond=0) - dt.timedelta(days=40)
+        sessions.create_session(session, user, now=t0)  # first-ever login
+        session.commit()
+
+        user = session.get(User, user_id)
+        assert user is not None
+        t1 = t0 + dt.timedelta(days=35)
+        raw = sessions.create_session(session, user, now=t1)
+        session.commit()
+        row = session.scalar(select(UserSession).where(UserSession.id == hash_token(raw)))
+        assert row is not None and row.prior_login_at == t0
+
+        new_raw = sessions.rotate(session, raw, now=t1 + dt.timedelta(minutes=1))
+        session.commit()
+        assert new_raw is not None
+        new_row = session.scalar(select(UserSession).where(UserSession.id == hash_token(new_raw)))
+        # Preserved from the rotated-away row, NOT recomputed from `users.last_login_at`
+        # (which would now read `t1`, the same login's own stamp -- the bug).
+        assert new_row is not None and new_row.prior_login_at == t0
+
+
 # --- list_sessions (T15.2.1) ----------------------------------------------------------------
 
 

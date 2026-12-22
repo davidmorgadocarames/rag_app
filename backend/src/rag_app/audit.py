@@ -178,10 +178,21 @@ def record_event(
 
 AUDIT_RETENTION_DAYS = 90
 
+# No `FOR UPDATE SKIP LOCKED` here: Postgres treats the
+# row-lock a `SELECT ... FOR UPDATE` takes as requiring the UPDATE privilege, not just
+# SELECT -- and `secrag_retention` (the role this actually runs as, in compose and the k8s
+# CronJob) only ever gets SELECT + DELETE (migrations 0010/0021), by design, so this role
+# must never gain UPDATE just to run its own sweep. The lock bought nothing real anyway:
+# the k8s CronJob is `concurrencyPolicy: Forbid` and the compose service is a single
+# instance, so no second sweep is ever running concurrently to skip past -- and the
+# `DELETE` statement below takes its own row lock on exactly the rows it removes
+# regardless, which is all correctness here needs (confirmed against a real Postgres 16:
+# `SELECT ... FOR UPDATE SKIP LOCKED` as a SELECT+DELETE-only role raises `permission
+# denied for table`).
 _RETENTION_SQL = """
     WITH victim AS (
         SELECT id FROM audit_events WHERE created_at < now() - make_interval(days => :days)
-         LIMIT :n FOR UPDATE SKIP LOCKED)
+         LIMIT :n)
     DELETE FROM audit_events WHERE id IN (SELECT id FROM victim)
 """
 
@@ -232,9 +243,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="python -m rag_app.audit")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    retain = sub.add_parser(
-        "retain", help="one retention sweep over audit_events and request_log"
-    )
+    retain = sub.add_parser("retain", help="one retention sweep over audit_events and request_log")
     retain.add_argument("--retention-days", type=int, default=AUDIT_RETENTION_DAYS)
     retain.add_argument("--batch-size", type=int, default=1000)
     loop = sub.add_parser("loop", help="run the retention sweeps every --interval seconds")

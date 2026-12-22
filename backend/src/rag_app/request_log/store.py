@@ -88,14 +88,25 @@ import logging
 import threading
 import uuid
 from dataclasses import dataclass
+from types import ModuleType
 
 from sqlalchemy import Engine, create_engine, delete, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from rag_app import metrics
 from rag_app.db.models import RequestLog
 
 logger = logging.getLogger("rag_app.request_log.store")
+
+# This module is now imported, at module level, by `rag_app.audit` (the slim jobs image's
+# `audit-retention` CLI/CronJob) -- same reasoning and shape as
+# `rag_app.erasure`/`rag_app.purger`'s own guard: the slim jobs image
+# (`requirements-jobs.txt`) has no `prometheus_client` at all, so this import must degrade
+# to a no-op rather than make the whole jobs image's retention job unimportable.
+_metrics: ModuleType | None
+try:
+    from rag_app import metrics as _metrics
+except ImportError:  # pragma: no cover - exercised by the jobs image, not this venv
+    _metrics = None
 
 # DEC-106 (2026-12-10 19:16): 7 days, configurable -- change this constant and nowhere else
 # (same "module constant is the one source of truth" convention as rag_app.audit.
@@ -236,7 +247,8 @@ def record_request_safe(
             )
             session.commit()
     except Exception as exc:  # noqa: BLE001 - best-effort, see docstring
-        metrics.REQUEST_LOG_WRITE_FAILED_TOTAL.inc()
+        if _metrics is not None:  # no-op in the slim jobs image (no prometheus_client)
+            _metrics.REQUEST_LOG_WRITE_FAILED_TOTAL.inc()
         logger.warning("request_log row not written (kind=%s): %s", kind, type(exc).__name__)
 
 
@@ -286,10 +298,17 @@ def delete_request_for_test(session: Session, request_id: uuid.UUID) -> None:
 
 # --- retention (age-based, no X3 purge step: this is NOT a per-user batch) -----------------
 
+# No `FOR UPDATE SKIP LOCKED` here -- same reasoning as
+# `rag_app.audit`'s own `_RETENTION_SQL`: `secrag_retention` only has SELECT + DELETE
+# (migration 0021), and Postgres requires the UPDATE privilege for the row-lock a `SELECT
+# ... FOR UPDATE` takes, not just SELECT. The lock bought nothing real anyway -- this sweep
+# runs in the SAME single, non-concurrent job as the audit_events one above
+# (`concurrencyPolicy: Forbid` on the k8s CronJob; one compose instance), and the `DELETE`
+# statement below locks exactly the rows it removes regardless.
 _RETENTION_SQL = """
     WITH victim AS (
         SELECT id FROM request_log WHERE created_at < now() - make_interval(days => :days)
-         LIMIT :n FOR UPDATE SKIP LOCKED)
+         LIMIT :n)
     DELETE FROM request_log WHERE id IN (SELECT id FROM victim)
 """
 

@@ -151,6 +151,6 @@ make them depend on one.
   — no divergence to record here (no `FeatureEntry` flag, no settings-matrix row): the
   Docker `audit-retention` compose service and the k8s `audit-retention` CronJob both run
   the exact same `python -m rag_app.audit retain` command. The k8s CronJob still ships
-  `suspend: true` (a sealed secret value + `16a-k8s-prep`'s real jobs image are still
+  `suspend: true` (a sealed secret value + the real jobs image are still
   pending — see `docs/adr/adr_phase16_kubernetes.md`'s own update), same temporary boundary
   every other k8s Job in this repo currently carries, not a target-specific exception.

@@ -8,8 +8,8 @@
 # until (a) a real `SECRAG_RETENTION_DATABASE_URL` value is sealed into the `app-secrets`
 # SealedSecret (same shape as `SECRAG_PURGER_DATABASE_URL` below/in `purge-cronjob.yaml`) --
 # only the cluster-owning orchestrator can run `kubeseal` against the live controller, not an
-# agent — and (b) 16a-k8s-prep's real (non-`:placeholder`) jobs image lands (tracked
-# separately). `DATABASE_URL` below already points at the least-privilege
+# agent — and (b) the real (non-`:placeholder`) jobs image lands (tracked separately).
+# `DATABASE_URL` below already points at the least-privilege
 # key name (not the DB owner's `secrag-db-credentials`, which this file used as a stand-in
 # placeholder before either table/command existed) -- `roles-job.yaml` already wires
 # `SECRAG_RETENTION_PASSWORD` (optional) so the role gets LOGIN the moment that same secret
@@ -25,7 +25,7 @@ metadata:
     app.kubernetes.io/name: audit-retention
     app.kubernetes.io/part-of: secrag
   annotations:
-    secrag.io/known-boundary: "suspended pending a sealed SECRAG_RETENTION_DATABASE_URL value and 16a-k8s-prep's real jobs image (see this file's header comment)"
+    secrag.io/known-boundary: "suspended pending a sealed SECRAG_RETENTION_DATABASE_URL value and the real jobs image (see this file's header comment)"
 spec:
   schedule: "0 2 * * *"
   suspend: true

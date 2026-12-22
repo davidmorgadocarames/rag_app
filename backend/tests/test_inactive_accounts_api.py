@@ -25,7 +25,7 @@ from rag_app.db.models import User
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.risk import SignupTracker
 from rag_app.security import hash_token
-from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
+from rag_app.sessions import SESSION_COOKIE_NAME, create_session, rotate, set_mfa_verified
 from rag_app.switches.store import accounts_suspend_user_id, set_switch
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
@@ -149,6 +149,31 @@ def test_account_inactivity_notice_is_null_for_a_brand_new_account(db_engine: En
     response = client.get("/account/inactivity-notice", headers=headers)
     assert response.status_code == 200, response.text
     assert response.json()["notice"] is None
+
+
+def test_notice_still_shows_after_an_mfa_step_up_rotates_the_session(db_engine: Engine) -> None:
+    """``rotate()`` (the MFA step-up path,
+    ``rag_app.api.admin.mfa_step_up``) must carry the old session's own ``prior_login_at``
+    to the new one, the same way it already keeps ``device_hint`` -- otherwise every
+    step-up throws away the inactivity reference point and the notice disappears right
+    when an admin needs it most."""
+    client = _client()
+    headers = _user_headers_with_prior_login(db_engine, prior_days_ago=95)
+    raw = headers["Cookie"].split(f"{SESSION_COOKIE_NAME}=", 1)[1].split(";", 1)[0]
+    with Session(db_engine) as session:
+        new_raw = rotate(session, raw)
+        session.commit()
+    assert new_raw is not None
+    csrf = csrf_token(get_settings().csrf_secret, new_raw)
+    new_headers = {
+        "Cookie": f"{SESSION_COOKIE_NAME}={new_raw}; {CSRF_COOKIE_NAME}={csrf}",
+        CSRF_HEADER_NAME: csrf,
+    }
+    response = client.get("/account/inactivity-notice", headers=new_headers)
+    assert response.status_code == 200, response.text
+    notice = response.json()["notice"]
+    assert notice is not None
+    assert "inactive" in notice.lower()
 
 
 def test_account_inactivity_notice_is_set_in_warn_window(db_engine: Engine) -> None:

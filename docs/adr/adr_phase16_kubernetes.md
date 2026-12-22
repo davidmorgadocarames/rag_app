@@ -260,7 +260,7 @@ placeholder stand-in, never least-privilege) to the correct `app-secrets` /
 controller, can run `kubeseal` for that) — same `optional: true` pattern `roles-job.yaml`
 already uses for `SECRAG_PURGER_PASSWORD`/`SECRAG_BACKUP_PASSWORD` now covers
 `SECRAG_RETENTION_PASSWORD` too, so the role is ready to get `LOGIN` the moment that value
-exists. `suspend` flips to `false` once that secret is sealed AND 16a-k8s-prep's real
+exists. `suspend` flips to `false` once that secret is sealed AND the real
 (non-`:placeholder`) jobs image lands.
 
 **Self-reported boundary (namespace bug, found by the cluster smoke, not a design review).** A

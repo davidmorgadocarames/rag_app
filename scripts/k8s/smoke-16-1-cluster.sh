@@ -88,7 +88,7 @@ audit_suspended="$(kubectl -n "$NS" get cronjob audit-retention -o jsonpath='{.s
 if [ "$audit_suspended" = "true" ]; then
   ok "audit-retention-cronjob-suspended-as-documented"
 else
-  bad "audit-retention-cronjob-suspended-as-documented" "suspend='$audit_suspended', expected 'true' (no audit_log table until Phase 15)"
+  bad "audit-retention-cronjob-suspended-as-documented" "suspend='$audit_suspended', expected 'true' (pending a sealed retention DB secret and the real jobs image)"
 fi
 cnpg_sched_backup="$(kubectl -n "$NS" get scheduledbackup secrag-pg-backup -o jsonpath='{.spec.cluster.name}' 2>/dev/null || true)"
 if [ "$cnpg_sched_backup" = "secrag-pg" ]; then

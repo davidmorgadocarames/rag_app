@@ -4,9 +4,9 @@ Revision ID: 0025_session_prior_login
 Revises: 0024_departments
 Create Date: 2026-12-22
 
-Written against `next`'s head at the time this block started (0024_departments); the merge
-script (`tools/ops/wt_merge.sh`, DEC-075) renumbers this onto `next`'s ACTUAL head at merge
-time if another block has landed a migration there first -- never renumbered by hand.
+Written against `next`'s head at the time this work started (0024_departments); the merge
+script (`tools/ops/wt_merge.sh`) renumbers this onto `next`'s ACTUAL head at merge time if
+another branch has landed a migration there first -- never renumbered by hand.
 
 **The bug this column fixes.** `rag_app.sessions.create_session` stamps `users.last_login_at`
 with "now" as part of the SAME login that creates this very session row (see that
