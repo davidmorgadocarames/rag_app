@@ -25,7 +25,8 @@ called tool's ``ToolSpec.args_model`` (a pydantic schema, ``rag_app.agents.tools
 ``ToolSpec.run`` ever sees them -- a schema violation raises :class:`ToolArgumentError`, a
 clear, structured refusal distinct from :class:`ToolNotAllowedError` (that one is about
 WHICH tool, this one is about the SHAPE of its arguments). A spec with no ``args_model``
-(only test fixtures ship one) is passed through unvalidated, same as before this block.
+is refused outright (DA-SAB-3, fail closed) -- every tool that can be called must declare
+its argument schema; ``test_agents_tools.py`` checks every shipped entry has one.
 """
 
 from __future__ import annotations
@@ -182,14 +183,16 @@ def call_tool(
     # M4: validated BEFORE `run` ever sees the kwargs (fail closed) -- a schema violation
     # never reaches the tool body, where it could do unbounded work (e.g. a rerank per
     # sentence of an oversized `content`) before failing.
-    if spec.args_model is not None:
-        try:
-            validated = spec.args_model(**kwargs)
-        except ValidationError as exc:
-            raise ToolArgumentError(
-                f"tool {name!r} got invalid arguments ({exc.error_count()} error(s))"
-            ) from exc
-        kwargs = validated.model_dump()
+    # DA-SAB-3: no schema = refused, never passed through unvalidated (fail closed).
+    if spec.args_model is None:
+        raise ToolArgumentError(f"tool {name!r} declares no argument schema")
+    try:
+        validated = spec.args_model(**kwargs)
+    except ValidationError as exc:
+        raise ToolArgumentError(
+            f"tool {name!r} got invalid arguments ({exc.error_count()} error(s))"
+        ) from exc
+    kwargs = validated.model_dump()
     # T17.1.4 "audit per step": a structured, content-free log line (tool name + kwarg keys
     # only, never a value -- a value could be a user claim/query). The durable, persisted
     # `audit_events` row is deferred to the block that also adds a migration (17-C2) -- see

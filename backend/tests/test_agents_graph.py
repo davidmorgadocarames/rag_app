@@ -4,7 +4,9 @@ Fake-LLM trajectories only -- no live LLM, no database (T17.1.6)."""
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
+import threading
 import time
 
 import pytest
@@ -150,6 +152,63 @@ def test_research_enforces_the_timeout_during_a_single_slow_call(
     limits = graph.GraphLimits(timeout_s=0.02)
     with pytest.raises(graph.StepBudgetExceededError):
         graph.research(["only one query"], allow_list=allow_list, ctx=ctx, limits=limits)
+
+
+def test_research_refuses_when_unfinished_timed_out_calls_fill_the_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-SAB-2: every timed-out call leaves its (uncancellable) thread running. Fails on
+    the fix-round-0 code, which created a fresh executor per call and so let orphaned
+    threads accumulate without limit: here the second call must be refused while the first
+    one's thread is still running, and accepted again once it has finished."""
+    release = threading.Event()
+
+    def _stuck_call_tool(*_args: object, **_kwargs: object) -> str:
+        release.wait(timeout=5)
+        return "late"
+
+    monkeypatch.setattr(graph, "call_tool", _stuck_call_tool)
+    monkeypatch.setattr(graph, "_TOOL_SLOTS", threading.BoundedSemaphore(1))
+    ctx = ToolContext(session=None)
+    allow_list = (SEARCH_CORPUS,)
+    limits = graph.GraphLimits(timeout_s=0.02)
+    with pytest.raises(graph.StepBudgetExceededError, match="mid-call"):
+        graph.research(["q1"], allow_list=allow_list, ctx=ctx, limits=limits)
+    with pytest.raises(graph.StepBudgetExceededError, match="saturated"):
+        graph.research(["q2"], allow_list=allow_list, ctx=ctx, limits=limits)
+    release.set()
+    deadline = time.monotonic() + 5
+    while not graph._TOOL_SLOTS.acquire(blocking=False):  # wait for the slot to come back
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    graph._TOOL_SLOTS.release()
+    monkeypatch.setattr(graph, "call_tool", lambda *_a, **_k: "ok")
+    assert graph.research(["q3"], allow_list=allow_list, ctx=ctx, limits=graph.GraphLimits())[
+        1
+    ] == ("ok",)
+
+
+def test_research_worker_sees_the_callers_contextvars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DA-SAB-2: a bare executor.submit runs the tool in an EMPTY context, so per-request
+    contextvars (rag_app.timing's TimingRecorder) silently vanish. Fails on the
+    fix-round-0 code."""
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("marker", default="unset")
+
+    def _reads_marker(*_args: object, **_kwargs: object) -> str:
+        return marker.get()
+
+    monkeypatch.setattr(graph, "call_tool", _reads_marker)
+    token = marker.set("from-caller")
+    try:
+        _, outputs = graph.research(
+            ["q"],
+            allow_list=(SEARCH_CORPUS,),
+            ctx=ToolContext(session=None),
+            limits=graph.GraphLimits(),
+        )
+    finally:
+        marker.reset(token)
+    assert outputs == ("from-caller",)
 
 
 # --- planner: reuses the router's sub_queries when present (changes-since-plan item 1) ------

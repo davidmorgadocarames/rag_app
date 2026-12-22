@@ -247,7 +247,7 @@ def get_active_corpus_version(session: Session) -> int:
     return int(row[0]) if row is not None else 1
 
 
-def activate_corpus_version(session: Session, version: int) -> None:
+def activate_corpus_version(session: Session, version: int, *, rejected: int | None = None) -> None:
     """Switch which corpus version answers retrieval (T17.pre.0c): sets exactly one
     ``corpus_versions`` row ``active`` and rebuilds the partial HNSW index
     (``ix_chunks_embedding_active``, migration 0018) to match it -- a stale partial index
@@ -256,16 +256,28 @@ def activate_corpus_version(session: Session, version: int) -> None:
     (the project plan Sec 17.pre): calling this with the previous version IS the
     rollback -- no chunk/document data is touched, only which version is searched.
 
-    **L7 (security review 2026-12-22, fold into block `agent-tool-bounds`):** the row being
-    switched AWAY from gets ``retired_at`` set (its FIRST, not latest, deactivation --
-    ``COALESCE`` keeps the earliest timestamp) so
-    ``rag_app.agents.tools.compare_corpus_versions`` can tell "was active before" apart from
-    "never promoted" (a shadow-exam candidate under review) with no new column -- migration
-    0019 already added ``retired_at``, unused until now. The newly active row gets its own
-    ``retired_at`` cleared (it is active now, not retired) -- this is what makes "activate
-    the previous version" (the rollback case above) a real, readable rollback rather than a
-    version that stays refused by that tool.
+    **L7 (security review 2026-12-22, block `sec-agent-bounds`):** ``retired_at`` (migration
+    0019, unused until then) now means "this version was live and was later switched away
+    from" -- the signal ``rag_app.agents.tools.compare_corpus_versions`` reads to tell a
+    previously-live version apart from one that never passed promotion, with no new column.
+    The row being switched AWAY from gets ``retired_at = COALESCE(retired_at, now())``: the
+    timestamp of the FIRST time it was ever switched away from; it is never cleared, so
+    re-activating and later deactivating that version again keeps the original timestamp
+    (an active row may therefore carry a non-NULL ``retired_at`` -- it was live before).
+
+    ``rejected`` (DA-SAB-1): the version being rolled back FROM because it FAILED promotion
+    (``scripts/promote_corpus_version.sh``'s eval-FAIL and interrupt paths pass
+    ``--reject``). It is deactivated WITHOUT being stamped -- its ``retired_at`` stays
+    whatever it was before the attempt (NULL for a never-promoted candidate, so it stays
+    unreadable through that tool; the old timestamp for a version that really was live
+    before, so its earlier legitimate history is not erased).
+
+    No backfill (DA-SAB-5): a row deactivated before this rule existed has
+    ``retired_at`` NULL and is refused by that tool (fail closed) until it is activated
+    and switched away from again.
     """
+    if rejected is not None and rejected == version:
+        raise ValueError(f"corpus version {version} cannot be both activated and rejected")
     exists = session.execute(
         text("SELECT 1 FROM corpus_versions WHERE version = :v"), {"v": version}
     ).first()
@@ -274,13 +286,15 @@ def activate_corpus_version(session: Session, version: int) -> None:
 
     session.execute(
         text(
-            "UPDATE corpus_versions SET active = false, "
-            "retired_at = COALESCE(retired_at, now()) WHERE active = true AND version != :v"
+            "UPDATE corpus_versions SET active = false, retired_at = CASE "
+            "WHEN version = CAST(:rejected AS integer) THEN retired_at "
+            "ELSE COALESCE(retired_at, now()) END "
+            "WHERE active = true AND version != :v"
         ),
-        {"v": version},
+        {"v": version, "rejected": rejected},
     )
     session.execute(
-        text("UPDATE corpus_versions SET active = true, retired_at = NULL WHERE version = :v"),
+        text("UPDATE corpus_versions SET active = true WHERE version = :v"),
         {"v": version},
     )
     session.execute(text("DROP INDEX IF EXISTS ix_chunks_embedding_active"))
@@ -494,12 +508,25 @@ def main(argv: list[str] | None = None) -> int:
             " previous version (docs/corpus/CORPUS_VERSIONS.md)."
         ),
     )
+    parser.add_argument(
+        "--reject",
+        type=int,
+        default=None,
+        metavar="VERSION",
+        help=(
+            "Only with --activate: VERSION is being rolled back FROM because it failed"
+            " promotion -- it is deactivated without being marked as previously live"
+            " (scripts/promote_corpus_version.sh's eval-FAIL/interrupt rollback)."
+        ),
+    )
     args = parser.parse_args(argv)
 
+    if args.reject is not None and args.activate is None:
+        parser.error("--reject requires --activate")
     if args.activate is not None:
         session_factory = make_session_factory()
         with session_factory() as session:
-            activate_corpus_version(session, args.activate)
+            activate_corpus_version(session, args.activate, rejected=args.reject)
         print(f"\nActivated corpus version {args.activate}\n")
         return 0
 

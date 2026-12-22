@@ -32,7 +32,9 @@
 #       never a side effect of a script a human might re-run)
 #   3b. FAIL -> re-activates <rollback_version> (the explicit rollback
 #       rag_app.indexing.activate_corpus_version's own docstring describes) and exits
-#       non-zero; <new_version>'s chunks stay loaded (nothing is deleted), only inactive
+#       non-zero; <new_version>'s chunks stay loaded (nothing is deleted), only inactive;
+#       --reject <new_version> keeps it from ever being marked "previously live", so the
+#       agent tool compare_corpus_versions keeps refusing it (DA-SAB-1, same for 3c)
 #   3c. INTERRUPTED (Ctrl-C / SIGTERM) between step 1 and step 2's verdict -- DA-17-B-2:
 #       re-activates <rollback_version> too, since <new_version> would otherwise be left
 #       active with NO eval verdict ever recorded for it.
@@ -76,7 +78,7 @@ rollback_on_interrupt() {
   if [ "$VERDICT_PENDING" = 1 ]; then
     echo
     echo "== interrupted: re-activating corpus version $ROLLBACK_VERSION (no eval verdict was ever recorded for version $NEW_VERSION) =="
-    (cd "$ROOT/backend" && "$PY" -m rag_app.indexing --activate "$ROLLBACK_VERSION") || true
+    (cd "$ROOT/backend" && "$PY" -m rag_app.indexing --activate "$ROLLBACK_VERSION" --reject "$NEW_VERSION") || true
   fi
   exit 130
 }
@@ -121,7 +123,8 @@ else
   VERDICT_PENDING=0
   echo
   echo "== eval FAIL: rolling back to corpus version $ROLLBACK_VERSION =="
-  (cd "$ROOT/backend" && "$PY" -m rag_app.indexing --activate "$ROLLBACK_VERSION")
+  # --reject: the failed candidate must never be marked "previously live" (DA-SAB-1).
+  (cd "$ROOT/backend" && "$PY" -m rag_app.indexing --activate "$ROLLBACK_VERSION" --reject "$NEW_VERSION")
   echo "corpus version $ROLLBACK_VERSION re-activated; version $NEW_VERSION's chunks are still loaded, just inactive"
   exit "$rc"
 fi

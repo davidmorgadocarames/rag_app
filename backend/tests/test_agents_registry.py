@@ -253,16 +253,23 @@ def test_call_tool_validates_before_the_tool_body_ever_runs(
     assert called["n"] == 0
 
 
-def test_call_tool_still_runs_a_tool_with_no_args_model_unvalidated(
+def test_call_tool_refuses_a_tool_with_no_args_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A spec with no `args_model` (only test fixtures ship one) is passed through
-    unchanged -- no behaviour change for a tool that declares none."""
+    """DA-SAB-3: a spec with no `args_model` must be refused (fail closed), never run with
+    unvalidated kwargs. Fails on the fix-round-0 code, which passed it through."""
+    called = {"n": 0}
+
+    def _run(_ctx: object, **_kwargs: object) -> str:
+        called["n"] += 1
+        return "ran"
+
     monkeypatch.setitem(
         TOOL_SPECS,
         "unvalidated_tool",
-        ToolSpec("unvalidated_tool", "test tool", simple=True, run=lambda _ctx, **kw: str(kw)),
+        ToolSpec("unvalidated_tool", "test tool", simple=True, run=_run),
     )
     ctx = ToolContext(session=None)
-    result = registry.call_tool("unvalidated_tool", ("unvalidated_tool",), ctx, anything="x")
-    assert result == "{'anything': 'x'}"
+    with pytest.raises(registry.ToolArgumentError, match="no argument schema"):
+        registry.call_tool("unvalidated_tool", ("unvalidated_tool",), ctx, anything="x")
+    assert called["n"] == 0

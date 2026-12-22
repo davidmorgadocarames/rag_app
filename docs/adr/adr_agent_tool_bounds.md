@@ -70,17 +70,24 @@ remaining unescaped-wildcard gap M4 named in the same file the other three fixes
 
 `research`'s loop used to check `time.monotonic() - started_at > limits.timeout_s` only
 before starting the NEXT call — a single slow call (the last one, or the only one) had
-nothing bounding it from the inside. Each `call_tool(...)` now runs in a
-`concurrent.futures.ThreadPoolExecutor(max_workers=1)` and the loop waits on it with
-`future.result(timeout=remaining)`, where `remaining` is the budget left from
-`limits.timeout_s`. A slow call that overruns raises `StepBudgetExceededError` as soon as
-the remaining budget is exhausted, not only on the next iteration (which may never come).
+nothing bounding it from the inside. Each `call_tool(...)` now runs on one small
+`ThreadPoolExecutor` shared per process (`graph.MAX_INFLIGHT_TOOL_CALLS = 4` workers) and
+the loop waits on it with `future.result(timeout=remaining)`, where `remaining` is the
+budget left from `limits.timeout_s`. A slow call that overruns raises
+`StepBudgetExceededError` as soon as the remaining budget is exhausted, not only on the
+next iteration (which may never come). The call runs under
+`contextvars.copy_context().run`, so per-request context variables (e.g. `rag_app.timing`'s
+`TimingRecorder`) are visible to the tool instead of an empty worker-thread context.
 
 **Self-reported boundary (disclosed, not hidden):** `future.result(timeout=...)` bounds
 the CALLER's wait, not the callee — Python has no portable way to pre-empt a running
-thread executing synchronous code. On timeout, `pool.shutdown(wait=False)` returns
-immediately (so the caller is never blocked waiting for the orphaned call to finish), but
-the underlying worker thread keeps running until the slow call itself returns or raises. If
+thread executing synchronous code. On timeout the caller returns immediately, but the
+underlying worker thread keeps running until the slow call itself returns or raises
+(possibly holding a database connection meanwhile). Such orphaned threads cannot pile up:
+a pool slot is released only when the worker thread really finishes, and when all
+`MAX_INFLIGHT_TOOL_CALLS` slots are taken `research` refuses with
+`StepBudgetExceededError` ("pool saturated") instead of starting another thread (fail
+closed — a burst of timeouts degrades to refusals, never to unbounded threads). If
 that call still holds `ctx.session` (a SQLAlchemy `Session`, not thread-safe) when the
 researcher step's caller reuses the SAME `ctx` from another thread afterwards, that is a
 real hazard. This is acceptable **only** because this whole stack is X13 dormant — nothing
@@ -109,18 +116,33 @@ against `SELECT version FROM corpus_versions WHERE active OR retired_at IS NOT N
 
 **No new migration.** `corpus_versions.retired_at` already exists (migration 0019) and was
 never written anywhere — this block repurposes it rather than adding a `promoted_at`
-column (the proposal's own suggested alternative), since the existing column already means
-exactly "no longer active" and a migration was avoidable. `rag_app.indexing.
-activate_corpus_version` now sets `retired_at = COALESCE(retired_at, now())` on the row it
-deactivates (first deactivation only — `COALESCE` keeps the earliest timestamp, so
-reactivating and deactivating the same version again does not move it) and clears
-`retired_at` on the row it activates (an active row is, by definition, not retired — this
-is what makes "activate the previous version" (the rollback case
-`activate_corpus_version`'s own docstring already describes) a real, readable rollback
-through `compare_corpus_versions`, not a version that stays refused forever once it is no
-longer the CURRENT active one).
+column (the proposal's own suggested alternative), since a migration was avoidable.
+`retired_at` now means "this version was live and was later switched away from".
+`rag_app.indexing.activate_corpus_version` sets `retired_at = COALESCE(retired_at, now())`
+on the row it deactivates and never clears it: the timestamp is the FIRST time the version
+was ever switched away from, and an active row may carry a non-NULL value (it was live
+before). That keeps "activate the previous version" (the rollback case
+`activate_corpus_version`'s own docstring describes) readable through
+`compare_corpus_versions` after it is superseded again.
 
-**Deviation (F59):** `rag_app.indexing` and `backend/tests/test_indexing.py` are outside
+**A version that FAILED promotion never becomes readable.** `scripts/promote_corpus_version.sh`
+activates the candidate BEFORE its eval gate, so a plain "re-activate the previous version"
+on eval FAIL would stamp the failed candidate as previously live. Its FAIL and interrupt
+rollbacks therefore run `--activate <previous> --reject <candidate>`
+(`activate_corpus_version(..., rejected=candidate)`), which deactivates the candidate
+WITHOUT touching its `retired_at`: NULL for a never-promoted candidate (stays refused); the
+earlier timestamp for a version that really was live once (its history is kept). Remaining
+boundary: while the candidate is active for its eval gate it is readable like any active
+version — that window is the promotion itself, not a leak.
+
+**No backfill (fail closed).** A row deactivated before this rule existed keeps
+`retired_at` NULL, so `compare_corpus_versions` refuses it until it is activated and
+switched away from again. Only the initial version 1 has ever been active on the hosted
+deployment, so nothing there is lost; a local development database that switched versions
+earlier may see an old version refused, which is the safe direction.
+
+**Deviation (F59):** `rag_app.indexing`, `scripts/promote_corpus_version.sh` and their
+tests (`test_indexing.py`, `test_promote_corpus_version_script.py`, `test_corpus_versions.py`) are outside
 this block's declared `touches` (`agents/tools.py`, `agents/registry.py`, `agents/graph.py`,
 `backend/tests/test_agents_*.py`, this ADR). Reusing the existing `retired_at` column
 instead of adding a migration was the smaller change, but it still requires

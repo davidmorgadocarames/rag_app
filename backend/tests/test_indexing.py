@@ -336,12 +336,9 @@ def test_activate_corpus_version_flips_active_and_rebuilds_the_partial_index() -
 
     executed_sql = [str(c.args[0]) for c in session.execute.call_args_list if c.args]
     assert any(
-        "SET active = false" in sql and "retired_at = COALESCE" in sql for sql in executed_sql
+        "SET active = false" in sql and "COALESCE(retired_at, now())" in sql for sql in executed_sql
     )
-    assert any(
-        "SET active = true" in sql and "retired_at = NULL" in sql and "version = :v" in sql
-        for sql in executed_sql
-    )
+    assert any("SET active = true" in sql and "version = :v" in sql for sql in executed_sql)
     assert any("DROP INDEX IF EXISTS ix_chunks_embedding_active" in sql for sql in executed_sql)
     assert any(
         "CREATE INDEX ix_chunks_embedding_active" in sql and "corpus_version = 3" in sql
@@ -350,9 +347,17 @@ def test_activate_corpus_version_flips_active_and_rebuilds_the_partial_index() -
     session.commit.assert_called_once()
 
 
-def test_activate_corpus_version_marks_the_deactivated_row_retired_and_clears_the_new_one() -> None:
+def _executed(session: MagicMock) -> list[tuple[str, dict[str, object]]]:
+    return [
+        (str(c.args[0]), dict(c.args[1]) if len(c.args) > 1 else {})
+        for c in session.execute.call_args_list
+        if c.args
+    ]
+
+
+def test_activate_corpus_version_marks_the_deactivated_row_retired() -> None:
     """L7 (security review 2026-12-22): `rag_app.agents.tools.compare_corpus_versions`
-    needs to tell "was active before" apart from "never promoted" -- fails on old code
+    needs to tell "was live before" apart from "never promoted" -- fails on old code
     (the old SQL never mentions `retired_at` at all, so a later block has no signal to
     read)."""
     session = MagicMock()
@@ -360,15 +365,32 @@ def test_activate_corpus_version_marks_the_deactivated_row_retired_and_clears_th
 
     activate_corpus_version(session, 3)
 
-    executed = [
-        (str(c.args[0]), dict(c.args[1]) if len(c.args) > 1 else {})
-        for c in session.execute.call_args_list
-        if c.args
-    ]
-    deactivate = next(sql for sql, _params in executed if "retired_at = COALESCE" in sql)
+    executed = _executed(session)
+    deactivate, params = next((s, p) for s, p in executed if "COALESCE(retired_at" in s)
     assert "active = true" in deactivate and "version != :v" in deactivate
-    activate = next((sql, params) for sql, params in executed if "retired_at = NULL" in sql)
-    assert activate[1]["v"] == 3
+    assert params == {"v": 3, "rejected": None}
+    activate = next(s for s, _p in executed if "SET active = true" in s)
+    # DA-SAB-1: activation never clears retired_at -- clearing it is what let a later
+    # rollback stamp a FAILED candidate as "previously live".
+    assert "retired_at" not in activate
+
+
+def test_activate_corpus_version_rejected_skips_the_retired_stamp() -> None:
+    """DA-SAB-1: the eval-FAIL rollback (`--activate OLD --reject NEW`) must deactivate NEW
+    without stamping `retired_at` -- fails on the fix-round-0 code (no `rejected`)."""
+    session = MagicMock()
+    session.execute.return_value.first.return_value = (1,)
+
+    activate_corpus_version(session, 1, rejected=2)
+
+    deactivate, params = next((s, p) for s, p in _executed(session) if "COALESCE" in s)
+    assert "WHEN version = CAST(:rejected AS integer) THEN retired_at" in deactivate
+    assert params == {"v": 1, "rejected": 2}
+
+
+def test_activate_corpus_version_refuses_to_activate_the_rejected_version() -> None:
+    with pytest.raises(ValueError, match="both activated and rejected"):
+        activate_corpus_version(MagicMock(), 2, rejected=2)
 
 
 # --- T17.pre.3 (block 17-B): explicit --activate CLI, separate from indexing ---------------
@@ -388,7 +410,7 @@ def test_main_activate_flag_only_activates_and_never_loads_or_indexes_chunks(
     monkeypatch.setattr(
         indexing_module,
         "activate_corpus_version",
-        lambda s, v: activate_calls.append((s, v)),
+        lambda s, v, rejected=None: activate_calls.append((s, v)),
     )
 
     def _exploding_load(*_a: object, **_kw: object) -> None:
@@ -400,6 +422,28 @@ def test_main_activate_flag_only_activates_and_never_loads_or_indexes_chunks(
 
     assert exit_code == 0
     assert activate_calls == [(session, 2)]
+
+
+def test_main_reject_flag_reaches_activate_corpus_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DA-SAB-1: `--activate 1 --reject 2` (the promotion script's FAIL rollback) must pass
+    the rejected version through. Fails on the fix-round-0 code (no `--reject` flag)."""
+    session = MagicMock()
+    monkeypatch.setattr(
+        indexing_module, "make_session_factory", lambda: lambda: _SessionContext(session)
+    )
+    calls: list[tuple[int, int | None]] = []
+    monkeypatch.setattr(
+        indexing_module,
+        "activate_corpus_version",
+        lambda _s, v, rejected=None: calls.append((v, rejected)),
+    )
+    assert main(["--activate", "1", "--reject", "2"]) == 0
+    assert calls == [(1, 2)]
+
+
+def test_main_reject_without_activate_is_a_usage_error() -> None:
+    with pytest.raises(SystemExit):
+        main(["--reject", "2"])
 
 
 class _SessionContext:

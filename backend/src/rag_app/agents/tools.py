@@ -97,8 +97,8 @@ class ToolSpec:
     # only when its entry says so explicitly.
     exposure: Exposure = "internal"
     # M4: the schema `call_tool` validates kwargs against before `run` ever sees them.
-    # `None` only for ad-hoc test fixtures that never go through `call_tool` -- every
-    # SHIPPED tool below names one.
+    # `None` only for ad-hoc test fixtures; `call_tool` refuses a spec without one
+    # (DA-SAB-3, fail closed) and every SHIPPED tool below names one.
     args_model: type[BaseModel] | None = None
 
     def __post_init__(self) -> None:
