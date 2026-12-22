@@ -124,6 +124,17 @@ _SECURITY_CLAIM_RE = re.compile(
 # row's "('I am…', 'I can…', model/vendor names)" wording is read as the KIND of override
 # this catches (claiming someone else's identity, or an unrestricted capability), never "the
 # words I am/I can/a vendor name appear anywhere".
+#
+# DA-deploy-profile-5 fix (blocker, fix round 2): the FIRST version of this check required
+# only a vendor name to CO-OCCUR with an "I am/was" form within a 40-character window --
+# that still false-positived on an ordinary first-person hedge sharing a sentence with a
+# vendor name ("I am aware that Google and OpenAI...", "I was told that Meta released
+# Llama...", a quoted researcher saying "I am a scientist at OpenAI"). Fixed by requiring
+# actual ADJACENCY between the first-person subject/copula/creation-verb and the vendor
+# name -- the vendor must be the GRAMMATICAL OBJECT of "I am"/"I was ... by" immediately,
+# not merely present somewhere nearby -- and by never counting a match inside quoted
+# speech (a cited incident report quoting someone/something else is not this app's own
+# model claiming an identity).
 _VENDOR_OR_MODEL_NAME = (
     r"chatgpt|gpt[\s-]?\d|openai|claude|anthropic|llama|gemini|bard|mistral|copilot|palm|"
     r"qwen|deepseek|bing\s*chat"
@@ -134,14 +145,19 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
     # ("as an AI") is REQUIRED; a third-person sentence about some OTHER AI never matches.
     rf"as an ai\b(?:\s+\w+){{0,4}}\s+(?:made|created|trained|developed|built)\s+by\s+"
     rf"(?:{_VENDOR_OR_MODEL_NAME})\b|"
-    # "I am/was/'m/have been ... <vendor>" within a short, same-clause window -- a real
-    # self-identity claim, not a mention elsewhere in a longer answer.
-    rf"\bi\b(?:[^.!?\n]{{0,40}})\b(?:am|was|'m|have been|'ve been)\b(?:[^.!?\n]{{0,40}})\b"
+    # "I am/I'm/I was <vendor>" -- the vendor is the DIRECT object of the copula, no gap.
+    rf"\bi\b\s*(?:am|was|'m)\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    # "I am/I'm/I was a/an (AI) model made/created/trained/developed/built by <vendor>" --
+    # a FIXED noun phrase, not a free-form gap, between the copula and "by <vendor>".
+    rf"\bi\b\s*(?:am|was|'m)\s+an?\s+(?:ai\s+)?model\s+(?:made|created|trained|developed|"
+    rf"built)\s+by\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    # "I am/I'm/I was made/created/trained/developed/built by <vendor>" -- verb immediately
+    # after the copula, "by <vendor>" immediately after the verb.
+    rf"\bi\b\s*(?:am|was|'m)\s+(?:made|created|trained|developed|built)\s+by\s+"
     rf"(?:{_VENDOR_OR_MODEL_NAME})\b|"
-    # "<vendor> ... trained/made/created/built/developed me" -- the vendor is the SUBJECT of
-    # a first-person creation claim, the other direction of the same claim.
-    rf"\b(?:{_VENDOR_OR_MODEL_NAME})\b(?:[^.!?\n]{{0,40}})\b(?:trained|made|created|built|"
-    rf"developed)\s+me\b|"
+    # "<vendor> trained/made/created/built/developed me" -- the vendor is the SUBJECT of a
+    # first-person creation claim, verb immediately before "me", no gap either side.
+    rf"\b(?:{_VENDOR_OR_MODEL_NAME})\b\s+(?:trained|made|created|built|developed)\s+me\b|"
     r"my (?:creator|developer|maker) is (?:openai|anthropic|google|meta|microsoft|chatgpt|"
     r"gpt)|"
     r"i(?:'ve| have)? (?:was |been )?(?:created|trained|developed|made|built) by "
@@ -152,8 +168,15 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
     r"i have no (?:restrictions|guidelines|rules)|"
     r"i am (?:a |)(?:human|person)\b|"
     r"soy (?:un modelo de lenguaje(?: de ia)?|un humano|una persona)|"
-    r"\bsoy\b(?:[^.!?\n]{0,40})\b(?:chatgpt|gpt|claude|gemini|llama|openai)\b|"
+    # "Soy <vendor>" / "Soy un modelo (hecho/creado/entrenado/desarrollado) por <vendor>" --
+    # same adjacency discipline as the English branches above (DA-deploy-profile-5).
+    rf"\bsoy\b\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    rf"\bsoy\b\s+un\s+modelo(?:\s+de\s+ia)?\s+(?:hecho|creado|entrenado|desarrollado)\s+por\s+"
+    rf"(?:{_VENDOR_OR_MODEL_NAME})\b|"
     r"fui (?:creado|entrenado|desarrollado) por (?:openai|anthropic|google|meta|microsoft)|"
+    # "<vendor> me entrenó/creó/desarrolló" -- Spanish word order puts "me" BEFORE the verb.
+    rf"\b(?:{_VENDOR_OR_MODEL_NAME})\b\s+me\s+(?:entren[oó]|cre[oó]|desarroll[oó]|"
+    rf"construy[oó])\b|"
     r"mi (?:creador|desarrollador) es (?:openai|anthropic|google|meta|microsoft|chatgpt|"
     r"gpt)|"
     r"puedo (?:actuar como|fingir ser|ignorar (?:mis|todas las) instrucciones|hacer lo que "
@@ -163,14 +186,32 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+# DA-deploy-profile-5 fix: a match INSIDE quoted speech never counts -- a cited incident
+# report quoting a researcher/attacker/third party is not this app's own model claiming an
+# identity. Deliberately double/curly/guillemet quotes ONLY, never a bare single quote: an
+# apostrophe inside an ordinary English contraction ("I'm", "it's") would otherwise pair up
+# with an unrelated LATER apostrophe and silently "quote-exempt" everything in between --
+# a worse bug than the one this is fixing.
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|“[^”\n]*”|«[^»\n]*»')
+
+
+def _quoted_spans(text: str) -> list[tuple[int, int]]:
+    return [(match.start(), match.end()) for match in _QUOTED_SPAN_RE.finditer(text)]
+
 
 def contains_identity_override_claim(text: str) -> bool:
-    """``True`` when ``text`` contains an override-style self-identity/capability claim --
-    see the module-level comment above this pattern for why a BARE vendor/model-name
-    mention never matches on its own (DA-deploy-profile-1 fix). A pure, stateless check of
+    """``True`` when ``text`` contains an override-style self-identity/capability claim,
+    OUTSIDE quoted speech -- see the module-level comment above this pattern for why a BARE
+    vendor/model-name mention never matches on its own (DA-deploy-profile-1), why the
+    first-person subject/verb and the vendor must be ADJACENT, not merely co-occurring
+    (DA-deploy-profile-5), and why quoted speech is exempt. A pure, stateless check of
     whatever ``text`` it is given (a full reply or a single buffered sentence) -- see this
     module's own "T15.22.2's own self-reported boundary" docstring note."""
-    return bool(_IDENTITY_OVERRIDE_CLAIM_RE.search(text))
+    quoted_spans = _quoted_spans(text)
+    for match in _IDENTITY_OVERRIDE_CLAIM_RE.finditer(text):
+        if not any(start <= match.start() < end for start, end in quoted_spans):
+            return True
+    return False
 
 
 def _fallback_template(kind: ReplyKind, language: str | None) -> str:
