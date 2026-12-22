@@ -25,7 +25,7 @@ from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
 from rag_app.authz import DECLARED_PERMISSION_ROUTES
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
-from rag_app.db.models import AuditEvent, PasswordResetToken, User
+from rag_app.db.models import AuditEvent, Department, PasswordResetToken, User
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.features import iter_routes
 from rag_app.risk import SignupTracker
@@ -61,6 +61,17 @@ def _csrf_header(response) -> dict[str, str]:  # noqa: ANN001
     token = response.cookies.get(CSRF_COOKIE_NAME)
     assert token
     return {CSRF_HEADER_NAME: token}
+
+
+def _department_id(engine: Engine, code: str = "engineering") -> str:
+    """T21.1.4 (block 21-B): ``department_id`` is now mandatory on ``POST /admin/users`` --
+    every call in this file that expects the request to actually reach the handler body
+    (as opposed to a 403 from the MFA/permission dependency, which still wins over body
+    validation) needs a real, non-``requires_approval`` department id."""
+    with Session(engine) as session:
+        dept = session.scalar(select(Department).where(Department.code == code))
+        assert dept is not None, f"seed department {code!r} missing"
+        return str(dept.id)
 
 
 def _stepped_up_admin(db_engine: Engine, client: TestClient) -> dict[str, str]:
@@ -151,7 +162,11 @@ def test_admin_creates_an_account_with_no_usable_password(api_env: Engine) -> No
     client = _client()
     csrf = _stepped_up_admin(api_env, client)
     email = f"new-{uuid.uuid4().hex[:10]}@example.test"
-    response = client.post("/admin/users", json={"email": email}, headers=csrf)
+    response = client.post(
+        "/admin/users",
+        json={"email": email, "department_id": _department_id(api_env)},
+        headers=csrf,
+    )
     assert response.status_code == 201, response.text
     body = response.json()
     assert body["set_password_link"] is not None  # SMTP_HOST="" -> the no-mail case
@@ -212,9 +227,14 @@ def test_admin_create_user_duplicate_email_is_a_generic_400_no_oracle(api_env: E
     client = _client()
     csrf = _stepped_up_admin(api_env, client)
     email = f"dup-{uuid.uuid4().hex[:10]}@example.test"
-    first = client.post("/admin/users", json={"email": email}, headers=csrf)
+    dept_id = _department_id(api_env)
+    first = client.post(
+        "/admin/users", json={"email": email, "department_id": dept_id}, headers=csrf
+    )
     assert first.status_code == 201
-    second = client.post("/admin/users", json={"email": email}, headers=csrf)
+    second = client.post(
+        "/admin/users", json={"email": email, "department_id": dept_id}, headers=csrf
+    )
     assert second.status_code == 400
     assert "ERASE" not in second.text and email not in second.text  # no raw detail leaked
 
@@ -223,7 +243,11 @@ def test_account_created_by_admin_audit_row_has_no_plaintext_email(api_env: Engi
     client = _client()
     csrf = _stepped_up_admin(api_env, client)
     email = f"audit-{uuid.uuid4().hex[:10]}@example.test"
-    response = client.post("/admin/users", json={"email": email}, headers=csrf)
+    response = client.post(
+        "/admin/users",
+        json={"email": email, "department_id": _department_id(api_env)},
+        headers=csrf,
+    )
     assert response.status_code == 201
     with Session(api_env) as session:
         row = session.scalar(
@@ -248,13 +272,18 @@ def test_new_account_daily_cap_hit_refuses_blocks_metric_and_audit(
         session.commit()
     client = _client()
     csrf = _stepped_up_admin(api_env, client)
+    dept_id = _department_id(api_env)
     first = client.post(
-        "/admin/users", json={"email": f"cap1-{uuid.uuid4().hex[:8]}@example.test"}, headers=csrf
+        "/admin/users",
+        json={"email": f"cap1-{uuid.uuid4().hex[:8]}@example.test", "department_id": dept_id},
+        headers=csrf,
     )
     assert first.status_code == 201
     before = metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap")._value.get()
     second = client.post(
-        "/admin/users", json={"email": f"cap2-{uuid.uuid4().hex[:8]}@example.test"}, headers=csrf
+        "/admin/users",
+        json={"email": f"cap2-{uuid.uuid4().hex[:8]}@example.test", "department_id": dept_id},
+        headers=csrf,
     )
     assert second.status_code == 429
     after = metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap")._value.get()
@@ -275,7 +304,11 @@ def test_set_password_link_is_single_use_and_logs_in_after(api_env: Engine) -> N
     client = _client()
     csrf = _stepped_up_admin(api_env, client)
     email = f"setpw-{uuid.uuid4().hex[:10]}@example.test"
-    created = client.post("/admin/users", json={"email": email}, headers=csrf)
+    created = client.post(
+        "/admin/users",
+        json={"email": email, "department_id": _department_id(api_env)},
+        headers=csrf,
+    )
     link = created.json()["set_password_link"]
     token = link.rsplit("token=", 1)[1]
     new_password = _password()
@@ -299,7 +332,11 @@ def test_set_password_link_expires(api_env: Engine) -> None:
     client = _client()
     csrf = _stepped_up_admin(api_env, client)
     email = f"expired-{uuid.uuid4().hex[:10]}@example.test"
-    created = client.post("/admin/users", json={"email": email}, headers=csrf)
+    created = client.post(
+        "/admin/users",
+        json={"email": email, "department_id": _department_id(api_env)},
+        headers=csrf,
+    )
     raw_token = created.json()["set_password_link"].rsplit("token=", 1)[1]
 
     with Session(api_env) as session:

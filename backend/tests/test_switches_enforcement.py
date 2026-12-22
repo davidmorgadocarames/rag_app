@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from rag_app import emailer
@@ -21,6 +21,7 @@ from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
 from rag_app.config import get_settings
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
+from rag_app.db.models import Department
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.risk import SignupTracker
 from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
@@ -79,6 +80,14 @@ def _plain_user_headers(engine: Engine, *, email_prefix: str) -> tuple[uuid.UUID
     from conftest import cookie_auth_headers
 
     return user_id, cookie_auth_headers(engine, user_id)
+
+
+def _department_id(engine: Engine, code: str = "engineering") -> str:
+    """T21.1.4 (block 21-B): ``department_id`` is now mandatory on ``POST /admin/users``."""
+    with Session(engine) as session:
+        dept = session.scalar(select(Department).where(Department.code == code))
+        assert dept is not None, f"seed department {code!r} missing"
+        return str(dept.id)
 
 
 def _admin_headers(db_engine: Engine) -> dict[str, str]:
@@ -209,7 +218,10 @@ def test_account_creation_is_refused_while_frozen(db_engine: Engine) -> None:
     response = client.post(
         "/admin/users",
         headers=admin_headers,
-        json={"email": f"frozen-out-{uuid.uuid4().hex[:10]}@example.test"},
+        json={
+            "email": f"frozen-out-{uuid.uuid4().hex[:10]}@example.test",
+            "department_id": _department_id(db_engine),
+        },
     )
     assert response.status_code == 403
     assert "frozen" in response.text

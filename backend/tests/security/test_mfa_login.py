@@ -345,3 +345,46 @@ def test_confirming_first_enrolment_satisfies_the_login_mfa_gate_too(api_env: En
 
     # Fully usable immediately -- no 403 from either MFA gate.
     assert client.get("/account/sessions").status_code == 200
+
+
+def test_a_pre_mfa_admin_cookie_is_refused_on_every_declared_route_outside_the_allowlist(
+    api_env: Engine,
+) -> None:
+    """Walker form of the stolen-cookie test above: every permission-declared route mounted
+    on the app (no path parameter needed) refuses a password-only ADMIN session with the
+    login gate's own 403 -- including routes added after this gate by other blocks (21-B's
+    ``/admin/departments`` and ``/admin/users``; their path-parameter routes are covered in
+    ``test_admin_departments.py``). An admin cookie is used so no permission check could
+    answer first and mask a missing gate."""
+    from rag_app.api.auth import LOGIN_MFA_ALLOWED_ROUTES
+    from rag_app.authz import DECLARED_PERMISSION_ROUTES
+    from rag_app.features import iter_routes
+
+    client = _client()
+    email = f"mfawalk-{uuid.uuid4().hex[:10]}@example.test"
+    password = _password()
+    with Session(api_env) as session:
+        admin = create_admin(session, email, password)
+        admin_id = admin.id
+    _enable_mfa_directly(api_env, admin_id)
+    login = client.post("/auth/login", json={"email": email, "password": password})
+    assert login.json()["mfa_required"] is True
+    csrf = _csrf_header(login)
+
+    app_routes = {
+        (method, route.path)
+        for route in iter_routes(create_app())
+        for method in getattr(route, "methods", None) or set()
+    }
+    checked: set[tuple[str, str]] = set()
+    for method, path in DECLARED_PERMISSION_ROUTES:
+        if (method, path) not in app_routes or "{" in path:
+            continue
+        if (method, path) in LOGIN_MFA_ALLOWED_ROUTES:
+            continue
+        response = client.request(method, path, headers=csrf)
+        assert response.status_code == 403, (method, path, response.text)
+        assert response.json()["detail"] == "MFA verification required", (method, path)
+        checked.add((method, path))
+    assert {("GET", "/admin/departments"), ("GET", "/admin/users")} <= checked
+    assert len(checked) >= 10, "the walker did not exercise enough routes -- did discovery break?"

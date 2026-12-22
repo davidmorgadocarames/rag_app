@@ -101,6 +101,14 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "GET", pattern: /^\/admin\/switches$/ },
   { method: "POST", pattern: /^\/admin\/switches$/ },
   { method: "DELETE", pattern: /^\/admin\/switches\/[^/]+$/ },
+  // T21.1.1/T21.1.3 (block 21-B): departments + the "Users & departments" admin page --
+  // same discipline as every other admin route above (require_permission[_and_mfa] + CSRF
+  // on the backend; this allow-list only decides what reaches it at all).
+  { method: "GET", pattern: /^\/admin\/departments$/ },
+  { method: "GET", pattern: /^\/admin\/users$/ },
+  { method: "POST", pattern: /^\/admin\/users\/[^/]+\/departments$/ },
+  { method: "POST", pattern: /^\/admin\/users\/[^/]+\/departments\/[^/]+\/approve$/ },
+  { method: "DELETE", pattern: /^\/admin\/users\/[^/]+\/departments\/[^/]+$/ },
 ];
 
 /** Whether ``method path`` (upstream path, no "/api" prefix) is on the allow-list.
