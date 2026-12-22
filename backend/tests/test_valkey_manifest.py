@@ -93,14 +93,60 @@ def test_valkey_container_sets_rediscli_auth_from_the_secret_for_the_probe() -> 
 
 
 def test_no_env_var_value_is_ever_interpolated_directly_as_a_cli_flag_argument() -> None:
-    """Belt-and-braces: neither the startup command nor the probe command may contain the
-    shell interpolation shape `"$VAR"` immediately after a `-`-prefixed flag anywhere -- the
-    exact pattern that expands a secret into a long-running or exec'd process's own argv."""
+    """Belt-and-braces (DA-sec-small-1-4 widened): neither the startup command nor the probe
+    command nor any `args:` list may contain the shell interpolation shape `"$VAR"`/`$VAR`
+    immediately after a `-`-prefixed flag anywhere -- with or without whitespace in between, so
+    both `-a "$VAR"` and the no-space `-a"$VAR"`/`--pass="$VAR"` forms are caught -- the exact
+    pattern that expands a secret into a long-running or exec'd process's own argv."""
     import re
 
     container = _valkey_container()
-    for command in (container["command"], container["readinessProbe"]["exec"]["command"]):
+    commands = [container["command"], container["readinessProbe"]["exec"]["command"]]
+    if "args" in container:
+        commands.append(container["args"])
+    for command in commands:
         command_str = _flatten(command)
         assert not re.search(
-            r"-{1,2}\w*\s+\"?\$\w+\"?", command_str
+            r"-{1,2}[\w-]*=?\s*\"?\$\w+\"?", command_str
         ), f"a CLI flag is followed by an interpolated env var in: {command_str!r}"
+
+
+def test_valkey_startup_command_never_passes_the_password_via_args() -> None:
+    """DA-sec-small-1-4: a password-bearing fix could slip the value back in via `args:`
+    instead of `command:` -- the container must not declare an `args` field at all (the whole
+    password-handling script lives in the single `command` entry)."""
+    container = _valkey_container()
+    assert "args" not in container, (
+        "the valkey container must not use 'args:' -- the password-handling logic belongs only "
+        "in 'command:', where this test suite checks it"
+    )
+
+
+def test_valkey_startup_command_sets_a_restrictive_umask_before_writing_the_conf_file() -> None:
+    """DA-sec-small-1-4: the conf file (which holds the plaintext password) must be created
+    under `umask 077` so it comes out 0600 -- readable/writable by the container's own user
+    only -- not the image's default (looser) umask."""
+    container = _valkey_container()
+    command_str = _flatten(container["command"])
+    assert (
+        "umask 077" in command_str
+    ), "the startup command must set 'umask 077' before writing the password-bearing conf file"
+    umask_index = command_str.index("umask 077")
+    conf_write_index = command_str.index("/data/valkey.conf")
+    assert umask_index < conf_write_index, "'umask 077' must run before the conf file is written"
+
+
+def test_valkey_data_volume_is_memory_backed() -> None:
+    """DA-sec-small-1-3: the plaintext password lives in `/data/valkey.conf` -- the `data`
+    volume must be a `Memory`-backed (tmpfs) `emptyDir`, never disk-backed, so the password is
+    never written to the node's disk."""
+    for doc in _load_documents():
+        if doc.get("kind") != "Deployment":
+            continue
+        for volume in doc["spec"]["template"]["spec"]["volumes"]:
+            if volume.get("name") == "data":
+                assert (
+                    volume.get("emptyDir", {}).get("medium") == "Memory"
+                ), "the 'data' emptyDir must use medium: Memory (tmpfs), not node disk"
+                return
+    raise AssertionError("no 'data' volume found in the valkey Deployment")
