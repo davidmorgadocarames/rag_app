@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from rag_app import timing
 from rag_app.config import get_settings
 from rag_app.db.session import make_session_factory
-from rag_app.retrieval import RetrievedChunk, hybrid_search
+from rag_app.retrieval import RetrievedChunk, doc_slug, hybrid_search
 
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder
@@ -63,6 +63,54 @@ _LOW_VALUE_SCORE_PENALTY = 0.05
 def is_low_value_heading(heading: str) -> bool:
     """True for a reference-list / boilerplate / presentation-breadcrumb heading (T14.2.9)."""
     return bool(_LOW_VALUE_HEADING_RE.search(heading))
+
+
+# DEC-151 block 3 (retrieval-dilution): corpus v2's "language/framework-specific" family
+# (docs/corpus/SCOPE_v2.md) -- a cheat sheet about USING or HARDENING a specific framework,
+# never a generic security TOPIC. Confirmed live against the real (inactive) v2 corpus
+# (`rag_app-db-1`, corpus_version=2) for the 3 DEC-151 dilution targets: ``cs-laravel``'s
+# own "Command Injection" chunk outranked the dedicated ``cs-os-command-injection-defense``
+# doc for "How can I defend against operating system command injection?" (0.2788 vs 0.2065);
+# ``cs-graphql``/``cs-symfony`` filled 2 of the final 4 slots for "What is injection in
+# security?", crowding out ``cs-injection-prevention``; ``cs-fastapi-security`` (a route-
+# hardening chunk that happens to name real nginx directives) was the top-ranked chunk for
+# "How do I configure nginx as a reverse proxy?" even though no document in the corpus
+# actually covers that setup procedure (the already-accepted ``abstain-es-nginx`` trade-off
+# from the prior sufficiency-check fix). Doc-level (not heading-level, unlike
+# ``_LOW_VALUE_HEADING_RE``): framework identity is a property of the whole document, not of
+# one chunk's own heading. Confirmed-from-manifest (`data/corpus_manifest_extended.json`),
+# never guessed -- excludes ``cs-injection-prevention-in-java`` (a genuine injection-
+# prevention TOPIC doc, merely Java-scoped) and ``cs-third-party-javascript-management`` (a
+# supply-chain TOPIC, not a framework usage/hardening guide).
+_FRAMEWORK_DOC_SLUGS = frozenset(
+    {
+        "cs-laravel",
+        "cs-symfony",
+        "cs-fastapi-security",
+        "cs-graphql",
+        "cs-django-rest-framework",
+        "cs-django-security",
+        "cs-dotnet-security",
+        "cs-grpc-security",
+        "cs-nodejs-docker",
+        "cs-nodejs-security",
+        "cs-php-configuration",
+        "cs-react-security",
+        "cs-rest-assessment",
+        "cs-rest-security",
+        "cs-ruby-on-rails",
+        "cs-nextjs-security",
+        "cs-javascript-and-typescript-security",
+        "cs-java-security",
+        "cs-bean-validation",
+    }
+)
+
+
+def is_framework_document(slug: str) -> bool:
+    """True for a framework/language-specific cheat sheet (DEC-151 block 3), never a generic
+    security topic -- see ``_FRAMEWORK_DOC_SLUGS``'s own docstring for the live evidence."""
+    return slug in _FRAMEWORK_DOC_SLUGS
 
 
 class _QuantizedCrossEncoder:
@@ -237,6 +285,7 @@ class CrossEncoderReranker:
         *,
         max_length: int | None = None,
         quantize: bool | None = None,
+        framework_score_penalty: float | None = None,
     ) -> None:
         settings = get_settings()
         self.model_name = model_name or settings.reranker_model
@@ -246,6 +295,14 @@ class CrossEncoderReranker:
         # process without touching the environment).
         self.max_length = max_length if max_length is not None else settings.reranker_max_length
         self.quantize = quantize if quantize is not None else settings.reranker_quantize
+        # DEC-151 block 3 (retrieval-dilution): 1.0 (no-op) unless overridden -- see
+        # ``Settings.retrieval_framework_score_penalty``'s own docstring for the measured
+        # value and the matrix of alternatives.
+        self.framework_score_penalty = (
+            framework_score_penalty
+            if framework_score_penalty is not None
+            else settings.retrieval_framework_score_penalty
+        )
         self._model: CrossEncoder | _QuantizedCrossEncoder | None = None
 
     def _ensure_model(self) -> CrossEncoder | _QuantizedCrossEncoder:
@@ -312,9 +369,17 @@ class CrossEncoderReranker:
                 # enough to reach this candidate pool at all) so it stops crowding out a
                 # lower-raw-scored chunk that actually carries the answer -- see this
                 # module's own ``is_low_value_heading`` docstring for the live evidence.
+                # DEC-151 block 3: the SAME after-the-fact down-weight, applied to a
+                # framework/language-specific cheat sheet chunk (``is_framework_document``) --
+                # composes with the low-value-heading penalty (both multiplicative).
                 adjusted = [
                     float(score)
                     * (_LOW_VALUE_SCORE_PENALTY if is_low_value_heading(c.heading) else 1.0)
+                    * (
+                        self.framework_score_penalty
+                        if is_framework_document(doc_slug(c.chunk_uid))
+                        else 1.0
+                    )
                     for c, score in zip(candidates, scores, strict=True)
                 ]
                 return order_by_scores(candidates, adjusted, top_n)

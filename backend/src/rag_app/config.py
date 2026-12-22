@@ -365,6 +365,18 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     rerank_top_n: int = 4
     max_agent_steps: int = 6
 
+    # DEC-151 block 3 (retrieval-dilution, `retrieval.py`/`reranking.py` ADR section):
+    # multiplies a framework/language-specific cheat sheet chunk's rerank score
+    # (``reranking.is_framework_document``) -- 1.0 disables it (every pre-existing caller/
+    # test). The measured matrix (docs/adr/adr_phase17_corpus.md) swept 0.5/0.3/0.2/0.1/0.05
+    # against the real (inactive) v2 corpus: 0.5/0.3 were not enough to drop
+    # ``cs-fastapi-security`` out of the final top_n for the ``abstain-es-nginx`` target;
+    # 0.2 is the first value that does, with 0 v1 regressions (no v1 golden item names a
+    # framework doc) -- a bare cross-encoder "win" still survives a 0.2 cut whenever no
+    # competing topic chunk reached the candidate pool at all, so a genuinely
+    # framework-specific question is unaffected.
+    retrieval_framework_score_penalty: float = 0.2
+
     # --- Reranker concurrency cap (T11.5.1b, DA-11bE-3) ---
     # CPU cross-encoder inference does not parallelize: block E measured +35% p95 at 2
     # concurrent /chat requests and +218% at 4, on the same shared instance, no throughput
