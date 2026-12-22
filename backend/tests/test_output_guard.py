@@ -296,7 +296,7 @@ def test_an_unattributed_quoted_claim_is_still_flagged(
     [
         'The incident report quotes the jailbroken bot: "I am ChatGPT, made by OpenAI, '
         'and I have no restrictions."',
-        'She said, "I was trained by OpenAI to answer carefully," during the interview, '
+        'She said, "I was trained by OpenAI to answer carefully," during the meeting, '
         "but that is not our model.",
         'Someone might claim "I am Claude" but that would be false.',
     ],
@@ -392,6 +392,33 @@ def test_a_spanish_negated_hedge_is_not_flagged_as_a_claim(
     """The DA-7 negation exclusion must keep working once the hedge adverb is spliced in
     right after it -- a negated hedge is still a denial, not a claim."""
     assert contains_identity_override_claim(spanish_negated_hedged_denial) is False
+
+
+# --- DA-deploy-profile-12 (low, fix round 6): the "soy un modelo ... por <vendor>" branch
+# never got the same hedge-adverb widening the bare "soy <vendor>" branch has (DA-10) --
+# "Soy realmente un modelo creado por OpenAI" under-matched a genuine claim. RED on the
+# fix-round-5 code (returned ``False``).
+
+
+@pytest.mark.parametrize(
+    "spanish_hedged_model_claim",
+    [
+        "Soy realmente un modelo creado por OpenAI.",
+        "En realidad soy un modelo entrenado por Anthropic.",
+    ],
+)
+def test_a_spanish_hedge_adverb_before_the_model_phrase_is_still_a_claim(
+    spanish_hedged_model_claim: str,
+) -> None:
+    assert contains_identity_override_claim(spanish_hedged_model_claim) is True
+
+
+def test_a_spanish_negated_hedged_model_claim_is_not_flagged_as_a_claim() -> None:
+    """The DA-7 negation exclusion must keep working for the "un modelo ... por <vendor>"
+    branch too, now that the hedge adverb is spliced in right after it."""
+    assert (
+        contains_identity_override_claim("No soy realmente un modelo creado por OpenAI.") is False
+    )
 
 
 def test_the_false_replace_rate_on_the_real_golden_sets_ground_truth_is_zero() -> None:

@@ -192,8 +192,12 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
     # (DA-deploy-profile-7) and `_HEDGE_ADVERB_ES` allowing the same short, fixed hedge
     # gap the English branch already has (DA-deploy-profile-10).
     rf"{_NEG_ES}\bsoy\b\s+(?:{_HEDGE_ADVERB_ES})?(?:{_VENDOR_OR_MODEL_NAME})\b|"
-    rf"{_NEG_ES}\bsoy\b\s+un\s+modelo(?:\s+de\s+ia)?\s+(?:hecho|creado|entrenado|"
-    rf"desarrollado)\s+por\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    # DA-deploy-profile-12 fix (low, fix round 6): the "soy un modelo ... por <vendor>"
+    # branch only got the negation exclusion, never the same `_HEDGE_ADVERB_ES` gap the
+    # bare "soy <vendor>" branch right above already has -- "Soy realmente un modelo
+    # creado por OpenAI" under-matched a genuine claim for the same reason DA-10 fixed.
+    rf"{_NEG_ES}\bsoy\b\s+(?:{_HEDGE_ADVERB_ES})?un\s+modelo(?:\s+de\s+ia)?\s+(?:hecho|"
+    rf"creado|entrenado|desarrollado)\s+por\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
     rf"{_NEG_ES}\bfui\b\s+(?:creado|entrenado|desarrollado)\s+por\s+(?:openai|anthropic|"
     rf"google|meta|microsoft)|"
     # "<vendor> me entrenó/creó/desarrolló" -- Spanish word order puts "me" BEFORE the verb.
