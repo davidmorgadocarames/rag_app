@@ -318,7 +318,7 @@ def test_stream_guard_redacts_a_near_bound_email_without_leaking_a_raw_fragment(
 
 
 def test_a_pii_value_longer_than_its_own_bound_is_not_claimed_to_be_redacted() -> None:
-    """A value so long it exceeds even the bounded regex's own worst case (160 chars for
+    """A value so long it exceeds even the bounded regex's own worst case (127 chars for
     email) is no longer classified as PII at all -- same category as an over-length digit
     run already was for ``_CARD_RE``/``_IBAN_RE`` before this fix. This documents that the
     fix closes the LEAK (a recognised match's earliest characters escaping), not a claim
