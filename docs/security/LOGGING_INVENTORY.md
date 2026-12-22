@@ -16,12 +16,14 @@
 - **Format**: structured DB row (`event_type`, `user_id`, `target`, `result`, `ip_hmac`,
   `created_at`) — never free-text, never PII in `target` (module docstring).
 - **Storage**: Postgres table `audit_events`.
-- **Access**: `secrag_app` has `INSERT, SELECT` only (write-once from the app's own
-  perspective — `UPDATE`/`DELETE` revoked right after the broad grant,
-  `backend/migrations/versions/0010_session_device_hint.py` — the migration that creates
-  `audit_events` and sets its `AUDIT_GRANTS`, despite the filename); `secrag_purger` has
-  `UPDATE (user_id)`
-  only (pseudonymise on erasure); `secrag_retention` has `SELECT, DELETE` only. Read in the
+- **Access**: `secrag_app` has `INSERT, SELECT` plus `UPDATE (target)` only (the broad
+  `UPDATE`/`DELETE` grant is revoked right after creation; `UPDATE (target)` is granted back
+  on that one column only, for the request-path erasure scrub that pseudonymises
+  `target` on login_failure/lockout rows — `backend/migrations/versions/
+  0010_session_device_hint.py` — the migration that creates `audit_events` and sets its
+  `AUDIT_GRANTS`, despite the filename); every other column stays append-only for
+  `secrag_app`. `secrag_purger` has `SELECT, UPDATE (user_id)` only (pseudonymise on
+  erasure); `secrag_retention` has `SELECT, DELETE` only. Read in the
   product through the admin audit panel only (`AuditEventOut`,
   `backend/src/rag_app/api/schemas.py:404-422`).
 - **Retention**: 90 days (`AUDIT_RETENTION_DAYS = 90`, `backend/src/rag_app/audit.py:165`),
@@ -117,11 +119,11 @@
 ## 8. Langfuse (block `16-T`, not yet merged)
 
 - **Status**: planned, not yet in `next` at the time this document was written (soft
-  dependency of this block, `PARALLEL_PLAN.md`'s `asvs-data-docs` entry: `depends_on_soft:
-  ["21-B", "16-T", "asvs-auth-recovery"]`). This section is a placeholder row so the
-  inventory's shape already has a slot for it; the `16-T` block (or a follow-up to this one)
-  fills in What/Format/Storage/Access/Retention once that block's own logging surface is
-  code, not a proposal — tracked under this block's own report rather than guessed here.
+  dependency on blocks `21-B`, `16-T`, `asvs-auth-recovery`). This section is a placeholder
+  row so the inventory's shape already has a slot for it; the `16-T` block (or a follow-up
+  to this one) fills in What/Format/Storage/Access/Retention once that block's own logging
+  surface is code, not a proposal — tracked under this block's own report rather than
+  guessed here.
 
 ## 9. Cross-references
 

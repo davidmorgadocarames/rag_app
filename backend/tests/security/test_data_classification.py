@@ -19,9 +19,7 @@ from rag_app.db.models import Base
 
 pytestmark = pytest.mark.security
 
-DOC_PATH = (
-    Path(__file__).resolve().parents[3] / "docs" / "security" / "DATA_CLASSIFICATION.md"
-)
+DOC_PATH = Path(__file__).resolve().parents[3] / "docs" / "security" / "DATA_CLASSIFICATION.md"
 
 VALID_LEVELS = {"L1", "L2", "L3", "L4"}
 
@@ -61,8 +59,7 @@ def _parse_classification_table(text: str) -> dict[str, dict[str, str]]:
 
 def _schema_columns() -> dict[str, set[str]]:
     return {
-        table_name: set(table.columns.keys())
-        for table_name, table in Base.metadata.tables.items()
+        table_name: set(table.columns.keys()) for table_name, table in Base.metadata.tables.items()
     }
 
 
