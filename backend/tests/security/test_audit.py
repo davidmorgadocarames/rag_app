@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from rag_app import audit
 from rag_app.db.models import AuditEvent
+from rag_app.request_log import store as request_log_store
 
 pytestmark = pytest.mark.db
 
@@ -93,6 +94,34 @@ def test_retention_sweep_deletes_only_rows_older_than_the_cutoff(db_engine: Engi
         )
     assert old_id not in remaining
     assert fresh_id in remaining
+
+
+def test_retain_cli_end_to_end_also_purges_old_request_log_rows(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DB-backed end-to-end: runs ``python -m rag_app.audit retain`` (the exact CLI the
+    compose `audit-retention` service and the k8s `audit-retention` CronJob both run)
+    against a real database and proves it
+    deletes an old `request_log` row too, not just `audit_events` -- `request_log`'s own
+    `secrag_retention` grant (migration 0021) was already there; only the wiring was
+    missing. ``make_engine`` is monkeypatched to the test's own `db_engine` so this stays a
+    single-process test (no second real connection pool, no role/password needed here --
+    the role itself is proven separately by `backend/tests/security/test_db_roles.py`)."""
+    monkeypatch.setattr("rag_app.db.session.make_engine", lambda *a, **k: db_engine)
+    with Session(db_engine) as session:
+        old = request_log_store.record_request(session, kind="chat", result="ok")
+        session.commit()
+    with db_engine.begin() as conn:
+        conn.execute(
+            text("UPDATE request_log SET created_at = now() - interval '8 days' WHERE id = :i"),
+            {"i": old.id},
+        )
+
+    exit_code = audit.main(["retain"])
+
+    assert exit_code == 0
+    with Session(db_engine) as session:
+        assert request_log_store.get_request(session, old.id) is None
 
 
 def test_retention_sweep_default_is_at_least_a_month() -> None:

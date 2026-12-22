@@ -145,3 +145,12 @@ make them depend on one.
   `ChatClient`); each one adds its own row to the two tables above.
 - `gate.sh --final` (T15.10.6, DEC-076 — zero dormant features, required before Phase 22's
   freeze) is documented in `docs/DEFINITION_OF_DONE.md`'s "Gate modes" table.
+- **Scheduled housekeeping jobs stay in parity too.** `request_log`'s 7-day retention sweep was a real gap: the cleanup command and
+  DB grant existed but nothing scheduled it on either self-hosted target. Fixed by reusing
+  `rag_app.audit`'s existing daily `secrag_retention`-role job rather than adding a new one
+  — no divergence to record here (no `FeatureEntry` flag, no settings-matrix row): the
+  Docker `audit-retention` compose service and the k8s `audit-retention` CronJob both run
+  the exact same `python -m rag_app.audit retain` command. The k8s CronJob still ships
+  `suspend: true` (a sealed secret value + `16a-k8s-prep`'s real jobs image are still
+  pending — see `docs/adr/adr_phase16_kubernetes.md`'s own update), same temporary boundary
+  every other k8s Job in this repo currently carries, not a target-specific exception.

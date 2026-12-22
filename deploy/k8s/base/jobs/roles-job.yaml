@@ -5,12 +5,14 @@
 # ConfigMap generated in kustomization.yaml (keys: roles.sql, apply_roles.sh,
 # scram_verifier.pl), so there is only ever one copy of each file.
 #
-# KNOWN BOUNDARY (DEC-051, self-reported per the orchestrator's instruction, see the ADR): this
-# Job packages TODAY's db/roles.sql, which only has `secrag_purger`/`secrag_backup` (NOLOGIN by
-# default). Phase 15's restricted app role + retention role + grants land in db/roles.sql only
-# at 15-P -- this Job will start applying them automatically the day that file changes (it reads
-# the repo's own db/roles.sql at kustomize-build time, nothing hardcoded), but the Phase-15
-# hardening itself is not yet in this cluster's roles.
+# This Job always runs TODAY's db/roles.sql as-is (it reads the repo's own file at
+# kustomize-build time, nothing hardcoded) -- `secrag_app`/`secrag_retention` (T15.3.1/
+# T15.3.7) already live there alongside `secrag_purger`/`secrag_backup`. KNOWN BOUNDARY:
+# `SECRAG_RETENTION_PASSWORD` below is wired the same optional way as the two passwords
+# that already follow it, but `app-secrets` has no such key sealed yet -- `secrag_retention`
+# stays NOLOGIN in this cluster (same as `secrag_app`, which has no password env here
+# either) until the orchestrator seals one; `deploy/k8s/base/jobs/audit-retention-
+# cronjob.yaml` stays `suspend: true` until then.
 #
 # Must run and complete BEFORE the migrate Job (ALTER DEFAULT PRIVILEGES must be set by the
 # OWNER role before any table is created) and before the backend Deployment is rolled out.
@@ -59,6 +61,12 @@ spec:
                 secretKeyRef:
                   name: app-secrets
                   key: SECRAG_BACKUP_PASSWORD
+                  optional: true
+            - name: SECRAG_RETENTION_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: SECRAG_RETENTION_PASSWORD
                   optional: true
           resources:
             requests:
