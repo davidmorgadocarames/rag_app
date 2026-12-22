@@ -162,8 +162,7 @@ def strip_links(text: str) -> str:
 # requirement (`[\w-]+\.[\w.-]+`), silently widening what counts as an "email" (e.g.
 # matching `user@localhost`). Safe-side for a redaction filter (over-redaction, never
 # under-redaction), but unintentional and undocumented -- restored here as two bounded
-# groups split by a MANDATORY literal dot, still summing to the same 62-character domain
-# bound (30 + 1 + 31 = 62), so `MAX_PII_MATCH_CHARS` below is unchanged.
+# groups split by a MANDATORY literal dot.
 #
 # The second group's lower bound is 0, not 1: `\b` after it must hold, and if the text
 # AFTER the dot is ALL word characters (e.g. a long run of trailing non-PII text glued
@@ -174,15 +173,30 @@ def strip_links(text: str) -> str:
 # engine fall back to that position instead of failing to match at all -- confirmed by a
 # regression test that glues 300 extra word characters onto a real email (the exact shape
 # `test_generation.py`'s look-behind tests already exercise).
-_EMAIL_RE = re.compile(r"\b[\w.+-]{1,64}@[\w-]{1,30}\.[\w.-]{0,31}\b")
+#
+# L8 fix (2026-12-22, security review `status/proposals/2026-12-22_revision-seguridad-next.md`,
+# block `sec-small-1`): the domain's FIRST label was capped at 30 characters, so a realistic
+# address like `x@a-very-long-company-subdomain-name-here.example` (first label > 30) was not
+# redacted at all -- an under-redaction leak, the opposite failure mode from the DA-gaps-sec-4
+# note above. DNS's own limit on a single label is 63 octets (RFC 1035 §2.3.4); raised
+# `[\w-]{1,30}` to `[\w-]{1,63}` to cover any label up to that limit. This widens the domain
+# bound from 62 to 95 (63 + 1 + 31) and the EMAIL total from 127 to 160 -- past the OLD
+# `generation._LOOKBEHIND_CHARS` (128), so that constant was raised too (161, same 1-char
+# margin convention as below) in the same change; see its own comment there. Every quantifier
+# stays a small, FIXED upper bound (no nested/unbounded repetition), so the match is still
+# provably linear in the input length -- no catastrophic backtracking is introduced by
+# widening a bound, only by an unbounded or ambiguous one, which this pattern never has
+# (`test_guardrails.py::test_email_regex_has_no_catastrophic_backtracking_on_a_long_adversarial_input`).
+_EMAIL_RE = re.compile(r"\b[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{0,31}\b")
 _PHONE_RE = re.compile(r"(?<!\w)(\+?\d[\d .\-()]{7,25}\d)(?!\w)")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")
 
 # The provable upper bound on any single match of any pattern above (see the derivation in
 # the comment block just above) -- `test_generation.py` and `test_guardrails.py` both check
-# this against `generation._LOOKBEHIND_CHARS` directly rather than hard-coding "128" twice.
-MAX_PII_MATCH_CHARS = 127
+# this against `generation._LOOKBEHIND_CHARS` directly rather than hard-coding "161" twice.
+# email: 64 (local) + 1 ("@") + 63 (first label) + 1 (".") + 31 (rest) = 160
+MAX_PII_MATCH_CHARS = 160
 
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("email", _EMAIL_RE),

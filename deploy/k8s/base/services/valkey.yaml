@@ -6,6 +6,17 @@
 # is the documented degrade-safe behaviour, not data loss. Password from valkey-credentials
 # (T16.1.3's sealed secret pattern); NetworkPolicy restricting access to the backend only is
 # T16.4's job (block 16-E, same deferral as the ollama-host NetworkPolicy in T16.0.4).
+#
+# L5 fix (2026-12-22, security review `status/proposals/2026-12-22_revision-seguridad-next.md`,
+# block `sec-small-1`): the password must never be a CLI argument to the long-running process --
+# `--requirepass "$VAR"`/`-a "$VAR"` puts the REAL (expanded) value in that process's own
+# `/proc/<pid>/cmdline`, visible via `ps` to anyone who can list processes in the pod/node.
+# `REDISCLI_AUTH` is written to a 0600 config file by `echo` (a shell BUILTIN in every shell
+# this image ships -- `dash`/`bash`/`ash` all implement `echo` without exec'ing a separate
+# process, so the expanded value never becomes a process's own argv); `valkey-server` is then
+# started with only a file PATH on its argv. The readiness probe uses `valkey-cli`'s own
+# `REDISCLI_AUTH` env var (its documented password mechanism) instead of `-a`, for the same
+# reason. Static proof: `backend/tests/test_valkey_manifest.py`.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,9 +45,10 @@ spec:
           command:
             - sh
             - -c
-            - 'exec valkey-server --requirepass "$VALKEY_PASSWORD" --save "" --appendonly no'
+            - 'umask 077 && echo "requirepass $REDISCLI_AUTH" > /data/valkey.conf && exec
+              valkey-server /data/valkey.conf --save "" --appendonly no'
           env:
-            - name: VALKEY_PASSWORD
+            - name: REDISCLI_AUTH
               valueFrom:
                 secretKeyRef:
                   name: valkey-credentials
@@ -46,7 +58,7 @@ spec:
               containerPort: 6379
           readinessProbe:
             exec:
-              command: ["sh", "-c", "valkey-cli -a \"$VALKEY_PASSWORD\" ping | grep -q PONG"]
+              command: ["sh", "-c", "valkey-cli ping | grep -q PONG"]
             initialDelaySeconds: 5
             periodSeconds: 10
           resources:
