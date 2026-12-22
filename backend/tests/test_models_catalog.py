@@ -133,3 +133,101 @@ def test_the_real_shipped_catalogue_file_loads_and_has_no_eval_claim_failures() 
     entries = load_catalogue(CATALOGUE_PATH)
     assert len(entries) >= 1
     assert validate_catalogue_eval_claims(entries) == []
+
+
+# --- fail-closed parsing (DA-15-model-be-1) ---------------------------------------------------
+
+
+def _base_raw(**overrides: object) -> dict[str, object]:
+    raw: dict[str, object] = {
+        "id": "m1",
+        "label": "M1",
+        "engine_model_name": "m1:latest",
+        "enabled": True,
+        "eval_passed": True,
+        "evidence": {"exam_date": "2026-12-22", "report": "gate-full status"},
+    }
+    raw.update(overrides)
+    return raw
+
+
+@pytest.mark.parametrize("key", ["enabled", "eval_passed"])
+@pytest.mark.parametrize("quoted", ["false", "true", "yes", 1, 0])
+def test_a_non_boolean_flag_is_refused_never_coerced(
+    tmp_path: Path, key: str, quoted: object
+) -> None:
+    path = tmp_path / "catalogue.yaml"
+    _write_catalogue(path, [_base_raw(**{key: quoted})])
+    with pytest.raises(CatalogueError, match="must be a YAML boolean"):
+        _load_cached(str(path))
+
+
+@pytest.mark.parametrize("value", [None, "None", "null", "", "   ", 20261222])
+@pytest.mark.parametrize("key", ["exam_date", "report"])
+def test_empty_or_non_string_evidence_is_refused(tmp_path: Path, key: str, value: object) -> None:
+    path = tmp_path / "catalogue.yaml"
+    evidence = {"exam_date": "2026-12-22", "report": "gate-full status", key: value}
+    _write_catalogue(path, [_base_raw(evidence=evidence)])
+    with pytest.raises(CatalogueError, match="non-empty string"):
+        _load_cached(str(path))
+
+
+def test_non_mapping_evidence_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "catalogue.yaml"
+    _write_catalogue(path, [_base_raw(evidence=["2026-12-22", "report"])])
+    with pytest.raises(CatalogueError, match="must be a mapping"):
+        _load_cached(str(path))
+
+
+@pytest.mark.parametrize("key", ["id", "label", "engine_model_name"])
+def test_a_null_identity_field_is_refused(tmp_path: Path, key: str) -> None:
+    path = tmp_path / "catalogue.yaml"
+    _write_catalogue(path, [_base_raw(**{key: None})])
+    with pytest.raises(CatalogueError, match="non-empty string"):
+        _load_cached(str(path))
+
+
+# --- the core filter (DA-15-model-be-2) -------------------------------------------------------
+
+
+def test_only_enabled_and_evaluated_entries_are_offered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rag_app.models_catalog import catalog
+
+    path = tmp_path / "catalogue.yaml"
+    _write_catalogue(
+        path,
+        [
+            _base_raw(id="evaluated"),
+            _base_raw(id="disabled", enabled=False),
+            _base_raw(id="unevaluated", eval_passed=False, evidence={}),
+        ],
+    )
+    monkeypatch.setattr(catalog, "is_model_retired", lambda _session, _model_id: False)
+    session = object()
+    assert [e.id for e in catalog.available_models(session, path)] == ["evaluated"]  # type: ignore[arg-type]
+    assert catalog.get_available_model(session, "evaluated", path) is not None  # type: ignore[arg-type]
+    assert catalog.get_available_model(session, "disabled", path) is None  # type: ignore[arg-type]
+    assert catalog.get_available_model(session, "unevaluated", path) is None  # type: ignore[arg-type]
+
+
+# --- shipped evidence is durable and consistent (DA-15-model-be-3) ----------------------------
+
+
+def test_shipped_eval_claims_match_the_pinned_exam_model() -> None:
+    """The gate examines only the model pinned in ``eval/exam_env.toml`` (there is no
+    per-model exam runner yet), so a shipped ``eval_passed: true`` entry is honest only if it
+    IS that model, and its evidence must cite the durable record (the ``secrag/gate-full``
+    status) plus the pin -- never a git-ignored, overwritten results file."""
+    from rag_app.eval.exam_env import load_exam_env
+    from rag_app.models_catalog.catalog import CATALOGUE_PATH, load_catalogue
+
+    pinned = load_exam_env().model_name
+    claims = [entry for entry in load_catalogue(CATALOGUE_PATH) if entry.eval_passed]
+    assert claims
+    for entry in claims:
+        assert entry.engine_model_name == pinned
+        assert "secrag/gate-full" in entry.evidence["report"]
+        assert "eval/exam_env.toml" in entry.evidence.get("model_pin", "")
+        assert "results.json" not in " ".join(entry.evidence.values())

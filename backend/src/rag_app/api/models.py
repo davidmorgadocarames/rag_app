@@ -17,7 +17,8 @@ for the walkers/tests. DEC-123 (2026-12-13, Azure frozen = final) scopes this bl
 stored and validated, never read by ``generation.py``/``api.conversations``'s own
 ``/chat/stream``) -- that wiring, and the frontend picker (T15.16.2), are later blocks.
 
-``model_id`` lives on the ``conversations`` row (migration ``0024_conversation_model``) but
+``model_id`` lives on the ``conversations`` row (this block's ``*_conversation_model``
+migration -- numbered at merge time, so never hard-coded here) but
 is read/written through ``text()`` only, never the ORM ``Conversation`` model
 (``rag_app.db.models``, owned by a concurrently-running block at the time this was written) --
 same precedent ``rag_app.sessions.create_session`` already established for

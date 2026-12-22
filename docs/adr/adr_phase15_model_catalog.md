@@ -4,7 +4,7 @@
   (`backend/src/rag_app/models_catalog/catalogue.yaml`), the availability rule
   (`rag_app.models_catalog.catalog`), one dormant HTTP surface (`GET /models`,
   `GET`/`PATCH /conversations/{id}/model`), one migration (`conversations.model_id`,
-  `0024_conversation_model`), and the `models:retire:<id>` switch's first real caller.
+  `*_conversation_model`, numbered at merge time), and the `models:retire:<id>` switch's first real caller.
 - **Branch:** `blk/15-model-be` (from `next` @ `e988744`).
 - **Related:** `docs/adr/adr_phase15_switches.md` (the `models:` emergency-switch category
   this block makes a real caller of); `docs/adr/adr_phase15_dormant_mechanism.md` (`stage`,
@@ -35,28 +35,42 @@ leak), never a 500 or a silent null-id write.
 `validate_catalogue_eval_claims` fails any entry that claims `eval_passed: true` without a
 non-empty `exam_date` + `report`; `eval.gate.main()` runs this check (cheap, no stack needed,
 same early-exit shape as the existing quarantine-file check) so a reviewed-but-undocumented
-claim fails `--full`/CI, not merely a unit test. The one shipped entry (`qwen2.5-7b`, the
-project's existing default model) cites this block's own `gate.sh --full` run as its
-evidence — the exam that already runs against the configured default model on every `--full`
-is the "eval gate" T15.16.1's wording refers to; a *failed* exam auto-switching a model off
-is 16b-catalogue's job (DEC-092 C7), not this one.
+claim fails `--full`/CI, not merely a unit test. Parsing fails closed: `enabled`/
+`eval_passed` must be real YAML booleans (a quoted `"false"` is refused, never coerced to
+`True`) and every evidence value must be a non-empty string (`null`/`"None"` refused) —
+anything else is a `CatalogueError`, which fails the gate. The one shipped entry
+(`qwen2.5-7b`, the project's existing default model) cites durable evidence only: the
+`secrag/gate-full` commit status of the `--full` run on the commit that ships it (log under
+`~/secrag-gate-logs/gate-<UTC stamp>-<pid>.log`) and the model pin in `eval/exam_env.toml`
+(name + digest, checked by the `exam-env` step) — never the git-ignored results file every
+run overwrites. A unit test keeps the shipped claim consistent with that pin. The exam that
+already runs against the pinned default model on every `--full` is the "eval gate"
+T15.16.1's wording refers to; there is no per-model exam runner yet, so `eval_passed` is a
+human-attested flag backed by that run; a *failed* exam auto-switching a model off is
+16b-catalogue's job (DEC-092 C7), not this one.
+
+**`engine_model_name` is engine-specific.** Today it holds an Ollama tag
+(`qwen2.5:7b-instruct-q4_K_M`). DEC-124 makes the offered catalogue vLLM-only, and T16.8.4
+keys catalogue rows per (model, quantisation, engine), so the field's value — and probably
+its shape (one row per engine) — changes in 16b-catalogue/16b-vllm. Harmless while dormant:
+nothing calls `build_chat_client` from a live request yet.
 
 **Retire reuses the existing switch for real.** `rag_app.switches.store.models_retire_id`/
 `is_model_retired` already existed (15-switches-be) but had no real caller —
 `admin_switches.py`'s own `NOT_YET_ENFORCED_PREFIXES` comment named this block as the
-expected trigger for removing `"models:"` from that tuple. `available_models` is now that
-real caller. **Self-reported boundary:** this block did not edit `admin_switches.py` (not in
-its declared `touches`; the living-graph rule means a file outside `touches` needs the
-orchestrator to widen it first) — so `GET /admin/switches` still annotates a `models:`
-switch as `enforced: false` even though retiring a model is, as of this block, actually
-enforced. Cosmetic only (no functional gap): flagged as a one-line follow-up in this block's
-report, not fixed here.
+expected trigger for removing `"models:"` from that tuple. `available_models` is now the
+switch's first real caller. **`"models:"` deliberately stays in `NOT_YET_ENFORCED_PREFIXES`**,
+and `GET /admin/switches` keeps reporting a `models:` switch as `enforced: false` — that is
+correct, not cosmetic: in the prod shape the catalogue routes are dormant and generation
+never reads `model_id`, so retiring a model changes nothing a real user experiences. The
+prefix is removed by the block that wires `model_id` into generation and un-dorms these
+routes, never by a tiny-fix block.
 
 **`model_id` is read/written via `text()`, never the ORM.** `rag_app.db.models.Conversation`
 was owned by a concurrently-running block at the time this was written (the project's
 parallel-worktree rule forbids editing another running block's declared files) — the same
 precedent `rag_app.sessions.create_session` already established for `users.last_login_at`.
-The column (migration `0024_conversation_model`, expand-only, nullable `text`) needs no new
+The column (migration `*_conversation_model`, expand-only, nullable `text`) needs no new
 `PURGE_STEPS` entry: it lives on the `conversations` row itself, erased with it exactly like
 `title_encrypted`/`summary_encrypted`.
 
@@ -82,9 +96,15 @@ tested function rather than needing to add provider-dispatch logic of its own.
   block — matches `rag_app.stage`'s own "changed only by a reviewed commit" discipline, and
   keeps this block to "backend + API only" per DEC-123. 15-model-fe may add its own backend
   surface if the admin "Models" panel needs more than `GET /models` exposes.
-- **`admin_switches.py`'s `NOT_YET_ENFORCED_PREFIXES`** still lists `"models:"`, so
-  `GET /admin/switches` under-reports enforcement for that one category (see "Decision"
-  above) — a one-line, zero-risk fix outside this block's `touches`.
+- **A retire is not yet enforced for users** — hence `"models:"` stays in
+  `admin_switches.py`'s `NOT_YET_ENFORCED_PREFIXES` (see "Decision" above) until the
+  generation-wiring block lands.
+- **The dormant routes are outside `tests/security/test_ownership_suite.py`** (that suite
+  walks the prod-shape app, where they are not mounted); the cross-user 404 is proven by this
+  block's own `db` test instead, until the routes un-dorm and the suite picks them up.
+- **PyYAML is only a transitive production dependency** (via `uvicorn[standard]`); the
+  catalogue and the eval gate import it directly. Declaring it directly needs a requirements
+  file outside this block's files — left as a follow-up.
 
 ## Living-graph additions (not in this block's original declared `touches`)
 

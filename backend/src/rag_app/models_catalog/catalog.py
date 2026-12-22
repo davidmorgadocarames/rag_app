@@ -35,10 +35,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml  # dev + prod (transitive via uvicorn[standard], requirements.lock.txt) -- same
-
-# untyped-import precedent as rag_app.devtools.scenario_catalogue (pyproject.toml's existing
-# mypy override for the "yaml" module already covers this file too).
+# PyYAML: dev + prod, but only transitively today (via uvicorn[standard], see
+# requirements.lock.txt) -- declaring it directly is a follow-up outside this block's files.
+# Same untyped-import precedent as rag_app.devtools.scenario_catalogue (pyproject.toml's
+# existing mypy override for the "yaml" module already covers this file too).
+import yaml
 from sqlalchemy.orm import Session
 
 from rag_app.llm import ChatClient, make_chat_client
@@ -82,19 +83,51 @@ def _parse_limits(raw: dict[str, Any] | None) -> ModelLimits:
     return ModelLimits(max_tokens=raw.get("max_tokens"), num_ctx=raw.get("num_ctx"))
 
 
-def _parse_entry(raw: dict[str, Any]) -> ModelEntry:
-    try:
-        return ModelEntry(
-            id=str(raw["id"]),
-            label=str(raw["label"]),
-            engine_model_name=str(raw["engine_model_name"]),
-            enabled=bool(raw.get("enabled", False)),
-            eval_passed=bool(raw.get("eval_passed", False)),
-            evidence={str(k): str(v) for k, v in (raw.get("evidence") or {}).items()},
-            limits=_parse_limits(raw.get("limits")),
+# Placeholder spellings that YAML/str() turn a missing value into -- never real evidence.
+_EMPTY_SPELLINGS = frozenset({"", "none", "null", "~"})
+
+
+def _require_text(raw: dict[str, Any], key: str) -> str:
+    """A non-empty YAML string -- never ``str(value)``, which would turn ``null`` into the
+    non-empty text ``"None"`` and so fail OPEN (DA-15-model-be-1)."""
+    if key not in raw:
+        raise CatalogueError(f"catalogue entry missing required field {key!r}")
+    value = raw[key]
+    if not isinstance(value, str) or value.strip().lower() in _EMPTY_SPELLINGS:
+        raise CatalogueError(f"catalogue entry field {key!r} must be a non-empty string")
+    return value
+
+
+def _require_flag(raw: dict[str, Any], key: str) -> bool:
+    """A real YAML boolean only -- ``bool("false")`` is ``True``, so a quoted flag would
+    silently OFFER a model (DA-15-model-be-1). Absent means ``False`` (never offered)."""
+    value = raw.get(key, False)
+    if not isinstance(value, bool):
+        raise CatalogueError(
+            f"catalogue entry {raw.get('id')!r}: {key!r} must be a YAML boolean, got {value!r}"
         )
-    except KeyError as exc:
-        raise CatalogueError(f"catalogue entry missing required field {exc}") from exc
+    return value
+
+
+def _parse_evidence(raw: dict[str, Any]) -> dict[str, str]:
+    evidence = raw.get("evidence") or {}
+    if not isinstance(evidence, dict):
+        raise CatalogueError(f"catalogue entry {raw.get('id')!r}: 'evidence' must be a mapping")
+    return {str(key): _require_text(evidence, key) for key in evidence}
+
+
+def _parse_entry(raw: dict[str, Any]) -> ModelEntry:
+    if not isinstance(raw, dict):
+        raise CatalogueError("catalogue entry must be a mapping")
+    return ModelEntry(
+        id=_require_text(raw, "id"),
+        label=_require_text(raw, "label"),
+        engine_model_name=_require_text(raw, "engine_model_name"),
+        enabled=_require_flag(raw, "enabled"),
+        eval_passed=_require_flag(raw, "eval_passed"),
+        evidence=_parse_evidence(raw),
+        limits=_parse_limits(raw.get("limits")),
+    )
 
 
 def validate_catalogue_eval_claims(entries: tuple[ModelEntry, ...]) -> list[str]:
@@ -129,18 +162,20 @@ def _load_cached(path_str: str) -> tuple[ModelEntry, ...]:
     return entries
 
 
-def load_catalogue(path: Path = CATALOGUE_PATH) -> tuple[ModelEntry, ...]:
+def load_catalogue(path: Path | None = None) -> tuple[ModelEntry, ...]:
     """Loaded once per distinct ``path`` and cached (a reviewed, rarely-changing file read on
     every request would otherwise be wasteful). :func:`reset_catalogue_cache_for_tests`
-    clears the cache for a test that writes a fresh fixture file to the SAME path."""
-    return _load_cached(str(path))
+    clears the cache for a test that writes a fresh fixture file to the SAME path. ``None``
+    means :data:`CATALOGUE_PATH`, read at call time (not bound as a default) so a test can
+    point every caller -- the API included -- at a temporary catalogue."""
+    return _load_cached(str(path if path is not None else CATALOGUE_PATH))
 
 
 def reset_catalogue_cache_for_tests() -> None:
     _load_cached.cache_clear()
 
 
-def available_models(session: Session, path: Path = CATALOGUE_PATH) -> list[ModelEntry]:
+def available_models(session: Session, path: Path | None = None) -> list[ModelEntry]:
     """Enabled + eval_passed + not retired -- the ONE function every caller (the picker API,
     a future generation-pipeline wiring) must go through; never hand-roll this filter
     elsewhere (same "one place decides" discipline as ``rag_app.switches.store.is_engaged``'s
@@ -153,7 +188,7 @@ def available_models(session: Session, path: Path = CATALOGUE_PATH) -> list[Mode
 
 
 def get_available_model(
-    session: Session, model_id: str, path: Path = CATALOGUE_PATH
+    session: Session, model_id: str, path: Path | None = None
 ) -> ModelEntry | None:
     """``None`` for anything not currently offered -- a disabled, un-evaluated, retired or
     unknown id are all indistinguishable to a caller (no existence leak: the picker API 404s

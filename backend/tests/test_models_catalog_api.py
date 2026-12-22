@@ -7,8 +7,10 @@ model is never offered and retire hides it."
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
@@ -206,3 +208,76 @@ def test_retiring_a_model_already_chosen_does_not_unset_it_but_hides_it_from_new
 
     got = client.get(f"/conversations/{conv}/model", headers=headers)
     assert got.json() == {"model_id": "qwen2.5-7b"}
+
+
+def _stored_model_id(engine: Engine, conv: uuid.UUID) -> str | None:
+    with engine.connect() as conn:
+        stored: str | None = conn.execute(
+            text("SELECT model_id FROM conversations WHERE id = :cid"), {"cid": conv}
+        ).scalar_one()
+    return stored
+
+
+@pytest.mark.db
+def test_only_the_enabled_and_evaluated_entry_is_listed_or_settable(
+    client: TestClient,
+    db_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-15-model-be-2: the core filter, end to end through the API, on a temporary
+    catalogue holding one enabled+evaluated, one disabled and one un-evaluated entry."""
+    from rag_app.models_catalog import catalog
+
+    path = tmp_path / "catalogue.yaml"
+    evidence = {"exam_date": "2026-12-22", "report": "gate-full status"}
+    entries = [
+        {"id": "tmp-evaluated", "enabled": True, "eval_passed": True, "evidence": evidence},
+        {"id": "tmp-disabled", "enabled": False, "eval_passed": True, "evidence": evidence},
+        {"id": "tmp-unevaluated", "enabled": True, "eval_passed": False},
+    ]
+    models = [{"label": "M", "engine_model_name": "m:latest", **entry} for entry in entries]
+    path.write_text(yaml.safe_dump({"models": models}), encoding="utf-8")
+    monkeypatch.setattr(catalog, "CATALOGUE_PATH", path)
+    user = _make_user(db_engine)
+    conv = _make_conversation(db_engine, user)
+    headers = _auth(db_engine, user)
+
+    listed = client.get(api_models.LIST_PATH, headers=headers).json()
+    assert [m["id"] for m in listed] == ["tmp-evaluated"]
+
+    for refused in ("tmp-disabled", "tmp-unevaluated"):
+        res = client.patch(
+            f"/conversations/{conv}/model", json={"model_id": refused}, headers=headers
+        )
+        assert res.status_code == 404
+        assert _stored_model_id(db_engine, conv) is None
+
+    ok = client.patch(
+        f"/conversations/{conv}/model", json={"model_id": "tmp-evaluated"}, headers=headers
+    )
+    assert ok.status_code == 200
+    assert _stored_model_id(db_engine, conv) == "tmp-evaluated"
+
+
+@pytest.mark.db
+def test_another_user_cannot_read_or_set_a_conversation_model(
+    client: TestClient, db_engine: Engine
+) -> None:
+    """DA-15-model-be-7: the dormant routes are outside the prod-shape ownership suite, so
+    the cross-user case is proven here -- user B gets 404 on user A's conversation and the
+    stored choice is unchanged."""
+    _clear_models_retire_switch(db_engine)
+    owner = _make_user(db_engine)
+    intruder = _make_user(db_engine)
+    conv = _make_conversation(db_engine, owner)
+    intruder_headers = _auth(db_engine, intruder)
+
+    got = client.get(f"/conversations/{conv}/model", headers=intruder_headers)
+    assert got.status_code == 404
+
+    res = client.patch(
+        f"/conversations/{conv}/model", json={"model_id": "qwen2.5-7b"}, headers=intruder_headers
+    )
+    assert res.status_code == 404
+    assert _stored_model_id(db_engine, conv) is None
