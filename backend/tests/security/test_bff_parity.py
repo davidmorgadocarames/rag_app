@@ -1,5 +1,4 @@
-"""BFF <-> backend route parity (L2, security review 2026-12-22;
-`status/proposals/2026-12-22_revision-seguridad-next.md`): the backend route walker
+"""BFF <-> backend route parity (L2, 2026-12-22 security review): the backend route walker
 (`test_route_walker.py`) and the BFF's own allow-list guard (`frontend/lib/bffRoutes.test.ts`)
 each enforce auth/permission/CSRF/MFA, but nothing tied the TWO allow-lists together --
 `GET /admin/alerts` existed on the backend with zero BFF entry (unreachable, a functional
