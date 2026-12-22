@@ -562,7 +562,13 @@ class AdminUserOut(BaseModel):
 
 
 class AdminUsersResponse(BaseModel):
+    """One page of accounts (DA-21-B-9): ``total`` counts every live account, so the page
+    can offer next/previous without a second round trip."""
+
     users: list[AdminUserOut]
+    total: int
+    limit: int
+    offset: int
 
 
 class AdminAssignDepartmentRequest(StrictModel):

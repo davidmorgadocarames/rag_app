@@ -36,11 +36,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from fastapi.responses import StreamingResponse
-from sqlalchemy import Engine, delete, or_, select, text, update
+from sqlalchemy import Engine, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from rag_app import audit, metrics, spray_guard
 from rag_app import mfa as mfa_service
@@ -1267,6 +1276,17 @@ def admin_create_user(
         session, audit.EVENT_ACCOUNT_CREATED_BY_ADMIN, user_id=user.id, result="success"
     )
     record_admin_action(session, admin.id, "create_user", target=str(user.id), result="success")
+    # DA-21-B-2: the department set at creation is a grant like any other -- audited with
+    # the same rows as admin_assign_department, so "who gave whom which department" can be
+    # rebuilt from the audit trail alone.
+    _audit_department_change(
+        session,
+        admin_id=admin.id,
+        user_id=user.id,
+        code=department.code,
+        action="assign_department",
+        event_result="department_assigned",
+    )
     session.commit()
 
     # T12.1.11 discipline: the link only ever travels by email -- UNLESS SMTP is not
@@ -1415,6 +1435,15 @@ def admin_revoke_invite(
 
 # --- T21.1.1/T21.1.3: departments + role administration (block 21-B) ----------------------
 
+# DA-21-B-8: the only integrity errors a department change can race into -- two admins
+# granting/requesting the same department for the same user at the same moment. Anything
+# else (an FK/NOT NULL problem) is a real bug and must still surface as a 500.
+_DEPARTMENT_RACE_CONSTRAINTS = frozenset(
+    {"user_departments_pkey", "department_grants_pending_user_id_department_id_key"}
+)
+
+ADMIN_USERS_PAGE_MAX = 200
+
 
 def _department_out(department: Department) -> DepartmentOut:
     return DepartmentOut(
@@ -1426,12 +1455,50 @@ def _department_out(department: Department) -> DepartmentOut:
     )
 
 
+def _audit_department_change(
+    session: Session,
+    *,
+    admin_id: uuid.UUID,
+    user_id: uuid.UUID,
+    code: str,
+    action: str,
+    event_result: str,
+) -> None:
+    """DA-21-B-2: every department change names the department. ``audit_events`` keeps the
+    user in its own ``user_id`` column (nulled by the erasure purge step) and only the
+    department code in ``target`` -- never the user id there, or erasure's pseudonymisation
+    of that row would be undone. ``admin_actions.target`` follows its existing "opaque
+    user id" convention, now suffixed with the department code."""
+    audit.record_event(
+        session, audit.EVENT_ROLE_CHANGE, user_id=user_id, target=code, result=event_result
+    )
+    record_admin_action(session, admin_id, action, target=f"{user_id}:{code}", result="success")
+
+
+def _flush_department_change(session: Session) -> None:
+    """DA-21-B-8: a concurrent identical grant/request loses on the table's own unique key
+    and gets a 409, never an unhandled 500. Flushed explicitly (not left to commit) so the
+    conflict surfaces before any session is revoked."""
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        session.rollback()
+        diag = getattr(exc.orig, "diag", None)
+        constraint = getattr(diag, "constraint_name", None) if diag is not None else None
+        if constraint not in _DEPARTMENT_RACE_CONSTRAINTS:
+            raise
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "another admin changed this department at the same time"
+        ) from None
+
+
 @router.get(
     "/admin/departments",
     response_model=AdminDepartmentsResponse,
     tags=["admin"],
     dependencies=[
-        Depends(require_permission("admin:read", route=("GET", "/admin/departments"))),
+        # DA-21-B-1: same step-up as every other admin GET.
+        Depends(require_permission_and_mfa("admin:read", route=("GET", "/admin/departments"))),
         Depends(rate_limit_account("admin_list_departments")),
     ],
 )
@@ -1445,32 +1512,54 @@ def admin_list_departments(session: SessionDep) -> AdminDepartmentsResponse:
     response_model=AdminUsersResponse,
     tags=["admin"],
     dependencies=[
-        Depends(require_permission("admin:read", route=("GET", "/admin/users"))),
+        # DA-21-B-1: the whole account directory (emails + departments) -- admin:users +
+        # step-up, exactly like GET /admin/invites.
+        Depends(require_permission_and_mfa("admin:users", route=("GET", "/admin/users"))),
         Depends(rate_limit_account("admin_list_users")),
     ],
 )
-def admin_list_users(session: SessionDep) -> AdminUsersResponse:
-    """T21.1.3's "Users & departments" page: every live (non-erased) account with its role,
-    active department memberships and any still-open four-eyes request. No password, MFA
-    secret or session data -- same "admin panel never shows more than it needs to" rule
-    ``GET /admin/invites`` already follows."""
-    users = session.scalars(
-        select(User).where(User.deleted_at.is_(None)).order_by(User.created_at)
-    ).all()
+def admin_list_users(
+    session: SessionDep,
+    limit: Annotated[int, Query(ge=1, le=ADMIN_USERS_PAGE_MAX)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AdminUsersResponse:
+    """T21.1.3's "Users & departments" page: one page of live (non-erased) accounts, newest
+    first, with their role, active department memberships and any still-open four-eyes
+    request. No password, MFA secret or session data -- same "admin panel never shows more
+    than it needs to" rule ``GET /admin/invites`` already follows.
+
+    DA-21-B-9: a constant number of queries per page (count, users + departments in one
+    joined query, pending grants for just this page's users) -- never one lazy load per
+    user."""
+    live = User.deleted_at.is_(None)
+    total = session.scalar(select(func.count()).select_from(User).where(live)) or 0
+    users = (
+        session.scalars(
+            select(User)
+            .where(live)
+            .options(joinedload(User.departments))
+            .order_by(User.created_at.desc(), User.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        .unique()
+        .all()
+    )
     pending_by_user: dict[uuid.UUID, list[AdminPendingGrantOut]] = {}
-    for grant, code in session.execute(
-        select(DepartmentGrantPending, Department.code).join(
-            Department, Department.id == DepartmentGrantPending.department_id
-        )
-    ).all():
-        pending_by_user.setdefault(grant.user_id, []).append(
-            AdminPendingGrantOut(
-                department_id=str(grant.department_id),
-                department_code=code,
-                requested_by_admin_id=str(grant.requested_by_admin_id),
-                requested_at=grant.requested_at,
+    if users:
+        for grant, code in session.execute(
+            select(DepartmentGrantPending, Department.code)
+            .join(Department, Department.id == DepartmentGrantPending.department_id)
+            .where(DepartmentGrantPending.user_id.in_([u.id for u in users]))
+        ).all():
+            pending_by_user.setdefault(grant.user_id, []).append(
+                AdminPendingGrantOut(
+                    department_id=str(grant.department_id),
+                    department_code=code,
+                    requested_by_admin_id=str(grant.requested_by_admin_id),
+                    requested_at=grant.requested_at,
+                )
             )
-        )
     return AdminUsersResponse(
         users=[
             AdminUserOut(
@@ -1481,7 +1570,10 @@ def admin_list_users(session: SessionDep) -> AdminUsersResponse:
                 pending_grants=pending_by_user.get(u.id, []),
             )
             for u in users
-        ]
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -1538,24 +1630,30 @@ def admin_assign_department(
                 user_id=user_id, department_id=department.id, requested_by_admin_id=admin.id
             )
         )
-        audit.record_event(
-            session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_requested"
+        _audit_department_change(
+            session,
+            admin_id=admin.id,
+            user_id=user_id,
+            code=department.code,
+            action="request_department",
+            event_result="department_requested",
         )
-        record_admin_action(
-            session, admin.id, "request_department", target=str(user_id), result="success"
-        )
+        _flush_department_change(session)
         session.commit()
         return AdminDepartmentChangeResponse(
             detail="Pending a second admin's approval.", active=False
         )
 
     session.add(UserDepartment(user_id=user_id, department_id=department.id))
-    audit.record_event(
-        session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_assigned"
+    _audit_department_change(
+        session,
+        admin_id=admin.id,
+        user_id=user_id,
+        code=department.code,
+        action="assign_department",
+        event_result="department_assigned",
     )
-    record_admin_action(
-        session, admin.id, "assign_department", target=str(user_id), result="success"
-    )
+    _flush_department_change(session)
     session_service.revoke_all(session, user_id)
     session.commit()
     return AdminDepartmentChangeResponse(detail="Department assigned.", active=True)
@@ -1581,31 +1679,42 @@ def admin_approve_department(
     user_id: uuid.UUID, department_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
 ) -> AdminDepartmentChangeResponse:
     """T21.1.3 four-eyes: the approving admin must be a DIFFERENT admin from the one who
-    requested it (403 on self-approval, same spirit as "no self-assignment" above)."""
+    requested it, and never the target themselves (403 on both)."""
     if user_id == admin.id:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "an admin may not approve their own department"
         )
+    # DA-21-B-8: row lock -- a second, concurrent approver waits here and then finds the
+    # request already consumed (409 below), instead of racing the same DELETE into a 500.
     pending = session.scalar(
-        select(DepartmentGrantPending).where(
+        select(DepartmentGrantPending)
+        .where(
             DepartmentGrantPending.user_id == user_id,
             DepartmentGrantPending.department_id == department_id,
         )
+        .with_for_update()
     )
     if pending is None:
+        if session.get(UserDepartment, (user_id, department_id)) is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "already approved")
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no pending request for that department")
     if pending.requested_by_admin_id == admin.id:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "a second, different admin must approve this request"
         )
+    department = session.get(Department, department_id)
+    assert department is not None  # FK + the row lock above: it cannot vanish mid-request
     session.delete(pending)
     session.add(UserDepartment(user_id=user_id, department_id=department_id))
-    audit.record_event(
-        session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_approved"
+    _audit_department_change(
+        session,
+        admin_id=admin.id,
+        user_id=user_id,
+        code=department.code,
+        action="approve_department",
+        event_result="department_approved",
     )
-    record_admin_action(
-        session, admin.id, "approve_department", target=str(user_id), result="success"
-    )
+    _flush_department_change(session)
     session_service.revoke_all(session, user_id)
     session.commit()
     return AdminDepartmentChangeResponse(detail="Department approved and assigned.", active=True)
@@ -1633,12 +1742,20 @@ def admin_remove_department(
     """T21.1.3: removes an ACTIVE membership, or cancels a pending request -- whichever
     exists (never both at once, ``admin_assign_department`` above refuses to create a
     pending request once a membership already exists). Sessions are revoked only when a
-    real, active membership is removed -- cancelling a mere request changes no access."""
+    real, active membership is removed -- cancelling a mere request changes no access.
+
+    DA-21-B-3 (T21.1.4 "no account without a department", fail closed): removing the
+    user's LAST membership is refused with 409 -- add the replacement first. The user's
+    membership rows are locked so two concurrent removals cannot each see "one other
+    left" and together empty the set."""
     if user_id == admin.id:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "an admin may not remove their own department"
         )
-    membership = session.get(UserDepartment, (user_id, department_id))
+    memberships = session.scalars(
+        select(UserDepartment).where(UserDepartment.user_id == user_id).with_for_update()
+    ).all()
+    membership = next((m for m in memberships if m.department_id == department_id), None)
     pending = session.scalar(
         select(DepartmentGrantPending).where(
             DepartmentGrantPending.user_id == user_id,
@@ -1647,24 +1764,35 @@ def admin_remove_department(
     )
     if membership is None and pending is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no membership or pending request found")
+    department = session.get(Department, department_id)
+    assert department is not None  # a membership/pending row references it (FK)
 
     if membership is not None:
+        if len(memberships) == 1:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "this is the account's last department -- assign another one first",
+            )
         session.delete(membership)
-        audit.record_event(
-            session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_removed"
-        )
-        record_admin_action(
-            session, admin.id, "remove_department", target=str(user_id), result="success"
+        _audit_department_change(
+            session,
+            admin_id=admin.id,
+            user_id=user_id,
+            code=department.code,
+            action="remove_department",
+            event_result="department_removed",
         )
         session_service.revoke_all(session, user_id)
     else:
         assert pending is not None
         session.delete(pending)
-        audit.record_event(
-            session, audit.EVENT_ROLE_CHANGE, user_id=user_id, result="department_request_cancelled"
-        )
-        record_admin_action(
-            session, admin.id, "cancel_department_request", target=str(user_id), result="success"
+        _audit_department_change(
+            session,
+            admin_id=admin.id,
+            user_id=user_id,
+            code=department.code,
+            action="cancel_department_request",
+            event_result="department_request_cancelled",
         )
     session.commit()
     return MessageResponse(detail="Department membership updated.")

@@ -7,7 +7,11 @@ One shared file for the whole phase; each block appends its own `## <block> (<da
 
 **Branch:** `blk/21-B` (from `next` @ `2e99beb`).
 
-### Decision — departments are data, not a third `role` value
+### Decision — departments are data, not a third `role` value (DEC-154)
+
+Accepted by the project owner as **DEC-154** (2026-12-21): the many-to-many departments
+design below replaces the planned "extend the `role` CHECK", and the `tool:*` permission
+names are deferred to the blocks that build those tools (21-D).
 
 The task text that planned this block imagined a department as one more literal value of
 `users.role` (`rag_app.authz`'s own module docstring, written in 12b, said as much). That
@@ -33,16 +37,36 @@ salary/PII-sensitive documents). A row is consumed — turned into a real
 `user_departments` membership — by a SECOND, different admin (`POST
 /admin/users/{id}/departments/{dept}/approve`); the requesting admin cannot approve their
 own request, and an admin can never assign/approve/remove their own department (403 on
-self-targeting in all three mutating routes). Every change revokes the target's sessions
-(T15.2) and is audited (T15.3) through the existing `record_admin_action` +
-`audit.EVENT_ROLE_CHANGE` (no new event type added — the same semantic, a department is
-the Phase 21 analogue of a role for access purposes).
+self-targeting in all three mutating routes, so the target of a request can never approve
+it either). Every change that grants or removes access revokes the target's sessions
+(T15.2) and every change, including the department set at account creation, is audited
+(T15.3) through the existing `record_admin_action` + `audit.EVENT_ROLE_CHANGE` (no new
+event type added — the same semantic, a department is the Phase 21 analogue of a role for
+access purposes). Both rows name the department: `admin_actions.target` is
+`<user id>:<department code>`, `audit_events.target` is the department code only (the user
+stays in `audit_events.user_id`, which erasure nulls — putting the id in `target` would
+undo that).
+
+Removing an account's **last** membership is refused (409, fail closed — T21.1.4 "no
+account without a department"); the user's membership rows are locked so two concurrent
+removals cannot together empty the set. Concurrent identical grants/requests lose on the
+table's own unique key and get a 409; a second concurrent approval waits on the pending
+row's lock and then gets 409 ("already approved"), never a 500.
+
+`GET /admin/departments` (`admin:read`) and `GET /admin/users` (`admin:users`, it lists
+every account's email) require the MFA step-up like every other `/admin/*` route; a unit
+walker asserts no `/admin/*` route is declared without it. `GET /admin/users` is
+paginated (`limit` ≤ 200, default 100, `offset`, newest first, with `total`) and loads a
+page in a constant number of queries (count, users joined to their departments, pending
+grants for that page).
 
 ### Decision — permission scaffolding for 21-C/21-D
 
-`rag_app.authz.department_permission(code)` / `effective_permissions(role, codes)` build a
-`docs:<code>` permission per department membership, generically (works for any future
-department code, never a hard-coded list). Nothing in this block's own routes consumes it
+`rag_app.authz.department_permission(code)` / `effective_permissions(role, departments)`
+build a `docs:<code>` permission per department membership, generically (works for any
+future department code, never a hard-coded list). The `is_demo` placeholder grants
+nothing — no `docs:demo` — decided by the row's flag, not its code, so 21-C's ACL filter can
+never match a document against the placeholder. Nothing in this block's own routes consumes it
 yet — it exists so 21-C's SQL ACL filter and 21-D's tool allow-list have one place to read
 a user's full permission set from, rather than each re-deriving `ROLE_PERMISSIONS ∪
 departments` inline.
@@ -63,8 +87,11 @@ departments` inline.
   strings here: no MCP tool or route exists yet to check them (blocks 21-D1/D2/D3), and a
   speculative name now risks disagreeing with whatever those blocks actually define. Only
   the generic `docs:<code>` template exists so far.
-- **The T12.3.6 role × route matrix** automatically covers this block's two new
-  `admin:read` GET routes (`/admin/departments`, `/admin/users`, both `matrix=True`, no
-  path params) with no new test code, per its existing design — but does NOT grow by a
+- **The offline `create_admin` CLI and the dev-only open signup** also create accounts
+  with no department yet; they are owned by the follow-up block together with the invite
+  path. Until then the last-department rule only protects accounts that have one.
+- **The T12.3.6 role × route matrix** automatically covers this block's two new GET
+  routes (`/admin/departments`, `/admin/users`, both `matrix=True`, no path params) with
+  no new test code, per its existing design — but does NOT grow by a
   literal new ROLE (there is none): department-gated behaviour will be proven by 21-C's
   own retrieval-leak suite instead, once it exists.

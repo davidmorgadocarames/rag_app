@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from fastapi import HTTPException, Request, status
 
 from rag_app.api.auth import CurrentUserDep
-from rag_app.db.models import User
+from rag_app.db.models import Department, User
 
 logger = logging.getLogger("rag_app.authz")
 
@@ -137,14 +137,19 @@ def department_permission(code: str) -> str:
     return f"{DEPARTMENT_PERMISSION_PREFIX}{code}"
 
 
-def effective_permissions(role: str, department_codes: Iterable[str]) -> frozenset[str]:
+def effective_permissions(role: str, departments: Iterable[Department]) -> frozenset[str]:
     """A user's FULL permission set: ``ROLE_PERMISSIONS[role]`` (the unchanged admin/user
     access tier) unioned with one ``department_permission(code)`` per department the user
     belongs to (``rag_app.db.models.UserDepartment``). The single place every future caller
     should read a user's complete permissions from, rather than re-deriving the union
-    inline at each call site."""
+    inline at each call site.
+
+    DA-21-B-9: an ``is_demo`` placeholder department grants NOTHING (no ``docs:demo``) --
+    it exists only so every account has a department (T21.1.4), and a demo account must get
+    403 on every company document. Decided by the row's flag, never by its code, so a
+    renamed placeholder stays inert."""
     granted = set(ROLE_PERMISSIONS.get(role, frozenset()))
-    granted.update(department_permission(code) for code in department_codes)
+    granted.update(department_permission(d.code) for d in departments if not d.is_demo)
     return frozenset(granted)
 
 

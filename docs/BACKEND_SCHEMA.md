@@ -525,11 +525,13 @@ grants; 0024 checks that `secrag_purger` exists first, same existence-check prec
 0005 onward). `secrag_backup` needs nothing new (default
 privileges). `departments` carries no user-linked column — no purger grant at all.
 
-**Admin API.** `GET /admin/departments`, `GET /admin/users` (`admin:read`); `POST
-/admin/users/{id}/departments`, `POST /admin/users/{id}/departments/{dept}/approve`,
-`DELETE /admin/users/{id}/departments/{dept}` (`admin:users` + MFA step-up + CSRF; no
-self-assignment/self-approval, 403; every change revokes the target's sessions and is
-audited). `POST /admin/users` (admin-created accounts) now requires `department_id`,
+**Admin API.** `GET /admin/departments` (`admin:read` + MFA step-up), `GET /admin/users`
+(`admin:users` + MFA step-up; paginated `limit` 1-200, default 100, `offset`, newest first,
+returns `total`); `POST /admin/users/{id}/departments`, `POST
+/admin/users/{id}/departments/{dept}/approve`, `DELETE /admin/users/{id}/departments/{dept}`
+(`admin:users` + MFA step-up + CSRF; no self-assignment/self-approval, 403; removing the
+last membership, 409; a concurrent identical change, 409; every access change revokes the
+target's sessions, every change is audited naming the department). `POST /admin/users` (admin-created accounts) now requires `department_id`,
 rejecting a `requires_approval` department directly (400) — see
 `docs/adr/adr_phase21_enterprise_agent.md` for the full design and self-reported
 boundaries (notably: the invite and SSO account-creation paths are not yet wired to assign

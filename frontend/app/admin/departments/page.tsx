@@ -25,7 +25,7 @@ async function loadPage() {
 
   const usersResult = await loadAdminJson<typeof config, AdminUsersResponse>(
     () => config,
-    () => call("/admin/users"),
+    () => call("/admin/users"), // first page (backend default size == ADMIN_USERS_PAGE_SIZE)
   );
   if (!usersResult.ok) {
     return { usersResult, departments: [] as DepartmentOut[] };
@@ -84,6 +84,10 @@ export default async function DepartmentsPage() {
   }
 
   return (
-    <DepartmentsAdmin initialUsers={usersResult.data.users} initialDepartments={departments} />
+    <DepartmentsAdmin
+      initialUsers={usersResult.data.users}
+      initialTotal={usersResult.data.total}
+      initialDepartments={departments}
+    />
   );
 }

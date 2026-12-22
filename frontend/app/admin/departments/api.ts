@@ -33,9 +33,16 @@ export interface AdminUserOut {
   pending_grants: AdminPendingGrantOut[];
 }
 
+// DA-21-B-9: GET /admin/users is paginated (newest first); `total` counts every live
+// account so the page can offer previous/next.
 export interface AdminUsersResponse {
   users: AdminUserOut[];
+  total: number;
+  limit: number;
+  offset: number;
 }
+
+export const ADMIN_USERS_PAGE_SIZE = 100;
 
 export interface AdminDepartmentChangeResponse {
   detail: string;
@@ -46,8 +53,8 @@ export function adminListDepartments(): Promise<AdminDepartmentsResponse> {
   return request("/admin/departments");
 }
 
-export function adminListUsers(): Promise<AdminUsersResponse> {
-  return request("/admin/users");
+export function adminListUsers(offset = 0): Promise<AdminUsersResponse> {
+  return request(`/admin/users?limit=${ADMIN_USERS_PAGE_SIZE}&offset=${offset}`);
 }
 
 export function adminAssignDepartment(

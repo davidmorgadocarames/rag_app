@@ -12,6 +12,7 @@ import { useState } from "react";
 import { ApiError } from "@/lib/api";
 
 import {
+  ADMIN_USERS_PAGE_SIZE,
   type AdminUserOut,
   type DepartmentOut,
   adminApproveDepartment,
@@ -146,23 +147,32 @@ function UserRow({
 
 export default function DepartmentsAdmin({
   initialUsers,
+  initialTotal,
   initialDepartments,
 }: {
   initialUsers: AdminUserOut[];
+  initialTotal: number;
   initialDepartments: DepartmentOut[];
 }) {
   const [users, setUsers] = useState(initialUsers);
+  const [total, setTotal] = useState(initialTotal);
+  const [offset, setOffset] = useState(0);
   const [refreshError, setRefreshError] = useState<string | null>(null);
 
-  async function refresh() {
+  async function load(nextOffset: number) {
     try {
-      const res = await adminListUsers();
+      const res = await adminListUsers(nextOffset);
       setUsers(res.users);
+      setTotal(res.total);
+      setOffset(res.offset);
       setRefreshError(null);
     } catch (err) {
       setRefreshError(err instanceof ApiError ? err.message : "Could not refresh the list.");
     }
   }
+
+  const hasPrevious = offset > 0;
+  const hasNext = offset + users.length < total;
 
   return (
     <main className="mx-auto flex min-h-screen max-w-4xl flex-col gap-4 px-6 py-8">
@@ -185,10 +195,38 @@ export default function DepartmentsAdmin({
         </thead>
         <tbody>
           {users.map((u) => (
-            <UserRow key={u.id} user={u} departments={initialDepartments} onChanged={refresh} />
+            <UserRow
+              key={u.id}
+              user={u}
+              departments={initialDepartments}
+              onChanged={() => load(offset)}
+            />
           ))}
         </tbody>
       </table>
+      {(hasPrevious || hasNext) && (
+        <nav className="flex items-center gap-3 text-xs text-vault-text-muted">
+          <span>
+            {offset + 1}-{offset + users.length} of {total}
+          </span>
+          <button
+            type="button"
+            disabled={!hasPrevious}
+            onClick={() => load(Math.max(0, offset - ADMIN_USERS_PAGE_SIZE))}
+            className="cursor-pointer border border-vault-steel-dark px-2 py-0.5 text-vault-steel-light disabled:opacity-50"
+          >
+            Previous
+          </button>
+          <button
+            type="button"
+            disabled={!hasNext}
+            onClick={() => load(offset + ADMIN_USERS_PAGE_SIZE)}
+            className="cursor-pointer border border-vault-steel-dark px-2 py-0.5 text-vault-steel-light disabled:opacity-50"
+          >
+            Next
+          </button>
+        </nav>
+      )}
     </main>
   );
 }

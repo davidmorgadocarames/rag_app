@@ -22,7 +22,8 @@ import {
 
 interface CapturedRoute {
   method: string;
-  path: string;
+  path: string; // what the BFF allow-list matches (app/api/[...path] splits off the search)
+  search: string;
 }
 
 async function captureRoute(invoke: () => Promise<unknown>): Promise<CapturedRoute> {
@@ -30,7 +31,12 @@ async function captureRoute(invoke: () => Promise<unknown>): Promise<CapturedRou
   let captured: CapturedRoute | null = null;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
-    captured = { method: (init?.method ?? "GET").toUpperCase(), path: url.replace(/^\/api/, "") };
+    const [path, query] = url.replace(/^\/api/, "").split("?", 2);
+    captured = {
+      method: (init?.method ?? "GET").toUpperCase(),
+      path,
+      search: query ? `?${query}` : "",
+    };
     return new Response(JSON.stringify({}), { status: 200 });
   }) as typeof fetch;
   try {
@@ -67,4 +73,12 @@ test("every route this page's api.ts calls is on the BFF allow-list", async () =
     "POST /admin/users/user-1/departments",
     "POST /admin/users/user-1/departments/dept-1/approve",
   ]);
+});
+
+test("adminListUsers asks for one bounded page at the requested offset", async () => {
+  const first = await captureRoute(() => adminListUsers());
+  assert.equal(first.search, "?limit=100&offset=0");
+  const third = await captureRoute(() => adminListUsers(200));
+  assert.equal(third.path, "/admin/users");
+  assert.equal(third.search, "?limit=100&offset=200");
 });
