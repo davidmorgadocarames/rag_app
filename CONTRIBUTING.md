@@ -23,6 +23,12 @@ the same checks a maintainer's own change would.
   renames a column in a way the *previous* image can no longer read needs an explicit
   `# contract: DEC-xxx` comment justifying the break — the static migration guard fails the
   build otherwise. Ask in your issue first if you think you need one.
+- **Adding or removing a backend route.** Once the route-parity check is present in the tree
+  (`backend/tests/security/test_bff_parity.py` with its committed route list
+  `frontend/lib/backend_routes.json`), any change to the backend route set must regenerate
+  that list:
+  `SECRAG_REGENERATE_BACKEND_ROUTES=1 pytest backend/tests/security/test_bff_parity.py -k matches_the_live_app`
+  — commit the regenerated file together with the route change.
 - **No secrets, ever, in a commit** — not in code, not in a test fixture, not in a comment,
   not even a "clearly fake" one that happens to match a real secret's shape. `gitleaks` scans
   every push and every pull request; a planted secret-shaped string must be built at runtime
