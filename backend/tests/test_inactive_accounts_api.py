@@ -25,7 +25,7 @@ from rag_app.db.models import User
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.risk import SignupTracker
 from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
-from rag_app.switches.store import accounts_suspend_user_id, set_switch
+from rag_app.switches.store import accounts_suspend_user_id, is_user_suspended, set_switch
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
@@ -177,3 +177,35 @@ def test_admin_reactivate_clears_the_suspend_switch(db_engine: Engine) -> None:
         f"/admin/inactive/accounts/{target_id}/reactivate", headers=admin_headers
     )
     assert response.status_code == 200, response.text
+
+
+def test_admin_reactivate_409s_on_a_human_admin_suspension(db_engine: Engine) -> None:
+    """Security review 2026-12-22 L4: reactivating from the inactive-accounts panel must
+    never silently lift an incident-response suspension (``admin_user_id`` set, not the
+    automatic cycle's own ``None``). Fails on the old code (200, switch cleared)."""
+    client = _client()
+    _user_headers(db_engine, days_ago=125)
+    admin_headers = _admin_headers(db_engine, stepped_up=True)
+    with Session(db_engine) as session:
+        target = session.scalar(select(User).where(User.email.like("inactive-user-%")))
+        target_id = target.id
+        acting_admin = create_admin(
+            session,
+            f"reactivate-acting-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        set_switch(
+            session,
+            switch_id=accounts_suspend_user_id(target_id),
+            category="accounts",
+            mode="on",
+            admin_user_id=acting_admin.id,
+            reason="incident response",
+        )
+        session.commit()
+    response = client.post(
+        f"/admin/inactive/accounts/{target_id}/reactivate", headers=admin_headers
+    )
+    assert response.status_code == 409, response.text
+    with Session(db_engine) as session:
+        assert is_user_suspended(session, target_id) is True

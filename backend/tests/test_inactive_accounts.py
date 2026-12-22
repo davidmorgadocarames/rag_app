@@ -13,6 +13,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
 from rag_app.accounts.inactivity import (
+    SecuritySuspensionError,
     account_status,
     list_expiring_accounts,
     reactivate_account,
@@ -302,3 +303,33 @@ def test_reactivate_account_is_false_when_not_suspended(db_engine: Engine) -> No
     user_id = _make_user(db_engine, created_at=NOW - dt.timedelta(days=1))
     with Session(db_engine) as session:
         assert reactivate_account(session, user_id) is False
+
+
+def test_reactivate_account_refuses_a_human_admin_suspension(db_engine: Engine) -> None:
+    """Security review 2026-12-22 L4: inactivity deactivation and an incident-response
+    suspension (``/admin/switches``, ``/admin/requests/.../actions``) both write the exact
+    same ``accounts:suspend_user:<id>`` switch -- a human admin action always carries a
+    non-null ``admin_user_id`` (this module's own automatic cycle always writes ``None``, see
+    ``_set_system_switch``). ``reactivate_account`` must refuse (raise), never silently lift
+    the security suspension. Fails on the old code (the old ``reactivate_account`` cleared
+    ANY suspend switch unconditionally)."""
+    user_id = _make_user(db_engine, created_at=NOW - dt.timedelta(days=1))
+    acting_admin_id = _make_user(db_engine, role="admin", created_at=NOW)
+    with Session(db_engine) as session:
+        set_switch(
+            session,
+            switch_id=accounts_suspend_user_id(user_id),
+            category="accounts",
+            mode="on",
+            admin_user_id=acting_admin_id,
+            reason="incident response",
+        )
+        session.commit()
+
+    with Session(db_engine) as session:
+        with pytest.raises(SecuritySuspensionError):
+            reactivate_account(session, user_id)
+        session.rollback()
+
+    with Session(db_engine) as session:
+        assert is_user_suspended(session, user_id) is True  # still suspended, not cleared

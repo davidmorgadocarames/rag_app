@@ -92,6 +92,24 @@ documented exception, flagged for a one-line relocation once that block merges.
   same row-lock-before-count shape as `run_inactivity_cycle`'s own guard and
   `rag_app.api.admin.admin_erase_user`'s DEC-033.
 
+**Fix round 2 (security review 2026-12-22 M2+L4, block `sec-last-admin`):**
+
+- **The last-active-admin guard moved into `rag_app.switches.store.set_switch` itself**
+  (`guard_last_active_admin`), raising `LastActiveAdminError` instead of each caller
+  re-implementing the same row-lock shape. `run_inactivity_cycle`'s own admin-deactivate step
+  (above) now just catches that exception instead of carrying its own copy of the lock/count
+  logic; the requests-panel `suspend_user` action (`rag_app.api.admin_requests`, which had NO
+  guard at all until now) inherits it for free too.
+- **"Reactivate" no longer lifts a security suspension.** Before this fix, inactivity
+  deactivation and an incident-response suspension (`/admin/switches`,
+  `/admin/requests/.../actions`) both wrote the exact same `accounts:suspend_user:<id>`
+  switch, so an admin triaging "expiring accounts" could silently undo an unrelated incident
+  suspension. `rag_app.accounts.inactivity.reactivate_account` now refuses (raises
+  `SecuritySuspensionError`, surfaced as 409) when the live switch's `admin_user_id` is not
+  `None` — this module's own `_set_system_switch` always writes `admin_user_id=None`, so a
+  human-engaged suspension (always a non-null `admin_user_id`) is distinguishable without a
+  new switch id or a migration.
+
 ## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
 
 - **A manual "reactivate" is only a grace window, not an override.** Clearing the suspend

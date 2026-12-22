@@ -185,6 +185,17 @@ def load_block_ip_cache_at_startup() -> None:
         logger.exception("block-ip cache load at startup failed")
 
 
+def current_client_ip_hmac(request: Request) -> str:
+    """The SAME ``ip_hmac`` a "block IP" admin action would build for the CALLER's own
+    current connection -- resolves the client IP the SAME way every rate limiter here
+    already does (``_client_ip``, see its own docstring) and HMACs it the SAME way
+    ``rag_app.switches.store.accounts_block_ip_id`` does. Security review 2026-12-22 M2:
+    lets a route compare a block target's ``ip_hmac`` against the ACTING admin's own, so an
+    admin can never block the IP they are themselves acting from (which would lock them
+    out, with no in-API recovery)."""
+    return audit.ip_hmac(get_settings().lockout_hmac_secret, _client_ip(request))
+
+
 def request_ip_is_blocked(request: Request) -> bool:
     """The enforcement middleware's (``rag_app.api.app``) one check -- pure cache read, NO
     DB access (see the module comment above). Resolves the client IP the SAME way every
@@ -195,8 +206,7 @@ def request_ip_is_blocked(request: Request) -> bool:
     (``rag_app.switches.store.accounts_block_ip_id``), and checks it against the cache --
     expiry-aware at lookup time (an entry's own ``expires_at`` is compared against ``now``
     here, so an expiry needs no cache refresh to take effect)."""
-    client_ip = _client_ip(request)
-    ip_hmac_value = audit.ip_hmac(get_settings().lockout_hmac_secret, client_ip)
+    ip_hmac_value = current_client_ip_hmac(request)
     with _block_ip_cache_lock:
         cache = _block_ip_cache
     if cache is None or ip_hmac_value not in cache:

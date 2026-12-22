@@ -357,6 +357,17 @@ before `CurrentUserDep` resolves one at all). Recorded as a runbook follow-up (n
 written runbook step) rather than a code change: weakening "every route, no exceptions" to
 add a self-unblock path would reopen exactly the kind of bypass an IP block exists to close.
 
+**Narrowed (security review 2026-12-22 M2, block `sec-last-admin`).** The most direct case
+of this boundary -- the acting admin submitting "block IP" against a request-log row that
+names their OWN current connection address -- is now refused (409) at WRITE time, before
+`set_switch` ever runs: `rag_app.api.admin_requests.admin_requests_action` compares the
+target row's `ip_hmac` against `rag_app.api.deps.current_client_ip_hmac(request)` (the SAME
+hmac the enforcement middleware itself would compute for that connection). The residual
+boundary above is unchanged for every OTHER path there (a different admin blocking it, a
+shared NAT/VPN address, or the admin's own address changing between submitting the action
+and the next request) -- this is a write-time guard against the single most likely
+self-inflicted case, not a general recovery mechanism.
+
 **Tests:** `backend/tests/test_block_ip_enforce.py` — blocked IP refused (generic `{"detail":
 "forbidden"}` body, no detail leak) on `/auth/login`, `/chat/stream`, `/admin/switches`
 (incl. with no credentials at all, proving the block runs before authentication) and the

@@ -41,20 +41,25 @@ import datetime as dt
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
 from rag_app.admin_audit import record_admin_action
 from rag_app.api import registry as feature_registry
 from rag_app.api.auth import CurrentUserDep
-from rag_app.api.deps import SessionDep, rate_limit_account, refresh_block_ip_cache
+from rag_app.api.deps import (
+    SessionDep,
+    current_client_ip_hmac,
+    rate_limit_account,
+    refresh_block_ip_cache,
+)
 from rag_app.api.schemas import StrictModel
 from rag_app.authz import require_permission_and_mfa
 from rag_app.csrf import require_csrf
 from rag_app.request_log import store as request_log_store
 from rag_app.rollout import RolloutValidationError
 from rag_app.switches import store as switch_store
-from rag_app.switches.store import SwitchValidationError
+from rag_app.switches.store import LastActiveAdminError, SwitchValidationError
 
 router = APIRouter()
 
@@ -167,11 +172,15 @@ def admin_requests_action(
     body: RequestActionRequest,
     admin: CurrentUserDep,
     session: SessionDep,
+    request: Request,
 ) -> RequestActionResponse:
     """Looks up the log row for the user id/IP it names, then calls straight into
     ``rag_app.switches.store`` for the actual write -- validated FIRST (never writes a row
     that fails, same discipline as ``rag_app.api.admin_switches.admin_switches_set``), then
-    audited in the SAME transaction as the write."""
+    audited in the SAME transaction as the write. ``set_switch`` itself refuses
+    (``LastActiveAdminError``, mapped to 409 below) to suspend the only remaining active
+    admin; ``block_ip`` is refused (409) when it would block the ACTING admin's own current
+    IP, which would lock them out with no in-API recovery (security review 2026-12-22 M2)."""
     row = request_log_store.get_request(session, request_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such request log row")
@@ -186,6 +195,10 @@ def admin_requests_action(
     elif body.action == "block_ip":
         if row.ip_hmac is None:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "this request has no IP to block")
+        if row.ip_hmac == current_client_ip_hmac(request):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "cannot block the IP address you are acting from"
+            )
         switch_id = switch_store.accounts_block_ip_id(row.ip_hmac)
         category, mode = "accounts", "on"
     else:  # "switch_off_feature"
@@ -208,6 +221,9 @@ def admin_requests_action(
             percentage=percentage,
             groups=groups,
         )
+    except LastActiveAdminError as exc:
+        session.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except (SwitchValidationError, RolloutValidationError) as exc:
         session.rollback()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc

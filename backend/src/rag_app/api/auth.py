@@ -65,7 +65,12 @@ from rag_app.security import (
     verify_password,
 )
 from rag_app.signup_cap import release_new_account, reserve_new_account
-from rag_app.switches.store import is_general_lockdown_active, is_user_suspended
+from rag_app.switches.store import (
+    LastActiveAdminError,
+    guard_last_live_admin,
+    is_general_lockdown_active,
+    is_user_suspended,
+)
 
 logger = logging.getLogger("rag_app.api.auth")
 
@@ -965,8 +970,23 @@ def delete_account(user: CurrentUserDep, session: SessionDep) -> MessageResponse
     (crypto-shred), scrubs the email and password hash, marks the account deleted and queues
     the tombstone; the batched purger removes the remaining rows within 24 h. 202 Accepted.
 
+    **Security review 2026-12-22 M2:** refuses (409, clear message) when the caller is an
+    admin AND the only remaining live admin account -- same ``FOR UPDATE`` row-lock count
+    shape as ``rag_app.api.admin.admin_erase_user``'s DEC-033 guard
+    (``rag_app.switches.store.guard_last_live_admin``), so self-erase stays allowed whenever
+    at least one OTHER live admin remains, exactly like that admin-triggered route already
+    does.
+
     See docs/adr/adr_phase06_gdpr_erasure.md and docs/adr/adr_phase11_stability.md.
     """
+    if user.role == "admin":
+        try:
+            guard_last_live_admin(session, user.id)
+        except LastActiveAdminError as exc:
+            session.rollback()
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "cannot erase the only remaining admin account"
+            ) from exc
     try:
         request_erasure(session, user.id)
     except OperationalError as exc:
