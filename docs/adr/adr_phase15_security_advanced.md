@@ -1876,13 +1876,20 @@ outage/misconfiguration.
 ## 15-H-containers (2026-12-21) — Non-root + read-only containers, `.next` bundle secret scan, `server-only` BFF guards (T15.11.3)
 
 **Non-root images.** `backend/Dockerfile` now creates `secrag` (uid 10001, same convention as
-`Dockerfile.jobs`) and switches to it before `EXPOSE`/`CMD`. The baked Hugging Face reranker
-cache (T11.4.2) moves from its default `/root/.cache/huggingface` to `HF_HOME=/app/.cache/
-huggingface` (set right before the download `RUN` step, so only that ~2.1-2.3 GB layer
-re-downloads once, never the cheaper pip-install layers above it) and the final `RUN
-useradd ... && chown -R secrag:secrag /app` gives the new user read access to it.
-`frontend/Dockerfile` uses `node:22-slim`'s own built-in `node` user (uid 1000) — no
-`useradd` needed there.
+`Dockerfile.jobs`). The user is created right BEFORE the reranker download step (T11.4.2),
+together with its cache dir `HF_HOME=/app/.cache/huggingface` (moved from the default
+`/root/.cache`), and the download itself runs as uid 10001 — so the user owns exactly
+`$HF_HOME` and nothing else. Everything copied afterwards (`src/`, `migrations/`,
+`alembic.ini`) stays root-owned and world-readable: the runtime user can read but never
+rewrite app code, even where the root FS is not read-only (ACA). A first version ran a final
+`chown -R secrag:secrag /app` after `COPY src` instead (DA-15-H-containers-1): on overlayfs
+that copies the whole ~2.2 GB snapshot into a new layer (image 4.6 → 6.7 GB) and, sitting
+after `COPY src`, re-ran on every commit — defeating DA-11bC-1's cached download layer.
+`test_backend_image.py` now forbids any recursive `chown`/`COPY --chown` and pins the order
+user → `USER 10001` → download → `COPY src`. `frontend/Dockerfile` uses `node:22-slim`'s own
+built-in `node` user, declared NUMERICALLY (`USER 1000:1000`, DA-15-H-containers-3): k8s
+`runAsNonRoot` can only verify a numeric uid and refuses to start a pod whose image names a
+user.
 
 **Read-only root FS.** `docker-compose.yml` sets `read_only: true` on `backend`, `frontend`,
 `migrate`, `purger`, `audit-retention` (a `/tmp` tmpfs on each) and on `db-roles` (`user:
@@ -1904,10 +1911,24 @@ baked into it at build time — most importantly a real value behind a `NEXT_PUB
 which Next inlines into the CLIENT bundle (`frontend/.next/static`) and ships to every
 browser — would otherwise never fail the gate. `scripts/gate/bundle_secret_scan.sh <dir>`
 closes that gap: `gitleaks detect --no-git --source <dir>`, reusing the EXACT gitleaks binary
-`pre-commit` already downloaded and pinned for `step_gitleaks` (`.pre-commit-config.yaml`'s
-`rev: v8.30.1`) via its own golang-language cache (`~/.cache/pre-commit/*/golangenv-default/
-bin/gitleaks`) rather than a second, separately-pinned copy — the exact binary-vs-action drift
-class F109 already found once (that file's own comment). Wired into `step_frontend`, right
+`pre-commit` already built for `step_gitleaks` rather than a second, separately-pinned copy —
+the binary-vs-action drift class F109 already found once. The binary is resolved through
+pre-commit's own repo database by (repo, the `.pre-commit-config.yaml` `rev:`), never "the
+first `golangenv-default/bin/gitleaks` in the cache" (DA-15-H-containers-6: older revs stay
+cached until `pre-commit gc` and one could stand in for the pin); a source-built hook binary
+reports no version of its own, so that database key is the only reliable pin, and a missing
+pinned rev is a missing tool (FAIL under `--full`, SKIP under `--fast`).
+A NEXT_PUBLIC_ value lands in a minified chunk as a BARE string literal — the variable name
+is gone, so the repo's name-anchored `secrag-data-master-key` rule cannot fire on it
+(DA-15-H-containers-2). Two additions cover that: a bundle-only rule
+(`secrag-bundle-bare-fernet-key`) for a quoted 43-char urlsafe-base64 + `=` literal (the
+shape of every Fernet key in this app, `DATA_MASTER_KEY` included; entropy ≥ 3.5) — kept out
+of the root `.gitleaks.toml`, where the name rule is the precise one — and a build-time check,
+`bundle_secret_scan.sh --env frontend`, run in `step_frontend` BEFORE `npm run build`: every
+`NEXT_PUBLIC_*` variable in the environment and in `frontend/.env*` (never `*.example`) is
+written to a private temp file and scanned with the same rules (values never printed), so a
+secret-shaped value fails before Next can inline it. The app uses no `NEXT_PUBLIC_` variable
+today (T12.1.7), so that check normally scans zero variables. Wired into `step_frontend`, right
 after `npm run build`, against the real `frontend/.next`. A real `docker build`/`npm run
 build` of this block's own images, scanned clean; planting a 44-char fake `DATA_MASTER_KEY`-
 shaped value into the built output made the same scan fail (exit 1) — the pytest suite
@@ -1930,13 +1951,32 @@ package: these four files are "plain TypeScript, no Next.js imports" by design (
 header comments), tested directly with `node --test`; adding the real `server-only` package
 would have added a new `frontend/package.json`/`package-lock.json` dependency outside this
 block's declared `touches` for a guarantee this repo does not otherwise need yet (none of
-these modules is imported by any client component today — confirmed by `grep`). Proven by a
-dedicated test file, `frontend/lib/bffServerOnly.test.ts`, which sets `globalThis.window`
-before a dynamic `import()` of each module (the only place in the test suite where that
-import happens for the first time in-process; every other `*.test.ts` file imports them
-statically with no `window` defined, so it would never exercise the throwing branch).
+these modules is imported by any client component today — confirmed by `grep`). The throw
+alone is runtime-only — by the time it fires in a browser the module is already in the
+client bundle — so the build-time half (DA-15-H-containers-4) is
+`frontend/lib/bffClientImports.test.ts`: it walks every `"use client"` file's imports
+(`@/` and relative, transitively, `import type` excluded since TypeScript erases it) and
+fails `npm test` — hence the gate's `frontend` step, before `next build` — if any of them
+reaches `lib/bff*`. A node test rather than an ESLint `no-restricted-imports` rule: it also
+catches the transitive case (client file → helper → bff module) and keeps
+`eslint.config.mjs` untouched. The runtime guard is proven per module by
+`frontend/lib/bffServerOnly.test.ts` (DA-15-H-containers-5): ES modules evaluate their
+dependencies first, so a plain `window = {}` + `import("./bffProxy.ts")` would reject with a
+DEPENDENCY's error and stay green without bffProxy's own guard. Each module is therefore
+imported under a unique `?serverOnlyProbe=` URL with `window` defined only while that URL is
+on the call stack, and the rejection must carry that module's own message.
 
 **Self-reported boundaries.**
+- **The bare-literal bundle rule knows one shape.** `secrag-bundle-bare-fernet-key` matches
+  the Fernet-key shape only; a different bare secret (a random hex token, a password) inlined
+  without its name would still pass the post-build scan unless gitleaks' default/prefix rules
+  recognise it (AWS/GitHub/PEM/JWT/postgres URLs do). The `--env` pre-build check narrows the
+  gap for the only inlining path Next has (`NEXT_PUBLIC_*`), but it too judges values by the
+  same rules — the real control remains "no `NEXT_PUBLIC_` secrets", which the BFF design
+  (T12.1.7) already enforces by having none.
+- **The client-import walker is regex-based.** It reads `import … from "…"`, side-effect and
+  literal dynamic imports; a computed `import(variable)` or a `require()` in a client file is
+  not followed (neither is used in this codebase).
 - **Third-party images unchanged.** `db` (pgvector/pgvector), `ollama`, `mailpit`,
   `prometheus`, `alertmanager`, `node-exporter` keep their own images' default user/FS mode —
   changing those would mean maintaining a fork of each upstream Dockerfile, outside this
