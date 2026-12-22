@@ -125,6 +125,12 @@ def load_exceptions(path: Path) -> tuple[list[AuditException], list[str]]:
         if not isinstance(added, dt.date) or isinstance(added, dt.datetime):
             errors.append(f"exception #{index}: added must be a TOML date (YYYY-MM-DD)")
             continue
+        if added > expires:
+            # DA-asvs-supply-sla-1: an added date after expires gives a negative
+            # (expires - added) lifetime, which silently bypasses the severity SLA check
+            # in evaluate() (a negative number is never ">" a positive day limit).
+            errors.append(f"exception #{index}: added must not be after expires")
+            continue
         if raw["ecosystem"] not in _ECOSYSTEMS:
             errors.append(f"exception #{index}: ecosystem must be one of {_ECOSYSTEMS}")
             continue

@@ -501,6 +501,19 @@ def test_a_missing_severity_or_added_is_a_load_error(tmp_path: Path) -> None:
     assert _audit(tmp_path, missing_added) == 1
 
 
+def test_an_added_date_after_expires_is_a_load_error(tmp_path: Path) -> None:
+    """DA-asvs-supply-sla-1: `added` after `expires` gives a negative (expires - added)
+    lifetime, which the SLA check in evaluate() never flags (a negative number is never ">"
+    a positive day limit) -- load_exceptions must reject it directly instead."""
+    added_after_expires = EXCEPTIONS.replace("added = 2027-01-15\n", "added = 2030-01-01\n")
+    entries, errors = dependency_audit.load_exceptions(
+        _write(tmp_path / "audit-exceptions.toml", added_after_expires)
+    )
+    assert len(entries) == 1  # only the valid pyjwt entry parses
+    assert errors and "added must not be after expires" in errors[0]
+    assert _audit(tmp_path, added_after_expires) == 1
+
+
 def test_an_invalid_severity_value_is_rejected(tmp_path: Path) -> None:
     bad_severity = EXCEPTIONS.replace('severity = "low"', 'severity = "urgent"')
     entries, errors = dependency_audit.load_exceptions(
