@@ -15,12 +15,33 @@ ever points at the targets `docs/security/PENTEST_ROE.md` §1 allows. Read that 
 | `images.lock` | Tool image pin tracker (tag now, digest once resolved) | ZAP reuses the gate's own already-pinned digest; the rest are tags with a TODO — resolving them needs `docker pull` + `inspect` (heavy, deferred) |
 | `LICENSES.md` | Licence record per tool (T22.0.2) | Filled in for every tool named in `PHASE_PLANNING.md`'s toolset table; confirmed against each project's own licence file (no `docker run` needed to read a licence) |
 
+## DA fix round (same night, 2026-12-22)
+
+- **DA-22-A-1** — both networks are now `internal: true` (real egress block, not only a
+  comment); `scripts/attack/tests/test_network_isolation.py` fails loud if either compose file
+  ever drops it (proven tonight to fail on the pre-fix files, pass on the fixed ones).
+- **DA-22-A-2** — `attack_require_pinned_image` (`scripts/attack/lib/common.sh`) refuses a live
+  run (`DRY_RUN=0`) when the tool's image has no `@sha256:` pin; `nuclei.sh`/`dalfox.sh`/
+  `sqlmap.sh` are still unpinned tonight, so they now refuse to go live until `images.lock` is
+  resolved (heavy, deferred). `zap.sh` is already pinned and unaffected.
+- **DA-22-A-3** — `attack_run_with_kill_watch` + `attack_poll_kill_switch`
+  (`scripts/attack/lib/common.sh`) implement the mid-scan polling the RoE always described:
+  live runs background the tool, poll for `KILL` every `ATTACK_KILL_POLL_SECONDS` (default
+  2 s), and `docker kill` the named container the moment it appears.
+- **DA-22-A-4** — `docs/security/PENTEST_ROE.md` §4 now names the real function
+  (`attack_roe_guard`, not `roe_guard`).
+- **DA-22-A-5** — `DRY_RUN` now defaults to **on** everywhere (`attack_maybe_run`,
+  `attack_require_pinned_image`, `attack_run_with_kill_watch`); a live run needs the explicit
+  `DRY_RUN=0`, never an implicit unset variable.
+
 ## Kill switch
 
 Every `scripts/attack/*.sh` wrapper checks for `~/secrag-attack-results/<run>/KILL` before
-and during a run (`docs/security/PENTEST_ROE.md` §4) — touching that file (any content, only
-its existence matters) stops the run immediately. `~/secrag-attack-results/` is outside the
-repo tree; raw tool output is never committed (§5).
+starting (`attack_kill_switch_check`) and, once live (`DRY_RUN=0`), a background watcher polls
+for it throughout the scan and kills the container the moment it appears
+(`docs/security/PENTEST_ROE.md` §4) — touching that file (any content, only its existence
+matters) stops the run. `~/secrag-attack-results/` is outside the repo tree; raw tool output is
+never committed (§5).
 
 ## Bringing the lab up (heavy — orchestrator schedules; NOT run tonight)
 

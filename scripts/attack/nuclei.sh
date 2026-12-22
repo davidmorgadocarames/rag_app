@@ -8,7 +8,9 @@
 #
 # Digest pin PENDING (security-lab/images.lock): resolving it needs `docker pull` + `docker
 # inspect`, a heavy run deferred by the no-PC-load rule for tonight's block — see the block
-# report's "Pending heavy runs". DRY_RUN=1 still exercises the full argument path without it.
+# report's "Pending heavy runs". DRY_RUN (the default) still exercises the full argument path
+# without it; attack_require_pinned_image below refuses an actual live run (DRY_RUN=0) until
+# the digest is resolved (DA-22-A-2), matching docs/security/PENTEST_ROE.md §6.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 source lib/common.sh
@@ -19,14 +21,16 @@ target="${1:?usage: nuclei.sh <target_url> [extra args...]}"
 shift || true
 
 attack_roe_guard "$target"
+attack_require_pinned_image "$NUCLEI_IMAGE"
 run_dir="$(attack_run_dir)"
 attack_kill_switch_check "$run_dir"
 
 out_dir="$run_dir/nuclei"
 mkdir -p "$out_dir"
+container_name="secrag-attack-nuclei-${RUN_ID:-$$}"
 
-attack_maybe_run "nuclei" \
-  docker run --rm -v "$out_dir:/out:rw" "$NUCLEI_IMAGE" \
+attack_run_with_kill_watch "$run_dir" "$container_name" "nuclei" \
+  docker run --rm --name "$container_name" -v "$out_dir:/out:rw" "$NUCLEI_IMAGE" \
   -u "$target" -jsonl -o /out/findings.jsonl "$@"
 
 printf '%s\n' "$out_dir/findings.jsonl"

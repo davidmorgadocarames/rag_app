@@ -16,14 +16,16 @@ target="${1:?usage: zap.sh <target_url> [extra args...]}"
 shift || true
 
 attack_roe_guard "$target"
+attack_require_pinned_image "$ZAP_IMAGE"
 run_dir="$(attack_run_dir)"
 attack_kill_switch_check "$run_dir"
 
 out_dir="$run_dir/zap"
 mkdir -p "$out_dir"
+container_name="secrag-attack-zap-${RUN_ID:-$$}"
 
-attack_maybe_run "zap-full-scan" \
-  docker run --rm -v "$out_dir:/zap/wrk/:rw" "$ZAP_IMAGE" \
+attack_run_with_kill_watch "$run_dir" "$container_name" "zap-full-scan" \
+  docker run --rm --name "$container_name" -v "$out_dir:/zap/wrk/:rw" "$ZAP_IMAGE" \
   zap-full-scan.py -t "$target" -J report.json -I "$@"
 
 printf '%s\n' "$out_dir/report.json"

@@ -6,11 +6,14 @@
 #
 # Digest pin PENDING (security-lab/images.lock) -- resolving it and pulling the image is a
 # heavy, deferred step (docker pull); see the 22-A block report's "Pending heavy runs".
+# `internal: true` (DA-22-A-1 fix) — same reasoning as compose.attack.yml's own network:
+# blocks outbound/forward routing, published ports still reach the host via DNAT.
 name: secrag-attack-juiceshop
 
 networks:
   secrag_attack_juiceshop_net:
     name: secrag_attack_juiceshop_net
+    internal: true
 
 services:
   juiceshop:

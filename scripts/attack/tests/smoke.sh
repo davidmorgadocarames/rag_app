@@ -65,6 +65,48 @@ else
 fi
 rm -rf "$run_dir"
 
+# DA-22-A-5: DRY_RUN is unset entirely (the real-world "forgotten var" case) -- must STILL
+# only print, never attempt a real docker run.
+out="$(env -u DRY_RUN RUN_ID="$RUN_ID" ./nuclei.sh http://127.0.0.1:8000/ 2>&1)"
+assert_contains "$out" "DRY_RUN nuclei:" "unset DRY_RUN defaults safe (dry-run, not live)"
+
+# DA-22-A-2: DRY_RUN=0 (live) against an UNPINNED image (nuclei has no @sha256: yet) must
+# refuse before any docker invocation -- safe to actually set DRY_RUN=0 here because the
+# refusal happens first (never reaches `docker run`).
+set +e
+out="$(DRY_RUN=0 ./nuclei.sh http://127.0.0.1:8000/ 2>&1)"
+rc=$?
+set -e
+if [[ $rc -eq 0 ]]; then
+  echo "FAIL: nuclei.sh went live with an unpinned image" >&2
+  fail=1
+else
+  assert_contains "$out" "is not pinned by digest" "unpinned image refuses a live run (DRY_RUN=0)"
+fi
+
+# DA-22-A-3: attack_poll_kill_switch's own polling loop, tested generically (no docker): a
+# background `sleep` stands in for "the tool container is still running"; touching KILL mid-run
+# must make the on-kill command fire and the process die well before its own timeout.
+source lib/common.sh
+poll_run_dir="$HOME/secrag-attack-results/$RUN_ID-poll"
+mkdir -p "$poll_run_dir"
+sleep 30 &
+sleep_pid=$!
+attack_poll_kill_switch "$poll_run_dir" "$sleep_pid" kill -TERM "$sleep_pid" &
+watcher_pid=$!
+sleep 0.5
+touch "$poll_run_dir/KILL"
+wait "$watcher_pid" 2>/dev/null || true
+sleep 0.5
+if kill -0 "$sleep_pid" 2>/dev/null; then
+  echo "FAIL: attack_poll_kill_switch did not stop the watched process after KILL appeared" >&2
+  kill -9 "$sleep_pid" 2>/dev/null || true
+  fail=1
+else
+  echo "ok: attack_poll_kill_switch stops the watched process once KILL appears mid-run"
+fi
+rm -rf "$poll_run_dir"
+
 ./check_btf.sh >/dev/null && echo "ok: check_btf.sh runs cleanly (informational, host-dependent result)"
 
 if [[ "$fail" -eq 0 ]]; then

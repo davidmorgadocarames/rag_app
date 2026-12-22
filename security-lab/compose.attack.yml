@@ -15,11 +15,20 @@
 # the mock LLM provider replaces the native Ollama host-gateway hop the dev stack uses).
 # Juice Shop (`compose.juiceshop.yml`) is a SEPARATE project on its own network — RoE §1
 # keeps the positive-control target apart from our own app's target.
+#
+# `internal: true` (DA-22-A-1 fix) is the REAL mechanism that blocks egress: a plain bridge
+# network still routes through the host's NAT gateway to the internet unless this is set — a
+# comment alone does not stop a container reaching out. Published host ports (`ports:` below)
+# are unaffected: `internal: true` only removes the network's own outbound/forward route, not
+# Docker's inbound port-publishing (DNAT), so `127.0.0.1:<port>` access from the host keeps
+# working. No service here needs host-only access beyond those published ports, so there is
+# no second, non-internal network.
 name: secrag-attack
 
 networks:
   secrag_attack_net:
     name: secrag_attack_net
+    internal: true
 
 services:
   db:

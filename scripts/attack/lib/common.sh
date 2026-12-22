@@ -5,7 +5,9 @@
 #
 # Every wrapper follows the same shape: resolve a per-run results directory, refuse to touch
 # anything outside docs/security/PENTEST_ROE.md §1's target allow-list, honour the kill switch
-# (RoE §4), then either print the command it would run (DRY_RUN=1) or run it for real.
+# (RoE §4), then either print the command it would run (the DEFAULT — DRY_RUN unset or
+# anything but "0") or run it for real (DA-22-A-5: only the EXPLICIT `DRY_RUN=0`, never an
+# implicit/forgotten unset variable).
 set -euo pipefail
 
 # ROE §1 allow-list: hostnames/URLs a wrapper may ever point at. Local targets only — Azure
@@ -50,17 +52,81 @@ attack_roe_guard() {
   return 1
 }
 
-# attack_maybe_run <description> <cmd...> — DRY_RUN=1 prints the command (one line, shell-quoted)
-# instead of running it; anything else runs it for real. Every wrapper routes its final docker
-# invocation through this so tests can exercise the whole argument-building path without Docker.
+# attack_maybe_run <description> <cmd...> — DRY_RUN defaults to 1 (DA-22-A-5: "never
+# unannounced" — a live run needs the EXPLICIT `DRY_RUN=0`, not an implicit/forgotten unset
+# variable). DRY_RUN!=0 prints the command (one line, shell-quoted) instead of running it;
+# only DRY_RUN=0 runs it for real. Every wrapper routes its final docker invocation through
+# this (or attack_run_with_kill_watch below) so tests can exercise the whole argument-building
+# path without Docker.
 attack_maybe_run() {
   local description="$1"
   shift
-  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+  if [[ "${DRY_RUN:-1}" != "0" ]]; then
     printf 'DRY_RUN %s:' "$description"
     printf ' %q' "$@"
     printf '\n'
     return 0
   fi
   "$@"
+}
+
+# attack_require_pinned_image <image_ref> — DA-22-A-2: docs/security/PENTEST_ROE.md §6 and
+# security-lab/images.lock both promise "a wrapper that cannot resolve its pinned digest yet
+# refuses to run for real and only supports --dry-run"; this is what actually enforces that
+# promise. A bare tag (no `@sha256:`) is accepted for DRY_RUN (nothing runs, nothing to pin
+# matters yet) but refused the moment a wrapper would go live.
+attack_require_pinned_image() {
+  local image="${1:?attack_require_pinned_image: image ref required}"
+  if [[ "${DRY_RUN:-1}" != "0" ]]; then
+    return 0
+  fi
+  if [[ "$image" != *"@sha256:"* ]]; then
+    echo "scripts/attack: image '$image' is not pinned by digest (security-lab/images.lock) — refusing the live run (DRY_RUN=0); resolve its digest first" >&2
+    return 1
+  fi
+}
+
+# attack_poll_kill_switch <run_dir> <pid> <on_kill_cmd...> — RoE §4 "polls for [the kill
+# switch] during a long-running scan" (DA-22-A-3): while <pid> is alive, checks every
+# ATTACK_KILL_POLL_SECONDS (default 2s) for <run_dir>/KILL; the moment it appears, runs
+# <on_kill_cmd...> (e.g. `docker kill <container>`) once and returns. Meant to run as its OWN
+# background job alongside the tool process — the caller still `wait`s on the tool's own pid
+# for the real exit code (see attack_run_with_kill_watch).
+attack_poll_kill_switch() {
+  local run_dir="$1" pid="$2"
+  shift 2
+  local interval="${ATTACK_KILL_POLL_SECONDS:-2}"
+  while kill -0 "$pid" 2>/dev/null; do
+    if [[ -e "$run_dir/KILL" ]]; then
+      echo "scripts/attack: kill switch engaged mid-scan ($run_dir/KILL) — stopping pid $pid" >&2
+      "$@" || true
+      return 0
+    fi
+    sleep "$interval"
+  done
+}
+
+# attack_run_with_kill_watch <run_dir> <container_name> <description> <cmd...> — DA-22-A-3:
+# the real (non-dry-run) counterpart of attack_maybe_run for anything long-running enough that
+# a mid-scan kill matters (a ZAP/Nuclei/Dalfox/sqlmap docker run). DRY_RUN!=0 just defers to
+# attack_maybe_run (nothing starts, nothing to watch). Live: <cmd...> MUST include
+# `--name <container_name>` so the watcher can `docker kill` it; starts <cmd...> in the
+# background, polls for the kill switch concurrently, and returns the TOOL's own exit code
+# (not the watcher's).
+attack_run_with_kill_watch() {
+  local run_dir="$1" container_name="$2" description="$3"
+  shift 3
+  if [[ "${DRY_RUN:-1}" != "0" ]]; then
+    attack_maybe_run "$description" "$@"
+    return $?
+  fi
+  "$@" &
+  local tool_pid=$!
+  attack_poll_kill_switch "$run_dir" "$tool_pid" docker kill "$container_name" &
+  local watcher_pid=$!
+  local rc=0
+  wait "$tool_pid" || rc=$?
+  kill "$watcher_pid" 2>/dev/null || true
+  wait "$watcher_pid" 2>/dev/null || true
+  return "$rc"
 }
