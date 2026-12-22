@@ -89,7 +89,7 @@ def test_send_security_alert_email_neutralises_a_crlf_subject(
     captured: dict[str, object] = {}
 
     class _FakeServer:
-        def __enter__(self) -> "_FakeServer":
+        def __enter__(self) -> _FakeServer:
             return self
 
         def __exit__(self, *exc: object) -> None:
@@ -99,9 +99,7 @@ def test_send_security_alert_email_neutralises_a_crlf_subject(
             captured["message"] = message
 
     monkeypatch.setattr(smtplib, "SMTP", lambda *a, **kw: _FakeServer())
-    ok = emailer.send_security_alert_email(
-        "ops@example.test", "Alert\r\nX-Injected: evil", "body"
-    )
+    ok = emailer.send_security_alert_email("ops@example.test", "Alert\r\nX-Injected: evil", "body")
     assert ok is True
     message = captured["message"]
     subject = message["Subject"]
@@ -113,7 +111,7 @@ def test_send_neutralises_a_crlf_subject_directly(monkeypatch: pytest.MonkeyPatc
     captured: dict[str, object] = {}
 
     class _FakeServer:
-        def __enter__(self) -> "_FakeServer":
+        def __enter__(self) -> _FakeServer:
             return self
 
         def __exit__(self, *exc: object) -> None:

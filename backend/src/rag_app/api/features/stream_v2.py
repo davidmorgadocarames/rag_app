@@ -128,9 +128,7 @@ def _owned_task(session: Session, user_id: uuid.UUID, task_id: str) -> StreamTas
         raise HTTPException(status.HTTP_404_NOT_FOUND, "task not found")
     conv = session.get(Conversation, task.conversation_id)
     if conv is None or conv.user_id != user_id:
-        record_authz_denied(
-            session, user_id=user_id, target="task_id", result="ownership_404"
-        )
+        record_authz_denied(session, user_id=user_id, target="task_id", result="ownership_404")
         raise HTTPException(status.HTTP_404_NOT_FOUND, "task not found")
     return task
 

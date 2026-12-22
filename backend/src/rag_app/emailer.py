@@ -80,9 +80,7 @@ def _record_smtp_tls_failure() -> None:
         )
         try:
             with Session(engine) as session:
-                audit.record_event(
-                    session, audit.EVENT_UNEXPECTED_ERROR, result="smtp_tls_failure"
-                )
+                audit.record_event(session, audit.EVENT_UNEXPECTED_ERROR, result="smtp_tls_failure")
                 session.commit()
         finally:
             engine.dispose()
@@ -164,9 +162,7 @@ def _send(to_email: str, subject: str, body: str, *, kind: str) -> bool:
     # so this is never worth sending partially. Explicit, independent of whatever
     # EmailMessage's own header policy happens to do.
     if _HEADER_CONTROL_CHARS_RE.search(to_email):
-        logger.warning(
-            "email not sent: To contains a control character (kind=%s)", kind
-        )
+        logger.warning("email not sent: To contains a control character (kind=%s)", kind)
         metrics.EMAIL_FAILED_TOTAL.labels(kind=kind).inc()
         return False
     if _email_sending_paused():

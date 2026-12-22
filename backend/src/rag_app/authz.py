@@ -210,7 +210,14 @@ def require_permission(
     if route is not None:
         _register(route[0], route[1], permission, requires_mfa=False, matrix=matrix)
 
-    def _dependency(user: CurrentUserDep, session: Session = Depends(get_session)) -> User:
+    # B008 (ruff): `Depends(...)` as a literal default is the standard FastAPI idiom (not the
+    # mutable-call bugbear B008 is really about); needed here, unlike `api.deps.SessionDep`'s
+    # `Annotated` form, so a direct non-FastAPI call with NO `session=` still has a usable
+    # default to fall back on (see the module docstring).
+    def _dependency(
+        user: CurrentUserDep,
+        session: Session = Depends(get_session),  # noqa: B008
+    ) -> User:
         granted = ROLE_PERMISSIONS.get(user.role, frozenset())
         if permission not in ALL_PERMISSIONS or permission not in granted:
             record_authz_denied(
@@ -260,13 +267,13 @@ def require_permission_and_mfa(
         _register(route[0], route[1], permission, requires_mfa=True, matrix=matrix)
 
     def _dependency(
-        user: CurrentUserDep, http: Request, session: Session = Depends(get_session)
+        user: CurrentUserDep,
+        http: Request,
+        session: Session = Depends(get_session),  # noqa: B008
     ) -> User:
         checked = base(user, session)
         if getattr(http.state, "mfa_verified_at", None) is None:
-            record_authz_denied(
-                session, user_id=user.id, target=permission, result="mfa_required"
-            )
+            record_authz_denied(session, user_id=user.id, target=permission, result="mfa_required")
             raise HTTPException(status.HTTP_403_FORBIDDEN, "MFA step-up required")
         return checked
 
