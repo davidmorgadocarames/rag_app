@@ -3745,13 +3745,18 @@ previously-wrongly-abstained reply.
   narrowness precedent) — a free-form paraphrase outside it falls through to the normal
   pipeline (most likely a `followup`/`ambiguous` turn, never a crash), not a wider NLU match.
   Widening it is a product decision for a later block.
-- `_coverage_followup_answer` is wired only into `answer_question_stream`; the golden-set
-  dialogue harness (`rag_app.eval.runner.evaluate_dialogues`) does not yet have the same
-  short-circuit, so this block proves the mechanism with direct, production-code-path
-  integration tests (`backend/tests/test_generation_sufficiency.py`) rather than golden-set
-  dialogue items run through the gate's own eval step — a deliberate scope decision (see the
-  block's own report), not an oversight; wiring it into the eval harness too is a small,
-  independent follow-up if the user wants it gate-measured.
+- `_coverage_followup_answer` was, at this block's own close, wired only into
+  `answer_question_stream`; the golden-set dialogue harness (`rag_app.eval.runner
+  .evaluate_dialogues`) did not yet have the same short-circuit, so this block proved the
+  mechanism only with direct, production-code-path integration tests
+  (`backend/tests/test_generation_sufficiency.py`) — a deliberate scope decision (see the
+  block's own report), not an oversight. **Resolved by block `coverage-followup-eval`**
+  (2026-12-21, user decision 2026-12-18 22:50 option A): `evaluate_dialogues` now carries the
+  SAME short-circuit (checked before `understand()`, same placement), with real en/es
+  golden-set v2 items (`coverage-followup-oscmd`, `es-coverage-followup-oscmd`,
+  `coverage-followup-negative`), live-verified byte-identical across repeated runs against the
+  real dev DB/model — see `docs/ABSTENTION_CONTRACT.md`'s own "How the gate measures the
+  follow-up" section for the design.
 
 ### Fix round 1 (2026-12-19): the idle `gate.sh --full` `eval` FAIL was a real regression, not load
 

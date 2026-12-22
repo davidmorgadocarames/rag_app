@@ -18,10 +18,17 @@ httpx==0.28.1
 # Reranking: cross-encoder (bge-reranker) via sentence-transformers. torch (CPU) is pinned in
 # requirements-torch.txt (own index). The Hugging Face stack is pinned explicitly: the model
 # loader is a supply-chain surface (DA-B-7); the model revision itself is pinned in config.py.
-sentence-transformers==6.1.0
-transformers==5.17.0
-huggingface-hub==1.33.0
-tokenizers==0.23.2
+# transformers 5.25.0 fixes CVE-2026-145808 / GHSA-p9cj-vqc4-6qf6 (`transformers serve`'s
+# model-pin bypass -- not reachable here, SecRAG never runs that CLI command, but the fixed
+# version removes the need for an exception). huggingface-hub/tokenizers/sentence-transformers
+# move together: transformers>=5.25.0 requires huggingface-hub>=2.4.0,<3.0, which conflicts
+# with sentence-transformers 6.1.0's huggingface-hub<2.0.0 (relaxed to <3.0.0 in 6.2.0+) and
+# with tokenizers 0.23.2's huggingface-hub<2.0 (relaxed to <3.0 in 0.23.3); safetensors is
+# unaffected (still satisfies transformers' >=0.8.0, left unchanged).
+sentence-transformers==6.2.0
+transformers==5.25.0
+huggingface-hub==2.8.0
+tokenizers==0.23.3
 safetensors==0.8.0
 # torch requires setuptools on Python >= 3.12; pinned so its advisory fix is not left to
 # whatever version the installer brings (D-2026-09-27-6 a1).
@@ -48,6 +55,10 @@ pyotp==2.9.0
 # in-process on the text only (no files, no subprocess); its optional online "verify" step is
 # explicitly disabled by rag_app.codefix.input.secrets, so a scan never makes a network call.
 detect-secrets==1.5.0
+
+# Declared directly (DA-15-model-be-8): imported by rag_app.devtools.scenario_catalogue
+# (part of the shipped src tree), previously only a transitive dependency of uvicorn[standard].
+PyYAML==6.0.3
 
 # Transitive dependencies with no requirement line of their own, pinned explicitly so their
 # own advisory fixes are not left to whatever version pip's resolver picks (same convention as
