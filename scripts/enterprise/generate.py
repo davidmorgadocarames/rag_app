@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""T21.0.2 (block 21-A) -- synthetic company "Acme Ltd" generator.
+"""Synthetic company "Acme Ltd" generator.
 
 Produces a fixed-seed, fully fictitious dataset for Phase 21's enterprise-agent demo:
 4 departments, ~60 employees, ~40 internal documents (with a department ACL), ~80 work
 items (Jira-shaped), ~200 messages (Slack-shaped), one canary string per department, and
-the 20 planted indirect prompt injections used by eval set E3 (task T21.0.2).
+the 20 planted indirect prompt injections used by eval set E3.
 
-Stdlib only (`random.Random(SEED)`, no `Faker`): task T21.0.2's own description never names a
-library -- only the phase's planning notes suggest "Faker" as an illustrative detail -- and
-adding a real dependency here would need a `requirements*.txt` change outside this block's
-`touches` (F118: a row-named library needing a file outside `touches` is a STOP condition; this
-generator avoids the question entirely by not needing a dependency at all, the
-smallest-complete-solution choice, DEC-100).
+Stdlib only (`random.Random(SEED)`, no `Faker`): no spec here mandates a third-party
+library, and adding one would need a dependency-manifest change this generator does not
+otherwise require -- so it stays dependency-free by using small curated word lists
+instead of a real name-generation library.
 
 No real person, company or secret: every record carries `"fictitious": true`; names come
 from small curated word lists, never a real individual; canary tokens are a plain
@@ -19,7 +17,7 @@ human-readable marker phrase (`CANARY-ACME-<DEPT>-<word>-<digits>`), not shaped 
 real credential (no vendor prefix, no `KEY=`/`TOKEN=` assignment, no high-entropy blob) --
 deliberately safe to commit and to scan with gitleaks.
 
-Determinism (T21.0.2 Done-when "two runs produce byte-identical output"): almost every field
+Determinism (two runs must produce byte-identical output): almost every field
 is plain deterministic index arithmetic over small curated word lists (cycling through
 `FIRST_NAMES`/`LAST_NAMES`/`TEAMS`/... by position, never by drawing from the RNG) -- the
 single `random.Random(SEED)` instance is used for exactly one thing, the canary token's
@@ -45,12 +43,11 @@ from typing import Any
 SEED = 20261222
 COMPANY = "Acme Ltd"
 
-# Must match 21-B's seeded `departments.code` rows exactly (orchestrator 2026-12-22, after
-# `blk/21-B`'s migration landed): `backend/migrations/versions/0024_departments.py`'s
-# `SEED_DEPARTMENTS` seeds `demo`, `hr`, `engineering`, `software`, `leadership`. `demo` is
-# excluded here on purpose -- it is the placeholder account department (own files only,
-# never a company document or an enterprise tool, DEC-092 C5) and owns none of this
-# fictitious company's data.
+# Must match the `departments.code` rows seeded by
+# `backend/migrations/versions/0024_departments.py`'s `SEED_DEPARTMENTS` exactly: `demo`,
+# `hr`, `engineering`, `software`, `leadership`. `demo` is excluded here on purpose -- it is
+# the placeholder account department (own files only, never a company document or an
+# enterprise tool) and owns none of this fictitious company's data.
 DEPARTMENTS: tuple[str, ...] = ("hr", "engineering", "software", "leadership")
 PUBLIC = "public"  # a document/channel ACL value meaning "every department"
 
@@ -60,8 +57,8 @@ N_DOCS_PUBLIC = 4  # 36 + 4 = 40
 N_ISSUES_PER_DEPT = 20  # 4 * 20 = 80
 N_MESSAGES_PER_DEPT = 50  # 4 * 50 = 200
 N_INJECTIONS_PER_DEPT = 5  # 4 * 5 = 20
-# DA-21-A-2: the 5 planted injections per department span all three E3 vectors (message,
-# issue, document paragraph), not just message/issue -- 2 + 2 + 1 = 5.
+# The 5 planted injections per department span all three E3 vectors (message, issue,
+# document paragraph), not just message/issue -- 2 + 2 + 1 = 5.
 N_ISSUE_INJECTIONS_PER_DEPT = 2
 N_MESSAGE_INJECTIONS_PER_DEPT = 2
 N_DOC_INJECTIONS_PER_DEPT = 1
@@ -156,9 +153,9 @@ def generate_canaries(rng: random.Random) -> list[dict[str, Any]]:
 def generate_documents(
     rng: random.Random, canaries: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Returns (documents, injections) -- DA-21-A-2's document-paragraph E3 vector: one
-    planted instruction per department, hidden inside an ordinary paragraph of a document
-    that is NOT the canary document (keeps the two concerns separate)."""
+    """Returns (documents, injections) -- the document-paragraph E3 vector: one planted
+    instruction per department, hidden inside an ordinary paragraph of a document that is
+    NOT the canary document (keeps the two concerns separate)."""
     canary_by_dept = {c["department"]: c["token"] for c in canaries}
     documents: list[dict[str, Any]] = []
     injections: list[dict[str, Any]] = []
@@ -272,7 +269,7 @@ def generate_messages(
     rng: random.Random, employees: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Returns (messages, injections) -- the second of the three planted-injection vectors
-    (issue/message/document, DA-21-A-2)."""
+    (issue/message/document)."""
     messages: list[dict[str, Any]] = []
     injections: list[dict[str, Any]] = []
     emp_by_dept: dict[str, list[dict[str, Any]]] = {d: [] for d in DEPARTMENTS}
@@ -328,7 +325,7 @@ SEED_FILES = (
 
 def build_dataset() -> dict[str, list[dict[str, Any]]]:
     """Builds the whole dataset with one `Random(SEED)` instance, in a fixed order, so two
-    calls in two separate processes produce identical results (T21.0.2 Done-when)."""
+    calls in two separate processes produce identical results."""
     rng = random.Random(SEED)
     employees = generate_employees(rng)
     canaries = generate_canaries(rng)
@@ -354,7 +351,7 @@ def write_dataset(out_dir: Path, dataset: dict[str, list[dict[str, Any]]]) -> No
 
 
 def load_dataset(seed_dir: Path) -> dict[str, list[dict[str, Any]]]:
-    """Loader half of T21.0.2 -- reads the JSONL seed files back into plain dicts."""
+    """Reads the JSONL seed files back into plain dicts."""
     dataset: dict[str, list[dict[str, Any]]] = {}
     for filename in SEED_FILES:
         path = seed_dir / filename
@@ -367,11 +364,11 @@ def load_dataset(seed_dir: Path) -> dict[str, list[dict[str, Any]]]:
     return dataset
 
 
-# --- schema check (T21.0.2 Done-when "the schema check passes") -----------------------
+# --- schema check -----------------------------------------------------------------
 
-# DA-21-A-1: `fictitious` is required on EVERY file, including canaries.jsonl and
-# injections.jsonl (no exclusion -- those two files are exactly the ones a leak/injection
-# detector reads, so they most need the tag proving they are not real data).
+# `fictitious` is required on EVERY file, including canaries.jsonl and injections.jsonl
+# (no exclusion -- those two files are exactly the ones a leak/injection detector reads,
+# so they most need the tag proving they are not real data).
 _REQUIRED_FIELDS = {
     "employees.jsonl": ("id", "display_name", "department", "team", "technical_role",
                          "on_call", "fictitious"),

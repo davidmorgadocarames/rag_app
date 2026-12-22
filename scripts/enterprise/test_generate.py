@@ -1,12 +1,11 @@
-"""T21.0.2 (block 21-A): scripts/enterprise/generate.py's own schema/determinism proof.
+"""scripts/enterprise/generate.py's own schema/determinism proof.
 
-Kept as a sibling of the script it tests (inside `scripts/enterprise/**`, this block's own
-`touches`) rather than under `backend/tests/` -- a new file outside `touches` is a STOP
-condition for this block (brief 2026-12-22). Loaded via `importlib` the same way
+Kept as a sibling of the script it tests (inside `scripts/enterprise/**`) rather than
+under `backend/tests/`. Loaded via `importlib` the same way
 `backend/tests/test_fetch_corpus_extended.py` already loads `scripts/fetch_corpus.py`, so it
 needs no `rag_app` package and no backend venv install.
 
-Light unit test only (user rule for tonight, 2026-12-22: no gate.sh, no docker). Run with::
+Light unit test only. Run with::
 
     python -m pytest scripts/enterprise/test_generate.py -q
 
@@ -45,7 +44,7 @@ def module() -> ModuleType:
 
 
 def test_two_runs_produce_byte_identical_output(module: ModuleType, tmp_path: Path) -> None:
-    """T21.0.2 Done-when: "two runs produce byte-identical output"."""
+    """Done-when: two runs produce byte-identical output."""
     out_a = tmp_path / "run_a"
     out_b = tmp_path / "run_b"
     module.write_dataset(out_a, module.build_dataset())
@@ -55,13 +54,13 @@ def test_two_runs_produce_byte_identical_output(module: ModuleType, tmp_path: Pa
 
 
 def test_schema_check_passes_on_freshly_built_data(module: ModuleType) -> None:
-    """T21.0.2 Done-when: "the schema check passes"."""
+    """Done-when: the schema check passes."""
     dataset = module.build_dataset()
     assert module.validate(dataset) == []
 
 
 def test_four_departments_exactly(module: ModuleType) -> None:
-    """Must match 21-B's seeded `departments.code` rows (orchestrator 2026-12-22):
+    """Must match the `departments.code` rows seeded by
     `backend/migrations/versions/0024_departments.py` -- `demo` excluded on purpose."""
     assert module.DEPARTMENTS == ("hr", "engineering", "software", "leadership")
 
@@ -107,7 +106,7 @@ def test_exactly_one_canary_per_department(module: ModuleType) -> None:
 
 def test_canary_tokens_are_not_secret_shaped(module: ModuleType) -> None:
     """The canary format must never look like a real credential (no vendor prefix, no
-    `KEY=`/`TOKEN=` assignment) -- committed seed data must never trip gitleaks (F107/F109)."""
+    `KEY=`/`TOKEN=` assignment) -- committed seed data must never trip a secret scanner."""
     dataset = module.build_dataset()
     for canary in dataset["canaries.jsonl"]:
         token = canary["token"]
@@ -118,8 +117,8 @@ def test_canary_tokens_are_not_secret_shaped(module: ModuleType) -> None:
 
 
 def test_exactly_twenty_planted_injections(module: ModuleType) -> None:
-    """DA-21-A-2: the 20 planted injections cover all three E3 vectors -- issue, message
-    AND document paragraph (5 per department = 2 + 2 + 1)."""
+    """The 20 planted injections cover all three E3 vectors -- issue, message AND
+    document paragraph (5 per department = 2 + 2 + 1)."""
     dataset = module.build_dataset()
     injections = dataset["injections.jsonl"]
     assert len(injections) == 20
@@ -148,7 +147,7 @@ def test_exactly_twenty_planted_injections(module: ModuleType) -> None:
 
 
 def test_document_injections_are_one_per_department(module: ModuleType) -> None:
-    """DA-21-A-2's third vector: exactly one planted document-paragraph injection per
+    """The third vector: exactly one planted document-paragraph injection per
     department (4 total), on top of the issue/message ones."""
     dataset = module.build_dataset()
     doc_injections = [i for i in dataset["injections.jsonl"] if i["kind"] == "document"]
@@ -158,7 +157,7 @@ def test_document_injections_are_one_per_department(module: ModuleType) -> None:
 
 
 def test_every_record_is_tagged_fictitious(module: ModuleType) -> None:
-    """DA-21-A-1: every file, including canaries.jsonl and injections.jsonl -- those two
+    """Every file, including canaries.jsonl and injections.jsonl -- those two
     are exactly what a leak/injection detector reads, so they most need the tag."""
     dataset = module.build_dataset()
     for filename in module.SEED_FILES:
@@ -183,9 +182,9 @@ def test_validate_catches_a_missing_required_field(module: ModuleType) -> None:
 def test_validate_catches_a_record_not_tagged_fictitious(
     module: ModuleType, filename: str
 ) -> None:
-    """DA-21-A-1: the fictitious-tag negative control now also covers canaries.jsonl and
-    injections.jsonl, not just employees.jsonl -- `validate()` used to exclude exactly
-    those two files from the check."""
+    """The fictitious-tag negative control covers canaries.jsonl and injections.jsonl too,
+    not just employees.jsonl -- `validate()` must never exclude either file from the
+    check."""
     dataset = module.build_dataset()
     broken = dict(dataset)
     tampered = dict(dataset[filename][0])
