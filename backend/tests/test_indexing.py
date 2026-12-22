@@ -335,14 +335,40 @@ def test_activate_corpus_version_flips_active_and_rebuilds_the_partial_index() -
     activate_corpus_version(session, 3)
 
     executed_sql = [str(c.args[0]) for c in session.execute.call_args_list if c.args]
-    assert any("SET active = false" in sql for sql in executed_sql)
-    assert any("SET active = true WHERE version = :v" in sql for sql in executed_sql)
+    assert any(
+        "SET active = false" in sql and "retired_at = COALESCE" in sql for sql in executed_sql
+    )
+    assert any(
+        "SET active = true" in sql and "retired_at = NULL" in sql and "version = :v" in sql
+        for sql in executed_sql
+    )
     assert any("DROP INDEX IF EXISTS ix_chunks_embedding_active" in sql for sql in executed_sql)
     assert any(
         "CREATE INDEX ix_chunks_embedding_active" in sql and "corpus_version = 3" in sql
         for sql in executed_sql
     )
     session.commit.assert_called_once()
+
+
+def test_activate_corpus_version_marks_the_deactivated_row_retired_and_clears_the_new_one() -> None:
+    """L7 (security review 2026-12-22): `rag_app.agents.tools.compare_corpus_versions`
+    needs to tell "was active before" apart from "never promoted" -- fails on old code
+    (the old SQL never mentions `retired_at` at all, so a later block has no signal to
+    read)."""
+    session = MagicMock()
+    session.execute.return_value.first.return_value = (1,)
+
+    activate_corpus_version(session, 3)
+
+    executed = [
+        (str(c.args[0]), dict(c.args[1]) if len(c.args) > 1 else {})
+        for c in session.execute.call_args_list
+        if c.args
+    ]
+    deactivate = next(sql for sql, _params in executed if "retired_at = COALESCE" in sql)
+    assert "active = true" in deactivate and "version != :v" in deactivate
+    activate = next((sql, params) for sql, params in executed if "retired_at = NULL" in sql)
+    assert activate[1]["v"] == 3
 
 
 # --- T17.pre.3 (block 17-B): explicit --activate CLI, separate from indexing ---------------

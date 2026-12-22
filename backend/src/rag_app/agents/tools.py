@@ -23,12 +23,29 @@ the only scope rule that exists for corpus rows -- the active ``corpus_versions`
 same filter ``rag_app.retrieval`` uses -- and its :func:`_department_clause` hook is where
 21-B/21-C plug the department filter, without touching any tool. A read may name an
 explicit corpus version instead (``compare_corpus_versions``' two sides); code checks it
-against the registered ``corpus_versions`` rows first (fail closed). No schema change.
+against the registered ``corpus_versions`` rows first (fail closed) -- **L7** (security
+review 2026-12-22): "registered" means active OR previously active (``retired_at IS NOT
+NULL``), never every row ever inserted, so a shadow-exam candidate that has not been
+promoted yet is never readable through this tool. No schema change (``retired_at`` already
+exists, unused, since migration 0019; :func:`rag_app.indexing.activate_corpus_version` now
+sets/clears it).
 
 **Exposure (DEC-153 H2):** every :class:`ToolSpec` carries ``exposure`` =
 ``"internal"`` (default -- fail closed: only our own in-process agent may see it) or
 ``"external"`` (also listable by external MCP clients over ``/api/mcp``, block 17-F, through
 :func:`rag_app.agents.registry.external_tool_names`).
+
+**M4 (security review 2026-12-22, agent-tool-bounds):** every :class:`ToolSpec` also carries
+an ``args_model`` (a :class:`pydantic.BaseModel` subclass below) that
+:func:`rag_app.agents.registry.call_tool` validates BEFORE ``ToolSpec.run`` ever sees the
+kwargs -- a model-supplied (or external-MCP-supplied) argument that is the wrong type, too
+long, or an unexpected extra key is refused with
+:class:`rag_app.agents.registry.ToolArgumentError`, never reaching the tool body.
+``verify_content_against_corpus`` additionally caps the number of sentence-level reranks
+per call (:data:`MAX_VERIFY_CLAIMS`) -- that cap depends on how many SENTENCES ``content``
+splits into, not on its raw character count, so it lives in the tool body, not the schema.
+``get_document_section``'s ``section`` is escaped before it reaches ``ILIKE`` (see
+:func:`_escape_ilike`) so a model-supplied wildcard can never widen the match.
 
 **Residual risk (disclosed, not hidden):** this block's tests exercise the tool CONTRACT
 (registration, untrusted wrapping, refusal) with fakes, not a DB-backed integration test
@@ -44,6 +61,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import RowMapping, text
 from sqlalchemy.orm import Session
 
@@ -78,6 +96,10 @@ class ToolSpec:
     # DEC-153 H2: default internal (fail closed) -- a tool is listed to external MCP clients
     # only when its entry says so explicitly.
     exposure: Exposure = "internal"
+    # M4: the schema `call_tool` validates kwargs against before `run` ever sees them.
+    # `None` only for ad-hoc test fixtures that never go through `call_tool` -- every
+    # SHIPPED tool below names one.
+    args_model: type[BaseModel] | None = None
 
     def __post_init__(self) -> None:
         # The Literal is not enforced at runtime; a typo must not silently become a third,
@@ -160,7 +182,17 @@ def _scoped_chunk_rows(
     if session is None:
         return []
     if corpus_version is not None:
-        registered = set(session.scalars(text("SELECT version FROM corpus_versions")).all())
+        # L7: active-or-previously-active only -- a row that was inserted (`register_
+        # corpus_version`) but never promoted (never `active`) has `retired_at IS NULL`
+        # and `active = false`, so it is excluded here even though it is a real,
+        # registered row (e.g. a shadow-exam candidate under review).
+        registered = set(
+            session.scalars(
+                text(
+                    "SELECT version FROM corpus_versions WHERE active OR retired_at IS NOT NULL"
+                )
+            ).all()
+        )
         if corpus_version not in registered:
             raise UnknownCorpusVersionError("unknown corpus version")
     department_sql, department_params = _department_clause(scope)
@@ -183,6 +215,13 @@ def _scoped_chunk_rows(
 
 def _max_snippet(text_value: str, limit: int = 400) -> str:
     return text_value if len(text_value) <= limit else text_value[:limit] + "…"
+
+
+def _escape_ilike(value: str) -> str:
+    """M4: escapes ``%``/``_`` (ILIKE wildcards) and the escape character itself so a
+    model-supplied ``section`` can never widen the match pattern -- Postgres's LIKE/ILIKE
+    default escape character is already backslash, so no ``ESCAPE`` clause is needed."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def search_corpus(ctx: ToolContext, query: str) -> str:
@@ -209,7 +248,7 @@ def get_document_section(ctx: ToolContext, document: str, section: str) -> str:
         ctx,
         "c.heading, c.text",
         "d.slug = :slug AND c.heading ILIKE :section",
-        {"slug": document, "section": f"%{section}%"},
+        {"slug": document, "section": f"%{_escape_ilike(section)}%"},
         "ORDER BY c.ordinal LIMIT 5",
     )
     if not rows:
@@ -284,18 +323,69 @@ def _claim_supported(ctx: ToolContext, claim: str) -> tuple[bool, str | None]:
     return overlap >= 0.5, chunks[0].chunk_uid
 
 
+# M4: each claim costs one hybrid search + cross-encoder rerank on the SHARED,
+# concurrency-capped reranker (T11.4.1 -- one process-wide instance). An unbounded
+# `content` (thousands of sentences) would starve every other chat user's rerank slot --
+# capped here, in the tool body, because the cost is per SENTENCE (derived by splitting
+# `content`), not per raw character (the argument schema's `max_length` is a separate,
+# coarser backstop on the input itself).
+MAX_VERIFY_CLAIMS = 20
+
+
 def verify_content_against_corpus(ctx: ToolContext, content: str, scope: str | None = None) -> str:
     """Splits ``content`` into claims (sentences) and verdicts each one supported/unsupported
-    against the corpus -- short quotes only, never a whole section returned verbatim."""
+    against the corpus -- short quotes only, never a whole section returned verbatim. Stops
+    after :data:`MAX_VERIFY_CLAIMS` claims (M4) and says so in the output."""
     claims = [c.strip() for c in _SENTENCE_SPLIT_RE.split(content) if c.strip()]
     if not claims:
         return wrap_untrusted(VERIFY_CONTENT_AGAINST_CORPUS, "")
+    truncated = len(claims) > MAX_VERIFY_CLAIMS
+    claims = claims[:MAX_VERIFY_CLAIMS]
     lines = []
     for claim in claims:
         supported, chunk_uid = _claim_supported(ctx, claim)
         verdict = f"supported [{chunk_uid}]" if supported and chunk_uid else "unsupported"
         lines.append(f"{verdict}: {_max_snippet(claim, 160)}")
+    if truncated:
+        lines.append(f"(truncated at {MAX_VERIFY_CLAIMS} claims)")
     return wrap_untrusted(VERIFY_CONTENT_AGAINST_CORPUS, "\n".join(lines))
+
+
+# --- M4: per-tool argument schemas (`rag_app.agents.registry.call_tool` validates against
+# these BEFORE `run` ever sees the kwargs) ---------------------------------------------------
+
+
+class ToolArgsModel(BaseModel):
+    """Base for every tool's argument schema: unexpected keys are rejected (same
+    mass-assignment defence as the API's ``StrictModel``, ``rag_app.api.schemas`` -- not
+    reused directly to keep ``rag_app.agents`` free of an ``rag_app.api`` import) and every
+    field below carries a ``max_length``/``strict`` bound, so a model-supplied kwarg can
+    never be an unbounded string or a type-confused int/bool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class SearchCorpusArgs(ToolArgsModel):
+    query: str = Field(min_length=1, max_length=2000)
+
+
+class GetDocumentSectionArgs(ToolArgsModel):
+    document: str = Field(min_length=1, max_length=255)
+    section: str = Field(min_length=1, max_length=255)
+
+
+class CompareCorpusVersionsArgs(ToolArgsModel):
+    document: str = Field(min_length=1, max_length=255)
+    # `strict=True`: a bool or a numeric string must never coerce into a version number --
+    # the tool body's own `_scoped_chunk_rows` check (isinstance, bool excluded) is kept too
+    # (defence in depth), but a direct `call_tool` caller is refused here, earlier.
+    from_version: int = Field(strict=True)
+    to_version: int = Field(strict=True)
+
+
+class VerifyContentAgainstCorpusArgs(ToolArgsModel):
+    content: str = Field(min_length=1, max_length=20_000)
+    scope: str | None = Field(default=None, max_length=255)
 
 
 TOOL_SPECS: dict[str, ToolSpec] = {
@@ -305,6 +395,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         simple=True,
         run=search_corpus,
         exposure="external",
+        args_model=SearchCorpusArgs,
     ),
     GET_DOCUMENT_SECTION: ToolSpec(
         GET_DOCUMENT_SECTION,
@@ -312,6 +403,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         simple=True,
         run=get_document_section,
         exposure="external",
+        args_model=GetDocumentSectionArgs,
     ),
     COMPARE_CORPUS_VERSIONS: ToolSpec(
         COMPARE_CORPUS_VERSIONS,
@@ -319,6 +411,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         simple=False,
         run=compare_corpus_versions,
         exposure="external",
+        args_model=CompareCorpusVersionsArgs,
     ),
     VERIFY_CONTENT_AGAINST_CORPUS: ToolSpec(
         VERIFY_CONTENT_AGAINST_CORPUS,
@@ -326,6 +419,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         simple=False,
         run=verify_content_against_corpus,
         exposure="external",
+        args_model=VerifyContentAgainstCorpusArgs,
     ),
 }
 

@@ -19,12 +19,20 @@ Nothing calls :func:`build_allow_list`/:func:`call_tool` from the live router ye
 dormant -- see the ADR): the ``artifact_request`` intent below is not emitted by
 ``rag_app.assistant.router`` today, so this module is exercised only by its own unit tests
 and by :mod:`rag_app.agents.graph` until a later block (17-C2/17-D1) wires a live caller.
+
+**M4 (security review 2026-12-22):** :func:`call_tool` validates ``kwargs`` against the
+called tool's ``ToolSpec.args_model`` (a pydantic schema, ``rag_app.agents.tools``) BEFORE
+``ToolSpec.run`` ever sees them -- a schema violation raises :class:`ToolArgumentError`, a
+clear, structured refusal distinct from :class:`ToolNotAllowedError` (that one is about
+WHICH tool, this one is about the SHAPE of its arguments). A spec with no ``args_model``
+(only test fixtures ship one) is passed through unvalidated, same as before this block.
 """
 
 from __future__ import annotations
 
 import logging
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from rag_app.agents.tools import (
@@ -80,6 +88,14 @@ class ToolTableError(ValueError):
 
 class ToolNotAllowedError(RuntimeError):
     """A tool outside the current request's allow-list was called."""
+
+
+class ToolArgumentError(ValueError):
+    """M4: a model-supplied tool argument fails the tool's registered schema (wrong type,
+    too long, missing, or an unexpected extra key). Raised by :func:`call_tool` BEFORE
+    ``ToolSpec.run`` ever sees the kwargs (fail closed) -- distinct from
+    :class:`ToolNotAllowedError`, which is about the tool identity, not its arguments'
+    shape."""
 
 
 def validate_tool_table(
@@ -163,6 +179,17 @@ def call_tool(
     session: Session | None = ctx.session
     if session is not None and switches_store.is_tool_switched_off(session, name):
         raise ToolNotAllowedError(f"tool {name!r} is switched off")
+    # M4: validated BEFORE `run` ever sees the kwargs (fail closed) -- a schema violation
+    # never reaches the tool body, where it could do unbounded work (e.g. a rerank per
+    # sentence of an oversized `content`) before failing.
+    if spec.args_model is not None:
+        try:
+            validated = spec.args_model(**kwargs)
+        except ValidationError as exc:
+            raise ToolArgumentError(
+                f"tool {name!r} got invalid arguments ({exc.error_count()} error(s))"
+            ) from exc
+        kwargs = validated.model_dump()
     # T17.1.4 "audit per step": a structured, content-free log line (tool name + kwarg keys
     # only, never a value -- a value could be a user claim/query). The durable, persisted
     # `audit_events` row is deferred to the block that also adds a migration (17-C2) -- see

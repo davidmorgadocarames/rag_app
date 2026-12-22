@@ -255,6 +255,16 @@ def activate_corpus_version(session: Session, version: int) -> None:
     one. "Rollback of any corpus change = activate the previous version"
     (the project plan Sec 17.pre): calling this with the previous version IS the
     rollback -- no chunk/document data is touched, only which version is searched.
+
+    **L7 (security review 2026-12-22, fold into block `agent-tool-bounds`):** the row being
+    switched AWAY from gets ``retired_at`` set (its FIRST, not latest, deactivation --
+    ``COALESCE`` keeps the earliest timestamp) so
+    ``rag_app.agents.tools.compare_corpus_versions`` can tell "was active before" apart from
+    "never promoted" (a shadow-exam candidate under review) with no new column -- migration
+    0019 already added ``retired_at``, unused until now. The newly active row gets its own
+    ``retired_at`` cleared (it is active now, not retired) -- this is what makes "activate
+    the previous version" (the rollback case above) a real, readable rollback rather than a
+    version that stays refused by that tool.
     """
     exists = session.execute(
         text("SELECT 1 FROM corpus_versions WHERE version = :v"), {"v": version}
@@ -262,9 +272,16 @@ def activate_corpus_version(session: Session, version: int) -> None:
     if exists is None:
         raise ValueError(f"corpus version {version} has no corpus_versions row -- index it first")
 
-    session.execute(text("UPDATE corpus_versions SET active = false"))
     session.execute(
-        text("UPDATE corpus_versions SET active = true WHERE version = :v"), {"v": version}
+        text(
+            "UPDATE corpus_versions SET active = false, "
+            "retired_at = COALESCE(retired_at, now()) WHERE active = true AND version != :v"
+        ),
+        {"v": version},
+    )
+    session.execute(
+        text("UPDATE corpus_versions SET active = true, retired_at = NULL WHERE version = :v"),
+        {"v": version},
     )
     session.execute(text("DROP INDEX IF EXISTS ix_chunks_embedding_active"))
     session.execute(
