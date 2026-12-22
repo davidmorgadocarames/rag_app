@@ -47,7 +47,7 @@ test("an admin can enrol MFA, step up, and see the redesigned dashboard shell", 
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
 
-  adminSecret = await enrolAndStepUpMfa(page);
+  adminSecret = await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await expect(page.getByTestId("admin-header-title")).toBeVisible();
@@ -189,7 +189,7 @@ test("an admin can enrol MFA, step up, and see the redesigned dashboard shell", 
 test("the admin can erase another account's data through the erasure panel", async ({ page }) => {
   await loginAndReachChat(page, ADMIN2_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await page.getByTestId("admin-nav-erasure").click();
@@ -249,7 +249,7 @@ test("an already-enrolled admin steps up in a brand-new session without re-enrol
   // link.
   await loginAndReachChat(page, PLAIN_USER_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
   // Same page `enrolAndStepUpMfa` left it on (no reload): a real step-up just completed,
   // so this genuinely proves the probe returned 403 for a non-admin, not merely "nobody
   // checked yet".

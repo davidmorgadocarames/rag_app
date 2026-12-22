@@ -73,13 +73,19 @@ def _login(client: TestClient, email: str, password: str) -> dict[str, str]:
     return _csrf_header(response)
 
 
-def _enroll_confirm_and_step_up(client: TestClient, csrf: dict[str, str]) -> dict[str, str]:
+def _enroll_confirm_and_step_up(
+    client: TestClient, csrf: dict[str, str], password: str
+) -> dict[str, str]:
     """Returns a FRESH csrf header (step-up rotates the session/CSRF cookies)."""
-    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    enroll = client.post(
+        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
+    )
     assert enroll.status_code == 200, enroll.text
     secret = enroll.json()["secret"]
     confirm = client.post(
-        "/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf
+        "/account/mfa/confirm",
+        json={"code": pyotp.TOTP(secret).now(), "current_password": password},
+        headers=csrf,
     )
     assert confirm.status_code == 200, confirm.text
     totp = pyotp.TOTP(secret)
@@ -160,7 +166,7 @@ def test_export_contains_every_included_category_and_none_of_the_excluded(
 
     client = _client(preview_all=True)
     csrf = _login(client, email, password)
-    csrf = _enroll_confirm_and_step_up(client, csrf)
+    csrf = _enroll_confirm_and_step_up(client, csrf, password)
 
     response = client.post("/account/export", headers=csrf)
     assert response.status_code == 202, response.text
@@ -211,7 +217,7 @@ def test_second_export_within_24h_is_refused(api_env: Engine) -> None:
     _, email = _make_verified_user(api_env, password)
     client = _client(preview_all=True)
     csrf = _login(client, email, password)
-    csrf = _enroll_confirm_and_step_up(client, csrf)
+    csrf = _enroll_confirm_and_step_up(client, csrf, password)
 
     first = client.post("/account/export", headers=csrf)
     assert first.status_code == 202, first.text
@@ -225,7 +231,7 @@ def test_download_link_works_once_and_then_fails(api_env: Engine) -> None:
     _, email = _make_verified_user(api_env, password)
     client = _client(preview_all=True)
     csrf = _login(client, email, password)
-    csrf = _enroll_confirm_and_step_up(client, csrf)
+    csrf = _enroll_confirm_and_step_up(client, csrf, password)
 
     client.post("/account/export", headers=csrf)
     token = client.get("/account/export/status").json()["download_token"]
@@ -243,7 +249,7 @@ def test_download_link_expires_after_15_minutes(api_env: Engine) -> None:
     user_id, email = _make_verified_user(api_env, password)
     client = _client(preview_all=True)
     csrf = _login(client, email, password)
-    csrf = _enroll_confirm_and_step_up(client, csrf)
+    csrf = _enroll_confirm_and_step_up(client, csrf, password)
 
     client.post("/account/export", headers=csrf)
     token = client.get("/account/export/status").json()["download_token"]

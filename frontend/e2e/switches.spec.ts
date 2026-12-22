@@ -93,7 +93,7 @@ test("an admin sets and clears emergency switches, sees honest enforcement + rol
 }) => {
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await page.getByTestId("admin-nav-switches").click();

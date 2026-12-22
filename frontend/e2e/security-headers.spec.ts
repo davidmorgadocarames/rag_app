@@ -132,7 +132,7 @@ test("the admin dashboard serves the required headers with zero CSP violations",
 
   await loginAndReachChat(page, SECHDR_ADMIN_EMAIL as string, SECHDR_ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await enrolAndStepUpMfa(page, SECHDR_ADMIN_PASSWORD as string);
 
   await visit(page, "/admin");
   await expect(page.getByTestId("admin-header-title")).toBeVisible();

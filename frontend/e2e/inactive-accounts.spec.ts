@@ -28,7 +28,7 @@ test("the Inactive accounts tab is reachable from the admin nav and shows the se
 }) => {
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   // DA finding 1: the tab must exist in the real nav, not only as a standalone URL.

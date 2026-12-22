@@ -144,7 +144,7 @@ test("an admin filters the live request log and applies suspend/block/switch-off
 
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   try {
     await page.goto("/admin");

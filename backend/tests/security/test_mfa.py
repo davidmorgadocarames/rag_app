@@ -31,7 +31,7 @@ from rag_app.mfa import hash_recovery_code, verify_totp_code_with_step
 from rag_app.risk import SignupTracker
 from rag_app.security import hash_password
 from rag_app.sessions import MFA_STEP_UP_TTL_MINUTES as _STEP_UP_TTL_MINUTES
-from rag_app.sessions import SESSION_COOKIE_NAME
+from rag_app.sessions import SESSION_COOKIE_NAME, set_mfa_verified
 
 _timedelta = dt.timedelta
 
@@ -80,10 +80,18 @@ def _csrf_header(response) -> dict[str, str]:  # noqa: ANN001
     return {CSRF_HEADER_NAME: token}
 
 
+# T15.24.2 (ASVS V7.5.1, require_fresh_reauth): every account in THIS file logs in with
+# the SAME fixed password (only the email needs to stay unique for isolation) -- lets every
+# existing `/account/mfa/enroll`/`/account/mfa/confirm` call below add the now-required
+# `current_password` field without threading a per-test password variable through every
+# `_register_and_login`/`_csrf_header(register)` call site.
+_MFA_TEST_PASSWORD = "correct horse battery staple fixed-test-pw-1"
+
+
 def _credentials() -> dict[str, str]:
     return {
         "email": f"mfa-{uuid.uuid4().hex[:10]}@example.test",
-        "password": "correct horse battery staple " + uuid.uuid4().hex[:6],
+        "password": _MFA_TEST_PASSWORD,
     }
 
 
@@ -111,22 +119,52 @@ def _register_and_login_with_email(client: TestClient) -> tuple[str, object]:
     return creds["email"], login
 
 
-def _login_as_admin(db_engine: Engine, client: TestClient) -> tuple[str, dict[str, str]]:
+def _login_as_admin(
+    db_engine: Engine, client: TestClient, *, mfa_enrolled: bool = False
+) -> tuple[str, dict[str, str]]:
     """Creates a FRESH admin account (the bootstrap CLI, T12.3.3 -- no API path does this),
-    logs in through the normal endpoint and returns (password, csrf headers)."""
+    logs in through the normal endpoint and returns (password, csrf headers).
+
+    T15.24.1: ``mfa_enrolled=False`` (the default, pre-block behaviour) is for a caller that
+    enrols MFA itself right afterwards (first-time enrolment through the real route).
+    ``mfa_enrolled=True`` is for a caller that wants "a real, WORKING admin session that has
+    not freshly stepped up for admin-grade actions" (e.g. ``test_account_is_admin_is_200_
+    for_an_admin_with_no_step_up_at_all``'s own docstring: "must say yes BEFORE any
+    step-up") WITHOUT enrolling itself -- MFA is enrolled DIRECTLY in the DB
+    (``ensure_mfa_enrolled``, same test-harness convention as ``conftest.
+    cookie_auth_headers``) and the resulting session's login-time proof is stamped DECAYED
+    (``set_mfa_verified``, ``now`` in the past) rather than never -- the login-MFA gate
+    (never decays) passes, and only the admin step-up check (which DOES decay after
+    ``MFA_STEP_UP_TTL_MINUTES``) still refuses a route that needs it, exactly as before this
+    block. An admin that never enrolled MFA at all would instead be stuck in the
+    forced-enrolment gate (every route refused, not just admin-grade ones) -- a different
+    state than either of these two callers wants."""
     email = f"admin-{uuid.uuid4().hex[:10]}@example.test"
     password = "correct horse battery staple " + uuid.uuid4().hex[:6]
     with Session(db_engine) as session:
-        create_admin(session, email, password)
+        user = create_admin(session, email, password)
+        if mfa_enrolled:
+            from conftest import ensure_mfa_enrolled
+
+            ensure_mfa_enrolled(session, user.id)
+        session.commit()
     login = client.post("/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200
+    if mfa_enrolled:
+        raw = login.cookies.get(SESSION_COOKIE_NAME)
+        assert raw
+        with Session(db_engine) as session:
+            set_mfa_verified(
+                session, raw, now=_utc_now() - _timedelta(minutes=_STEP_UP_TTL_MINUTES + 1)
+            )
+            session.commit()
     return password, _csrf_header(login)
 
 
 def test_enroll_returns_a_secret_and_a_provisioning_uri(api_env: Engine) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     assert enroll.status_code == 200
     body = enroll.json()
     assert len(body["secret"]) >= 16
@@ -145,11 +183,11 @@ def test_auth_me_returns_the_accounts_own_mfa_enabled_flag(api_env: Engine) -> N
     assert before.status_code == 200
     assert before.json()["mfa_enabled"] is False
 
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     code = pyotp.TOTP(secret).now()
     confirm = client.post(
-        "/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register)
+        "/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": code}, headers=_csrf_header(register)
     )
     assert confirm.status_code == 200
 
@@ -167,9 +205,9 @@ def test_auth_me_returns_the_accounts_own_mfa_enabled_flag(api_env: Engine) -> N
 def test_confirm_with_a_wrong_code_fails_and_mfa_stays_disabled(api_env: Engine) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     confirm = client.post(
-        "/account/mfa/confirm", json={"code": "000000"}, headers=_csrf_header(register)
+        "/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": "000000"}, headers=_csrf_header(register)
     )
     assert confirm.status_code == 400
     assert enroll.status_code == 200  # sanity: enrolment itself succeeded
@@ -180,11 +218,11 @@ def test_confirm_with_the_right_code_enables_mfa_and_returns_recovery_codes(
 ) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     code = pyotp.TOTP(secret).now()
     confirm = client.post(
-        "/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register)
+        "/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": code}, headers=_csrf_header(register)
     )
     assert confirm.status_code == 200
     codes = confirm.json()["recovery_codes"]
@@ -198,10 +236,10 @@ def test_step_up_with_a_valid_totp_code_rotates_the_session_and_sets_mfa_verifie
     client = _client()
     register = _register_and_login(client)
     old_cookie = register.cookies.get(SESSION_COOKIE_NAME)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     code = pyotp.TOTP(secret).now()
-    client.post("/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register))
+    client.post("/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": code}, headers=_csrf_header(register))
 
     step_up = client.post(
         "/account/mfa/step-up",
@@ -226,11 +264,11 @@ def test_step_up_with_a_valid_totp_code_rotates_the_session_and_sets_mfa_verifie
 def test_step_up_with_an_invalid_code_is_rejected(api_env: Engine) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
     step_up = client.post(
@@ -263,11 +301,11 @@ def test_an_alerts_failure_never_changes_the_mfa_step_up_outcome(
     )
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
 
@@ -308,11 +346,11 @@ def test_step_up_failure_increments_the_mfa_step_up_metric(api_env: Engine) -> N
     with a wrong code and proves the ``result="failure"`` counter actually increments."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
     before = metrics.MFA_STEP_UP_TOTAL.labels(result="failure")._value.get()
@@ -328,11 +366,11 @@ def test_step_up_success_increments_the_mfa_step_up_metric(api_env: Engine) -> N
     """Same reasoning as the failure case above, for the ``result="success"`` label."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
     before = metrics.MFA_STEP_UP_TOTAL.labels(result="success")._value.get()
@@ -347,22 +385,26 @@ def test_step_up_success_increments_the_mfa_step_up_metric(api_env: Engine) -> N
 
 
 def test_step_up_requires_mfa_to_be_enabled_first(api_env: Engine) -> None:
+    """T15.24.1: an account with no enabled UserMfa record never reaches `/account/mfa/
+    step-up`'s own body at all any more -- `get_current_user`'s forced-enrolment gate
+    refuses it first (403 "MFA enrolment required"), not the route's own 400."""
     client = _client()
     register = _register_and_login(client)
     step_up = client.post(
         "/account/mfa/step-up", json={"code": "123456"}, headers=_csrf_header(register)
     )
-    assert step_up.status_code == 400
+    assert step_up.status_code == 403
+    assert step_up.json()["detail"] == "MFA enrolment required"
 
 
 def test_a_recovery_code_steps_up_and_is_then_single_use(api_env: Engine) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
     recovery_code = confirm.json()["recovery_codes"][0]
@@ -392,11 +434,11 @@ def test_reenrolling_an_enabled_account_without_proof_is_rejected_and_nothing_ch
     replace an already-enabled account's secret or wipe its recovery codes."""
     client = _client()
     email, register = _register_and_login_with_email(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
     assert confirm.status_code == 200
@@ -411,7 +453,7 @@ def test_reenrolling_an_enabled_account_without_proof_is_rejected_and_nothing_ch
         )
         assert before_codes  # sanity: confirm really did create 10 codes
 
-    reenroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    reenroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     assert reenroll.status_code == 403
 
     with Session(db_engine) as session:
@@ -428,16 +470,16 @@ def test_reenrolling_an_enabled_account_without_proof_is_rejected_and_nothing_ch
 def test_reenrolling_an_enabled_account_with_a_wrong_totp_code_is_rejected(api_env: Engine) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
 
     reenroll = client.post(
-        "/account/mfa/enroll", json={"code": "000000"}, headers=_csrf_header(register)
+        "/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD, "code": "000000"}, headers=_csrf_header(register)
     )
     assert reenroll.status_code == 403
 
@@ -445,17 +487,17 @@ def test_reenrolling_an_enabled_account_with_a_wrong_totp_code_is_rejected(api_e
 def test_reenrolling_an_enabled_account_with_a_valid_totp_code_succeeds(api_env: Engine) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     old_secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(old_secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(old_secret).now()},
         headers=_csrf_header(register),
     )
 
     reenroll = client.post(
         "/account/mfa/enroll",
-        json={"code": _next_code(old_secret)},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": _next_code(old_secret)},
         headers=_csrf_header(register),
     )
     assert reenroll.status_code == 200
@@ -467,17 +509,17 @@ def test_reenrolling_an_enabled_account_with_a_valid_recovery_code_succeeds(
 ) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
     recovery_code = confirm.json()["recovery_codes"][0]
 
     reenroll = client.post(
-        "/account/mfa/enroll", json={"code": recovery_code}, headers=_csrf_header(register)
+        "/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD, "code": recovery_code}, headers=_csrf_header(register)
     )
     assert reenroll.status_code == 200
     assert reenroll.json()["secret"] != secret
@@ -489,11 +531,11 @@ def test_reenrolling_with_an_already_used_recovery_code_is_rejected(api_env: Eng
     NULL`` (X10) never matches an already-used row."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
     recovery_code = confirm.json()["recovery_codes"][0]
@@ -504,7 +546,7 @@ def test_reenrolling_with_an_already_used_recovery_code_is_rejected(api_env: Eng
     assert step_up.status_code == 200  # consumes the code; session/CSRF rotated
 
     reenroll = client.post(
-        "/account/mfa/enroll", json={"code": recovery_code}, headers=_csrf_header(step_up)
+        "/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD, "code": recovery_code}, headers=_csrf_header(step_up)
     )
     assert reenroll.status_code == 403
 
@@ -515,7 +557,7 @@ def test_first_time_enrolment_still_works_without_any_code(api_env: Engine) -> N
     exactly as before this fix."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     assert enroll.status_code == 200
     assert len(enroll.json()["secret"]) >= 16
 
@@ -523,17 +565,17 @@ def test_first_time_enrolment_still_works_without_any_code(api_env: Engine) -> N
 def test_reenroll_failure_increments_the_mfa_reenroll_metric(api_env: Engine) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
 
     before = metrics.MFA_REENROLL_TOTAL.labels(result="failure")._value.get()
     reenroll = client.post(
-        "/account/mfa/enroll", json={"code": "000000"}, headers=_csrf_header(register)
+        "/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD, "code": "000000"}, headers=_csrf_header(register)
     )
     assert reenroll.status_code == 403
     after = metrics.MFA_REENROLL_TOTAL.labels(result="failure")._value.get()
@@ -543,18 +585,18 @@ def test_reenroll_failure_increments_the_mfa_reenroll_metric(api_env: Engine) ->
 def test_reenroll_success_increments_the_mfa_reenroll_metric(api_env: Engine) -> None:
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
 
     before = metrics.MFA_REENROLL_TOTAL.labels(result="success")._value.get()
     reenroll = client.post(
         "/account/mfa/enroll",
-        json={"code": _next_code(secret)},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": _next_code(secret)},
         headers=_csrf_header(register),
     )
     assert reenroll.status_code == 200
@@ -651,7 +693,7 @@ def test_an_admin_without_mfa_stepup_gets_403_on_admin_ping(
     api_env: Engine, db_engine: Engine
 ) -> None:
     client = _client()
-    _login_as_admin(db_engine, client)
+    _login_as_admin(db_engine, client, mfa_enrolled=True)
     response = client.get("/admin/ping")
     assert response.status_code == 403
 
@@ -659,9 +701,9 @@ def test_an_admin_without_mfa_stepup_gets_403_on_admin_ping(
 def test_a_stepped_up_admin_gets_200_on_admin_ping(api_env: Engine, db_engine: Engine) -> None:
     client = _client()
     _password, csrf = _login_as_admin(db_engine, client)
-    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _password}, headers=csrf)
     secret = enroll.json()["secret"]
-    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    client.post("/account/mfa/confirm", json={"current_password": _password, "code": pyotp.TOTP(secret).now()}, headers=csrf)
     step_up = client.post("/account/mfa/step-up", json={"code": _next_code(secret)}, headers=csrf)
     assert step_up.status_code == 200
 
@@ -684,7 +726,7 @@ def test_account_is_admin_is_200_for_an_admin_with_no_step_up_at_all(
     """The whole point: unlike /admin/ping, this must say yes BEFORE any step-up -- the
     frontend uses it to decide whether to show the button that LEADS to step-up."""
     client = _client()
-    _login_as_admin(db_engine, client)
+    _login_as_admin(db_engine, client, mfa_enrolled=True)
     assert client.get("/account/is-admin").status_code == 200
 
 
@@ -707,9 +749,9 @@ def test_admin_ping_403s_again_after_the_step_up_ttl_without_a_fresh_one(
 ) -> None:
     client = _client()
     _password, csrf = _login_as_admin(db_engine, client)
-    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _password}, headers=csrf)
     secret = enroll.json()["secret"]
-    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    client.post("/account/mfa/confirm", json={"current_password": _password, "code": pyotp.TOTP(secret).now()}, headers=csrf)
     step_up = client.post("/account/mfa/step-up", json={"code": _next_code(secret)}, headers=csrf)
     assert step_up.status_code == 200
     assert client.get("/admin/ping").status_code == 200  # fresh: still granted
@@ -743,9 +785,9 @@ def test_reenrolling_mfa_revokes_every_other_session_but_keeps_this_one(
     login = client.post("/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200
     csrf = _csrf_header(login)
-    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
-    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    client.post("/account/mfa/confirm", json={"current_password": password, "code": pyotp.TOTP(secret).now()}, headers=csrf)
 
     # A SECOND device logs in as the same admin -- its session must be revoked once the
     # re-enrolment below proves possession of the current factor.
@@ -754,7 +796,7 @@ def test_reenrolling_mfa_revokes_every_other_session_but_keeps_this_one(
     assert other_login.status_code == 200
     assert other_client.get("/auth/me").status_code == 200  # alive before the re-enrolment
 
-    response = client.post("/account/mfa/enroll", json={"code": _next_code(secret)}, headers=csrf)
+    response = client.post("/account/mfa/enroll", json={"current_password": password, "code": _next_code(secret)}, headers=csrf)
     assert response.status_code == 200
     # The CURRENT session (the one that just re-enrolled) still works...
     assert client.get("/auth/me").status_code == 200
@@ -775,15 +817,15 @@ def test_reenrolling_mfa_with_a_wrong_code_revokes_no_session(
     client = _client()
     login = client.post("/auth/login", json={"email": email, "password": password})
     csrf = _csrf_header(login)
-    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
-    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    client.post("/account/mfa/confirm", json={"current_password": password, "code": pyotp.TOTP(secret).now()}, headers=csrf)
 
     other_client = _client()
     other_login = other_client.post("/auth/login", json={"email": email, "password": password})
     assert other_login.status_code == 200
 
-    bad = client.post("/account/mfa/enroll", json={"code": "000000"}, headers=csrf)
+    bad = client.post("/account/mfa/enroll", json={"current_password": password, "code": "000000"}, headers=csrf)
     assert bad.status_code == 403
     assert other_client.get("/auth/me").status_code == 200  # untouched
 
@@ -799,11 +841,11 @@ def test_confirming_enrolment_claims_the_totp_step_so_the_same_code_cannot_also_
     ``valid_window=1`` would still accept it on its own."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     code = pyotp.TOTP(secret).now()
     confirm = client.post(
-        "/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register)
+        "/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": code}, headers=_csrf_header(register)
     )
     assert confirm.status_code == 200
 
@@ -818,11 +860,11 @@ def test_the_same_totp_code_cannot_step_up_twice(api_env: Engine) -> None:
     second time it is presented, even for the very same account/session lineage."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
 
@@ -839,11 +881,11 @@ def test_a_fresh_code_at_the_next_time_step_after_a_claim_still_works(api_env: E
     next step's own (different) code still works normally."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
 
@@ -864,11 +906,11 @@ def test_a_code_from_step_n_minus_1_is_refused_after_step_n_was_claimed(
     already stored, not because it is literally the same code as any prior request."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     step_n_minus_1_code = pyotp.TOTP(secret).now()  # claims step N-1
     confirm = client.post(
-        "/account/mfa/confirm", json={"code": step_n_minus_1_code}, headers=_csrf_header(register)
+        "/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": step_n_minus_1_code}, headers=_csrf_header(register)
     )
     assert confirm.status_code == 200
 
@@ -896,19 +938,19 @@ def test_confirm_with_an_already_claimed_step_says_so_distinctly_from_a_wrong_co
     branch) -- the frontend hint (DA-15-B2-2) relies on this exact distinct detail string."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     code = pyotp.TOTP(secret).now()
-    client.post("/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register))
+    client.post("/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": code}, headers=_csrf_header(register))
 
     replayed = client.post(
-        "/account/mfa/confirm", json={"code": code}, headers=_csrf_header(register)
+        "/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": code}, headers=_csrf_header(register)
     )
     assert replayed.status_code == 400
     assert replayed.json()["detail"] == "code already used"
 
     wrong = client.post(
-        "/account/mfa/confirm", json={"code": "000000"}, headers=_csrf_header(register)
+        "/account/mfa/confirm", json={"current_password": _MFA_TEST_PASSWORD, "code": "000000"}, headers=_csrf_header(register)
     )
     assert wrong.status_code == 400
     assert wrong.json()["detail"] == "invalid code"
@@ -920,11 +962,11 @@ def test_step_up_with_an_already_claimed_step_says_so_distinctly_from_a_wrong_co
     """Same distinction as the confirm test above, on ``/account/mfa/step-up``."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
 
@@ -1034,11 +1076,11 @@ def test_a_recovery_code_is_still_single_use_unaffected_by_totp_anti_replay(
     not change their own, pre-existing single-use behaviour (REC-04)."""
     client = _client()
     register = _register_and_login(client)
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(register))
+    enroll = client.post("/account/mfa/enroll", json={"current_password": _MFA_TEST_PASSWORD}, headers=_csrf_header(register))
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"current_password": _MFA_TEST_PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=_csrf_header(register),
     )
     recovery_code = confirm.json()["recovery_codes"][1]

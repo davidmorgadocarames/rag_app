@@ -55,7 +55,7 @@ test("admin creates an invite, the link is shown once and never persisted, then 
 }) => {
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
-  adminSecret = await enrolAndStepUpMfa(page);
+  adminSecret = await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await page.getByTestId("admin-nav-accounts").click();

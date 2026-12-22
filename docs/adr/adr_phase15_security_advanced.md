@@ -1872,3 +1872,87 @@ SMTP hiccup (e.g. Mailpit's container not yet accepting connections right after 
 compose up`, which `_send()`'s own docstring documents as "never a 500") must not page
 anyone; 3+ failures inside 10 minutes, sustained for 5 minutes, is a real SMTP
 outage/misconfiguration.
+
+### MFA required at login for every account + fresh re-auth before MFA changes (block
+asvs-auth-mfa, T15.24.1/T15.24.2, ASVS V6.3.3 + V7.5.1, DEC-156 Q1)
+
+**Rejected design (the proposal's own recommendation): a `MFA_REQUIRED_FOR` setting
+(`all`/`non-demo`/`admins`).** The user overrode it (DEC-156 Q1, 2026-12-22 00:58): MFA at
+login is required for EVERY account, including demo/showcase accounts, with no exemption.
+The policy is therefore a code constant, not a setting — `rag_app.settings.auth_mode.py` is
+unchanged, and no new `settings/mfa_policy.py` was added; there is nothing to configure.
+
+**Login-MFA boundary design — the highest-risk decision in this block.** `login()`
+(`rag_app/api/auth.py`) still creates the session and sets the cookie exactly as before the
+block, the instant the password/lockout/suspension/lockdown checks pass (needed so the
+caller can reach the enrolment/verification routes at all) — but that cookie is NOT a
+fully-usable session until one of two gates clears, enforced in `get_current_user` (the
+SAME single choke point every authenticated route already goes through, same pattern as the
+existing `must_change_password` gate):
+
+- No `UserMfa` row, or one that is not `enabled` → every route is refused except a short
+  allow-list (`MFA_ENROLL_ALLOWED_ROUTES`: `/auth/me`, `/auth/logout`,
+  `/auth/change-password`, `/account/mfa/enroll`, `/account/mfa/confirm`) — this is the
+  forced first-login enrolment path (demo/showcase accounts included, DEC-156 Q1).
+- `UserMfa.enabled` but this SESSION has not yet proven its own login-time code → every
+  route is refused except `/auth/me`, `/auth/logout` and the new `POST /auth/login/mfa`.
+
+**Reused `UserSession.mfa_verified_at` — no new session-table column, no migration.** The
+brief's own preferred option. The column already existed for admin step-up freshness
+(`rag_app.sessions.mfa_verified_at`, decays after `MFA_STEP_UP_TTL_MINUTES`); this block adds
+a SECOND reader, `rag_app.sessions.login_mfa_verified`, that reads the SAME raw column but
+NEVER decays — "has this session ever completed its login-time proof", for the session's
+whole lifetime, versus "is the step-up still FRESH enough for an admin-grade action right
+now". Both readers are consulted by different callers for different reasons; the decaying
+one is untouched. `POST /auth/login/mfa` (new route, mirrors `mfa_step_up`'s shape but
+deliberately does NOT rotate the session — the session was created by this exact login a
+moment earlier and has not been used for anything else yet, so there is nothing a rotation
+would protect that the fresh cookie does not already) and `mfa_confirm` (first-enrolment
+completion) both call `set_mfa_verified` — confirming a brand-new secret already proves
+possession of the second factor, so it satisfies the login gate too; no second code entry.
+
+**`require_fresh_reauth` (T15.24.2) checks the password ONLY — a documented, deliberate
+boundary, not an oversight.** It does not also re-verify a TOTP/recovery code even when the
+account's MFA is already enabled (e.g. `mfa_enroll`'s re-enrolment branch, DEC-041).
+`claim_totp_step`/`claim_recovery_code` are each a single-use atomic claim (X10) — calling
+them a second time inside `require_fresh_reauth` on the SAME code the caller's own
+surrounding logic already claims would always fail (the first claim already advanced
+`last_totp_step`/marked the recovery code used), breaking re-enrolment outright. Every call
+site that also needs a fresh code keeps that check as its own, separate step, exactly as
+before this function existed. `claim_recovery_code`/`claim_totp_step` moved from
+`rag_app.api.admin` to `rag_app.mfa` (bodies unchanged) so `rag_app.api.auth`'s new
+`/auth/login/mfa` route can reuse them without a circular import (`rag_app.authz` already
+imports `CurrentUserDep` from `rag_app.api.auth`, so `auth.py` cannot import `authz.py`, and
+`admin.py` imports from `auth.py` — the only cycle-free home for these claims is `mfa.py`).
+
+**Self-reported boundaries:**
+- `require_fresh_reauth` has no dedicated audit event for a failed password check (a 403,
+  but no `audit.record_event` row) — adding one would mean touching `audit.py`'s
+  `EVENT_TYPES`, out of this block's `touches` and inside `asvs-audit`'s own scope
+  (`EVENT_AUTHZ_DENIED` et al.); flagged for that block, not duplicated here.
+- `POST /auth/login/mfa` has no `require_permission` dependency (unlike every other MFA
+  route in `rag_app.api.admin`) for the same import-cycle reason as the `claim_*` move above;
+  it is registered for the route walker via `rag_app.authz.declare_permission` in
+  `rag_app.api.app`, the same mechanism `/auth/me`/`/auth/change-password` already use.
+- **e2e widening (brief §6/§8) is NOT complete.** `frontend/e2e/helpers.ts`'s
+  `enrolAndStepUpMfa` now takes the account's password (required by `require_fresh_reauth`)
+  and every one of its 9 call sites across 8 spec files was updated. `registerAndReachChat`/
+  `loginAndReachChat`, however, deliberately keep their PRE-BLOCK behaviour (no automatic
+  MFA completion): `mfa.spec.ts` needs `registerAndReachChat` to land on the forced-enrolment
+  screen untouched (it tests that screen next) and was fixed directly (its stale
+  `toHaveURL(/\/chat$/)` assertion now expects `/account/security`); most other specs already
+  call `enrolAndStepUpMfa`/`stepUpOnlyMfa` right after, which `page.goto` to
+  `/account/security` themselves regardless. A first attempt at a one-size-fits-all auto-MFA
+  inside the shared helpers was reverted after it broke `mfa.spec.ts` — every OTHER spec that
+  assumed an unenrolled account reaches `/chat` straight after login (a bare login with no
+  follow-up MFA step) still needs its own review once the real app runs under Playwright;
+  this is the orchestrator's `--full` e2e run, not a blind guess here.
+- **Demo/showcase account seeding (DEC-156 Q1) is NOT done.** Whatever script seeds
+  demo/showcase/e2e accounts (`scripts/gate.sh`'s `e2e_seed_admin` and friends) needs a KNOWN
+  TOTP secret per seeded account so the harness/presenter can complete the SAME forced
+  enrolment or login-MFA step a real account would — out of this block's `touches`; flagged
+  for the orchestrator/21-P/18-C per the plan's own notes.
+- A fresh-reauth failure (wrong/missing password) and a wrong TOTP/recovery code on the SAME
+  `mfa_enroll` re-enrolment call are both a generic 403 — no new oracle, but also no attempt
+  to make the TWO checks share one combined, more informative error; kept separate on
+  purpose (see the point above).

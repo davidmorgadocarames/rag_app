@@ -10,6 +10,8 @@ import { isAllowedUpstreamPath } from "./bffRoutes.ts";
 test("the allow-listed backend routes pass", () => {
   assert.equal(isAllowedUpstreamPath("POST", "/auth/register"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/auth/login"), true);
+  // T15.24.1: the login-time MFA-code step.
+  assert.equal(isAllowedUpstreamPath("POST", "/auth/login/mfa"), true);
   assert.equal(isAllowedUpstreamPath("POST", "/auth/logout"), true);
   assert.equal(isAllowedUpstreamPath("GET", "/auth/me"), true);
   // T12.4.5: POST now (body token), not a GET query param.
@@ -162,6 +164,8 @@ async function captureRoute(invoke: () => Promise<unknown>): Promise<CapturedCal
 const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   register: () => api.register("new@example.test", "a-password"),
   login: () => api.login("new@example.test", "a-password"),
+  // T15.24.1: the login-time MFA-code step.
+  loginMfa: () => api.loginMfa("123456"),
   logout: () => api.logout(),
   me: () => api.me(),
   resendVerification: () => api.resendVerification("new@example.test"),
@@ -173,8 +177,8 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   listSessions: () => api.listSessions(),
   logoutEverywhere: () => api.logoutEverywhere(),
   isAdmin: () => api.isAdmin(),
-  mfaEnroll: () => api.mfaEnroll(),
-  mfaConfirm: () => api.mfaConfirm("123456"),
+  mfaEnroll: () => api.mfaEnroll("a-password"),
+  mfaConfirm: () => api.mfaConfirm("123456", "a-password"),
   mfaStepUp: () => api.mfaStepUp("123456"),
   adminPing: () => api.adminPing(),
   adminFeatures: () => api.adminFeatures(),
@@ -214,6 +218,9 @@ const NON_ROUTE_EXPORTS = new Set([
   "CSRF_COOKIE_NAME",
   // T15.9.5: a pure classifier over an already-thrown ApiError -- never itself calls fetch.
   "isForcedPasswordChangeError",
+  // T15.24.1: same reasoning as isForcedPasswordChangeError above.
+  "isMfaEnrollmentRequiredError",
+  "isMfaVerificationRequiredError",
   // T15.10.1 (DEC-076): the generic, parameterised primitive every call above actually goes
   // through -- exported so a future feature's OWN API-client file can reuse it, never
   // itself a "route" with a single representative call this guard could capture.

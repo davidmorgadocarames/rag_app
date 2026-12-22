@@ -50,11 +50,30 @@ export async function registerAndReachChat(
   await page.getByPlaceholder("email").fill(email);
   await page.getByPlaceholder(/password/).fill(password);
   await page.getByRole("button", { name: "ENTER" }).click();
+  // T15.24.1 (ASVS V6.3.3, DEC-156 Q1) self-reported gap, NOT fixed here: a brand-new
+  // account now has no enabled UserMfa record, so login() routes it to the forced
+  // enrolment screen (/account/security) instead of /chat -- this function (and
+  // `loginAndReachChat` below) deliberately keep their PRE-BLOCK behaviour (register/log in
+  // through the UI, nothing more) rather than guessing a one-size-fits-all MFA completion
+  // here: `mfa.spec.ts` needs THIS exact call to land on /chat with MFA still untouched (it
+  // tests the enrolment UI itself next), while most other specs call the dedicated
+  // `enrolAndStepUpMfa`/`stepUpOnlyMfa` helpers immediately afterwards (which already
+  // `page.goto("/account/security")` themselves, so the URL this function leaves the page on
+  // does not matter to them). Every spec that previously assumed `/chat` right after this
+  // call (e.g. a bare `await expect(page).toHaveURL(/\/chat$/)` with NO follow-up MFA step)
+  // needs its own, deliberate fix once the real app is running under Playwright -- flagged
+  // for the orchestrator's `--full` e2e run, not guessed blindly here (a wrong blanket fix
+  // already broke `mfa.spec.ts` once while drafting this block -- see the block report).
 }
 
 /** Logs in an ALREADY-EXISTING account (T13.2.10: the e2e admin, seeded directly in the
  * database by `scripts/gate.sh`'s `e2e_seed_admin` -- never through a route, T12.3.3) --
- * `registerAndReachChat` above always registers a brand new one first. */
+ * `registerAndReachChat` above always registers a brand new one first.
+ *
+ * T15.24.1 self-reported gap, NOT fixed here: same reasoning as `registerAndReachChat`'s
+ * own comment -- the seeded account's MFA state (enrolled? enabled? a known secret?)
+ * depends entirely on `scripts/gate.sh`'s seeding, which this block does not touch (out of
+ * its `touches`); flagged for the orchestrator. */
 export async function loginAndReachChat(
   page: Page,
   email: string,
@@ -82,8 +101,13 @@ export async function loginAndReachChat(
  * code and gets refused because real time had not yet caught up to the already-claimed
  * future step -- found failing for real in `admin-dashboard.spec.ts`). Advancing the
  * EARLIER call backwards instead keeps every claim at or behind real time. */
-export async function enrolAndStepUpMfa(page: Page): Promise<string> {
+export async function enrolAndStepUpMfa(page: Page, password: string): Promise<string> {
+  // T15.24.2 (ASVS V7.5.1, require_fresh_reauth): the account's own current password is
+  // now required before enrolling at all -- the SAME field the UI reuses for the
+  // re-enrolment form (`stepUpOnlyMfa`'s own screen never shows "Start enrolment" at all,
+  // so it needs no password fill here).
   await page.goto("/account/security");
+  await page.getByLabel(/Confirm your current password/).fill(password);
   await page.getByRole("button", { name: "Start enrolment" }).click();
 
   const secretText = await page.getByText(/^Secret: /).textContent();

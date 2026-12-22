@@ -82,6 +82,8 @@ def _plain_user_headers(engine: Engine, *, email_prefix: str) -> tuple[uuid.UUID
 
 
 def _admin_headers(db_engine: Engine) -> dict[str, str]:
+    from conftest import ensure_mfa_enrolled
+
     with Session(db_engine) as session:
         user = create_admin(
             session,
@@ -89,6 +91,7 @@ def _admin_headers(db_engine: Engine) -> dict[str, str]:
             "correct horse battery staple 9",
         )
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         set_mfa_verified(session, raw)
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
@@ -162,6 +165,20 @@ def test_suspending_an_already_logged_in_user_blocks_their_existing_session(
 
     with Session(db_engine) as session:
         user_id = session.scalar(select(User.id).where(User.email == creds["email"]))
+
+    # T15.24.1: this test is about SUSPENSION, not MFA -- satisfy the login-MFA gate
+    # directly in the DB (same test-harness convention as conftest.cookie_auth_headers) so
+    # the probe below actually reaches the suspension check, not an earlier 403.
+    from conftest import ensure_mfa_enrolled
+
+    from rag_app.sessions import SESSION_COOKIE_NAME, set_mfa_verified
+
+    raw = login.cookies.get(SESSION_COOKIE_NAME)
+    assert raw
+    with Session(db_engine) as session:
+        ensure_mfa_enrolled(session, user_id)
+        set_mfa_verified(session, raw)
+        session.commit()
 
     # Same cookie jar as the login above -- the session already exists.
     still_works = client.get("/me/features")

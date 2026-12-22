@@ -52,7 +52,7 @@ test("the admin Triage panel shows 'Dormant' for rag-answer-cache, never 'Critic
 }) => {
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
   await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await expect(page.getByTestId("admin-triage-panel")).toBeVisible();

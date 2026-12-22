@@ -56,6 +56,26 @@ class LoginRequest(StrictModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+# T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a correct password alone no longer finishes a login --
+# `detail` is still shown as before, but a caller must check the two flags below before
+# treating the call as "logged in" (both default False, the pre-block "fully logged in"
+# shape, for every OTHER route that reuses MessageResponse unchanged).
+class LoginResponse(BaseModel):
+    detail: str
+    # The account has no enabled second factor yet -- forced to enrol (reuses
+    # /account/mfa/enroll + /account/mfa/confirm) before anything else works.
+    mfa_enrollment_required: bool = False
+    # The account already has MFA enabled -- POST /auth/login/mfa with a current TOTP or
+    # recovery code finishes this same login.
+    mfa_required: bool = False
+
+
+class LoginMfaRequest(StrictModel):
+    # A 6-digit TOTP code OR a recovery code ("XXXX-XXXX-XXXX") -- same bound as
+    # MfaStepUpRequest.code.
+    code: str = Field(min_length=6, max_length=64)
+
+
 class ResendVerificationRequest(StrictModel):
     # T12.4.4: resend is now reached by email, not by an authenticated session -- a freshly
     # registered (unverified) account has no session to authenticate with any more (no
@@ -207,6 +227,11 @@ class RenameRequest(StrictModel):
 
 
 class MfaEnrollRequest(StrictModel):
+    # T15.24.2 (ASVS V7.5.1, require_fresh_reauth): the account's CURRENT password, proof
+    # that this is not just a stolen session cookie + CSRF token -- required on BOTH the
+    # first-time and re-enrolment branches (DEC-041's existing code check, below, stays
+    # re-enrolment-only; this field is the new, additional check alongside it).
+    current_password: str = Field(min_length=1, max_length=256)
     # DEBT-051/DEC-041: proof of the CURRENT factor, required only when re-enrolling an
     # ALREADY-ENABLED record (a session cookie + CSRF token alone must never be enough to
     # replace an enabled admin's secret and wipe their recovery codes). ``None`` for
@@ -223,6 +248,9 @@ class MfaEnrollResponse(BaseModel):
 
 
 class MfaConfirmRequest(StrictModel):
+    # T15.24.2: same fresh-password proof as MfaEnrollRequest -- confirm is the step that
+    # actually turns MFA on, so it gets the same require_fresh_reauth check.
+    current_password: str = Field(min_length=1, max_length=256)
     code: str = Field(min_length=6, max_length=6)
 
 
