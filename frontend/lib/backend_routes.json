@@ -1,0 +1,253 @@
+{
+  "_comment": "GENERATED -- do not edit by hand. Every backend route of create_app(preview_all=True) with LAB_ENABLED=true (minus the ENV=dev-only docs routes). Regenerate: cd backend && SECRAG_REGENERATE_BACKEND_ROUTES=1 PYTHONPATH=src .venv/bin/python -m pytest tests/security/test_bff_parity.py -k matches_the_live_app",
+  "routes": [
+    {
+      "method": "DELETE",
+      "path": "/account"
+    },
+    {
+      "method": "DELETE",
+      "path": "/admin/switches/{switch_id}"
+    },
+    {
+      "method": "DELETE",
+      "path": "/conversations/{conversation_id}"
+    },
+    {
+      "method": "GET",
+      "path": "/account/export/download"
+    },
+    {
+      "method": "GET",
+      "path": "/account/export/status"
+    },
+    {
+      "method": "GET",
+      "path": "/account/inactivity-notice"
+    },
+    {
+      "method": "GET",
+      "path": "/account/is-admin"
+    },
+    {
+      "method": "GET",
+      "path": "/account/sessions"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/alerts"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/audit/events"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/doc-bucket/{user_id}"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/erasure"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/eval"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/features"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/inactive/accounts"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/invites"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/lab/runs"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/latency"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/metrics"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/ping"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/requests"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/stream"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/switches"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/me"
+    },
+    {
+      "method": "GET",
+      "path": "/conversations"
+    },
+    {
+      "method": "GET",
+      "path": "/conversations/{conversation_id}"
+    },
+    {
+      "method": "GET",
+      "path": "/dummy-feature/ping"
+    },
+    {
+      "method": "GET",
+      "path": "/health"
+    },
+    {
+      "method": "GET",
+      "path": "/health/ready"
+    },
+    {
+      "method": "GET",
+      "path": "/me/features"
+    },
+    {
+      "method": "GET",
+      "path": "/stream/v2/{task_id}"
+    },
+    {
+      "method": "GET",
+      "path": "/wake"
+    },
+    {
+      "method": "PATCH",
+      "path": "/conversations/{conversation_id}"
+    },
+    {
+      "method": "POST",
+      "path": "/account/export"
+    },
+    {
+      "method": "POST",
+      "path": "/account/mfa/confirm"
+    },
+    {
+      "method": "POST",
+      "path": "/account/mfa/enroll"
+    },
+    {
+      "method": "POST",
+      "path": "/account/mfa/step-up"
+    },
+    {
+      "method": "POST",
+      "path": "/account/sessions/logout-everywhere"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/erasure/{request_id}/purge-now"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/erasure/{request_id}/retry"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/inactive/accounts/{user_id}/reactivate"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/invites"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/invites/{invite_id}/revoke"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/lab/run"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/lab/run/{probe_id}"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/requests/{request_id}/actions"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/switches"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/users"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/users/erase"
+    },
+    {
+      "method": "POST",
+      "path": "/auth/change-password"
+    },
+    {
+      "method": "POST",
+      "path": "/auth/forgot-password"
+    },
+    {
+      "method": "POST",
+      "path": "/auth/login"
+    },
+    {
+      "method": "POST",
+      "path": "/auth/logout"
+    },
+    {
+      "method": "POST",
+      "path": "/auth/register"
+    },
+    {
+      "method": "POST",
+      "path": "/auth/resend-verification"
+    },
+    {
+      "method": "POST",
+      "path": "/auth/reset"
+    },
+    {
+      "method": "POST",
+      "path": "/auth/verify"
+    },
+    {
+      "method": "POST",
+      "path": "/chat/stream"
+    },
+    {
+      "method": "POST",
+      "path": "/csp-report"
+    },
+    {
+      "method": "POST",
+      "path": "/stream/v2/chat"
+    },
+    {
+      "method": "POST",
+      "path": "/stream/v2/{task_id}/stop"
+    },
+    {
+      "method": "PUT",
+      "path": "/admin/doc-bucket/{user_id}/{channel}"
+    }
+  ]
+}

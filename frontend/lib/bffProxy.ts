@@ -48,8 +48,16 @@ function isUnsafeSegment(segment: string): boolean {
   // One extra decode pass on top of Next's own: catches a double-encoded traversal
   // ("%252e%252e" arrives here as the literal "%2e%2e", not yet "..") as well as a
   // double-encoded "?"/"#"/"\"/"/" -- a malformed percent sequence fails closed (rejected).
+  // Known limit (DA-sec-bff-walker-4): a LITERAL "%" left after Next's decode (client sent
+  // "%25", e.g. "50%") is a malformed sequence here, so it is a 404 too. Fine while every
+  // path param is a UUID or slug-like id; a future free-text path param must not rely on
+  // carrying "%" in the path (send it in the body/query instead).
+  // DA-sec-bff-walker-3: `encodeURIComponent` (used by `safeEncodedPath` below) throws on a
+  // lone UTF-16 surrogate -- reject it here as a 404 rather than let the later fetch `try`
+  // turn it into a misleading 502 "upstream unreachable".
   let decodedAgain: string;
   try {
+    encodeURIComponent(segment);
     decodedAgain = decodeURIComponent(segment);
   } catch {
     return true;

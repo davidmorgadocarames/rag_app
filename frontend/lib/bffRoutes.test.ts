@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import * as api from "./api.ts";
@@ -469,120 +470,60 @@ test(
 
 // --- L2 (security review 2026-12-22): every allow-listed BFF route exists in the backend --
 //
-// The opposite direction of `backend/tests/security/test_bff_parity.py`'s own check (that
-// file's header comment explains why this is two self-contained checks, one per language,
-// rather than one shared fixture: CI runs the backend and frontend test jobs on SEPARATE
-// runners with no shared filesystem). This file's own `ALLOWED_ROUTES`/`allowedFeatureRoutes`
-// ARE the allow-list here, so this direction only needs a hand-kept mirror of the BACKEND's
-// routes (every entry below exists today -- see the enumeration this block's senior ran
-// against `create_app(preview_all=True)` with `LAB_ENABLED=true`, same widest shape as the
-// Python side) to check against, never the reverse.
+// The opposite direction of `backend/tests/security/test_bff_parity.py`'s own check. Both
+// read the SAME committed `./backend_routes.json` (DA-sec-bff-walker-1: one source of truth,
+// no hand-kept mirror): it is generated from the live backend in its widest shape
+// (`create_app(preview_all=True)` + `LAB_ENABLED=true`), and the Python side fails as soon
+// as it goes stale (its failure message gives the one regenerate command).
 
-interface BackendRouteExample {
+interface BackendRoute {
   method: string;
-  path: string; // a concrete, slash-free path -- "{param}"-style segments already substituted
+  path: string; // FastAPI template, e.g. "/conversations/{conversation_id}"
 }
 
-// Keep in sync with backend/tests/security/test_bff_parity.py's own
-// `_user_reachable_backend_routes` (same widest shape: preview_all=True + LAB_ENABLED=true).
-const BACKEND_ROUTES: readonly BackendRouteExample[] = [
-  { method: "DELETE", path: "/account" },
-  { method: "DELETE", path: "/admin/switches/chat:pause_all" },
-  { method: "DELETE", path: "/conversations/conv-1" },
-  { method: "GET", path: "/account/export/download" },
-  { method: "GET", path: "/account/export/status" },
-  { method: "GET", path: "/account/inactivity-notice" },
-  { method: "GET", path: "/account/is-admin" },
-  { method: "GET", path: "/account/sessions" },
-  // GET /admin/alerts is NOT here on purpose -- see bffRoutes.ts's own L2 comment and the
-  // negative control right below this table: it is excluded with a reason, not allow-listed.
-  { method: "GET", path: "/admin/audit/events" },
-  { method: "GET", path: "/admin/doc-bucket/user-1" },
-  { method: "GET", path: "/admin/erasure" },
-  { method: "GET", path: "/admin/eval" },
-  { method: "GET", path: "/admin/features" },
-  { method: "GET", path: "/admin/inactive/accounts" },
-  { method: "GET", path: "/admin/invites" },
-  { method: "GET", path: "/admin/lab/runs" },
-  { method: "GET", path: "/admin/latency" },
-  { method: "GET", path: "/admin/metrics" },
-  { method: "GET", path: "/admin/ping" },
-  { method: "GET", path: "/admin/requests" },
-  { method: "GET", path: "/admin/stream" },
-  { method: "GET", path: "/admin/switches" },
-  { method: "GET", path: "/auth/me" },
-  { method: "GET", path: "/conversations" },
-  { method: "GET", path: "/conversations/conv-1" },
-  { method: "GET", path: "/dummy-feature/ping" },
-  { method: "GET", path: "/me/features" },
-  { method: "GET", path: "/stream/v2/task-1" },
-  // /health, /health/ready, /wake are NOT here either -- served by their own dedicated BFF
-  // route files (app/api/health/route.ts, app/api/health/live/route.ts, app/api/wake/
-  // route.ts), never through the generic catch-all this allow-list guards.
-  { method: "PATCH", path: "/conversations/conv-1" },
-  { method: "POST", path: "/account/export" },
-  { method: "POST", path: "/account/mfa/confirm" },
-  { method: "POST", path: "/account/mfa/enroll" },
-  { method: "POST", path: "/account/mfa/step-up" },
-  { method: "POST", path: "/account/sessions/logout-everywhere" },
-  { method: "POST", path: "/admin/erasure/req-1/purge-now" },
-  { method: "POST", path: "/admin/erasure/req-1/retry" },
-  { method: "POST", path: "/admin/inactive/accounts/user-1/reactivate" },
-  { method: "POST", path: "/admin/invites" },
-  { method: "POST", path: "/admin/invites/invite-1/revoke" },
-  { method: "POST", path: "/admin/lab/run" },
-  { method: "POST", path: "/admin/lab/run/sql-injection" },
-  { method: "POST", path: "/admin/requests/req-1/actions" },
-  { method: "POST", path: "/admin/switches" },
-  { method: "POST", path: "/admin/users" },
-  { method: "POST", path: "/admin/users/erase" },
-  { method: "POST", path: "/auth/change-password" },
-  { method: "POST", path: "/auth/forgot-password" },
-  { method: "POST", path: "/auth/login" },
-  { method: "POST", path: "/auth/logout" },
-  { method: "POST", path: "/auth/register" },
-  { method: "POST", path: "/auth/resend-verification" },
-  { method: "POST", path: "/auth/reset" },
-  { method: "POST", path: "/auth/verify" },
-  { method: "POST", path: "/chat/stream" },
-  { method: "POST", path: "/csp-report" },
-  { method: "POST", path: "/stream/v2/chat" },
-  { method: "POST", path: "/stream/v2/task-1/stop" },
-  { method: "PUT", path: "/admin/doc-bucket/user-1/web" },
-];
+const BACKEND_ROUTES: readonly BackendRoute[] = (
+  JSON.parse(readFileSync(new URL("./backend_routes.json", import.meta.url), "utf-8")) as {
+    routes: BackendRoute[];
+  }
+).routes;
+
+// A template's "{param}" segments replaced by a concrete, slash-free token -- comparable
+// against the allow-list's `[^/]+` patterns (same substitution as the Python side).
+function examplePath(path: string): string {
+  return path.replace(/\{[^}]+\}/g, "x");
+}
+
+function matchesABackendRoute(route: AllowedRoute): boolean {
+  return BACKEND_ROUTES.some(
+    (backend) => backend.method === route.method && route.pattern.test(examplePath(backend.path)),
+  );
+}
 
 test("L2: every allow-listed BFF route (ALLOWED_ROUTES + feature routes, previewAll=true) matches a real backend route", () => {
   // Non-vacuous floor, same style as the DEBT-073 guard above.
-  assert.ok(BACKEND_ROUTES.length >= 50, "BACKEND_ROUTES looks suspiciously small");
+  assert.ok(BACKEND_ROUTES.length >= 50, "backend_routes.json looks suspiciously small");
   const uncovered: string[] = [];
   for (const route of ALLOWED_ROUTES) {
-    const covered = BACKEND_ROUTES.some(
-      (backend) => backend.method === route.method && route.pattern.test(backend.path),
-    );
-    if (!covered) uncovered.push(`${route.method} ${route.pattern}`);
+    if (!matchesABackendRoute(route)) uncovered.push(`${route.method} ${route.pattern}`);
   }
   for (const route of allowedFeatureRoutes(true)) {
-    const covered = BACKEND_ROUTES.some(
-      (backend) => backend.method === route.method && route.pattern.test(backend.path),
-    );
-    if (!covered) uncovered.push(`${route.method} ${route.pattern} (feature, stage=${route.stage})`);
+    if (!matchesABackendRoute(route)) {
+      uncovered.push(`${route.method} ${route.pattern} (feature, stage=${route.stage})`);
+    }
   }
   assert.deepEqual(uncovered, [], "these BFF allow-list entries match no real backend route");
 });
 
 test("L2: a BFF entry with no matching backend route is caught (proves the guard above is not vacuous)", () => {
   const phantom: AllowedRoute = { method: "GET", pattern: /^\/this\/route\/does\/not\/exist$/ };
-  const covered = BACKEND_ROUTES.some(
-    (backend) => phantom.method === backend.method && phantom.pattern.test(backend.path),
-  );
-  assert.equal(covered, false);
+  assert.equal(matchesABackendRoute(phantom), false);
 });
 
-test("L2: GET /admin/alerts stays deliberately excluded, not allow-listed (admin UI reads /admin/features instead)", () => {
-  assert.equal(isAllowedUpstreamPath("GET", "/admin/alerts"), false);
+test("L2: GET /admin/alerts is a real backend route, deliberately NOT allow-listed (admin UI reads /admin/features)", () => {
   assert.equal(
     BACKEND_ROUTES.some((r) => r.method === "GET" && r.path === "/admin/alerts"),
-    false,
-    "BACKEND_ROUTES must not list /admin/alerts either -- it is excluded, not forgotten",
+    true,
+    "the exclusion is only meaningful while the backend route exists",
   );
+  assert.equal(isAllowedUpstreamPath("GET", "/admin/alerts"), false);
 });

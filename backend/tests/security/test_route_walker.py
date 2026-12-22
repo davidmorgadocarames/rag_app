@@ -282,8 +282,33 @@ def _csrf_walk(app: FastAPI) -> dict[tuple[str, str], str]:
     return failures
 
 
-def test_every_state_changing_route_declares_csrf_or_origin_check() -> None:
-    app = create_app()
+# DA-sec-bff-walker-2 (X13 "two test shapes"): the CSRF and admin-MFA rules run on BOTH the
+# prod shape and the widest preview shape (``preview_all=True`` + ``LAB_ENABLED=true``, same
+# as test_bff_parity.py), so a dormant feature's or the lab's own route is held to the same
+# bar before it is ever promoted -- same idea as test_dormant_two_shape_walkers.py.
+_SHAPES = pytest.mark.parametrize("shape", ["prod", "preview_all+lab"])
+
+
+def _app_for_shape(shape: str, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+    if shape == "prod":
+        return create_app()
+    monkeypatch.setenv("LAB_ENABLED", "true")
+    return create_app(preview_all=True)
+
+
+def test_the_preview_shape_really_walks_more_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-vacuous: the preview shape is not a silent copy of prod (it adds lab/dormant routes)."""
+    prod = _app_for_shape("prod", monkeypatch)
+    preview = _app_for_shape("preview_all+lab", monkeypatch)
+    assert len(_state_changing_routes(preview)) > len(_state_changing_routes(prod))
+    assert len(_admin_routes(preview)) > len(_admin_routes(prod))
+
+
+@_SHAPES
+def test_every_state_changing_route_declares_csrf_or_origin_check(
+    shape: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app_for_shape(shape, monkeypatch)
     checked = _state_changing_routes(app)
     assert len(checked) >= 20, (
         "far fewer state-changing routes than expected -- route discovery may have broken"
@@ -365,8 +390,9 @@ def _admin_mfa_walk(app: FastAPI) -> dict[tuple[str, str], str]:
     return failures
 
 
-def test_every_admin_route_requires_mfa_stepup() -> None:
-    app = create_app()
+@_SHAPES
+def test_every_admin_route_requires_mfa_stepup(shape: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _app_for_shape(shape, monkeypatch)
     checked = _admin_routes(app)
     assert len(checked) >= 15, (
         "far fewer /admin/* routes than expected -- route discovery may have broken"

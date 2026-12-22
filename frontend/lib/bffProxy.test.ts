@@ -96,6 +96,16 @@ test("a double-encoded '?' segment is rejected the same way", async () => {
   await assertRejectedBeforeFetch("/conversations/%3f");
 });
 
+test("a lone UTF-16 surrogate in a segment is a 404, not a misleading 502 (DA-sec-bff-walker-3)", async () => {
+  // `encodeURIComponent` throws URIError on it; before the fix that surfaced inside the fetch
+  // `try` as 502 "upstream unreachable".
+  await assertRejectedBeforeFetch("/conversations/abc\uD800");
+});
+
+test("a literal '%' segment is a 404 (documented limit, DA-sec-bff-walker-4)", async () => {
+  await assertRejectedBeforeFetch("/conversations/50%");
+});
+
 test("an ordinary id-shaped segment (no '.', no '%') is never rejected by the safety check", async () => {
   let called = false;
   const fetchImpl = (async () => {
