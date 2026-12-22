@@ -222,9 +222,7 @@ def test_a_counter_flock_failure_fails_loudly(tmp_path: Path) -> None:
     stub_dir = tmp_path / "stub"
     stub_dir.mkdir()
     stub = stub_dir / "flock"
-    stub.write_text("#!/bin/sh
-exit 1
-", encoding="utf-8")
+    stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     stub.chmod(0o755)
     t0 = time.time()
     path = f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"
