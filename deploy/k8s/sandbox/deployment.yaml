@@ -1,0 +1,107 @@
+# Sandbox runner Deployment (T20.3.1). Image is a PLACEHOLDER (same X1 pattern as
+# deploy/k8s/base/backend/deployment.yaml) -- a local image build (image/Dockerfile) sets the
+# real tag; until then this Deployment's pods never start (ErrImagePull, expected). Not referenced
+# by deploy/k8s/base/kustomization.yaml or any overlay (X13, dormant) -- see namespace.yaml.
+#
+# Pod Security `restricted` compliance (unlike deploy/k8s/base/backend, which cannot set these
+# yet -- T16.4 KNOWN BOUNDARY): `runAsNonRoot`, numeric `runAsUser`/`runAsGroup` (10001, same
+# convention as backend/Dockerfile.jobs's `USER 10001`), `allowPrivilegeEscalation: false`,
+# `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault` and `readOnlyRootFilesystem: true`
+# are all set unconditionally because image/Dockerfile below is built non-root from the start --
+# there is no existing-image blocker here the way there is for backend/frontend.
+#
+# `automountServiceAccountToken: false` + no `serviceAccountName` (defaults to the namespace's
+# `default` SA, but the token is never mounted): "no SA token, no RBAC" (PHASE_PLANNING 20.3) --
+# this pod can never call the Kubernetes API, so a compromised analyser subprocess cannot create
+# or inspect other pods/secrets even if it somehow escaped the container.
+#
+# Read-only root FS means the ONLY writable path is the `scratch` emptyDir below, mounted
+# `medium: Memory` (a tmpfs, never touches a node's disk -- T20.3.1's "read-only root FS + tmpfs").
+# `sandbox_service.py`'s `SANDBOX_WORKDIR` env var points at it, so every snippet file this
+# process ever writes lives there and nowhere else (enforced twice over: the kernel refuses any
+# other path, and the service's own code never tries one).
+#
+# CPU/memory LIMITS equal to requests (no burst) deliberately: this pod analyses untrusted input
+# and must have a hard, predictable ceiling, not a soft one it could exceed under load.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-runner
+  namespace: secrag-sandbox
+  labels:
+    app.kubernetes.io/name: sandbox-runner
+    app.kubernetes.io/part-of: secrag
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sandbox-runner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sandbox-runner
+        app.kubernetes.io/part-of: secrag
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandbox-runner
+          image: secrag-registry:5050/secrag/sandbox-runner:placeholder
+          command:
+            - python3
+            - -m
+            - rag_app.codefix.sandbox_service
+          ports:
+            - name: http
+              containerPort: 8090
+          env:
+            - name: SANDBOX_PORT
+              value: "8090"
+            - name: SANDBOX_WORKDIR
+              value: /scratch
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: scratch
+              mountPath: /scratch
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        # Separate from `scratch`: uvicorn/python itself want a writable /tmp (bytecode cache,
+        # etc.) distinct from the snippet scratch dir the service code writes to -- both are
+        # tmpfs, neither ever touches the node's disk.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

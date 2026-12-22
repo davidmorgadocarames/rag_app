@@ -1,0 +1,25 @@
+# Own namespace for the static-verification sandbox runner (T20.3.1, block 20-C1), separate
+# from `secrag` on purpose (TF56, PHASE_PLANNING 20.3): the analyser pod must never share a
+# namespace, Service, Secret or ConfigMap with anything that holds real user data or secrets.
+#
+# Pod Security Admission labels enforce `restricted` directly on this namespace at admission
+# time -- unlike `secrag` (deploy/k8s/base/namespace.yaml), which cannot carry the `restricted`
+# label yet because the backend/frontend images have no non-root USER (T16.4, block 16-E, KNOWN
+# BOUNDARY). This sandbox image is built non-root from the start (see image/Dockerfile), so there
+# is no such blocker here -- `restricted` applies from T20.3.1 itself, not deferred to a later
+# block. `warn`/`audit` mirror `enforce` so a future object that would violate `restricted` is
+# caught at review/dry-run time too, not only at apply time.
+#
+# NOT referenced by deploy/k8s/base/kustomization.yaml's `resources:` list and not added to any
+# overlay here (X13, dormant): `kubectl apply -k deploy/k8s/base` (local or aks) never creates
+# this namespace. A later block (20-C2/20-D) decides how/when `deploy/k8s/sandbox/**` itself gets
+# applied, gated on `CODE_FIX_ENABLED`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: secrag-sandbox
+  labels:
+    app.kubernetes.io/part-of: secrag
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
