@@ -1,0 +1,20 @@
+# security-lab/compose.juiceshop.yml — OWASP Juice Shop, the positive-control target
+# (T22.0.3): the same wrappers (scripts/attack/zap.sh, nuclei.sh, dalfox.sh, sqlmap.sh) must
+# each find >= 1 known Juice Shop issue, proving the pipeline is wired right before it is
+# trusted against our own app. Its own project/network — never shares a network with
+# `secrag-attack` (compose.attack.yml) or the development stack (docs/security/PENTEST_ROE.md §1).
+#
+# Digest pin PENDING (security-lab/images.lock) -- resolving it and pulling the image is a
+# heavy, deferred step (docker pull); see the 22-A block report's "Pending heavy runs".
+name: secrag-attack-juiceshop
+
+networks:
+  secrag_attack_juiceshop_net:
+    name: secrag_attack_juiceshop_net
+
+services:
+  juiceshop:
+    image: ${JUICESHOP_IMAGE:-bkimminich/juice-shop:latest}
+    networks: [secrag_attack_juiceshop_net]
+    ports:
+      - "127.0.0.1:${JUICESHOP_PORT:-13001}:3000"

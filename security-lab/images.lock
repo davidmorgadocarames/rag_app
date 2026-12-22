@@ -1,0 +1,21 @@
+# security-lab/images.lock — tool image pins (T22.0.2/PENTEST_ROE.md §6).
+#
+# Format: one line per tool, `<name> <image-ref>`. "@sha256:…" = pinned by digest, resolved
+# and recorded; a bare tag = NOT YET PINNED, the matching wrapper refuses to run for real
+# (only --dry-run) until this line is updated. Resolve a tag by pulling it once and reading
+# the digest back — a heavy step (docker pull), deferred by tonight's no-PC-load rule; see
+# the 22-A block report's "Pending heavy runs" for the exact command list.
+#
+# zap: ALREADY pinned — reused from scripts/gate.sh's own step_zap-baseline (same tool,
+# same project, one digest instead of two independently drifting pins).
+zap ghcr.io/zaproxy/zaproxy@sha256:5ccfff9a411743ab2615136a2edd7416bec9ce41572fa94e935df38c14adb2b6
+
+# mailpit: ALREADY pinned — reused from docker-compose.yml / compose.gate.yml.
+mailpit axllent/mailpit@sha256:23fe39e81bde596a918000b3135c0f85dc8bb4c9ea6be274b051143f3e300387
+
+# Not yet pinned (resolve with: docker pull <tag> && docker inspect --format '{{index .RepoDigests 0}}' <tag>):
+nuclei projectdiscovery/nuclei:latest
+dalfox hahwul/dalfox:latest
+sqlmap paoloo/sqlmap:latest
+juiceshop bkimminich/juice-shop:latest
+promptfoo promptfoo/promptfoo:latest

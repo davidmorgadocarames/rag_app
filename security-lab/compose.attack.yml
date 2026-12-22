@@ -1,0 +1,92 @@
+# security-lab/compose.attack.yml — the `secrag-attack` TARGET stack (T22.0.1/T22.0.2).
+#
+# Self-contained, like compose.gate.yml: its own project name (always run with
+# `docker compose -p secrag-attack -f security-lab/compose.attack.yml …`), its own volume,
+# no port shared with the development stack or the gate project, torn down with `down -v`
+# at the end of every run (only this project's resources — never `rag_ia_pgdata`).
+#
+# This file brings up the TARGET only (db, mailpit, the mock LLM provider, backend,
+# frontend) — the attack TOOLS (ZAP, Nuclei, Dalfox, sqlmap, …) are never services here;
+# they run on demand through `scripts/attack/*.sh`, each a separate, short-lived
+# `docker run` against this stack's published ports (RoE §1/§6: tools are a deliberate,
+# logged action, not something that starts automatically with the target).
+#
+# `secrag_attack_net` is isolated (no external connectivity needed by the target itself —
+# the mock LLM provider replaces the native Ollama host-gateway hop the dev stack uses).
+# Juice Shop (`compose.juiceshop.yml`) is a SEPARATE project on its own network — RoE §1
+# keeps the positive-control target apart from our own app's target.
+name: secrag-attack
+
+networks:
+  secrag_attack_net:
+    name: secrag_attack_net
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
+    environment:
+      POSTGRES_USER: secrag_attack
+      POSTGRES_PASSWORD: ${ATTACK_DB_PASSWORD:?security-lab sets ATTACK_DB_PASSWORD (throwaway, generated per run)}
+      POSTGRES_DB: secrag_attack
+    networks: [secrag_attack_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U secrag_attack -d secrag_attack"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    # No named volume on purpose: a fresh, throwaway DB every time the lab comes up
+    # (RoE §5 — nothing here is meant to persist between runs).
+
+  mailpit:
+    image: axllent/mailpit@sha256:23fe39e81bde596a918000b3135c0f85dc8bb4c9ea6be274b051143f3e300387
+    networks: [secrag_attack_net]
+    ports:
+      - "127.0.0.1:${ATTACK_MAILPIT_API_PORT:-19026}:8025"
+
+  mock-llm:
+    # mock_llm/server.py: stdlib-only fake Ollama, see security-lab/README.md. Built from a
+    # tiny Dockerfile that only needs a base `python:3-slim` image (digest TODO,
+    # security-lab/images.lock) -- building this image is a heavy, deferred step (see the
+    # 22-A block report); until then `DRY_RUN`/native-process testing covers it
+    # (security-lab/mock_llm/test_server.py).
+    build: ./mock_llm
+    networks: [secrag_attack_net]
+
+  backend:
+    build: ../backend
+    networks: [secrag_attack_net]
+    ports:
+      - "127.0.0.1:${ATTACK_BACKEND_PORT:-18000}:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://secrag_attack:${ATTACK_DB_PASSWORD}@db:5432/secrag_attack
+      OLLAMA_HOST: http://mock-llm:11434
+      CSRF_SECRET: ${ATTACK_CSRF_SECRET:?security-lab sets ATTACK_CSRF_SECRET (throwaway, generated per run)}
+      LOCKOUT_HMAC_SECRET: ${ATTACK_LOCKOUT_HMAC_SECRET:?security-lab sets ATTACK_LOCKOUT_HMAC_SECRET}
+      CLIENT_IP_HMAC_KEYS: ${ATTACK_CLIENT_IP_HMAC_KEYS:?security-lab sets ATTACK_CLIENT_IP_HMAC_KEYS}
+      DATA_MASTER_KEY: ${ATTACK_DATA_MASTER_KEY:?security-lab sets ATTACK_DATA_MASTER_KEY (throwaway, never the real one)}
+      ENV: dev
+      AUTH_MODE: enterprise
+      AUTH_ALLOW_OPEN_SIGNUP: "true"
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      PUBLIC_APP_URL: http://localhost:${ATTACK_FRONTEND_PORT:-13000}
+      FRONTEND_ORIGIN: http://localhost:${ATTACK_FRONTEND_PORT:-13000}
+    depends_on:
+      db:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+      mock-llm:
+        condition: service_started
+
+  frontend:
+    build: ../frontend
+    networks: [secrag_attack_net]
+    ports:
+      - "127.0.0.1:${ATTACK_FRONTEND_PORT:-13000}:3000"
+    environment:
+      CLIENT_IP_HMAC_KEYS: ${ATTACK_CLIENT_IP_HMAC_KEYS}
+    depends_on:
+      backend:
+        condition: service_started
