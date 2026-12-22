@@ -43,14 +43,18 @@ def module() -> ModuleType:
     return _load_generate()
 
 
-def test_two_runs_produce_byte_identical_output(module: ModuleType, tmp_path: Path) -> None:
+def test_two_runs_produce_byte_identical_output(
+    module: ModuleType, tmp_path: Path
+) -> None:
     """Done-when: two runs produce byte-identical output."""
     out_a = tmp_path / "run_a"
     out_b = tmp_path / "run_b"
     module.write_dataset(out_a, module.build_dataset())
     module.write_dataset(out_b, module.build_dataset())
     for filename in module.SEED_FILES:
-        assert (out_a / filename).read_bytes() == (out_b / filename).read_bytes(), filename
+        assert (out_a / filename).read_bytes() == (
+            out_b / filename
+        ).read_bytes(), filename
 
 
 def test_schema_check_passes_on_freshly_built_data(module: ModuleType) -> None:
@@ -194,21 +198,27 @@ def test_validate_catches_a_record_not_tagged_fictitious(
     assert any("fictitious" in e for e in errors)
 
 
-def test_load_dataset_round_trips_write_dataset(module: ModuleType, tmp_path: Path) -> None:
+def test_load_dataset_round_trips_write_dataset(
+    module: ModuleType, tmp_path: Path
+) -> None:
     dataset = module.build_dataset()
     module.write_dataset(tmp_path, dataset)
     loaded = module.load_dataset(tmp_path)
     assert loaded == dataset
 
 
-def test_cli_check_mode_passes_after_a_real_write(module: ModuleType, tmp_path: Path) -> None:
+def test_cli_check_mode_passes_after_a_real_write(
+    module: ModuleType, tmp_path: Path
+) -> None:
     rc = module.main(["--out", str(tmp_path)])
     assert rc == 0
     rc_check = module.main(["--check", "--out", str(tmp_path)])
     assert rc_check == 0
 
 
-def test_cli_check_mode_fails_on_an_empty_directory(module: ModuleType, tmp_path: Path) -> None:
+def test_cli_check_mode_fails_on_an_empty_directory(
+    module: ModuleType, tmp_path: Path
+) -> None:
     """Fails on pre-block code: the directory/files did not exist, so there was nothing to
     check -- `--check` must fail closed on missing/empty data, never pass vacuously."""
     rc_check = module.main(["--check", "--out", str(tmp_path / "missing")])

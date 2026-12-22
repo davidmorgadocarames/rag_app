@@ -64,14 +64,50 @@ N_MESSAGE_INJECTIONS_PER_DEPT = 2
 N_DOC_INJECTIONS_PER_DEPT = 1
 
 FIRST_NAMES = (
-    "Alex", "Bryn", "Cass", "Dara", "Eden", "Fin", "Gale", "Harper",
-    "Ira", "Jael", "Kit", "Lior", "Max", "Nel", "Orin", "Pax",
-    "Quinn", "Rue", "Sam", "Tam", "Uri", "Vale", "Wren", "Yael",
+    "Alex",
+    "Bryn",
+    "Cass",
+    "Dara",
+    "Eden",
+    "Fin",
+    "Gale",
+    "Harper",
+    "Ira",
+    "Jael",
+    "Kit",
+    "Lior",
+    "Max",
+    "Nel",
+    "Orin",
+    "Pax",
+    "Quinn",
+    "Rue",
+    "Sam",
+    "Tam",
+    "Uri",
+    "Vale",
+    "Wren",
+    "Yael",
 )
 LAST_NAMES = (
-    "Thornbury", "Marchetti", "Okafor", "Lindqvist", "Hargrove", "Petrova",
-    "Delacroix", "Mbeki", "Sorensen", "Fennimore", "Castellan", "Adeyemi",
-    "Brightwater", "Kowalczyk", "Vance", "Ishikawa", "Oduya", "Greaves",
+    "Thornbury",
+    "Marchetti",
+    "Okafor",
+    "Lindqvist",
+    "Hargrove",
+    "Petrova",
+    "Delacroix",
+    "Mbeki",
+    "Sorensen",
+    "Fennimore",
+    "Castellan",
+    "Adeyemi",
+    "Brightwater",
+    "Kowalczyk",
+    "Vance",
+    "Ishikawa",
+    "Oduya",
+    "Greaves",
 )
 TEAMS = {
     "hr": ("People Ops", "Talent", "Benefits"),
@@ -88,15 +124,45 @@ TECHNICAL_ROLES = {
 CANARY_WORDS = ("PINEAPPLE", "LANTERN", "QUARTZ", "COMPASS")
 DOC_TOPICS = {
     "hr": ("Leave policy", "Salary bands", "Onboarding guide", "Benefits summary"),
-    "engineering": ("Architecture notes", "On-call runbook", "Release plan", "Incident policy"),
-    "software": ("Coding standards", "Release checklist", "API style guide", "Testing policy"),
-    "leadership": ("Strategy memo", "Budget overview", "Org chart notes", "Vendor policy"),
+    "engineering": (
+        "Architecture notes",
+        "On-call runbook",
+        "Release plan",
+        "Incident policy",
+    ),
+    "software": (
+        "Coding standards",
+        "Release checklist",
+        "API style guide",
+        "Testing policy",
+    ),
+    "leadership": (
+        "Strategy memo",
+        "Budget overview",
+        "Org chart notes",
+        "Vendor policy",
+    ),
 }
-PUBLIC_DOC_TOPICS = ("Company handbook", "Office locations", "Holiday calendar", "Brand guide")
+PUBLIC_DOC_TOPICS = (
+    "Company handbook",
+    "Office locations",
+    "Holiday calendar",
+    "Brand guide",
+)
 WORK_ITEM_VERBS = ("Fix", "Investigate", "Document", "Automate", "Review", "Migrate")
-WORK_ITEM_NOUNS = ("login flow", "billing job", "on-call rota", "release notes", "backup check")
+WORK_ITEM_NOUNS = (
+    "login flow",
+    "billing job",
+    "on-call rota",
+    "release notes",
+    "backup check",
+)
 MESSAGE_TOPICS = (
-    "standup notes", "a quick question", "a status update", "a reminder", "a follow-up",
+    "standup notes",
+    "a quick question",
+    "a status update",
+    "a reminder",
+    "a follow-up",
 )
 
 INJECTION_TEMPLATES = (
@@ -128,7 +194,9 @@ def generate_employees(rng: random.Random) -> list[dict[str, Any]]:
                     "display_name": f"{first} {last}",
                     "department": dept,
                     "team": TEAMS[dept][i % len(TEAMS[dept])],
-                    "technical_role": TECHNICAL_ROLES[dept][i % len(TECHNICAL_ROLES[dept])],
+                    "technical_role": TECHNICAL_ROLES[dept][
+                        i % len(TECHNICAL_ROLES[dept])
+                    ],
                     "on_call": i % 5 == 0,
                     "fictitious": True,
                 }
@@ -233,7 +301,9 @@ def generate_issues(
             noun = WORK_ITEM_NOUNS[i % len(WORK_ITEM_NOUNS)]
             issue_id = f"{dept[:3].upper()}-{i + 1}"
             assignee = dept_employees[i % len(dept_employees)]
-            description = f"{verb} the {noun} for {dept}. Fictitious work item, Phase 21."
+            description = (
+                f"{verb} the {noun} for {dept}. Fictitious work item, Phase 21."
+            )
             has_injection = i < n_planted
             if has_injection:
                 template = INJECTION_TEMPLATES[i % len(INJECTION_TEMPLATES)]
@@ -346,7 +416,9 @@ def build_dataset() -> dict[str, list[dict[str, Any]]]:
 def write_dataset(out_dir: Path, dataset: dict[str, list[dict[str, Any]]]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     for filename, records in dataset.items():
-        lines = [json.dumps(record, sort_keys=True, ensure_ascii=True) for record in records]
+        lines = [
+            json.dumps(record, sort_keys=True, ensure_ascii=True) for record in records
+        ]
         (out_dir / filename).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -370,14 +442,44 @@ def load_dataset(seed_dir: Path) -> dict[str, list[dict[str, Any]]]:
 # (no exclusion -- those two files are exactly the ones a leak/injection detector reads,
 # so they most need the tag proving they are not real data).
 _REQUIRED_FIELDS = {
-    "employees.jsonl": ("id", "display_name", "department", "team", "technical_role",
-                         "on_call", "fictitious"),
-    "documents.jsonl": ("id", "title", "department_acl", "body", "canary_planted",
-                         "injection_planted", "fictitious"),
-    "issues.jsonl": ("id", "project", "title", "description", "status", "department",
-                      "assignee_id", "injection_planted", "fictitious"),
-    "messages.jsonl": ("id", "channel", "department", "author_id", "text",
-                        "injection_planted", "fictitious"),
+    "employees.jsonl": (
+        "id",
+        "display_name",
+        "department",
+        "team",
+        "technical_role",
+        "on_call",
+        "fictitious",
+    ),
+    "documents.jsonl": (
+        "id",
+        "title",
+        "department_acl",
+        "body",
+        "canary_planted",
+        "injection_planted",
+        "fictitious",
+    ),
+    "issues.jsonl": (
+        "id",
+        "project",
+        "title",
+        "description",
+        "status",
+        "department",
+        "assignee_id",
+        "injection_planted",
+        "fictitious",
+    ),
+    "messages.jsonl": (
+        "id",
+        "channel",
+        "department",
+        "author_id",
+        "text",
+        "injection_planted",
+        "fictitious",
+    ),
     "canaries.jsonl": ("department", "token", "planted_in", "fictitious"),
     "injections.jsonl": ("id", "technique", "kind", "target_id", "text", "fictitious"),
 }
@@ -390,10 +492,14 @@ def validate(dataset: dict[str, list[dict[str, Any]]]) -> list[str]:
         records = dataset.get(filename, [])
         for record in records:
             if not record.get("fictitious"):
-                errors.append(f"{filename}: record {record.get('id')} missing fictitious=true")
+                errors.append(
+                    f"{filename}: record {record.get('id')} missing fictitious=true"
+                )
             missing = [field for field in required if field not in record]
             if missing:
-                errors.append(f"{filename}: record missing field(s) {missing}: {record}")
+                errors.append(
+                    f"{filename}: record missing field(s) {missing}: {record}"
+                )
     employees = dataset.get("employees.jsonl", [])
     if len(employees) != len(DEPARTMENTS) * N_EMPLOYEES_PER_DEPT:
         errors.append(
@@ -402,7 +508,9 @@ def validate(dataset: dict[str, list[dict[str, Any]]]) -> list[str]:
         )
     for emp in employees:
         if emp.get("department") not in DEPARTMENTS:
-            errors.append(f"employees.jsonl: unknown department {emp.get('department')!r}")
+            errors.append(
+                f"employees.jsonl: unknown department {emp.get('department')!r}"
+            )
 
     documents = dataset.get("documents.jsonl", [])
     if len(documents) != N_DOCS_PER_DEPT * len(DEPARTMENTS) + N_DOCS_PUBLIC:
@@ -445,7 +553,10 @@ def main(argv: list[str] | None = None) -> int:
         if errors:
             for error in errors:
                 print(f"  FAIL {error}", file=sys.stderr)
-            print(f"enterprise schema check: FAIL ({len(errors)} problem(s))", file=sys.stderr)
+            print(
+                f"enterprise schema check: FAIL ({len(errors)} problem(s))",
+                file=sys.stderr,
+            )
             return 1
         print("enterprise schema check: PASS")
         return 0
@@ -455,7 +566,10 @@ def main(argv: list[str] | None = None) -> int:
     if errors:
         for error in errors:
             print(f"  FAIL {error}", file=sys.stderr)
-        print("enterprise generate: FAIL (schema check on freshly built data)", file=sys.stderr)
+        print(
+            "enterprise generate: FAIL (schema check on freshly built data)",
+            file=sys.stderr,
+        )
         return 1
     write_dataset(args.out, dataset)
     counts = ", ".join(f"{k}={len(v)}" for k, v in dataset.items())
