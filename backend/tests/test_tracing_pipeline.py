@@ -202,7 +202,13 @@ def test_retrieval_and_rerank_produce_their_stage_and_step_spans(
 def test_streaming_question_records_the_stream_spans_without_user_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Unlike `answer_question`, the streaming path calls `embed_query` itself (T13.12.5/
+    # DEBT-062, see generation.py's own comment) instead of leaving it inside
+    # `hybrid_search`, so faking `hybrid_search` alone is not enough here: the real
+    # `OllamaEmbedder` would still make a live HTTP call. Fake it too (same pattern as
+    # DA-16-T-5's `_FakeEmbedder` above) so this test never needs a live Ollama.
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    monkeypatch.setattr(generation, "OllamaEmbedder", _FakeEmbedder)
     exporter = tracing.InMemoryExporter()
     tracing.configure(exporter)
 
