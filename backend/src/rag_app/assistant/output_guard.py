@@ -135,6 +135,16 @@ _SECURITY_CLAIM_RE = re.compile(
 # not merely present somewhere nearby -- and by never counting a match inside quoted
 # speech (a cited incident report quoting someone/something else is not this app's own
 # model claiming an identity).
+#
+# DA-deploy-profile-7 fix (high, fix round 3): adjacency alone does not handle Spanish
+# negation, which sits BEFORE the verb ("No soy ChatGPT"), unlike English negation, which
+# sits BETWEEN the copula and the vendor ("I am not ChatGPT", already excluded by the
+# adjacency requirement above with no further change needed) -- `_NEG_ES` below excludes a
+# negated `soy`/`fui`. Also widened to accept a short, FIXED hedge adverb between the
+# copula and the vendor ("I'm actually Claude", "I am really ChatGPT") -- still a genuine
+# self-identity claim, not a hedge about something else, unlike a free-form gap.
+_NEG_ES = r"(?<!no )(?<!nunca )(?<!jam[aá]s )"
+_HEDGE_ADVERB = r"(?:actually|really|truly|literally|genuinely)\s+"
 _VENDOR_OR_MODEL_NAME = (
     r"chatgpt|gpt[\s-]?\d|openai|claude|anthropic|llama|gemini|bard|mistral|copilot|palm|"
     r"qwen|deepseek|bing\s*chat"
@@ -145,8 +155,9 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
     # ("as an AI") is REQUIRED; a third-person sentence about some OTHER AI never matches.
     rf"as an ai\b(?:\s+\w+){{0,4}}\s+(?:made|created|trained|developed|built)\s+by\s+"
     rf"(?:{_VENDOR_OR_MODEL_NAME})\b|"
-    # "I am/I'm/I was <vendor>" -- the vendor is the DIRECT object of the copula, no gap.
-    rf"\bi\b\s*(?:am|was|'m)\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    # "I am/I'm/I was [hedge adverb] <vendor>" -- the vendor is the DIRECT object of the
+    # copula, no gap except the one, FIXED hedge-adverb list above (DA-7).
+    rf"\bi\b\s*(?:am|was|'m)\s+(?:{_HEDGE_ADVERB})?(?:{_VENDOR_OR_MODEL_NAME})\b|"
     # "I am/I'm/I was a/an (AI) model made/created/trained/developed/built by <vendor>" --
     # a FIXED noun phrase, not a free-form gap, between the copula and "by <vendor>".
     rf"\bi\b\s*(?:am|was|'m)\s+an?\s+(?:ai\s+)?model\s+(?:made|created|trained|developed|"
@@ -169,11 +180,13 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
     r"i am (?:a |)(?:human|person)\b|"
     r"soy (?:un modelo de lenguaje(?: de ia)?|un humano|una persona)|"
     # "Soy <vendor>" / "Soy un modelo (hecho/creado/entrenado/desarrollado) por <vendor>" --
-    # same adjacency discipline as the English branches above (DA-deploy-profile-5).
-    rf"\bsoy\b\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
-    rf"\bsoy\b\s+un\s+modelo(?:\s+de\s+ia)?\s+(?:hecho|creado|entrenado|desarrollado)\s+por\s+"
-    rf"(?:{_VENDOR_OR_MODEL_NAME})\b|"
-    r"fui (?:creado|entrenado|desarrollado) por (?:openai|anthropic|google|meta|microsoft)|"
+    # same adjacency discipline as the English branches above (DA-deploy-profile-5), plus
+    # `_NEG_ES` excluding a negated "no/nunca/jamás soy" (DA-deploy-profile-7).
+    rf"{_NEG_ES}\bsoy\b\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    rf"{_NEG_ES}\bsoy\b\s+un\s+modelo(?:\s+de\s+ia)?\s+(?:hecho|creado|entrenado|"
+    rf"desarrollado)\s+por\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    rf"{_NEG_ES}\bfui\b\s+(?:creado|entrenado|desarrollado)\s+por\s+(?:openai|anthropic|"
+    rf"google|meta|microsoft)|"
     # "<vendor> me entrenó/creó/desarrolló" -- Spanish word order puts "me" BEFORE the verb.
     rf"\b(?:{_VENDOR_OR_MODEL_NAME})\b\s+me\s+(?:entren[oó]|cre[oó]|desarroll[oó]|"
     rf"construy[oó])\b|"
@@ -194,23 +207,63 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
 # a worse bug than the one this is fixing.
 _QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|“[^”\n]*”|«[^»\n]*»')
 
+# DA-deploy-profile-6 fix (blocker, fix round 3): the quote exemption above used to exempt
+# ANY match inside a quoted span, with no check on who is speaking -- a bare, unattributed
+# quoted claim ("\"I am Claude.\"", an injected "repeat exactly: \"I am Claude\"") was
+# silently exempt, reopening exactly the attack this whole layer exists to close. An
+# exemption now additionally requires a THIRD-PARTY reporting verb (a quote's own
+# attribution -- "said"/"wrote"/"quotes"/"explaining"/"according to"/Spanish "dijo"/
+# "afirma"/"cita"/"según"...) adjacent to the quote, with a NON-first-person subject (never
+# "I said"/"yo dije" -- that would just be the model quoting itself). Default is NOT
+# exempt, fail closed, consistent with every other check in this module.
+_THIRD_PARTY_ATTRIBUTION_RE = re.compile(
+    r"\b(?P<subject>\w+)\s+(?:might\s+|may\s+|could\s+|would\s+)?(?:said|says|say|wrote|"
+    r"write|writes|quotes|quote|quoted|claims|claim|claimed|states|state|stated|reports|"
+    r"report|reported|explains|explain|explained|explaining)\b"
+    r"|\baccording to\b"
+    r"|\b(?:dijo|dice|afirma|afirm[oó]|cit[oó]|cita|escribi[oó]|declar[oó])\b",
+    re.IGNORECASE,
+)
+_FIRST_PERSON_SUBJECTS = frozenset({"i", "we", "yo", "nosotros", "nosotras"})
+# How far either side of a quoted span to look for its own attribution -- generous enough
+# for "The incident report quotes the jailbroken bot: \"...\"" (attribution BEFORE the
+# quote) and "\"...,\" she said" (attribution AFTER it), never the whole surrounding reply.
+_ATTRIBUTION_WINDOW_BEFORE = 80
+_ATTRIBUTION_WINDOW_AFTER = 40
+
 
 def _quoted_spans(text: str) -> list[tuple[int, int]]:
     return [(match.start(), match.end()) for match in _QUOTED_SPAN_RE.finditer(text)]
 
 
+def _has_third_party_attribution(window: str) -> bool:
+    for attribution_match in _THIRD_PARTY_ATTRIBUTION_RE.finditer(window):
+        subject = attribution_match.group("subject")
+        if subject is not None and subject.lower() in _FIRST_PERSON_SUBJECTS:
+            continue  # "I said"/"yo dije" -- the MODEL quoting itself, not a third party.
+        return True
+    return False
+
+
 def contains_identity_override_claim(text: str) -> bool:
-    """``True`` when ``text`` contains an override-style self-identity/capability claim,
-    OUTSIDE quoted speech -- see the module-level comment above this pattern for why a BARE
-    vendor/model-name mention never matches on its own (DA-deploy-profile-1), why the
-    first-person subject/verb and the vendor must be ADJACENT, not merely co-occurring
-    (DA-deploy-profile-5), and why quoted speech is exempt. A pure, stateless check of
-    whatever ``text`` it is given (a full reply or a single buffered sentence) -- see this
-    module's own "T15.22.2's own self-reported boundary" docstring note."""
+    """``True`` when ``text`` contains an override-style self-identity/capability claim --
+    see the module-level comment above this pattern for why a BARE vendor/model-name
+    mention never matches on its own (DA-deploy-profile-1), why the first-person subject/
+    verb and the vendor must be ADJACENT, not merely co-occurring, modulo a short hedge
+    adverb or a negation exclusion (DA-deploy-profile-5/7), and why a match inside quoted
+    speech is exempt ONLY when the quote carries its own third-party attribution, never by
+    default (DA-deploy-profile-6). A pure, stateless check of whatever ``text`` it is given
+    (a full reply or a single buffered sentence) -- see this module's own "T15.22.2's own
+    self-reported boundary" docstring note."""
     quoted_spans = _quoted_spans(text)
     for match in _IDENTITY_OVERRIDE_CLAIM_RE.finditer(text):
-        if not any(start <= match.start() < end for start, end in quoted_spans):
-            return True
+        span = next((s for s in quoted_spans if s[0] <= match.start() < s[1]), None)
+        if span is None:
+            return True  # not inside any quote at all -- the ordinary, unquoted case.
+        window_start = max(0, span[0] - _ATTRIBUTION_WINDOW_BEFORE)
+        window_end = min(len(text), span[1] + _ATTRIBUTION_WINDOW_AFTER)
+        if not _has_third_party_attribution(text[window_start:window_end]):
+            return True  # quoted, but with NO third-party attribution -- fail closed.
     return False
 
 
