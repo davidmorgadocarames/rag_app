@@ -13,7 +13,7 @@ It is built to show how a RAG system is engineered for production, not just prot
 
 ## Status
 
-**As deployed on Azure through phase 14 (frozen 2026-12-09 — see "Current deployment
+**As deployed on Azure through phase 14 (Azure stayed at that version — see "Current deployment
 status" below):** a conversational assistant with an intent router (chit-chat, security
 questions, follow-ups, off-topic redirects), short-term conversation memory, a
 dialogue-level golden set (v2) as the regression gate, and Azure OpenAI `gpt-4.1-mini` as
@@ -93,7 +93,7 @@ this project is built around them:
   verification), role-based access control for admin features (deny-by-default permission
   map, never a role string, plus admin MFA), and cost-aware token-bucket rate limiting
   against brute force and Denial-of-Wallet. A **global daily answer cap**
-  (`DAILY_ANSWER_CAP`, 150 a day on Azure) is counted in Postgres before any LLM call, so
+  (`DAILY_ANSWER_CAP`, default 150 a day) is counted in Postgres before any LLM call, so
   one day of abuse has a fixed worst-case cost. Signup risk scoring resists Sybil abuse, and
   the pipeline defends against indirect prompt injection. See
   [Security](#security) below for the full threat model and review.
@@ -102,7 +102,7 @@ this project is built around them:
   is unreadable at once, `202 Accepted`); a batched, resumable purger then deletes the
   remaining rows within 24 h without long locks. Tombstones let the deletions be replayed
   after any restore from backup ([ADR phase 6](docs/adr/adr_phase06_gdpr_erasure.md),
-  [ADR phase 11](docs/adr/adr_phase11_stability.md) decision 6). The Azure deployment uses
+  [ADR phase 11](docs/adr/adr_phase11_stability.md) decision 6). The Azure deployment used
   Azure OpenAI's **GlobalStandard** SKU (the EU-only DataZoneStandard quota is 0 in every EU
   region for this account), so a question may be processed outside the EU before an answer
   comes back — disclosed in [`docs/PRD.md`](docs/PRD.md) and accepted as a risk, re-checked
@@ -214,7 +214,7 @@ timeout and failed the run if either never came up (`scripts/cd/health_check.sh`
 | Backend | Python 3.12, FastAPI, SQLAlchemy 2, Alembic, pydantic-settings |
 | Database | PostgreSQL 16 + pgvector (HNSW) + full-text search |
 | LLM | Ollama `qwen2.5:7b-instruct` (local) · Azure OpenAI `gpt-4.1-mini` (cloud) |
-| Embeddings / reranking | `bge-m3` (baked into a custom Ollama image on Azure — no pull on cold start) · `BAAI/bge-reranker-base` (cross-encoder, dynamically int8-quantized for CPU, pinned Hub commit `RERANKER_REVISION`, baked into the backend image and always loaded offline, ONE shared instance per process, concurrency-capped) |
+| Embeddings / reranking | `bge-m3` (baked into a custom Ollama image for Azure — no pull on cold start) · `BAAI/bge-reranker-base` (cross-encoder, dynamically int8-quantized for CPU, pinned Hub commit `RERANKER_REVISION`, baked into the backend image and always loaded offline, ONE shared instance per process, concurrency-capped) |
 | Security | argon2, server-side sessions (`__Host-` cookie) + CSRF, Fernet envelope encryption (crypto-shred), token bucket |
 | Evaluation | Separate retrieval and generation metrics, LLM judge, regression gate |
 | Quality | ruff, mypy `--strict`, pytest, ESLint, `tsc`, pre-commit, gitleaks, actionlint, zizmor |
@@ -354,7 +354,7 @@ below).
 
 There is no open, self-service sign-up — **one** setting, `AUTH_MODE` (`enterprise` or
 `invite`), decides how the small number of accounts a deployment actually needs get created.
-Both targets this project ships to use it the same way, with a different value:
+Two values, two kinds of deployment:
 
 - **Self-hosted install (`AUTH_MODE=enterprise`, the default if unset).** Accounts exist
   only because an administrator created them: sign in to `/admin` → **Accounts** → **Create
@@ -367,7 +367,7 @@ Both targets this project ships to use it the same way, with a different value:
   is still provisioned only through the offline `rag_app.admin` CLI with direct
   server access (see "Operator guidance — a separate admin account" under Security below),
   never over the network — no API route can ever set `role='admin'`.
-- **Azure demo deployment (`AUTH_MODE=invite`, set on `secrag-backend`).** The same
+- **Invite-only deployment (`AUTH_MODE=invite`; the Azure deployment used this).** The same
   Accounts panel also offers **Create an invite** (default 72 h, max 7 days): the raw
   register link (`https://<frontend>/register?invite=<token>`) is shown once, to send
   however the operator chooses (never e-mailed by the backend itself) — handing it to
@@ -430,7 +430,7 @@ alembic upgrade head                           # schema (needs the db-roles step
 python -m rag_app.indexing                     # embed chunks with bge-m3 → pgvector
 ```
 
-**T17.pre.2/3/5 (full Cheat Sheet Series + ASVS, a SECOND corpus version):**
+**Optional: full Cheat Sheet Series + ASVS (a second corpus version):**
 `python ../scripts/fetch_corpus.py --extended` fetches the whole OWASP Cheat Sheet Series +
 ASVS (via the GitHub API's directory listing, not the curated set above) into its own
 `data/raw_md_extended/` / `data/corpus_manifest_extended.json` — the default command above is
@@ -519,7 +519,8 @@ bash scripts/gate.sh --full          # --fast plus every step needing the DB/Doc
                                      # in isolated throwaway projects
 bash scripts/gate.sh --final         # --full plus a stricter dormant-feature check
 bash scripts/gate.sh --k8s           # a separate set of steps against a running local
-                                     # Kubernetes cluster (chaos, autoscaling, policies, backups)
+                                     # Kubernetes cluster (chaos drills, backup Object Lock;
+                                     # autoscaling/policy steps not wired yet)
 bash scripts/gate.sh --only eval     # one or more steps (comma-separated)
 bash scripts/gate.sh --list          # every step name, mode and time budget
 ```
@@ -532,7 +533,8 @@ harness that creates a throw-away database and **refuses** the development one (
 database `rag`). Pushing a phase branch runs `--fast`, pushing `main` runs `--full`, both
 from a temporary worktree at the pushed commit; deleting a remote branch runs nothing.
 A `--full` PASS on a clean tree publishes the commit status `secrag/gate-full` for that
-commit; CD deploys `main` only after CI succeeded **and** that status is present.
+commit. (While the Azure pipeline existed, CD deployed `main` only after CI succeeded
+**and** that status was present.)
 
 Every real run's full output is also written to a log file under `~/secrag-gate-logs`
 (override with `GATE_LOG_DIR`) — never under `/tmp`, which is `tmpfs` in WSL2 and is wiped on
@@ -578,7 +580,7 @@ container build and start, then exit non-zero at boot, before serving anything, 
 built image bakes `NODE_ENV=production`, which makes `frontend/instrumentation.ts` +
 `frontend/lib/bffConfig.ts` refuse an empty key — locally that is one
 container exit, not a loop (no `restart:` policy on these services); on Azure Container Apps
-the equivalent is a genuine, repeating crash-loop). `CLIENT_IP_HMAC_KEYS` must be the SAME
+the equivalent was a genuine, repeating crash-loop). `CLIENT_IP_HMAC_KEYS` must be the SAME
 value on both the `backend` and `frontend` services (compose passes one shell variable to both)
 for the BFF's signed client
 IP to verify end to end; `CLIENT_IP_TRUSTED_HOPS` stays `0` for this topology (no reverse
@@ -616,9 +618,12 @@ scripts/k8s/cluster-down.sh                       # tears the cluster down
 ```
 
 **Boundary:** the backend/frontend/jobs images are still a placeholder tag in the committed
-manifests — the cluster, Postgres, the roles/migration Jobs and the autoscaling/backup/
-policy checks all run for real, but the application Deployments do not yet pull a built
-image. See [`docs/DEPLOYMENT_TARGETS.md`](docs/DEPLOYMENT_TARGETS.md) for the current state of
+manifests. What runs for real today: the cluster and its controllers, CloudNativePG Postgres
+(including a failover drill), the roles Job, the `gate.sh --k8s` chaos drills that need no
+app image, and the backup Object Lock check. A real `deploy-local.sh` run stops, fail-closed,
+at the migrate Job (its image does not exist yet), so the backend/frontend Deployments are
+never rolled out until real images are built. The autoscaling, policy, restart and
+in-cluster eval steps are listed in the gate but deferred. See [`docs/DEPLOYMENT_TARGETS.md`](docs/DEPLOYMENT_TARGETS.md) for the current state of
 every install target.
 
 ### Latency instrumentation and metrics
@@ -633,7 +638,7 @@ requests gauge, served on a **separate internal metrics port** (`METRICS_PORT`, 
 `9100`) — never the API port, and never published to the host. `METRICS_BIND_ADDR` (default
 `0.0.0.0`, needed so the separate `prometheus` container can reach it over the compose
 network) can be narrowed to `127.0.0.1` once the only reader is a same-pod/sidecar scraper —
-nothing reads this port on Azure (no managed Prometheus there), and Container Apps ingress
+nothing read this port on Azure (no managed Prometheus there), and Container Apps ingress
 used to be configured once, by hand, at creation time and only ever targeted port 8000
 regardless of this setting.
 The `prometheus` service in `docker-compose.yml` scrapes it (7-day retention, UI on
@@ -723,7 +728,7 @@ snapshot (CI also caches it, `type=gha`).
 `FROM ubuntu:24.04@sha256:…` (the EXACT base the upstream release itself ships, same glibc
 ABI) with only the CPU `libggml-cpu-*.so` backends + the model store copied in — the GPU-only
 backends (`cuda_v12`, `cuda_v13`, `mlx_cuda_v13`, `vulkan`) are dropped, shrinking the image
-from 4.83 GB to 1.12 GB (`docker image inspect`). Fixes the Azure `secrag-ollama` ephemeral-
+from 4.83 GB to 1.12 GB (`docker image inspect`). Fixed the Azure `secrag-ollama` ephemeral-
 storage loss (a bare `ollama/ollama:latest` drops the pulled model on every scale-to-zero /
 replica restart): a fresh container embeds with **no** `ollama pull` ever
 needed again, and a much smaller image to pull on a cold start (the fat image's pull
@@ -756,8 +761,8 @@ scripts/azure/key_recovery.sh shred            # overwrite + delete the candidat
 ```
 
 (Azure's own tunnel wrapper, `db-tunnel.sh`, lived alongside this tool but was Azure-only —
-removed with the rest of the frozen CD/Azure tooling; it still exists on
-the read-only `azure` branch, unchanged, for exactly this flow against the frozen database.)
+removed with the rest of the CD/Azure tooling; it still exists on the read-only `azure`
+branch, unchanged, for exactly this flow against the Azure database as it stood at phase 14.)
 
 It prints the total (`accounts: N in total`) and only `account #i: candidate #j OK|KO`
 lines; pass that `N` back as `--expect-total N` so a later command refuses if accounts were
@@ -773,8 +778,8 @@ must unwrap **every** other account, or `--expect-readable R` must match `check`
 count, because an old key still opens the accounts wrapped under it), re-checks the current
 key and every candidate on that account, and uses the app's own erasure path (tombstone).
 When no recovery is attempted (no candidate file), `check` and `erase` take `--no-candidates`
-and there is nothing to shred. It needs migration 0005 and never runs against Azure — there
-the owner deletes the account in the app. Locally, compose needs `DATA_MASTER_KEY=unused`
+and there is nothing to shred. It needs migration 0005 and never ran against Azure — there
+the owner deleted the account in the app. Locally, compose needs `DATA_MASTER_KEY=unused`
 **inline** (interpolation only) to start `db`, `db-roles` and
 `migrate`; a stale container on the same volume is removed first; the plaintext pre-erase
 `pg_dump` goes to `~/secrag-backups` and is deleted within 14 days; and the first API start
@@ -809,14 +814,14 @@ the app on the restored database with it — any other key fails closed at start
 `pg_dump` never leaves a dump behind (file or blob), and the pruners report — and never
 delete — a dump name with an impossible or future date.
 
-On Azure the backup Job runs `backup.sh --blob` daily (managed identity, no storage keys)
-and fails if a dump older than 14 days is still there. To schedule `backup-pull.sh` weekly
+While Azure ran, a daily Job ran `backup.sh --blob` (managed identity, no storage keys)
+and failed if a dump older than 14 days was still there. To schedule `backup-pull.sh` weekly
 from Windows, a Task Scheduler entry can run
 `wsl -e bash -lc 'BACKUP_STORAGE_ACCOUNT=<account> ~/proyectos/rag_app/scripts/db/backup-pull.sh'`.
 The gate step `backup-drill` proves the whole cycle on throwaway databases and keys (see
 [ADR phase 11](docs/adr/adr_phase11_stability.md), decision 5).
 
-Tombstone exports are written by the purger on every run (Azure: Blob `tombstones/`;
+Tombstone exports are written by the purger on every run (while Azure ran: Blob `tombstones/`;
 locally: the git-ignored `.tombstones/`). Each export is the full list, so exports older
 than **30 days** are pruned and the newest valid one is always kept; if a file name cannot
 be judged (an impossible or future date), nothing is pruned and the run exits non-zero with
@@ -829,7 +834,7 @@ deleted (crypto-shred — everything they wrote is unreadable from that moment),
 and password hash are scrubbed, the account is marked deleted (its tokens stop working) and a
 tombstone is queued. The **purger** removes the remaining rows in small batches, leaf-first
 (messages → conversations → verification tokens → the user row), as the least-privilege role
-`secrag_purger`: an hourly Job on Azure, and locally the compose service `purger` (set
+`secrag_purger`: an hourly Job while Azure ran, and locally the compose service `purger` (set
 `SECRAG_PURGER_PASSWORD` in the shell or a root `.env`; `PURGE_INTERVAL_SECONDS`, default
 3600). By hand:
 
@@ -854,18 +859,17 @@ a purger killed mid-way is completed by the next run.
 ### Demo mode (historical — while Azure ran)
 
 While it ran, Azure kept all three apps (backend, Ollama, frontend) at **min-replicas 0** by
-default — no traffic, no cost, but a cold start (a fresh replica + the Ollama model it needs)
-takes long enough that the very first question after a while can be slow. Demo mode is frozen
-along with the rest of the Azure deployment: `scripts/azure/demo-mode.sh`/`demo-guard.sh` and
+default, so a cold start (a fresh replica + the Ollama model it needs) made the very first
+question after a while slow. Demo mode stayed at the phase 14 version along with the rest of
+the Azure deployment: `scripts/azure/demo-mode.sh`/`demo-guard.sh` and
 the hourly `demo-guard.yml` safety net were removed with the rest of the Azure-only tooling —
 they are preserved, unchanged, on the read-only `azure` branch. No demo currently runs (see
 [`docs/adr/adr_azure_freeze.md`](docs/adr/adr_azure_freeze.md)).
 
 The commands used to be `scripts/azure/demo-mode.sh on|status|off` (fixed 3h window, tags every
 app `secrag-demo-until=<now + 3h>`, rolls back everything on a failed health check) plus the
-hourly guard's scale-down-only backstop. Running Ollama 24/7 instead (no cold start, ever) was
-costed and **not approved** — see [ADR phase 11](docs/adr/adr_phase11_stability.md), decision
-11.
+hourly guard's scale-down-only backstop. Ollama was kept at min-replicas 0 (see
+[ADR phase 11](docs/adr/adr_phase11_stability.md), decision 11).
 
 ## API at a glance
 
@@ -875,7 +879,7 @@ quality, erasure, audit log, alerts) are not repeated here — see
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /auth/register` · `POST /auth/login` · `GET /auth/me` | Account creation (risk-scored), login (rate-limited), current user |
+| `POST /auth/register` · `POST /auth/login` · `GET /auth/me` | Account creation (invite or dev only, risk-scored), login (rate-limited), current user |
 | `POST /auth/verify` · `POST /auth/resend-verification` | Email verification (POST with the token in the body) |
 | `POST /auth/forgot-password` · `POST /auth/reset` | Password reset request (enumeration-safe) and consume (single-use, 30 min) |
 | `POST /auth/logout` · `POST /auth/change-password` | Log out the current session; change password (re-authenticates, revokes other sessions) |
@@ -927,8 +931,7 @@ bound, so the worst-case cost of a day at the cap is known in advance
 ## Architecture decision records
 
 All ADRs live in [`docs/adr/`](docs/adr/); the phase 5-14 ones below cover the material this
-README talks about most, but the folder has one for every phase, including the later,
-still-dormant work:
+README talks about most; the folder also holds the ADRs for the later phases (15-17):
 
 - [ADR phase 5 — Agentic router is not the default (kept behind a benchmark)](docs/adr/adr_phase05_agentic_router.md)
 - [ADR phase 6 — GDPR data erasure (crypto-shred + hard delete + replay)](docs/adr/adr_phase06_gdpr_erasure.md)
