@@ -2,9 +2,8 @@
 
 - **Status:** Done. Block `agent-tool-bounds` (branch `blk/sec-agent-bounds`).
 - **Related:** `docs/adr/adr_phase17_agents.md` (the graph/registry/tools this ADR bounds
-  further, not replaces); `status/proposals/2026-12-22_revision-seguridad-next.md` M4/L7
-  (the findings this block fixes); DEC-153 (exposure flags, the scope seam this block does
-  not change).
+  further, not replaces); the 2026-12-22 security review's M4 and L7 findings (the findings
+  this block fixes); DEC-153 (exposure flags, the scope seam this block does not change).
 - **Scope:** `backend/src/rag_app/agents/tools.py`, `agents/registry.py`, `agents/graph.py`,
   plus one small, necessary change outside this block's declared `touches` --
   `rag_app.indexing.activate_corpus_version` (see "Deviation" below).
@@ -128,8 +127,8 @@ instead of adding a migration was the smaller change, but it still requires
 `activate_corpus_version` (the only code that ever flips `active`) to write it — there is
 no way to satisfy L7's actual security property (comparisons across a version that was
 legitimately active in the past keep working; a never-promoted candidate does not) by
-editing `agents/tools.py` alone. Recorded in `status/blocks/sec-agent-bounds.md` BEFORE the
-change was made, per F59; the orchestrator adds the file to `PARALLEL_PLAN.md`'s graph.
+editing `agents/tools.py` alone. Recorded in this block's own tracking record BEFORE the
+change was made, per F59; the project's own planning graph is updated to match.
 
 ## X13 — stays dormant
 

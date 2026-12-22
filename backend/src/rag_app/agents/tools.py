@@ -188,9 +188,7 @@ def _scoped_chunk_rows(
         # registered row (e.g. a shadow-exam candidate under review).
         registered = set(
             session.scalars(
-                text(
-                    "SELECT version FROM corpus_versions WHERE active OR retired_at IS NOT NULL"
-                )
+                text("SELECT version FROM corpus_versions WHERE active OR retired_at IS NOT NULL")
             ).all()
         )
         if corpus_version not in registered:
