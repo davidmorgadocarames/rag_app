@@ -34,6 +34,26 @@ def _make_admin(session: Session) -> uuid.UUID:
     return user.id
 
 
+def _retire_every_live_admin(engine: Engine) -> None:
+    """Test-only clean slate for the last-active-admin guard tests below (same reasoning as
+    ``backend/tests/security/test_admin_api.py``'s own helper of the same name, DEC-033):
+    ``db_engine`` is session-scoped (one physical database for the whole pytest run), so
+    earlier tests in THIS file and others have already created other admin accounts that
+    are still live and not suspended -- without this, the guard's own "any OTHER active
+    admin" check always finds one of those unrelated accounts and the test below would pass
+    for the wrong reason (never actually exercising "only two admins left"). Marks every
+    live admin ``deleted_at`` only (never a real erasure)."""
+    from sqlalchemy import update
+
+    with Session(engine) as session:
+        session.execute(
+            update(User)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .values(deleted_at=dt.datetime.now(dt.UTC))
+        )
+        session.commit()
+
+
 # --- validation ------------------------------------------------------------------------------
 
 
@@ -360,6 +380,7 @@ def test_set_switch_guard_is_race_safe_when_two_admins_suspend_each_other(
     rows: whichever wins the lock first suspends the other and commits; the second only
     re-reads the switches table (now showing one admin suspended) once the first has
     released the lock, and is refused because the target would then be the last one left."""
+    _retire_every_live_admin(db_engine)  # exactly these two admins are live below
     with Session(db_engine) as session:
         admin_a = _make_admin(session)
         admin_b = _make_admin(session)
@@ -422,18 +443,8 @@ def test_guard_last_live_admin_refuses_when_the_target_is_the_only_live_admin(
     review 2026-12-22 M2) -- same ``FOR UPDATE`` count shape as DEC-033's own guard, but it
     cares about ANY other live admin row regardless of suspension (a suspended admin can
     still be reactivated)."""
-    from sqlalchemy import update as sa_update
-
+    _retire_every_live_admin(db_engine)
     with Session(db_engine) as session:
-        # Test-only clean slate (same reasoning as the other test files' own
-        # ``_retire_every_live_admin``): ``db_engine`` is session-scoped across the whole
-        # run, so earlier tests have already created other live admins.
-        session.execute(
-            sa_update(User)
-            .where(User.role == "admin", User.deleted_at.is_(None))
-            .values(deleted_at=dt.datetime.now(dt.UTC))
-        )
-        session.commit()
         only_admin = _make_admin(session)
         with pytest.raises(store.LastActiveAdminError, match="only remaining admin"):
             store.guard_last_live_admin(session, only_admin)

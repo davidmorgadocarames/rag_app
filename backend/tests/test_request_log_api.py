@@ -315,7 +315,7 @@ def test_block_ip_action_409s_on_the_acting_admins_own_current_ip(db_engine: Eng
         f"/admin/requests/{request_id}/actions", headers=headers, json={"action": "block_ip"}
     )
     assert response.status_code == 409, response.text
-    assert "own" in response.json()["detail"]
+    assert "acting from" in response.json()["detail"]
 
     with Session(db_engine) as session:
         assert switch_store.is_engaged(session, f"accounts:block_ip:{own_ip_hmac}") is False
