@@ -1,17 +1,11 @@
-# Dormant-code convention (X13, DEC-076)
+# Dormant-code convention
 
-This is the **convention only** — what "dormant" means, and the rules every block that
-ships an unfinished feature must follow from now on. The enforcement mechanism (per-feature
-registration points, the `stage`-driven mounting, the two-shape walkers/probes/e2e, the
-sign-off check) is built in `15-modular` / `15-dormant`; until then this page is the
-reference a block's own ADR section links back to.
-
-## Why
-
-Since `next` is the single integration branch for every phase (DEC-074), a block's code
-merges into `next` as soon as it is reviewed — it does not wait for its own phase to
-promote. An unfinished feature therefore has to exist on `next`, and eventually in a
-promoted image, in a way that is safe before it is finished.
+This is the **convention** — what "dormant" means, and the rules a change that ships an
+unfinished feature must follow — plus the mechanism that enforces it and the list of what is
+currently dormant. Since every change merges into the shared integration branch as soon as
+it is reviewed, it does not wait for its own feature to be finished; an unfinished feature
+therefore has to exist in that shared branch, and eventually in a promoted image, in a way
+that is safe before it is finished.
 
 ## The rule
 
@@ -35,33 +29,23 @@ A feature in development ships **dormant**:
 - **Security controls are never dormant and never switches.** Authentication, authorisation,
   CSRF, rate limiting, audit logging and the rest of the security baseline are always live,
   on every target, regardless of what feature work is in progress elsewhere.
-- **Every dormant feature declares its `launch_target`** — the promotion that is expected to
-  launch it. The gate warns (does not fail) when that promotion is reached and the feature
-  is still dormant, so nobody discovers the slip only in production.
-- **No public feature list.** Whatever surface reports feature state (e.g. a future
-  `/me/features`) is authenticated — a dormant feature's existence is never visible to an
-  anonymous caller.
-- **Two test shapes.** Once the mechanism exists, route walkers, security probes and e2e
-  suites run against the app mounted two ways: **prod-shape** (dormant features truly
-  absent) and **preview-all** (every feature mounted, for review). A block that changes an
-  existing route's shape (not just adds a new dormant one) documents which shape(s) it
-  affects.
+- **Every dormant feature can declare a target promotion** — when it is expected to launch.
+  The gate warns (does not fail) when that promotion is reached and the feature is still
+  dormant, so nobody discovers the slip only in production.
+- **No public feature list.** The authenticated `/me/features` endpoint (below) is the only
+  surface that reports feature state, and it is authenticated — a dormant feature's existence
+  is never visible to an anonymous caller.
+- **Two test shapes.** Route walkers, security probes and e2e suites run against the app
+  mounted two ways: **prod-shape** (dormant features truly absent) and **preview-all** (every
+  feature mounted, for review). A change that alters an existing route's shape (not just adds
+  a new dormant one) documents which shape(s) it affects.
 - **Migrations of dormant features are still expand-only** and land with the rest of the
-  phase's migration chain — a dormant feature's tables can exist before its routes do; they
+  normal migration chain — a dormant feature's tables can exist before its routes do; they
   are just as inert as the routes.
-- **The ADR rule applies here too** (`block-close` skill): a block that ships a feature
-  dormant documents that fact — and any known rough edge of shipping it dormant — in its own
-  ADR section, not only in its internal progress notes.
+- A change that ships a feature dormant documents that fact — and any known rough edge of
+  shipping it dormant — in its own design notes, not only internally.
 
-## What this page is not (yet)
-
-This page does not define *how* `stage` is read, where the registry lives, or how the admin
-panel renders "dormant" vs "down" — that is `15-modular`'s per-feature registration points
-and `15-dormant`'s full two-shape testing, sign-off and `rollout` machinery. Until those
-land, a block that would otherwise ship something half-finished either finishes it, or
-defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dormancy scheme.
-
-## Mechanism core, built in `15-modular` (T15.10.1)
+## Mechanism
 
 `stage` (`rag_app.stage.Stage`: `"dormant" | "launched" | "retired"`) is read by:
 
@@ -79,79 +63,81 @@ defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dorman
   `frontend/lib/bffRoutesFeatures.ts` holds per-feature BFF-route fragments filtered the
   same way; `AdminDashboard.tsx`'s `SECTION_DEFS` carries a `stage` per entry, filtered into
   the nav. **Self-reported boundary:** the frontend has no filesystem-based auto-discovery
-  equivalent to the backend's `pkgutil` scan (no extra build tooling was added for it in
-  this block) — a new BFF-route fragment is one new array literal in
-  `bffRoutesFeatures.ts`, and a new admin section is still one new `SECTION_DEFS` entry +
-  one new render line in `AdminDashboard.tsx` (not a new file alone). A manifest-generation
-  step closing that gap is a reasonable follow-up, not built here.
+  equivalent to the backend's `pkgutil` scan — a new BFF-route fragment is one new array
+  literal in `bffRoutesFeatures.ts`, and a new admin section is still one new `SECTION_DEFS`
+  entry + one new render line in `AdminDashboard.tsx` (not a new file alone). A
+  manifest-generation step closing that gap is a reasonable follow-up, not built yet.
 - A permanent `dummy-feature` fixture (`rag_app.api.features.dummy_feature` +
-  `rag_app.job_features.dummy_feature` + their BFF/admin-section counterparts), `stage:
-  "dormant"` forever, is the living proof `backend/tests/test_registry_dummy_feature.py`
-  exercises — adding it needed no edit to any pre-existing file.
-
-## Built in `15-dormant` (T15.10.6)
-
+  `rag_app.job_features.dummy_feature` + their BFF/admin-section counterparts) — not a real
+  product feature, `stage: "dormant"` forever — is the living proof
+  `backend/tests/test_registry_dummy_feature.py` exercises: a dormant feature can be added by
+  creating new files only, with no edit to any pre-existing file.
 - **Two-shape walkers** (`backend/tests/test_dormant_two_shape_walkers.py`): the route
   walker, the ownership walker and the tamper matrix's own "no unauthenticated 200" floor
-  all re-run against `create_app(preview_all=True)`, not only the prod shape (DA-15-modular-3).
+  all re-run against `create_app(preview_all=True)`, not only the prod shape.
 - **Security-controls-never-dormant** (`backend/tests/test_dormant_security_controls.py`):
   proven directly against `security_control=True` on all three registries (router, lifespan
   task, job step), for every stage including a mistaken `dormant`/`retired`.
 - **Per-feature security sign-off** (`backend/src/rag_app/security_signoff.py`): a
-  `feature_id -> code hash` dict the orchestrator alone edits (a reviewed commit; CODEOWNERS
-  enforcement is 15-OSS-gh's own follow-up), checked against the feature's own current code
-  so a sign-off goes stale automatically the moment the code changes. **Enforced by the gate
+  `feature_id -> code hash` dict, checked against the feature's own current code so a
+  sign-off goes stale automatically the moment the code changes. **Enforced by the gate
   itself, not just a library function** (`dormant_gate_report`, called from
-  `scripts/gate/dormant_check.sh`): a launched, non-grandfathered entry with a
-  missing/stale sign-off fails the `dormant` step in every mode, `--warn` included (fixed in
-  `15-dormant-fix`, DA-15-dormant-1 — see that ADR section's "Self-reported boundaries" for
-  the original gap).
-- **`launch_target` + the gate's exceeded-target warning**
+  `scripts/gate/dormant_check.sh`): a launched, non-grandfathered entry with a missing/stale
+  sign-off fails the `dormant` step in every mode, `--warn` included.
+- **A target promotion + the gate's exceeded-target warning**
   (`rag_app.features.PROMOTION_ORDER`/`overdue_dormant_features`,
-  `scripts/gate/dormant_check.sh`): `rag-answer-cache` declares `launch_target="15-P"`
-  (DA-cache-A-3).
+  `scripts/gate/dormant_check.sh`).
 - **Authenticated `/me/features`** (`backend/src/rag_app/api/me_features.py`,
   `frontend/lib/features.ts`): lists only `stage == "launched"` features, 401 with no
   session, never a dormant/retired id even to a logged-in caller.
 - **Admin panel "Dormant" state** (`frontend/lib/adminTriage.ts`): checked BEFORE any
   probe-based reading, so a dormant feature's naturally-absent/`down` probe is never
-  mistaken for a real failure. No mockup exists for this badge -- it reuses the "Off here"
-  tone's classes/colours verbatim (`frontend/lib/adminColours.ts`), only the label differs.
+  mistaken for a real failure. It reuses the "Off here" tone's classes/colours verbatim
+  (`frontend/lib/adminColours.ts`), only the label differs.
 - **`rollout` validation boundary** (`backend/src/rag_app/rollout.py`):
-  `validate_rollout_target` refuses a write for any id that is not currently `stage ==
-  "launched"` -- see "Follow-up for 15-switches-be" below for what is NOT built here.
-- **`gate.sh --final`**: the promotion gate -- fails while any `REGISTRY` entry is
+  `validate_rollout_target` refuses a write for any id that is not currently
+  `stage == "launched"`.
+- **`gate.sh --final`**: the promotion gate — fails while any `REGISTRY` entry is
   `stage == "dormant"` (`scripts/gate/dormant_check.sh --final`).
 - **e2e** (`frontend/e2e/dormant.spec.ts`): `/me/features` (plain user, no session) +
   the admin Triage panel's "Dormant" badge/filter for `rag-answer-cache`, through its own
-  seeded `E2E_DORMANT_ADMIN_EMAIL` account.
+  seeded test account.
 
-## Follow-up for `15-switches-be` (soft dependency, not done in this block)
+## Rollout persistence (built)
 
-`rag_app.rollout` only builds the VALIDATION boundary ("launched ids only") -- the
-PERSISTENT store, the admin-panel UI, the per-user percentage/group evaluation and the audit
-log entry for every rollout change are all `15-switches-be`'s own table (the project's own
-execution plan notes that rollout rows live in the switches table). That block's write path
-must call
-`validate_rollout_target` before every insert/update rather than re-deriving the rule.
+The `switches` table (one row per emergency switch or per-feature rollout setting) and the
+admin-panel "Accounts"/switches UI are built: an admin can set a launched feature's rollout
+to off/percentage/groups/everyone, and every change is audited. What is **not** built yet:
+the PER-USER evaluation of the `percentage`/`groups` modes (i.e. deciding whether THIS
+specific signed-in user falls inside the rolled-out percentage) — `isFeatureVisible`
+(`frontend/lib/features.ts`) currently treats a `"percentage"`/`"groups"` rollout as simply
+visible, pending that server-side per-user answer.
+
+## Currently dormant
+
+| Feature | What it is | Why it is dormant |
+|---|---|---|
+| `rag-answer-cache` | Exact-match, permission-safe answer cache (keyed after retrieval) | Wired into `generation.answer_question`/`answer_question_stream`, but inert — never looks up, never stores — until its `stage` is flipped to `launched` |
+| `streaming-v2` | A second, durable streaming surface for one chat turn (start/poll/stop), additive to the existing `/chat/stream` | Its three routes do not exist in the normal (prod) shape; only mounted with `preview_all=True` |
+| `data-export` | A data-export feature surface | None of its routes exist in the normal (prod) shape |
+| `docgen-bucket` | A per-document token-bucket feature surface | Neither of its routes exists in the normal (prod) shape |
+
+A dormant feature's own module docstring (e.g. `rag_app/api/features/streaming_v2.py`) is
+the authoritative source for what it does; this table is a pointer, not a duplicate spec.
 
 ## Self-reported boundaries (not hidden)
 
-- **Fixed (gaps-sec, 2026-12-15 -- was a self-reported boundary).**
-  `rag_app.security_signoff.feature_code_hash` used to fall back to a stable identity string
-  for a route-only feature (no `modules` listed), so a change to its actual route handler
-  code never invalidated its sign-off automatically. Every REGISTRY entry that declares
-  `router_tags` now ALSO declares `modules` naming the real file(s) that define its routes
-  (e.g. `identity-registration-verification` -> `rag_app.api.auth`, `admin-api` ->
-  `rag_app.api.admin`) -- the fallback string is now only ever used for entries with
-  NEITHER `router_tags` nor `modules` (a handful of narrative/documentation-only entries
-  that have no single backing module to hash at all, e.g. `rag-rerank`). The fallback
-  itself is unchanged for that narrower, genuinely-code-free case.
-  `backend/tests/test_dormant_security_signoff.py` proves a route-only entry's hash now
-  changes when its module's source changes.
-- `isFeatureVisible` (`frontend/lib/features.ts`) treats `"percentage"`/`"groups"` rollout as
-  visible -- the PER-USER evaluation of those two modes (e.g. "is THIS user in the rolled-out
-  10%") is `15-switches-be`'s own server-side answer, not built here.
-- "Only the orchestrator may edit `rag_app.security_signoff.SIGNOFFS`" is a PROCESS rule
-  today (reviewed commit), not yet CODEOWNERS-enforced -- `15-OSS-gh` (T15.12.1) is where
-  that enforcement lands.
+- **Fixed.** `rag_app.security_signoff.feature_code_hash` used to fall back to a stable
+  identity string for a route-only feature (no `modules` listed), so a change to its actual
+  route handler code never invalidated its sign-off automatically. Every REGISTRY entry that
+  declares `router_tags` now ALSO declares `modules` naming the real file(s) that define its
+  routes (e.g. `identity-registration-verification` -> `rag_app.api.auth`, `admin-api` ->
+  `rag_app.api.admin`) — the fallback string is now only ever used for entries with NEITHER
+  `router_tags` nor `modules` (a handful of narrative/documentation-only entries that have no
+  single backing module to hash at all, e.g. `rag-rerank`). `backend/tests/
+  test_dormant_security_signoff.py` proves a route-only entry's hash now changes when its
+  module's source changes.
+- The per-user `percentage`/`groups` rollout evaluation described above is not built yet (see
+  "Rollout persistence").
+- "Only a reviewed commit may edit `rag_app.security_signoff.SIGNOFFS`" is a process rule
+  today, not yet enforced by a repository ownership/review-requirement setting.

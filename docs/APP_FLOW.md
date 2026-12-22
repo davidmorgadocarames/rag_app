@@ -12,7 +12,7 @@ comes next.
 
 ```
 Landing (/)  — static vault-door hero + "Inside the vault" corpus explainer
-  ├─▶ Register (/register?invite=…) ─▶ Login (/login)   [DEC-072 = D1, demo mode only — §2.1]
+  ├─▶ Register (/register?invite=…) ─▶ Login (/login)   [invite mode only — §2.1]
   ├─▶ Login (/login) ─────────────────────────────────▶ Chat (/chat)
   ├─▶ Login (/login) ─▶ Forgot password (/forgot-password) ─▶ Reset (/reset) ─▶ Login (/login)
   └─▶ (public) About / docs links
@@ -58,14 +58,14 @@ SAME page `/forgot-password` already uses) → sets a password → **`/login`**.
 given an account is entirely the deploying organisation's own decision — there is no
 built-in domain allow-list.
 
-**(b) Demo mode (D1) — a one-time invite link.** The admin's Accounts panel also offers
+**(b) Invite mode (D1) — a one-time invite link.** The admin's Accounts panel also offers
 **Create an invite** (default 72 h, max 7 days); the raw register link
 (`/register?invite=<token>`) is shown once, the same way, and is never e-mailed (it is
 handed to the intended visitor however the operator chooses). Opening that link renders
 **`/register`** with a real sign-up form (email + password); with no `invite` in the URL at
 all, the SAME page shows a neutral "Registration is by invitation. Ask an administrator for
 an invite link." message instead, with **no form** — a visitor cannot tell "enterprise
-mode" from "demo mode, no link issued yet" from this screen either. On submit, the token is
+mode" from "invite mode, no link issued yet" from this screen either. On submit, the token is
 redeemed exactly once (a reused/expired/revoked one gets the same generic 403 as closed
 signup); a brand-new account's row is created (`email_verified = false`) and a verification
 email is sent to it — **no session is opened**, same as every registration outcome always
@@ -100,14 +100,15 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    password?". With `prefers-reduced-motion`, ABRIR reveals the panel immediately (no spin/zoom).
 3. User enters credentials. On **ENTER**:
    - Server checks **login rate limit** (token bucket) for the IP/account.
-   - Verifies argon2 hash; requires `email_verified = true`.
+   - Verifies the argon2 hash; also requires `email_verified = true` when
+     `REQUIRE_EMAIL_VERIFICATION` is on (the default with `ENV=prod`; off by default
+     otherwise).
    - Success → creates a server-side **session** and sets the `__Host-secrag_session`
      cookie (`HttpOnly`, `Secure`, `SameSite=Lax`) plus the readable
      `__Host-secrag_csrf` cookie the browser echoes back as `X-CSRF-Token` on every later
-     state-changing request (Phase 12a, TRD §8.1) → redirect to **`/chat`**. The response
-     body still carries a JWT for the **pre-BFF rollback frontend** (the current,
-     BFF-fronted frontend strips it before the browser ever sees it).
-   - Failure → generic error (no user enumeration); increment `login_attempts`.
+     state-changing request (Phase 12a, TRD §8.1) → redirect to **`/chat`**.
+   - Failure → generic error (no user enumeration); the account/IP lockout counter
+     (`login_lockouts`) records the attempt.
 
 ### 2.3b Forgot / reset password (T12.4.6)
 
