@@ -18,6 +18,7 @@
 # for rotation (see docs/security/OSINT_CHECKLIST.md).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=scripts/attack/osint/lib/common.sh
 source lib/common.sh
 
 REPO_ROOT="${1:-$(cd ../../.. && pwd)}"
