@@ -1532,11 +1532,15 @@ e2e_start_backend() {
   # `backend/tests/test_db.py` proves the production default is unchanged) give this one
   # process real headroom; Postgres' own default max_connections (100, not overridden by
   # compose.gate.yml) comfortably covers 20+25=45 from this single process.
+  # DEC-170 (e2e-fake-llm): chat runs on the deterministic test-only fake provider
+  # (rag_app.llm_fake; embeddings/retrieval stay real via OLLAMA_HOST) unless the caller sets
+  # E2E_LLM_PROVIDER -- step_e2e's @real-llm pass restarts this backend with "ollama".
   (cd "$REPO_ROOT/backend" && exec env \
       DATABASE_URL="$APP_DATABASE_URL" ENV=dev CSRF_SECRET="$E2E_CSRF_SECRET" \
       LOCKOUT_HMAC_SECRET="$E2E_LOCKOUT_SECRET" \
       DATA_MASTER_KEY="$E2E_MASTER_KEY" CLIENT_IP_HMAC_KEYS="$E2E_CLIENT_IP_KEY" \
       FRONTEND_ORIGIN="http://localhost:$E2E_FRONTEND_PORT" OLLAMA_HOST="$OLLAMA_HOST" \
+      LLM_PROVIDER="${E2E_LLM_PROVIDER:-fake}" \
       DAILY_ANSWER_CAP=1000 SMTP_HOST=127.0.0.1 SMTP_PORT="$GATE_MAILPIT_SMTP_PORT" \
       PUBLIC_APP_URL="http://localhost:$E2E_FRONTEND_PORT" \
       ADMIN_LIVE_MODE=sse \
@@ -1745,6 +1749,22 @@ step_e2e() {
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
       e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts)
+  local rc=$?
+
+  # DEC-170 (e2e-fake-llm): every spec above ran on the fake chat provider. The ONE
+  # @real-llm spec (frontend/e2e/real-llm.spec.ts, Playwright project "real-llm", 1 worker)
+  # runs now, alone, after restarting ONLY the backend on the real provider (same port and
+  # keys, so the running frontend/BFF is reused). Runs even when the pass above failed, so
+  # both results are always reported.
+  echo "  @real-llm pass: restarting the backend with LLM_PROVIDER=ollama"
+  kill "$E2E_BACKEND_PID" 2>/dev/null
+  wait "$E2E_BACKEND_PID" 2>/dev/null
+  mkdir -p "$GATE_STATE/e2e/real-llm"
+  E2E_LLM_PROVIDER=ollama e2e_start_backend "$GATE_STATE/e2e/real-llm" || return 1
+  (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
+    E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" E2E_PLAN_PANEL_EMAIL="$E2E_PLAN_PANEL_EMAIL" \
+    npx playwright test --project real-llm --workers 1) || rc=1
+  return "$rc"
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for

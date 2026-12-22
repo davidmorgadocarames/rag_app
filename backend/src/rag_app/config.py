@@ -38,7 +38,8 @@ from rag_app.settings.auth_mode import AuthModeSettings
 # (plain `bool`, `bool | None`, `Optional[bool]` or `StrictBool`)
 # whose NAME looks development-only (DEV_ONLY_NAME) counts as dev-only even when it was not
 # declared that way, and a unit test fails on it. A development-only VALUE of a non-boolean
-# field (e.g. a future LLM_PROVIDER=fake) needs its own validator in that phase.
+# field needs its own validator: LLM_PROVIDER=fake (T16.3.3) is refused in
+# `validate_api_settings` (and again by `rag_app.llm.make_chat_client`).
 DEV_ONLY_MARK = "dev_only"
 DEV_ONLY_NAME = re.compile(
     r"(^|_)(fake|mock|stub|lab|labs|explorer|code_fix|codefix|dev|debug|demo|unsafe|insecure)(_|$)"
@@ -196,6 +197,7 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
 
     # --- LLM provider selection ---
     # "ollama" (local/free, the dev default) or "azure_openai" (hosted, cloud path).
+    # "fake" (T16.3.3/DEC-170, rag_app.llm_fake) is test-only: refused unless ENV=dev.
     # The Azure_* keys are only read when llm_provider == "azure_openai"; see ADR phase 10.
     llm_provider: str = "ollama"
     azure_openai_endpoint: str = ""
@@ -738,7 +740,8 @@ def validate_api_settings(settings: Settings) -> None:
     ``EMBED_TIMEOUT_SECONDS`` (always positive, and at most ``EMBED_TIMEOUT_MAX_SECONDS`` --
     DA-11bH-4), ``CLIENT_IP_HMAC_KEYS`` (at least one key set with ``ENV=prod`` --
     T12.1.6), ``AUTH_MODE`` (explicitly set with ``ENV=prod`` -- T15.9.1) and
-    ``NEW_ACCOUNT_DAILY_CAP`` (never negative; positive with ``ENV=prod`` -- T15.9.1).
+    ``NEW_ACCOUNT_DAILY_CAP`` (never negative; positive with ``ENV=prod`` -- T15.9.1), and
+    ``LLM_PROVIDER`` (never the test-only ``fake`` with ``ENV=prod`` -- T16.3.3).
     ``JWT_SECRET`` is no longer checked here at all (T15.2.5 — the setting itself
     is gone). Every problem is reported at once, by setting name only.
     """
@@ -796,6 +799,9 @@ def validate_api_settings(settings: Settings) -> None:
         problems.append(
             "DAILY_TOKEN_BUDGET_PER_USER must be positive with ENV=prod (0 = off is dev only)"
         )
+    # T16.3.3/DEC-170: the deterministic fake chat provider is test-only (gate e2e).
+    if settings.env == "prod" and settings.llm_provider == "fake":
+        problems.append("LLM_PROVIDER=fake is test-only and is refused with ENV=prod")
     if problems:
         raise SettingsValidationError(
             "refusing to start — invalid settings: " + "; ".join(problems)
