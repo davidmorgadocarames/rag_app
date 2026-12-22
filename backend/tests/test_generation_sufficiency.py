@@ -86,6 +86,26 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
         ("GROUNDED PARTIAL  UNCOVERED  :   ", True, "insufficient", None),
         ("GROUNDED PARTIAL: UNCOVERED", True, "insufficient", None),
         ("GROUNDED PARTIAL - UNCOVERED:", True, "insufficient", None),
+        # Fix round 3 (DA-answerability-check-3, block `coverage-followup-eval`): round 2's
+        # strip was too eager -- a plain run of whitespace (no colon/dash at all) after the
+        # marker word also counted as a "separator", so a REAL gap phrase that happens to
+        # start with the bare word "Uncovered" (no punctuation right after it) silently lost
+        # that leading word. Must now keep it in full, since there is real content after it.
+        (
+            "GROUNDED PARTIAL: Uncovered ports scanning procedure",
+            True,
+            "partial",
+            "Uncovered ports scanning procedure",
+        ),
+        (
+            "GROUNDED PARTIAL: Uncovered areas include rate limiting",
+            True,
+            "partial",
+            "Uncovered areas include rate limiting",
+        ),
+        # Marker-only, lowercase, no separator at all after it -- still the round 2 fail-safe
+        # (nothing real follows), unaffected by round 3's tighter rule.
+        ("GROUNDED PARTIAL uncovered", True, "insufficient", None),
     ],
 )
 def test_parse_groundedness_verdict(

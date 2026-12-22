@@ -202,12 +202,18 @@ def test_query_string_tricks_do_not_grant_admin_ping(api_env: Engine, query: str
 
 
 def test_an_edited_session_cookie_is_rejected(api_env: Engine) -> None:
+    """deps-cve-transformers fix round 1 (2026-12-22): a FRESH client presents the tampered
+    cookie -- reusing the already-authenticated ``client`` and overriding its cookie via
+    ``cookies={...}`` is a test-client artefact (see ``test_an_unknown_cookie_is_rejected``'s
+    docstring in ``test_auth_cookies.py`` for the full httpx/httpx2 root cause), not a
+    server-side property."""
     client = _client()
     login = _register_and_login(client)
     raw = login.cookies.get(SESSION_COOKIE_NAME)
     assert raw
     tampered = raw[:-1] + ("a" if raw[-1] != "a" else "b")
-    response = client.get("/auth/me", cookies={SESSION_COOKIE_NAME: tampered})
+    fresh_client = _client()
+    response = fresh_client.get("/auth/me", cookies={SESSION_COOKIE_NAME: tampered})
     assert response.status_code == 401
 
 
