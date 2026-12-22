@@ -101,3 +101,19 @@ def test_multifernet_registry_supports_more_than_one_previous_key(
     monkeypatch.setenv("DATA_MASTER_KEY", current)
     monkeypatch.setenv("DATA_MASTER_KEY_PREVIOUS", f"{middle},{oldest}")
     assert unwrap_key(wrapped) == user_key
+
+
+def test_multifernet_registry_tolerates_the_same_key_listed_as_both_current_and_previous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-asvs-crypto-2: the brief's "same key twice" case (an operator lists the key they
+    are about to rotate AWAY FROM in ``DATA_MASTER_KEY_PREVIOUS`` before actually changing
+    ``DATA_MASTER_KEY`` -- or simply forgets to drop it after a no-op "rotation" back to the
+    same value). ``MultiFernet`` just tries a redundant ``Fernet`` instance built from the
+    same key material -- encrypt/wrap and decrypt/unwrap still both work, never raising."""
+    same_key = Fernet.generate_key().decode()
+    monkeypatch.setenv("DATA_MASTER_KEY", same_key)
+    monkeypatch.setenv("DATA_MASTER_KEY_PREVIOUS", same_key)
+    user_key = generate_user_key()
+    wrapped = wrap_key(user_key)
+    assert unwrap_key(wrapped) == user_key
