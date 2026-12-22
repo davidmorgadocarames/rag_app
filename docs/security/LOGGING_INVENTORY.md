@@ -83,7 +83,7 @@
 - **What**: the database engine's own log (connection events, errors, slow queries if
   enabled). `log_error_verbosity=terse` drops `DETAIL` lines that could echo a submitted
   value (e.g. a unique-constraint violation's "Key (email)=(…) already exists",
-  `docker-compose.yml:40-43`, DA-G2-1).
+  `docker-compose.yml:40-43`).
 - **Format**: Postgres's own text log format.
 - **Storage**: the `db` container's stdout (same Docker log driver as §3); on Azure,
   CNPG/managed Postgres's own log sink, when that target is live.
@@ -122,8 +122,7 @@
   dependency on the department-scoping, tracing, and account-recovery work, all still
   pending merge). This section is a placeholder row so the inventory's shape already has a
   slot for it; the tracing integration (or a follow-up to this one) fills in
-  What/Format/Storage/Access/Retention once its own logging surface is code, not a
-  proposal — tracked in this report rather than guessed here.
+  What/Format/Storage/Access/Retention, not a proposal — filled in once that code lands.
 
 ## 9. Cross-references
 
