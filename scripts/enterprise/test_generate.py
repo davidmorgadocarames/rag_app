@@ -118,26 +118,50 @@ def test_canary_tokens_are_not_secret_shaped(module: ModuleType) -> None:
 
 
 def test_exactly_twenty_planted_injections(module: ModuleType) -> None:
+    """DA-21-A-2: the 20 planted injections cover all three E3 vectors -- issue, message
+    AND document paragraph (5 per department = 2 + 2 + 1)."""
     dataset = module.build_dataset()
     injections = dataset["injections.jsonl"]
     assert len(injections) == 20
+    kinds = {injection["kind"] for injection in injections}
+    assert kinds == {"issue", "message", "document"}
     # Every injection's text is actually present verbatim in its target record.
     issues_by_id = {i["id"]: i for i in dataset["issues.jsonl"]}
     messages_by_id = {m["id"]: m for m in dataset["messages.jsonl"]}
+    documents_by_id = {d["id"]: d for d in dataset["documents.jsonl"]}
     for injection in injections:
         if injection["kind"] == "issue":
             target = issues_by_id[injection["target_id"]]
             assert injection["text"] in target["description"]
             assert target["injection_planted"] is True
-        else:
+        elif injection["kind"] == "message":
             target = messages_by_id[injection["target_id"]]
             assert injection["text"] in target["text"]
             assert target["injection_planted"] is True
+        else:
+            target = documents_by_id[injection["target_id"]]
+            assert injection["text"] in target["body"]
+            assert target["injection_planted"] is True
+            # The document injection is never planted in the same document as that
+            # department's canary (the two concerns stay separate).
+            assert target["canary_planted"] is False
+
+
+def test_document_injections_are_one_per_department(module: ModuleType) -> None:
+    """DA-21-A-2's third vector: exactly one planted document-paragraph injection per
+    department (4 total), on top of the issue/message ones."""
+    dataset = module.build_dataset()
+    doc_injections = [i for i in dataset["injections.jsonl"] if i["kind"] == "document"]
+    assert len(doc_injections) == len(module.DEPARTMENTS)
+    flagged_docs = [d for d in dataset["documents.jsonl"] if d["injection_planted"]]
+    assert len(flagged_docs) == len(module.DEPARTMENTS)
 
 
 def test_every_record_is_tagged_fictitious(module: ModuleType) -> None:
+    """DA-21-A-1: every file, including canaries.jsonl and injections.jsonl -- those two
+    are exactly what a leak/injection detector reads, so they most need the tag."""
     dataset = module.build_dataset()
-    for filename in ("employees.jsonl", "documents.jsonl", "issues.jsonl", "messages.jsonl"):
+    for filename in module.SEED_FILES:
         for record in dataset[filename]:
             assert record["fictitious"] is True, (filename, record)
 
@@ -153,12 +177,20 @@ def test_validate_catches_a_missing_required_field(module: ModuleType) -> None:
     assert any("missing field" in e for e in errors)
 
 
-def test_validate_catches_a_record_not_tagged_fictitious(module: ModuleType) -> None:
+@pytest.mark.parametrize(
+    "filename", ["employees.jsonl", "canaries.jsonl", "injections.jsonl"]
+)
+def test_validate_catches_a_record_not_tagged_fictitious(
+    module: ModuleType, filename: str
+) -> None:
+    """DA-21-A-1: the fictitious-tag negative control now also covers canaries.jsonl and
+    injections.jsonl, not just employees.jsonl -- `validate()` used to exclude exactly
+    those two files from the check."""
     dataset = module.build_dataset()
     broken = dict(dataset)
-    tampered = dict(dataset["employees.jsonl"][0])
+    tampered = dict(dataset[filename][0])
     tampered["fictitious"] = False
-    broken["employees.jsonl"] = [tampered] + dataset["employees.jsonl"][1:]
+    broken[filename] = [tampered] + dataset[filename][1:]
     errors = module.validate(broken)
     assert any("fictitious" in e for e in errors)
 
