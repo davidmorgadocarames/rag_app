@@ -87,6 +87,15 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # requester's own resource, so there is no "owner" among admins to compare against.
         ("GET", "/admin/doc-bucket/{user_id}"),
         ("PUT", "/admin/doc-bucket/{user_id}/{channel}"),
+        # T21.1.3 (block 21-B): admin-only department assignment/approval/removal on ANY
+        # user, same shape as the reactivate/switch actions above -- `admin:users` + MFA
+        # step-up gates WHO may call it, not WHICH `user_id`; `user_id` names the TARGET
+        # account being managed, never the requester's own resource (self-assignment and
+        # self-approval are refused separately, 403, by the route itself -- a different
+        # check from "is this id owned by the caller").
+        ("POST", "/admin/users/{user_id}/departments"),
+        ("POST", "/admin/users/{user_id}/departments/{department_id}/approve"),
+        ("DELETE", "/admin/users/{user_id}/departments/{department_id}"),
     }
 )
 
