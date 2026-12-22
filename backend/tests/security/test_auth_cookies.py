@@ -126,14 +126,56 @@ def test_a_request_with_no_session_cookie_at_all_is_rejected(api_env: Engine) ->
 
 
 def test_an_unknown_cookie_is_rejected(api_env: Engine) -> None:
+    """deps-cve-transformers fix round 1 (2026-12-22): this used to reuse the ALREADY-
+    authenticated ``client`` and override its cookie via ``client.get(..., cookies={...})``.
+    That is a test-client artefact, not a server-side property: once huggingface-hub (a
+    transitive dependency of the transformers CVE bump) pulled in ``httpx2``, ``starlette.
+    testclient`` prefers it over plain ``httpx`` (see its own ``StarletteDeprecationWarning``),
+    and ``httpx2``'s cookie jar (``IndexedCookieJar``, domain-ordered "least specific first")
+    puts the override BEFORE the jar's own cookie in the outgoing ``Cookie:`` header instead
+    of after -- Starlette's ``cookie_parser`` keeps the LAST same-named entry, so the real
+    login cookie silently won over the forged one (200, not 401). Neither httpx version
+    changed; both already send a duplicate ``Cookie:`` entry in this situation (see the guard
+    test right below) -- only their domain-iteration ORDER differs, which is why this was
+    invisible in CI until a transitive dep flipped it. The server-side lookup in
+    ``rag_app.sessions.authenticate``/``get_current_user`` was never at fault and is untouched.
+    Fix: use a FRESH client carrying ONLY the garbage cookie -- no jar entry to collide with,
+    so the behaviour under test no longer depends on which HTTP backend is installed."""
     client = _client()
     _register_and_login(client)
 
-    response = client.get(
+    fresh_client = _client()
+    response = fresh_client.get(
         "/auth/me",
         cookies={SESSION_COOKIE_NAME: "garbage-not-a-real-session"},
     )
     assert response.status_code == 401
+
+
+def test_the_session_cookie_override_pattern_never_duplicates_the_cookie_header(
+    api_env: Engine,
+) -> None:
+    """Regression guard for the artefact fixed above: a FRESH client presenting a cookie via
+    ``cookies={...}`` (the pattern every "bad cookie" test in this module now uses) must send
+    exactly ONE ``Cookie:`` entry for ``SESSION_COOKIE_NAME`` -- never duplicated alongside an
+    unrelated jar entry. Uses ``httpx``'s own (public) ``event_hooks`` to inspect the real
+    outgoing request, so it exercises whichever HTTP backend ``starlette.testclient`` actually
+    picked (plain ``httpx`` or ``httpx2``), not a reimplementation of either."""
+    captured: list[str | None] = []
+    fresh_client = _client()
+    fresh_client.event_hooks = {
+        "request": [lambda request: captured.append(request.headers.get("cookie"))]
+    }
+    fresh_client.get("/auth/me", cookies={SESSION_COOKIE_NAME: "garbage-not-a-real-session"})
+
+    assert captured, "the request event hook never fired"
+    cookie_header = captured[0] or ""
+    occurrences = cookie_header.count(f"{SESSION_COOKIE_NAME}=")
+    assert occurrences == 1, (
+        f"expected exactly one '{SESSION_COOKIE_NAME}=' in the Cookie header, found"
+        f" {occurrences} ({cookie_header!r}) -- a test reusing an already-authenticated"
+        " client's jar for this cookie name would reintroduce the fix-round-1 artefact"
+    )
 
 
 def test_logout_makes_the_cookie_fail_server_side(api_env: Engine) -> None:
