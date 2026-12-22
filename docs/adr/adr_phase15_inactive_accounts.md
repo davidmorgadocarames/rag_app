@@ -144,3 +144,11 @@ logged in" convention `run_inactivity_cycle` already uses). See `backend/tests/
 test_inactive_accounts_api.py::test_login_after_long_inactivity_shows_the_notice_on_its_
 first_call` for the end-to-end regression (through the real `/auth/login` route, not
 `create_session` called directly).
+
+**Rollout boundary, fixed round 2.** The new column starts NULL on every session row that
+already existed when migration `0025` runs (and on any the OLD image still inserts
+mid-rollout) — left as-is, the fallback above would treat those as "first-ever session" and
+could show a false notice against the account's `created_at`. `0025`'s own `upgrade()` now
+backfills those rows from `users.last_login_at`, the only value still on hand; see the
+migration's own docstring for why that value can only under-report inactivity, never
+produce a false notice.

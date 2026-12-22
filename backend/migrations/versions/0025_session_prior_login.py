@@ -39,6 +39,20 @@ owning account's erasure cascading the FK) exactly like every other `sessions` c
 Downgrade: always safe (unconditional `DROP COLUMN`) -- `prior_login_at` is a pure,
 re-derivable-from-nothing timestamp scoped to one session's own lifetime, not a security
 record like `mfa_verified_at`; no refusal guard needed.
+
+**Backfill (fix round 2).** A plain `ADD COLUMN` alone leaves every session row that already
+existed at deploy time (and any the OLD image still inserts mid-rollout, before it is
+swapped out) with `prior_login_at` NULL. The notice route (`rag_app.api.features.
+inactivity.account_inactivity_notice`) treats NULL as "this account's first-ever session"
+and falls back to `users.created_at` -- for an old account that can be long enough ago to
+trip the warn threshold immediately, a FALSE inactivity notice on a session that was never
+actually idle. Backfilled below from `users.last_login_at`, the only value still on hand:
+for the account's most-recently-created existing session this is exactly the value that
+session's own login already stamped, so the backfilled reference point sits at (or after)
+that session's own creation -- it can only under-report inactivity, never produce a false
+notice. Any OLDER existing session of the same account inherits that same safe
+(too-recent, never too-old) value. Still expand-only: an `UPDATE` on the new column only,
+no destructive SQL, nothing removed.
 """
 
 from __future__ import annotations
@@ -55,6 +69,11 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     op.execute("ALTER TABLE sessions ADD COLUMN prior_login_at timestamptz")
+    op.execute(
+        "UPDATE sessions SET prior_login_at = users.last_login_at"
+        " FROM users"
+        " WHERE sessions.user_id = users.id AND sessions.prior_login_at IS NULL"
+    )
 
 
 def downgrade() -> None:

@@ -4,6 +4,7 @@ databases (marker ``db``: gate --full / CI)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import importlib.util
 import os
 import shutil
@@ -978,6 +979,50 @@ def test_a_broken_downgrade_fails_the_round_trip(fresh_db: URL, tmp_path: Path) 
     down = alembic("downgrade", "-1")
     assert down.returncode != 0
     assert "table_that_does_not_exist" in down.stderr
+
+
+# --- 0025 (fix round 2: sessions.prior_login_at backfill for pre-existing rows) -----------
+
+
+def test_0025_backfills_prior_login_at_for_a_session_that_predates_this_migration(
+    fresh_db: URL,
+) -> None:
+    """A session row inserted BEFORE 0025 runs (the column does not exist yet) must not be
+    left NULL once it does -- the notice route (``rag_app.api.features.inactivity.
+    account_inactivity_notice``) treats NULL as "first-ever session" and falls back to
+    ``users.created_at``, which can trip the warn threshold immediately on an old account
+    even though it has been logging in all along. On the OLD migration (a plain
+    ``ADD COLUMN``, no backfill) this assertion fails (``prior_login_at`` stays ``NULL``)."""
+    cfg = _alembic(fresh_db)
+    command.upgrade(cfg, "0024_departments")
+    engine = _engine(fresh_db)
+    try:
+        user_id = uuid.uuid4()
+        last_login = dt.datetime(2020, 1, 1, tzinfo=dt.UTC)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, last_login_at)"
+                    " VALUES (:u, :e, 'x', :t)"
+                ),
+                {"u": user_id, "e": f"{user_id.hex}@example.test", "t": last_login},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO sessions (id, user_id, created_at, last_seen_at,"
+                    " idle_expires_at, absolute_expires_at)"
+                    " VALUES (:s, :u, now(), now(), now(), now())"
+                ),
+                {"s": uuid.uuid4().hex, "u": user_id},
+            )
+        command.upgrade(cfg, "0025_session_prior_login")
+        with engine.connect() as conn:
+            prior = conn.execute(
+                text("SELECT prior_login_at FROM sessions WHERE user_id = :u"), {"u": user_id}
+            ).scalar_one()
+        assert prior == last_login
+    finally:
+        engine.dispose()
 
 
 # --- fingerprint --------------------------------------------------------------------------

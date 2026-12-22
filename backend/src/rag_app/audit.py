@@ -184,11 +184,13 @@ AUDIT_RETENTION_DAYS = 90
 # CronJob) only ever gets SELECT + DELETE (migrations 0010/0021), by design, so this role
 # must never gain UPDATE just to run its own sweep. The lock bought nothing real anyway:
 # the k8s CronJob is `concurrencyPolicy: Forbid` and the compose service is a single
-# instance, so no second sweep is ever running concurrently to skip past -- and the
-# `DELETE` statement below takes its own row lock on exactly the rows it removes
-# regardless, which is all correctness here needs (confirmed against a real Postgres 16:
-# `SELECT ... FOR UPDATE SKIP LOCKED` as a SELECT+DELETE-only role raises `permission
-# denied for table`).
+# instance, so no SCHEDULED second sweep ever runs concurrently to skip past -- a manual
+# overlap (`kubectl create job --from=cronjob/...`, `compose run ... retain` while the
+# scheduled one is mid-run) is still possible, but harmless: the `DELETE` statement below
+# takes its own row lock on exactly the rows it removes, so an overlapping run just waits
+# and then deletes fewer rows (already gone by the time it gets there), never errors and
+# never double-deletes (confirmed against a real Postgres 16: `SELECT ... FOR UPDATE SKIP
+# LOCKED` as a SELECT+DELETE-only role raises `permission denied for table`).
 _RETENTION_SQL = """
     WITH victim AS (
         SELECT id FROM audit_events WHERE created_at < now() - make_interval(days => :days)

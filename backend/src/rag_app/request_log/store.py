@@ -302,9 +302,11 @@ def delete_request_for_test(session: Session, request_id: uuid.UUID) -> None:
 # `rag_app.audit`'s own `_RETENTION_SQL`: `secrag_retention` only has SELECT + DELETE
 # (migration 0021), and Postgres requires the UPDATE privilege for the row-lock a `SELECT
 # ... FOR UPDATE` takes, not just SELECT. The lock bought nothing real anyway -- this sweep
-# runs in the SAME single, non-concurrent job as the audit_events one above
-# (`concurrencyPolicy: Forbid` on the k8s CronJob; one compose instance), and the `DELETE`
-# statement below locks exactly the rows it removes regardless.
+# runs in the SAME scheduled, non-concurrent job as the audit_events one above
+# (`concurrencyPolicy: Forbid` on the k8s CronJob; one compose instance); a manual overlap
+# is still possible but harmless, same reasoning as `rag_app.audit`'s own comment -- the
+# `DELETE` statement below locks exactly the rows it removes regardless, so an overlapping
+# run just waits and deletes fewer rows (already gone), never errors or double-deletes.
 _RETENTION_SQL = """
     WITH victim AS (
         SELECT id FROM request_log WHERE created_at < now() - make_interval(days => :days)
