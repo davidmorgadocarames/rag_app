@@ -116,6 +116,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # data_exports/daily_token_budget above -- a pure usage counter (web/mcp token-bucket
         # state), before users.
         "doc_token_buckets",
+        # T17.2.1 (0024, block 17-D1, dormant/X13): same "still explicit" shape as
+        # doc_token_buckets above -- a job (queue state + encrypted payload), before users.
+        "jobs",
         "users",
     ]
     for step in erasure.PURGE_STEPS:
@@ -648,6 +651,8 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # T17.3b.6 (0023, block docgen-bucket, dormant/X13): this user never made a document
         # request, so no doc_token_buckets row exists for them either.
         "doc_token_buckets": 0,
+        # T17.2.1 (0024, block 17-D1, dormant/X13): this user never enqueued a job.
+        "jobs": 0,
         "users": 1,
     }
     assert result.batches >= 8 + 1 + 1 + 1 and result.max_transaction_seconds < 2
@@ -669,6 +674,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "daily_token_budget",
         "data_exports",
         "doc_token_buckets",
+        "jobs",
         "users",
     ]
     gone = _counts(db_engine, user_id)
