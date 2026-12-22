@@ -40,8 +40,11 @@ _INVENTORY = _REPO_ROOT / "docs" / "security" / "CRYPTO_INVENTORY.md"
 # no-cumplidos.md rows #7-9) -- see the module docstring's "Known gap" for what this
 # deliberately does NOT cover.
 _PRIMITIVE_RE = re.compile(
-    r"\b(?:Fernet|MultiFernet)\(" r"|\bhmac\.new\(" r"|\bhashlib\.(?:sha256|sha1|md5)\("
-    r"|\bPasswordHasher\(" r"|\bsecrets\.token_\w+\("
+    r"\b(?:Fernet|MultiFernet)\("
+    r"|\bhmac\.new\("
+    r"|\bhashlib\.(?:sha256|sha1|md5)\("
+    r"|\bPasswordHasher\("
+    r"|\bsecrets\.token_\w+\("
 )
 
 
@@ -60,9 +63,7 @@ def test_every_file_with_a_crypto_primitive_is_named_in_the_inventory() -> None:
     inventory_text = _INVENTORY.read_text(encoding="utf-8")
     found = _files_with_crypto_primitives(_SRC_ROOT)
     assert found, "the scan itself found nothing -- almost certainly a broken regex/path"
-    missing = sorted(
-        str(relpath) for relpath in found if relpath.as_posix() not in inventory_text
-    )
+    missing = sorted(str(relpath) for relpath in found if relpath.as_posix() not in inventory_text)
     assert not missing, (
         "file(s) with a crypto-shaped call site are not named anywhere in "
         f"docs/security/CRYPTO_INVENTORY.md: {missing}"

@@ -138,7 +138,11 @@ def test_run_stream_chat_task_emits_batched_tokens_then_done(
     store = _FakeEventStore(task_id=uuid.uuid4())
 
     run_stream_chat_task(
-        store, session=None, task_id=store.task_id, query="q", user_key=_USER_KEY  # type: ignore[arg-type]
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
     )
 
     types = [e.type for e in store.events]
@@ -174,7 +178,11 @@ def test_run_stream_chat_task_done_event_carries_abstention_reason_when_abstaine
     store = _FakeEventStore(task_id=uuid.uuid4())
 
     run_stream_chat_task(
-        store, session=None, task_id=store.task_id, query="q", user_key=_USER_KEY  # type: ignore[arg-type]
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
     )
 
     done = store.events[-1]
@@ -196,7 +204,11 @@ def test_run_stream_chat_task_freezes_text_and_marks_stopped_on_cancel(
     store = _FakeEventStore(task_id=uuid.uuid4(), cancel_after=1)
 
     run_stream_chat_task(
-        store, session=None, task_id=store.task_id, query="q", user_key=_USER_KEY  # type: ignore[arg-type]
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
     )
 
     types = [e.type for e in store.events]
@@ -222,7 +234,11 @@ def test_run_stream_chat_task_records_an_error_event_on_pipeline_failure(
     store = _FakeEventStore(task_id=uuid.uuid4())
 
     run_stream_chat_task(
-        store, session=None, task_id=store.task_id, query="q", user_key=_USER_KEY  # type: ignore[arg-type]
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
     )
 
     assert store.events[-1].type == "error"
