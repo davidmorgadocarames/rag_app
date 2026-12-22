@@ -645,3 +645,75 @@ def test_worktree_env_probes_past_an_occupied_block_to_a_free_one(tmp_path: Path
                 s.close()
     finally:
         occupant.close()
+
+
+@needs_tools
+@needs_ss
+def test_worktree_env_reuses_its_saved_block_while_its_own_ports_are_busy(
+    tmp_path: Path,
+) -> None:
+    """DA-1 (fix round 1, 2026-12-22): a SECOND run of worktree_env.sh in the SAME worktree --
+    e.g. a second shell, after the first shell's `docker compose up` already occupies the
+    derived block -- must give back the exact SAME block, not re-probe past its own (now
+    busy) port into a different one. **Fails on old code**: the old script re-probed on every
+    run with no notion of "my own stack already holds these ports", so occupying the first
+    run's DEV_DB_PORT (standing in for the worktree's own dev stack being up) made the second
+    run land on a different block."""
+    repo = _make_repo_with_worktree_env(tmp_path)
+    wt = tmp_path / "ws" / "solo-block"
+    wt.parent.mkdir(parents=True)
+    _git(repo, "worktree", "add", "-b", "branch-solo", str(wt))
+
+    env_1 = _worktree_env(wt)
+    base_1 = int(env_1["DEV_DB_PORT"])
+
+    import socket
+
+    occupant = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupant.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        occupant.bind(("127.0.0.1", base_1))
+        occupant.listen(1)
+
+        env_2 = _worktree_env(wt)
+        base_2 = int(env_2["DEV_DB_PORT"])
+
+        assert (
+            base_2 == base_1
+        ), "the same worktree got a different block once its own port was held"
+    finally:
+        occupant.close()
+
+
+@needs_tools
+def test_worktree_env_warns_and_fails_when_every_block_is_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-3 (fix round 1, 2026-12-22): if the probe never finds a free block (stubbed `ss`
+    always reports every candidate port as listening), the script must warn on stderr and
+    exit non-zero instead of printing export lines for a block it never confirmed was free."""
+    repo = _make_repo_with_worktree_env(tmp_path)
+    wt = tmp_path / "ws" / "all-busy-block"
+    wt.parent.mkdir(parents=True)
+    _git(repo, "worktree", "add", "-b", "branch-all-busy", str(wt))
+
+    fake_ss = wt / "fake-bin" / "ss"
+    fake_ss.parent.mkdir(parents=True)
+    fake_ss.write_text(
+        "#!/usr/bin/env bash\n"
+        'for p in $(seq 25000 28995); do echo "LISTEN 0 0 0.0.0.0:$p 0.0.0.0:* "; done\n',
+        encoding="utf-8",
+    )
+    fake_ss.chmod(0o755)
+
+    proc = subprocess.run(
+        ["bash", "scripts/dev/worktree_env.sh"],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ, "PATH": f"{fake_ss.parent}:{os.environ['PATH']}"},
+    )
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "busy" in proc.stderr.lower()
+    assert "export " not in proc.stdout

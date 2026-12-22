@@ -55,13 +55,21 @@ It exports:
 | `DEV_MAILPIT_WEB_PORT` / `DEV_MAILPIT_SMTP_PORT` | Mailpit's two published host ports | `8025` / `1025` |
 | `DEV_PROMETHEUS_PORT` | Prometheus' published host port | `9090` |
 
-Both the volume name and the port block are derived deterministically from the worktree's
-directory name, so re-running the script in the same worktree always gives the same values,
-and two worktrees with different names (almost always) land on different port blocks. A
-port collision between two worktrees is a visible, harmless "address already in use" on
-`docker compose up` (pick a different `DEV_*_PORT` by hand, or bring the other stack down
-first) — never silent data sharing; the volume name is exact, which is what actually
-prevents the dangerous case.
+The volume name is derived deterministically from the worktree's directory name. The port
+block is chosen on the worktree's FIRST run — starting from a hash of that same directory
+name, the script probes (`ss -ltn`) forward until it finds a block where none of the 6 ports
+has a listener — and then PERSISTED in this worktree's own git dir
+(`$(git rev-parse --git-dir)/secrag-dev-port-base`, untracked). Every later run in the SAME
+worktree reuses the saved block without re-probing, so re-running the script in a second
+shell of a worktree whose own dev stack is already up (holding exactly those 6 ports) still
+gives the same values — the probe only runs once, not every time. Two worktrees with
+different names (almost always) land on different port blocks. A port collision with a
+DIFFERENT worktree's block is still a visible, harmless "address already in use" on
+`docker compose up` (bring the other stack down, or remove this worktree's saved-block file
+to force a fresh probe) — never silent data sharing; the volume name is exact, which is what
+actually prevents the dangerous case. If every block in the probed range is already busy on
+a first run, the script warns on stderr and exits non-zero instead of handing out a busy
+block.
 
 The main checkout never needs any of this: `worktree_env.sh` detects it (`git rev-parse
 --git-dir` equals `--git-common-dir`) and exits without printing anything, so its existing
