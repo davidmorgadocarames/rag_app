@@ -130,8 +130,12 @@ def test_block_name_matches_only_with_denylist_file(tmp_path: Path) -> None:
 
 
 def test_purely_numeric_entries_are_skipped_in_denylist(tmp_path: Path) -> None:
+    # Built at runtime (not a contiguous literal in this file's own source): a purely numeric
+    # id could coincide with a real phase/version number already present in the private planning
+    # file this check never reads -- see module docstring.
+    numeric_entry = _id("99", "99")
     denylist = tmp_path / "blocks.txt"
-    denylist.write_text("14.7\n", encoding="utf-8")
+    denylist.write_text(numeric_entry + "\n", encoding="utf-8")
     patterns = private_ids.load_block_name_patterns_from_path(denylist)
     assert patterns == ()
 

@@ -18,8 +18,9 @@ because the checker had never been widened past the original eight).
 
 This step also reports (WARN-only, see ``rag_app.devtools.private_ids`` for the
 patterns and false-positive guards) every tracked line that looks like a private planning id --
-DEC-nnn, DEBT-nnn, DA-<id>, a T-row id (T<n>.<n>.<n>) or an F-row id (F<nnn>), plus an internal
-block name when ``SECRAG_PRIVATE_IDS_FILE`` points at a local denylist file outside the repo. An
+a DEC numeric id, a DEBT numeric id, a DA id, a T-row id (phase.minor.leaf, optionally lettered)
+or an F-row id -- plus an internal block name when ``SECRAG_PRIVATE_IDS_FILE`` points at a local
+denylist file outside the repo. An
 id hit never changes this step's exit code (existing checks below still govern it). Pass
 ``--fail-on-added BASE_REF`` to additionally FAIL when a line ADDED since
 ``git merge-base HEAD BASE_REF`` matches one of those id shapes; default: not passed, so this
