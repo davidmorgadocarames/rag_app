@@ -1,6 +1,6 @@
-"""Generated check for ``docs/security/FIELD_ACCESS.md`` (ASVS V8.1.2, block
-``asvs-data-docs``, T15.24.10): no protected field (``role``, ``department``/
-``department_id``, ``deleted_at``, ``mfa_verified_at``, ``enabled``) is EVER a declared
+"""Generated check for ``docs/security/FIELD_ACCESS.md`` (ASVS V8.1.2): no protected
+field (``role``, ``department``/``department_id``, ``deleted_at``, ``mfa_verified_at``,
+``enabled``) is EVER a declared
 field of any client request body (``StrictModel`` subclass) anywhere in ``rag_app``.
 
 Generalises the existing, single-field, single-module spot-check
@@ -30,7 +30,7 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "rag_app"
 PROTECTED_FIELDS = frozenset(
     {
         "role",  # users.role -- privilege level (V8.6).
-        "department",  # planned 21-B column -- org-unit based authorization.
+        "department",  # planned department-scoping column -- org-unit based authorization.
         "department_id",
         "deleted_at",  # users.deleted_at -- GDPR erasure tombstone.
         "mfa_verified_at",  # sessions.mfa_verified_at -- "I passed my second factor".

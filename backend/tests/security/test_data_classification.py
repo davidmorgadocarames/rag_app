@@ -1,5 +1,5 @@
-"""Generated check for ``docs/security/DATA_CLASSIFICATION.md`` (ASVS V14.1.1/V14.1.2,
-block ``asvs-data-docs``, T15.24.10): parses the Table/Column -> Level markdown table and
+"""Generated check for ``docs/security/DATA_CLASSIFICATION.md`` (ASVS V14.1.1/V14.1.2):
+parses the Table/Column -> Level markdown table and
 cross-checks it against the LIVE SQLAlchemy schema (``rag_app.db.models.Base.metadata``) --
 not a hand-maintained duplicate list. A column that exists in the schema but has no
 classification entry (exact match or a ``*`` wildcard for its table) fails; a classification

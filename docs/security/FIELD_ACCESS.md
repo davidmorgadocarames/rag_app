@@ -1,10 +1,9 @@
 # SecRAG — Field-level access rules
 
 > ASVS 5.0 V8.1.2 ("authorization documentation defines rules for field-level access
-> restrictions, both read and write, based on consumer permissions"). Block
-> `asvs-data-docs` (DEC-156, phase 15, T15.24.10). Closes `docs/security/
-> ASVS_L2_MATRIX.md` row V8.1.2 (previously `not met`): mass-assignment defence already
-> existed (`StrictModel`, `extra="forbid"`, T15.1.3) and a single spot-check already
+> restrictions, both read and write, based on consumer permissions"). Closes
+> `docs/security/ASVS_L2_MATRIX.md` row V8.1.2 (previously `not met`): mass-assignment
+> defence already existed (`StrictModel`, `extra="forbid"`) and a single spot-check already
 > covered `role` (`backend/tests/security/test_admin_cli.py::test_no_api_route_ever_sets_
 > role`, scoped to `rag_app.api.schemas` only); this document is the field-level policy
 > that check implemented but never wrote down, generalised to every request-schema module
@@ -27,9 +26,9 @@ matter which endpoint. The server is the only writer.
 | Field | Column(s) | Who writes it today | Why it must never be client-writable |
 |---|---|---|---|
 | `role` | `users.role` | The offline admin-bootstrap CLI only (`rag_app.admin`, `backend/src/rag_app/db/models.py:84-87`). | Privilege escalation: a self-granted `admin` role bypasses every other authorization control in the app (V8.6). |
-| `department`, `department_id` | *(planned, block `21-B`/`21-B-invite-dept`, not yet merged)* | Will be admin-only, same reasoning as `role`. | Authorization scoping by department must be exactly as server-controlled as `role` — a client that could pick its own department could read/act on another department's data. Listed here now so the drift test already protects the column the day it lands (soft dependency on block `21-B`). |
+| `department`, `department_id` | *(planned department-scoped authorization work, not yet merged)* | Will be admin-only, same reasoning as `role`. | Authorization scoping by department must be exactly as server-controlled as `role` — a client that could pick its own department could read/act on another department's data. Listed here now so the drift test already protects the column the day it lands (soft dependency on that later change). |
 | `deleted_at` | `users.deleted_at` | The GDPR erasure request path only (`rag_app.erasure`). | Setting this is "delete my account" with none of the erasure workflow's auditing/confirmation; clearing it ("undelete") would resurrect an account the owner asked to be forgotten. |
-| `mfa_verified_at` | `sessions.mfa_verified_at` | The MFA step-up verification route only (`rag_app.mfa`). | This is literally "I have passed my second factor" — a client-writable copy of this field defeats MFA entirely (the exact field `test_ownership_mass_assignment.py`'s mass-assignment suite already probes for on every schema, T15.1.3). |
+| `mfa_verified_at` | `sessions.mfa_verified_at` | The MFA step-up verification route only (`rag_app.mfa`). | This is literally "I have passed my second factor" — a client-writable copy of this field defeats MFA entirely (the exact field `test_ownership_mass_assignment.py`'s mass-assignment suite already probes for on every schema). |
 | `enabled` (on `user_mfa`) | `user_mfa.enabled` | `POST /account/mfa/confirm` only, after a real TOTP code is verified (`backend/src/rag_app/api/admin.py:1485-1560` enrol/confirm/re-enrol flow). | A client-writable `enabled` flips MFA on/off (or silently reports it on) without ever proving possession of the factor. |
 
 Read access to these fields is likewise restricted: `role` is never returned by any
@@ -40,7 +39,7 @@ internal state the API surfaces only through a derived boolean where relevant
 
 ## 2. How the rule is enforced
 
-1. **Mass assignment (existing, T15.1.3).** Every request body extends `StrictModel`
+1. **Mass assignment (pre-existing control).** Every request body extends `StrictModel`
    (`backend/src/rag_app/api/schemas.py:12-19`), which sets `extra="forbid"` — an
    **unexpected** field of any name is rejected with 422 regardless of this document.
    `backend/tests/security/test_ownership_mass_assignment.py` generates one test per

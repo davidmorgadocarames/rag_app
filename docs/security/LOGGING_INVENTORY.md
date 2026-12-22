@@ -2,8 +2,8 @@
 
 > ASVS 5.0 V16.1.1 ("an inventory... documenting the logging performed at each layer... what
 > events are being logged, log formats, where that logging is stored, how it is used, how
-> access to it is controlled, and for how long logs are kept"). Block `asvs-data-docs`
-> (DEC-156, phase 15, T15.24.10). Closes `docs/security/ASVS_L2_MATRIX.md` row V16.1.1
+> access to it is controlled, and for how long logs are kept"). Closes
+> `docs/security/ASVS_L2_MATRIX.md` row V16.1.1
 > (previously `not met`): `rag_app.audit` already documents its own event types and
 > retention in its own module docstring; this document ties **every** logging layer
 > together in one place, which is what the row actually asked for.
@@ -40,7 +40,7 @@
 - **Access**: `secrag_app` has `INSERT, SELECT` only; `secrag_purger` has `UPDATE (user_id)`
   only; `secrag_retention` has `SELECT, DELETE` only (`backend/migrations/versions/
   0021_request_log.py`). Read through the admin "live requests" panel only.
-- **Retention**: 7 days (DEC-106; `REQUEST_LOG_RETENTION_DAYS = 7`,
+- **Retention**: 7 days (`REQUEST_LOG_RETENTION_DAYS = 7`,
   `backend/src/rag_app/request_log/store.py:92`), swept by the standalone CLI's own
   `retention_sweep` (`request_log/store.py:286-299`).
 
@@ -93,7 +93,7 @@
 ## 6. Prometheus (metrics, not logs, listed for completeness)
 
 - **What**: time-series metrics scraped from the backend's internal metrics port
-  (`secrag_chat_stage_seconds`, `secrag_chat_step_seconds`, etc., T11.3.2/T13.8.1) — no
+  (`secrag_chat_stage_seconds`, `secrag_chat_step_seconds`, etc.) — no
   log lines, but still "logging performed... what events" in spirit for an audit reading
   this inventory top to bottom.
 - **Storage**: Prometheus's own TSDB (`docker-compose.yml`).
@@ -116,14 +116,14 @@
   docstring already applies to `switches` row expiry.
 - **Access**: cluster-admin only (k8s) / local Compose network only.
 
-## 8. Langfuse (block `16-T`, not yet merged)
+## 8. Langfuse (the tracing integration, not yet merged)
 
 - **Status**: planned, not yet in `next` at the time this document was written (soft
-  dependency on blocks `21-B`, `16-T`, `asvs-auth-recovery`). This section is a placeholder
-  row so the inventory's shape already has a slot for it; the `16-T` block (or a follow-up
-  to this one) fills in What/Format/Storage/Access/Retention once that block's own logging
-  surface is code, not a proposal — tracked under this block's own report rather than
-  guessed here.
+  dependency on the department-scoping, tracing, and account-recovery work, all still
+  pending merge). This section is a placeholder row so the inventory's shape already has a
+  slot for it; the tracing integration (or a follow-up to this one) fills in
+  What/Format/Storage/Access/Retention once its own logging surface is code, not a
+  proposal — tracked in this report rather than guessed here.
 
 ## 9. Cross-references
 
@@ -131,5 +131,5 @@
   the layers above (e.g. L1 may appear anywhere; L3/L4 must never appear in §3/§4/§5
   plaintext).
 - `docs/security/THREAT_MODEL.md` — the Repudiation row(s) these logs support (closed
-  further by block `asvs-audit`'s `EVENT_AUTHZ_DENIED`/`EVENT_UNEXPECTED_ERROR` additions,
-  not yet merged at the time of writing).
+  further by the audit-log hardening work's `EVENT_AUTHZ_DENIED`/`EVENT_UNEXPECTED_ERROR`
+  additions, not yet merged at the time of writing).
