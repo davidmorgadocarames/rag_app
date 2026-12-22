@@ -36,19 +36,21 @@ the same checks a maintainer's own change would.
 - A **fork pull request never gets repository secrets** (`pull_request`, not
   `pull_request_target`, in every workflow) — your CI run will still run the full test suite
   against your code with a read-only token.
-- First-time contributors' workflow runs need a maintainer's manual approval before Actions
-  executes them (a GitHub anti-abuse setting, not something this repository's workflows
+- A first-time contributor's workflow runs may need a maintainer's manual approval before
+  Actions executes them (a GitHub anti-abuse setting, not something this repository's workflows
   control) — this is normal, not a sign something is wrong with your PR.
 
 ## Review
 
-- Every pull request needs at least one approving review, and a code-owner's approval for any
-  file under a zone listed in `.github/CODEOWNERS` (migrations, deploy manifests, CI/CD
-  workflows, backup/erasure/purger/retention/e-mail code, database roles, the
-  audit-exceptions and gitleaks allow-lists) — see that file for the up-to-date list of zones.
-- All required status checks must be green and the branch must be up to date with `main`
-  before merge; `main` keeps a linear history (rebase/squash, no merge commits, no
-  force-push, no deletion).
+- Every pull request is reviewed and approved by a code owner before it is merged; files under
+  a zone listed in `.github/CODEOWNERS` (migrations, deploy manifests, CI/CD workflows,
+  backup/erasure/purger/retention/e-mail code, database roles, the audit-exceptions and
+  gitleaks allow-lists) are owned explicitly — see that file for the up-to-date list of zones.
+- The required CI status checks must be green before anything reaches `main`; `main` cannot
+  be force-pushed or deleted.
+- Pull requests are merged by squash or rebase, so a pull request adds no merge commit of its
+  own. (`main` does contain merge commits: the maintainer's releases fast-forward `main` to
+  the integration branch, which is merged with merge commits.)
 
 ## Reporting a security issue
 

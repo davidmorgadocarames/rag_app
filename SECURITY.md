@@ -16,10 +16,9 @@ Use GitHub's **private vulnerability reporting** instead: on this repository, go
 security advisory visible only to the maintainer and to you, with its own discussion thread,
 until a fix is ready and the advisory is published.
 
-Private vulnerability reporting is enabled on this repository (see
-`scripts/github/apply_governance.sh`); if for some reason it ever shows as unavailable, email
-the maintainer directly — see the GitHub profile link on the commit history — rather than
-filing a public issue.
+If the **Report a vulnerability** button is not shown (private vulnerability reporting is
+switched off for the repository at that moment), email the maintainer directly — see the
+GitHub profile link on the commit history — rather than filing a public issue.
 
 When reporting, please include:
 
