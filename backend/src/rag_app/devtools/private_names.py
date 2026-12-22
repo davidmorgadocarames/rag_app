@@ -149,6 +149,10 @@ _SOURCE_SELF_EXEMPT = frozenset(
         "backend/tests/test_private_names_wording_denylist.py",
         "backend/tests/test_private_names_status_paths.py",
         "backend/tests/test_devtools.py",
+        # test_private_names_id_guard.py's own fixture (proving the PRE-EXISTING private-file-name
+        # check still fires regardless of an id hit on the same line) literally writes
+        # "PARALLEL_PLAN.md" as fixture text -- same reason as the three test files above.
+        "backend/tests/test_private_names_id_guard.py",
     }
 )
 
