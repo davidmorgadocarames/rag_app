@@ -73,6 +73,13 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "GET", pattern: /^\/admin\/stream$/ },
   // T15.3.6 (15-C-fix): the audit panel's own read.
   { method: "GET", pattern: /^\/admin\/audit\/events$/ },
+  // L2 (security review 2026-12-22): `GET /admin/alerts` exists on the backend but is
+  // DELIBERATELY not allow-listed here -- the admin dashboard reads alerts via
+  // `GET /admin/features` instead (`rag_app.api.admin.admin_alerts`'s own docstring,
+  // DA-13-E-2), so this route is kept as a stand-alone API/CLI-only read. See
+  // `backend/tests/security/test_bff_parity.py`'s `EXCLUDED_BACKEND_ROUTES` for the
+  // parity check this explicit exclusion satisfies, and the negative-control assertion
+  // already in `bffRoutes.test.ts` just below.
   { method: "POST", pattern: /^\/admin\/erasure\/[^/]+\/purge-now$/ },
   { method: "POST", pattern: /^\/admin\/erasure\/[^/]+\/retry$/ },
   { method: "POST", pattern: /^\/admin\/users\/erase$/ },

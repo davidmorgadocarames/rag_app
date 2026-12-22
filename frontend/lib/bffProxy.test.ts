@@ -40,6 +40,91 @@ test("a non-allow-listed path is a 404 before any fetch happens", async () => {
   assert.equal(called, false);
 });
 
+// --- L1 (security review 2026-12-22): decoded "..", "?", "#" inside a segment -------------
+//
+// `GET /api/conversations/%2e%2e` reaches this function with `req.path ===
+// "/conversations/.."` (Next.js's own catch-all param decoding, done before bffProxy ever
+// sees it) -- the allow-list's `[^/]+` pattern matches that segment just like a real id, and
+// `fetch()`'s own WHATWG URL parsing would then normalise the upstream target to `GET /`
+// unless this is rejected first.
+
+async function assertRejectedBeforeFetch(path: string, method = "GET"): Promise<void> {
+  let called = false;
+  const fetchImpl = (async () => {
+    called = true;
+    return new Response("should never be reached");
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(baseRequest({ method, path }), baseConfig({ fetchImpl }));
+  assert.equal(response.status, 404, `expected ${method} ${path} to be rejected`);
+  assert.equal(called, false, `expected ${method} ${path} to never reach fetch`);
+}
+
+test("a decoded '..' segment is rejected before any fetch happens (path traversal)", async () => {
+  await assertRejectedBeforeFetch("/conversations/..");
+  await assertRejectedBeforeFetch("/admin/switches/..", "DELETE");
+});
+
+test("a bare '.' segment is rejected", async () => {
+  await assertRejectedBeforeFetch("/conversations/.");
+});
+
+test("an empty segment (double slash) is rejected", async () => {
+  await assertRejectedBeforeFetch("/conversations//abc-123");
+});
+
+test("a decoded '?' or '#' inside a segment is rejected (would start a query/fragment upstream)", async () => {
+  await assertRejectedBeforeFetch("/conversations/?");
+  await assertRejectedBeforeFetch("/conversations/#");
+  await assertRejectedBeforeFetch("/conversations/abc?evil=1");
+  await assertRejectedBeforeFetch("/conversations/abc#evil");
+});
+
+test("a decoded backslash inside a segment is rejected", async () => {
+  await assertRejectedBeforeFetch("/conversations/abc\\..\\admin");
+});
+
+test("a double-encoded '..' segment is rejected (Next's own decode left one layer behind)", async () => {
+  // The client sent "%252e%252e"; Next.js decodes ONE layer, so this function receives the
+  // literal text "%2e%2e" as the segment -- still not ".." yet, but one more decode away.
+  await assertRejectedBeforeFetch("/conversations/%2e%2e");
+});
+
+test("a double-encoded '?' segment is rejected the same way", async () => {
+  // The client sent "%253f"; Next.js decodes ONE layer ("%25" -> "%"), so this function
+  // receives the literal text "%3f" as the segment -- still not "?" yet, but one decode away.
+  await assertRejectedBeforeFetch("/conversations/%3f");
+});
+
+test("an ordinary id-shaped segment (no '.', no '%') is never rejected by the safety check", async () => {
+  let called = false;
+  const fetchImpl = (async () => {
+    called = true;
+    return new Response(JSON.stringify({ detail: "ok" }), { status: 200 });
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(
+    baseRequest({ method: "GET", path: "/conversations/abc-123" }),
+    baseConfig({ fetchImpl }),
+  );
+  assert.equal(response.status, 200);
+  assert.equal(called, true);
+});
+
+test("the upstream fetch URL re-encodes each segment (defense in depth)", async () => {
+  let requestedUrl = "";
+  const fetchImpl = (async (url: string) => {
+    requestedUrl = url;
+    return new Response(JSON.stringify({ detail: "ok" }), { status: 200 });
+  }) as typeof fetch;
+
+  await proxyToBackend(
+    baseRequest({ method: "GET", path: "/conversations/abc-123" }),
+    baseConfig({ fetchImpl }),
+  );
+  assert.equal(requestedUrl, "http://backend:8000/conversations/abc-123");
+});
+
 test("Set-Cookie passes through, the incoming Cookie header is forwarded upstream", async () => {
   let sentHeaders: Headers | undefined;
   const fetchImpl = (async (_url, init) => {

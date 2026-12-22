@@ -32,6 +32,56 @@ export interface ProxyConfig {
   now?: () => number; // seconds; overridable for deterministic tests
 }
 
+// L1 (security review 2026-12-22): `req.path` is built by the caller from Next.js's
+// already-decoded catch-all segments (app/api/[...path]/route.ts's own `path.join("/")`) --
+// `GET /api/conversations/%2e%2e` arrives here as the literal segment "..", which the
+// allow-list's `[^/]+` pattern happily matches, and `fetch()`'s own WHATWG URL parsing then
+// normalises `${backendUrl}${req.path}` to `GET /` upstream (same for a decoded "?"/"#",
+// which would start a query string/fragment instead of staying part of the path). Checked
+// BEFORE the allow-list below, on every method, so a future backend route that happens to
+// match the normalised target can never become reachable this way.
+const UNSAFE_SEGMENT_CHARS = /[?#\\]/;
+
+function isUnsafeSegment(segment: string): boolean {
+  if (segment === "" || segment === "." || segment === "..") return true;
+  if (UNSAFE_SEGMENT_CHARS.test(segment)) return true;
+  // One extra decode pass on top of Next's own: catches a double-encoded traversal
+  // ("%252e%252e" arrives here as the literal "%2e%2e", not yet "..") as well as a
+  // double-encoded "?"/"#"/"\"/"/" -- a malformed percent sequence fails closed (rejected).
+  let decodedAgain: string;
+  try {
+    decodedAgain = decodeURIComponent(segment);
+  } catch {
+    return true;
+  }
+  if (decodedAgain === segment) return false;
+  return (
+    decodedAgain === "" ||
+    decodedAgain === "." ||
+    decodedAgain === ".." ||
+    decodedAgain.includes("/") ||
+    UNSAFE_SEGMENT_CHARS.test(decodedAgain)
+  );
+}
+
+/** `path` always starts with "/" (see `ProxyRequest`'s own doc) -- the leading empty
+ * element from that slash is dropped before checking each real segment. */
+function pathSegments(path: string): string[] {
+  return path.split("/").slice(1);
+}
+
+function hasUnsafeSegment(path: string): boolean {
+  return pathSegments(path).some(isUnsafeSegment);
+}
+
+/** Rebuilds the upstream path from its own validated segments, each through
+ * `encodeURIComponent` -- defense in depth so a residual special character can never be
+ * reinterpreted structurally by `fetch()`'s own URL parsing, even if a future change to the
+ * check above missed it. */
+function safeEncodedPath(path: string): string {
+  return "/" + pathSegments(path).map(encodeURIComponent).join("/");
+}
+
 const STRIP_ACCESS_TOKEN_PATHS = new Set(["/auth/register", "/auth/login"]);
 // Only these are ever forwarded upstream -- never a client-supplied Host/Connection/etc.
 // `user-agent` (15-B-fix4, DA-15-B-verify-1) feeds `device_hint_from_user_agent`
@@ -116,14 +166,16 @@ async function stripAccessToken(upstream: Response, headers: Headers): Promise<R
 
 /** Proxy one request to the backend, or 404 when its (method, path) is not allow-listed. */
 export async function proxyToBackend(req: ProxyRequest, config: ProxyConfig): Promise<Response> {
-  if (!isAllowedUpstreamPath(req.method, req.path)) return jsonResponse(404, "not found");
+  if (hasUnsafeSegment(req.path) || !isAllowedUpstreamPath(req.method, req.path)) {
+    return jsonResponse(404, "not found");
+  }
 
   const fetchImpl = config.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   let upstream: Response;
   try {
-    upstream = await fetchImpl(`${config.backendUrl}${req.path}${req.search}`, {
+    upstream = await fetchImpl(`${config.backendUrl}${safeEncodedPath(req.path)}${req.search}`, {
       method: req.method,
       headers: buildUpstreamHeaders(req, config),
       body: req.body,

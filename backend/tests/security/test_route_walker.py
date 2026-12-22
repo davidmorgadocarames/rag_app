@@ -30,7 +30,8 @@ from fastapi.routing import APIRoute
 from rag_app.api.app import create_app
 from rag_app.api.auth import get_current_user
 from rag_app.api.deps import RATE_LIMIT_DEPENDENCIES
-from rag_app.authz import DECLARED_PERMISSION_ROUTES
+from rag_app.authz import DECLARED_PERMISSION_ROUTES, DECLARED_ROUTE_REQUIRES_MFA
+from rag_app.csrf import require_csrf, require_origin
 from rag_app.features import iter_routes
 
 pytestmark = pytest.mark.security
@@ -242,3 +243,187 @@ def test_a_route_with_only_auth_still_fails_for_the_missing_permission_and_rate_
     reported = failures[("GET", "/__walker_probe_authed__")]
     assert len(reported) == 2
     assert all("auth dependency" not in p for p in reported)
+
+
+# --- L2 (security review 2026-12-22): CSRF on every state-changing route -------------------
+#
+# The review found CSRF coverage complete TODAY (verified by introspection), but nothing
+# stopped a future POST/PUT/PATCH/DELETE from shipping without ``require_csrf``/
+# ``require_origin`` and still passing CI -- the walker above never looked at CSRF at all.
+# A CLOSED exemption set, same discipline as ``PUBLIC_ALLOWLIST``: only ``/csp-report`` (T12.2.2,
+# unauthenticated, no session to protect, explicitly CSRF-exempt by design).
+
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+CSRF_EXEMPT: frozenset[tuple[str, str]] = frozenset({("POST", "/csp-report")})
+
+
+def _state_changing_routes(app: FastAPI) -> list[tuple[str, str, APIRoute]]:
+    """Every (method, path, route) with a body-mutating method -- deliberately NOT filtered
+    by ``PUBLIC_ALLOWLIST``: a pre-session route like ``/auth/login`` is unauthenticated but
+    still needs ``require_origin`` (``rag_app.csrf``'s own module docstring)."""
+    found: list[tuple[str, str, APIRoute]] = []
+    for route in iter_routes(app):
+        if not isinstance(route, APIRoute):
+            continue
+        for method in (route.methods or set()) & _STATE_CHANGING_METHODS:
+            if (method, route.path) not in CSRF_EXEMPT:
+                found.append((method, route.path, route))
+    return found
+
+
+def _csrf_walk(app: FastAPI) -> dict[tuple[str, str], str]:
+    """Every non-exempt state-changing route -> its problem (absent = compliant)."""
+    failures: dict[tuple[str, str], str] = {}
+    for method, path, route in _state_changing_routes(app):
+        calls = _collect_calls(route.dependant)
+        if require_csrf not in calls and require_origin not in calls:
+            failures[(method, path)] = "no require_csrf/require_origin dependency"
+    return failures
+
+
+def test_every_state_changing_route_declares_csrf_or_origin_check() -> None:
+    app = create_app()
+    checked = _state_changing_routes(app)
+    assert len(checked) >= 20, (
+        "far fewer state-changing routes than expected -- route discovery may have broken"
+        f" (got {len(checked)})"
+    )
+    failures = _csrf_walk(app)
+    assert not failures, "\n".join(f"{m} {p}: {reason}" for (m, p), reason in failures.items())
+
+
+def test_an_undeclared_state_changing_route_fails_the_csrf_walker() -> None:
+    """Not a no-op: a toy POST route with neither dependency is caught."""
+    app = FastAPI()
+
+    @app.post("/__walker_probe_write__")
+    def probe() -> dict[str, str]:
+        return {"detail": "undeclared"}
+
+    failures = _csrf_walk(app)
+    assert ("POST", "/__walker_probe_write__") in failures
+
+
+def test_a_route_with_require_csrf_passes_the_csrf_walker() -> None:
+    app = FastAPI()
+
+    @app.post("/__walker_probe_write_csrf__", dependencies=[Depends(require_csrf)])
+    def probe() -> dict[str, str]:
+        return {"detail": "ok"}
+
+    failures = _csrf_walk(app)
+    assert ("POST", "/__walker_probe_write_csrf__") not in failures
+
+
+def test_a_route_with_require_origin_passes_the_csrf_walker() -> None:
+    """``require_origin`` (the pre-session login/register check, ``rag_app.csrf``) is the
+    other half of the rule's "or" -- a route with it, but no ``require_csrf``, also passes."""
+    app = FastAPI()
+
+    @app.post("/__walker_probe_write_origin__", dependencies=[Depends(require_origin)])
+    def probe() -> dict[str, str]:
+        return {"detail": "ok"}
+
+    failures = _csrf_walk(app)
+    assert ("POST", "/__walker_probe_write_origin__") not in failures
+
+
+def test_csp_report_stays_the_one_csrf_exemption() -> None:
+    """A CLOSED set (same discipline as ``PUBLIC_ALLOWLIST``): nothing else is exempt."""
+    assert CSRF_EXEMPT == frozenset({("POST", "/csp-report")})
+
+
+# --- L2 (security review 2026-12-22): MFA step-up on every /admin/* route ------------------
+#
+# 21-B's DA-1 finding only *suggested* a walker for this; this is it. A GET-only admin probe
+# (``/admin/ping``) still needs step-up like every other admin route -- the ONE exception the
+# review found, ``GET /account/is-admin``, is not under ``/admin/`` at all, so it never enters
+# this check in the first place (no separate allow-list needed here, unlike the CSRF rule
+# above, which does need one for ``/csp-report``).
+
+_ADMIN_PREFIX = "/admin/"
+
+
+def _admin_routes(app: FastAPI) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for route in iter_routes(app):
+        if not isinstance(route, APIRoute):
+            continue
+        if not route.path.startswith(_ADMIN_PREFIX):
+            continue
+        for method in (route.methods or set()) - _SKIPPED_METHODS:
+            found.append((method, route.path))
+    return found
+
+
+def _admin_mfa_walk(app: FastAPI) -> dict[tuple[str, str], str]:
+    failures: dict[tuple[str, str], str] = {}
+    for method, path in _admin_routes(app):
+        if DECLARED_ROUTE_REQUIRES_MFA.get((method, path)) is not True:
+            failures[(method, path)] = "no MFA step-up declared (DECLARED_ROUTE_REQUIRES_MFA)"
+    return failures
+
+
+def test_every_admin_route_requires_mfa_stepup() -> None:
+    app = create_app()
+    checked = _admin_routes(app)
+    assert len(checked) >= 15, (
+        "far fewer /admin/* routes than expected -- route discovery may have broken"
+        f" (got {len(checked)})"
+    )
+    failures = _admin_mfa_walk(app)
+    assert not failures, "\n".join(f"{m} {p}: {reason}" for (m, p), reason in failures.items())
+
+
+def test_an_undeclared_admin_route_fails_the_mfa_walker() -> None:
+    app = FastAPI()
+
+    @app.get("/admin/__walker_probe__")
+    def probe() -> dict[str, str]:
+        return {"detail": "undeclared"}
+
+    failures = _admin_mfa_walk(app)
+    assert ("GET", "/admin/__walker_probe__") in failures
+
+
+def test_an_admin_route_declared_without_mfa_still_fails_the_walker() -> None:
+    """A route registered WITH a permission but ``requires_mfa=False`` (e.g. a future
+    ``require_permission(..., route=...)`` call used by mistake under ``/admin/`` instead of
+    ``require_permission_and_mfa``) must also fail -- not just a route with no registration
+    at all."""
+    app = FastAPI()
+
+    @app.get("/admin/__walker_probe_no_mfa__")
+    def probe() -> dict[str, str]:
+        return {"detail": "declared-without-mfa"}
+
+    key = ("GET", "/admin/__walker_probe_no_mfa__")
+    DECLARED_ROUTE_REQUIRES_MFA[key] = False
+    try:
+        failures = _admin_mfa_walk(app)
+        assert key in failures
+    finally:
+        del DECLARED_ROUTE_REQUIRES_MFA[key]
+
+
+def test_an_admin_route_with_mfa_declared_passes_the_walker() -> None:
+    app = FastAPI()
+
+    @app.get("/admin/__walker_probe_ok__")
+    def probe() -> dict[str, str]:
+        return {"detail": "ok"}
+
+    key = ("GET", "/admin/__walker_probe_ok__")
+    DECLARED_ROUTE_REQUIRES_MFA[key] = True
+    try:
+        failures = _admin_mfa_walk(app)
+        assert key not in failures
+    finally:
+        del DECLARED_ROUTE_REQUIRES_MFA[key]
+
+
+def test_account_is_admin_is_not_under_the_admin_prefix() -> None:
+    """Documents the one exception the review named (``GET /account/is-admin`` needs no MFA
+    by design): it must never start matching ``_ADMIN_PREFIX`` by accident."""
+    assert not "/account/is-admin".startswith(_ADMIN_PREFIX)
