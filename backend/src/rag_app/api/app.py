@@ -7,13 +7,18 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy import text
 
-from rag_app import __version__, authz, csp_report, metrics, reranking, timing, wake, warmup
+from rag_app import __version__, audit, authz, csp_report, metrics, reranking, timing, wake, warmup
 from rag_app.api import admin, auth, conversations, me_features
 from rag_app.api import registry as feature_registry
-from rag_app.api.deps import SessionDep, load_block_ip_cache_at_startup, request_ip_is_blocked
+from rag_app.api.deps import (
+    SessionDep,
+    get_session_factory,
+    load_block_ip_cache_at_startup,
+    request_ip_is_blocked,
+)
 from rag_app.api.schemas import HealthResponse
 from rag_app.config import Settings, check_dev_only_flags, get_settings, validate_api_settings
 from rag_app.db.session import make_engine
@@ -155,6 +160,44 @@ def _add_security_headers(app: FastAPI) -> None:
         return response
 
 
+def _add_unexpected_error_handler(app: FastAPI) -> None:
+    """T15.24.5 (V16.3.4, Repudiation): an otherwise-unhandled exception writes
+    ``audit.EVENT_UNEXPECTED_ERROR`` (route + exception CLASS NAME, never ``str(exc)`` --
+    which could echo back whatever triggered it) and increments a counter, before returning
+    the SAME generic 500 the app already returned with no handler at all
+    (``starlette.middleware.errors.ServerErrorMiddleware.error_response`` -- confirmed by
+    reading that source: ``PlainTextResponse("Internal Server Error", status_code=500)``).
+
+    Registering a handler for the bare ``Exception`` class wires it into Starlette's
+    OUTERMOST ``ServerErrorMiddleware`` (handlers for ``HTTPException``/any other SPECIFIC
+    exception type stay in the inner ``ExceptionMiddleware``, resolved first by MRO) -- a
+    deliberately-raised ``HTTPException`` (a plain 403/404 from this app's own code) is
+    handled there and NEVER reaches this function; see ``test_unexpected_error.py``'s
+    negative control. ``ServerErrorMiddleware`` re-raises the exception after sending the
+    response either way, so Uvicorn's own error logging and a test client's
+    ``raise_server_exceptions`` are unaffected -- this only ADDS the audit/metric side
+    effect, the client-visible outcome is unchanged."""
+
+    @app.exception_handler(Exception)
+    async def unexpected_error_handler(request: Request, exc: Exception) -> Response:
+        try:
+            route = request.scope.get("route")
+            target = getattr(route, "path", None) or request.url.path
+            factory = get_session_factory()
+            with factory() as session:
+                audit.record_event(
+                    session,
+                    audit.EVENT_UNEXPECTED_ERROR,
+                    target=target,
+                    result=type(exc).__name__,
+                )
+                session.commit()
+        except Exception:  # noqa: BLE001 - the audit write must never mask the real 500
+            logger.warning("failed to record EVENT_UNEXPECTED_ERROR", exc_info=True)
+        metrics.UNEXPECTED_ERROR_TOTAL.inc()
+        return PlainTextResponse("Internal Server Error", status_code=500)
+
+
 def create_app(*, preview_all: bool = False) -> FastAPI:
     """Builds the FastAPI app. ``preview_all`` (T15.10.1, DEC-076) selects the test shape:
 
@@ -191,6 +234,10 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     # same security headers every other response does.
     _add_ip_block_enforcement(app)
     _add_security_headers(app)
+    # T15.24.5: a genuinely unhandled exception still writes an audit event -- see
+    # `_add_unexpected_error_handler`'s own docstring for why this is independent of the two
+    # middlewares above (Starlette's ServerErrorMiddleware, not the `http` middleware stack).
+    _add_unexpected_error_handler(app)
     # T12.5.3: CORS removed entirely (the BFF-based frontend is the only caller, same-origin
     # server-to-server, never a browser preflight) -- the legacy Bearer-only frontend that
     # needed cross-origin access is gone (see `get_current_user` in `rag_app.api.auth`).

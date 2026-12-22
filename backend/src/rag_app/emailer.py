@@ -21,18 +21,73 @@ now also alerted on -- ``deploy/prometheus/alerts/email.yml``'s ``EmailSendFailu
 rule, shared verbatim by both the Docker and the Kubernetes Prometheus target (X12), fires
 on 3+ failures inside a 10-minute window. No code here changes: the metric this block alerts
 on already existed from T12.4.7.
+
+**T15.24.6 (block asvs-audit, V1.3.11, SMTP header injection).** ``_send`` refuses/strips a
+CR/LF (or other C0 control character) in ``To``/``Subject`` EXPLICITLY, before ever handing
+either to ``email.message.EmailMessage`` -- independent of whatever that library's own
+header policy happens to do (the matrix row's own "no automated test proves it either way"
+gap this closes). ``to_email`` is REFUSED outright (never stripped): a stripped address could
+silently resolve to a different, wrong recipient, so this is treated like any other send
+failure (``EMAIL_FAILED_TOTAL``, no exception, same best-effort contract). ``subject`` is
+NEUTRALISED (replaced with a space) instead -- a cosmetic field, safe to clean rather than
+refuse the whole send over. The character class matches ``rag_app.alerts.events.
+_CONTROL_CHARS_RE`` for consistency, duplicated rather than imported (this module's own,
+self-contained guard -- same reasoning ``rag_app.api.features.stream_v2`` already gives for
+duplicating a helper rather than importing a private one from another module).
+
+**T15.24.5 (V16.3.4, Repudiation): SMTP TLS failures.** ``ssl.SSLError`` (TLS handshake/
+certificate failure -- a Python ``OSError`` subclass, so it would otherwise just be logged
+as an ordinary transient SMTP error by the broader ``except OSError`` below) is caught
+SEPARATELY and recorded as ``audit.EVENT_UNEXPECTED_ERROR`` (``result="smtp_tls_failure"``)
+on its own short-lived session (same shape as ``_email_sending_paused``'s own short-lived
+engine, right above) -- best-effort, never raising: a problem recording the audit row must
+never turn an already-best-effort email send into something that DOES raise. Scoped to
+``ssl.SSLError`` specifically (never the broader ``OSError``) so an ordinary, benign
+transient failure (Mailpit not healthy yet) is never mislabelled or over-alerted.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import smtplib
+import ssl
 from email.message import EmailMessage
 
 from rag_app import metrics
 from rag_app.config import get_settings
 
 logger = logging.getLogger("rag_app.emailer")
+
+# Same character class as `rag_app.alerts.events._CONTROL_CHARS_RE` (CR/LF + other C0
+# control characters) -- never allowed in a mail header.
+_HEADER_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _record_smtp_tls_failure() -> None:
+    """Best-effort audit write for a TLS-specific SMTP failure (see the module docstring) --
+    opens its OWN short-lived connection (same shape as ``_email_sending_paused`` below);
+    never raises."""
+    try:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import Session
+
+        from rag_app import audit
+
+        url = get_settings().database_url
+        engine = create_engine(
+            url, future=True, hide_parameters=True, connect_args={"connect_timeout": 2}
+        )
+        try:
+            with Session(engine) as session:
+                audit.record_event(
+                    session, audit.EVENT_UNEXPECTED_ERROR, result="smtp_tls_failure"
+                )
+                session.commit()
+        finally:
+            engine.dispose()
+    except Exception:  # noqa: BLE001 - never let an audit-write failure escalate this
+        logger.warning("failed to record smtp_tls_failure audit event", exc_info=True)
 
 
 def _email_sending_paused() -> bool:
@@ -104,13 +159,24 @@ def _send(to_email: str, subject: str, body: str, *, kind: str) -> bool:
         )
         metrics.EMAIL_FAILED_TOTAL.labels(kind=kind).inc()
         return False
+    # T15.24.6 (V1.3.11): refuse a To containing CR/LF (or any other control character)
+    # outright -- a stripped address could silently resolve to a DIFFERENT, wrong recipient,
+    # so this is never worth sending partially. Explicit, independent of whatever
+    # EmailMessage's own header policy happens to do.
+    if _HEADER_CONTROL_CHARS_RE.search(to_email):
+        logger.warning(
+            "email not sent: To contains a control character (kind=%s)", kind
+        )
+        metrics.EMAIL_FAILED_TOTAL.labels(kind=kind).inc()
+        return False
     if _email_sending_paused():
         logger.info("email not sent: email sending is paused by an admin switch")
         return False
     message = EmailMessage()
     message["From"] = settings.smtp_from
     message["To"] = to_email
-    message["Subject"] = subject
+    # T15.24.6: Subject is a cosmetic field -- neutralise rather than refuse the whole send.
+    message["Subject"] = _HEADER_CONTROL_CHARS_RE.sub(" ", subject)
     message.set_content(body)
     try:
         with smtplib.SMTP(settings.smtp_host, settings.smtp_port) as server:
@@ -118,6 +184,11 @@ def _send(to_email: str, subject: str, body: str, *, kind: str) -> bool:
                 server.starttls()
                 server.login(settings.smtp_user, settings.smtp_password)
             server.send_message(message)
+    except ssl.SSLError as exc:
+        logger.warning("email not sent: SMTP TLS error (%s)", type(exc).__name__)
+        metrics.EMAIL_FAILED_TOTAL.labels(kind=kind).inc()
+        _record_smtp_tls_failure()
+        return False
     except OSError as exc:
         logger.warning("email not sent: SMTP error (%s)", type(exc).__name__)
         metrics.EMAIL_FAILED_TOTAL.labels(kind=kind).inc()

@@ -17,9 +17,10 @@ pytestmark = pytest.mark.db
 # T13.16.1-style pin (same spirit as test_features.py's DoD-grandfathered-ids count): a
 # future PR adding a new event type must touch this number deliberately, not silently widen
 # the vocabulary a test never checks.
-EXPECTED_EVENT_TYPE_COUNT = 23  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
+EXPECTED_EVENT_TYPE_COUNT = 25  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
 # T15.11.1: +1 mfa_lockout (block 15-H-mfa)
 # T15.19.1: +2 export_requested/export_downloaded (block dsar-export, dormant/X13)
+# T15.24.5: +2 authz_denied/unexpected_error (block asvs-audit)
 
 
 def test_event_types_count_is_pinned() -> None:
@@ -104,6 +105,144 @@ def test_retention_sweep_default_is_at_least_a_month() -> None:
 
 def test_anomaly_event_types_are_a_subset_of_event_types() -> None:
     assert audit.ANOMALY_EVENT_TYPES <= audit.EVENT_TYPES
+
+
+def test_authz_denied_and_unexpected_error_are_anomaly_event_types() -> None:
+    """T15.24.5: both are attacker/incident signals, same category as
+    EVENT_LOGIN_FAILURE/EVENT_RATE_LIMIT_BLOCK -- the dashboard banner must count them."""
+    assert audit.EVENT_AUTHZ_DENIED in audit.ANOMALY_EVENT_TYPES
+    assert audit.EVENT_UNEXPECTED_ERROR in audit.ANOMALY_EVENT_TYPES
+
+
+# --- dedup (T15.24.5) -----------------------------------------------------------------------
+
+
+def test_record_deduped_event_writes_one_row_for_the_first_occurrence(db_engine: Engine) -> None:
+    key = f"dedup-{uuid.uuid4()}"
+    with Session(db_engine) as session:
+        occurrence_count = audit.record_deduped_event(
+            session,
+            audit.EVENT_AUTHZ_DENIED,
+            dedup_key=key,
+            window_seconds=60,
+            target="admin:read",
+            result="permission_denied",
+        )
+        session.commit()
+        assert occurrence_count == 1
+        row = session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.target == "admin:read"
+            )
+        )
+        assert row is not None
+        assert row.result == "permission_denied"
+
+
+def test_record_deduped_event_suppresses_rapid_repeats_within_the_window(
+    db_engine: Engine,
+) -> None:
+    """RED->GREEN (T15.24.5): N rapid denials from the SAME dedup_key produce FEWER than N
+    audit_events rows -- a permission-probing scanner cannot flood the log."""
+    key = f"dedup-{uuid.uuid4()}"
+    with Session(db_engine) as session:
+        counts = [
+            audit.record_deduped_event(
+                session,
+                audit.EVENT_AUTHZ_DENIED,
+                dedup_key=key,
+                window_seconds=60,
+                target="admin:read",
+                result="permission_denied",
+            )
+            for _ in range(10)
+        ]
+        session.commit()
+        assert counts == list(range(1, 11))
+        rows = session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.target == "admin:read"
+            )
+        ).all()
+        assert len(rows) == 1, "10 rapid occurrences of the SAME key must collapse to 1 row"
+
+
+def test_record_deduped_event_a_different_key_is_never_suppressed(db_engine: Engine) -> None:
+    """A DIFFERENT dedup_key (a different user/permission pair) is never deduped against an
+    unrelated one -- otherwise one noisy account would mask everyone else's denials."""
+    with Session(db_engine) as session:
+        for i in range(5):
+            occurrence_count = audit.record_deduped_event(
+                session,
+                audit.EVENT_AUTHZ_DENIED,
+                dedup_key=f"dedup-distinct-{uuid.uuid4()}-{i}",
+                window_seconds=60,
+                target="admin:read",
+                result="permission_denied",
+            )
+            assert occurrence_count == 1
+        session.commit()
+
+
+def test_record_deduped_event_a_fresh_window_writes_again(db_engine: Engine) -> None:
+    """A slow, deliberate probe (one request per window, never within the SAME window) must
+    never be silently unrecorded after the first hit -- see the ADR's window-length note."""
+    key = f"dedup-{uuid.uuid4()}"
+    with Session(db_engine) as session:
+        first = audit.record_deduped_event(
+            session, audit.EVENT_AUTHZ_DENIED, dedup_key=key, window_seconds=60, result="r"
+        )
+        session.commit()
+        assert first == 1
+        # Simulate the window having already elapsed (age the row directly rather than
+        # sleeping 60s in a test).
+        session.execute(
+            text(
+                "UPDATE audit_event_dedup SET window_started_at = now() - interval '61 seconds'"
+                " WHERE dedup_key = :k"
+            ),
+            {"k": key},
+        )
+        session.commit()
+        second = audit.record_deduped_event(
+            session, audit.EVENT_AUTHZ_DENIED, dedup_key=key, window_seconds=60, result="r"
+        )
+        session.commit()
+        assert second == 1, "a fresh window must write a fresh row, never stay suppressed"
+        rows = session.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED)
+        ).all()
+        assert len([r for r in rows if r.result == "r"]) == 2
+
+
+def test_sweep_event_dedup_deletes_only_stale_rows(db_engine: Engine) -> None:
+    old_key, fresh_key = f"old-{uuid.uuid4()}", f"fresh-{uuid.uuid4()}"
+    with db_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO audit_event_dedup (dedup_key, window_started_at, occurrence_count)"
+                " VALUES (:k, now() - interval '2 days', 1)"
+            ),
+            {"k": old_key},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO audit_event_dedup (dedup_key, window_started_at, occurrence_count)"
+                " VALUES (:k, now(), 1)"
+            ),
+            {"k": fresh_key},
+        )
+    deleted = audit.sweep_event_dedup(db_engine, retention_days=1, batch_size=1000)
+    assert deleted >= 1
+    with db_engine.connect() as conn:
+        remaining = set(
+            conn.execute(
+                text("SELECT dedup_key FROM audit_event_dedup WHERE dedup_key = ANY(:ks)"),
+                {"ks": [old_key, fresh_key]},
+            ).scalars()
+        )
+    assert old_key not in remaining
+    assert fresh_key in remaining
 
 
 def test_csp_report_background_task_writes_an_audit_event(db_engine: Engine) -> None:

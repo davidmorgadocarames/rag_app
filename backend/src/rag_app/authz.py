@@ -15,6 +15,18 @@ present in ``ROLE_PERMISSIONS`` -- a coding mistake, e.g. a typo, or a permissio
 Phase 21 role needs that was never added here -- denies EVERY role, including admin, rather
 than silently granting it (a bug that fails open) or silently denying only some roles (a bug
 that is hard to notice). See ``test_authz.py::test_an_unknown_permission_denies_every_role``.
+
+**T15.24.5 (block asvs-audit, V16.3.2, Repudiation).** Every 403 from ``require_permission``/
+``require_permission_and_mfa`` writes an ``audit.EVENT_AUTHZ_DENIED`` row (deduped, see
+``record_authz_denied`` below) -- a permission-probing/IDOR attempt no longer leaves zero
+trace. ``session`` is injected via ``Depends(get_session)`` (reuses the SAME per-request
+session ``CurrentUserDep`` already pulled, never a fresh connection per denial -- important
+under a flood) with a DEFAULT, so the many existing unit tests that call a dependency
+directly as plain Python (``dependency(_user(role))``, no FastAPI involved -- see
+``test_authz.py``) keep working unchanged: with no real ``Session`` supplied, the audit
+write is simply skipped (``isinstance`` guard), same "never let an observability side-effect
+break the primary security control" tolerance ``rag_app.alerts.events.
+record_security_event_safe`` already applies.
 """
 
 from __future__ import annotations
@@ -23,12 +35,67 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from fastapi import HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy.orm import Session
 
+from rag_app import audit, metrics
 from rag_app.api.auth import CurrentUserDep
+from rag_app.api.deps import get_session
+from rag_app.config import get_settings
 from rag_app.db.models import User
 
 logger = logging.getLogger("rag_app.authz")
+
+# T15.24.5: long enough that a fast scanner's burst collapses into ONE audit_events row (and
+# one alert-threshold count), short enough that a slow, deliberate probe -- one request every
+# few minutes -- still gets a fresh row every time, never silently unrecorded after the first
+# hit (same back-off-reset trade-off `rag_app.lockout`'s own LOCKOUT_RESET_AFTER_SECONDS
+# documents). Per-user only (every call site here runs AFTER authentication, so there is
+# always a user_id to key by -- unlike the pre-auth login/lockout path, there is no separate
+# IP axis needed; see the ADR for this scoping decision).
+AUTHZ_DENIED_DEDUP_WINDOW_SECONDS = 60
+
+# T15.24.5: fire the 15-H-alerts bridge once a SINGLE (user, permission) pair crosses this
+# many denials inside one dedup window -- not on every occurrence (that would just rebuild a
+# second alerting pipeline; `rag_app.alerts` already dedupes storm-wide and rate-limits
+# sends, this only decides WHEN to hand it an occurrence at all).
+AUTHZ_DENIED_ALERT_THRESHOLD = 5
+
+
+def record_authz_denied(session: Session, *, user_id: object, target: str, result: str) -> None:
+    """Writes (deduped) ``audit.EVENT_AUTHZ_DENIED`` for a denied ``user_id``/``target`` pair
+    (``target`` is the permission string, or the owned-route's id-param NAME for the
+    ownership-404 path -- see ``rag_app.api.conversations``/``rag_app.api.features.
+    stream_v2`` -- never a raw path/body value), and bridges into ``rag_app.alerts`` once the
+    SAME pair crosses ``AUTHZ_DENIED_ALERT_THRESHOLD`` occurrences inside the dedup window --
+    see the module docstring. No-op if ``session`` is not a real ``Session`` (a direct,
+    non-FastAPI unit-test call, see the module docstring)."""
+    if not isinstance(session, Session):
+        return
+    dedup_key = audit.ip_hmac(
+        get_settings().lockout_hmac_secret, f"authz_denied:{user_id}:{target}"
+    )
+    occurrence_count = audit.record_deduped_event(
+        session,
+        audit.EVENT_AUTHZ_DENIED,
+        dedup_key=dedup_key,
+        window_seconds=AUTHZ_DENIED_DEDUP_WINDOW_SECONDS,
+        user_id=user_id,  # type: ignore[arg-type]
+        target=target,
+        result=result,
+    )
+    metrics.AUTHZ_DENIED_TOTAL.labels(reason=result).inc()
+    if occurrence_count == AUTHZ_DENIED_ALERT_THRESHOLD:
+        from rag_app.alerts import record_security_event_safe
+
+        record_security_event_safe(
+            session,
+            kind="authz_denied",
+            dedup_key="authz_denied",
+            detail=f"{AUTHZ_DENIED_ALERT_THRESHOLD}+ authorisation denials in"
+            f" {AUTHZ_DENIED_DEDUP_WINDOW_SECONDS}s for one account/permission pair",
+        )
+    session.commit()
 
 
 @dataclass(frozen=True)
@@ -143,9 +210,12 @@ def require_permission(
     if route is not None:
         _register(route[0], route[1], permission, requires_mfa=False, matrix=matrix)
 
-    def _dependency(user: CurrentUserDep) -> User:
+    def _dependency(user: CurrentUserDep, session: Session = Depends(get_session)) -> User:
         granted = ROLE_PERMISSIONS.get(user.role, frozenset())
         if permission not in ALL_PERMISSIONS or permission not in granted:
+            record_authz_denied(
+                session, user_id=user.id, target=permission, result="permission_denied"
+            )
             raise HTTPException(status.HTTP_403_FORBIDDEN, "forbidden")
         return user
 
@@ -189,9 +259,14 @@ def require_permission_and_mfa(
     if route is not None:
         _register(route[0], route[1], permission, requires_mfa=True, matrix=matrix)
 
-    def _dependency(user: CurrentUserDep, http: Request) -> User:
-        checked = base(user)
+    def _dependency(
+        user: CurrentUserDep, http: Request, session: Session = Depends(get_session)
+    ) -> User:
+        checked = base(user, session)
         if getattr(http.state, "mfa_verified_at", None) is None:
+            record_authz_denied(
+                session, user_id=user.id, target=permission, result="mfa_required"
+            )
             raise HTTPException(status.HTTP_403_FORBIDDEN, "MFA step-up required")
         return checked
 

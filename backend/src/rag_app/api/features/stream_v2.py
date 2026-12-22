@@ -50,7 +50,7 @@ from rag_app.api.deps import (
     require_chat_not_paused,
 )
 from rag_app.api.schemas import ChatStreamRequest
-from rag_app.authz import declare_owned_route, require_permission
+from rag_app.authz import declare_owned_route, record_authz_denied, require_permission
 from rag_app.csrf import require_csrf
 from rag_app.db.models import Conversation
 from rag_app.db.session import make_session_factory
@@ -97,19 +97,27 @@ def _session_factory() -> sessionmaker[Session]:
 def _owned_conversation(session: Session, user_id: uuid.UUID, conversation_id: str) -> Conversation:
     """Loads a conversation the caller owns, or 404 (no existence leak) -- same shape as
     ``api.conversations._get_owned_conversation``, duplicated rather than imported (that
-    helper is private to its own module; this file is deliberately self-contained)."""
+    helper is private to its own module; this file is deliberately self-contained).
+
+    T15.24.5 (V16.3.2): same audit-on-ownership-404 behaviour as the conversations.py
+    original -- "security controls are never dormant" (X13) applies here too, even though
+    this feature's routes are not mounted in the prod shape."""
     try:
         cid = uuid.UUID(conversation_id)
     except ValueError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found") from exc
     conv = session.get(Conversation, cid)
     if conv is None or conv.user_id != user_id:
+        record_authz_denied(
+            session, user_id=user_id, target="conversation_id", result="ownership_404"
+        )
         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
     return conv
 
 
 def _owned_task(session: Session, user_id: uuid.UUID, task_id: str) -> StreamTaskRecord:
-    """Loads a stream task whose OWNING conversation belongs to the caller, or 404."""
+    """Loads a stream task whose OWNING conversation belongs to the caller, or 404 (see
+    ``_owned_conversation``'s docstring for the T15.24.5 audit note)."""
     try:
         tid = uuid.UUID(task_id)
     except ValueError as exc:
@@ -120,6 +128,9 @@ def _owned_task(session: Session, user_id: uuid.UUID, task_id: str) -> StreamTas
         raise HTTPException(status.HTTP_404_NOT_FOUND, "task not found")
     conv = session.get(Conversation, task.conversation_id)
     if conv is None or conv.user_id != user_id:
+        record_authz_denied(
+            session, user_id=user_id, target="task_id", result="ownership_404"
+        )
         raise HTTPException(status.HTTP_404_NOT_FOUND, "task not found")
     return task
 

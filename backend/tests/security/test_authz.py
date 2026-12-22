@@ -9,10 +9,14 @@ FastAPI/DB involved) but stay grouped with the rest of ``security-suite``.
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
 
+from rag_app import audit
 from rag_app.authz import (
     ALL_PERMISSIONS,
     ROLE_PERMISSIONS,
@@ -20,13 +24,13 @@ from rag_app.authz import (
     require_permission_and_mfa,
     require_role,
 )
-from rag_app.db.models import User
+from rag_app.db.models import AuditEvent, User
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
 
-def _user(role: str) -> User:
-    return User(role=role)  # in-memory only; never persisted in these tests
+def _user(role: str, *, user_id: uuid.UUID | None = None) -> User:
+    return User(role=role, id=user_id)  # in-memory only; never persisted in these tests
 
 
 class _FakeState:
@@ -133,3 +137,75 @@ def test_a_user_is_denied_even_with_an_mfa_stepup_timestamp() -> None:
     with pytest.raises(HTTPException) as exc_info:
         dependency(user=_user("user"), http=_FakeRequest(mfa_verified_at=dt.datetime.now(dt.UTC)))
     assert exc_info.value.status_code == 403
+
+
+# --- T15.24.5 (V16.3.2): a denial writes a deduped audit row --------------------------------
+#
+# These pass a REAL `Session` explicitly (unlike every test above, which relies on the
+# default `Depends(get_session)` sentinel being skipped -- see `rag_app.authz`'s own module
+# docstring) to exercise the real write path.
+
+
+def test_a_denied_require_permission_call_writes_one_audit_row(db_engine: Engine) -> None:
+    user_id = uuid.uuid4()
+    dependency = require_permission("admin:read")
+    with Session(db_engine) as session:
+        with pytest.raises(HTTPException) as exc_info:
+            dependency(user=_user("user", user_id=user_id), session=session)
+        assert exc_info.value.status_code == 403
+        session.commit()
+        row = session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.user_id == user_id
+            )
+        )
+        assert row is not None
+        assert row.target == "admin:read"
+        assert row.result == "permission_denied"
+
+
+def test_rapid_repeat_denials_from_the_same_user_write_only_one_row(db_engine: Engine) -> None:
+    """RED->GREEN: without the dedup window, 5 denials would write 5 rows."""
+    user_id = uuid.uuid4()
+    dependency = require_permission("admin:read")
+    with Session(db_engine) as session:
+        for _ in range(5):
+            with pytest.raises(HTTPException):
+                dependency(user=_user("user", user_id=user_id), session=session)
+        session.commit()
+        rows = session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.user_id == user_id
+            )
+        ).all()
+        assert len(rows) == 1
+
+
+def test_a_denied_require_permission_and_mfa_call_writes_one_audit_row(db_engine: Engine) -> None:
+    user_id = uuid.uuid4()
+    dependency = require_permission_and_mfa("admin:read")
+    with Session(db_engine) as session:
+        with pytest.raises(HTTPException) as exc_info:
+            dependency(
+                user=_user("admin", user_id=user_id),
+                http=_FakeRequest(mfa_verified_at=None),
+                session=session,
+            )
+        assert exc_info.value.status_code == 403
+        session.commit()
+        row = session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.user_id == user_id
+            )
+        )
+        assert row is not None
+        assert row.result == "mfa_required"
+
+
+def test_a_direct_unit_style_call_with_no_session_never_raises_on_the_audit_write() -> None:
+    """The many existing tests above call the dependency with NO `session=` at all -- the
+    default `Depends(get_session)` sentinel must never be mistaken for a real `Session` and
+    must never itself raise (only `HTTPException` is expected here)."""
+    dependency = require_permission("admin:read")
+    with pytest.raises(HTTPException):
+        dependency(_user("user"))

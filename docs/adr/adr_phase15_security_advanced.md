@@ -1872,3 +1872,99 @@ SMTP hiccup (e.g. Mailpit's container not yet accepting connections right after 
 compose up`, which `_send()`'s own docstring documents as "never a 500") must not page
 anyone; 3+ failures inside 10 minutes, sustained for 5 minutes, is a real SMTP
 outage/misconfiguration.
+
+## asvs-audit (2026-12-22) — EVENT_AUTHZ_DENIED + EVENT_UNEXPECTED_ERROR + SMTP header-injection guard (T15.24.5/6, V16.3.2/V16.3.4/V1.3.11, DEC-156)
+
+### Decision — dedup state lives in a NEW table, never on `audit_events` itself (T15.24.5)
+
+`audit_events` is deliberately append-only at the DB level (`secrag_app` has only
+`INSERT, SELECT` -- see the 15-C section above): the restricted app role cannot UPDATE a
+counter column on it without a new, broader grant that would weaken that invariant for
+every OTHER writer too. Rather than loosen it, the dedup/window state for
+`EVENT_AUTHZ_DENIED` lives in a brand-new, tiny table, `audit_event_dedup` (migration
+0024) -- one atomic `INSERT ... ON CONFLICT (dedup_key) DO UPDATE` (X10, same template as
+`login_lockouts`/`security_alerts`) both advances/resets a window and tells the caller
+whether this occurrence is the first in a fresh window (write the real `audit_events` row)
+or a repeat (suppress it, only the counter grows). `dedup_key` is a keyed digest
+(`rag_app.audit.ip_hmac`, reused on arbitrary string material, not just IPs) -- no personal
+data, no FK to `users`, structurally outside the X3 erasure scan exactly like
+`security_alerts`'s own `dedup_key` (see that table's 0014 note) -- `audit.
+sweep_event_dedup` purges it after 1 day regardless, so this is short-lived
+flood-protection state, never a durable record of user activity.
+
+**Window length (60 s) and alert threshold (5 occurrences), the trade-off (per the brief's
+own §3):** long enough that a fast scanner's burst collapses into ONE `audit_events` row
+(and one alert-threshold count), short enough that a slow, deliberate probe -- one request
+every few minutes -- still gets a fresh row every time, never silently unrecorded after the
+first hit. Same back-off-reset trade-off `rag_app.lockout`'s own
+`LOCKOUT_RESET_AFTER_SECONDS` already documents. Keyed per-user only (`user_id`, never a
+separate IP axis): every call site (`require_permission`, `require_permission_and_mfa`,
+the ownership-404 path in `rag_app.api.conversations`/`rag_app.api.features.stream_v2`)
+runs AFTER authentication, so there is always a real `user_id` to key by -- unlike the
+pre-auth login/lockout path, which has no account yet and must fall back to an IP/email key.
+**Self-reported boundary:** this means a single compromised/shared-proxy source hammering
+MANY DIFFERENT accounts' authz checks is deduped/counted PER ACCOUNT, never collapsed
+across accounts by source IP -- out of scope for this block (same category as the existing
+DEBT-034 note on `rag_app.lockout`'s own IP-axis limitation).
+
+### Decision -- `session` is an optional, defaulted FastAPI dependency on `require_permission`/`require_permission_and_mfa`
+
+Adding a required `Session` parameter would have broken every existing direct, non-FastAPI
+unit-style call in `test_authz.py` (`dependency(_user(role))`, no DB involved by design --
+see that file's own module docstring). Instead, `session: Session = Depends(get_session)`
+is a DEFAULTED parameter: through a real FastAPI request it resolves to the SAME per-request
+session `CurrentUserDep` already pulled (the dependency cache, keyed by the `get_session`
+callable, makes this one connection, not two); called directly as plain Python, `session`
+stays the `fastapi.params.Depends` sentinel object, and `record_authz_denied` guards with
+`isinstance(session, Session)` before touching it -- the audit write is simply skipped in
+that shape, same "never let an observability side-effect break the primary security
+control" tolerance `rag_app.alerts.events.record_security_event_safe` already applies. Every
+NEW test added by this block passes a real `session` explicitly to exercise the write.
+
+### Decision -- the global exception handler is `app.exception_handler(Exception)`, not a `try/except` per route
+
+Registering a handler for the bare `Exception` class wires it into Starlette's OUTERMOST
+`ServerErrorMiddleware` (confirmed by reading `starlette.middleware.errors` 1.7.0's source):
+a handler for `HTTPException` (or any other specific type) is resolved by the INNER
+`ExceptionMiddleware` first (MRO lookup), so a deliberately-raised 403/404 never reaches
+this handler at all -- proven by `test_unexpected_error.py`'s negative control. The handler
+writes `EVENT_UNEXPECTED_ERROR` (route pattern + exception class name, never the message)
+on its own session (`get_session_factory()`, the SAME process-wide singleton
+`rag_app.api.deps` already uses for the admin SSE stream -- never a fresh engine per
+exception) and returns the IDENTICAL `PlainTextResponse("Internal Server Error", 500)`
+Starlette's own default handler already returns with no handler installed at all --
+`ServerErrorMiddleware` still re-raises afterwards either way, so Uvicorn's own error
+logging and a test client's `raise_server_exceptions` are unaffected. This block only ADDS
+the audit/metric side effect; the client-visible 500 is unchanged.
+
+### Decision -- SMTP TLS-failure detection is real; DB TLS-failure detection is a documented boundary, not built
+
+`ssl.SSLError` is a clean, distinguishable Python exception type (a TLS handshake/
+certificate failure specifically) -- caught separately in `emailer._send`, before the
+broader `except OSError` that already treats every other transport failure as an ordinary,
+benign transient error (Mailpit not healthy yet right after `docker compose up`). It
+records `EVENT_UNEXPECTED_ERROR` with `result="smtp_tls_failure"` on its own short-lived
+session, best-effort, never raising.
+
+**DB TLS-failure detection was NOT built** (self-reported boundary, per the brief's own
+"say so plainly in the ADR" instruction): SQLAlchemy/psycopg's connection-failure exceptions
+(`sqlalchemy.exc.OperationalError` wrapping a driver-specific error) do not reliably
+distinguish a TLS handshake failure from an ordinary connection refusal/timeout without
+inspecting the error MESSAGE string -- fragile and driver-version-dependent, exactly the
+kind of over-claim this project's "fix gaps, not document" rule warns against. Any
+unhandled DB connection exception that reaches a route is still caught and recorded
+(generically, without the `tls`-specific label) by the global exception handler above --
+never silently lost, just without the specific classification. A future block with real
+evidence of a reliable driver-level signal (e.g. a psycopg2 `OperationalError` whose
+`.pgcode`/`.diag` reliably flags a TLS-specific failure, confirmed against the actual driver
+version in use) can add it; this block does not claim it.
+
+### SMTP header injection (V1.3.11)
+
+`emailer._send` now refuses a `To` containing CR/LF/any C0 control character outright
+(never strips it -- a stripped address could silently resolve to a DIFFERENT, wrong
+recipient) and neutralises the same class in `Subject` (a cosmetic field, safe to clean).
+Explicit and independent of whatever `email.message.EmailMessage`'s own header policy
+happens to do -- the exact ambiguity the matrix row flagged ("no automated test proves it
+either way"). Every `send_*` wrapper goes through `_send`, so one guard covers all six;
+`backend/tests/test_emailer_header_injection.py` proves it per wrapper.

@@ -122,6 +122,28 @@ def test_secrag_app_can_update_only_the_target_column_on_audit_events(
         engine.dispose()
 
 
+def test_secrag_app_cannot_delete_audit_event_dedup(secrag_app_url: URL) -> None:
+    """T15.24.5 (migration 0024): ``secrag_app`` can insert/update its own dedup rows (the
+    atomic upsert, see ``rag_app.audit.record_deduped_event``) but never DELETE one -- only
+    ``secrag_retention``'s age-based sweep does."""
+    engine = create_engine(secrag_app_url, future=True)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO audit_event_dedup (dedup_key, occurrence_count)"
+                    " VALUES ('test_secrag_app_cannot_delete_audit_event_dedup', 1)"
+                    " ON CONFLICT (dedup_key) DO UPDATE SET occurrence_count ="
+                    " audit_event_dedup.occurrence_count + 1"
+                )
+            )
+        with pytest.raises(DBAPIError, match="permission denied"):
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM audit_event_dedup"))
+    finally:
+        engine.dispose()
+
+
 def test_secrag_app_can_still_update_an_ordinary_table(secrag_app_url: URL) -> None:
     """Negative control: the append-only restriction is specific to ``audit_events`` --
     ``secrag_app`` keeps the broad CRUD the blanket grant gives every other table (here,
