@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Git commit-msg hook: WARN (stderr only, never blocks) when a new commit message looks like it
+# names a private planning id -- DEC-nnn, DEBT-nnn, DA-<id>, a T-row id (T<n>.<n>.<n>), an F-row
+# id (F<nnn>) -- or, when SECRAG_PRIVATE_IDS_FILE points at a local denylist file OUTSIDE the
+# repo, an internal block name.
+#
+# Companion to the WARN-only id reporting in `rag_app.devtools.private_names`'s gate step (same
+# shapes, duplicated here in shell since a commit-msg hook must not depend on the backend venv
+# being set up). The planned FAIL mode for both is a later block, once the existing tree -- which
+# already carries these shapes in ~10k lines, per the sweep proposal this block followed -- has
+# been cleaned up. Always exits 0: a WARN here must never block a commit.
+#
+# Enable once per clone together with the pre-push hook: git config core.hooksPath .githooks
+set -uo pipefail
+
+msg_file="${1:-}"
+[ -n "$msg_file" ] && [ -r "$msg_file" ] || exit 0
+
+generic_re='DEC-[0-9]{2,3}|DEBT-[0-9]+|DA-[A-Z0-9]+(-[A-Z0-9]+)*|T[0-9]{1,2}\.[0-9]+[a-z]?\.[0-9]+|F[0-9]{2,3}'
+hits="$(grep -nE "$generic_re" "$msg_file" || true)"
+
+block_file="${SECRAG_PRIVATE_IDS_FILE:-}"
+if [ -n "$block_file" ] && [ -f "$block_file" ]; then
+  while IFS= read -r raw; do
+    name="${raw%%#*}"
+    name="$(printf '%s' "$name" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    [ -z "$name" ] && continue
+    case "$name" in
+      *[A-Za-z]*) ;; # keep going: at least one letter (skip pure numeric ids, e.g. a phase number)
+      *) continue ;;
+    esac
+    escaped="$(printf '%s' "$name" | sed -E 's/[][\.^$*+?(){}|/]/\\&/g')"
+    block_hits="$(grep -nE "(^|[^A-Za-z0-9_-])${escaped}([^A-Za-z0-9_-]|$)" "$msg_file" || true)"
+    [ -n "$block_hits" ] && hits="${hits}${hits:+$'\n'}${block_hits}"
+  done < "$block_file"
+fi
+
+if [ -n "$hits" ]; then
+  echo "[commit-msg] WARN: this message looks like it names a private planning id -- public" >&2
+  echo "[commit-msg] history should speak only in public terms:" >&2
+  printf '%s\n' "$hits" | sed 's/^/[commit-msg]   /' >&2
+fi
+exit 0
