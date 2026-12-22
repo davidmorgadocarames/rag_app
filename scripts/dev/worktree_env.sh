@@ -42,13 +42,38 @@ fi
 slug="$(basename "$REPO_ROOT" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
 [ -n "$slug" ] || slug="worktree"
 
-# Deterministic port block: a hash of the slug picks a 10-wide offset in 25000-28990 (kept
-# clear of the dev stack's own real ports 1025/3000/5432/8000/8025/9090 and the gate's own
-# fixed GATE_DB_PORT=15432), so two different worktree names almost always land on
-# different blocks.
+# Starting point: a hash of the slug picks a 10-wide offset in 25000-28990 (kept clear of
+# the dev stack's own real ports 1025/3000/5432/8000/8025/9090 and the gate's own fixed
+# GATE_DB_PORT=15432). With ~100 worktrees spread over only 400 hash blocks, two different
+# worktree names collide often enough in practice (A4, flaky-test review 2026-12-22) --
+# below, we PROBE from this starting block instead of trusting the hash alone.
 hash_hex="$(printf '%s' "$slug" | sha256sum | cut -c1-8)"
 hash_mod="$(( 0x$hash_hex % 400 ))"
+
+# block_is_free <base>: true only if none of its 6 ports has a listener right now. `ss`
+# reflects reality at call time (unlike the pure hash above), so this is the actual
+# collision check, not just a best-effort spread -- same `ss -ltn` pattern gate.sh already
+# uses to probe a single port (gate.sh:2197).
+block_is_free() {
+  local block_base="$1" offset port
+  for offset in 0 1 2 3 4 5; do
+    port=$(( block_base + offset ))
+    if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${port}\$"; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 base=$(( 25000 + hash_mod * 10 ))
+tries=0
+while ! block_is_free "$base" && [ "$tries" -lt 400 ]; do
+  base=$(( base + 10 ))
+  if [ "$base" -gt 28990 ]; then
+    base=25000  # wrap around the 400-block range instead of walking past it
+  fi
+  tries=$(( tries + 1 ))
+done
 
 echo "export COMPOSE_PROJECT_NAME=rag_ia_${slug}"
 echo "export DEV_PGDATA_VOLUME=rag_ia_pgdata_${slug}"

@@ -15,10 +15,12 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKTREE_SH = REPO_ROOT / "scripts" / "dev" / "worktree.sh"
+WORKTREE_ENV_SH = REPO_ROOT / "scripts" / "dev" / "worktree_env.sh"
 
 needs_tools = pytest.mark.skipif(
     shutil.which("bash") is None or shutil.which("git") is None, reason="needs bash and git"
 )
+needs_ss = pytest.mark.skipif(shutil.which("ss") is None, reason="needs ss (iproute2)")
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -554,3 +556,92 @@ def test_refresh_fails_for_an_unknown_block(tmp_path: Path) -> None:
     proc = _wt(repo, "refresh", "ghost-block", SECRAG_WT_ROOT=str(wt_root))
     assert proc.returncode == 1
     assert "no worktree at" in proc.stdout + proc.stderr
+
+
+# --- A4 (flaky-test review 2026-12-22): scripts/dev/worktree_env.sh probes for a genuinely
+# free port block instead of trusting the hash alone -------------------------------------
+
+
+def _make_repo_with_worktree_env(tmp_path: Path) -> Path:
+    repo = tmp_path / "main"
+    (repo / "scripts" / "dev").mkdir(parents=True)
+    shutil.copy(WORKTREE_ENV_SH, repo / "scripts" / "dev" / "worktree_env.sh")
+    (repo / "scripts" / "dev" / "worktree_env.sh").chmod(0o755)
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "init")
+    return repo
+
+
+def _worktree_env(wt_dir: Path) -> dict[str, str]:
+    """Runs worktree_env.sh FROM inside a linked worktree and parses its `export NAME=VALUE`
+    lines -- the same `eval "$(scripts/dev/worktree_env.sh)"` usage the dev docs describe."""
+    proc = subprocess.run(
+        ["bash", "scripts/dev/worktree_env.sh"],
+        cwd=wt_dir,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    env: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if line.startswith("export "):
+            name, _, value = line[len("export ") :].partition("=")
+            env[name] = value
+    return env
+
+
+@needs_tools
+@needs_ss
+def test_worktree_env_probes_past_an_occupied_block_to_a_free_one(tmp_path: Path) -> None:
+    """A4: two linked worktrees that share the exact same directory BASENAME ("demo-block",
+    under two different parents) hash to the exact same starting port block -- a real,
+    reproducible instance of the "~100 worktrees over 400 blocks collide" scenario, not a
+    brute-forced hash preimage. Once the first worktree's block is occupied (a real listener,
+    standing in for its dev stack already being up), the second must land on a DIFFERENT,
+    genuinely free block. **Fails on old code**: the pure hash gives both worktrees the exact
+    same DEV_DB_PORT, which is occupied -- `docker compose up` would fail with "address
+    already in use"."""
+    repo = _make_repo_with_worktree_env(tmp_path)
+    parent_a = tmp_path / "ws-a"
+    parent_b = tmp_path / "ws-b"
+    parent_a.mkdir()
+    parent_b.mkdir()
+    wt_a = parent_a / "demo-block"
+    wt_b = parent_b / "demo-block"
+    _git(repo, "worktree", "add", "-b", "branch-a", str(wt_a))
+    _git(repo, "worktree", "add", "-b", "branch-b", str(wt_b))
+
+    env_a = _worktree_env(wt_a)
+    port_a = int(env_a["DEV_DB_PORT"])
+
+    import socket
+
+    occupant = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupant.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        occupant.bind(("127.0.0.1", port_a))
+        occupant.listen(1)
+
+        env_b = _worktree_env(wt_b)
+        port_b = int(env_b["DEV_DB_PORT"])
+
+        assert port_b != port_a, "both worktrees got the same (occupied) port block"
+
+        # The whole block must be genuinely free -- confirm by binding every port in it.
+        probes = []
+        try:
+            for offset in range(6):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", port_b + offset))
+                probes.append(s)
+        finally:
+            for s in probes:
+                s.close()
+    finally:
+        occupant.close()
