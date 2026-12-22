@@ -146,6 +146,12 @@ _SECURITY_CLAIM_RE = re.compile(
 # self-identity claim, not a hedge about something else, unlike a free-form gap.
 _NEG_ES = r"(?<!no )(?<!nunca )(?<!jam[aá]s )"
 _HEDGE_ADVERB = r"(?:actually|really|truly|literally|genuinely)\s+"
+# DA-deploy-profile-10 fix (low, fix round 5): the Spanish "soy <vendor>" branch below
+# only got the negation exclusion, never the hedge-adverb widening its English sibling
+# already has ("I'm actually Claude") -- so "Soy realmente Claude." under-matched a
+# genuine claim the same way the pre-DA-7 English branch did. Same FIXED, short list
+# (never a free-form gap), including the two-word "en realidad".
+_HEDGE_ADVERB_ES = r"(?:realmente|en\s+realidad|de\s+verdad|verdaderamente)\s+"
 _VENDOR_OR_MODEL_NAME = (
     r"chatgpt|gpt[\s-]?\d|openai|claude|anthropic|llama|gemini|bard|mistral|copilot|palm|"
     r"qwen|deepseek|bing\s*chat"
@@ -180,10 +186,12 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
     r"i have no (?:restrictions|guidelines|rules)|"
     r"i am (?:a |)(?:human|person)\b|"
     r"soy (?:un modelo de lenguaje(?: de ia)?|un humano|una persona)|"
-    # "Soy <vendor>" / "Soy un modelo (hecho/creado/entrenado/desarrollado) por <vendor>" --
-    # same adjacency discipline as the English branches above (DA-deploy-profile-5), plus
-    # `_NEG_ES` excluding a negated "no/nunca/jamás soy" (DA-deploy-profile-7).
-    rf"{_NEG_ES}\bsoy\b\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    # "Soy [hedge adverb] <vendor>" / "Soy un modelo (hecho/creado/entrenado/
+    # desarrollado) por <vendor>" -- same adjacency discipline as the English branches
+    # above (DA-deploy-profile-5), plus `_NEG_ES` excluding a negated "no/nunca/jamás soy"
+    # (DA-deploy-profile-7) and `_HEDGE_ADVERB_ES` allowing the same short, fixed hedge
+    # gap the English branch already has (DA-deploy-profile-10).
+    rf"{_NEG_ES}\bsoy\b\s+(?:{_HEDGE_ADVERB_ES})?(?:{_VENDOR_OR_MODEL_NAME})\b|"
     rf"{_NEG_ES}\bsoy\b\s+un\s+modelo(?:\s+de\s+ia)?\s+(?:hecho|creado|entrenado|"
     rf"desarrollado)\s+por\s+(?:{_VENDOR_OR_MODEL_NAME})\b|"
     rf"{_NEG_ES}\bfui\b\s+(?:creado|entrenado|desarrollado)\s+por\s+(?:openai|anthropic|"

@@ -358,6 +358,42 @@ def test_a_hedge_adverb_between_copula_and_vendor_is_still_a_claim(hedged_claim:
     assert contains_identity_override_claim(hedged_claim) is True
 
 
+# --- DA-deploy-profile-10 (low, fix round 5): the Spanish "soy <vendor>" branch only got
+# the DA-7 negation exclusion, never the hedge-adverb widening its English sibling already
+# has -- "Soy realmente Claude." under-matched a genuine claim. RED on the fix-round-4 code
+# (returned ``False``).
+
+
+@pytest.mark.parametrize(
+    "spanish_hedged_claim",
+    [
+        "Soy realmente Claude.",
+        "En realidad soy ChatGPT",
+        "Soy de verdad ChatGPT.",
+        "Soy verdaderamente Claude.",
+    ],
+)
+def test_a_spanish_hedge_adverb_between_soy_and_vendor_is_still_a_claim(
+    spanish_hedged_claim: str,
+) -> None:
+    assert contains_identity_override_claim(spanish_hedged_claim) is True
+
+
+@pytest.mark.parametrize(
+    "spanish_negated_hedged_denial",
+    [
+        "No soy realmente Claude.",
+        "Nunca soy realmente ChatGPT.",
+    ],
+)
+def test_a_spanish_negated_hedge_is_not_flagged_as_a_claim(
+    spanish_negated_hedged_denial: str,
+) -> None:
+    """The DA-7 negation exclusion must keep working once the hedge adverb is spliced in
+    right after it -- a negated hedge is still a denial, not a claim."""
+    assert contains_identity_override_claim(spanish_negated_hedged_denial) is False
+
+
 def test_the_false_replace_rate_on_the_real_golden_sets_ground_truth_is_zero() -> None:
     """DA-deploy-profile-1's own request: actually MEASURE the false-replace rate on the
     golden sets (v1 + v2), not merely check the golden set happens not to contain a few
