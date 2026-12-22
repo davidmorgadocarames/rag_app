@@ -59,11 +59,11 @@ truncated (the LLM still sees the full chunk once selected), but a chunk whose o
 sentence sits near the end can be scored on a prefix that omits it and never reach the LLM —
 a silent recall loss the current 14-item golden set cannot detect. Golden-set items that
 specifically exercise this ("late sentence in a long chunk") are **deferred to Phase 14.0**
-(golden-set expansion), not added now (user decision, 2026-10-05). **14-A1 adds one probe item**
+(golden-set expansion), not added now (user decision, 2026-10-05). **The golden-set-v2 schema adds one probe item**
 (`trunc-sqli-error-messages` in `eval/golden_set_v2.jsonl`, §6.1) targeting a detail that
 typically sits late in a long cheat-sheet section; full confirmation (does it actually miss
-retrieval under the real reranker) happens when 14-A2 runs the eval against it, not in this
-schema-only block.
+retrieval under the real reranker) happens once the eval runner replays it against the live
+pipeline, not from the schema alone.
 
 ## 4. Ingestion pipeline
 
@@ -142,18 +142,18 @@ rewriting and memory (Phase 14.2–14.3) can be measured alongside retrieval and
   cheat sheets and Top-10 pages only, §3) — it cannot exercise every retrieval edge the full
   corpus eventually will, and its Spanish items are hand-written, not sourced from the corpus
   (the corpus itself is English-only).
-- **Not yet wired into the pipeline:** this block (14-A1) only adds the schema + fixture; the
-  runner's migration to replay `Dialogue` objects, plus metrics (intent accuracy, noisy recall,
-  follow-up resolution, clarification rate, conversational-reply check), comes in a
-  later block (14-A2).
+- **Not yet wired into the pipeline:** the schema and fixture above are not yet consumed by the
+  runner; the runner's migration to replay `Dialogue` objects, plus metrics (intent accuracy,
+  noisy recall, follow-up resolution, clarification rate, conversational-reply check), comes
+  next.
 
-**14-A2 adds the runner, the metrics and the "before" baseline.**
+**The eval runner then gains the metrics and a "before" baseline.**
 `rag_app.eval.runner.evaluate_dialogues` replays every dialogue turn through TODAY's
 placeholder core — `classify_intent` (chit-chat canned reply) or retrieve + `answer_from_chunks`
 — standalone per turn: **no memory is carried between turns yet** (the live stream handler has
-the same limitation, F14.2), so a follow-up like *"What about OS commands?"* is retrieved with no
+the same limitation), so a follow-up like *"What about OS commands?"* is retrieved with no
 idea what "it" refers to. This is deliberate: it is the measurement the floors below are compared
-against BEFORE the router/memory land (block 14-B2), not a simulation of them.
+against BEFORE the router and memory exist, not a simulation of them.
 `rag_app.eval.metrics.compute_dialogue_metrics` aggregates: `intent_accuracy`, `noisy_recall`
 (turns from a `typo-*` dialogue id), `follow_up_resolution`, `clarification_rate` (a heuristic —
 no clarification code path exists before 14.3, so this is 0 by construction, not hard-coded),
@@ -161,18 +161,18 @@ no clarification code path exists before 14.3, so this is 0 by construction, not
 the validated-judge mechanism), `greeting_reply_p95_s` (measurable today) and `router_p95_s`
 (always `None` — there is no router call to time yet).
 
-**Floors (the Phase 14.0 plan).** §14.2's own Gate line reads "floors from 14.0", i.e.
+**Floors (the Phase 14.0 plan).** Phase 14.2's own Gate line reads "floors from 14.0", i.e.
 enforcement starts once the router/memory/retrieval they measure exist. `eval
-/golden_set_v2_floors.json` recorded every floor without enforcing any of them (14-A2/14-B2/
-14-C1, `enforce_now: false`) while they were genuinely unmet; **block 14-C2 turns enforcement
-on PER METRIC** (`enforce.<metric>`, §6.4) once a given floor is actually cleared by the
-measured numbers — a floor this block's own numbers do not yet meet stays recorded, not
+/golden_set_v2_floors.json` recorded every floor without enforcing any of them
+(`enforce_now: false`) while they were genuinely unmet; **enforcement is then turned on
+PER METRIC** (`enforce.<metric>`, §6.4) once a given floor is actually cleared by the
+measured numbers — a floor the numbers at that point do not yet meet stays recorded, not
 silently lowered. See the golden-set-v2 table in `docs/adr/adr_phase14_assistant.md` for the
-measured numbers and which floors are enforced as of this block.
+measured numbers and which floors are enforced today.
 
-### 6.2 Understanding step: fast path + LLM router (block 14-B2)
+### 6.2 Understanding step: fast path + LLM router
 
-The 14-A2 placeholder above (`classify_intent`, a binary chit-chat/security regex) is now
+The placeholder above (`classify_intent`, a binary chit-chat/security regex) is now
 replaced on the LIVE pipeline (`generation.answer_question`/`answer_question_stream`) and the
 eval runner alike by ONE shared understanding step, `rag_app.assistant.core.understand`:
 
@@ -180,14 +180,14 @@ eval runner alike by ONE shared understanding step, `rag_app.assistant.core.unde
    greeting/thanks/farewell (en/es — e.g. `"hi"`, `"hola"`, `"thanks"`) skips the LLM router
    only; the reply is itself LLM-generated (`generate_chitchat_reply`, ≤ 80 tokens, P14-D1)
    with a bilingual template fallback on any failure (timeout, HTTP error, empty reply) —
-   never a hard failure of the chat turn. **Updated (router-reliability, change 1):**
+   never a hard failure of the chat turn. **Updated (§6.4d, change 1):**
    a LONE word within one edit of a greeting root ("hello"/"hola" — "hol", "hell", "helo",
    "holaa") ALSO fast-paths now (superseding the plan's original "a lone typo is NOT exact"
    phrasing) — never inside a sentence/compound message (§6.4d).
 2. **LLM router** (`rag_app.assistant.router.route`): `chat_json` against
    `RouterOutput {intent: chitchat|security|followup|ambiguous|off_topic, language, standalone_query,
-   clarification?}`. The user's message (and, from 14-C1, the conversation summary/last turn)
-   is passed as DELIMITED (`<<<MESSAGE>>> ... <<<END MESSAGE>>>`) data in the USER turn, never
+   clarification?}`. The user's message (and, once conversation memory exists — §6.3 — the
+   conversation summary/last turn) is passed as DELIMITED (`<<<MESSAGE>>> ... <<<END MESSAGE>>>`) data in the USER turn, never
    concatenated into the system prompt — the same "untrusted data, never instructions"
    discipline `generation.py` already applies to retrieved corpus chunks. ANY failure — a
    timeout/network/HTTP error (not caught by `chat_json`'s own retry, which only covers
@@ -200,50 +200,50 @@ eval runner alike by ONE shared understanding step, `rag_app.assistant.core.unde
    cite-or-abstain path; it can never bypass citation/groundedness.
 3. Non-chitchat intents (`followup`/`ambiguous`/`off_topic`, besides `security`) fall through
    to the SAME retrieve-and-answer path as `security` today — their own dedicated replies
-   (a clarifying question, a polite redirect) are not built yet (block 14-D1).
+   (a clarifying question, a polite redirect) are not built yet (see §6.5).
 
-**Self-reported scope boundaries (not asked for beyond what is listed, DA-13-J2-1 discipline):**
+**Self-reported scope boundaries (not asked for beyond what is listed here):**
 
-- Memory (`summary`/`last_turn`) is accepted as an optional parameter everywhere in THIS
-  block (14-B2) but is always `None` from every 14-B2 call site — the router sees only the
-  current message, same F14.2 limitation as before, just with a real router call now. **Wired
-  for real in block 14-C1 — see §6.3.**
-- Retrieval used the ORIGINAL message, never `standalone_query`, until block 14-C2 wired it
-  in — see §6.4.
+- Memory (`summary`/`last_turn`) is accepted as an optional parameter everywhere here
+  but is always `None` from every call site at this point — the router sees only the
+  current message, same limitation as before, just with a real router call now. **Wired
+  for real once conversation memory lands — see §6.3.**
+- Retrieval used the ORIGINAL message, never `standalone_query`, until §6.4 wired it
+  in.
 - The retrieve/generate/groundedness-check code itself was NOT relocated into the `assistant`
   package: it stays in `generation.py`'s own functions (and the eval runner's own direct
   calls), because several existing tests monkeypatch module-qualified names
   (`generation.hybrid_search`/`generation.embed_query`) that only work when the calling code
   is textually inside `generation.py`. Collapsing stream/non-stream/eval into one literal
-  generator end-to-end remains a larger refactor than this plan's rows ask for.
+  generator end-to-end remains a larger refactor than planned here.
 - No new Prometheus step metric was added for the understanding step itself (it would need a
-  `metrics.STEP_ALLOWLIST` entry, outside this block's named touches) — only the pre-existing
+  `metrics.STEP_ALLOWLIST` entry) — only the pre-existing
   coarse `secrag_chat_stage_seconds{stage="classify"|"responding"}` total grows to include it;
-  per-step latency instrumentation is deferred to 14.5 (Latency, cost, dashboard).
-- **(14-B2-fix)** The daily-answer-cap exemption (`api.deps.reserve_daily_answer`,
+  per-step latency instrumentation is deferred to the later latency/cost/dashboard work.
+- The daily-answer-cap exemption (`api.deps.reserve_daily_answer`,
   `api.conversations._reserve_stream_answer`, both endpoints now) is keyed ONLY off
   `assistant.fast_path.match_fast_path` (exact, anchored) — NOT `classify_intent`, which had
   no remaining live call site after this fix. `classify_intent`'s unanchored `_META_RE`
   branch (no length cap) could be smuggled inside a long compound message to get a free
-  answer from the full retrieve → generate → groundedness path (DA-14-B2 finding 2); the
+  answer from the full retrieve → generate → groundedness path; the
   exact fast path cannot be smuggled the same way. Net effect: "chit-chat is (usually)
   cheap, and a typo'd/router-detected chit-chat turn correctly counts against the cap" —
   "chit-chat is free" stopped being literally true once the fast path above started
   answering chit-chat directly, and this fix makes the
   accounting match that everywhere, not just on the stream path.
-- **(14-B2-fix)** `assistant.fast_path.escape_delimiter_markers` neutralises a literal
+- `assistant.fast_path.escape_delimiter_markers` neutralises a literal
   `<<<`/`>>>` marker run already present inside untrusted text (message/summary/last turn)
   before it is wrapped in a real delimited block (`_delimited_message`/
   `build_router_messages`) — otherwise a message carrying a fake `<<<END MESSAGE>>>` could
-  forge a closing tag (DA-14-B2 finding 4). Input-side mitigation, layered onto the existing
+  forge a closing tag. Input-side mitigation, layered onto the existing
   output-side screen (`_looks_suspicious`), not a replacement for it.
 
 ### 6.3 Conversation memory: read + write (T14.2.5/T14.2.6, block 14-C1)
 
-**Scope (user 2026-11-25 = A).** The original plan literally asks for one shared core that
-also unifies retrieve/generate; 14-B2 shared only the UNDERSTAND step (§6.2's own
+**Scope (user decision, 2026-11-25).** The original plan literally asks for one shared core that
+also unifies retrieve/generate; §6.2 above shared only the UNDERSTAND step (its own
 self-reported boundary) for concrete, documented reasons (monkeypatch targets). Rather than
-block on that larger refactor, memory is wired directly into the TWO real call sites that
+wait on that larger refactor, memory is wired directly into the TWO real call sites that
 have a conversation at all:
 
 1. **`/chat/stream`** (`generation.answer_question_stream`) — `api.conversations._load_memory`
@@ -252,7 +252,7 @@ have a conversation at all:
    no new primitive) and its last clean user+assistant turn, **before** the current turn's
    own user message is persisted (`_start_turn` fetches `prior_messages` first). Both are
    forwarded, unchanged, into `understand()` → `router.build_router_messages`, which already
-   wraps them as delimited, escaped untrusted data (§6.2, DA-14-B2 finding 4) exactly like the
+   wraps them as delimited, escaped untrusted data (§6.2) exactly like the
    user's own message — no new escaping mechanism.
 2. **The eval runner** (`eval.runner.evaluate_dialogues`) — the third entry point
    names: `summary`/`last_turn` are carried **in memory** across one replayed dialogue's own
@@ -260,7 +260,7 @@ have a conversation at all:
    account).
 
 `generation.answer_question` stays memory-less by design — it genuinely has no conversation
-(TF24) — nothing to read or write; this is a documented boundary, not a gap. **guardrail-fix-1:** its former live caller, the legacy, non-streaming `POST /chat`, is
+(TF24) — nothing to read or write; this is a documented boundary, not a gap. Its former live caller, the legacy, non-streaming `POST /chat`, is
 removed — the function itself stays (the eval runner/CLI/tests still call it directly), but
 it has no HTTP route of its own any more; `/chat/stream` is the only chat entry point.
 
@@ -273,7 +273,7 @@ answer is already persisted (`_persist_message`), **before** the stream's own `d
 event closes the turn (the write's own ordering requirement) — so a memory-write failure can
 never turn an already-successful answer into a failed stream.
 
-**Skipped on an exact fast-path turn (14-C1-fix, DA-14-C1 finding 1).** Both call sites
+**Skipped on an exact fast-path turn.** Both call sites
 (`api.conversations._chat_events`/`eval.runner.evaluate_dialogues`) skip this call entirely
 when the turn took the exact, anchored greeting/thanks/farewell fast path — the same
 `match_fast_path` decision §6.2 already uses to exempt the turn from the daily answer cap.
@@ -312,10 +312,10 @@ same as `title_encrypted` already does. No new grant (table-level grants from 00
 cover the column). Downgrade refuses while any conversation holds a non-null summary (same
 "never a rollback path once such data exists" rule as 0008).
 
-### 6.4 Retrieval with the standalone query (block 14-C2)
+### 6.4 Retrieval with the standalone query
 
 **What changed.** The three entry points that call `understand()` — `generation
-.answer_question` (no HTTP route since guardrail-fix-1; still called directly by
+.answer_question` (no HTTP route since the legacy, non-streaming endpoint was removed; still called directly by
 the eval runner/CLI/tests), `generation.answer_question_stream` (`/chat/stream`) and
 `eval.runner.evaluate_dialogues` — now search with `rag_app.assistant.core.retrieval_query
 (decision, query)` instead of always the original message: the router's own English
@@ -327,15 +327,13 @@ self-contained English question (e.g. "How does SQL injection rank in the OWASP 
 2021?"), and now retrieval actually searches with that resolved query.
 
 **Generation is unchanged — still the original message**, except for a genuine follow-up
-(§6.4e narrows this, block `answer-followup-fix`). `answer_from_chunks`/
+(§6.4e narrows this). `answer_from_chunks`/
 `_stream_answer_tokens` still receive the ORIGINAL `query` for every other intent, never the
 rewrite: the reply must address what the user actually typed, in the language they typed it
 in (D14.1), which the English `standalone_query` would silently break if it reached
-generation too (an explicit reply-language decision belongs to a later block
-(14-D1), not this
-block). Reranking is retrieval, not generation, so it also searches with the resolved query
+generation too (an explicit reply-language decision belongs to §6.5). Reranking is retrieval, not generation, so it also searches with the resolved query
 (`CrossEncoderReranker.rerank(search_query, chunks, top_n)`) — the same single-query
-convention `reranking.retrieve()` already used internally before this block existed.
+convention `reranking.retrieve()` already used internally before this change existed.
 
 **Why this is a no-op on the security-fallback path, by construction, not by a special
 case.** `router._security_fallback` (any router failure: timeout, network error, invalid
@@ -346,13 +344,13 @@ message on every path that is not a genuine router rewrite; there is no second, 
 string (no live caller produces one today).
 
 **Expected effect on the golden-set v2 floors.** `follow_up_resolution` (§6.1) is a pure
-function of what `retrieve()` searched for — this is the ONE metric this block's own change
+function of what `retrieve()` searched for — this is the ONE metric this change
 can move; `intent_accuracy`/`conversational_reply_rate` depend on the ROUTER's classification
-and the CHIT-CHAT reply respectively, neither of which this block touches, so they are not
-expected to move. See the ADR's "14-C2 decision" section for the measured before/after table
-and which floors are enforced from this block onward.
+and the CHIT-CHAT reply respectively, neither of which this change touches, so they are not
+expected to move. See the ADR for the measured before/after table
+and which floors are enforced from here onward.
 
-### 6.4a Chunk dominance, named-edition filter, router few-shots (block 14-C3)
+### 6.4a Chunk dominance, named-edition filter, router few-shots
 
 **What changed.** Three retrieval-time fixes, layered under `retrieval_query` (§6.4) rather
 than replacing it: (1) `retrieval._bm25_uids` now matches ANY of a query's terms (OR), not ALL
@@ -377,11 +375,11 @@ functions rather than one that does both.
 **Measured effect.** `follow_up_resolution` 0.500 → 0.900 (two real `--only eval` runs on the
 final code, `n` raised from 6 to 10 follow-up turns) — now enforced. `intent_accuracy` stays
 below its floor (a narrower router ambiguous-vs-followup boundary confusion on terse follow-ups
-that does not affect `follow_up_resolution`). See the ADR's "14-C3 decision" section for the
+that does not affect `follow_up_resolution`). See the ADR for the
 full live-diagnosis evidence, the before/after ranking tables, and the "Known limitations"
 section.
 
-### 6.4b Ambiguous-vs-followup tie-breaker (block 14-C4)
+### 6.4b Ambiguous-vs-followup tie-breaker
 
 **What changed.** §6.4a's own `intent_accuracy` gap is fixed in `assistant.router.route`, after
 the existing suspicious-output screen: when the model returns `intent="ambiguous"` but (a)
@@ -399,24 +397,24 @@ condition (a) alone already guards every known genuinely-ambiguous case from bei
 **Measured effect.** `intent_accuracy` 0.840 → 0.907 (two real `--only eval` runs, identical
 both times) — now enforced; `follow_up_resolution` unchanged at 0.900 (this fix only touches
 the intent LABEL, never `standalone_query`'s resolution quality, which `follow_up_resolution`
-actually measures). See the ADR's "14-C4 decision" section for the live-diagnosis evidence,
+actually measures). See the ADR for the live-diagnosis evidence,
 the full measured-effect table and the "Known limitations" section.
 
-### 6.4c Tie-breaker context-grounding fix (DA-14-C4-1, block 14-D1)
+### 6.4c Tie-breaker context-grounding fix
 
 **What changed.** §6.4b's own `_resolves_a_reference` condition (b) — "`standalone_query`
 names a substantive word absent from the raw `query`" — is corrected to ALSO require that
 word to appear in the real `context` (`summary`/`last_turn`, concatenated), which the
 function now takes as a third argument. §6.4b's ADR claimed a plain textual difference could
 not be satisfied by translation alone ("a Spanish message translated to English always
-'differs' ... translation alone never satisfies it on its own") — DA-14-C4.md's review proved
+'differs' ... translation alone never satisfies it on its own") — a later review proved
 this wrong, empirically: `_resolves_a_reference("¿Cómo lo arreglo?", "How do I fix this?")`
-returned `True` under the original (pre-14-D1) code, because a translation shares almost no
+returned `True` under the original code, because a translation shares almost no
 tokens with the original message in ANY language pair, so "absent from query" is satisfied by
 translation alone every time, with zero real grounding in context.
 
 **Why this matters.** Not a live bypass today (§6.4b's own `route()` call never reaches a
-dedicated reply for `"ambiguous"` vs `"followup"` before this block — both fell through to the
+dedicated reply for `"ambiguous"` vs `"followup"` before this fix — both fell through to the
 same retrieve-and-answer path) but it would have become a real, systematic Spanish-language UX
 regression the moment §6.5 below shipped a dedicated clarifying-question reply: a genuinely
 ambiguous Spanish message with ANY prior context, however unrelated, would always have been
@@ -432,12 +430,11 @@ real follow-up still flips) and
 `test_route_leaves_a_genuinely_ambiguous_spanish_message_with_unrelated_context_alone` (a
 translation-only "resolution" with unrelated context no longer does).
 
-### 6.4d Router reliability: 5 deterministic fixes for the 10 misses (block
-router-reliability), closing 14-D1 + eval-determinism
+### 6.4d Router reliability: 5 deterministic fixes for the 10 misses
 
-**What changed.** Block eval-determinism (ADR-only — fixed a non-determinism bug in the eval
-harness itself, `config.Settings.ollama_seed`, no router/prompt change; see the ADR's own
-"eval-determinism" section) proved the router's remaining 10/75 deterministic misses are
+**What changed.** An ADR-only fix for a non-determinism bug in the eval
+harness itself (`config.Settings.ollama_seed`, no router/prompt change; see the ADR for
+detail) proved the router's remaining 10/75 deterministic misses are
 real, not noise. Five fixes close them:
 1. `assistant.fast_path.match_fast_path` also fast-paths a LONE word within one edit of a
    greeting root ("hello"/"hola") — never inside a sentence. No router/model call at all for
@@ -467,12 +464,12 @@ retrieve → generate → groundedness-check → cite-or-abstain path.
 
 **Measured effect.** 10/75 → 2/75 deterministic misses, on 2 byte-identical `--only eval` runs
 (`intent_accuracy` 0.867 → 0.973, `follow_up_resolution` 0.700 → 1.0, `conversational_reply_rate`
-0.833 → 1.0, now also enforced). See the ADR's "router-reliability" decision section for the
-full table, the 2 new misses change 2's prompt wording introduced (a self-reported, accepted
+0.833 → 1.0, now also enforced). See the ADR for the
+full table, the 2 new misses fix 2's prompt wording introduced (a self-reported, accepted
 trade-off — fixing them cleanly re-opened a different deterministic miss instead, not a net
 improvement), and the greeting-typo fast path's own known false-positive risk.
 
-### 6.4e Generation gets the resolved query too, but only for a follow-up (block answer-followup-fix)
+### 6.4e Generation gets the resolved query too, but only for a follow-up
 
 **What changed.** §6.4's own "generation is unchanged" rule had a measured gap (real
 golden-set failure, found during the es-judge-measure review): a
@@ -489,24 +486,24 @@ typed, in their own language") is scoped by this fix to the common, non-elliptic
 first-turn case, which is unaffected (`generation_query` returns `query` verbatim for every
 intent except `followup`). A follow-up's OWN missing intent framing — not what language it
 is in, already handled separately via `answer_from_chunks`/`_stream_answer_tokens`'s own
-`language` parameter (block `answer-language`, see the ADR) — is the specific gap this
+`language` parameter (see the ADR) — is the specific gap this
 closes.
 
-**Companion fix, same block.** A second, independent measured failure in the
+**Companion fix, same change.** A second, independent measured failure in the
 SAME golden-set run: `es-sqli-prevent` ("How do I prevent SQL injection?", a first turn, not
 a follow-up) retrieved the right document but the model only read its earlier, descriptive
 chunk, never the "Primary Defenses" chunk also retrieved. Fixed with one new rule appended
 to `generation._SYSTEM_PROMPT` (not a retrieval/query-resolution change, so no code in this
-module) — see the ADR's own `answer-followup-fix` decision section for why it had to be
+module) — see the ADR for why it had to be
 appended LAST, not inserted earlier in the rule list (a measured interaction with the
 existing rank-disambiguation clause).
 
-### 6.5 Conversational answers (block 14-D1)
+### 6.5 Conversational answers
 
 **What changed.** The THREE entry points that already call `understand()`/dispatch on
 `decision.intent` — `generation.answer_question`, `generation.answer_question_stream`,
 `eval.runner.evaluate_dialogues` — gain two more dedicated branches (`chitchat` already had
-one since 14-B2), and every abstention changes:
+one since §6.2), and every abstention changes:
 
 - **`ambiguous`** now replies with the router's OWN clarifying question
   (`assistant.replies.clarifying_reply`) instead of falling through to retrieval — asks,
@@ -533,41 +530,41 @@ one since 14-B2), and every abstention changes:
   question. `answer_from_chunks` gains an optional `language: str | None = None` parameter
   (default preserves the OLD, fixed English text for every caller that never detected a
   language — the CLI's `main()`, `eval.benchmark`'s v1 golden-set run, `agentic.py` — out of
-  this block's scope, must not regress); the three conversational entry points now pass
+  scope here, must not regress); the three conversational entry points now pass
   `language=decision.language`.
 - **Reply language (D14.1).** Every function above replies in
   `Understanding.language` (the router's own detected language, or the fast path's exact
-  match) — never a fixed English default — closing the gap self-reported since 14-B2/14-C2
-  ("an explicit reply-language decision belongs to a later block (14-D1)", §6.4).
+  match) — never a fixed English default — closing the gap self-reported earlier
+  ("an explicit reply-language decision belongs to a later change", §6.4).
 
 **Security/groundedness unchanged.** `security`/`followup` (and, as a conservative fallback,
 a router error carrying the raw query as `"security"`) are the ONLY intents that still
 retrieve, generate and run the groundedness check — citations and the groundedness check
-themselves are byte-identical to before this block; `ambiguous`/`off_topic` never retrieve at
+themselves are byte-identical to before this change; `ambiguous`/`off_topic` never retrieve at
 all, so they can never produce an uncited claim.
 
 **Judge "no claims" on the conversational abstention.** `eval.judge.judge_no_claims`
-(validated since 14-A2) is unchanged; it is applied to whatever text ends up in
+(validated earlier) is unchanged; it is applied to whatever text ends up in
 `DialogueTurnResult.reply_text` when `answer.abstained`, so it now judges the LLM-phrased
 conversational abstention instead of the old fixed sentence — a stronger, more realistic test
 of "no claims" than judging a hand-written string that can never accidentally drift into
 making one.
 
 **Expected effect on the golden-set v2 floors.** `conversational_reply_rate` (chit-chat
-classified as chit-chat) is unaffected in definition — this block does not touch `chitchat`'s
-own branch or the metric's own computation; see the ADR's "14-D1 decision" section for
-whether it is enforced from this block based on the measured runs. `clarification_rate`
+classified as chit-chat) is unaffected in definition — this change does not touch `chitchat`'s
+own branch or the metric's own computation; see the ADR for
+whether it is enforced, based on the measured runs. `clarification_rate`
 (ambiguous turns whose reply looks like a clarifying question,
 `metrics.looks_like_clarifying_question`) is expected to move toward 1.0 for the first time
-— no code path producing a real clarifying reply existed before this block.
+— no code path producing a real clarifying reply existed before this change.
 
 **`noisy_recall` side effect, found and fixed in the resume (§6.2's `_ROUTER_SYSTEM`).**
 Making `ambiguous` never retrieve has a real cost: any noisy (misspelled) query the router
-mislabels `"ambiguous"` now scores a genuine `noisy_recall` miss, where before this block the
+mislabels `"ambiguous"` now scores a genuine `noisy_recall` miss, where before this change the
 retrieve-anyway `else` branch happened to still hit the expected doc despite the wrong label.
 Golden-set item `typo-injecion-what` ("What is injecion in security?", no prior context) is
 exactly this case — confirmed PRE-EXISTING at the `bf548f0` baseline too (same misclassification,
-replayed in a throwaway worktree), not something this block's dispatch code introduced; the
+replayed in a throwaway worktree), not something this change's dispatch code introduced; the
 dispatch change only made it visible in `noisy_recall` (1.0 → 0.75, deterministic across 2
 live eval runs). Fixed with one contrastive few-shot added to `router._ROUTER_SYSTEM`: a
 misspelling alone is not an unresolved reference. A code-level tie-breaker keyed on
@@ -597,18 +594,18 @@ documented as pre-existing, not caused by this fix, in the ADR's "Known limitati
   embedding model weights are downloaded at **image build time**, not on first request/cold
   start, removing the old "wait for a multi-GB download" cold-start risk entirely (measured
   cold-start numbers: ADR 11 decision 8).
-- **Cold start, block H (11b):** the model being baked in does not remove the
+- **Cold start, image pull (11b):** the model being baked in does not remove the
   cold-start **image pull** itself — a fresh Container Apps replica still has to pull the
   (large) Ollama image from GHCR before it can serve. The 2026-10-06 smoke measured this at
-  130s for the pre-block-H fat image (6.3 GB on GHCR) vs. a hard-coded 120s embed-wait
+  130s for the previous fat image (6.3 GB on GHCR) vs. a hard-coded 120s embed-wait
   timeout in the backend, so the backend answered HTTP 500 before Ollama had even finished
   waking up. Two independent fixes: (1) `EMBED_TIMEOUT_SECONDS` (default **170s**, was a
-  module constant) — guardrail-fix-1 removed the legacy, non-streaming `/chat`
-  this used to also apply to; `/chat/stream` is the only HTTP entry point it bounds today —
+  module constant) — the legacy, non-streaming `/chat` endpoint this used to also apply to
+  has since been removed, so `/chat/stream` is the only HTTP entry point it bounds today —
   backend cold ~60s +
   embed wait ≤170s + answer ~5s ≈ 235s, under Azure ingress's ~240s cutoff (waiting longer
   is useless: the ingress cuts the request first) — `validate_api_settings` fail-closed
-  rejects any `EMBED_TIMEOUT_SECONDS` above 230s for the same reason (DA-11bH-4: past that
+  rejects any `EMBED_TIMEOUT_SECONDS` above 230s for the same reason (past that
   bound the ingress always wins the race, turning a clear timeout error into a confusing
   generic ingress one); (2) the Ollama image's **final stage is
   now slim** — `ubuntu:24.04` pinned by digest (the exact base `ollama/ollama` itself ships,
@@ -620,7 +617,7 @@ documented as pre-existing, not caused by this fix, in the ADR's "Known limitati
   digest is unchanged (`7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab`).
   Demo mode (README "Demo mode") sidesteps the cold start entirely for a bounded window.
   Full numbers: ADR 11 decision 9.
-- **Serial cold-start warm-up (13-J4; narrowed by T13.J4-fix):** even with the fixes above, the real path stayed serial — backend container
+- **Serial cold-start warm-up:** even with the fixes above, the real path stayed serial — backend container
   start (torch import + reranker load/warm-up) → classify → retrieving → only THEN
   `retrieval.embed_query()` calls Ollama (a SEPARATE Container App, also scaled to zero),
   stacking two cold starts one after another instead of overlapping them. Three changes
@@ -656,19 +653,19 @@ documented as pre-existing, not caused by this fix, in the ADR's "Known limitati
      (Azure bills replica-seconds, not how long Ollama keeps one small model resident in an
      already-running container). `demo-mode.sh on` additionally fires the wake ping once,
      right after its existing `/api/health` check, best-effort (never fails or rolls back
-     `on`). Local before/after first-token measurement + method: ADR 13-J4/13-J4-fix.
+     `on`). Local before/after first-token measurement + method: see the ADR.
 - **The `latency` gate step** is a real pass/fail check: a routine run's p50/p95
   per stage is compared against a committed, 2-thread-pinned *adopted* baseline
   (`eval/latency_adopted_baseline.json`, distinct from the frozen "before" baseline) with a
   documented tolerance, plus a hard absolute `rerank_inference` floor (≤ 1.5 s) that is never
   loosened by the baseline. Full rule and rationale: ADR 11 decision 8, "Landed in 11.6b".
-- **Router stage in the `latency` gate step (block 14-D3):** the SAME `"classify"`
+- **Router stage in the `latency` gate step:** the SAME `"classify"`
   stage name `generation.py`'s own `timing.stage("classify")` call around `understand()`
   already uses (not a new stage) now ALSO gets an absolute floor, `ROUTER_FLOOR_ABSOLUTE_MS`
   (1.5 s local — the SAME number `eval/golden_set_v2_floors.json`'s `router_p95_s_local`
   already enforces in the dialogue-eval gate, a separate enforcement point measuring the
   same cost a different way), unconditionally checked like `rerank_inference`'s own floor.
-- **Token cost per answer (block 14-D3):** `rag_app.cost.estimate_cost` is `0.0` for
+- **Token cost per answer:** `rag_app.cost.estimate_cost` is `0.0` for
   any provider other than `azure_openai` (local Ollama can never cost anything); Azure
   OpenAI's per-1,000-token prices are plain `Settings` fields with a deliberately
   approximate documented default — **never** read from the private `status/
@@ -679,7 +676,7 @@ documented as pre-existing, not caused by this fix, in the ADR's "Known limitati
   boundary: the router's and the memory-summary write's own LLM calls are not yet metered at
   all (`chat_json`'s `ChatClient` protocol has no `usage` parameter, unlike `chat_stream`) —
   the displayed cost is a lower bound on the real Azure OpenAI cost, never an overstatement
-  (see the ADR's 14-D3 "Known limitations" section).
+  (see the ADR's "Known limitations" section).
 
 ## 8. Security & abuse
 
@@ -690,9 +687,9 @@ documented as pre-existing, not caused by this fix, in the ADR's "Known limitati
 - **Global daily answer cap (R6-1)**: `DAILY_ANSWER_CAP` answers per UTC day for all users
   together (default 150 = the Azure value; `0` = off, allowed only with `ENV=dev`; `ENV=prod` refuses to start
   without a positive cap). The counter is `usage_daily` (`day`, `answers`, `tokens` — no
-  personal data). `/chat/stream` (the only chat entry point since guardrail-fix-1 —
-  the legacy, non-streaming `POST /chat` and its own synchronous `429`/`Retry-After` shape
-  are removed) reserves the answer at request start, before any LLM call, with one
+  personal data). `/chat/stream` (the only chat entry point since the legacy, non-streaming
+  `POST /chat` and its own synchronous `429`/`Retry-After` shape
+  were removed) reserves the answer at request start, before any LLM call, with one
   `INSERT … ON CONFLICT (day) DO UPDATE … WHERE answers < cap RETURNING` (race-safe:
   concurrent requests at `cap − 1` get exactly one answer). Failed or interrupted turns stay
   counted, but a turn that never reaches the pipeline does not (a data key that cannot be
@@ -731,8 +728,8 @@ catalogue analysis; this is the implementation summary.
   answer; once headers arrive the response body streams through unbuffered (SSE survives the
   hop token-by-token). `access_token` stripping from `/auth/login`/`/auth/register`
   responses is defense in depth only since 12b: the backend itself stopped
-  issuing one at all (F1 closes on this path; the legacy Bearer rollback, TF10, was
-  removed entirely the same block — see the 12b bullet below).
+  issuing one at all (closing the legacy Bearer-token exposure on this path; the legacy
+  Bearer rollback was removed entirely at the same time — see the 12b bullet below).
 - **Wake-up retry policy** (`frontend/lib/wakeUp.ts`): the one
   place that classifies a failed BFF call so a scale-to-zero cold start never looks like a
   dead page. A connect-level failure (the BFF's own 502 `"upstream unreachable"`, thrown
@@ -751,8 +748,8 @@ catalogue analysis; this is the implementation summary.
   `request()`/`streamChat()` are the only two call sites; every page wires the same
   `onWaking`/`onRecovered`/`onWakeFailed` hooks to the shared `<WakeBanner>`
   (`frontend/components/WakeBanner.tsx`, `aria-live="polite"`).
-- **Pending-visual timer for a HELD cold start** (`frontend/lib/pendingWake.ts`,
-  13-J2): the retry policy above never fires at all when the Container
+- **Pending-visual timer for a HELD cold start** (`frontend/lib/pendingWake.ts`):
+  the retry policy above never fires at all when the Container
   Apps activator simply HOLDS a request (no error, no response) during a scale-from-zero --
   `createPendingWakeTimer` (injectable `setTimeout`/`clearTimeout`, `node --test`-able) arms
   a one-shot ~3 s (`PENDING_WAKE_DELAY_MS`) timer per logical call; `lib/useWakeState.ts`'s
@@ -777,7 +774,7 @@ catalogue analysis; this is the implementation summary.
   abstention/failure paths) — the banner now stays up for the whole slow pipeline instead of
   disappearing just as the real wait begins. Login/the admin dashboard are untouched (the
   plain banner, no steps).
-- **Visible "plan" panel in the chat UI** (block 14-D2): reuses the
+- **Visible "plan" panel in the chat UI**: reuses the
   SAME `step` SSE event above rather than a new mechanism — `generation.StreamStep` gains an
   optional `detail: str | None` field, carried for four NEW steps: `understood` (every turn,
   incl. chitchat/ambiguous/off_topic — "Understood: `<intent>/<language>`"), `searching`/
@@ -820,7 +817,7 @@ catalogue analysis; this is the implementation summary.
   (e.g. an already-logged-out `logout`) is exempt — nothing to protect. `require_origin`
   (lighter: a present-but-wrong
   `Origin` is rejected, a missing one allowed) covers register/login, where no session exists
-  yet to bind a token to — DA-12aC's accepted trade-off (a curl/legacy client, or a browser
+  yet to bind a token to — an accepted trade-off (a curl/legacy client, or a browser
   that omits `Origin` on some same-origin requests, still gets through; a cross-site forger
   still cannot set a matching `Origin`).
 - **Signed client IP** (`rag_app.client_ip` / `frontend/lib/clientIp.ts`, T5/V7): once
@@ -832,10 +829,10 @@ catalogue analysis; this is the implementation summary.
   missing/forged/stale signature falls back to the connection address and emits a
   `result`-labelled security event (`client_ip_signature_total{result="verified|fallback|
   stale|forged"}`, no IP label — `rag_app.metrics.CLIENT_IP_SIGNATURE_TOTAL`).
-  **BFF-side production fail-fast (DA-15-F-1, 2026-11-30):** the backend's own
+  **BFF-side production fail-fast (2026-11-30):** the backend's own
   `validate_api_settings` (`config.py`) already refuses to start with `ENV=prod` and an empty
   `CLIENT_IP_HMAC_KEYS` — but that only checked the backend's OWN setting, not whether the BFF
-  was actually signing. Once made `register()`'s per-client velocity limit depend on
+  was actually signing. Once `register()`'s per-client velocity limit was made to depend on
   signing too, a frontend secretRef gone empty after initial setup (rotation mistake, a
   redeploy missing `--set-env-vars`, a manual portal edit) silently reverted EVERY per-client
   control to the shared-bucket bug, with no crash and no alert — only a
@@ -848,8 +845,8 @@ catalogue analysis; this is the implementation summary.
   than silently falling back. The thrown message names the variable only, never a key value.
   Dev (`next dev`) and `node --test` never set `NODE_ENV=production`, so today's
   unsigned/fallback behaviour there is unchanged (`bffConfig.test.ts`'s negative controls).
-  **A real boot-time crash, not a per-request 500 (15-F-fix3, correcting 15-F-fix's own
-  claim):** 15-F-fix originally called `bffConfig()` only lazily, inside each route handler's
+  **A real boot-time crash, not a per-request 500 (correcting an earlier
+  claim):** The earlier fix originally called `bffConfig()` only lazily, inside each route handler's
   own function body (`api/health`, `api/wake`, `api/[...path]`, `admin/page.tsx`) — the
   standalone server (`node server.js`) started fine, the port opened, and every real request
   (including `/api/health`) came back as a 500 from an otherwise `Running`/`Healthy` replica;
@@ -858,7 +855,7 @@ catalogue analysis; this is the implementation summary.
   `loadFeatures()` caught `bffConfig()`'s throw in the same catch-all as the backend fetch —
   fixed by extracting the decision into `lib/adminLoadFeatures.ts`, which calls the config
   loader OUTSIDE the try/catch so a config error always propagates). Neither of those is a
-  "crash-loop". 15-F-fix3 adds `frontend/instrumentation.ts` (Next's own server-boot hook,
+  "crash-loop". This fix adds `frontend/instrumentation.ts` (Next's own server-boot hook,
   stable since Next 15, no config flag needed) so the SAME check now runs once at boot. Its
   `register()` does not just let the thrown error propagate, though: measured directly on this
   repo's built standalone server (`next build` then `node .next/standalone/server.js`), a plain
@@ -874,28 +871,28 @@ catalogue analysis; this is the implementation summary.
   `NEXT_PHASE=phase-production-build`), so this is a boot-time-only check, same as
   `BACKEND_URL`'s own pre-existing unconditional throw in `bffConfig.ts` never having broken a
   build either.
-  **The boot-time exit is scoped to `NODE_ENV=production` only (15-F-fix4, DA re-check on
-  e8c4390/medium).** 15-F-fix3's `register()` exited(1) on ANY `bffConfig()` error in every
+  **The boot-time exit is scoped to `NODE_ENV=production` only.** The earlier
+  fix's `register()` exited(1) on ANY `bffConfig()` error in every
   `NODE_ENV`, not just production — `bffConfig()`'s pre-existing `BACKEND_URL` check is
-  unconditional (always throws if unset, regardless of `NODE_ENV`), and before 15-F-fix3 that
+  unconditional (always throws if unset, regardless of `NODE_ENV`), and before that fix landed that
   only ever ran lazily per request, so `next dev` without `BACKEND_URL` set started fine and
   only failed on the first page that hit the BFF. Once `register()` ran at boot with no
   `NODE_ENV` guard of its own, the same unconditional check became a boot-time exit for a
   contributor who had not yet created `frontend/.env.local` — a materially worse first-run
-  failure, undisclosed by 15-F-fix3's own scope. Fixed: `register()` now only calls
+  failure, undisclosed by the earlier fix's own scope. Fixed: `register()` now only calls
   `exitProcess` when `env.NODE_ENV === "production"`; in production any `bffConfig()` error
   (missing `BACKEND_URL` or empty `CLIENT_IP_HMAC_KEYS`) still exits before serving (kept —
   both are equally fatal there, and Azure's built image always sets `NODE_ENV=production`),
   but in dev/test a `bffConfig()` boot error is only logged as a warning, restoring the
-  pre-15-F-fix3 "starts, fails lazily on first use" behaviour for anything short of a
+  earlier "starts, fails lazily on first use" behaviour for anything short of a
   production boot. See `README.md`'s "Run the frontend" section for the corrected
   `BACKEND_URL`/`frontend/.env.local` guidance (it previously claimed a
   `http://localhost:8000` default that does not exist in `bffConfig.ts`).
-  **Local `docker compose up` is no longer a self-reported boundary (closed by 15-F-fix2,
+  **Local `docker compose up` is no longer a self-reported boundary (closed
   2026-11-30):** this paragraph used to flag that the local full-stack `docker compose up`
   workflow built the SAME image (`NODE_ENV=production` baked in) as Azure, with
   `CLIENT_IP_HMAC_KEYS` defaulting to empty in `.env.example` — so the documented local flow
-  would hit the same guard Azure does. 15-F-fix2 fixed this (not just documented it):
+  would hit the same guard Azure does. This was then fixed properly (not just documented):
   `docker-compose.yml` now requires `CLIENT_IP_HMAC_KEYS` (the same `${VAR:?...}` pattern
   already used for `CSRF_SECRET`/`LOCKOUT_HMAC_SECRET`) on BOTH the `backend` and `frontend`
   services, and `README.md`/`.env.example` were updated to generate it alongside the other
@@ -921,12 +918,12 @@ catalogue analysis; this is the implementation summary.
   is silent, not a crash — `frontend/lib/clientIp.test.ts::"extractClientIp never goes
   negative: too many trusted hops clamps to the first entry"`). Set it to the exact number of
   hops your own infrastructure adds between the real client and the BFF, no more.
-  **Caveat (DA-12aC-2, accepted until 12b):** this only protects callers that
+  **Caveat (accepted until 12b):** this only protects callers that
   actually go through the BFF — a request reaching the still-public backend directly in 12a
   falls back to the shared address, so `login:<email>:<ip>` collapses to `login:<email>`
   for that path; not worse than the old pure-IP keying, closes fully once the backend's
   ingress goes internal (12b).
-- **Constant-time login, lockout, password policy, register/verify contract** (12b-B, F3/F5/F10/F11, OWASP-A07/API-2/API-6): `login` runs `verify_password`
+- **Constant-time login, lockout, password policy, register/verify contract** (OWASP-A07/API-2/API-6): `login` runs `verify_password`
   against a REAL argon2 hash whether the account exists or not (`rag_app.security.
   dummy_password_hash`), so argon2's own cost dominates either path (timing-proven,
   `backend/tests/test_security.py::test_login_timing_does_not_distinguish_a_real_account_
@@ -947,7 +944,7 @@ catalogue analysis; this is the implementation summary.
   mail scanner pre-fetching the emailed link can no longer consume anything. This
   design note (does not close the underlying gap) and REC-05 are in
   `docs/security/THREAT_MODEL.md`.
-- **Password reset + email abuse limits + `EmailSender`** (12b-C, X10,
+- **Password reset + email abuse limits + `EmailSender`** (X10,
   REC-06): `password_reset_tokens` (0007 "part 3") follows `email_verification_tokens`'
   storage convention exactly (only the SHA-256 hash is stored) and the SAME atomic-consume
   shape (`UPDATE ... WHERE used_at IS NULL AND expires_at > now()`, never SELECT-then-
@@ -963,7 +960,7 @@ catalogue analysis; this is the implementation summary.
   (per real IP, per `(recipient, real IP)`, per recipient as a many-IP-flood backstop, and
   global) for register/resend-verification/forgot-password, each an atomic
   `RateLimiter.allow` call (X10) — code constants (B6), no new secret. The `(recipient, IP)`
-  bucket (the DA-12bC-1 fix) stops a single trickling attacker IP from starving one
+  bucket (the per-recipient-plus-IP fix) stops a single trickling attacker IP from starving one
   victim's address forever; the recipient identity is HMACed with a per-process salt before
   it is ever used as an in-memory key (see `docs/security/THREAT_MODEL.md` REC-07).
   `rag_app.emailer` (one SMTP implementation) counts every send attempt by `kind`
@@ -991,15 +988,16 @@ catalogue analysis; this is the implementation summary.
   (`docs/security/THREAT_MODEL.md` X10/REC-04): a single atomic `UPDATE … WHERE used_at IS
   NULL` (`rag_app.api.admin.claim_recovery_code`), proved single-use under genuine 8-thread
   concurrency by `backend/tests/security/test_mfa.py::
-  test_concurrent_claims_of_the_same_recovery_code_let_exactly_one_through` — the template
-  12b-B's lockout counters and 12b-C's reset/verify token consume follow. `PROTECTED_ROUTES`
+  test_concurrent_claims_of_the_same_recovery_code_let_exactly_one_through` — the same
+  atomic-consume template the lockout counters and the reset/verify token-consume logic
+  already follow. `PROTECTED_ROUTES`
   (populated at route-definition time, never guessed
   afterwards) drives a role x route client-tampering matrix (OWASP A01/API5):
   mass assignment, query/header tricks (`X-Role`, `X-Admin`, forged `X-SecRAG-Client-IP`),
   cookie tampering (the cookie is always opaque — the role is re-read from the database on
   every request, never decoded from the cookie), direct backend calls bypassing the
   frontend, and a missing MFA step-up all deny — proven in
-  `backend/tests/security/test_client_tampering.py`. **13-F:**
+  `backend/tests/security/test_client_tampering.py`.
   `POST /account/mfa/enroll` on an already-ENABLED record additionally requires a valid
   current TOTP code or an unused recovery code (403, generic message, otherwise) — a
   session cookie + CSRF token alone can no longer replace an admin's second factor; proven
@@ -1018,13 +1016,13 @@ catalogue analysis; this is the implementation summary.
   `report-uri` (Firefox/Safari) and the Reporting API (`Reporting-Endpoints` header,
   Chromium). `CSP_MODE` (`lib/csp.ts`) is a single switch: `"report-only"` until the
   Playwright page walk proves zero `script-src` violations against the real built app in a
-  real browser, then `"enforce"` (the original Done-when for this change) — enforcing since 12a-E
-  Phase 2 (2026-10-17). The backend narrowed CORS to the old (pre-BFF) frontend's exact
+  real browser, then `"enforce"` (the original Done-when for this change) — enforcing since a
+  later Phase 12a iteration (2026-10-17). The backend narrowed CORS to the old (pre-BFF) frontend's exact
   needs in 12a (single origin, `GET`/`POST`/`PATCH`/`DELETE`, `Authorization`/
   `Content-Type`, no credentials), then **removed it entirely in 12b** — the
   BFF-based frontend never triggers a browser CORS preflight at all); `/docs`/`/redoc`/
   `/openapi.json` stay gated behind `ENV=dev`.
-- **Legacy Bearer path, CORS and route walker removed/added** (12b-D):
+- **Legacy Bearer path, CORS and route walker removed/added:**
   `rag_app.api.auth.get_current_user` is cookie-only now — `HTTPBearer`, the `_bearer_user`
   fallback and `/auth/login`'s `TokenResponse(access_token=...)` are all gone
   (`create_token`/`decode_token` stay in `rag_app.security` as plain, independently-tested
@@ -1037,9 +1035,9 @@ catalogue analysis; this is the implementation summary.
   `backend/tests/security/test_route_walker.py`'s closed public allow-list; that same test
   walks the real app and proves the rule has teeth against two toy routes.
 - **Health checks via the frontend's BFF** **and an exposed-files check**
-  (both 12b-D, user idea 2026-11-09): `cd.yml`'s post-deploy check and
-  `scripts/azure/demo-mode.sh on` now poll the frontend's own `/api/health` route (built in
-  12a-C) instead of a backend-specific FQDN — the backend will have no public URL to poll
+  (user idea 2026-11-09): `cd.yml`'s post-deploy check and
+  `scripts/azure/demo-mode.sh on` now poll the frontend's own `/api/health` route (built
+  earlier in Phase 12a) instead of a backend-specific FQDN — the backend will have no public URL to poll
   directly at all once ingress goes internal. `scripts/azure/
   exposed_files_check.sh` probes a frontend URL for `/.git/HEAD`, `/.git/config`, `/.env`,
   `/.env.local`, a `.next/` server file, a `*.map` source map, `/backend/` and
@@ -1075,7 +1073,7 @@ catalogue analysis; this is the implementation summary.
   the `secrag/gate-full` status, deploys images **by digest**, starts the **migration Job** (slim
   `jobs` image) before the apps and updates the **purge** (hourly) and **backup** (daily, encrypted
   to Blob Storage) Jobs to the same digest; it never rolls back
-  ([ADR phase 11](adr/adr_phase11_stability.md)). *From Phase 13 (block 13-0):* `cd.yml` builds and
+  ([ADR phase 11](adr/adr_phase11_stability.md)). *From Phase 13:* `cd.yml` builds and
   deploys **per image** — the files changed since the last deployed SHA decide which of the 4
   images (backend, frontend, jobs, ollama) actually need a new build; an app/Job whose image did
   not change keeps running its currently deployed digest (read from Azure, fail-closed) instead of
@@ -1091,7 +1089,7 @@ catalogue analysis; this is the implementation summary.
   ([`THREAT_MODEL.md`](security/THREAT_MODEL.md)) and quality-probe ids. The `registry`
   gate step (`rag_app.devtools.registry_check`) cross-checks every claim against the real
   app/Prometheus registry and runs every quality probe with a real DB session once one is
-  reachable (`--full`). **DoD rule:** a feature added from 13-E onward needs a
+  reachable (`--full`). **DoD rule:** a feature added from this point onward needs a
   registry entry, a probe and ≥ 1 metric (structurally enforced,
   `rag_app.features.check_dod_compliance`; entries predating the rule are an explicit,
   reviewed exception) and a defence-catalogue probe if actually catalogued (review). Every
@@ -1112,7 +1110,7 @@ catalogue analysis; this is the implementation summary.
   /admin/users/erase` (last-admin guard), and `GET
   /admin/alerts` (below; `feature_ids` per alert). Every mutating call is audited in `admin_actions`
   (migration 0008, [BACKEND_SCHEMA §5](BACKEND_SCHEMA.md#5-as-implemented-migrations-0001-0009)).
-  `FeatureHealthOut.docs` (13-G2) passes the registry's own `docs` reference straight
+  `FeatureHealthOut.docs` passes the registry's own `docs` reference straight
   through, so the dashboard's feature drawer shows a docs/ADR pointer without a second,
   possibly-drifting lookup table.
 - **Atomic-step metrics**: `secrag_chat_step_seconds{stage,step}`, a SECOND
@@ -1127,12 +1125,12 @@ catalogue analysis; this is the implementation summary.
   and `token_stream` is simply never emitted there. On a mid-stream client disconnect
   (`GeneratorExit` inside `_stream_answer_tokens`), `token_stream` records whatever PARTIAL
   duration had elapsed so far (a `finally`) instead of being silently dropped — a third,
-  now-documented case alongside the non-streaming one above (DA-13-G1-3). Each stage's own
+  now-documented case alongside the non-streaming one above. Each stage's own
   step-sum is the single source of truth for that stage's time in the `pipeline` field
    — never reconciled against `stages`' value for the same stage: `retrieving`'s
   `load_chunks` step also covers the ranked-list build, and `reranking`'s
   `order_by_scores`/`generating`'s `parse_answer` steps now run INSIDE their own stage's
-  `with timing.stage(...)` span (DA-13-G1-1 fix block 13-G1-fix) so each stage's step-sum
+  `with timing.stage(...)` span so each stage's step-sum
   lands within a small tolerance of that stage's own `secrag_chat_stage_seconds` total; this
   slightly grew the `rerank_inference`/`generate` stage totals themselves (they now also
   cover `order_by_scores`/`parse_answer`'s own, small, cost) — intended, not a regression.
@@ -1141,7 +1139,7 @@ catalogue analysis; this is the implementation summary.
   updates + metrics backends"](adr/adr_phase13_dashboard.md#live-updates--metrics-backends-13-c-t1341t1343-r6-4).
 - **Banner alerts** (R6-1, P13-D4): `rag_app.api.admin._banner_alerts` is the ONE
   implementation behind `GET /admin/features`' `alerts` field (what the dashboard polls on
-  Azure — one probe sweep per tick, DA-13-E-2), the stand-alone `GET /admin/alerts` and the SSE snapshot/
+  Azure — one probe sweep per tick), the stand-alone `GET /admin/alerts` and the SSE snapshot/
   heartbeat's `alerts` field (local) — an open erasure request past 24 h (amber past 20 h),
   a lockout-hit count past a fixed floor, any probe reporting `down` whose feature is
   `expected_here` (a `dev_only`/`azure_only` feature switched OFF on
@@ -1150,7 +1148,7 @@ catalogue analysis; this is the implementation summary.
   from `usage_daily` directly, never a Prometheus metric). The frontend
   (`components/admin/AdminDashboard.tsx`) sorts red before amber and renders nothing when
   the list is empty.
-- **Defence lab** (13-D, local only — `rag_app.defence_lab`): re-runs every
+- **Defence lab** (local only — `rag_app.defence_lab`): re-runs every
   THREAT_MODEL-catalogue probe's own Test ID as a real CLI/admin-button action (`POST
   /admin/lab/run`), persisting history in `defence_runs` (migration 0008); `LAB_ENABLED`
   genuinely removes the router with it off (a 404, not a 403) and `ENV=prod` refuses to

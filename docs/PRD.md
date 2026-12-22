@@ -89,7 +89,7 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
   - *Data residency*: the Azure OpenAI deployment uses the **GlobalStandard** SKU (the
     EU-only DataZoneStandard quota is 0 in every EU region for this account), so a question
     may be processed by Azure OpenAI infrastructure **outside the EU** before an answer
-    comes back — disclosed here and accepted as a risk (DEBT-020,
+    comes back — disclosed here and accepted as a risk (see
     `docs/security/THREAT_MODEL.md` RISK-01), re-checked at Phases 14/15.
 
 ### 5.2 Later / optional

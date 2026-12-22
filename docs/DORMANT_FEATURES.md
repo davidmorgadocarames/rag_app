@@ -106,7 +106,7 @@ A feature in development ships **dormant**:
 ## Rollout persistence (built)
 
 The `switches` table (one row per emergency switch or per-feature rollout setting) and the
-admin-panel "Accounts"/switches UI are built: an admin can set a launched feature's rollout
+admin panel's own Switches section are built: an admin can set a launched feature's rollout
 to off/percentage/groups/everyone, and every change is audited. What is **not** built yet:
 the PER-USER evaluation of the `percentage`/`groups` modes (i.e. deciding whether THIS
 specific signed-in user falls inside the rolled-out percentage) — `isFeatureVisible`
@@ -122,7 +122,7 @@ visible, pending that server-side per-user answer.
 | `data-export` | A data-export feature surface | None of its routes exist in the normal (prod) shape |
 | `docgen-bucket` | A per-document token-bucket feature surface | Neither of its routes exists in the normal (prod) shape |
 
-A dormant feature's own module docstring (e.g. `rag_app/api/features/streaming_v2.py`) is
+A dormant feature's own module docstring (e.g. `rag_app/api/features/stream_v2.py`) is
 the authoritative source for what it does; this table is a pointer, not a duplicate spec.
 
 ## Self-reported boundaries (not hidden)

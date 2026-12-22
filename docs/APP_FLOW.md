@@ -22,32 +22,32 @@ Chat (/chat)              [authenticated]
   ├─▶ History (/history)
   └─▶ Account (/account) ─▶ Delete my data (confirm) ─▶ Landing
 
-Change password (/change-password)  [authenticated, must_change_password set — T15.9.5]
+Change password (/change-password)  [authenticated, must_change_password set]
   └─ every other authenticated page redirects here until a new password is set, or
      "Sign out instead"
 
 Admin dashboard (/admin)  [authenticated, role=admin, MFA set on the session]
   ├─ overview + feature cards + banner alerts (erasure/lockout/probe/email/daily-cap)
   ├─▶ Latency / Security / Quality panels (read-only, "now" on Azure — R6-4)
-  ├─▶ Erasure panel ─▶ Purge now / Retry / Erase an account (DEBT-002)
-  ├─▶ Audit panel (read-only security audit log, T15.3.6)
-  ├─▶ Accounts panel ─▶ Create user / Create, copy, revoke invite (DEC-072, T15.9.5)
+  ├─▶ Erasure panel ─▶ Purge now / Retry / Erase an account
+  ├─▶ Audit panel (read-only security audit log)
+  ├─▶ Accounts panel ─▶ Create user / Create, copy, revoke invite
   └─▶ Defence lab tab (local only, LAB_ENABLED — absent, not just hidden, elsewhere)
 ```
 
 ## 2. Flows
 
-### 2.1 Sign up — closed, by invitation or admin-created only (DEC-072 = E1 + D1, T15.9.1-6)
+### 2.1 Sign up — closed, by invitation or admin-created only
 
 There is **no open public sign-up page any more** — `POST /auth/register` always refuses
 unless it carries a valid, unredeemed, unrevoked, unexpired `invite` token AND the
-deployment's `AUTH_MODE` is `invite` (T15.10.3/DEC-078: renamed from `demo`). Both
-`enterprise` (E1) and `invite` (D1) without a usable invite give the SAME generic 403, never
+deployment's `AUTH_MODE` is `invite` (renamed from `demo`). Both
+`enterprise` and `invite` without a usable invite give the SAME generic 403, never
 distinguishing the two modes or a real address from
-a fake one by response or timing (F3/F11, user enumeration — DEC-072's own extension of it).
+a fake one by response or timing (user enumeration — the same discipline extended here).
 There are exactly two ways into the app:
 
-**(a) Enterprise mode (E1) — an administrator creates the account.** The admin opens
+**(a) Enterprise mode — an administrator creates the account.** The admin opens
 **`/admin`**'s **Accounts** panel, enters an email under **Create a user**, and submits. The
 backend creates the row with no usable password and `must_change_password = true`, and
 e-mails a one-time set-password link (reusing the password-reset token machinery, 72 h
@@ -58,7 +58,7 @@ SAME page `/forgot-password` already uses) → sets a password → **`/login`**.
 given an account is entirely the deploying organisation's own decision — there is no
 built-in domain allow-list.
 
-**(b) Invite mode (D1) — a one-time invite link.** The admin's Accounts panel also offers
+**(b) Invite mode — a one-time invite link.** The admin's Accounts panel also offers
 **Create an invite** (default 72 h, max 7 days); the raw register link
 (`/register?invite=<token>`) is shown once, the same way, and is never e-mailed (it is
 handed to the intended visitor however the operator chooses). Opening that link renders
@@ -72,7 +72,7 @@ email is sent to it — **no session is opened**, same as every registration out
 behaved; the UI shows the generic response and a link back to `/login`.
 
 The scrubbed email of an ERASED account is free again at once: re-registering (either way
-above) it right after an erasure creates a genuinely new account (D-ER). The global daily
+above) it right after an erasure creates a genuinely new account. The global daily
 new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from both paths.
 
 ### 2.2 Verify email
@@ -84,7 +84,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    consumes the token.
 3. A link to **`/login`** appears on success. Invalid/expired token → an error message.
    **Resend verification** is reachable two ways, both posting the email (never an
-   authenticated session, T12.4.4) and showing the same generic response either way:
+   authenticated session) and showing the same generic response either way:
    `/account`, once signed in (`ENV=dev` only — `ENV=prod` blocks login before verification,
    so there is no session to reach it with); or directly on `/login`, which offers it the
    moment a sign-in attempt fails with "email not verified" — the only UI path left once
@@ -96,7 +96,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    a purely visual layer — the auth logic below is unchanged.
 2. User presses **ABRIR** → the wheel spins, the bolts retract, the view zooms into the vault, and a
    minimal **access panel** (email + password, ENTER) fades in, plus a plain "Need access?" link to
-   **`/register`** (§2.1 — DEC-072: no inline open-registration form here any more) and "Forgot
+   **`/register`** (§2.1 — no inline open-registration form here any more) and "Forgot
    password?". With `prefers-reduced-motion`, ABRIR reveals the panel immediately (no spin/zoom).
 3. User enters credentials. On **ENTER**:
    - Server checks **login rate limit** (token bucket) for the IP/account.
@@ -110,13 +110,13 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    - Failure → generic error (no user enumeration); the account/IP lockout counter
      (`login_lockouts`) records the attempt.
 
-### 2.3b Forgot / reset password (T12.4.6)
+### 2.3b Forgot / reset password
 
 1. **`/login`**'s "Forgot password?" link opens **`/forgot-password`** — an email field and
    a **Send reset link** button.
 2. `POST /auth/forgot-password` — **generic response whatever the outcome** (no account, an
    unverified account, or a real reset email sent), the same enumeration-safe discipline as
-   sign up (F3/F11): "If that address has an account, you'll receive a password reset
+   sign up: "If that address has an account, you'll receive a password reset
    email." A live, verified account gets a real reset link; any other address gets a
    harmless "no account uses this address" notice instead — the caller cannot tell which.
 3. User clicks the emailed link → **`/reset?token=…`** (a GET: it only renders the page,
@@ -130,7 +130,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    message; the token is NOT consumed by a rejected password (the user can retry with the
    same link).
 
-### 2.3c Forced password change (T15.9.2/T15.9.5)
+### 2.3c Forced password change
 
 1. While an account's `must_change_password` flag is set, every authenticated route except
    `/auth/logout`/`/auth/change-password`/the MFA-enrol routes refuses with a 403 — every
@@ -146,7 +146,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    admin-created account, §2.1(a)) already clears it in the SAME step that first makes the
    account usable (`/reset`'s own consume) — so this screen is reachable, generic,
    defence-in-depth infrastructure, not yet exercised end to end by any real flow in this
-   phase. See `docs/adr/adr_phase15_security_advanced.md`'s 15-G1/15-G3 sections.
+   phase. See `docs/adr/adr_phase15_security_advanced.md` for detail.
 
 ### 2.4 Ask a question (core loop)
 
@@ -159,7 +159,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    key on the real caller, not the shared Azure address (TRD §8.1). The BFF streams the
    response body through unbuffered, so the SSE events below still arrive progressively. The
    pre-BFF rollback frontend used to call the backend directly with a Bearer token; that
-   path was removed entirely in 12b (T12.5.3) — the cookie, via the BFF, is the only way to
+   path was removed entirely in 12b — the cookie, via the BFF, is the only way to
    authenticate now. Server:
    - Applies the **per-user rate limit / quota** (cost-aware). Over limit → 429.
    - Checks the **global daily answer cap** (`DAILY_ANSWER_CAP` answers per UTC day for all
@@ -168,10 +168,10 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      cap is reached the stream sends the `conversation` event and one `error` event
      (`daily_cap_reached`, "SecRAG has reached its daily answer limit … come back after
      midnight UTC") and stores nothing (the legacy, non-streaming `POST /chat` and its own
-     synchronous `429`/`Retry-After` shape were removed, guardrail-fix-1, T15.21.5 — `/chat/
+     synchronous `429`/`Retry-After` shape were removed — `/chat/
      stream` is the only chat entry point now). An EXACT greeting/thanks/farewell (fast path)
-     is exempt from the cap (14-B2-fix, TRD §6.2) — a typo'd greeting or any router-classified
-     chit-chat turn still counts, since T14.2.2 even a chit-chat reply is a small real LLM
+     is exempt from the cap (TRD §6.2) — a typo'd greeting or any router-classified
+     chit-chat turn still counts, since even a chit-chat reply is a small real LLM
      call, not a free canned one.
    - **Understands the message** (TRD §6.2): an EXACT greeting/thanks/farewell (en/es —
      "hello", "hola", "thanks") takes the **fast path** and skips the router only; a typo'd
@@ -181,18 +181,18 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      message gets a brief, honest, LLM-generated reply (template fallback on failure) — no
      retrieval, no citations, no abstention. An **ambiguous** message gets a FIXED clarifying
      question instead of the router's own free text — asks, rather than guessing, with a
-     static, code-defined example-topics list (guardrail-fix-1, T15.21.2, DEC-118: important
+     static, code-defined example-topics list (important
      reply text is code, never an LLM's own wording). An **off-topic** message gets a FIXED,
      polite redirect, never an uncited answer (TRD §6.5) — same reasoning, no LLM call either.
      A misclassified or adversarial router reply can never bypass retrieval/citation: any
      failure degrades to the conservative "security" fallback carrying the user's raw message.
      Every reply (grounded/abstention/chit-chat/off-topic/clarification) also passes through
-     one external exit filter (`rag_app.assistant.output_guard`, guardrail-fix-1, T15.21.3/
-     T15.21.4) before the user ever sees it — PII redaction, link stripping, a canary-leak
+     one external exit filter (`rag_app.assistant.output_guard`) before the user ever sees it —
+     PII redaction, link stripping, a canary-leak
      re-check and a citation-validity check, failing closed to a fixed template on any check's
      failure; chit-chat's own extra check (no URL/digit/security-claim shape) is deterministic,
      so it costs no extra LLM call.
-   - **Remembers the conversation** (TRD §6.3, block 14-C1 — `/chat/stream` only, now the one
+   - **Remembers the conversation** (TRD §6.3 — `/chat/stream` only, now the one
      and only chat entry point). Before the
      router runs, the server reads this conversation's own bounded summary (topics/entities/
      OWASP edition/open questions) and its last clean turn — never another conversation's,
@@ -210,12 +210,12 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      transaction); then `stage` (classifying/retrieving/reranking/generating/checking) and `token`
      deltas; the stream ends with exactly one `done` (the authoritative answer) or `error` event, both
      carrying the `conversation_id`. A security question ALSO carries a `step` event
-     (`{"stage":"retrieving","step":"embed_query","phase":"start"|"end"}`, T13.12.5, DEBT-062):
+     (`{"stage":"retrieving","step":"embed_query","phase":"start"|"end"}`):
      the one real sub-step boundary the UI needs — the moment the backend's embedder call
      (the one that wakes Ollama's own scaled-to-zero `bge-m3` replica on a cold start) starts
      and ends. Additive to the contract above: an older/other client simply ignores an
      unrecognised event type.
-   - **Visible plan (T14.4.1/T14.4.2, block 14-D2):** the SAME `step` event also carries four
+   - **Visible plan:** the SAME `step` event also carries four
      more steps, each with an optional, human-readable `detail` built only from already-
      classified/derived values (never a prompt): `understood` (every turn — the detected
      intent/language), `searching`/`found_sources` (security/follow-up turns only — the
@@ -243,7 +243,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    - **Error** → the assistant bubble shows the error message (also for a stream that breaks without a
      final event); nothing partial is presented as authoritative. The client keeps the
      `conversation_id` from the first event, so the next message continues the same conversation.
-   - **Waking up after scale-to-zero** (T13.9.1, DEBT-056, DEC-048): Azure runs every
+   - **Waking up after scale-to-zero:** Azure runs every
      Container App with `minReplicas 0`/`cooldownPeriod 300 s`, so a request after ~5 min
      idle hits a cold start. The frontend's shared retry policy (`frontend/lib/wakeUp.ts`)
      classifies a failed BFF/`/api/*` call by what `lib/bffProxy.ts` actually returns: a
@@ -257,8 +257,8 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      (401/403/404/422/429…) is never treated as waking up. The same mechanism covers login,
      the admin dashboard's data loads, and every other `/api/*` call through
      `lib/api.ts`'s shared `request()`.
-   - **Also showing the same banner for a HELD (never refused) cold start** (T13.11.5,
-     DEBT-060, 13-J2): the retry policy above only reacts to a FAILED attempt, but a Container
+   - **Also showing the same banner for a HELD (never refused) cold start:** the retry policy
+     above only reacts to a FAILED attempt, but a Container
      Apps scale-from-zero does not always fail — the activator can instead just HOLD the
      request (no byte sent back at all) until the replica is ready, so the retry policy never
      fires either. A separate, purely-visual timer (`frontend/lib/pendingWake.ts`) flips the
@@ -271,8 +271,8 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      If the conversation was deleted elsewhere (404 before streaming), the client drops the id and
      says so; the next message starts a new conversation. Opening a conversation that cannot be
      decrypted (409) shows a clear message and an empty thread instead of a blank view.
-   - **The real pipeline, inside that same banner, for chat specifically** (T13.12.5–T13.12.7,
-     DEBT-062): unlike login/admin, the chat banner does NOT clear on the first SSE event — it
+   - **The real pipeline, inside that same banner, for chat specifically:** unlike login/admin,
+     the chat banner does NOT clear on the first SSE event — it
      stays up for the whole slow pipeline, listing six real steps under its text (done ✓,
      the current one with an elapsed-seconds tick, pending muted): *Backend starting*
      (container + reranker warm-up, shown until the first SSE event of any kind arrives) →
@@ -283,8 +283,8 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      shows it (the 3 s timer is long since cancelled by then), while a genuinely slow cold
      start keeps the user informed the whole time instead of going quiet right as the real
      wait begins.
-   - **Cold-start warm-up, started earlier still** (T13.13.1/T13.13.2, DEBT-061; narrowed by
-     DEC-050/T13.J4-fix): the pipeline above is serial by nature (backend start → classify →
+   - **Cold-start warm-up, started earlier still:** the pipeline above is serial by nature
+     (backend start → classify →
      retrieve → embed) — every cold start used to stack the backend's OWN wake-up on top of
      Ollama's, one after the other. Two nudges remove that stacking, both sharing ONE
      single-flight guard (`rag_app.warmup.trigger_warm_up`, non-blocking, never raises on
@@ -295,7 +295,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      (the `GET /conversations` call `/chat` already makes on every page load), in case
      Ollama went cold since the backend woke up. `/login` and `/chat` ALSO each send one
      light, rate-limited, unauthenticated `GET /wake` on page load (through the BFF's own
-     `/api/wake`, `frontend/lib/wakePing.ts`) — DEC-050: this ping only wakes the BACKEND
+     `/api/wake`, `frontend/lib/wakePing.ts`) — this ping only wakes the BACKEND
      container (reaching it at all already proves that) and no longer triggers the Ollama
      warm-up at all, through its own much tighter rate limit (1 request/60s per key, not the
      generic bucket) — re-triggering the warm-up from an unauthenticated ping let a single
@@ -316,10 +316,10 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
 
 1. **`/account`** shows email and account controls. If the email isn't verified, a **Resend
    verification** button posts the account's own email (`POST /auth/resend-verification`,
-   T12.4.4: reached by email now, not an authenticated session — a freshly registered
+   reached by email now, not an authenticated session — a freshly registered
    account has none) and shows the same generic response whatever the outcome. The link
    only ever arrives by email (Mailpit locally), never in any API response, in any
-   environment (T12.1.11) — the `/verify` page it points at (`PUBLIC_APP_URL`, T12.4.5) only
+   environment — the `/verify` page it points at (`PUBLIC_APP_URL`) only
    renders on a GET; its own button issues the `POST /auth/verify` that actually consumes
    the token, so a mail scanner pre-fetching the link can never do so.
 2. **Delete my data** → confirmation modal ("This is irreversible").
@@ -348,20 +348,20 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
 1. An ordinary user visiting **`/admin`** sees a plain "you do not have access" placeholder
    — never the admin content, never even a flash of it: the SSR shell
    (`app/admin/page.tsx`) does a server-side role + MFA check through the SAME BFF proxy
-   every other route uses BEFORE anything admin-shaped is rendered (T13.2.1, no
-   client-side decision — T12.3.6 case 5). Tampering with `localStorage`/the DOM before
+   every other route uses BEFORE anything admin-shaped is rendered (no
+   client-side decision). Tampering with `localStorage`/the DOM before
    visiting has no effect (it is never consulted).
 2. An **admin whose session has no MFA step-up yet** sees the same placeholder, with a
    link to **Account security** to enrol/step up. "MFA set" — not "recently set"
-   (DA-13-C-5): there is no step-up TTL, only logout/rotation/a fresh session ever clears
+: there is no step-up TTL, only logout/rotation/a fresh session ever clears
    `sessions.mfa_verified_at`.
 3. Once in, the **Overview** panel shows registry entry counts by status, the probe-health
    count, and the live-update mode (`sse` locally, `polling` on Azure — server-decided,
-   never a frontend build-time flag, TF14); on Azure a note explains every value is "this
+   never a frontend build-time flag); on Azure a note explains every value is "this
    replica's current state only", never a time series (R6-4).
-4. **Banner alerts** (T13.5.2, R6-1) sit above every panel, worst-first (red before amber):
+4. **Banner alerts** (R6-1) sit above every panel, worst-first (red before amber):
    an open erasure request past 24 h (amber past 20 h), a lockout-hit spike, any health
-   probe down on a feature that is `expected_here` (DEBT-053; excluding a feature switched
+   probe down on a feature that is `expected_here` (excluding a feature switched
    off here by design — the defence lab locally, or an Azure-only check run off-Azure — but
    NOT one switched on here that is still down), an email send failure, or the daily answer cap
    reached. Empty when nothing is wrong — no banner at all.
@@ -369,15 +369,15 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    **Latency** shows per-stage p50/p95 from this replica's own histogram. **Security**
    summarises the identity/abuse/browser-security feature group. **Quality** shows the
    last eval run vs baseline/floors — aggregate metrics only, never a per-question
-   golden-set text (T13.1.7).
+   golden-set text.
 6. **Erasure panel**: every open/closed request (opaque id, age, time left to 24 h,
    status, rows remaining, last purger run) with **Purge now**/**Retry** actions (run the
    batched purger in the background; if the replica scales to zero mid-way the hourly Job
    finishes it) and an **Erase an account** form (email + typed `ERASE` confirmation,
-   DEBT-002) — refuses to erase the LAST remaining admin account (409, DEC-033) but allows
+   ) — refuses to erase the LAST remaining admin account (409) but allows
    self-erase (documented, consistent with the self-service `DELETE /account` already
    allowing it).
-7. **Defence lab tab** (local only, `LAB_ENABLED` — DEC-028): a **Run probes** button
+7. **Defence lab tab** (local only, `LAB_ENABLED`): a **Run probes** button
    re-runs every THREAT_MODEL-catalogue probe's own test and shows pass/fail per id, with
    history. With the flag off (always true on Azure) the tab itself is absent — the lab's
    routes are genuinely not mounted, a 404, not a hidden-but-present 403.
@@ -385,8 +385,8 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    heartbeat every few seconds, re-checking auth/role/MFA each tick without resetting the
    idle timer) and shows a banner + prompts a reload if it closes (session expired, role
    lost, MFA lost, idle timeout); on Azure the page polls at a low frequency with a manual
-   **Refresh now** button instead (Container Apps internal ingress + scale-to-zero, TF16).
-   T13.9.1/DEBT-056: every `/admin/*` GET behind both the first load and the poll/Refresh
+   **Refresh now** button instead (Container Apps internal ingress + scale-to-zero).
+   Every `/admin/*` GET behind both the first load and the poll/Refresh
    tick is idempotent, so a cold-start-shaped failure here is always retried automatically
    (same banner as §1 above) — the SSR gate (`app/admin/page.tsx`) also no longer shows the
    misleading "you do not have access" message for a cold start, only for a real 4xx.
@@ -396,18 +396,18 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
 | Route | Auth required | Notes |
 |-------|---------------|-------|
 | `/` | no | Landing |
-| `/register`, `/login`, `/verify`, `/reset`, `/forgot-password` | no | `/register` (T15.9.5, DEC-072): shows a form only with a valid-looking `?invite=` in the URL, else a neutral "by invitation" message; `/verify`/`/reset` (T12.4.5/T12.4.6): a GET only renders the page, its own button POSTs the token |
-| `/chat`, `/account`, `/change-password` | yes | Redirect to `/login` if not authenticated; `/change-password` (T15.9.5) also requires `must_change_password` to make any sense, but the cookie-presence guard is the same |
-| `POST /chat/stream`, `GET/PATCH/DELETE /conversations…` | yes | Chat is rate-limited (cost-aware) and counted against the global daily answer cap. The legacy, non-streaming `POST /chat` was removed (guardrail-fix-1, T15.21.5, DEC-119). |
-| `POST /auth/register`, `POST /auth/resend-verification`, `POST /auth/verify`, `POST /auth/forgot-password`, `POST /auth/reset`, `POST /auth/change-password` | no (register: closed, see §2.1); change-password: yes | T12.4.4/T12.4.6/T15.9.1-2: register always refuses without a valid `demo`-mode invite (DEC-072); resend-verification/forgot-password never confirm whether an address already has an account (generic response either way); resend/forgot-password are reached by email, not a session; `change-password` is the one authenticated route a forced-change session can always reach; each is rate-limited per real IP, per recipient and globally (T12.4.8) |
+| `/register`, `/login`, `/verify`, `/reset`, `/forgot-password` | no | `/register` shows a form only with a valid-looking `?invite=` in the URL, else a neutral "by invitation" message; `/verify`/`/reset`: a GET only renders the page, its own button POSTs the token |
+| `/chat`, `/account`, `/change-password` | yes | Redirect to `/login` if not authenticated; `/change-password` also requires `must_change_password` to make any sense, but the cookie-presence guard is the same |
+| `POST /chat/stream`, `GET/PATCH/DELETE /conversations…` | yes | Chat is rate-limited (cost-aware) and counted against the global daily answer cap. The legacy, non-streaming `POST /chat` was removed. |
+| `POST /auth/register`, `POST /auth/resend-verification`, `POST /auth/verify`, `POST /auth/forgot-password`, `POST /auth/reset`, `POST /auth/change-password` | no (register: closed, see §2.1); change-password: yes | Register always refuses without a valid invite in invite mode; resend-verification/forgot-password never confirm whether an address already has an account (generic response either way); resend/forgot-password are reached by email, not a session; `change-password` is the one authenticated route a forced-change session can always reach; each is rate-limited per real IP, per recipient and globally |
 | `DELETE /account` | yes | |
-| `GET /me/features` | yes | T15.10.6 (DEC-076): `user:base`; lists only `stage == "launched"` features + each one's current `rollout` state, for UI gating (`frontend/lib/features.ts`) — a dormant/retired feature never appears, not even to a logged-in caller ("no public feature list" extends to "never named here either") |
+| `GET /me/features` | yes | `user:base`; lists only `stage == "launched"` features + each one's current `rollout` state, for UI gating (`frontend/lib/features.ts`) — a dormant/retired feature never appears, not even to a logged-in caller ("no public feature list" extends to "never named here either") |
 | `POST /api/csp-report` | no | Unauthenticated, rate-limited by real IP, CSRF-exempt (no session to protect) — the browser's CSP violation reports (Phase 12a, TRD §8.1) |
-| `/admin` | yes + role=admin + MFA set on the session | SSR shell proves this server-side before any admin content renders (T13.2.1); an ordinary user or a non-stepped-up admin sees a plain denied placeholder; a forced-change session (T15.9.5) is redirected to `/change-password` instead |
-| `GET /admin/features`, `GET /admin/metrics`, `GET /admin/latency`, `GET /admin/eval`, `GET /admin/erasure`, `GET /admin/alerts`, `GET /admin/stream` (local only), `GET /admin/audit/events` | yes + role=admin + MFA set | `admin:read`; read-only, no PII in any response (T13.1.7) |
-| `POST /admin/erasure/{id}/purge-now`, `POST /admin/erasure/{id}/retry`, `POST /admin/users/erase`, `POST /admin/users`, `POST /admin/invites`, `GET /admin/invites`, `POST /admin/invites/{id}/revoke` | yes + role=admin + MFA set | `admin:users`; audited (`admin_actions`/`audit_events`); the invite routes are DEC-072 = D1 (T15.9.4/T15.9.5) |
-| `GET /admin/lab/runs`, `POST /admin/lab/run` | yes + role=admin + MFA set, **local only** | Absent (404) with `LAB_ENABLED` off or `ENV=prod` — never a 403 (DEC-028) |
-| any other page route | no | T13.10.1/T13.10.2 (DEBT-057): Next's App Router renders `app/not-found.tsx` with a real HTTP 404 — never a soft-404 200; `/admin` for a non-admin and any real `/api/...` path are unaffected (they are real routes, see below) |
+| `/admin` | yes + role=admin + MFA set on the session | SSR shell proves this server-side before any admin content renders; an ordinary user or a non-stepped-up admin sees a plain denied placeholder; a forced-change session is redirected to `/change-password` instead |
+| `GET /admin/features`, `GET /admin/metrics`, `GET /admin/latency`, `GET /admin/eval`, `GET /admin/erasure`, `GET /admin/alerts`, `GET /admin/stream` (local only), `GET /admin/audit/events` | yes + role=admin + MFA set | `admin:read`; read-only, no PII in any response |
+| `POST /admin/erasure/{id}/purge-now`, `POST /admin/erasure/{id}/retry`, `POST /admin/users/erase`, `POST /admin/users`, `POST /admin/invites`, `GET /admin/invites`, `POST /admin/invites/{id}/revoke` | yes + role=admin + MFA set | `admin:users`; audited (`admin_actions`/`audit_events`); the invite routes are part of invite mode |
+| `GET /admin/lab/runs`, `POST /admin/lab/run` | yes + role=admin + MFA set, **local only** | Absent (404) with `LAB_ENABLED` off or `ENV=prod` — never a 403 |
+| any other page route | no | Next's App Router renders `app/not-found.tsx` with a real HTTP 404 — never a soft-404 200; `/admin` for a non-admin and any real `/api/...` path are unaffected (they are real routes, see below) |
 
 Every path above the backend actually serves is also on the BFF's explicit allow-list
 (`frontend/lib/bffRoutes.ts`) under `/api/...` — a path not listed there is a 404 from the
@@ -417,7 +417,7 @@ own catch-all route handler, never the HTML page above.
 ### 2.8 Unknown route (404)
 
 - Any URL that matches no route (typo, stale link, moved page) renders the custom 404 page
-  (T13.10.1, DEBT-057): the ASCII vault door drawn standing ajar (same geometry formula as the
+: the ASCII vault door drawn standing ajar (same geometry formula as the
   landing page's closed door, `frontend/lib/vaultGeometry.ts`) with a confused stickman who has
   walked out of it and stopped well clear of the frame, large "404 · room not found", the
   heading "This room isn't in the vault.", one sentence of body text, and **exactly one**
