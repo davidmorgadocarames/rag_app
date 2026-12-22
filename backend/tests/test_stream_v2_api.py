@@ -9,6 +9,7 @@ check, Denial-of-Wallet the moment this dormant route launches)."""
 
 from __future__ import annotations
 
+import time
 import uuid
 
 import pytest
@@ -193,3 +194,45 @@ def test_a_canned_greeting_is_exempt_and_still_creates_a_task_at_the_cap(
     )
     assert res.status_code == 200
     assert _task_count(db_engine) == 1
+
+
+# --- block asvs-crypto: stream_events.data is encrypted at rest, never plaintext -----------
+
+
+@pytest.mark.db
+def test_stream_events_data_is_encrypted_at_rest_never_a_plain_json_payload(
+    client: TestClient, db_engine: Engine
+) -> None:
+    """RED-on-old-code proof (asvs-data-docs finding, 2026-12-22): before this block,
+    ``stream_events.data`` stored each event's real payload (``{"text": ...}``,
+    ``{"stage": ...}``, …) in the clear, unlike ``messages.content_encrypted``. Post-block,
+    every row for this task is the ONE opaque ``{"ciphertext": ...}`` shape
+    ``rag_app.streaming.runner`` writes -- never any of the real field names a plaintext
+    event would have carried (``text``/``stage``/``step``/``answer``)."""
+    user = _make_user(db_engine)
+    res = client.post(
+        stream_v2.CHAT_PATH, json={"question": "hello"}, headers=_auth(db_engine, user)
+    )
+    assert res.status_code == 200
+    task_id = res.json()["task_id"]
+
+    deadline = time.monotonic() + 10.0
+    status = None
+    while time.monotonic() < deadline:
+        with db_engine.connect() as conn:
+            status = conn.execute(
+                text("SELECT status FROM stream_tasks WHERE id = :t"), {"t": task_id}
+            ).scalar_one()
+        if status in ("done", "stopped", "error"):
+            break
+        time.sleep(0.05)
+    assert status == "done", f"task never finished (status={status!r})"
+
+    with db_engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT data FROM stream_events WHERE task_id = :t"), {"t": task_id}
+        ).all()
+    assert rows, "no stream_events rows were written"
+    for (data,) in rows:
+        assert set(data.keys()) == {"ciphertext"}, data
+        assert isinstance(data["ciphertext"], str) and data["ciphertext"]
