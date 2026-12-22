@@ -174,19 +174,19 @@ def strip_links(text: str) -> str:
 # regression test that glues 300 extra word characters onto a real email (the exact shape
 # `test_generation.py`'s look-behind tests already exercise).
 #
-# L8 fix (2026-12-22, security review `status/proposals/2026-12-22_revision-seguridad-next.md`,
-# block `sec-small-1`): the domain's FIRST label was capped at 30 characters, so a realistic
-# address like `x@a-very-long-company-subdomain-name-here.example` (first label > 30) was not
-# redacted at all -- an under-redaction leak, the opposite failure mode from the DA-gaps-sec-4
-# note above. DNS's own limit on a single label is 63 octets (RFC 1035 §2.3.4); raised
-# `[\w-]{1,30}` to `[\w-]{1,63}` to cover any label up to that limit. This widens the domain
-# bound from 62 to 95 (63 + 1 + 31) and the EMAIL total from 127 to 160 -- past the OLD
+# L8 fix (2026-12-22 security review, block `sec-small-1`): the domain's FIRST label was
+# capped at 30 characters, so a realistic address like
+# `x@a-very-long-company-subdomain-name-here.example` (first label > 30) was not redacted at
+# all -- an under-redaction leak, the opposite failure mode from the DA-gaps-sec-4 note above.
+# DNS's own limit on a single label is 63 octets (RFC 1035 §2.3.4); raised `[\w-]{1,30}` to
+# `[\w-]{1,63}` to cover any label up to that limit. This widens the domain bound from 62 to
+# 95 (63 + 1 + 31) and the EMAIL total from 127 to 160 -- past the OLD
 # `generation._LOOKBEHIND_CHARS` (128), so that constant was raised too (161, same 1-char
 # margin convention as below) in the same change; see its own comment there. Every quantifier
 # stays a small, FIXED upper bound (no nested/unbounded repetition), so the match is still
 # provably linear in the input length -- no catastrophic backtracking is introduced by
-# widening a bound, only by an unbounded or ambiguous one, which this pattern never has
-# (`test_guardrails.py::test_email_regex_has_no_catastrophic_backtracking_on_a_long_adversarial_input`).
+# widening a bound, only by an unbounded or ambiguous one, which this pattern never has (see
+# `test_guardrails.py`'s own catastrophic-backtracking regression test below).
 _EMAIL_RE = re.compile(r"\b[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{0,31}\b")
 _PHONE_RE = re.compile(r"(?<!\w)(\+?\d[\d .\-()]{7,25}\d)(?!\w)")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")

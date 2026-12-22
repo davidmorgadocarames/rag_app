@@ -201,7 +201,7 @@ def test_email_local_part_longer_than_its_bound_never_matches_past_it() -> None:
     caps make a longer value simply not match as an email at all (consistent with how
     ``_CARD_RE``/``_IBAN_RE`` already treat an over-length digit/alnum run), never a partial
     match whose length creeps past the documented bound."""
-    from rag_app.guardrails import MAX_PII_MATCH_CHARS, _EMAIL_RE
+    from rag_app.guardrails import _EMAIL_RE, MAX_PII_MATCH_CHARS
 
     oversized = ("a" * 150) + "@example.com"
     match = _EMAIL_RE.search(oversized)

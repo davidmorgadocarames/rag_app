@@ -1,5 +1,5 @@
-"""Static check for `deploy/k8s/base/services/valkey.yaml` (L5, security review
-`status/proposals/2026-12-22_revision-seguridad-next.md`, block `sec-small-1`).
+"""Static check for `deploy/k8s/base/services/valkey.yaml` (L5, 2026-12-22 security review,
+block `sec-small-1`).
 
 The Valkey password must never appear as a CLI argument to a process that actually runs with
 the real (expanded) value -- `--requirepass "$VAR"`/`valkey-cli -a "$VAR"` put the secret in
@@ -101,6 +101,6 @@ def test_no_env_var_value_is_ever_interpolated_directly_as_a_cli_flag_argument()
     container = _valkey_container()
     for command in (container["command"], container["readinessProbe"]["exec"]["command"]):
         command_str = _flatten(command)
-        assert not re.search(r"-{1,2}\w*\s+\"?\$\w+\"?", command_str), (
-            f"a CLI flag is followed by an interpolated env var in: {command_str!r}"
-        )
+        assert not re.search(
+            r"-{1,2}\w*\s+\"?\$\w+\"?", command_str
+        ), f"a CLI flag is followed by an interpolated env var in: {command_str!r}"

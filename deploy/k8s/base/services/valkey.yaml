@@ -7,8 +7,8 @@
 # (T16.1.3's sealed secret pattern); NetworkPolicy restricting access to the backend only is
 # T16.4's job (block 16-E, same deferral as the ollama-host NetworkPolicy in T16.0.4).
 #
-# L5 fix (2026-12-22, security review `status/proposals/2026-12-22_revision-seguridad-next.md`,
-# block `sec-small-1`): the password must never be a CLI argument to the long-running process --
+# L5 fix (2026-12-22 security review, block `sec-small-1`): the password must never be a CLI
+# argument to the long-running process --
 # `--requirepass "$VAR"`/`-a "$VAR"` puts the REAL (expanded) value in that process's own
 # `/proc/<pid>/cmdline`, visible via `ps` to anyone who can list processes in the pod/node.
 # `REDISCLI_AUTH` is written to a 0600 config file by `echo` (a shell BUILTIN in every shell
