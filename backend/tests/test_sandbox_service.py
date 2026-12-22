@@ -1,4 +1,4 @@
-"""Tests for the static-verification sandbox runner service (T20.3.1/T20.3.4, block 20-C1).
+"""Tests for the static-verification sandbox runner service (block 20-C1).
 
 Light, no-docker/no-k8s unit tests: tool command construction and output parsing are exercised
 against hand-written, realistic fixtures of each tool's documented JSON format (Bandit, ESLint,
@@ -59,7 +59,12 @@ def test_parse_eslint_output_maps_severity() -> None:
             {
                 "filePath": "/tmp/x.js",
                 "messages": [
-                    {"ruleId": "security/detect-eval-with-expression", "severity": 2, "line": 3, "message": "eval"},
+                    {
+                        "ruleId": "security/detect-eval-with-expression",
+                        "severity": 2,
+                        "line": 3,
+                        "message": "eval",
+                    },
                     {"ruleId": "no-unused-vars", "severity": 1, "line": 7, "message": "unused"},
                 ],
             }
@@ -172,8 +177,31 @@ def test_tool_timeout_kills_the_whole_process_group(
             break
         time.sleep(0.05)
     assert child_pid is not None, "the fake tool never recorded its grandchild's pid"
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)  # signal 0: raises only if the process is gone
+    # Poll instead of a single fixed-delay check: under machine load, os.killpg's SIGKILL still
+    # lands immediately, but the grandchild becomes a ZOMBIE until its new parent (it is
+    # reparented to init once the killed shell script exits) gets around to reaping it -- a
+    # delay that grows with load and has nothing to do with whether the kill worked. A zombie's
+    # pid is not yet freed, so `os.kill(pid, 0)` on it raises nothing (it is still a valid PID
+    # until reaped) even though the process is already dead and doing nothing -- checking only
+    # ProcessLookupError is what made this flaky. Treat "gone" OR "zombie" as the proof the kill
+    # reached the grandchild (a live, still-running process is the only failure case this must
+    # still catch); a short fixed wait would just move the flake to a different load level.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break  # fully gone, possibly already reaped
+        try:
+            with open(f"/proc/{child_pid}/status", encoding="utf-8") as handle:
+                status = handle.read()
+        except OSError:
+            break  # disappeared between the kill(0) and the /proc read
+        if "State:\tZ" in status or "State: Z" in status:
+            break  # dead, awaiting reaping by whichever process inherited it -- not running
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"grandchild pid {child_pid} was still running after the timeout+poll window")
 
 
 def test_tool_nonzero_exit_with_empty_stdout_fails_closed() -> None:
@@ -200,7 +228,9 @@ def test_tool_accepted_nonzero_exit_with_empty_stdout_is_not_a_crash() -> None:
     assert sbx._run_tool(spec, Path("/dev/null")) == []
 
 
-def test_run_analysis_happy_path_with_a_fake_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_analysis_happy_path_with_a_fake_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fake_spec = sbx.ToolSpec(
         name="fake-analyser",
         build_command=lambda path: ["python3", "-c", "import sys; print('{\"results\": []}')"],

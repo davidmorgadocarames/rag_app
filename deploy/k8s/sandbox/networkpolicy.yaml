@@ -1,4 +1,4 @@
-# Default-deny (T20.3.1/T20.3.4, PHASE_PLANNING 20.3: "default-deny with no egress, ingress only
+# Default-deny (this block's own design goal: "default-deny with no egress, ingress only
 # from the worker"). `podSelector: {}` with no `ingress`/`egress` rules under `policyTypes:
 # [Ingress, Egress]` denies EVERY connection both ways for every pod in this namespace -- proven
 # enforced on this project's k3s version (see deploy/k8s/base/ollama/networkpolicy.yaml.tmpl's
@@ -10,7 +10,7 @@
 # `sandbox-runner-ingress` below is the ONLY hole: the runner's own pods may receive inbound
 # traffic on 8090, but only from a pod in the `secrag` namespace labelled
 # `app.kubernetes.io/name: worker`. FORWARD REFERENCE (self-reported boundary, 20-C1): as of this
-# block, `deploy/k8s/base` has no such Deployment yet -- PHASE_PLANNING's D17.2/P17-D2 names the
+# block, `deploy/k8s/base` has no such Deployment yet -- the project's own roadmap names the
 # future async-task runner "worker = same backend image, different command", so `worker` is the
 # expected label, not a confirmed one. If block 17-C1 (or whichever block ships it) gives that
 # Deployment a different `app.kubernetes.io/name`, this selector must be updated at the same time

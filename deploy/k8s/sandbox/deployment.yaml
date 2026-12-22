@@ -1,22 +1,22 @@
-# Sandbox runner Deployment (T20.3.1). Image is a PLACEHOLDER (same X1 pattern as
+# Sandbox runner Deployment. Image is a PLACEHOLDER (same X1 pattern as
 # deploy/k8s/base/backend/deployment.yaml) -- a local image build (image/Dockerfile) sets the
 # real tag; until then this Deployment's pods never start (ErrImagePull, expected). Not referenced
 # by deploy/k8s/base/kustomization.yaml or any overlay (X13, dormant) -- see namespace.yaml.
 #
 # Pod Security `restricted` compliance (unlike deploy/k8s/base/backend, which cannot set these
-# yet -- T16.4 KNOWN BOUNDARY): `runAsNonRoot`, numeric `runAsUser`/`runAsGroup` (10001, same
+# yet -- KNOWN BOUNDARY): `runAsNonRoot`, numeric `runAsUser`/`runAsGroup` (10001, same
 # convention as backend/Dockerfile.jobs's `USER 10001`), `allowPrivilegeEscalation: false`,
 # `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault` and `readOnlyRootFilesystem: true`
 # are all set unconditionally because image/Dockerfile below is built non-root from the start --
 # there is no existing-image blocker here the way there is for backend/frontend.
 #
 # `automountServiceAccountToken: false` + no `serviceAccountName` (defaults to the namespace's
-# `default` SA, but the token is never mounted): "no SA token, no RBAC" (PHASE_PLANNING 20.3) --
-# this pod can never call the Kubernetes API, so a compromised analyser subprocess cannot create
-# or inspect other pods/secrets even if it somehow escaped the container.
+# `default` SA, but the token is never mounted): "no SA token, no RBAC" (a deliberate design goal
+# for this service) -- this pod can never call the Kubernetes API, so a compromised analyser
+# subprocess cannot create or inspect other pods/secrets even if it somehow escaped the container.
 #
 # Read-only root FS means the ONLY writable path is the `scratch` emptyDir below, mounted
-# `medium: Memory` (a tmpfs, never touches a node's disk -- T20.3.1's "read-only root FS + tmpfs").
+# `medium: Memory` (a tmpfs, never touches a node's disk -- this service's own "read-only root FS + tmpfs" design goal).
 # `sandbox_service.py`'s `SANDBOX_WORKDIR` env var points at it, so every snippet file this
 # process ever writes lives there and nowhere else (enforced twice over: the kernel refuses any
 # other path, and the service's own code never tries one).

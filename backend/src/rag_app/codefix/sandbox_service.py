@@ -1,22 +1,23 @@
-"""Static-verification sandbox runner service (T20.3.1, block 20-C1).
+"""Static-verification sandbox runner service (block 20-C1).
 
 Long-lived, generic "analyse this snippet" HTTP service. Deployed as its own container inside a
 dedicated ``secrag-sandbox`` k3d namespace (``deploy/k8s/sandbox/**``): own namespace, a
 namespace-wide default-deny ``NetworkPolicy`` with **no egress at all** and ingress only from the
 backend/worker pod, Pod Security ``restricted`` on that namespace, a read-only root filesystem
 with a ``tmpfs`` scratch mount, CPU/memory/time limits, no ServiceAccount token
-(``automountServiceAccountToken: false``). TF56 (PHASE_TASKS): analysers must never sit next to
-secrets or user data -- this module never imports ``rag_app.config``/``rag_app.settings``/any DB
-or HTTP-client library, so even a fully compromised analyser subprocess has nothing reachable in
-this process's own memory or imports (``test_sandbox_service.py::test_module_has_no_egress_capable_imports``
-pins this at the source level, independent of the k8s NetworkPolicy).
+(``automountServiceAccountToken: false``). A standing project rule: analysers must never sit
+next to secrets or user data -- this module never imports ``rag_app.config``/
+``rag_app.settings``/any DB or HTTP-client library, so even a fully compromised analyser
+subprocess has nothing reachable in this process's own memory or imports
+(``test_sandbox_service.py::test_module_has_no_egress_capable_imports`` pins this at the source
+level, independent of the k8s NetworkPolicy).
 
-Generic by design (Deps-review-2 split, PARALLEL_PLAN 20-C1 notes): this module knows ONLY
+Generic by design (split out from the diff/judge workflow on purpose): this module knows ONLY
 "statically analyse one snippet of source code in one language". It has no knowledge of 20-B's
 diff format, before/after comparison or the behaviour-preservation judge -- those live in
 ``sandbox_client.py`` (block 20-C2), a separate thin HTTP client that calls this service.
 
-**Code is never executed here or anywhere else in SecRAG** (PHASE_PLANNING §20 goal statement):
+**Code is never executed here or anywhere else in SecRAG** (a project-wide design goal):
 every analyser below (Bandit, ESLint, Semgrep CE) is a pure static-analysis tool over the
 snippet's *text* -- none of them runs the snippet as a program.
 
@@ -38,7 +39,7 @@ different trust boundary), and reconciling the two values is 20-C2's job once bo
 Likewise ``SUPPORTED_LANGUAGES`` mirrors ``codefix/input/language.py``'s two-value set (Python and
 JavaScript; TypeScript snippets are tagged ``"javascript"`` and analysed by ESLint configured with
 the TypeScript parser -- the self-contained ESLint config content itself, like the Semgrep CE own
-rule pack (P20-D1), ships with the image and is out of this infra-only block's scope; see the
+rule pack, ships with the image and is out of this infra-only block's scope; see the
 Dockerfile comments).
 """
 
@@ -86,8 +87,8 @@ TOOL_MEMORY_BYTES = int(os.environ.get("SANDBOX_TOOL_MEMORY_BYTES", str(512 * 10
 TOOL_MAX_EXTRA_PROCESSES = int(os.environ.get("SANDBOX_TOOL_MAX_EXTRA_PROCESSES", "16"))
 MAX_TOOL_OUTPUT_BYTES = 1_000_000
 
-# Where the Semgrep rule pack / self-contained ESLint config live inside the image (P20-D1/P20-D3
-# content, out of this infra block's scope -- see the Dockerfile).
+# Where the Semgrep rule pack / self-contained ESLint config live inside the image (their own
+# content is out of this infra block's scope -- see the Dockerfile).
 SEMGREP_RULES_DIR = Path(os.environ.get("SANDBOX_SEMGREP_RULES_DIR", "/opt/sandbox/semgrep-rules"))
 ESLINT_CONFIG_PATH = Path(os.environ.get("SANDBOX_ESLINT_CONFIG", "/opt/sandbox/eslint.config.js"))
 
@@ -121,7 +122,7 @@ class SnippetTooLargeError(SandboxError):
 class ToolTimeoutError(SandboxError):
     """Raised when a tool subprocess exceeds its wall-clock budget. ``_run_tool`` kills the
     child's entire process GROUP (``os.killpg``, not a lone ``proc.kill()``) before raising this
-    (T20.3.4: "time-limit overrun killed"; DA-20-C1 medium finding: a plain ``proc.kill()`` only
+    ("time-limit overrun killed"; DA-20-C1 medium finding: a plain ``proc.kill()`` only
     reaches the direct child, leaving any grandchild process it forked running)."""
 
     def __init__(self, tool: str, timeout: float) -> None:
@@ -130,8 +131,8 @@ class ToolTimeoutError(SandboxError):
 
 
 class ToolMissingError(SandboxError):
-    """Raised when a required analyser binary is not on PATH -- never silently skipped (TF56:
-    an analyser that is absent must never be mistaken for "no findings")."""
+    """Raised when a required analyser binary is not on PATH -- never silently skipped (a
+    standing project rule: an analyser that is absent must never be mistaken for "no findings")."""
 
     def __init__(self, tool: str) -> None:
         super().__init__(f"{tool} is not installed in this image")
@@ -154,7 +155,9 @@ class ToolCrashedError(SandboxError):
     fallback exists only for a genuinely clean exit, not a crash)."""
 
     def __init__(self, tool: str, returncode: int, stderr_excerpt: str) -> None:
-        super().__init__(f"{tool} exited with unexpected code {returncode}: {stderr_excerpt[:200]!r}")
+        super().__init__(
+            f"{tool} exited with unexpected code {returncode}: {stderr_excerpt[:200]!r}"
+        )
         self.tool = tool
         self.returncode = returncode
 
@@ -364,7 +367,9 @@ def _apply_resource_limits() -> None:
     resource.setrlimit(resource.RLIMIT_NPROC, (nproc_ceiling, nproc_ceiling))
 
 
-def _run_tool(spec: ToolSpec, path: Path, *, timeout: float = TOOL_TIMEOUT_SECONDS) -> list[Finding]:
+def _run_tool(
+    spec: ToolSpec, path: Path, *, timeout: float = TOOL_TIMEOUT_SECONDS
+) -> list[Finding]:
     command = spec.build_command(path)
     if shutil.which(command[0]) is None:
         raise ToolMissingError(spec.name)
