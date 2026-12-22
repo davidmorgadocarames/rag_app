@@ -55,21 +55,43 @@ It exports:
 | `DEV_MAILPIT_WEB_PORT` / `DEV_MAILPIT_SMTP_PORT` | Mailpit's two published host ports | `8025` / `1025` |
 | `DEV_PROMETHEUS_PORT` | Prometheus' published host port | `9090` |
 
-The volume name is derived deterministically from the worktree's directory name. The port
-block is chosen on the worktree's FIRST run — starting from a hash of that same directory
-name, the script probes (`ss -ltn`) forward until it finds a block where none of the 6 ports
-has a listener — and then PERSISTED in this worktree's own git dir
-(`$(git rev-parse --git-dir)/secrag-dev-port-base`, untracked). Every later run in the SAME
-worktree reuses the saved block without re-probing, so re-running the script in a second
-shell of a worktree whose own dev stack is already up (holding exactly those 6 ports) still
-gives the same values — the probe only runs once, not every time. Two worktrees with
-different names (almost always) land on different port blocks. A port collision with a
-DIFFERENT worktree's block is still a visible, harmless "address already in use" on
-`docker compose up` (bring the other stack down, or remove this worktree's saved-block file
-to force a fresh probe) — never silent data sharing; the volume name is exact, which is what
-actually prevents the dangerous case. If every block in the probed range is already busy on
-a first run, the script warns on stderr and exits non-zero instead of handing out a busy
-block.
+`COMPOSE_PROJECT_NAME` and `DEV_PGDATA_VOLUME` are always printed first and are derived
+deterministically from the worktree's directory name alone, before anything else the script
+does that could fail — because `eval "$(scripts/dev/worktree_env.sh)"` runs whatever the
+script printed on stdout regardless of its exit code, a failure further down (see below) is
+otherwise invisible to the caller, and the one thing that must never be silent is a worktree
+falling back to the shared, real `rag_ia_pgdata` volume.
+
+The port block is chosen on the worktree's FIRST run — starting from a hash of the same
+directory name, the script probes (`ss -ltn`) forward until it finds a block where none of
+the 6 ports has a listener AND no other worktree has already saved that same block (even one
+whose own dev stack is currently down — see below) — and then PERSISTED in this worktree's
+own git dir (`$(git rev-parse --git-dir)/secrag-dev-port-base`, untracked). Every later run
+in the SAME worktree reuses the saved block without re-probing, so re-running the script in a
+second shell of a worktree whose own dev stack is already up (holding exactly those 6 ports)
+still gives the same values — the probe only runs once, not every time. A saved value that
+is missing, not a plain number, outside the 25000–28990 range or not a multiple of 10 is
+treated as stale: the script falls back to a fresh probe and overwrites the file. A port
+collision with a block nobody has saved yet is still a visible, harmless "address already in
+use" on `docker compose up` (bring the other stack down, or remove this worktree's
+saved-block file to force a fresh probe) — never silent data sharing; the volume name is
+exact, which is what actually prevents the dangerous case.
+
+The probe also treats every OTHER worktree's own saved block as busy, even while that
+worktree's stack is down and nothing is listening on it yet — otherwise two worktrees whose
+names hash to the same starting block could both save it and permanently collide the moment
+both stacks come up, since a saved block is never re-checked once persisted.
+
+If every block in the probed range is already busy (or already saved by another worktree) on
+a first run, the script warns on stderr and exits non-zero **without printing any
+`DEV_*_PORT` line** — but it has already printed `COMPOSE_PROJECT_NAME` and
+`DEV_PGDATA_VOLUME` by that point, so the worktree is still never left pointed at the shared
+volume. A non-zero exit from this script is otherwise lost once wrapped in
+`eval "$(...)"` — check the output of a plain `scripts/dev/worktree_env.sh` run if `docker
+compose up` later fails with unexpected port defaults. If the port block was probed but the
+save-file write itself fails (for example a read-only filesystem), the script only warns on
+stderr and still prints that block's `DEV_*_PORT` lines for this run — it will simply be
+probed again next time instead of reused.
 
 The main checkout never needs any of this: `worktree_env.sh` detects it (`git rev-parse
 --git-dir` equals `--git-common-dir`) and exits without printing anything, so its existing

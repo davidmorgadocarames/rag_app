@@ -558,8 +558,18 @@ def test_refresh_fails_for_an_unknown_block(tmp_path: Path) -> None:
     assert "no worktree at" in proc.stdout + proc.stderr
 
 
-# --- A4 (flaky-test review 2026-12-22): scripts/dev/worktree_env.sh probes for a genuinely
-# free port block instead of trusting the hash alone -------------------------------------
+# --- scripts/dev/worktree_env.sh: a linked worktree's dev-stack port block is probed for a
+# genuinely free range, reused across runs, and never silently shared with a sibling --------
+
+
+def _absolute_git_dir(path: Path) -> Path:
+    out = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--absolute-git-dir"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return Path(out)
 
 
 def _make_repo_with_worktree_env(tmp_path: Path) -> Path:
@@ -598,7 +608,7 @@ def _worktree_env(wt_dir: Path) -> dict[str, str]:
 @needs_tools
 @needs_ss
 def test_worktree_env_probes_past_an_occupied_block_to_a_free_one(tmp_path: Path) -> None:
-    """A4: two linked worktrees that share the exact same directory BASENAME ("demo-block",
+    """Two linked worktrees that share the exact same directory BASENAME ("demo-block",
     under two different parents) hash to the exact same starting port block -- a real,
     reproducible instance of the "~100 worktrees over 400 blocks collide" scenario, not a
     brute-forced hash preimage. Once the first worktree's block is occupied (a real listener,
@@ -652,13 +662,13 @@ def test_worktree_env_probes_past_an_occupied_block_to_a_free_one(tmp_path: Path
 def test_worktree_env_reuses_its_saved_block_while_its_own_ports_are_busy(
     tmp_path: Path,
 ) -> None:
-    """DA-1 (fix round 1, 2026-12-22): a SECOND run of worktree_env.sh in the SAME worktree --
-    e.g. a second shell, after the first shell's `docker compose up` already occupies the
-    derived block -- must give back the exact SAME block, not re-probe past its own (now
-    busy) port into a different one. **Fails on old code**: the old script re-probed on every
-    run with no notion of "my own stack already holds these ports", so occupying the first
-    run's DEV_DB_PORT (standing in for the worktree's own dev stack being up) made the second
-    run land on a different block."""
+    """A SECOND run of worktree_env.sh in the SAME worktree -- e.g. a second shell, after the
+    first shell's `docker compose up` already occupies the derived block -- must give back
+    the exact SAME block, not re-probe past its own (now busy) port into a different one.
+    **Fails on old code**: an older version of this script re-probed on every run with no
+    notion of "my own stack already holds these ports", so occupying the first run's
+    DEV_DB_PORT (standing in for the worktree's own dev stack being up) made the second run
+    land on a different block."""
     repo = _make_repo_with_worktree_env(tmp_path)
     wt = tmp_path / "ws" / "solo-block"
     wt.parent.mkdir(parents=True)
@@ -689,9 +699,14 @@ def test_worktree_env_reuses_its_saved_block_while_its_own_ports_are_busy(
 def test_worktree_env_warns_and_fails_when_every_block_is_busy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DA-3 (fix round 1, 2026-12-22): if the probe never finds a free block (stubbed `ss`
-    always reports every candidate port as listening), the script must warn on stderr and
-    exit non-zero instead of printing export lines for a block it never confirmed was free."""
+    """If the probe never finds a free block (stubbed `ss` always reports every candidate
+    port as listening), the script must warn on stderr and exit non-zero, printing no
+    DEV_*_PORT lines for a block it never confirmed was free. It must still print
+    COMPOSE_PROJECT_NAME and DEV_PGDATA_VOLUME before that failure: a caller doing
+    `eval "$(scripts/dev/worktree_env.sh)"` never sees the non-zero exit code (`eval` of a
+    command substitution only ever returns the exit status of whatever was printed, here
+    nothing), so those two exports are what keeps the worktree off the shared, real
+    rag_ia_pgdata volume even when the port step fails."""
     repo = _make_repo_with_worktree_env(tmp_path)
     wt = tmp_path / "ws" / "all-busy-block"
     wt.parent.mkdir(parents=True)
@@ -716,4 +731,68 @@ def test_worktree_env_warns_and_fails_when_every_block_is_busy(
     )
     assert proc.returncode != 0, proc.stdout + proc.stderr
     assert "busy" in proc.stderr.lower()
-    assert "export " not in proc.stdout
+    assert "DEV_DB_PORT" not in proc.stdout
+    assert "export COMPOSE_PROJECT_NAME=rag_ia_all-busy-block" in proc.stdout
+    assert "export DEV_PGDATA_VOLUME=rag_ia_pgdata_all-busy-block" in proc.stdout
+
+
+@needs_tools
+@needs_ss
+def test_worktree_env_treats_a_siblings_saved_block_as_busy_even_while_its_stack_is_down(
+    tmp_path: Path,
+) -> None:
+    """Two linked worktrees sharing the exact same directory basename ("demo-block", under
+    two different parents, as in the collision test above) hash to the same starting block.
+    Worktree A's first run persists that block with NO real listener bound to it (its stack
+    is down). Worktree B's first run must still treat that saved block as busy and land on a
+    different one -- otherwise both worktrees would save the SAME block, and the very next
+    time both stacks come up they would collide, with neither side ever probing past it again
+    (the saved value is reused, not re-checked). **Fails on old code**: a version of this
+    script that only consulted `ss` and ignored other worktrees' saved files would let B save
+    the exact same block A already saved, since nothing is listening on it yet."""
+    repo = _make_repo_with_worktree_env(tmp_path)
+    parent_a = tmp_path / "ws-a2"
+    parent_b = tmp_path / "ws-b2"
+    parent_a.mkdir()
+    parent_b.mkdir()
+    wt_a = parent_a / "demo-block"
+    wt_b = parent_b / "demo-block"
+    _git(repo, "worktree", "add", "-b", "branch-a2", str(wt_a))
+    _git(repo, "worktree", "add", "-b", "branch-b2", str(wt_b))
+
+    env_a = _worktree_env(wt_a)
+    base_a = int(env_a["DEV_DB_PORT"])
+    assert (_absolute_git_dir(wt_a) / "secrag-dev-port-base").read_text().strip() == str(base_a)
+
+    # Worktree A's stack is down (nothing listening on base_a) -- its saved file is the only
+    # thing telling worktree B that block is taken.
+    env_b = _worktree_env(wt_b)
+    base_b = int(env_b["DEV_DB_PORT"])
+
+    assert base_b != base_a, "worktree B reused worktree A's saved (but currently idle) block"
+
+
+@needs_tools
+@needs_ss
+@pytest.mark.parametrize("stale_value", ["abc", "25005", "30000", ""])
+def test_worktree_env_reprobes_and_overwrites_a_stale_or_corrupt_saved_value(
+    tmp_path: Path, stale_value: str
+) -> None:
+    """A saved value that is not a plain number (`abc`), not on a 10-port boundary (`25005`),
+    or outside the probed 25000-28990 range (`30000`), or an empty file, must be treated as
+    stale: the script falls back to a fresh probe and overwrites the file with a valid block
+    instead of using the bad value or leaving it on disk unchanged."""
+    repo = _make_repo_with_worktree_env(tmp_path)
+    wt = tmp_path / "ws" / "stale-block"
+    wt.parent.mkdir(parents=True)
+    _git(repo, "worktree", "add", "-b", "branch-stale", str(wt))
+
+    save_file = _absolute_git_dir(wt) / "secrag-dev-port-base"
+    save_file.write_text(stale_value, encoding="utf-8")
+
+    env = _worktree_env(wt)
+    base = int(env["DEV_DB_PORT"])
+    assert 25000 <= base <= 28990
+    assert (base - 25000) % 10 == 0
+
+    assert save_file.read_text(encoding="utf-8").strip() == str(base)
