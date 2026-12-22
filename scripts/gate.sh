@@ -1419,6 +1419,22 @@ E2E_INACTIVE_DEACTIVATED_EMAIL="e2e-inactive-deactivated@example.test"
 # directly-seeded fixture in this file).
 E2E_REQPANEL_ADMIN_EMAIL="e2e-reqpanel-admin@example.test"
 E2E_REQPANEL_USER_EMAIL="e2e-reqpanel-user@example.test"
+# T15.24.1 fix round 1: admin-dashboard.spec.ts's "Admin panel link never shown to a
+# non-admin, even after a real step-up" test used to reuse E2E_PLAIN_USER_EMAIL for its own
+# from-scratch enrolment -- that account is now seeded `--with-mfa` (bare-login-only
+# dormant.spec.ts/stream-v2.spec.ts need it already enrolled), which would make a SECOND
+# from-scratch enrolment on it impossible (an already-enabled record shows the re-enrol UI,
+# never "Start enrolment"). A dedicated, never-pre-seeded account keeps that test's own real
+# first-time enrolment proof intact.
+E2E_NONADMIN_ENROLL_EMAIL="e2e-nonadmin-enroll@example.test"
+# T15.24.1 fix round 1: sessions.spec.ts's "Admin button shown to a real admin" test used to
+# reuse E2E_ADMIN_EMAIL for a bare login expecting /chat -- that account must stay
+# un-enrolled (admin-dashboard.spec.ts enrols it for real, for ITS OWN test, with its own
+# random secret) and workers>1 (playwright.config.ts) means the two spec FILES can run
+# concurrently, so sharing one account between a "stays un-enrolled" spec and a
+# "needs-already-enrolled" spec is not just ugly, it is a real race. A dedicated,
+# `--with-mfa` account removes the race.
+E2E_SESSIONS_ADMIN_EMAIL="e2e-sessions-admin@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -1446,6 +1462,14 @@ ensure_e2e_env() {
       echo "E2E_CLIENT_IP_KEY=$(openssl rand -hex 16)"
       echo "E2E_MASTER_KEY=$("$PY" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
       echo "E2E_ADMIN_PASSWORD=$(openssl rand -hex 24)"
+      # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): every seeded e2e/security-headers
+      # account now needs an enabled UserMfa row before login works at all. ONE shared,
+      # test-only TOTP secret (pyotp's own RFC 4648 base32 generator, a backend dependency
+      # -- never a hand-typed literal) for every seeded account in this gate run; never
+      # valid in production (this file is git-ignored, 0600, scoped to one throwaway e2e
+      # stack, regenerated fresh whenever missing -- same lifecycle as E2E_ADMIN_PASSWORD
+      # above, which every seeded account already shares the same way).
+      echo "E2E_TOTP_SECRET=$("$PY" -c 'import pyotp; print(pyotp.random_base32())')"
     } >"$E2E_ENV.tmp" && mv -f "$E2E_ENV.tmp" "$E2E_ENV"
   )
 }
@@ -1592,6 +1616,17 @@ e2e_start_stack() {
 # decrypted right now". Every account seeded here had simply never sent a chat message
 # before (enrol/MFA/admin-panel/erasure-target checks don't decrypt anything) -- nothing
 # wakeup.spec.ts's OWN BFF/wake-up code could have caused.
+# T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): login() now forces EVERY account through
+# an MFA step before a session is usable -- a seeded account with no UserMfa row at all is
+# correctly forced to the SAME enrolment screen a real first login would see, and most
+# accounts below are LEFT THAT WAY ON PURPOSE: their own spec enrols MFA for real through
+# the UI (DEBT-051/DEC-041's precedent), and a pre-seeded record would make `enrolAndStepUp
+# Mfa`'s "Start enrolment" flow unreachable (an ALREADY-enabled record shows the re-enrol/
+# step-up UI instead). `--with-mfa` is opt-in, passed only for accounts whose OWN spec does
+# nothing but a bare login (no enrolment/step-up call anywhere for that email) -- those
+# would otherwise never get past the forced-enrolment gate at all with no human to click
+# through it. Every `--with-mfa` account shares the ONE `E2E_TOTP_SECRET` generated above
+# (frontend/e2e/helpers.ts's `loginAndReachChat` computes the same code from it).
 e2e_seed_admin() {
   (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
@@ -1603,17 +1638,17 @@ e2e_seed_admin() {
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ERASE_TARGET_EMAIL" --role user) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
-    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAIN_USER_EMAIL" --role user) \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAIN_USER_EMAIL" --role user --with-mfa) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
-    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_EMAIL" --role user) \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_EMAIL" --role user --with-mfa) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
-    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAN_PANEL_EMAIL" --role user) \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAN_PANEL_EMAIL" --role user --with-mfa) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
-    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_EMAIL" --role user) \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_EMAIL" --role user --with-mfa) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ACCESS_MODES_ADMIN_EMAIL" --role admin) \
@@ -1635,7 +1670,13 @@ e2e_seed_admin() {
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_ADMIN_EMAIL" --role admin) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_USER_EMAIL" --role user)
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_USER_EMAIL" --role user) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_NONADMIN_ENROLL_EMAIL" --role user) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_ADMIN_EMAIL" --role admin --with-mfa)
 }
 
 step_e2e() {
@@ -1740,6 +1781,9 @@ step_e2e() {
     E2E_INACTIVE_DEACTIVATED_EMAIL="$E2E_INACTIVE_DEACTIVATED_EMAIL" \
     E2E_REQPANEL_ADMIN_EMAIL="$E2E_REQPANEL_ADMIN_EMAIL" \
     E2E_REQPANEL_USER_EMAIL="$E2E_REQPANEL_USER_EMAIL" \
+    E2E_NONADMIN_ENROLL_EMAIL="$E2E_NONADMIN_ENROLL_EMAIL" \
+    E2E_SESSIONS_ADMIN_EMAIL="$E2E_SESSIONS_ADMIN_EMAIL" \
+    E2E_TOTP_SECRET="$E2E_TOTP_SECRET" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
@@ -1781,7 +1825,10 @@ step_security-headers() {
   fi
 
   e2e_start_stack "$GATE_STATE/security-headers" || return 1
-  # DEC-036: seed this step's own admin (same mechanism as e2e_seed_admin) for the /admin walk.
+  # DEC-036: seed this step's own admin (same mechanism as e2e_seed_admin) for the /admin
+  # walk -- left genuinely un-enrolled (no --with-mfa) on purpose: the spec itself enrols
+  # MFA for real through the UI (DEBT-051/DEC-041's precedent), same as every other admin
+  # account below this one in e2e_seed_admin's own definition.
   (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SECHDR_ADMIN_EMAIL" --role admin) \
     || return 1

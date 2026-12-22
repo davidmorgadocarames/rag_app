@@ -31,7 +31,13 @@
 // generic success message) without spending any of that budget.
 import { expect, test } from "@playwright/test";
 
-import { enrolAndStepUpMfa, loginAndReachChat, stepUpOnlyMfa, uniqueEmail } from "./helpers.ts";
+import {
+  completeForcedEnrollment,
+  enrolAndStepUpMfa,
+  loginAndReachChat,
+  stepUpOnlyMfa,
+  uniqueEmail,
+} from "./helpers.ts";
 import { extractToken, waitForEmailBody } from "./mailpit.ts";
 
 const ADMIN_EMAIL = process.env.E2E_ACCESS_MODES_ADMIN_EMAIL;
@@ -53,8 +59,10 @@ let adminSecret: string | undefined;
 test("admin creates an invite, the link is shown once and never persisted, then invite->register->login reaches chat", async ({
   page,
 }) => {
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): un-enrolled on purpose (its own real
+  // first-time enrolment below), so the forced-login gate lands it on /account/security.
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page).toHaveURL(/\/account\/security$/);
   adminSecret = await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
@@ -126,7 +134,9 @@ test("admin creates an invite, the link is shown once and never persisted, then 
 });
 
 test("admin revokes a pending invite", async ({ page }) => {
-  await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
+  // T15.24.1 fix round 1: already enrolled (the first test above) -- pass its real secret
+  // so this bare login can complete the now-mandatory login-MFA code step too.
+  await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string, adminSecret);
   await expect(page).toHaveURL(/\/chat$/);
   await stepUpOnlyMfa(page, adminSecret as string);
 
@@ -149,7 +159,8 @@ test("admin creates a user; the set-password link (via e-mail) unblocks a real l
   const apiBase = process.env.MAILPIT_API_URL;
   if (!apiBase) throw new Error("MAILPIT_API_URL not set (scripts/gate.sh's step_e2e)");
 
-  await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
+  // T15.24.1 fix round 1: same `adminSecret` override as the earlier reuse above.
+  await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string, adminSecret);
   await expect(page).toHaveURL(/\/chat$/);
   await stepUpOnlyMfa(page, adminSecret as string);
 
@@ -185,5 +196,7 @@ test("admin creates a user; the set-password link (via e-mail) unblocks a real l
   await page.getByPlaceholder("email").fill(email);
   await page.getByPlaceholder(/password/).fill(password);
   await page.getByRole("button", { name: "ENTER" }).click();
-  await expect(page).toHaveURL(/\/chat$/);
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): this admin-created account has no MFA
+  // either -- the forced-login gate lands it on /account/security, never /chat.
+  await completeForcedEnrollment(page, password);
 });

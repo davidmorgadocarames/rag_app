@@ -28,14 +28,23 @@ const ERASE_TARGET_EMAIL = process.env.E2E_ERASE_TARGET_EMAIL;
 // T13.7.5/DEBT-051: same reasoning as ERASE_TARGET_EMAIL above -- seeded directly (role
 // "user") rather than self-registered, so the "a plain user never sees Admin panel" check
 // below never adds to the real `/auth/register` signup-velocity budget this step's other
-// tests already use (found blocking an unrelated test for real, scripts/gate.sh's own
-// E2E_PLAIN_USER_EMAIL comment has the detail).
-const PLAIN_USER_EMAIL = process.env.E2E_PLAIN_USER_EMAIL;
+// tests already use (found blocking an unrelated test for real).
+//
+// T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): this used to reuse E2E_PLAIN_USER_EMAIL,
+// but that account is now seeded `--with-mfa` for dormant.spec.ts/stream-v2.spec.ts's own
+// bare-login-only use, which would make THIS test's own real first-time self-enrolment
+// unreachable (an already-enabled record shows the re-enrol UI, never "Start enrolment").
+// A dedicated, never-pre-seeded account keeps that proof intact.
+const NONADMIN_ENROLL_EMAIL = process.env.E2E_NONADMIN_ENROLL_EMAIL;
 
 test.skip(
-  !ADMIN_EMAIL || !ADMIN2_EMAIL || !ADMIN_PASSWORD || !ERASE_TARGET_EMAIL || !PLAIN_USER_EMAIL,
+  !ADMIN_EMAIL ||
+    !ADMIN2_EMAIL ||
+    !ADMIN_PASSWORD ||
+    !ERASE_TARGET_EMAIL ||
+    !NONADMIN_ENROLL_EMAIL,
   "E2E_ADMIN_EMAIL/E2E_ADMIN2_EMAIL/E2E_ADMIN_PASSWORD/E2E_ERASE_TARGET_EMAIL/" +
-    "E2E_PLAIN_USER_EMAIL not set -- only scripts/gate.sh's step_e2e sets these",
+    "E2E_NONADMIN_ENROLL_EMAIL not set -- only scripts/gate.sh's step_e2e sets these",
 );
 
 // T13.8.4-T13.8.6/13-G2: the redesigned shell -- header, KPI tiles, the Triage section (the
@@ -44,8 +53,11 @@ test.skip(
 test("an admin can enrol MFA, step up, and see the redesigned dashboard shell", async ({
   page,
 }) => {
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): this seeded admin is deliberately left
+  // un-enrolled (that is the whole point of this test -- a REAL first-time enrolment
+  // through the UI), so the forced-login gate lands it on /account/security, never /chat.
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page).toHaveURL(/\/account\/security$/);
 
   adminSecret = await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
@@ -187,8 +199,9 @@ test("an admin can enrol MFA, step up, and see the redesigned dashboard shell", 
 });
 
 test("the admin can erase another account's data through the erasure panel", async ({ page }) => {
+  // T15.24.1 fix round 1: un-enrolled on purpose (its own real first-time enrolment below).
   await loginAndReachChat(page, ADMIN2_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page).toHaveURL(/\/account\/security$/);
   await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
@@ -223,7 +236,11 @@ test("an already-enrolled admin steps up in a brand-new session without re-enrol
   const context = await browser.newContext();
   const freshPage = await context.newPage();
   try {
-    await loginAndReachChat(freshPage, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
+    // T15.24.1 fix round 1: ADMIN_EMAIL is already enrolled (the first test above) with its
+    // own real secret (`adminSecret`) -- passed explicitly so this bare login can complete
+    // the now-mandatory login-MFA code step too (the shared `E2E_TOTP_SECRET` fallback would
+    // be the WRONG code for this account).
+    await loginAndReachChat(freshPage, ADMIN_EMAIL as string, ADMIN_PASSWORD as string, adminSecret);
     await expect(freshPage).toHaveURL(/\/chat$/);
 
     await stepUpOnlyMfa(freshPage, adminSecret as string);
@@ -246,9 +263,12 @@ test("an already-enrolled admin steps up in a brand-new session without re-enrol
   }
 
   // A plain (non-admin) user, seeded with role "user" and self-enrolled -- never sees the
-  // link.
-  await loginAndReachChat(page, PLAIN_USER_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
+  // link. T15.24.1 fix round 1: a DEDICATED, never-pre-seeded account (NONADMIN_ENROLL_
+  // EMAIL, not E2E_PLAIN_USER_EMAIL any more) -- E2E_PLAIN_USER_EMAIL is now seeded
+  // `--with-mfa` for dormant.spec.ts/stream-v2.spec.ts's own bare-login-only use, which
+  // would make THIS test's own real first-time enrolment unreachable.
+  await loginAndReachChat(page, NONADMIN_ENROLL_EMAIL as string, ADMIN_PASSWORD as string);
+  await expect(page).toHaveURL(/\/account\/security$/);
   await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
   // Same page `enrolAndStepUpMfa` left it on (no reload): a real step-up just completed,
   // so this genuinely proves the probe returned 403 for a non-admin, not merely "nobody
@@ -275,7 +295,8 @@ test("the seeded dashboard matches the mockup's palette across every section (vi
   const context = await browser.newContext();
   const page = await context.newPage();
   try {
-    await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
+    // T15.24.1 fix round 1: same `adminSecret` override as the earlier step-up-only test.
+    await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string, adminSecret);
     await expect(page).toHaveURL(/\/chat$/);
     await stepUpOnlyMfa(page, adminSecret as string);
 

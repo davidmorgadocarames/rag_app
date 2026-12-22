@@ -142,8 +142,10 @@ test("an admin filters the live request log and applies suspend/block/switch-off
     expect(resp.status()).toBe(401);
   }
 
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): un-enrolled on purpose (its own real
+  // first-time enrolment below), so the forced-login gate lands it on /account/security.
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page).toHaveURL(/\/account\/security$/);
   await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   try {

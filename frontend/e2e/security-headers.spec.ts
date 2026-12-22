@@ -14,6 +14,7 @@ import { expect, test } from "@playwright/test";
 import type { ConsoleMessage, Page, Response } from "@playwright/test";
 
 import {
+  completeForcedEnrollment,
   enrolAndStepUpMfa,
   loginAndReachChat,
   openVaultDoor,
@@ -73,7 +74,9 @@ test("every page (logged out and in) serves the required headers with zero CSP v
   const email = uniqueEmail("sechdr");
   const password = "correct-horse-battery-staple";
   await registerAndReachChat(page, email, password);
-  await expect(page).toHaveURL(/\/chat$/);
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): a brand-new account lands on the forced
+  // enrolment screen, never /chat, until this completes it.
+  await completeForcedEnrollment(page, password);
   // The navigation above already happened; re-visit explicitly to capture & assert this
   // page's own top-level response headers (goto returns the navigation's own response).
   await visit(page, "/chat");
@@ -130,8 +133,11 @@ test("the admin dashboard serves the required headers with zero CSP violations",
     if (CSP_VIOLATION_RE.test(msg.text())) violations.push(`${page.url()}: ${msg.text()}`);
   });
 
+  // T15.24.1 fix round 1: this seeded admin is deliberately left un-enrolled (DEBT-051/
+  // DEC-041 precedent -- `enrolAndStepUpMfa` right below does a REAL first-time enrolment
+  // through the UI), so the forced-login gate lands it on /account/security, never /chat.
   await loginAndReachChat(page, SECHDR_ADMIN_EMAIL as string, SECHDR_ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page).toHaveURL(/\/account\/security$/);
   await enrolAndStepUpMfa(page, SECHDR_ADMIN_PASSWORD as string);
 
   await visit(page, "/admin");
