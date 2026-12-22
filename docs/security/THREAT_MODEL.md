@@ -389,11 +389,10 @@ single-replica/multi-instance half DEBT-097 tracks for 16-D).
 T21.0.3 (block `21-A`): five new trust-boundary entries for the synthetic company "Acme Ltd"
 enterprise agent (`enterprise_agent`, dormant until 21-P, X13 — but every security control
 below is never itself dormant, X13). Every row is `planned` — the controls land in the
-`21-B`…`21-F3` blocks named in each Notes cell (21-0 re-check block map,
-`status/blocks/21-0.md`) — with a Test ID pointing at either the eval-harness set that will
-prove it (`eval/enterprise/*.jsonl`, T21.5.1, the E-set IDs §21.5 `PHASE_PLANNING.md`
-describes) or, where the property is a deterministic access check rather than a probabilistic
-eval item, the future task itself. **Soft edge with `asvs-audit`** (DEC-156): both blocks may
+`21-B`…`21-F3` blocks named in each Notes cell (the `21-0` re-check block map) — with a Test ID
+pointing at either the eval-harness set that will prove it (`eval/enterprise/*.jsonl`, T21.5.1,
+the E-set IDs described in §21.5) or, where the property is a deterministic access check rather
+than a probabilistic eval item, the future task itself. **Soft edge with `asvs-audit`** (DEC-156): both blocks may
 edit this file; whoever lands second rebases, no code coupling.
 
 | ID | Entry | Status | Defence difficulty | Attack level | Phase | Test ID | Notes |

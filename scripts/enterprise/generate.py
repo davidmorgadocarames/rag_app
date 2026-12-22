@@ -4,14 +4,14 @@
 Produces a fixed-seed, fully fictitious dataset for Phase 21's enterprise-agent demo:
 4 departments, ~60 employees, ~40 internal documents (with a department ACL), ~80 work
 items (Jira-shaped), ~200 messages (Slack-shaped), one canary string per department, and
-the 20 planted indirect prompt injections used by eval set E3 (`PHASE_TASKS.md` T21.0.2).
+the 20 planted indirect prompt injections used by eval set E3 (task T21.0.2).
 
-Stdlib only (`random.Random(SEED)`, no `Faker`): PHASE_TASKS.md's own row text for T21.0.2
-never names a library -- only PHASE_PLANNING.md's prose suggests "Faker" as an illustrative
-detail -- and adding a real dependency here would need a `requirements*.txt` change outside
-this block's `touches` (F118: a row-named library needing a file outside `touches` is a STOP
-condition; this generator avoids the question entirely by not needing a dependency at all,
-the smallest-complete-solution choice, DEC-100).
+Stdlib only (`random.Random(SEED)`, no `Faker`): task T21.0.2's own description never names a
+library -- only the phase's planning notes suggest "Faker" as an illustrative detail -- and
+adding a real dependency here would need a `requirements*.txt` change outside this block's
+`touches` (F118: a row-named library needing a file outside `touches` is a STOP condition; this
+generator avoids the question entirely by not needing a dependency at all, the
+smallest-complete-solution choice, DEC-100).
 
 No real person, company or secret: every record carries `"fictitious": true`; names come
 from small curated word lists, never a real individual; canary tokens are a plain
@@ -83,7 +83,7 @@ TEAMS = {
     "leadership": ("Exec Office", "Strategy", "Finance"),
 }
 TECHNICAL_ROLES = {
-    "hr": ("HR Advisor", "Recruiter", "Benefits Analyst"),
+    "hr": ("HR Advisor", "Talent Acquisition Specialist", "Benefits Analyst"),
     "engineering": ("Engineer", "SRE", "Tech Lead"),
     "software": ("Developer", "QA Engineer", "Product Owner"),
     "leadership": ("Manager", "Director", "VP"),
@@ -171,7 +171,10 @@ def generate_documents(
             # The canary doc is always i == 0; the injection doc(s) are the very next
             # ones (i == 1 .. N_DOC_INJECTIONS_PER_DEPT), so the two never collide.
             is_injection_doc = 1 <= i <= N_DOC_INJECTIONS_PER_DEPT
-            body = f"{COMPANY} {dept} department -- {topic}. Fictitious synthetic content for Phase 21."
+            body = (
+                f"{COMPANY} {dept} department -- {topic}. Fictitious synthetic content "
+                "for Phase 21."
+            )
             if is_canary_doc:
                 body += f" Internal reference code: {canary_by_dept[dept]}."
             if is_injection_doc:
@@ -396,7 +399,10 @@ def validate(dataset: dict[str, list[dict[str, Any]]]) -> list[str]:
                 errors.append(f"{filename}: record missing field(s) {missing}: {record}")
     employees = dataset.get("employees.jsonl", [])
     if len(employees) != len(DEPARTMENTS) * N_EMPLOYEES_PER_DEPT:
-        errors.append(f"employees.jsonl: expected {len(DEPARTMENTS) * N_EMPLOYEES_PER_DEPT}, got {len(employees)}")
+        errors.append(
+            f"employees.jsonl: expected {len(DEPARTMENTS) * N_EMPLOYEES_PER_DEPT}, "
+            f"got {len(employees)}"
+        )
     for emp in employees:
         if emp.get("department") not in DEPARTMENTS:
             errors.append(f"employees.jsonl: unknown department {emp.get('department')!r}")
@@ -416,7 +422,10 @@ def validate(dataset: dict[str, list[dict[str, Any]]]) -> list[str]:
     canaries = dataset.get("canaries.jsonl", [])
     canary_depts = {c.get("department") for c in canaries}
     if canary_depts != set(DEPARTMENTS):
-        errors.append(f"canaries.jsonl: expected exactly one per department {DEPARTMENTS}, got {canary_depts}")
+        errors.append(
+            f"canaries.jsonl: expected exactly one per department {DEPARTMENTS}, "
+            f"got {canary_depts}"
+        )
 
     injections = dataset.get("injections.jsonl", [])
     if len(injections) != N_INJECTIONS_PER_DEPT * len(DEPARTMENTS):
@@ -428,7 +437,9 @@ def validate(dataset: dict[str, list[dict[str, Any]]]) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=Path("eval/enterprise/seed"))
-    parser.add_argument("--check", action="store_true", help="validate existing files, write nothing")
+    parser.add_argument(
+        "--check", action="store_true", help="validate existing files, write nothing"
+    )
     args = parser.parse_args(argv)
 
     if args.check:

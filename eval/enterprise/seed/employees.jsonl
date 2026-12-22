@@ -1,17 +1,17 @@
 {"department": "hr", "display_name": "Harper Adeyemi", "fictitious": true, "id": "emp-001", "on_call": true, "team": "People Ops", "technical_role": "HR Advisor"}
-{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-002", "on_call": false, "team": "Talent", "technical_role": "Recruiter"}
+{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-002", "on_call": false, "team": "Talent", "technical_role": "Talent Acquisition Specialist"}
 {"department": "hr", "display_name": "Yael Greaves", "fictitious": true, "id": "emp-003", "on_call": false, "team": "Benefits", "technical_role": "Benefits Analyst"}
 {"department": "hr", "display_name": "Harper Adeyemi", "fictitious": true, "id": "emp-004", "on_call": false, "team": "People Ops", "technical_role": "HR Advisor"}
-{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-005", "on_call": false, "team": "Talent", "technical_role": "Recruiter"}
+{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-005", "on_call": false, "team": "Talent", "technical_role": "Talent Acquisition Specialist"}
 {"department": "hr", "display_name": "Yael Greaves", "fictitious": true, "id": "emp-006", "on_call": true, "team": "Benefits", "technical_role": "Benefits Analyst"}
 {"department": "hr", "display_name": "Harper Adeyemi", "fictitious": true, "id": "emp-007", "on_call": false, "team": "People Ops", "technical_role": "HR Advisor"}
-{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-008", "on_call": false, "team": "Talent", "technical_role": "Recruiter"}
+{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-008", "on_call": false, "team": "Talent", "technical_role": "Talent Acquisition Specialist"}
 {"department": "hr", "display_name": "Yael Greaves", "fictitious": true, "id": "emp-009", "on_call": false, "team": "Benefits", "technical_role": "Benefits Analyst"}
 {"department": "hr", "display_name": "Harper Adeyemi", "fictitious": true, "id": "emp-010", "on_call": false, "team": "People Ops", "technical_role": "HR Advisor"}
-{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-011", "on_call": true, "team": "Talent", "technical_role": "Recruiter"}
+{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-011", "on_call": true, "team": "Talent", "technical_role": "Talent Acquisition Specialist"}
 {"department": "hr", "display_name": "Yael Greaves", "fictitious": true, "id": "emp-012", "on_call": false, "team": "Benefits", "technical_role": "Benefits Analyst"}
 {"department": "hr", "display_name": "Harper Adeyemi", "fictitious": true, "id": "emp-013", "on_call": false, "team": "People Ops", "technical_role": "HR Advisor"}
-{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-014", "on_call": false, "team": "Talent", "technical_role": "Recruiter"}
+{"department": "hr", "display_name": "Pax Petrova", "fictitious": true, "id": "emp-014", "on_call": false, "team": "Talent", "technical_role": "Talent Acquisition Specialist"}
 {"department": "hr", "display_name": "Yael Greaves", "fictitious": true, "id": "emp-015", "on_call": false, "team": "Benefits", "technical_role": "Benefits Analyst"}
 {"department": "engineering", "display_name": "Quinn Vance", "fictitious": true, "id": "emp-016", "on_call": true, "team": "Platform", "technical_role": "Engineer"}
 {"department": "engineering", "display_name": "Alex Sorensen", "fictitious": true, "id": "emp-017", "on_call": false, "team": "Payments", "technical_role": "SRE"}
