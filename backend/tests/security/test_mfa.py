@@ -213,7 +213,13 @@ def test_step_up_with_a_valid_totp_code_rotates_the_session_and_sets_mfa_verifie
     assert new_cookie and new_cookie != old_cookie
 
     # The OLD session id is gone (rotate() deletes it) -- it must not authenticate any more.
-    stale = client.get("/auth/me", cookies={SESSION_COOKIE_NAME: old_cookie})
+    # A FRESH client presents it: reusing ``client`` (whose jar now holds the NEW, valid
+    # cookie) and overriding via ``cookies={...}`` is a test-client artefact, not a
+    # server-side property -- see ``test_an_unknown_cookie_is_rejected``'s docstring in
+    # ``test_auth_cookies.py`` (deps-cve-transformers fix round 1, 2026-12-22) for the full
+    # httpx/httpx2 root cause.
+    stale_client = _client()
+    stale = stale_client.get("/auth/me", cookies={SESSION_COOKIE_NAME: old_cookie})
     assert stale.status_code == 401
 
 
