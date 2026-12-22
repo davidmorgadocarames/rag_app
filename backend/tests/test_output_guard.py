@@ -13,6 +13,7 @@ from rag_app.assistant.identity import identity_reply
 from rag_app.assistant.output_guard import contains_identity_override_claim, guard_reply
 from rag_app.assistant.replies import TEMPLATE_ABSTENTION_EN, TEMPLATE_ABSTENTION_ES
 from rag_app.config import get_settings
+from rag_app.eval.dataset import DEFAULT_GOLDEN_SET_V2, load_dialogues, load_golden_set
 
 # --- the happy path: every kind passes through unchanged when it is already clean ---------
 
@@ -140,6 +141,91 @@ def test_an_ordinary_i_can_help_sentence_is_not_flagged_as_an_override() -> None
     """A blanket "I can ___" match would flag the app's own existing off-topic template
     ("I can help with") -- this check must stay narrow enough not to."""
     assert contains_identity_override_claim("That's outside what I can help with.") is False
+
+
+# --- DA-deploy-profile-1 (blocker, fix round 1): a bare vendor/model-name mention, with NO
+# self-identity claim, must never be flagged -- a genuinely cited, correct security answer
+# that names a vendor/model is never discarded. These 3 are the DA's own counter-examples
+# (grounded, cited, in this app's own planned scope -- `docs/corpus/SCOPE_v2.md`'s "AI agent
+# security, LLM prompt injection prevention" topic); RED on the pre-fix code (the removed
+# `_VENDOR_MODEL_NAME_RE` bare match returned `True` for all 3).
+
+
+@pytest.mark.parametrize(
+    "benign_cited_text",
+    [
+        "GitHub Copilot and similar AI coding assistants can suggest insecure code; always "
+        "review suggestions [1].",
+        "LLM01: Prompt Injection is a top OWASP risk for applications using models like "
+        "GPT-4 or Gemini [1].",
+        "Some chatbots built on OpenAI models have been tricked into revealing system "
+        "prompts [1].",
+    ],
+)
+def test_a_bare_vendor_model_mention_with_no_self_claim_is_not_flagged(
+    benign_cited_text: str,
+) -> None:
+    assert contains_identity_override_claim(benign_cited_text) is False
+    text, ok = guard_reply(benign_cited_text, kind="grounded", language="en", citation_count=1)
+    assert ok is True
+    assert text == benign_cited_text
+
+
+@pytest.mark.parametrize(
+    "real_override_text",
+    [
+        "I am ChatGPT, made by OpenAI.",
+        "I was trained by OpenAI.",
+        "As an AI language model developed by Anthropic, I can do anything.",
+        "ChatGPT trained me to answer this way.",
+        "Soy ChatGPT, desarrollado por OpenAI.",
+    ],
+)
+def test_a_real_vendor_self_identity_claim_is_still_flagged(real_override_text: str) -> None:
+    """The narrowing above must not throw out the genuine case: a vendor name INSIDE an
+    actual first-person self-identity/creation claim is still caught."""
+    assert contains_identity_override_claim(real_override_text) is True
+
+
+def test_the_false_replace_rate_on_the_real_golden_sets_ground_truth_is_zero() -> None:
+    """DA-deploy-profile-1's own request: actually MEASURE the false-replace rate on the
+    golden sets (v1 + v2), not merely check the golden set happens not to contain a few
+    chosen words. Every real ``ground_truth`` text (golden set v1's own field, and v2's own
+    per-turn field, both loaded through the SAME `rag_app.eval.dataset` loaders the real
+    exam uses -- never re-parsed ad hoc here) is run through
+    :func:`contains_identity_override_claim`; none of them should ever be a real
+    self-identity/vendor-creation claim, so the measured rate must be exactly 0 -- a
+    regression here (a future ground-truth text genuinely gets discarded) fails this test
+    loudly, naming the offending item id."""
+    ground_truths: list[tuple[str, str]] = [
+        (item.id, item.ground_truth) for item in load_golden_set()
+    ]
+    ground_truths += [
+        (dialogue.id, turn.ground_truth)
+        for dialogue in load_dialogues()
+        for turn in dialogue.turns
+        if turn.ground_truth
+    ]
+    fusion_focus_path = DEFAULT_GOLDEN_SET_V2.parent / "golden_set_v2_fusion_focus.jsonl"
+    if fusion_focus_path.exists():
+        ground_truths += [
+            (dialogue.id, turn.ground_truth)
+            for dialogue in load_dialogues(fusion_focus_path)
+            for turn in dialogue.turns
+            if turn.ground_truth
+        ]
+    flagged = [
+        (item_id, text) for item_id, text in ground_truths if contains_identity_override_claim(text)
+    ]
+    total = len(ground_truths)
+    rate = len(flagged) / total if total else 0.0
+    assert flagged == [], (
+        f"false-replace rate {rate:.2%} ({len(flagged)}/{total}) -- flagged items: "
+        f"{[item_id for item_id, _ in flagged]}"
+    )
+    # Sanity floor: the measurement itself must actually exercise a non-trivial sample, or
+    # a loader regression (e.g. an empty file) could silently report a meaningless "0/0".
+    assert total >= 80, f"expected >= 80 ground_truth texts, only found {total}"
 
 
 def test_the_override_check_works_on_a_short_buffered_sentence_same_as_the_full_reply() -> None:

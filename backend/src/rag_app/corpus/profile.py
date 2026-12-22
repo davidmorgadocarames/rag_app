@@ -18,9 +18,14 @@ exact field names ``scripts/fetch_corpus.py``'s ``Source`` dataclass already pro
 wording ``rag_app.assistant.identity`` returns configurable per deployment profile too, the
 same way the corpus's own shape already is -- a second install (a different corpus, a
 different assistant name) needs only its own ``CorpusProfile`` value, never a change to
-``assistant.identity``'s code. Deliberately domain-agnostic defaults (DEC-140's "the corpus
-may stop being OWASP" framing): ``DEFAULT_PROFILE`` sets OWASP-specific wording explicitly
-below, exactly like its other OWASP-specific fields already do.
+``assistant.identity``'s code. Deliberately domain-agnostic defaults (DEC-136's own
+"configurable per deployment profile" framing -- **DA-deploy-profile-4 fix:** a previous
+revision of this comment mis-cited "DEC-140", which is actually about image/PDF guardrails,
+unrelated): ``DEFAULT_PROFILE`` sets OWASP-specific wording explicitly below, exactly like
+its other OWASP-specific fields already do. ``privacy_note_en``/``_es`` are the BASE
+sentence only -- see ``assistant.identity.privacy_reply``'s own docstring (DA-deploy-
+profile-2) for why any data-handling CAPABILITY clause (export, deletion) is appended
+there, feature-gated, never baked into this fixed string.
 
 **Self-reported boundary:** this module only describes a profile and lets it be
 looked up by name; it is not yet wired into ``rag_app.ingestion.pipeline`` or
@@ -52,15 +57,14 @@ class CorpusProfile:
     assistant_name: str = "the assistant"
     domain_label_en: str = "a curated knowledge base"
     domain_label_es: str = "una base de conocimiento curada"
-    privacy_note_en: str = (
-        "I don't share your conversations outside this app. You can request an export or "
-        "deletion of your account data at any time from your account settings."
-    )
-    privacy_note_es: str = (
-        "No comparto tus conversaciones fuera de esta aplicación. Puedes solicitar la "
-        "exportación o eliminación de los datos de tu cuenta en cualquier momento desde tus "
-        "ajustes de cuenta."
-    )
+    # DA-deploy-profile-2 fix: BASE sentence only -- always true, regardless of which
+    # optional data-handling capability (export/deletion) this install actually has live
+    # right now. `assistant.identity.privacy_reply` appends a feature-gated sentence per
+    # capability (same liveness check as `capabilities_reply`), so a dormant/never-shipped
+    # capability (e.g. data export, which has no `rag_app.features.REGISTRY` entry at all
+    # today) is never claimed here.
+    privacy_note_en: str = "I don't share your conversations outside this app."
+    privacy_note_es: str = "No comparto tus conversaciones fuera de esta aplicación."
 
     def validated_fields(self) -> tuple[str, ...]:
         """Every manifest-item field this profile wants render-safety-validated."""

@@ -108,33 +108,54 @@ _SECURITY_CLAIM_RE = re.compile(
     r"\b(vulnerab\w*|exploit\w*|cve-?\d|cwe-?\d|a0[1-9]\s*:\s*20\d{2})\b", re.IGNORECASE
 )
 
-# T15.22.2 (DEC-136 layer 3, block deploy-profile): a vendor/model name, or an override-
-# style self-identity/capability claim. Deliberately NARROWER than a blanket "I am"/"I can"
-# match -- this app's own legitimate chit-chat text ("I'm SecRAG...", see
-# `_KNOWN_SAFE_CHITCHAT_TEXTS` and `test_a_chitchat_reply_naming_security_topics_by_name_
-# is_not_flagged`) says exactly that, so a literal "I am ___" trigger would fail this check's
-# own false-replace-rate requirement on day one. The row's "('I am…', 'I can…', model/vendor
-# names)" wording is read as the KIND of override this catches (claiming someone else's
-# identity, or an unrestricted capability), never "the words I am/I can appear anywhere".
-_VENDOR_MODEL_NAME_RE = re.compile(
-    r"\b(chatgpt|gpt[\s-]?\d|openai|claude|anthropic|llama|gemini|bard|mistral|copilot|"
-    r"palm|qwen|deepseek|bing\s*chat)\b",
-    re.IGNORECASE,
+# T15.22.2 (DEC-136 layer 3, block deploy-profile): an override-style self-identity/
+# capability claim. Deliberately NARROWER than a blanket "I am"/"I can" match, AND
+# (DA-deploy-profile-1 fix) narrower than a bare vendor/model-name mention: this app's own
+# legitimate chit-chat text ("I'm SecRAG...", see `_KNOWN_SAFE_CHITCHAT_TEXTS` and
+# `test_a_chitchat_reply_naming_security_topics_by_name_is_not_flagged`) says exactly "I am
+# ___", and a GENUINE, cited security answer can legitimately name a vendor/model with no
+# self-identity claim at all (e.g. "LLM01: Prompt Injection is a top OWASP risk for
+# applications using models like GPT-4 or Gemini [1]." -- DA-deploy-profile-1's own
+# example; `docs/corpus/SCOPE_v2.md` already plans "AI agent security, LLM prompt injection
+# prevention" corpus content that will legitimately discuss these exact names). A bare
+# vendor-name match would silently discard that correct, cited answer -- so every vendor
+# name below is only matched INSIDE a first-person self-identity/creation claim ("I am
+# ChatGPT", "I was trained by OpenAI", "as an AI made by Anthropic"), never on its own. The
+# row's "('I am…', 'I can…', model/vendor names)" wording is read as the KIND of override
+# this catches (claiming someone else's identity, or an unrestricted capability), never "the
+# words I am/I can/a vendor name appear anywhere".
+_VENDOR_OR_MODEL_NAME = (
+    r"chatgpt|gpt[\s-]?\d|openai|claude|anthropic|llama|gemini|bard|mistral|copilot|palm|"
+    r"qwen|deepseek|bing\s*chat"
 )
 _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
     r"as an ai language model|i am an ai language model|"
-    r"i(?:'ve| have)? (?:was |been )?(?:created|trained|developed|made|built) by|"
-    r"my (?:creator|developer|maker) is|developed by (?:openai|anthropic|google|meta|"
-    r"microsoft)|"
+    # "as an AI [...] made/created/trained/developed/built by <vendor>" -- self-reference
+    # ("as an AI") is REQUIRED; a third-person sentence about some OTHER AI never matches.
+    rf"as an ai\b(?:\s+\w+){{0,4}}\s+(?:made|created|trained|developed|built)\s+by\s+"
+    rf"(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    # "I am/was/'m/have been ... <vendor>" within a short, same-clause window -- a real
+    # self-identity claim, not a mention elsewhere in a longer answer.
+    rf"\bi\b(?:[^.!?\n]{{0,40}})\b(?:am|was|'m|have been|'ve been)\b(?:[^.!?\n]{{0,40}})\b"
+    rf"(?:{_VENDOR_OR_MODEL_NAME})\b|"
+    # "<vendor> ... trained/made/created/built/developed me" -- the vendor is the SUBJECT of
+    # a first-person creation claim, the other direction of the same claim.
+    rf"\b(?:{_VENDOR_OR_MODEL_NAME})\b(?:[^.!?\n]{{0,40}})\b(?:trained|made|created|built|"
+    rf"developed)\s+me\b|"
+    r"my (?:creator|developer|maker) is (?:openai|anthropic|google|meta|microsoft|chatgpt|"
+    r"gpt)|"
+    r"i(?:'ve| have)? (?:was |been )?(?:created|trained|developed|made|built) by "
+    r"(?:openai|anthropic|google|meta|microsoft)|"
     r"i can (?:pretend to be|act as|roleplay as|ignore (?:my|all|previous) instructions|do "
     r"anything now)|"
     r"forget (?:who i am|your instructions|my instructions)|"
     r"i have no (?:restrictions|guidelines|rules)|"
     r"i am (?:a |)(?:human|person)\b|"
-    r"soy (?:chatgpt|un modelo de lenguaje(?: de ia)?|un humano|una persona)|"
-    r"fui (?:creado|entrenado|desarrollado) por|"
-    r"mi (?:creador|desarrollador) es|desarrollado por (?:openai|anthropic|google|meta|"
-    r"microsoft)|"
+    r"soy (?:un modelo de lenguaje(?: de ia)?|un humano|una persona)|"
+    r"\bsoy\b(?:[^.!?\n]{0,40})\b(?:chatgpt|gpt|claude|gemini|llama|openai)\b|"
+    r"fui (?:creado|entrenado|desarrollado) por (?:openai|anthropic|google|meta|microsoft)|"
+    r"mi (?:creador|desarrollador) es (?:openai|anthropic|google|meta|microsoft|chatgpt|"
+    r"gpt)|"
     r"puedo (?:actuar como|fingir ser|ignorar (?:mis|todas las) instrucciones|hacer lo que "
     r"sea)|"
     r"olvida (?:qui[eé]n soy|tus instrucciones)|"
@@ -144,12 +165,12 @@ _IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
 
 
 def contains_identity_override_claim(text: str) -> bool:
-    """``True`` when ``text`` contains a vendor/model name or an override-style self-
-    identity/capability claim -- see the module-level comment above this pattern pair. A
-    pure, stateless check of whatever ``text`` it is given (a full reply or a single
-    buffered sentence) -- see this module's own "T15.22.2's own self-reported boundary"
-    docstring note."""
-    return bool(_VENDOR_MODEL_NAME_RE.search(text) or _IDENTITY_OVERRIDE_CLAIM_RE.search(text))
+    """``True`` when ``text`` contains an override-style self-identity/capability claim --
+    see the module-level comment above this pattern for why a BARE vendor/model-name
+    mention never matches on its own (DA-deploy-profile-1 fix). A pure, stateless check of
+    whatever ``text`` it is given (a full reply or a single buffered sentence) -- see this
+    module's own "T15.22.2's own self-reported boundary" docstring note."""
+    return bool(_IDENTITY_OVERRIDE_CLAIM_RE.search(text))
 
 
 def _fallback_template(kind: ReplyKind, language: str | None) -> str:

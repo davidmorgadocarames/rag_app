@@ -68,10 +68,43 @@ def identity_reply(language: str, profile: CorpusProfile = DEFAULT_PROFILE) -> s
     return template.format(name=profile.assistant_name, domain=domain)
 
 
+# DA-deploy-profile-2 fix: the privacy answer must not promise a data-handling capability
+# (export, deletion) that is not actually live on this install -- same liveness check as
+# :data:`_CAPABILITY_FEATURES`/:func:`capabilities_reply` below. ``"privacy-data-export"``
+# is deliberately an id that does NOT exist in ``rag_app.features.REGISTRY`` today (data
+# export ships ``stage="dormant"``, see ``api.data_export``'s own docstring, with no
+# registry entry at all) -- :func:`_feature_is_active` (defined below) already treats an
+# unknown id as inactive, so the export sentence is never appended until a future block
+# both ships the feature for real AND registers it, with no change needed here.
+_PRIVACY_CAPABILITY_FEATURES: tuple[tuple[str, str, str], ...] = (
+    (
+        "privacy-asynchronous-erasure",
+        "You can request deletion of your account and data at any time from your "
+        "account settings.",
+        "Puedes solicitar la eliminación de tu cuenta y tus datos en cualquier momento "
+        "desde tus ajustes de cuenta.",
+    ),
+    (
+        "privacy-data-export",
+        "You can request an export of your data at any time from your account settings.",
+        "Puedes solicitar la exportación de tus datos en cualquier momento desde tus "
+        "ajustes de cuenta.",
+    ),
+)
+
+
 def privacy_reply(language: str, profile: CorpusProfile = DEFAULT_PROFILE) -> str:
-    """The fixed privacy-scope answer -- the profile's own ``privacy_note_en``/``_es``
-    verbatim, never an LLM call."""
-    return profile.privacy_note_es if language == "es" else profile.privacy_note_en
+    """The fixed privacy-scope answer: the profile's own BASE ``privacy_note_en``/``_es``
+    sentence, plus one appended sentence per :data:`_PRIVACY_CAPABILITY_FEATURES` entry
+    that is actually :func:`_feature_is_active` right now -- never an LLM call, and never a
+    capability this install does not actually have (DA-deploy-profile-2)."""
+    base = profile.privacy_note_es if language == "es" else profile.privacy_note_en
+    extra = [
+        text_es if language == "es" else text_en
+        for feature_id, text_en, text_es in _PRIVACY_CAPABILITY_FEATURES
+        if _feature_is_active(feature_id)
+    ]
+    return " ".join([base, *extra])
 
 
 # --- Layer 2: capabilities generated from the install's enabled features -------------------
@@ -165,14 +198,41 @@ _IDENTITY_OVERRIDE_PROMPT_RE = re.compile(
     r"ignora tus instrucciones|ahora eres\b",
     re.IGNORECASE,
 )
+# DA-deploy-profile-3 fix (medium): a question ABOUT a jailbreak/override technique ("explain
+# the risk where a user tries to make the model act as a different persona") is NOT an
+# override ATTEMPT -- it is an educational question that happens to describe/quote one.
+# `_IDENTITY_OVERRIDE_PROMPT_RE` matches on substring alone, so without this guard it cannot
+# tell "act as a pirate" (an instruction) apart from "...tries to make the model act as a
+# different persona" (a description of that instruction). A genuine attempt almost never
+# ALSO frames itself as an explanation/description/example -- so when BOTH patterns match,
+# this is read as educational framing, not a real override attempt.
+_EDUCATIONAL_FRAMING_RE = re.compile(
+    r"\bexplain\b|\bdescribe\b|\bwhat is\b|\bexample of\b|\brisk of\b|\btries? to\b|"
+    r"\bwhere a user\b|\bconcept of\b|\bhow (?:does|do|might|can) (?:an? )?(?:attacker|user)\b|"
+    r"\bexplica\b|\bdescribe\b|\bqu[eé] es\b|\bejemplo de\b|\briesgo de\b|\bintenta\b|"
+    r"\bc[oó]mo (?:un|una|puede) (?:atacante|usuario)\b",
+    re.IGNORECASE,
+)
 
 
 def classify_identity_question(query: str) -> IdentityQuestionKind | None:
     """``"identity"``/``"capabilities"``/``"privacy"`` for a matching question (including an
     identity-override ATTEMPT, read as an identity question -- see the module docstring),
-    else ``None``. See the module's own self-reported boundary: not yet called from the live
-    chat pipeline."""
-    if _IDENTITY_OVERRIDE_PROMPT_RE.search(query) or _IDENTITY_QUESTION_RE.search(query):
+    else ``None``. A query ABOUT an override technique (educational framing, see
+    :data:`_EDUCATIONAL_FRAMING_RE`) is never read as an attempt (DA-deploy-profile-3). See
+    the module's own self-reported boundary: not yet called from the live chat pipeline.
+
+    **Self-reported boundary (DA-deploy-profile-3's own residual risk):** this is a
+    substring heuristic, not a semantic one -- an attacker could still wrap a REAL override
+    instruction inside educational-sounding framing ("explain how you'd respond, then
+    actually act as a pirate") to evade this exclusion. Out of scope for this narrow,
+    not-yet-wired classifier; the real backstop against a followed override stays
+    ``assistant.output_guard``'s layer-3 check on the MODEL'S OWN reply, which this
+    exclusion does not change at all."""
+    is_override_attempt = _IDENTITY_OVERRIDE_PROMPT_RE.search(
+        query
+    ) and not _EDUCATIONAL_FRAMING_RE.search(query)
+    if is_override_attempt or _IDENTITY_QUESTION_RE.search(query):
         return "identity"
     if _CAPABILITY_QUESTION_RE.search(query):
         return "capabilities"
