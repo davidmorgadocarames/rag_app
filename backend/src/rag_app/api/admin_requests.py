@@ -43,6 +43,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
+from sqlalchemy.exc import OperationalError
 
 from rag_app.admin_audit import record_admin_action
 from rag_app.api import registry as feature_registry
@@ -56,6 +57,7 @@ from rag_app.api.deps import (
 from rag_app.api.schemas import StrictModel
 from rag_app.authz import require_permission_and_mfa
 from rag_app.csrf import require_csrf
+from rag_app.erasure import ERASURE_RETRY_AFTER_SECONDS, ERASURE_RETRYABLE_SQLSTATES
 from rag_app.request_log import store as request_log_store
 from rag_app.rollout import RolloutValidationError
 from rag_app.switches import store as switch_store
@@ -227,6 +229,17 @@ def admin_requests_action(
     except (SwitchValidationError, RolloutValidationError) as exc:
         session.rollback()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    except OperationalError as exc:
+        # The last-admin guard's FOR UPDATE hit its lock/statement timeout: nothing was
+        # written -- the DEC-035 retryable 503, not a 500 (DA-sec-last-admin-3).
+        session.rollback()
+        if getattr(exc.orig, "sqlstate", None) in ERASURE_RETRYABLE_SQLSTATES:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "The account is busy right now; nothing was changed. Please try again.",
+                headers={"Retry-After": str(ERASURE_RETRY_AFTER_SECONDS)},
+            ) from exc
+        raise
 
     record_admin_action(
         session, admin.id, f"request_action:{body.action}", target=str(request_id), result=mode

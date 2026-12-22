@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
+from rag_app.accounts.inactivity import AUTO_DEACTIVATED_REASON_PREFIX
 from rag_app.admin import create_admin, create_verified_user
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
@@ -171,6 +172,7 @@ def test_admin_reactivate_clears_the_suspend_switch(db_engine: Engine) -> None:
             category="accounts",
             mode="on",
             admin_user_id=None,
+            reason=f"{AUTO_DEACTIVATED_REASON_PREFIX} inactive for 125 day(s)",
         )
         session.commit()
     response = client.post(

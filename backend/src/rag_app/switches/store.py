@@ -239,12 +239,16 @@ def _lock_live_admin_ids(session: Session) -> list[uuid.UUID]:
     ids -- the one place both last-active-admin guards below acquire this lock, so two
     concurrent admin actions targeting the same admin accounts always serialise on it
     instead of both reading a stale, pre-lock count (two admins racing to suspend/erase each
-    other)."""
+    other). ``ORDER BY id`` gives every caller the same lock acquisition order (deadlock
+    insurance against any other query that row-locks several ``users`` rows)."""
     session.execute(text(f"SET LOCAL lock_timeout = '{_LAST_ADMIN_LOCK_TIMEOUT}'"))
     session.execute(text(f"SET LOCAL statement_timeout = '{_LAST_ADMIN_STATEMENT_TIMEOUT}'"))
     return list(
         session.scalars(
-            select(User.id).where(User.role == "admin", User.deleted_at.is_(None)).with_for_update()
+            select(User.id)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .order_by(User.id)
+            .with_for_update()
         ).all()
     )
 

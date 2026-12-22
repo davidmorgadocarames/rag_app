@@ -109,6 +109,21 @@ documented exception, flagged for a one-line relocation once that block merges.
   `None` — this module's own `_set_system_switch` always writes `admin_user_id=None`, so a
   human-engaged suspension (always a non-null `admin_user_id`) is distinguishable without a
   new switch id or a migration.
+- **Fix round 1 of that block (DA-sec-last-admin-1/2/3/4).** `admin_user_id IS NULL` alone
+  was not a safe marker: `rag_app.erasure` nulls `switches.admin_user_id` when the acting
+  admin is later erased (FK `ON DELETE SET NULL`), turning an incident suspension into a
+  look-alike. The single predicate `is_inactivity_suspension` now also requires the reason to
+  start with `AUTO_DEACTIVATED_REASON_PREFIX` (`"auto-deactivated:"`, the exact text the
+  cycle writes -- rows written before this fix already match). It is applied in three places:
+  `reactivate_account` (409 otherwise), the cycle's erase step (an incident-suspended account
+  is never auto-erased -- it is evidence) and `list_expiring_accounts` (an incident-suspended
+  account is not listed; it is managed from `/admin/switches`). A lock timeout in the shared
+  last-admin guard now maps to the DEC-035 503 + `Retry-After` on `DELETE /account`,
+  `POST /admin/switches` and the requests-panel actions, and the guard locks admin rows in
+  `ORDER BY id`. **Residual boundary:** an admin who hand-types a reason starting with that
+  prefix on `/admin/switches` and is later erased produces a row the predicate reads as an
+  inactivity suspension (deliberate mimicry plus erasure; a dedicated marker column would
+  close it and is not built here, DEC-100).
 
 ## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
 

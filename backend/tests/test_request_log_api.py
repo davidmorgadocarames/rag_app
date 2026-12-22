@@ -12,7 +12,7 @@ import uuid
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, select, text, update
 from sqlalchemy.orm import Session
 
 from rag_app import audit
@@ -23,6 +23,7 @@ from rag_app.config import get_settings
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
 from rag_app.db.models import AdminAction, User
 from rag_app.email_abuse import EmailAbuseLimiter
+from rag_app.erasure import ERASURE_RETRY_AFTER_SECONDS
 from rag_app.request_log import store as request_log_store
 from rag_app.risk import SignupTracker
 from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
@@ -264,6 +265,43 @@ def test_suspend_user_action_409s_on_the_only_remaining_active_admin(db_engine: 
 
     with Session(db_engine) as session:
         assert switch_store.is_user_suspended(session, admin_id) is False
+
+
+def test_suspend_user_action_lock_timeout_is_a_retryable_503(db_engine: Engine) -> None:
+    """DA-sec-last-admin-3: the shared last-admin guard's ``FOR UPDATE`` timing out is the
+    DEC-035 503 + Retry-After here too (old code: a 500)."""
+    app = create_app()
+    app.dependency_overrides[get_signup_tracker] = SignupTracker
+    app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
+    client = TestClient(app, base_url=BASE_URL, raise_server_exceptions=False)
+    headers = _admin_headers(db_engine, stepped_up=True)
+    with Session(db_engine) as session:
+        target = create_admin(
+            session,
+            f"reqpanel-busy-target-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        bystander = create_admin(
+            session,
+            f"reqpanel-busy-bystander-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        target_id, bystander_id = target.id, bystander.id
+        session.commit()
+    request_id = _add_log_row(db_engine, kind="chat", result="ok", user_id=target_id)
+    with db_engine.connect() as holder:
+        holder.begin()
+        holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": bystander_id})
+        busy = client.post(
+            f"/admin/requests/{request_id}/actions",
+            headers=headers,
+            json={"action": "suspend_user"},
+        )
+        holder.rollback()
+    assert busy.status_code == 503, busy.text
+    assert busy.headers["Retry-After"] == str(ERASURE_RETRY_AFTER_SECONDS)
+    with Session(db_engine) as session:
+        assert switch_store.is_user_suspended(session, target_id) is False
 
 
 # --- actions: block_ip ---------------------------------------------------------------------

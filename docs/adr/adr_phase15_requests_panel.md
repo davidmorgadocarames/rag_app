@@ -368,6 +368,19 @@ shared NAT/VPN address, or the admin's own address changing between submitting t
 and the next request) -- this is a write-time guard against the single most likely
 self-inflicted case, not a general recovery mechanism.
 
+**Still open after that narrowing (DA-sec-last-admin-5, self-reported).** (1) The generic
+`POST /admin/switches` route has no such self-check: an admin can still type
+`accounts:block_ip:<their own hmac>` directly there and lock themselves out -- only the
+Requests panel action is guarded (the generic route is the raw "I know what I am doing"
+tool; the recovery is the database statement above). (2) The self-check is only as good as
+the IP resolution: with `CLIENT_IP_HMAC_KEYS` unset (or a missing/forged/stale BFF
+signature), `_client_ip` falls back to the raw connection address. Behind the BFF that is
+the BFF's own address for EVERY user, so every request-log row and the acting admin share
+one `ip_hmac`: the panel's "block IP" is then refused (409) for every row -- fail-safe
+(it would otherwise block every user at once), but the action is unusable until the signed
+client-IP header is configured. Direct-to-backend deployments without the BFF resolve real
+connection addresses and are unaffected.
+
 **Tests:** `backend/tests/test_block_ip_enforce.py` — blocked IP refused (generic `{"detail":
 "forbidden"}` body, no detail leak) on `/auth/login`, `/chat/stream`, `/admin/switches`
 (incl. with no credentials at all, proving the block runs before authentication) and the

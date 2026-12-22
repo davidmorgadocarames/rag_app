@@ -979,19 +979,20 @@ def delete_account(user: CurrentUserDep, session: SessionDep) -> MessageResponse
 
     See docs/adr/adr_phase06_gdpr_erasure.md and docs/adr/adr_phase11_stability.md.
     """
-    if user.role == "admin":
-        try:
-            guard_last_live_admin(session, user.id)
-        except LastActiveAdminError as exc:
-            session.rollback()
-            raise HTTPException(
-                status.HTTP_409_CONFLICT, "cannot erase the only remaining admin account"
-            ) from exc
     try:
+        if user.role == "admin":
+            try:
+                guard_last_live_admin(session, user.id)
+            except LastActiveAdminError as exc:
+                session.rollback()
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, "cannot erase the only remaining admin account"
+                ) from exc
         request_erasure(session, user.id)
     except OperationalError as exc:
-        # The short transaction hit its lock/statement timeout (another transaction holds the
-        # user's row): nothing was changed (rolled back) — a retryable 503, not a 500 (DA-G1-4).
+        # The short transaction (or the last-admin guard's FOR UPDATE) hit its lock/statement
+        # timeout (another transaction holds the row): nothing was changed (rolled back) — a
+        # retryable 503, not a 500 (DA-G1-4; DA-sec-last-admin-3 for the guard).
         session.rollback()
         if getattr(exc.orig, "sqlstate", None) in ERASURE_RETRYABLE_SQLSTATES:
             raise HTTPException(

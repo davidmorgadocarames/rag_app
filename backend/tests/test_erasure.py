@@ -537,6 +537,36 @@ def test_delete_account_allows_an_admin_to_self_erase_while_another_admin_remain
 
 
 @pytest.mark.db
+def test_a_lock_timeout_in_the_last_admin_guard_is_a_retryable_503(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DA-sec-last-admin-3: the guard's ``FOR UPDATE`` runs inside the same DEC-035
+    503 + Retry-After handling as ``request_erasure`` (it used to sit before that ``try`` --
+    a lock timeout there was a 500 on the old code)."""
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers
+    from rag_app.api.app import create_app
+
+    bystander_admin = _make_admin(db_engine)
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    with db_engine.connect() as holder:
+        holder.begin()
+        holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": bystander_admin})
+        busy = client.delete("/account", headers=auth)
+        holder.rollback()
+    assert busy.status_code == 503, busy.text
+    assert busy.headers["Retry-After"] == str(erasure.ERASURE_RETRY_AFTER_SECONDS)
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is None  # nothing changed
+
+
+@pytest.mark.db
 def test_an_erased_accounts_email_can_re_register_immediately(
     db_engine: Engine, master_key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

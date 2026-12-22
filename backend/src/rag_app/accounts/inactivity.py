@@ -49,10 +49,19 @@ override -- a future block could add an explicit, audited "exempt from this cycl
 **Reactivate never lifts a security suspension (security review 2026-12-22 L4, fixed here).**
 Inactivity deactivation and an incident-response suspension (``/admin/switches`` or
 ``/admin/requests/.../actions``) both write the exact same ``accounts:suspend_user:<id>``
-switch -- :func:`reactivate_account` now distinguishes them by ``admin_user_id`` (``None`` =
-this module's own :func:`_set_system_switch`, non-``None`` = a human admin action) and
-raises :class:`SecuritySuspensionError` instead of clearing a human-engaged row, so the
-inactive-accounts panel can never be used to accidentally undo an incident suspension.
+switch -- :func:`is_inactivity_suspension` tells them apart: ``admin_user_id is None``
+(this module's own :func:`_set_system_switch`) **and** the reason starts with
+:data:`AUTO_DEACTIVATED_REASON_PREFIX`. ``admin_user_id`` alone is not enough
+(DA-sec-last-admin-1): ``rag_app.erasure`` nulls ``switches.admin_user_id`` when the acting
+admin is later erased (and the FK is ``ON DELETE SET NULL``), which would turn an incident
+suspension into a look-alike of an inactivity one. :func:`reactivate_account` raises
+:class:`SecuritySuspensionError` for anything else, the cycle's erase step never erases it
+and the expiring-accounts list never shows it as ``"deactivated"`` (DA-sec-last-admin-2) --
+the inactive-accounts panel can never undo, or destroy the evidence of, an incident
+suspension. Residual boundary: an admin who hand-types a reason starting with the same
+prefix through ``/admin/switches`` and is later erased produces a row this check reads as
+an inactivity suspension (deliberate admin mimicry plus erasure; not worth a second marker
+column today).
 
 **Last-active-admin guard, shared (security review 2026-12-22 M2).** The admin-deactivate
 step below used to carry its own copy of the ``FOR UPDATE``-locked-count guard (P13-D8) --
@@ -89,15 +98,34 @@ ADMIN_ROLE = "admin"
 
 AccountStatus = Literal["ok", "warn", "deactivated"]
 
+# The reason every automatic inactivity deactivation is written with -- half of the
+# "inactivity vs. incident suspension" check (see `is_inactivity_suspension`).
+AUTO_DEACTIVATED_REASON_PREFIX = "auto-deactivated:"
+
 
 class SecuritySuspensionError(Exception):
     """Raised by :func:`reactivate_account` instead of clearing the switch, when the live
-    ``accounts:suspend_user:<id>`` row was engaged by a HUMAN admin action (a non-null
-    ``admin_user_id`` -- ``rag_app.api.admin_switches``/``rag_app.api.admin_requests``) and
-    not by this module's own automatic cycle (:func:`_set_system_switch` always writes
-    ``admin_user_id=None``). Security review 2026-12-22 L4: before this guard, "reactivate"
+    ``accounts:suspend_user:<id>`` row was engaged by a HUMAN admin action
+    (``rag_app.api.admin_switches``/``rag_app.api.admin_requests``) and not by this module's
+    own automatic cycle (see :func:`is_inactivity_suspension` for how the two are told
+    apart). Security review 2026-12-22 L4: before this guard, "reactivate"
     on the inactive-accounts panel silently lifted an incident-response suspension too,
     because both share the exact same switch row."""
+
+
+def is_inactivity_suspension(session: Session, user_id: uuid.UUID | str) -> bool:
+    """``True`` only for a live ``accounts:suspend_user:<id>`` row written by this module's
+    own cycle: no ``admin_user_id`` AND the :data:`AUTO_DEACTIVATED_REASON_PREFIX` reason
+    (DA-sec-last-admin-1/2 -- erasure of the acting admin nulls ``admin_user_id`` on a human
+    incident suspension, so that column alone cannot tell them apart)."""
+    record = get_switch(session, accounts_suspend_user_id(user_id))
+    return (
+        record is not None
+        and record.mode == "on"
+        and not is_expired(record)
+        and record.admin_user_id is None
+        and (record.reason or "").startswith(AUTO_DEACTIVATED_REASON_PREFIX)
+    )
 
 
 def _warned_marker_id(user_id: uuid.UUID | str) -> str:
@@ -179,12 +207,16 @@ def list_expiring_accounts(
     session: Session, *, now: dt.datetime | None = None
 ) -> list[ExpiringAccount]:
     """The admin "expiring accounts" list (T15.19.2): every live account currently ``warn``
-    or ``deactivated`` -- an ``"ok"`` account is never returned."""
+    or ``deactivated`` -- an ``"ok"`` account is never returned. An account under a human
+    incident suspension is not listed at all (DA-sec-last-admin-2): it is not an inactivity
+    case, is managed from ``/admin/switches``, and "reactivate" here would refuse it."""
     now = now or dt.datetime.now(dt.UTC)
     settings = get_settings()
     out: list[ExpiringAccount] = []
     for user_id, email, role, reference_at in session.execute(text(_SELECT_LIVE_USERS_SQL)).all():
         suspended = is_user_suspended(session, user_id)
+        if suspended and not is_inactivity_suspension(session, user_id):
+            continue
         status, age = account_status(
             role=role, reference_at=reference_at, suspended=suspended, now=now, settings=settings
         )
@@ -201,8 +233,8 @@ def reactivate_account(session: Session, user_id: uuid.UUID) -> bool:
     """Clears the suspend switch (and this module's own warn marker, giving the account a
     clean slate rather than an instant re-warn on the next cycle) -- ``False`` if the account
     was not actually suspended (caller 404s). Security review 2026-12-22 L4: raises
-    :class:`SecuritySuspensionError` INSTEAD of clearing when the live switch was engaged by
-    a human admin (``admin_user_id is not None``) -- that is an incident-response suspension
+    :class:`SecuritySuspensionError` INSTEAD of clearing when the live switch is not this
+    module's own (:func:`is_inactivity_suspension`) -- that is an incident-response suspension
     (``/admin/switches`` or ``/admin/requests/.../actions``), never this module's own
     automatic deactivation, and must never be lifted by "reactivate" on the inactive-accounts
     panel."""
@@ -210,7 +242,7 @@ def reactivate_account(session: Session, user_id: uuid.UUID) -> bool:
     record = get_switch(session, switch_id)
     if record is None or is_expired(record):
         return False
-    if record.admin_user_id is not None:
+    if not is_inactivity_suspension(session, user_id):
         raise SecuritySuspensionError(
             "this account was suspended by an admin action, not inactivity -- lift it from"
             " /admin/switches or /admin/requests instead"
@@ -253,7 +285,14 @@ def run_inactivity_cycle(
             suspended = is_user_suspended(session, user_id)
             warned_marker = _warned_marker_id(user_id)
 
-            if thresholds.erase_days is not None and suspended and age >= thresholds.erase_days:
+            # Only an inactivity deactivation is ever auto-erased -- never a human incident
+            # suspension, whose account is evidence (DA-sec-last-admin-2).
+            if (
+                thresholds.erase_days is not None
+                and suspended
+                and age >= thresholds.erase_days
+                and is_inactivity_suspension(session, user_id)
+            ):
                 if request_erasure(session, user_id):
                     with Session(engine) as cleanup:
                         clear_switch(cleanup, accounts_suspend_user_id(user_id))
@@ -273,7 +312,7 @@ def run_inactivity_cycle(
                         session,
                         accounts_suspend_user_id(user_id),
                         category="accounts",
-                        reason=f"auto-deactivated: inactive for {int(age)} day(s)",
+                        reason=f"{AUTO_DEACTIVATED_REASON_PREFIX} inactive for {int(age)} day(s)",
                     )
                 except LastActiveAdminError:
                     session.rollback()
