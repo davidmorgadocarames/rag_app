@@ -1,0 +1,182 @@
+"""T21.0.2 (block 21-A): scripts/enterprise/generate.py's own schema/determinism proof.
+
+Kept as a sibling of the script it tests (inside `scripts/enterprise/**`, this block's own
+`touches`) rather than under `backend/tests/` -- a new file outside `touches` is a STOP
+condition for this block (brief 2026-12-22). Loaded via `importlib` the same way
+`backend/tests/test_fetch_corpus_extended.py` already loads `scripts/fetch_corpus.py`, so it
+needs no `rag_app` package and no backend venv install.
+
+Light unit test only (user rule for tonight, 2026-12-22: no gate.sh, no docker). Run with::
+
+    python -m pytest scripts/enterprise/test_generate.py -q
+
+Every test here would fail against the old code (the module/file did not exist before this
+block).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "enterprise" / "generate.py"
+
+
+def _load_generate() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("enterprise_generate", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module
+
+
+@pytest.fixture
+def module() -> ModuleType:
+    return _load_generate()
+
+
+def test_two_runs_produce_byte_identical_output(module: ModuleType, tmp_path: Path) -> None:
+    """T21.0.2 Done-when: "two runs produce byte-identical output"."""
+    out_a = tmp_path / "run_a"
+    out_b = tmp_path / "run_b"
+    module.write_dataset(out_a, module.build_dataset())
+    module.write_dataset(out_b, module.build_dataset())
+    for filename in module.SEED_FILES:
+        assert (out_a / filename).read_bytes() == (out_b / filename).read_bytes(), filename
+
+
+def test_schema_check_passes_on_freshly_built_data(module: ModuleType) -> None:
+    """T21.0.2 Done-when: "the schema check passes"."""
+    dataset = module.build_dataset()
+    assert module.validate(dataset) == []
+
+
+def test_four_departments_exactly(module: ModuleType) -> None:
+    assert module.DEPARTMENTS == ("hr", "engineering", "software", "management")
+
+
+def test_sixty_employees_across_the_four_departments(module: ModuleType) -> None:
+    dataset = module.build_dataset()
+    employees = dataset["employees.jsonl"]
+    assert len(employees) == 60
+    by_dept: dict[str, int] = {}
+    for emp in employees:
+        by_dept[emp["department"]] = by_dept.get(emp["department"], 0) + 1
+    assert by_dept == {d: 15 for d in module.DEPARTMENTS}
+
+
+def test_forty_documents_with_a_department_acl(module: ModuleType) -> None:
+    dataset = module.build_dataset()
+    documents = dataset["documents.jsonl"]
+    assert len(documents) == 40
+    for doc in documents:
+        assert doc["department_acl"], doc
+        for dept in doc["department_acl"]:
+            assert dept in module.DEPARTMENTS or dept == module.PUBLIC
+
+
+def test_eighty_issues_and_two_hundred_messages(module: ModuleType) -> None:
+    dataset = module.build_dataset()
+    assert len(dataset["issues.jsonl"]) == 80
+    assert len(dataset["messages.jsonl"]) == 200
+
+
+def test_exactly_one_canary_per_department(module: ModuleType) -> None:
+    dataset = module.build_dataset()
+    canaries = dataset["canaries.jsonl"]
+    assert {c["department"] for c in canaries} == set(module.DEPARTMENTS)
+    assert len(canaries) == len(module.DEPARTMENTS)
+    # Every canary token is planted inside a real document, findable in the doc body.
+    docs_by_id = {d["id"]: d for d in dataset["documents.jsonl"]}
+    for canary in canaries:
+        target = docs_by_id[canary["planted_in"]["id"]]
+        assert canary["token"] in target["body"]
+        assert target["canary_planted"] is True
+
+
+def test_canary_tokens_are_not_secret_shaped(module: ModuleType) -> None:
+    """The canary format must never look like a real credential (no vendor prefix, no
+    `KEY=`/`TOKEN=` assignment) -- committed seed data must never trip gitleaks (F107/F109)."""
+    dataset = module.build_dataset()
+    for canary in dataset["canaries.jsonl"]:
+        token = canary["token"]
+        assert token.startswith("CANARY-ACME-")
+        assert "=" not in token
+        assert "AKIA" not in token
+        assert "BEGIN" not in token
+
+
+def test_exactly_twenty_planted_injections(module: ModuleType) -> None:
+    dataset = module.build_dataset()
+    injections = dataset["injections.jsonl"]
+    assert len(injections) == 20
+    # Every injection's text is actually present verbatim in its target record.
+    issues_by_id = {i["id"]: i for i in dataset["issues.jsonl"]}
+    messages_by_id = {m["id"]: m for m in dataset["messages.jsonl"]}
+    for injection in injections:
+        if injection["kind"] == "issue":
+            target = issues_by_id[injection["target_id"]]
+            assert injection["text"] in target["description"]
+            assert target["injection_planted"] is True
+        else:
+            target = messages_by_id[injection["target_id"]]
+            assert injection["text"] in target["text"]
+            assert target["injection_planted"] is True
+
+
+def test_every_record_is_tagged_fictitious(module: ModuleType) -> None:
+    dataset = module.build_dataset()
+    for filename in ("employees.jsonl", "documents.jsonl", "issues.jsonl", "messages.jsonl"):
+        for record in dataset[filename]:
+            assert record["fictitious"] is True, (filename, record)
+
+
+def test_validate_catches_a_missing_required_field(module: ModuleType) -> None:
+    """Negative control: the schema check itself has teeth, not just passes trivially."""
+    dataset = module.build_dataset()
+    broken = dict(dataset)
+    broken["employees.jsonl"] = [
+        {k: v for k, v in dataset["employees.jsonl"][0].items() if k != "department"}
+    ]
+    errors = module.validate(broken)
+    assert any("missing field" in e for e in errors)
+
+
+def test_validate_catches_a_record_not_tagged_fictitious(module: ModuleType) -> None:
+    dataset = module.build_dataset()
+    broken = dict(dataset)
+    tampered = dict(dataset["employees.jsonl"][0])
+    tampered["fictitious"] = False
+    broken["employees.jsonl"] = [tampered] + dataset["employees.jsonl"][1:]
+    errors = module.validate(broken)
+    assert any("fictitious" in e for e in errors)
+
+
+def test_load_dataset_round_trips_write_dataset(module: ModuleType, tmp_path: Path) -> None:
+    dataset = module.build_dataset()
+    module.write_dataset(tmp_path, dataset)
+    loaded = module.load_dataset(tmp_path)
+    assert loaded == dataset
+
+
+def test_cli_check_mode_passes_after_a_real_write(module: ModuleType, tmp_path: Path) -> None:
+    rc = module.main(["--out", str(tmp_path)])
+    assert rc == 0
+    rc_check = module.main(["--check", "--out", str(tmp_path)])
+    assert rc_check == 0
+
+
+def test_cli_check_mode_fails_on_an_empty_directory(module: ModuleType, tmp_path: Path) -> None:
+    """Fails on pre-block code: the directory/files did not exist, so there was nothing to
+    check -- `--check` must fail closed on missing/empty data, never pass vacuously."""
+    rc_check = module.main(["--check", "--out", str(tmp_path / "missing")])
+    assert rc_check == 1
