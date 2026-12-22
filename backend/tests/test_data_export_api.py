@@ -77,9 +77,7 @@ def _enroll_confirm_and_step_up(
     client: TestClient, csrf: dict[str, str], password: str
 ) -> dict[str, str]:
     """Returns a FRESH csrf header (step-up rotates the session/CSRF cookies)."""
-    enroll = client.post(
-        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
-    )
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     assert enroll.status_code == 200, enroll.text
     secret = enroll.json()["secret"]
     confirm = client.post(

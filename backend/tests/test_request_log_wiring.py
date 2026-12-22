@@ -264,12 +264,16 @@ def test_mfa_step_up_outcomes_write_rows_with_suspicion_only_when_locked(
     assert login.status_code == 200, login.text
     user_id = _user_id_by_email(api_env, creds["email"])
 
-    enroll = client.post("/account/mfa/enroll", headers=_csrf_header(login))
+    enroll = client.post(
+        "/account/mfa/enroll",
+        json={"current_password": creds["password"]},
+        headers=_csrf_header(login),
+    )
     assert enroll.status_code == 200
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"code": pyotp.TOTP(secret).now(), "current_password": creds["password"]},
         headers=_csrf_header(login),
     )
     assert confirm.status_code == 200

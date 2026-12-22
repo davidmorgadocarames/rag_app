@@ -46,7 +46,12 @@ from rag_app import audit, metrics, spray_guard
 from rag_app import mfa as mfa_service
 from rag_app import sessions as session_service
 from rag_app.admin_audit import record_admin_action
-from rag_app.api.auth import CurrentUserDep, require_fresh_reauth, set_csrf_cookie, set_session_cookie
+from rag_app.api.auth import (
+    CurrentUserDep,
+    require_fresh_reauth,
+    set_csrf_cookie,
+    set_session_cookie,
+)
 from rag_app.api.deps import (
     RATE_LIMIT_BLOCK_ACTION_WAKE,
     RATE_LIMIT_DEPENDENCIES,

@@ -316,29 +316,45 @@ def db_engine(db_url: URL) -> Iterator[Engine]:
         engine.dispose()
 
 
-def ensure_mfa_enrolled(session: Session, user_id: uuid.UUID) -> None:
+def ensure_mfa_enrolled(session: Session, user_id: uuid.UUID) -> str:
     """T15.24.1 (ASVS V6.3.3, DEC-156 Q1), test harness only: inserts an ENABLED
     ``UserMfa`` row for ``user_id`` if one is not already there -- ``get_current_user``'s
     login-MFA gate now refuses EVERY route for an account with no enabled record at all,
     regardless of anything a test does with ``mfa_verified_at`` afterwards (that column only
     decides whether THIS session has completed ITS OWN proof -- see ``rag_app.sessions.
     login_mfa_verified``/``mfa_verified_at``'s own docstrings). A throwaway secret; never
-    asserted on, this helper has no opinion about TOTP. Caller commits."""
+    asserted on, this helper has no opinion about TOTP.
+
+    ``INSERT ... ON CONFLICT (user_id) DO NOTHING`` (not a ``get``-then-``add`` check) --
+    several tests call this concurrently (threads racing the SAME ``user_id``, e.g.
+    ``test_daily_cap.py``'s own concurrency tests), where a plain check-then-insert would
+    race and raise a duplicate-key error. Returns the secret actually stored (base32,
+    usable with ``pyotp.TOTP`` to complete a real ``/auth/login/mfa``/``/account/mfa/
+    step-up`` call) -- if a row already existed (a race, or a caller that enrolled for
+    real through the API earlier), that EXISTING secret is read back and returned instead
+    of the one generated here, which Postgres discarded. Caller commits."""
     import datetime as dt
 
-    from rag_app.crypto import wrap_key
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from rag_app.crypto import unwrap_key, wrap_key
     from rag_app.db.models import UserMfa
     from rag_app.mfa import generate_totp_secret
 
-    if session.get(UserMfa, user_id) is None:
-        session.add(
-            UserMfa(
-                user_id=user_id,
-                secret_encrypted=wrap_key(generate_totp_secret().encode()),
-                enabled=True,
-                confirmed_at=dt.datetime.now(dt.UTC),
-            )
+    secret = generate_totp_secret()
+    session.execute(
+        pg_insert(UserMfa)
+        .values(
+            user_id=user_id,
+            secret_encrypted=wrap_key(secret.encode()),
+            enabled=True,
+            confirmed_at=dt.datetime.now(dt.UTC),
         )
+        .on_conflict_do_nothing(index_elements=["user_id"])
+    )
+    row = session.get(UserMfa, user_id)
+    assert row is not None
+    return unwrap_key(row.secret_encrypted).decode()
 
 
 def cookie_auth_headers(

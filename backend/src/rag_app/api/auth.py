@@ -235,9 +235,7 @@ def require_fresh_reauth(user: User, current_password: str | None) -> None:
     half. Documented here and in the ADR (self-reported boundary, not a gap: a hypothetical
     future caller that needs BOTH checks from one place would have to claim the code itself
     and pass nothing further to this function)."""
-    password_hash = (
-        user.password_hash if user.password_hash is not None else dummy_password_hash()
-    )
+    password_hash = user.password_hash if user.password_hash is not None else dummy_password_hash()
     valid = current_password is not None and verify_password(current_password, password_hash)
     if user.password_hash is None or not valid:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "re-authentication required")
@@ -919,6 +917,14 @@ def login(
     )
     set_session_cookie(response, raw_session)
     set_csrf_cookie(response, raw_session)
+    # DEC-050 (T13.J4-fix, DA-13-J3J4-5): a SUCCESSFUL login triggers the Ollama warm-up
+    # (rag_app.warmup's single-flight guard, same one the API lifespan uses at start-up) --
+    # never an unauthenticated /wake ping any more. Non-blocking, failure-tolerant (see that
+    # module's own contract); never delays or fails a login response either way. T15.24.1:
+    # fired HERE, on the password check alone, regardless of whether an MFA step is still
+    # pending below -- the account is about to use the app either way (enrolment/
+    # verification first), so there is no reason to delay pre-warming the LLM pipeline.
+    warmup.trigger_warm_up()
     # T15.24.1: the cookie above is NOT a fully-usable session yet while either MFA gate is
     # still pending -- `get_current_user` refuses every route outside MFA_ENROLL_ALLOWED_
     # ROUTES/LOGIN_MFA_ALLOWED_ROUTES until one of them clears. Checked in the SAME order as
@@ -930,11 +936,6 @@ def login(
         return LoginResponse(detail="MFA enrolment required.", mfa_enrollment_required=True)
     if not session_service.login_mfa_verified(session, raw_session):
         return LoginResponse(detail="MFA verification required.", mfa_required=True)
-    # DEC-050 (T13.J4-fix, DA-13-J3J4-5): a SUCCESSFUL login triggers the Ollama warm-up
-    # (rag_app.warmup's single-flight guard, same one the API lifespan uses at start-up) --
-    # never an unauthenticated /wake ping any more. Non-blocking, failure-tolerant (see that
-    # module's own contract); never delays or fails a login response either way.
-    warmup.trigger_warm_up()
     return LoginResponse(detail="Logged in.")
 
 
@@ -1002,7 +1003,9 @@ def login_mfa(
         verified = claim_recovery_code(session, user.id, request.code)
 
     if not verified:
-        audit.record_event(session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure")
+        audit.record_event(
+            session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
+        )
         mfa_service.record_mfa_failure(session, user.id)
         session.commit()
         record_request_safe(

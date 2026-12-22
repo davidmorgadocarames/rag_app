@@ -83,9 +83,7 @@ def _stepped_up_admin(db_engine: Engine, client: TestClient) -> tuple[dict[str, 
     login = client.post("/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200, login.text
     csrf = _csrf_header(login)
-    enroll = client.post(
-        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
-    )
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",

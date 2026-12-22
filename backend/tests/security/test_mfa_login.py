@@ -152,9 +152,7 @@ def test_login_mfa_with_a_valid_totp_code_completes_the_login(api_env: Engine) -
     assert login.json()["mfa_required"] is True
     csrf = _csrf_header(login)
 
-    verify = client.post(
-        "/auth/login/mfa", json={"code": pyotp.TOTP(secret).now()}, headers=csrf
-    )
+    verify = client.post("/auth/login/mfa", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
     assert verify.status_code == 200, verify.text
     assert verify.json()["detail"] == "Logged in."
 
@@ -230,9 +228,7 @@ def test_forced_enrolment_for_a_fresh_ordinary_user(api_env: Engine) -> None:
 
     # But the enrolment/confirm routes themselves stay reachable.
     csrf = _csrf_header(login)
-    enroll = client.post(
-        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
-    )
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     assert enroll.status_code == 200, enroll.text
 
 
@@ -263,7 +259,9 @@ def test_forced_enrolment_for_an_invite_redeemed_account(
     monkeypatch.setenv("AUTH_MODE", "invite")
     client = _client()
     with Session(api_env) as session:
-        admin_id = create_admin(session, f"inv-admin-{uuid.uuid4().hex[:10]}@example.test", _password()).id
+        admin_id = create_admin(
+            session, f"inv-admin-{uuid.uuid4().hex[:10]}@example.test", _password()
+        ).id
         _, raw_token, _ = create_invite(session, admin_id)
 
     email = f"invited-{uuid.uuid4().hex[:10]}@example.test"
@@ -301,9 +299,7 @@ def test_first_enrolment_without_the_current_password_is_refused(api_env: Engine
     assert wrong.status_code == 403
     assert wrong.json()["detail"] == "re-authentication required"
 
-    right = client.post(
-        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
-    )
+    right = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     assert right.status_code == 200, right.text
 
 
@@ -315,9 +311,7 @@ def test_confirm_without_the_current_password_is_refused(api_env: Engine) -> Non
         create_verified_user(session, email, password, role="user")
     login = client.post("/auth/login", json={"email": email, "password": password})
     csrf = _csrf_header(login)
-    enroll = client.post(
-        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
-    )
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
 
     wrong = client.post(
@@ -340,9 +334,7 @@ def test_confirming_first_enrolment_satisfies_the_login_mfa_gate_too(api_env: En
         create_verified_user(session, email, password, role="user")
     login = client.post("/auth/login", json={"email": email, "password": password})
     csrf = _csrf_header(login)
-    enroll = client.post(
-        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
-    )
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",

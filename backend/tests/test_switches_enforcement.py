@@ -170,7 +170,6 @@ def test_suspending_an_already_logged_in_user_blocks_their_existing_session(
     # directly in the DB (same test-harness convention as conftest.cookie_auth_headers) so
     # the probe below actually reaches the suspension check, not an earlier 403.
     from conftest import ensure_mfa_enrolled
-
     from rag_app.sessions import SESSION_COOKIE_NAME, set_mfa_verified
 
     raw = login.cookies.get(SESSION_COOKIE_NAME)

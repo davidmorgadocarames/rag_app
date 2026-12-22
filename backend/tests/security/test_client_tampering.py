@@ -104,7 +104,6 @@ def _register_and_login(client: TestClient, engine: Engine):  # noqa: ANN201
     ``mfa_enrollment_required`` reflects what the account looked like at that instant,
     before this fix-up) -- callers only ever read its cookie."""
     from conftest import ensure_mfa_enrolled
-
     from rag_app.db.models import User
     from rag_app.sessions import SESSION_COOKIE_NAME, set_mfa_verified
 
@@ -134,9 +133,7 @@ def _stepped_up_admin(db_engine: Engine, client: TestClient) -> dict[str, str]:
     login = client.post("/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200
     csrf = _csrf_header(login)
-    enroll = client.post(
-        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
-    )
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
     client.post(
         "/account/mfa/confirm",
@@ -303,7 +300,6 @@ def _logged_in_admin_not_stepped_up(db_engine: Engine, client: TestClient) -> No
     only the admin step-up check (which DOES decay after ``MFA_STEP_UP_TTL_MINUTES``)
     refuses it, exactly as before this block."""
     from conftest import ensure_mfa_enrolled
-
     from rag_app.sessions import SESSION_COOKIE_NAME, set_mfa_verified
 
     email = f"admin-{uuid.uuid4().hex[:10]}@example.test"
