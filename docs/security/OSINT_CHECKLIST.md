@@ -74,7 +74,7 @@ changes.
 
 | Surface | Finding | Verdict |
 |---|---|---|
-| Repo visibility | `public` | Expected — intentional portfolio repo (README states this) |
+| Repo visibility | `public` | Expected — intentionally public project (README states this) |
 | GitHub Pages | disabled (404) | Nothing published |
 | Wiki | `has_wiki: true` but the `/wiki` URL redirects back to the repo root (no page exists) | No content exposed |
 | Releases | none | Nothing to review |
