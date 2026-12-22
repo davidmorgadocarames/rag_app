@@ -94,7 +94,7 @@ def test_both_scripts_carry_the_same_fifo_lock_code() -> None:
 
 
 def test_waiters_acquire_in_arrival_order(tmp_path: Path) -> None:
-    holder = _hold(tmp_path, 4)  # long enough for all five to enqueue
+    holder = _hold(tmp_path, 8)  # long enough for all five to enqueue under load
     order = tmp_path / "order"
     waiters = []
     for i, name in enumerate("ABCDE"):
@@ -138,18 +138,18 @@ def test_a_sigkilled_waiter_never_blocks_the_queue(tmp_path: Path) -> None:
 
 
 def test_timeout_counts_from_the_last_queue_progress(tmp_path: Path) -> None:
-    """H holds 3 s, A and B 2 s each; C waits ~5-7 s in total with a 3 s timeout and must still
-    succeed because the queue moves every 2 s (a bare `flock -w 3` fails here)."""
+    """H, A and B hold 3 s each; C waits ~8-9 s in total with a 6 s timeout and must still
+    succeed because the lock changes hands every ~3-4 s (a bare `flock -w 6` fails here)."""
     holder = _hold(tmp_path, 3)
-    a = _with_lock(tmp_path, "sleep 2")
+    a = _with_lock(tmp_path, "sleep 3")
     _wait_for(lambda: len(_tickets(tmp_path)) == 1)
-    b = _with_lock(tmp_path, "sleep 2")
+    b = _with_lock(tmp_path, "sleep 3")
     _wait_for(lambda: len(_tickets(tmp_path)) == 2)
     t0 = time.time()
-    c = _with_lock(tmp_path, "true", GATE_LOCK_TIMEOUT="3")
+    c = _with_lock(tmp_path, "true", GATE_LOCK_TIMEOUT="6")
     results = _finish(holder, a, b, c)
     assert all(rc == 0 for rc, _ in results), results
-    assert time.time() - t0 > 3.5, "C never really waited longer than its timeout"
+    assert time.time() - t0 > 6.5, "C never really waited longer than its timeout"
 
 
 def test_timeout_still_fires_behind_a_stuck_holder(tmp_path: Path) -> None:
@@ -164,6 +164,75 @@ def test_timeout_still_fires_behind_a_stuck_holder(tmp_path: Path) -> None:
     finally:
         os.killpg(os.getpgid(holder.pid), signal.SIGKILL)
         holder.wait(timeout=10)
+
+
+def test_a_waiter_ahead_timing_out_is_not_progress(tmp_path: Path) -> None:
+    """DA-gfl-2: behind ONE stuck holder every waiter fails after ~its own timeout; the
+    first waiter giving up must not restart the second one's clock."""
+    holder = _hold(tmp_path, 20)
+    try:
+        t0 = time.time()
+        w1 = _with_lock(tmp_path, "true", GATE_LOCK_TIMEOUT="4")
+        _wait_for(lambda: len(_tickets(tmp_path)) == 1)
+        w2 = _with_lock(tmp_path, "true", GATE_LOCK_TIMEOUT="4")
+        _wait_for(lambda: len(_tickets(tmp_path)) == 2)
+        (rc1, err1), (rc2, err2) = _finish(w1, w2)
+        assert rc1 == 1 and rc2 == 1, err1 + err2
+        assert "timed out" in err2
+        assert time.time() - t0 < 7.5, "w2's clock restarted when w1 timed out"
+    finally:
+        os.killpg(os.getpgid(holder.pid), signal.SIGKILL)
+        holder.wait(timeout=10)
+
+
+def test_an_unreaped_killed_waiter_is_skipped(tmp_path: Path) -> None:
+    """DA-gfl-1: a SIGKILLed waiter whose parent has not reaped it yet is a zombie that still
+    has /proc/<pid>/stat with the same starttime; its ticket must count as dead."""
+    holder = _hold(tmp_path, 2)
+    zombie = _with_lock(tmp_path, "true")
+    _wait_for(lambda: len(_tickets(tmp_path)) == 1)
+    os.killpg(os.getpgid(zombie.pid), signal.SIGKILL)
+    _wait_for(lambda: Path(f"/proc/{zombie.pid}/stat").read_text().rsplit(") ", 1)[1][0] == "Z")
+    try:
+        t0 = time.time()
+        after = _with_lock(tmp_path, "true", GATE_LOCK_TIMEOUT="8")
+        (rc_h, _), (rc_a, err) = _finish(holder, after)
+        assert rc_h == 0 and rc_a == 0, err
+        assert time.time() - t0 < 7, "the zombie's ticket blocked the queue"
+    finally:
+        zombie.wait(timeout=10)  # reap it only now
+    assert _tickets(tmp_path) == []
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-5", "1.5"])
+def test_an_invalid_timeout_fails_at_once(tmp_path: Path, value: str) -> None:
+    """DA-gfl-4: a non-positive-integer GATE_LOCK_TIMEOUT fails loudly, never waits forever."""
+    t0 = time.time()
+    [(rc, err)] = _finish(_with_lock(tmp_path, "true", GATE_LOCK_TIMEOUT=value))
+    assert rc == 1
+    assert "GATE_LOCK_TIMEOUT must be a positive integer" in err
+    assert time.time() - t0 < 5
+    assert _tickets(tmp_path) == []
+
+
+def test_a_counter_flock_failure_fails_loudly(tmp_path: Path) -> None:
+    """DA-gfl-5: when flock itself does not work (e.g. a filesystem without lock support,
+    simulated by a failing `flock` first on PATH) the run fails at once with a clear message,
+    not after a full timeout with a misleading "timed out"."""
+    stub_dir = tmp_path / "stub"
+    stub_dir.mkdir()
+    stub = stub_dir / "flock"
+    stub.write_text("#!/bin/sh
+exit 1
+", encoding="utf-8")
+    stub.chmod(0o755)
+    t0 = time.time()
+    path = f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+    [(rc, err)] = _finish(_with_lock(tmp_path, "true", PATH=path))
+    assert rc == 1
+    assert "cannot lock the gate lock queue counter" in err
+    assert "timed out" not in err
+    assert time.time() - t0 < 5
 
 
 def test_a_bare_flock_holder_still_excludes_queued_runs(tmp_path: Path) -> None:

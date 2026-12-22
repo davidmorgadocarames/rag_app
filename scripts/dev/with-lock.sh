@@ -40,32 +40,44 @@ GATE_LOCK_TIMEOUT="${GATE_LOCK_TIMEOUT:-3600}"
 # --fast could starve for hours behind chained --full runs. Each run instead takes a ticket
 # $GATE_LOCK_FILE.q/<12-digit number>.<pid>.<starttime> (number from a counter updated under
 # its own flock) and only the oldest LIVE ticket may try the real flock. A ticket whose pid
-# is dead, or whose /proc starttime differs (pid reused), is deleted by whichever waiter
-# sees it, so a crashed or kill -9'd waiter never blocks the queue; a crashed holder
+# is dead or a zombie (state Z/X: killed but not yet reaped by its parent), or whose /proc
+# starttime differs (pid reused), is deleted by whichever waiter sees it, so a crashed or kill -9'd waiter never blocks the queue; a crashed holder
 # releases the flock itself. GATE_LOCK_TIMEOUT keeps its meaning for a single stuck holder
-# but counts from the LAST QUEUE PROGRESS (head ticket or holder line changed), not from
-# enqueue time, so a run that is still moving forward in a long queue never times out.
+# but counts from the LAST QUEUE PROGRESS (the holder line changed, i.e. the lock changed
+# hands), not from enqueue time, so a run that is still moving forward in a long queue never
+# times out -- and a waiter ahead that timed out or died is NOT progress, so every waiter
+# behind one stuck holder fails after ~GATE_LOCK_TIMEOUT, not after k x the timeout.
+# GATE_LOCK_TIMEOUT must be a positive integer; anything else fails at once.
 # Old-style bare-flock runs (worktrees branched before DEC-169) still exclude correctly;
 # they just do not queue fairly until they pick this up.
 gate_fifo_lock() {
-  local prefix="$1" q="$GATE_LOCK_FILE.q" cfd n me head t base pid holder="" key="" new_key
+  local prefix="$1" q="$GATE_LOCK_FILE.q" cfd n me head t base pid holder="" key="<none>" new_key
   local ahead last_progress
   _gfl_start() { # prints the starttime of pid $1, empty when it is not running
     local s f
     if [ -r "/proc/$1/stat" ]; then
       s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
       read -r -a f <<<"${s##*) }"
+      case "${f[0]:-}" in Z | X) return 0 ;; esac # zombie/dead: it will never take the lock
       printf '%s' "${f[19]:-}"
     elif kill -0 "$1" 2>/dev/null; then
       printf '0'
     fi
   }
+  if ! [[ "$GATE_LOCK_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "FAIL: GATE_LOCK_TIMEOUT must be a positive integer number of seconds (got '$GATE_LOCK_TIMEOUT')" >&2
+    return 1
+  fi
   mkdir -p "$q" 2>/dev/null
   exec {GATE_LOCK_FD}>"$GATE_LOCK_FILE" \
     || { echo "FAIL: cannot open gate lock file $GATE_LOCK_FILE" >&2; return 1; }
   exec {cfd}>"$q/.counter.lock" \
     || { echo "FAIL: cannot open gate lock queue $q" >&2; return 1; }
-  flock "$cfd"
+  if ! flock -w 30 "$cfd"; then # no flock support on this filesystem, or a wedged counter
+    exec {cfd}>&-
+    echo "FAIL: cannot lock the gate lock queue counter $q/.counter.lock (flock unsupported on this filesystem?)" >&2
+    return 1
+  fi
   n="$(cat "$q/.counter" 2>/dev/null)"
   [[ "$n" =~ ^[0-9]+$ ]] || n="$(date +%s)" # unreadable counter: queue behind everyone
   printf '%s\n' "$((10#$n + 1))" >"$q/.counter"
@@ -92,11 +104,10 @@ gate_fifo_lock() {
       return 0
     fi
     [ -n "$head" ] && sleep 1
-    new_key="${head##*/}|$(cat "$GATE_LOCK_HOLDER_FILE" 2>/dev/null)"
+    new_key="$(cat "$GATE_LOCK_HOLDER_FILE" 2>/dev/null)"
     if [ "$new_key" != "$key" ]; then
-      [ -n "$key" ] && last_progress=$SECONDS
-      key="$new_key"
-      holder="$(cat "$GATE_LOCK_HOLDER_FILE" 2>/dev/null)"
+      [ "$key" != "<none>" ] && last_progress=$SECONDS
+      key="$new_key" holder="$new_key"
       echo "$prefix: waiting for the gate lock held by ${holder:-another run} ($ahead ahead in the queue; timeout ${GATE_LOCK_TIMEOUT}s without queue progress; set GATE_LOCK_TIMEOUT to change)" >&2
     fi
     if [ $((SECONDS - last_progress)) -ge "$GATE_LOCK_TIMEOUT" ]; then
