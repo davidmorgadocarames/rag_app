@@ -498,3 +498,33 @@ exists in the normal (prod) shape; the frontend's own BFF allow-list fragment
 reproducible operational state (worst case, an account gets a fresh full bucket after a
 restore), never data that must outlive the table (same reasoning as 0010's
 `daily_token_budget`/0020's `data_exports`).
+
+## 16. Migration 0024_jobs (block 17-D1, T17.2.1-3) — dormant (X13); written against
+`next`'s head at the time this block started (0023_doc_token_buckets); number/`down_revision`
+renumbered onto `next`'s actual head at merge time if needed (DEC-075)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `jobs` (0024) | `id` uuid PK · `user_id` uuid NOT NULL → `users` (CASCADE) · `kind` text · `status` text default `'queued'` CHECK (`queued`/`starting`/`running`/`done`/`failed`/`cancelled`) · `payload` bytea · `v` smallint default `1` · `cancel_requested` boolean default `false` · `lease_owner` text null · `lease_expires_at` timestamptz null · `attempts` int default `0` · `next_run_at` timestamptz null · `progress` smallint default `0` CHECK (0-100) · `revision` int default `0` · `error` text null · `created_at`/`updated_at` timestamptz default `now()` | One generic, cross-process job queue (DEC-085) — the SAME mechanism every later producer (16b-roles-be's `chat_generation`, a future doc-gen/tex-sandbox job) enqueues through, instead of each inventing its own. A worker claims the OLDEST eligible row with `FOR UPDATE SKIP LOCKED` (`rag_app.jobs.queue.claim_next`) — a fresh `queued` row or a `starting`/`running` row whose lease already expired (same "staleness decided only by the row's own `lease_expires_at`" contract as `stream_tasks`, DA-15-stream-be-fix-1); `pg_notify('jobs_queue', ...)` on enqueue wakes an idle worker (`rag_app.jobs.worker.listen_for_wakeup`'s `LISTEN jobs_queue`) instead of only polling. `payload` is Fernet-encrypted with the owning user's data key (same scheme as `messages.content_encrypted`). `revision` increments on every status/progress change and is the SSE `id:` line (`rag_app.api.features.jobs`) — a coarser, "current state only" `Last-Event-ID` contract than `stream_events`' full per-`seq` replay log on purpose; 17-D3's own T17.2.7 adds a genuine resumable per-job event table for job OUTPUT later. See `docs/adr/adr_phase17_jobs.md` for the full design and self-reported boundaries. |
+
+**Erasure (X3).** `user_id` is a real, direct FK to `users.id` — `rag_app.erasure.PURGE_STEPS`
+carries an explicit leaf-first DELETE step (same "still explicit, defence in depth with `ON
+DELETE CASCADE`" shape as `doc_token_buckets`'s own step), right before `users`.
+
+**Grants (0024).** `secrag_app`'s default-privilege `DELETE` is explicitly **revoked** (same
+narrowing shape as 0023's `doc_token_buckets`) — the app/worker only ever insert/update a job
+row, never delete one; the X3 purge step is the only deleter. `secrag_purger` gets `SELECT,
+DELETE, UPDATE (user_id)` — same triple as `doc_token_buckets`'s own 0023 grant. `secrag_backup`
+needs nothing new. 0024 checks that `secrag_purger` exists first (same existence-check
+precedent as 0005 onward).
+
+**Dormant (X13).** `rag_app.api.features.jobs`'s router is registered `stage="dormant"` —
+none of `POST /jobs`, `GET /jobs/{job_id}`, `GET /jobs/{job_id}/events` or
+`POST /jobs/{job_id}/cancel` exists in the normal (prod) shape; no worker process is wired
+into any deployment target yet either (16b-roles-k8s's own scope). See
+`docs/adr/adr_phase17_jobs.md` for the full design and self-reported boundaries.
+
+**Downgrade.** Always safe (unconditional `DROP TABLE`) — a job row is reproducible
+operational state (worst case, an in-flight job is lost on a restore and the caller
+resubmits it), never data that must outlive the table (same reasoning as 0023's
+`doc_token_buckets`).
