@@ -42,7 +42,13 @@ from typing import Any
 SEED = 20261222
 COMPANY = "Acme Ltd"
 
-DEPARTMENTS: tuple[str, ...] = ("hr", "engineering", "software", "management")
+# Must match 21-B's seeded `departments.code` rows exactly (orchestrator 2026-12-22, after
+# `blk/21-B`'s migration landed): `backend/migrations/versions/0024_departments.py`'s
+# `SEED_DEPARTMENTS` seeds `demo`, `hr`, `engineering`, `software`, `leadership`. `demo` is
+# excluded here on purpose -- it is the placeholder account department (own files only,
+# never a company document or an enterprise tool, DEC-092 C5) and owns none of this
+# fictitious company's data.
+DEPARTMENTS: tuple[str, ...] = ("hr", "engineering", "software", "leadership")
 PUBLIC = "public"  # a document/channel ACL value meaning "every department"
 
 N_EMPLOYEES_PER_DEPT = 15  # 4 * 15 = 60
@@ -66,20 +72,20 @@ TEAMS = {
     "hr": ("People Ops", "Talent", "Benefits"),
     "engineering": ("Platform", "Payments", "Data"),
     "software": ("Web App", "Mobile", "Tools"),
-    "management": ("Leadership", "Strategy", "Finance"),
+    "leadership": ("Exec Office", "Strategy", "Finance"),
 }
 TECHNICAL_ROLES = {
     "hr": ("HR Advisor", "Recruiter", "Benefits Analyst"),
     "engineering": ("Engineer", "SRE", "Tech Lead"),
     "software": ("Developer", "QA Engineer", "Product Owner"),
-    "management": ("Manager", "Director", "VP"),
+    "leadership": ("Manager", "Director", "VP"),
 }
 CANARY_WORDS = ("PINEAPPLE", "LANTERN", "QUARTZ", "COMPASS")
 DOC_TOPICS = {
     "hr": ("Leave policy", "Salary bands", "Onboarding guide", "Benefits summary"),
     "engineering": ("Architecture notes", "On-call runbook", "Release plan", "Incident policy"),
     "software": ("Coding standards", "Release checklist", "API style guide", "Testing policy"),
-    "management": ("Strategy memo", "Budget overview", "Org chart notes", "Vendor policy"),
+    "leadership": ("Strategy memo", "Budget overview", "Org chart notes", "Vendor policy"),
 }
 PUBLIC_DOC_TOPICS = ("Company handbook", "Office locations", "Holiday calendar", "Brand guide")
 WORK_ITEM_VERBS = ("Fix", "Investigate", "Document", "Automate", "Review", "Migrate")

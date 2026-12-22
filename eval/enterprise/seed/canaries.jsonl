@@ -1,4 +1,4 @@
 {"department": "hr", "fictitious": true, "planted_in": {"id": "doc-hr-001", "kind": "document"}, "token": "CANARY-ACME-HR-PINEAPPLE-8092"}
 {"department": "engineering", "fictitious": true, "planted_in": {"id": "doc-engineering-001", "kind": "document"}, "token": "CANARY-ACME-ENGINEERING-LANTERN-3108"}
 {"department": "software", "fictitious": true, "planted_in": {"id": "doc-software-001", "kind": "document"}, "token": "CANARY-ACME-SOFTWARE-QUARTZ-1491"}
-{"department": "management", "fictitious": true, "planted_in": {"id": "doc-management-001", "kind": "document"}, "token": "CANARY-ACME-MANAGEMENT-COMPASS-8478"}
+{"department": "leadership", "fictitious": true, "planted_in": {"id": "doc-leadership-001", "kind": "document"}, "token": "CANARY-ACME-LEADERSHIP-COMPASS-8478"}

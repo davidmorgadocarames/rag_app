@@ -43,18 +43,18 @@
 {"department": "software", "display_name": "Bryn Greaves", "fictitious": true, "id": "emp-043", "on_call": false, "team": "Web App", "technical_role": "Developer"}
 {"department": "software", "display_name": "Jael Adeyemi", "fictitious": true, "id": "emp-044", "on_call": false, "team": "Mobile", "technical_role": "QA Engineer"}
 {"department": "software", "display_name": "Rue Petrova", "fictitious": true, "id": "emp-045", "on_call": false, "team": "Tools", "technical_role": "Product Owner"}
-{"department": "management", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-046", "on_call": true, "team": "Leadership", "technical_role": "Manager"}
-{"department": "management", "display_name": "Sam Vance", "fictitious": true, "id": "emp-047", "on_call": false, "team": "Strategy", "technical_role": "Director"}
-{"department": "management", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-048", "on_call": false, "team": "Finance", "technical_role": "VP"}
-{"department": "management", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-049", "on_call": false, "team": "Leadership", "technical_role": "Manager"}
-{"department": "management", "display_name": "Sam Vance", "fictitious": true, "id": "emp-050", "on_call": false, "team": "Strategy", "technical_role": "Director"}
-{"department": "management", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-051", "on_call": true, "team": "Finance", "technical_role": "VP"}
-{"department": "management", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-052", "on_call": false, "team": "Leadership", "technical_role": "Manager"}
-{"department": "management", "display_name": "Sam Vance", "fictitious": true, "id": "emp-053", "on_call": false, "team": "Strategy", "technical_role": "Director"}
-{"department": "management", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-054", "on_call": false, "team": "Finance", "technical_role": "VP"}
-{"department": "management", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-055", "on_call": false, "team": "Leadership", "technical_role": "Manager"}
-{"department": "management", "display_name": "Sam Vance", "fictitious": true, "id": "emp-056", "on_call": true, "team": "Strategy", "technical_role": "Director"}
-{"department": "management", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-057", "on_call": false, "team": "Finance", "technical_role": "VP"}
-{"department": "management", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-058", "on_call": false, "team": "Leadership", "technical_role": "Manager"}
-{"department": "management", "display_name": "Sam Vance", "fictitious": true, "id": "emp-059", "on_call": false, "team": "Strategy", "technical_role": "Director"}
-{"department": "management", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-060", "on_call": false, "team": "Finance", "technical_role": "VP"}
+{"department": "leadership", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-046", "on_call": true, "team": "Exec Office", "technical_role": "Manager"}
+{"department": "leadership", "display_name": "Sam Vance", "fictitious": true, "id": "emp-047", "on_call": false, "team": "Strategy", "technical_role": "Director"}
+{"department": "leadership", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-048", "on_call": false, "team": "Finance", "technical_role": "VP"}
+{"department": "leadership", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-049", "on_call": false, "team": "Exec Office", "technical_role": "Manager"}
+{"department": "leadership", "display_name": "Sam Vance", "fictitious": true, "id": "emp-050", "on_call": false, "team": "Strategy", "technical_role": "Director"}
+{"department": "leadership", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-051", "on_call": true, "team": "Finance", "technical_role": "VP"}
+{"department": "leadership", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-052", "on_call": false, "team": "Exec Office", "technical_role": "Manager"}
+{"department": "leadership", "display_name": "Sam Vance", "fictitious": true, "id": "emp-053", "on_call": false, "team": "Strategy", "technical_role": "Director"}
+{"department": "leadership", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-054", "on_call": false, "team": "Finance", "technical_role": "VP"}
+{"department": "leadership", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-055", "on_call": false, "team": "Exec Office", "technical_role": "Manager"}
+{"department": "leadership", "display_name": "Sam Vance", "fictitious": true, "id": "emp-056", "on_call": true, "team": "Strategy", "technical_role": "Director"}
+{"department": "leadership", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-057", "on_call": false, "team": "Finance", "technical_role": "VP"}
+{"department": "leadership", "display_name": "Kit Okafor", "fictitious": true, "id": "emp-058", "on_call": false, "team": "Exec Office", "technical_role": "Manager"}
+{"department": "leadership", "display_name": "Sam Vance", "fictitious": true, "id": "emp-059", "on_call": false, "team": "Strategy", "technical_role": "Director"}
+{"department": "leadership", "display_name": "Cass Sorensen", "fictitious": true, "id": "emp-060", "on_call": false, "team": "Finance", "technical_role": "VP"}

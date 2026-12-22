@@ -61,7 +61,9 @@ def test_schema_check_passes_on_freshly_built_data(module: ModuleType) -> None:
 
 
 def test_four_departments_exactly(module: ModuleType) -> None:
-    assert module.DEPARTMENTS == ("hr", "engineering", "software", "management")
+    """Must match 21-B's seeded `departments.code` rows (orchestrator 2026-12-22):
+    `backend/migrations/versions/0024_departments.py` -- `demo` excluded on purpose."""
+    assert module.DEPARTMENTS == ("hr", "engineering", "software", "leadership")
 
 
 def test_sixty_employees_across_the_four_departments(module: ModuleType) -> None:
