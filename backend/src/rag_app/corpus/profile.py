@@ -13,6 +13,15 @@ The OWASP corpus (today's only shipped corpus) is ``DEFAULT_PROFILE``, built fro
 exact field names ``scripts/fetch_corpus.py``'s ``Source`` dataclass already produces
 (``title``, ``notes``, ``url``) so today's retrieval/eval behaviour is unaffected.
 
+**T15.22.1 (DEC-136 layer 1, block deploy-profile):** ``assistant_name``/``domain_label_en``/
+``domain_label_es``/``privacy_note_en``/``privacy_note_es`` below make the identity/privacy
+wording ``rag_app.assistant.identity`` returns configurable per deployment profile too, the
+same way the corpus's own shape already is -- a second install (a different corpus, a
+different assistant name) needs only its own ``CorpusProfile`` value, never a change to
+``assistant.identity``'s code. Deliberately domain-agnostic defaults (DEC-140's "the corpus
+may stop being OWASP" framing): ``DEFAULT_PROFILE`` sets OWASP-specific wording explicitly
+below, exactly like its other OWASP-specific fields already do.
+
 **Self-reported boundary:** this module only describes a profile and lets it be
 looked up by name; it is not yet wired into ``rag_app.ingestion.pipeline`` or
 ``scripts/fetch_corpus.py`` (those stay OWASP-only today). Wiring a real second
@@ -37,6 +46,21 @@ class CorpusProfile:
     attribution_fields: tuple[str, ...] = ()
     source_url_field: str = "url"
     text_fields: tuple[str, ...] = ("title",)
+    # T15.22.1 (DEC-136 layer 1): the fixed identity/privacy texts `assistant.identity`
+    # returns -- domain-agnostic defaults so a profile for a non-security corpus never has
+    # to override `assistant_name` alone to stop sounding like a security assistant.
+    assistant_name: str = "the assistant"
+    domain_label_en: str = "a curated knowledge base"
+    domain_label_es: str = "una base de conocimiento curada"
+    privacy_note_en: str = (
+        "I don't share your conversations outside this app. You can request an export or "
+        "deletion of your account data at any time from your account settings."
+    )
+    privacy_note_es: str = (
+        "No comparto tus conversaciones fuera de esta aplicación. Puedes solicitar la "
+        "exportación o eliminación de los datos de tu cuenta en cualquier momento desde tus "
+        "ajustes de cuenta."
+    )
 
     def validated_fields(self) -> tuple[str, ...]:
         """Every manifest-item field this profile wants render-safety-validated."""
@@ -52,6 +76,9 @@ DEFAULT_PROFILE = CorpusProfile(
     attribution_fields=("notes",),
     source_url_field="url",
     text_fields=("title",),
+    assistant_name="SecRAG",
+    domain_label_en="the OWASP Top 10 and Cheat Sheet Series",
+    domain_label_es="el Top 10 de OWASP y la serie de Cheat Sheets",
 )
 
 _REGISTRY: dict[str, CorpusProfile] = {DEFAULT_PROFILE.name: DEFAULT_PROFILE}

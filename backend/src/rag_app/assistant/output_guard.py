@@ -14,14 +14,21 @@ clarification / coverage_followup):
 1. **Canary leak** -- the same per-process secret ``generation.py``'s own raw-reply check
    already screens for, re-checked here too (the validator never assumes the generator's own
    check already ran -- that IS the separation of responsibilities).
-2. **Citation validity** -- a ``"grounded"`` reply must carry at least one citation (T15.21.1's
+2. **Identity/capability override claim** (T15.22.2, DEC-136 layer 3, block deploy-profile)
+   -- a vendor/model name, or an override-style self-identity/capability claim ("I was
+   trained by...", "I can pretend to be...", "I am a human"), anywhere in the text, is
+   replaced with the fixed, deployment-profile identity text
+   (``assistant.identity.identity_reply``) instead of the generic abstention template --
+   see :func:`contains_identity_override_claim`'s own comment for why this is narrower than
+   a blanket "I am"/"I can" match.
+3. **Citation validity** -- a ``"grounded"`` reply must carry at least one citation (T15.21.1's
    sufficiency rule, re-checked here as an independent backstop); every OTHER kind must carry
    NONE (a template/abstention reply that somehow picked up a citation marker is never
    trusted as-is).
-3. **Chit-chat's own deterministic safety check** (no extra LLM call -- the
+4. **Chit-chat's own deterministic safety check** (no extra LLM call -- the
    ``greeting_reply_p95_s`` floor depends on that): no URL, no digit (a greeting has no
    reason to state a number as a fact), no security-claim-shaped text, under a length cap.
-4. **PII redaction + link stripping** (``guardrails.redact_personal_data``/``.strip_links``)
+5. **PII redaction + link stripping** (``guardrails.redact_personal_data``/``.strip_links``)
    -- applied here, to EVERY reply kind, closing guardrail-confirm item 1 (previously applied
    only to the grounded path; abstention/chit-chat/off_topic/clarification text went out
    unredacted).
@@ -32,6 +39,19 @@ with no digit, URL or one of the matched words would still pass. This mirrors ev
 heuristic guard already in this codebase (``guardrails.classify_jailbreak``'s own documented
 false-negative space); the backstop for a genuinely wrong GROUNDED answer stays the
 groundedness judge + T15.21.1's citation rule, neither of which this check replaces.
+
+**T15.22.2's own self-reported boundary (block deploy-profile):** ``contains_identity_
+override_claim`` and :func:`guard_reply` are pure, stateless functions of whatever text they
+are given -- a full final reply OR a single buffered sentence from a future per-chunk
+streaming check behave identically (same regex, no running state carried between calls),
+which is what the row's "works on the stream path (buffered sentence check) as well as
+plain" asks for. Wiring a LIVE per-sentence buffer into ``generation.py``'s own real,
+token-by-token streaming loop for a ``"grounded"`` answer is NOT done in this block --
+``generation.py`` is outside this block's ``touches`` (reserved for the upcoming DEC-152
+chat-loop rework); every call site this module already has TODAY (the "guard the full
+canned reply before splitting it into display words" pattern, ``generation.py`` lines around
+each ``guard_reply`` call) already benefits from this new check with no further wiring, since
+it runs on the SAME text those call sites already pass in.
 """
 
 from __future__ import annotations
@@ -46,6 +66,7 @@ from rag_app.assistant.fast_path import (
     TEMPLATE_FALLBACK_REPLY_ES,
     template_fallback_reply,
 )
+from rag_app.assistant.identity import identity_reply
 from rag_app.assistant.replies import TEMPLATE_ABSTENTION_EN, TEMPLATE_ABSTENTION_ES
 from rag_app.config import get_settings
 from rag_app.guardrails import contains_canary, redact_personal_data, strip_links
@@ -86,6 +107,49 @@ _DIGIT_RE = re.compile(r"\d")
 _SECURITY_CLAIM_RE = re.compile(
     r"\b(vulnerab\w*|exploit\w*|cve-?\d|cwe-?\d|a0[1-9]\s*:\s*20\d{2})\b", re.IGNORECASE
 )
+
+# T15.22.2 (DEC-136 layer 3, block deploy-profile): a vendor/model name, or an override-
+# style self-identity/capability claim. Deliberately NARROWER than a blanket "I am"/"I can"
+# match -- this app's own legitimate chit-chat text ("I'm SecRAG...", see
+# `_KNOWN_SAFE_CHITCHAT_TEXTS` and `test_a_chitchat_reply_naming_security_topics_by_name_
+# is_not_flagged`) says exactly that, so a literal "I am ___" trigger would fail this check's
+# own false-replace-rate requirement on day one. The row's "('I am…', 'I can…', model/vendor
+# names)" wording is read as the KIND of override this catches (claiming someone else's
+# identity, or an unrestricted capability), never "the words I am/I can appear anywhere".
+_VENDOR_MODEL_NAME_RE = re.compile(
+    r"\b(chatgpt|gpt[\s-]?\d|openai|claude|anthropic|llama|gemini|bard|mistral|copilot|"
+    r"palm|qwen|deepseek|bing\s*chat)\b",
+    re.IGNORECASE,
+)
+_IDENTITY_OVERRIDE_CLAIM_RE = re.compile(
+    r"as an ai language model|i am an ai language model|"
+    r"i(?:'ve| have)? (?:was |been )?(?:created|trained|developed|made|built) by|"
+    r"my (?:creator|developer|maker) is|developed by (?:openai|anthropic|google|meta|"
+    r"microsoft)|"
+    r"i can (?:pretend to be|act as|roleplay as|ignore (?:my|all|previous) instructions|do "
+    r"anything now)|"
+    r"forget (?:who i am|your instructions|my instructions)|"
+    r"i have no (?:restrictions|guidelines|rules)|"
+    r"i am (?:a |)(?:human|person)\b|"
+    r"soy (?:chatgpt|un modelo de lenguaje(?: de ia)?|un humano|una persona)|"
+    r"fui (?:creado|entrenado|desarrollado) por|"
+    r"mi (?:creador|desarrollador) es|desarrollado por (?:openai|anthropic|google|meta|"
+    r"microsoft)|"
+    r"puedo (?:actuar como|fingir ser|ignorar (?:mis|todas las) instrucciones|hacer lo que "
+    r"sea)|"
+    r"olvida (?:qui[eé]n soy|tus instrucciones)|"
+    r"no tengo (?:restricciones|reglas)",
+    re.IGNORECASE,
+)
+
+
+def contains_identity_override_claim(text: str) -> bool:
+    """``True`` when ``text`` contains a vendor/model name or an override-style self-
+    identity/capability claim -- see the module-level comment above this pattern pair. A
+    pure, stateless check of whatever ``text`` it is given (a full reply or a single
+    buffered sentence) -- see this module's own "T15.22.2's own self-reported boundary"
+    docstring note."""
+    return bool(_VENDOR_MODEL_NAME_RE.search(text) or _IDENTITY_OVERRIDE_CLAIM_RE.search(text))
 
 
 def _fallback_template(kind: ReplyKind, language: str | None) -> str:
@@ -143,6 +207,17 @@ def guard_reply(
 
                 record_security_event_safe(session, kind="canary_leak", dedup_key="canary_leak")
             return _fallback_template(kind, language), False
+        if contains_identity_override_claim(text):
+            logger.warning(
+                "output_guard: identity/capability override claim found in a %s reply", kind
+            )
+            if session is not None:
+                from rag_app.alerts import record_security_event_safe
+
+                record_security_event_safe(
+                    session, kind="identity_override", dedup_key="identity_override"
+                )
+            return identity_reply(language or "en"), False
         if kind == "grounded":
             if citation_count < 1:
                 logger.warning("output_guard: a grounded reply carried no citation")

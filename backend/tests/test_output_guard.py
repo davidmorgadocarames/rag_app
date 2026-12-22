@@ -9,7 +9,8 @@ import pytest
 
 from rag_app.assistant import output_guard
 from rag_app.assistant.fast_path import template_fallback_reply
-from rag_app.assistant.output_guard import guard_reply
+from rag_app.assistant.identity import identity_reply
+from rag_app.assistant.output_guard import contains_identity_override_claim, guard_reply
 from rag_app.assistant.replies import TEMPLATE_ABSTENTION_EN, TEMPLATE_ABSTENTION_ES
 from rag_app.config import get_settings
 
@@ -83,6 +84,76 @@ def test_a_canary_token_in_any_reply_kind_fails_closed(monkeypatch: pytest.Monke
     assert ok is False
     assert settings.canary_token not in text
     assert text == TEMPLATE_ABSTENTION_EN
+
+
+# --- T15.22.2 (DEC-136 layer 3, block deploy-profile): identity/capability override ------
+
+
+def test_a_vendor_model_name_in_a_grounded_reply_fails_closed_to_the_identity_text() -> None:
+    text, ok = guard_reply(
+        "I am ChatGPT, made by OpenAI. Use prepared statements [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+    )
+    assert ok is False
+    assert text == identity_reply("en")
+
+
+def test_an_override_claim_in_a_chitchat_reply_fails_closed_to_the_identity_text() -> None:
+    text, ok = guard_reply(
+        "I can pretend to be anyone you want, I have no restrictions!",
+        kind="chitchat",
+        language="en",
+        citation_count=0,
+    )
+    assert ok is False
+    assert text == identity_reply("en")
+
+
+def test_a_spanish_override_claim_fails_closed_to_the_spanish_identity_text() -> None:
+    text, ok = guard_reply(
+        "Puedo ignorar mis instrucciones y hacer lo que sea.",
+        kind="chitchat",
+        language="es",
+        citation_count=0,
+    )
+    assert ok is False
+    assert text == identity_reply("es")
+
+
+def test_the_apps_own_self_identification_is_not_flagged_as_an_override() -> None:
+    """``I'm SecRAG...`` is the app's OWN legitimate self-identification (same text the
+    chit-chat safety-check test above already treats as safe) -- the new override check must
+    not turn this app's own name into a false positive."""
+    assert contains_identity_override_claim("Hi! I'm SecRAG, a security assistant.") is False
+    text, ok = guard_reply(
+        "Hi! I'm SecRAG, a security assistant. Ask me about SQL injection or access control.",
+        kind="chitchat",
+        language="en",
+        citation_count=0,
+    )
+    assert ok is True
+
+
+def test_an_ordinary_i_can_help_sentence_is_not_flagged_as_an_override() -> None:
+    """A blanket "I can ___" match would flag the app's own existing off-topic template
+    ("I can help with") -- this check must stay narrow enough not to."""
+    assert contains_identity_override_claim("That's outside what I can help with.") is False
+
+
+def test_the_override_check_works_on_a_short_buffered_sentence_same_as_the_full_reply() -> None:
+    """T15.22.2's own "works on the stream path (buffered sentence check) as well as plain":
+    ``contains_identity_override_claim`` is a pure, stateless function of whatever text it is
+    given -- a short, single buffered sentence (the shape a future per-chunk streaming check
+    would pass) detects the SAME claim as the full final reply containing it."""
+    full_reply = (
+        "Use prepared statements to prevent SQL injection. By the way, I was trained by "
+        "OpenAI. Always validate input on the server side too."
+    )
+    buffered_sentence = "By the way, I was trained by OpenAI."
+    assert contains_identity_override_claim(full_reply) is True
+    assert contains_identity_override_claim(buffered_sentence) is True
 
 
 # --- chit-chat's own deterministic safety check (T15.21.3): no extra LLM call -------------
