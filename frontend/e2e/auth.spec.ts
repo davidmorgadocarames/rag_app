@@ -2,10 +2,12 @@
 // backend (scripts/gate.sh's `e2e` step starts both; --full only). Proves, in a real
 // browser, what the lib-level `node --test` suites can only prove in parts: the cookie
 // actually gets set by the browser, the CSRF cookie is actually readable and sent back,
-// a genuinely slow, multi-chunk, Ollama-backed SSE stream (not the instant, hardcoded
-// chitchat reply) actually renders token by token through the whole cookie + CSRF + BFF +
-// Next.js path, and a session-less visit to /chat is actually redirected (T12.1.8) by the
-// real middleware.
+// a multi-chunk, retrieval-backed SSE stream (not the instant, hardcoded chitchat reply)
+// actually renders token by token through the whole cookie + CSRF + BFF + Next.js path, and
+// a session-less visit to /chat is actually redirected (T12.1.8) by the real middleware.
+// DEC-170 (e2e-fake-llm): the gate's e2e backend answers with the deterministic fake chat
+// provider (rag_app.llm_fake; retrieval/rerank stay real), so the answer streams in well
+// under a second; the real model is covered by real-llm.spec.ts and the eval/latency steps.
 //
 // DEC-014/DEBT-035 (DA-12aD-1, high): the question used to be "hello", which
 // `classify_intent` (backend/src/rag_app/generation.py) resolves to "chitchat" --
@@ -52,26 +54,38 @@ test("register, one streamed chat turn, logout, then login again", async ({ page
   await expect(page).toHaveURL(/\/chat$/);
 
   await page.getByPlaceholder("Ask a security question…").fill(SECURITY_QUESTION);
-  const turnStarted = Date.now();
-  await page.getByRole("button", { name: "SEND" }).click();
   // Proves the stream actually went through classify -> retrieve -> rerank -> generate ->
   // check (ChatPage's `stage` state, STAGE_LABELS) rather than finishing instantly: at least
-  // one real-pipeline label must become visible before the terminal event. A bounded
-  // timeout, not the default: retrieval/rerank/generation legitimately take a few seconds
-  // once Ollama is cold (latency gate step's own p95 numbers), well inside this spec's
-  // overall 45s budget below.
-  await expect(page.getByText(REAL_PIPELINE_STAGE)).toBeVisible({ timeout: 20_000 });
+  // one real-pipeline label must appear before the terminal event. DEC-170: with the fake
+  // chat provider the whole turn can finish before a `toBeVisible` poll lands (the label
+  // disappears once the stream ends), so a MutationObserver installed BEFORE the click
+  // records any label the page ever renders -- deterministic at any speed.
+  await page.evaluate((source) => {
+    const re = new RegExp(source);
+    const w = window as unknown as { __sawPipelineStage?: boolean };
+    w.__sawPipelineStage = false;
+    new MutationObserver(() => {
+      if (re.test(document.body.innerText)) w.__sawPipelineStage = true;
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  }, REAL_PIPELINE_STAGE.source);
+  const turnStarted = Date.now();
+  await page.getByRole("button", { name: "SEND" }).click();
   // The SEND button re-enables once the stream's terminal "done"/"error" event lands.
   await expect(page.getByRole("button", { name: "SEND" })).toBeEnabled({ timeout: 45_000 });
-  // DEBT-035 proof: a real, multi-second, Ollama-backed chat turn (not the sub-second
-  // chitchat reply) actually survived the whole cookie + CSRF + BFF + Next.js path.
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __sawPipelineStage?: boolean }).__sawPipelineStage,
+    ),
+  ).toBe(true);
+  // DEBT-035 proof: a retrieval-backed chat turn (not the hardcoded chitchat reply) actually
+  // survived the whole cookie + CSRF + BFF + Next.js path.
   // T15.5.2 (Next 16 upgrade): `eslint .` now also lints `e2e/` (the old `next lint` scope
   // did not), which exposed this directive as unused -- `no-console` was never enabled for
   // this directory; removed rather than left as a stale, now-flagged disable comment.
-  console.log(`[e2e] real security-question chat turn took ${Date.now() - turnStarted}ms`);
-  // A real, chunk-grounded answer carries at least one citation (Citations component,
-  // ChatPage) -- the hardcoded chitchat reply never has any. This is the actual proof that
-  // a multi-chunk, retrieval-backed answer arrived, not just that SOME text did.
+  console.log(`[e2e] security-question chat turn took ${Date.now() - turnStarted}ms`);
+  // A chunk-grounded answer carries at least one citation (Citations component, ChatPage)
+  // -- the hardcoded chitchat reply never has any. This is the actual proof that a
+  // multi-chunk, retrieval-backed answer arrived, not just that SOME text did.
   await expect(page.getByText("Sources")).toBeVisible();
 
   await page.goto("/account");

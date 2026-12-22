@@ -21,15 +21,16 @@ const PASSWORD = process.env.E2E_ADMIN_PASSWORD;
 // rag_app.llm_fake.FAKE_ANSWER_MARKER -- present in every fake answer, never in a real one.
 const FAKE_ANSWER_MARKER = "(fake LLM provider)";
 
-test.skip(
-  !EMAIL || !PASSWORD,
-  "E2E_PLAN_PANEL_EMAIL/E2E_ADMIN_PASSWORD not set -- only scripts/gate.sh's step_e2e sets these",
-);
-
 test(
   "real model: a streamed security answer with sources reaches the screen",
   { tag: "@real-llm" },
   async ({ page }) => {
+    // FAIL, never skip, when the gate did not pass the account: this is the only browser
+    // proof of the real-model path, and a silent skip would turn it into a green no-op.
+    expect(
+      EMAIL && PASSWORD,
+      "E2E_PLAN_PANEL_EMAIL/E2E_ADMIN_PASSWORD not set -- scripts/gate.sh's step_e2e sets these",
+    ).toBeTruthy();
     await loginAndReachChat(page, EMAIL as string, PASSWORD as string);
     await expect(page).toHaveURL(/\/chat$/);
 

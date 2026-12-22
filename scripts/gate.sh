@@ -1671,12 +1671,14 @@ step_e2e() {
   # slow/503 "backend" (chat + login), incl. the negative control -- no extra env needed.
   # wakeup-slow.spec.ts (T13.11.6/DEBT-060, 13-J2): the OTHER cold-start shape -- a request
   # HELD (never refused) by `page.route()`, proving the purely-visual pending timer shows
-  # the same banner after ~3s with no Retry button, then the real (delayed, never faked)
-  # answer arrives exactly once; plus its own negative control.
+  # the same banner after ~3s with no Retry button, then the backend's real (delayed, never
+  # browser-faked) answer arrives exactly once -- since DEC-170 that answer's text comes from
+  # the fake chat provider (rag_app.llm_fake); plus its own negative control.
   # wakeup-pipeline.spec.ts (T13.12.6/T13.12.7, 13-J3b, DEBT-062): the real pipeline steps
   # INSIDE that same banner (chat only) -- same HOLD technique, asserting the step list's
-  # initial "Backend starting" state and its fully-done state once the real answer streams;
-  # plus its own negative control.
+  # initial "Backend starting" state and its fully-done state once the backend's answer
+  # (fake chat provider since DEC-170) streams; plus its own negative control.
+  # The @real-llm spec is NOT in this list: it runs in the second, real-model pass below.
   # not-found.spec.ts (T13.10.3/DEBT-057): the custom 404 page -- real HTTP 404 status, single
   # "Back to login" link, no path echo, /api/... negative control, phone width, no extra env.
   # plan-panel.spec.ts (T14.4.1-3, block 14-D2): the chat UI's visible-plan panel, through a
