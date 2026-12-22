@@ -50,16 +50,49 @@ chmod +x "$trufflehog_dir/trufflehog"
 run_dir="$(osint_run_dir)"
 
 echo "gitleaks ${GITLEAKS_VERSION}: scanning $REPO_ROOT full history -> $run_dir/gitleaks-history.json"
-# gitleaks exits 1 when it finds a leak -- that is a REPORT to triage, not a script failure,
-# so this run continues (same reason trufflehog's invocation below also tolerates its exit
-# code); the actual finding count is still checked below.
+# gitleaks exits 1 when it finds a leak -- that is a REPORT to triage, not a script failure.
+# Any OTHER non-zero exit (binary crash, bad args, bad repo) is a real error and must stop
+# this script loudly: a swallowed crash must never read back as "0 findings"
+# (DA-22-osint-ti-2) -- so `|| echo 0` is gone, and only exit codes 0/1 are tolerated here.
+gitleaks_rc=0
 "$gitleaks_dir/gitleaks" git --redact --no-banner --report-format json \
-  --report-path "$run_dir/gitleaks-history.json" "$REPO_ROOT" || true
+  --report-path "$run_dir/gitleaks-history.json" "$REPO_ROOT" || gitleaks_rc=$?
+if [[ "$gitleaks_rc" != 0 && "$gitleaks_rc" != 1 ]]; then
+  echo "ERROR: gitleaks exited $gitleaks_rc (expected 0 = no leaks, 1 = leaks found)" >&2
+  exit 1
+fi
+[[ -f "$run_dir/gitleaks-history.json" ]] || { echo "ERROR: gitleaks produced no report file" >&2; exit 1; }
+gitleaks_count="$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$run_dir/gitleaks-history.json")" \
+  || { echo "ERROR: gitleaks report is not valid/parseable JSON" >&2; exit 1; }
 
 echo "trufflehog ${TRUFFLEHOG_VERSION}: scanning $REPO_ROOT full history (--no-verification) -> $run_dir/trufflehog-history.json"
+# trufflehog's exit code (unlike gitleaks') does NOT signal "findings present" -- it is 0 on
+# a normal scan regardless of finding count, non-zero only on a real error. So any non-zero
+# exit here is always an error, never a "0 findings" fallback (DA-22-osint-ti-2).
+trufflehog_rc=0
 "$trufflehog_dir/trufflehog" git "file://$REPO_ROOT" --no-verification --json \
-  > "$run_dir/trufflehog-history.json" 2> "$run_dir/trufflehog.log" || true
+  > "$run_dir/trufflehog-history.json" 2> "$run_dir/trufflehog.log" || trufflehog_rc=$?
+if [[ "$trufflehog_rc" != 0 ]]; then
+  echo "ERROR: trufflehog exited $trufflehog_rc -- see $run_dir/trufflehog.log" >&2
+  exit 1
+fi
+[[ -f "$run_dir/trufflehog-history.json" ]] || { echo "ERROR: trufflehog produced no report file" >&2; exit 1; }
 
-echo "gitleaks findings: $(python3 -c "import json;print(len(json.load(open('$run_dir/gitleaks-history.json'))))" 2>/dev/null || echo 0)"
-echo "trufflehog findings: $(grep -c '^{' "$run_dir/trufflehog-history.json" 2>/dev/null || echo 0)"
+# DA-22-osint-ti-1: trufflehog's JSON (unlike gitleaks' --redact) keeps the full unredacted
+# secret in Raw/RawV2/SecretParts (and, for some detectors, StructuredData) -- strip those
+# fields from the report before it is ever read back, and tighten the file mode below.
+# trufflehog's own `Redacted` (already-masked) field is always kept.
+if [[ -s "$run_dir/trufflehog-history.json" ]]; then
+  jq -c 'del(.Raw, .RawV2, .SecretParts, .StructuredData)' "$run_dir/trufflehog-history.json" \
+    > "$run_dir/trufflehog-history.json.redacted" \
+    || { echo "ERROR: trufflehog report is not valid/parseable JSON lines" >&2; exit 1; }
+  mv "$run_dir/trufflehog-history.json.redacted" "$run_dir/trufflehog-history.json"
+fi
+trufflehog_count="$(jq -s 'length' "$run_dir/trufflehog-history.json")" \
+  || { echo "ERROR: trufflehog report is not valid/parseable JSON lines" >&2; exit 1; }
+
+chmod 600 "$run_dir/gitleaks-history.json" "$run_dir/trufflehog-history.json" "$run_dir/trufflehog.log"
+
+echo "gitleaks findings: $gitleaks_count"
+echo "trufflehog findings: $trufflehog_count"
 echo "reports: $run_dir/gitleaks-history.json $run_dir/trufflehog-history.json"

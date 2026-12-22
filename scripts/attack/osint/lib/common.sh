@@ -13,12 +13,16 @@
 set -euo pipefail
 
 # osint_run_dir — one directory per run, outside the repo (raw output never committed, same
-# convention as scripts/attack/lib/common.sh's attack_run_dir in block 22-A).
+# convention as scripts/attack/lib/common.sh's attack_run_dir in block 22-A). Scanner reports
+# may hold unredacted secret material before the caller filters/chmods individual files
+# (DA-22-osint-ti-1), so the directory itself is created 0700 from the first mkdir -- never
+# world/group readable even for the brief window before a script redacts its own output.
 osint_run_dir() {
   local base="${SECRAG_ATTACK_RESULTS_DIR:-$HOME/secrag-attack-results}"
   local run_id="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
   local dir="$base/$run_id/osint"
-  mkdir -p "$dir"
+  ( umask 077 && mkdir -p "$dir" )
+  chmod 700 "$base/$run_id" "$dir"
   printf '%s\n' "$dir"
 }
 
