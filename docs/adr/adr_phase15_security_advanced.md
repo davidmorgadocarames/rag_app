@@ -1875,9 +1875,9 @@ outage/misconfiguration.
 
 ## `asvs-crypto` (2026-12-22) — crypto inventory, key-management policy, crypto agility (ASVS V11.1.1/V11.1.2/V11.2.2)
 
-DEC-156 (user 2026-12-22, Q5 approved), rows #7-9 of `status/proposals/2026-12-21_plan_asvs-
-no-cumplidos.md`. Closes `ASVS_L2_MATRIX.md` V11.1.1 ("not met" → `met`), V11.1.2 ("not met"
-→ `met`), V11.2.2 ("not met" → `met`).
+DEC-156 (user 2026-12-22, Q5 approved), closing the ASVS review's three remaining
+cryptography gaps. Closes `ASVS_L2_MATRIX.md` V11.1.1 ("not met" → `met`), V11.1.2
+("not met" → `met`), V11.2.2 ("not met" → `met`).
 
 ### Decision — master key = `MultiFernet`, per-user data key = plain `Fernet` (the central split)
 
@@ -1986,10 +1986,9 @@ gaps (import aliasing and the uncovered primitive names), never a silent one.
 
 `asvs-data-docs`'s own review found that `stream_events.data` (the dormant streaming-v2
 feature, T15.13.1, X13) stored every SSE event — including the token-by-token and final
-answer TEXT — as plaintext JSONB, unlike `messages.content_encrypted`. The plan's own note
-asked for a real fix here, not a doc-only acknowledgement, and to widen this block's
-`touches` accordingly (recorded as a living-graph addition in `status/blocks/asvs-crypto.md`
-before any of these files were touched, per F59).
+answer TEXT — as plaintext JSONB, unlike `messages.content_encrypted`. That review asked for
+a real fix here, not a doc-only acknowledgement, and for the files this needed to be
+declared up front (recorded before any of these files were touched).
 
 **Fix, not a schema change.** `rag_app.streaming.runner` now encrypts every event's `data`
 dict whole, with the owning conversation's per-user data key (the SAME `rag_app.crypto.

@@ -31,8 +31,9 @@
 - Native/dev: `backend/.env` (git-ignored, never committed — `.gitleaks.toml`/pre-push scan).
 - Docker Compose: root `.env` / shell environment passed into `compose.yml`.
 - k3d/k8s: a Kubernetes Secret, sealed with Sealed Secrets (never a plain `Secret` manifest
-  committed to git) — restoring the Sealed Secrets key itself is the orchestrator's own
-  runbook step (RUNBOOK_AZURE.md), out of scope here.
+  committed to git) — restoring the Sealed Secrets key itself is a separate, already-
+  established operator practice (the cluster-lifecycle scripts' own concern), out of scope
+  here.
 - Azure: a Container App secret (`secrag-cae`), set via `az containerapp secret set` (a write
   the orchestrator runs, never an agent). Never printed, never logged — `rag_app.keycheck`/
   `rag_app.keyrewrap` discipline (counts and roles only, never a key or fingerprint value).

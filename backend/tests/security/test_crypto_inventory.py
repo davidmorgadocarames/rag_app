@@ -36,9 +36,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SRC_ROOT = _REPO_ROOT / "backend" / "src" / "rag_app"
 _INVENTORY = _REPO_ROOT / "docs" / "security" / "CRYPTO_INVENTORY.md"
 
-# The exact primitive shapes named in the plan (status/proposals/2026-12-21_plan_asvs-
-# no-cumplidos.md rows #7-9) -- see the module docstring's "Known gap" for what this
-# deliberately does NOT cover.
+# The exact primitive shapes named in the ASVS crypto-inventory plan rows this block closes
+# -- see the module docstring's "Known gap" for what this deliberately does NOT cover.
 _PRIMITIVE_RE = re.compile(
     r"\b(?:Fernet|MultiFernet)\("
     r"|\bhmac\.new\("
