@@ -25,6 +25,7 @@ EXPOSE 3000
 # base. The standalone server writes nothing under /app at run time (no ISR/`next/image`
 # optimisation cache in this app, confirmed by grep — see 15-H-containers block report);
 # the compose/k8s read-only root FS (docker-compose.yml) needs only a `/tmp` tmpfs, same as
-# any other Node process.
-USER node
+# any other Node process. Numeric on purpose (DA-15-H-containers-3): k8s `runAsNonRoot` can
+# only verify a numeric uid -- a bare name makes the kubelet refuse to start the pod.
+USER 1000:1000
 CMD ["node", "server.js"]

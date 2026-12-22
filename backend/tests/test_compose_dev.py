@@ -169,10 +169,14 @@ def test_backend_dockerfile_never_runs_as_root() -> None:
 
 
 def test_frontend_dockerfile_never_runs_as_root() -> None:
+    """DA-15-H-containers-3: the USER must be NUMERIC -- with k8s `runAsNonRoot: true`
+    (T16.4.2) the kubelet refuses a named user it cannot map to a uid ("image has non-numeric
+    user, cannot verify user is non-root"), as kube-state-metrics already hit here."""
     text = _dockerfile_text("frontend/Dockerfile")
-    assert "USER node" in text
+    users = [line for line in text.splitlines() if line.startswith("USER")]
+    assert users == ["USER 1000:1000"], users
     runner_idx = text.index("AS runner")
-    user_idx = text.index("USER node")
+    user_idx = text.index("USER 1000:1000")
     cmd_idx = text.index('CMD ["node", "server.js"]')
     assert runner_idx < user_idx < cmd_idx
 

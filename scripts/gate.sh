@@ -897,7 +897,14 @@ step_frontend() {
     return 1
   fi
   echo "  toolchain: node $node_v, npm $npm_v"
-  (cd frontend && npm run lint && npm run typecheck && npm test && npm run build) || return 1
+  (cd frontend && npm run lint && npm run typecheck && npm test) || return 1
+  # DA-15-H-containers-2: a NEXT_PUBLIC_* value is inlined as a bare literal by the build, so
+  # a secret-shaped one is refused BEFORE `next build` (exit 3 = missing tool under --fast:
+  # still build, the post-build scan below reports the same SKIP).
+  local env_rc=0
+  bash "$REPO_ROOT/scripts/gate/bundle_secret_scan.sh" --env frontend || env_rc=$?
+  [ "$env_rc" = 0 ] || [ "$env_rc" = 3 ] || return "$env_rc"
+  (cd frontend && npm run build) || return 1
   # T15.11.3 (15-H-containers): step_gitleaks only ever sees TRACKED/staged files -- the
   # BUILT bundle below is git-ignored and never reaches that scan. A secret baked into it at
   # build time (most importantly a NEXT_PUBLIC_ value inlined into the client bundle,
