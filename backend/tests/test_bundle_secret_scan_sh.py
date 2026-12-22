@@ -66,7 +66,9 @@ def _gitleaks_available() -> bool:
         return False
     row = (
         sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        .execute("SELECT path FROM repos WHERE repo = ? AND ref = ?", (GITLEAKS_REPO, _pinned_rev()))
+        .execute(
+            "SELECT path FROM repos WHERE repo = ? AND ref = ?", (GITLEAKS_REPO, _pinned_rev())
+        )
         .fetchone()
     )
     return bool(row) and (Path(row[0]) / "golangenv-default" / "bin" / "gitleaks").is_file()
@@ -123,7 +125,9 @@ def test_fails_on_a_bare_inlined_key_in_a_minified_chunk(tmp_path: Path) -> None
     DATA_MASTER_KEY rule cannot see it, so the bundle-only bare-Fernet rule must."""
     static = tmp_path / "static" / "chunks"
     static.mkdir(parents=True)
-    (static / "931-0a1b2c3d4e5f.js").write_text(_minified_chunk(_fake_fernet_key()), encoding="utf-8")
+    (static / "931-0a1b2c3d4e5f.js").write_text(
+        _minified_chunk(_fake_fernet_key()), encoding="utf-8"
+    )
     result = _run(str(tmp_path))
     assert result.returncode == 1, result.stdout + result.stderr
     assert "leaks found" in (result.stdout + result.stderr).lower()
@@ -162,7 +166,9 @@ def test_env_mode_refuses_a_secret_shaped_next_public_process_variable(tmp_path:
 @requires_gitleaks
 def test_env_mode_refuses_a_secret_shaped_value_in_a_next_env_file(tmp_path: Path) -> None:
     key = _fake_fernet_key()
-    (tmp_path / ".env.production").write_text(f"OTHER=1\nNEXT_PUBLIC_SOMETHING={key}\n", encoding="utf-8")
+    (tmp_path / ".env.production").write_text(
+        f"OTHER=1\nNEXT_PUBLIC_SOMETHING={key}\n", encoding="utf-8"
+    )
     result = _run("--env", str(tmp_path))
     assert result.returncode == 1, result.stdout + result.stderr
     assert key not in result.stdout + result.stderr, "the value must never be printed"
@@ -171,7 +177,9 @@ def test_env_mode_refuses_a_secret_shaped_value_in_a_next_env_file(tmp_path: Pat
 @requires_gitleaks
 def test_env_mode_passes_harmless_values_and_ignores_example_files(tmp_path: Path) -> None:
     (tmp_path / ".env.local").write_text('NEXT_PUBLIC_SITE_NAME="SecRAG"\n', encoding="utf-8")
-    (tmp_path / ".env.example").write_text(f"NEXT_PUBLIC_X={_fake_fernet_key()}\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text(
+        f"NEXT_PUBLIC_X={_fake_fernet_key()}\n", encoding="utf-8"
+    )
     result = _run("--env", str(tmp_path))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 variable(s)" in result.stdout
