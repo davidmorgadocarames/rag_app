@@ -1956,3 +1956,48 @@ imports `CurrentUserDep` from `rag_app.api.auth`, so `auth.py` cannot import `au
   `mfa_enroll` re-enrolment call are both a generic 403 — no new oracle, but also no attempt
   to make the TWO checks share one combined, more informative error; kept separate on
   purpose (see the point above).
+
+**Fix round 1 (DA review NO-GO on the e2e-seeding blocker above):** the gate's own seed
+scripts, `restart_check.sh` and `erasure_scale.py` now give every account they log into a
+real, working MFA path, closing the two boundaries above for the gate's own run:
+- `backend/src/rag_app/devtools/e2e_seed_admin.py` gained an opt-in `--with-mfa` flag (an
+  enabled `UserMfa` row from `E2E_ADMIN_TOTP_SECRET`, a `pyotp.random_base32()` value
+  generated fresh per gate run into `scripts/gate.sh`'s own git-ignored `E2E_ENV` file —
+  never a literal, never valid outside that one throwaway run). `scripts/gate.sh` passes it
+  only for the accounts a spec only ever logs into BARE (`E2E_PLAIN_USER_EMAIL`,
+  `E2E_WAKEUP_EMAIL`, `E2E_PLAN_PANEL_EMAIL`, `E2E_SESSIONS_EMAIL`) — every OTHER seeded
+  admin stays genuinely un-enrolled on purpose (DEBT-051/DEC-041: its own spec still does a
+  REAL first-time enrolment through the UI; a pre-seeded record would make that
+  unreachable). Two accounts that used to be SHARED between an "stays un-enrolled" spec and
+  a "needs a bare login" spec (`E2E_ADMIN_EMAIL`/sessions.spec.ts,
+  `E2E_PLAIN_USER_EMAIL`/admin-dashboard.spec.ts's own non-admin test) got a dedicated
+  replacement instead (`E2E_SESSIONS_ADMIN_EMAIL` with MFA, `E2E_NONADMIN_ENROLL_EMAIL`
+  without) — `playwright.config.ts`'s `workers > 1` means the two spec FILES involved can
+  run concurrently, so sharing was a real race, not just untidy.
+- `frontend/e2e/helpers.ts`'s `loginAndReachChat` now completes the login-MFA code step
+  itself (the shared secret by default, or an explicit secret override for an account this
+  same test file already enrolled with its own real one) before returning — every EXISTING
+  caller keeps reaching `/chat` with no edit of its own. A new `completeForcedEnrollment`
+  helper does the same for `registerAndReachChat` callers that want an ordinary `/chat`
+  session (`admin.spec.ts`, `security-headers.spec.ts`'s own inline register, `auth.spec.ts`)
+  — `mfa.spec.ts` still calls neither, keeping its own untouched-landing proof.
+  Every spec whose immediate post-login assertion assumed the pre-block "/chat straight
+  away" shape was fixed to the new, correct one.
+- `backend/src/rag_app/devtools/erasure_scale.py`'s synthetic users get the same
+  shared-secret `UserMfa` row at seed time; its concurrent load loop and its sequential
+  erase loop both complete `/auth/login/mfa` before touching a gated route — deliberately
+  OUTSIDE the timed window the `< 200 ms` erasure-latency criterion measures.
+- `scripts/restart_check.sh`'s own dedicated account completes the forced first-login
+  enrolment (computing a real TOTP code INSIDE the backend container, the one place
+  `pyotp` — a backend dependency — is guaranteed present) and, on every later restart's
+  re-login, the login-MFA code step with the same secret.
+- `backend/src/rag_app/devtools/e2e_seed_inactive_accounts.py` and
+  `backend/src/rag_app/devtools/email_e2e_check.py` were audited and need no change: the
+  warned/deactivated fixtures the former seeds never log in themselves (only an admin looks
+  at their rows), and every route the latter calls (`/auth/login`, `/auth/me`,
+  `/auth/forgot-password`, `/auth/reset`) is either on the login-MFA allow-list already or
+  only ever checked by HTTP status code, never by reaching a gated route.
+- Not run in this fix round (code-reviewed and unit/targeted-tested only, per the relay
+  boundary): `scripts/gate.sh`'s own `erasure-scale`/`restart-check` steps themselves
+  (`--full`-only, Docker-heavy, outside this round's budget) — flagged for the
+  orchestrator's own `--full`/CI confirmation.
