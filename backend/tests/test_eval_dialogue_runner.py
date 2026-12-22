@@ -673,6 +673,178 @@ def test_evaluate_dialogues_abstention_is_conversational_in_the_detected_languag
     assert results[0].reply_text != generation._ABSTENTION_TEXT
 
 
+# --- Block `coverage-followup-eval`: the deterministic "what is left to explain?"
+# short-circuit, the FOURTH entry point (previously production-code-path integration tests
+# only, see `test_generation_sufficiency.py`). Every test below fails on pre-block code:
+# `evaluate_dialogues` always called `understand()` first, so turn 2 would route through the
+# LLM router instead of the fixed, deterministic reply.
+
+
+def test_evaluate_dialogues_coverage_followup_short_circuits_before_understand_or_retrieval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Turn 1 is a PARTIAL-coverage answer (forced deterministic via ``Turn.prepared_reply``
+    -- the live model's own wording for this axis is not reliably reproducible, see
+    ``Turn.prepared_reply``'s own comment); turn 2's "What is left to explain?" must be
+    answered from `last_turn`'s own partial-coverage note alone -- never a second call to
+    ``understand()`` (spied directly, the clearest proof this is a short-circuit, not just a
+    router misclassification), never a second ``retrieve()``."""
+    from rag_app.eval.dataset import PreparedReply
+
+    understand_calls: list[str] = []
+    real_understand = assistant_core.understand
+
+    def spy_understand(chat: object, query: str, **kwargs: object) -> object:
+        understand_calls.append(query)
+        return real_understand(chat, query, **kwargs)  # type: ignore[arg-type]
+
+    retrieve_calls: list[str] = []
+
+    def fake_retrieve(
+        _session: object, query: str, *, reranker: object, top_n: int | None = None, **_kw: object
+    ) -> list[RetrievedChunk]:
+        retrieve_calls.append(query)
+        return [_chunk("cs-os-command-injection-defense::1")]
+
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr("rag_app.reranking.retrieve", fake_retrieve)
+    monkeypatch.setattr(assistant_core, "understand", spy_understand)
+
+    router_output = RouterOutput(
+        intent="security",
+        language="en",
+        standalone_query="What is the primary defense against OS command injection?",
+    )
+    chat = _FakeChatWithRouterOutput(router_output, "unused -- turn 1 is fully prepared")
+
+    dialogue = Dialogue(
+        id="dlg-coverage-followup",
+        turns=(
+            Turn(
+                message="What is the primary defense against OS command injection?",
+                expected_intent="security",
+                language="en",
+                prepared_reply=PreparedReply(
+                    answer="Avoid calling OS commands directly [1].",
+                    groundedness=(
+                        "GROUNDED PARTIAL UNCOVERED: specific training methods for developers."
+                    ),
+                ),
+            ),
+            Turn(
+                message="What is left to explain?",
+                expected_intent="coverage_followup",
+                language="en",
+            ),
+        ),
+    )
+
+    results = evaluate_dialogues(None, [dialogue], chat=chat)  # type: ignore[arg-type]
+
+    assert len(results) == 2
+    assert understand_calls == [dialogue.turns[0].message]  # turn 2 never reaches understand()
+    assert retrieve_calls == [dialogue.turns[0].message]  # turn 2 never retrieves
+    assert chat.calls == 0  # turn 1's answer/groundedness were both prepared, never real
+    assert results[0].observed_intent == "security"
+    assert (
+        "Not covered by the corpus: specific training methods for developers."
+        in results[0].reply_text
+    )
+    assert results[1].observed_intent == "coverage_followup"
+    assert results[1].retrieved_docs == []
+    assert results[1].abstained is False
+    assert results[1].reply_text == (
+        "Here is what my previous answer did not cover: specific training methods for "
+        "developers."
+    )
+
+
+def test_evaluate_dialogues_coverage_followup_does_not_fire_when_nothing_was_uncovered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative case: turn 1's answer is fully sufficient (no partial-coverage note), so
+    ``extract_uncovered_note(last_turn)`` finds nothing and the short-circuit must return
+    ``None`` -- turn 2 falls through to a REAL ``understand()`` call exactly as before this
+    block, never the fixed coverage-followup reply, even though its own phrasing alone would
+    match."""
+    from rag_app.eval.dataset import PreparedReply
+
+    understand_calls: list[str] = []
+    real_understand = assistant_core.understand
+
+    def spy_understand(chat: object, query: str, **kwargs: object) -> object:
+        understand_calls.append(query)
+        return real_understand(chat, query, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr(
+        "rag_app.reranking.retrieve",
+        lambda *_a, **_kw: [_chunk("cs-os-command-injection-defense::1")],
+    )
+    monkeypatch.setattr(assistant_core, "understand", spy_understand)
+
+    router_outputs = [
+        RouterOutput(
+            intent="security",
+            language="en",
+            standalone_query="What is the primary defense against OS command injection?",
+        ),
+        RouterOutput(
+            intent="followup",
+            language="en",
+            standalone_query="What else should I know about OS command injection?",
+        ),
+    ]
+
+    class _SequencedRouterChat(_FakeChatWithRouterOutput):
+        """Like ``_FakeChatWithRouterOutput`` but returns the Nth prepared ``RouterOutput``
+        for the Nth real router call (turn 1, then turn 2) -- any call past that (the
+        per-turn memory-write ``chat_json``, which expects a ``ConversationSummary``, not a
+        ``RouterOutput``) keeps returning the LAST one; ``summarize_turn`` already drops an
+        invalid/unusable reply (its own ``result is fallback``/exception handling), so this
+        never crashes, it just leaves memory unchanged -- irrelevant to what this test
+        checks."""
+
+        def __init__(self, outputs: list[RouterOutput], answer_text: str) -> None:
+            super().__init__(outputs[0], answer_text)
+            self._outputs = outputs
+            self._calls = 0
+
+        def chat_json(
+            self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+        ) -> object:
+            output = self._outputs[min(self._calls, len(self._outputs) - 1)]
+            self._calls += 1
+            return output
+
+    chat = _SequencedRouterChat(router_outputs, "Some more detail [1].")
+
+    dialogue = Dialogue(
+        id="dlg-no-followup",
+        turns=(
+            Turn(
+                message="What is the primary defense against OS command injection?",
+                expected_intent="security",
+                language="en",
+                prepared_reply=PreparedReply(
+                    answer="Avoid calling OS commands directly [1].",
+                    groundedness="GROUNDED SUFFICIENT",
+                ),
+            ),
+            Turn(message="What is left to explain?", expected_intent="followup", language="en"),
+        ),
+    )
+
+    results = evaluate_dialogues(None, [dialogue], chat=chat)  # type: ignore[arg-type]
+
+    assert len(results) == 2
+    # Both turns reach the real `understand()` -- the short-circuit never fired for turn 2.
+    assert understand_calls == [dialogue.turns[0].message, dialogue.turns[1].message]
+    assert results[0].observed_intent == "security"
+    assert "Not covered by the corpus" not in results[0].reply_text
+    assert results[1].observed_intent == "followup"  # NOT "coverage_followup"
+
+
 def test_evaluate_dialogues_still_generates_a_non_followup_answer_from_the_raw_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

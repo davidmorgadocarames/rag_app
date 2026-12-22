@@ -865,7 +865,21 @@ _PARTIAL_FALLBACK_RE = re.compile(r"\bPARTIAL\b\s*[:\-–—.,]*\s*(.+)", re.IGN
 # :func:`_extract_partial_fallback_phrase` below so a marker-but-no-content reply still
 # downgrades to ``"insufficient"`` (full abstention), matching this module's own fail-safe
 # invariant -- never a shown "Not covered by the corpus: UNCOVERED." sentence.
-_LEADING_UNCOVERED_MARKER_RE = re.compile(r"(?i)^[\s:\-–—.,]*UNCOVERED\b[\s:\-–—.,]*")
+#
+# Fix round 3 (DA-answerability-check-3, low, block `coverage-followup-eval`): round 2's own
+# trailing class (`[\s:\-–—.,]*`, a STAR -- zero or more) let a bare run of whitespace alone
+# serve as a full "separator", so a genuine gap phrase that happens to START with the bare
+# word "Uncovered" (no colon/dash, e.g. the model writes "...UNCOVERED: Uncovered ports
+# scanning procedure" -- the strict `_UNCOVERED_FIELD_RE` already consumed the FIRST
+# "UNCOVERED:", leaving this fallback to see the real phrase, which itself happens to start
+# with that same word) lost its leading word: "Uncovered ports..." -> "ports...". Requiring an
+# explicit colon/dash separator (one or more, PLUS quantifier) directly after the word, OR
+# nothing at all after it (true end of string -- the marker-but-empty shape every round-2 test
+# already covers, since the emptiness check runs on the FIRST line only, see
+# :func:`_extract_partial_fallback_phrase`), fixes it: "UNCOVERED" / "UNCOVERED:" / "UNCOVERED
+# :  " (nothing real following) still strip to empty; "Uncovered ports scanning procedure" (a
+# real word immediately after, no separator) is now left untouched, keeping the "Uncovered".
+_LEADING_UNCOVERED_MARKER_RE = re.compile(r"(?i)^[\s:\-–—.,]*UNCOVERED\b\s*(?:[:\-–—.,]+\s*|$)")
 
 
 def _extract_uncovered_field(raw: str) -> str | None:
@@ -890,7 +904,10 @@ def _extract_partial_fallback_phrase(raw: str) -> str | None:
     a leading ``UNCOVERED`` marker token (with no real content after it, e.g. the model hit
     its token ceiling right after writing the keyword) is stripped BEFORE the emptiness check
     -- see :data:`_LEADING_UNCOVERED_MARKER_RE`'s own comment -- so it can never itself be
-    mistaken for the gap phrase."""
+    mistaken for the gap phrase. Fix round 3: that strip now requires an explicit separator
+    (colon/dash) or true end-of-string directly after the marker word, so a genuine gap
+    phrase that happens to START with the bare word "Uncovered" (no separator, real words
+    immediately following) keeps that word instead of silently losing it."""
     match = _PARTIAL_FALLBACK_RE.search(raw)
     if not match:
         return None

@@ -653,6 +653,17 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
               Defence lab appears only on a local stack; it is hidden on Azure.
             </p>
           )}
+          {/* T21.1.3 (block 21-B): its own page (app/admin/departments/**), not an in-place
+              section -- a plain nav link rather than a new SECTION_DEFS entry so this file
+              does not grow a `section === "departments"` branch for a page that already
+              does its own SSR guard + data load. */}
+          <a
+            href="/admin/departments"
+            data-testid="admin-nav-departments"
+            className="flex min-h-11 items-center rounded-admin-nav px-3 py-2 text-left text-sm text-vault-steel-light hover:text-vault-amber-bright"
+          >
+            Users &amp; departments
+          </a>
         </nav>
 
         <div className="flex min-w-0 flex-1 flex-col gap-4">
