@@ -39,20 +39,35 @@ PROTECTED_FIELDS = frozenset(
 )
 
 
-def _modules_defining_strict_model_subclasses() -> list[str]:
-    """AST-scans every ``.py`` file under ``backend/src/rag_app`` for a class statement
-    whose bases name ``StrictModel`` -- a comment or docstring merely mentioning the name
+def _is_strict_model_base(base: ast.expr) -> bool:
+    """Matches both ``class Foo(StrictModel):`` (``ast.Name`` -- today's shape, a bare name
+    from ``from rag_app.api.schemas import StrictModel``) and a QUALIFIED reference such as
+    ``class Foo(schemas.StrictModel):`` (``ast.Attribute`` -- the shape a module-level
+    ``from rag_app.api import schemas`` import would produce). Neither shape is resolved
+    against real imports (a false positive from an unrelated ``xyz.StrictModel`` attribute
+    is accepted -- the scan only widens who gets checked, it never narrows it)."""
+    if isinstance(base, ast.Name):
+        return base.id == "StrictModel"
+    if isinstance(base, ast.Attribute):
+        return base.attr == "StrictModel"
+    return False
+
+
+def _modules_defining_strict_model_subclasses(root: Path = SRC_ROOT) -> list[str]:
+    """AST-scans every ``.py`` file under ``root`` (defaults to ``backend/src/rag_app``) for
+    a class statement whose bases name ``StrictModel``, bare or qualified (see
+    :func:`_is_strict_model_base`) -- a comment or docstring merely mentioning the name
     (``rag_app.api.admin_switches``'s own module docstring does) never counts, only a real
-    ``class Foo(StrictModel):`` statement. Returns dotted module names."""
+    class-statement base. Returns dotted module names, computed relative to ``root``'s
+    parent (so ``root=SRC_ROOT`` yields ``rag_app.foo.bar``, matching a real import path)."""
     found: list[str] = []
-    for path in SRC_ROOT.rglob("*.py"):
+    for path in root.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and any(
-                (isinstance(base, ast.Name) and base.id == "StrictModel")
-                for base in node.bases
+                _is_strict_model_base(base) for base in node.bases
             ):
-                rel_parts = path.relative_to(SRC_ROOT.parent).with_suffix("").parts
+                rel_parts = path.relative_to(root.parent).with_suffix("").parts
                 found.append(".".join(rel_parts))
                 break
     return sorted(set(found))
@@ -106,3 +121,24 @@ def test_the_protected_field_check_has_teeth() -> None:
 
     assert "role" in _ToyRequestWithRole.model_fields
     assert not (PROTECTED_FIELDS & set(_ToyRequestWithoutProtectedFields.model_fields))
+
+
+def test_the_scan_catches_a_qualified_base_class_end_to_end(tmp_path: Path) -> None:
+    """Exercises the REAL scan function (:func:`_modules_defining_strict_model_subclasses`,
+    not a reimplementation) against a planted file on disk using the QUALIFIED-base pattern
+    (``schemas.StrictModel``, ``ast.Attribute``) -- the shape a module-level
+    ``from rag_app.api import schemas`` import plus ``class Foo(schemas.StrictModel):``
+    would produce, which the plain ``ast.Name`` check alone would miss. Nothing under
+    ``backend/src/rag_app`` uses this shape today (every current module imports
+    ``StrictModel`` directly) -- this is a regression guard for the scan mechanism itself,
+    not a statement about today's code."""
+    root = tmp_path / "rag_app"
+    root.mkdir()
+    (root / "__init__.py").write_text("", encoding="utf-8")
+    (root / "qualified.py").write_text(
+        "from rag_app.api import schemas\n\n\n"
+        "class PlantedRequest(schemas.StrictModel):\n    role: str\n",
+        encoding="utf-8",
+    )
+    found = _modules_defining_strict_model_subclasses(root=root)
+    assert found == ["rag_app.qualified"]

@@ -18,7 +18,9 @@
 - **Storage**: Postgres table `audit_events`.
 - **Access**: `secrag_app` has `INSERT, SELECT` only (write-once from the app's own
   perspective — `UPDATE`/`DELETE` revoked right after the broad grant,
-  `backend/migrations/versions/0010_audit_log.py`); `secrag_purger` has `UPDATE (user_id)`
+  `backend/migrations/versions/0010_session_device_hint.py` — the migration that creates
+  `audit_events` and sets its `AUDIT_GRANTS`, despite the filename); `secrag_purger` has
+  `UPDATE (user_id)`
   only (pseudonymise on erasure); `secrag_retention` has `SELECT, DELETE` only. Read in the
   product through the admin audit panel only (`AuditEventOut`,
   `backend/src/rag_app/api/schemas.py:404-422`).
