@@ -394,6 +394,8 @@ advisory = "GHSA-qx2v-qp2m-jg93"
 package = "postcss"
 ecosystem = "npm"
 reason = "inside next"
+severity = "low"
+added = 2027-01-15
 expires = 2027-06-30
 
 [[exception]]
@@ -401,6 +403,8 @@ advisory = "GHSA-752w-5fwx-jx9f"  # alias of PYSEC-2026-120
 package = "pyjwt"
 ecosystem = "pypi"
 reason = "interim"
+severity = "medium"
+added = 2026-09-01
 expires = 2026-10-31
 """
 
@@ -461,6 +465,51 @@ def test_an_invalid_entry_fails(tmp_path: Path) -> None:
     assert _audit(tmp_path, broken) == 1
 
 
+# --- severity-based remediation SLA (ASVS V15.1.1/V15.2.1, DEC-156) -------------------
+
+_CRITICAL_EXCEPTION = """
+[[exception]]
+advisory = "GHSA-qx2v-qp2m-jg93"
+package = "postcss"
+ecosystem = "npm"
+reason = "critical, long leash"
+severity = "critical"
+added = {added}
+expires = {expires}
+"""
+
+
+_EMPTY_PIP_REPORT: dict[str, Any] = {"dependencies": []}
+
+
+def test_an_exception_exceeding_its_severity_sla_fails(tmp_path: Path) -> None:
+    """DEC-156: critical exceptions may stay open at most 7 days (expires - added); a
+    10-day-long critical exception fails the gate even though `expires` is not in the past."""
+    too_long = _CRITICAL_EXCEPTION.format(added="2026-09-01", expires="2026-09-11")
+    assert _audit(tmp_path, too_long, today="2026-09-05", pip_report=_EMPTY_PIP_REPORT) == 1
+
+
+def test_an_exception_within_its_severity_sla_passes(tmp_path: Path) -> None:
+    within_limit = _CRITICAL_EXCEPTION.format(added="2026-09-01", expires="2026-09-06")
+    assert _audit(tmp_path, within_limit, today="2026-09-05", pip_report=_EMPTY_PIP_REPORT) == 0
+
+
+def test_a_missing_severity_or_added_is_a_load_error(tmp_path: Path) -> None:
+    missing_severity = EXCEPTIONS.replace('severity = "low"\n', "")
+    assert _audit(tmp_path, missing_severity) == 1
+    missing_added = EXCEPTIONS.replace("added = 2027-01-15\n", "")
+    assert _audit(tmp_path, missing_added) == 1
+
+
+def test_an_invalid_severity_value_is_rejected(tmp_path: Path) -> None:
+    bad_severity = EXCEPTIONS.replace('severity = "low"', 'severity = "urgent"')
+    entries, errors = dependency_audit.load_exceptions(
+        _write(tmp_path / "audit-exceptions.toml", bad_severity)
+    )
+    assert len(entries) == 1  # only the valid pyjwt entry parses
+    assert errors and "severity must be one of" in errors[0]
+
+
 def test_a_duplicated_entry_is_invalid(tmp_path: Path) -> None:
     duplicated = EXCEPTIONS + "[[exception]]" + EXCEPTIONS.split("[[exception]]", 2)[2]
     entries, errors = dependency_audit.load_exceptions(
@@ -476,7 +525,7 @@ def test_a_local_version_is_audited_by_its_base_version_via_osv(tmp_path: Path) 
     assert _audit(tmp_path, EXCEPTIONS, osv=vulnerable) == 1
     excepted = EXCEPTIONS + (
         '\n[[exception]]\nadvisory = "CVE-2099-1"\npackage = "torch"\necosystem = "pypi"\n'
-        'reason = "test"\nexpires = 2027-01-01\n'
+        'reason = "test"\nseverity = "low"\nadded = 2026-12-01\nexpires = 2027-01-01\n'
     )
     assert _audit(tmp_path, excepted, osv=vulnerable) == 0
 
