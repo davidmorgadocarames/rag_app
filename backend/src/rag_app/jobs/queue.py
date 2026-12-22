@@ -305,14 +305,30 @@ def requeue_with_backoff(
 ) -> bool:
     """A failed job becomes eligible for a RETRY: back to `queued`, lease released,
     `next_run_at` set `delay_seconds` in the future (`attempts` is already incremented, by
-    `claim_next`). `True` iff applied."""
+    `claim_next`).
+
+    **Refuses to requeue a job whose `cancel_requested` flag is already set (DA-17-D1-1,
+    fix round 1)** -- in the SAME atomic UPDATE, such a row is finished `cancelled` instead
+    (lease released, `next_run_at` left untouched), regardless of how many retry attempts
+    remain. Without this, a handler that raises a plain, unrelated exception WHILE
+    `cancel_requested` is true (set by a separate :func:`request_cancel` call mid-run, never
+    itself observed by the handler via `JobContext.is_cancelled`) would put the row back to
+    `status='queued'` with `cancel_requested` still true -- a row `claim_next`'s own WHERE
+    clause (`status = 'queued' AND NOT cancel_requested`) can then never match again, and it
+    is also no longer `starting`/`running` for the lease-reclaim branch to match either:
+    stuck forever, unclaimable, never terminal. Enforced here (not in the caller) so every
+    current and future caller of this function is safe by construction.
+
+    `True` iff applied (whichever outcome)."""
     now = dt.datetime.now(dt.UTC)
     next_run_at = now + dt.timedelta(seconds=max(delay_seconds, 0.0))
     result = session.execute(
         text(
-            "UPDATE jobs SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL,"
-            " next_run_at = :next_run_at, error = :error, revision = revision + 1,"
-            " updated_at = :now"
+            "UPDATE jobs SET"
+            "   status = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'queued' END,"
+            "   lease_owner = NULL, lease_expires_at = NULL,"
+            "   next_run_at = CASE WHEN cancel_requested THEN next_run_at ELSE :next_run_at END,"
+            "   error = :error, revision = revision + 1, updated_at = :now"
             " WHERE id = :id AND lease_owner = :owner AND status IN ('starting', 'running')"
         ),
         {"id": job_id, "owner": owner, "next_run_at": next_run_at, "error": error, "now": now},

@@ -4,6 +4,7 @@ checks that need no database, plus db-marked ownership/create/cancel round trips
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 
 import pytest
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session
 from rag_app.api.app import create_app
 from rag_app.api.features import jobs as jobs_api
 from rag_app.authz import OWNED_OBJECT_ROUTES
+from rag_app.jobs.queue import JobRecord
 
 
 def test_jobs_routes_are_404_in_prod_shape() -> None:
@@ -38,6 +40,90 @@ def test_job_routes_declare_ownership() -> None:
     assert ("GET", jobs_api.JOB_PATH) in owned_keys
     assert ("GET", jobs_api.EVENTS_PATH) in owned_keys
     assert ("POST", jobs_api.CANCEL_PATH) in owned_keys
+
+
+# --- _follow (pure, no database -- DA-17-D1 low, fix round 1) ------------------------------
+
+
+def _fresh_job(**overrides: object) -> JobRecord:
+    now = dt.datetime.now(dt.UTC)
+    base: dict[str, object] = {
+        "id": uuid.uuid4(),
+        "user_id": uuid.uuid4(),
+        "kind": "demo",
+        "status": "queued",
+        "cancel_requested": False,
+        "lease_owner": None,
+        "lease_expires_at": None,
+        "attempts": 0,
+        "next_run_at": None,
+        "progress": 0,
+        "revision": 0,
+        "error": None,
+        "v": 1,
+        "created_at": now,
+        "updated_at": now,
+    }
+    base.update(overrides)
+    return JobRecord(**base)  # type: ignore[arg-type]
+
+
+class _NullSession:
+    """`_follow` only opens `with _session_factory()() as session: ...` to pass `session` on
+    to `queue.get_job`, which this test monkeypatches out entirely -- a no-op context manager
+    is all that is needed, no real database connection."""
+
+    def __enter__(self) -> _NullSession:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+def test_follow_emits_the_fresh_queued_state_once_with_no_last_event_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client opening `/jobs/{id}/events` right after `POST /jobs`, with no `Last-Event-ID`
+    header (`since_revision == 0`), on a job that has not been claimed yet (`revision == 0`,
+    the migration default) must see an explicit "queued" event on the very first poll --
+    never silence until the job happens to be claimed (RED on the old code: `job.revision >
+    last_revision` was `0 > 0`, always false, so nothing was ever yielded for this job)."""
+    job = _fresh_job()
+    responses: list[JobRecord | None] = [job, None]  # `None` ends the generator cleanly.
+
+    def fake_get_job(session: object, job_id: uuid.UUID) -> JobRecord | None:
+        return responses.pop(0)
+
+    monkeypatch.setattr(jobs_api.queue, "get_job", fake_get_job)
+    monkeypatch.setattr(jobs_api, "_session_factory", lambda: _NullSession)
+    monkeypatch.setattr(jobs_api.time, "sleep", lambda _seconds: None)
+
+    events = list(jobs_api._follow(job.id, since_revision=0))
+
+    assert len(events) == 1
+    assert "event: queued" in events[0]
+    assert "id: 0" in events[0]
+
+
+def test_follow_does_not_replay_the_same_state_on_a_genuine_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client reconnecting WITH a real `Last-Event-ID` (`since_revision > 0`) that already
+    matches the job's current `revision` must see no event at all -- the fresh-connection
+    exception above is scoped to `since_revision == 0` only, never a broader `>=`."""
+    job = _fresh_job(revision=3, status="running")
+    responses: list[JobRecord | None] = [job, None]
+
+    def fake_get_job(session: object, job_id: uuid.UUID) -> JobRecord | None:
+        return responses.pop(0)
+
+    monkeypatch.setattr(jobs_api.queue, "get_job", fake_get_job)
+    monkeypatch.setattr(jobs_api, "_session_factory", lambda: _NullSession)
+    monkeypatch.setattr(jobs_api.time, "sleep", lambda _seconds: None)
+
+    events = list(jobs_api._follow(job.id, since_revision=3))
+
+    assert events == []
 
 
 # --- db-marked round trips -----------------------------------------------------------------

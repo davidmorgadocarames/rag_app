@@ -11,7 +11,11 @@ and decides the outcome:
 - the handler raises -> `requeue_with_backoff` (exponential, capped) while `attempts <
   MAX_ATTEMPTS`, otherwise `failed` -- never silently dropped, never duplicated (the lease
   that let this worker claim the job in the first place is the same lease `finish`/`requeue_
-  with_backoff` require to still be held before they write anything);
+  with_backoff` require to still be held before they write anything). **Unless
+  `cancel_requested` is set at that moment, regardless of the handler's own exception and
+  of remaining attempts** -- `requeue_with_backoff` itself then finishes the job `cancelled`
+  instead of requeuing it (DA-17-D1-1, fix round 1; enforced atomically in `queue.py`, not by
+  a check here, so this loop never has to remember to ask);
 - `cancel_requested` becomes true while the handler runs -> the handler sees it through
   :class:`JobContext.is_cancelled` (polled between the handler's OWN steps, same granularity
   `rag_app.streaming.runner` already uses for `stream_tasks.cancel_requested`) and the loop

@@ -221,6 +221,53 @@ def test_requeue_with_backoff_releases_the_lease_and_sets_next_run_at(db_engine:
         assert reclaimed is not None and reclaimed.id == job.id and reclaimed.attempts == 2
 
 
+def test_requeue_with_backoff_on_a_cancelled_claimed_job_finishes_it_cancelled_not_queued(
+    db_engine: Engine,
+) -> None:
+    """DA-17-D1-1 (blocker, fix round 1): a CLAIMED job that got `cancel_requested=true`
+    (a separate `request_cancel` call, e.g. the cancel button) must never go back to
+    `queued` with the flag still set -- `claim_next`'s own WHERE clause would then never
+    match it again (not `queued AND NOT cancel_requested`, not `starting`/`running` either),
+    stuck forever. `requeue_with_backoff` must refuse and finish it `cancelled` instead, in
+    the same atomic UPDATE, regardless of remaining retry attempts."""
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        job = queue.enqueue(session, user_id=user_id, kind="demo", payload={})
+        queue.claim_next(session, owner="w1", lease_seconds=30)
+        # cancel fires WHILE the job is claimed -- same as a separate request handling the
+        # cancel button; the worker's handler has not itself observed it yet.
+        assert queue.request_cancel(session, job.id) == "starting"
+        # the handler then raises a plain, unrelated exception -- the worker's own
+        # `except Exception` branch calls this exact function, with attempts still under
+        # the cap (a retry would normally still be eligible).
+        applied = queue.requeue_with_backoff(
+            session, job.id, "w1", delay_seconds=30.0, error="transient timeout"
+        )
+        assert applied is True
+        fetched = queue.get_job(session, job.id)
+        assert fetched is not None
+        assert fetched.status == "cancelled"
+        assert fetched.is_terminal
+        assert fetched.lease_owner is None
+        # never stuck: a terminal job is simply never eligible for claim_next again, by
+        # the TERMINAL_STATUSES check -- not because it is wrongly excluded like the bug.
+        assert queue.claim_next(session, owner="w2", lease_seconds=30) is None
+
+
+def test_requeue_with_backoff_without_cancel_is_unaffected_by_the_fix(
+    db_engine: Engine,
+) -> None:
+    """Same call, no cancellation in play -- the ordinary retry path (already proved above)
+    must be byte-for-byte unchanged: back to `queued`, `next_run_at` actually set."""
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        job = queue.enqueue(session, user_id=user_id, kind="demo", payload={})
+        queue.claim_next(session, owner="w1", lease_seconds=30)
+        assert queue.requeue_with_backoff(session, job.id, "w1", delay_seconds=0.05, error="boom")
+        fetched = queue.get_job(session, job.id)
+        assert fetched is not None and fetched.status == "queued" and not fetched.is_terminal
+
+
 # --- request_cancel ------------------------------------------------------------------------
 
 

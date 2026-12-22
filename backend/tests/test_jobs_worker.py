@@ -134,6 +134,39 @@ def test_cancel_requested_while_running_finishes_the_job_cancelled_not_done(
         assert fetched.status == "cancelled"
 
 
+def test_cancel_requested_then_an_unrelated_plain_exception_still_ends_cancelled(
+    db_engine: Engine, session_factory: sessionmaker[Session]
+) -> None:
+    """DA-17-D1-1 (blocker, fix round 1): the handler never calls `is_cancelled()` itself and
+    raises a PLAIN exception for an unrelated reason (e.g. a transient timeout) while
+    `cancel_requested` is already true and `attempts` is still well under `MAX_ATTEMPTS` (a
+    retry would normally still be eligible) -- the job must end `cancelled`, never go back to
+    `queued` stuck with `cancel_requested=true` forever (RED on the old `queue.py`: the old
+    `requeue_with_backoff` always set `status='queued'` unconditionally, and `claim_next`'s
+    WHERE clause never matches a `queued AND cancel_requested` row again)."""
+
+    def handler(ctx: worker.JobContext) -> None:
+        with Session(db_engine) as other_session:
+            queue.request_cancel(other_session, ctx.job_id)
+        # deliberately never calls ctx.is_cancelled() -- an unrelated failure, not a
+        # cooperative cancellation check.
+        raise RuntimeError("transient timeout")
+
+    user_id = _make_user(db_engine)
+    with Session(db_engine) as session:
+        job = queue.enqueue(session, user_id=user_id, kind="cancel-then-fail", payload={})
+
+    worker.run_worker_loop(session_factory, handlers={"cancel-then-fail": handler}, iterations=1)
+    with Session(db_engine) as session:
+        fetched = queue.get_job(session, job.id)
+        assert fetched is not None
+        assert fetched.status == "cancelled"
+        assert fetched.is_terminal
+        # never stuck unclaimable: a second worker finds nothing (terminal, not a dangling
+        # queued+cancel_requested row).
+        assert queue.claim_next(session, owner="w2", lease_seconds=30) is None
+
+
 def test_a_handler_that_raises_jobcancelled_finishes_the_job_cancelled(
     db_engine: Engine, session_factory: sessionmaker[Session]
 ) -> None:

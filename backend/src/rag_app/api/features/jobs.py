@@ -147,17 +147,30 @@ def _follow(job_id: uuid.UUID, since_revision: int) -> Generator[str, None, None
     """Emits the CURRENT state once if it is newer than `since_revision` (the `Last-Event-ID`
     the client sent), then polls for further changes until the job reaches a terminal status
     or `MAX_FOLLOW_SECONDS` elapses. Coarser than `stream_v2`'s full replay log on purpose --
-    see migration 0024's own docstring."""
+    see migration 0024's own docstring.
+
+    **Fresh-connection exception (DA-17-D1 low, fix round 1).** A client that opens this
+    stream right after `POST /jobs`, with no `Last-Event-ID` header (`since_revision == 0`),
+    on a job that is ALSO still at `revision == 0` (the migration default -- not yet
+    claimed) would otherwise see nothing at all until the first claim bumps `revision` to 1:
+    `job.revision > last_revision` is `0 > 0`, false. On the very first poll only, and only
+    when no `Last-Event-ID` was given, emit the current ("queued, received") state
+    regardless -- a genuine reconnect with a real `Last-Event-ID` (`since_revision > 0`)
+    keeps the strict `>` comparison, never replaying a state the client already has."""
     last_revision = since_revision
     deadline = time.monotonic() + MAX_FOLLOW_SECONDS
+    first_poll = True
     with _session_factory()() as session:
         while True:
             job = queue.get_job(session, job_id)
             if job is None:
                 return
-            if job.revision > last_revision:
+            is_newer = job.revision > last_revision
+            is_initial_state = first_poll and since_revision == 0
+            if is_newer or is_initial_state:
                 last_revision = job.revision
                 yield _sse_event(job.revision, job)
+            first_poll = False
             if job.is_terminal:
                 return
             if time.monotonic() > deadline:

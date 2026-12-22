@@ -102,3 +102,31 @@ security record) — defence in depth alongside `ON DELETE CASCADE`, same shape 
 - **SSE progress polls the database**, the same shape `stream_v2` already uses, not a true
   push over the HTTP connection — acceptable at this poll interval (0.2 s) for a progress
   indicator, same trade-off `stream_v2` already made and already ships with.
+
+## Fix round 1 (DA-17-D1 findings, 2026-12-22)
+
+- **DA-17-D1-1 (blocker) resolved — the cancel/retry race.** `rag_app.jobs.queue.
+  requeue_with_backoff` now refuses to requeue a job whose `cancel_requested` flag is
+  already set: in the SAME atomic UPDATE it finishes the job `cancelled` instead (lease
+  released), regardless of how many retry attempts remain. Previously, a handler that
+  raised a plain, unrelated exception (e.g. a transient timeout) WHILE a separate
+  `request_cancel` call had already set the flag mid-run — never itself observed by the
+  handler via `JobContext.is_cancelled` — put the row back to `status='queued'` with
+  `cancel_requested` still true. No branch of `claim_next`'s WHERE clause ever matches such
+  a row again (not `queued AND NOT cancel_requested`, and no longer `starting`/`running`
+  either), so it was stuck forever: unclaimable, never terminal. Enforced inside `queue.py`
+  itself (not by a check in the worker's call site) so every current and future caller is
+  safe by construction. Checked separately: `request_cancel` on a job that is `queued` but
+  never yet claimed already transitioned it straight to `cancelled` (no lease involved) —
+  that path needed no change.
+- **Second partial index.** Migration 0024 (same file, still unmerged) gained
+  `ix_jobs_lease_reclaim ON jobs (lease_expires_at) WHERE status IN ('starting',
+  'running')`, covering `claim_next`'s stale-lease-reclaim branch — previously only the
+  `queued` branch had an index (`ix_jobs_claimable`), and the reclaim branch fell back to a
+  sequential scan.
+- **SSE fresh-connection state.** `rag_app.api.features.jobs._follow` now emits the job's
+  current state on the very first poll even when its `revision` is still `0` (not yet
+  claimed) and no `Last-Event-ID` was sent (`since_revision == 0`) — previously a client
+  connecting immediately after `POST /jobs` saw nothing at all until the job's first claim
+  bumped `revision` past `0`. A genuine reconnect with a real `Last-Event-ID` keeps the
+  strict `>` comparison (never replays a state the client already has).

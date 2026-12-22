@@ -108,6 +108,17 @@ JOBS_USER_INDEX = "CREATE INDEX ix_jobs_user_id ON jobs (user_id)"
 # this way again.
 JOBS_CLAIM_INDEX = "CREATE INDEX ix_jobs_claimable ON jobs (created_at) WHERE status = 'queued'"
 
+# Partial index for `claim_next`'s OTHER branch (DA-17-D1 medium, fix round 1): the
+# stale-lease reclaim `OR (status IN ('starting', 'running') AND lease_expires_at < :now)`
+# has no index of its own without this -- `ix_jobs_claimable` above only covers the
+# `status = 'queued'` half of the WHERE clause. Harmless today (the table is empty/dormant),
+# but worth adding now, before a real producer (16b-roles-be's `chat_generation`) makes this
+# table busy, rather than as a later ALTER.
+JOBS_LEASE_RECLAIM_INDEX = (
+    "CREATE INDEX ix_jobs_lease_reclaim ON jobs (lease_expires_at)"
+    " WHERE status IN ('starting', 'running')"
+)
+
 
 def _require_roles() -> None:
     bind = op.get_bind()
@@ -131,6 +142,7 @@ def upgrade() -> None:
     op.execute(JOBS_TABLE)
     op.execute(JOBS_USER_INDEX)
     op.execute(JOBS_CLAIM_INDEX)
+    op.execute(JOBS_LEASE_RECLAIM_INDEX)
     # Narrow secrag_app's default-privilege grant (see the module docstring): the app/worker
     # only ever insert/update a job row, never delete one -- the purger's X3 purge step is
     # the only deleter.
