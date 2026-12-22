@@ -26,9 +26,10 @@ the backend process. It is only ever run as the entrypoint of the separate sandb
 added to ``deploy/k8s/base/kustomization.yaml``'s ``resources:`` list, so
 ``kubectl apply -k deploy/k8s/base`` (or any overlay built on it) never creates it. A later block
 (20-C2/20-D, once ``CODE_FIX_ENABLED`` exists) decides how/when ``deploy/k8s/sandbox/**`` gets
-applied. Security controls inside this module (size limits, timeout, resource limits, no-root
-refusal, fail-closed on a missing/unparseable tool) are never dormant -- they are exercised by
-this block's own unit tests today, independent of whether the service is ever deployed.
+applied. Security controls inside this module (size limits, timeout + process-group kill,
+resource limits, no-root refusal, fail-closed on a missing/crashed/unparseable tool) are never
+dormant -- they are exercised by this block's own unit tests today, independent of whether the
+service is ever deployed.
 
 Size limit (``MAX_CODE_CHARS``) mirrors ``codefix/input/limits.py``'s ``MAX_SNIPPET_CHARS``
 (block 20-A2, not yet merged into ``next`` as of this block) -- kept as an independent constant
@@ -43,14 +44,16 @@ Dockerfile comments).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import resource
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +76,14 @@ _FILE_SUFFIX: dict[str, str] = {"python": ".py", "javascript": ".js"}
 TOOL_TIMEOUT_SECONDS = int(os.environ.get("SANDBOX_TOOL_TIMEOUT_SECONDS", "20"))
 TOOL_CPU_SECONDS = int(os.environ.get("SANDBOX_TOOL_CPU_SECONDS", "10"))
 TOOL_MEMORY_BYTES = int(os.environ.get("SANDBOX_TOOL_MEMORY_BYTES", str(512 * 1024 * 1024)))
+# DA-20-C1 medium finding: caps how many EXTRA processes/threads the analyser (and anything it
+# forks) may create under this UID, on top of whatever that UID already owns the moment the tool
+# starts (RLIMIT_NPROC is a per-UID ceiling on Linux -- it counts every process AND thread for
+# that UID system-wide, not just this subprocess's own descendants, so an ABSOLUTE cap would
+# break on any UID that already runs other processes -- e.g. a shared dev/test user -- even
+# though it is safe in the sandbox's own dedicated, near-empty UID 10001). A fork-bomb-shaped
+# analyser invocation still hits this relative ceiling quickly.
+TOOL_MAX_EXTRA_PROCESSES = int(os.environ.get("SANDBOX_TOOL_MAX_EXTRA_PROCESSES", "16"))
 MAX_TOOL_OUTPUT_BYTES = 1_000_000
 
 # Where the Semgrep rule pack / self-contained ESLint config live inside the image (P20-D1/P20-D3
@@ -108,9 +119,10 @@ class SnippetTooLargeError(SandboxError):
 
 
 class ToolTimeoutError(SandboxError):
-    """Raised when a tool subprocess exceeds its wall-clock budget. ``subprocess.run(timeout=…)``
-    already sends SIGKILL to the child before raising ``TimeoutExpired`` (T20.3.4: "time-limit
-    overrun killed") -- this wraps that into the service's own fail-closed error type."""
+    """Raised when a tool subprocess exceeds its wall-clock budget. ``_run_tool`` kills the
+    child's entire process GROUP (``os.killpg``, not a lone ``proc.kill()``) before raising this
+    (T20.3.4: "time-limit overrun killed"; DA-20-C1 medium finding: a plain ``proc.kill()`` only
+    reaches the direct child, leaving any grandchild process it forked running)."""
 
     def __init__(self, tool: str, timeout: float) -> None:
         super().__init__(f"{tool} exceeded its {timeout}s time limit and was killed")
@@ -130,6 +142,21 @@ class ToolOutputError(SandboxError):
     def __init__(self, tool: str, excerpt: str) -> None:
         super().__init__(f"{tool} produced unparseable output: {excerpt[:200]!r}")
         self.tool = tool
+
+
+class ToolCrashedError(SandboxError):
+    """DA-20-C1-1 (blocker fix): raised when a tool subprocess exits with a code outside its
+    ``accepted_exit_codes`` (bandit/semgrep/eslint all use 0 = clean, 1 = ran fine with findings
+    -- any OTHER code means the tool itself crashed: bad rule-pack path, missing config, an
+    internal error). Checked BEFORE the output is parsed, so a crash that happens to produce
+    empty/unparseable stdout on a non-zero exit is never mistaken for "ran fine, zero findings"
+    (the actual fail-open bug this closes -- every parser's own "empty stdout -> no results"
+    fallback exists only for a genuinely clean exit, not a crash)."""
+
+    def __init__(self, tool: str, returncode: int, stderr_excerpt: str) -> None:
+        super().__init__(f"{tool} exited with unexpected code {returncode}: {stderr_excerpt[:200]!r}")
+        self.tool = tool
+        self.returncode = returncode
 
 
 # --- data models --------------------------------------------------------------------------------
@@ -177,6 +204,10 @@ class ToolSpec:
     name: str
     build_command: Callable[[Path], list[str]]
     parse_output: Callable[[str], list[Finding]]
+    # DA-20-C1-1: bandit/semgrep/eslint all exit 0 (clean) or 1 (ran fine, findings present) --
+    # any other code means the tool crashed rather than ran, checked in `_run_tool` BEFORE
+    # `parse_output` ever sees the (possibly empty) stdout.
+    accepted_exit_codes: frozenset[int] = field(default_factory=lambda: frozenset({0, 1}))
 
 
 def _severity(value: Any, mapping: dict[str, str] | None = None) -> str:
@@ -293,36 +324,82 @@ TOOL_REGISTRY: dict[str, tuple[ToolSpec, ...]] = {
 # --- subprocess execution (resource limits, timeout, no writes outside the given workdir) ------
 
 
+def _count_processes_for_current_uid() -> int:
+    """Number of processes/threads ``/proc`` currently attributes to this process's own UID.
+    Best-effort: any error (no ``/proc``, a race where an entry disappears mid-scan) returns
+    ``0`` so the caller falls back to treating the ceiling as "no extra headroom", which only
+    makes ``RLIMIT_NPROC`` stricter, never silently skips it."""
+    uid = os.getuid()
+    count = 0
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry.name}/status", encoding="utf-8") as handle:
+                for line in handle:
+                    if line.startswith("Uid:"):
+                        if int(line.split()[1]) == uid:
+                            count += 1
+                        break
+        except (OSError, ValueError, IndexError):
+            continue
+    return count
+
+
 def _apply_resource_limits() -> None:
-    """``preexec_fn`` run in the forked child before exec: caps CPU time and address space so a
-    runaway/malicious analyser invocation cannot exhaust the pod's resources even if the k8s-level
-    container limits (``deploy/k8s/sandbox/**``) were ever misconfigured -- defense in depth, not
-    a substitute for them."""
+    """``preexec_fn`` run in the forked child before exec: caps CPU time, address space and
+    process count so a runaway/malicious analyser invocation cannot exhaust the pod's resources
+    even if the k8s-level container limits (``deploy/k8s/sandbox/**``) were ever misconfigured --
+    defense in depth, not a substitute for them. ``RLIMIT_NPROC`` (DA-20-C1 medium finding) caps a
+    fork bomb at "whatever this UID already had" + a fixed headroom (see
+    ``TOOL_MAX_EXTRA_PROCESSES``), combined with ``start_new_session=True`` in ``_run_tool`` (own
+    process group, so a timeout kill reaches every process the tool forked, not just itself)."""
     resource.setrlimit(resource.RLIMIT_CPU, (TOOL_CPU_SECONDS, TOOL_CPU_SECONDS))
     resource.setrlimit(resource.RLIMIT_AS, (TOOL_MEMORY_BYTES, TOOL_MEMORY_BYTES))
+    nproc_ceiling = _count_processes_for_current_uid() + TOOL_MAX_EXTRA_PROCESSES
+    resource.setrlimit(resource.RLIMIT_NPROC, (nproc_ceiling, nproc_ceiling))
 
 
 def _run_tool(spec: ToolSpec, path: Path, *, timeout: float = TOOL_TIMEOUT_SECONDS) -> list[Finding]:
     command = spec.build_command(path)
     if shutil.which(command[0]) is None:
         raise ToolMissingError(spec.name)
+    # Popen (not subprocess.run) + start_new_session=True: the child becomes its own session
+    # leader, so its pid is also its process group id -- a timeout can then os.killpg() the WHOLE
+    # group (the tool and anything it forked), not just the direct child (DA-20-C1 medium
+    # finding: subprocess.run's own timeout handling only ever calls proc.kill() on the direct
+    # child, which leaves a grandchild process running).
+    proc = subprocess.Popen(  # noqa: S603 -- fixed, non-shell argv; no snippet content on argv
+        command,
+        cwd=str(path.parent),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=_apply_resource_limits,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(  # noqa: S603 -- fixed, non-shell argv; no snippet content on argv
-            command,
-            cwd=str(path.parent),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            preexec_fn=_apply_resource_limits,
-        )
-    except subprocess.TimeoutExpired as exc:
-        # subprocess.run() already killed the child (SIGKILL) before raising -- T20.3.4.
-        raise ToolTimeoutError(spec.name, timeout) from exc
-    stdout = proc.stdout[:MAX_TOOL_OUTPUT_BYTES]
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()  # reap, avoid a zombie
+        raise ToolTimeoutError(spec.name, timeout) from None
+    # DA-20-C1-1 (blocker): checked BEFORE parse_output -- a crash (bad config, internal error)
+    # that happens to exit non-zero with empty/unparseable stdout must never be read as "ran
+    # fine, zero findings" (every parser's own "empty stdout -> no results" fallback is only
+    # correct for an actually-clean exit).
+    if proc.returncode not in spec.accepted_exit_codes:
+        raise ToolCrashedError(spec.name, proc.returncode, stderr)
+    output = stdout[:MAX_TOOL_OUTPUT_BYTES]
     try:
-        return spec.parse_output(stdout)
+        return spec.parse_output(output)
     except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
-        raise ToolOutputError(spec.name, stdout) from exc
+        raise ToolOutputError(spec.name, output) from exc
 
 
 def _write_snippet(code: str, language: str, workdir: Path) -> Path:
@@ -383,6 +460,7 @@ _STATUS_MAP = {
     ToolTimeoutError: 504,
     ToolMissingError: 500,
     ToolOutputError: 500,
+    ToolCrashedError: 500,
 }
 
 

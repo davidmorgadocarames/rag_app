@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import time
 from pathlib import Path
 
@@ -136,6 +137,69 @@ def test_tool_timeout_overrun_is_killed() -> None:
     assert elapsed < 10, f"child was not killed promptly (waited {elapsed:.1f}s)"
 
 
+def test_tool_timeout_kills_the_whole_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DA-20-C1 medium finding: a fake tool that backgrounds a grandchild ("sleep 30 &") and then
+    # waits on it. A lone proc.kill() on the direct shell process would leave "sleep" running
+    # (reparented, not killed) -- os.killpg must reach the whole group. The grandchild's own pid
+    # is recorded to a file so the test can check it is actually gone afterwards.
+    # RLIMIT_NPROC's headroom (TOOL_MAX_EXTRA_PROCESSES) is relative to this dev UID's existing
+    # process count, which churns constantly in a real dev session (other tools/agents running);
+    # this test needs one extra fork beyond the direct child (the backgrounded "sleep") on top of
+    # whatever is already running, so it raises the headroom for itself rather than racing the
+    # production default -- the RLIMIT_NPROC *value* is not what this test is proving, the
+    # process-GROUP kill is (see test_tool_timeout_overrun_is_killed for the simple case, and
+    # sandbox_service.py's own TOOL_MAX_EXTRA_PROCESSES docstring for why the ceiling is relative
+    # at all).
+    monkeypatch.setattr(sbx, "TOOL_MAX_EXTRA_PROCESSES", 4096)
+    pid_file = tmp_path / "child.pid"
+    script = tmp_path / "spawn_child.sh"
+    script.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {pid_file}\nwait\n")
+    script.chmod(0o755)
+    spec = sbx.ToolSpec(
+        name="spawns-a-child",
+        build_command=lambda path: [str(script)],
+        parse_output=lambda stdout: [],
+    )
+    with pytest.raises(sbx.ToolTimeoutError):
+        sbx._run_tool(spec, Path("/dev/null"), timeout=0.3)
+    deadline = time.monotonic() + 5
+    child_pid = None
+    while time.monotonic() < deadline:
+        if pid_file.exists() and pid_file.read_text().strip():
+            child_pid = int(pid_file.read_text().strip())
+            break
+        time.sleep(0.05)
+    assert child_pid is not None, "the fake tool never recorded its grandchild's pid"
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)  # signal 0: raises only if the process is gone
+
+
+def test_tool_nonzero_exit_with_empty_stdout_fails_closed() -> None:
+    # DA-20-C1-1 (blocker): a tool that CRASHES (exits with a code outside {0, 1}) with no
+    # stdout at all must never be read as "ran fine, zero findings".
+    spec = sbx.ToolSpec(
+        name="crashes",
+        build_command=lambda path: ["python3", "-c", "import sys; sys.exit(2)"],
+        parse_output=sbx._parse_bandit_output,
+    )
+    with pytest.raises(sbx.ToolCrashedError) as exc_info:
+        sbx._run_tool(spec, Path("/dev/null"))
+    assert exc_info.value.returncode == 2
+
+
+def test_tool_accepted_nonzero_exit_with_empty_stdout_is_not_a_crash() -> None:
+    # Exit code 1 (bandit/semgrep/eslint's "ran fine, findings present" convention) with stdout
+    # that happens to be empty is still parsed normally, not treated as a crash.
+    spec = sbx.ToolSpec(
+        name="findings-only-exit",
+        build_command=lambda path: ["python3", "-c", "import sys; sys.exit(1)"],
+        parse_output=sbx._parse_bandit_output,
+    )
+    assert sbx._run_tool(spec, Path("/dev/null")) == []
+
+
 def test_run_analysis_happy_path_with_a_fake_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_spec = sbx.ToolSpec(
         name="fake-analyser",
@@ -176,8 +240,22 @@ def test_refuse_root_allows_non_root(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_module_has_no_egress_capable_imports() -> None:
+    # DA-20-C1 low finding: widened past the original 5 tokens so a future edit adding any other
+    # network/DB-capable stdlib or third-party import fails this test too, not just the ones the
+    # module happened to lack at review time.
     source = inspect.getsource(sbx)
-    forbidden = ("import httpx", "import requests", "psycopg", "sqlalchemy", "import socket")
+    forbidden = (
+        "import httpx",
+        "import requests",
+        "psycopg",
+        "sqlalchemy",
+        "import socket",
+        "urllib",
+        "http.client",
+        "ftplib",
+        "smtplib",
+        "aiohttp",
+    )
     hits = [token for token in forbidden if token in source]
     assert hits == [], f"sandbox_service.py must never import a network/DB client: {hits}"
 
