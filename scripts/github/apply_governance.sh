@@ -5,8 +5,8 @@
 # GitHub *settings* that only an account with admin rights on the repo can change (the
 # governance *files* -- CODEOWNERS, CONTRIBUTING.md, SECURITY.md, issue/PR templates -- are
 # already committed by this same block; this script is only for what lives outside git).
-# Never run by an agent: PARALLEL_PLAN.md's note on 15-OSS-gh is explicit that "GitHub
-# settings are applied by the USER with one gh api script in their own terminal".
+# Never run by an agent -- these GitHub settings are applied by the repository owner, running
+# this one script in their own terminal.
 #
 # Usage (from the repo root):
 #   scripts/github/apply_governance.sh            # dry-run (DEFAULT): prints every gh api
@@ -25,11 +25,10 @@
 #      force-push, no branch deletion. Looked up by name first (a read-only GET), then
 #      created (POST) or updated in place (PUT) -- never both.
 #
-#   2. The ADMIN BYPASS ACTOR on that same ruleset (R1,
-#      status/proposals/2026-12-22_preparacion-promocion-fase15.md): without it, rule 1
-#      above makes `main` permanently unmergeable on a single-maintainer repo -- nobody can
-#      approve their own pull request, and today there is no second code owner to give the
-#      review either. `actor_type: "RepositoryRole"`, `actor_id: 5` is GitHub's own fixed
+#   2. The ADMIN BYPASS ACTOR on that same ruleset: without it, rule 1 above makes `main`
+#      permanently unmergeable on a single-maintainer repo -- nobody can approve their own
+#      pull request, and today there is no second code owner to give the review either.
+#      `actor_type: "RepositoryRole"`, `actor_id: 5` is GitHub's own fixed
 #      role-id table for ruleset bypass actors (read=1, triage=2, write=3, maintain=4,
 #      admin=5) -- the repository's "admin" role, which the owner already holds, may always
 #      bypass this ruleset. A future second contributor who is NOT an admin still goes

@@ -6,8 +6,7 @@ itself fails the whole run if it is ever asked for a write (``-X POST/PUT/PATCH/
 ``--input``) -- so a passing dry-run test already proves "never actually invoked gh api for
 a write" is really true for this run, not just that the script *says* "DRY-RUN".
 
-Proves the two shapes the done-when (and R1,
-status/proposals/2026-12-22_preparacion-promocion-fase15.md) care about:
+Proves the two shapes the done-when cares about:
   - the branch ruleset's bypass_actors payload names the repository "admin" role, or a
     single-maintainer repo could never merge to `main` again once the ruleset is applied;
   - no `azure-prod` / environment anything appears anywhere in the output (DEC-123, Azure

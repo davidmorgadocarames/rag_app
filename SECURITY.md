@@ -42,10 +42,9 @@ When reporting, please include:
 This project already runs its own continuous security program, documented under
 `docs/security/` (`THREAT_MODEL.md`, `ASVS_L2_MATRIX.md`, `SECURITY_REVIEW.md`,
 `ATTACK_INVENTORY.md`, `WSTG_CHECKLIST.md`) and in the "Security" sections of `README.md`.
-A report that duplicates a gap already tracked there (check `DEBT_REGISTER.md`-style entries
-referenced from those docs, where public) is still welcome — confirming real-world
-exploitability of a known gap is useful — but will likely be triaged faster if you link the
-existing doc section.
+A report that duplicates a gap already tracked as a known, accepted issue in those docs is
+still welcome — confirming real-world exploitability of a known gap is useful — but will
+likely be triaged faster if you link the existing doc section.
 
 Out of scope: findings that only apply to a deliberately insecure local developer/demo
 configuration that the documentation already calls out as such (e.g. a seeded demo account's
