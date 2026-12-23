@@ -20,7 +20,7 @@ with `python scripts/fetch_corpus.py` and `python scripts/fetch_corpus.py --exte
 | `cwe` | https://cwe.mitre.org/data/xml/cwec_latest.xml.zip | xml (structured) | MITRE CWE Terms of Use (free use with attribution) | a few releases/year | ~1,400 weakness entries, ~15 MB XML | No | none | 
 | `capec` | https://capec.mitre.org/data/xml/capec_latest.xml | xml (structured) | MITRE CAPEC Terms of Use (free use with attribution) | a few releases/year | ~600 attack pattern entries, ~5 MB XML | No | none |
 | `cisa-kev` | https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json | json (structured) | U.S. Government work (public domain in the US) | daily | a few thousand rows, ~2-3 MB JSON | No | none |
-| `nvd` | https://services.nvd.nist.gov/rest/json/cves/2.0 | json (structured, REST) | NIST/NVD public domain notice | daily | P19-D3: CVEs for corpus CWEs, last 3 years, <= 100k | No | none |
+| `nvd` | https://services.nvd.nist.gov/rest/json/cves/2.0 | json (structured, REST) | NIST/NVD public domain notice | daily | CVEs for corpus CWEs, last 3 years, <= 100k | No | none |
 
 See `LICENSES-DATA.md` for the full attribution text each source requires.
 
