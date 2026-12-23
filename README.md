@@ -27,9 +27,9 @@ See the [Roadmap](#roadmap) below for the full phase list.
 ### Current deployment status
 
 Azure stayed at the phase 14 version: the CD pipeline (`.github/workflows/cd.yml`) and the
-Azure-specific deploy scripts it called (`deploy/azure/**`, most of `scripts/azure/**`) were
-removed outright, not merely disabled — a push to `main` now
-triggers no Azure job, by construction, not by a toggle. The exact code and infrastructure
+Azure-specific deploy scripts it called (`deploy/azure/**`, most of `scripts/azure/**`) have
+been removed from the `next` branch (removed outright, not merely disabled, there); `main`
+keeps them until the next release promotes `next` onto it. The exact code and infrastructure
 that ran there is preserved at tag
 [`azure-final`](https://github.com/davidmorgadocarames/rag_app/releases/tag/azure-final)
 and read-only branch
@@ -174,8 +174,9 @@ flowchart LR
 
 ### Deployment (Azure pipeline, historical — ran through phase 14)
 
-This pipeline **no longer exists on `main`**: `cd.yml` and the Azure-only scripts it called
-were removed outright, not merely disabled. The diagram and the text below describe the
+This pipeline **has been removed from the `next` branch** (`cd.yml` and the Azure-only
+scripts it called were removed outright, not merely disabled, there) — `main` keeps them
+until the next release promotes `next` onto it. The diagram and the text below describe the
 pipeline exactly as it ran through phase 14, preserved verbatim at tag `azure-final` and
 branch `azure` (see [Current deployment status](#current-deployment-status) above).
 
@@ -962,6 +963,19 @@ README talks about most; the folder also holds the ADRs for the later phases (15
 - **Reranker model** — `BAAI/bge-reranker-base` (MIT License), pinned to a specific Hugging
   Face Hub commit (`RERANKER_REVISION`, `backend/src/rag_app/config.py`) and baked into the
   backend image offline.
+- **PDF ingestion (PyMuPDF family)** — `backend/src/rag_app/ingestion/convert.py` converts
+  PDFs with `pymupdf`, `pymupdf4llm` and `pymupdf-layout` (all pinned `1.28.2`), which ship
+  in the backend image. Their own licence is a dual grant from Artifex Software — the GNU
+  Affero General Public License v3.0 (AGPL-3.0) or an Artifex commercial licence — **not**
+  this repository's MIT licence. AGPL-3.0 §13 (network use) is relevant here because the
+  backend is a network service: the "Source code" link rendered on every page of the UI,
+  and <https://github.com/davidmorgadocarames/rag_app> itself, point at the full
+  corresponding source of the running service. `docs/THIRD_PARTY_LICENSES.md` lists every
+  third-party package and licence shipped in the backend and frontend images, generated
+  from the lock files by `backend/src/rag_app/devtools/third_party_licenses.py` — it also
+  flags any other copyleft, proprietary or unlabelled dependency that is not (yet) named
+  here. **This is a factual statement about the licences involved, not legal advice —
+  confirm with a lawyer before any real public launch of this service.**
 
 ## License
 
