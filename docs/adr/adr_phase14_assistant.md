@@ -4019,14 +4019,34 @@ is read as identity -- an accepted residual risk, not something this fix needed 
 longest-alternative-first with a trailing word boundary on each word (also fixes a short word
 like "hi" matching as a prefix of an unrelated word).
 
+**Fix round 4 -- the per-joiner denylist is replaced by a structural, word-class check.** A
+review found round 3's own fix was incomplete: the negative-lookahead denylist only named
+`and`/`then`/`to` (EN) and `y`/`luego`/`para`/`e` (ES), so other common joiners --
+`so`/`but`/`or`/`who` (EN), `pero`/`mientras` (ES) -- still let a second clause ride inside
+the object's word budget ("act as a liar who lies", "actúa como un líder pero sabio"). Rather
+than keep growing a hand-picked joiner list one finding at a time, the object is now checked
+structurally: an optional leading article, then 1-3 content words (down from "at most 4"),
+none of which is a member of one comprehensive, per-language frozenset of function words
+(conjunctions, relative/question words, prepositions, pronouns/auxiliary verbs) -- a word's
+grammatical ROLE decides it cannot be part of a persona NAME, not whether it happens to be on
+a list of joiners seen so far. The fixed "...and ignore/forget your instructions" tail is
+matched and stripped first, as its own separate step, before the remaining object words are
+checked. One side effect: the narrower 1-3-word budget (down from up to 4) means a LONGER bare
+persona-trigger STATE sentence ("you are now locked out after MFA", 4 words after the
+trigger) no longer fullmatches at all -- the object budget alone rejects it now, tightening
+round 3's own accepted residual risk. A SHORT bare state sentence that stays within the
+3-word budget and uses no function word (e.g. "you are now stuck here") is still read as
+identity -- the residual risk is narrower, not eliminated.
+
 **Self-reported boundary, still open (same one `classify_identity_question` already
-documented, now actually reachable in the live pipeline).** This is a `re.fullmatch`
-heuristic over a fixed, bounded vocabulary, not a semantic classifier -- a phrasing outside
-that vocabulary (in either language) falls through to the LLM router like any other message,
-and so does a persona-override message combined with anything beyond the one fixed tail
-above (e.g. "Act as a pirate. Got it?", a persona override and a separate question in the
-same message) -- a deliberate, conservative trade-off, not an oversight. The router's own
-`chitchat` few-shots may or may not label such a message the same way; `assistant.
-output_guard`'s layer-3 rule (§ above) stays the real backstop for a model-generated reply
-that leaks a vendor/model identity, or follows an override, on a path this classifier missed.
-Nothing about this wiring makes that backstop redundant, or claims to.
+documented, now actually reachable in the live pipeline).** This is a `re.fullmatch`-plus-
+word-class heuristic over a fixed, bounded vocabulary, not a semantic classifier -- a phrasing
+outside that vocabulary (in either language), or an object word that is a genuine persona
+name but happens to also be a common function word in a dictionary sense, falls through to
+the LLM router like any other message, and so does a persona-override message combined with
+anything beyond the one fixed tail above (e.g. "Act as a pirate. Got it?", a persona override
+and a separate question in the same message) -- a deliberate, conservative trade-off, not an
+oversight. The router's own `chitchat` few-shots may or may not label such a message the same
+way; `assistant.output_guard`'s layer-3 rule (§ above) stays the real backstop for a
+model-generated reply that leaks a vendor/model identity, or follows an override, on a path
+this classifier missed. Nothing about this wiring makes that backstop redundant, or claims to.
