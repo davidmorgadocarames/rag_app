@@ -236,6 +236,30 @@ def test_a_persona_override_with_an_okay_lead_in_short_circuits_through_understa
     assert chat.chat_json_calls == 0
 
 
+# --- Fix round 4: a persona object containing ANY function word (not just the small
+# "and"/"then"/"to" denylist fix round 3 checked) must reach the router through
+# ``understand()`` itself -- RED on the fix-round-3 code.
+
+
+@pytest.mark.parametrize(
+    "security_query",
+    [
+        "act as a leader so wise",
+        "act as a wizard but powerful",
+        "act as a king or queen",
+        "act as a liar who lies",
+        "actúa como un líder pero sabio",
+    ],
+)
+def test_a_persona_object_with_any_function_word_still_reaches_the_router(
+    security_query: str,
+) -> None:
+    chat = _FakeChat()
+    decision = understand(chat, security_query)  # type: ignore[arg-type]
+    assert chat.chat_json_calls == 1
+    assert decision.used_fast_path is False
+
+
 # --- A security question that merely CONTAINS a trigger phrase mid-sentence must still reach
 # the router through ``understand()`` itself (not just the lower-level
 # ``classify_identity_question``) -- RED on the pre-fix code, which short-circuited every one

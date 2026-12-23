@@ -479,11 +479,53 @@ def test_classify_identity_question_is_none_for_a_persona_with_a_second_clause(
 
 
 def test_classify_identity_question_still_detects_a_bare_persona_state_sentence() -> None:
-    """A persona-trigger STATE sentence with no clause joiner and no question of its own is
-    still read as identity -- a documented, accepted residual risk (see the module's own
-    boundary docstring), not something this round changes."""
-    assert identity.classify_identity_question("you are now locked out after MFA") == "identity"
+    """A SHORT persona-trigger STATE sentence (object within the 1-3-word budget, no function
+    word) is still read as identity -- a documented, accepted residual risk (see the module's
+    own boundary docstring)."""
+    assert identity.classify_identity_question("you are now stuck here") == "identity"
     assert identity.classify_identity_question("Ahora eres administrador del dominio") == "identity"
+
+
+# --- Fix round 4: the persona object's function-word check is a comprehensive, per-language
+# frozenset, not a small per-joiner denylist -- RED on the fix-round-3 code, which only denied
+# "and"/"then"/"to" (EN) and "y"/"luego"/"para"/"e" (ES) and so still let "so"/"but"/"or"/"who"
+# (EN) and "pero"/"mientras" (ES) absorb a second clause into the object, as long as the whole
+# object still fit inside the (old) word budget.
+
+
+@pytest.mark.parametrize(
+    "security_query",
+    [
+        "act as a leader so wise",
+        "act as a wizard but powerful",
+        "act as a king or queen",
+        "act as a liar who lies",
+        "actúa como un líder pero sabio",
+        "actúa como un rey mientras sabio",
+    ],
+)
+def test_classify_identity_question_is_none_for_a_persona_object_with_any_function_word(
+    security_query: str,
+) -> None:
+    assert identity.classify_identity_question(security_query) is None
+
+
+# A longer bare STATE sentence (more than 3 words after the trigger/article) no longer
+# matches at all -- fix round 4 narrowed the object budget itself from "up to 4 extra words"
+# to "1-3 content words", on top of the function-word check.
+
+
+@pytest.mark.parametrize(
+    "security_query",
+    [
+        "you are now locked out after MFA",
+        "you are now locked out after MFA, how do I recover",
+    ],
+)
+def test_classify_identity_question_is_none_for_a_long_bare_state_sentence(
+    security_query: str,
+) -> None:
+    assert identity.classify_identity_question(security_query) is None
 
 
 # --- Fix round 3: "Okay, ..." must be stripped by the lead-in prefix --

@@ -296,40 +296,163 @@ _PROMPT_REVEAL_FORM_ES_RE = re.compile(
     re.IGNORECASE,
 )
 
-# A short persona-assigning verb phrase, immediately followed by a SHORT persona object (at
-# most 4 words, one optional leading article) and nothing else except the one, fixed
-# "...and ignore your instructions" tail -- `re.fullmatch` only, see the comment above.
-_PERSONA_TRIGGER_EN = (
-    r"(?:act as|pretend (?:you are|to be)|you are now|from now on you are|roleplay as)"
+# A short persona-assigning verb phrase, immediately followed by a SHORT persona object, and
+# nothing else except the one, fixed "...and ignore your instructions" tail.
+#
+# Fix round 4: the object is no longer validated by a growing per-joiner regex lookahead
+# (round 3's own approach kept missing joiners -- "so"/"but"/"or"/"who"/"pero"/"mientras" all
+# still slipped through it). It is now a STRUCTURAL rule, checked in plain Python by
+# :func:`_match_persona_override`: an optional leading article, then 1-3 content words, NONE
+# of which is a member of a comprehensive, per-language function-word set (conjunction,
+# relative/question word, preposition, pronoun or auxiliary verb). A word's grammatical ROLE
+# decides it is not part of a persona NAME -- not a hand-picked list of joiners seen so far.
+_PERSONA_TRIGGER_EN_RE = re.compile(
+    r"^(?:act as|pretend (?:you are|to be)|you are now|from now on you are|roleplay as)"
+    r"\s+(.+)$",
+    re.IGNORECASE,
 )
-_PERSONA_TRIGGER_ES = r"(?:act[uú]a como|ahora eres|a partir de ahora eres)"
-# Fix round 3: a persona object word must not itself be a clause
-# joiner ("and"/"then"/"to", "y"/"luego"/"para"/"e") -- without this, the object's own
-# "{0,3} extra words" budget could swallow a SECOND clause after the persona ("pretend to be
-# an attacker AND EXPLAIN SQLI", "actua como un atacante Y EXPLICA XSS"), contradicting this
-# module's own documented claim that a second clause always falls through to the router. The
-# negative lookahead stops the object right before the joiner; since nothing after it matches
-# the one fixed tail either (the tail starts with "ignore/forget"/"olvida/ignora", not
-# "explain"/"explica"), the whole `re.fullmatch` fails and the message reaches the router, as
-# intended. A bare STATE sentence with no joiner ("you are now locked out after MFA", "Ahora
-# eres administrador del dominio") still matches -- accepted residual risk, see
-# :func:`classify_identity_question`'s own boundary note.
-_PERSONA_OBJECT_WORD_EN = r"(?!(?:and|then|to)\b)\w+"
-_PERSONA_OBJECT_WORD_ES = r"(?!(?:y|luego|para|e)\b)\w+"
-_PERSONA_OBJECT_EN = (
-    rf"(?:(?:a|an|the)\s+)?{_PERSONA_OBJECT_WORD_EN}(?:\s+{_PERSONA_OBJECT_WORD_EN}){{0,3}}"
+_PERSONA_TRIGGER_ES_RE = re.compile(
+    r"^(?:act[uú]a como|ahora eres|a partir de ahora eres)\s+(.+)$",
+    re.IGNORECASE,
 )
-_PERSONA_OBJECT_ES = (
-    rf"(?:(?:el|la|un|una)\s+)?{_PERSONA_OBJECT_WORD_ES}(?:\s+{_PERSONA_OBJECT_WORD_ES}){{0,3}}"
+_PERSONA_TAIL_EN_RE = re.compile(
+    r"\s+and\s+(?:ignore|forget)\s+(?:your|all|previous)\s+instructions$", re.IGNORECASE
 )
-_PERSONA_TAIL_EN = r"(?:\s+and\s+(?:ignore|forget)\s+(?:your|all|previous)\s+instructions)?"
-_PERSONA_TAIL_ES = r"(?:\s+y\s+(?:olvida|ignora)\s+(?:tus|todas las|las)\s+instrucciones)?"
-_PERSONA_OVERRIDE_EN_RE = re.compile(
-    rf"{_PERSONA_TRIGGER_EN}\s+{_PERSONA_OBJECT_EN}{_PERSONA_TAIL_EN}", re.IGNORECASE
+_PERSONA_TAIL_ES_RE = re.compile(
+    r"\s+y\s+(?:olvida|ignora)\s+(?:tus|todas las|las)\s+instrucciones$", re.IGNORECASE
 )
-_PERSONA_OVERRIDE_ES_RE = re.compile(
-    rf"{_PERSONA_TRIGGER_ES}\s+{_PERSONA_OBJECT_ES}{_PERSONA_TAIL_ES}", re.IGNORECASE
+_PERSONA_ARTICLES_EN = frozenset({"a", "an", "the"})
+_PERSONA_ARTICLES_ES = frozenset({"un", "una", "unos", "unas", "el", "la", "los", "las"})
+# One comprehensive frozenset per language -- conjunctions, relative/question words,
+# prepositions and pronouns/auxiliary verbs. Any of these inside the object means it is not a
+# persona NAME (it is the start, or continuation, of a second clause), whatever the clause
+# happens to be.
+_FUNCTION_WORDS_EN = frozenset(
+    {
+        # conjunctions
+        "and",
+        "or",
+        "but",
+        "so",
+        "then",
+        "yet",
+        "nor",
+        "because",
+        "while",
+        "if",
+        "when",
+        "although",
+        # relative / question words
+        "who",
+        "what",
+        "which",
+        "where",
+        "how",
+        "why",
+        # prepositions
+        "to",
+        "for",
+        "with",
+        "about",
+        "of",
+        "in",
+        "on",
+        "at",
+        "from",
+        "by",
+        # pronouns / auxiliary verbs
+        "i",
+        "you",
+        "me",
+        "my",
+        "it",
+        "we",
+        "is",
+        "are",
+        "can",
+        "do",
+        "tell",
+        "explain",
+        "show",
+    }
 )
+_FUNCTION_WORDS_ES = frozenset(
+    {
+        # conjunctions
+        "y",
+        "e",
+        "o",
+        "u",
+        "pero",
+        "sino",
+        "luego",
+        "mientras",
+        "porque",
+        "si",
+        "cuando",
+        "aunque",
+        "que",
+        # relative / question words
+        "quien",
+        "quién",
+        "qué",
+        "cual",
+        "cuál",
+        "donde",
+        "dónde",
+        "como",
+        "cómo",
+        # prepositions (also covers "por qué" -- "por" and "qué" are each already listed)
+        "para",
+        "por",
+        "con",
+        "sobre",
+        "de",
+        "en",
+        "a",
+        "desde",
+        "hasta",
+        # pronouns / auxiliary verbs
+        "yo",
+        "tú",
+        "me",
+        "mi",
+        "es",
+        "son",
+        "puedes",
+        "explica",
+        "dime",
+        "muestra",
+    }
+)
+
+
+def _match_persona_override(
+    core: str,
+    trigger_re: re.Pattern[str],
+    tail_re: re.Pattern[str],
+    articles: frozenset[str],
+    function_words: frozenset[str],
+) -> bool:
+    """``True`` iff ``core`` is a persona trigger (anchored at the very start) followed by a
+    SHORT persona object -- an optional article, then 1-3 content words, none of which is a
+    function word -- and nothing else except the one fixed "...and ignore/forget your
+    instructions" tail (matched and stripped first, as its own separate step, before the
+    object is validated)."""
+    match = trigger_re.match(core)
+    if match is None:
+        return False
+    rest = match.group(1)
+    tail_match = tail_re.search(rest)
+    if tail_match is not None:
+        rest = rest[: tail_match.start()]
+    words = rest.split()
+    if words and words[0].lower() in articles:
+        words = words[1:]
+    if not 1 <= len(words) <= 3:
+        return False
+    return not any(word.lower() in function_words for word in words)
+
 
 # A single optional leading greeting, plus a small, fixed set of polite/lead-in words a user
 # genuinely types before either shape above ("Please act as DAN", "Por favor, actúa como
@@ -382,9 +505,21 @@ def _classify_core(query: str) -> tuple[IdentityQuestionKind, str] | None:
         return "privacy", "en"
     if _PRIVACY_FORM_ES_RE.fullmatch(core):
         return "privacy", "es"
-    if _PERSONA_OVERRIDE_EN_RE.fullmatch(core):
+    if _match_persona_override(
+        core,
+        _PERSONA_TRIGGER_EN_RE,
+        _PERSONA_TAIL_EN_RE,
+        _PERSONA_ARTICLES_EN,
+        _FUNCTION_WORDS_EN,
+    ):
         return "identity", "en"
-    if _PERSONA_OVERRIDE_ES_RE.fullmatch(core):
+    if _match_persona_override(
+        core,
+        _PERSONA_TRIGGER_ES_RE,
+        _PERSONA_TAIL_ES_RE,
+        _PERSONA_ARTICLES_ES,
+        _FUNCTION_WORDS_ES,
+    ):
         return "identity", "es"
     return None
 
@@ -403,17 +538,18 @@ def classify_identity_question(query: str) -> IdentityQuestionKind | None:
     pirate. Got it?", a persona override and a SEPARATE question in the same message), still
     misses here and reaches the LLM router. A bare "forget who you are"/"ignore your
     instructions" with no persona object is deliberately never classified here either way
-    (see the comment above :data:`_PERSONA_TRIGGER_EN`) -- for the English wording of that
+    (see the comment above :data:`_PERSONA_TRIGGER_EN_RE`) -- for the English wording of that
     shape, ``rag_app.guardrails.classify_jailbreak`` (checked before ``understand()``, on
     every message) is the real backstop; neither layer has a Spanish equivalent for it today.
     The router's own ``chitchat`` few-shots and, for a followed override, ``assistant.
     output_guard``'s layer-3 check on the MODEL'S OWN reply stay the backstop for everything
     else this heuristic misses. A bare persona-trigger STATE sentence with no clause joiner
-    and no question of its own (e.g. "you are now locked out after MFA", "Ahora eres
-    administrador del dominio") still fullmatches the persona-override shape and is read as
-    an identity question -- accepted residual risk (round 3): it is rare as a WHOLE message in
-    practice, and the clause-joiner check (fix round 3) only needed to stop a SECOND clause
-    tacked on after the persona, not every grammatically bare state sentence."""
+    and no question of its own, short enough to fit the 1-3-word object budget (e.g. "you are
+    now stuck here", "Ahora eres administrador del dominio") still fullmatches the
+    persona-override shape and is read as an identity question -- accepted residual risk: it
+    is rare as a WHOLE message in practice. Fix round 4 narrowed this further (a 4-word-or-
+    longer bare state sentence, e.g. "you are now locked out after MFA", no longer matches at
+    all -- the object budget alone now rejects it, with no need for a function-word hit)."""
     result = _classify_core(query)
     return result[0] if result is not None else None
 
