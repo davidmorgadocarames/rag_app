@@ -28,10 +28,18 @@ from cryptography.fernet import Fernet
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
+from rag_app import usage_cap
 from rag_app.config import Settings, SettingsValidationError, validate_api_settings
 from rag_app.usage_cap import DAILY_CAP_CODE, DAILY_CAP_MESSAGE, seconds_until_utc_midnight
 
 QUESTION = "How do I prevent SQL injection?"  # a security question: never the canned path
+
+# C2 (flaky-test review 2026-12-22): frozen deliberately AT a UTC-midnight boundary, not an
+# arbitrary instant -- a real run that happened to straddle real 00:00 UTC used to be the
+# only way this class of bug showed up (the test's own `_today()` and the server's
+# `usage_cap.utc_now()` disagreeing on "today"). Freezing here makes every run exercise that
+# boundary, not just an unlucky one.
+_FROZEN_NOW = dt.datetime(2032, 6, 1, 23, 59, 59, 900_000, tzinfo=dt.UTC)
 
 
 # --- unit: settings, Retry-After, factory lock ---------------------------------------------
@@ -86,6 +94,18 @@ def test_retry_after_counts_to_the_next_utc_midnight(now: dt.datetime, expected:
     assert seconds_until_utc_midnight(now) == expected
 
 
+def test_today_tracks_whatever_clock_usage_cap_itself_uses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C2, unit-level (no DB needed): this file's own ``_today()`` helper must read the
+    exact seam ``reserve_answer``/``add_tokens`` default to (``usage_cap.utc_now``), frozen
+    here at a UTC-midnight boundary -- never the real wall clock. **Fails on old code**: the
+    old ``_today()`` called ``dt.datetime.now(dt.UTC)`` directly and ignored this freeze, so
+    it returns today's real date instead of 2032-06-01."""
+    monkeypatch.setattr(usage_cap, "utc_now", lambda: _FROZEN_NOW)
+    assert _today() == _FROZEN_NOW.date()
+
+
 def test_the_stream_session_factory_is_built_once_under_concurrency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -128,6 +148,10 @@ def env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:9")  # any real LLM call would fail
     monkeypatch.setenv("DAILY_ANSWER_CAP", "3")
+    # C2: freeze the one clock seam both the app (`reserve_answer`/`add_tokens`, called with
+    # no explicit `now` from conversations.py) and this file's own `_today()` helper read, so
+    # a run crossing real UTC midnight mid-test can never see them disagree on "today".
+    monkeypatch.setattr(usage_cap, "utc_now", lambda: _FROZEN_NOW)
 
 
 @pytest.fixture()
@@ -146,7 +170,10 @@ def client(env: None, db_engine: Engine) -> Iterator[Any]:
 
 
 def _today() -> dt.date:
-    return dt.datetime.now(dt.UTC).date()
+    # C2: read the same seam `reserve_answer`/`add_tokens` default to (`usage_cap.utc_now`),
+    # never the real wall clock -- when `env` freezes it, this helper must track the freeze
+    # too, or it silently reads the real (unfrozen) "today" and the two disagree.
+    return usage_cap.utc_now().date()
 
 
 def _set_answers(engine: Engine, answers: int, tokens: int = 0) -> None:
@@ -233,6 +260,27 @@ class _FakePipeline:
         yield StreamToken("Use prepared statements.")
         usage = Usage(*self.tokens)
         yield StreamResult(Answer(text="Use prepared statements."), usage=usage)
+
+
+@pytest.mark.db
+def test_the_cap_counter_matches_the_apps_frozen_clock_at_the_utc_midnight_boundary(
+    client: Any, db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C2: with the clock frozen at 23:59:59.9 UTC (``env`` fixture), the row the server
+    writes and the row this file's own ``_usage()``/``_today()`` helpers read must be the
+    SAME UTC day. **Fails on old code**: the old ``_today()`` read the real wall clock
+    regardless of any freeze, so it disagreed with the frozen day the server actually wrote
+    to -- deterministically, on every run (no need to catch a real midnight crossing)."""
+    from rag_app.api import conversations
+
+    pipeline = _FakePipeline()
+    monkeypatch.setattr(conversations, "answer_question_stream", pipeline)
+    user = _make_user(db_engine)
+    events = _events(
+        client.post("/chat/stream", json={"question": QUESTION}, headers=_auth(db_engine, user))
+    )
+    assert events[-1]["type"] == "done"
+    assert _usage(db_engine) == (1, 15), "the test's _today() disagrees with the app's clock"
 
 
 @pytest.mark.db
