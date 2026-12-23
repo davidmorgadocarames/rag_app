@@ -14,7 +14,11 @@
 # its own, which is fine as a baseline signal but noisy as an alert (see
 # docs/security/DETECTION.md). Passing a min-count > 1 turns the output into a simple rate
 # signal: only events belonging to a user_id that has at least that many matches are kept
-# (grouped by user_id). min-count=1 (the default) keeps every match, unchanged.
+# (grouped by user_id). min-count=1 (the default) keeps every match, unchanged. Events
+# without a user_id (e.g. a login failure for an unknown account) are never grouped
+# together with each other: each is its own one-item group, so they are dropped whenever
+# min-count > 1 (there is no account to attribute a rate to) instead of inflating a single
+# fake "null user" group across unrelated events.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 # shellcheck source=scripts/attack/lib/common.sh
@@ -46,6 +50,12 @@ if [[ "$min_count" -le 1 ]]; then
   jq -c -f "$filter" "$input" | tee "$out"
 else
   jq -c -f "$filter" "$input" \
-    | jq -c --argjson min "$min_count" -s 'group_by(.user_id) | map(select(length >= $min)) | add // [] | .[]' \
+    | jq -c --argjson min "$min_count" -s '
+        to_entries
+        | group_by(if .value.user_id == null then ("null-" + (.key | tostring)) else .value.user_id end)
+        | map(select(length >= $min))
+        | add // []
+        | .[].value
+      ' \
     | tee "$out"
 fi

@@ -27,6 +27,26 @@
 - list: shell_binaries
   items: [bash, sh, dash, ash, zsh, ksh]
 
+# Known-legitimate non-interactive shells in this manifest set (checked against every
+# `sh -c`/direct-shell-binary use under deploy/k8s: Valkey's own entrypoint and readiness
+# probe, and the roles Job's one-shot script run -- no other probe/initContainer/Job in this
+# repo execs a shell binary). Each is excluded below by POD IDENTITY *and* EXACT COMMAND
+# LINE, never by pod alone, so an unexpected shell in the same pod with a different command
+# still raises the rule it would otherwise raise.
+- macro: valkey_pod
+  condition: (secrag_app_namespace and k8s.pod.name startswith "valkey")
+
+- macro: valkey_lifecycle_shell
+  condition: >
+    (valkey_pod and
+    (proc.cmdline contains "exec valkey-server" or proc.cmdline contains "valkey-cli"))
+
+- macro: roles_job_pod
+  condition: (secrag_app_namespace and k8s.pod.name startswith "roles")
+
+- macro: roles_job_shell
+  condition: (roles_job_pod and proc.cmdline contains "apply_roles.sh")
+
 - rule: Shell spawned in the LaTeX compiler pod
   desc: >
     The compiler runs pdflatex non-interactively with shell-escape disabled; any process from
@@ -47,10 +67,16 @@
     non-interactive shell (e.g. `kubectl exec pod -- sh -c ...`) outside the compiler pod is
     not covered by it. This rule closes that gap for the rest of the app namespace; the
     compiler pod is excluded here because the unconditional rule above already covers it
-    (interactive or not) at CRITICAL, and this would otherwise double-alert on it.
+    (interactive or not) at CRITICAL, and this would otherwise double-alert on it. Two
+    other known-legitimate non-interactive shells are excluded by their own exact command
+    line, not by pod alone: Valkey's container entrypoint (`sh -c 'exec valkey-server
+    ...'`) and readiness probe (`sh -c 'valkey-cli ... ping ...'`), and the roles Job's
+    one-shot `bash .../apply_roles.sh` run -- an unexpected shell running anything else in
+    those same pods still raises this rule.
   condition: >
     spawned_process and secrag_app_namespace and not tex_compiler_pod and
-    proc.name in (shell_binaries) and proc.tty = 0
+    proc.name in (shell_binaries) and proc.tty = 0 and
+    not valkey_lifecycle_shell and not roles_job_shell
   output: >
     Non-interactive shell spawned (user=%user.name command=%proc.cmdline
     pod=%k8s.pod.name container=%container.id)
@@ -75,13 +101,22 @@
     file opened outside /work itself (`/work` or `/work/...`, never a look-alike path such as
     `/workspace/...`) is a compromise signal, except the paths a TeX compile legitimately
     reads at runtime: the dynamic loader and its cache (`/lib`, `/etc/ld.so.cache`), the
-    fixed, read-only TeX Live install and its config under `/usr` and `/etc/texmf`, and the
-    usual `/proc`/`/dev` virtual filesystems.
+    fixed, read-only TeX Live install and its config under `/usr`, `/etc/texmf` and
+    (Debian packaging layout) `/var/lib/texmf`, the local-time file glibc opens for
+    `\today`/the PDF CreationDate unless `TZ` is set (`/etc/localtime`), the
+    name-resolution files glibc's getpwuid/kpathsea may read (`/etc/passwd`, `/etc/group`,
+    `/etc/nsswitch.conf` -- read-only: a WRITE to any of those three stays a CRITICAL), and
+    the usual `/proc`/`/dev` virtual filesystems. This allow-list has not been confirmed
+    against a real compile on the real image through an actual Falco run yet (see
+    ./README.md).
   condition: >
     (open_read or open_write) and tex_compiler_pod and
     not (fd.name = "/work" or fd.name startswith "/work/") and
     not fd.name startswith "/usr" and not fd.name startswith "/lib" and
     not fd.name = "/etc/ld.so.cache" and not fd.name startswith "/etc/texmf" and
+    not fd.name startswith "/var/lib/texmf" and not fd.name = "/etc/localtime" and
+    not (open_read and (fd.name = "/etc/passwd" or fd.name = "/etc/group" or
+    fd.name = "/etc/nsswitch.conf")) and
     not fd.name startswith "/proc" and not fd.name startswith "/dev"
   output: >
     File opened outside /work in the LaTeX compiler pod (file=%fd.name

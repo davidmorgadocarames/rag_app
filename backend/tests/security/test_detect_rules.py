@@ -146,3 +146,45 @@ def test_min_count_above_one_drops_users_below_the_threshold(
     user_ids = {m["user_id"] for m in matches}
     assert user_ids == {"repeat-offender"}
     assert len(matches) == 3
+
+
+# Three separate login failures with no user_id at all (e.g. an unknown account) -- grouping
+# `null == null` together would wrongly treat them as one actor with 3 matches.
+NULL_USER_FIXTURE_LINES = [
+    _event("login_failure", None, "n1"),
+    _event("login_failure", None, "n2"),
+    _event("login_failure", None, "n3"),
+]
+
+
+@pytest.fixture()
+def null_user_audit_log(tmp_path: Path) -> Path:
+    log_file = tmp_path / "null_user_events.jsonl"
+    log_file.write_text("\n".join(json.dumps(line) for line in NULL_USER_FIXTURE_LINES) + "\n")
+    return log_file
+
+
+def test_min_count_one_keeps_every_null_user_event_unchanged(
+    null_user_audit_log: Path, tmp_path: Path
+) -> None:
+    result = run_category(
+        "auth_bypass", null_user_audit_log, run_id=f"test-{tmp_path.name}-nullmin1", min_count=1
+    )
+    assert result.returncode == 0, result.stderr
+    matches = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert len(matches) == len(NULL_USER_FIXTURE_LINES)
+
+
+def test_min_count_above_one_never_groups_null_user_events_together(
+    null_user_audit_log: Path, tmp_path: Path
+) -> None:
+    # Each null-user_id event is its own one-item group, so none reaches a threshold of 2 --
+    # unlike grouping by the literal value of `.user_id`, which would put all three null
+    # events in the same group (length 3 >= 2) and wrongly pass them all through as if they
+    # were one actor's repeated attempts.
+    result = run_category(
+        "auth_bypass", null_user_audit_log, run_id=f"test-{tmp_path.name}-nullmin2", min_count=2
+    )
+    assert result.returncode == 0, result.stderr
+    matches = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert matches == []

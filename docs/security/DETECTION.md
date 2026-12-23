@@ -22,6 +22,14 @@ against a target (see `docs/security/PENTEST_ROE.md` §1).
 | Container / pod shell | k8s-level sensors, not the app audit log — Falco's own stock "Terminal shell in container" rule for an *interactive* shell node-wide (it requires `proc.tty != 0`, so a non-interactive `kubectl exec pod -- sh -c ...` is not covered by it), plus this project's own "Non-interactive shell spawned in the app namespace" rule for that gap and the compiler-pod-specific rule group (shell exec, interactive or not), both in `security-lab/k3d/falco/rules.yaml`; the k8s API audit policy (`security-lab/k3d/audit-policy.yaml`) records the same `pods/exec` calls at `RequestResponse` level as a second, independent trace | see "Falco / k8s audit" below |
 | Audit-log tampering | the database grants on `audit_events` itself, not a query over its own contents (a tampered log cannot be trusted to detect its own tampering) | `backend/tests/security/test_db_roles.py::test_secrag_app_cannot_update_audit_events` and `::test_secrag_app_cannot_delete_audit_events` — a real connection as the restricted app role gets a real `permission denied` from Postgres; already covers this category, no new test added here |
 
+The "Non-interactive shell spawned in the app namespace" rule allow-lists, by exact command
+line rather than by pod alone, the two known-legitimate non-interactive shells this manifest
+set already runs: Valkey's own container entrypoint and readiness probe
+(`deploy/k8s/base/services/valkey.yaml`), and the roles Job's one-shot
+`apply_roles.sh` run (`deploy/k8s/base/jobs/roles-job.yaml`) — without it the rule would
+raise a WARNING on every valkey pod every 10 seconds and on every roles Job run. An
+unexpected shell running any other command in those same pods still raises the rule.
+
 No gap was found that needs a new `EVENT_*` constant: every app-level category above already
 has a recorded event type reachable through `rag_app.audit.record_event`'s existing
 vocabulary.
@@ -47,7 +55,10 @@ own; `privilege_escalation` does not (yet) include `account_created_by_admin`/
 `invite_created`, and `data_exfiltration` does not (yet) include `export_requested`. The
 optional `min-count` argument (default 1, unchanged behaviour) turns a category's output
 into a simple rate signal: only events belonging to a `user_id` with at least `min-count`
-matches are kept.
+matches are kept. Events with no `user_id` at all are never grouped together with each
+other for this threshold: each is treated as its own one-item group, so they are dropped
+whenever `min-count` > 1 instead of being wrongly combined into a single inflated "unknown
+user" group.
 
 `backend/tests/security/test_detect_rules.py` plants exactly one fixture event per category
 inside a larger noise log and proves each category's query finds its own planted event and

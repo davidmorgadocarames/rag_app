@@ -20,7 +20,14 @@ load — nothing here is applied as part of this change.
   ships a general "Terminal shell in container" rule for the interactive case, but requires
   `proc.tty != 0`, so it misses a non-interactive `kubectl exec pod -- sh -c ...`; this
   file's own "Non-interactive shell spawned in the app namespace" rule closes that gap for
-  the rest of the namespace). The compiler-pod-specific group (shell exec -- interactive or
+  the rest of the namespace). That rule allow-lists, by exact command line and never by pod
+  alone, the two known-legitimate non-interactive shells already found under `deploy/k8s/`
+  (checked against every `sh -c`/direct-shell-binary `command`/probe `exec` in that
+  manifest tree; nothing else there execs a shell binary): Valkey's own container
+  entrypoint and readiness probe, and the roles Job's one-shot `apply_roles.sh` run —
+  without the allow-list the rule would raise a WARNING on every valkey pod every 10
+  seconds and on every roles Job run; an unexpected shell running anything else in those
+  same pods still raises it. The compiler-pod-specific group (shell exec -- interactive or
   not, network connection, a file opened outside `/work`) is scoped by
   `k8s.ns.name = "secrag"` and a `k8s.pod.name` prefix inside each rule's own condition —
   Falco's probe taps the whole node's syscalls regardless of namespace, so there is no
