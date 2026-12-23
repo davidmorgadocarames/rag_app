@@ -4,10 +4,11 @@ DATA, not code: this module names, for each task kind, its input/output schema, 
 acceptance criteria, its read-only tool allow-list (per-task-kind lists, drawn from
 :mod:`rag_app.agents.tools`'s single registry, and checked against the per-request
 allow-list below) and -- for the stack checklist and the threat model only -- a typed
-citation slot a LATER piece of work fills with real data (checklist -> CWE/KEV refs,
-threat model -> CAPEC refs). **No record tools and no CWE/CAPEC data are added here** --
-the citation slot's example value in the golden tasks is an empty list, not invented
-content.
+citation slot a LATER piece of work fills with real data (checklist -> CWE refs matching
+``CWE-<digits>``, threat model -> CAPEC refs matching ``CAPEC-<digits>``, enforced by
+``TaskSpec.citation_id_pattern`` so that later work cannot fill the slot with free text).
+**No record tools and no CWE/CAPEC data are added here** -- the citation slot's example
+value in the golden tasks is an empty list, not invented content.
 
 **Tool allow-list composition:** a task kind's ``allowed_tools`` is checked against
 :func:`rag_app.agents.registry.build_allow_list`'s general (no-department) row for the
@@ -45,6 +46,7 @@ intent and no job worker loads :data:`TASK_SPECS`.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -75,6 +77,11 @@ MAX_TOOLS_PER_TASK = 5
 # The shape every per-item-cited output element must have (see the module docstring).
 CITATION_ELEMENT_KEYS = frozenset({"text", "sources"})
 
+# The id shape the typed CWE/CAPEC citation slot must hold once a later piece of work
+# fills it -- a plain "CWE-79"-style id, never free text describing the weakness.
+CWE_REF_PATTERN = re.compile(r"^CWE-\d+$")
+CAPEC_REF_PATTERN = re.compile(r"^CAPEC-\d+$")
+
 
 class TaskSpecError(ValueError):
     """A ``TASK_SPECS``/golden-task entry breaks an invariant (raised at import time, or by
@@ -85,8 +92,10 @@ class TaskSpecError(ValueError):
 class TaskSpec:
     """One user-facing task type. ``citation_field`` is the typed CWE/CAPEC slot a later
     piece of work fills; ``None`` for the two task kinds that have no such slot.
-    ``cited_fields`` names the output fields whose elements must carry their own
-    per-item ``sources`` (see :data:`CITATION_ELEMENT_KEYS`)."""
+    ``citation_id_pattern`` is the id shape every element of ``citation_field`` must match
+    once filled (e.g. :data:`CWE_REF_PATTERN`) -- ``None`` only when ``citation_field`` is
+    also ``None``. ``cited_fields`` names the output fields whose elements must carry
+    their own per-item ``sources`` (see :data:`CITATION_ELEMENT_KEYS`)."""
 
     task_kind: str
     input_fields: tuple[str, ...]
@@ -94,6 +103,7 @@ class TaskSpec:
     acceptance_criteria: tuple[str, ...]
     allowed_tools: tuple[str, ...]
     citation_field: str | None = None
+    citation_id_pattern: re.Pattern[str] | None = None
     cited_fields: tuple[str, ...] = ()
 
 
@@ -133,6 +143,7 @@ TASK_SPECS: dict[str, TaskSpec] = {
         ),
         allowed_tools=(SEARCH_CORPUS, GET_DOCUMENT_SECTION),
         citation_field="cwe_kev_refs",
+        citation_id_pattern=CWE_REF_PATTERN,
         cited_fields=("checklist_items",),
     ),
     THREAT_MODEL: TaskSpec(
@@ -145,6 +156,7 @@ TASK_SPECS: dict[str, TaskSpec] = {
         ),
         allowed_tools=(SEARCH_CORPUS, GET_DOCUMENT_SECTION, VERIFY_CONTENT_AGAINST_CORPUS),
         citation_field="capec_refs",
+        citation_id_pattern=CAPEC_REF_PATTERN,
         cited_fields=("threats",),
     ),
 }
@@ -194,6 +206,10 @@ def validate_task_specs(specs: dict[str, TaskSpec] | None = None) -> None:
             raise TaskSpecError(f"{label}: max_rounds exceeds HARD_CAP")
         if spec.citation_field is not None and spec.citation_field not in spec.output_fields:
             raise TaskSpecError(f"{label}: citation_field must be one of output_fields")
+        if (spec.citation_field is None) != (spec.citation_id_pattern is None):
+            raise TaskSpecError(
+                f"{label}: citation_field and citation_id_pattern must be set together"
+            )
         unknown_cited = [f for f in spec.cited_fields if f not in spec.output_fields]
         if unknown_cited:
             raise TaskSpecError(f"{label}: cited_fields names fields outside output_fields")
@@ -291,6 +307,17 @@ def validate_golden_task(task: dict[str, Any], specs: dict[str, TaskSpec] | None
         if field == spec.citation_field:
             if not isinstance(value, list):
                 raise TaskSpecError(f"{task_id!r}: citation field {field!r} must be a list")
+            pattern = spec.citation_id_pattern
+            bad_refs = [
+                ref
+                for ref in value
+                if not (isinstance(ref, str) and pattern is not None and pattern.fullmatch(ref))
+            ]
+            if bad_refs:
+                raise TaskSpecError(
+                    f"{task_id!r}: citation field {field!r} has id(s) {bad_refs!r} not "
+                    f"matching {pattern.pattern if pattern else '<no pattern>'!r}"
+                )
             continue
         if field in spec.cited_fields:
             if not isinstance(value, list) or not value:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -53,10 +54,10 @@ def test_checklist_and_threat_model_items_carry_the_citation_field_as_a_list() -
 
 
 def test_every_cited_field_element_is_a_checkable_text_plus_sources_object() -> None:
-    # DA-17-tasks-4: a plain string gave no per-item citation a schema check could fail.
-    # Every element of a cited_fields list is a {text, sources} object with a non-empty
-    # sources list -- the shape, not just the acceptance-criteria wording, now enforces
-    # "every <item> cites at least one corpus source".
+    # A plain string gave no per-item citation a schema check could fail. Every element
+    # of a cited_fields list is a {text, sources} object with a non-empty sources list --
+    # the shape, not just the acceptance-criteria wording, now enforces "every <item>
+    # cites at least one corpus source".
     items = load_golden_tasks(GOLDEN_TASKS_PATH)
     for item in items:
         spec = TASK_SPECS[item["task_kind"]]
@@ -101,6 +102,30 @@ def test_a_golden_task_with_a_cited_field_element_missing_sources_is_rejected() 
     }
     with pytest.raises(TaskSpecError):
         validate_golden_task(broken)
+
+
+def _valid_stack_checklist_task(cwe_kev_refs: list[str]) -> dict[str, Any]:
+    return {
+        "id": "x",
+        "task_kind": "stack_checklist",
+        "input": {"stack_description": "x"},
+        "expected_output": {
+            "summary": "s",
+            "checklist_items": [{"text": "k", "sources": ["s"]}],
+            "cwe_kev_refs": cwe_kev_refs,
+            "sources": ["s"],
+        },
+    }
+
+
+def test_a_citation_field_ref_not_matching_its_id_pattern_is_rejected() -> None:
+    # The typed CWE slot must hold an id shape, never free text describing the weakness.
+    with pytest.raises(TaskSpecError):
+        validate_golden_task(_valid_stack_checklist_task(["a weak password hash"]))
+
+
+def test_a_citation_field_ref_matching_its_id_pattern_is_accepted() -> None:
+    validate_golden_task(_valid_stack_checklist_task(["CWE-521"]))
 
 
 def test_a_golden_task_for_an_unknown_task_kind_is_rejected() -> None:
