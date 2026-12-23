@@ -1,20 +1,39 @@
 """``rag_app.streaming.runner.run_stream_chat_task`` against a FAKE, in-memory
 :class:`EventStore` (no database needed -- the Postgres implementation is proven separately,
 against the real contract, in ``test_stream_events.py``). This file only proves the runner's
-OWN logic: batching, the cancel check, TTFT, and the terminal event/status it writes."""
+OWN logic: batching, the cancel check, TTFT, and the terminal event/status it writes.
+
+Block asvs-crypto: every event the runner writes is now encrypted (``_FakeEventStore.events``
+stores the RAW ``{"ciphertext": ...}`` shape ``append_event`` actually received) -- every
+assertion below goes through ``_decrypted`` first, the SAME ``rag_app.crypto.decrypt`` +
+``json.loads`` round trip ``api.features.stream_v2``'s own read side uses."""
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
+from cryptography.fernet import Fernet
 
 from rag_app import generation
+from rag_app.crypto import decrypt
 from rag_app.llm import Usage
 from rag_app.streaming.events import EventEnvelope, StreamTaskRecord
 from rag_app.streaming.runner import STOPPED_TEXT, run_stream_chat_task
+
+_USER_KEY = Fernet.generate_key()
+
+
+def _decrypted(data: dict[str, object]) -> dict[str, Any]:
+    ciphertext = data["ciphertext"]
+    assert isinstance(ciphertext, str)
+    decoded = json.loads(decrypt(_USER_KEY, ciphertext.encode()))
+    assert isinstance(decoded, dict)
+    return decoded
 
 
 @dataclass
@@ -118,24 +137,33 @@ def test_run_stream_chat_task_emits_batched_tokens_then_done(
     _patch_pipeline(monkeypatch, chat)
     store = _FakeEventStore(task_id=uuid.uuid4())
 
-    run_stream_chat_task(store, session=None, task_id=store.task_id, query="q")  # type: ignore[arg-type]
+    run_stream_chat_task(
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
+    )
 
     types = [e.type for e in store.events]
     assert "token" in types
     assert types[-1] == "done"
-    done = store.events[-1]
-    assert done.data["ttft_ms"] is not None
-    assert done.data["ttft_ms"] >= 0
+    done = _decrypted(store.events[-1].data)
+    assert done["ttft_ms"] is not None
+    assert done["ttft_ms"] >= 0
     assert store.status == "done"
     # DA review finding 1 (14e4ba2): a normal, non-abstained turn's "done" event must carry
     # `abstention_reason`, null -- the SAME field/semantics the live `/chat/stream` "done"
     # event already uses (api/conversations.py).
-    assert done.data["abstention_reason"] is None
-    # The full answer text is present somewhere across the token events, unmodified.
+    assert done["abstention_reason"] is None
+    # The full answer text is present somewhere across the token events, unmodified. Also
+    # proves the DB-stored shape never carries the plaintext substring (asvs-crypto).
     assert (
-        "".join(e.data["text"] for e in store.events if e.type == "token")
+        "".join(_decrypted(e.data)["text"] for e in store.events if e.type == "token")
         == "Use parameterized queries [1]"
     )
+    for event in store.events:
+        assert "parameterized" not in json.dumps(event.data)
 
 
 def test_run_stream_chat_task_done_event_carries_abstention_reason_when_abstained(
@@ -149,12 +177,19 @@ def test_run_stream_chat_task_done_event_carries_abstention_reason_when_abstaine
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [])
     store = _FakeEventStore(task_id=uuid.uuid4())
 
-    run_stream_chat_task(store, session=None, task_id=store.task_id, query="q")  # type: ignore[arg-type]
+    run_stream_chat_task(
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
+    )
 
     done = store.events[-1]
     assert done.type == "done"
-    assert done.data["abstained"] is True
-    assert done.data["abstention_reason"] == "no_chunks"
+    decrypted = _decrypted(done.data)
+    assert decrypted["abstained"] is True
+    assert decrypted["abstention_reason"] == "no_chunks"
 
 
 def test_run_stream_chat_task_freezes_text_and_marks_stopped_on_cancel(
@@ -168,12 +203,18 @@ def test_run_stream_chat_task_freezes_text_and_marks_stopped_on_cancel(
     # event is processed) -- simulates Stop arriving almost immediately.
     store = _FakeEventStore(task_id=uuid.uuid4(), cancel_after=1)
 
-    run_stream_chat_task(store, session=None, task_id=store.task_id, query="q")  # type: ignore[arg-type]
+    run_stream_chat_task(
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
+    )
 
     types = [e.type for e in store.events]
     assert "done" not in types
     assert types[-1] == "stopped"
-    assert store.events[-1].data["text"] == STOPPED_TEXT
+    assert _decrypted(store.events[-1].data)["text"] == STOPPED_TEXT
     assert store.status == "stopped"
 
 
@@ -192,7 +233,13 @@ def test_run_stream_chat_task_records_an_error_event_on_pipeline_failure(
     _patch_pipeline(monkeypatch, _ExplodingChat())
     store = _FakeEventStore(task_id=uuid.uuid4())
 
-    run_stream_chat_task(store, session=None, task_id=store.task_id, query="q")  # type: ignore[arg-type]
+    run_stream_chat_task(
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
+    )
 
     assert store.events[-1].type == "error"
     assert store.status == "error"

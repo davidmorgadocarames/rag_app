@@ -1372,7 +1372,9 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
   that same fix had its own bug, fixed in 15-stream-be-fix (DA-15-stream-be-1, 2026-12-04),
   narrowed to a smaller, now genuinely-proven residual gap.**
   `generation._stream_answer_tokens` now routes every `StreamToken` delta through
-  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128`, chosen to
+  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128` at design
+  time, raised to 161 in the 2026-12-22 security review, block `sec-small-1`, to stay above the
+  widened email-domain-label bound — see `MAX_PII_MATCH_CHARS` in `guardrails.py` — chosen to
   cover the canary token — 32 hex chars — and the longest BOUNDED
   `guardrails.redact_personal_data` pattern, IBAN/card-or-id ~34-37 chars, with margin) is
   always held back and re-checked (`contains_canary`/`redact_personal_data`) before any text
@@ -2000,3 +2002,153 @@ on the call stack, and the rejection must carry that module's own message.
   Azure Blob client configured, never through local compose. If a future local target ever
   wires that path in, it will need its own `/tmp` write target — already provided by the
   `/tmp` tmpfs this block added, but not proven against that specific code path.
+
+## `asvs-crypto` (2026-12-22) — crypto inventory, key-management policy, crypto agility (ASVS V11.1.1/V11.1.2/V11.2.2)
+
+DEC-156 (user 2026-12-22, Q5 approved), closing the ASVS review's three remaining
+cryptography gaps. Closes `ASVS_L2_MATRIX.md` V11.1.1 ("not met" → `met`), V11.1.2
+("not met" → `met`), V11.2.2 ("not met" → `met`).
+
+### Decision — master key = `MultiFernet`, per-user data key = plain `Fernet` (the central split)
+
+`rag_app.crypto._master()` now returns a `cryptography.fernet.MultiFernet` built from
+`DATA_MASTER_KEY` (current, always first) and `DATA_MASTER_KEY_PREVIOUS` (comma-separated,
+decrypt-only old keys) — the same "current key first" convention `rag_app.client_ip`'s
+`CLIENT_IP_HMAC_KEYS` already established for HMAC rotation, reused here for the PATTERN
+only (not the code — Fernet rotation and HMAC rotation are unrelated mechanisms).
+`encrypt`/`decrypt` (the PER-USER Fernet, keyed by each user's own unwrapped data key) stay
+single-`Fernet` on purpose: a per-user key is generated fresh, once, for exactly one user —
+it never has an "old version" of ITSELF to decrypt, so `MultiFernet`'s whole point (several
+versions of the SAME logical secret) does not apply to it. Getting this split backwards
+(wrapping per-user keys in a `MultiFernet`, or leaving the master key single-`Fernet`) would
+be meaningless — confirmed with the orchestrator's brief before coding, per the brief's own
+risk note.
+
+`rag_app.keyrewrap` (the existing, offline rotation CLI, T15.2.11/DEBT-041) needed **no
+change**: it already builds its own `Fernet(OLD_DATA_MASTER_KEY)`/`Fernet(NEW_DATA_MASTER_
+KEY)` directly from two operator-supplied env vars, never through `rag_app.crypto`'s public
+functions — verified by reading it, not assumed (the brief's own instruction). What changed
+is what the RUNNING APP can do while a rotation is in flight: before this block, the app
+only ever held one key, so a rotation required a maintenance window (restart on the old key,
+run `keyrewrap`, restart on the new key, with a window of unreadable data in between if any
+request landed mid-rotation). Now the app can hold both keys at once
+(`DATA_MASTER_KEY_PREVIOUS`), so `keyrewrap` can run against a LIVE app with zero unreadable-
+ciphertext window — see `docs/security/KEY_MANAGEMENT.md` §4 for the full five-step
+procedure, and `backend/tests/security/test_keyrewrap.py::
+test_multifernet_registry_reads_every_ciphertext_before_and_after_a_real_rotation` for the
+proof (the single most important test in this block — a bug there means real data loss, per
+the brief's own risk note).
+
+**Dropping an old key is a separate, deliberate operator action, never automatic.**
+`DATA_MASTER_KEY_PREVIOUS` is never cleared by `keyrewrap` itself or by any deploy step —
+only an operator, after confirming every row was re-wrapped, removes it. Automating the drop
+would make ANY row that somehow escaped the rewrap (there should be none, given
+`keyrewrap`'s own all-or-nothing transaction, but "should be none" is not the same guarantee
+as "verified none") permanently unreadable the instant the key disappears.
+
+### Decision — rehash-on-login (ASVS V11.2.2, crypto agility for argon2 parameters)
+
+`rag_app.security.maybe_rehash_password(user, plain_password)` calls argon2-cffi's
+`PasswordHasher.check_needs_rehash` against the user's STORED hash; if the hash's own
+embedded parameters no longer match `_hasher`'s CURRENT ones, it re-hashes in place
+(mutates `user.password_hash`, never commits itself — the caller's own transaction does).
+Wired into `api/auth.py`'s `login()` on the SUCCESS path only, right after `lockout.
+clear_lockout` and before `session_service.create_session` — i.e. in the SAME transaction
+that commits the new session, and strictly AFTER every other gate (email verification,
+suspension, lockdown) has already passed. **Never called on a failure path**: `verify_
+password` already returned `True` before this runs, so a wrong password can never trigger
+it — no new timing/enumeration signal is introduced (T12.4.1's constant-time discipline is
+unaffected, since `dummy_password_hash()`/the failure branch never reaches this code at
+all). A no-op today (argon2 parameters in `security.py` have never changed since this hook
+shipped) — proven with a deliberately stale hash
+(`backend/tests/test_security.py::test_maybe_rehash_password_rehashes_a_hash_with_stale_
+argon2_parameters`), independent of whether real parameters have ever drifted, per the
+brief's own test-plan note.
+
+**Deviation from the brief's suggested signature:** the brief sketched
+`maybe_rehash_password(session, user, plain_password)`; the shipped signature drops
+`session` — the function only mutates the already-session-attached `user` ORM object and
+never issues its own query, so the parameter would have been unused (DEC-100, smallest
+complete solution). The caller still persists the change by committing its own transaction,
+unchanged from the brief's intent.
+
+### Decision — HMAC "one place" means one algorithm/convention, never one shared secret
+
+Resolved the ambiguity the brief itself flagged (§3): `audit.py`'s `ip_hmac`, `client_ip.
+py`'s `_signature` and `csrf.py`'s `csrf_token` keep their OWN separate settings
+(`LOCKOUT_HMAC_SECRET`, `CLIENT_IP_HMAC_KEYS`, `CSRF_SECRET`) — reusing one secret across
+CSRF/client-IP/lockout would be a REGRESSION (collapsing unrelated security boundaries), not
+crypto agility. "One place" (this block's own title) means: one shared algorithm choice
+(HMAC-SHA256, confirmed as the only HMAC hash used anywhere in `backend/src`) and one
+documented rotation convention (comma-separated, current key first — already established by
+`CLIENT_IP_HMAC_KEYS`, now written down centrally in `docs/security/KEY_MANAGEMENT.md` §4 so
+`CSRF_SECRET`/`LOCKOUT_HMAC_SECRET` can adopt the identical shape without inventing a new one
+if they ever need to rotate). `audit.py:134`'s `ip_hmac` was found to already reuse
+`LOCKOUT_HMAC_SECRET` rather than a secret of its own — left as-is (both are "derive a
+one-way, per-identity key for an anomaly/lockout purpose", not two unrelated boundaries);
+documented explicitly in `docs/security/CRYPTO_INVENTORY.md` §3 rather than silently treated
+as already correct.
+
+### Decision — the crypto-inventory drift test scans by FILE, not by exact line
+
+`backend/tests/security/test_crypto_inventory.py` regex-scans `backend/src` (never test
+files — matches the plan's own wording) for the literal call shapes named in the plan
+(`Fernet`, `MultiFernet`, `hmac.new`, `hashlib.sha256`/`sha1`/`md5`, `PasswordHasher`,
+`secrets.token_*`) and requires every FILE with a hit to be named somewhere in `docs/
+security/CRYPTO_INVENTORY.md`. Chosen over exact `file:line` matching because line numbers
+drift on any unrelated edit (a comment added above an already-inventoried call) — that kind
+of churn is not the drift V11.1.2 cares about, and a line-exact check would need constant,
+noisy doc updates unrelated to any real new primitive. The trade-off (per the brief's own
+request to state it): this cannot prove a SPECIFIC call site within an already-listed file
+is still accurately described, only that the file as a whole is not silently undocumented.
+A pure `ast`-walk alternative was considered and rejected for this block — it would resolve
+import aliasing (catching e.g. `from cryptography.fernet import Fernet as F`), which the
+regex genuinely misses, but at meaningfully more complexity for a codebase where no such
+aliasing exists today; documented here as a known gap rather than silently accepted.
+
+**Known gap (regex scope).** The scan only matches the literal primitive names above —
+`pyotp.random_base32()` (MFA TOTP secret) and `secrets.choice` (MFA recovery codes) are real
+crypto primitives it does not detect at all (still manually listed in `CRYPTO_INVENTORY.md`
+§6). A human review at the next `asvs`-leaf re-score is the documented follow-up for both
+gaps (import aliasing and the uncovered primitive names), never a silent one.
+
+### Fix (asvs-data-docs finding, 2026-12-22) — `stream_events.data` was plaintext JSONB
+
+`asvs-data-docs`'s own review found that `stream_events.data` (the dormant streaming-v2
+feature, T15.13.1, X13) stored every SSE event — including the token-by-token and final
+answer TEXT — as plaintext JSONB, unlike `messages.content_encrypted`. That review asked for
+a real fix here, not a doc-only acknowledgement, and for the files this needed to be
+declared up front (recorded before any of these files were touched).
+
+**Fix, not a schema change.** `rag_app.streaming.runner` now encrypts every event's `data`
+dict whole, with the owning conversation's per-user data key (the SAME `rag_app.crypto.
+encrypt`/`decrypt` `messages.content_encrypted` already uses), into the single JSON-
+compatible shape `{"ciphertext": "<fernet token>"}` — still stored in the SAME `JSONB`
+column (`db/models.py`'s `StreamEvent.data`), so **no migration was needed**: the column's
+shape (JSONB) is unchanged, only the DICT VALUE it holds is now one opaque field instead of
+the event's real fields. `api.features.stream_v2._decrypted` is the read-side mirror,
+called before every event is formatted as SSE (`_replay_and_follow`) — the client still
+sees real plaintext fields; only the database and any backup of it never do.
+`rag_app.streaming.events.EventStore` itself was deliberately left encryption-agnostic (its
+own `append_event`/`events_since` contract, and the future Valkey adapter — 16b-valkey-
+events — that will also implement it, have no notion of "which user" a task belongs to);
+encryption lives entirely in the two call-site modules that DO know the user, the same
+"private helper, not a shared abstraction" convention `api.conversations`'s own `_user_key`/
+`_encrypt_json` already uses for the non-dormant chat path.
+
+Every field of every event is encrypted uniformly (not just `token.text`/`done.answer`) —
+deliberately, to avoid a per-event-type branch deciding what counts as "sensitive" (DEC-100:
+the smallest complete fix that still closes the gap in full, not a partial one that still
+needs that judgement call later). `stage`/`step` metadata (e.g. `{"stage": "retrieving"}`)
+is not independently sensitive, but encrypting it too costs nothing extra and keeps the
+mechanism (and its test coverage) uniform across every event type.
+
+**Self-reported boundary.** The write path (`api.features.stream_v2.start_chat_task`)
+unwraps the user's key once, before handing it to the worker thread — if a user's key
+cannot be unwrapped (damaged row, wrong master key), task CREATION itself now fails with a
+400 (`_user_key`, same fail-fast rule `api.conversations` already applies to a NEW message),
+rather than silently starting a task that could never have encrypted anything. The READ path
+(`_user_key_or_none`) degrades to a fixed `{"text": "[this event cannot be decrypted]"}`
+SSE payload instead — a dormant feature with no real frontend consumer yet, so this shape is
+a placeholder; the LAUNCHING block (whichever ships `stage="launched"` for streaming-v2)
+must confirm the frontend handles it, not assume this ADR's placeholder is final UX.
