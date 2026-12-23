@@ -6,7 +6,6 @@ Nothing sensitive is hardcoded; see `.env.example` for the full list of keys.
 
 from __future__ import annotations
 
-import functools
 import re
 import secrets
 from collections.abc import Iterable
@@ -51,13 +50,22 @@ def dev_only_flag(description: str) -> Any:
     return Field(default=False, description=description, json_schema_extra={DEV_ONLY_MARK: True})
 
 
-@functools.lru_cache(maxsize=1)
+# Resolved once, eagerly, at import time -- not lazily behind `functools.lru_cache`, which
+# only locks around the cache dict itself, not around a call to the wrapped function: two
+# threads racing to build the very FIRST `Settings()` in a process could both miss the empty
+# cache and each compute (and briefly see) a different `secrets.token_hex(16)` value before
+# one wins the write, so the first streamed request in that window could still mismatch.
+# Python guarantees a module only executes once (serialised by the import lock), so this
+# line runs exactly once per process regardless of how many threads import/use `config.py`.
+_DEFAULT_CANARY_TOKEN = secrets.token_hex(16)
+
+
 def _default_canary_token() -> str:
-    """The process-wide default for `Settings.canary_token` -- memoized so every
-    `Settings()` built in this process (no `CANARY_TOKEN` env override) gets the SAME
-    random value. See `Settings.canary_token`'s own comment for why an unmemoized default
-    would make the canary check unable to ever catch a real leak."""
-    return secrets.token_hex(16)
+    """The process-wide default for `Settings.canary_token` -- every `Settings()` built in
+    this process (no `CANARY_TOKEN` env override) gets the SAME random value. See
+    `Settings.canary_token`'s own comment for why an unmemoized-per-call default would make
+    the canary check unable to ever catch a real leak."""
+    return _DEFAULT_CANARY_TOKEN
 
 
 class DevOnlyFlagInProdError(RuntimeError):

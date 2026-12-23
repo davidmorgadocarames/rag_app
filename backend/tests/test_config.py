@@ -3,14 +3,56 @@
 These give CI something real to run from day 1 and guard the config contract.
 """
 
+import threading
+
 import pytest
 
-from rag_app import __version__
+from rag_app import __version__, config as config_module
 from rag_app.config import Settings, get_settings
 
 
 def test_package_version() -> None:
     assert __version__ == "0.1.0"
+
+
+def test_default_canary_token_is_the_same_under_concurrent_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lazy ``functools.lru_cache`` only locks around the cache dict, not around a call to
+    the wrapped function itself: two threads racing to build the very first ``Settings()`` in
+    a process could both miss the empty cache and each independently compute (and return) a
+    DIFFERENT random token before either write won the cache slot. Forces that exact race
+    deterministically: the underlying randomness source is patched to block both threads on a
+    barrier and then return a value that differs per call, so two threads that would both
+    reach it are guaranteed to disagree. Fails on a lazy, per-call-random default; the fix
+    resolves the default exactly once, eagerly, at import time, so this patched function is
+    never even reached and both threads just read the same already-resolved value."""
+    barrier = threading.Barrier(2)
+    call_count = [0]
+
+    def fake_token_hex(_n: int) -> str:
+        barrier.wait(timeout=5)
+        call_count[0] += 1
+        return f"race-token-{threading.get_ident()}-{call_count[0]}"
+
+    monkeypatch.setattr(config_module.secrets, "token_hex", fake_token_hex)
+    cache_clear = getattr(config_module._default_canary_token, "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()  # simulate a process where the default has never been resolved yet
+
+    results: list[str] = []
+
+    def worker() -> None:
+        results.append(config_module._default_canary_token())
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert len(results) == 2
+    assert results[0] == results[1], "two threads got different process-wide canary tokens"
 
 
 def test_settings_load_with_defaults() -> None:
