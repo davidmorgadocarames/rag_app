@@ -27,6 +27,17 @@ enablePasswordDB: true
 oauth2:
   skipApprovalScreen: true
 
+# "mock" connector (Dex's own built-in test identity, no credentials needed): the one path
+# the automated gate step (scripts/gate.sh's `sso-dex`) drives end to end, by appending
+# `connector_id=mock` to the authorization URL it builds -- never configured as this
+# client's ONLY connector (the passwordDB one above stays, for a human's own interactive
+# check per this file's own comment above it), so neither path is a secret-shaped literal
+# and the automated test needs no runtime-generated credential at all.
+connectors:
+  - type: mockCallback
+    id: mock
+    name: Example
+
 staticClients:
   - id: secrag-local-test
     name: SecRAG (local test)

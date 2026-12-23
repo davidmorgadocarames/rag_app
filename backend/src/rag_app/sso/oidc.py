@@ -52,8 +52,14 @@ def generate_pkce() -> PkceChallenge:
 def discover_provider(issuer: str) -> OidcProviderConfig:
     """Fetches ``<issuer>/.well-known/openid-configuration`` -- the three endpoints this
     client needs, nothing else. Raises :class:`OidcError` on any network/shape problem
-    (fail closed, never a half-configured client)."""
-    url = issuer.rstrip("/") + "/.well-known/openid-configuration"
+    (fail closed, never a half-configured client), or if the document's own ``issuer``
+    does not match ``issuer`` itself (OIDC Discovery 4.3: "the Issuer value returned MUST
+    be identical to the Issuer URL that was directly used to retrieve the configuration
+    information" -- without this check, ``verify_id_token``'s own `issuer=` match is only
+    ever checked against whatever the discovery response itself claimed, never against
+    what was actually configured)."""
+    normalised_issuer = issuer.rstrip("/")
+    url = normalised_issuer + "/.well-known/openid-configuration"
     try:
         resp = httpx.get(url, timeout=HTTP_TIMEOUT_SECONDS)
         resp.raise_for_status()
@@ -61,8 +67,11 @@ def discover_provider(issuer: str) -> OidcProviderConfig:
     except (httpx.HTTPError, ValueError) as exc:
         raise OidcError("could not reach the identity provider's discovery document") from exc
     try:
+        doc_issuer = doc["issuer"]
+        if not isinstance(doc_issuer, str) or doc_issuer.rstrip("/") != normalised_issuer:
+            raise OidcError("the identity provider's discovery document names a different issuer")
         return OidcProviderConfig(
-            issuer=doc["issuer"],
+            issuer=doc_issuer,
             authorization_endpoint=doc["authorization_endpoint"],
             token_endpoint=doc["token_endpoint"],
             jwks_uri=doc["jwks_uri"],

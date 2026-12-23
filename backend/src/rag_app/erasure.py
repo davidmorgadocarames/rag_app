@@ -382,6 +382,21 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM department_grants_pending WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM department_grants_pending WHERE user_id = :uid",
     ),
+    # sso_identities (0025): the IdP identity link, same "still explicit,
+    # defence in depth with ON DELETE CASCADE" shape as user_departments above -- one row
+    # per user (unique user_id), deleted outright, leaf-first, before users. An erased
+    # user loses the IdP link alongside everything else, not just by cascade.
+    PurgeStep(
+        name="sso_identities",
+        table="sso_identities",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM sso_identities WHERE user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM sso_identities WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM sso_identities WHERE user_id = :uid)",
+        remaining_count="SELECT count(*) FROM sso_identities WHERE user_id = :uid",
+    ),
     # Lockout rows join here when 12b-B adds its table.
     PurgeStep(
         name="users",

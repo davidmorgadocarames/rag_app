@@ -190,6 +190,7 @@ migration-guard  - 20
 frontend         - 600
 dependency-audit - 240
 db-tests         db 300
+sso-dex          db 120
 security-suite   db 180
 defence-suite    db 240
 migrations-roundtrip db 180
@@ -912,8 +913,10 @@ step_dependency-audit() {
 step_db-tests() {
   need_venv || return 1
   # "and not security": backend/tests/security/ is also marked `db` but runs as its OWN
-  # step below (T12.1.0) -- never both, so nothing runs twice.
-  (cd backend && SECRAG_REQUIRE_DB_TESTS=1 "$VENV/bin/pytest" -m "db and not security" -p no:cacheprovider -rs)
+  # step below (T12.1.0) -- never both, so nothing runs twice. "and not dex": same reason --
+  # the one real-Dex integration test runs as its OWN step below (`sso-dex`, which brings
+  # Dex up first); it would otherwise error out here with no IdP reachable.
+  (cd backend && SECRAG_REQUIRE_DB_TESTS=1 "$VENV/bin/pytest" -m "db and not security and not dex" -p no:cacheprovider -rs)
 }
 
 # T12.1.0: backend/tests/security/ — sessions, cookie auth (12a), later CSRF/route-walker
@@ -922,6 +925,38 @@ step_db-tests() {
 step_security-suite() {
   need_venv || return 1
   (cd backend && SECRAG_REQUIRE_DB_TESTS=1 "$VENV/bin/pytest" -m security -p no:cacheprovider -rs)
+}
+
+# The optional SSO feature's one REAL integration test -- discovery, the
+# authorization-code exchange and the ID token's signature verification all go over the
+# network against a real, disposable Dex instance (docker-compose.yml's "sso-test" profile,
+# scripts/dex/config.yaml), never monkeypatched (unlike test_api_sso.py). A throwaway,
+# uniquely-named project/container (never compose.gate.yml, never a "secrag-gate-*" name) --
+# up before the one pytest file that needs it, torn down in a trap regardless of outcome.
+# Needs the gate DB like db-tests above (same `db`-tagged stack-up); kept as its own step so
+# db-tests never needs Dex reachable, and this step never runs the much larger db-tests pass.
+SSO_DEX_PROJECT="secrag-ssodex-test"
+step_sso-dex() {
+  need_venv || return 1
+  docker info >/dev/null 2>&1 \
+    || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }
+  local secret
+  secret="$(openssl rand -hex 16)"
+  trap 'docker compose -p "$SSO_DEX_PROJECT" -f "$REPO_ROOT/docker-compose.yml" --profile sso-test down -v --remove-orphans >/dev/null 2>&1' RETURN
+  DEX_TEST_CLIENT_SECRET="$secret" \
+    docker compose -p "$SSO_DEX_PROJECT" -f "$REPO_ROOT/docker-compose.yml" --profile sso-test \
+    up -d dex 2>&1 | sed 's/^/  /'
+  local tries
+  for tries in $(seq 1 20); do
+    curl -fsS -m 2 --resolve "dex:5556:127.0.0.1" "http://dex:5556/dex/.well-known/openid-configuration" \
+      >/dev/null 2>&1 && break
+    sleep 1
+  done
+  curl -fsS -m 2 --resolve "dex:5556:127.0.0.1" "http://dex:5556/dex/.well-known/openid-configuration" \
+    >/dev/null 2>&1 || { echo "  FAIL: Dex (sso-test profile) never answered its discovery endpoint"; return 1; }
+  (cd backend && SECRAG_REQUIRE_DB_TESTS=1 SECRAG_REQUIRE_DEX_TESTS=1 \
+    SSO_DEX_TEST_URL="http://127.0.0.1:5556/dex" SSO_DEX_TEST_CLIENT_SECRET="$secret" \
+    "$VENV/bin/pytest" -m dex -p no:cacheprovider -rs)
 }
 
 # T13.3.6: every THREAT_MODEL-catalogue-keyed defence probe (rag_app.defence_lab) must match

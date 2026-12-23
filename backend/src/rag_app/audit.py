@@ -90,6 +90,11 @@ EVENT_EXPORT_DOWNLOADED = "export_downloaded"
 # own user_id -- there is no admin in either event.
 EVENT_SSO_LOGIN = "sso_login"
 EVENT_SSO_ACCOUNT_CREATED = "sso_account_created"
+# The department is re-resolved from the IdP's current group claim on EVERY
+# login (not just the first) -- this is the one event for when that re-resolution actually
+# changes which department SSO itself manages for this account (e.g. a group was removed at
+# the IdP). Keyed by the account's own user_id, `target` is the NEW department code.
+EVENT_SSO_DEPARTMENT_CHANGED = "sso_department_changed"
 
 EVENT_TYPES = frozenset(
     {
@@ -118,6 +123,7 @@ EVENT_TYPES = frozenset(
         EVENT_EXPORT_DOWNLOADED,
         EVENT_SSO_LOGIN,
         EVENT_SSO_ACCOUNT_CREATED,
+        EVENT_SSO_DEPARTMENT_CHANGED,
     }
 )
 

@@ -123,6 +123,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # same shape as user_departments above. The requesting-admin side is cascade-only
         # (see the exempt set below).
         "department_grants_pending",
+        # sso_identities (0025): the IdP identity link, same "still explicit" shape
+        # as user_departments above -- before users.
+        "sso_identities",
         "users",
     ]
     for step in erasure.PURGE_STEPS:
@@ -663,6 +666,8 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # (never auto-backfilled after the fact) and no four-eyes request either.
         "user_departments": 0,
         "department_grants_pending": 0,
+        # sso_identities (0025): this user never logged in via SSO.
+        "sso_identities": 0,
         "users": 1,
     }
     assert result.batches >= 8 + 1 + 1 + 1 and result.max_transaction_seconds < 2
@@ -686,6 +691,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "doc_token_buckets",
         "user_departments",
         "department_grants_pending",
+        "sso_identities",
         "users",
     ]
     gone = _counts(db_engine, user_id)

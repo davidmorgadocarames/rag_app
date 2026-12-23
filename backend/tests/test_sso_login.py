@@ -41,6 +41,7 @@ def test_a_mapped_group_gets_that_department(db_engine: Engine) -> None:
             issuer=ISSUER,
             subject=f"sub-{uuid.uuid4().hex[:8]}",
             email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
             claim_group_values=["engineering-team"],
         )
         session.commit()
@@ -58,6 +59,7 @@ def test_an_unmapped_group_falls_back_to_the_demo_department(db_engine: Engine) 
             issuer=ISSUER,
             subject=f"sub-{uuid.uuid4().hex[:8]}",
             email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
             claim_group_values=["a-group-nobody-mapped"],
         )
         session.commit()
@@ -74,6 +76,7 @@ def test_no_groups_claim_at_all_also_falls_back_to_the_demo_department(db_engine
             issuer=ISSUER,
             subject=f"sub-{uuid.uuid4().hex[:8]}",
             email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
             claim_group_values=[],
         )
         session.commit()
@@ -91,6 +94,7 @@ def test_a_second_login_from_the_same_identity_returns_the_same_account(db_engin
             issuer=ISSUER,
             subject=subject,
             email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
             claim_group_values=[],
         )
         session.commit()
@@ -98,7 +102,12 @@ def test_a_second_login_from_the_same_identity_returns_the_same_account(db_engin
     assert created_first is True
     with Session(db_engine) as session:
         second, created_second = login.find_or_create_user(
-            session, issuer=ISSUER, subject=subject, email=None, claim_group_values=[]
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=None,
+            email_verified=True,
+            claim_group_values=[],
         )
         session.commit()
         second_id = second.id
@@ -116,6 +125,7 @@ def test_an_email_belonging_to_an_existing_non_sso_account_is_refused(db_engine:
             issuer=ISSUER,
             subject=f"sub-{uuid.uuid4().hex[:8]}",
             email=email,
+            email_verified=True,
             claim_group_values=[],
         )
 
@@ -130,6 +140,7 @@ def test_an_admin_shaped_claim_value_is_never_read_or_acted_on(db_engine: Engine
             issuer=ISSUER,
             subject=f"sub-{uuid.uuid4().hex[:8]}",
             email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
             claim_group_values=[],
         )
         session.commit()
@@ -143,6 +154,7 @@ def test_new_sso_accounts_have_no_local_password(db_engine: Engine) -> None:
             issuer=ISSUER,
             subject=f"sub-{uuid.uuid4().hex[:8]}",
             email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
             claim_group_values=[],
         )
         session.commit()
@@ -157,6 +169,7 @@ def test_the_identity_link_row_records_issuer_and_subject(db_engine: Engine) -> 
             issuer=ISSUER,
             subject=subject,
             email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
             claim_group_values=[],
         )
         session.commit()
@@ -164,3 +177,131 @@ def test_the_identity_link_row_records_issuer_and_subject(db_engine: Engine) -> 
         assert identity is not None
         assert identity.issuer == ISSUER
         assert identity.subject == subject
+
+
+# --- email_verified -------------------------------------------------------------------
+
+
+def test_an_unverified_email_is_never_stored(db_engine: Engine) -> None:
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=False,
+            claim_group_values=[],
+        )
+        session.commit()
+        assert user.email is None
+        assert user.email_verified is False
+
+
+def test_an_unverified_email_never_blocks_on_an_existing_account_with_that_email(
+    db_engine: Engine,
+) -> None:
+    # The account-takeover guard only ever looks at a TRUSTED (verified) email -- an IdP
+    # asserting an unverified victim@x must not even collide-check against it, let alone
+    # refuse (it never adopts/links to it either -- the new account gets email=None).
+    email = f"local-{uuid.uuid4().hex[:8]}@example.test"
+    with Session(db_engine) as session:
+        create_verified_user(session, email, "correct horse battery staple 99", role="user")
+    with Session(db_engine) as session:
+        user, created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=email,
+            email_verified=False,
+            claim_group_values=[],
+        )
+        session.commit()
+        assert created is True
+        assert user.email is None
+
+
+def test_email_collision_check_is_case_insensitive(db_engine: Engine) -> None:
+    email = f"Local-{uuid.uuid4().hex[:8]}@Example.Test"
+    with Session(db_engine) as session:
+        create_verified_user(session, email, "correct horse battery staple 99", role="user")
+    with Session(db_engine) as session, pytest.raises(login.SsoLoginError):
+        login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=email.lower(),
+            email_verified=True,
+            claim_group_values=[],
+        )
+
+
+# --- department re-evaluated on every login -------------------------------------------
+
+
+def test_a_group_removed_at_the_idp_removes_the_department_on_the_next_login(
+    db_engine: Engine,
+) -> None:
+    _map_group(db_engine, "authors", "engineering")
+    subject = f"sub-{uuid.uuid4().hex[:8]}"
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
+            claim_group_values=["authors"],
+        )
+        session.commit()
+        user_id = user.id
+        depts = session.scalars(
+            select(Department).join(UserDepartment).where(UserDepartment.user_id == user_id)
+        ).all()
+        assert [d.code for d in depts] == ["engineering"]
+
+    # Second login: the IdP no longer sends the "authors" group at all.
+    with Session(db_engine) as session:
+        login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=None,
+            email_verified=True,
+            claim_group_values=[],
+        )
+        session.commit()
+        depts = session.scalars(
+            select(Department).join(UserDepartment).where(UserDepartment.user_id == user_id)
+        ).all()
+        assert [d.code for d in depts] == ["demo"]
+
+
+def test_a_newly_mapped_group_grants_the_department_on_the_next_login(db_engine: Engine) -> None:
+    subject = f"sub-{uuid.uuid4().hex[:8]}"
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
+            claim_group_values=["writers"],
+        )
+        session.commit()
+        user_id = user.id
+
+    _map_group(db_engine, "writers", "engineering")
+    with Session(db_engine) as session:
+        login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=None,
+            email_verified=True,
+            claim_group_values=["writers"],
+        )
+        session.commit()
+        depts = session.scalars(
+            select(Department).join(UserDepartment).where(UserDepartment.user_id == user_id)
+        ).all()
+        assert [d.code for d in depts] == ["engineering"]

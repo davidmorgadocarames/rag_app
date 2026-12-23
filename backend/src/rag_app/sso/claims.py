@@ -14,11 +14,18 @@ from typing import Any
 
 # RFC 8176 ("Authentication Method Reference Values") factors that represent an actual
 # second factor presented at THIS authentication -- "pwd" alone (password only) is
-# deliberately excluded.
-MFA_AMR_VALUES = frozenset({"otp", "hwk", "sms", "mfa", "swk", "fpt"})
+# deliberately excluded. "swk" (possession of a software key) and "fpt"
+# (fingerprint biometric) are deliberately NOT in this set -- RFC 8176 does not say either
+# one was used ALONGSIDE another factor, only that it was used; a login with `amr: ["fpt"]`
+# and nothing else is single-factor biometric, not multi-factor. `otp`/`hwk`/`sms` stay
+# because each one, by its own RFC 8176 definition, already implies a possession/knowledge
+# factor distinct from a password; `mfa` is the IdP saying "multi-factor" outright.
+MFA_AMR_VALUES = frozenset({"otp", "hwk", "sms", "mfa"})
 # `acr` has no single fixed vocabulary across IdPs; this is the common convention (Dex,
 # Keycloak, Entra) for "multi-factor was used", checked as a fallback when `amr` is absent.
-MFA_ACR_VALUES = frozenset({"mfa", "multi_factor", "urn:mace:incommon:iap:silver"})
+# An assurance-level string (e.g. InCommon Silver) names a TRUST LEVEL, not
+# literally "multi-factor was performed" -- dropped rather than treated as equivalent.
+MFA_ACR_VALUES = frozenset({"mfa", "multi_factor"})
 
 
 def claim_shows_mfa(claims: dict[str, Any]) -> bool:

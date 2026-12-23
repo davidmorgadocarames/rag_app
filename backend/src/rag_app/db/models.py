@@ -897,11 +897,16 @@ class SsoIdentity(Base):
     refused (account-takeover guard, see ``rag_app.sso.login.find_or_create_user``) rather
     than silently adopting it. ``user_id`` is unique -- one IdP identity per local account.
 
-    Relies on ``ON DELETE CASCADE`` alone when a user row is ever hard-deleted (no separate
-    ``rag_app.erasure.PURGE_STEPS`` entry yet -- a reasonable follow-up once the erasure-
-    touching blocks land, see this block's own report; the CASCADE already makes a stray
-    row impossible, the gap is only the "explicit, defence-in-depth" belt 0024 added for
-    ``user_departments``)."""
+    Has its own ``rag_app.erasure.PURGE_STEPS`` entry (leaf-first, before ``users``, same
+    "still explicit, defence in depth with ON DELETE CASCADE" shape as ``user_departments``):
+    an erased user loses the IdP link explicitly, not only via the cascade.
+
+    ``department_id`` is the one department SSO itself most recently granted
+    this account, re-resolved from the IdP's own group claim on EVERY login (not just the
+    first) -- ``rag_app.sso.login.find_or_create_user`` removes the ``UserDepartment`` row
+    it previously granted when this changes, so a group removed at the IdP removes the
+    department here too; ``ON DELETE SET NULL`` so removing the department never blocks
+    removing it or the identity link."""
 
     __tablename__ = "sso_identities"
 
@@ -911,6 +916,9 @@ class SsoIdentity(Base):
     )
     issuer: Mapped[str] = mapped_column(String)
     subject: Mapped[str] = mapped_column(String)
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("departments.id", ondelete="SET NULL")
+    )
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

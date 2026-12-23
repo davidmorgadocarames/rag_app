@@ -14,15 +14,28 @@ instead."""
 from __future__ import annotations
 
 import secrets
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from rag_app import audit
 from rag_app import sessions as session_service
-from rag_app.api.auth import set_csrf_cookie, set_session_cookie
-from rag_app.api.deps import SessionDep, rate_limit_sso
+from rag_app.admin_audit import record_admin_action
+from rag_app.api.auth import CurrentUserDep, set_csrf_cookie, set_session_cookie
+from rag_app.api.deps import SessionDep, rate_limit_account, rate_limit_sso
+from rag_app.api.schemas import (
+    AdminSsoGroupMapCreate,
+    AdminSsoGroupMapResponse,
+    MessageResponse,
+    SsoGroupMapOut,
+)
+from rag_app.authz import require_permission_and_mfa
 from rag_app.config import get_settings
+from rag_app.csrf import require_csrf
+from rag_app.db.models import Department, SsoGroupDepartmentMap
 from rag_app.sso import claims, department_mapping, login, oidc, state
 
 router = APIRouter()
@@ -30,7 +43,13 @@ router = APIRouter()
 LOGIN_PATH = "/auth/sso/login"
 CALLBACK_PATH = "/auth/sso/callback"
 STATE_COOKIE_NAME = "secrag_sso_state"
-STATE_COOKIE_PATH = "/auth/sso"
+# The browser never talks to this backend directly -- it only ever sees these two routes
+# through the BFF's "/api" prefix (frontend/app/api/[...path]/route.ts strips "/api" and
+# forwards the rest unchanged, so "/auth/sso/login" here is "/api/auth/sso/login" to the
+# browser). A cookie's Path attribute is matched against the BROWSER's own URL, not this
+# router's mount point -- Path="/auth/sso" is never a prefix of "/api/auth/sso/callback",
+# so the cookie set on login was silently dropped before every real callback.
+STATE_COOKIE_PATH = "/api/auth/sso"
 NOT_CONFIGURED_MESSAGE = "SSO is not configured on this deployment."
 
 
@@ -136,6 +155,7 @@ def sso_callback(
             issuer=id_claims["iss"],
             subject=id_claims["sub"],
             email=id_claims.get("email"),
+            email_verified=bool(id_claims.get("email_verified")),
             claim_group_values=group_values,
         )
     except department_mapping.NoDemoDepartmentError:
@@ -163,3 +183,117 @@ def sso_callback(
     set_session_cookie(redirect, raw_session)
     set_csrf_cookie(redirect, raw_session)
     return redirect
+
+
+# --- Admin-managed group -> department claim mapping --------------------------------------
+# Moved here from ``rag_app.api.admin`` (its always-mounted router): these three routes
+# were reachable on the backend even in the normal (prod) shape -- only the BFF's own
+# allow-list hid them (X13 requires the ROUTE itself to not be mounted, not just the BFF
+# layer). This router is registered ``stage="dormant"`` by ``rag_app.api.features.sso`` --
+# same fate as `sso_login`/`sso_callback` above. The claim NAME itself (default "groups")
+# is a setting (``rag_app.config.Settings.sso_group_claim``); this is only the VALUES
+# table, same admin-only, step-up-MFA-gated surface as the departments endpoints
+# (``rag_app.api.admin``).
+
+
+def _sso_group_map_out(mapping: SsoGroupDepartmentMap, department: Department) -> SsoGroupMapOut:
+    return SsoGroupMapOut(
+        id=str(mapping.id),
+        group_value=mapping.group_value,
+        department_id=str(department.id),
+        department_code=department.code,
+    )
+
+
+@router.get(
+    "/admin/sso/group-map",
+    response_model=AdminSsoGroupMapResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission_and_mfa("admin:read", route=("GET", "/admin/sso/group-map"))),
+        Depends(rate_limit_account("admin_list_sso_group_map")),
+    ],
+)
+def admin_list_sso_group_map(session: SessionDep) -> AdminSsoGroupMapResponse:
+    rows = session.execute(
+        select(SsoGroupDepartmentMap, Department)
+        .join(Department, Department.id == SsoGroupDepartmentMap.department_id)
+        .order_by(SsoGroupDepartmentMap.group_value)
+    ).all()
+    return AdminSsoGroupMapResponse(
+        mappings=[_sso_group_map_out(mapping, department) for mapping, department in rows]
+    )
+
+
+@router.post(
+    "/admin/sso/group-map",
+    response_model=SsoGroupMapOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("POST", "/admin/sso/group-map"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_create_sso_group_map")),
+    ],
+)
+def admin_create_sso_group_map(
+    request: AdminSsoGroupMapCreate, admin: CurrentUserDep, session: SessionDep
+) -> SsoGroupMapOut:
+    try:
+        department_id = uuid.UUID(request.department_id)
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown department") from None
+    department = session.get(Department, department_id)
+    if department is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown department")
+    mapping = SsoGroupDepartmentMap(group_value=request.group_value, department_id=department.id)
+    session.add(mapping)
+    try:
+        session.flush()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "this group is already mapped to a department"
+        ) from None
+    record_admin_action(
+        session,
+        admin.id,
+        "create_sso_group_map",
+        target=f"{mapping.group_value}:{department.code}",
+        result="success",
+    )
+    session.commit()
+    return _sso_group_map_out(mapping, department)
+
+
+@router.delete(
+    "/admin/sso/group-map/{mapping_id}",
+    response_model=MessageResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("DELETE", "/admin/sso/group-map/{mapping_id}"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_delete_sso_group_map")),
+    ],
+)
+def admin_delete_sso_group_map(
+    mapping_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> MessageResponse:
+    mapping = session.get(SsoGroupDepartmentMap, mapping_id)
+    if mapping is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such mapping")
+    group_value = mapping.group_value
+    session.delete(mapping)
+    record_admin_action(
+        session, admin.id, "delete_sso_group_map", target=group_value, result="success"
+    )
+    session.commit()
+    return MessageResponse(detail="Mapping removed.")

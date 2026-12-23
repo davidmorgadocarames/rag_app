@@ -151,3 +151,38 @@ one, simply never to be left absent.
   reachable only through its own three admin endpoints, with no corresponding admin-panel UI
   built in this pass; an operator configures it directly against the API until a follow-up
   adds the screen.
+
+### Review fix round (2026-12-23)
+
+~~No explicit, defence-in-depth purge step yet for the identity-provider link table~~
+**Fixed:** the link table now has its own explicit, leaf-first erasure step, same shape as
+the department-membership tables' own.
+
+~~No Kubernetes profile yet for the local test identity provider~~ **Still true, narrowed:**
+an automated check now runs the full login flow against a real, disposable instance of the
+test identity provider over the network (discovery, the code exchange and the token
+signature, nothing mocked) through the Docker-only compose profile; the Kubernetes profile
+itself remains a scoped follow-up, not a parity gap in the feature (see
+`docs/DEPLOYMENT_TARGETS.md`'s own exception entry for this).
+
+Also fixed in this review round, each with its own test: the state cookie set on login had
+a path the browser's actual entry point could never satisfy, so every real callback would
+have 400'd; an unverified email claimed by the identity provider was being trusted and
+stored outright, and an account created this way could be taken over through the ordinary
+forgotten-password flow (both now refused); the claim-to-department mapping was resolved
+only once, at account creation, so a group removed at the identity provider never removed
+the department again (now re-resolved on every login); the three claim-to-department admin
+endpoints were reachable on the backend even before the feature is reviewed and turned on
+(moved onto the feature's own not-yet-mounted router); the default local stack failed to
+render at all without a value for the test identity provider's one throwaway setting (now
+defaulted, since that setting only ever matters once the test provider is deliberately
+started); and the allowed multi-factor claim values were widened to admit single-factor
+signals that do not actually establish a second factor (narrowed back).
+
+**Outstanding, by design:** with the "require identity-provider MFA" setting left off and
+no multi-factor claim present, a session is issued relying on this application's own
+authenticator-app step-up for anything that needs it — exactly the same reliance an
+ordinary local login already has today (neither path enforces a one-time code at the login
+step itself yet). A later piece of work that adds that enforcement everywhere needs to
+cover this login path too, not just the local one; noted here as an explicit dependency
+rather than solved by this round.

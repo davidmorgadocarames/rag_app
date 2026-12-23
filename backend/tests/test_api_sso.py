@@ -37,6 +37,24 @@ def _client() -> TestClient:
     return TestClient(app, base_url=BASE_URL)
 
 
+def _prod_client() -> TestClient:
+    app = create_app()
+    app.dependency_overrides[get_signup_tracker] = SignupTracker
+    app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
+    return TestClient(app, base_url=BASE_URL)
+
+
+def test_the_admin_group_map_routes_are_not_mounted_in_the_normal_shape() -> None:
+    """All three `/admin/sso/group-map*` routes live on this feature's OWN dormant router
+    (`rag_app.api.sso`), not on the always-mounted admin router -- a 404 here (route not
+    found at all), never a 401/403 (which would mean the route exists and only
+    authorisation refused it)."""
+    client = _prod_client()
+    assert client.get("/admin/sso/group-map").status_code == 404
+    assert client.post("/admin/sso/group-map", json={}).status_code == 404
+    assert client.delete("/admin/sso/group-map/not-a-real-id").status_code == 404
+
+
 @pytest.fixture()
 def api_env(db_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Engine:
     from cryptography.fernet import Fernet
@@ -131,14 +149,13 @@ def test_a_mapped_group_gets_that_department(
             "iss": ISSUER,
             "sub": f"sub-{uuid.uuid4().hex[:8]}",
             "email": f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            "email_verified": True,
             "groups": ["eng-team"],
         },
     )
     client = _client()
     client.cookies.set(STATE_COOKIE_NAME, _state_cookie())
-    response = client.get(
-        "/auth/sso/callback?code=abc&state=test-state", follow_redirects=False
-    )
+    response = client.get("/auth/sso/callback?code=abc&state=test-state", follow_redirects=False)
     assert response.status_code == 302
     assert response.headers["location"] == "/"
     with Session(api_env) as session:
@@ -160,6 +177,7 @@ def test_an_unmapped_group_falls_back_to_the_demo_department(
             "iss": ISSUER,
             "sub": f"sub-{uuid.uuid4().hex[:8]}",
             "email": email,
+            "email_verified": True,
             "groups": ["nobody-mapped"],
         },
     )
@@ -185,6 +203,7 @@ def test_an_admin_shaped_claim_grants_nothing(
             "iss": ISSUER,
             "sub": f"sub-{uuid.uuid4().hex[:8]}",
             "email": email,
+            "email_verified": True,
             "role": "admin",
             "is_admin": True,
             "groups": ["admin"],
@@ -256,12 +275,47 @@ def test_an_email_already_used_by_a_local_account_is_refused(
     with Session(api_env) as session:
         create_verified_user(session, email, "correct horse battery staple 99", role="user")
     _mock_oidc(
-        monkeypatch, {"iss": ISSUER, "sub": f"sub-{uuid.uuid4().hex[:8]}", "email": email}
+        monkeypatch,
+        {
+            "iss": ISSUER,
+            "sub": f"sub-{uuid.uuid4().hex[:8]}",
+            "email": email,
+            "email_verified": True,
+        },
     )
     client = _client()
     client.cookies.set(STATE_COOKIE_NAME, _state_cookie())
     response = client.get("/auth/sso/callback?code=abc&state=test-state", follow_redirects=False)
     assert response.status_code == 403
+
+
+def test_an_unverified_email_at_an_existing_local_account_is_not_refused_and_not_stored(
+    api_env: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rag_app.admin import create_verified_user
+
+    email = f"local-{uuid.uuid4().hex[:8]}@example.test"
+    subject = f"sub-{uuid.uuid4().hex[:8]}"
+    with Session(api_env) as session:
+        create_verified_user(session, email, "correct horse battery staple 99", role="user")
+    _mock_oidc(
+        monkeypatch,
+        {"iss": ISSUER, "sub": subject, "email": email, "email_verified": False},
+    )
+    client = _client()
+    client.cookies.set(STATE_COOKIE_NAME, _state_cookie())
+    response = client.get("/auth/sso/callback?code=abc&state=test-state", follow_redirects=False)
+    assert response.status_code == 302
+    with Session(api_env) as session:
+        from rag_app.db.models import SsoIdentity, User
+
+        identity = session.scalar(
+            select(SsoIdentity).where(SsoIdentity.issuer == ISSUER, SsoIdentity.subject == subject)
+        )
+        assert identity is not None
+        new_account = session.get(User, identity.user_id)
+        assert new_account is not None
+        assert new_account.email is None
 
 
 def test_a_state_mismatch_is_refused_before_any_idp_call(
@@ -361,3 +415,23 @@ def test_an_admin_can_create_and_remove_a_group_mapping(api_env: Engine) -> None
     assert delete_response.status_code == 200
     list_after = client.get("/admin/sso/group-map", headers=headers)
     assert all(m["id"] != mapping_id for m in list_after.json()["mappings"])
+
+
+def test_the_break_glass_local_admin_still_logs_in_with_sso_configured(
+    api_env: Engine,
+) -> None:
+    """A local admin's own password login path (`rag_app.api.auth.login`, untouched by
+    this whole package -- see `login.py`'s own module docstring) keeps working exactly the
+    same whether or not `SSO_OIDC_ISSUER_URL`/the rest are set -- `api_env` sets every one
+    of them."""
+    from rag_app.admin import create_admin
+
+    email = f"breakglass-{uuid.uuid4().hex[:10]}@example.test"
+    password = "correct horse battery staple " + uuid.uuid4().hex[:6]
+    with Session(api_env) as session:
+        create_admin(session, email, password)
+        session.commit()
+
+    response = _client().post("/auth/login", json={"email": email, "password": password})
+    assert response.status_code == 200, response.text
+    assert "secrag_session" in response.headers.get("set-cookie", "")

@@ -34,6 +34,11 @@ from db_harness import (
 )
 
 REQUIRE_ENV = "SECRAG_REQUIRE_DB_TESTS"
+# The SAME "ambient-skip vs --full/CI-require" discipline as REQUIRE_ENV/
+# TEST_DATABASE_URL above, for the one test file that needs a real, disposable Dex OIDC
+# test IdP reachable (SSO_DEX_TEST_URL) -- only scripts/gate.sh's `sso-dex` step sets both.
+REQUIRE_DEX_ENV = "SECRAG_REQUIRE_DEX_TESTS"
+DEX_URL_ENV = "SSO_DEX_TEST_URL"
 
 # T15-tiny (test-port-fix): `Settings.metrics_port` defaults to the REAL, fixed port 9100
 # (`rag_app.config`) -- any test that builds a `Settings()`/`_valid(Settings)` without an
@@ -83,6 +88,11 @@ def pytest_configure(config: pytest.Config) -> None:
         "live_db_optional: DA-B-3 exemption -- this non-db test's own probes are read-only"
         " and already pass whether a live database happens to be reachable or not",
     )
+    config.addinivalue_line(
+        "markers",
+        "dex: needs a real, disposable Dex OIDC test IdP (SSO_DEX_TEST_URL) -- the"
+        " `sso-dex` gate step only",
+    )
     raw = os.environ.get("TEST_DATABASE_URL", "")
     if raw:
         try:
@@ -92,6 +102,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    _apply_dex_skip(items)
     if os.environ.get("TEST_DATABASE_URL"):
         return
     db_items = [item for item in items if item.get_closest_marker("db")]
@@ -104,6 +115,27 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         )
     skip = pytest.mark.skip(reason="TEST_DATABASE_URL not set (db tests run in --full / CI)")
     for item in db_items:
+        item.add_marker(skip)
+
+
+def _apply_dex_skip(items: list[pytest.Item]) -> None:
+    """Same shape as the `db` handling above, for the `dex` marker: skipped
+    unless `SSO_DEX_TEST_URL` is set, an error instead of a silent skip under
+    `SECRAG_REQUIRE_DEX_TESTS=1` (the `sso-dex` gate step)."""
+    dex_items = [item for item in items if item.get_closest_marker("dex")]
+    if not dex_items:
+        return
+    if os.environ.get(DEX_URL_ENV):
+        return
+    if os.environ.get(REQUIRE_DEX_ENV) == "1":
+        raise pytest.UsageError(
+            f"{len(dex_items)} dex tests would be skipped but {REQUIRE_DEX_ENV}=1:"
+            f" set {DEX_URL_ENV} (scripts/gate.sh's sso-dex step)"
+        )
+    skip = pytest.mark.skip(
+        reason=f"{DEX_URL_ENV} not set (dex tests run in --full's sso-dex step)"
+    )
+    for item in dex_items:
         item.add_marker(skip)
 
 

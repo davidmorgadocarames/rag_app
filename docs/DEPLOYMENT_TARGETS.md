@@ -83,6 +83,17 @@ A feature that is merely *not wired up yet* everywhere is `dev_only` + `stage="d
 (X13), never one of these three flags — the three flags are a **permanent** property of the
 feature, not a temporary one.
 
+**X12 exception — no Kubernetes profile for the optional SSO feature's test identity
+provider.** Dex (`docker-compose.yml`'s `sso-test` profile, `scripts/dex/config.yaml`,
+`docs/SSO.md`) is test TOOLING, not a product capability, so it is not a `FeatureEntry` and
+the table above does not apply to it — but it is still worth naming explicitly here, since
+the SSO feature it tests IS meant to run on every target. A Kubernetes manifest for the
+same throwaway test IdP (mirroring the Docker-only profile) does not exist yet: the
+automated real-IdP check (`scripts/gate.sh`'s `sso-dex` step) runs against the Docker
+Compose profile only. This is a scoped first step, not a parity gap in the SSO feature
+itself — the feature's own code has no target-specific branch anywhere; only its *test
+tooling* is Docker-only today.
+
 ## Settings matrix
 
 Settings whose *correct value genuinely differs by target* (never a bug — each row below has a

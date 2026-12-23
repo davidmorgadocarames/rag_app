@@ -39,7 +39,14 @@ from rag_app.api.schemas import (
 from rag_app.config import get_settings
 from rag_app.crypto import generate_user_key, wrap_key
 from rag_app.csrf import CSRF_COOKIE_NAME, csrf_token, require_csrf, require_origin
-from rag_app.db.models import EmailVerificationToken, PasswordResetToken, User, UserKey, UserMfa
+from rag_app.db.models import (
+    EmailVerificationToken,
+    PasswordResetToken,
+    SsoIdentity,
+    User,
+    UserKey,
+    UserMfa,
+)
 from rag_app.emailer import (
     send_already_registered_email,
     send_password_reset_email,
@@ -569,9 +576,16 @@ def forgot_password(request: ForgotPasswordRequest, session: SessionDep) -> Mess
     asymmetry (confirmed over 20 runs, tolerated but not removed by the then-2.0x test
     floor). This fix equalises the DB work itself instead of relying on a loose floor; see
     test_forgot_password_timing_does_not_distinguish_an_existing_account_from_an_unknown_one
-    for the before/after measurement and the new, tighter floor.)"""
+    for the before/after measurement and the new, tighter floor.)
+
+    An SSO-only account (a matching ``sso_identities`` row -- never given a
+    local password by ``rag_app.sso.login``) falls into the SAME "unknown account" branch
+    below as a nonexistent address -- no reset token is ever minted for one, and the
+    enumeration-safe cost/response shape is unaffected (the query below already does the
+    one extra EXISTS check unconditionally, same single-SELECT cost for every outcome)."""
+    sso_linked = select(SsoIdentity.id).where(SsoIdentity.user_id == User.id).exists()
     user = session.scalar(
-        select(User).where(User.email == request.email, User.deleted_at.is_(None))
+        select(User).where(User.email == request.email, User.deleted_at.is_(None), ~sso_linked)
     )
     if user is not None and user.email_verified and user.email is not None:
         raw_token = generate_verification_token()

@@ -365,6 +365,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | | | | `security-headers` | gate DB | 300 s |
 | | | | `zap-baseline` | gate DB | 600 s |
 | | | | `email-e2e` | gate DB | 180 s |
+| | | | `sso-dex` | gate DB + a throwaway Dex container | 120 s |
 
 `--k8s`-only steps (T16.1.8, separate table — never part of `--fast`/`--full`/`--only`'s own count):
 

@@ -18,8 +18,11 @@ can populate the mapping table, long before the feature is actually reachable.
 
 `sso_group_department_map` carries no user-linked column (same reasoning as `departments`
 itself): no purger grant, no erasure purge step. `sso_identities.user_id` IS a real FK to
-`users.id` (`ON DELETE CASCADE`) -- no explicit erasure purge-step entry yet (a follow-up;
-the CASCADE alone already makes a stray row impossible)."""
+`users.id` (`ON DELETE CASCADE`) and has its own explicit erasure purge-step entry (leaf-
+first, before `users`, same shape as `user_departments`); the app only ever INSERTs a
+`sso_identities` row (first login), never deletes one itself, so `DELETE` is narrowed away
+from `secrag_app` and granted only to `secrag_purger` (same shape as `data_exports`/
+`doc_token_buckets`)."""
 
 from __future__ import annotations
 
@@ -32,6 +35,8 @@ revision: str = "0025_sso_group_map"
 down_revision: str | None = "0024_departments"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
+
+REQUIRED_ROLES = ("secrag_purger",)
 
 SSO_GROUP_DEPARTMENT_MAP_TABLE = """
     CREATE TABLE sso_group_department_map (
@@ -47,6 +52,11 @@ SSO_IDENTITIES_TABLE = """
         user_id uuid NOT NULL UNIQUE REFERENCES users (id) ON DELETE CASCADE,
         issuer text NOT NULL,
         subject text NOT NULL,
+        -- The one department SSO itself last granted this account, re-resolved
+        -- from the IdP's own group claim on EVERY login -- NULL ON DELETE so removing the
+        -- department never blocks removing the identity link or the department row itself;
+        -- never NOT NULL (a department can be removed by an admin at any time).
+        department_id uuid REFERENCES departments (id) ON DELETE SET NULL,
         created_at timestamptz NOT NULL DEFAULT now(),
         UNIQUE (issuer, subject)
     )"""
@@ -58,9 +68,32 @@ REFUSE_DOWNGRADE_SQL = """
 """
 
 
+def _require_roles() -> None:
+    bind = op.get_bind()
+    present = set(
+        bind.execute(
+            text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:names)"),
+            {"names": list(REQUIRED_ROLES)},
+        ).scalars()
+    )
+    missing = [r for r in REQUIRED_ROLES if r not in present]
+    if missing:
+        raise RuntimeError(
+            "0025 grants to database roles that do not exist: "
+            + ", ".join(missing)
+            + " — run db/roles.sql first (scripts/db/apply_roles.sh; compose db-roles)"
+        )
+
+
 def upgrade() -> None:
+    _require_roles()
     op.execute(SSO_GROUP_DEPARTMENT_MAP_TABLE)
     op.execute(SSO_IDENTITIES_TABLE)
+    # Narrow secrag_app's default-privilege grant (see the module docstring): the app only
+    # ever inserts a sso_identities row, never deletes one -- the purger's X3 purge step is
+    # the only deleter.
+    op.execute("REVOKE DELETE ON sso_identities FROM secrag_app")
+    op.execute("GRANT SELECT, DELETE, UPDATE (id) ON sso_identities TO secrag_purger")
 
 
 def downgrade() -> None:
@@ -70,5 +103,6 @@ def downgrade() -> None:
             " mapping or at least one SSO account exists. The downgrade is not a rollback"
             " path once such data exists -- roll back images instead (ADR phase 11, Rollback)."
         )
+    op.execute("REVOKE ALL ON sso_identities FROM secrag_purger")
     op.execute("DROP TABLE IF EXISTS sso_identities")
     op.execute("DROP TABLE IF EXISTS sso_group_department_map")

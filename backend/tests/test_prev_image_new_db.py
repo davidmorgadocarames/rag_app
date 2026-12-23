@@ -225,20 +225,25 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
     block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
     plain FILE-position window would have silently anchored AFTER 0020/0021's real class
-    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0020
-    (``data_exports``, block dsar-export -- adds ``DataExport``) and 0021 (``request_log``,
-    block 15-reqpanel-be, renumbered from 0020 onto `next`'s actual head at update-merge
-    time, DEC-075 -- adds ``RequestLog``); this assertion slides forward (via that function)
+    additions instead of before them. This assertion slides forward (via that function)
     every time a later block's migration actually touches `db/models.py`; a future such
-    block's own assertions need updating to match, same as THIS merge did for 0018/0020
-    (``Switch`` dropped out of the window once 0021 `RequestLog` took its place as the newer
-    of the two model-touching migrations, so the "previous image" model now has `Switch`
-    again, same as it had before 0018 dropped out `MfaLockout`)."""
+    block's own assertions need updating to match, same as every earlier update of this
+    same kind did. The two newest MODEL-CHANGING migrations are now the department
+    membership tables (adds `Department`/`UserDepartment`/`DepartmentGrantPending`) and the
+    optional single sign-on feature's own tables right after it (adds
+    `SsoGroupDepartmentMap`/`SsoIdentity`) -- `DataExport`/`RequestLog`/`Switch` all dropped
+    OUT of the window (each now predates both), so the "previous image" model has all
+    three of them again, but none of the department/SSO classes yet."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "Switch")
-    assert not hasattr(old, "DataExport")
-    assert not hasattr(old, "RequestLog")
+    assert hasattr(old, "DataExport")
+    assert hasattr(old, "RequestLog")
+    assert not hasattr(old, "Department")
+    assert not hasattr(old, "UserDepartment")
+    assert not hasattr(old, "DepartmentGrantPending")
+    assert not hasattr(old, "SsoGroupDepartmentMap")
+    assert not hasattr(old, "SsoIdentity")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------

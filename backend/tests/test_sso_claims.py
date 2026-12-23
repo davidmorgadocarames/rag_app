@@ -26,6 +26,18 @@ def test_no_amr_or_acr_at_all_does_not_count() -> None:
     assert claims.claim_shows_mfa({}) is False
 
 
+def test_amr_fpt_alone_does_not_count() -> None:  # single-factor biometric alone
+    assert claims.claim_shows_mfa({"amr": ["fpt"]}) is False
+
+
+def test_amr_swk_alone_does_not_count() -> None:  # possession of a software key alone
+    assert claims.claim_shows_mfa({"amr": ["swk"]}) is False
+
+
+def test_acr_assurance_level_string_does_not_count() -> None:
+    assert claims.claim_shows_mfa({"acr": "urn:mace:incommon:iap:silver"}) is False
+
+
 def test_group_values_reads_the_configured_claim_name() -> None:
     assert claims.group_values({"groups": ["engineering", "leadership"]}, "groups") == [
         "engineering",

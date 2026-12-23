@@ -184,3 +184,58 @@ def test_verify_id_token_never_accepts_the_none_algorithm(
         oidc.verify_id_token(
             unsigned, provider=_provider(), client_id=CLIENT_ID, nonce="test-nonce"
         )
+
+
+# --- discover_provider: issuer must match (OIDC Discovery 4.3) ---------------------------
+
+
+class _FakeResponse:
+    def __init__(self, body: dict[str, object]) -> None:
+        self._body = body
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict[str, object]:
+        return self._body
+
+
+def _discovery_body(issuer: str) -> dict[str, object]:
+    return {
+        "issuer": issuer,
+        "authorization_endpoint": f"{issuer}/auth",
+        "token_endpoint": f"{issuer}/token",
+        "jwks_uri": f"{issuer}/keys",
+    }
+
+
+def test_discover_provider_accepts_a_matching_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        oidc.httpx, "get", lambda url, timeout: _FakeResponse(_discovery_body(ISSUER))
+    )
+    provider = oidc.discover_provider(ISSUER)
+    assert provider.issuer == ISSUER
+
+
+def test_discover_provider_tolerates_a_trailing_slash_on_either_side(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        oidc.httpx, "get", lambda url, timeout: _FakeResponse(_discovery_body(ISSUER + "/"))
+    )
+    provider = oidc.discover_provider(ISSUER)
+    assert provider.issuer == ISSUER + "/"
+
+
+def test_discover_provider_refuses_a_mismatched_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The document claims a DIFFERENT issuer than the one actually configured/fetched --
+    # OIDC Discovery 4.3 requires these to match; without this check, `verify_id_token`'s
+    # own `issuer=` comparison would only ever be checked against whatever this (possibly
+    # attacker-influenced) document itself claimed.
+    monkeypatch.setattr(
+        oidc.httpx,
+        "get",
+        lambda url, timeout: _FakeResponse(_discovery_body("https://not-the-configured-idp.test")),
+    )
+    with pytest.raises(oidc.OidcError):
+        oidc.discover_provider(ISSUER)
