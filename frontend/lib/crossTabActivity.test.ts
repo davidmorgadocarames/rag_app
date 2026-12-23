@@ -138,6 +138,35 @@ test("notify() is throttled -- two calls in quick succession produce only one pi
   }
 });
 
+test("createCrossTabActivity returns null, not an uncaught throw, when localStorage's own getter throws", () => {
+  const originalBroadcastChannel = globalThis.BroadcastChannel;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  // @ts-expect-error -- simulating a runtime with no BroadcastChannel at all
+  delete globalThis.BroadcastChannel;
+  // @ts-expect-error -- a minimal stand-in; only the two methods the fallback path uses
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      // Merely reading `localStorage` throws in a sandboxed/opaque-origin frame or with
+      // storage blocked -- the exact case the ctor try/catch around it must swallow.
+      throw new DOMException("blocked", "SecurityError");
+    },
+  });
+  try {
+    assert.doesNotThrow(() => createCrossTabActivity("fe-m5-test-8"));
+    assert.equal(createCrossTabActivity("fe-m5-test-8"), null);
+  } finally {
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+    globalThis.BroadcastChannel = originalBroadcastChannel;
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+  }
+});
+
 test("the localStorage fallback notifies subscribers via a real storage event, throttled the same way", () => {
   const written: Record<string, string> = {};
   const storage = {

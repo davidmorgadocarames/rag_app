@@ -56,9 +56,10 @@ export default function IdleGuard({ children }: { children: React.ReactNode }) {
     // FE-M5 (bugs-now, 2026-12-23): without this, each tab's watch was fed ONLY by that
     // tab's own activity events -- an idle tab (e.g. this chat page, left open in the
     // background while the user works in an admin tab) still called `logout()` after 15
-    // minutes and killed the session both tabs shared. `null` (no `BroadcastChannel` in
-    // this runtime) means there are no other tabs to coordinate with: falls back to the
-    // local-only behaviour above, never less safe than before this fix.
+    // minutes and killed the session both tabs shared. `null` (neither `BroadcastChannel`
+    // nor the `localStorage` fallback usable in this runtime) means there are no other tabs
+    // to coordinate with: falls back to the local-only behaviour above, never less safe
+    // than before this fix.
     const crossTab = createCrossTabActivity();
     const unsubscribeCrossTab = crossTab?.subscribe(() => watch.touch());
 

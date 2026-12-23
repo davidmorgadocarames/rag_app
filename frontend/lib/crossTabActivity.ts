@@ -113,6 +113,15 @@ export function createCrossTabActivity(
 ): CrossTabActivity | null {
   const broadcast = createBroadcastChannelActivity(channelName);
   if (broadcast) return broadcast;
-  if (typeof window === "undefined" || typeof localStorage === "undefined") return null;
-  return createStorageFallbackActivity(localStorage, window);
+  if (typeof window === "undefined") return null;
+  try {
+    // Merely reading `localStorage` (even via `typeof`) can throw a SecurityError in a
+    // sandboxed/opaque-origin frame or with storage blocked -- exactly the case this
+    // fallback exists for, so it must degrade to `null` like "no BroadcastChannel", never
+    // let the error escape into IdleGuard's effect.
+    if (typeof localStorage === "undefined") return null;
+    return createStorageFallbackActivity(localStorage, window);
+  } catch {
+    return null;
+  }
 }
