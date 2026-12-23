@@ -154,7 +154,7 @@ def test_rolls_back_to_the_previous_version_on_eval_fail(tmp_path: Path) -> None
     activate_calls = [line for line in log_lines if "--activate" in line]
     assert activate_calls == [
         "-m rag_app.indexing --activate 2",
-        "-m rag_app.indexing --activate 1",
+        "-m rag_app.indexing --activate 1 --reject 2",
     ]  # new, then rollback
 
 
@@ -304,5 +304,5 @@ def test_interrupt_before_the_eval_verdict_rolls_back_too(tmp_path: Path) -> Non
     activate_calls = [line for line in log_lines if "--activate" in line]
     assert activate_calls == [
         "-m rag_app.indexing --activate 2",
-        "-m rag_app.indexing --activate 1",
+        "-m rag_app.indexing --activate 1 --reject 2",
     ]  # new, then rollback

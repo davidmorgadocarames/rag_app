@@ -416,3 +416,113 @@ def test_an_unknown_exposure_value_is_rejected() -> None:
 def test_every_registered_tool_has_a_valid_exposure() -> None:
     for spec in agent_tools.TOOL_SPECS.values():
         assert spec.exposure in agent_tools.EXPOSURES
+
+
+# --- M4: argument schemas (size/type bounds) ------------------------------------------------
+
+
+def test_every_registered_tool_has_an_argument_schema() -> None:
+    """M4 Done-when: every SHIPPED tool is validated before it runs -- fails on old code
+    (``args_model`` did not exist at all)."""
+    for name, spec in agent_tools.TOOL_SPECS.items():
+        assert spec.args_model is not None, f"{name} has no args_model"
+
+
+def test_search_corpus_args_rejects_an_oversized_query() -> None:
+    with pytest.raises(Exception, match="query"):
+        agent_tools.SearchCorpusArgs(query="x" * 2001)
+
+
+def test_search_corpus_args_rejects_an_unexpected_extra_field() -> None:
+    with pytest.raises(Exception, match="extra"):
+        agent_tools.SearchCorpusArgs(query="ok", not_a_real_field="x")  # type: ignore[call-arg]
+
+
+def test_compare_corpus_versions_args_rejects_a_string_or_bool_version() -> None:
+    """DA-17-C1-3/M4: a model-supplied version must be a real int -- not a numeric string,
+    not a bool (``True``/``False`` are ``int`` subclasses in Python)."""
+    with pytest.raises(Exception, match="from_version"):
+        agent_tools.CompareCorpusVersionsArgs(document="h", from_version="1", to_version=2)  # type: ignore[arg-type]
+    with pytest.raises(Exception, match="from_version"):
+        agent_tools.CompareCorpusVersionsArgs(document="h", from_version=True, to_version=2)
+
+
+# --- M4: verify_content_against_corpus caps the number of sentence-level reranks -----------
+
+
+def test_verify_content_against_corpus_caps_the_number_of_claims_reranked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4: each claim costs one hybrid search + cross-encoder rerank on the shared,
+    concurrency-capped reranker -- fails on old code (``calls["n"]`` would equal the full
+    sentence count, not :data:`agent_tools.MAX_VERIFY_CLAIMS`)."""
+    monkeypatch.setattr(reranking_mod, "_shared_reranker", None)
+    reranking_mod.get_shared_reranker()
+    calls = {"n": 0}
+
+    def fake_retrieve(
+        _session: object,
+        _query: str,
+        *,
+        reranker: object,
+        top_n: object = None,
+        version: object = None,
+    ) -> list[RetrievedChunk]:
+        calls["n"] += 1
+        return []
+
+    monkeypatch.setattr(reranking_mod, "retrieve", fake_retrieve)
+    ctx = ToolContext(session=object())  # type: ignore[arg-type]
+    content = " ".join(f"Sentence number {i}." for i in range(agent_tools.MAX_VERIFY_CLAIMS + 5))
+    result = agent_tools.verify_content_against_corpus(ctx, content)
+    assert calls["n"] == agent_tools.MAX_VERIFY_CLAIMS
+    assert "truncated" in result.lower()
+
+
+# --- M4: `section` is escaped before it reaches ILIKE ----------------------------------------
+
+
+def test_get_document_section_escapes_ilike_wildcards_in_section() -> None:
+    """M4: fails on old code -- the bound ``:section`` there is ``f"%{section}%"`` with no
+    escaping, so a model-supplied ``%``/``_`` reaches the database as a wildcard rather
+    than a literal character."""
+    session = _RecordingSession()
+    ctx = ToolContext(session=session, scope=_SCOPE)  # type: ignore[arg-type]
+    agent_tools.get_document_section(ctx, "handbook", "a%b_c")
+    assert session.calls
+    _sql, params = session.calls[0]
+    assert params["section"] == "%a\\%b\\_c%"
+
+
+# --- L7: compare_corpus_versions only reads active/previously-active versions ---------------
+
+
+class _RecordingVersionsSession:
+    """Like ``_RecordingSession`` but also records the SQL text of the registered-versions
+    lookup (``scalars``) -- L7 needs that lookup itself to carry the active-or-retired
+    filter, not just return the right answer for this fixture's canned values."""
+
+    def __init__(self, allowed_versions: tuple[int, ...] = (1,)) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.scalars_sql: list[str] = []
+        self._allowed_versions = list(allowed_versions)
+
+    def execute(self, stmt: object, params: dict[str, object] | None = None) -> _FakeResult:
+        self.calls.append((str(stmt), dict(params or {})))
+        return _FakeResult([])
+
+    def scalars(self, stmt: object) -> _FakeScalars:
+        self.scalars_sql.append(str(stmt))
+        return _FakeScalars(self._allowed_versions)
+
+
+def test_compare_corpus_versions_registered_check_filters_to_active_or_retired() -> None:
+    """L7: fails on old code -- the old SQL is ``SELECT version FROM corpus_versions`` with
+    no WHERE at all, so it never excludes a never-promoted (shadow-exam) candidate."""
+    session = _RecordingVersionsSession(allowed_versions=(1,))
+    ctx = ToolContext(session=session, scope=_SCOPE)  # type: ignore[arg-type]
+    result = agent_tools.compare_corpus_versions(ctx, "handbook", 1, 2)
+    assert agent_tools.SOURCE_NOT_AVAILABLE in result  # 2 is not "promoted" per this fixture
+    assert session.scalars_sql
+    for sql in session.scalars_sql:
+        assert "active OR retired_at IS NOT NULL" in sql
