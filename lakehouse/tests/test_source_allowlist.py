@@ -1,6 +1,6 @@
-"""T19.1.1 scope rule (DEC-139): fetchers may only read `source_id`s from the catalogue
-allow-list, and no catalogue row may declare personal data. Both fail loudly (never silently
-skip a bad source), matching the "no personal data ever enters the lakehouse" promise."""
+"""Scope rule: fetchers may only read `source_id`s from the catalogue allow-list, and no
+catalogue row may declare personal data. Both fail loudly (never silently skip a bad source),
+matching the "no personal data ever enters the lakehouse" promise."""
 
 from __future__ import annotations
 

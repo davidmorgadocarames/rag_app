@@ -15,8 +15,9 @@ loser against the new version instead of losing data. A build WITHOUT conditiona
 either (a) have one process's commit silently overwrite the other's (data loss, never detected
 by delta-rs) or (b) both commits racing to write the SAME version file with no refusal.
 
-Usage (against the REAL lakehouse S3 store -- needs the user's sealed identity, F43, a STOP
-POINT in block 19-A1; never run by an agent against real cluster credentials):
+Usage (against the REAL lakehouse S3 store -- needs the user's sealed identity, a stop point
+in the block that scaffolded this store; never run by an agent against real cluster
+credentials):
 
     LAKEHOUSE_ACCESS_KEY_ID=... LAKEHOUSE_SECRET_ACCESS_KEY=... \\
     python verify_tf55_conditional_put.py --uri s3://lakehouse/tf55-probe \\

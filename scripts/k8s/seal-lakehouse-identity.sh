@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# T19.1.1 (DEC-175 Q2, P19-D1): seals the ONE identity ("lakehouse") the dedicated lakehouse S3
-# store (deploy/k8s/base/services/lakehouse-s3.yaml) uses, into
+# Seals the ONE identity ("lakehouse") the dedicated lakehouse S3 store
+# (deploy/k8s/base/services/lakehouse-s3.yaml) uses, into
 # deploy/k8s/overlays/local/sealed-secrets.yaml -- the pattern copied from
 # scripts/k8s/seal-seaweedfs-identities.sh, simplified: this store has exactly one caller
-# (Dagster/the lakehouse tooling, 19-A2+, always via `kubectl port-forward` on 127.0.0.1, never
-# in-cluster) and exactly one bucket, so one identity with Admin actions suffices (no
-# write/admin split -- see lakehouse-s3.yaml's own comment for why). Writes TWO Secrets:
+# (Dagster/the lakehouse tooling, a later block, always via `kubectl port-forward` on
+# 127.0.0.1, never in-cluster) and exactly one bucket, so one identity with Admin actions
+# suffices (no write/admin split -- see lakehouse-s3.yaml's own comment for why). Writes TWO
+# Secrets:
 #   - lakehouse-s3-config: the server's own identities file (mounted by lakehouse-s3.yaml)
 #   - lakehouse-credentials: the SAME identity's access/secret key pair, for clients
 #     (the bucket-init step below, and later Dagster/delta-rs via port-forward)
 # NEVER touches seaweedfs-s3-config/seaweedfs-credentials/seaweedfs-admin-credentials (the
-# BACKUP store's identities, DEC-147) -- this is a completely separate store/Secret set.
+# BACKUP store's own identities) -- this is a completely separate store/Secret set.
 #
 # MUST be run by a human, in their own terminal, against the already-running k3d cluster
-# (scripts/k8s/cluster-up.sh / cluster-start.sh) -- never by an agent (F43: no agent reads,
-# prints or generates real/cluster-bound secret material). This script itself never prints a
+# (scripts/k8s/cluster-up.sh / cluster-start.sh) -- never by an agent (no agent reads, prints
+# or generates real/cluster-bound secret material). This script itself never prints a
 # generated credential value; only the resulting encrypted SealedSecret YAML (ciphertext --
 # already committed in cleartext in sealed-secrets.yaml today, decryptable only by the
 # cluster's own Sealed Secrets private key) is written to disk.

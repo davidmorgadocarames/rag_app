@@ -1,4 +1,4 @@
-"""T19.0.2: the "already in v2?" column in docs/corpus/SOURCES.md must equal the COMPUTED diff
+"""The "already in v2?" column in docs/corpus/SOURCES.md must equal the COMPUTED diff
 against the real corpus manifests, never a hand-typed value that can silently drift.
 
 Uses a frozen fixture (tests/fixtures/corpus_v2_slug_prefixes.json) -- a snapshot of which slug

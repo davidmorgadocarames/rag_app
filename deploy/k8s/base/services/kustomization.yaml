@@ -8,8 +8,8 @@ resources:
   - lakehouse-s3-init-job.yaml
   - kube-state-metrics.yaml
   - prometheus.yaml
-# T19.1.1: same convention as ../backup/kustomization.yaml's objlock-scripts generator -- reads
-# the repo's real scripts/backup/local/s3_objlock.py directly, never a duplicated copy.
+# Same convention as ../backup/kustomization.yaml's objlock-scripts generator -- reads the
+# repo's real scripts/backup/local/s3_objlock.py directly, never a duplicated copy.
 configMapGenerator:
   - name: lakehouse-init-scripts
     files:

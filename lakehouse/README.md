@@ -9,20 +9,21 @@ request-serving container).
 
 ## Design
 
-- **Postgres stays the source of truth for the active corpus version; this is history only**
-  (DEC-139). Nothing here ever decides which corpus version the app serves — that is still
+- **Postgres stays the source of truth for the active corpus version; this is history only.**
+  Nothing here ever decides which corpus version the app serves — that is still
   `corpus_versions.active` (`backend/src/rag_app/indexing.py`). Dagster will call the existing
-  exam/eval gate before any promotion (19-A2+), never duplicate it.
-- **No personal data, ever** (DEC-139). `lakehouse.catalogue` is the allow-list: every source
+  exam/eval gate before any promotion (a later block), never duplicate it.
+- **No personal data, ever.** `lakehouse.catalogue` is the allow-list: every source
   has a `personal_data` field that must be the literal string `"none"`, checked at load time
-  (`load_catalogue()` raises otherwise), and fetchers (19-A2) can only resolve a `source_id`
-  that is in this catalogue (`get_source()` raises `UnknownSourceId` for anything else). See
-  `docs/corpus/SOURCES.md` for the full catalogue and `LICENSES-DATA.md` for attribution text.
-- **Its own S3 store** (`deploy/k8s/base/services/lakehouse-s3.yaml`, DEC-175 Q2/P19-D1) —
-  never the backup store (`seaweedfs.yaml`, DEC-147): a separate Deployment, PVC, Service and
-  NetworkPolicy, with its own sealed identity (`scripts/k8s/seal-lakehouse-identity.sh`, run by
-  the user, never an agent — F43). Host access is only `kubectl port-forward` on 127.0.0.1; this
-  store is never reachable from any other in-cluster pod.
+  (`load_catalogue()` raises otherwise), and fetchers (a later block) can only resolve a
+  `source_id` that is in this catalogue (`get_source()` raises `UnknownSourceId` for anything
+  else). See `docs/corpus/SOURCES.md` for the full catalogue and `LICENSES-DATA.md` for
+  attribution text.
+- **Its own S3 store** (`deploy/k8s/base/services/lakehouse-s3.yaml`) — never the backup store
+  (`seaweedfs.yaml`): a separate Deployment, PVC, Service and NetworkPolicy, with its own
+  sealed identity (`scripts/k8s/seal-lakehouse-identity.sh`, run by the user, never an agent).
+  Host access is only `kubectl port-forward` on 127.0.0.1; this store is never reachable from
+  any other in-cluster pod.
 
 ## Known boundaries (self-reported)
 

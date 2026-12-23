@@ -1,6 +1,6 @@
-"""Phase 19 source catalogue (T19.0.2) -- the allow-list fetchers (19-A2) read.
+"""Phase 19 source catalogue -- the allow-list fetchers (a later block) read.
 
-DEC-139 scope rule: only public, non-personal corpus sources enter the lakehouse. Every
+Scope rule: only public, non-personal corpus sources enter the lakehouse. Every
 `Source.personal_data` value in `CATALOGUE` MUST be the literal string ``"none"``;
 `load_catalogue()` rejects anything else at load time, so a future edit that adds a source with
 personal data (CVs, e-mail drafts, uploads, conversations, traces, images) fails loudly instead
@@ -20,8 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # Both manifests are git-ignored (fetched by scripts/fetch_corpus.py, not committed -- see
-# .gitignore and the Phase 19 brief's "F113 precedent"). Absent in a fresh checkout/worktree
-# until that script has been run there at least once.
+# .gitignore). Absent in a fresh checkout/worktree until that script has been run there at
+# least once.
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_MANIFEST_PATHS: tuple[Path, ...] = (
     REPO_ROOT / "data" / "corpus_manifest.json",
@@ -30,7 +30,7 @@ DEFAULT_MANIFEST_PATHS: tuple[Path, ...] = (
 
 
 class PersonalDataRejected(ValueError):
-    """A catalogue row claims personal data -- DEC-139 forbids it entering the lakehouse."""
+    """A catalogue row claims personal data -- the scope rule forbids it entering the lakehouse."""
 
 
 class UnknownSourceId(KeyError):
@@ -46,18 +46,18 @@ class Source:
     attribution: str
     update_frequency: str
     expected_size: str
-    personal_data: str  # must be the literal string "none" (DEC-139)
+    personal_data: str  # must be the literal string "none"
     # Slug prefixes (as used by data/corpus_manifest*.json's "slug" field) that count as "this
     # source is already represented in corpus v2" -- empty tuple means "never, it is a new
     # source type with no document slug in the OWASP manifests" (CWE/CAPEC/KEV/NVD).
     v2_slug_prefixes: tuple[str, ...] = ()
 
 
-# One row per source (T19.0.2). OWASP document families are catalogued at the family level (the
+# One row per source. OWASP document families are catalogued at the family level (the
 # individual files are already enumerated by data/corpus_manifest*.json); CWE/CAPEC/KEV/NVD are
-# new structured sources with no prior corpus-v2 presence. Every row: personal data = none
-# (DEC-139 -- the five rejected categories, CVs/e-mail drafts/uploads/conversations/traces/
-# images, never apply to any of these public security-standards sources).
+# new structured sources with no prior corpus-v2 presence. Every row: personal data = none --
+# the five rejected categories (CVs/e-mail drafts/uploads/conversations/traces/images) never
+# apply to any of these public security-standards sources.
 CATALOGUE: tuple[Source, ...] = (
     Source(
         source_id="owasp-top10",
@@ -132,7 +132,7 @@ CATALOGUE: tuple[Source, ...] = (
         licence="NIST/NVD public domain notice (US Government work, no copyright restriction)",
         attribution="This product uses data from the NVD API but is not endorsed or certified by the NVD",
         update_frequency="daily (NVD publishes new/updated CVEs continuously)",
-        expected_size="P19-D3 scope: CVEs for corpus CWEs, last 3 years, <= 100k records",
+        expected_size="scope: CVEs for corpus CWEs, last 3 years, <= 100k records",
         personal_data="none",
         v2_slug_prefixes=(),
     ),
@@ -144,21 +144,21 @@ def _validate(catalogue: tuple[Source, ...]) -> tuple[Source, ...]:
         if s.personal_data != "none":
             raise PersonalDataRejected(
                 f"source '{s.source_id}' declares personal_data={s.personal_data!r} "
-                "(DEC-139: only 'none' may enter the lakehouse)"
+                "(only 'none' may enter the lakehouse)"
             )
     return catalogue
 
 
 def load_catalogue(catalogue: tuple[Source, ...] = CATALOGUE) -> dict[str, Source]:
     """Validate and index the catalogue by `source_id`. Raises `PersonalDataRejected` on any
-    non-compliant row (DEC-139)."""
+    non-compliant row."""
     _validate(catalogue)
     return {s.source_id: s for s in catalogue}
 
 
 def get_source(source_id: str, catalogue: tuple[Source, ...] = CATALOGUE) -> Source:
-    """What a fetcher calls (19-A2) to resolve a `source_id`. Raises `UnknownSourceId` for
-    anything not in the allow-list -- the enforcement DEC-139 asks for."""
+    """What a fetcher calls (a later block) to resolve a `source_id`. Raises `UnknownSourceId`
+    for anything not in the allow-list -- the enforcement the scope rule asks for."""
     sources = load_catalogue(catalogue)
     try:
         return sources[source_id]
@@ -172,7 +172,7 @@ def get_source(source_id: str, catalogue: tuple[Source, ...] = CATALOGUE) -> Sou
 def manifest_slugs(paths: tuple[Path, ...] = DEFAULT_MANIFEST_PATHS) -> set[str]:
     """Union of every `items[].slug` across the given corpus manifest files. Raises
     `FileNotFoundError` if a path is missing -- a missing manifest means "zero compared items",
-    which must FAIL loudly (F113 precedent), never be silently treated as an empty diff."""
+    which must FAIL loudly, never be silently treated as an empty diff."""
     slugs: set[str] = set()
     for path in paths:
         if not path.exists():

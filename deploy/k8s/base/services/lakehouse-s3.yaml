@@ -1,23 +1,22 @@
-# T19.1.1 (DEC-175 Q2, P19-D1): a SEPARATE, dedicated S3-compatible store for the Phase 19
-# lakehouse (Delta bronze/silver/gold tables) -- NOT the backup store (seaweedfs.yaml), which
-# stays exactly as it is (DEC-147: never widen its network boundary or add a third identity to
-# it). Two independent `weed server` instances, two independent buckets, two independent
-# NetworkPolicies, two independent sealed identities: nothing here is reachable from, or reaches,
-# the backup store's pod/Service/NetworkPolicy.
+# A SEPARATE, dedicated S3-compatible store for the lakehouse (Delta bronze/silver/gold
+# tables) -- NOT the backup store (seaweedfs.yaml), which stays exactly as it is: never widen
+# its network boundary or add a third identity to it. Two independent `weed server` instances,
+# two independent buckets, two independent NetworkPolicies, two independent sealed identities:
+# nothing here is reachable from, or reaches, the backup store's pod/Service/NetworkPolicy.
 #
 # Persistent storage (PVC, cluster default StorageClass -- k3d's `local-path` -- survives pod
 # restarts, NOT `cluster-down.sh`; see docs/BACKUP_RESTORE.md and lakehouse/README.md for the
 # "PVC is not the backup" boundary): unlike the backup store's intentional `emptyDir` (losing
 # backup history only means losing WORM evidence, never live app data -- see seaweedfs.yaml's own
 # comment), losing the lakehouse's data would lose Delta's history/time-travel, which is the
-# whole point of P19-D1 -- hence a PVC, and hence this bucket is ALSO included in the encrypted
-# 14-day local backup routine (scripts/backup/**).
+# whole point of using a dedicated store here -- hence a PVC, and hence this bucket is ALSO
+# included in the encrypted 14-day local backup routine (scripts/backup/**).
 #
 # Single identity ("lakehouse", actions: Admin) sealed by the USER via
-# scripts/k8s/seal-lakehouse-identity.sh (F43 -- never run by an agent). Unlike the backup
-# store's write/admin split (needed because MULTIPLE distinct callers with different trust
-# levels talk to it -- CNPG's Barman Cloud client, the human operator, an install-time Job), this
-# store has exactly ONE caller (Dagster/the lakehouse tooling, 19-A2+, always via
+# scripts/k8s/seal-lakehouse-identity.sh (never by an agent). Unlike the backup store's
+# write/admin split (needed because MULTIPLE distinct callers with different trust levels talk
+# to it -- CNPG's Barman Cloud client, the human operator, an install-time Job), this store has
+# exactly ONE caller (Dagster/the lakehouse tooling, a later block, always via
 # `kubectl port-forward` on 127.0.0.1, never in-cluster) and exactly ONE bucket (`lakehouse`), so
 # a single identity scoped to this entire (otherwise empty) store is equivalent in practice to
 # "scoped to bucket lakehouse" -- there is nothing else on this store it could reach.
@@ -99,9 +98,10 @@ spec:
   accessModes:
     - ReadWriteOnce
   # Cluster default StorageClass (k3d: local-path) -- no explicit storageClassName, same
-  # convention as the rest of deploy/k8s/base (nothing else pins one). T19.0.3's measured size
-  # estimate (docs/corpus/SOURCES.md) projects well under 1 Gi for the Phase 19 bronze/gold
-  # tables; sized generously for the raw+bronze+silver+gold copies Delta keeps.
+  # convention as the rest of deploy/k8s/base (nothing else pins one). The measured size
+  # estimate (docs/corpus/SOURCES.md) projects well under 1 Gi for the bronze/gold tables this
+  # phase's corpus sources need; sized generously for the raw+bronze+silver+gold copies Delta
+  # keeps.
   resources:
     requests:
       storage: 5Gi
@@ -132,13 +132,13 @@ spec:
 # master/volume/filer sub-components register with each other via the POD'S OWN IP, same
 # observation as seaweedfs.yaml's own NetworkPolicy comment -- without this rule the policy
 # would also block SeaweedFS's own internal traffic and the Deployment would never become
-# Available). Host access is via `kubectl port-forward` ONLY (T19.1.1) -- that path goes through
-# the kubelet directly, not through in-cluster pod-to-pod networking, so it is unaffected by
-# this policy (documented here, not re-verified live in this block: this store is not yet
-# consumed by anything -- 19-A2 is the first real port-forward user and is where this gets
+# Available). Host access is via `kubectl port-forward` ONLY -- that path goes through the
+# kubelet directly, not through in-cluster pod-to-pod networking, so it is unaffected by this
+# policy (documented here, not re-verified live in this block: this store is not yet consumed
+# by anything -- a later block is the first real port-forward user and is where this gets
 # exercised for real). No other pod in the `secrag` namespace (CNPG, the backend, the backup
 # store, anything) can reach this Service -- this store has exactly one legitimate caller
-# (Dagster/the lakehouse tooling, running on the host, 19-A2+) and it is never that caller.
+# (Dagster/the lakehouse tooling, running on the host) and it is never that caller.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

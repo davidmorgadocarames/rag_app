@@ -324,8 +324,8 @@ class S3Client:
 
     def create_bucket(self, bucket: str) -> None:
         """Plain CreateBucket, no Object Lock header -- used only by the SEPARATE lakehouse S3
-        store (deploy/k8s/base/services/lakehouse-s3.yaml, T19.1.1), never by the backup store's
-        own init-bucket (which always locks). The lakehouse bucket needs normal overwrite/delete
+        store (deploy/k8s/base/services/lakehouse-s3.yaml), never by the backup store's own
+        init-bucket (which always locks). The lakehouse bucket needs normal overwrite/delete
         semantics for Delta commits/vacuum, which an Object-Lock bucket would refuse."""
         status, _h, body = self._request("PUT", f"/{bucket}", None, b"", {})
         if status not in (200,):
@@ -498,8 +498,8 @@ class S3Client:
         return body
 
     def get_object_plain(self, bucket: str, key: str) -> bytes:
-        """T19.1.1: GetObject with no `versionId` -- the lakehouse bucket is plain (no Object
-        Lock, so never auto-versioned by SeaweedFS, unlike the backup bucket). Used only by
+        """GetObject with no `versionId` -- the lakehouse bucket is plain (no Object Lock, so
+        never auto-versioned by SeaweedFS, unlike the backup bucket). Used only by
         `mirror-bucket`, never by the WORM backup codepaths above."""
         status, _h, body = self._request("GET", f"/{bucket}/{key}", None, b"", {})
         if status != 200:
@@ -638,9 +638,9 @@ def cmd_init_bucket(args: argparse.Namespace) -> int:
 
 
 def cmd_init_plain_bucket(args: argparse.Namespace) -> int:
-    """T19.1.1: idempotent plain-bucket creation for the lakehouse S3 store ONLY (never the
-    backup store -- no Object Lock, no Deny policy; this store has exactly one identity, which
-    is already the one creating the bucket)."""
+    """Idempotent plain-bucket creation for the lakehouse S3 store ONLY (never the backup
+    store -- no Object Lock, no Deny policy; this store has exactly one identity, which is
+    already the one creating the bucket)."""
     client = _client_from_args(args)
     if client.head_bucket(args.bucket):
         print(f"init-plain-bucket: {args.bucket} already exists -- nothing to do")
@@ -651,7 +651,7 @@ def cmd_init_plain_bucket(args: argparse.Namespace) -> int:
 
 
 def cmd_mirror_bucket(args: argparse.Namespace) -> int:
-    """T19.1.1 (backup inclusion): downloads every object in `bucket` into `--dest-dir`,
+    """Backup inclusion: downloads every object in `bucket` into `--dest-dir`,
     preserving the key as a relative path (Delta tables are nested: `_delta_log/*.json`,
     partitioned `part-*.parquet`, ...). Used by scripts/backup/local/lakehouse_backup.sh to
     stage a local copy before tar+age -- never for the WORM backup bucket (that one is restored

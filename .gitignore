@@ -59,10 +59,10 @@ data/corpus_manifest.json
 # committed, same as the curated raw_md/ above.
 data/raw_md_extended/*
 !data/raw_md_extended/.gitkeep
-# 19-A1 fix: the --extended fetch also rebases the curated corpus's 2 PDFs into their own
-# extended-side dir (scripts/fetch_corpus.py's EXTENDED_PDF_DIR) -- this mirror of
-# data/raw_pdfs/ above was missing its own ignore rule (self-reported gap, found while
-# regenerating data/corpus_manifest_extended.json for the T19.0.2 catalogue diff).
+# The --extended fetch also rebases the curated corpus's 2 PDFs into their own extended-side
+# dir (scripts/fetch_corpus.py's EXTENDED_PDF_DIR) -- this mirror of data/raw_pdfs/ above was
+# missing its own ignore rule (self-reported gap, found while regenerating
+# data/corpus_manifest_extended.json for the source catalogue's already-in-v2 diff).
 data/raw_pdfs_extended/*
 !data/raw_pdfs_extended/.gitkeep
 data/corpus_manifest_extended.json

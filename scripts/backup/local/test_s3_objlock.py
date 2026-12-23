@@ -668,7 +668,7 @@ class VerifyBucketConfigDeniedTest(unittest.TestCase):
 
 
 class _FakePlainBucketClient:
-    """T19.1.1: the lakehouse store's bucket has no Object Lock and no Deny policy -- a much
+    """The lakehouse store's bucket has no Object Lock and no Deny policy -- a much
     smaller surface than the backup store's init-bucket. Records whether create_bucket (plain,
     no lock header) was called."""
 
@@ -684,7 +684,7 @@ class _FakePlainBucketClient:
 
 
 class CmdInitPlainBucketTests(unittest.TestCase):
-    """cmd_init_plain_bucket (T19.1.1): idempotent plain CreateBucket for the lakehouse S3
+    """cmd_init_plain_bucket: idempotent plain CreateBucket for the lakehouse S3
     store, never the backup store's Object-Lock path."""
 
     def _run(self, client: _FakePlainBucketClient) -> tuple[int, str]:
@@ -751,7 +751,7 @@ class _FakeMirrorClient:
 
 
 class CmdMirrorBucketTests(unittest.TestCase):
-    """cmd_mirror_bucket (T19.1.1 backup inclusion): downloads every object into --dest-dir."""
+    """cmd_mirror_bucket (backup inclusion): downloads every object into --dest-dir."""
 
     def test_copies_every_object_by_key(self) -> None:
         import tempfile

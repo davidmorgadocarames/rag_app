@@ -1,10 +1,9 @@
-"""T19.1.1 (DEC-175 Q2, DEC-147 boundary): a pure YAML-shape assertion on
-``deploy/k8s/base/services/lakehouse-s3.yaml``'s NetworkPolicy -- no cluster needed. Same
-convention as test_k8s_seaweedfs_networkpolicy.py for the BACKUP store's own NetworkPolicy:
-guards against a future edit silently widening the lakehouse store's ingress (it must stay
-reachable from nothing except its own pod -- host access is `kubectl port-forward` only) or
-blurring the DEC-147 boundary between the two independent stores (neither NetworkPolicy may
-ever name the other store's pod label)."""
+"""A pure YAML-shape assertion on ``deploy/k8s/base/services/lakehouse-s3.yaml``'s
+NetworkPolicy -- no cluster needed. Same convention as test_k8s_seaweedfs_networkpolicy.py for
+the BACKUP store's own NetworkPolicy: guards against a future edit silently widening the
+lakehouse store's ingress (it must stay reachable from nothing except its own pod -- host
+access is `kubectl port-forward` only) or blurring the boundary between the two independent
+stores (neither NetworkPolicy may ever name the other store's pod label)."""
 
 from __future__ import annotations
 
@@ -50,7 +49,7 @@ def test_only_the_pods_own_self_traffic_is_allowed() -> None:
 
 
 def test_the_two_stores_never_reference_each_others_pod_label() -> None:
-    """DEC-147: the lakehouse store and the backup store must stay fully independent -- neither
+    """The lakehouse store and the backup store must stay fully independent -- neither
     NetworkPolicy may grant the other store's pod ingress."""
     lakehouse_policy_text = yaml.dump(_network_policy(LAKEHOUSE_MANIFEST))
     backup_policy_text = yaml.dump(_network_policy(BACKUP_MANIFEST))
@@ -59,9 +58,9 @@ def test_the_two_stores_never_reference_each_others_pod_label() -> None:
 
 
 def test_backup_store_networkpolicy_unchanged_by_the_lakehouse_addition() -> None:
-    """DEC-147 guard: the backup store's own NetworkPolicy keeps exactly its pre-existing three
-    legitimate sources (CNPG, backup-objlock-init, backup-objlock-drill) plus its self-rule --
-    nothing about adding the lakehouse store may touch it."""
+    """The backup store's own NetworkPolicy keeps exactly its pre-existing three legitimate
+    sources (CNPG, backup-objlock-init, backup-objlock-drill) plus its self-rule -- nothing
+    about adding the lakehouse store may touch it."""
     rules = _network_policy(BACKUP_MANIFEST)["spec"]["ingress"]
     assert len(rules) == 2
     s3_rule = next(r for r in rules if any(p.get("port") == 8333 for p in r.get("ports", [])))

@@ -1,8 +1,9 @@
-"""TF55 (S3 has no atomic rename for Delta commits): the local-filesystem run of
-verify_tf55_conditional_put.py proves the SCRIPT's own two-writer race detection logic (every
-commit lands, no version collision, no silently lost row) -- it does not and cannot prove the
-real lakehouse S3 store's conditional-PUT support, which needs the user's sealed identity
-(F43, a stop point in this block). See lakehouse/README.md "Known boundaries"."""
+"""S3 has no atomic rename for Delta commits, so the store's conditional-PUT support matters
+for safe concurrent commits. The local-filesystem run of verify_tf55_conditional_put.py proves
+the SCRIPT's own two-writer race detection logic (every commit lands, no version collision, no
+silently lost row) -- it does not and cannot prove the real lakehouse S3 store's conditional-PUT
+support, which needs the user's sealed identity (a stop point in this block). See
+lakehouse/README.md "Known boundaries"."""
 
 from __future__ import annotations
 

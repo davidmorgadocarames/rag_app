@@ -212,12 +212,12 @@ def test_file_mode_refusals(tmp_path: Path, keys: tuple[Path, str]) -> None:
     assert not out_dir.exists() or not list(out_dir.iterdir())
 
 
-# --- scripts/backup/local/lakehouse_backup.sh (T19.1.1 backup inclusion) -------------------
+# --- scripts/backup/local/lakehouse_backup.sh (lakehouse backup inclusion) -----------------
 # The lakehouse S3 store's data is mirrored, tarred and age-encrypted into the same 14-day
 # local backup routine -- a NEW mechanism (not scripts/db/backup.sh, which is Postgres-only).
-# --source-dir is a test/offline seam: skips the real S3 mirror-bucket call entirely (this
-# block never has the user's sealed lakehouse identity -- F43), so these tests prove the
-# tar+age+prune mechanism without any network/S3 access.
+# --source-dir is a test/offline seam: skips the real S3 mirror-bucket call entirely (no agent
+# ever has the user's sealed lakehouse identity), so these tests prove the tar+age+prune
+# mechanism without any network/S3 access.
 
 LAKEHOUSE_BACKUP_SH = REPO / "scripts" / "backup" / "local" / "lakehouse_backup.sh"
 

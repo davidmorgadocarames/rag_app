@@ -1,9 +1,9 @@
 # Phase 19 source catalogue
 
-One row per source the lakehouse bronze layer is allowed to fetch (T19.0.2). `source_id` is the
+One row per source the lakehouse bronze layer is allowed to fetch. `source_id` is the
 allow-list `lakehouse.catalogue` enforces (`lakehouse/src/lakehouse/catalogue.py`) — a fetcher
 asking for a `source_id` not listed here is rejected. Every source is public and carries no
-personal data by construction (DEC-139): CVs, e-mail drafts, uploads, conversations, traces and
+personal data by construction: CVs, e-mail drafts, uploads, conversations, traces and
 images never appear in this table and never enter the lakehouse.
 
 "Already in v2?" is **computed**, not hand-typed: it is the output of
@@ -24,7 +24,7 @@ with `python scripts/fetch_corpus.py` and `python scripts/fetch_corpus.py --exte
 
 See `LICENSES-DATA.md` for the full attribution text each source requires.
 
-## Size estimate (T19.0.3)
+## Size estimate
 
 **Corpus v2 (OWASP), measured, not guessed** (2026-12-23, this block): running
 `python -m rag_app.ingestion --manifest data/corpus_manifest_extended.json …` over the 173
@@ -33,10 +33,11 @@ owasp-asvs) produced **4,791 chunks**, average chunk size 668 characters (chunk_
 `backend/src/rag_app/config.py`). For scale: corpus v1 (active today) is 322 chunks
 (`PHASE_TASKS.md` T17.pre.0c).
 
-**CWE + CAPEC (P19-D2: embedded; KEV/NVD stay structured tables, never embedded).** CWE has
+**CWE + CAPEC (embedded; KEV/NVD stay structured tables, never embedded).** CWE has
 ~1,400 weakness entries, CAPEC ~600 attack-pattern entries; both are short structured
-descriptions (estimated, not measured — the actual fetchers/chunkers are built in 19-A2) — a
-conservative 1-2 chunks/entry gives **~2,000-3,000 additional chunks**. Combined with corpus v2:
+descriptions (estimated, not measured — the actual fetchers/chunkers are built in a later
+block) — a conservative 1-2 chunks/entry gives **~2,000-3,000 additional chunks**. Combined
+with corpus v2:
 **~7,000-8,000 total embedded chunks/vectors** once Phase 19's CWE/CAPEC bronze→gold flow is
 active, vs 322 today.
 
@@ -67,4 +68,4 @@ change is needed for this phase; a future corpus that grows past it should bump
 **Local disk budget:** at the measured ~8.8 KB/row total size (TOAST + vector + index, from the
 10,000-row sample: 88 MB + 35 MB over 10,000 rows), ~8,000 chunks cost **under 100 MB** —
 negligible against the local-path PVC sizes already in use elsewhere in `deploy/k8s/base/`. No
-Azure sizing (DEC-091): this phase targets local Docker/local Kubernetes only.
+Azure sizing: this phase targets local Docker/local Kubernetes only.
