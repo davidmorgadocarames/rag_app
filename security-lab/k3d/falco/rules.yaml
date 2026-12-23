@@ -1,0 +1,67 @@
+# security-lab/k3d/falco/rules.yaml — custom Falco rules for the SecRAG k3d lab, loaded
+# ALONGSIDE Falco's own stock ruleset (not instead of it): the stock rules already ship a
+# "Terminal shell in container" rule, which covers the general "a shell was spawned in a
+# pod" signal node-wide on its own -- no override for that general case is written here.
+#
+# Not applied here (same convention as ../audit-policy.yaml): the k3d cluster belongs to the
+# orchestrator; see ./README.md for how a later `helm install` would load this file.
+#
+# Namespace scoping: Falco's probe taps the whole node's syscalls regardless of namespace --
+# there is no per-namespace "watch" switch in Falco itself -- so every rule below filters on
+# `k8s.ns.name` in its own condition rather than relying on deployment-time scoping.
+#
+# The compiler-pod group below targets the LaTeX compiler service's pod. That service is not
+# deployed in this environment yet, so the exact pod name is not known; this file assumes it
+# will follow this codebase's own `deploy/k8s/base/<component>/` directory-naming convention
+# (see backend/frontend/ollama) and be named "tex-compiler" -- update the
+# `k8s.pod.name startswith` prefix below once that deployment exists if it is named
+# differently.
+
+- macro: secrag_app_namespace
+  condition: (k8s.ns.name = "secrag")
+
+- macro: tex_compiler_pod
+  condition: (secrag_app_namespace and k8s.pod.name startswith "tex-compiler")
+
+- list: tex_compiler_shell_binaries
+  items: [bash, sh, dash, ash, zsh, ksh]
+
+- rule: Shell spawned in the LaTeX compiler pod
+  desc: >
+    The compiler runs pdflatex non-interactively with shell-escape disabled; any process from
+    the shell-binary list spawned inside this pod at all is unexpected and treated as a
+    compromise signal.
+  condition: >
+    spawned_process and tex_compiler_pod and proc.name in (tex_compiler_shell_binaries)
+  output: >
+    Shell spawned in the LaTeX compiler pod (user=%user.name command=%proc.cmdline
+    pod=%k8s.pod.name container=%container.id)
+  priority: CRITICAL
+  tags: [secrag, compiler]
+
+- rule: Network connection from the LaTeX compiler pod
+  desc: >
+    The compiler pod has no egress and no reason to open any network connection at all; any
+    inbound or outbound connection is a compromise signal.
+  condition: >
+    (inbound_outbound) and tex_compiler_pod
+  output: >
+    Network connection from the LaTeX compiler pod (connection=%fd.name
+    pod=%k8s.pod.name container=%container.id)
+  priority: CRITICAL
+  tags: [secrag, compiler]
+
+- rule: File opened outside /work in the LaTeX compiler pod
+  desc: >
+    The compiler pod's only writable/readable surface for job data is the /work tmpfs; a
+    file opened outside /work (besides the fixed, read-only TeX Live install under /usr and
+    the usual /proc, /dev virtual filesystems) is a compromise signal.
+  condition: >
+    (open_read or open_write) and tex_compiler_pod and
+    not fd.name startswith "/work" and not fd.name startswith "/usr" and
+    not fd.name startswith "/proc" and not fd.name startswith "/dev"
+  output: >
+    File opened outside /work in the LaTeX compiler pod (file=%fd.name
+    command=%proc.cmdline pod=%k8s.pod.name container=%container.id)
+  priority: CRITICAL
+  tags: [secrag, compiler]
