@@ -37,8 +37,7 @@ _STOCK_MACROS = {
     # Falco's open_read/open_write are not mutually exclusive: an O_RDWR open (Python
     # `open(path, "r+")`, Perl `+<`) is both at once (PPM_O_RDWR = RDONLY|WRONLY under the
     # hood). Modelled here with a third synthetic class, "open_read_write", that satisfies
-    # both -- a test helper that kept them mutually exclusive could never exercise that case
-    # (DA-22BB-12).
+    # both -- a test helper that kept them mutually exclusive could never exercise that case.
     "spawned_process": '(_cls(E) == "spawn")',
     "inbound_outbound": '(_cls(E) in ("inbound", "outbound"))',
     "open_read": '(_cls(E) in ("open_read", "open_read_write"))',
@@ -328,8 +327,8 @@ def test_non_tty_shell_rule_still_fires_on_an_unexpected_shell_in_the_roles_pod(
     assert match(planted)
 
 
-# --- DA-22BB-11: the allow-list macros must match the EXACT command line, not merely
-# contain the same substring an attacker command could also contain --------------------------
+# --- the allow-list macros must match the EXACT command line, not merely contain the same
+# substring an attacker command could also contain -------------------------------------------
 
 
 def test_non_tty_shell_rule_still_fires_when_a_command_merely_contains_valkey_cli() -> None:
@@ -399,7 +398,7 @@ def test_open_rule_still_flags_a_write_to_a_name_resolution_file() -> None:
 
 
 def test_open_rule_still_flags_a_read_write_open_of_a_name_resolution_file() -> None:
-    # DA-22BB-12: Falco's open_read/open_write are not mutually exclusive -- an O_RDWR open
+    # Falco's open_read/open_write are not mutually exclusive -- an O_RDWR open
     # (Python `open(path, "r+")`, Perl `+<`) is both at once, so a naive
     # `not (open_read and (...))` wrongly treats it as read-only and excludes it. The rule
     # must require open_read AND NOT open_write before allowing it.
