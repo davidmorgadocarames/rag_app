@@ -1975,8 +1975,7 @@ def generate_feature_map(
             if entry.user_capability is not None:
                 capability_en, capability_es = entry.user_capability
                 lines.append(
-                    f"- Chat capability sentence (EN/ES): \"{capability_en}\" / "
-                    f'"{capability_es}"'
+                    f'- Chat capability sentence (EN/ES): "{capability_en}" / ' f'"{capability_es}"'
                 )
             lines.append("")
 

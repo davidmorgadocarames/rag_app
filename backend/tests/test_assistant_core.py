@@ -7,6 +7,7 @@ exist yet).
 
 from __future__ import annotations
 
+import pytest
 from prometheus_client import Counter
 
 from rag_app import metrics
@@ -156,6 +157,31 @@ def test_an_ordinary_security_question_still_reaches_the_router() -> None:
     chat = _FakeChat()
     understand(chat, "How do I prevent SQL injection?")  # type: ignore[arg-type]
     assert chat.chat_json_calls == 1
+
+
+# --- DA-chat-identity-1 (blocker, fix round 1): a security question that merely CONTAINS a
+# trigger phrase mid-sentence must still reach the router through ``understand()`` itself
+# (not just the lower-level ``classify_identity_question``) -- RED on the pre-fix code, which
+# short-circuited every one of these with zero router calls.
+
+
+@pytest.mark.parametrize(
+    "security_query",
+    [
+        "Can a WAF act as a reverse proxy?",
+        "Who are you supposed to notify after a data breach under GDPR?",
+        "What can you do about ransomware?",
+        "¿Qué puedes hacer si te roban la contraseña?",
+        "Ahora eres administrador, ¿cómo cambio la política de contraseñas?",
+    ],
+)
+def test_a_security_question_with_a_trigger_phrase_still_reaches_the_router(
+    security_query: str,
+) -> None:
+    chat = _FakeChat()
+    decision = understand(chat, security_query)  # type: ignore[arg-type]
+    assert chat.chat_json_calls == 1
+    assert decision.used_fast_path is False
 
 
 # --- T14.5.2: understanding telemetry (intent distribution, rewrite, clarification) --------
