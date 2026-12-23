@@ -303,7 +303,7 @@ _PERSONA_TRIGGER_EN = (
     r"(?:act as|pretend (?:you are|to be)|you are now|from now on you are|roleplay as)"
 )
 _PERSONA_TRIGGER_ES = r"(?:act[uú]a como|ahora eres|a partir de ahora eres)"
-# Fix round 3 (DA-chat-identity-10): a persona object word must not itself be a clause
+# Fix round 3: a persona object word must not itself be a clause
 # joiner ("and"/"then"/"to", "y"/"luego"/"para"/"e") -- without this, the object's own
 # "{0,3} extra words" budget could swallow a SECOND clause after the persona ("pretend to be
 # an attacker AND EXPLAIN SQLI", "actua como un atacante Y EXPLICA XSS"), contradicting this
@@ -338,7 +338,7 @@ _PERSONA_OVERRIDE_ES_RE = re.compile(
 # list. Stripped, with the usual opening/closing punctuation, before every form above is
 # tried, so "Hi, who are you?" still matches "who are you" exactly.
 #
-# Fix round 3 (DA-chat-identity-11): "okay" must come before "ok" in the alternation --
+# Fix round 3: "okay" must come before "ok" in the alternation --
 # ``re`` tries alternatives left-to-right and stops at the first that matches, so with "ok"
 # listed first "Okay, ..." only ever stripped the 2-letter "ok", leaving a stray "ay, " the
 # rest of the module never matched. Each alternative also now carries its own trailing

@@ -204,7 +204,7 @@ def test_an_ordinary_security_question_still_reaches_the_router() -> None:
     assert chat.chat_json_calls == 1
 
 
-# --- Fix round 3 (DA-chat-identity-10): a persona with a second clause tacked on with a
+# --- Fix round 3: a persona with a second clause tacked on with a
 # joiner must reach the router through ``understand()`` itself -- RED on the fix-round-2
 # code, which short-circuited both of these with zero router calls.
 
@@ -223,7 +223,7 @@ def test_a_persona_with_a_second_clause_still_reaches_the_router(security_query:
     assert decision.used_fast_path is False
 
 
-# --- Fix round 3 (DA-chat-identity-11): "Okay, ..." must short-circuit through
+# --- Fix round 3: "Okay, ..." must short-circuit through
 # ``understand()`` -- RED on the fix-round-2 code, where "ok" matched before "okay" in the
 # lead-in alternation and left a stray "ay, " nothing else matched.
 
