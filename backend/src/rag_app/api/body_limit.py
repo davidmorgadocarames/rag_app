@@ -105,7 +105,7 @@ class BodyLimitMiddleware:
             message: Message = await receive()
             if message["type"] != "http.request":
                 # e.g. an early client disconnect mid-body: forward as-is, nothing to cap.
-                buffered_app: Callable[[], Awaitable[Message]] = _replay(buffered, message)
+                buffered_app: Callable[[], Awaitable[Message]] = _replay(buffered, message, receive)
                 await self.app(scope, buffered_app, send)
                 return
             chunk = message.get("body", b"") or b""
@@ -117,14 +117,24 @@ class BodyLimitMiddleware:
             if not message.get("more_body", False):
                 break
 
-        await self.app(scope, _replay(buffered, None), send)
+        await self.app(scope, _replay(buffered, None, receive), send)
 
 
-def _replay(chunks: list[bytes], tail: Message | None) -> Callable[[], Awaitable[Message]]:
+def _replay(
+    chunks: list[bytes], tail: Message | None, real_receive: Receive
+) -> Callable[[], Awaitable[Message]]:
     """A ``receive`` replacement that first hands back the already-buffered body chunks (one
     message per original chunk, matching their original ``more_body`` boundary), then ``tail``
-    if any, then falls through to an idle ``http.disconnect`` forever -- the real ``receive``
-    is never called again once the body has been fully consumed here."""
+    if any. Once that replay is exhausted, every further call passes straight through to
+    ``real_receive`` -- never a synthesized ``http.disconnect``. A route that keeps `receive`
+    alive for the rest of the connection needs this: ``StreamingResponse`` under the ASGI
+    spec version this app's server reports (< 2.4) races a background
+    ``listen_for_disconnect(receive)`` against the body being streamed out and cancels the
+    whole response the moment that call returns anything with type ``http.disconnect`` -- so
+    faking one here as soon as the request body is consumed would silently truncate every
+    SSE/streaming response (chat, the admin export) behind this middleware to zero bytes. A
+    real client disconnect is still reported correctly because it comes from
+    ``real_receive`` itself."""
     queue = list(chunks)
 
     async def receive() -> Message:
@@ -135,6 +145,6 @@ def _replay(chunks: list[bytes], tail: Message | None) -> Callable[[], Awaitable
         if tail is not None:
             message, tail = tail, None
             return message
-        return {"type": "http.disconnect"}
+        return await real_receive()
 
     return receive
