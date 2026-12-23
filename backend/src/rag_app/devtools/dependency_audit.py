@@ -15,11 +15,15 @@ Sources:
 
 Every finding must match an entry of ``audit-exceptions.toml`` (repo root) by package and
 advisory id (the id or any alias, e.g. ``GHSA-…`` / ``CVE-…`` / ``PYSEC-…``). An entry has an
-``advisory``, ``package``, ``ecosystem`` (``pypi`` | ``npm``), ``reason`` and an ``expires``
-date; a **past expiry fails** even if the advisory is no longer reported, so exceptions
-cannot be forgotten. Entries that match nothing are listed as stale (not a failure: the CI
-and local environments can differ). A duplicated (ecosystem, package, advisory) entry is
-invalid (DA-B-8).
+``advisory``, ``package``, ``ecosystem`` (``pypi`` | ``npm``), ``reason``, an ``expires`` date,
+a ``severity`` (``critical`` | ``high`` | ``medium`` | ``low``, the advisory's own reported
+severity) and an ``added`` date (the day the exception was opened); a **past expiry fails**
+even if the advisory is no longer reported, so exceptions cannot be forgotten. ASVS
+V15.1.1/V15.2.1 (DEC-156, ``docs/security/DEPENDENCY_POLICY.md``): an exception also fails if
+``expires - added`` exceeds its severity's maximum lifetime (critical 7 d / high 30 d /
+medium 90 d / low 180 d) — a dated exception cannot outlive its own severity's SLA. Entries
+that match nothing are listed as stale (not a failure: the CI and local environments can
+differ). A duplicated (ecosystem, package, advisory) entry is invalid (DA-B-8).
 
 Packages pip-audit cannot look up on PyPI (DA-B-6): a version with a local label, such as
 ``torch 2.14.0+cpu`` from the PyTorch CPU wheel index, is audited by its public base version
@@ -56,7 +60,11 @@ OSV_QUERY_URL = "https://api.osv.dev/v1/query"
 # slim jobs image (backend/Dockerfile.jobs), previously only audited in CI's jobs-image job.
 PIP_LOCK_FILES = ("backend/requirements-dev.lock.txt", "backend/requirements-jobs.txt")
 _ECOSYSTEMS = ("pypi", "npm")
-_REQUIRED = ("advisory", "package", "ecosystem", "reason", "expires")
+_SEVERITIES = ("critical", "high", "medium", "low")
+# ASVS V15.1.1/V15.2.1 (DEC-156): docs/security/DEPENDENCY_POLICY.md -- max days an exception may
+# stay open (expires - added) per severity. Keep in sync with that doc.
+_SEVERITY_SLA_DAYS = {"critical": 7, "high": 30, "medium": 90, "low": 180}
+_REQUIRED = ("advisory", "package", "ecosystem", "reason", "expires", "severity", "added")
 
 OsvLookup = Callable[[str, str], dict[str, Any]]
 
@@ -81,6 +89,8 @@ class AuditException:
     ecosystem: str
     reason: str
     expires: dt.date
+    severity: str
+    added: dt.date
 
     def matches(self, finding: Finding) -> bool:
         return (
@@ -111,8 +121,21 @@ def load_exceptions(path: Path) -> tuple[list[AuditException], list[str]]:
         if not isinstance(expires, dt.date) or isinstance(expires, dt.datetime):
             errors.append(f"exception #{index}: expires must be a TOML date (YYYY-MM-DD)")
             continue
+        added = raw["added"]
+        if not isinstance(added, dt.date) or isinstance(added, dt.datetime):
+            errors.append(f"exception #{index}: added must be a TOML date (YYYY-MM-DD)")
+            continue
+        if added > expires:
+            # DA-asvs-supply-sla-1: an added date after expires gives a negative
+            # (expires - added) lifetime, which silently bypasses the severity SLA check
+            # in evaluate() (a negative number is never ">" a positive day limit).
+            errors.append(f"exception #{index}: added must not be after expires")
+            continue
         if raw["ecosystem"] not in _ECOSYSTEMS:
             errors.append(f"exception #{index}: ecosystem must be one of {_ECOSYSTEMS}")
+            continue
+        if raw["severity"] not in _SEVERITIES:
+            errors.append(f"exception #{index}: severity must be one of {_SEVERITIES}")
             continue
         key = (str(raw["ecosystem"]), _norm(str(raw["package"])), str(raw["advisory"]))
         if key in seen:
@@ -126,6 +149,8 @@ def load_exceptions(path: Path) -> tuple[list[AuditException], list[str]]:
                 ecosystem=str(raw["ecosystem"]),
                 reason=str(raw["reason"]),
                 expires=expires,
+                severity=str(raw["severity"]),
+                added=added,
             )
         )
     return entries, errors
@@ -268,6 +293,14 @@ def evaluate(
             failures.append(
                 f"exception expired {exc.expires}: {exc.ecosystem} {exc.package} {exc.advisory}"
                 f" ({exc.reason})"
+            )
+        lifetime_days = (exc.expires - exc.added).days
+        limit_days = _SEVERITY_SLA_DAYS[exc.severity]
+        if lifetime_days > limit_days:
+            failures.append(
+                f"exception exceeds the {exc.severity} SLA ({lifetime_days}d > {limit_days}d,"
+                f" docs/security/DEPENDENCY_POLICY.md): {exc.ecosystem} {exc.package}"
+                f" {exc.advisory} ({exc.reason})"
             )
     used: set[AuditException] = set()
     for finding in findings:

@@ -448,6 +448,13 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # --- Auth / security ---
     # Master key (urlsafe base64, 32 bytes) that wraps per-user data keys. Set in .env.
     data_master_key: str = ""
+    # ASVS V11.2.2 (block asvs-crypto, crypto agility): comma-separated, OLD master keys
+    # that may still DECRYPT (never encrypt -- `rag_app.crypto`'s `MultiFernet` always
+    # encrypts with `data_master_key` above). Empty = no rotation in flight (today's
+    # single-key behaviour, unchanged). Populated only during the window between running
+    # `rag_app.keyrewrap` and the operator's own deliberate decision to drop an old key --
+    # see docs/security/KEY_MANAGEMENT.md.
+    data_master_key_previous: str = ""
     # T12.4.4: the DEFAULT depends on ENV (see `_default_require_email_verification_with_prod`
     # below) -- off in dev, on in prod, unless explicitly set either way (model_fields_set,
     # same pattern as `_database_url_problem`'s "explicitly set" check). An explicit
@@ -735,7 +742,9 @@ def validate_api_settings(settings: Settings) -> None:
     Checks ``DATABASE_URL`` (a PostgreSQL URL; explicitly set when ``ENV=prod``),
     ``CSRF_SECRET`` (at least ``SECRET_MIN_LENGTH`` characters, T12.1.4),
     ``LOCKOUT_HMAC_SECRET`` (same length rule, T12.4.2),
-    ``DATA_MASTER_KEY`` (a valid Fernet key) and ``ENV`` (``dev``/``prod``),
+    ``DATA_MASTER_KEY`` (a valid Fernet key), ``DATA_MASTER_KEY_PREVIOUS`` (every
+    comma-separated entry, if any, must also be a valid Fernet key -- block asvs-crypto)
+    and ``ENV`` (``dev``/``prod``),
     ``DAILY_ANSWER_CAP`` (never negative; positive with ``ENV=prod``),
     ``EMBED_TIMEOUT_SECONDS`` (always positive, and at most ``EMBED_TIMEOUT_MAX_SECONDS`` --
     DA-11bH-4), ``CLIENT_IP_HMAC_KEYS`` (at least one key set with ``ENV=prod`` --
@@ -767,6 +776,16 @@ def validate_api_settings(settings: Settings) -> None:
         problems.append(
             "DATA_MASTER_KEY is not a valid Fernet key (32 url-safe base64-encoded bytes)"
         )
+    for _previous_key in (
+        k.strip() for k in settings.data_master_key_previous.split(",") if k.strip()
+    ):
+        try:
+            Fernet(_previous_key.encode())
+        except Exception:  # noqa: BLE001 - never echo the key
+            problems.append(
+                "DATA_MASTER_KEY_PREVIOUS contains an entry that is not a valid Fernet key"
+            )
+            break
     if settings.daily_answer_cap < 0:
         problems.append("DAILY_ANSWER_CAP must be 0 (off, ENV=dev only) or a positive number")
     elif settings.env == "prod" and settings.daily_answer_cap == 0:

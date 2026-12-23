@@ -4,13 +4,16 @@ in-flight gauge, no PII.
 
 from __future__ import annotations
 
+import os
 import time
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from prometheus_client import CollectorRegistry, Counter
 
 from rag_app import metrics
+from rag_app.config import Settings
 
 
 def test_stage_histogram_has_only_a_stage_label() -> None:
@@ -52,6 +55,30 @@ def test_start_metrics_server_is_idempotent() -> None:
     first = metrics.start_metrics_server(0, addr="127.0.0.1")
     second = metrics.start_metrics_server(0, addr="127.0.0.1")
     assert first == second
+
+
+def test_the_whole_suite_runs_with_an_os_assigned_metrics_port() -> None:
+    """test-port-fix: `conftest.py` sets `METRICS_PORT=0` for the whole pytest session, so a
+    real API lifespan (`with TestClient(create_app())`) never binds the real, FIXED port
+    9100 (`Settings.metrics_port`'s production default) and collides with another
+    pytest/gate run on the same machine (`OSError: [Errno 98] Address already in use`,
+    reproduced in test_env_guard.py). This guard fails if that env var is ever removed or a
+    future test re-pins `metrics_port=9100` without a good reason (the production default,
+    read from `docker-compose.yml`/Azure, is untouched — this only checks the TEST
+    environment)."""
+    assert os.environ.get("METRICS_PORT") == "0"
+    # A `Settings()` built the same way most lifespan tests build one -- no explicit
+    # `metrics_port` kwarg -- must pick up that env var, not the production default.
+    settings = Settings(
+        _env_file=None,
+        database_url="postgresql+psycopg://u:p@127.0.0.1:15432/metrics_port_guard",
+        csrf_secret="c" * 40,
+        lockout_hmac_secret="l" * 40,
+        client_ip_hmac_keys="k" * 32,
+        data_master_key=Fernet.generate_key().decode(),
+        auth_mode="enterprise",
+    )
+    assert settings.metrics_port == 0
 
 
 def test_api_port_never_serves_metrics(monkeypatch: pytest.MonkeyPatch) -> None:

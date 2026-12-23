@@ -51,6 +51,11 @@ cryptography==50.0.1
 # calls, no QR rendering (the frontend renders the QR client-side from the otpauth:// URI).
 pyotp==2.9.0
 
+# Code fix (20.1, P20-D2): secret detection on pasted code snippets (Apache-2.0). Used
+# in-process on the text only (no files, no subprocess); its optional online "verify" step is
+# explicitly disabled by rag_app.codefix.input.secrets, so a scan never makes a network call.
+detect-secrets==1.5.0
+
 # Declared directly (DA-15-model-be-8): imported by rag_app.devtools.scenario_catalogue
 # (part of the shipped src tree), previously only a transitive dependency of uvicorn[standard].
 PyYAML==6.0.3
