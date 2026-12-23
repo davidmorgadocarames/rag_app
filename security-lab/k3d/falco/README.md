@@ -6,31 +6,40 @@ never install anything onto that cluster (no `helm install`, no `kubectl apply`)
 working block. This directory only prepares what the orchestrator's own Falco run would
 load — nothing here is applied as part of this change.
 
-- `values.yaml` — Helm values for the `falcosecurity/falco` chart: `driver.kind:
+- `values.yaml` — Helm values for the `falcosecurity/falco` chart, pinned to chart version
+  `4.7.3` (install with `helm install falco falcosecurity/falco --version 4.7.3 -f
+  values.yaml --set-file customRules.rules\.yaml=security-lab/k3d/falco/rules.yaml`; this
+  version could not be checked against the live chart repository from this offline block —
+  whoever runs the real install should confirm it is still current and that `values.yaml`'s
+  keys still match that version's own schema before installing): `driver.kind:
   modern_ebpf` (needs BTF — confirmed present both on this host's kernel and inside a
   running k3d node, since Docker-based k3d shares the host kernel; plan A applies, not the
   no-BTF k8s-API-audit-only fallback) and the Kubernetes metadata collector enabled (every
   rule below reads `k8s.ns.name`/`k8s.pod.name`).
 - `rules.yaml` — the custom rule file, loaded alongside Falco's own stock ruleset (which
-  already ships a general "Terminal shell in container" rule — no override needed for the
-  plain "a shell was spawned somewhere in the cluster" signal). The custom group here is the
-  LaTeX-compiler-pod-specific set (shell exec, network connection, a file opened outside
-  `/work`), scoped by `k8s.ns.name = "secrag"` and a `k8s.pod.name` prefix inside each
-  rule's own condition — Falco's probe taps the whole node's syscalls regardless of
-  namespace, so there is no Helm-values-level namespace filter to set.
-- `tests/test_compiler_rules.py` — proves each custom rule's condition against a planted,
-  synthetic stand-in event (see that file's own docstring for exactly what it does and does
-  not prove).
+  ships a general "Terminal shell in container" rule for the interactive case, but requires
+  `proc.tty != 0`, so it misses a non-interactive `kubectl exec pod -- sh -c ...`; this
+  file's own "Non-interactive shell spawned in the app namespace" rule closes that gap for
+  the rest of the namespace). The compiler-pod-specific group (shell exec -- interactive or
+  not, network connection, a file opened outside `/work`) is scoped by
+  `k8s.ns.name = "secrag"` and a `k8s.pod.name` prefix inside each rule's own condition —
+  Falco's probe taps the whole node's syscalls regardless of namespace, so there is no
+  Helm-values-level namespace filter to set.
+- `backend/tests/security/test_falco_compiler_rules.py` — proves each custom rule's
+  condition against a planted, synthetic stand-in event (see that file's own docstring for
+  exactly what it does and does not prove); lives under `backend/tests/` so the gate and CI
+  actually collect it.
 
 ## Boundary: the real compiler pod does not exist in this environment yet
 
 The LaTeX compiler service these rules target has not been deployed anywhere this project
 runs (no such Deployment exists in `deploy/k8s/` at the time this directory was written).
-`rules.yaml` assumes it will follow this codebase's own `app.kubernetes.io/name` +
-`deploy/k8s/base/<component>/` directory-naming convention and be named `tex-compiler`;
-whoever brings that pod up should check the `k8s.pod.name startswith` prefix in `rules.yaml`
-still matches, and should run these rules against the real pod through an actual Falco
-process (not the synthetic stand-in events the committed test uses) before relying on them.
+`rules.yaml` follows PARALLEL_PLAN's own `touches` for that future block
+(`deploy/k8s/base/texcompile/**`, `docker/texcompile/**`) and assumes the pod will be named
+`texcompile...`; whoever brings that pod up should check the `k8s.pod.name startswith`
+prefix in the `tex_compiler_pod` macro in `rules.yaml` still matches, and should run these
+rules against the real pod through an actual Falco process (not the synthetic stand-in
+events the committed test uses) before relying on them.
 
 ## Pending heavy step (orchestrator schedules)
 

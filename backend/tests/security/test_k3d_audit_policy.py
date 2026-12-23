@@ -1,8 +1,13 @@
-"""security-lab/k3d/tests/test_audit_policy.py — the k8s API audit policy is narrowed to
+"""backend/tests/security/test_k3d_audit_policy.py — the k8s API audit policy is narrowed to
 the app's own namespace ("secrag") rather than matching every namespace in the cluster, and
 secret/configmap VALUES are still never logged (docs/security/PENTEST_ROE.md §5). No
 cluster involved: this only parses the committed YAML file (never applied from this block,
-see ../README.md).
+see security-lab/k3d/README.md).
+
+Lives under backend/tests/ (collected by the gate and CI's pytest run) rather than next to
+the policy file it exercises, so an edit that breaks the narrowing fails the normal test run
+instead of only a manual, uncollected invocation. The policy file is resolved from the repo
+root, not from this file's own location.
 """
 
 from __future__ import annotations
@@ -11,7 +16,8 @@ from pathlib import Path
 
 import yaml
 
-POLICY_PATH = Path(__file__).resolve().parent.parent / "audit-policy.yaml"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+POLICY_PATH = REPO_ROOT / "security-lab" / "k3d" / "audit-policy.yaml"
 
 
 def _load_rules() -> list[dict]:

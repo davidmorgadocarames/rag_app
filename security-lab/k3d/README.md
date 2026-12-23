@@ -13,8 +13,10 @@ scope for this working mode).
   `--k3s-arg "--kube-apiserver-arg=audit-policy-file=/etc/k3s/audit-policy.yaml@server:*"`
   (and a matching `--kube-apiserver-arg=audit-log-path=...`) — the orchestrator wires the
   exact flags into `scripts/k8s/cluster-up.sh` when it starts a k3d run for this lab (that
-  script is orchestrator-owned; this file only supplies the policy content). `tests/` proves
-  the policy's structure (YAML parse only, no cluster involved).
+  script is orchestrator-owned; this file only supplies the policy content).
+  `backend/tests/security/test_k3d_audit_policy.py` proves the policy's structure (YAML
+  parse only, no cluster involved); it lives under `backend/tests/` so the gate and CI
+  actually collect it.
 - `falco/` — the other log-collection sensor here: Helm values + a custom rule file, see
   `falco/README.md`. `scripts/attack/check_btf.sh`'s BTF pre-check was re-run both on this
   host's kernel and inside a running k3d node container directly (Docker-based k3d shares the

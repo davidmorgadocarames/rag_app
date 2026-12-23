@@ -11,33 +11,51 @@
 # `k8s.ns.name` in its own condition rather than relying on deployment-time scoping.
 #
 # The compiler-pod group below targets the LaTeX compiler service's pod. That service is not
-# deployed in this environment yet, so the exact pod name is not known; this file assumes it
-# will follow this codebase's own `deploy/k8s/base/<component>/` directory-naming convention
-# (see backend/frontend/ollama) and be named "tex-compiler" -- update the
+# deployed in this environment yet, so the exact pod name is not known for certain; this file
+# follows PARALLEL_PLAN's own `touches` for that future block (`deploy/k8s/base/texcompile/**`,
+# `docker/texcompile/**`), so the pod is assumed to be named "texcompile..." -- update the
 # `k8s.pod.name startswith` prefix below once that deployment exists if it is named
-# differently.
+# differently. The prefix lives in exactly one place (the `tex_compiler_pod` macro below) so
+# a rename only touches one line.
 
 - macro: secrag_app_namespace
   condition: (k8s.ns.name = "secrag")
 
 - macro: tex_compiler_pod
-  condition: (secrag_app_namespace and k8s.pod.name startswith "tex-compiler")
+  condition: (secrag_app_namespace and k8s.pod.name startswith "texcompile")
 
-- list: tex_compiler_shell_binaries
+- list: shell_binaries
   items: [bash, sh, dash, ash, zsh, ksh]
 
 - rule: Shell spawned in the LaTeX compiler pod
   desc: >
     The compiler runs pdflatex non-interactively with shell-escape disabled; any process from
     the shell-binary list spawned inside this pod at all is unexpected and treated as a
-    compromise signal.
+    compromise signal. Unconditional on proc.tty, so a non-interactive `kubectl exec` shell
+    is caught here too, not only an interactive one.
   condition: >
-    spawned_process and tex_compiler_pod and proc.name in (tex_compiler_shell_binaries)
+    spawned_process and tex_compiler_pod and proc.name in (shell_binaries)
   output: >
     Shell spawned in the LaTeX compiler pod (user=%user.name command=%proc.cmdline
     pod=%k8s.pod.name container=%container.id)
   priority: CRITICAL
   tags: [secrag, compiler]
+
+- rule: Non-interactive shell spawned in the app namespace
+  desc: >
+    Falco's stock "Terminal shell in container" rule requires proc.tty != 0, so a
+    non-interactive shell (e.g. `kubectl exec pod -- sh -c ...`) outside the compiler pod is
+    not covered by it. This rule closes that gap for the rest of the app namespace; the
+    compiler pod is excluded here because the unconditional rule above already covers it
+    (interactive or not) at CRITICAL, and this would otherwise double-alert on it.
+  condition: >
+    spawned_process and secrag_app_namespace and not tex_compiler_pod and
+    proc.name in (shell_binaries) and proc.tty = 0
+  output: >
+    Non-interactive shell spawned (user=%user.name command=%proc.cmdline
+    pod=%k8s.pod.name container=%container.id)
+  priority: WARNING
+  tags: [secrag]
 
 - rule: Network connection from the LaTeX compiler pod
   desc: >
@@ -54,11 +72,16 @@
 - rule: File opened outside /work in the LaTeX compiler pod
   desc: >
     The compiler pod's only writable/readable surface for job data is the /work tmpfs; a
-    file opened outside /work (besides the fixed, read-only TeX Live install under /usr and
-    the usual /proc, /dev virtual filesystems) is a compromise signal.
+    file opened outside /work itself (`/work` or `/work/...`, never a look-alike path such as
+    `/workspace/...`) is a compromise signal, except the paths a TeX compile legitimately
+    reads at runtime: the dynamic loader and its cache (`/lib`, `/etc/ld.so.cache`), the
+    fixed, read-only TeX Live install and its config under `/usr` and `/etc/texmf`, and the
+    usual `/proc`/`/dev` virtual filesystems.
   condition: >
     (open_read or open_write) and tex_compiler_pod and
-    not fd.name startswith "/work" and not fd.name startswith "/usr" and
+    not (fd.name = "/work" or fd.name startswith "/work/") and
+    not fd.name startswith "/usr" and not fd.name startswith "/lib" and
+    not fd.name = "/etc/ld.so.cache" and not fd.name startswith "/etc/texmf" and
     not fd.name startswith "/proc" and not fd.name startswith "/dev"
   output: >
     File opened outside /work in the LaTeX compiler pod (file=%fd.name

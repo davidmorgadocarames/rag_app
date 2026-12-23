@@ -1,14 +1,20 @@
-"""security-lab/k3d/falco/tests/test_compiler_rules.py — proves the LaTeX-compiler-pod Falco
+"""backend/tests/security/test_falco_compiler_rules.py — proves the LaTeX-compiler-pod Falco
 rule group's own conditions (security-lab/k3d/falco/rules.yaml) against planted, synthetic
 stand-in events, never real attack traffic (docs/security/PENTEST_ROE.md §1).
+
+Lives under backend/tests/ (collected by the gate and CI's pytest run) rather than next to
+the rule file it exercises, so a rule edit that breaks these conditions fails the normal
+test run instead of only a manual, uncollected invocation. The rule file is resolved from the
+repo root, not from this file's own location.
 
 **Boundary, stated plainly:** there is no real Falco process and no running cluster target
 involved here (the compiler pod these rules target is not deployed in this environment yet,
 and this project never installs anything onto the orchestrator's k3d cluster from a
 block). This module parses the actual condition strings out of rules.yaml and evaluates them
 with a small, purpose-built translator (Falco's condition syntax is a small enough subset
-here -- `and`/`or`/`not`, `=`, `startswith`, `in (...)`, parentheses, and the four stock-macro
-names this file's rules reference) rather than a second, hand-maintained copy of the boolean
+here -- `and`/`or`/`not`, `=` against a quoted string or a bare integer, `startswith`,
+`in (...)`, parentheses, and the four stock-macro names this file's rules reference) rather
+than a second, hand-maintained copy of the boolean
 logic, so a future edit to rules.yaml (e.g. widening the allowed path list) is exercised by
 these same tests without also having to update a duplicate. It proves the *rule conditions*
 match the right synthetic event shapes; it does not prove a real Falco process scanning the
@@ -23,7 +29,8 @@ from typing import Any
 
 import yaml
 
-RULES_PATH = Path(__file__).resolve().parent.parent / "rules.yaml"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+RULES_PATH = REPO_ROOT / "security-lab" / "k3d" / "falco" / "rules.yaml"
 
 _STOCK_MACROS = {
     "spawned_process": '(_cls(E) == "spawn")',
@@ -68,10 +75,22 @@ def _translate(condition: str, lists: dict[str, list[str]]) -> str:
     text = condition
     text = re.sub(r"(\b[\w.]+\b)\s+in\s+\(([^()]*)\)", lambda m: _in_list_sub(m, lists), text)
     text = re.sub(r"(\b[\w.]+\b)\s+startswith\s+(\"[^\"]*\")", r"_startswith(\1, \2)", text)
-    text = re.sub(r"(\b[\w.]+\b)\s=\s(\"[^\"]*\")", r"\1 == \2", text)
+    text = re.sub(r"(\b[\w.]+\b)\s=\s(\"[^\"]*\"|-?\d+)", r"\1 == \2", text)
     for name, repl in _STOCK_MACROS.items():
         text = re.sub(rf"\b{name}\b", repl, text)
+    # Field substitution must not touch dotted names INSIDE a quoted string literal (e.g.
+    # the path literal "/etc/ld.so.cache" contains the dotted token "ld.so.cache", which is
+    # not a field reference) -- stash every string literal first, substitute fields over
+    # what remains, then restore the literals untouched.
+    literals: list[str] = []
+
+    def _stash(m: re.Match[str]) -> str:
+        literals.append(m.group(0))
+        return f"\x00{len(literals) - 1}\x00"
+
+    text = re.sub(r'"[^"]*"', _stash, text)
     text = _FIELD_RE.sub(lambda m: f'E.get("{m.group(0)}")', text)
+    text = re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m.group(1))], text)
     return text
 
 
@@ -95,11 +114,33 @@ def _rule_matcher(rule_name: str):
     return compile_condition(rules[rule_name]["condition"], macros, lists)
 
 
+def _compiler_pod_name_prefix() -> str:
+    """The single source of truth for the compiler pod's name prefix: read straight out of
+    rules.yaml's own `tex_compiler_pod` macro, never re-typed as a second literal, so a
+    future rename of the macro's prefix cannot silently drift out of sync with a fixture
+    that re-typed the same name as a second, independent literal.
+    """
+    macros, _lists, _rules = _load_rules()
+    match = re.search(r'k8s\.pod\.name startswith "([^"]+)"', macros["tex_compiler_pod"])
+    assert match, "tex_compiler_pod macro must use a k8s.pod.name startswith condition"
+    return match.group(1)
+
+
+TEX_COMPILER_POD_PREFIX = _compiler_pod_name_prefix()
+
+
+def test_compiler_pod_prefix_matches_the_planned_texcompile_deployment() -> None:
+    # PARALLEL_PLAN's 17-tex-sandbox touches deploy/k8s/base/texcompile/** and
+    # docker/texcompile/**, so the pod this rule group targets is named "texcompile...".
+    assert TEX_COMPILER_POD_PREFIX == "texcompile"
+
+
 # --- planted, synthetic stand-in events -----------------------------------------------------
 
-COMPILER_POD = {"k8s.ns.name": "secrag", "k8s.pod.name": "tex-compiler-7f9c-abcde"}
+_COMPILER_POD_NAME = f"{TEX_COMPILER_POD_PREFIX}-7f9c-abcde"
+COMPILER_POD = {"k8s.ns.name": "secrag", "k8s.pod.name": _COMPILER_POD_NAME}
 OTHER_POD = {"k8s.ns.name": "secrag", "k8s.pod.name": "backend-5f9c-abcde"}
-OTHER_NAMESPACE = {"k8s.ns.name": "default", "k8s.pod.name": "tex-compiler-7f9c-abcde"}
+OTHER_NAMESPACE = {"k8s.ns.name": "default", "k8s.pod.name": _COMPILER_POD_NAME}
 
 
 def test_shell_rule_matches_a_planted_shell_in_the_compiler_pod() -> None:
@@ -144,7 +185,54 @@ def test_open_rule_matches_a_planted_file_outside_work() -> None:
     assert match(planted)
 
 
-def test_open_rule_ignores_files_inside_work_or_the_tex_install() -> None:
+def test_open_rule_matches_a_lookalike_path_that_is_not_really_inside_work() -> None:
+    # "/workspace/..." starts with the 5 characters "/work" but is not inside /work itself;
+    # a prefix-only check (fd.name startswith "/work") would wrongly treat it as safe.
     match = _rule_matcher("File opened outside /work in the LaTeX compiler pod")
+    assert match({**COMPILER_POD, "class": "open_write", "fd.name": "/workspace/escape.tex"})
+
+
+def test_open_rule_ignores_files_inside_work_itself() -> None:
+    match = _rule_matcher("File opened outside /work in the LaTeX compiler pod")
+    assert not match({**COMPILER_POD, "class": "open_write", "fd.name": "/work"})
     assert not match({**COMPILER_POD, "class": "open_write", "fd.name": "/work/job.tex"})
+
+
+def test_open_rule_ignores_the_tex_install_and_proc_dev() -> None:
+    match = _rule_matcher("File opened outside /work in the LaTeX compiler pod")
     assert not match({**COMPILER_POD, "class": "open_read", "fd.name": "/usr/share/texlive/x.sty"})
+    assert not match({**COMPILER_POD, "class": "open_read", "fd.name": "/proc/1/status"})
+    assert not match({**COMPILER_POD, "class": "open_read", "fd.name": "/dev/null"})
+
+
+def test_open_rule_allows_the_runtime_read_paths_a_tex_compile_needs() -> None:
+    # Every dynamically linked exec opens the loader cache and the loader itself; a Debian
+    # TeX Live also reads its own config tree. Without this allow-list every compile would
+    # raise a CRITICAL alert on its own normal startup.
+    match = _rule_matcher("File opened outside /work in the LaTeX compiler pod")
+    assert not match({**COMPILER_POD, "class": "open_read", "fd.name": "/etc/ld.so.cache"})
+    assert not match(
+        {**COMPILER_POD, "class": "open_read", "fd.name": "/lib/x86_64-linux-gnu/libc.so.6"}
+    )
+    texmf_cnf = {**COMPILER_POD, "class": "open_read", "fd.name": "/etc/texmf/web2c/texmf.cnf"}
+    assert not match(texmf_cnf)
+
+
+def test_non_tty_shell_rule_matches_a_non_interactive_shell_outside_the_compiler_pod() -> None:
+    # Falco's own stock "Terminal shell in container" rule requires proc.tty != 0 and so
+    # misses a non-interactive `kubectl exec pod -- sh -c ...`; this custom rule closes that
+    # gap for the rest of the app namespace.
+    match = _rule_matcher("Non-interactive shell spawned in the app namespace")
+    planted = {**OTHER_POD, "class": "spawn", "proc.name": "sh", "proc.tty": 0}
+    assert match(planted)
+
+
+def test_non_tty_shell_rule_ignores_an_interactive_shell() -> None:
+    match = _rule_matcher("Non-interactive shell spawned in the app namespace")
+    assert not match({**OTHER_POD, "class": "spawn", "proc.name": "sh", "proc.tty": 1234})
+
+
+def test_non_tty_shell_rule_ignores_the_compiler_pod_to_avoid_double_alerting() -> None:
+    # The compiler pod already has its own unconditional (tty or not) CRITICAL rule above.
+    match = _rule_matcher("Non-interactive shell spawned in the app namespace")
+    assert not match({**COMPILER_POD, "class": "spawn", "proc.name": "sh", "proc.tty": 0})

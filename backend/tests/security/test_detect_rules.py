@@ -1,11 +1,16 @@
-"""scripts/attack/detect/tests/test_detect.py — proves the literal done-when of the
+"""backend/tests/security/test_detect_rules.py — proves the literal done-when of the
 detection baseline: one planted event per critical category is found by its own query
 (see docs/security/DETECTION.md). Every event here is a fake/planted fixture line, never
 real attack traffic (docs/security/PENTEST_ROE.md §1).
 
+Lives under backend/tests/ (collected by the gate and CI's pytest run) rather than next to
+the scripts it exercises, so a broken jq filter fails the normal test run instead of only a
+manual, uncollected invocation.
+
 Standalone (no rag_app import, no DB, no venv install needed): runs run_detect.sh as a
 subprocess against a fixture JSON Lines file, same shape as scripts/attack/tests/
-test_wrappers.py already uses for the other wrappers in this directory tree.
+test_wrappers.py already uses for the other wrappers in this directory tree. The target
+script is resolved from the repo root, not from this file's own location.
 """
 
 from __future__ import annotations
@@ -17,7 +22,8 @@ from pathlib import Path
 
 import pytest
 
-DETECT_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DETECT_DIR = REPO_ROOT / "scripts" / "attack" / "detect"
 
 
 def _event(
@@ -56,9 +62,14 @@ def audit_log(tmp_path: Path) -> Path:
     return log_file
 
 
-def run_category(category: str, audit_log: Path, run_id: str) -> subprocess.CompletedProcess[str]:
+def run_category(
+    category: str, audit_log: Path, run_id: str, min_count: int | None = None
+) -> subprocess.CompletedProcess[str]:
+    args = ["./run_detect.sh", category, str(audit_log)]
+    if min_count is not None:
+        args.append(str(min_count))
     return subprocess.run(
-        ["./run_detect.sh", category, str(audit_log)],
+        args,
         cwd=DETECT_DIR,
         env={**os.environ, "RUN_ID": run_id},
         capture_output=True,
@@ -96,3 +107,42 @@ def test_unknown_category_is_rejected(audit_log: Path, tmp_path: Path) -> None:
     result = run_category("not_a_real_category", audit_log, run_id=f"test-{tmp_path.name}")
     assert result.returncode != 0
     assert "unknown category" in result.stderr
+
+
+THRESHOLD_FIXTURE_LINES = [
+    _event("login_failure", "repeat-offender", "t1"),
+    _event("login_failure", "repeat-offender", "t2"),
+    _event("login_failure", "repeat-offender", "t3"),
+    _event("login_failure", "one-off", "t4"),
+]
+
+
+@pytest.fixture()
+def threshold_audit_log(tmp_path: Path) -> Path:
+    log_file = tmp_path / "threshold_events.jsonl"
+    log_file.write_text("\n".join(json.dumps(line) for line in THRESHOLD_FIXTURE_LINES) + "\n")
+    return log_file
+
+
+def test_min_count_one_keeps_every_match_unchanged(
+    threshold_audit_log: Path, tmp_path: Path
+) -> None:
+    result = run_category(
+        "auth_bypass", threshold_audit_log, run_id=f"test-{tmp_path.name}-min1", min_count=1
+    )
+    assert result.returncode == 0, result.stderr
+    matches = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert len(matches) == len(THRESHOLD_FIXTURE_LINES)
+
+
+def test_min_count_above_one_drops_users_below_the_threshold(
+    threshold_audit_log: Path, tmp_path: Path
+) -> None:
+    result = run_category(
+        "auth_bypass", threshold_audit_log, run_id=f"test-{tmp_path.name}-min2", min_count=2
+    )
+    assert result.returncode == 0, result.stderr
+    matches = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    user_ids = {m["user_id"] for m in matches}
+    assert user_ids == {"repeat-offender"}
+    assert len(matches) == 3
