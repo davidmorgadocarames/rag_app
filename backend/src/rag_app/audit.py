@@ -83,6 +83,13 @@ EVENT_INVITE_REVOKED = "invite_revoked"
 # SAME atomic one-use token-consuming statement's caller, never on a mere status poll.
 EVENT_EXPORT_REQUESTED = "export_requested"
 EVENT_EXPORT_DOWNLOADED = "export_downloaded"
+# Optional SSO (dormant/X13): a successful OIDC login (new or returning account) and
+# the one-time account-creation event on FIRST login, same "creation is its own event, every
+# login is also logged" split as the admin-created path's own
+# EVENT_ACCOUNT_CREATED_BY_ADMIN/EVENT_LOGIN_SUCCESS pair above. Both keyed by the account's
+# own user_id -- there is no admin in either event.
+EVENT_SSO_LOGIN = "sso_login"
+EVENT_SSO_ACCOUNT_CREATED = "sso_account_created"
 
 EVENT_TYPES = frozenset(
     {
@@ -109,6 +116,8 @@ EVENT_TYPES = frozenset(
         EVENT_INVITE_REVOKED,
         EVENT_EXPORT_REQUESTED,
         EVENT_EXPORT_DOWNLOADED,
+        EVENT_SSO_LOGIN,
+        EVENT_SSO_ACCOUNT_CREATED,
     }
 )
 

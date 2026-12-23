@@ -538,6 +538,28 @@ class AdminDepartmentsResponse(BaseModel):
     departments: list[DepartmentOut]
 
 
+# --- Optional SSO (dormant/X13): group -> department claim mapping -----------------------
+
+
+class SsoGroupMapOut(BaseModel):
+    """One admin-managed group->department mapping row -- see
+    ``rag_app.db.models.SsoGroupDepartmentMap``'s own docstring."""
+
+    id: str
+    group_value: str
+    department_id: str
+    department_code: str
+
+
+class AdminSsoGroupMapResponse(BaseModel):
+    mappings: list[SsoGroupMapOut]
+
+
+class AdminSsoGroupMapCreate(StrictModel):
+    group_value: str = Field(min_length=1, max_length=200)
+    department_id: str
+
+
 class AdminPendingGrantOut(BaseModel):
     """One open four-eyes request (T21.1.3) -- ``requested_by_admin_id`` is an opaque id,
     never an email (same "no PII beyond what the admin panel already shows" discipline as

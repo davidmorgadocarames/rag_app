@@ -415,6 +415,22 @@ def rate_limit_csp_report(
 RATE_LIMIT_DEPENDENCIES.add(rate_limit_csp_report)
 
 
+def rate_limit_sso(
+    request: Request,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
+) -> None:
+    """``/auth/sso/login`` and ``/auth/sso/callback`` (optional SSO, dormant/X13): no
+    account to key by (unauthenticated, no session yet) -- the real client IP alone, same
+    shape as ``rate_limit_csp_report`` above."""
+    if not limiter.allow(f"sso:{_client_ip(request)}", cost=1.0):
+        metrics.RATE_LIMIT_HITS_TOTAL.labels(route_group="sso").inc()
+        _record_rate_limit_block("sso", None, _client_ip(request))
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded")
+
+
+RATE_LIMIT_DEPENDENCIES.add(rate_limit_sso)
+
+
 _wake_rate_limiter: RateLimiter | None = None
 
 

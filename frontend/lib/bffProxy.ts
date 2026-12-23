@@ -127,6 +127,14 @@ export async function proxyToBackend(req: ProxyRequest, config: ProxyConfig): Pr
       method: req.method,
       headers: buildUpstreamHeaders(req, config),
       body: req.body,
+      // A 3xx from the backend (the optional SSO feature's OIDC redirect round trip,
+      // `/auth/sso/login`/`/auth/sso/callback`) must reach the BROWSER so it, not this
+      // server, follows it -- "manual" is still fully transparent server-side (Node's
+      // fetch/undici does not apply the browser's opaque-redirect hiding), so `upstream.
+      // status`/`headers` below stay exactly what the backend sent, just never
+      // auto-consumed here. No other route in this codebase returns a redirect today, so
+      // this changes nothing for them.
+      redirect: "manual",
       // Node's fetch (undici) requires `duplex` to send a streamed request body.
       duplex: req.body ? "half" : undefined,
       signal: controller.signal,

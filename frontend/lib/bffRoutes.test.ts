@@ -111,6 +111,19 @@ test("a dormant feature-route fragment is allowed in the preview-all shape", () 
   assert.equal(isAllowedUpstreamPath("GET", "/dummy-feature/ping", true), true);
 });
 
+// Optional SSO's own BFF fragment (bffRoutesFeatures.ts), stage
+// "dormant" too -- same refused/allowed split as the dummy feature above.
+test("the optional SSO routes are refused in the normal shape and allowed in preview-all", () => {
+  assert.equal(isAllowedUpstreamPath("GET", "/auth/sso/login"), false);
+  assert.equal(isAllowedUpstreamPath("GET", "/auth/sso/callback"), false);
+  assert.equal(isAllowedUpstreamPath("POST", "/admin/sso/group-map"), false);
+  assert.equal(isAllowedUpstreamPath("GET", "/auth/sso/login", true), true);
+  assert.equal(isAllowedUpstreamPath("GET", "/auth/sso/callback", true), true);
+  assert.equal(isAllowedUpstreamPath("GET", "/admin/sso/group-map", true), true);
+  assert.equal(isAllowedUpstreamPath("POST", "/admin/sso/group-map", true), true);
+  assert.equal(isAllowedUpstreamPath("DELETE", "/admin/sso/group-map/abc-123", true), true);
+});
+
 // --- DEBT-073: a GENERATED guard tying lib/api.ts to this allow-list ----------------------
 //
 // The gap DEBT-073 recorded (twice: the lab per-probe route, then 15-B's own three new

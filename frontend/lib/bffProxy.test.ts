@@ -326,3 +326,18 @@ test("DEC-006: the BFF's own timeout never fires before the configured duration"
     assert.equal(response.status, 200);
   });
 });
+
+test("a 3xx from the backend passes through to the caller untouched, and the upstream fetch is told not to auto-follow it", async () => {
+  let sentRedirectOption: string | undefined;
+  const fetchImpl = (async (_url, init) => {
+    sentRedirectOption = (init as RequestInit)?.redirect;
+    const headers = new Headers({ location: "https://idp.example.test/auth" });
+    return new Response(null, { status: 302, headers });
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(baseRequest({ path: "/conversations" }), baseConfig({ fetchImpl }));
+
+  assert.equal(sentRedirectOption, "manual");
+  assert.equal(response.status, 302);
+  assert.equal(response.headers.get("location"), "https://idp.example.test/auth");
+});

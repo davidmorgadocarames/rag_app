@@ -96,6 +96,11 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/admin/users/{user_id}/departments"),
         ("POST", "/admin/users/{user_id}/departments/{department_id}/approve"),
         ("DELETE", "/admin/users/{user_id}/departments/{department_id}"),
+        # Optional SSO's claim->department mapping table is a plain admin-managed lookup,
+        # same shape as the switches delete route above: `admin:users` + MFA step-up gates
+        # WHO may call it; `mapping_id` names a mapping ROW, never an account, so there is
+        # no per-requester owner to compare against.
+        ("DELETE", "/admin/sso/group-map/{mapping_id}"),
     }
 )
 

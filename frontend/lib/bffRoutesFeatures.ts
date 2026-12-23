@@ -88,6 +88,21 @@ const DOC_BUCKET_ROUTES: readonly FeatureRoute[] = [
   { method: "PUT", pattern: /^\/admin\/doc-bucket\/[^/]+\/[^/]+$/, stage: "dormant" },
 ];
 
+// Optional generic OIDC SSO, off by default -- `stage: "dormant"`
+// until a reviewed promotion flips `backend/src/rag_app/api/features/sso.py`'s own
+// registration to `"launched"`. `/auth/sso/login` and `/auth/sso/callback` are the IdP
+// redirect round trip itself (unauthenticated, same shape as `/auth/login`); the
+// `/admin/sso/group-map` routes are the admin-managed claim->department mapping table,
+// gated the same way every other admin route is on the backend (this allow-list only
+// decides what reaches it at all).
+const SSO_ROUTES: readonly FeatureRoute[] = [
+  { method: "GET", pattern: /^\/auth\/sso\/login$/, stage: "dormant" },
+  { method: "GET", pattern: /^\/auth\/sso\/callback$/, stage: "dormant" },
+  { method: "GET", pattern: /^\/admin\/sso\/group-map$/, stage: "dormant" },
+  { method: "POST", pattern: /^\/admin\/sso\/group-map$/, stage: "dormant" },
+  { method: "DELETE", pattern: /^\/admin\/sso\/group-map\/[^/]+$/, stage: "dormant" },
+];
+
 const FEATURE_ROUTES: readonly FeatureRoute[] = [
   ...DUMMY_FEATURE_ROUTES,
   ...ME_FEATURES_ROUTES,
@@ -96,6 +111,7 @@ const FEATURE_ROUTES: readonly FeatureRoute[] = [
   ...INACTIVE_ACCOUNTS_ROUTES,
   ...REQUESTS_ROUTES,
   ...DOC_BUCKET_ROUTES,
+  ...SSO_ROUTES,
 ];
 
 /** Every feature-route fragment that should be allowed right now, in the given shape --

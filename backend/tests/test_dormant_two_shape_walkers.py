@@ -45,6 +45,10 @@ _PUBLIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/auth/forgot-password"),
         ("POST", "/auth/reset"),
         ("POST", "/csp-report"),
+        # Optional SSO (dormant/X13): the IdP redirect round trip is unauthenticated
+        # by design (there is no session yet) -- same reasoning as /auth/login above.
+        ("GET", "/auth/sso/login"),
+        ("GET", "/auth/sso/callback"),
         ("GET", "/docs"),
         ("GET", "/redoc"),
         ("GET", "/openapi.json"),
@@ -77,6 +81,10 @@ _NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/admin/users/{user_id}/departments"),
         ("POST", "/admin/users/{user_id}/departments/{department_id}/approve"),
         ("DELETE", "/admin/users/{user_id}/departments/{department_id}"),
+        # Optional SSO (dormant/X13): the claim->department mapping table is
+        # admin-only, no per-requester owner (`mapping_id` names a mapping ROW, never an
+        # account) -- same shape as the switches delete route above.
+        ("DELETE", "/admin/sso/group-map/{mapping_id}"),
     }
 )
 

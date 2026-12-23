@@ -194,6 +194,23 @@ services:
       - "127.0.0.1:${DEV_MAILPIT_WEB_PORT:-8025}:8025"  # web UI
       - "127.0.0.1:${DEV_MAILPIT_SMTP_PORT:-1025}:1025"  # SMTP
 
+  # Dex: a throwaway test OpenID Connect provider for the optional
+  # SSO feature's manual/e2e checks (docs/SSO.md) -- never part of the default local stack,
+  # started only with `docker compose --profile sso-test up dex`. `DEX_TEST_CLIENT_SECRET`
+  # is read by Dex itself for its one static test client (scripts/dex/config.yaml's own
+  # `secretEnv`, never a literal in that file); storage is the container's own ephemeral
+  # filesystem (no named volume) -- a fresh, empty test IdP every time it starts.
+  dex:
+    image: dexidp/dex@sha256:5d0656fce7d453c0e3b2706abf40c0d0ce5b371fb0b73b3cf714d05f35fa5f86
+    profiles: ["sso-test"]
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    environment:
+      DEX_TEST_CLIENT_SECRET: ${DEX_TEST_CLIENT_SECRET:?set a throwaway value for local testing}
+    volumes:
+      - ./scripts/dex/config.yaml:/etc/dex/config.yaml:ro
+    ports:
+      - "127.0.0.1:${DEV_DEX_PORT:-5556}:5556"
+
   backend:
     build: ./backend
     ports:

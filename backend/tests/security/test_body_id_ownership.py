@@ -88,6 +88,10 @@ NOT_OWNED_BODY_ID_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
         # `validate_rollout_target` for `feature_id`.
         ("POST", "/admin/users", "department_id"),
         ("POST", "/admin/users/{user_id}/departments", "department_id"),
+        # Optional SSO's group->department mapping create route: same `department_id`
+        # shape and same control (admin authorisation + the route's own 400 on an unknown
+        # department id before anything is written) as the two entries above.
+        ("POST", "/admin/sso/group-map", "department_id"),
     }
 )
 

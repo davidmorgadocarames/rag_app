@@ -89,6 +89,8 @@ from rag_app.api.schemas import (
     AdminMetricsResponse,
     AdminPendingGrantOut,
     AdminRevokeInviteResponse,
+    AdminSsoGroupMapCreate,
+    AdminSsoGroupMapResponse,
     AdminUserOut,
     AdminUsersResponse,
     AuditEventOut,
@@ -105,6 +107,7 @@ from rag_app.api.schemas import (
     MfaEnrollResponse,
     MfaStepUpRequest,
     PipelineStageLatencyOut,
+    SsoGroupMapOut,
     StageLatencyOut,
     StepLatencyOut,
 )
@@ -121,6 +124,7 @@ from rag_app.db.models import (
     PasswordResetToken,
     PurgerRun,
     SignupInvite,
+    SsoGroupDepartmentMap,
     User,
     UserDepartment,
     UserKey,
@@ -1505,6 +1509,115 @@ def _flush_department_change(session: Session) -> None:
 def admin_list_departments(session: SessionDep) -> AdminDepartmentsResponse:
     rows = session.scalars(select(Department).order_by(Department.code)).all()
     return AdminDepartmentsResponse(departments=[_department_out(d) for d in rows])
+
+
+# --- Optional SSO (dormant/X13): group -> department claim mapping -----------------------
+# The claim NAME itself (default "groups") is a setting (``rag_app.config.Settings.
+# sso_group_claim``); this is only the VALUES table, same admin-only, step-up-MFA-gated
+# surface as the departments endpoints just above.
+
+
+def _sso_group_map_out(mapping: SsoGroupDepartmentMap, department: Department) -> SsoGroupMapOut:
+    return SsoGroupMapOut(
+        id=str(mapping.id),
+        group_value=mapping.group_value,
+        department_id=str(department.id),
+        department_code=department.code,
+    )
+
+
+@router.get(
+    "/admin/sso/group-map",
+    response_model=AdminSsoGroupMapResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_permission_and_mfa("admin:read", route=("GET", "/admin/sso/group-map"))),
+        Depends(rate_limit_account("admin_list_sso_group_map")),
+    ],
+)
+def admin_list_sso_group_map(session: SessionDep) -> AdminSsoGroupMapResponse:
+    rows = session.execute(
+        select(SsoGroupDepartmentMap, Department)
+        .join(Department, Department.id == SsoGroupDepartmentMap.department_id)
+        .order_by(SsoGroupDepartmentMap.group_value)
+    ).all()
+    return AdminSsoGroupMapResponse(
+        mappings=[_sso_group_map_out(mapping, department) for mapping, department in rows]
+    )
+
+
+@router.post(
+    "/admin/sso/group-map",
+    response_model=SsoGroupMapOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("POST", "/admin/sso/group-map"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_create_sso_group_map")),
+    ],
+)
+def admin_create_sso_group_map(
+    request: AdminSsoGroupMapCreate, admin: CurrentUserDep, session: SessionDep
+) -> SsoGroupMapOut:
+    try:
+        department_id = uuid.UUID(request.department_id)
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown department") from None
+    department = session.get(Department, department_id)
+    if department is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown department")
+    mapping = SsoGroupDepartmentMap(group_value=request.group_value, department_id=department.id)
+    session.add(mapping)
+    try:
+        session.flush()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "this group is already mapped to a department"
+        ) from None
+    record_admin_action(
+        session,
+        admin.id,
+        "create_sso_group_map",
+        target=f"{mapping.group_value}:{department.code}",
+        result="success",
+    )
+    session.commit()
+    return _sso_group_map_out(mapping, department)
+
+
+@router.delete(
+    "/admin/sso/group-map/{mapping_id}",
+    response_model=MessageResponse,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users", route=("DELETE", "/admin/sso/group-map/{mapping_id}"), matrix=False
+            )
+        ),
+        Depends(rate_limit_account("admin_delete_sso_group_map")),
+    ],
+)
+def admin_delete_sso_group_map(
+    mapping_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> MessageResponse:
+    mapping = session.get(SsoGroupDepartmentMap, mapping_id)
+    if mapping is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such mapping")
+    group_value = mapping.group_value
+    session.delete(mapping)
+    record_admin_action(
+        session, admin.id, "delete_sso_group_map", target=group_value, result="success"
+    )
+    session.commit()
+    return MessageResponse(detail="Mapping removed.")
 
 
 @router.get(

@@ -859,6 +859,67 @@ class DepartmentGrantPending(Base):
     )
 
 
+class SsoGroupDepartmentMap(Base):
+    """Optional-SSO claim mapping: one admin-managed row per IdP
+    group value, resolving it to a department. The claim NAME itself (default ``groups``)
+    is a setting (``rag_app.config.Settings.sso_group_claim``), not stored here -- this
+    table only maps that claim's VALUES to department ids, same "data-driven, admin-
+    addable" discipline as ``Department`` itself: a new IdP group is
+    one admin-created row, never a schema/code change. A group value with no row here (or
+    whose department has been removed) falls back to the placeholder demo department --
+    never an error, never a default role with permissions.
+
+    Carries no user-linked column (same as ``Department`` -- see that model's own
+    docstring) -- no erasure purge step, no purger grant."""
+
+    __tablename__ = "sso_group_department_map"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    group_value: Mapped[str] = mapped_column(String, unique=True, index=True)
+    department_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("departments.id", ondelete="CASCADE")
+    )
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class SsoIdentity(Base):
+    """Stable IdP identity -> local account link: ``(issuer,
+    subject)`` is the OIDC-correct identity key (``sub`` is only guaranteed unique WITHIN
+    one issuer, RFC 7519) -- a SEPARATE table rather than a column on ``users`` itself
+    (``users`` is one of the hottest, most-edited tables in this schema; keeping SSO
+    entirely additive to it, no new column there, no new index there).
+
+    A row here is also what distinguishes an SSO-managed account from an admin-invited one
+    still awaiting its first password (both start with ``password_hash IS NULL``): an SSO
+    login for an email that already names a ``users`` row with NO matching row here is
+    refused (account-takeover guard, see ``rag_app.sso.login.find_or_create_user``) rather
+    than silently adopting it. ``user_id`` is unique -- one IdP identity per local account.
+
+    Relies on ``ON DELETE CASCADE`` alone when a user row is ever hard-deleted (no separate
+    ``rag_app.erasure.PURGE_STEPS`` entry yet -- a reasonable follow-up once the erasure-
+    touching blocks land, see this block's own report; the CASCADE already makes a stray
+    row impossible, the gap is only the "explicit, defence-in-depth" belt 0024 added for
+    ``user_departments``)."""
+
+    __tablename__ = "sso_identities"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    issuer: Mapped[str] = mapped_column(String)
+    subject: Mapped[str] = mapped_column(String)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("issuer", "subject", name="uq_sso_identities_issuer_subject"),
+    )
+
+
 class PasswordResetToken(Base):
     """Password reset tokens (0007 "part 3", T12.4.6): hashed, single-use, 30-minute TTL --
     same storage convention as ``EmailVerificationToken`` (only ``token_hash``, SHA-256 via

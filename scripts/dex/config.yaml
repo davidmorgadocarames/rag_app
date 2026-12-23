@@ -1,0 +1,37 @@
+# Test-only OpenID Connect provider for the optional SSO feature: started on demand only
+# (docker-compose.yml's "sso-test" profile), never part of the default local stack. Backs
+# the manual/e2e checks described in docs/SSO.md; reused later by scenarios that need a
+# tampered/forged claim against a real token-issuing server.
+#
+# No static password is committed here (nothing bcrypt-hashed, nothing secret-shaped in
+# version control). To add one for an interactive local check, generate a fresh bcrypt hash
+# yourself and drop it into a sibling `config.local.yaml` (git-ignored) that overrides this
+# file's `staticPasswords`/`staticClients` -- never edit this file to add one:
+#
+#   python3 -c "import bcrypt; print(bcrypt.hashpw(b'<a password you choose>', bcrypt.gensalt()).decode())"
+#
+# The OIDC client secret below is likewise a placeholder; compose injects the real one (if
+# any) through DEX_TEST_CLIENT_SECRET at the application side, never read from this file.
+issuer: http://dex:5556/dex
+
+storage:
+  type: sqlite3
+  config:
+    file: /var/dex/dex.db
+
+web:
+  http: 0.0.0.0:5556
+
+enablePasswordDB: true
+
+oauth2:
+  skipApprovalScreen: true
+
+staticClients:
+  - id: secrag-local-test
+    name: SecRAG (local test)
+    secretEnv: DEX_TEST_CLIENT_SECRET
+    redirectURIs:
+      - http://localhost:3000/api/auth/sso/callback
+
+staticPasswords: []

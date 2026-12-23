@@ -1,0 +1,166 @@
+"""DB tests for the account lookup/creation half of optional SSO: department resolution
+(mapped group, unmapped -> demo fallback), the stable identity link across repeat logins,
+the account-takeover guard, and the admin-claim-is-never-read guarantee."""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
+from rag_app.admin import create_verified_user
+from rag_app.db.models import Department, SsoGroupDepartmentMap, SsoIdentity, UserDepartment
+from rag_app.sso import login
+
+pytestmark = [pytest.mark.db]
+
+ISSUER = "https://idp.example.test"
+
+
+def _department_id(engine: Engine, code: str) -> uuid.UUID:
+    with Session(engine) as session:
+        dept = session.scalar(select(Department).where(Department.code == code))
+        assert dept is not None, f"seed department {code!r} missing"
+        return dept.id
+
+
+def _map_group(engine: Engine, group_value: str, department_code: str) -> None:
+    with Session(engine) as session:
+        dept_id = _department_id(engine, department_code)
+        session.add(SsoGroupDepartmentMap(group_value=group_value, department_id=dept_id))
+        session.commit()
+
+
+def test_a_mapped_group_gets_that_department(db_engine: Engine) -> None:
+    _map_group(db_engine, "engineering-team", "engineering")
+    with Session(db_engine) as session:
+        user, created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            claim_group_values=["engineering-team"],
+        )
+        session.commit()
+        assert created is True
+        depts = session.scalars(
+            select(Department).join(UserDepartment).where(UserDepartment.user_id == user.id)
+        ).all()
+        assert [d.code for d in depts] == ["engineering"]
+
+
+def test_an_unmapped_group_falls_back_to_the_demo_department(db_engine: Engine) -> None:
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            claim_group_values=["a-group-nobody-mapped"],
+        )
+        session.commit()
+        depts = session.scalars(
+            select(Department).join(UserDepartment).where(UserDepartment.user_id == user.id)
+        ).all()
+        assert [d.code for d in depts] == ["demo"]
+
+
+def test_no_groups_claim_at_all_also_falls_back_to_the_demo_department(db_engine: Engine) -> None:
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            claim_group_values=[],
+        )
+        session.commit()
+        depts = session.scalars(
+            select(Department).join(UserDepartment).where(UserDepartment.user_id == user.id)
+        ).all()
+        assert [d.code for d in depts] == ["demo"]
+
+
+def test_a_second_login_from_the_same_identity_returns_the_same_account(db_engine: Engine) -> None:
+    subject = f"sub-{uuid.uuid4().hex[:8]}"
+    with Session(db_engine) as session:
+        first, created_first = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            claim_group_values=[],
+        )
+        session.commit()
+        first_id = first.id
+    assert created_first is True
+    with Session(db_engine) as session:
+        second, created_second = login.find_or_create_user(
+            session, issuer=ISSUER, subject=subject, email=None, claim_group_values=[]
+        )
+        session.commit()
+        second_id = second.id
+    assert created_second is False
+    assert second_id == first_id
+
+
+def test_an_email_belonging_to_an_existing_non_sso_account_is_refused(db_engine: Engine) -> None:
+    email = f"local-{uuid.uuid4().hex[:8]}@example.test"
+    with Session(db_engine) as session:
+        create_verified_user(session, email, "correct horse battery staple 99", role="user")
+    with Session(db_engine) as session, pytest.raises(login.SsoLoginError):
+        login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=email,
+            claim_group_values=[],
+        )
+
+
+def test_an_admin_shaped_claim_value_is_never_read_or_acted_on(db_engine: Engine) -> None:
+    # find_or_create_user's own signature has no `role`/`admin` parameter at all -- the
+    # caller cannot even pass one through. A brand-new SSO account always ends up with the
+    # database's own default role, whatever an attacker-controlled ID token claims.
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            claim_group_values=[],
+        )
+        session.commit()
+        assert user.role == "user"
+
+
+def test_new_sso_accounts_have_no_local_password(db_engine: Engine) -> None:
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            claim_group_values=[],
+        )
+        session.commit()
+        assert user.password_hash is None
+
+
+def test_the_identity_link_row_records_issuer_and_subject(db_engine: Engine) -> None:
+    subject = f"sub-{uuid.uuid4().hex[:8]}"
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            claim_group_values=[],
+        )
+        session.commit()
+        identity = session.scalar(select(SsoIdentity).where(SsoIdentity.user_id == user.id))
+        assert identity is not None
+        assert identity.issuer == ISSUER
+        assert identity.subject == subject

@@ -95,3 +95,59 @@ departments` inline.
   no new test code, per its existing design — but does NOT grow by a
   literal new ROLE (there is none): department-gated behaviour will be proven by 21-C's
   own retrieval-leak suite instead, once it exists.
+
+## Optional single sign-on (2026-12-23)
+
+### Decision — off by default, dormant until a reviewed promotion launches it
+
+The generic OIDC login described in `docs/SSO.md` ships with its routes unmounted on every
+target: an unconfigured, or not-yet-launched, deployment is identical to one that never
+heard of the feature. Turning it on is a two-step, independently reviewed change — flipping
+its registration from dormant to launched, and an operator actually filling in an identity
+provider's details — never a single flag an attacker (or a mistake) could flip alone.
+
+### Decision — a link table, not a new column on the account table
+
+A new sign-on-created account is matched back to the same local account on later logins by
+a stable `(issuer, subject)` pair, kept in its own small table rather than as a new column
+on the main account table. The account table is one of the most frequently touched tables
+in this schema; keeping this feature's storage entirely additive to it, with its own table
+instead, avoids adding contention to something nearly every other change already has to
+reason about. The same table doubles as the guard against an email collision silently
+taking over an existing local-password account: a login for an email that already has an
+account, but no matching link row, is refused rather than adopted.
+
+### Decision — no role ever comes from the identity provider
+
+No code in this feature reads a role- or admin-shaped claim from an identity provider, at
+any point. A brand-new account created through this path is always left at the database's
+own default, ordinary access level; the only way an account ever becomes an administrator
+remains the pre-existing offline bootstrap command, untouched by this work. At least one
+such local administrator account, independent of any identity provider, is the documented
+emergency access path once this feature is turned on — not a new mechanism, the existing
+one, simply never to be left absent.
+
+### Self-reported boundaries (written at design time, this block)
+
+- **No explicit, defence-in-depth purge step yet for the identity-provider link table.**
+  The department-membership tables in this phase each got both a cascading foreign key AND
+  a separate, explicit purge-step entry as a second belt; this feature's link table only has
+  the cascading key so far. The cascade alone already makes a stray row impossible — the gap
+  is the extra belt, not correctness — and adding the explicit step was deliberately left
+  for a follow-up to avoid colliding with other work landing in the account-erasure code at
+  the same time.
+- **The reverse-proxy layer needed one small, genuinely new fix.** Every other route in this
+  application answers directly with a JSON body; this is the first one that answers with a
+  redirect instead, and the proxy's own HTTP client was silently following that redirect
+  itself (default behaviour of the library it uses) rather than handing it back to the
+  browser. Fixed by telling it not to; verified against a throwaway local HTTP server before
+  relying on it here, since nothing in this application had ever exercised that code path
+  before.
+- **No Kubernetes profile yet for the local test identity provider.** It ships as an
+  on-demand, Docker-only compose service for now; a matching Kubernetes test profile is a
+  reasonable, scoped follow-up, not a gap in the feature itself (the test provider is
+  tooling, never a deployed target).
+- **The claim-to-department admin screen has no dedicated page of its own yet** — it is
+  reachable only through its own three admin endpoints, with no corresponding admin-panel UI
+  built in this pass; an operator configures it directly against the API until a follow-up
+  adds the screen.

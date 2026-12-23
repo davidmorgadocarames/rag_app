@@ -484,6 +484,26 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # cannot silently disable the check in production.
     client_ip_hmac_keys: str = ""
 
+    # --- SSO (generic OIDC), optional, dormant until launched (X13) ---
+    # Authorization-code + PKCE against any self-hosted IdP, tested with Dex. Every value
+    # below defaults empty/off -- the router stays `stage="dormant"`
+    # (`rag_app.api.features.sso`) regardless, so an unconfigured deployment is identical
+    # to one that never heard of SSO. `sso_oidc_client_secret` is never logged or returned
+    # in any response (same handling as `smtp_password` below).
+    sso_oidc_issuer_url: str = ""
+    sso_oidc_client_id: str = ""
+    sso_oidc_client_secret: str = ""
+    sso_oidc_redirect_uri: str = ""
+    # The ID-token claim carrying the caller's group memberships, resolved
+    # through the admin-managed `sso_group_department_map` table. "groups" is Dex's/most
+    # IdPs' own convention; configurable per deployment, never a hard-coded claim name.
+    sso_group_claim: str = "groups"
+    # When true, a login whose ID token reports no MFA factor in `amr` (RFC 8176)
+    # or an MFA-shaped `acr` is refused -- optional, since not every self-hosted IdP an
+    # operator might point this at enforces MFA itself (the alternative is
+    # the app's own one-time code at login).
+    sso_require_idp_mfa: bool = False
+
     # --- Email verification (SMTP) ---
     smtp_host: str = ""
     smtp_port: int = 587
