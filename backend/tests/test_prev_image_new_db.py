@@ -231,7 +231,7 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     `last_login`/0023 `doc_token_buckets`) are "ormless" (raw SQL only, no `db.models`
     class), so the plain FILE-position window would silently anchor past real class
     additions instead of before them. The two newest MODEL-CHANGING migrations are now 0024
-    (``departments``, block 21-B -- adds ``Department``/``UserDepartment``/
+    (``departments`` -- adds ``Department``/``UserDepartment``/
     ``DepartmentGrantPending``) and 0025 (``session_prior_login`` -- adds
     ``UserSession.prior_login_at``); this assertion slides forward (via that function) every
     time a later block's migration actually touches `db/models.py`; a future such block's
