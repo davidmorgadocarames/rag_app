@@ -107,7 +107,7 @@ def test_backend_never_gets_a_blanket_envfrom_of_app_secrets() -> None:
 
 
 def test_backend_never_receives_the_dead_jwt_secret_key() -> None:
-    """``JWT_SECRET`` was removed from the backend entirely (T15.2.5, ``rag_app.config``) --
+    """``JWT_SECRET`` was removed from the backend entirely (see ``rag_app.config``) --
     it must never be one of the backend's named env entries (that would reproduce the M3
     problem -- an unused secret value reaching a container for no functional reason -- for a
     different key)."""

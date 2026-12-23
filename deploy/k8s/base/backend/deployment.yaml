@@ -100,9 +100,9 @@ spec:
           # them regardless of whether its own code ever reads that name -- named `env:` entries
           # below give it only what it actually uses. `JWT_SECRET` (still sealed in
           # `app-secrets` for historical reasons) is deliberately NOT listed here: the setting
-          # itself was removed from the backend entirely (T15.2.5, `rag_app.config`) and listing
+          # itself was removed from the backend entirely (see `rag_app.config`) and listing
           # it would reproduce the exact problem this fix removes. `DATABASE_URL` now targets
-          # `secrag_app` (least-privilege role, T15.3.1/T15.3.7), never the DB owner.
+          # `secrag_app` (the least-privilege role), never the DB owner.
           envFrom:
             - configMapRef:
                 name: backend-config
@@ -132,7 +132,7 @@ spec:
                 secretKeyRef:
                   name: app-secrets
                   key: DATA_MASTER_KEY
-            # DEBT-048 parity with compose (docker-compose.yml's own PURGER_DATABASE_URL):
+            # Parity with compose (docker-compose.yml's own PURGER_DATABASE_URL):
             # admin purge-now/retry runs through this secrag_purger-scoped connection, never
             # through DATABASE_URL above. Optional on purpose, same as compose -- unset = the
             # feature fails closed rather than falling back to the wider credential.
