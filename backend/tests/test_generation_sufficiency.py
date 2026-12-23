@@ -106,6 +106,15 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
         # Marker-only, lowercase, no separator at all after it -- still the round 2 fail-safe
         # (nothing real follows), unaffected by round 3's tighter rule.
         ("GROUNDED PARTIAL uncovered", True, "insufficient", None),
+        # M2 fix: realistic shapes a 7B judge with a 48-token budget plausibly writes that
+        # used to parse the WRONG way (fail open) because only the literal underscored
+        # "NOT_GROUNDED" counted as negative and "GROUNDED" was then checked as a plain
+        # substring. Each must now fail closed.
+        ("NOT GROUNDED", False, "sufficient", None),
+        ("Not grounded", False, "sufficient", None),
+        ("UNGROUNDED", False, "sufficient", None),
+        ("NOT GROUNDED NOT SUFFICIENT", False, "insufficient", None),
+        ("GROUNDED NOT SUFFICIENT", True, "insufficient", None),
     ],
 )
 def test_parse_groundedness_verdict(

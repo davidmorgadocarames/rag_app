@@ -81,6 +81,14 @@ def test_parse_verdict() -> None:
     assert parse_verdict("unclear") is False
 
 
+def test_parse_verdict_fails_closed_on_not_correct() -> None:
+    """M2/L3 fix: "NOT CORRECT" (space) used to parse as CORRECT -- only the literal
+    "INCORRECT" counted as negative and "CORRECT" was then matched as a plain substring of
+    "NOT CORRECT" too."""
+    assert parse_verdict("NOT CORRECT") is False
+    assert parse_verdict("The answer is not correct.") is False
+
+
 def test_cohen_kappa() -> None:
     assert cohen_kappa([True, False, True, False], [True, False, True, False]) == 1.0
     # chance-level agreement -> ~0

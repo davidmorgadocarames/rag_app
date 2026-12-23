@@ -8,6 +8,8 @@ scores are trusted; see docs/DEFINITION_OF_DONE.md (Phase 4).
 
 from __future__ import annotations
 
+import re
+
 from rag_app.config import get_settings
 from rag_app.llm import ChatClient, Message
 
@@ -34,9 +36,15 @@ _NO_CLAIMS_SYSTEM = (
 )
 
 
+_NOT_CORRECT_RE = re.compile(r"\bNOT[ _-]?CORRECT\b")
+
+
 def parse_verdict(raw: str) -> bool:
+    """Fails closed (M2 fix): ``NOT CORRECT`` (space, the shape a judge writes far more
+    often than the literal ``INCORRECT``) used to parse as CORRECT -- ``"CORRECT" in upper``
+    matches it as a plain substring."""
     upper = raw.upper()
-    if "INCORRECT" in upper:
+    if "INCORRECT" in upper or _NOT_CORRECT_RE.search(upper):
         return False
     return "CORRECT" in upper
 

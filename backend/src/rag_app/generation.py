@@ -804,10 +804,18 @@ def parse_answer(raw: str, chunks: list[RetrievedChunk]) -> Answer:
     return Answer(text=text, citations=citations)
 
 
+_NOT_GROUNDED_RE = re.compile(r"\bNOT[ _-]?GROUNDED\b")
+_UNGROUNDED_RE = re.compile(r"\bUNGROUNDED\b")
+
+
 def parse_groundedness(raw: str) -> bool:
-    """Conservative parse: only NOT the presence of NOT_GROUNDED counts as grounded."""
+    """Conservative parse, fails closed: ``NOT_GROUNDED``/``NOT GROUNDED``/``NOT-GROUNDED``
+    and ``UNGROUNDED`` all count as NOT grounded (M2 fix -- the judge is a 7B local model
+    with a 48-token budget; a verdict written with a space or the "un-" prefix instead of
+    the literal underscore is a realistic shape, and ``"GROUNDED" in upper`` alone would
+    have matched it as a substring of ``UNGROUNDED`` too, parsing it the WRONG way)."""
     upper = raw.upper()
-    if "NOT_GROUNDED" in upper:
+    if _NOT_GROUNDED_RE.search(upper) or _UNGROUNDED_RE.search(upper):
         return False
     return "GROUNDED" in upper
 
@@ -883,6 +891,14 @@ _PARTIAL_FALLBACK_RE = re.compile(r"\bPARTIAL\b\s*[:\-–—.,]*\s*(.+)", re.IGN
 # real word immediately after, no separator) is now left untouched, keeping the "Uncovered".
 _LEADING_UNCOVERED_MARKER_RE = re.compile(r"(?i)^[\s:\-–—.,]*UNCOVERED\b\s*(?:[:\-–—.,]+\s*|$)")
 
+# M2 fix: "NOT SUFFICIENT" (space instead of the literal "INSUFFICIENT") used to fall all
+# the way through to the default ``"sufficient"`` branch below -- neither "INSUFFICIENT" nor
+# "PARTIAL" is a substring of it. Checked AFTER "PARTIAL" (same fail-closed priority as
+# "INSUFFICIENT" above it), so a verdict that already has an honest PARTIAL/UNCOVERED phrase
+# still gets it, and only a verdict with neither "PARTIAL" nor a parseable positive
+# "SUFFICIENT" fails fully closed.
+_NOT_SUFFICIENT_RE = re.compile(r"\bNOT[ _-]?SUFFICIENT\b")
+
 
 def _extract_uncovered_field(raw: str) -> str | None:
     """The free-text phrase after an ``UNCOVERED:`` line (``_GROUNDEDNESS_SYSTEM``'s own
@@ -945,6 +961,8 @@ def _parse_groundedness_verdict(raw: str) -> GroundednessVerdict:
     elif "PARTIAL" in upper:
         uncovered = _extract_uncovered_field(raw) or _extract_partial_fallback_phrase(raw)
         sufficiency = "partial" if uncovered is not None else "insufficient"
+    elif _NOT_SUFFICIENT_RE.search(upper):
+        sufficiency = "insufficient"
     else:
         sufficiency = "sufficient"
     return GroundednessVerdict(grounded=grounded, sufficiency=sufficiency, uncovered=uncovered)
