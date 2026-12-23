@@ -35,10 +35,9 @@ export interface CrossTabActivity {
 const CHANNEL_NAME = "secrag-idle-activity";
 const ACTIVITY_MESSAGE = "activity";
 const STORAGE_KEY = "secrag-idle-activity-at";
-// DA-bug-frontend-a-3(c): `notify()` is called from a `scroll` listener (IdleGuard.tsx), which
-// can fire dozens of times a second -- one ping per few seconds is enough to keep every other
-// tab's watch armed, so this bounds both the BroadcastChannel traffic and (fallback path) the
-// localStorage writes.
+// `notify()` is called from a `scroll` listener (IdleGuard.tsx), which can fire dozens of
+// times a second -- one ping per few seconds is enough to keep every other tab's watch armed,
+// so this bounds both the BroadcastChannel traffic and (fallback path) the localStorage writes.
 const NOTIFY_THROTTLE_MS = 5_000;
 
 function throttled(fn: () => void): () => void {
@@ -55,9 +54,9 @@ function createBroadcastChannelActivity(channelName: string): CrossTabActivity |
   if (typeof BroadcastChannel === "undefined") return null;
   let channel: BroadcastChannel;
   try {
-    // DA-bug-frontend-a-3(b): a sandboxed iframe or an opaque-origin page can throw a
-    // SecurityError constructing one even though the global exists -- treated exactly like
-    // "no BroadcastChannel in this runtime", never an uncaught throw inside IdleGuard's effect.
+    // A sandboxed iframe or an opaque-origin page can throw a SecurityError constructing one
+    // even though the global exists -- treated exactly like "no BroadcastChannel in this
+    // runtime", never an uncaught throw inside IdleGuard's effect.
     channel = new BroadcastChannel(channelName);
   } catch {
     return null;
@@ -79,8 +78,8 @@ function createBroadcastChannelActivity(channelName: string): CrossTabActivity |
 
 /** Same contract over `localStorage`'s `storage` event, which a browser fires in every OTHER
  * window/tab sharing the origin (never the one that wrote the key) -- the fallback for a
- * runtime with no working `BroadcastChannel` (DA-bug-frontend-a-3(a): e.g. Safari < 15.4).
- * Takes the storage/event-target explicitly so it is testable without a DOM. */
+ * runtime with no working `BroadcastChannel` (e.g. Safari < 15.4). Takes the storage/
+ * event-target explicitly so it is testable without a DOM. */
 export function createStorageFallbackActivity(
   storage: Pick<Storage, "setItem">,
   target: Pick<typeof window, "addEventListener" | "removeEventListener">,

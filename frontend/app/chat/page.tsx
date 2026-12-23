@@ -262,7 +262,7 @@ export default function ChatPage() {
   }
 
   async function sendQuestion(question: string, conversationId: string | null) {
-    // DA-bug-frontend-a-2: a question can be submitted while an earlier sidebar click's own
+    // A question can be submitted while an earlier sidebar click's own
     // `getConversation()` is still in flight (clicking B, then pressing Enter before it
     // resolves, with `busy` still false at that point). Without this, the late
     // `selectConversation` resolution still looks "current" (nothing invalidated its token)

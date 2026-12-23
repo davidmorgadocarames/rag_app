@@ -1,4 +1,4 @@
-// DA-bug-frontend-a-2 (fix round 1): `ChatPage.sendQuestion` must invalidate any in-flight
+// `ChatPage.sendQuestion` must invalidate any in-flight
 // `selectConversation()` call the moment it starts -- otherwise a question submitted while an
 // earlier sidebar click's own `getConversation()` is still in flight (click conversation B,
 // then press Enter before it resolves, `busy` still false at that point) goes to the old
@@ -35,6 +35,6 @@ test("sendQuestion starts the select guard, so a late conversation-select can ne
     /selectGuardRef\.current\.start\(\)/,
     "sendQuestion must call selectGuardRef.current.start() -- without it, a selectConversation()" +
       " call already in flight when a question is submitted is never invalidated, and its late" +
-      " resolution overwrites activeId/messages mid-stream (DA-bug-frontend-a-2).",
+      " resolution overwrites activeId/messages mid-stream.",
   );
 });

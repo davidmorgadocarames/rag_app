@@ -92,9 +92,9 @@ test("FE-M5: createCrossTabActivity returns null, not a throwing stub, when Broa
   }
 });
 
-// --- DA-bug-frontend-a-3 (fix round 1) ----------------------------------------------------
+// --- fix round 1: constructor safety, a localStorage fallback, and a throttled notify() ---
 
-test("DA-3(b): a BroadcastChannel constructor that throws is treated as absent, not an uncaught error", () => {
+test("a BroadcastChannel constructor that throws is treated as absent, not an uncaught error", () => {
   const original = globalThis.BroadcastChannel;
   // @ts-expect-error -- simulating a sandboxed/opaque-origin frame (SecurityError on construct)
   globalThis.BroadcastChannel = class {
@@ -110,7 +110,7 @@ test("DA-3(b): a BroadcastChannel constructor that throws is treated as absent, 
   }
 });
 
-test("DA-3(c): notify() is throttled -- two calls in quick succession produce only one ping, a later one past the window produces another", async (t) => {
+test("notify() is throttled -- two calls in quick succession produce only one ping, a later one past the window produces another", async (t) => {
   t.mock.timers.enable({ apis: ["Date"] });
   const tabA = createCrossTabActivity("fe-m5-test-7");
   const tabB = createCrossTabActivity("fe-m5-test-7");
@@ -138,7 +138,7 @@ test("DA-3(c): notify() is throttled -- two calls in quick succession produce on
   }
 });
 
-test("DA-3(a): the localStorage fallback notifies subscribers via a real storage event, throttled the same way", () => {
+test("the localStorage fallback notifies subscribers via a real storage event, throttled the same way", () => {
   const written: Record<string, string> = {};
   const storage = {
     setItem(key: string, value: string) {

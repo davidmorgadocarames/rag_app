@@ -94,8 +94,8 @@ async function readWithinLimit(
     if (done) break;
     total += value.byteLength;
     if (total > limit) {
-      // DA-bug-frontend-a-4: without this, the rest of an oversized body is left unread on
-      // the underlying connection -- cancel() tells the source there is nothing more to send.
+      // Without this, the rest of an oversized body is left unread on the underlying
+      // connection -- cancel() tells the source there is nothing more to send.
       await reader.cancel();
       return null;
     }

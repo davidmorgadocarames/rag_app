@@ -31,7 +31,7 @@ test("FE-M2: a slower earlier call that resolves AFTER a faster later one is cor
   assert.equal(guard.isCurrent(tokenA), false);
 });
 
-test("DA-bug-frontend-a-2: a question sent while a select is still loading invalidates that select, so its late result is dropped", () => {
+test("a question sent while a select is still loading invalidates that select, so its late result is dropped", () => {
   // Models the exact race: click conversation B (selectConversation starts a token and calls
   // getConversation, not yet resolved), then submit a question before it resolves
   // (sendQuestion must ALSO call start()). B's getConversation then resolves late -- it must

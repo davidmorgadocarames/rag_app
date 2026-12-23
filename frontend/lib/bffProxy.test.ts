@@ -373,7 +373,7 @@ test("FE-M1: a chunked body (no Content-Length) over the cap is rejected without
   assert.ok(pulled < totalChunks, `expected a bounded read, got all ${pulled} chunks`);
 });
 
-test("DA-bug-frontend-a-4: an over-cap chunked body is cancelled, not left half-read, once the cap is passed", async () => {
+test("FE-M1: an over-cap chunked body is cancelled, not left half-read, once the cap is passed", async () => {
   let cancelled = false;
   let pulled = 0;
   const totalChunks = 20; // far more than needed to pass the 8 KiB /csp-report cap
