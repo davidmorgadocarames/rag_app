@@ -2,8 +2,10 @@
 
 Sub-modules:
 
-- :mod:`rag_app.agents.catalogue` -- T17.1.2's loop-limit DATA (not the T17.0 user-facing
-  task catalogue, which has no block assigned yet; see the ADR).
+- :mod:`rag_app.agents.catalogue` -- T17.1.2's loop-limit DATA.
+- :mod:`rag_app.agents.task_specs` -- T17.0's user-facing task catalogue (study notes /
+  2021-vs-2025 report / stack checklist / threat model: input/output schema, acceptance
+  criteria, per-task-kind tool allow-list, citation slot; block 17-tasks).
 - :mod:`rag_app.agents.tools` -- T17.1.3's four read-only tools.
 - :mod:`rag_app.agents.registry` -- T17.1.8's single tool registry + per-request allow-list
   (DEC-094 F1).

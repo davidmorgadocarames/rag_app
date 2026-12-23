@@ -1,0 +1,183 @@
+{
+  "schema_version": 1,
+  "note": "T17.0.2 (block 17-tasks, DEC-177): >= 3 golden tasks per T17.0 task kind, validated against rag_app.agents.task_specs.TASK_SPECS by rag_app.agents.task_specs.load_golden_tasks. DRAFT written by the implementing agent -- the user reviews these before the block closes (no invented answers). The checklist/threat-model items' citation field is an empty list on purpose: no CWE/CAPEC data is added in this block, T19.4.2 fills it later.",
+  "items": [
+    {
+      "id": "study-notes-01",
+      "task_kind": "study_notes",
+      "input": { "topic": "input validation for web applications" },
+      "expected_output": {
+        "summary": "A short, corpus-grounded overview of input validation practice.",
+        "key_points": [
+          "Validate on the server side, never trust client-side checks alone.",
+          "Prefer allow-lists over deny-lists for structured input."
+        ],
+        "sources": ["cs-input-validation"]
+      }
+    },
+    {
+      "id": "study-notes-02",
+      "task_kind": "study_notes",
+      "input": { "topic": "password storage" },
+      "expected_output": {
+        "summary": "A short, corpus-grounded overview of password storage practice.",
+        "key_points": [
+          "Store a salted, slow hash of the password, never the password itself.",
+          "Pick a work factor the current hardware makes expensive to brute force."
+        ],
+        "sources": ["cs-password-storage"]
+      }
+    },
+    {
+      "id": "study-notes-03",
+      "task_kind": "study_notes",
+      "input": { "topic": "session management" },
+      "expected_output": {
+        "summary": "A short, corpus-grounded overview of session management practice.",
+        "key_points": [
+          "Rotate the session identifier after a privilege change such as login.",
+          "Set a session timeout and an absolute session lifetime."
+        ],
+        "sources": ["cs-session-management"]
+      }
+    },
+    {
+      "id": "change-report-01",
+      "task_kind": "change_report",
+      "input": {
+        "topic": "password storage guidance",
+        "document_slug": "cs-password-storage"
+      },
+      "expected_output": {
+        "summary": "What changed in the password-storage guidance between the 2021 and the 2025 corpus version.",
+        "changes": [
+          "The 2025 version names a higher minimum work factor than the 2021 version."
+        ],
+        "sources": ["cs-password-storage"]
+      }
+    },
+    {
+      "id": "change-report-02",
+      "task_kind": "change_report",
+      "input": {
+        "topic": "session management guidance",
+        "document_slug": "cs-session-management"
+      },
+      "expected_output": {
+        "summary": "What changed in the session-management guidance between the 2021 and the 2025 corpus version.",
+        "changes": [
+          "The 2025 version adds an explicit absolute session lifetime the 2021 version lacks."
+        ],
+        "sources": ["cs-session-management"]
+      }
+    },
+    {
+      "id": "change-report-03",
+      "task_kind": "change_report",
+      "input": {
+        "topic": "input validation guidance",
+        "document_slug": "cs-input-validation"
+      },
+      "expected_output": {
+        "summary": "What changed in the input-validation guidance between the 2021 and the 2025 corpus version.",
+        "changes": [
+          "The 2025 version recommends allow-lists where the 2021 version still allowed deny-lists."
+        ],
+        "sources": ["cs-input-validation"]
+      }
+    },
+    {
+      "id": "stack-checklist-01",
+      "task_kind": "stack_checklist",
+      "input": {
+        "stack_description": "Python backend, PostgreSQL database, a React frontend, deployed on Docker"
+      },
+      "expected_output": {
+        "summary": "A security checklist for a Python + PostgreSQL + React + Docker stack.",
+        "checklist_items": [
+          "PostgreSQL: use parameterized queries for every database-facing component.",
+          "Docker: run application containers as a non-root user."
+        ],
+        "cwe_kev_refs": [],
+        "sources": ["cs-sql-injection-prevention"]
+      }
+    },
+    {
+      "id": "stack-checklist-02",
+      "task_kind": "stack_checklist",
+      "input": {
+        "stack_description": "Node.js backend with a JWT-based session, behind an Nginx reverse proxy"
+      },
+      "expected_output": {
+        "summary": "A security checklist for a Node.js + JWT + Nginx stack.",
+        "checklist_items": [
+          "JWT: verify the signature and the expiry on every request, never trust an unverified claim.",
+          "Nginx: terminate TLS at the proxy and forward only over a trusted internal network."
+        ],
+        "cwe_kev_refs": [],
+        "sources": ["cs-session-management"]
+      }
+    },
+    {
+      "id": "stack-checklist-03",
+      "task_kind": "stack_checklist",
+      "input": {
+        "stack_description": "A Kubernetes cluster running microservices with a shared message queue"
+      },
+      "expected_output": {
+        "summary": "A security checklist for a Kubernetes microservices stack with a shared queue.",
+        "checklist_items": [
+          "Kubernetes: apply network policies so a service only reaches the queue it needs.",
+          "Message queue: authenticate every producer and consumer, never an anonymous connection."
+        ],
+        "cwe_kev_refs": [],
+        "sources": ["cs-input-validation"]
+      }
+    },
+    {
+      "id": "threat-model-01",
+      "task_kind": "threat_model",
+      "input": {
+        "system_description": "A public web login form backed by a PostgreSQL user table"
+      },
+      "expected_output": {
+        "summary": "A threat model draft for a public login form over a PostgreSQL user table.",
+        "threats": [
+          "SQL injection against the login query could expose the user table; mitigate with parameterized queries."
+        ],
+        "capec_refs": [],
+        "sources": ["cs-sql-injection-prevention"]
+      }
+    },
+    {
+      "id": "threat-model-02",
+      "task_kind": "threat_model",
+      "input": {
+        "system_description": "A password-reset flow that e-mails a reset link to the account's address"
+      },
+      "expected_output": {
+        "summary": "A threat model draft for an e-mailed password-reset flow.",
+        "threats": [
+          "A guessable or long-lived reset token lets an attacker take over the account; mitigate with a short-lived, high-entropy token."
+        ],
+        "capec_refs": [],
+        "sources": ["cs-password-storage"]
+      }
+    },
+    {
+      "id": "threat-model-03",
+      "task_kind": "threat_model",
+      "input": {
+        "system_description": "A session cookie issued after login and read on every subsequent request"
+      },
+      "expected_output": {
+        "summary": "A threat model draft for a post-login session cookie.",
+        "threats": [
+          "A session cookie without the Secure/HttpOnly flags can be stolen over XSS or a cleartext channel; mitigate by setting both flags."
+        ],
+        "capec_refs": [],
+        "sources": ["cs-session-management"]
+      }
+    }
+  ]
+}

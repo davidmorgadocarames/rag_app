@@ -2,9 +2,10 @@
 rounds a task kind gets before the orchestrator gives up.
 
 This is NOT the user-facing T17.0 task catalogue (study notes / 2021-vs-2025 report / stack
-checklist / threat model) -- that work is not yet scheduled as its own block. This module
-only holds the coarse ``task_kind -> max_rounds`` policy T17.1.2 and T20.2.1 (``code_fix``)
-attach their own loop to; a future block adding a
+checklist / threat model, their input/output schema, acceptance criteria and tool
+allow-lists) -- that lives in :mod:`rag_app.agents.task_specs` (block 17-tasks), which reads
+``max_rounds_for`` from here. This module only holds the coarse ``task_kind -> max_rounds``
+policy T17.1.2 and T20.2.1 (``code_fix``) attach their own loop to; a future block adding a
 genuinely new task kind only needs an entry here (``QUICK_TASK_KINDS`` membership or the
 ``code_fix`` special case), never a change to :mod:`rag_app.agents.graph`'s loop logic.
 """
@@ -20,9 +21,13 @@ HARD_CAP = 4
 
 CODE_FIX_TASK_KIND = "code_fix"
 
-# Placeholder quick-task kinds -- the real names come from T17.0's catalogue once that block
-# exists; "artifact_request" generic tasks default to DEFAULT_MAX_ROUNDS until then.
-QUICK_TASK_KINDS: frozenset[str] = frozenset({"quick_task"})
+# DEC-092 C1 + T17.0 (block 17-tasks): the two task kinds bounded enough to need only 2
+# rounds -- "study_notes" (bounded summarisation) and "stack_checklist" (cross-referencing
+# a fixed list). Literal strings, not an import of `rag_app.agents.task_specs`'s constants
+# of the same name: task_specs depends on this module (it calls max_rounds_for), so the
+# reverse import would be a cycle. "artifact_request", "change_report", "threat_model" and
+# any other task kind default to DEFAULT_MAX_ROUNDS.
+QUICK_TASK_KINDS: frozenset[str] = frozenset({"study_notes", "stack_checklist"})
 
 
 def max_rounds_for(task_kind: str) -> int:
