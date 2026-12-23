@@ -289,8 +289,8 @@ ingested (step 1 above is also not run in this block, same rule).
   CURRENT active version and golden sets and whose verdict is `PASS` -- any other case
   (edited golden set, a different active version, a FAIL/`--update-baseline` run) re-runs the
   active side instead of comparing against stale data.
-- **(corpus-shadow-gate) The shadow exam blocks promotion, but `--accept` needs the operator
-  to already know the DEC row.** `rag_app.eval.shadow.main` exits non-zero on any
+- **The shadow exam blocks promotion, but `--accept` needs the operator to already know the
+  decision reference.** `rag_app.eval.shadow.main` exits non-zero on any
   `pass_to_fail` item unless every one of them is listed in `--accept` together with
   `--accept-ref <ref>`; `promote_corpus_version.sh` never passes `--accept` itself, so in
   practice a real regression must be fixed in the golden set (or the corpus) before a
