@@ -6,6 +6,22 @@
 # is the documented degrade-safe behaviour, not data loss. Password from valkey-credentials
 # (T16.1.3's sealed secret pattern); NetworkPolicy restricting access to the backend only is
 # T16.4's job (block 16-E, same deferral as the ollama-host NetworkPolicy in T16.0.4).
+#
+# L5 fix (2026-12-22 security review, block `sec-small-1`): the password must never be a CLI
+# argument to the long-running process --
+# `--requirepass "$VAR"`/`-a "$VAR"` puts the REAL (expanded) value in that process's own
+# `/proc/<pid>/cmdline`, visible via `ps` to anyone who can list processes in the pod/node.
+# `REDISCLI_AUTH` is written to a 0600 config file (DA-sec-small-1-2 fix: `printf '%s'` never
+# reinterprets backslash escapes the way dash's `echo` does, and `sed` escapes a literal `"` or
+# `\` in the password BEFORE it is embedded in the double-quoted conf value, so a password
+# containing either character still round-trips byte-for-byte -- the password only ever reaches
+# `sed` via stdin, never as one of its own argv elements, so this stays argv-safe); `valkey-server`
+# is then started with only a file PATH on its argv. The readiness probe uses `valkey-cli`'s own
+# `REDISCLI_AUTH` env var (its documented password mechanism) instead of `-a`, for the same
+# reason. DA-sec-small-1-3 fix: the conf file lives on a `Memory`-backed (tmpfs) `emptyDir`, so
+# the plaintext password is never written to the node's disk (this workload already runs with
+# `--save "" --appendonly no`, so no durability is lost by moving `/data` to tmpfs). Static
+# proof: `backend/tests/test_valkey_manifest.py`.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,9 +50,11 @@ spec:
           command:
             - sh
             - -c
-            - 'exec valkey-server --requirepass "$VALKEY_PASSWORD" --save "" --appendonly no'
+            - 'umask 077 && password_esc=$(printf "%s" "$REDISCLI_AUTH" | sed ''s/\\/\\\\/g;
+              s/"/\\"/g'') && printf ''requirepass "%s"\n'' "$password_esc" > /data/valkey.conf
+              && exec valkey-server /data/valkey.conf --save "" --appendonly no'
           env:
-            - name: VALKEY_PASSWORD
+            - name: REDISCLI_AUTH
               valueFrom:
                 secretKeyRef:
                   name: valkey-credentials
@@ -46,7 +64,7 @@ spec:
               containerPort: 6379
           readinessProbe:
             exec:
-              command: ["sh", "-c", "valkey-cli -a \"$VALKEY_PASSWORD\" ping | grep -q PONG"]
+              command: ["sh", "-c", "valkey-cli ping | grep -q PONG"]
             initialDelaySeconds: 5
             periodSeconds: 10
           resources:
@@ -64,7 +82,11 @@ spec:
               mountPath: /data
       volumes:
         - name: data
-          emptyDir: {}
+          # DA-sec-small-1-3 fix: tmpfs, never the node's disk -- the plaintext password lives
+          # only in /data/valkey.conf and this workload already runs with no persistence
+          # (--save "" --appendonly no), so memory-backed storage loses nothing.
+          emptyDir:
+            medium: Memory
 ---
 apiVersion: v1
 kind: Service

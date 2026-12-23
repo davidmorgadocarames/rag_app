@@ -1809,8 +1809,7 @@ StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 # DA-15-D-1 (2026-12-04, block 15-stream-be): how many trailing characters
 # ``_StreamGuard`` always holds back before releasing anything as a ``StreamToken``. Must
 # cover the canary token (``secrets.token_hex(16)`` = 32 hex chars, ``config.py``) and
-# ``guardrails.MAX_PII_MATCH_CHARS`` (127, derivation in ``guardrails.py``) with margin --
-# derived (not guessed): 128 is more than 3x the longest bounded pattern (card-or-id, 38), so
+# ``guardrails.MAX_PII_MATCH_CHARS`` (160, derivation in ``guardrails.py``) with margin --
 # a pattern can never be more than one delta's width into the released prefix once ``feed``
 # checks the whole held buffer (see DA-15-stream-be-1 below) before slicing anything off it.
 # **gaps-sec fix (2026-12-15):** every ``guardrails`` PII regex quantifier is now itself
@@ -1823,7 +1822,11 @@ StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 # _LOOKBEHIND_CHARS`` is therefore no longer merely a realistic-case design choice -- every
 # PII pattern's own worst case is PROVABLY inside the window, the same guarantee the canary
 # token already had. The existing whole-answer check below remains the backstop either way.
-_LOOKBEHIND_CHARS = 128
+# **L8 fix (2026-12-22, block `sec-small-1`):** ``guardrails._EMAIL_RE``'s first domain label
+# was raised from 30 to 63 characters (RFC 1035's own DNS label limit), moving
+# ``MAX_PII_MATCH_CHARS`` from 127 to 160 -- past the old 128 window. Raised to 161 here (same
+# 1-char margin as before) so the import-time assert below keeps holding.
+_LOOKBEHIND_CHARS = 161
 # Fails at import time, not just in a test, if a future regex edit widens
 # ``guardrails.MAX_PII_MATCH_CHARS`` past this window without updating both.
 assert (

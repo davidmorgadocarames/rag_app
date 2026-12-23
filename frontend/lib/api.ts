@@ -564,8 +564,19 @@ export interface AdminCreateUserResponse {
   set_password_link: string | null;
 }
 
-export function adminCreateUser(email: string): Promise<AdminCreateUserResponse> {
-  return request("/admin/users", { method: "POST", body: JSON.stringify({ email }) });
+// T21.1.4 (block 21-B): `department_id` is mandatory on the backend (every account needs a
+// department, no exceptions) -- the caller (components/admin/AccountsPanel.tsx) always has
+// one picked before this is ever called; see app/admin/departments/api.ts for the
+// department-list/assignment functions themselves (a NEW feature file built on this
+// module's own exported `request`, T15.10.1, rather than growing this file further).
+export function adminCreateUser(
+  email: string,
+  departmentId: string,
+): Promise<AdminCreateUserResponse> {
+  return request("/admin/users", {
+    method: "POST",
+    body: JSON.stringify({ email, department_id: departmentId }),
+  });
 }
 
 export interface AdminCreateInviteResponse {
