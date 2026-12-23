@@ -30,22 +30,25 @@
 # Known-legitimate non-interactive shells in this manifest set (checked against every
 # `sh -c`/direct-shell-binary use under deploy/k8s: Valkey's own entrypoint and readiness
 # probe, and the roles Job's one-shot script run -- no other probe/initContainer/Job in this
-# repo execs a shell binary). Each is excluded below by POD IDENTITY *and* EXACT COMMAND
-# LINE, never by pod alone, so an unexpected shell in the same pod with a different command
-# still raises the rule it would otherwise raise.
+# repo execs a shell binary). Each is excluded below by POD IDENTITY *and* an EXACT match on
+# the whole command line (never `contains`, which an attacker command that merely mentions
+# the same substring -- e.g. `sh -c 'valkey-cli ping; curl evil'` -- would otherwise slip
+# through), so an unexpected shell in the same pod with a different command still raises the
+# rule it would otherwise raise.
 - macro: valkey_pod
   condition: (secrag_app_namespace and k8s.pod.name startswith "valkey")
 
 - macro: valkey_lifecycle_shell
   condition: >
     (valkey_pod and
-    (proc.cmdline contains "exec valkey-server" or proc.cmdline contains "valkey-cli"))
+    (proc.cmdline = 'sh -c exec valkey-server --requirepass "$VALKEY_PASSWORD" --save "" --appendonly no' or
+    proc.cmdline = 'sh -c valkey-cli -a "$VALKEY_PASSWORD" ping | grep -q PONG'))
 
 - macro: roles_job_pod
   condition: (secrag_app_namespace and k8s.pod.name startswith "roles")
 
 - macro: roles_job_shell
-  condition: (roles_job_pod and proc.cmdline contains "apply_roles.sh")
+  condition: (roles_job_pod and proc.cmdline = "bash /secrag/scripts/db/apply_roles.sh")
 
 - rule: Shell spawned in the LaTeX compiler pod
   desc: >
@@ -105,7 +108,8 @@
     (Debian packaging layout) `/var/lib/texmf`, the local-time file glibc opens for
     `\today`/the PDF CreationDate unless `TZ` is set (`/etc/localtime`), the
     name-resolution files glibc's getpwuid/kpathsea may read (`/etc/passwd`, `/etc/group`,
-    `/etc/nsswitch.conf` -- read-only: a WRITE to any of those three stays a CRITICAL), and
+    `/etc/nsswitch.conf` -- read-only: a WRITE, or a read-write O_RDWR open (both open_read
+    AND open_write at once), to any of those three stays a CRITICAL), and
     the usual `/proc`/`/dev` virtual filesystems. This allow-list has not been confirmed
     against a real compile on the real image through an actual Falco run yet (see
     ./README.md).
@@ -115,7 +119,7 @@
     not fd.name startswith "/usr" and not fd.name startswith "/lib" and
     not fd.name = "/etc/ld.so.cache" and not fd.name startswith "/etc/texmf" and
     not fd.name startswith "/var/lib/texmf" and not fd.name = "/etc/localtime" and
-    not (open_read and (fd.name = "/etc/passwd" or fd.name = "/etc/group" or
+    not (open_read and not open_write and (fd.name = "/etc/passwd" or fd.name = "/etc/group" or
     fd.name = "/etc/nsswitch.conf")) and
     not fd.name startswith "/proc" and not fd.name startswith "/dev"
   output: >

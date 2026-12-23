@@ -34,13 +34,22 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 RULES_PATH = REPO_ROOT / "security-lab" / "k3d" / "falco" / "rules.yaml"
 
 _STOCK_MACROS = {
+    # Falco's open_read/open_write are not mutually exclusive: an O_RDWR open (Python
+    # `open(path, "r+")`, Perl `+<`) is both at once (PPM_O_RDWR = RDONLY|WRONLY under the
+    # hood). Modelled here with a third synthetic class, "open_read_write", that satisfies
+    # both -- a test helper that kept them mutually exclusive could never exercise that case
+    # (DA-22BB-12).
     "spawned_process": '(_cls(E) == "spawn")',
     "inbound_outbound": '(_cls(E) in ("inbound", "outbound"))',
-    "open_read": '(_cls(E) == "open_read")',
-    "open_write": '(_cls(E) == "open_write")',
+    "open_read": '(_cls(E) in ("open_read", "open_read_write"))',
+    "open_write": '(_cls(E) in ("open_write", "open_read_write"))',
 }
 
 _FIELD_RE = re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+\b")
+# A Falco string literal, double- or single-quoted (the rule file uses single quotes for the
+# valkey command lines so the literal double quotes inside the real argv do not need
+# escaping) -- used everywhere a quoted literal must be recognised, not translated as a field.
+_STRING_LITERAL_RE = r'"[^"]*"|\'[^\']*\''
 
 
 def _load_rules() -> tuple[dict[str, str], dict[str, list[str]], dict[str, dict[str, Any]]]:
@@ -75,9 +84,11 @@ def _in_list_sub(match: re.Match[str], lists: dict[str, list[str]]) -> str:
 def _translate(condition: str, lists: dict[str, list[str]]) -> str:
     text = condition
     text = re.sub(r"(\b[\w.]+\b)\s+in\s+\(([^()]*)\)", lambda m: _in_list_sub(m, lists), text)
-    text = re.sub(r"(\b[\w.]+\b)\s+startswith\s+(\"[^\"]*\")", r"_startswith(\1, \2)", text)
-    text = re.sub(r"(\b[\w.]+\b)\s+contains\s+(\"[^\"]*\")", r"_contains(\1, \2)", text)
-    text = re.sub(r"(\b[\w.]+\b)\s=\s(\"[^\"]*\"|-?\d+)", r"\1 == \2", text)
+    text = re.sub(
+        rf"(\b[\w.]+\b)\s+startswith\s+({_STRING_LITERAL_RE})", r"_startswith(\1, \2)", text
+    )
+    text = re.sub(rf"(\b[\w.]+\b)\s+contains\s+({_STRING_LITERAL_RE})", r"_contains(\1, \2)", text)
+    text = re.sub(rf"(\b[\w.]+\b)\s=\s({_STRING_LITERAL_RE}|-?\d+)", r"\1 == \2", text)
     for name, repl in _STOCK_MACROS.items():
         text = re.sub(rf"\b{name}\b", repl, text)
     # Field substitution must not touch dotted names INSIDE a quoted string literal (e.g.
@@ -90,7 +101,7 @@ def _translate(condition: str, lists: dict[str, list[str]]) -> str:
         literals.append(m.group(0))
         return f"\x00{len(literals) - 1}\x00"
 
-    text = re.sub(r'"[^"]*"', _stash, text)
+    text = re.sub(_STRING_LITERAL_RE, _stash, text)
     text = _FIELD_RE.sub(lambda m: f'E.get("{m.group(0)}")', text)
     text = re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m.group(1))], text)
     return text
@@ -317,6 +328,49 @@ def test_non_tty_shell_rule_still_fires_on_an_unexpected_shell_in_the_roles_pod(
     assert match(planted)
 
 
+# --- DA-22BB-11: the allow-list macros must match the EXACT command line, not merely
+# contain the same substring an attacker command could also contain --------------------------
+
+
+def test_non_tty_shell_rule_still_fires_when_a_command_merely_contains_valkey_cli() -> None:
+    # A substring check (`proc.cmdline contains "valkey-cli"`) would wrongly exclude this: the
+    # attacker's own shell just mentions the same word inside a longer, different command.
+    match = _rule_matcher("Non-interactive shell spawned in the app namespace")
+    planted = {
+        **VALKEY_POD,
+        "class": "spawn",
+        "proc.name": "sh",
+        "proc.tty": 0,
+        "proc.cmdline": 'sh -c "valkey-cli ping; curl evil"',
+    }
+    assert match(planted)
+
+
+def test_non_tty_shell_rule_still_fires_when_a_command_contains_exec_valkey_server() -> None:
+    match = _rule_matcher("Non-interactive shell spawned in the app namespace")
+    planted = {
+        **VALKEY_POD,
+        "class": "spawn",
+        "proc.name": "sh",
+        "proc.tty": 0,
+        "proc.cmdline": 'sh -c "echo exec valkey-server; curl evil"',
+    }
+    assert match(planted)
+
+
+def test_non_tty_shell_rule_still_fires_when_a_command_merely_contains_apply_roles_sh() -> None:
+    # Same weakness, lower impact, in roles_job_shell (`contains "apply_roles.sh"`).
+    match = _rule_matcher("Non-interactive shell spawned in the app namespace")
+    planted = {
+        **ROLES_JOB_POD,
+        "class": "spawn",
+        "proc.name": "bash",
+        "proc.tty": 0,
+        "proc.cmdline": 'bash -c "x apply_roles.sh"',
+    }
+    assert match(planted)
+
+
 # --- the /work allow-list also covers a Debian-based TeX Live's normal runtime reads -------
 
 
@@ -342,3 +396,13 @@ def test_open_rule_still_flags_a_write_to_a_name_resolution_file() -> None:
     # compiler pod.
     match = _rule_matcher("File opened outside /work in the LaTeX compiler pod")
     assert match({**COMPILER_POD, "class": "open_write", "fd.name": "/etc/passwd"})
+
+
+def test_open_rule_still_flags_a_read_write_open_of_a_name_resolution_file() -> None:
+    # DA-22BB-12: Falco's open_read/open_write are not mutually exclusive -- an O_RDWR open
+    # (Python `open(path, "r+")`, Perl `+<`) is both at once, so a naive
+    # `not (open_read and (...))` wrongly treats it as read-only and excludes it. The rule
+    # must require open_read AND NOT open_write before allowing it.
+    match = _rule_matcher("File opened outside /work in the LaTeX compiler pod")
+    for path in ("/etc/passwd", "/etc/group", "/etc/nsswitch.conf"):
+        assert match({**COMPILER_POD, "class": "open_read_write", "fd.name": path})
