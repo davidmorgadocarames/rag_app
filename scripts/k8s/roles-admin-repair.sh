@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent repair for the k3d cluster's roles ownership gap (DEC-184 option A: no network
+# Idempotent repair for the k3d cluster's roles ownership gap (user decision: no network
 # superuser). CNPG's `rag` owner gets `CREATEROLE` declaratively (cluster.yaml's
 # `spec.managed.roles`), but PG16 only self-grants ADMIN OPTION to the role that itself ran
 # `CREATE ROLE` -- so if a `secrag_*` role ever ends up existing WITHOUT rag's ADMIN (created by
