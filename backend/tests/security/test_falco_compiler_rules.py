@@ -130,8 +130,9 @@ TEX_COMPILER_POD_PREFIX = _compiler_pod_name_prefix()
 
 
 def test_compiler_pod_prefix_matches_the_planned_texcompile_deployment() -> None:
-    # PARALLEL_PLAN's 17-tex-sandbox touches deploy/k8s/base/texcompile/** and
-    # docker/texcompile/**, so the pod this rule group targets is named "texcompile...".
+    # The future compiler deployment's own manifests live under
+    # deploy/k8s/base/texcompile/** and docker/texcompile/**, so the pod this rule group
+    # targets is named "texcompile...".
     assert TEX_COMPILER_POD_PREFIX == "texcompile"
 
 
