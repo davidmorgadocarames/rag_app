@@ -1723,6 +1723,12 @@ step_e2e() {
   # E2E_REQPANEL_USER_EMAIL plain user the spec itself drives a few real login attempts
   # against (never shared with another spec's own real MFA enrolment/login traffic, same
   # DEBT-051/DEC-041 reasoning as every other admin fixture above).
+  # model-picker.spec.ts: added to this explicit list for the SAME reason -- the dormant
+  # model-catalogue routes against the real BFF/backend, and the chat composer's model
+  # picker with the backend MOCKED at the browser's network layer (no extra env needed,
+  # reuses E2E_PLAIN_USER_EMAIL's own session, same reasoning as stream-v2.spec.ts's own
+  # comment above for why a mocked preview is used here instead of a real dormant-route
+  # round trip).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -1744,7 +1750,8 @@ step_e2e() {
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
-      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts)
+      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts \
+      e2e/model-picker.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for

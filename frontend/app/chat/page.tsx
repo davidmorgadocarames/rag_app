@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import ChatSidebar from "@/components/ChatSidebar";
+import ModelPicker from "@/components/ModelPicker";
 import PlanPanel from "@/components/PlanPanel";
 import WakeBanner from "@/components/WakeBanner";
 import {
@@ -412,6 +413,7 @@ export default function ChatPage() {
           </div>
           <div className="flex items-center gap-4">
             <span className="text-xs text-vault-steel-dark">{convTotal} tokens</span>
+            <ModelPicker conversationId={activeId} />
             {isAdmin && (
               <Link
                 href="/account/security"
