@@ -165,6 +165,23 @@ def test_mention_outside_the_section_does_not_count() -> None:
     assert not tpl.named_in_readme("pymupdf", section)
 
 
+def test_a_backtick_quoted_glob_covers_every_package_sharing_that_prefix() -> None:
+    # sharp's bundled libvips ships the same LGPL fact under 10 per-platform package names
+    # -- a README should be able to name the family once as `@img/sharp-libvips-*` rather
+    # than enumerate all 10.
+    section = "the native libvips builds bundled by sharp (`@img/sharp-libvips-*`)."
+    assert tpl.named_in_readme("@img/sharp-libvips-darwin-arm64", section)
+    assert tpl.named_in_readme("@img/sharp-libvips-linux-x64", section)
+    assert not tpl.named_in_readme("@img/sharp-win32-x64", section)  # different prefix
+
+
+def test_a_bold_markdown_marker_is_never_mistaken_for_a_glob() -> None:
+    # "**not**" ends in "**" right after a word -- must not be read as a "not*" glob
+    # (no backticks), which would make an unrelated package named "nothing-special" match.
+    section = "this repository's MIT licence, **not** Artifex's."
+    assert not tpl.named_in_readme("nothing-special", section)
+
+
 # --- unlisted_flagged / render_markdown -----------------------------------------------------
 
 

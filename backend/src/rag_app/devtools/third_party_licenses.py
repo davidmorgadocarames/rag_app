@@ -141,8 +141,22 @@ def read_readme_section(readme_text: str, heading: str = README_SECTION_HEADING)
     return rest if end == -1 else rest[:end]
 
 
+# A backtick-quoted glob ending in "*", e.g. `` `@img/sharp-libvips-*` `` -- the backticks
+# (never matching plain bold/italic "**text**" markdown) keep this to deliberate globs only.
+_README_PREFIX = re.compile(r"`([\w@/.-]+)\*`")
+
+
 def named_in_readme(name: str, readme_section: str) -> bool:
-    return name.lower() in readme_section.lower()
+    """A package is "named" either verbatim, or via a README prefix glob written as a
+    backtick-quoted code span ending in ``*`` (e.g. `` `@img/sharp-libvips-*` ``) that the
+    package name starts with -- covers a bundle that ships the same licence under many
+    per-platform package names (sharp's libvips builds: 10 suffixes for one real licensing
+    fact) without the README having to enumerate every one by name."""
+    low_name = name.lower()
+    low_section = readme_section.lower()
+    if low_name in low_section:
+        return True
+    return any(low_name.startswith(prefix) for prefix in _README_PREFIX.findall(low_section))
 
 
 def unlisted_flagged(entries: list[LicenceEntry], readme_section: str) -> list[LicenceEntry]:

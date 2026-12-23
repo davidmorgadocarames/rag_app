@@ -976,6 +976,18 @@ README talks about most; the folder also holds the ADRs for the later phases (15
   flags any other copyleft, proprietary or unlabelled dependency that is not (yet) named
   here. **This is a factual statement about the licences involved, not legal advice —
   confirm with a lawyer before any real public launch of this service.**
+- **LGPL-3.0 dependencies (dynamic linking)** — `psycopg`/`psycopg-binary` (the PostgreSQL
+  driver, backend image) and the native `libvips` binaries bundled by `sharp`
+  (`@img/sharp-libvips-*`, 10 platform builds, plus sharp's own LGPL-combined platform
+  variants `@img/sharp-win32-*` and `@img/sharp-wasm32` — Next.js's optional
+  image-optimisation dependency, frontend build) are licensed under the GNU Lesser General
+  Public License v3 (LGPL-3.0-or-later). All of these are used unmodified, reached only
+  through a normal dynamic import/link (Python `import psycopg`, Node's native module
+  loading) — never statically linked into or distributed as a modified combined work. This
+  is the standard case the LGPL's own linking terms are written to permit without
+  extending the LGPL to the rest of the codebase, covered by the same pending lawyer
+  confirmation as the AGPL note above, not a
+  separate one-off.
 
 ## License
 
