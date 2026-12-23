@@ -771,7 +771,7 @@ def _env_hash(exam_env: ExamEnv | None) -> str:
 
 
 def _active_corpus_version_or_none(session: Session) -> int | None:
-    """Best-effort: cache-provenance metadata (T-corpus-shadow-gate), not gate logic -- a
+    """Best-effort: this resolves cache-provenance metadata, not gate logic -- a
     ``session`` double without a real ``execute`` (several pre-existing gate tests use a
     minimal ``_NullSession`` stub that never touches a real DB) must never crash the gate.
     ``None`` just makes ``rag_app.eval.shadow``'s cache-freshness check miss and re-run the
@@ -784,7 +784,7 @@ def _active_corpus_version_or_none(session: Session) -> int | None:
 
 def golden_set_sha256(path: Path) -> str:
     """Full sha256 hex digest of a golden-set file's raw bytes -- cache-provenance metadata
-    written into ``results.json``/``golden_set_v2_results.json`` (T-corpus-shadow-gate) so a
+    written into ``results.json``/``golden_set_v2_results.json`` so a
     consumer (``rag_app.eval.shadow``) can tell a cached run was measured against the SAME
     golden-set content, not just the same filename. Public (no leading underscore): imported
     directly by ``rag_app.eval.shadow``."""
@@ -797,7 +797,7 @@ def _write_results_provenance(
     *, corpus_version: int | None, golden_sha256: str, golden_v2_sha256: str, verdict: str
 ) -> None:
     """Patches ``corpus_version``/the two golden-set hashes/``verdict`` into the payloads
-    already written to ``RESULTS_PATH``/``V2_RESULTS_PATH`` (T-corpus-shadow-gate) -- read
+    already written to ``RESULTS_PATH``/``V2_RESULTS_PATH`` -- read
     back from disk rather than threaded through every early-return branch in ``main()``, so
     this always reflects the actual verdict of THIS run regardless of which return point was
     taken. ``verdict`` is ``"update-baseline"`` (never ``"PASS"``) when ``--update-baseline``
@@ -976,10 +976,10 @@ def main(argv: list[str] | None = None) -> int:
     max_eur = args.max_eur if args.max_eur is not None else get_settings().adversarial_eval_max_eur
     cost_guard = _azure_cost_guard_or_none(max_eur)
     items = load_golden_set(args.golden)
-    # T-corpus-shadow-gate: provenance written into results.json/golden_set_v2_results.json
-    # below, so a consumer (`rag_app.eval.shadow`) can tell a cached run matches the CURRENT
-    # corpus version and golden-set content before trusting it, instead of trusting any file
-    # that happens to be on disk (EG-M4).
+    # Provenance written into results.json/golden_set_v2_results.json below, so a consumer
+    # (`rag_app.eval.shadow`) can tell a cached run matches the CURRENT corpus version and
+    # golden-set content before trusting it, instead of trusting any file that happens to
+    # be on disk.
     golden_sha256 = golden_set_sha256(args.golden)
     golden_v2_sha256 = golden_set_sha256(DEFAULT_GOLDEN_SET_V2)
     session_factory = make_session_factory()

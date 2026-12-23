@@ -291,7 +291,7 @@ use. `eval/golden_set.jsonl` is now 17 items (14 original + `neg-no-chunks` + th
 `backend/tests/test_eval_dialogue.py`'s two hard-coded counts are updated to match (same
 pattern as the previous `14 -> 15` fix in `c646ec2`).
 
-## Shadow exam now blocks promotion and verifies its own cache (EG-M4, 2026-12-23)
+## Shadow exam now blocks promotion and verifies its own cache (2026-12-23)
 
 The eval-gates review found the corpus shadow exam (`rag_app.eval.shadow`, `corpus-change`
 skill step 3) structurally unable to block a promotion: `main()` always returned 0 regardless

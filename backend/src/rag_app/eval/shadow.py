@@ -86,7 +86,7 @@ def _turn_passed(result: DialogueTurnResult) -> bool:
 
 def _classify(active: bool, candidate: bool, active_r: Any, candidate_r: Any) -> Classification:
     """Only called when BOTH sides have a result for the id -- a missing counterpart is
-    classified as ``new_item``/``removed_item`` by the caller instead (EG-M4), never routed
+    classified as ``new_item``/``removed_item`` by the caller instead, never routed
     through here."""
     if active is True and candidate is False:
         return "pass_to_fail"
@@ -106,7 +106,7 @@ def _classify(active: bool, candidate: bool, active_r: Any, candidate_r: Any) ->
 def _cache_is_fresh(
     raw: dict[str, Any], *, active_version: int, golden_sha256: str, golden_v2_sha256: str
 ) -> bool:
-    """EG-M4: a cached run is trusted only if it was measured against the SAME active
+    """A cached run is trusted only if it was measured against the SAME active
     corpus version and the SAME golden-set content (both v1 and v2 -- one gate run produces
     both files together) and actually PASSED -- never a FAIL or an ``--update-baseline`` run
     that skipped the real checks (see ``gate._write_results_provenance``'s own docstring).
@@ -193,7 +193,7 @@ class ShadowReport:
     candidate_version: int
     generated_at: str
     items: list[ShadowDiffItem]
-    # EG-M4 (triage, corpus-change skill step 4): an operator who reviewed every
+    # Triage (corpus-change skill step 4): an operator who reviewed every
     # pass_to_fail id as a known-good relabel/environment cause records which ids and the
     # justifying decision reference here -- never a bare "trust me", always on the record in
     # the report that also names the ids.
@@ -240,7 +240,7 @@ def run_shadow_exam(
     resolved_active = (
         active_version if active_version is not None else get_active_corpus_version(session)
     )
-    # EG-M4: the cache is trusted only if it was produced for THIS active version and THIS
+    # The cache is trusted only if it was produced for THIS active version and THIS
     # golden-set content and actually PASSED -- see `_cache_is_fresh`'s own docstring.
     golden_sha256 = golden_set_sha256(golden_path)
     golden_v2_sha256 = golden_set_sha256(v2_path)
@@ -289,7 +289,7 @@ def run_shadow_exam(
         active_r = active_v1.get(item_id)
         candidate_passed = _item_passed(candidate_r)
         if active_r is None:
-            # EG-M4: a golden item missing from the active side's cache (e.g. new since the
+            # A golden item missing from the active side's cache (e.g. new since the
             # last gate run) is a NEW item, never silently "unchanged".
             diff_items.append(
                 ShadowDiffItem(
@@ -318,7 +318,7 @@ def run_shadow_exam(
     for item_id, active_r in active_v1.items():
         if item_id in candidate_v1:
             continue
-        # EG-M4: an id present only on the active side (removed from the candidate's golden
+        # An id present only on the active side (removed from the candidate's golden
         # set resolution, or dropped from the cache) is a REMOVED item -- listed, never
         # dropped from the report silently.
         diff_items.append(
@@ -407,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "pass_to_fail ids the operator has reviewed and accepts on purpose (corpus-"
             "change skill step 4 triage) -- needs --accept-ref too; must cover every "
-            "pass_to_fail id for the exam to pass (EG-M4)"
+            "pass_to_fail id for the exam to pass"
         ),
     )
     parser.add_argument(
@@ -439,10 +439,10 @@ def main(argv: list[str] | None = None) -> int:
     for classification, count in sorted(report.summary().items()):
         print(f"  {classification}: {count}")
 
-    # EG-M4: the exam itself must block the promotion script on ANY pass_to_fail item --
+    # The exam itself must block the promotion script on ANY pass_to_fail item --
     # never just print a "review before continuing" line and let the caller activate
-    # regardless. An accepted id needs a DEC reference (corpus-change skill step 4) and must
-    # cover EVERY pass_to_fail id, never a partial list.
+    # regardless. An accepted id needs a decision reference (corpus-change skill step 4)
+    # and must cover EVERY pass_to_fail id, never a partial list.
     pass_to_fail_ids = {item.id for item in report.items if item.classification == "pass_to_fail"}
     uncovered = pass_to_fail_ids - accepted
     if uncovered:

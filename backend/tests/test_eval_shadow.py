@@ -3,7 +3,7 @@ step 3). No live database/Ollama: `evaluate`/`evaluate_dialogues` are monkeypatc
 tests exercise only the diff/classification/caching logic, never a real pipeline run. Every
 test here fails on pre-corpus-eval-process code: this module did not exist.
 
-The exit-code/provenance tests below (EG-M4) fail on pre-corpus-shadow-gate code: `main()`
+The exit-code/provenance tests below fail on code before this fix: `main()`
 always returned 0 and the cache was trusted with no provenance check at all.
 """
 
@@ -135,7 +135,7 @@ def _item(item_id: str, *, doc: str, correct: bool = True) -> ItemResult:
 def _fresh_cache_fields(
     golden_path: Path, v2_path: Path, *, active_version: int
 ) -> dict[str, object]:
-    """Provenance fields (EG-M4) that make a cached run look fresh for ``active_version``
+    """Provenance fields that make a cached run look fresh for ``active_version``
     against the given golden-set files -- factored out so every "cache hit" test fixture
     below writes a consistent, matching set."""
     return {
@@ -153,7 +153,7 @@ def test_run_shadow_exam_uses_the_cached_active_results_without_rerunning(
     `eval/results.json` is read as the active version's own results -- `evaluate()` is only
     ever called ONCE (for the candidate), never a second time for the active version, when a
     fresh cache exists (matching provenance: same corpus version, same golden-set content,
-    a PASS verdict -- EG-M4)."""
+    a PASS verdict)."""
     golden_path = tmp_path / "golden.jsonl"
     golden_path.write_text("golden-v1-content\n", encoding="utf-8")
     v2_path = tmp_path / "golden_v2.jsonl"
@@ -226,7 +226,7 @@ def test_run_shadow_exam_uses_the_cached_active_results_without_rerunning(
 def test_run_shadow_exam_reruns_the_active_side_when_the_cache_is_not_fresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_fields: dict[str, object]
 ) -> None:
-    """EG-M4: a cache written for a DIFFERENT corpus version, a DIFFERENT golden set, or a
+    """A cache written for a DIFFERENT corpus version, a DIFFERENT golden set, or a
     non-PASS verdict is never trusted -- `run_shadow_exam` re-runs the active side instead of
     reading stale results."""
     golden_path = tmp_path / "golden.jsonl"
@@ -272,7 +272,7 @@ def test_run_shadow_exam_reruns_the_active_side_when_the_cache_is_not_fresh(
 def test_run_shadow_exam_classifies_a_candidate_only_item_as_new_item(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """EG-M4: an id missing from the active side's cache (e.g. a new golden item) must be
+    """An id missing from the active side's cache (e.g. a new golden item) must be
     `new_item`, never silently `unchanged`."""
     golden_path = tmp_path / "golden.jsonl"
     golden_path.write_text("golden-v1-content\n", encoding="utf-8")
@@ -308,7 +308,7 @@ def test_run_shadow_exam_classifies_a_candidate_only_item_as_new_item(
 def test_run_shadow_exam_classifies_an_active_only_item_as_removed_item_and_lists_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """EG-M4: an id present only on the active side (dropped from the candidate run) must be
+    """An id present only on the active side (dropped from the candidate run) must be
     listed as `removed_item`, never dropped from the report."""
     golden_path = tmp_path / "golden.jsonl"
     golden_path.write_text("golden-v1-content\n", encoding="utf-8")
@@ -422,7 +422,7 @@ def test_write_shadow_report_writes_valid_json(tmp_path: Path) -> None:
     assert data["accept_ref"] is None
 
 
-# --- main(): exit codes on pass_to_fail (EG-M4) --------------------------------------------
+# --- main(): exit codes on pass_to_fail -----------------------------------------------------
 
 
 class _NullSession:
@@ -453,7 +453,7 @@ def _patch_run_shadow_exam(monkeypatch: pytest.MonkeyPatch, report: shadow.Shado
 def test_main_exits_1_on_an_unaccepted_pass_to_fail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails on pre-corpus-shadow-gate code: `main()` always returned 0 regardless of
+    """Fails on code before this fix: `main()` always returned 0 regardless of
     `pass_to_fail` findings."""
     report = shadow.ShadowReport(
         active_version=1,
