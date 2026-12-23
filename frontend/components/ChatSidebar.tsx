@@ -11,6 +11,10 @@ interface ChatSidebarProps {
   onNew: () => void;
   onDelete: (id: string) => void;
   onRename: (id: string, title: string) => void;
+  // FE-M2 (bugs-now, 2026-12-23): true while an answer is streaming -- select/new/delete are
+  // disabled (never rename: it only edits a title, not the visible thread), so a streaming
+  // answer can never end up appended to a different conversation than the one it started in.
+  disabled?: boolean;
 }
 
 export default function ChatSidebar({
@@ -20,6 +24,7 @@ export default function ChatSidebar({
   onNew,
   onDelete,
   onRename,
+  disabled = false,
 }: ChatSidebarProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -41,7 +46,8 @@ export default function ChatSidebar({
       <button
         type="button"
         onClick={onNew}
-        className="cursor-pointer border border-vault-amber px-3 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright"
+        disabled={disabled}
+        className="cursor-pointer border border-vault-amber px-3 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright disabled:cursor-not-allowed disabled:opacity-40"
       >
         + NEW CHAT
       </button>
@@ -77,7 +83,8 @@ export default function ChatSidebar({
                 <button
                   type="button"
                   onClick={() => onSelect(c.id)}
-                  className={`min-w-0 flex-1 cursor-pointer truncate text-left${c.unreadable ? " italic text-vault-steel-dark" : ""}`}
+                  disabled={disabled}
+                  className={`min-w-0 flex-1 cursor-pointer truncate text-left disabled:cursor-not-allowed${c.unreadable ? " italic text-vault-steel-dark" : ""}`}
                   title={c.title}
                 >
                   {c.title}
@@ -97,8 +104,9 @@ export default function ChatSidebar({
               <button
                 type="button"
                 onClick={() => setPendingDelete(c)}
+                disabled={disabled}
                 aria-label="Delete"
-                className="cursor-pointer px-1 text-vault-steel-dark opacity-0 transition-opacity hover:text-vault-danger-text group-hover:opacity-100"
+                className="cursor-pointer px-1 text-vault-steel-dark opacity-0 transition-opacity hover:text-vault-danger-text disabled:cursor-not-allowed group-hover:opacity-100"
               >
                 ✕
               </button>
