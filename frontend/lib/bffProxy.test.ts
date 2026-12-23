@@ -318,7 +318,10 @@ test("FE-M1: a declared oversized Content-Length is rejected before fetch runs",
   assert.equal(called, false);
 });
 
-test("FE-M1: /csp-report has a tighter declared-length cap than the default route", async () => {
+test("FE-M1: /csp-report has a tighter declared-length cap than the default route, rejected as a silent 204", async () => {
+  // rag_app.csp_report's own contract: a bad/oversized report is ALWAYS a silent 204, never
+  // a distinguishable error -- the BFF-level cap must not change that for a caller that
+  // skips the BFF/backend split (e.g. a probe hitting the BFF route directly).
   let called = false;
   const fetchImpl = (async () => {
     called = true;
@@ -333,7 +336,7 @@ test("FE-M1: /csp-report has a tighter declared-length cap than the default rout
     }),
     baseConfig({ fetchImpl }),
   );
-  assert.equal(response.status, 413);
+  assert.equal(response.status, 204);
   assert.equal(called, false);
 });
 
@@ -365,7 +368,7 @@ test("FE-M1: a chunked body (no Content-Length) over the cap is rejected without
     baseRequest({ method: "POST", path: "/csp-report", body }),
     baseConfig({ fetchImpl }),
   );
-  assert.equal(response.status, 413);
+  assert.equal(response.status, 204); // silent, like every other over-cap csp-report report
   assert.equal(called, false);
   assert.ok(pulled < totalChunks, `expected a bounded read, got all ${pulled} chunks`);
 });

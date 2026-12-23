@@ -55,6 +55,9 @@ def test_default_route_rejects_a_declared_oversized_content_length() -> None:
 
 
 def test_csp_report_has_a_tighter_cap_than_the_default() -> None:
+    # csp_report's own docstring: a bad/oversized report is ALWAYS dropped as a silent 204,
+    # "never a 500 or a 400 that could itself become a probe surface" -- the middleware must
+    # not change that externally-visible contract, so this is 204, not 413.
     client = _client()
     declared = CSP_REPORT_BODY_LIMIT + 1
     assert declared < DEFAULT_BODY_LIMIT
@@ -63,7 +66,7 @@ def test_csp_report_has_a_tighter_cap_than_the_default() -> None:
         content=b"{}",
         headers={"Content-Type": "application/csp-report", "Content-Length": str(declared)},
     )
-    assert response.status_code == 413
+    assert response.status_code == 204
 
 
 # --- Integration: no declared length (chunked) -----------------------------------------
@@ -72,7 +75,8 @@ def test_csp_report_has_a_tighter_cap_than_the_default() -> None:
 def test_a_chunked_body_with_no_content_length_is_still_capped() -> None:
     """The exact gap FE-M1 reports: no ``Content-Length`` header at all, so the old
     pre-check in ``csp_report`` never ran, and ``await request.body()`` would have buffered
-    the whole oversized body first."""
+    the whole oversized body first. Still a silent 204 (see the test above), never a 413 --
+    the memory-bound fix must not change this route's own "always 204" contract."""
     client = _client()
     oversized = CSP_REPORT_BODY_LIMIT + 4096
     response = client.post(
@@ -80,7 +84,7 @@ def test_a_chunked_body_with_no_content_length_is_still_capped() -> None:
         content=_chunked_body(oversized),
         headers={"Content-Type": "application/csp-report"},
     )
-    assert response.status_code == 413
+    assert response.status_code == 204
 
 
 def test_a_chunked_body_within_the_cap_still_reaches_the_route() -> None:
@@ -165,6 +169,29 @@ def test_the_middleware_rejects_on_the_declared_length_without_calling_receive_a
     }
     asyncio.run(middleware(scope, fake_receive, fake_send))
     assert sent[0]["status"] == 413
+
+
+def test_the_csp_report_path_gets_a_silent_204_from_the_middleware_itself_never_a_413() -> None:
+    async def fake_app(scope, receive, send):  # pragma: no cover
+        raise AssertionError("the app must not be invoked")
+
+    async def fake_receive():  # pragma: no cover
+        raise AssertionError("receive() must not be called when Content-Length alone proves it")
+
+    sent: list[dict] = []
+
+    async def fake_send(message):
+        sent.append(message)
+
+    middleware = BodyLimitMiddleware(fake_app)
+    scope = {
+        "type": "http",
+        "path": "/csp-report",
+        "headers": [(b"content-length", str(CSP_REPORT_BODY_LIMIT + 1).encode())],
+    }
+    asyncio.run(middleware(scope, fake_receive, fake_send))
+    assert sent[0]["status"] == 204
+    assert sent[1]["body"] == b""
 
 
 def test_non_http_scopes_pass_through_untouched() -> None:

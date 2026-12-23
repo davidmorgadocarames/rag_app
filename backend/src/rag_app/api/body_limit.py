@@ -14,14 +14,19 @@ This middleware fixes both gaps the same way, for every route (``csp_report``'s 
 ``MAX_BODY_BYTES`` pre-check stays as a second, route-local layer -- defense in depth, not
 redundant: it is the one that actually proves this cap to a reader of that file alone):
 
-- a declared ``Content-Length`` over the cap is rejected with ``413`` before ``receive()`` is
-  even awaited once -- the route's handler, and the DB-touching background task some of them
-  queue, never run at all;
+- a declared ``Content-Length`` over the cap is rejected before ``receive()`` is even awaited
+  once -- the route's handler, and the DB-touching background task some of them queue, never
+  run at all;
 - with no declared length, the body is read ahead (not forwarded to the app) up to
-  ``limit + 1`` bytes: once the running total exceeds the cap the connection is rejected with
-  ``413`` and nothing further is read from the client, so memory use is always bounded by the
-  cap, not by whatever the client chooses to send. A body that stays within the cap is
-  replayed to the wrapped app unchanged -- only in-cap bodies are ever buffered.
+  ``limit + 1`` bytes: once the running total exceeds the cap the connection is rejected and
+  nothing further is read from the client, so memory use is always bounded by the cap, not by
+  whatever the client chooses to send. A body that stays within the cap is replayed to the
+  wrapped app unchanged -- only in-cap bodies are ever buffered.
+
+The rejection itself is a ``413`` for every route EXCEPT ``/csp-report`` (``SILENT_REJECT_PATHS``
+below): that route's own contract is to never distinguish a bad body from a good one at the
+HTTP level (see its own docstring), so an over-cap body there gets the same silent 204 the
+route itself would have returned.
 """
 
 from __future__ import annotations
@@ -41,12 +46,24 @@ DEFAULT_BODY_LIMIT = 64 * 1024
 
 BODY_LIMIT_OVERRIDES: dict[str, int] = {"/csp-report": CSP_REPORT_BODY_LIMIT}
 
+# rag_app.csp_report's own docstring: that route never returns "a 500 or a 400 that could
+# itself become a probe surface" for a malformed/oversized/wrongly-typed body -- a hostile or
+# buggy report is always dropped silently as its own ``_NO_CONTENT`` (204, no body). This
+# middleware enforces the SAME cap at the ASGI level (bounded-memory, see the module
+# docstring) but must not change that route's externally-visible contract: an over-cap body
+# there gets the same silent 204 the route itself would have returned, never a 413.
+SILENT_REJECT_PATHS = frozenset({"/csp-report"})
+
 
 def _limit_for(path: str) -> int:
     return BODY_LIMIT_OVERRIDES.get(path, DEFAULT_BODY_LIMIT)
 
 
-async def _send_413(send: Send) -> None:
+async def _reject(send: Send, path: str) -> None:
+    if path in SILENT_REJECT_PATHS:
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+        return
     await send(
         {
             "type": "http.response.start",
@@ -69,7 +86,8 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        limit = _limit_for(scope.get("path", ""))
+        path = scope.get("path", "")
+        limit = _limit_for(path)
         for name, value in scope.get("headers", []):
             if name.lower() == b"content-length":
                 try:
@@ -77,7 +95,7 @@ class BodyLimitMiddleware:
                 except ValueError:
                     break
                 if declared > limit:
-                    await _send_413(send)
+                    await _reject(send, path)
                     return
                 break
 
@@ -93,7 +111,7 @@ class BodyLimitMiddleware:
             chunk = message.get("body", b"") or b""
             total += len(chunk)
             if total > limit:
-                await _send_413(send)
+                await _reject(send, path)
                 return
             buffered.append(chunk)
             if not message.get("more_body", False):

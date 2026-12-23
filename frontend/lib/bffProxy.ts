@@ -63,9 +63,18 @@ const CLIENT_IP_HEADER = "x-secrag-client-ip";
 const CSP_REPORT_BODY_LIMIT = 8 * 1024;
 const DEFAULT_BODY_LIMIT = 64 * 1024;
 const BODY_LIMIT_OVERRIDES: Record<string, number> = { "/csp-report": CSP_REPORT_BODY_LIMIT };
+// rag_app.csp_report's own contract: a bad/oversized report is ALWAYS a silent 204, never a
+// distinguishable error -- matches `backend/src/rag_app/api/body_limit.py`'s
+// `SILENT_REJECT_PATHS`. Every other route gets a plain 413.
+const SILENT_REJECT_PATHS = new Set<string>(["/csp-report"]);
 
 function bodyLimitFor(path: string): number {
   return BODY_LIMIT_OVERRIDES[path] ?? DEFAULT_BODY_LIMIT;
+}
+
+function bodyTooLargeResponse(path: string): Response {
+  if (SILENT_REJECT_PATHS.has(path)) return new Response(null, { status: 204 });
+  return jsonResponse(413, "request body too large");
 }
 
 /** Reads `stream` ahead of time, up to `limit + 1` bytes: `null` once the running total
@@ -166,11 +175,11 @@ export async function proxyToBackend(req: ProxyRequest, config: ProxyConfig): Pr
   if (declaredLength !== null) {
     const declared = Number(declaredLength);
     if (!Number.isFinite(declared) || declared > limit) {
-      return jsonResponse(413, "request body too large");
+      return bodyTooLargeResponse(req.path);
     }
   } else if (body) {
     const capped = await readWithinLimit(body, limit);
-    if (capped === null) return jsonResponse(413, "request body too large");
+    if (capped === null) return bodyTooLargeResponse(req.path);
     body = capped;
   }
 
