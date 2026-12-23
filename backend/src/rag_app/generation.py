@@ -826,7 +826,7 @@ _UNGROUNDED_RE = re.compile(r"\bUNGROUNDED\b")
 # adjacent verdicts -- a pre-existing, still-valid fixture shape) must keep SUFFICIENT
 # unaffected by the "NOT" that only ever negated GROUNDED.
 #
-# Round 2 (DA-bpa-1 reopened): four real gaps still let a negated verdict parse positive --
+# Round 2: four real gaps still let a negated verdict parse positive --
 # markdown/quote characters breaking the gap the patterns below expect right next to the
 # negator or the keyword itself (``**NOT** GROUNDED``, ``NOT "GROUNDED"`` -- fixed in
 # :func:`normalize_verdict`, which now strips them outright instead of leaving them in
@@ -870,8 +870,8 @@ def _verdict_patterns(
 
 
 def normalize_verdict(raw: str) -> str:
-    """Upper-case, strip markdown emphasis and quote marks outright (round 2, DA-bpa-1
-    reopened: so a gap right next to a negator or the keyword in the disqualifying patterns
+    """Upper-case, strip markdown emphasis and quote marks outright (round 2: so a gap
+    right next to a negator or the keyword in the disqualifying patterns
     below still lines up exactly as if the judge had written plain text -- ``**NOT**
     GROUNDED`` and ``NOT "GROUNDED"`` both normalise to the same ``NOT GROUNDED``, never
     breaking the ``\\s*`` the patterns expect there), and turn ``_``/``-`` runs into a single

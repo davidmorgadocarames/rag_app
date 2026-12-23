@@ -127,7 +127,7 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
         ("GROUNDED, NOT ENOUGH", True, "insufficient", None),
         ("PARTIALLY GROUNDED", False, "insufficient", None),
         ("partially grounded", False, "insufficient", None),  # lowercase
-        # DA-bpa-1 reopened (fix round 2): the scoped negation patterns above still missed
+        # Fix round 2: the scoped negation patterns above still missed
         # markdown emphasis/quote marks breaking the gap right next to "NOT" or the keyword,
         # a negation spelled some other way than "NOT", and a bare "no" answer with no "?"
         # at all -- each used to parse GROUNDED (and, for the "NEITHER ... NOR" case, also

@@ -141,9 +141,9 @@ def test_parse_verdict_fails_closed_on_qualified_variants(raw: str) -> None:
         "CORRECT: NO",  # a bare "no" answer with no "?" at all
     ],
 )
-def test_parse_verdict_fails_closed_on_da_bpa_1_reopened_variants(raw: str) -> None:
-    """DA-bpa-1 reopened (fix round 2): markdown emphasis around the negator, and a trailing
-    ``KEYWORD: NO`` with no "?", both used to parse as CORRECT."""
+def test_parse_verdict_fails_closed_on_markdown_and_bare_no_variants(raw: str) -> None:
+    """Fix round 2: markdown emphasis around the negator, and a trailing ``KEYWORD: NO``
+    with no "?", both used to parse as CORRECT."""
     assert parse_verdict(raw) is False
 
 
