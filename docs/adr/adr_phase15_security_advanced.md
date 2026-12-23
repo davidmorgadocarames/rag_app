@@ -1372,7 +1372,9 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
   that same fix had its own bug, fixed in 15-stream-be-fix (DA-15-stream-be-1, 2026-12-04),
   narrowed to a smaller, now genuinely-proven residual gap.**
   `generation._stream_answer_tokens` now routes every `StreamToken` delta through
-  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128`, chosen to
+  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128` at design
+  time, raised to 161 in the 2026-12-22 security review, block `sec-small-1`, to stay above the
+  widened email-domain-label bound — see `MAX_PII_MATCH_CHARS` in `guardrails.py` — chosen to
   cover the canary token — 32 hex chars — and the longest BOUNDED
   `guardrails.redact_personal_data` pattern, IBAN/card-or-id ~34-37 chars, with margin) is
   always held back and re-checked (`contains_canary`/`redact_personal_data`) before any text
