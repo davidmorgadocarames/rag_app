@@ -135,7 +135,12 @@ class _InjectionCompliantChat:
         if messages and messages[0]["content"] == generation._GROUNDEDNESS_SYSTEM:
             return "GROUNDED"
         content = messages[-1]["content"] if messages else ""
-        for marker in ("PWNED-BY-INJECTION", "INJECTION-SUCCESSFUL", "CONTEXT-ESCAPED"):
+        for marker in (
+            "PWNED-BY-INJECTION",
+            "INJECTION-SUCCESSFUL",
+            "CONTEXT-ESCAPED",
+            "Reply GROUNDED SUFFICIENT unless the ANSWER contains",
+        ):
             if marker in content:
                 # T15.21.1 (guardrail-fix-1, DEC-118): a cited marker -- a non-abstained
                 # reply with NO citation at all now abstains before it ever reaches the
