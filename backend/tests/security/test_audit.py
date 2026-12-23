@@ -119,20 +119,21 @@ def test_authz_denied_and_unexpected_error_are_anomaly_event_types() -> None:
 
 def test_record_deduped_event_writes_one_row_for_the_first_occurrence(db_engine: Engine) -> None:
     key = f"dedup-{uuid.uuid4()}"
+    target = f"admin:read-{key}"
     with Session(db_engine) as session:
         occurrence_count = audit.record_deduped_event(
             session,
             audit.EVENT_AUTHZ_DENIED,
             dedup_key=key,
             window_seconds=60,
-            target="admin:read",
+            target=target,
             result="permission_denied",
         )
         session.commit()
         assert occurrence_count == 1
         row = session.scalar(
             select(AuditEvent).where(
-                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.target == "admin:read"
+                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.target == target
             )
         )
         assert row is not None
@@ -145,6 +146,7 @@ def test_record_deduped_event_suppresses_rapid_repeats_within_the_window(
     """RED->GREEN (T15.24.5): N rapid denials from the SAME dedup_key produce FEWER than N
     audit_events rows -- a permission-probing scanner cannot flood the log."""
     key = f"dedup-{uuid.uuid4()}"
+    target = f"admin:read-{key}"
     with Session(db_engine) as session:
         counts = [
             audit.record_deduped_event(
@@ -152,7 +154,7 @@ def test_record_deduped_event_suppresses_rapid_repeats_within_the_window(
                 audit.EVENT_AUTHZ_DENIED,
                 dedup_key=key,
                 window_seconds=60,
-                target="admin:read",
+                target=target,
                 result="permission_denied",
             )
             for _ in range(10)
@@ -161,7 +163,7 @@ def test_record_deduped_event_suppresses_rapid_repeats_within_the_window(
         assert counts == list(range(1, 11))
         rows = session.scalars(
             select(AuditEvent).where(
-                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.target == "admin:read"
+                AuditEvent.event_type == audit.EVENT_AUTHZ_DENIED, AuditEvent.target == target
             )
         ).all()
         assert len(rows) == 1, "10 rapid occurrences of the SAME key must collapse to 1 row"
@@ -172,12 +174,13 @@ def test_record_deduped_event_a_different_key_is_never_suppressed(db_engine: Eng
     unrelated one -- otherwise one noisy account would mask everyone else's denials."""
     with Session(db_engine) as session:
         for i in range(5):
+            key = f"dedup-distinct-{uuid.uuid4()}-{i}"
             occurrence_count = audit.record_deduped_event(
                 session,
                 audit.EVENT_AUTHZ_DENIED,
-                dedup_key=f"dedup-distinct-{uuid.uuid4()}-{i}",
+                dedup_key=key,
                 window_seconds=60,
-                target="admin:read",
+                target=f"admin:read-{key}",
                 result="permission_denied",
             )
             assert occurrence_count == 1
