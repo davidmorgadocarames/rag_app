@@ -262,6 +262,15 @@ export default function ChatPage() {
   }
 
   async function sendQuestion(question: string, conversationId: string | null) {
+    // DA-bug-frontend-a-2: a question can be submitted while an earlier sidebar click's own
+    // `getConversation()` is still in flight (clicking B, then pressing Enter before it
+    // resolves, with `busy` still false at that point). Without this, the late
+    // `selectConversation` resolution still looks "current" (nothing invalidated its token)
+    // and overwrites `activeId`/`messages` with B's content mid-stream, so this turn's
+    // onToken/onDone callbacks then patch the wrong conversation's bubble. Starting a new
+    // token here invalidates any such in-flight select, exactly like `newChat()` already
+    // does for the same reason.
+    selectGuardRef.current.start();
     lastQuestionRef.current = { question, conversationId };
     setBusy(true);
     setStage("classifying");
