@@ -77,7 +77,10 @@ capabilities are registered product features yet):
   long-lived process Azure Container Apps does not offer): KEDA-based autoscaling /
   multi-replica, CloudNativePG failover, Valkey, Kyverno admission policies, GPU inference,
   Prometheus history (`PROMETHEUS_URL` is empty on Azure today — R6-4, see the settings matrix
-  below — there is no managed Prometheus there).
+  below — there is no managed Prometheus there). **Phase 19 lakehouse/Dagster** (own
+  `lakehouse/` project, own venv, own dedicated S3 store in k3d — T19.1.1): dev tooling with no
+  backend route and no `FeatureEntry` (nothing to disable/enable, X13 "nothing dormant" — see
+  that block's report), never shipped in a backend image, never run against Azure (DEC-091).
 
 A feature that is merely *not wired up yet* everywhere is `dev_only` + `stage="dormant"`
 (X13), never one of these three flags — the three flags are a **permanent** property of the
