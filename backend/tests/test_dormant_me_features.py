@@ -46,7 +46,17 @@ def _client() -> TestClient:
     return TestClient(app, base_url=BASE_URL)
 
 
-def _register_and_login(client: TestClient):  # noqa: ANN201
+def _register_and_login(client: TestClient, engine: Engine):  # noqa: ANN201
+    """T15.24.1: every caller here just wants a plain, WORKING authenticated session (this
+    file tests dormant-feature filtering, not MFA) -- MFA is satisfied directly in the DB
+    (``ensure_mfa_enrolled`` + ``set_mfa_verified``, same test-harness convention as
+    ``conftest.cookie_auth_headers``)."""
+    from sqlalchemy.orm import Session
+
+    from conftest import ensure_mfa_enrolled
+    from rag_app.db.models import User
+    from rag_app.sessions import SESSION_COOKIE_NAME, set_mfa_verified
+
     creds = {
         "email": f"me-features-{uuid.uuid4().hex[:10]}@example.test",
         "password": "correct horse battery staple " + uuid.uuid4().hex[:6],
@@ -55,6 +65,13 @@ def _register_and_login(client: TestClient):  # noqa: ANN201
     assert register.status_code == 202, register.text
     login = client.post("/auth/login", json=creds)
     assert login.status_code == 200, login.text
+    raw = login.cookies.get(SESSION_COOKIE_NAME)
+    assert raw
+    with Session(engine) as session:
+        user = session.query(User).filter_by(email=creds["email"]).one()
+        ensure_mfa_enrolled(session, user.id)
+        set_mfa_verified(session, raw)
+        session.commit()
     return creds
 
 
@@ -66,7 +83,7 @@ def test_me_features_requires_authentication() -> None:
 
 def test_me_features_lists_only_launched_entries(api_env: Engine) -> None:
     client = _client()
-    _register_and_login(client)
+    _register_and_login(client, api_env)
     response = client.get(ROUTE_PATH)
     assert response.status_code == 200
     body = response.json()
@@ -84,7 +101,7 @@ def test_me_features_lists_only_launched_entries(api_env: Engine) -> None:
 
 def test_me_features_rows_carry_a_rollout_state(api_env: Engine) -> None:
     client = _client()
-    _register_and_login(client)
+    _register_and_login(client, api_env)
     response = client.get(ROUTE_PATH)
     body = response.json()
     assert body["features"]

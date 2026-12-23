@@ -24,7 +24,7 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from rag_app.admin import create_admin
@@ -90,15 +90,36 @@ def _credentials() -> dict[str, str]:
     }
 
 
-def _register_and_login(client: TestClient):  # noqa: ANN201
+def _register_and_login(client: TestClient, engine: Engine):  # noqa: ANN201
     """T12.4.4: register no longer opens a session -- every test below that just wants an
     AUTHENTICATED ordinary-user client registers, then logs in, and uses the LOGIN
-    response (not register's)."""
+    response (not register's).
+
+    T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a fresh account now also needs MFA before it is
+    FULLY usable -- every caller here wants a plain, working ordinary-user session (they
+    are testing something else entirely), so MFA is satisfied directly in the DB
+    (``ensure_mfa_enrolled`` + ``set_mfa_verified``, same test-harness convention as
+    ``conftest.cookie_auth_headers``) right after the real HTTP login above. The returned
+    response is still the server's ACTUAL ``/auth/login`` response (its own
+    ``mfa_enrollment_required`` reflects what the account looked like at that instant,
+    before this fix-up) -- callers only ever read its cookie."""
+    from conftest import ensure_mfa_enrolled
+    from rag_app.db.models import User
+    from rag_app.sessions import SESSION_COOKIE_NAME, set_mfa_verified
+
     creds = _credentials()
     register = client.post("/auth/register", json=creds)
     assert register.status_code == 202, register.text
     login = client.post("/auth/login", json=creds)
     assert login.status_code == 200, login.text
+    raw = login.cookies.get(SESSION_COOKIE_NAME)
+    assert raw
+    with Session(engine) as session:
+        user = session.scalar(select(User).where(User.email == creds["email"]))
+        assert user is not None
+        ensure_mfa_enrolled(session, user.id)
+        set_mfa_verified(session, raw)
+        session.commit()
     return login
 
 
@@ -112,9 +133,13 @@ def _stepped_up_admin(db_engine: Engine, client: TestClient) -> dict[str, str]:
     login = client.post("/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200
     csrf = _csrf_header(login)
-    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
-    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    client.post(
+        "/account/mfa/confirm",
+        json={"code": pyotp.TOTP(secret).now(), "current_password": password},
+        headers=csrf,
+    )
     # T15.2.12/DEBT-052: confirm and step-up now both go through the SAME TOTP anti-replay
     # claim, so the SECOND code for the same secret must come from a DIFFERENT time-step
     # than confirm's -- never the literal `.now()` called twice (see
@@ -145,7 +170,7 @@ def test_mass_assignment_on_register_is_rejected(api_env: Engine, extra_field: s
 @pytest.mark.parametrize("extra_field", ["role", "is_admin", "user_id"])
 def test_mass_assignment_on_mfa_confirm_is_rejected(api_env: Engine, extra_field: str) -> None:
     client = _client()
-    login = _register_and_login(client)
+    login = _register_and_login(client, api_env)
     csrf = _csrf_header(login)
     client.post("/account/mfa/enroll", headers=csrf)
     response = client.post(
@@ -185,7 +210,7 @@ def test_an_ordinary_user_can_never_reach_role_admin_in_the_database(
 )
 def test_header_tricks_do_not_grant_admin_ping(api_env: Engine, headers: dict[str, str]) -> None:
     client = _client()
-    _register_and_login(client)
+    _register_and_login(client, api_env)
     response = client.get("/admin/ping", headers=headers)
     assert response.status_code == 403
 
@@ -193,7 +218,7 @@ def test_header_tricks_do_not_grant_admin_ping(api_env: Engine, headers: dict[st
 @pytest.mark.parametrize("query", ["?role=admin", "?admin=true", "?is_admin=1"])
 def test_query_string_tricks_do_not_grant_admin_ping(api_env: Engine, query: str) -> None:
     client = _client()
-    _register_and_login(client)
+    _register_and_login(client, api_env)
     response = client.get(f"/admin/ping{query}")
     assert response.status_code == 403
 
@@ -208,7 +233,7 @@ def test_an_edited_session_cookie_is_rejected(api_env: Engine) -> None:
     docstring in ``test_auth_cookies.py`` for the full httpx/httpx2 root cause), not a
     server-side property."""
     client = _client()
-    login = _register_and_login(client)
+    login = _register_and_login(client, api_env)
     raw = login.cookies.get(SESSION_COOKIE_NAME)
     assert raw
     tampered = raw[:-1] + ("a" if raw[-1] != "a" else "b")
@@ -247,7 +272,7 @@ def test_a_user_session_calling_admin_ping_directly_gets_403(api_env: Engine) ->
     """Simulates a curl call straight at the backend with a stolen/valid USER session --
     no UI, no frontend proxy.ts involved on this side of the wire at all."""
     client = _client()
-    login = _register_and_login(client)
+    login = _register_and_login(client, api_env)
     response = client.get(
         "/admin/ping",
         cookies={SESSION_COOKIE_NAME: login.cookies.get(SESSION_COOKIE_NAME)},
@@ -262,15 +287,41 @@ def test_no_session_calling_admin_ping_directly_gets_401(api_env: Engine) -> Non
 # --- (6) admin without MFA step-up -------------------------------------------------------------
 
 
+def _logged_in_admin_not_stepped_up(db_engine: Engine, client: TestClient) -> None:
+    """T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a fresh admin account that is logged in AND has
+    satisfied the login-time MFA gate, but has NOT freshly stepped up for admin-grade
+    actions -- the state ``require_permission_and_mfa`` actually tests. An admin that never
+    enrolled MFA at all would instead be stuck in the FORCED-ENROLMENT gate (every route
+    refused outside a short allow-list), which is a DIFFERENT state than this test wants.
+    So MFA is enrolled DIRECTLY in the DB (``ensure_mfa_enrolled``, same test-harness
+    convention as ``conftest.cookie_auth_headers``) before the real ``/auth/login`` call,
+    and the resulting session's login-time proof is stamped DECAYED (``set_mfa_verified``,
+    ``now`` in the past) rather than never -- the login-MFA gate (never decays) passes, and
+    only the admin step-up check (which DOES decay after ``MFA_STEP_UP_TTL_MINUTES``)
+    refuses it, exactly as before this block."""
+    from conftest import ensure_mfa_enrolled
+    from rag_app.sessions import SESSION_COOKIE_NAME, set_mfa_verified
+
+    email = f"admin-{uuid.uuid4().hex[:10]}@example.test"
+    password = "correct horse battery staple " + uuid.uuid4().hex[:6]
+    with Session(db_engine) as session:
+        user = create_admin(session, email, password)
+        ensure_mfa_enrolled(session, user.id)
+        session.commit()
+    login = client.post("/auth/login", json={"email": email, "password": password})
+    assert login.status_code == 200, login.text
+    raw = login.cookies.get(SESSION_COOKIE_NAME)
+    assert raw
+    with Session(db_engine) as session:
+        set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
+        session.commit()
+
+
 def test_an_admin_session_without_stepup_is_403_on_every_mfa_gated_route(
     api_env: Engine, db_engine: Engine
 ) -> None:
     client = _client()
-    email = f"admin-{uuid.uuid4().hex[:10]}@example.test"
-    password = "correct horse battery staple " + uuid.uuid4().hex[:6]
-    with Session(db_engine) as session:
-        create_admin(session, email, password)
-    client.post("/auth/login", json={"email": email, "password": password})
+    _logged_in_admin_not_stepped_up(db_engine, client)
     for route in _mounted_protected_routes():
         if not route.requires_mfa:
             continue
@@ -292,14 +343,10 @@ def test_the_permission_map_matrix_covers_every_protected_route(
     assert routes, "no protected route registered -- did /admin/ping lose its gate?"
 
     user_client = _client()
-    _register_and_login(user_client)
+    _register_and_login(user_client, db_engine)
 
     admin_plain_client = _client()  # admin, logged in, but never stepped up
-    email = f"admin-{uuid.uuid4().hex[:10]}@example.test"
-    password = "correct horse battery staple " + uuid.uuid4().hex[:6]
-    with Session(db_engine) as session:
-        create_admin(session, email, password)
-    admin_plain_client.post("/auth/login", json={"email": email, "password": password})
+    _logged_in_admin_not_stepped_up(db_engine, admin_plain_client)
 
     admin_stepped_client = _client()
     _stepped_up_admin(db_engine, admin_stepped_client)

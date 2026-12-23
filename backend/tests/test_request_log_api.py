@@ -6,6 +6,7 @@ no TOTP round trip)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 
 import pytest
@@ -44,12 +45,20 @@ def _client() -> TestClient:
 
 
 def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
+    """T15.24.1: ``ensure_mfa_enrolled`` is unconditional; ``stepped_up=False`` decays
+    ``mfa_verified_at`` into the past rather than never setting it, so the login-MFA gate
+    still passes and only the admin step-up check is exercised."""
+    from conftest import ensure_mfa_enrolled
+
     creds_email = f"reqpanel-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, creds_email, "correct horse battery staple 9")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     return {

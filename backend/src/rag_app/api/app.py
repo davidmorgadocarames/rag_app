@@ -222,6 +222,9 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     # T15.9.2: same reasoning -- CurrentUserDep (+ require_csrf) already authenticates it;
     # this only registers it for the walker.
     authz.declare_permission("POST", "/auth/change-password", "user:base")
+    # T15.24.1: same reasoning -- CurrentUserDep (+ require_csrf) already authenticates it;
+    # this only registers it for the walker.
+    authz.declare_permission("POST", "/auth/login/mfa", "user:base")
     feature_registry.register_router("conversations", conversations.router, stage="launched")
     feature_registry.register_router("csp-report", csp_report.router, stage="launched")
     feature_registry.register_router("wake", wake.router, stage="launched")

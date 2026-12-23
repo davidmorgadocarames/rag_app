@@ -7,7 +7,7 @@
 // Written in 12b-A; NOT run this session (PC constraint, no Playwright/Ollama) -- phase 2.
 import { expect, test } from "@playwright/test";
 
-import { registerAndReachChat, uniqueEmail } from "./helpers.ts";
+import { completeForcedEnrollment, registerAndReachChat, uniqueEmail } from "./helpers.ts";
 
 test("an ordinary user visiting /admin sees the denied placeholder, not admin content", async ({
   page,
@@ -15,7 +15,10 @@ test("an ordinary user visiting /admin sees the denied placeholder, not admin co
   const email = uniqueEmail();
   const password = "correct-horse-battery-staple";
   await registerAndReachChat(page, email, password);
-  await expect(page).toHaveURL(/\/chat$/);
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): a brand-new account lands on the forced
+  // enrolment screen, never /chat, until this completes it -- same reasoning as
+  // `security-headers.spec.ts`'s own inline register.
+  await completeForcedEnrollment(page, password);
 
   await page.goto("/admin");
   await expect(page.getByText("You do not have access to this page.")).toBeVisible();
@@ -25,7 +28,7 @@ test("tampering with localStorage/DOM before visiting /admin has no effect", asy
   const email = uniqueEmail();
   const password = "correct-horse-battery-staple";
   await registerAndReachChat(page, email, password);
-  await expect(page).toHaveURL(/\/chat$/);
+  await completeForcedEnrollment(page, password);
 
   // Whatever a compromised/forged client state might claim, the page's own SSR check calls
   // the real backend -- these values are never read by app/admin/page.tsx at all.

@@ -15,6 +15,7 @@
 import { expect, test } from "@playwright/test";
 
 import { loginAndReachChat, openVaultDoor, uniqueEmail } from "./helpers.ts";
+import { totpCode, waitForFreshTotpStep } from "./totp.ts";
 
 const SECURITY_QUESTION = "How do I prevent SQL injection?";
 const WAKEUP_EMAIL = process.env.E2E_WAKEUP_EMAIL;
@@ -175,8 +176,19 @@ test("login: a connect-refused cold start retries automatically and still signs 
   await page.getByRole("button", { name: "ENTER" }).click();
 
   await expect(page.getByTestId("wake-banner")).toBeVisible();
-  await expect(page).toHaveURL(/\/chat$/, { timeout: 30_000 });
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): WAKEUP_EMAIL is seeded `--with-mfa` --
+  // the 3rd, real attempt swaps this SAME page to the login-MFA code step instead of
+  // navigating to /chat directly; complete it with the shared E2E_TOTP_SECRET (this login
+  // route is mocked above, never `loginAndReachChat` itself, so it is completed inline).
+  const codeInput = page.getByPlaceholder("code");
+  await codeInput.waitFor({ state: "visible", timeout: 30_000 });
   expect(attempts).toBe(3);
+  const secret = process.env.E2E_TOTP_SECRET;
+  if (!secret) throw new Error("E2E_TOTP_SECRET not set (scripts/gate.sh's step_e2e)");
+  await waitForFreshTotpStep();
+  await codeInput.fill(totpCode(secret));
+  await page.getByRole("button", { name: "VERIFY" }).click();
+  await expect(page).toHaveURL(/\/chat$/);
 });
 
 test("negative control: a real wrong-password 401 is shown as an ordinary error, never as waking up", async ({
