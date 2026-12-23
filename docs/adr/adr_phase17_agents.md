@@ -254,7 +254,8 @@ one of them, or exercises the allow-list against a live tool call; that wiring i
 
 T17.1.5 (checkpointer persistence + its migration) and T17.1.7 (OTel spans to Langfuse) —
 17-C2. A live router/job caller — 17-C2/17-D1 (Decision 4). The MCP-exposed, LLM-judged
-`verify_content_against_corpus` with a "contradicted" verdict — T17.4.7 (block 17-F). Record
-tools and real CWE/CAPEC citation data for the checklist/threat-model task kinds, and any
-live writer/reviewer prompt or researcher step for a user-facing task kind, are added by
-later work (Decision 6).
+`verify_content_against_corpus` with a "contradicted" verdict — T17.4.7 (block 17-F).
+
+Record tools and real CWE/CAPEC citation data for the checklist/threat-model task kinds,
+and any live writer/reviewer prompt or researcher step for a user-facing task kind, are
+added by later work (Decision 6).
