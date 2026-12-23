@@ -3,12 +3,17 @@ never a role string. ``require_role("admin")`` is a thin alias kept only for rol
 data-level) placeholder checks; new protected routes should prefer ``require_permission``
 directly.
 
-Roles stay ``user``/``admin`` in 12b (CHECK constraint, migration 0006) -- adding a future
-department role (Phase 21: HR, engineering, software...) is one more entry in
-``ROLE_PERMISSIONS`` plus a migration, never a route-level code change. A role is never
-accepted from the client (the admin bootstrap CLI, ``rag_app.admin``, is the only writer of
-``role``) and never cached in anything the client can read back -- the backend re-reads
-``user.role`` from the database on every request (``rag_app.sessions.authenticate``).
+Roles stay ``user``/``admin`` in 12b (CHECK constraint, migration 0006) -- and stay exactly
+those two values after Phase 21 too (migration 0024, block 21-B): a department (HR,
+engineering, software, leadership in the fictitious Acme Ltd demo) is NOT a third value of
+this column (this docstring's own earlier plan -- superseded, see migration 0024's docstring
+for why: a user may belong to more than one department at once, and departments stay
+data-driven/admin-addable, both incompatible with a fixed-value column). Department
+membership is ``rag_app.db.models.UserDepartment`` (many-to-many); ``effective_permissions``
+below is how a caller combines ``ROLE_PERMISSIONS`` with it. A role is never accepted from the
+client (the admin bootstrap CLI, ``rag_app.admin``, is the only writer of ``role``) and never
+cached in anything the client can read back -- the backend re-reads ``user.role`` from the
+database on every request (``rag_app.sessions.authenticate``).
 
 **Fail closed on an unknown permission (Done-when):** a route that names a permission not
 present in ``ROLE_PERMISSIONS`` -- a coding mistake, e.g. a typo, or a permission a future
@@ -20,13 +25,13 @@ that is hard to notice). See ``test_authz.py::test_an_unknown_permission_denies_
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request, status
 
 from rag_app.api.auth import CurrentUserDep
-from rag_app.db.models import User
+from rag_app.db.models import Department, User
 
 logger = logging.getLogger("rag_app.authz")
 
@@ -116,6 +121,36 @@ ALL_PERMISSIONS: frozenset[str] = frozenset().union(*ROLE_PERMISSIONS.values())
 
 # require_role(role) convenience: which permission stands for "is this role, at all".
 _ROLE_BASE_PERMISSION: dict[str, str] = {"user": "user:base", "admin": "admin:read"}
+
+# T21.1.2 (block 21-B): the permission name for a department's OWN documents -- one
+# function, so the writer (here) and every future reader (21-C's retrieval ACL filter,
+# 21-D's tool allow-list builder) build the exact same string from a department CODE,
+# never a copy-pasted f-string. Deliberately NOT a member of ``ALL_PERMISSIONS`` (that set
+# is the fixed, closed list ``require_permission`` fails closed against for ROLE-level
+# checks) -- department codes are open-ended/admin-addable (``rag_app.db.models.
+# Department``), so this is a template, not a registry entry.
+DEPARTMENT_PERMISSION_PREFIX = "docs:"
+
+
+def department_permission(code: str) -> str:
+    """The permission name for department ``code``'s own documents, e.g. ``docs:hr``."""
+    return f"{DEPARTMENT_PERMISSION_PREFIX}{code}"
+
+
+def effective_permissions(role: str, departments: Iterable[Department]) -> frozenset[str]:
+    """A user's FULL permission set: ``ROLE_PERMISSIONS[role]`` (the unchanged admin/user
+    access tier) unioned with one ``department_permission(code)`` per department the user
+    belongs to (``rag_app.db.models.UserDepartment``). The single place every future caller
+    should read a user's complete permissions from, rather than re-deriving the union
+    inline at each call site.
+
+    DA-21-B-9: an ``is_demo`` placeholder department grants NOTHING (no ``docs:demo``) --
+    it exists only so every account has a department (T21.1.4), and a demo account must get
+    403 on every company document. Decided by the row's flag, never by its code, so a
+    renamed placeholder stays inert."""
+    granted = set(ROLE_PERMISSIONS.get(role, frozenset()))
+    granted.update(department_permission(d.code) for d in departments if not d.is_demo)
+    return frozenset(granted)
 
 
 def require_permission(
