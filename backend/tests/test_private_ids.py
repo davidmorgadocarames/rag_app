@@ -42,6 +42,11 @@ def _trow(phase: str, minor: str, leaf: str, letter: str = "") -> str:
     return f"T{phase}.{minor}{letter}.{leaf}"
 
 
+def _trow2(phase: str, minor: str, letter: str = "") -> str:
+    """Two-part T-row id (no leaf segment), e.g. a group-level task id."""
+    return f"T{phase}.{minor}{letter}"
+
+
 def _frow(n: str) -> str:
     return f"F{n}"
 
@@ -70,6 +75,27 @@ def test_da_id_is_detected() -> None:
     assert hits[0].label == "DA"
 
 
+@pytest.mark.parametrize(
+    "da_id",
+    [
+        # The most common real-world shape: DA-<lowercase-block-slug>-<n>. Fictional slugs
+        # (same "zz-"/"yy-" convention as the block-name-denylist tests above), never a real
+        # block id -- this module's own self-check must find zero private ids in its own
+        # tracked source, including a test fixture's literal text.
+        _da(_id("zz", "fictional", "block"), "1"),
+        _da(_id("yy", "other", "block"), "1"),
+        # Mixed/upper-case block slugs also occur.
+        _da("SAB", "1"),
+        _da("15OSS", "2"),
+    ],
+)
+def test_da_id_with_lowercase_or_mixed_block_slug_is_detected(da_id: str) -> None:
+    line = "# see " + da_id + " for the review note"
+    hits = private_ids.find_id_hits([line], "x.py")
+    assert len(hits) == 1
+    assert hits[0].label == "DA"
+
+
 def test_t_row_id_is_detected() -> None:
     line = "# implements " + _trow("15", "3", "1")
     hits = private_ids.find_id_hits([line], "x.py")
@@ -82,10 +108,31 @@ def test_t_row_id_with_letter_leaf_is_detected() -> None:
     assert hits[0].label == "T-row"
 
 
+def test_two_part_t_row_id_is_detected() -> None:
+    """A two-part task id (phase.minor, no leaf segment) must also match."""
+    line = "# tracked under " + _trow2("12", "4")
+    hits = private_ids.find_id_hits([line], "x.py")
+    assert hits[0].label == "T-row"
+
+
+def test_two_part_t_row_id_with_letter_is_detected() -> None:
+    line = "# tracked under " + _trow2("14", "7", letter="a")
+    hits = private_ids.find_id_hits([line], "x.py")
+    assert hits[0].label == "T-row"
+
+
 def test_f_row_id_is_detected() -> None:
     line = "# fixes " + _frow("122")
     hits = private_ids.find_id_hits([line], "x.py")
     assert hits[0].label == "F-row"
+
+
+def test_f_row_pattern_skips_noqa_suppression_codes() -> None:
+    """A ruff/flake8 `# noqa: F401`-style suppression is public tooling syntax, not a private
+    F-row id, and must never WARN -- even though its shape (`F` + digits) is otherwise
+    identical."""
+    assert private_ids.find_id_hits(["x = 1  # noqa: F401"], "x.py") == []
+    assert private_ids.find_id_hits(["y = 2  # noqa:F811,E501"], "x.py") == []
 
 
 def test_clean_line_has_no_hits() -> None:
@@ -106,6 +153,11 @@ def test_clean_line_has_no_hits() -> None:
         "OWASP Top 10 A01 (broken access control) and LLM01 (prompt injection)",
         "pinned to k8s v1.28.3 / chart version 2.3.4",
         "the CSS class is named T1 and the ML metric reported is an F1 score",
+        # Real-world tool/product names that merely contain the letters "DA" or an F-row-shaped
+        # digit group must not match just because the DA suffix now also allows lower-case.
+        "see CUDA-12 toolkit release notes for the new driver",
+        "disassembled with IDA-Pro before the patch shipped",
+        "encode the label as a PDF417 barcode",
     ],
 )
 def test_public_ids_are_not_false_positives(line: str) -> None:
@@ -219,3 +271,32 @@ def test_find_added_id_hits_ignores_unchanged_lines(tmp_path: Path) -> None:
 def test_find_added_id_hits_no_hits_when_no_diff(tmp_path: Path) -> None:
     repo = _init_repo_with_history(tmp_path)
     assert private_ids.find_added_id_hits(repo, "HEAD") == []
+
+
+def test_added_lines_raises_a_clear_error_when_there_is_no_merge_base(tmp_path: Path) -> None:
+    """An unknown ref (or, in CI, a shallow clone with no common ancestor) must raise the
+    dedicated `AddedLinesError`, not let `git`'s own `CalledProcessError` propagate -- callers
+    then print a one-line message instead of a traceback."""
+    repo = _init_repo_with_history(tmp_path)
+
+    with pytest.raises(private_ids.AddedLinesError):
+        private_ids.added_lines(repo, "no-such-ref-at-all")
+
+
+def test_added_line_starting_with_two_pluses_is_not_misparsed_as_a_file_header(
+    tmp_path: Path,
+) -> None:
+    """An added line whose own content starts with "++ " becomes "+++ ..." once diff's leading
+    "+" marker is prepended -- indistinguishable, by prefix alone, from a real "+++ b/<path>"
+    file-header line. It must still be reported as content."""
+    repo = _init_repo_with_history(tmp_path)
+    (repo / "notes.txt").write_text(
+        "line one\nline two\n++ this content happens to start with two pluses\n",
+        encoding="utf-8",
+    )
+    _git(["add", "-A"], repo)
+    _git(["commit", "-q", "-m", "add a plus-plus line"], repo)
+
+    lines = private_ids.added_lines(repo, "HEAD~1")
+
+    assert ("notes.txt", 3, "++ this content happens to start with two pluses") in lines

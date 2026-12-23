@@ -176,7 +176,9 @@ def test_default_output_is_a_summary_not_one_line_per_hit(tmp_path: Path, capsys
 
     assert rc == 0
     captured = capsys.readouterr()
-    assert "WARN-ID" not in captured.err
+    # The summary headers legitimately say "WARN-ID by label"/"... total" -- only the per-line
+    # hit marker ("  WARN-ID <hit>", two leading spaces) must be absent in the default mode.
+    assert "\n  WARN-ID " not in captured.err
     assert "by label" in captured.err
     assert "DEC: 3" in captured.err
     assert "3 WARN-ID total" in captured.err

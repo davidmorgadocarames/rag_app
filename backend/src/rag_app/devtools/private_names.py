@@ -223,7 +223,12 @@ def _print_id_summary(hits: list[private_ids.IdHit]) -> None:
     by_top_dir: dict[str, int] = {}
     for hit in hits:
         by_label[hit.label] = by_label.get(hit.label, 0) + 1
-        top_dir = hit.source.split("/", 1)[0] if "/" in hit.source else "."
+        # `hit.source` is `--root`-relative (e.g. "../docs/x.md" when --root is ".."); drop the
+        # "../"/"./" prefix segments so the grouping reflects the repo-relative top-level
+        # directory, not the --root argument's own relative depth. A bare filename with no
+        # directory component groups under ".".
+        parts = [p for p in hit.source.split("/") if p not in ("..", ".", "")]
+        top_dir = parts[0] if len(parts) > 1 else "."
         by_top_dir[top_dir] = by_top_dir.get(top_dir, 0) + 1
     print("private-names: WARN-ID by label:", file=sys.stderr)
     for label, count in sorted(by_label.items()):
