@@ -1786,7 +1786,8 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
     "auth-closed-signup": FeatureDoc(
         page="/admin -> Accounts section (15-G3; backend-only today, no page yet)",
         prerequisites="auth; role=admin; MFA step-up; CSRF",
-        steps="POST /admin/users {email, role}; the new account's own set-password link"
+        steps="POST /admin/users {email, department_id} (T21.1.4, block 21-B: department_id"
+        " is mandatory); the new account's own set-password link"
         " (emailed, or shown once if SMTP is not configured) completes POST /auth/reset."
         " T15.9.4 (DEC-072 = D1): POST /admin/invites {ttl_hours} returns a one-time"
         " register link once; GET /admin/invites lists them (no token/hash); POST"
