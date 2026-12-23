@@ -125,6 +125,16 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
         ("PARTIALLY GROUNDED", False, "insufficient", None),
         ("partially grounded", False, "insufficient", None),  # lowercase
         ("NEITHER GROUNDED NOR SUFFICIENT", False, "insufficient", None),
+        # Fix round 4: a PARTIAL verdict's gap phrase genuinely continuing onto a second line
+        # (no verdict keyword on that line) is still a legitimate gap statement -- only the
+        # FIRST line is the verdict line itself; a later line is free text as long as it does
+        # not look like a second, contradicting verdict.
+        (
+            "GROUNDED PARTIAL\nMissing details about rotating access keys",
+            True,
+            "partial",
+            "Missing details about rotating access keys",
+        ),
     ],
 )
 def test_parse_groundedness_verdict(
@@ -164,6 +174,12 @@ def test_parse_groundedness_verdict(
         "GROUNDED NOT SUFFICIENT",  # three words -- no longer a valid second token
         "GROUNDED, NOT ENOUGH",  # a comma breaks the exact two-word format
         "NOT ENOUGH",  # not even a GROUNDED/NOT_GROUNDED-shaped reply at all
+        # Fix round 4: the PARTIAL tail's free-text gap phrase must never itself read as a
+        # second, contradicting verdict -- a confused model writing a second verdict-shaped
+        # line must fail closed rather than have that line shown to the user as the gap.
+        "GROUNDED PARTIAL\nNOT_GROUNDED",
+        "GROUNDED PARTIAL\nSUFFICIENT",
+        "GROUNDED PARTIAL: real gap statement\nGROUNDED",
     ],
 )
 def test_parse_groundedness_verdict_fails_closed_on_any_format_deviation(raw: str) -> None:
@@ -181,6 +197,17 @@ def test_parse_groundedness_verdict_fails_closed_on_any_format_deviation(raw: st
     assert result.grounded is False
     assert result.sufficiency == "insufficient"
     assert result.uncovered is None
+
+
+def test_parse_groundedness_fails_closed_on_a_contradicting_second_line() -> None:
+    """Fix round 4: ``parse_groundedness`` (the bare-bool entry point) must fail closed the
+    same way as ``_parse_groundedness_verdict`` -- a reply whose first line looks GROUNDED but
+    whose PARTIAL tail spills a second, contradicting verdict-shaped line must never report
+    ``True``. FAILS on pre-fix code: the DOTALL tail swallowed the second line as free text and
+    the fullmatch still succeeded with ``grounded="GROUNDED"``."""
+    assert generation.parse_groundedness("GROUNDED PARTIAL\nNOT_GROUNDED") is False
+    assert generation.parse_groundedness("GROUNDED") is True
+    assert generation.parse_groundedness("GROUNDED PARTIAL\nMissing details about X") is True
 
 
 # --- the real fix: nginx/AWS IAM/malware/Cisco (insufficient -> below_threshold) ------------

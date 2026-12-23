@@ -867,16 +867,37 @@ _GROUNDEDNESS_VERDICT_RE = re.compile(
     re.DOTALL,
 )
 
+# Fix round 4: the ``PARTIAL\b.*`` tail above is DOTALL on purpose (a genuine gap phrase can
+# continue onto a second line), but that also let a confused model's SECOND, contradicting
+# verdict-shaped line slip through as if it were just more free text, e.g.
+# "GROUNDED PARTIAL\nNOT_GROUNDED" used to fullmatch with the second line captured as the
+# "uncovered" gap and shown to the user. Only the FIRST line of the reply is ever the verdict
+# line; a verdict keyword appearing on any LATER line means the reply's shape cannot be
+# trusted, so the whole verdict fails closed, never partially salvaged.
+_VERDICT_KEYWORD_ON_LINE_RE = re.compile(r"\b(?:NOT_)?GROUNDED\b|\b(?:IN)?SUFFICIENT\b|\bPARTIAL\b")
+
+
+def _verdict_keyword_on_later_line(normalized: str) -> bool:
+    """``True`` when any line after the first one of ``normalized`` (already upper-cased by
+    :func:`normalize_verdict`) still looks like a verdict keyword -- see the comment above
+    :data:`_VERDICT_KEYWORD_ON_LINE_RE`."""
+    lines = normalized.splitlines()
+    return any(_VERDICT_KEYWORD_ON_LINE_RE.search(line) for line in lines[1:])
+
 
 def parse_groundedness(raw: str) -> bool:
     """``True`` only when the normalised reply (:func:`normalize_verdict`) fullmatches
-    :data:`_GROUNDEDNESS_VERDICT_RE` and its ``grounded`` group is exactly ``GROUNDED``.
+    :data:`_GROUNDEDNESS_VERDICT_RE`, its ``grounded`` group is exactly ``GROUNDED``, and no
+    line after the first contains a second verdict keyword (:func:`_verdict_keyword_on_later_line`).
     Fails closed on anything else, including every variant a negator deny-list would need to
     enumerate by hand (``NOT_GROUNDED``, ``NOT GROUNDED``, ``UNGROUNDED``, ``ISN'T GROUNDED``,
     a negation split across a line break or an extra word, a self-answered "GROUNDED? No", a
     trailing "GROUNDED: NO", a bare "PARTIALLY GROUNDED") -- none of these fullmatch the exact
     format the prompt demands, so none of them need their own pattern."""
-    match = _GROUNDEDNESS_VERDICT_RE.fullmatch(normalize_verdict(raw))
+    normalized = normalize_verdict(raw)
+    if _verdict_keyword_on_later_line(normalized):
+        return False
+    match = _GROUNDEDNESS_VERDICT_RE.fullmatch(normalized)
     return match is not None and match.group("grounded") == "GROUNDED"
 
 
@@ -1000,11 +1021,17 @@ def _parse_groundedness_verdict(raw: str) -> GroundednessVerdict:
     ``sufficiency`` still defaults to ``"sufficient"`` for them. A ``PARTIAL`` verdict tries
     the strict ``UNCOVERED:`` line first, then (fix round 1) the looser "whatever follows the
     word PARTIAL" fallback (:func:`_extract_partial_fallback_phrase`) -- only when NEITHER
-    yields any text does it downgrade to ``"insufficient"`` instead: DEC-094 requires STATING
-    clearly what is not covered; a partial answer this function truly cannot describe the gap
-    for (a bare "GROUNDED PARTIAL", no phrase at all) is safer treated as a full abstention
-    than shown with a missing/placeholder gap statement."""
-    match = _GROUNDEDNESS_VERDICT_RE.fullmatch(normalize_verdict(raw))
+    yields any text does it downgrade to ``"insufficient"`` instead: the partial-coverage
+    answer is required to state clearly what is not covered; a partial answer this function
+    truly cannot describe the gap for (a bare "GROUNDED PARTIAL", no phrase at all) is safer
+    treated as a full abstention than shown with a missing/placeholder gap statement. Fix
+    round 4: a verdict keyword on any line after the first one also fails closed outright
+    (:func:`_verdict_keyword_on_later_line`) -- a PARTIAL verdict's free-text gap phrase must
+    never itself read as a second, contradicting verdict."""
+    normalized = normalize_verdict(raw)
+    if _verdict_keyword_on_later_line(normalized):
+        return GroundednessVerdict(grounded=False, sufficiency="insufficient", uncovered=None)
+    match = _GROUNDEDNESS_VERDICT_RE.fullmatch(normalized)
     if match is None:
         return GroundednessVerdict(grounded=False, sufficiency="insufficient", uncovered=None)
     grounded = match.group("grounded") == "GROUNDED"
