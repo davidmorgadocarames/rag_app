@@ -20,15 +20,12 @@
 # for the Azure CD pipeline. Fail-closed: deploy-local.sh exits non-zero (never reaching the
 # migrate/apps stages) if this Job does not Complete in time.
 #
-# Connects as CNPG's own `postgres` superuser (root-cause fix, see the ADR), never as the
-# `rag` owner: a superuser needs no CREATEROLE/ADMIN to CREATE or ALTER a
-# secrag_* role, however it got into whatever state it is in -- the only connection identity
-# that makes db/roles.sql + this script's own ALTER ROLE step unconditionally idempotent on
-# k8s, exactly like compose/Azure's already-superuser owner (X12). DATABASE_URL below carries
-# no password (cluster.yaml's `enableSuperuserAccess: true` creates `secrag-pg-superuser`);
-# PGPASSWORD is picked up by libpq straight from the environment, never embedded in the URL,
-# never touched by apply_roles.sh's own password-extraction regex (which only fires on a URL
-# that already has a `user:pass@` segment).
+# Connects as `rag` (the cluster owner, same credential as every other target -- X12), never
+# as a network superuser (user decision: no network superuser, even via a cluster-only
+# Secret). If `rag` ever lacks ADMIN on an already-existing secrag_* role -- see the ADR for
+# why that can happen and why rag alone can never repair it -- scripts/k8s/deploy-local.sh
+# runs scripts/k8s/roles-admin-repair.sh right before this Job on every deploy, re-asserting
+# rag's ADMIN via a local-socket `kubectl exec` into the primary pod (never the network).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -54,12 +51,10 @@ spec:
           command: ["bash", "/secrag/scripts/db/apply_roles.sh"]
           env:
             - name: DATABASE_URL
-              value: "postgresql://postgres@secrag-pg-rw.secrag.svc.cluster.local:5432/rag"
-            - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: secrag-pg-superuser
-                  key: password
+                  name: secrag-db-credentials
+                  key: database-url
             - name: SECRAG_PURGER_PASSWORD
               valueFrom:
                 secretKeyRef:

@@ -219,23 +219,43 @@ there is no SQL-level repair (see `test_roles_createrole_pg16.py`), and `db/role
 `CREATE ROLE IF NOT EXISTS` never retries the grant on a later run: the gap silently survives
 every subsequent redeploy until the roles Job's `ALTER ROLE ... LOGIN PASSWORD` step fails and
 is noticed. This boundary was not called out when the earlier fix landed; it should have been.
-**Permanent fix:** `cluster.yaml` now sets `enableSuperuserAccess: true`, and the roles Job
-(`deploy/k8s/base/jobs/roles-job.yaml`) connects as CNPG's own `postgres` superuser (the
-`secrag-pg-superuser` Secret CNPG creates/rotates) instead of as `rag`. A superuser never needs
-CREATEROLE/ADMIN to CREATE or ALTER any role, so `apply_roles.sh`'s steps become
-unconditionally idempotent on k8s too, closing the whole class of failure — not only the
-first-creation race — permanently, with no change to `db/roles.sql`/`apply_roles.sh` (X12: the
-same script every target runs). `rag`'s own `createrole: true` and the deploy-time wait above
-are left in place: harmless, and the wait is still what lets the apply script know CNPG's
-managed-role reconciliation of `rag` has settled before anything touches the database.
-**Security trade-off, accepted and scoped:** enabling superuser access makes the `postgres`
-account reachable over the network (previously its password was `NULL`, no network login at
-all) via a new cluster Secret, read by nothing except the roles Job
-(`automountServiceAccountToken: false`, unchanged). The namespace has no default-deny or
-database-specific `NetworkPolicy` today, so this does not widen reachability beyond what the
-existing `rag` credential already has; a `NetworkPolicy` restricting the database port to only
-the pods that need it would tighten both credentials and is flagged as a follow-up, not caused
-by this fix.
+**Fix attempt (reverted, see Fix round 2 below): `cluster.yaml` set `enableSuperuserAccess:
+true`, and the roles Job connected as CNPG's own `postgres` superuser over the network (the
+`secrag-pg-superuser` Secret) instead of as `rag`.** A superuser never needs CREATEROLE/ADMIN
+to CREATE or ALTER any role, so this did close the whole class of failure — but it made the
+`postgres` account reachable over the network (previously its password was `NULL`, no network
+login at all), which the user rejected: no network superuser, even scoped to one Secret read by
+one Job. Superseded below.
+
+**Fix round 2 (user decision: no network superuser) — the permanent fix actually shipped.**
+`cluster.yaml` keeps `enableSuperuserAccess` unset; the roles Job keeps connecting as `rag`,
+exactly like every other target (X12). `scripts/k8s/roles-admin-repair.sh`, run by
+`scripts/k8s/deploy-local.sh`'s `stage_roles_job` right before every roles Job apply, connects
+as `postgres` via a **local-socket** `kubectl exec` into the CNPG primary pod (the same
+convention `scripts/gate.sh`'s CNPG failover drill already uses to write/read its marker row) —
+never over the network, no new Secret, no new credential. For every `secrag_*` role that
+already exists it runs `GRANT "<role>" TO "rag" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`
+(skipping roles that do not exist yet); a role without `rag`'s ADMIN now gets repaired on every
+deploy, not just once, closing the same class of failure as the superuser attempt above without
+widening network reachability at all. `stage_roles_job` also deletes a leftover
+finished/failed `roles` Job first (`kubectl -n secrag delete job roles --ignore-not-found
+--wait=true`): on the shared k3d cluster a concurrent block/train can leave one behind with a
+different spec, which `kubectl apply` then rejects ("field is immutable") — confirmed live
+during this fix.
+
+**Which path actually recreates/loses the grant (read-only finding, confirmed in the repo, not
+by re-running anything live).** `scripts/gate.sh`'s `step_k8s-chaos()` (around line 613) first
+re-runs `scripts/k8s/deploy-local.sh` in full (line ~620 — this is what re-applies the CNPG
+`Cluster` and re-runs the roles Job on every `gate.sh --k8s` chaos run, not only a fresh
+bring-up), then at the end of the same step calls `k8s_chaos_cnpg_failover()` (function at
+`scripts/gate.sh:750-785`), which deletes the CNPG primary pod (`kubectl delete pod
+"$old_primary"`, line 762) to force CNPG to promote a replica — the only code path in this repo
+that deletes/recreates a CNPG pod outside a human running `kubectl` by hand. `stage_roles_job`'s
+repair above already covers this path unconditionally: it does not matter *why* a `secrag_*`
+role lost `rag`'s ADMIN (the failover drill, a concurrent block's own superuser-path
+experiment, or a long-lived cluster/PVC that predates any fix) — the repair re-asserts the grant
+on every single `deploy-local.sh` run, including every run `step_k8s-chaos` itself triggers,
+before the roles Job that would otherwise fail.
 
 `cnpg/scheduledbackup.yaml` is this block's answer to T16.1.6's "backup CronJobs": rather than
 re-pointing the Azure-Blob-specific `scripts/db/backup.sh --blob` at a different object store

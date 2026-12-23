@@ -1,17 +1,21 @@
 """apply_roles.sh against a non-superuser CNPG-style owner that lacks ADMIN on an already
--existing ``secrag_purger``.
+-existing ``secrag_purger``, and the repair that fixes it without a network superuser.
 
-Reproduces a real incident: the k8s ``roles`` Job connected as the CNPG cluster
-owner (``cluster.yaml``'s ``spec.managed.roles`` grants it ``CREATEROLE``, never superuser),
-and ``secrag_purger`` already existed on the cluster without that owner's ADMIN OPTION on it
--- PG16 only self-grants ADMIN to the role that itself runs ``CREATE ROLE`` (see
+Reproduces a real incident: the k8s ``roles`` Job connects as the CNPG cluster owner
+(``cluster.yaml``'s ``spec.managed.roles`` grants it ``CREATEROLE``, never superuser), and
+``secrag_purger`` already existed on the cluster without that owner's ADMIN OPTION on it --
+PG16 only self-grants ADMIN to the role that itself runs ``CREATE ROLE`` (see
 ``test_roles_createrole_pg16.py``), so an owner that finds the role already there (created by
-someone else -- here, by the cluster's real superuser) can never repair it, no matter how it
-got into that state. ``db/roles.sql``/``scripts/db/apply_roles.sh`` are unchanged (X12: one
-script, every target); the fix is which credential the k8s ``roles`` Job connects with --
-the CNPG superuser (``secrag-pg-superuser``, ``cluster.yaml``'s ``enableSuperuserAccess:
-true``), which -- like every OTHER target's already-superuser owner -- never needs ADMIN to
-ALTER a role it did not create.
+someone/something else) can never repair it itself, no matter how it got into that state.
+``db/roles.sql``/``scripts/db/apply_roles.sh`` stay unchanged (X12: one script, every target).
+
+The fix (no network superuser) is ``scripts/k8s/roles-admin-repair.sh``: it connects as the
+cluster's superuser via a local-socket ``kubectl exec`` into the primary pod -- never over the
+network -- and runs exactly ``GRANT <role> TO <owner> WITH ADMIN TRUE, INHERIT FALSE, SET
+FALSE`` for every secrag_* role that already exists. This test cannot exec into a pod, so it
+runs that exact statement directly against the throwaway database (standing in for the
+local-socket superuser connection) and then proves the SAME non-superuser owner can now
+complete ``apply_roles.sh`` that previously failed.
 
 Runs the real, unmodified script against a throwaway database + throwaway owner role (never
 the shared harness's own ``secrag_purger`` password, never any real k3d/compose/Azure
@@ -53,7 +57,9 @@ def _run_apply_roles(url: URL, purger_password: str) -> subprocess.CompletedProc
     )
 
 
-def test_owner_without_admin_fails_but_the_real_superuser_repairs_it(admin_url: URL) -> None:
+def test_owner_without_admin_fails_then_the_local_socket_repair_grant_fixes_it(
+    admin_url: URL,
+) -> None:
     # secrets.token_hex only ever produces [0-9a-f] -- safe to interpolate directly into SQL
     # (never attacker-controlled), same precedent as conftest.py's own _app_login_sql.
     owner = f"t_cnpgowner_{secrets.token_hex(6)}"
@@ -62,9 +68,9 @@ def test_owner_without_admin_fails_but_the_real_superuser_repairs_it(admin_url: 
 
     admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT", future=True)
     try:
-        # Ensure secrag_purger (and friends) already exist, created by the REAL superuser --
-        # never by the throwaway owner below -- exactly the "created by someone else"
-        # starting condition. Idempotent: a no-op if an earlier test already applied it.
+        # Ensure secrag_purger (and friends) already exist, created by the admin connection --
+        # never by the throwaway owner below -- exactly the "created by someone else" starting
+        # condition. Idempotent: a no-op if an earlier test already applied it.
         harness_apply_roles(admin_engine)
         with admin_engine.connect() as conn:
             conn.execute(
@@ -76,7 +82,7 @@ def test_owner_without_admin_fails_but_the_real_superuser_repairs_it(admin_url: 
             conn.execute(text(f'CREATE DATABASE "{dbname}" OWNER "{owner}"'))
         try:
             owner_url = admin_url.set(username=owner, password=owner_password, database=dbname)
-            su_url = admin_url.set(database=dbname)
+            db_admin_url = admin_url.set(database=dbname)
             purger_password = secrets.token_hex(16)
 
             before = _run_apply_roles(owner_url, purger_password)
@@ -85,12 +91,28 @@ def test_owner_without_admin_fails_but_the_real_superuser_repairs_it(admin_url: 
             assert "roles.sql applied" in before_out, before_out
             assert "permission denied" in before_out, before_out
 
-            after = _run_apply_roles(su_url, purger_password)
+            # The repair: the exact statement scripts/k8s/roles-admin-repair.sh runs, over a
+            # local-socket superuser connection (simulated here by db_admin_url) -- never a
+            # network superuser.
+            db_admin_engine = create_engine(db_admin_url, isolation_level="AUTOCOMMIT", future=True)
+            try:
+                with db_admin_engine.connect() as conn:
+                    conn.execute(
+                        text(
+                            f'GRANT "secrag_purger" TO "{owner}"'
+                            " WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"
+                        )
+                    )
+            finally:
+                db_admin_engine.dispose()
+
+            # Same non-superuser owner, same connection identity as before -- now it succeeds.
+            after = _run_apply_roles(owner_url, purger_password)
             after_out = after.stdout + after.stderr
             assert after.returncode == 0, after_out
             assert "secrag_purger can log in" in after_out, after_out
 
-            check_url = su_url.set(username="secrag_purger", password=purger_password)
+            check_url = owner_url.set(username="secrag_purger", password=purger_password)
             check_engine = create_engine(check_url, future=True)
             try:
                 with check_engine.connect() as conn:
