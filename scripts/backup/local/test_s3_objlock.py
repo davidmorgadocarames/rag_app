@@ -737,5 +737,52 @@ class S3ClientCreateBucketPlainTests(unittest.TestCase):
                 client.create_bucket("lakehouse")
 
 
+class _FakeMirrorClient:
+    """Serves a tiny fixed set of keys/bytes -- no network, no real SeaweedFS."""
+
+    def __init__(self, objects: dict[str, bytes]) -> None:
+        self._objects = objects
+
+    def list_prefix(self, bucket: str, prefix: str) -> list[str]:
+        return list(self._objects)
+
+    def get_object_plain(self, bucket: str, key: str) -> bytes:
+        return self._objects[key]
+
+
+class CmdMirrorBucketTests(unittest.TestCase):
+    """cmd_mirror_bucket (T19.1.1 backup inclusion): downloads every object into --dest-dir."""
+
+    def test_copies_every_object_by_key(self) -> None:
+        import tempfile
+
+        objects = {"bronze_cwe.parquet": b"parquet-bytes", "_delta_log/0.json": b"{}"}
+        with tempfile.TemporaryDirectory() as dest:
+            args = unittest.mock.Mock(bucket="lakehouse", dest_dir=f"{dest}/staging")
+            client = _FakeMirrorClient(objects)
+            buf = io.StringIO()
+            with unittest.mock.patch.object(s3_objlock, "_client_from_args", return_value=client), \
+                 contextlib.redirect_stdout(buf):
+                rc = s3_objlock.cmd_mirror_bucket(args)
+            self.assertEqual(rc, 0)
+            staged = Path(dest) / "staging"
+            self.assertEqual((staged / "bronze_cwe.parquet").read_bytes(), b"parquet-bytes")
+            self.assertEqual((staged / "_delta_log" / "0.json").read_bytes(), b"{}")
+            self.assertIn("copied 2 object(s)", buf.getvalue())
+
+    def test_refuses_a_key_that_escapes_dest_dir(self) -> None:
+        import tempfile
+
+        objects = {"../../etc/passwd": b"nope"}
+        with tempfile.TemporaryDirectory() as dest:
+            staging = f"{dest}/staging"
+            args = unittest.mock.Mock(bucket="lakehouse", dest_dir=staging)
+            client = _FakeMirrorClient(objects)
+            with unittest.mock.patch.object(s3_objlock, "_client_from_args", return_value=client):
+                with self.assertRaises(s3_objlock.S3Error):
+                    s3_objlock.cmd_mirror_bucket(args)
+            self.assertFalse((Path(dest) / "etc" / "passwd").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
