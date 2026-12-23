@@ -249,8 +249,8 @@ referencing a placeholder `rag_app.audit retain` module path that does not exist
 Phase-15 block adds the real table/command must also flip `suspend` to `false` here.
 
 **Update (historical paragraph above left as written):** the table and the
-`rag_app.audit retain`/`loop` command exist now (block `inactive-accounts`'s `audit_events`
-+ the original audit block), and a later fix also
+`rag_app.audit retain`/`loop` command exist now (the `audit_events` retention work plus the
+original audit work), and a later fix also
 wired `request_log`'s own retention sweep into this same command/role. `suspend` is still
 `true`, but for a different, narrower reason now: `audit-retention-cronjob.yaml`'s
 `DATABASE_URL` was switched from the DB owner's `secrag-db-credentials` secret (a
