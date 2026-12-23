@@ -498,3 +498,46 @@ exists in the normal (prod) shape; the frontend's own BFF allow-list fragment
 reproducible operational state (worst case, an account gets a fresh full bucket after a
 restore), never data that must outlive the table (same reasoning as 0010's
 `daily_token_budget`/0020's `data_exports`).
+
+## 16. Migration 0024_departments (block 21-B, T21.1.1/T21.1.3/T21.1.4) — written against
+`next`'s head at the time this block started (0023_doc_token_buckets); number/`down_revision`
+renumbered onto `next`'s actual head at merge time if needed (DEC-075)
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `departments` (0024) | `id` uuid PK default `gen_random_uuid()` · `code` text UNIQUE · `name` text · `is_demo` bool default `false` · `requires_approval` bool default `false` · `created_at` timestamptz default `now()` | Data-driven, domain-agnostic: no CHECK on `code`, an admin adding a new department is one row, never a schema change. Seeded with `hr` (`requires_approval=true`, salary-sensitive), `engineering`, `software`, `leadership` and the placeholder `demo` (`is_demo=true`) for this fictitious Acme Ltd demo. |
+| `user_departments` (0024) | `user_id` uuid → `users` (CASCADE) · `department_id` uuid → `departments` (CASCADE) · `created_at` timestamptz default `now()` · PK `(user_id, department_id)` | Many-to-many membership — a user may belong to more than one department at once. `users.role` is unchanged (still `user`/`admin` only); a department is a SEPARATE grouping, never a third `role` value (see `docs/adr/adr_phase21_enterprise_agent.md`'s 21-B section for why). Every existing user is backfilled into `demo` by this migration's own data step (T21.1.4, "no account left without a department"). |
+| `department_grants_pending` (0024) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid → `users` (CASCADE) · `department_id` uuid → `departments` (CASCADE) · `requested_by_admin_id` uuid → `users` (CASCADE) · `requested_at` timestamptz default `now()` · UNIQUE `(user_id, department_id)` | Four-eyes (T21.1.3): an open request to grant a `requires_approval` department, consumed (deleted, with the real `user_departments` row inserted) once a SECOND, different admin approves it (`POST /admin/users/{id}/departments/{dept}/approve`) — the requesting admin cannot approve their own request. |
+
+**Erasure (X3).** `user_departments.user_id` and `department_grants_pending.user_id` each
+get an explicit leaf-first `PURGE_STEPS` DELETE entry (same "still explicit, defence in
+depth with `ON DELETE CASCADE`" shape as `data_exports`/`doc_token_buckets`), right before
+`users`. `department_grants_pending.requested_by_admin_id` is deliberately left to its own
+`ON DELETE CASCADE` alone (same shape as `stream_tasks.conversation_id`) — a pending
+four-eyes request has no value once either party is erased.
+
+**Grants (0024).** `secrag_app`'s default-privilege CRUD already covers everything (the
+admin API inserts/deletes its own rows directly) — no explicit grant, same as 0018's
+`switches`. `secrag_purger` gets an explicit `SELECT, DELETE, UPDATE (user_id)` on
+`user_departments` and `department_grants_pending` (the `UPDATE (user_id)` is for the row
+lock `FOR UPDATE SKIP LOCKED` takes, same shape as `data_exports`'/`doc_token_buckets`' own
+grants; 0024 checks that `secrag_purger` exists first, same existence-check precedent as
+0005 onward). `secrag_backup` needs nothing new (default
+privileges). `departments` carries no user-linked column — no purger grant at all.
+
+**Admin API.** `GET /admin/departments` (`admin:read` + MFA step-up), `GET /admin/users`
+(`admin:users` + MFA step-up; paginated `limit` 1-200, default 100, `offset`, newest first,
+returns `total`); `POST /admin/users/{id}/departments`, `POST
+/admin/users/{id}/departments/{dept}/approve`, `DELETE /admin/users/{id}/departments/{dept}`
+(`admin:users` + MFA step-up + CSRF; no self-assignment/self-approval, 403; removing the
+last membership, 409; a concurrent identical change, 409; every access change revokes the
+target's sessions, every change is audited naming the department). `POST /admin/users` (admin-created accounts) now requires `department_id`,
+rejecting a `requires_approval` department directly (400) — see
+`docs/adr/adr_phase21_enterprise_agent.md` for the full design and self-reported
+boundaries (notably: the invite and SSO account-creation paths are not yet wired to assign
+a department).
+
+**Downgrade.** Refuses while any user has a REAL (non-demo) department or a four-eyes
+request is pending — same discipline as 0006's role-downgrade refusal: once that data
+exists, downgrading is not a rollback path, roll back images instead. The initial seed +
+demo backfill alone never blocks it.
