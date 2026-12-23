@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  formatInviteDepartment,
   formatInviteExpiresAt,
   inviteIsRevocable,
   inviteStatusLabel,
@@ -32,6 +33,11 @@ test("only a pending invite can still be revoked", () => {
 
 test("expires_at reuses the dashboard's own 'day Mon HH:mm' UTC format", () => {
   assert.equal(formatInviteExpiresAt("2026-12-05T10:00:00Z"), "5 Dec 10:00");
+});
+
+test("the department column shows the name, or an em dash when there is none", () => {
+  assert.equal(formatInviteDepartment("Engineering"), "Engineering");
+  assert.equal(formatInviteDepartment(null), "—");
 });
 
 // T15.9.5 changes-since-plan item (b): the exact wording the panel shows next to the

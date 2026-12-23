@@ -38,6 +38,13 @@ export function formatInviteExpiresAt(iso: string): string {
   return formatCompletedAt(iso);
 }
 
+/** A pre-existing invite backfilled before the department column existed (or a row whose
+ * department was since deleted) has no name to show -- the table falls back to an em dash
+ * rather than leaving the cell blank. */
+export function formatInviteDepartment(departmentName: string | null): string {
+  return departmentName ?? "—";
+}
+
 /** The one-time note shown right next to the link (changes-since-plan item (b)) -- a single
  * shared string so the panel and its test agree on the exact wording. */
 export const ONE_TIME_LINK_NOTE =

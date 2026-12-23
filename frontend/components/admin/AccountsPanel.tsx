@@ -22,6 +22,7 @@ import {
   adminRevokeInvite,
 } from "@/lib/api";
 import {
+  formatInviteDepartment,
   formatInviteExpiresAt,
   inviteIsRevocable,
   inviteStatusLabel,
@@ -317,7 +318,7 @@ function InvitesTable({
                   />
                 </td>
                 <td className="border-b border-vault-row-divider px-1.5 py-2.5 text-vault-text-muted">
-                  {row.department_name ?? "—"}
+                  {formatInviteDepartment(row.department_name)}
                 </td>
                 <td className="border-b border-vault-row-divider px-1.5 py-2.5 font-mono text-vault-text-muted">
                   {formatInviteExpiresAt(row.expires_at)}

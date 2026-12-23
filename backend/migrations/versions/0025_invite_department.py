@@ -22,7 +22,7 @@ redeemed, revoked or expired): every pre-existing row gets the placeholder (`is_
 department, nothing else. No row is revoked by this migration, and no department is ever
 derived from the creating admin's own membership -- an admin never chose a department for an
 invite that predates this column, so this migration never grants one on their behalf; the
-placeholder is least-privilege (own files only, T21.1.4) and fully reversible by `downgrade`
+placeholder is least-privilege (grants no membership the admin did not choose) and fully reversible by `downgrade`
 (plain `DROP COLUMN`, no revoked_at it would need to undo). A still-open, pre-existing invite
 therefore keeps working exactly as before -- redeeming it now simply lands the new account in
 the placeholder department, same as today's dev-only open-signup path; the issuing admin can
