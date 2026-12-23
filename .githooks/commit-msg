@@ -16,8 +16,21 @@ set -uo pipefail
 msg_file="${1:-}"
 [ -n "$msg_file" ] && [ -r "$msg_file" ] || exit 0
 
-generic_re='DEC-[0-9]{2,3}|DEBT-[0-9]+|DA-[A-Z0-9]+(-[A-Z0-9]+)*|T[0-9]{1,2}\.[0-9]+[a-z]?\.[0-9]+|F[0-9]{2,3}'
-hits="$(grep -nE "$generic_re" "$msg_file" || true)"
+# `git commit -v` appends the diff below a "# ------------------------ >8 ------------------------"
+# scissors marker; git itself drops everything from there on from the real commit message, so
+# this hook must too -- otherwise ordinary diff content (code, not prose) floods the WARN output.
+body="$(awk '/^# -+ >8 -+$/ { exit } { print }' "$msg_file")"
+
+# A `noqa: F401` / `noqa:F811,E501` ruff/flake8 suppression is public tooling syntax, not a
+# private F-row id -- stripped before matching, same as the Python detector
+# (`rag_app.devtools.private_ids`, which this hook duplicates in shell).
+body="$(printf '%s\n' "$body" | sed -E 's/noqa:?[[:space:]]*[A-Za-z]+[0-9]+([[:space:]]*,[[:space:]]*[A-Za-z]+[0-9]+)*//g')"
+
+# Each alternative is wrapped in its own word-boundary group (no `\b` -- not every grep/sed on
+# every platform supports it in ERE) so "CUDA-12" or "PDF417" never match just because a DA-/F-row
+# shape is embedded mid-word.
+generic_re='(^|[^A-Za-z0-9_-])(DEC-[0-9]{2,3}|DEBT-[0-9]+|DA-[A-Za-z0-9]+(-[A-Za-z0-9]+)*|T[0-9]{1,2}\.[0-9]+[a-z]?(\.[0-9]+)?|F[0-9]{2,3})([^A-Za-z0-9_-]|$)'
+hits="$(printf '%s\n' "$body" | grep -nE "$generic_re" || true)"
 
 block_file="${SECRAG_PRIVATE_IDS_FILE:-}"
 if [ -n "$block_file" ] && [ -f "$block_file" ]; then
@@ -30,7 +43,7 @@ if [ -n "$block_file" ] && [ -f "$block_file" ]; then
       *) continue ;;
     esac
     escaped="$(printf '%s' "$name" | sed -E 's/[][\.^$*+?(){}|/]/\\&/g')"
-    block_hits="$(grep -nE "(^|[^A-Za-z0-9_-])${escaped}([^A-Za-z0-9_-]|$)" "$msg_file" || true)"
+    block_hits="$(printf '%s\n' "$body" | grep -nE "(^|[^A-Za-z0-9_-])${escaped}([^A-Za-z0-9_-]|$)" || true)"
     [ -n "$block_hits" ] && hits="${hits}${hits:+$'\n'}${block_hits}"
   done < "$block_file"
 fi

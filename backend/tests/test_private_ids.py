@@ -119,8 +119,11 @@ def test_public_ids_are_not_false_positives(line: str) -> None:
 
 def test_block_name_matches_only_with_denylist_file(tmp_path: Path) -> None:
     block_name = _id("zz", "sample", "block")
+    # A numeric-only comment-adjacent entry is skipped (see the next test) -- built at runtime,
+    # like `block_name` above, rather than written as a contiguous literal.
+    numeric_entry = _id("77", "7")
     denylist = tmp_path / "blocks.txt"
-    denylist.write_text(block_name + "\n# a comment\n14.7\n", encoding="utf-8")
+    denylist.write_text(block_name + "\n# a comment\n" + numeric_entry + "\n", encoding="utf-8")
 
     patterns = private_ids.load_block_name_patterns_from_path(denylist)
     line = "touches the " + block_name + " worktree"

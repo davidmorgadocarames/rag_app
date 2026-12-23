@@ -30,10 +30,14 @@ in ``backend/tests/test_private_ids.py``):
   Top-10/LLM-Top-10 id (``A<nn>`` / ``LLM<nn>``) and a plain k8s/semver version
   (``v<major>.<minor>.<patch>``) never match any pattern here: none of them starts with the
   literal ``DEC-``/``DEBT-``/``DA-``/``T``/``F`` prefix this module looks for in the right shape.
-- A bare ``T1``-style CSS/HTML class name never matches the T-row pattern, which requires the
-  full three-part dotted shape (``T<n{1,2}>.<n+>[<letter>]?.<n+>``), not a bare token.
+- A bare ``T1``-style CSS/HTML class name never matches the T-row pattern, which requires at
+  least the two-part dotted shape (``T<n{1,2}>.<n+>[<letter>]?[.<n+>]``), not a bare token.
 - A bare ``F1`` (e.g. an ML "F1 score") never matches the F-row pattern, which requires 2-3
-  digits, not one.
+  digits, not one; a ruff/flake8 ``noqa:`` code list (``# noqa: F401``) is stripped before
+  matching, so a real lint suppression never WARNs.
+- A real-world tool name that merely contains the letters ``DA`` (``CUDA-12``, ``IDA-Pro``) never
+  matches the DA pattern: the required word boundary right before ``DA-`` fails because the
+  preceding character (``U``, ``I``) is itself a word character, regardless of case.
 """
 
 from __future__ import annotations
@@ -46,12 +50,22 @@ from pathlib import Path
 
 ENV_BLOCK_NAMES_FILE = "SECRAG_PRIVATE_IDS_FILE"
 
-# Generic, self-contained id shapes -- no private file needed to recognise these.
+# A `noqa: F401` / `noqa:F811,E501` ruff/flake8 suppression comment is public tooling syntax, not
+# a private F-row id -- stripped before the F-row pattern (or any other) runs, so it never WARNs.
+_NOQA_CODES_RE = re.compile(
+    r"\bnoqa\b\s*:?\s*[A-Za-z]+[0-9]+(?:\s*,\s*[A-Za-z]+[0-9]+)*", re.IGNORECASE
+)
+
+# Generic, self-contained id shapes -- no private file needed to recognise these. Only the DA
+# suffix (after the literal, case-sensitive "DA-" prefix) allows lower-case letters, because the
+# real-world id shape is mostly `DA-<lowercase-block-slug>-<n>` (a block slug is lowercase, not
+# all-caps like the DEC/DEBT prefixes themselves) -- never a concrete block id here, by the same
+# rule this module enforces on everything else it scans.
 _GENERIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("DEC", re.compile(r"\bDEC-[0-9]{2,3}\b")),
     ("DEBT", re.compile(r"\bDEBT-[0-9]+\b")),
-    ("DA", re.compile(r"\bDA-[A-Z0-9]+(?:-[A-Z0-9]+)*\b")),
-    ("T-row", re.compile(r"\bT[0-9]{1,2}\.[0-9]+[a-z]?\.[0-9]+\b")),
+    ("DA", re.compile(r"\bDA-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\b")),
+    ("T-row", re.compile(r"\bT[0-9]{1,2}\.[0-9]+[a-z]?(?:\.[0-9]+)?\b")),
     ("F-row", re.compile(r"\bF[0-9]{2,3}\b")),
 )
 
@@ -98,8 +112,9 @@ def load_block_name_patterns_from_path(path: Path) -> tuple[re.Pattern[str], ...
 
 
 def _match_generic(text: str) -> str | None:
+    sanitized = _NOQA_CODES_RE.sub("", text)
     for label, pattern in _GENERIC_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(sanitized):
             return label
     return None
 
@@ -133,15 +148,28 @@ def check_file(path: Path, block_patterns: tuple[re.Pattern[str], ...] = ()) -> 
     return find_id_hits(lines, str(path), block_patterns)
 
 
+class AddedLinesError(RuntimeError):
+    """Raised when `added_lines` cannot compute a diff against `base_ref` -- e.g. no common
+    merge-base (an unknown ref, or a shallow clone without `fetch-depth: 0`). Callers print this
+    as a one-line error instead of letting the underlying `CalledProcessError` traceback
+    through."""
+
+
 def added_lines(root: Path, base_ref: str) -> list[tuple[str, int, str]]:
     """(file, line_no, text) for every line ADDED in `git diff <merge-base>..HEAD`, where
     `<merge-base>` is `git merge-base HEAD <base_ref>` run from `root`."""
-    merge_base = subprocess.run(
-        ["git", "-C", str(root), "merge-base", "HEAD", base_ref],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    try:
+        merge_base = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "HEAD", base_ref],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise AddedLinesError(
+            f"no merge-base between HEAD and {base_ref!r}" + (f": {detail}" if detail else "")
+        ) from exc
     diff = subprocess.run(
         ["git", "-C", str(root), "diff", "-U0", f"{merge_base}..HEAD"],
         check=True,
@@ -151,12 +179,23 @@ def added_lines(root: Path, base_ref: str) -> list[tuple[str, int, str]]:
     out: list[tuple[str, int, str]] = []
     current_file = ""
     next_line = 0
+    # A "+++ b/<path>" line is only a real file header right after a "--- a/<path>" line (the
+    # standard unified-diff pair); any other line starting with "+++ " is an ADDED content line
+    # whose own text happens to start with "++ " (diff's leading "+" marker plus that content) --
+    # it must fall through to the generic "starts with +" handling below, not be misparsed as a
+    # header.
+    prev_line = ""
     for raw in diff.splitlines():
-        if raw.startswith("+++ "):
+        if raw.startswith("+++ ") and (
+            prev_line.startswith("--- ") or prev_line.startswith("diff --git ")
+        ):
             current_file = raw[6:] if raw.startswith("+++ b/") else raw[4:]
+            prev_line = raw
             continue
-        if raw.startswith("---"):
+        if raw.startswith("--- ") or raw.startswith("diff --git "):
+            prev_line = raw
             continue
+        prev_line = raw
         if raw.startswith("@@"):
             match = re.search(r"\+(\d+)", raw)
             next_line = int(match.group(1)) if match else 0
