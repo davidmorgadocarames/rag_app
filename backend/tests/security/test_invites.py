@@ -343,6 +343,9 @@ def test_admin_create_list_and_revoke_invite(api_env: Engine) -> None:
         assert "token" not in row and "hash" not in row and "token_hash" not in row
     first = next(row for row in rows if row["id"] == invite_id)
     assert first["status"] == "pending"
+    # An admin can audit what an outstanding link grants without a second request.
+    assert first["department_code"] == "engineering"
+    assert first["department_name"]
 
     revoke = client.post(f"/admin/invites/{invite_id}/revoke", headers=csrf)
     assert revoke.status_code == 200, revoke.text
@@ -425,6 +428,50 @@ def test_register_with_a_valid_invite_succeeds_in_invite_mode_only(
         },
     )
     assert reuse.status_code == 403
+
+
+def test_register_with_an_invite_redeemed_with_no_department_falls_back_to_the_placeholder(
+    api_env: Engine,
+) -> None:
+    """A row a PREVIOUS image inserted mid-rolling-deploy (before it set this column) still
+    has ``department_id IS NULL`` after the migration -- the backfill only ever touches rows
+    that existed AT migration time. Redeeming such a row must not break the registration
+    (the non-breaking choice): the new account falls back to the placeholder department,
+    exactly like dev-only open signup, instead of a 403. Simulated here with a raw
+    ``UPDATE`` the admin API itself can never produce (``create_invite`` always requires a
+    department), standing in for the old image's own INSERT."""
+    client = _client()
+    csrf, admin_id = _stepped_up_admin(api_env, client)
+    with Session(api_env) as session:
+        dept_id = _department_uuid(session)
+        invite_id, raw_token, _ = create_invite(session, admin_id, department_id=dept_id)
+        session.commit()
+        session.execute(
+            text("UPDATE signup_invites SET department_id = NULL WHERE id = :id"),
+            {"id": invite_id},
+        )
+        session.commit()
+
+    email = f"rollout-{uuid.uuid4().hex[:10]}@example.test"
+    response = client.post(
+        "/auth/register", json={"email": email, "password": _password(), "invite": raw_token}
+    )
+    assert response.status_code == 202, response.text
+
+    with Session(api_env) as session:
+        user = session.scalar(select(User).where(User.email == email))
+        assert user is not None
+        memberships = session.scalars(
+            select(Department.code)
+            .join(UserDepartment, UserDepartment.department_id == Department.id)
+            .where(UserDepartment.user_id == user.id)
+        ).all()
+        assert memberships == ["demo"]
+        # The invite was still consumed (redeemed), never left usable again.
+        row = session.get(SignupInvite, invite_id)
+        assert row is not None
+        assert row.redeemed_at is not None
+        assert row.revoked_at is None
 
 
 def test_register_with_a_valid_invite_still_refused_in_enterprise_mode(

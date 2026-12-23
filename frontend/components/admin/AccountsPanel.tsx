@@ -297,6 +297,7 @@ function InvitesTable({
             <tr>
               <Th>Invite</Th>
               <Th>Status</Th>
+              <Th>Department</Th>
               <Th>Expires</Th>
               <th scope="col" className="border-b border-vault-line px-1.5 py-2">
                 <span className="sr-only">Actions</span>
@@ -314,6 +315,9 @@ function InvitesTable({
                     tone={inviteStatusTone(row.status)}
                     label={inviteStatusLabel(row.status)}
                   />
+                </td>
+                <td className="border-b border-vault-row-divider px-1.5 py-2.5 text-vault-text-muted">
+                  {row.department_name ?? "—"}
                 </td>
                 <td className="border-b border-vault-row-divider px-1.5 py-2.5 font-mono text-vault-text-muted">
                   {formatInviteExpiresAt(row.expires_at)}
@@ -354,7 +358,7 @@ function InvitesTable({
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={4} className="px-1.5 py-2 text-vault-text-muted">
+                <td colSpan={5} className="px-1.5 py-2 text-vault-text-muted">
                   No invites created yet.
                 </td>
               </tr>

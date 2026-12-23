@@ -609,6 +609,8 @@ export interface AdminInviteOut {
   redeemed_at: string | null;
   revoked_at: string | null;
   status: AdminInviteStatus;
+  department_code: string | null;
+  department_name: string | null;
 }
 
 export interface AdminInvitesResponse {

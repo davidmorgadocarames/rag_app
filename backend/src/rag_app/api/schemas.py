@@ -509,7 +509,10 @@ class AdminCreateInviteResponse(BaseModel):
 class AdminInviteOut(BaseModel):
     """No token, no hash -- an opaque id only (T15.9.4's own "list endpoint shows no token or
     hash" requirement). ``status`` is derived server-side from the three timestamps, never
-    computed client-side."""
+    computed client-side. ``department_code``/``department_name`` let an admin audit what an
+    outstanding link grants without a second request; both ``None`` only for the same rare,
+    reachable case ``rag_app.api.auth.register`` itself handles (an invite a previous image
+    inserted mid-rolling-deploy with no department column set yet)."""
 
     id: str
     created_at: dt.datetime
@@ -517,6 +520,8 @@ class AdminInviteOut(BaseModel):
     redeemed_at: dt.datetime | None
     revoked_at: dt.datetime | None
     status: str
+    department_code: str | None
+    department_name: str | None
 
 
 class AdminInvitesResponse(BaseModel):

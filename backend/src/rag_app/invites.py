@@ -26,7 +26,7 @@ import datetime as dt
 import uuid
 
 from sqlalchemy import Engine, select, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from rag_app.db.models import SignupInvite
 from rag_app.security import generate_verification_token, hash_token
@@ -80,10 +80,12 @@ def redeem_invite(session: Session, raw_token: str) -> tuple[uuid.UUID, uuid.UUI
     call is the one that claimed it; ``None`` for an unknown, expired, revoked or
     already-redeemed token -- all four are INDISTINGUISHABLE by design (see
     ``rag_app.api.auth.register``'s own "same generic 403 whatever the reason" contract).
-    ``department_id`` itself can only be ``None`` for a row this codebase's own migration
-    could not safely assign one to at backfill time -- such rows were revoked by that same
-    migration, so in practice a successful claim never carries a ``None`` department; the
-    caller still checks, fail-closed, rather than assuming it."""
+    ``department_id`` itself is ``None`` only for a row the migration's own backfill never
+    saw -- one INSERTed, mid-rolling-deploy, by a previous image that still does not set this
+    column. That is a real, reachable case (not a corrupted FK): the caller
+    (``rag_app.api.auth.register``) handles it by assigning the placeholder department
+    instead of rejecting the registration, the same fallback the dev-only open-signup path
+    already uses."""
     now = dt.datetime.now(dt.UTC)
     row = session.execute(
         update(SignupInvite)
@@ -118,10 +120,15 @@ def revoke_invite(session: Session, invite_id: uuid.UUID) -> bool:
 
 def list_invites(session: Session, *, limit: int = 200) -> list[SignupInvite]:
     """Newest first -- never the token/hash (``GET /admin/invites``' own response model
-    leaves it out; this just returns the ORM rows)."""
+    leaves it out; this just returns the ORM rows). ``joinedload`` on ``department`` so an
+    admin can audit what an outstanding link grants -- one extra JOIN, never N+1 across the
+    returned rows."""
     return list(
         session.scalars(
-            select(SignupInvite).order_by(SignupInvite.created_at.desc()).limit(limit)
+            select(SignupInvite)
+            .options(joinedload(SignupInvite.department))
+            .order_by(SignupInvite.created_at.desc())
+            .limit(limit)
         ).all()
     )
 

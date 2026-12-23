@@ -1408,6 +1408,8 @@ def admin_list_invites(session: SessionDep) -> AdminInvitesResponse:
                 redeemed_at=row.redeemed_at,
                 revoked_at=row.revoked_at,
                 status=_invite_status(row),
+                department_code=row.department.code if row.department else None,
+                department_name=row.department.name if row.department else None,
             )
             for row in rows
         ]

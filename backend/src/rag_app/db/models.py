@@ -667,12 +667,15 @@ class SignupInvite(Base):
     the SAME transaction as the redemption (``rag_app.api.auth.register``). Nullable at the
     database level for now (the expand half of an expand/contract split, see
     docs/DEFINITION_OF_DONE.md "Expand/contract": a `NOT NULL` add on an existing table can
-    break an old, still-deployed image that does not set it) -- the column is NOT NULL in
-    practice because every write path that can still reach ``redeem_invite`` always sets it
-    (``rag_app.invites.create_invite`` takes it as a required keyword, no default; the
-    migration backfills or revokes every pre-existing row so none can ever be redeemed with a
-    missing value). A later promotion's own migration narrows this to `NOT NULL` once no
-    older image reads the old shape."""
+    break an old, still-deployed image that does not set it) -- every NEW invite THIS image
+    creates always carries one (``rag_app.invites.create_invite`` takes it as a required
+    keyword, no default) and the migration backfills every pre-existing row to the
+    placeholder, but a row created DURING a rolling deploy by a previous image that still
+    does not set this column can genuinely be ``NULL`` here -- ``register``'s invite-redeem
+    branch falls back to the placeholder department for such a row rather than rejecting the
+    registration, so this is a real, handled case, not an impossible one. A later
+    promotion's own migration narrows this to `NOT NULL` once no older image reads the old
+    shape."""
 
     __tablename__ = "signup_invites"
 
@@ -684,6 +687,10 @@ class SignupInvite(Base):
     department_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("departments.id"), nullable=True, index=True
     )
+    # Read-only convenience for the admin invite list (``rag_app.api.admin.admin_list_
+    # invites``): which department an outstanding link grants. No ``back_populates`` --
+    # ``Department`` has no reason to carry a collection of invites.
+    department: Mapped[Department | None] = relationship()
     expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
     redeemed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
