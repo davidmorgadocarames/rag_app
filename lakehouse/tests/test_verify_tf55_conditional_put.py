@@ -18,7 +18,9 @@ def test_local_filesystem_run_passes(tmp_path: Path) -> None:
     uri = f"file://{tmp_path / 'tf55-probe'}"
     proc = subprocess.run(
         [sys.executable, str(SCRIPT), "--uri", uri, "--local"],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "TF55: PASS" in proc.stdout

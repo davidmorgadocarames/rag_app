@@ -48,9 +48,9 @@ def _parse_sources_md_column() -> dict[str, str]:
 def test_sources_md_already_in_v2_matches_computed_diff() -> None:
     slugs = _frozen_slugs()
     declared = _parse_sources_md_column()
-    assert set(declared) == {s.source_id for s in CATALOGUE}, (
-        "SOURCES.md table rows must match the catalogue's source_ids exactly"
-    )
+    assert set(declared) == {
+        s.source_id for s in CATALOGUE
+    }, "SOURCES.md table rows must match the catalogue's source_ids exactly"
     for source in CATALOGUE:
         computed = "Yes" if already_in_v2(source, slugs) else "No"
         assert declared[source.source_id] == computed, (

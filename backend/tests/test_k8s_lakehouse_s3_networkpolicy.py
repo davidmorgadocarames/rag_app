@@ -33,7 +33,9 @@ def test_lakehouse_manifest_has_deployment_pvc_service_and_networkpolicy() -> No
 
 def test_networkpolicy_targets_the_lakehouse_s3_pod() -> None:
     policy = _network_policy(LAKEHOUSE_MANIFEST)
-    assert policy["spec"]["podSelector"]["matchLabels"] == {"app.kubernetes.io/name": "lakehouse-s3"}
+    assert policy["spec"]["podSelector"]["matchLabels"] == {
+        "app.kubernetes.io/name": "lakehouse-s3"
+    }
     assert policy["spec"]["policyTypes"] == ["Ingress"]
 
 
@@ -64,7 +66,9 @@ def test_backup_store_networkpolicy_unchanged_by_the_lakehouse_addition() -> Non
     rules = _network_policy(BACKUP_MANIFEST)["spec"]["ingress"]
     assert len(rules) == 2
     s3_rule = next(r for r in rules if any(p.get("port") == 8333 for p in r.get("ports", [])))
-    selectors = {tuple(sorted(src["podSelector"]["matchLabels"].items())) for src in s3_rule["from"]}
+    selectors = {
+        tuple(sorted(src["podSelector"]["matchLabels"].items())) for src in s3_rule["from"]
+    }
     assert selectors == {
         (("cnpg.io/cluster", "secrag-pg"),),
         (("app.kubernetes.io/name", "backup-objlock-init"),),

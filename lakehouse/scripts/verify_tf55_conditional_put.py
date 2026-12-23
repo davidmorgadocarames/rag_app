@@ -60,15 +60,20 @@ except Exception as exc:
 
 def _writer(uri: str, storage_options: dict[str, str] | None, worker_id: int) -> subprocess.Popen:
     return subprocess.Popen(
-        [sys.executable, "-c", _WORKER_SNIPPET, uri, str(worker_id),
-         json.dumps(storage_options)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        [sys.executable, "-c", _WORKER_SNIPPET, uri, str(worker_id), json.dumps(storage_options)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
 
 
 def run(uri: str, storage_options: dict[str, str] | None) -> int:
-    write_deltalake(uri, pa.table({"worker": [-1], "row": [0]}), mode="overwrite",
-                     storage_options=storage_options)
+    write_deltalake(
+        uri,
+        pa.table({"worker": [-1], "row": [0]}),
+        mode="overwrite",
+        storage_options=storage_options,
+    )
 
     procs = {i: _writer(uri, storage_options, i) for i in (1, 2)}
     outputs = {i: p.communicate()[0] for i, p in procs.items()}
@@ -92,17 +97,23 @@ def run(uri: str, storage_options: dict[str, str] | None) -> int:
         print("TF55: PASS -- the store supports safe concurrent commits (conditional PUT holds)")
         return 0
     if not both_succeeded:
-        print("TF55: one writer failed instead of retrying -- store refuses overwrite but "
-              "delta-rs' retry did not recover. Record this and use single-writer "
-              "(Dagster run queue max 1) until investigated.")
+        print(
+            "TF55: one writer failed instead of retrying -- store refuses overwrite but "
+            "delta-rs' retry did not recover. Record this and use single-writer "
+            "(Dagster run queue max 1) until investigated."
+        )
     if not no_silent_data_loss:
-        print("TF55: FAIL -- a write was silently lost. The store does NOT enforce "
-              "conditional PUT; use single-writer (Dagster run queue max 1).")
+        print(
+            "TF55: FAIL -- a write was silently lost. The store does NOT enforce "
+            "conditional PUT; use single-writer (Dagster run queue max 1)."
+        )
     return 1
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--uri", required=True)
     parser.add_argument("--endpoint", default=None, help="S3 endpoint, e.g. http://127.0.0.1:18339")
     parser.add_argument("--local", action="store_true", help="file:// URI, no S3 storage_options")

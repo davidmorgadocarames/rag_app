@@ -86,7 +86,10 @@ CATALOGUE: tuple[Source, ...] = (
         url="https://github.com/OWASP/ASVS",
         format="markdown",
         licence="CC BY-SA 4.0",
-        attribution="OWASP Application Security Verification Standard (ASVS), (c) OWASP Foundation, CC BY-SA 4.0",
+        attribution=(
+            "OWASP Application Security Verification Standard (ASVS), "
+            "(c) OWASP Foundation, CC BY-SA 4.0"
+        ),
         update_frequency="per major version (years)",
         expected_size="~5-10 KB markdown per chapter, 22 chapters already fetched",
         personal_data="none",
@@ -108,7 +111,10 @@ CATALOGUE: tuple[Source, ...] = (
         url="https://capec.mitre.org/data/xml/capec_latest.xml",
         format="xml (structured)",
         licence="MITRE CAPEC Terms of Use (free use with attribution, no endorsement implied)",
-        attribution="This product uses the Common Attack Pattern Enumeration and Classification (CAPEC) (c) MITRE Corporation",
+        attribution=(
+            "This product uses the Common Attack Pattern Enumeration and Classification "
+            "(CAPEC) (c) MITRE Corporation"
+        ),
         update_frequency="per CAPEC release (a few times a year)",
         expected_size="~600 attack pattern entries, ~5 MB XML",
         personal_data="none",
@@ -130,7 +136,9 @@ CATALOGUE: tuple[Source, ...] = (
         url="https://services.nvd.nist.gov/rest/json/cves/2.0",
         format="json (structured, paginated REST API)",
         licence="NIST/NVD public domain notice (US Government work, no copyright restriction)",
-        attribution="This product uses data from the NVD API but is not endorsed or certified by the NVD",
+        attribution=(
+            "This product uses data from the NVD API but is not endorsed or certified by " "the NVD"
+        ),
         update_frequency="daily (NVD publishes new/updated CVEs continuously)",
         expected_size="scope: CVEs for corpus CWEs, last 3 years, <= 100k records",
         personal_data="none",
