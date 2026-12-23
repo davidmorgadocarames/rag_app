@@ -4,5 +4,6 @@ resources:
   - mailpit.yaml
   - valkey.yaml
   - seaweedfs.yaml
+  - lakehouse-s3.yaml
   - kube-state-metrics.yaml
   - prometheus.yaml

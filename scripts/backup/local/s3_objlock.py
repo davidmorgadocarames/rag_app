@@ -321,6 +321,15 @@ class S3Client:
         if status not in (200,):
             raise S3Error(status, body.decode(errors="replace"))
 
+    def create_bucket(self, bucket: str) -> None:
+        """Plain CreateBucket, no Object Lock header -- used only by the SEPARATE lakehouse S3
+        store (deploy/k8s/base/services/lakehouse-s3.yaml, T19.1.1), never by the backup store's
+        own init-bucket (which always locks). The lakehouse bucket needs normal overwrite/delete
+        semantics for Delta commits/vacuum, which an Object-Lock bucket would refuse."""
+        status, _h, body = self._request("PUT", f"/{bucket}", None, b"", {})
+        if status not in (200,):
+            raise S3Error(status, body.decode(errors="replace"))
+
     def put_bucket_object_lock_configuration(self, bucket: str, days: int, mode: str) -> None:
         xml = (
             "<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
@@ -615,6 +624,19 @@ def cmd_init_bucket(args: argparse.Namespace) -> int:
     print(f"init-bucket: created {args.bucket} with Object Lock Enabled, default retention "
           f"{args.retention_days}d {args.mode}")
     _apply_deny_policy(client, args.bucket, args.write_identity_name)
+    return 0
+
+
+def cmd_init_plain_bucket(args: argparse.Namespace) -> int:
+    """T19.1.1: idempotent plain-bucket creation for the lakehouse S3 store ONLY (never the
+    backup store -- no Object Lock, no Deny policy; this store has exactly one identity, which
+    is already the one creating the bucket)."""
+    client = _client_from_args(args)
+    if client.head_bucket(args.bucket):
+        print(f"init-plain-bucket: {args.bucket} already exists -- nothing to do")
+        return 0
+    client.create_bucket(args.bucket)
+    print(f"init-plain-bucket: created {args.bucket}")
     return 0
 
 
@@ -1141,8 +1163,8 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    for name in ("init-bucket", "push", "drill", "verify-credential-scope", "verify-auth-enforced",
-                 "verify-expired-lock-deletable", "verify-bucket-config-denied"):
+    for name in ("init-bucket", "init-plain-bucket", "push", "drill", "verify-credential-scope",
+                 "verify-auth-enforced", "verify-expired-lock-deletable", "verify-bucket-config-denied"):
         p = sub.add_parser(name)
         p.add_argument("--endpoint", required=True)
         p.add_argument("--bucket", required=True)
@@ -1158,6 +1180,8 @@ def main(argv: list[str]) -> int:
              "one running init-bucket) in the server's -s3.config file."
     )
     sub.choices["init-bucket"].set_defaults(func=cmd_init_bucket)
+
+    sub.choices["init-plain-bucket"].set_defaults(func=cmd_init_plain_bucket)
 
     push_p = sub.choices["push"]
     push_p.add_argument("--file", required=True)
