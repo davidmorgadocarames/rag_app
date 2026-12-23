@@ -94,17 +94,54 @@ spec:
               containerPort: 8000
             - name: metrics
               containerPort: 9100
+          # Least-privilege secret wiring (review H1+M3): `app-secrets` holds keys several
+          # different consumers need (roles Job passwords, the purger/retention connection
+          # strings); a blanket `envFrom: secretRef` handed the backend container every one of
+          # them regardless of whether its own code ever reads that name -- named `env:` entries
+          # below give it only what it actually uses. `JWT_SECRET` (still sealed in
+          # `app-secrets` for historical reasons) is deliberately NOT listed here: the setting
+          # itself was removed from the backend entirely (T15.2.5, `rag_app.config`) and listing
+          # it would reproduce the exact problem this fix removes. `DATABASE_URL` now targets
+          # `secrag_app` (least-privilege role, T15.3.1/T15.3.7), never the DB owner.
           envFrom:
             - configMapRef:
                 name: backend-config
-            - secretRef:
-                name: app-secrets
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: secrag-db-credentials
-                  key: database-url
+                  name: app-secrets
+                  key: SECRAG_APP_DATABASE_URL
+            - name: CSRF_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: CSRF_SECRET
+            - name: LOCKOUT_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: LOCKOUT_HMAC_SECRET
+            - name: CLIENT_IP_HMAC_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: CLIENT_IP_HMAC_KEYS
+            - name: DATA_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: DATA_MASTER_KEY
+            # DEBT-048 parity with compose (docker-compose.yml's own PURGER_DATABASE_URL):
+            # admin purge-now/retry runs through this secrag_purger-scoped connection, never
+            # through DATABASE_URL above. Optional on purpose, same as compose -- unset = the
+            # feature fails closed rather than falling back to the wider credential.
+            - name: PURGER_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: SECRAG_PURGER_DATABASE_URL
+                  optional: true
           readinessProbe:
             httpGet:
               path: /health/ready
