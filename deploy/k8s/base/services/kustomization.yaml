@@ -5,5 +5,14 @@ resources:
   - valkey.yaml
   - seaweedfs.yaml
   - lakehouse-s3.yaml
+  - lakehouse-s3-init-job.yaml
   - kube-state-metrics.yaml
   - prometheus.yaml
+# T19.1.1: same convention as ../backup/kustomization.yaml's objlock-scripts generator -- reads
+# the repo's real scripts/backup/local/s3_objlock.py directly, never a duplicated copy.
+configMapGenerator:
+  - name: lakehouse-init-scripts
+    files:
+      - s3_objlock.py=../../../../scripts/backup/local/s3_objlock.py
+generatorOptions:
+  disableNameSuffixHash: true
