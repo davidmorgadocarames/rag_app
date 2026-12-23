@@ -145,7 +145,10 @@ def _jwks_client(jwks_uri: str) -> PyJWKClient:
     # on every single login.
     client = _JWKS_CLIENTS.get(jwks_uri)
     if client is None:
-        client = PyJWKClient(jwks_uri, cache_keys=True, lifespan=300)
+        # timeout= matches HTTP_TIMEOUT_SECONDS (every other network call this module
+        # makes) -- PyJWKClient's own default is 30s, well past what this package treats
+        # as "the identity provider is unreachable" everywhere else.
+        client = PyJWKClient(jwks_uri, cache_keys=True, lifespan=300, timeout=HTTP_TIMEOUT_SECONDS)
         _JWKS_CLIENTS[jwks_uri] = client
     return client
 
