@@ -705,8 +705,11 @@ over the hash-locked `backend/requirements-dev.lock.txt` (dev venv) AND
 venv (DEBT-037: a long-lived venv's orphan transitive packages can no longer produce a
 false-positive finding for something never actually shipped) — plus `npm audit --omit=dev`
 over the frontend. Every advisory must match an entry of `audit-exceptions.toml` (advisory,
-package, ecosystem, reason, `expires` date); an expired entry fails even if the advisory is
-gone, and a duplicated entry is invalid. Each reason states how (or whether) the vulnerable
+package, ecosystem, reason, `severity`, `added` date, `expires` date); an expired entry fails
+even if the advisory is gone, and a duplicated entry is invalid. ASVS V15.1.1/V15.2.1
+(`docs/security/DEPENDENCY_POLICY.md`, DEC-156): an entry also fails if `expires - added`
+exceeds its severity's maximum lifetime (critical 7 d / high 30 d / medium 90 d / low 180 d).
+Each reason states how (or whether) the vulnerable
 code is reachable in SecRAG; `INTERIM` entries expire with the block that fixes them,
 `PERMANENT` ones (no fixed version) carry a re-review date. A package pip-audit cannot find
 on PyPI because of a local version label (`torch 2.14.0+cpu` from the PyTorch CPU index) is
