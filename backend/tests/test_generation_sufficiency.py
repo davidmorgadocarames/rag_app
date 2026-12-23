@@ -115,6 +115,18 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
         ("UNGROUNDED", False, "sufficient", None),
         ("NOT GROUNDED NOT SUFFICIENT", False, "insufficient", None),
         ("GROUNDED NOT SUFFICIENT", True, "insufficient", None),
+        # Follow-up fail-closed pass: the check above still missed a negation split by a
+        # word or a line break, double spaces, a self-answered question, and a bare
+        # qualifier with no "NOT" at all. "NOT_GROUNDED SUFFICIENT" above already proves a
+        # "NOT" that only ever negated GROUNDED must leave an independent, adjacent
+        # SUFFICIENT verdict untouched -- the same must hold for these.
+        ("NOT\nGROUNDED SUFFICIENT", False, "sufficient", None),
+        ("NOT  GROUNDED", False, "sufficient", None),  # double space
+        ("NOT FULLY GROUNDED SUFFICIENT", False, "sufficient", None),
+        ("GROUNDED? No. SUFFICIENT", False, "sufficient", None),
+        ("GROUNDED, NOT ENOUGH", True, "insufficient", None),
+        ("PARTIALLY GROUNDED", False, "insufficient", None),
+        ("partially grounded", False, "insufficient", None),  # lowercase
     ],
 )
 def test_parse_groundedness_verdict(

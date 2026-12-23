@@ -8,9 +8,8 @@ scores are trusted; see docs/DEFINITION_OF_DONE.md (Phase 4).
 
 from __future__ import annotations
 
-import re
-
 from rag_app.config import get_settings
+from rag_app.generation import normalize_verdict, verdict_is_positive
 from rag_app.llm import ChatClient, Message
 
 _JUDGE_SYSTEM = (
@@ -36,17 +35,17 @@ _NO_CLAIMS_SYSTEM = (
 )
 
 
-_NOT_CORRECT_RE = re.compile(r"\bNOT[ _-]?CORRECT\b")
-
-
 def parse_verdict(raw: str) -> bool:
-    """Fails closed (M2 fix): ``NOT CORRECT`` (space, the shape a judge writes far more
-    often than the literal ``INCORRECT``) used to parse as CORRECT -- ``"CORRECT" in upper``
-    matches it as a plain substring."""
-    upper = raw.upper()
-    if "INCORRECT" in upper or _NOT_CORRECT_RE.search(upper):
+    """Fails closed, with the same strict allow-list ``generation.py`` uses for every other
+    judge verdict (``verdict_is_positive``): ``CORRECT`` only counts as positive when no
+    negation/qualifier is present nearby -- covers ``NOT CORRECT``/``NOT_CORRECT`` (plain
+    ``"CORRECT" in upper`` used to match that as a substring), ``NOT ENTIRELY CORRECT``, a
+    negation split across a line break, and a bare ``PARTIALLY CORRECT`` with no "NOT" at
+    all."""
+    upper = normalize_verdict(raw)
+    if "INCORRECT" in upper:
         return False
-    return "CORRECT" in upper
+    return verdict_is_positive(upper, "CORRECT")
 
 
 def parse_no_claims_verdict(raw: str) -> bool:

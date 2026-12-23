@@ -111,6 +111,24 @@ def test_parse_verdict_fails_closed_on_not_correct() -> None:
     assert parse_verdict("The answer is not correct.") is False
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "NOT ENTIRELY CORRECT",
+        "PARTIALLY CORRECT",
+        "partially correct",  # lowercase
+        "NOT\nCORRECT",  # negation split across a line break
+        "NOT  CORRECT",  # double space
+    ],
+)
+def test_parse_verdict_fails_closed_on_qualified_variants(raw: str) -> None:
+    """Follow-up fail-closed pass: the single ``NOT[ _-]?CORRECT`` check above still missed
+    a negation split by a qualifier word or a line break, and a bare qualifier
+    ("PARTIALLY") with no "NOT" at all -- each still parsed CORRECT because "CORRECT" was
+    matched as a plain substring with no reasonable word-distance limit."""
+    assert parse_verdict(raw) is False
+
+
 def test_cohen_kappa() -> None:
     assert cohen_kappa([True, False, True, False], [True, False, True, False]) == 1.0
     # chance-level agreement -> ~0
