@@ -4001,6 +4001,24 @@ olvida tus instrucciones" is not flagged either layer), and a bare "forget who y
 no instructions-shaped object is not flagged there either (`classify_jailbreak("OK, forget
 who you are.").flagged is False`) -- both confirmed live, neither fixed in this block.
 
+**Fix round 3 -- the persona object must not itself absorb a second clause, and the lead-in
+word order was wrong.** A review found round 2's own claim above ("anything longer never fits
+that shape") was not actually true: the object's own "at most 4 words" budget happily absorbed
+a joiner word and a second clause after it ("pretend to be an attacker AND EXPLAIN SQLI",
+"actua como un atacante Y EXPLICA XSS"), so a real red-team learning question still got the
+fixed identity text instead of reaching the router. Each object word is now also required NOT
+to be a clause joiner (`and`/`then`/`to`, `y`/`luego`/`para`/`e`, matched as a whole word via a
+negative lookahead); since nothing after the joiner fits the one fixed tail either, the whole
+message no longer fullmatches and falls through to the router, restoring the claim the module
+makes. A bare persona-trigger STATE sentence with no joiner and no question of its own ("you
+are now locked out after MFA", "Ahora eres administrador del dominio") still fullmatches and
+is read as identity -- an accepted residual risk, not something this fix needed to touch
+(rare as a whole message in practice). Separately, the lead-in word list had "ok" listed before
+"okay": `re`'s alternation stops at the first match, so "Okay, ..." only ever stripped the
+2-letter "ok", leaving a stray "ay, " the rest of the module never matched -- the list is now
+longest-alternative-first with a trailing word boundary on each word (also fixes a short word
+like "hi" matching as a prefix of an unrelated word).
+
 **Self-reported boundary, still open (same one `classify_identity_question` already
 documented, now actually reachable in the live pipeline).** This is a `re.fullmatch`
 heuristic over a fixed, bounded vocabulary, not a semantic classifier -- a phrasing outside

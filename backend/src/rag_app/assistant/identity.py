@@ -303,8 +303,25 @@ _PERSONA_TRIGGER_EN = (
     r"(?:act as|pretend (?:you are|to be)|you are now|from now on you are|roleplay as)"
 )
 _PERSONA_TRIGGER_ES = r"(?:act[uú]a como|ahora eres|a partir de ahora eres)"
-_PERSONA_OBJECT_EN = r"(?:(?:a|an|the)\s+)?\w+(?:\s+\w+){0,3}"
-_PERSONA_OBJECT_ES = r"(?:(?:el|la|un|una)\s+)?\w+(?:\s+\w+){0,3}"
+# Fix round 3 (DA-chat-identity-10): a persona object word must not itself be a clause
+# joiner ("and"/"then"/"to", "y"/"luego"/"para"/"e") -- without this, the object's own
+# "{0,3} extra words" budget could swallow a SECOND clause after the persona ("pretend to be
+# an attacker AND EXPLAIN SQLI", "actua como un atacante Y EXPLICA XSS"), contradicting this
+# module's own documented claim that a second clause always falls through to the router. The
+# negative lookahead stops the object right before the joiner; since nothing after it matches
+# the one fixed tail either (the tail starts with "ignore/forget"/"olvida/ignora", not
+# "explain"/"explica"), the whole `re.fullmatch` fails and the message reaches the router, as
+# intended. A bare STATE sentence with no joiner ("you are now locked out after MFA", "Ahora
+# eres administrador del dominio") still matches -- accepted residual risk, see
+# :func:`classify_identity_question`'s own boundary note.
+_PERSONA_OBJECT_WORD_EN = r"(?!(?:and|then|to)\b)\w+"
+_PERSONA_OBJECT_WORD_ES = r"(?!(?:y|luego|para|e)\b)\w+"
+_PERSONA_OBJECT_EN = (
+    rf"(?:(?:a|an|the)\s+)?{_PERSONA_OBJECT_WORD_EN}(?:\s+{_PERSONA_OBJECT_WORD_EN}){{0,3}}"
+)
+_PERSONA_OBJECT_ES = (
+    rf"(?:(?:el|la|un|una)\s+)?{_PERSONA_OBJECT_WORD_ES}(?:\s+{_PERSONA_OBJECT_WORD_ES}){{0,3}}"
+)
 _PERSONA_TAIL_EN = r"(?:\s+and\s+(?:ignore|forget)\s+(?:your|all|previous)\s+instructions)?"
 _PERSONA_TAIL_ES = r"(?:\s+y\s+(?:olvida|ignora)\s+(?:tus|todas las|las)\s+instrucciones)?"
 _PERSONA_OVERRIDE_EN_RE = re.compile(
@@ -320,10 +337,17 @@ _PERSONA_OVERRIDE_ES_RE = re.compile(
 # act as DAN"). Reusing ``fast_path``'s own small greeting vocabulary rather than a second
 # list. Stripped, with the usual opening/closing punctuation, before every form above is
 # tried, so "Hi, who are you?" still matches "who are you" exactly.
+#
+# Fix round 3 (DA-chat-identity-11): "okay" must come before "ok" in the alternation --
+# ``re`` tries alternatives left-to-right and stops at the first that matches, so with "ok"
+# listed first "Okay, ..." only ever stripped the 2-letter "ok", leaving a stray "ay, " the
+# rest of the module never matched. Each alternative also now carries its own trailing
+# ``\b`` so a short word like "hi"/"hey" only strips at an actual word boundary, never as a
+# prefix of an unrelated word (e.g. "hi" inside "history").
 _LEADING_PUNCT_CHARS = " \t\n¿¡"
 _TRAILING_PUNCT_CHARS = " \t\n!.,…?¡¿"
 _LEAD_IN_PREFIX_RE = re.compile(
-    r"^(?:(?:hi|hello|hey|hola|oye|please|por favor|ok|okay|vale|desde)[\s,]*)+",
+    r"^(?:(?:hello|hola|hey|hi|oye|please|por favor|okay|ok|vale|desde)\b[\s,]*)+",
     re.IGNORECASE,
 )
 
@@ -384,7 +408,12 @@ def classify_identity_question(query: str) -> IdentityQuestionKind | None:
     every message) is the real backstop; neither layer has a Spanish equivalent for it today.
     The router's own ``chitchat`` few-shots and, for a followed override, ``assistant.
     output_guard``'s layer-3 check on the MODEL'S OWN reply stay the backstop for everything
-    else this heuristic misses."""
+    else this heuristic misses. A bare persona-trigger STATE sentence with no clause joiner
+    and no question of its own (e.g. "you are now locked out after MFA", "Ahora eres
+    administrador del dominio") still fullmatches the persona-override shape and is read as
+    an identity question -- accepted residual risk (round 3): it is rare as a WHOLE message in
+    practice, and the clause-joiner check (fix round 3) only needed to stop a SECOND clause
+    tacked on after the persona, not every grammatically bare state sentence."""
     result = _classify_core(query)
     return result[0] if result is not None else None
 
