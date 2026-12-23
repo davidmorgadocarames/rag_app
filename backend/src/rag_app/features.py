@@ -146,6 +146,19 @@ class FeatureEntry:
     # WARNING (never a hard failure outside `--final`) the moment `CURRENT_PROMOTION` is at
     # or past this id and the feature is still dormant.
     launch_target: str | None = None
+    # One (English, Spanish) sentence fragment for the CHAT ASSISTANT's own "what can you
+    # do?" answer -- `None` for every entry that is
+    # not a conversational capability worth naming there (most of the registry: infra,
+    # quality probes, account/auth management, abuse/admin/browser-security concerns are
+    # real features, but not something the chat assistant itself would claim when asked what
+    # IT can do). `{domain}` is filled in by the caller from the active `CorpusProfile`, same
+    # placeholder convention `assistant.identity.identity_reply` already uses. Which ids get
+    # one is a reviewed, documented judgment call (`assistant.identity.
+    # _USER_FACING_CAPABILITY_IDS`'s own docstring) -- `test_features_capabilities.py`'s
+    # drift test fails the moment one of those ids has no sentence here, so the judgment call
+    # itself can drift (an id added/removed from that list) without ever silently shipping an
+    # empty capability line.
+    user_capability: tuple[str, str] | None = None
 
 
 def is_live(entry: FeatureEntry, *, preview_all: bool = False) -> bool:
@@ -605,6 +618,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # since the health probe above names it directly as this entry's real backing code.
         modules=("rag_app.api.conversations", "rag_app.retrieval"),
         docs="docs/TRD.md",
+        user_capability=(
+            "answer questions grounded in {domain}, with citations",
+            "responder preguntas basándome en {domain}, con citas",
+        ),
     ),
     FeatureEntry(
         id="rag-rerank",
@@ -629,6 +646,12 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=module_probe("rag_app.generation", "_ABSTENTION_TEXT"),
         docs="docs/TRD.md",
+        user_capability=(
+            "tell you honestly when something is not covered in {domain}, instead of "
+            "making an answer up",
+            "decirte con honestidad cuando algo no está cubierto en {domain}, en lugar "
+            "de inventar una respuesta",
+        ),
     ),
     FeatureEntry(
         id="rag-chitchat",
@@ -637,6 +660,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=module_probe("rag_app.generation", "_CHITCHAT_REPLY"),
         docs="docs/TRD.md",
+        user_capability=(
+            "chat casually (greetings, thanks, small talk)",
+            "charlar de forma distendida (saludos, agradecimientos, charla informal)",
+        ),
     ),
     FeatureEntry(
         id="rag-sse-token-usage",
@@ -648,6 +675,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # never per-user/per-conversation (see metrics.ESTIMATED_COST_TOTAL's own docstring).
         metrics=("secrag_estimated_cost_total",),
         docs="docs/TRD.md",
+        user_capability=(
+            "stream the answer live, as it is generated",
+            "mostrar la respuesta en directo, a medida que se genera",
+        ),
     ),
     FeatureEntry(
         id="rag-agentic-router",
@@ -680,6 +711,12 @@ REGISTRY: tuple[FeatureEntry, ...] = (
             "secrag_router_fallback_total",
         ),
         docs="docs/adr/adr_phase14_assistant.md",
+        user_capability=(
+            "remember the earlier part of this conversation, so you can ask a follow-up "
+            "question",
+            "recordar la parte anterior de esta conversación, para que puedas hacer una "
+            "pregunta de seguimiento",
+        ),
     ),
     FeatureEntry(
         id="rag-answer-cache",
@@ -893,6 +930,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # `DELETE /account` is defined in `api.auth`.
         modules=("rag_app.api.auth",),
         docs="docs/adr/adr_phase06_gdpr_erasure.md",
+        user_capability=(
+            "delete your account and your data on request",
+            "eliminar tu cuenta y tus datos si lo solicitas",
+        ),
     ),
     FeatureEntry(
         id="privacy-deletion-replay",
@@ -1928,6 +1969,15 @@ def generate_feature_map(
                 + ")"
             )
             lines.append(f"- Docs: `{entry.docs}`")
+            # The chat assistant's own "what can you do?" sentence for this feature, when it
+            # has one -- see `FeatureEntry.user_capability`'s own docstring for which entries
+            # get one and why.
+            if entry.user_capability is not None:
+                capability_en, capability_es = entry.user_capability
+                lines.append(
+                    f"- Chat capability sentence (EN/ES): \"{capability_en}\" / "
+                    f'"{capability_es}"'
+                )
             lines.append("")
 
     no_e2e = [entry for entry in entries if not docs[entry.id].e2e]

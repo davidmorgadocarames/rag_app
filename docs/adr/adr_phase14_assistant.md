@@ -3900,3 +3900,56 @@ are equally model-generated. Costs nothing on today's real corpus (the 0/90 meas
 above holds with no exemption at all); a future corpus that genuinely needs to quote such
 text would need a different mechanism -- a structural `<cite>`-style marker the generation
 pipeline itself controls, never free text the model wrote -- not attempted in this block.
+
+## Decision — identity/capability/privacy wiring + a registry-derived capabilities list
+
+**The wiring itself.** `assistant.identity.classify_identity_question_with_language` (a new
+pairing on top of the pre-existing `classify_identity_question`) is checked in
+`assistant.core.understand` in the SAME spot, same shape, as the pre-existing
+`assistant.fast_path.match_fast_path` exact-greeting check: a match short-circuits the LLM
+router entirely (`used_fast_path=True`, zero LLM calls), bucketed as the pre-existing
+`chitchat` intent -- the router's own system prompt already defines `chitchat` as covering "a
+small talk/meta question about the assistant", so an identity/capability/privacy question was
+always conceptually a chitchat question; what changes is that it is now answered
+deterministically instead of model-generated. `assistant.fast_path.generate_chitchat_reply`
+(the one function every `chitchat` call site already funnels through) checks the same
+classifier BEFORE making any LLM call -- the exact precedent the chitchat-jokes block (§ above)
+already set for a joke request -- and returns the fixed text instead. Both ends together mean
+zero LLM calls AND a reply that is never model-generated, with **no change needed in
+`generation.py` at all**: its existing `if decision.intent == "chitchat": reply =
+generate_chitchat_reply(...)` branch is untouched.
+
+**Why a hook next to `match_fast_path`, not a new `fast_path` entry point.**
+`match_fast_path`'s own contract is narrow and specific ("an EXACT greeting/thanks/farewell,
+or a lone greeting-typo word"); identity classification is a different, free-form regex
+vocabulary with its own adversarial-override handling. Folding the two together into one
+function would blur both contracts and complicate testing either in isolation -- a second,
+clearly-named check next to the first keeps each one single-purpose.
+
+**"Name everything it does" (user instruction, 2026-12-22) — the capabilities list is derived
+from the registry, not a second hand-written sentence map.** `FeatureEntry` gains one
+additive field, `user_capability: tuple[str, str] | None` (EN/ES); `assistant.identity.
+_USER_FACING_CAPABILITY_IDS` is an explicit, reviewed, documented allow-list of which
+registry ids are a CHAT-ASSISTANT capability at all (most of the registry -- account/auth
+management, abuse/rate-limiting, admin, infra -- is real, registered, but not something a RAG
+chat assistant would say when asked what IT can do). `backend/tests/
+test_features_capabilities.py` is the drift guard: it fails the moment an allow-listed id has
+no sentence, so the judgment call itself (the allow-list) can change without ever silently
+shipping an empty capability line. The one exception kept hand-written is
+`_PRIVACY_CAPABILITY_FEATURES` (the privacy answer's own, differently-worded, second-person
+sentences) -- not migrated onto the same field, since it serves a different context with
+different wording for the same underlying feature; the liveness check (never promise a
+switched-off feature) is identical either way, through the same `_feature_is_active`. The
+"Spanish + English" item from the user's own list is not a switchable registry feature at
+all (there is no install where the rest of the assistant stays on but bilingual replies alone
+turn off) -- it is one small, fixed, always-included sentence, documented as a deliberate
+exception rather than silently folded into the intro line.
+
+**Self-reported boundary, still open (same one `classify_identity_question` already
+documented, now actually reachable in the live pipeline).** This is a substring/regex
+heuristic, not a semantic classifier -- a phrasing outside its bounded vocabulary (in either
+language) falls through to the LLM router like any other message, and the router's own
+`chitchat` few-shots may or may not label it the same way; `assistant.output_guard`'s layer-3
+rule (§ above) stays the real backstop for a model-generated reply that leaks a vendor/model
+identity on a path this classifier missed. Nothing about this wiring makes that backstop
+redundant, or claims to.
