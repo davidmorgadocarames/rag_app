@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # scripts/attack/zap.sh <target_url> [extra zap-full-scan.py args...]
 #
-# OWASP ZAP full + active scan against an allow-listed target (T22.0.2/T22.0.3). Different mode
+# OWASP ZAP full + active scan against an allow-listed target. Different mode
 # from `scripts/gate.sh`'s own `step_zap-baseline` (passive only, runs on every `--full`) — this
 # is the active attack-lab tool, never wired into the gate. Same pinned image as the gate's
 # baseline scan (already vetted/digest-pinned there): reusing it here keeps one tool version
 # for the whole project instead of a second, independently-drifting pin.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=scripts/attack/lib/common.sh
 source lib/common.sh
 
 ZAP_IMAGE="ghcr.io/zaproxy/zaproxy@sha256:5ccfff9a411743ab2615136a2edd7416bec9ce41572fa94e935df38c14adb2b6"

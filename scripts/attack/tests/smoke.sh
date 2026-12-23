@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# scripts/attack/tests/smoke.sh — light check (T22.0.2), run directly: no Docker, no network,
+# scripts/attack/tests/smoke.sh — light check, run directly: no Docker, no network,
 # DRY_RUN=1 for every wrapper. Proves the argument-building/RoE-guard/results-dir path without
-# the tool image or a live target. This is NOT the full gate contract (`pytest (wrappers)`,
-# T22.0.2's own Gate line) — that one additionally runs these through the backend/tests pytest
-# harness once the gate's venv is warmed; this script is the tonight-only, no-PC-load proxy for
-# it (see the block report's "Pending heavy runs").
+# the tool image or a live target. This is NOT the full gate contract (`pytest (wrappers)`)
+# — that one additionally runs these through the backend/tests pytest
+# harness once the gate's venv is warmed; this script is a lighter-weight proxy for
+# it (see this block's own report for the pending list).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -65,12 +65,12 @@ else
 fi
 rm -rf "$run_dir"
 
-# DA-22-A-5: DRY_RUN is unset entirely (the real-world "forgotten var" case) -- must STILL
+# DRY_RUN is unset entirely (the real-world "forgotten var" case) -- must STILL
 # only print, never attempt a real docker run.
 out="$(env -u DRY_RUN RUN_ID="$RUN_ID" ./nuclei.sh http://127.0.0.1:8000/ 2>&1)"
 assert_contains "$out" "DRY_RUN nuclei:" "unset DRY_RUN defaults safe (dry-run, not live)"
 
-# DA-22-A-2: DRY_RUN=0 (live) against an UNPINNED image (nuclei has no @sha256: yet) must
+# DRY_RUN=0 (live) against an UNPINNED image (nuclei has no @sha256: yet) must
 # refuse before any docker invocation -- safe to actually set DRY_RUN=0 here because the
 # refusal happens first (never reaches `docker run`).
 set +e
@@ -84,9 +84,10 @@ else
   assert_contains "$out" "is not pinned by digest" "unpinned image refuses a live run (DRY_RUN=0)"
 fi
 
-# DA-22-A-3: attack_poll_kill_switch's own polling loop, tested generically (no docker): a
+# attack_poll_kill_switch's own polling loop, tested generically (no docker): a
 # background `sleep` stands in for "the tool container is still running"; touching KILL mid-run
 # must make the on-kill command fire and the process die well before its own timeout.
+# shellcheck source=scripts/attack/lib/common.sh
 source lib/common.sh
 poll_run_dir="$HOME/secrag-attack-results/$RUN_ID-poll"
 mkdir -p "$poll_run_dir"

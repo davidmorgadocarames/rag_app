@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/attack/accounts.sh create|erase <base_url>
 #
-# Creates/erases the lab's two test accounts (T22.0.2): `attack-lab-user` (plain user) and
+# Creates/erases the lab's two test accounts: `attack-lab-user` (plain user) and
 # `attack-lab-admin` (admin, MFA enrolled with a TEST TOTP seed generated fresh per run — never
 # a fixed/shared seed, never printed, written only to the per-run results directory which is
 # never committed, RoE §5). Goes through the real HTTP API (`/auth/register`,
@@ -12,6 +12,7 @@
 # the run leaves no residue the purger has to clean up later either.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=scripts/attack/lib/common.sh
 source lib/common.sh
 
 ACCOUNTS_PASSWORD_LENGTH=24

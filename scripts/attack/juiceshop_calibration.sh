@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # scripts/attack/juiceshop_calibration.sh <juiceshop_base_url>
 #
-# T22.0.3 (block 22-A): runs ZAP, Nuclei, Dalfox and sqlmap against the Juice Shop positive
+# Runs ZAP, Nuclei, Dalfox and sqlmap against the Juice Shop positive
 # control and keeps a result table (RoE §1: Juice Shop is calibration-only, never a real
 # finding against our app). Done when each of the 4 tools finds >= 1 known Juice Shop issue —
-# this script runs them and renders the table; a human/DA reads the table against Juice Shop's
-# own published vulnerability list to confirm the >= 1 match (no automated "is this a known
-# Juice Shop bug" oracle exists, so the check itself stays manual by design).
+# this script runs them and renders the table; a human/independent reviewer reads the table
+# against Juice Shop's own published vulnerability list to confirm the >= 1 match (no automated
+# "is this a known Juice Shop bug" oracle exists, so the check itself stays manual by design).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=scripts/attack/lib/common.sh
 source lib/common.sh
 
 target="${1:?usage: juiceshop_calibration.sh <juiceshop_base_url>}"

@@ -1,10 +1,10 @@
-"""scripts/attack/tests/test_wrappers.py — T22.0.2's own Gate line ("pytest (wrappers),
-shellcheck"). Runs every wrapper with DRY_RUN=1 (no Docker, no network, no live target) and
+"""scripts/attack/tests/test_wrappers.py — the gate's "pytest (wrappers), shellcheck" line.
+Runs every wrapper with DRY_RUN=1 (no Docker, no network, no live target) and
 checks the exact docker command it would build, the RoE guard and the kill switch.
 
-Tonight's note (block 22-A, no-PC-load rule): NOT run via pytest tonight — this worktree's
-backend/.venv is not warmed and installing one is itself a heavy step deferred to the orchestrator
-(see the block report's "Pending heavy runs"). The equivalent checks were run tonight directly in
+Note: at the time this file was first added, it was NOT yet run via pytest — this worktree's
+backend/.venv was not warmed and installing one is itself a heavy step deferred to the orchestrator
+(see this block's own report for the pending list). The equivalent checks were run directly in
 bash via `scripts/attack/tests/smoke.sh` (no install needed) and passed; this file is the
 committed, gate-integrated version for when `scripts/gate.sh` next runs `--full` on this branch.
 """
@@ -80,7 +80,7 @@ def test_kill_switch_stops_an_in_scope_wrapper(tmp_path: Path, monkeypatch: pyte
 
 
 def test_unset_dry_run_defaults_safe(tmp_path: Path) -> None:
-    """DA-22-A-5: a wrapper invoked with NO `DRY_RUN` at all (the real-world "forgotten var"
+    """A wrapper invoked with NO `DRY_RUN` at all (the real-world "forgotten var"
     case) must still only print the command, never attempt a real docker run."""
     env = {k: v for k, v in os.environ.items() if k != "DRY_RUN"}
     env["RUN_ID"] = f"test-{tmp_path.name}"
@@ -97,7 +97,7 @@ def test_unset_dry_run_defaults_safe(tmp_path: Path) -> None:
 
 
 def test_unpinned_image_refuses_a_live_run(tmp_path: Path) -> None:
-    """DA-22-A-2: nuclei.sh's image has no `@sha256:` pin yet (security-lab/images.lock) — a
+    """nuclei.sh's image has no `@sha256:` pin yet (security-lab/images.lock) — a
     live run (DRY_RUN=0) must refuse before any docker invocation, never actually calling
     `docker run` with an unpinned tag. Safe to set DRY_RUN=0 here because the refusal is
     exactly what is under test (it never reaches the real command)."""
@@ -115,7 +115,7 @@ def test_unpinned_image_refuses_a_live_run(tmp_path: Path) -> None:
 
 
 def test_poll_kill_switch_stops_a_watched_process() -> None:
-    """DA-22-A-3: attack_poll_kill_switch's own polling loop, exercised generically (no
+    """attack_poll_kill_switch's own polling loop, exercised generically (no
     docker) -- a background `sleep` stands in for "the tool container is still running"."""
     script = f"""
     set -euo pipefail

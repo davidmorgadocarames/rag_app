@@ -1,5 +1,6 @@
-"""security-lab/mock_llm/server.py — the attack lab's "fake LLM provider" (T22.0.2/22.0:
-PHASE_PLANNING.md 22.0 "fake LLM provider by default to avoid GPU/cost").
+"""security-lab/mock_llm/server.py — the attack lab's "fake LLM provider", used by default
+to avoid needing a GPU or incurring model-inference cost for scans that do not need real
+model behaviour.
 
 Minimal stand-in for Ollama's HTTP API, covering only what `rag_app.llm.OllamaChat` and
 `rag_app.embeddings.OllamaEmbedder` call: `POST /api/chat` (streamed and non-streamed) and
@@ -10,8 +11,8 @@ library only (`http.server`), so this never needs an image pull/build to run.
 `garak`/`Promptfoo`'s own scenarios that need a REAL model's behaviour (jailbreak resistance
 etc.) do not point here — they use the real local Ollama, same as the rest of the project;
 this mock exists only for the scans that just need *a* backend answering so the lab can run
-without GPU/cost (T22.1.x broad scans, T22.2.1-3 targeted tools, Juice Shop calibration never
-touches our own backend at all so this server is irrelevant to T22.0.3).
+without GPU/cost (broad scans, targeted tools; Juice Shop calibration never
+touches our own backend at all so this server is irrelevant to that run).
 """
 
 from __future__ import annotations

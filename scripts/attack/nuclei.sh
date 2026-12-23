@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # scripts/attack/nuclei.sh <target_url> [extra nuclei args...]
 #
-# projectdiscovery/nuclei against an allow-listed target (T22.0.2/T22.0.3). Our own templates
-# (none yet — T22.3.3 fixes grow `security/nuclei/` as regression checks) are added with
+# projectdiscovery/nuclei against an allow-listed target. Our own templates
+# (none yet — a later fix round grows `security/nuclei/` as regression checks) are added with
 # `-t /zap/wrk/templates` once that directory exists; until then this runs nuclei's default
 # community templates only.
 #
 # Digest pin PENDING (security-lab/images.lock): resolving it needs `docker pull` + `docker
-# inspect`, a heavy run deferred by the no-PC-load rule for tonight's block — see the block
-# report's "Pending heavy runs". DRY_RUN (the default) still exercises the full argument path
+# inspect`, a heavy run deferred for this working mode — see this block's own report for the
+# pending list. DRY_RUN (the default) still exercises the full argument path
 # without it; attack_require_pinned_image below refuses an actual live run (DRY_RUN=0) until
-# the digest is resolved (DA-22-A-2), matching docs/security/PENTEST_ROE.md §6.
+# the digest is resolved, matching docs/security/PENTEST_ROE.md §6.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=scripts/attack/lib/common.sh
 source lib/common.sh
 
 NUCLEI_IMAGE="${NUCLEI_IMAGE:-projectdiscovery/nuclei:latest}"

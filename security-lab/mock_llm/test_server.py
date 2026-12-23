@@ -1,5 +1,5 @@
 """security-lab/mock_llm/test_server.py — light, stdlib-only (unittest, no pytest/no install)
-smoke test for the mock LLM server (T22.0.2). Starts the real server on an ephemeral loopback
+smoke test for the mock LLM server. Starts the real server on an ephemeral loopback
 port in a background thread and hits it with stdlib `urllib`/`http.client` — proves the two
 routes `rag_app.llm`/`rag_app.embeddings` actually call work before anything is wired into a
 compose service. Run directly: `python3 security-lab/mock_llm/test_server.py`.

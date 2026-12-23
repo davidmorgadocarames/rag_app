@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# scripts/attack/lib/common.sh — shared helpers for every scripts/attack/*.sh wrapper
-# (T22.0.2, block 22-A). Sourced, never executed directly:
+# scripts/attack/lib/common.sh — shared helpers for every scripts/attack/*.sh wrapper.
+# Sourced, never executed directly:
 #   source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 #
 # Every wrapper follows the same shape: resolve a per-run results directory, refuse to touch
 # anything outside docs/security/PENTEST_ROE.md §1's target allow-list, honour the kill switch
 # (RoE §4), then either print the command it would run (the DEFAULT — DRY_RUN unset or
-# anything but "0") or run it for real (DA-22-A-5: only the EXPLICIT `DRY_RUN=0`, never an
-# implicit/forgotten unset variable).
+# anything but "0") or run it for real (only the EXPLICIT `DRY_RUN=0`, never an
+# implicit/forgotten unset variable, ever runs it live).
 set -euo pipefail
 
 # ROE §1 allow-list: hostnames/URLs a wrapper may ever point at. Local targets only — Azure
@@ -52,7 +52,7 @@ attack_roe_guard() {
   return 1
 }
 
-# attack_maybe_run <description> <cmd...> — DRY_RUN defaults to 1 (DA-22-A-5: "never
+# attack_maybe_run <description> <cmd...> — DRY_RUN defaults to 1 ("never
 # unannounced" — a live run needs the EXPLICIT `DRY_RUN=0`, not an implicit/forgotten unset
 # variable). DRY_RUN!=0 prints the command (one line, shell-quoted) instead of running it;
 # only DRY_RUN=0 runs it for real. Every wrapper routes its final docker invocation through
@@ -70,7 +70,7 @@ attack_maybe_run() {
   "$@"
 }
 
-# attack_require_pinned_image <image_ref> — DA-22-A-2: docs/security/PENTEST_ROE.md §6 and
+# attack_require_pinned_image <image_ref> — docs/security/PENTEST_ROE.md §6 and
 # security-lab/images.lock both promise "a wrapper that cannot resolve its pinned digest yet
 # refuses to run for real and only supports --dry-run"; this is what actually enforces that
 # promise. A bare tag (no `@sha256:`) is accepted for DRY_RUN (nothing runs, nothing to pin
@@ -87,7 +87,7 @@ attack_require_pinned_image() {
 }
 
 # attack_poll_kill_switch <run_dir> <pid> <on_kill_cmd...> — RoE §4 "polls for [the kill
-# switch] during a long-running scan" (DA-22-A-3): while <pid> is alive, checks every
+# switch] during a long-running scan": while <pid> is alive, checks every
 # ATTACK_KILL_POLL_SECONDS (default 2s) for <run_dir>/KILL; the moment it appears, runs
 # <on_kill_cmd...> (e.g. `docker kill <container>`) once and returns. Meant to run as its OWN
 # background job alongside the tool process — the caller still `wait`s on the tool's own pid
@@ -106,7 +106,7 @@ attack_poll_kill_switch() {
   done
 }
 
-# attack_run_with_kill_watch <run_dir> <container_name> <description> <cmd...> — DA-22-A-3:
+# attack_run_with_kill_watch <run_dir> <container_name> <description> <cmd...> —
 # the real (non-dry-run) counterpart of attack_maybe_run for anything long-running enough that
 # a mid-scan kill matters (a ZAP/Nuclei/Dalfox/sqlmap docker run). DRY_RUN!=0 just defers to
 # attack_maybe_run (nothing starts, nothing to watch). Live: <cmd...> MUST include

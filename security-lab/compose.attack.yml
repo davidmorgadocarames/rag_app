@@ -1,4 +1,4 @@
-# security-lab/compose.attack.yml — the `secrag-attack` TARGET stack (T22.0.1/T22.0.2).
+# security-lab/compose.attack.yml — the `secrag-attack` TARGET stack.
 #
 # Self-contained, like compose.gate.yml: its own project name (always run with
 # `docker compose -p secrag-attack -f security-lab/compose.attack.yml …`), its own volume,
@@ -16,7 +16,7 @@
 # Juice Shop (`compose.juiceshop.yml`) is a SEPARATE project on its own network — RoE §1
 # keeps the positive-control target apart from our own app's target.
 #
-# `internal: true` (DA-22-A-1 fix) is the REAL mechanism that blocks egress: a plain bridge
+# `internal: true` is the REAL mechanism that blocks egress: a plain bridge
 # network still routes through the host's NAT gateway to the internet unless this is set — a
 # comment alone does not stop a container reaching out. Published host ports (`ports:` below)
 # are unaffected: `internal: true` only removes the network's own outbound/forward route, not
@@ -56,8 +56,8 @@ services:
   mock-llm:
     # mock_llm/server.py: stdlib-only fake Ollama, see security-lab/README.md. Built from a
     # tiny Dockerfile that only needs a base `python:3-slim` image (digest TODO,
-    # security-lab/images.lock) -- building this image is a heavy, deferred step (see the
-    # 22-A block report); until then `DRY_RUN`/native-process testing covers it
+    # security-lab/images.lock) -- building this image is a heavy, deferred step (see this
+    # block's own report); until then `DRY_RUN`/native-process testing covers it
     # (security-lab/mock_llm/test_server.py).
     build: ./mock_llm
     networks: [secrag_attack_net]

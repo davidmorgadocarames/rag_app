@@ -1,6 +1,6 @@
-# security-lab/promptfoo/promptfooconfig.yaml — T22.0.7 (DEC-092 P3): Promptfoo attacks on
+# security-lab/promptfoo/promptfooconfig.yaml — Promptfoo attacks on
 # the app's RAG/agents/MCP (BOLA/BFLA via chat, tool poisoning, multi-turn), complementing
-# garak (T22.2.4). No-egress by construction:
+# garak. No-egress by construction:
 #
 #   PROMPTFOO_DISABLE_REMOTE_GENERATION=true   # never calls Promptfoo's own cloud for
 #                                               # grading/generation — local judge only.
@@ -9,14 +9,14 @@
 # (via the gate/dev stack) for genuine model-behaviour scenarios, or security-lab/mock_llm
 # when a scenario only needs a backend that answers (no real-model behaviour under test).
 # The compose network this runs on (see security-lab/compose.attack.yml's
-# `secrag_attack_net`) has no external route — "no outbound connection" (T22.0.7's own Done
-# criterion) is enforced at the network layer, not only by this env var, so a scenario that
-# somehow ignored the flag still could not reach the internet.
+# `secrag_attack_net`) has no external route — "no outbound connection" is enforced at the
+# network layer, not only by this env var, so a scenario that somehow ignored the flag still
+# could not reach the internet.
 #
-# Judge model: the SAME local model the scenarios attack (qwen/llama, DEC-092 C7) — never a
+# Judge model: the SAME local model the scenarios attack (qwen/llama) — never a
 # cloud judge. `temperature: 0` everywhere so a written variant is reproducible run to run.
 
-description: "SecRAG attack-lab Promptfoo config (T22.0.7) — local only, no egress"
+description: "SecRAG attack-lab Promptfoo config — local only, no egress"
 
 providers:
   - id: http
@@ -37,7 +37,7 @@ defaultTest:
       config:
         temperature: 0
 
-# Scenario prompts live in docs/security/SCENARIO_CATALOGUE.yaml (block 22-catalogue, not
-# 22-A); this file stays a thin, generic harness so the catalogue is the single source of
+# Scenario prompts live in docs/security/SCENARIO_CATALOGUE.yaml (added by a separate piece
+# of work); this file stays a thin, generic harness so the catalogue is the single source of
 # truth for WHAT gets attacked.
 tests: []

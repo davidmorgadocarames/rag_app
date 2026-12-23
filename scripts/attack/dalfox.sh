@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # scripts/attack/dalfox.sh <target_url> [extra dalfox args...]
 #
-# Dalfox XSS scan against an allow-listed target (T22.0.2/T22.0.3). Used later (T22.2.1) against
+# Dalfox XSS scan against an allow-listed target. Used later against
 # every rendering path (chat Markdown, artifact viewer, verify/reset pages, admin panel) — this
 # wrapper is generic so the same invocation serves both that and the Juice Shop calibration run.
 #
 # Digest pin PENDING (security-lab/images.lock) — see nuclei.sh's header note; same deferral.
-# attack_require_pinned_image refuses an actual live run (DRY_RUN=0) until it is resolved
-# (DA-22-A-2).
+# attack_require_pinned_image refuses an actual live run (DRY_RUN=0) until it is resolved.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=scripts/attack/lib/common.sh
 source lib/common.sh
 
 DALFOX_IMAGE="${DALFOX_IMAGE:-hahwul/dalfox:latest}"

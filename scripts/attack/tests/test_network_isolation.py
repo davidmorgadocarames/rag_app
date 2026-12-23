@@ -1,10 +1,10 @@
-"""scripts/attack/tests/test_network_isolation.py — DA-22-A-1: every attack-lab network must
+"""scripts/attack/tests/test_network_isolation.py — every attack-lab network must
 be `internal: true` (the real mechanism that blocks egress — a comment alone does not stop a
 plain bridge network routing through the host's NAT gateway to the internet). Fails loud if a
 future edit to either compose file ever drops that flag or adds a new attack-lab network
 without it.
 
-Pure stdlib + PyYAML (already present on this host, no install needed tonight) — runnable
+Pure stdlib + PyYAML (already present on this host, no install needed) — runnable
 directly: `python3 scripts/attack/tests/test_network_isolation.py`. Also pytest-collectable
 for the real gate run once the venv is warmed.
 """
@@ -38,7 +38,7 @@ def test_every_attack_network_is_internal() -> None:
     offenders = {path.name: non_internal_networks(path) for path in COMPOSE_FILES}
     offenders = {name: nets for name, nets in offenders.items() if nets}
     assert not offenders, (
-        "attack-lab network(s) without `internal: true` (DA-22-A-1 — this is the mechanism "
+        "attack-lab network(s) without `internal: true` (this is the mechanism "
         f"that blocks egress, not optional): {offenders}"
     )
 

@@ -1,12 +1,12 @@
 # security-lab/k3d/audit-policy.yaml — k8s API audit policy for the k3d attack-lab target
-# (T22.0.7: "second target = k3d with log collection (k8s API audit enabled by a k3s
-# argument)"). Per-namespace rule scoping to the app's own namespaces (T22.0.6, a different
-# block, 22-blue-baseline) narrows this further once that block lands; this is the generic
-# starting policy T22.0.7 needs recorded now.
+# ("second target = k3d with log collection (k8s API audit enabled by a k3s
+# argument)"). Per-namespace rule scoping to the app's own namespaces (planned as a separate,
+# later piece of work) narrows this further once that lands; this is the generic
+# starting policy that needs recording now.
 #
-# Not applied by this block (kubectl apply is out of scope tonight, and the cluster itself is
-# orchestrator-owned, F84) — see security-lab/k3d/README.md for how the orchestrator wires it
-# into a k3d run.
+# Not applied here (kubectl apply is out of scope for this working mode, and the cluster
+# itself is orchestrator-owned) — see security-lab/k3d/README.md for how the orchestrator
+# wires it into a k3d run.
 apiVersion: audit.k8s.io/v1
 kind: Policy
 rules:
@@ -17,8 +17,8 @@ rules:
     resources:
       - group: ""
         resources: ["secrets", "configmaps"]
-  # Everything else at the RequestResponse level so a planted event (T22.0.6's own
-  # "one planted event per critical category") is fully visible in the audit trail.
+  # Everything else at the RequestResponse level so a planted event (per that same
+  # "one planted event per critical category" plan) is fully visible in the audit trail.
   - level: RequestResponse
     resources:
       - group: ""
