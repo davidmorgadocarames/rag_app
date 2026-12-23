@@ -296,7 +296,7 @@ def test_login_rehashes_a_password_stored_under_stale_argon2_parameters(
     from argon2 import PasswordHasher
 
     client = _client()
-    creds, _login = _register_and_login(client)
+    creds, _login, _secret = _register_and_login(client)
     stale_hash = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1).hash(creds["password"])
     with api_env.begin() as conn:
         conn.execute(
