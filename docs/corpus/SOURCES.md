@@ -30,8 +30,7 @@ See `LICENSES-DATA.md` for the full attribution text each source requires.
 `python -m rag_app.ingestion --manifest data/corpus_manifest_extended.json …` over the 173
 documents returned by `scripts/fetch_corpus.py --extended` (owasp-top10 + owasp-cheatsheets +
 owasp-asvs) produced **4,791 chunks**, average chunk size 668 characters (chunk_size=1200,
-`backend/src/rag_app/config.py`). For scale: corpus v1 (active today) is 322 chunks
-(`PHASE_TASKS.md` T17.pre.0c).
+`backend/src/rag_app/config.py`). For scale: corpus v1 (active today) is 322 chunks.
 
 **CWE + CAPEC (embedded; KEV/NVD stay structured tables, never embedded).** CWE has
 ~1,400 weakness entries, CAPEC ~600 attack-pattern entries; both are short structured

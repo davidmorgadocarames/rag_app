@@ -1,5 +1,5 @@
-"""TF52 / PHASE_PLANNING Phase-19 gate: "every source has a licence entry". Every catalogue
-source_id must have its own level-2 markdown heading (## `source_id`) in LICENSES-DATA.md."""
+"""Every source has a licence entry: every catalogue source_id must have its own level-2
+markdown heading (## `source_id`) in LICENSES-DATA.md."""
 
 from __future__ import annotations
 

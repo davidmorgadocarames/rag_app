@@ -1,9 +1,9 @@
 # Data licences and attribution (Phase 19 corpus sources)
 
-One entry per `source_id` in `docs/corpus/SOURCES.md` (TF52, PHASE_PLANNING §19.0 gate: "every
-source has a licence entry"). Code-bundled third-party licences (password denylist, reranker
-model) are listed separately in `README.md`'s "Licences and attribution" section — this file
-covers only the Phase 19 lakehouse/corpus data sources.
+One entry per `source_id` in `docs/corpus/SOURCES.md` (every corpus source needs a licence
+entry). Code-bundled third-party licences (password denylist, reranker model) are listed
+separately in `README.md`'s "Licences and attribution" section — this file covers only the
+Phase 19 lakehouse/corpus data sources.
 
 ## `owasp-top10`
 
