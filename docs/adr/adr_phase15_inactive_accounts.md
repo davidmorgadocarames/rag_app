@@ -146,9 +146,12 @@ first_call` for the end-to-end regression (through the real `/auth/login` route,
 `create_session` called directly).
 
 **Rollout boundary, fixed round 2.** The new column starts NULL on every session row that
-already existed when migration `0025` runs (and on any the OLD image still inserts
-mid-rollout) — left as-is, the fallback above would treat those as "first-ever session" and
-could show a false notice against the account's `created_at`. `0025`'s own `upgrade()` now
-backfills those rows from `users.last_login_at`, the only value still on hand; see the
-migration's own docstring for why that value can only under-report inactivity, never
-produce a false notice.
+already existed when migration `0025` runs — left as-is, the fallback above would treat
+those as "first-ever session" and could show a false notice against the account's
+`created_at`. `0025`'s own `upgrade()` now backfills those rows from `users.last_login_at`,
+the only value still on hand; see the migration's own docstring for why that value can only
+under-report inactivity, never produce a false notice. The backfill runs once, at migration
+time: a session the OLD image still inserts during the short revision-swap window (after
+`0025` has run but before every old instance is stopped) is created by code that never sets
+this column, so it stays NULL — accepted, since that window is on the order of a rollout's
+own duration, not a lasting gap.

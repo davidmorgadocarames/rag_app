@@ -35,7 +35,12 @@ walks, which is exactly why the skip-ormless logic generalizes instead of hardco
 0015/0016; block dsar-export's 0020 `data_exports` (`DataExport`) is the same kind of slide
 again (dropping 0016 `MfaLockout` out of the window), and block 15-reqpanel-be's own 0021
 `request_log` (`RequestLog`, renumbered from 0020 onto `next`'s actual head at update-merge
-time, DEC-075) slides it once more, dropping 0018 `Switch` out in turn)."""
+time, DEC-075) slides it once more, dropping 0018 `Switch` out in turn; 0022 `last_login`
+and 0023 `doc_token_buckets` are themselves ormless too (raw SQL only, same reasoning as
+0017/0019 -- neither `users.last_login_at` nor the doc-token-bucket tables are ever mapped
+as `db.models` classes), so the next real slide comes from 0024 `departments`
+(`Department`/`UserDepartment`/`DepartmentGrantPending`) and 0025 `session_prior_login`
+(`UserSession.prior_login_at`), dropping 0020 `DataExport` out of the window in turn)."""
 
 from __future__ import annotations
 
@@ -222,23 +227,24 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     proof, not a no-op that would pass regardless of what those migrations did.
 
     Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
-    17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
-    block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
-    plain FILE-position window would have silently anchored AFTER 0020/0021's real class
-    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0020
-    (``data_exports``, block dsar-export -- adds ``DataExport``) and 0021 (``request_log``,
-    block 15-reqpanel-be, renumbered from 0020 onto `next`'s actual head at update-merge
-    time, DEC-075 -- adds ``RequestLog``); this assertion slides forward (via that function)
-    every time a later block's migration actually touches `db/models.py`; a future such
-    block's own assertions need updating to match, same as THIS merge did for 0018/0020
-    (``Switch`` dropped out of the window once 0021 `RequestLog` took its place as the newer
-    of the two model-touching migrations, so the "previous image" model now has `Switch`
-    again, same as it had before 0018 dropped out `MfaLockout`)."""
+    17-A, DA-17-A-1/DA-17-A-2): several intervening migrations (0017/0019, and now also 0022
+    `last_login`/0023 `doc_token_buckets`) are "ormless" (raw SQL only, no `db.models`
+    class), so the plain FILE-position window would silently anchor past real class
+    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0024
+    (``departments``, block 21-B -- adds ``Department``/``UserDepartment``/
+    ``DepartmentGrantPending``) and 0025 (``session_prior_login`` -- adds
+    ``UserSession.prior_login_at``); this assertion slides forward (via that function) every
+    time a later block's migration actually touches `db/models.py`; a future such block's
+    own assertions need updating to match, same as THIS update did for 0020/0021 (``DataExport``/
+    ``RequestLog``) dropping out of the window once 0024/0025 took their place as the two
+    newest model-touching migrations, so the "previous image" model now has `RequestLog`
+    again, same as it had before 0024 dropped out `DataExport`)."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
-    assert hasattr(old, "Switch")
-    assert not hasattr(old, "DataExport")
-    assert not hasattr(old, "RequestLog")
+    assert hasattr(old, "RequestLog")
+    assert not hasattr(old, "Department")
+    assert not hasattr(old, "DepartmentGrantPending")
+    assert not hasattr(old.UserSession, "prior_login_at")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------

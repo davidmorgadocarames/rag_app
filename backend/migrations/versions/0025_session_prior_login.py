@@ -41,8 +41,7 @@ re-derivable-from-nothing timestamp scoped to one session's own lifetime, not a 
 record like `mfa_verified_at`; no refusal guard needed.
 
 **Backfill (fix round 2).** A plain `ADD COLUMN` alone leaves every session row that already
-existed at deploy time (and any the OLD image still inserts mid-rollout, before it is
-swapped out) with `prior_login_at` NULL. The notice route (`rag_app.api.features.
+existed at deploy time with `prior_login_at` NULL. The notice route (`rag_app.api.features.
 inactivity.account_inactivity_notice`) treats NULL as "this account's first-ever session"
 and falls back to `users.created_at` -- for an old account that can be long enough ago to
 trip the warn threshold immediately, a FALSE inactivity notice on a session that was never
