@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# T19.1.1 (backup inclusion): the lakehouse bucket is included in the encrypted 14-day local
+# Backup inclusion: the lakehouse bucket is included in the encrypted 14-day local
 # backup routine -- a NEW mechanism (mirror the bucket -> tar -> age), not a config line on top
 # of scripts/db/backup.sh (that one is Postgres-only, dump-specific). Same retention constant
 # (BACKUP_RETENTION_DAYS, backend/src/rag_app/retention.py, read via backup_lib.sh) and the same
