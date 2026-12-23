@@ -1,5 +1,5 @@
 """`` third_party_licenses`` gate-adjacent tool: licence inventory from the two lock
-files, and the "flagged but not named in README" trip-wire (DEC-101 / AGPL audit)."""
+files, and the "flagged but not named in README" trip-wire."""
 
 from __future__ import annotations
 

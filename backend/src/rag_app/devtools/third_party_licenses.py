@@ -37,9 +37,9 @@ README_SECTION_HEADING = "## Licences and attribution"
 # the indented --hash lines that follow is stripped before matching).
 _PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)")
 
-# Any of these appearing in the resolved licence text means "needs a README line" (DEC-101
-# scope: the AGPL/GPL family incl. LGPL, SSPL, and an explicit proprietary/commercial
-# grant). A single "gpl" substring check deliberately also catches AGPL and LGPL.
+# Any of these appearing in the resolved licence text means "needs a README line": the
+# AGPL/GPL family incl. LGPL, SSPL, and an explicit proprietary/commercial grant. A single
+# "gpl" substring check deliberately also catches AGPL and LGPL.
 _FLAG_KEYWORDS = ("gpl", "sspl", "proprietary", "commercial")
 
 MetadataLookup = Callable[[str], importlib.metadata.PackageMetadata]

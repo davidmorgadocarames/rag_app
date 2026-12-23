@@ -6,7 +6,7 @@
 // `step_e2e` run shares one backend process and `rag_app.risk.SignupTracker`'s 5/hour/IP
 // signup budget is already fully spent by the reviewed files in
 // `lib/e2eSignupBudget.test.ts`'s `ALLOWED_FILES` -- a 6th real registration here would trip
-// it (DA-14-D2-2).
+// it.
 import { expect, test } from "@playwright/test";
 
 import { loginAndReachChat } from "./helpers.ts";
