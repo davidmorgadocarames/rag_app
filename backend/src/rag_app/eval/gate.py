@@ -123,7 +123,11 @@ _V2_ROUTER_LATENCY_FLOOR_KEY = "router_p95_s_local"
 QUARANTINABLE_METRICS = frozenset(
     {
         "correctness",  # v1, LLM judge (rag_app.eval.judge.judge_correctness)
-        "faithfulness",  # v1, LLM judge (groundedness)
+        # M4 fix: now deterministic (rag_app.eval.deterministic.check_citation_validity, via
+        # ItemResult.citations_valid) -- kept quarantinable rather than moved to
+        # NEVER_QUARANTINABLE_METRICS, since reclassifying what the orchestrator may
+        # quarantine is a policy call, not a parsing fix; still allowed, mechanically inert.
+        "faithfulness",
         "intent_accuracy",  # v2, depends on the router's live LLM call
         "follow_up_resolution",  # v2, depends on the router's live intent call
         "conversational_reply_rate",  # v2, depends on the router's live intent call

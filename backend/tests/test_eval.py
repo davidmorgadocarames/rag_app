@@ -46,6 +46,28 @@ def test_compute_metrics_all_good() -> None:
     assert m.n_answerable == 2 and m.n_negative == 1
 
 
+def test_compute_metrics_faithfulness_penalizes_an_invalid_citation() -> None:
+    """M4 fix: fails on pre-fix code, where `faithfulness` was computed from `grounded`
+    (always True for a non-abstained answer BY CONSTRUCTION -- the pipeline abstains
+    otherwise, see `ItemResult.grounded`'s own comment) and so could never drop below 1.0
+    no matter what `citations_valid` said."""
+    results = [
+        ItemResult(
+            id="a",
+            answerable=True,
+            retrieved_docs=["doc1"],
+            expected_doc="doc1",
+            abstained=False,
+            grounded=True,  # the pipeline's own (tautological) judge verdict -- unaffected
+            correct=True,
+            citations_valid=False,  # a hallucinated out-of-range [n] marker in the text
+        ),
+        _answerable("doc2", ["doc2"], correct=True),
+    ]
+    m = compute_metrics(results)
+    assert m.faithfulness == 0.5
+
+
 def test_compute_metrics_penalizes_misses() -> None:
     results = [
         _answerable("doc1", ["doc9"], correct=False),  # retrieval miss + wrong
@@ -213,3 +235,59 @@ def test_evaluate_forwards_an_explicit_corpus_version_to_retrieve(
     evaluate(None, [item], chat=_FakeChat(), corpus_version=2)  # type: ignore[arg-type]
 
     assert seen_corpus_versions == [2]
+
+
+def test_evaluate_flags_a_hallucinated_citation_as_not_citations_valid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4 fix: `rag_app.eval.runner.evaluate` must now compute `citations_valid` from the
+    REAL chunk count, independent of the answer's own (pipeline-reported) `grounded` flag --
+    here True even though the answer cites a chunk number that does not exist."""
+    from rag_app.eval.dataset import GoldenItem
+    from rag_app.eval.runner import evaluate
+    from rag_app.generation import Answer
+    from rag_app.retrieval import RetrievedChunk
+
+    monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
+    monkeypatch.setattr(
+        "rag_app.reranking.retrieve",
+        lambda *_a, **_kw: [
+            RetrievedChunk(
+                chunk_uid="cs-sql-injection-prevention::0",
+                heading="",
+                text="Use parameterized queries.",
+                version="current",
+                effective_date=None,
+                score=1.0,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "rag_app.generation.answer_from_chunks",
+        lambda *_a, **_kw: Answer(
+            # Only ONE chunk was retrieved -- "[2]" does not exist.
+            text="Use parameterized queries [1] [2].",
+            abstained=False,
+            grounded=True,
+        ),
+    )
+    monkeypatch.setattr("rag_app.eval.judge.judge_correctness", lambda *_a, **_kw: True)
+
+    item = GoldenItem(
+        id="sqli-prevent",
+        question="How do I prevent SQL injection?",
+        ground_truth="Use parameterized queries.",
+        expected_doc="cs-sql-injection-prevention",
+        version="current",
+        answerable=True,
+    )
+
+    class _FakeChat:
+        def chat(self, *_a: object, **_kw: object) -> str:
+            raise AssertionError("not used by this test")
+
+    results = evaluate(None, [item], chat=_FakeChat())  # type: ignore[arg-type]
+
+    assert results[0].grounded is True
+    assert results[0].citations_valid is False
+    assert compute_metrics(results).faithfulness == 0.0

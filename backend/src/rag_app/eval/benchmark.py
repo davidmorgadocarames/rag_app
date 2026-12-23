@@ -53,6 +53,7 @@ def run_pipeline(
     session: Session, items: list[GoldenItem], name: str, *, chat: OllamaChat, top_n: int
 ) -> PipelineReport:
     from rag_app.agentic import answer_agentic
+    from rag_app.eval.deterministic import check_citation_validity
     from rag_app.generation import answer_from_chunks
     from rag_app.reranking import get_shared_reranker, retrieve
 
@@ -65,6 +66,12 @@ def run_pipeline(
 
     for item in items:
         start = time.perf_counter()
+        # M4 fix: the agentic branch's own retrieval is internal to `answer_agentic` (no
+        # fixed chunk count available here to check citations against), so it keeps the
+        # vacuous `True` default -- a self-reported boundary, not a silent regression: this
+        # script is a standalone comparison tool, never the gated exam (`rag_app.eval.gate`
+        # uses `rag_app.eval.runner`, which checks both pipelines' real chunk counts).
+        citations_valid = True
         if name == "agentic":
             routed = answer_agentic(
                 session,
@@ -83,6 +90,7 @@ def run_pipeline(
             )
             answer = answer_from_chunks(chat, item.question, chunks)
             retrieved_docs = [_doc_slug(c.chunk_uid) for c in chunks]
+            citations_valid = check_citation_validity(answer.text, len(chunks))
         latencies.append(time.perf_counter() - start)
 
         correct = _judge(chat, item, answer.text, answer.abstained)
@@ -100,6 +108,7 @@ def run_pipeline(
                 # the ANY-hit benefit `metrics._recall_hit` gives the real gate, and this
                 # standalone benchmark would under-report its recall.
                 expected_docs=item.expected_docs,
+                citations_valid=citations_valid,
             )
         )
 

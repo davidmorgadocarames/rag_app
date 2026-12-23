@@ -18,6 +18,12 @@ class ItemResult:
     retrieved_docs: list[str]
     expected_doc: str | None
     abstained: bool
+    # M4 (self-reported boundary, fixed): the pipeline's OWN groundedness-judge verdict --
+    # kept for the per-item report (`rag_app.eval.gate`) and `rag_app.eval.shadow`, but NO
+    # LONGER used for the `faithfulness` metric below. The pipeline only ever returns a
+    # non-abstained answer when this is already True (it abstains otherwise), so a ratio
+    # built from it over non-abstained items is 1.0 by construction -- it can never flag a
+    # real faithfulness regression. See `citations_valid` for the metric that replaced it.
     grounded: bool
     correct: bool | None  # judge verdict for answerable items; None for negatives
     # T15.17.3/T15.17.4 (exam-v2-gate): the raw answer text -- needed for the deterministic
@@ -32,6 +38,14 @@ class ItemResult:
     # pre-existing construction site) is a no-op, `compute_metrics` below then falls back to
     # `expected_doc` alone, exactly as before.
     expected_docs: tuple[str, ...] = ()
+    # M4 fix: whether every `[n]` citation marker in `answer_text` points at a real
+    # retrieved chunk (`rag_app.eval.deterministic.check_citation_validity`) -- an
+    # INDEPENDENT, non-LLM signal `compute_metrics` now uses for `faithfulness` instead of
+    # `grounded` (see that field's own comment below for why `grounded` cannot be used for
+    # this). Default True (vacuously valid) so a construction site that does not set it
+    # (e.g. `eval.benchmark`'s agentic branch, which has no fixed chunk count to check
+    # against) keeps its previous, unpenalised behaviour.
+    citations_valid: bool = True
 
 
 @dataclass
@@ -70,7 +84,7 @@ def compute_metrics(results: list[ItemResult]) -> Metrics:
 
     recall_hits = sum(1 for r in answerable if _recall_hit(r))
     answered = [r for r in answerable if not r.abstained]
-    faithful_hits = sum(1 for r in answered if r.grounded)
+    faithful_hits = sum(1 for r in answered if r.citations_valid)
     correct_hits = sum(1 for r in answerable if r.correct is True)
     abstained_hits = sum(1 for r in negative if r.abstained)
 

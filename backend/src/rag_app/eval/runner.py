@@ -137,6 +137,7 @@ def evaluate(
     ``active`` -- unchanged. An explicit version is the shadow exam's own entry point
     (:mod:`rag_app.eval.shadow`): it searches that version WITHOUT ever activating it.
     """
+    from rag_app.eval.deterministic import check_citation_validity
     from rag_app.eval.judge import judge_correctness
     from rag_app.generation import answer_from_chunks
     from rag_app.reranking import get_shared_reranker, retrieve
@@ -191,6 +192,10 @@ def evaluate(
                 answer_text=answer.text,
                 abstention_reason=answer.abstention_reason,
                 expected_docs=item.expected_docs,
+                # M4 fix: the only part of `faithfulness` that is not already guaranteed
+                # True by the pipeline's own abstention decision -- see `ItemResult
+                # .citations_valid`'s own comment.
+                citations_valid=check_citation_validity(answer.text, len(chunks)),
             )
         )
     return results

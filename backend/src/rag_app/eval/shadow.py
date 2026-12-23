@@ -112,6 +112,9 @@ def _load_cached_v1(path: Path) -> dict[str, ItemResult] | None:
             answer_text=row.get("answer_text", ""),
             abstention_reason=row.get("abstention_reason"),
             expected_docs=tuple(row.get("expected_docs", ())),
+            # M4 fix: absent in a cache file written before this fix -- default True (the
+            # OLD, unpenalised behaviour for a result this shadow run never reruns).
+            citations_valid=row.get("citations_valid", True),
         )
     return results
 
