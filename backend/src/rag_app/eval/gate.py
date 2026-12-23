@@ -794,7 +794,7 @@ def golden_set_sha256(path: Path) -> str:
 
 
 def _write_results_provenance(
-    *, corpus_version: int, golden_sha256: str, golden_v2_sha256: str, verdict: str
+    *, corpus_version: int | None, golden_sha256: str, golden_v2_sha256: str, verdict: str
 ) -> None:
     """Patches ``corpus_version``/the two golden-set hashes/``verdict`` into the payloads
     already written to ``RESULTS_PATH``/``V2_RESULTS_PATH`` (T-corpus-shadow-gate) -- read
