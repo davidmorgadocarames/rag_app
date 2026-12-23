@@ -261,8 +261,9 @@ makes the next `drill` run print `RETENTION DRIFT` and exit 1, where it previous
 - `deploy/k8s/base/backup/objlock-drill-cronjob.yaml` (`--expected-retention-days=7`, matching
   `objlock-init-job.yaml`'s own `--retention-days=7`) — a drift makes the CronJob's Job fail,
   which is the **existing** `RestoreDrillFailed` alert (`deploy/prometheus/alerts/backup.yml`,
-  `kube_job_status_failed{job_name=~"backup-objlock-drill-.*"}`) — no new metric needed; that
-  rule's description now names "a changed default retention" as one of its causes.
+  `kube_cronjob_status_last_schedule_time{...} > kube_cronjob_status_last_successful_time{...}`)
+  — no new metric needed; that rule's description already names "a changed default retention"
+  as one of its causes.
 - `scripts/gate.sh`'s `backup_drill_objlock` and `step_k8s-backup-objlock` (both now pass
   `--expected-retention-days`, proving the check against both the throwaway container and the
   live in-cluster SeaweedFS).
@@ -545,10 +546,56 @@ BACKUP_OBJLOCK_ENDPOINT=http://backup-store:8333 BACKUP_OBJLOCK_ACCESS_KEY_ID=..
   BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... scripts/backup/local/push.sh
     # backup.sh --file runs on the host as before; the upload itself now runs as a one-shot
     # `docker compose run --rm objlock-job push ...` container on backup-net (DEC-150)
-BACKUP_OBJLOCK_ENDPOINT=http://backup-store:8333 BACKUP_OBJLOCK_ACCESS_KEY_ID=... \
+DRILL_ADMIN_URL=postgresql://<superuser>@127.0.0.1:<port>/postgres \
+  BACKUP_OBJLOCK_ENDPOINT=http://backup-store:8333 BACKUP_OBJLOCK_ACCESS_KEY_ID=... \
   BACKUP_OBJLOCK_SECRET_ACCESS_KEY=... scripts/backup/local/drill.sh
-    # backup_drill.sh (unchanged, host) + the Object Lock proof, now also an objlock-job run
+    # backup_drill.sh (unchanged, host) + the Object Lock proof (objlock-job drill) +
+    # a check of the REAL newest backups/secrag-<ts>.dump.age
+    # object (objlock-job check-latest-backup): age < 26h, non-zero size, still locked,
+    # starts with the age encryption header -- neither of the first two steps looks at a
+    # real backup at all
 ```
+
+**Step 1/3's own throwaway server, in cron mode.** `drill.sh`'s first step
+(`scripts/db/backup_drill.sh`) needs a superuser connection (`DRILL_ADMIN_URL`) to a **scratch**
+Postgres server it is allowed to create and drop whole throwaway `secrag_drill_*` databases on --
+never the production database, and never port 5432. In the gate, that server is the gate's own
+disposable Postgres container, started and torn down for every run. A scheduled cron/Task
+Scheduler entry has no such throwaway container running for it by default: an operator wiring up
+the periodic drill must point `DRILL_ADMIN_URL` at a server set aside for this purpose (a small,
+separately provisioned Postgres instance/container reachable only from loopback, or a disposable
+one started just before the drill and stopped after) -- not the production database, which this
+script would otherwise create and drop test databases on. This is a deployment responsibility
+`drill.sh` cannot discharge on its own; it is documented here rather than solved by this fix (no
+such throwaway-server provisioning exists yet for either Docker or Kubernetes cron mode).
+
+**Three bugs in this Docker-mode signal chain meant backups could stop with no alert at all (fixed 2026-12-23).**
+
+- **H1** — `metrics.sh` wrote the metric with label `job="push"`/`job="drill"`. `job`/`instance`
+  are RESERVED target labels; Prometheus's default `honor_labels: false` renamed the scraped
+  `job` to `exported_job` and set `job` to the scrape target's own name
+  (`secrag-backup-node-exporter`), so every rule selecting `{job="push"}` matched nothing —
+  confirmed by reading `prometheus.yml`'s scrape config. Fixed by renaming the label to
+  `backup_job` everywhere (the metric, the rules, this doc) — never with `honor_labels: true`,
+  which would let any textfile overwrite the real target labels for every metric on that
+  scrape, not just this one.
+- **H2** — `compose.backup.yml`'s `backup-store` service required all four keys
+  (`${VAR:?message}`) at Compose's OWN file-wide interpolation step, which runs before Compose
+  even looks at which service was asked for — so `docker compose run objlock-job ...`
+  (push.sh/drill.sh, write pair only) aborted on the missing admin pair, and `init_bucket.sh`
+  (admin pair only) aborted the other way round. Fixed: `backup-store`'s `environment:` now
+  lists bare names (no `${...}` sigil, so Compose only forwards whatever the host has); the
+  "all four keys are required" check moved into the service's own startup shell, which only
+  runs when `backup-store` itself starts.
+- **M5** — the Docker-mode erasure purge loop (`rag_app.erasure loop`, the `purger` compose
+  service) had no signal besides its own log lines. It now writes the same textfile metric
+  push.sh/drill.sh write (`backup_job="purge"`), matched by `backup.yml`'s
+  `secrag-purge-docker` group.
+- **M4**'s `RestoreDrillNeverSucceeded` rule (Kubernetes-only; see the alerting table below)
+  arms itself by setting `for:` to the SAME duration as its lookback window, rather than a
+  separate "how old is this install" signal — self-reported limitation: a Prometheus restart
+  mid-window resets that `for:` timer, so a freshly-restarted Prometheus pod next to an
+  already-failing CronJob can delay firing by up to one more full period.
 
 **Migration note (DEC-150):** an existing install that set
 `BACKUP_OBJLOCK_ENDPOINT=http://127.0.0.1:8333` for this local target must change it to
@@ -564,6 +611,41 @@ compromise). A real production install should point `BACKUP_OBJLOCK_ENDPOINT`/`B
 genuinely separate host or disk (NAS, a second machine, a cloud S3 bucket with Object Lock) —
 the mechanism works against any S3-compatible endpoint, the bundled container only exists so a
 single-server install has something to point at on day one.
+
+**Fix round 1 (follow-up review of the fixes above).**
+
+- The Kubernetes-only "never succeeded" watchdog rule fired permanently on Docker: its series
+  is always absent there (Docker never runs kube-state-metrics at all), so `absent_over_time`
+  over the lookback window was trivially true from the first Prometheus start and fired 8 days
+  later on every Docker install, not only on a CronJob that truly never ran. Every "never
+  succeeded" rule now also requires the specific exporter it depends on to be confirmed up
+  (`and on() (up{job="..."} == 1)`), so it stays silent on a target that never runs that
+  exporter at all; two Docker-side equivalents (push, purge) were added on the same pattern,
+  covering the case where the exporter itself is up but the metric write is silently failing
+  (see the next point).
+- The textfile-collector directory `metrics.sh`/the purger write into was never pre-created: an
+  untracked directory gets created root-owned by the Docker daemon on the first `docker compose
+  up`, which then silently blocks the purger (a non-root container) from ever writing its
+  metric — with no series ever appearing and no log line explaining why. The directory is now
+  tracked (a `.gitkeep`, so it gets the checkout's own ownership), and every write failure in
+  `metrics.sh` and the purger's own writer now prints a WARNING to stderr instead of returning
+  silently; the two new watchdog rules above are what makes this alertable even when nothing is
+  logged by hand.
+- The purger's own metric writer only caught the directory-level `OSError`: a malformed
+  existing line (no trailing value) or a non-UTF-8 existing file raised past that `except` and
+  crashed the whole purger process (a real crash loop under `restart: unless-stopped`, not just
+  a missed metric). It now treats an unparseable existing file as "no prior values" and keeps
+  writing atomically.
+- `check-latest-backup` confirmed the real backup is locked at all, but not that it is locked
+  for at least as long as the install's configured retention — a bucket whose default retention
+  was lowered after a backup was written would still look locked, just for less time than
+  expected. An optional `--expected-retention-days` (same opt-in convention as `drill`'s own
+  flag) now parses the real `RetainUntilDate` and compares it against the backup's own
+  timestamp, with a 1h tolerance for clock skew/upload lag.
+- `list_prefix` read only the first page of `ListObjectsV2` results. Past 1,000 objects under a
+  prefix (S3's own default page size), the newest backup could sit on a later page and never be
+  seen, reporting a false "no recent backup" even though one exists. It now follows
+  `NextContinuationToken` until the listing is complete.
 
 ### Kubernetes mode
 
@@ -617,15 +699,19 @@ Wiring `objlock-init-job.yaml` into `scripts/k8s/deploy-local.sh`'s apply-and-wa
 (it must complete before CNPG's first `ScheduledBackup` run) is left for whoever lands the real
 `jobs` image, since the Job cannot actually run until then.
 
-## Signals for alerting (16a-alerting matches on these; not edited by this block)
+## Signals for alerting (16a-alerting matches on these)
 
 | Signal | Target | Metric / check | Notes |
 |---|---|---|---|
 | Backup failed | Kubernetes | `cnpg_collector_last_failed_backup_timestamp` (CNPG's own exporter, port 9187) rising, or `cnpg_collector_last_available_backup_timestamp` not advancing | Already scraped, verified live on this cluster — no new code |
 | Drill overdue | Kubernetes | `time() - kube_cronjob_status_last_successful_time{namespace="secrag",cronjob="backup-objlock-drill"} > <period>` | `kube-state-metrics` already runs in this cluster |
-| Drill failed (incl. a retention drift, 16a-backup-iam) | Kubernetes | `kube_job_status_failed{namespace="secrag",job_name=~"backup-objlock-drill-.*"} > 0` | same source; the drill Job now also fails if `s3_objlock.py drill --expected-retention-days` detects the bucket's default retention no longer matches `objlock-init-job.yaml`'s value — see "16a-backup-iam" above |
-| Backup push failed/overdue | Docker | `secrag_backup_last_failure_timestamp_seconds{job="push"}` / `secrag_backup_last_success_timestamp_seconds{job="push"}` | **DEC-145 = A (2026-12-16, block gaps-ops), X12 parity:** `push.sh` now writes a node-exporter textfile-collector metric on every run (atomic write, `scripts/backup/local/metrics.sh`); scraped by the new `node-exporter` compose service (`deploy/prometheus/alerts/backup.yml`'s `secrag-backup-docker` group: `SecragBackupPushFailed`/`SecragBackupPushTooOld`) |
-| Drill failed/overdue (incl. a retention drift) | Docker | `secrag_backup_last_failure_timestamp_seconds{job="drill"}` / `secrag_backup_last_success_timestamp_seconds{job="drill"}` | Same mechanism, written by `drill.sh` (`SecragBackupDrillFailed`/`SecragBackupDrillOverdue`); `drill.sh` also runs `s3_objlock.py drill --expected-retention-days` (16a-backup-iam, DEC-146 option C), so a retention-drift failure surfaces through this same metric; the `backup-drill: PASS (object lock verified)` log line and the script's own exit code remain the signal for anyone reading logs by hand, unchanged |
+| Drill never succeeded (install past its first period) | Kubernetes | `absent_over_time(kube_cronjob_status_last_successful_time{...}[8d])`, `for: 8d` | The watchdog rule: the rule above is silent forever if the metric never exists at all (true today — the `jobs:placeholder` image boundary); `for:` equal to the lookback window is the arming (see the fix note below the Docker table) |
+| Drill failed | Kubernetes | `kube_cronjob_status_last_schedule_time{...,cronjob="backup-objlock-drill"} > kube_cronjob_status_last_successful_time{...}`, `for: 2h` | The drill-failed rule: was `kube_job_status_failed{job_name=~"...-.*"} > 0`, which stayed CRITICAL for weeks after one bad run (a failed Job object survives `failedJobsHistoryLimit: 3` newer failures) — the CronJob's own schedule-vs-success timestamps self-clear the moment the next run succeeds. Still also fires on a retention drift (`s3_objlock.py drill --expected-retention-days`, 16a-backup-iam) |
+| A backup-signal exporter is down | Both | `up{job=~"secrag-backup-node-exporter\|kube-state-metrics\|cnpg"} == 0`, `for: 15m` | The watchdog rule: every rule above is also silent when the exporter producing its series is simply unreachable, not only on a fresh install; this is the direct check |
+| Erasure purge overdue (24h GDPR promise) | Kubernetes | `time() - kube_cronjob_status_last_successful_time{namespace="secrag",cronjob="purge"} > 7200` | The purge alert: no rule referred to `cronjob="purge"` before; `rag_app/purger.py`'s own `PURGE_DEADLINE_HOURS` promise had no alerting counterpart |
+| Backup push failed/overdue | Docker | `secrag_backup_last_failure_timestamp_seconds{backup_job="push"}` / `secrag_backup_last_success_timestamp_seconds{backup_job="push"}` | **DEC-145 = A (2026-12-16, block gaps-ops), X12 parity:** `push.sh` now writes a node-exporter textfile-collector metric on every run (atomic write, `scripts/backup/local/metrics.sh`); scraped by the new `node-exporter` compose service (`deploy/prometheus/alerts/backup.yml`'s `secrag-backup-docker` group: `SecragBackupPushFailed`/`SecragBackupPushTooOld`). The label fix: the label is `backup_job`, not `job` — see the fix note below |
+| Drill failed/overdue (incl. a retention drift) | Docker | `secrag_backup_last_failure_timestamp_seconds{backup_job="drill"}` / `secrag_backup_last_success_timestamp_seconds{backup_job="drill"}` | Same mechanism, written by `drill.sh` (`SecragBackupDrillFailed`/`SecragBackupDrillOverdue`); `drill.sh` also runs `s3_objlock.py drill --expected-retention-days` (16a-backup-iam, DEC-146 option C) and `check-latest-backup` against the real `backups/` prefix; the `backup-drill: PASS (object lock verified)` log line and the script's own exit code remain the signal for anyone reading logs by hand, unchanged |
+| Erasure purge failed/overdue | Docker | `secrag_backup_last_failure_timestamp_seconds{backup_job="purge"}` / `secrag_backup_last_success_timestamp_seconds{backup_job="purge"}` | The purge alert: written by `rag_app.erasure loop` (the `purger` compose service) on every pass, same mechanism as push/drill |
 
 **DEC-145 = A implementation note:** the metric file lives in `./deploy/prometheus/textfile-collector`
 (not tracked in git; the directory and the `.prom` files in it are created on demand by
@@ -633,7 +719,10 @@ Wiring `objlock-init-job.yaml` into `scripts/k8s/deploy-local.sh`'s apply-and-wa
 recommended as a follow-up, see the block's own report), mounted **read-only** into the
 `node-exporter` service — no host-wide mount, no other collector enabled
 (`--collector.disable-defaults --collector.textfile` only). A metrics-write failure never fails
-the backup/drill itself (best-effort).
+the backup/drill itself (best-effort). The purge alert: the SAME directory is also
+mounted **writable** (no `:ro`) into the `purger` compose service only (`BACKUP_METRICS_DIR`),
+so `rag_app.erasure loop` can write its own `secrag_backup_purge.prom` there — every other
+service still only ever reads it.
 
 ## Restore
 

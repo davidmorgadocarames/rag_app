@@ -11,7 +11,7 @@
 #                                                     exported; no replacement name exists on
 #                                                     this CNPG version, 1.30.2).
 #   kube_cronjob_status_last_successful_time{cronjob="backup-objlock-drill"}  kube-state-
-#   kube_job_status_failed{job_name=~"backup-objlock-drill-.*"}               metrics, already
+#   kube_cronjob_status_last_schedule_time{cronjob="backup-objlock-drill"}    metrics, already
 #                                                     scraped (deploy/k8s/base/services/
 #                                                     kube-state-metrics.yaml); STABLE metric
 #                                                     names, confirmed on the live pod.
@@ -35,16 +35,25 @@
 # DEC-145 = A (user 2026-12-16, block gaps-ops), X12 parity: Docker mode now has its OWN
 # equivalent metric. `scripts/backup/local/push.sh`/`drill.sh` each write a node-exporter
 # textfile-collector metric (secrag_backup_last_success_timestamp_seconds /
-# secrag_backup_last_failure_timestamp_seconds, labelled `job="push"`/`job="drill"`) on every
-# run, atomically (temp file + `mv` in the same directory), to the directory
+# secrag_backup_last_failure_timestamp_seconds, labelled `backup_job="push"`/`"drill"`) on
+# every run, atomically (temp file + `mv` in the same directory), to the directory
 # docker-compose.yml's new `node-exporter` service scrapes read-only
 # (deploy/prometheus/textfile-collector). The `secrag-backup-docker` group below is the Docker
 # analogue of the four Kubernetes rules above: `SecragBackupPushFailed`/`SecragBackupPushTooOld`
 # mirror `CNPGBackupFailed`/`CNPGBackupTooOld` and `SecragBackupDrillFailed`/
 # `SecragBackupDrillOverdue` mirror `RestoreDrillFailed`/`RestoreDrillOverdue`. These rules are
-# scoped to the `job="push"`/`job="drill"` labels these two scripts alone produce, so they never
-# fire on Kubernetes (where that metric name is simply absent -- same "silent until the
+# scoped to the `backup_job="push"`/`"drill"` labels these two scripts alone produce, so they
+# never fire on Kubernetes (where that metric name is simply absent -- same "silent until the
 # producer exists" convention the k8s rules above already follow for a not-yet-run CronJob).
+#
+# The label is `backup_job`, never `job`. `job`/`instance` are RESERVED target labels --
+# with the default `honor_labels: false`
+# (prometheus.yml), Prometheus renames a scraped `job="push"` to `exported_job="push"` and sets
+# `job` itself to the scrape target's own job_name (`secrag-backup-node-exporter`). Every rule
+# below that used to select `{job="push"}`/`{job="drill"}` matched NOTHING after a real scrape
+# -- confirmed by reading prometheus.yml's scrape config next to this file; fixed by renaming
+# the metric's own label, never by `honor_labels: true` (which would let any textfile overwrite
+# the real target `job`/`instance` for every metric on that scrape, not just this one).
 groups:
   - name: secrag-backup
     rules:
@@ -73,13 +82,19 @@ groups:
           summary: "No successful backup-objlock-drill run in over 8 days"
           description: "kube_cronjob_status_last_successful_time{cronjob=\"backup-objlock-drill\"} is more than 8d old (the CronJob runs weekly, Sunday 04:00)."
       - alert: RestoreDrillFailed
-        expr: kube_job_status_failed{namespace="secrag", job_name=~"backup-objlock-drill-.*"} > 0
-        for: 10m
+        # A failed Job object (and the "is this Job failed" series it carries) stays until
+        # failedJobsHistoryLimit (3) newer failures push it out -- on a
+        # weekly drill, one bad run used to fire this CRITICAL alert for months even after
+        # every later run passed. Reading the CronJob's own schedule-vs-success timestamps
+        # instead self-clears the moment the NEXT run succeeds, same convention as
+        # RestoreDrillOverdue above.
+        expr: kube_cronjob_status_last_schedule_time{namespace="secrag", cronjob="backup-objlock-drill"} > kube_cronjob_status_last_successful_time{namespace="secrag", cronjob="backup-objlock-drill"}
+        for: 2h
         labels:
           severity: critical
         annotations:
-          summary: "The backup-objlock-drill Job failed"
-          description: "kube_job_status_failed{job_name=~\"backup-objlock-drill-.*\"} is > 0. 16a-backup-iam (DEC-146 option C): this now also fires if the bucket's default Object Lock retention has drifted from the configured value (scripts/backup/local/s3_objlock.py drill --expected-retention-days, run first inside the same Job) -- see docs/BACKUP_RESTORE.md \"16a-backup-iam\"."
+          summary: "The backup-objlock-drill CronJob's last scheduled run has not succeeded"
+          description: "kube_cronjob_status_last_schedule_time{cronjob=\"backup-objlock-drill\"} is newer than kube_cronjob_status_last_successful_time{cronjob=\"backup-objlock-drill\"} for over 2h. A run also fails this way if the bucket's default Object Lock retention has drifted from the configured value (scripts/backup/local/s3_objlock.py drill --expected-retention-days, run first inside the same Job) -- see docs/BACKUP_RESTORE.md."
   # DEC-145 = A (2026-12-16, block gaps-ops): Docker-mode equivalent of the group above --
   # see the header comment. No "unless ... == 0" guard is needed here (unlike CNPGBackupTooOld
   # above): CNPG's own exporter always exposes its gauge from pod start, default 0, even
@@ -93,34 +108,145 @@ groups:
   - name: secrag-backup-docker
     rules:
       - alert: SecragBackupPushFailed
-        expr: secrag_backup_last_failure_timestamp_seconds{job="push"} > secrag_backup_last_success_timestamp_seconds{job="push"}
+        expr: secrag_backup_last_failure_timestamp_seconds{backup_job="push"} > secrag_backup_last_success_timestamp_seconds{backup_job="push"}
         for: 10m
         labels:
           severity: critical
         annotations:
           summary: "The Docker-mode backup push (scripts/backup/local/push.sh) failed"
-          description: "secrag_backup_last_failure_timestamp_seconds{job=\"push\"} is newer than secrag_backup_last_success_timestamp_seconds{job=\"push\"}."
+          description: "secrag_backup_last_failure_timestamp_seconds{backup_job=\"push\"} is newer than secrag_backup_last_success_timestamp_seconds{backup_job=\"push\"}."
       - alert: SecragBackupPushTooOld
-        expr: time() - secrag_backup_last_success_timestamp_seconds{job="push"} > 86400 + 7200
+        expr: time() - secrag_backup_last_success_timestamp_seconds{backup_job="push"} > 86400 + 7200
         for: 10m
         labels:
           severity: critical
         annotations:
           summary: "No successful Docker-mode backup push in over 26 hours"
-          description: "secrag_backup_last_success_timestamp_seconds{job=\"push\"} is more than 26h old. No series at all (silent) before the first ever push.sh run writes the metric file."
+          description: "secrag_backup_last_success_timestamp_seconds{backup_job=\"push\"} is more than 26h old. No series at all (silent) before the first ever push.sh run writes the metric file."
       - alert: SecragBackupDrillOverdue
-        expr: time() - secrag_backup_last_success_timestamp_seconds{job="drill"} > 86400 * 8
+        expr: time() - secrag_backup_last_success_timestamp_seconds{backup_job="drill"} > 86400 * 8
         for: 10m
         labels:
           severity: warning
         annotations:
           summary: "No successful Docker-mode backup drill in over 8 days"
-          description: "secrag_backup_last_success_timestamp_seconds{job=\"drill\"} is more than 8d old (DEBT-022: the drill is a manual/scheduled task, not yet an automated weekly job)."
+          description: "secrag_backup_last_success_timestamp_seconds{backup_job=\"drill\"} is more than 8d old (DEBT-022: the drill is a manual/scheduled task, not yet an automated weekly job)."
       - alert: SecragBackupDrillFailed
-        expr: secrag_backup_last_failure_timestamp_seconds{job="drill"} > secrag_backup_last_success_timestamp_seconds{job="drill"}
+        expr: secrag_backup_last_failure_timestamp_seconds{backup_job="drill"} > secrag_backup_last_success_timestamp_seconds{backup_job="drill"}
         for: 10m
         labels:
           severity: critical
         annotations:
           summary: "The Docker-mode backup drill (scripts/backup/local/drill.sh) failed"
-          description: "secrag_backup_last_failure_timestamp_seconds{job=\"drill\"} is newer than secrag_backup_last_success_timestamp_seconds{job=\"drill\"}."
+          description: "secrag_backup_last_failure_timestamp_seconds{backup_job=\"drill\"} is newer than secrag_backup_last_success_timestamp_seconds{backup_job=\"drill\"}."
+  # The hourly erasure purge had the same "nothing alerts when it
+  # fails" gap the backup/drill signals had above -- the 24h GDPR erasure promise
+  # (PURGE_DEADLINE_HOURS, rag_app/purger.py) was only as real as an operator's ability to
+  # notice a broken purge by reading logs. Kubernetes reads the `purge` CronJob's own
+  # kube-state-metrics gauge (no new producer); Docker gets the SAME node-exporter textfile
+  # metric push.sh/drill.sh already write (rag_app.erasure's `loop` command calls its own
+  # equivalent writer, `_write_purge_metric` in backend/src/rag_app/purger.py), labelled
+  # `backup_job="purge"`.
+  - name: secrag-purge
+    rules:
+      - alert: PurgeOverdue
+        expr: time() - kube_cronjob_status_last_successful_time{namespace="secrag", cronjob="purge"} > 7200
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The hourly erasure purge CronJob has not succeeded in over 2 hours"
+          description: "kube_cronjob_status_last_successful_time{cronjob=\"purge\"} is more than 2h old (the CronJob runs hourly); the 24h GDPR erasure promise (PURGE_DEADLINE_HOURS) is at risk."
+  - name: secrag-purge-docker
+    rules:
+      - alert: SecragPurgeFailed
+        expr: secrag_backup_last_failure_timestamp_seconds{backup_job="purge"} > secrag_backup_last_success_timestamp_seconds{backup_job="purge"}
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The Docker-mode erasure purge loop (rag_app.erasure loop) failed a pass"
+          description: "secrag_backup_last_failure_timestamp_seconds{backup_job=\"purge\"} is newer than secrag_backup_last_success_timestamp_seconds{backup_job=\"purge\"}."
+      - alert: SecragPurgeTooOld
+        expr: time() - secrag_backup_last_success_timestamp_seconds{backup_job="purge"} > 7200
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful Docker-mode erasure purge pass in over 2 hours"
+          description: "secrag_backup_last_success_timestamp_seconds{backup_job=\"purge\"} is more than 2h old; the 24h GDPR erasure promise is at risk. No series at all (silent) before the purger's first pass writes the metric file."
+  # Every "too old / overdue" rule above is silent when its own
+  # series is missing entirely -- correct for a brand-new install (nothing has run yet), but
+  # WRONG when the exporter producing that series is simply down (node-exporter,
+  # kube-state-metrics, the CNPG target) or when a CronJob has never once succeeded on an
+  # install clearly past its first period. Two different fixes for two different causes:
+  #   TargetDown catches "the exporter itself is unreachable" directly (`up == 0`), for every
+  #   backup-relevant scrape target on either deployment target (the other two job names are
+  #   simply absent on the target that does not run them -- silent, not an error, same
+  #   convention as every rule above).
+  #   RestoreDrillNeverSucceeded catches the case already real on this cluster today: the
+  #   drill CronJob has never completed once (the `jobs:placeholder` image boundary), so
+  #   `kube_cronjob_status_last_successful_time` does not exist at all and RestoreDrillOverdue
+  #   above can never fire. `absent_over_time(...[8d])` is already true from the very first
+  #   second after install (no series has ever existed, so the lookback window is trivially
+  #   "absent") and stays true continuously until the first real sample appears -- setting
+  #   `for: 8d`, the SAME duration as the lookback window, is the arming: the alert only
+  #   transitions pending->firing once it has been continuously true for a full period, which
+  #   for a fresh install means "a full period has now passed with zero successful runs" --
+  #   the "armed once the install is older than the period" rule, with no separate install-age
+  #   signal needed. Self-reported limitation: a Prometheus RESTART mid-window resets this
+  #   `for:` timer, so a brand-new Prometheus pod next to an old, still-failing CronJob could
+  #   delay firing by another 8d; CNPG/push/drill's own "too old" rules above do not have this
+  #   gap (their gauges carry the real last-success timestamp, not Prometheus's own uptime).
+  #
+  # Fix round 1: EVERY "never succeeded" rule below must also be scoped to the target it
+  # actually belongs to -- the Docker target never runs kube-state-metrics at all, so
+  # `kube_cronjob_status_last_successful_time` is permanently absent there too, and the
+  # original single Kubernetes-only rule fired on Docker install 8 days after every Prometheus
+  # start (a false positive, not a real gap). The `and on() (up{job="..."} == 1)` guard reads
+  # as "this series is absent AND the exporter that is supposed to produce it is confirmed up"
+  # -- it evaluates (and only fires) when the right-hand target is actually reachable, so it is
+  # silent, not pending, on the deployment target that never runs that exporter at all. The
+  # same pattern also covers a DIFFERENT real gap: a writable-looking metrics directory that is
+  # actually not writable by the process trying to write into it (wrong owner/permissions) --
+  # node-exporter itself stays `up` (it only reads, never writes, that directory), but the
+  # series it is supposed to scrape never appears, which TargetDown above cannot see at all
+  # (the scrape target IS reachable; the file it is reading from the host is simply never
+  # created). Covers push and purge (the two Docker metrics a broken directory would silently
+  # drop); the drill metric is intentionally left out here: the drill is not yet an automated
+  # schedule, so "never succeeded" is the expected state on an install that has not run one
+  # manually yet, not an install-age signal.
+  - name: secrag-backup-watchdog
+    rules:
+      - alert: TargetDown
+        expr: up{job=~"secrag-backup-node-exporter|kube-state-metrics|cnpg"} == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A backup-signal exporter target is down"
+          description: "up{job=~\"secrag-backup-node-exporter|kube-state-metrics|cnpg\"} == 0 for over 15m -- every backup/drill/purge rule that reads this target's metrics is silent, not passing, while this fires."
+      - alert: RestoreDrillNeverSucceeded
+        expr: absent_over_time(kube_cronjob_status_last_successful_time{namespace="secrag", cronjob="backup-objlock-drill"}[8d]) and on() (up{job="kube-state-metrics"} == 1)
+        for: 8d
+        labels:
+          severity: warning
+        annotations:
+          summary: "The backup-objlock-drill CronJob has never succeeded, and the install is past its first period"
+          description: "kube_cronjob_status_last_successful_time{cronjob=\"backup-objlock-drill\"} has had no sample at all for 8d straight while kube-state-metrics is confirmed up (RestoreDrillOverdue above cannot fire on a metric that has never existed; this rule never fires on a target that does not run kube-state-metrics at all, e.g. Docker mode)."
+      - alert: SecragBackupPushNeverSucceeded
+        expr: absent_over_time(secrag_backup_last_success_timestamp_seconds{backup_job="push"}[26h]) and on() (up{job="secrag-backup-node-exporter"} == 1)
+        for: 26h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The Docker-mode backup push has never once written its success metric, and the exporter is confirmed up"
+          description: "secrag_backup_last_success_timestamp_seconds{backup_job=\"push\"} has had no sample at all for 26h while secrag-backup-node-exporter is confirmed up -- either push.sh has never run, or its metric write is silently failing (e.g. the textfile-collector directory is not writable by the process running push.sh)."
+      - alert: SecragPurgeNeverSucceeded
+        expr: absent_over_time(secrag_backup_last_success_timestamp_seconds{backup_job="purge"}[2h]) and on() (up{job="secrag-backup-node-exporter"} == 1)
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The Docker-mode erasure purge has never once written its success metric, and the exporter is confirmed up"
+          description: "secrag_backup_last_success_timestamp_seconds{backup_job=\"purge\"} has had no sample at all for 2h while secrag-backup-node-exporter is confirmed up -- either the purger loop has never run a pass, or its metric write is silently failing (e.g. the textfile-collector directory is not writable by the purger container)."

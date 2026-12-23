@@ -728,6 +728,78 @@ def run_one_in_background(request_id: uuid.UUID) -> None:
 # --- CLI ------------------------------------------------------------------------------
 
 
+# The Docker-mode `loop` command below had
+# no signal at all besides its own log lines when a pass failed -- unlike Kubernetes, where
+# the `purge` CronJob's kube-state-metrics gauges already drive `PurgeOverdue`
+# (deploy/prometheus/alerts/backup.yml). This writes the SAME node-exporter textfile-collector
+# metric scripts/backup/local/metrics.sh writes for push/drill (same file format, same atomic
+# write-then-rename, same `backup_job` label -- never `job`/`instance`, see that script's own
+# header for why), so ONE shared rule shape (backup.yml's `secrag-purge-docker` group) covers
+# push, drill AND purge. BACKUP_METRICS_DIR unset (every target except the `purger` compose
+# service) means "write nothing" -- best-effort, like metrics.sh: a write failure here never
+# fails the purge run itself -- but it is never SILENT either (fix round: both a directory the
+# purger cannot write into, and an existing metric file that is corrupt/not UTF-8, print a
+# WARNING to stderr instead of just swallowing the error) and the write itself stays atomic
+# (temp file + os.replace) even when the OLD file on disk cannot be parsed at all -- a
+# malformed metric file is treated as "no prior values" (0/0), never a crash that would take
+# the whole `rag_app.erasure loop` process down with it (restart: unless-stopped, so a crash
+# here would turn into a crash loop, not just a missed metric).
+def _write_purge_metric(outcome: str) -> None:
+    directory = os.environ.get("BACKUP_METRICS_DIR")
+    if not directory:
+        return
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, "secrag_backup_purge.prom")
+        old_success = old_failure = "0"
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith('secrag_backup_last_success_timestamp_seconds{backup_job="purge"}'):
+                            old_success = line.rsplit(" ", 1)[1].strip() or "0"
+                        elif line.startswith('secrag_backup_last_failure_timestamp_seconds{backup_job="purge"}'):
+                            old_failure = line.rsplit(" ", 1)[1].strip() or "0"
+            except (OSError, IndexError, UnicodeDecodeError) as exc:
+                print(
+                    f"purger: WARNING: could not parse the existing metric file {path}"
+                    f" ({_error_class(exc)}: {exc}); treating its prior values as 0",
+                    file=sys.stderr,
+                )
+                old_success = old_failure = "0"
+        now = str(int(time.time()))
+        success = now if outcome == "success" else old_success
+        failure = now if outcome == "failure" else old_failure
+        fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".secrag_backup_purge.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(
+                    "# HELP secrag_backup_last_success_timestamp_seconds Unix time of the"
+                    " last successful Docker-mode backup/drill/purge run.\n"
+                    "# TYPE secrag_backup_last_success_timestamp_seconds gauge\n"
+                    f'secrag_backup_last_success_timestamp_seconds{{backup_job="purge"}} {success}\n'
+                    "# HELP secrag_backup_last_failure_timestamp_seconds Unix time of the"
+                    " last failed Docker-mode backup/drill/purge run.\n"
+                    "# TYPE secrag_backup_last_failure_timestamp_seconds gauge\n"
+                    f'secrag_backup_last_failure_timestamp_seconds{{backup_job="purge"}} {failure}\n'
+                )
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, path)
+        except BaseException:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        print(
+            f"purger: WARNING: cannot write the purge metric file in {directory}"
+            f" ({_error_class(exc)}: {exc}); the {outcome} metric was NOT recorded -- check"
+            " its ownership/permissions",
+            file=sys.stderr,
+        )
+
+
 def export_target(args: argparse.Namespace) -> ExportTarget | None:
     if args.no_export:
         return None
@@ -832,12 +904,14 @@ def main(argv: list[str] | None = None) -> int:
         while True:  # loop: the local compose runner (T11.2b.6)
             started = dt.datetime.now(dt.UTC)
             try:
-                _report(purger.run())
+                rc = _report(purger.run())
+                _write_purge_metric("success" if rc == 0 else "failure")
             except SQLAlchemyError as exc:
                 print(
                     f"purger: run failed — {_error_class(exc)} (secrag_purger login? set"
                     f" SECRAG_PURGER_PASSWORD and re-run db-roles); next run in {args.interval} s"
                 )
+                _write_purge_metric("failure")
             sys.stdout.flush()
             elapsed = (dt.datetime.now(dt.UTC) - started).total_seconds()
             time.sleep(max(1.0, args.interval - elapsed))

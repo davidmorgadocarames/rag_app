@@ -101,6 +101,11 @@ def test_cnpg_rule_is_live_against_the_already_scraped_kube_state_metrics() -> N
     assert "secrag-pg-" in text
 
 
+def _backup_group(name: str) -> dict:
+    doc = yaml.safe_load((ALERTS_DIR / "backup.yml").read_text(encoding="utf-8"))
+    return next(g for g in doc["groups"] if g["name"] == name)
+
+
 def test_backup_rules_are_live_on_kubernetes_with_real_metric_names() -> None:
     """DA-16a-alerting-1 fix: the K8s backup/drill rules use 16a-backup's own documented
     real producers (its CronJob manifest + docs/BACKUP_RESTORE.md "Signals for alerting"),
@@ -112,13 +117,12 @@ def test_backup_rules_are_live_on_kubernetes_with_real_metric_names() -> None:
         "cnpg_collector_last_available_backup_timestamp",
         'kube_cronjob_status_last_successful_time{namespace="secrag", '
         'cronjob="backup-objlock-drill"}',
-        'kube_job_status_failed{namespace="secrag", job_name=~"backup-objlock-drill-.*"}',
+        'kube_cronjob_status_last_schedule_time{namespace="secrag", '
+        'cronjob="backup-objlock-drill"}',
     ]:
         assert metric in text, metric
     assert "DEC-145" in text
-    doc = yaml.safe_load(text)
-    [k8s_group, _docker_group] = doc["groups"]
-    assert k8s_group["name"] == "secrag-backup"
+    k8s_group = _backup_group("secrag-backup")
     assert {rule["alert"] for rule in k8s_group["rules"]} == {
         "CNPGBackupFailed",
         "CNPGBackupTooOld",
@@ -127,15 +131,26 @@ def test_backup_rules_are_live_on_kubernetes_with_real_metric_names() -> None:
     }
 
 
+def test_restore_drill_failed_reads_the_cronjob_not_a_stale_failed_job() -> None:
+    """A failed Job object survives `failedJobsHistoryLimit: 3`
+    newer failures, so the old `kube_job_status_failed{job_name=~"...-.*"} > 0` expression
+    kept this CRITICAL alert firing for weeks after the drill recovered. Fixed to read the
+    CronJob's own schedule-vs-success timestamps, which self-clear on the next success."""
+    text = (ALERTS_DIR / "backup.yml").read_text(encoding="utf-8")
+    assert "kube_job_status_failed" not in text
+    rule = next(r for r in _backup_group("secrag-backup")["rules"] if r["alert"] == "RestoreDrillFailed")
+    assert "kube_cronjob_status_last_schedule_time" in rule["expr"]
+    assert "kube_cronjob_status_last_successful_time" in rule["expr"]
+    assert rule["for"] == "2h"
+
+
 def test_docker_backup_rules_use_the_real_node_exporter_textfile_metric() -> None:
     """DEC-145 = A (2026-12-16, block gaps-ops): the Docker-mode group is the X12 parity
     counterpart of the Kubernetes group above, driven by the SAME metric name
     push.sh/drill.sh actually write (secrag_backup_write_metric in
-    scripts/backup/local/metrics.sh), labelled by job -- never an invented gauge."""
-    text = (ALERTS_DIR / "backup.yml").read_text(encoding="utf-8")
-    doc = yaml.safe_load(text)
-    [_k8s_group, docker_group] = doc["groups"]
-    assert docker_group["name"] == "secrag-backup-docker"
+    scripts/backup/local/metrics.sh), labelled by `backup_job` -- never an invented gauge,
+    and never the reserved `job` label."""
+    docker_group = _backup_group("secrag-backup-docker")
     assert {rule["alert"] for rule in docker_group["rules"]} == {
         "SecragBackupPushFailed",
         "SecragBackupPushTooOld",
@@ -146,9 +161,110 @@ def test_docker_backup_rules_use_the_real_node_exporter_textfile_metric() -> Non
         assert "secrag_backup_last_success_timestamp_seconds" in rule["expr"]
         assert rule["labels"]["severity"] in {"critical", "warning"}
     push_failed = next(r for r in docker_group["rules"] if r["alert"] == "SecragBackupPushFailed")
-    assert 'job="push"' in push_failed["expr"]
+    assert 'backup_job="push"' in push_failed["expr"]
     drill_failed = next(r for r in docker_group["rules"] if r["alert"] == "SecragBackupDrillFailed")
-    assert 'job="drill"' in drill_failed["expr"]
+    assert 'backup_job="drill"' in drill_failed["expr"]
+
+
+def test_no_backup_metric_ever_uses_the_reserved_job_or_instance_label() -> None:
+    """`job`/`instance` are RESERVED Prometheus target labels --
+    Prometheus renames a scraped `job` to `exported_job` (default `honor_labels: false`), so
+    a metric written with `job="push"` is stored as `exported_job="push"` and every rule
+    selecting `{job="push"}` matches nothing. Neither metrics.sh/purger.py's writer nor any
+    rule in backup.yml may use `job=`/`instance=` as the backup/drill/purge identifier, and
+    this file must never opt into `honor_labels: true` (which would remove the protection for
+    every metric on that scrape, not just this one)."""
+    import re as _re
+
+    metrics_sh = (REPO_ROOT / "scripts" / "backup" / "local" / "metrics.sh").read_text(encoding="utf-8")
+    purger_py = (REPO_ROOT / "backend" / "src" / "rag_app" / "purger.py").read_text(encoding="utf-8")
+    prometheus_yml = (REPO_ROOT / "deploy" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
+    backup_yml = (ALERTS_DIR / "backup.yml").read_text(encoding="utf-8")
+    # The actual metric-emission/selection shape, never prose explaining the bug: a metric
+    # NAME immediately followed by `{job="` (or `{instance="`) is the bug signature itself.
+    bad = _re.compile(r'_timestamp_seconds\{(job|instance)="')
+    for source, name in [(metrics_sh, "metrics.sh"), (purger_py, "purger.py"), (backup_yml, "backup.yml")]:
+        assert not bad.search(source), f"{name} must label with backup_job, never the reserved job/instance"
+    assert "backup_job=" in backup_yml
+    assert "honor_labels" not in prometheus_yml
+
+
+def test_purge_alerts_exist_on_both_targets() -> None:
+    """The hourly erasure purge (24h GDPR promise,
+    PURGE_DEADLINE_HOURS) had no alert on either target before this fix."""
+    k8s_purge = _backup_group("secrag-purge")
+    assert {rule["alert"] for rule in k8s_purge["rules"]} == {"PurgeOverdue"}
+    rule = k8s_purge["rules"][0]
+    assert 'cronjob="purge"' in rule["expr"]
+
+    docker_purge = _backup_group("secrag-purge-docker")
+    assert {rule["alert"] for rule in docker_purge["rules"]} == {
+        "SecragPurgeFailed",
+        "SecragPurgeTooOld",
+    }
+    for rule in docker_purge["rules"]:
+        assert 'backup_job="purge"' in rule["expr"]
+
+
+def test_target_down_and_drill_never_succeeded_watchdog_rules() -> None:
+    """Every "too old/overdue" rule above is silent when its own
+    series is missing entirely -- correct for a fresh install, wrong when the exporter is
+    simply down, or when a job has never once succeeded while its exporter is confirmed up."""
+    watchdog = _backup_group("secrag-backup-watchdog")
+    rules = {r["alert"]: r for r in watchdog["rules"]}
+    assert set(rules) == {
+        "TargetDown",
+        "RestoreDrillNeverSucceeded",
+        "SecragBackupPushNeverSucceeded",
+        "SecragPurgeNeverSucceeded",
+    }
+
+    target_down = rules["TargetDown"]
+    assert "up{job=~" in target_down["expr"]
+    for job in ("secrag-backup-node-exporter", "kube-state-metrics", "cnpg"):
+        assert job in target_down["expr"]
+    assert target_down["expr"].strip().endswith("== 0")
+
+    # Fix round 1: a "never succeeded" rule must never fire on a deployment target whose own
+    # exporter does not run that series at all (e.g. the Kubernetes drill rule firing on
+    # Docker, which never runs kube-state-metrics) -- every such rule carries an
+    # `and on() (up{job="..."} == 1)` guard naming the exporter that actually produces the
+    # series it is checking for, on top of the "for: equals the lookback window" arming.
+    never_succeeded_expectations = {
+        "RestoreDrillNeverSucceeded": ("kube_cronjob_status_last_successful_time", "kube-state-metrics"),
+        "SecragBackupPushNeverSucceeded": (
+            'secrag_backup_last_success_timestamp_seconds{backup_job="push"}',
+            "secrag-backup-node-exporter",
+        ),
+        "SecragPurgeNeverSucceeded": (
+            'secrag_backup_last_success_timestamp_seconds{backup_job="purge"}',
+            "secrag-backup-node-exporter",
+        ),
+    }
+    for alert, (metric, guard_job) in never_succeeded_expectations.items():
+        rule = rules[alert]
+        assert "absent_over_time(" in rule["expr"]
+        assert metric in rule["expr"]
+        assert f'and on() (up{{job="{guard_job}"}} == 1)' in rule["expr"]
+        window = rule["expr"].split("[", 1)[1].split("]", 1)[0]
+        assert rule["for"] == window, alert
+
+
+def test_every_absent_over_time_rule_in_every_file_carries_a_target_guard() -> None:
+    """Generic guard against a future "never succeeded" rule repeating the same mistake: an
+    `absent_over_time(...)` expression with no target-up guard is true forever on EVERY
+    deployment target that simply does not run the producer at all, not only on the one
+    target the rule was actually written for."""
+    for name in RULE_FILES:
+        doc = yaml.safe_load((ALERTS_DIR / name).read_text(encoding="utf-8"))
+        for group in doc["groups"]:
+            for rule in group["rules"]:
+                if "absent_over_time(" in rule["expr"]:
+                    assert "and on() (up{job=" in rule["expr"], (
+                        f"{name}: {rule['alert']} uses absent_over_time() with no "
+                        "target-up guard -- it will fire forever on any deployment target "
+                        "that never runs the producer at all"
+                    )
 
 
 def test_compose_has_a_node_exporter_service_scraping_the_textfile_collector_dir() -> None:
@@ -172,6 +288,19 @@ def test_compose_has_a_node_exporter_service_scraping_the_textfile_collector_dir
     assert ro_mount.startswith("./deploy/prometheus/textfile-collector")
 
 
+def test_purger_service_writes_into_the_same_textfile_collector_directory() -> None:
+    """`rag_app.erasure loop` needs BACKUP_METRICS_DIR set and a
+    WRITABLE (no `:ro`) mount of the same host directory node-exporter scrapes read-only --
+    otherwise its metric write is silently a no-op (best-effort, see purger.py)."""
+    purger = _compose_services()["purger"]
+    assert purger["environment"]["BACKUP_METRICS_DIR"] == "/secrag-backup-metrics"
+    mount = next(
+        v for v in purger["volumes"] if v.split(":")[1] == "/secrag-backup-metrics"
+    )
+    assert not mount.endswith(":ro")
+    assert mount.startswith("./deploy/prometheus/textfile-collector")
+
+
 def test_prometheus_scrapes_the_node_exporter_service() -> None:
     config = yaml.safe_load(
         (REPO_ROOT / "deploy" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
@@ -188,8 +317,7 @@ def test_cnpg_backup_too_old_stays_silent_on_a_fresh_cluster() -> None:
     A plain `time() - 0 > threshold` would immediately and permanently fire CNPGBackupTooOld,
     which is wrong -- there has been no backup to be "too old" yet. The rule must guard
     against the gauge being exactly 0."""
-    doc = yaml.safe_load((ALERTS_DIR / "backup.yml").read_text(encoding="utf-8"))
-    [k8s_group, _docker_group] = doc["groups"]
+    k8s_group = _backup_group("secrag-backup")
     rule = next(r for r in k8s_group["rules"] if r["alert"] == "CNPGBackupTooOld")
     assert "unless" in rule["expr"]
     assert "cnpg_collector_last_available_backup_timestamp == 0" in rule["expr"]
