@@ -5,9 +5,9 @@ exclude ONE named judged metric on ONE named item/turn from the blocking computa
 most 7 days, with evidence and a DEBT row -- never a deterministic check, never silently.
 
 No live database/LLM: these are unit tests over the pure helpers (:func:`gate.load_quarantine`,
-:func:`gate._check`, :func:`gate._check_v2`) plus a couple of ``main()``-level integration tests
-that monkeypatch the stack/evaluate functions exactly like ``test_eval_gate_cost_cap.py`` does.
-Every test here fails on the pre-exam-quarantine code: ``load_quarantine``/``QuarantineError``/
+:func:`gate._check`, :func:`gate._check_v2`) plus a couple of ``main()``-level integration
+tests that monkeypatch the stack/evaluate functions directly. Every test here fails on the
+pre-exam-quarantine code: ``load_quarantine``/``QuarantineError``/
 ``QUARANTINABLE_METRICS`` do not exist yet, and ``_check``/``_check_v2`` took no ``results``/
 ``quarantine_by_metric`` arguments.
 """

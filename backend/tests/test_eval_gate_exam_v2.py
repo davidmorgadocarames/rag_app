@@ -6,9 +6,9 @@ T15.17.7 (block exam-v2-facts): ``required_facts`` wired from the golden-set ite
 ``check_item`` (both the blocking ``_deterministic_failures*`` path and the artefact-writing
 path), and DA-exam-v2-gate-1's stale-artefact pruning.
 
-No live database/LLM: same monkeypatch style as ``test_eval_gate_cost_cap.py``/
-``test_eval_gate_quarantine.py`` (``_stack_available``, ``evaluate``/``evaluate_dialogues``
-replaced directly). Every test here fails on pre-exam-v2-gate code: ``_deterministic_failures``/
+No live database/LLM: same monkeypatch style as ``test_eval_gate_quarantine.py``
+(``_stack_available``, ``evaluate``/``evaluate_dialogues`` replaced directly). Every test
+here fails on pre-exam-v2-gate code: ``_deterministic_failures``/
 ``_deterministic_failures_v2``/``ARTEFACTS_DIR``/``ItemResult.answer_text`` do not exist yet,
 and ``_V2_DENOMINATOR_COUNTERS`` had only 3 entries. The ``required_facts``/pruning tests fail
 on pre-exam-v2-facts code: ``GoldenItem``/``Turn`` had no ``required_facts`` field and nothing

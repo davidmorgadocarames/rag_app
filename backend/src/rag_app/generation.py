@@ -236,7 +236,7 @@ def _answer_cache_enabled() -> bool:
 # be one word (GROUNDED / NOT_GROUNDED, 16 tokens was ample) -- it now ALSO carries a sufficiency
 # verdict (SUFFICIENT/PARTIAL/INSUFFICIENT) and, only on PARTIAL, a short "what is not covered"
 # phrase (max ~10 words), in the SAME call (cascade option C: 0 extra LLM calls). 48 is sized for
-# "NOT_GROUNDED\nINSUFFICIENT\nUNCOVERED: <~10 words>" with headroom, still a small, fixed cap --
+# "NOT_GROUNDED\nINSUFFICIENT\nUNCOVERED: <~10 words>" with headroom, still a small, fixed cap.
 GROUNDEDNESS_MAX_TOKENS = 48
 
 # F73 (block eval-flake-2025-fix2): F69's prose "ordinal rank word <-> context code" clause

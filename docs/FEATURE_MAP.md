@@ -22,7 +22,7 @@
 | `stack-migrations` | Alembic migrations | 11a | enabled | launched | N/A -- infrastructure | `probe_migrations` (custom) | — | read-only |
 | `stack-embeddings` | Embeddings (Ollama bge-m3) | 11a | enabled | launched | N/A -- infrastructure | `probe_embeddings_configured` (custom) | — | read-only |
 | `stack-reranker` | Cross-encoder reranker (shared, quantized) | 11b | enabled | launched | N/A -- infrastructure | `probe_reranker_configured` (custom) | — | read-only |
-| `stack-llm-provider` | LLM provider (Ollama / Azure OpenAI) | 10 | enabled | launched | N/A -- infrastructure | `probe_llm_provider_configured` (custom) | — | read-only |
+| `stack-llm-provider` | LLM provider (Ollama) | 10 | enabled | launched | N/A -- infrastructure | `probe_llm_provider_configured` (custom) | — | read-only |
 | `stack-prometheus` | Prometheus metrics (in-process registry) | 11b | enabled | launched | N/A -- infrastructure (admin Latency panel reads it) | `probe_prometheus` (custom) | — | read-only |
 
 **`stack-health-endpoint`** -- Liveness endpoint (/health)
@@ -79,11 +79,11 @@
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase11_stability.md`
 
-**`stack-llm-provider`** -- LLM provider (Ollama / Azure OpenAI)
+**`stack-llm-provider`** -- LLM provider (Ollama)
 
 - Prerequisites: LLM_PROVIDER + its own endpoint/model configured
 - User steps: any chat question
-- Observable result: probe reports 'configured: ollama' or 'configured: azure_openai'
+- Observable result: probe reports 'configured: ollama'
 - Key source files: `backend/src/rag_app/llm.py`
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase10_azure.md`
@@ -497,7 +497,7 @@
 - `stack-migrations` -- Alembic migrations
 - `stack-embeddings` -- Embeddings (Ollama bge-m3)
 - `stack-reranker` -- Cross-encoder reranker (shared, quantized)
-- `stack-llm-provider` -- LLM provider (Ollama / Azure OpenAI)
+- `stack-llm-provider` -- LLM provider (Ollama)
 - `stack-prometheus` -- Prometheus metrics (in-process registry)
 - `rag-abstention` -- Abstention (no reliable source)
 - `rag-chitchat` -- Chit-chat (incl. typo-tolerant small talk)

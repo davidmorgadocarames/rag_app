@@ -358,7 +358,9 @@ def test_jobs_requirements_are_pinned_like_the_backend_and_have_no_torch() -> No
     shared = set(jobs) & set(runtime)
     assert {"sqlalchemy", "alembic", "psycopg", "cryptography", "pydantic"} <= shared
     assert {name: jobs[name] for name in shared} == {name: runtime[name] for name in shared}
-    assert {"azure-storage-blob", "azure-identity"} <= set(jobs)
+    # Regression guard: the Blob backup path was removed from next, so these packages must
+    # never come back into the jobs lockfile.
+    assert {"azure-storage-blob", "azure-identity"}.isdisjoint(jobs)
 
 
 # --- deploy/backup/compose.backup.yml (DEC-147 A3, backup-net-docker) -----------------------

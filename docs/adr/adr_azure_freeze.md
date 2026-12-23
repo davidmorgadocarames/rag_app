@@ -141,8 +141,10 @@ the `AzureOpenAIChat` provider in `llm.py`, every `azure_openai_*` setting inclu
 `effective_bound`, and `backup_blob.py` (Blob-mode backup/restore, `--blob` on
 `scripts/db/backup.sh`) were all removed from `next` together — this is the final Azure OpenAI
 and Blob-storage code on `next`; `scripts/azure/key_recovery.py`/`.sh`, `diag_keys.py`,
-`exposed_files_check.sh`, `sql/diag_counts.sql` and `scripts/db/backup-pull.sh` are unrelated
-to this cascade and were left as-is (kept dual-target per the table above).
+`exposed_files_check.sh` and `sql/diag_counts.sql` are unrelated to this cascade and were
+left as-is (kept dual-target per the table above). `scripts/db/backup-pull.sh` is also
+unrelated and left as-is, but it is Azure-only (pulls dumps down from Blob storage via `az`),
+kept while the Azure resources it reads from still exist.
 
 **DA-AZ-freeze-1 resolved:** `.github/workflows/demo-guard.yml` logs into Azure (OIDC) and
 scales Container Apps down on an hourly `schedule` — confirmed Azure-only, no gating, no local

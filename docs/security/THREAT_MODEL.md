@@ -170,7 +170,7 @@ shortened by the new frontend hop.
 |---|---|---|---|
 | Information disclosure | Prompts processed outside the EU (GlobalStandard, no DataZoneStandard quota) | Accepted risk, disclosed in README/PRD privacy notes (DEBT-020, §5.4) | Quota re-check at 14.0 and 15.4 |
 | Denial of service | Unbounded token usage / cost | `max_tokens` on every call (`test_every_llm_call_in_the_code_passes_max_tokens`), global daily answer cap, per-user daily token budget on `/chat/stream` (15.4.6, `rag_app.token_budget`) | Shared with Phase 17 workers. **guardrail-fix-1 (T15.21.5, DEC-119):** the legacy, non-streaming `POST /chat` (which had no `Usage` accounting and no per-user budget at all) was removed entirely rather than given its own budget — `/chat/stream` is now the only chat entry point, so this gap no longer exists. |
-| Tampering | Malformed/unexpected API response shape | Strict response parsing (`test_parse_azure_chat_response_rejects_missing_choices` et al.) | — |
+| Tampering | Malformed/unexpected API response shape | n/a — the Azure OpenAI HTTP call this row described no longer exists in `next` | — |
 
 ### TB6 — Backend ↔ Azure Communication Services (12b)
 
@@ -263,7 +263,7 @@ file name.
 | RISK-02 | PostgreSQL firewall rule `AllowAllAzureServicesAndResourcesWithinAzureIps` (reachable from any Azure tenant; password + TLS are the only protection) | accepted | medium | low | decide at 15.0 | DEBT-016 | No VNet in the standard Container Apps environment; mitigated by long random passwords, least-privilege roles, required TLS. |
 | RISK-03 | Rerank concurrency cap (2) without autoscaling — queueing under load | accepted | medium | low | 16.3 (KEDA) | DEBT-010 | Max 1 replica by budget; documented in ADR 11. |
 | RISK-04 | Demo mode keeps apps at `min 1` while on; `demo-guard`'s hourly schedule can lag up to ~5 h (GitHub `schedule` trigger, not real-time) | accepted | n/a | n/a | accepted (reviewed every phase close) | DEBT-011, DEBT-030 | Cost-bounded; backstop only scales down, never up (`test_the_script_can_never_scale_up`). |
-| RISK-05 | Azure OpenAI reasoning-model path (`Settings.azure_openai_reasoning_model` and its `AzureOpenAIChat` constructor kwarg) is implemented and tested but has **no live caller** in any deployed environment (defaults `False`, not deployed) — difficulty-based routing to it was evaluated and discarded | accepted | n/a | n/a | accepted (revisit only on a future model's measured gain) | DEC-068 | `backend/tests/test_llm.py` (reasoning-response parsing, gated behind the flag). The 2026-11-28 side-by-side (golden set v2, 30 dialogues, run 6) found a quality tie between `gpt-4.1-mini` and `gpt-5-mini` at ~3.2× the cost on this set; same delimited/escaped untrusted-input handling as the non-reasoning path (LLM-01 above) applies unchanged if a future caller ever sets the flag. |
+| RISK-05 | Azure OpenAI reasoning-model path — removed from `next` entirely (the provider, its config fields and its own tests no longer exist there) | accepted | n/a | n/a | removed from next | n/a | Closed by deletion, not by a future caller; nothing in `next` reasons about this flag any more. |
 
 ### 5.5 Recorded design/control items
 

@@ -1,9 +1,9 @@
 # Backup, restore and the undeletable (Object Lock) layer
 
-> T16.7.5 (16a-backup). Azure is frozen (DEC-091/098/123) — this document covers the two
-> actively maintained targets only: local Docker single server and local Kubernetes (k3d).
-> Azure's own encrypted-backup path (`scripts/db/backup.sh --blob`, Azure Blob + age) predates
-> this block, is unaffected by it, and is not described here (see the `azure` branch).
+> Azure is frozen — this document covers the two actively maintained targets only: local
+> Docker single server and local Kubernetes (k3d). Azure's own encrypted-backup path
+> (`scripts/db/backup.sh --blob`, Azure Blob + age) has been removed from `next`; it ran at
+> the version Azure stayed at and is not described here (see the `azure` branch).
 
 ## What exists already (unchanged by this block)
 

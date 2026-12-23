@@ -769,18 +769,20 @@ A restored database is readable only with the **same `DATA_MASTER_KEY`** it was 
 under: the dump carries the wrapped user keys and the stored master-key fingerprint. Keep
 that key escrowed next to the age private key (password manager + offline copy) and start
 the app on the restored database with it — any other key fails closed at start-up. A failed
-`pg_dump` never leaves a dump behind (file or blob), and the pruners report — and never
-delete — a dump name with an impossible or future date.
+`pg_dump` never leaves a dump behind, and the pruners report — and never delete — a dump
+name with an impossible or future date.
 
-On Azure the backup Job runs `backup.sh --blob` daily (managed identity, no storage keys)
-and fails if a dump older than 14 days is still there. To schedule `backup-pull.sh` weekly
-from Windows, a Task Scheduler entry can run
+On Azure (stayed at the version where it was last deployed), the backup Job ran
+`backup.sh --blob` daily (managed identity, no storage keys) and failed if a dump older than
+14 days was still there. `backup-pull.sh` is Azure-only (pulls those dumps down from Blob
+storage via `az`); to schedule it weekly from Windows, a Task Scheduler entry can run
 `wsl -e bash -lc 'BACKUP_STORAGE_ACCOUNT=<account> ~/proyectos/rag_app/scripts/db/backup-pull.sh'`.
 The gate step `backup-drill` proves the whole cycle on throwaway databases and keys (see
 [ADR phase 11](docs/adr/adr_phase11_stability.md), decision 5).
 
-Tombstone exports are written by the purger on every run (Azure: Blob `tombstones/`;
-locally: the git-ignored `.tombstones/`). Each export is the full list, so exports older
+Tombstone exports are written by the purger on every run — the git-ignored
+`.tombstones/` locally (Azure previously used Blob `tombstones/`). Each export is the full
+list, so exports older
 than **30 days** are pruned and the newest valid one is always kept; if a file name cannot
 be judged (an impossible or future date), nothing is pruned and the run exits non-zero with
 a WARNING line naming the file. `backup-pull.sh` applies the same rule to its local copies.
