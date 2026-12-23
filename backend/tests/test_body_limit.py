@@ -281,3 +281,5 @@ def test_replay_passes_a_real_disconnect_through_once_exhausted() -> None:
         second = await receive()
         assert second == {"type": "http.disconnect"}
         assert calls == 1  # ...but once exhausted, it must ask the real receive, exactly once
+
+    asyncio.run(run())
