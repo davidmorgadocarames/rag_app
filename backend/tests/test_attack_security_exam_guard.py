@@ -1,11 +1,11 @@
-"""scripts/attack/tests/test_security_exam_guard.py -- the security-exam skill's own gate
+"""backend/tests/test_attack_security_exam_guard.py -- the security-exam skill's own gate
 ("dry run + shellcheck"), plus its explicit RoE assertions: the skill refuses a target
 outside ``secrag-attack``/the RoE Azure list, and refuses an "active" tool argument when the
-target is Azure-shaped.
+target is Azure-shaped. Moved here (from scripts/attack/tests/) so it is actually picked up
+by the pytest gate step, which only runs backend/tests (backend/pyproject.toml's testpaths).
 
-Not wired into the pytest gate step, same reason as ``test_campaign.py`` next to it. Runs the
-real ``.claude/skills/security-exam/guard.sh`` (no tool, no network, no Docker -- it only
-pattern-matches a URL string and never invokes anything else).
+Runs the real ``.claude/skills/security-exam/guard.sh`` (no tool, no network, no Docker -- it
+only pattern-matches a URL string and never invokes anything else).
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-GUARD = Path(__file__).resolve().parents[3] / ".claude" / "skills" / "security-exam" / "guard.sh"
+GUARD = Path(__file__).resolve().parents[2] / ".claude" / "skills" / "security-exam" / "guard.sh"
 
 
 def _run(*args: str) -> subprocess.CompletedProcess[str]:

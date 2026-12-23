@@ -57,7 +57,9 @@ def test_missing_script_is_recorded_not_implemented(
 def test_existing_fake_script_is_recorded_ran(
     runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_script = tmp_path / "fake_scenario.sh"
+    scenarios_dir = tmp_path / "scripts" / "attack" / "scenarios"
+    scenarios_dir.mkdir(parents=True)
+    fake_script = scenarios_dir / "fake_scenario.sh"
     fake_script.write_text("#!/usr/bin/env bash\necho fake\n", encoding="utf-8")
     fake_script.chmod(0o755)
     calls: list[list[str]] = []
@@ -66,11 +68,49 @@ def test_existing_fake_script_is_recorded_ran(
         "run",
         lambda args, **kw: calls.append(args) or subprocess.CompletedProcess(args, 0),
     )
-    scenario = {"id": "FAKE-RAN", "script": "fake_scenario.sh"}
+    scenario = {"id": "FAKE-RAN", "script": "scripts/attack/scenarios/fake_scenario.sh"}
     step = runner.run_scenario(tmp_path, tmp_path, scenario, target="http://localhost:3000/")
     assert step["status"] == "ran"
     assert step["returncode"] == 0
     assert calls == [[str(fake_script), "http://localhost:3000/"]]
+
+
+def test_a_failed_step_is_recorded_with_its_returncode(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenarios_dir = tmp_path / "scripts" / "attack" / "scenarios"
+    scenarios_dir.mkdir(parents=True)
+    fake_script = scenarios_dir / "fails.sh"
+    fake_script.write_text("#!/usr/bin/env bash\nexit 7\n", encoding="utf-8")
+    fake_script.chmod(0o755)
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(args, 7)
+    )
+    scenario = {"id": "FAKE-FAILS", "script": "scripts/attack/scenarios/fails.sh"}
+    step = runner.run_scenario(tmp_path, tmp_path, scenario, target="http://localhost:3000/")
+    assert step["status"] == "ran"
+    assert step["returncode"] == 7
+
+
+def test_run_campaign_exits_non_zero_when_a_step_that_ran_failed(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenarios_dir = tmp_path / "scripts" / "attack" / "scenarios"
+    scenarios_dir.mkdir(parents=True)
+    (scenarios_dir / "fails.sh").write_text("#!/usr/bin/env bash\nexit 7\n", encoding="utf-8")
+    (scenarios_dir / "fails.sh").chmod(0o755)
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(args, 7)
+    )
+    scenarios = {"A": {"id": "A", "script": "scripts/attack/scenarios/fails.sh"}}
+    run_dir = tmp_path / "run"
+    log_path = run_dir / "catalogue_run.jsonl"
+    exit_code = runner.run_campaign(
+        tmp_path, scenarios, ["A"], run_dir, "http://localhost:3000/", log_path
+    )
+    assert exit_code == 3
+    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["returncode"] == 7
 
 
 def test_run_campaign_logs_start_time_for_every_step_in_order(
@@ -114,6 +154,91 @@ def test_run_campaign_stops_at_an_existing_kill_switch_file(
     lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert lines[0]["status"] == "skipped_kill_switch"
     assert calls == []  # the kill switch stopped the run before any script was attempted
+
+
+@pytest.mark.parametrize(
+    "script_rel",
+    [
+        "../outside_scenarios.sh",  # traversal out of scripts/attack/scenarios/
+        "/etc/passwd",  # absolute path escape
+    ],
+)
+def test_a_script_path_outside_scenarios_dir_is_refused(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script_rel: str
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda args, **kw: calls.append(args) or subprocess.CompletedProcess(args, 0),
+    )
+    scenario = {"id": "FAKE-ESCAPE", "script": script_rel}
+    step = runner.run_scenario(tmp_path, tmp_path, scenario, target=None)
+    assert step["status"] == "refused_path"
+    assert step["returncode"] is None
+    assert calls == []  # never spawned anything outside scripts/attack/scenarios/
+
+
+def test_main_exits_2_on_a_refused_target_matching_the_docstring(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalogue = tmp_path / "catalogue.yaml"
+    catalogue.write_text("scenarios:\n  - id: KNOWN\n    script: missing.sh\n", encoding="utf-8")
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda args, **kw: subprocess.CompletedProcess(args, 1, stdout="", stderr="refused"),
+    )
+    argv = [
+        "--root",
+        str(tmp_path),
+        "--catalogue",
+        str(catalogue),
+        "--results-dir",
+        str(tmp_path / "results"),
+        "--run-id",
+        "r1",
+        "--target",
+        "https://example.com/",
+        "KNOWN",
+    ]
+    with pytest.raises(SystemExit) as exc_info:
+        runner.main(argv)
+    assert exc_info.value.code == 2
+
+
+def test_main_requires_target_when_a_requested_scenarios_script_exists(
+    runner: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scenarios_dir = tmp_path / "scripts" / "attack" / "scenarios"
+    scenarios_dir.mkdir(parents=True)
+    (scenarios_dir / "real.sh").write_text("#!/usr/bin/env bash\necho hi\n", encoding="utf-8")
+    (scenarios_dir / "real.sh").chmod(0o755)
+    catalogue = tmp_path / "catalogue.yaml"
+    catalogue.write_text(
+        "scenarios:\n  - id: REAL\n    script: scripts/attack/scenarios/real.sh\n",
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda args, **kw: calls.append(args) or subprocess.CompletedProcess(args, 0),
+    )
+    argv = [
+        "--root",
+        str(tmp_path),
+        "--catalogue",
+        str(catalogue),
+        "--results-dir",
+        str(tmp_path / "results"),
+        "--run-id",
+        "r1",
+        "REAL",
+    ]
+    exit_code = runner.main(argv)
+    assert exit_code == 2
+    assert calls == []  # refused before anything ran
 
 
 def test_load_scenarios_reads_the_real_catalogue_without_crashing(runner: ModuleType) -> None:

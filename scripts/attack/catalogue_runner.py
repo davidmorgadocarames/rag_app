@@ -20,8 +20,10 @@ pattern list here.
         [--results-dir DIR] [--run-id ID] [--target URL] [SCENARIO_ID ...]
 
 With no scenario ids, every catalogue scenario runs in catalogue order. Exit code: 0 if every
-requested id was known and no kill switch stopped the run early; 1 if the kill switch stopped
-it; 2 for a usage/lookup error (unknown scenario id, bad target).
+requested id was known, no kill switch stopped the run early and every step that ran exited 0;
+1 if the kill switch stopped it; 2 for a usage/lookup error (unknown scenario id, bad target,
+or a requested scenario whose script exists but no ``--target`` was given); 3 if the run
+completed but at least one step that ran exited non-zero.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ import yaml
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_CATALOGUE = Path("docs/security/SCENARIO_CATALOGUE.yaml")
 _COMMON_SH = Path("scripts/attack/lib/common.sh")
+_SCENARIOS_DIR = Path("scripts/attack/scenarios")
 
 
 def load_scenarios(catalogue_path: Path) -> dict[str, dict[str, Any]]:
@@ -74,7 +77,23 @@ def check_target_in_scope(root: Path, target: str) -> None:
         check=False,
     )
     if result.returncode != 0:
-        raise SystemExit(result.stderr.strip() or "catalogue_runner: target refused")
+        print(result.stderr.strip() or "catalogue_runner: target refused", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def resolve_scenario_script(root: Path, script_rel: str) -> Path | None:
+    """Resolves ``script_rel`` and requires it to sit under ``scripts/attack/scenarios/``
+    (``root``-relative). The catalogue's ``script:`` field is data a round can freely edit --
+    an absolute path or a ``../`` escape must never let it run something outside that one
+    directory. Returns ``None`` (refused) rather than raising so the caller can record the
+    refusal per-scenario instead of aborting the whole run."""
+    allowed_root = (root / _SCENARIOS_DIR).resolve()
+    candidate = (root / script_rel).resolve()
+    try:
+        candidate.relative_to(allowed_root)
+    except ValueError:
+        return None
+    return candidate
 
 
 def run_scenario(
@@ -82,10 +101,28 @@ def run_scenario(
 ) -> dict[str, Any]:
     scenario_id = scenario["id"]
     script_rel = scenario.get("script")
-    script_path = root / script_rel if isinstance(script_rel, str) else None
     start_time = now_iso()
 
-    if script_path is None or not script_path.is_file():
+    if not isinstance(script_rel, str):
+        return {
+            "scenario_id": scenario_id,
+            "start_time": start_time,
+            "status": "not_implemented",
+            "script": script_rel,
+            "returncode": None,
+        }
+
+    script_path = resolve_scenario_script(root, script_rel)
+    if script_path is None:
+        return {
+            "scenario_id": scenario_id,
+            "start_time": start_time,
+            "status": "refused_path",
+            "script": script_rel,
+            "returncode": None,
+        }
+
+    if not script_path.is_file():
         return {
             "scenario_id": scenario_id,
             "start_time": start_time,
@@ -116,6 +153,7 @@ def run_campaign(
     run_dir.mkdir(parents=True, exist_ok=True)
     steps: list[dict[str, Any]] = []
     exit_code = 0
+    any_ran_step_failed = False
     with log_path.open("a", encoding="utf-8") as log_file:
         for scenario_id in scenario_ids:
             if kill_switch_present(run_dir):
@@ -135,8 +173,13 @@ def run_campaign(
             steps.append(step)
             log_file.write(json.dumps(step) + "\n")
             log_file.flush()
+            if step["status"] == "ran" and step["returncode"] != 0:
+                any_ran_step_failed = True
     for step in steps:
-        print(f"{step['start_time']} {step['scenario_id']}: {step['status']}")
+        rc_suffix = f" (rc={step['returncode']})" if step["returncode"] is not None else ""
+        print(f"{step['start_time']} {step['scenario_id']}: {step['status']}{rc_suffix}")
+    if exit_code == 0 and any_ran_step_failed:
+        exit_code = 3
     return exit_code
 
 
@@ -165,6 +208,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.target:
         check_target_in_scope(root, args.target)
+    else:
+        needs_target = [
+            sid
+            for sid in requested
+            if isinstance(scenarios[sid].get("script"), str)
+            and (resolved := resolve_scenario_script(root, scenarios[sid]["script"])) is not None
+            and resolved.is_file()
+        ]
+        if needs_target:
+            print(
+                "catalogue_runner: --target is required to run " f"{', '.join(needs_target)}",
+                file=sys.stderr,
+            )
+            return 2
 
     results_base = args.results_dir or Path(
         os.environ.get("SECRAG_ATTACK_RESULTS_DIR", str(Path.home() / "secrag-attack-results"))
