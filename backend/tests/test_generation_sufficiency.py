@@ -86,11 +86,11 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
         ("GROUNDED PARTIAL  UNCOVERED  :   ", True, "insufficient", None),
         ("GROUNDED PARTIAL: UNCOVERED", True, "insufficient", None),
         ("GROUNDED PARTIAL - UNCOVERED:", True, "insufficient", None),
-        # Fix round 3 (DA-answerability-check-3, block `coverage-followup-eval`): round 2's
-        # strip was too eager -- a plain run of whitespace (no colon/dash at all) after the
-        # marker word also counted as a "separator", so a REAL gap phrase that happens to
-        # start with the bare word "Uncovered" (no punctuation right after it) silently lost
-        # that leading word. Must now keep it in full, since there is real content after it.
+        # Fix round 3 (same block, continued): round 2's strip was too eager -- a plain run
+        # of whitespace (no colon/dash at all) after the marker word also counted as a
+        # "separator", so a REAL gap phrase that happens to start with the bare word
+        # "Uncovered" (no punctuation right after it) silently lost that leading word. Must
+        # now keep it in full, since there is real content after it.
         (
             "GROUNDED PARTIAL: Uncovered ports scanning procedure",
             True,
@@ -103,40 +103,27 @@ def _chunk(heading: str = "h") -> RetrievedChunk:
             "partial",
             "Uncovered areas include rate limiting",
         ),
-        # Marker-only, lowercase, no separator at all after it -- still the round 2 fail-safe
-        # (nothing real follows), unaffected by round 3's tighter rule.
+        # Marker-only, lowercase, no separator at all after it -- still the fail-safe
+        # (nothing real follows).
         ("GROUNDED PARTIAL uncovered", True, "insufficient", None),
-        # M2 fix: realistic shapes a 7B judge with a 48-token budget plausibly writes that
-        # used to parse the WRONG way (fail open) because only the literal underscored
-        # "NOT_GROUNDED" counted as negative and "GROUNDED" was then checked as a plain
-        # substring. Each must now fail closed.
-        ("NOT GROUNDED", False, "sufficient", None),
-        ("Not grounded", False, "sufficient", None),
-        ("UNGROUNDED", False, "sufficient", None),
-        ("NOT GROUNDED NOT SUFFICIENT", False, "insufficient", None),
-        ("GROUNDED NOT SUFFICIENT", True, "insufficient", None),
-        # Follow-up fail-closed pass: the check above still missed a negation split by a
-        # word or a line break, double spaces, a self-answered question, and a bare
-        # qualifier with no "NOT" at all. "NOT_GROUNDED SUFFICIENT" above already proves a
-        # "NOT" that only ever negated GROUNDED must leave an independent, adjacent
-        # SUFFICIENT verdict untouched -- the same must hold for these.
-        ("NOT\nGROUNDED SUFFICIENT", False, "sufficient", None),
-        ("NOT  GROUNDED", False, "sufficient", None),  # double space
-        ("NOT FULLY GROUNDED SUFFICIENT", False, "sufficient", None),
-        ("GROUNDED? No. SUFFICIENT", False, "sufficient", None),
-        ("GROUNDED, NOT ENOUGH", True, "insufficient", None),
+        # Fix round 3 (verdict logic rewrite): `normalize_verdict` strips surrounding
+        # markdown emphasis/quotes/a trailing period wrapping the WHOLE reply -- a judge
+        # that echoes its exact one-line verdict decorated that way still parses the same.
+        ("**GROUNDED**", True, "sufficient", None),
+        ('"GROUNDED SUFFICIENT"', True, "sufficient", None),
+        ("GROUNDED.", True, "sufficient", None),
+        ("`GROUNDED`", True, "sufficient", None),
+        ('"GROUNDED INSUFFICIENT."', True, "insufficient", None),
+        # Two shapes that fullmatch the grammar for a different axis combination than the
+        # ones above: an independently SUFFICIENT verdict on an ungrounded answer
+        # (``"NOT_GROUNDED SUFFICIENT"`` -- a genuinely well-formed reply, must keep
+        # ``grounded=False``/``sufficiency="sufficient"``, exactly as before this round), and
+        # a bare qualifier adjective with no "NOT" at all (never relied on a negator pattern
+        # to begin with -- it simply never matches "GROUNDED"/"NOT_GROUNDED" as the first
+        # token).
+        ("NOT_GROUNDED SUFFICIENT", False, "sufficient", None),
         ("PARTIALLY GROUNDED", False, "insufficient", None),
         ("partially grounded", False, "insufficient", None),  # lowercase
-        # Fix round 2: the scoped negation patterns above still missed
-        # markdown emphasis/quote marks breaking the gap right next to "NOT" or the keyword,
-        # a negation spelled some other way than "NOT", and a bare "no" answer with no "?"
-        # at all -- each used to parse GROUNDED (and, for the "NEITHER ... NOR" case, also
-        # SUFFICIENT) as positive.
-        ("**NOT** GROUNDED", False, "sufficient", None),
-        ('NOT "GROUNDED"', False, "sufficient", None),
-        ("GROUNDED: NO", False, "sufficient", None),
-        ("ISN'T GROUNDED", False, "sufficient", None),
-        ("UN-GROUNDED", False, "sufficient", None),
         ("NEITHER GROUNDED NOR SUFFICIENT", False, "insufficient", None),
     ],
 )
@@ -147,6 +134,53 @@ def test_parse_groundedness_verdict(
     assert result.grounded is grounded
     assert result.sufficiency == sufficiency
     assert result.uncovered == uncovered
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # M2 fix (round 1/2 regression list): realistic shapes a 7B judge plausibly writes
+        # that used to parse the wrong way under the old negator deny-list.
+        "NOT GROUNDED",
+        "Not grounded",
+        "UNGROUNDED",
+        "NOT GROUNDED NOT SUFFICIENT",
+        "NOT\nGROUNDED SUFFICIENT",  # negation split across a line break
+        "NOT  GROUNDED",  # double space
+        "NOT FULLY GROUNDED SUFFICIENT",  # negation split by an extra word
+        "GROUNDED? No. SUFFICIENT",  # self-answered question
+        "**NOT** GROUNDED",  # markdown emphasis only wraps part of the line
+        'NOT "GROUNDED"',  # quotes only wrap part of the line
+        "GROUNDED: NO",  # bare "no" answer with no "?" at all
+        "ISN'T GROUNDED",  # negation spelled some other way than "NOT"
+        "UN-GROUNDED",
+        # Fix round 3 (verdict logic rewrite, exact-format match): these never fullmatched
+        # the exact grammar under the old code either, but the old code could still parse one
+        # axis positive by searching for a bare keyword anywhere in the line. The new grammar
+        # requires "(GROUNDED|NOT_GROUNDED)(space + SUFFICIENT/INSUFFICIENT/PARTIAL...)?" to
+        # fullmatch the WHOLE normalised reply, so BOTH axes fail closed together instead.
+        "NOT: GROUNDED",  # a negator with a colon gap
+        '"GROUNDED — not really"',  # the whole reply quoted, but with real extra content
+        "GROUNDED NOT SUFFICIENT",  # three words -- no longer a valid second token
+        "GROUNDED, NOT ENOUGH",  # a comma breaks the exact two-word format
+        "NOT ENOUGH",  # not even a GROUNDED/NOT_GROUNDED-shaped reply at all
+    ],
+)
+def test_parse_groundedness_verdict_fails_closed_on_any_format_deviation(raw: str) -> None:
+    """Fix round 3: every prior round widened a negator/qualifier deny-list one DA finding at
+    a time; this round replaces it with a strict positive allow-list
+    (:data:`generation._GROUNDEDNESS_VERDICT_RE`) instead -- any reply that does not fullmatch
+    the prompt's own exact "two words, in this fixed order" format fails closed on BOTH axes
+    (``grounded=False``, ``sufficiency="insufficient"``), never just the one keyword a
+    deny-list pattern happened to catch. Two of these (``"GROUNDED NOT SUFFICIENT"``,
+    ``"GROUNDED, NOT ENOUGH"``) used to parse ``grounded=True`` under the old scoped-negation
+    code (round 1/2) -- the format break now also withdraws trust from the first word, which
+    is a deliberate tightening, not a regression: a reply this malformed never actually proved
+    the prompt was followed for either axis."""
+    result = generation._parse_groundedness_verdict(raw)
+    assert result.grounded is False
+    assert result.sufficiency == "insufficient"
+    assert result.uncovered is None
 
 
 # --- the real fix: nginx/AWS IAM/malware/Cisco (insufficient -> below_threshold) ------------

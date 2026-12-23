@@ -36,16 +36,14 @@ _NO_CLAIMS_SYSTEM = (
 
 
 def parse_verdict(raw: str) -> bool:
-    """Fails closed, with the same strict allow-list ``generation.py`` uses for every other
-    judge verdict (``verdict_is_positive``): ``CORRECT`` only counts as positive when no
-    negation/qualifier is present nearby -- covers ``NOT CORRECT``/``NOT_CORRECT`` (plain
-    ``"CORRECT" in upper`` used to match that as a substring), ``NOT ENTIRELY CORRECT``, a
-    negation split across a line break, and a bare ``PARTIALLY CORRECT`` with no "NOT" at
-    all."""
-    upper = normalize_verdict(raw)
-    if "INCORRECT" in upper:
-        return False
-    return verdict_is_positive(upper, "CORRECT")
+    """Exact-format match (fix round 3), same contract as ``generation.py``'s
+    ``verdict_is_positive``/``parse_groundedness``: ``_JUDGE_SYSTEM`` demands "exactly one
+    word: CORRECT or INCORRECT", so the normalised reply (:func:`normalize_verdict`) counts
+    as positive only when it fullmatches ``CORRECT`` exactly -- nothing before or after it.
+    This replaces the previous negator deny-list (``NOT CORRECT``, ``NOT ENTIRELY CORRECT``,
+    ``PARTIALLY CORRECT`` ...) with a positive allow-list: any reply that is not the bare word
+    ``CORRECT``, including ``INCORRECT`` itself, is negative."""
+    return verdict_is_positive(normalize_verdict(raw), "CORRECT")
 
 
 def parse_no_claims_verdict(raw: str) -> bool:

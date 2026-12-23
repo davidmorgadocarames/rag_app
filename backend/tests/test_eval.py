@@ -104,14 +104,18 @@ def test_abstaining_on_answerable_counts_as_incorrect() -> None:
 def test_parse_verdict() -> None:
     assert parse_verdict("CORRECT") is True
     assert parse_verdict("INCORRECT") is False
-    assert parse_verdict("The answer is correct.") is True
+    # Fix round 3: `_JUDGE_SYSTEM` demands "exactly one word" -- a sentence that merely
+    # CONTAINS "correct" no longer counts (the old substring check made this positive; the
+    # new exact-format allow-list rejects anything that is not the bare word).
+    assert parse_verdict("The answer is correct.") is False
     assert parse_verdict("unclear") is False
 
 
 def test_parse_verdict_fails_closed_on_not_correct() -> None:
     """M2/L3 fix: "NOT CORRECT" (space) used to parse as CORRECT -- only the literal
     "INCORRECT" counted as negative and "CORRECT" was then matched as a plain substring of
-    "NOT CORRECT" too."""
+    "NOT CORRECT" too. Fix round 3: now rejected because it does not fullmatch the bare word
+    "CORRECT", not because of a negator pattern."""
     assert parse_verdict("NOT CORRECT") is False
     assert parse_verdict("The answer is not correct.") is False
 
@@ -124,27 +128,48 @@ def test_parse_verdict_fails_closed_on_not_correct() -> None:
         "partially correct",  # lowercase
         "NOT\nCORRECT",  # negation split across a line break
         "NOT  CORRECT",  # double space
+        "NOT ENOUGH",  # fix round 3: not even a CORRECT/INCORRECT-shaped reply at all
     ],
 )
 def test_parse_verdict_fails_closed_on_qualified_variants(raw: str) -> None:
-    """Follow-up fail-closed pass: the single ``NOT[ _-]?CORRECT`` check above still missed
-    a negation split by a qualifier word or a line break, and a bare qualifier
-    ("PARTIALLY") with no "NOT" at all -- each still parsed CORRECT because "CORRECT" was
-    matched as a plain substring with no reasonable word-distance limit."""
+    """Fix round 3: none of these fullmatch the bare word "CORRECT" the prompt demands, so
+    they fail closed regardless of how the extra words are phrased -- no negator/qualifier
+    list to maintain."""
     assert parse_verdict(raw) is False
 
 
 @pytest.mark.parametrize(
     "raw",
     [
-        "**NOT** CORRECT",  # markdown emphasis broke the gap right after "NOT"
+        "**NOT** CORRECT",  # markdown emphasis only wraps part of the line
         "CORRECT: NO",  # a bare "no" answer with no "?" at all
+        "NOT: CORRECT",  # a negator with a colon gap
+        "ISN'T CORRECT",  # a negation spelled some other way than "NOT"
     ],
 )
 def test_parse_verdict_fails_closed_on_markdown_and_bare_no_variants(raw: str) -> None:
-    """Fix round 2: markdown emphasis around the negator, and a trailing ``KEYWORD: NO``
-    with no "?", both used to parse as CORRECT."""
+    """Fix round 3: none of these fullmatch the bare word "CORRECT" either -- the exact-format
+    allow-list rejects them without needing a dedicated pattern for markdown, a bare "no", a
+    colon gap or an alternate negation spelling."""
     assert parse_verdict(raw) is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "CORRECT",
+        "CORRECT.",  # one trailing period
+        '"CORRECT"',  # quotes wrapping the whole reply
+        "**CORRECT**",  # markdown emphasis wrapping the whole reply
+        "`CORRECT`",  # backtick wrapping the whole reply
+        '"CORRECT."',  # quotes AND a trailing period
+    ],
+)
+def test_parse_verdict_accepts_the_exact_form_with_harmless_decoration(raw: str) -> None:
+    """Fix round 3: the exact-format allow-list still accepts the prompt's own exact reply
+    even when a judge wraps it in markdown emphasis, quotes, or adds one trailing period --
+    :func:`normalize_verdict` strips exactly that, nothing more."""
+    assert parse_verdict(raw) is True
 
 
 def test_cohen_kappa() -> None:

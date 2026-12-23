@@ -11,7 +11,6 @@ prompt-injection defense).
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import logging
 import re
@@ -809,109 +808,76 @@ def parse_answer(raw: str, chunks: list[RetrievedChunk]) -> Answer:
     return Answer(text=text, citations=citations)
 
 
-_UNGROUNDED_RE = re.compile(r"\bUNGROUNDED\b")
-
-# The previous "NOT[ _-]?KEYWORD" regex only caught a negation
-# directly glued to the keyword, so it kept failing OPEN on common judge phrasings: a
-# negation split by a word or a newline ("NOT\nGROUNDED", "NOT FULLY GROUNDED"),
-# double spaces, a self-answered question ("GROUNDED? No. SUFFICIENT"), or a bare qualifier
-# with no "NOT" at all ("PARTIALLY CORRECT", "PARTIALLY GROUNDED"). Strict allow-list
-# instead: a keyword counts as positive only when none of its disqualifying shapes is
-# present -- scoped near the keyword (not the whole line) so the pre-existing, legitimate
-# "GROUNDED PARTIAL ..." sufficiency verdict (PARTIAL as its OWN separate token, AFTER
-# "GROUNDED", describing a different axis) is never affected by a word that is not actually
-# negating or qualifying THIS keyword. The "qualifier word(s) before the keyword" gap a
-# negator can bridge stops at the FIRST other recognised verdict keyword it would otherwise
-# cross (the negative lookahead below): "NOT_GROUNDED SUFFICIENT" (two independent,
-# adjacent verdicts -- a pre-existing, still-valid fixture shape) must keep SUFFICIENT
-# unaffected by the "NOT" that only ever negated GROUNDED.
-#
-# Round 2: four real gaps still let a negated verdict parse positive --
-# markdown/quote characters breaking the gap the patterns below expect right next to the
-# negator or the keyword itself (``**NOT** GROUNDED``, ``NOT "GROUNDED"`` -- fixed in
-# :func:`normalize_verdict`, which now strips them outright instead of leaving them in
-# place); a negation spelled some other way than "NOT" (``ISN'T GROUNDED``, ``UN-GROUNDED``
-# -- the hyphen becomes a space below, so this is ``UN GROUNDED`` by the time the pattern
-# runs --, ``NEITHER GROUNDED NOR SUFFICIENT``); and a bare "no"/"false" answer right after
-# the keyword with no "?" at all (``GROUNDED: NO``, ``CORRECT: NO``). The negator
-# alternation below now also recognises ``ISN'T``/``ISNT``, ``UN``, ``NEITHER`` and ``NOR``
-# (scoped exactly like ``NOT``, never bridging past another verdict keyword); a new
-# ``bare_no`` pattern catches ``KEYWORD: NO``/``KEYWORD, FALSE`` -- deliberately never
-# ``NOT``, which legitimately follows a keyword when it negates a DIFFERENT, adjacent axis
-# (the pre-existing ``"GROUNDED NOT SUFFICIENT"`` and ``"GROUNDED, NOT ENOUGH"`` fixtures
-# both keep GROUNDED positive).
-_VERDICT_KEYWORDS = ("GROUNDED", "SUFFICIENT", "CORRECT", "INSUFFICIENT")
-_NEGATOR_WORDS = "NOT|NEITHER|NOR|ISN'T|ISNT|UN"
-
-
-@functools.lru_cache(maxsize=8)
-def _verdict_patterns(
-    keyword: str,
-) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
-    """Compiled per keyword (cached): a negator (``NOT``, ``ISN'T``/``ISNT``, ``UN``,
-    ``NEITHER`` or ``NOR``) within up to two qualifier words before the keyword (``NOT
-    GROUNDED``, ``NOT FULLY GROUNDED``, ``NOT\\nCORRECT``, ``UN GROUNDED``, ``NEITHER
-    GROUNDED``) -- never bridging past another recognised verdict keyword in between; a
-    ``PARTIAL``/``PARTIALLY`` directly adjacent in front of it (an adverb weakening the
-    keyword itself -- never the reversed, separate "KEYWORD PARTIAL" token order used by the
-    sufficiency axis); a ``?`` right after it followed by ``NOT``/``NO`` (the judge asking
-    itself the verdict question and then answering no, e.g. ``"GROUNDED? No"``); or (round 2)
-    the keyword followed by a ``:``/``,`` and a bare ``NO``/``FALSE`` answer, with no ``?``
-    at all (``"GROUNDED: NO"``, ``"CORRECT: NO"``)."""
-    other_keywords = "|".join(w for w in _VERDICT_KEYWORDS if w != keyword)
-    not_crossing_other_keyword = rf"(?:(?!\b(?:{other_keywords})\b)\w+\s+)"
-    before = re.compile(
-        rf"\b(?:{_NEGATOR_WORDS})\b\s*{not_crossing_other_keyword}{{0,2}}{keyword}\b"
-    )
-    partial = re.compile(rf"\bPARTIAL(?:LY)?\b\s+{keyword}\b")
-    question = re.compile(rf"{keyword}\s*\?\s*(?:NOT|NO)\b")
-    bare_no = re.compile(rf"{keyword}\b\s*[:,]\s*(?:NO|FALSE)\b")
-    return before, partial, question, bare_no
+# Fix round 3: every prior round (1 and 2) kept widening a NEGATOR/QUALIFIER deny-list
+# (``NOT``, ``ISN'T``, ``UN``, ``NEITHER``, a bare ``KEYWORD: NO`` ...) and the DA kept
+# finding one more residual negative-shaped string that the list did not cover -- a deny-list
+# can only ever be as complete as the probing that built it. Both prompts below already
+# demand an EXACT reply shape (``_GROUNDEDNESS_SYSTEM``: "EXACTLY two words ... in this fixed
+# order"; ``_JUDGE_SYSTEM``: "exactly one word"), so this block replaces the deny-list with a
+# strict POSITIVE allow-list instead: a verdict counts as positive only when the normalised
+# text (:func:`normalize_verdict`) fullmatches the exact shape the prompt defines. Any
+# deviation at all -- an extra word, a negation however spelled, a stray colon or question
+# mark, a second contradicting line -- means the judge did not follow the format, so the
+# verdict is rejected rather than pattern-matched for a negation the deny-list might still be
+# missing.
 
 
 def normalize_verdict(raw: str) -> str:
-    """Upper-case, strip markdown emphasis and quote marks outright (round 2: so a gap
-    right next to a negator or the keyword in the disqualifying patterns
-    below still lines up exactly as if the judge had written plain text -- ``**NOT**
-    GROUNDED`` and ``NOT "GROUNDED"`` both normalise to the same ``NOT GROUNDED``, never
-    breaking the ``\\s*`` the patterns expect there), and turn ``_``/``-`` runs into a single
-    space, so every keyword and negation check below sees ``NOT GROUNDED`` the same whether
-    the judge wrote a space, an underscore or a hyphen (``\\b`` does not fire inside an
-    unbroken run of word characters, and ``_`` counts as one)."""
-    stripped = re.sub(r"[*`\"']", "", raw.upper())
-    return re.sub(r"[_\-]+", " ", stripped)
+    """Normalise a judge verdict to the exact shape its prompt defines, nothing more: strip
+    surrounding whitespace, then repeatedly strip a layer of markdown emphasis (``*``, ``_``,
+    `` ` ``) or a quote mark wrapping the WHOLE reply (a judge that echoes its one-line
+    answer inside emphasis or quotes, e.g. ``**GROUNDED**`` or ``"CORRECT"``), then one
+    trailing period, then upper-case. This never touches characters that are not at the very
+    start/end of the reply -- ``**NOT** GROUNDED`` (emphasis only around part of the line) is
+    deliberately left as `**NOT** GROUNDED`, which then simply fails the exact-format check
+    below, the same as any other malformed reply."""
+    text = raw.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in "*_`'\"":
+        text = text[1:-1].strip()
+    if text.endswith("."):
+        text = text[:-1].rstrip()
+    return text.upper()
 
 
 def verdict_is_positive(upper: str, keyword: str) -> bool:
-    """Strict fail-closed allow-list: ``keyword`` (already upper-case, e.g.
-    ``"GROUNDED"``, ``"SUFFICIENT"``, ``"CORRECT"``) counts as positive only when it is
-    present in ``upper`` (already normalised, see :func:`normalize_verdict`) and none of
-    :func:`_verdict_patterns`'s four disqualifying shapes is present. Shared by this
-    module's groundedness/sufficiency parsing and ``eval.judge.parse_verdict`` so the same
-    strict rule applies to every judge verdict in the pipeline."""
-    before, partial, question, bare_no = _verdict_patterns(keyword)
-    if (
-        before.search(upper)
-        or partial.search(upper)
-        or question.search(upper)
-        or bare_no.search(upper)
-    ):
-        return False
-    return keyword in upper
+    """Exact-format match: ``upper`` (already normalised, see :func:`normalize_verdict`) is
+    positive only when it fullmatches ``keyword`` exactly -- nothing before or after it, no
+    negation, no qualifier. Shared by ``eval.judge.parse_verdict`` for the one-word
+    ``CORRECT``/``INCORRECT`` reply; the two-word groundedness/sufficiency reply has its own
+    grammar (:data:`_GROUNDEDNESS_VERDICT_RE`, used directly by :func:`parse_groundedness` and
+    :func:`_parse_groundedness_verdict`) since a bare keyword fullmatch cannot express it."""
+    return re.fullmatch(keyword, upper) is not None
+
+
+# ``_GROUNDEDNESS_SYSTEM``'s exact reply shape: ``GROUNDED``/``NOT_GROUNDED``, OPTIONALLY
+# followed by a space and ``SUFFICIENT``/``INSUFFICIENT``/``PARTIAL`` (the second word is
+# itself optional so a bare ``"GROUNDED"``/``"NOT_GROUNDED"`` -- every pre-existing caller
+# that predates the sufficiency axis, and every exam fixture that only exercises the
+# groundedness axis -- keeps parsing exactly as before, sufficiency defaulting to
+# "sufficient"). ``PARTIAL`` alone may be followed by free text (the prompt's own third,
+# "short phrase ... naming what is missing" after ``UNCOVERED:``) with no further format
+# constraint on that phrase -- :func:`_extract_uncovered_field` /
+# :func:`_extract_partial_fallback_phrase` already parse that phrase itself and are
+# unaffected by this round; ``SUFFICIENT``/``INSUFFICIENT`` may NOT be followed by anything
+# else, so e.g. ``"GROUNDED NOT SUFFICIENT"`` or ``"GROUNDED, NOT ENOUGH"`` do not fullmatch
+# at all and fail closed on BOTH axes, same as every other malformed reply.
+_GROUNDEDNESS_VERDICT_RE = re.compile(
+    r"(?P<grounded>GROUNDED|NOT_GROUNDED)"
+    r"(?: (?P<sufficiency>SUFFICIENT|INSUFFICIENT|PARTIAL\b.*))?",
+    re.DOTALL,
+)
 
 
 def parse_groundedness(raw: str) -> bool:
-    """Strict allow-list, fails closed: ``GROUNDED`` only counts as a positive
-    verdict when none of :func:`_verdict_patterns`'s disqualifying shapes is present (covers
-    ``NOT_GROUNDED``/``NOT GROUNDED``/``NOT-GROUNDED``, ``ISN'T GROUNDED``, ``UN-GROUNDED``,
-    ``NEITHER GROUNDED NOR SUFFICIENT``, a negation split across a line break or an extra
-    word, a self-answered "GROUNDED? No", a trailing "GROUNDED: NO"/"GROUNDED: FALSE", and a
-    bare ``PARTIALLY GROUNDED`` with no "NOT" at all); ``UNGROUNDED`` (no space, so the
-    patterns above cannot see it as a separate word) is still checked explicitly."""
-    upper = normalize_verdict(raw)
-    if _UNGROUNDED_RE.search(upper):
-        return False
-    return verdict_is_positive(upper, "GROUNDED")
+    """``True`` only when the normalised reply (:func:`normalize_verdict`) fullmatches
+    :data:`_GROUNDEDNESS_VERDICT_RE` and its ``grounded`` group is exactly ``GROUNDED``.
+    Fails closed on anything else, including every variant a negator deny-list would need to
+    enumerate by hand (``NOT_GROUNDED``, ``NOT GROUNDED``, ``UNGROUNDED``, ``ISN'T GROUNDED``,
+    a negation split across a line break or an extra word, a self-answered "GROUNDED? No", a
+    trailing "GROUNDED: NO", a bare "PARTIALLY GROUNDED") -- none of these fullmatch the exact
+    format the prompt demands, so none of them need their own pattern."""
+    match = _GROUNDEDNESS_VERDICT_RE.fullmatch(normalize_verdict(raw))
+    return match is not None and match.group("grounded") == "GROUNDED"
 
 
 # F70 (block answer-empty-citations): in 3/3 eval runs, qwen2.5 (local Ollama) answered one
@@ -985,11 +951,6 @@ _PARTIAL_FALLBACK_RE = re.compile(r"\bPARTIAL\b\s*[:\-–—.,]*\s*(.+)", re.IGN
 # real word immediately after, no separator) is now left untouched, keeping the "Uncovered".
 _LEADING_UNCOVERED_MARKER_RE = re.compile(r"(?i)^[\s:\-–—.,]*UNCOVERED\b\s*(?:[:\-–—.,]+\s*|$)")
 
-# "NOT ENOUGH" negates sufficiency without using the word
-# "SUFFICIENT" at all (:func:`verdict_is_positive` cannot see it -- there is no keyword to
-# disqualify), so it needs its own explicit check alongside the strict allow-list below.
-_NOT_ENOUGH_RE = re.compile(r"\bNOT\b\s*(?:\w+\s+){0,2}ENOUGH\b")
-
 
 def _extract_uncovered_field(raw: str) -> str | None:
     """The free-text phrase after an ``UNCOVERED:`` line (``_GROUNDEDNESS_SYSTEM``'s own
@@ -1028,43 +989,35 @@ def _extract_partial_fallback_phrase(raw: str) -> str | None:
 def _parse_groundedness_verdict(raw: str) -> GroundednessVerdict:
     """Parse one ``_GROUNDEDNESS_SYSTEM``-shaped reply into a :class:`GroundednessVerdict`.
 
-    Backward compatible by construction: :func:`parse_groundedness` (the ``grounded`` half)
-    is reused verbatim, unchanged. ``sufficiency`` defaults to ``"sufficient"`` whenever
-    neither ``INSUFFICIENT`` nor ``PARTIAL`` appears in the reply -- the exact behaviour every
-    caller had before this block (a bare ``"GROUNDED"``/``"NOT_GROUNDED"`` reply, e.g. every
-    pre-existing test fake and every exam-only prepared-groundedness fixture, parses to
-    ``sufficiency="sufficient"``, so the new axis is a strict no-op for them). ``INSUFFICIENT``
-    is checked BEFORE ``PARTIAL``/``SUFFICIENT`` because it is not a substring of either of
-    the other two keywords (unlike ``"SUFFICIENT"``, which IS a substring of
-    ``"INSUFFICIENT"`` -- never checked as the first branch for that reason). A ``PARTIAL``
-    verdict tries the strict ``UNCOVERED:`` line first, then (fix round 1) the looser
-    "whatever follows the word PARTIAL" fallback (:func:`_extract_partial_fallback_phrase`) --
-    only when NEITHER yields any text does it downgrade to ``"insufficient"`` instead: DEC-094
-    requires STATING clearly what is not covered; a partial answer this function truly cannot
-    describe the gap for (a bare "GROUNDED PARTIAL", no phrase at all) is safer treated as a
-    full abstention than shown with a missing/placeholder gap statement. A verdict that
-    mentions ``SUFFICIENT`` now only counts as positive when
-    :func:`verdict_is_positive`'s strict allow-list agrees (covers ``NOT SUFFICIENT`` split
-    across a line/extra word, and a verdict that is also disqualified for ``GROUNDED`` on the
-    same line, e.g. ``"NOT FULLY GROUNDED SUFFICIENT"``); ``NOT ENOUGH`` negates sufficiency
-    even when the word ``SUFFICIENT`` itself is never written at all (``"GROUNDED, NOT
-    ENOUGH"``) -- that phrase does not touch ``GROUNDED``, which stays whatever
-    :func:`parse_groundedness` already decided."""
-    grounded = parse_groundedness(raw)
-    upper = normalize_verdict(raw)
+    Fix round 3: both axes come from ONE fullmatch of the normalised reply against
+    :data:`_GROUNDEDNESS_VERDICT_RE`. When it does not fullmatch -- any deviation at all from
+    the prompt's exact "two words, in this fixed order" shape -- BOTH axes fail closed
+    (``grounded=False``, ``sufficiency="insufficient"``): a reply whose format we cannot trust
+    is rejected outright, never partially salvaged by trusting whichever axis happens to look
+    parseable. Backward compatible by construction for every well-formed reply: a bare
+    ``"GROUNDED"``/``"NOT_GROUNDED"`` (every pre-existing test fake and every exam-only
+    prepared-groundedness fixture) still fullmatches with no second word, so
+    ``sufficiency`` still defaults to ``"sufficient"`` for them. A ``PARTIAL`` verdict tries
+    the strict ``UNCOVERED:`` line first, then (fix round 1) the looser "whatever follows the
+    word PARTIAL" fallback (:func:`_extract_partial_fallback_phrase`) -- only when NEITHER
+    yields any text does it downgrade to ``"insufficient"`` instead: DEC-094 requires STATING
+    clearly what is not covered; a partial answer this function truly cannot describe the gap
+    for (a bare "GROUNDED PARTIAL", no phrase at all) is safer treated as a full abstention
+    than shown with a missing/placeholder gap statement."""
+    match = _GROUNDEDNESS_VERDICT_RE.fullmatch(normalize_verdict(raw))
+    if match is None:
+        return GroundednessVerdict(grounded=False, sufficiency="insufficient", uncovered=None)
+    grounded = match.group("grounded") == "GROUNDED"
+    sufficiency_token = match.group("sufficiency")
     sufficiency: Literal["sufficient", "partial", "insufficient"]
     uncovered: str | None = None
-    if "INSUFFICIENT" in upper:
+    if sufficiency_token is None or sufficiency_token == "SUFFICIENT":
+        sufficiency = "sufficient"
+    elif sufficiency_token == "INSUFFICIENT":
         sufficiency = "insufficient"
-    elif "PARTIAL" in upper:
+    else:  # the PARTIAL\b.* branch
         uncovered = _extract_uncovered_field(raw) or _extract_partial_fallback_phrase(raw)
         sufficiency = "partial" if uncovered is not None else "insufficient"
-    elif _NOT_ENOUGH_RE.search(upper) or (
-        "SUFFICIENT" in upper and not verdict_is_positive(upper, "SUFFICIENT")
-    ):
-        sufficiency = "insufficient"
-    else:
-        sufficiency = "sufficient"
     return GroundednessVerdict(grounded=grounded, sufficiency=sufficiency, uncovered=uncovered)
 
 
