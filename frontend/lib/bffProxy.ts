@@ -53,6 +53,48 @@ const FORWARDED_REQUEST_HEADERS = [
 ];
 const CLIENT_IP_HEADER = "x-secrag-client-ip";
 
+// FE-M1 (bugs-now, 2026-12-23): neither this file nor the backend capped a request body
+// before T15-era review -- an anonymous, CSRF-exempt POST (`/csp-report`) with no declared
+// `Content-Length` could stream an unbounded chunked body all the way to the backend, which
+// buffered the whole thing in memory before its own size check ran. These caps are enforced
+// here too (not only on the backend) so an oversized body never even reaches the upstream
+// `fetch` call. Matches `backend/src/rag_app/api/body_limit.py`'s caps; kept as separate
+// constants on purpose (a Python module and a TypeScript one cannot share a literal).
+const CSP_REPORT_BODY_LIMIT = 8 * 1024;
+const DEFAULT_BODY_LIMIT = 64 * 1024;
+const BODY_LIMIT_OVERRIDES: Record<string, number> = { "/csp-report": CSP_REPORT_BODY_LIMIT };
+
+function bodyLimitFor(path: string): number {
+  return BODY_LIMIT_OVERRIDES[path] ?? DEFAULT_BODY_LIMIT;
+}
+
+/** Reads `stream` ahead of time, up to `limit + 1` bytes: `null` once the running total
+ * passes `limit` (the caller never forwards it anywhere), otherwise a fresh stream replaying
+ * the exact bytes read -- the only way to know a stream with no declared length stays within
+ * the cap is to read it, and reading stops the moment the cap is exceeded, so memory use is
+ * always bounded by `limit`, never by whatever the client chooses to send. */
+async function readWithinLimit(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+): Promise<ReadableStream<Uint8Array> | null> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) return null;
+    chunks.push(value);
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+}
+
 function jsonResponse(status: number, detail: string): Response {
   return new Response(JSON.stringify({ detail }), {
     status,
@@ -118,6 +160,20 @@ async function stripAccessToken(upstream: Response, headers: Headers): Promise<R
 export async function proxyToBackend(req: ProxyRequest, config: ProxyConfig): Promise<Response> {
   if (!isAllowedUpstreamPath(req.method, req.path)) return jsonResponse(404, "not found");
 
+  const limit = bodyLimitFor(req.path);
+  const declaredLength = req.headers.get("content-length");
+  let body = req.body;
+  if (declaredLength !== null) {
+    const declared = Number(declaredLength);
+    if (!Number.isFinite(declared) || declared > limit) {
+      return jsonResponse(413, "request body too large");
+    }
+  } else if (body) {
+    const capped = await readWithinLimit(body, limit);
+    if (capped === null) return jsonResponse(413, "request body too large");
+    body = capped;
+  }
+
   const fetchImpl = config.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
@@ -126,9 +182,9 @@ export async function proxyToBackend(req: ProxyRequest, config: ProxyConfig): Pr
     upstream = await fetchImpl(`${config.backendUrl}${req.path}${req.search}`, {
       method: req.method,
       headers: buildUpstreamHeaders(req, config),
-      body: req.body,
+      body,
       // Node's fetch (undici) requires `duplex` to send a streamed request body.
-      duplex: req.body ? "half" : undefined,
+      duplex: body ? "half" : undefined,
       signal: controller.signal,
     } as RequestInit & { duplex?: "half" });
   } catch (err) {
