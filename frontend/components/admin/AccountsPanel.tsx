@@ -184,16 +184,41 @@ function CreateUserForm() {
 }
 
 function CreateInviteForm({ onCreated }: { onCreated: () => void }) {
+  // department is mandatory on the backend -- whoever redeems the invite ends up in it, so a
+  // `requires_approval` department (`hr` in this demo) is filtered out here too, same rule the
+  // backend itself enforces (400): the invite can never pre-grant an approval-gated department.
+  const [departments, setDepartments] = useState<DepartmentOut[]>([]);
+  const [departmentId, setDepartmentId] = useState("");
+  const [departmentsError, setDepartmentsError] = useState<string | null>(null);
   const [link, setLink] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    adminListDepartments()
+      .then((res) => {
+        if (cancelled) return;
+        const assignable = res.departments.filter((d) => !d.requires_approval);
+        setDepartments(assignable);
+        setDepartmentId(assignable[0]?.id ?? "");
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDepartmentsError(err instanceof ApiError ? err.message : "Could not load departments.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function onCreate() {
     setError(null);
     setLink(null);
     setSubmitting(true);
     try {
-      const res = await adminCreateInvite();
+      const res = await adminCreateInvite(departmentId);
       setLink(res.register_link);
       onCreated();
     } catch (err) {
@@ -209,10 +234,26 @@ function CreateInviteForm({ onCreated }: { onCreated: () => void }) {
       <p className="text-xs text-vault-text-muted">
         Default 72 hours, maximum 7 days. The link can be used exactly once.
       </p>
+      <label className="text-xs text-vault-text-muted">
+        Department
+        <select
+          required
+          value={departmentId}
+          onChange={(e) => setDepartmentId(e.target.value)}
+          className="mt-1 w-full border border-vault-steel-dark bg-transparent px-2 py-1 text-vault-steel-light"
+        >
+          {departments.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {departmentsError && <p className="text-xs text-vault-danger-text">{departmentsError}</p>}
       <button
         type="button"
         onClick={onCreate}
-        disabled={submitting}
+        disabled={submitting || !departmentId}
         className="w-fit cursor-pointer border border-vault-amber px-3 py-1 text-xs tracking-[0.1em] text-vault-amber disabled:opacity-50"
       >
         Create invite

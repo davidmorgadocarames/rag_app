@@ -1350,10 +1350,25 @@ def admin_create_invite(
 
     T15.14.1 (block 15-switches-be): the SAME ``accounts:freeze_creation`` switch as
     ``admin_create_user`` above also freezes invite creation -- one switch for "no new
-    accounts right now", whichever of the two paths an admin would otherwise use."""
+    accounts right now", whichever of the two paths an admin would otherwise use.
+
+    Mandatory department (same invariant as ``admin_create_user``): checked before anything
+    is written -- a ``requires_approval`` department (``hr`` in this demo) can never be
+    pre-granted through an invite link either; nothing is persisted when this is rejected."""
     if is_account_creation_frozen(session):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "account creation is frozen")
-    invite_id, raw_token, expires_at = create_invite(session, admin.id, ttl_hours=request.ttl_hours)
+    department = session.get(Department, request.department_id)
+    if department is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown department")
+    if department.requires_approval:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "this department requires a second admin's approval -- create the account"
+            " with another department first, then request it",
+        )
+    invite_id, raw_token, expires_at = create_invite(
+        session, admin.id, department_id=department.id, ttl_hours=request.ttl_hours
+    )
     audit.record_event(
         session,
         audit.EVENT_INVITE_CREATED,

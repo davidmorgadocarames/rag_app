@@ -46,29 +46,46 @@ INVITE_RETENTION_DAYS = 30
 
 
 def create_invite(
-    session: Session, created_by: uuid.UUID, *, ttl_hours: int = INVITE_DEFAULT_TTL_HOURS
+    session: Session,
+    created_by: uuid.UUID,
+    *,
+    department_id: uuid.UUID,
+    ttl_hours: int = INVITE_DEFAULT_TTL_HOURS,
 ) -> tuple[uuid.UUID, str, dt.datetime]:
     """Returns ``(invite id, RAW token, expires_at)`` -- the raw token is shown to the admin
     exactly once by the caller (``POST /admin/invites``' response) and never stored, logged,
-    audited or metric-labelled anywhere (only ``hash_token(raw_token)`` is persisted)."""
+    audited or metric-labelled anywhere (only ``hash_token(raw_token)`` is persisted).
+
+    ``department_id`` is a required keyword with no default: the department the issuing admin
+    chose for whoever redeems this invite (checked by the caller against a live `Department`
+    row and its `requires_approval` flag -- this function trusts the id it is given, exactly
+    like every other FK it writes)."""
     raw_token = generate_verification_token()
     expires_at = dt.datetime.now(dt.UTC) + dt.timedelta(hours=ttl_hours)
     invite = SignupInvite(
-        token_hash=hash_token(raw_token), created_by=created_by, expires_at=expires_at
+        token_hash=hash_token(raw_token),
+        created_by=created_by,
+        department_id=department_id,
+        expires_at=expires_at,
     )
     session.add(invite)
     session.flush()
     return invite.id, raw_token, expires_at
 
 
-def redeem_invite(session: Session, raw_token: str) -> uuid.UUID | None:
+def redeem_invite(session: Session, raw_token: str) -> tuple[uuid.UUID, uuid.UUID | None] | None:
     """X10 (no TOCTOU): ONE atomic ``UPDATE ... WHERE redeemed_at IS NULL AND revoked_at IS
-    NULL AND expires_at > now() RETURNING id``. Returns the invite's own id when THIS call is
-    the one that claimed it; ``None`` for an unknown, expired, revoked or already-redeemed
-    token -- all four are INDISTINGUISHABLE by design (see
-    ``rag_app.api.auth.register``'s own "same generic 403 whatever the reason" contract)."""
+    NULL AND expires_at > now() RETURNING id, department_id`` -- the department travels in the
+    SAME statement, never a follow-up SELECT. Returns ``(invite id, department_id)`` when THIS
+    call is the one that claimed it; ``None`` for an unknown, expired, revoked or
+    already-redeemed token -- all four are INDISTINGUISHABLE by design (see
+    ``rag_app.api.auth.register``'s own "same generic 403 whatever the reason" contract).
+    ``department_id`` itself can only be ``None`` for a row this codebase's own migration
+    could not safely assign one to at backfill time -- such rows were revoked by that same
+    migration, so in practice a successful claim never carries a ``None`` department; the
+    caller still checks, fail-closed, rather than assuming it."""
     now = dt.datetime.now(dt.UTC)
-    return session.execute(
+    row = session.execute(
         update(SignupInvite)
         .where(
             SignupInvite.token_hash == hash_token(raw_token),
@@ -77,8 +94,9 @@ def redeem_invite(session: Session, raw_token: str) -> uuid.UUID | None:
             SignupInvite.expires_at > now,
         )
         .values(redeemed_at=now)
-        .returning(SignupInvite.id)
-    ).scalar()
+        .returning(SignupInvite.id, SignupInvite.department_id)
+    ).first()
+    return (row[0], row[1]) if row is not None else None
 
 
 def revoke_invite(session: Session, invite_id: uuid.UUID) -> bool:

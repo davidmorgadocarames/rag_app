@@ -8,7 +8,9 @@ burns the invite (one transaction); ``POST /auth/register {invite}`` in ``invite
 refuses even with a valid token, every closed-signup
 outcome gets the identical generic 403; admin endpoints (create/list/revoke) require
 ``admin:users`` + step-up + CSRF; the raw token/link never reaches a log, an audit row or a
-metric label, and the list endpoint carries no token/hash; the age-based retention sweep."""
+metric label, and the list endpoint carries no token/hash; the age-based retention sweep;
+redeeming an invite assigns the department the issuing admin chose at creation time, in the
+same transaction as the new account."""
 
 from __future__ import annotations
 
@@ -27,7 +29,7 @@ from rag_app import metrics
 from rag_app.admin import create_admin
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
-from rag_app.db.models import AuditEvent, Department, SignupInvite, User
+from rag_app.db.models import AuditEvent, Department, SignupInvite, User, UserDepartment
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.invites import (
     INVITE_RETENTION_DAYS,
@@ -75,11 +77,19 @@ def _csrf_header(response) -> dict[str, str]:  # noqa: ANN001
 
 
 def _department_id(engine: Engine, code: str = "engineering") -> str:
-    """T21.1.4 (block 21-B): ``department_id`` is now mandatory on ``POST /admin/users``."""
+    """``department_id`` is mandatory on ``POST /admin/users`` and ``POST /admin/invites``."""
     with Session(engine) as session:
         dept = session.scalar(select(Department).where(Department.code == code))
         assert dept is not None, f"seed department {code!r} missing"
         return str(dept.id)
+
+
+def _department_uuid(session: Session, code: str = "engineering") -> uuid.UUID:
+    """Same lookup as ``_department_id`` above, but for a caller that already has an open
+    ``session`` and wants a real ``uuid.UUID`` to pass straight into ``create_invite``."""
+    dept = session.scalar(select(Department).where(Department.code == code))
+    assert dept is not None, f"seed department {code!r} missing"
+    return dept.id
 
 
 def _stepped_up_admin(db_engine: Engine, client: TestClient) -> tuple[dict[str, str], uuid.UUID]:
@@ -108,13 +118,15 @@ def test_create_invite_stores_only_the_hash(api_env: Engine) -> None:
     with Session(api_env) as session:
         admin_user = create_admin(session, f"a-{uuid.uuid4().hex[:8]}@example.test", _password())
         admin_id = admin_user.id
-        invite_id, raw_token, expires_at = create_invite(session, admin_id)
+        dept_id = _department_uuid(session)
+        invite_id, raw_token, expires_at = create_invite(session, admin_id, department_id=dept_id)
         session.commit()
         row = session.get(SignupInvite, invite_id)
         assert row is not None
         assert row.token_hash != raw_token
         assert raw_token not in row.token_hash
         assert row.created_by == admin_id
+        assert row.department_id == dept_id
         assert row.expires_at == expires_at
 
 
@@ -122,12 +134,14 @@ def test_redeem_invite_is_single_use(api_env: Engine) -> None:
     with Session(api_env) as session:
         admin_user = create_admin(session, f"a-{uuid.uuid4().hex[:8]}@example.test", _password())
         admin_id = admin_user.id
-        _, raw_token, _ = create_invite(session, admin_id)
+        dept_id = _department_uuid(session)
+        _, raw_token, _ = create_invite(session, admin_id, department_id=dept_id)
         session.commit()
 
         claimed = redeem_invite(session, raw_token)
         session.commit()
         assert claimed is not None
+        assert claimed[1] == dept_id
 
         second = redeem_invite(session, raw_token)
         session.commit()
@@ -138,10 +152,13 @@ def test_redeem_invite_rejects_unknown_expired_and_revoked_tokens(api_env: Engin
     with Session(api_env) as session:
         admin_user = create_admin(session, f"a-{uuid.uuid4().hex[:8]}@example.test", _password())
         admin_id = admin_user.id
+        dept_id = _department_uuid(session)
 
         assert redeem_invite(session, "not-a-real-token") is None
 
-        expired_id, expired_token, _ = create_invite(session, admin_id, ttl_hours=1)
+        expired_id, expired_token, _ = create_invite(
+            session, admin_id, department_id=dept_id, ttl_hours=1
+        )
         session.execute(
             update(SignupInvite)
             .where(SignupInvite.id == expired_id)
@@ -150,7 +167,7 @@ def test_redeem_invite_rejects_unknown_expired_and_revoked_tokens(api_env: Engin
         session.commit()
         assert redeem_invite(session, expired_token) is None
 
-        invite_id, revoked_token, _ = create_invite(session, admin_id)
+        invite_id, revoked_token, _ = create_invite(session, admin_id, department_id=dept_id)
         session.commit()
         assert revoke_invite(session, invite_id) is True
         session.commit()
@@ -161,14 +178,15 @@ def test_revoke_invite_cannot_reopen_a_redeemed_or_already_revoked_invite(api_en
     with Session(api_env) as session:
         admin_user = create_admin(session, f"a-{uuid.uuid4().hex[:8]}@example.test", _password())
         admin_id = admin_user.id
+        dept_id = _department_uuid(session)
 
-        invite_id, raw_token, _ = create_invite(session, admin_id)
+        invite_id, raw_token, _ = create_invite(session, admin_id, department_id=dept_id)
         session.commit()
         assert redeem_invite(session, raw_token) is not None
         session.commit()
         assert revoke_invite(session, invite_id) is False  # already redeemed
 
-        invite_id2, _, _ = create_invite(session, admin_id)
+        invite_id2, _, _ = create_invite(session, admin_id, department_id=dept_id)
         session.commit()
         assert revoke_invite(session, invite_id2) is True
         session.commit()
@@ -190,12 +208,12 @@ def test_concurrent_redeem_of_the_same_invite_lets_exactly_one_through(api_env: 
     with Session(api_env) as session:
         admin_user = create_admin(session, f"a-{uuid.uuid4().hex[:8]}@example.test", _password())
         admin_id = admin_user.id
-        _, raw_token, _ = create_invite(session, admin_id)
+        _, raw_token, _ = create_invite(session, admin_id, department_id=_department_uuid(session))
         session.commit()
 
     thread_count = 8
     barrier = threading.Barrier(thread_count)
-    results: list[uuid.UUID | None] = []
+    results: list[tuple[uuid.UUID, uuid.UUID | None] | None] = []
     lock = threading.Lock()
 
     def claim() -> None:
@@ -220,9 +238,12 @@ def test_purge_expired_invites_removes_only_closed_old_rows(api_env: Engine) -> 
     with Session(api_env) as session:
         admin_user = create_admin(session, f"a-{uuid.uuid4().hex[:8]}@example.test", _password())
         admin_id = admin_user.id
+        dept_id = _department_uuid(session)
 
         # Closed long ago -> purged.
-        old_redeemed_id, old_redeemed_token, _ = create_invite(session, admin_id)
+        old_redeemed_id, old_redeemed_token, _ = create_invite(
+            session, admin_id, department_id=dept_id
+        )
         session.commit()
         redeem_invite(session, old_redeemed_token)
         session.commit()
@@ -234,7 +255,7 @@ def test_purge_expired_invites_removes_only_closed_old_rows(api_env: Engine) -> 
         session.commit()
 
         # Still open (unexpired, unredeemed, unrevoked) -> kept, however old created_at is.
-        open_id, _, _ = create_invite(session, admin_id)
+        open_id, _, _ = create_invite(session, admin_id, department_id=dept_id)
         session.commit()
         session.execute(
             update(SignupInvite)
@@ -244,7 +265,7 @@ def test_purge_expired_invites_removes_only_closed_old_rows(api_env: Engine) -> 
         session.commit()
 
         # Closed recently -> kept (within the retention window).
-        recent_id, recent_token, _ = create_invite(session, admin_id)
+        recent_id, recent_token, _ = create_invite(session, admin_id, department_id=dept_id)
         session.commit()
         redeem_invite(session, recent_token)
         session.commit()
@@ -272,11 +293,42 @@ def test_admin_create_invite_requires_step_up(api_env: Engine) -> None:
     assert response.status_code == 403
 
 
+def test_admin_create_invite_rejects_an_approval_gated_department(api_env: Engine) -> None:
+    """A ``requires_approval`` department (``hr`` in this demo) can never be pre-granted
+    through an invite link either -- same rule as ``POST /admin/users``. No invite row is
+    persisted when this is rejected -- proven by counting rows, since ``db_engine`` is shared
+    across tests in this module (other tests' own invites are already in the table)."""
+    client = _client()
+    csrf, _ = _stepped_up_admin(api_env, client)
+    with Session(api_env) as session:
+        before = session.scalar(text("SELECT count(*) FROM signup_invites"))
+    rejected = client.post(
+        "/admin/invites",
+        json={"department_id": _department_id(api_env, "hr")},
+        headers=csrf,
+    )
+    assert rejected.status_code == 400, rejected.text
+    with Session(api_env) as session:
+        after = session.scalar(text("SELECT count(*) FROM signup_invites"))
+    assert after == before
+
+
+def test_admin_create_invite_rejects_an_unknown_department(api_env: Engine) -> None:
+    client = _client()
+    csrf, _ = _stepped_up_admin(api_env, client)
+    rejected = client.post(
+        "/admin/invites", json={"department_id": str(uuid.uuid4())}, headers=csrf
+    )
+    assert rejected.status_code == 400, rejected.text
+
+
 def test_admin_create_list_and_revoke_invite(api_env: Engine) -> None:
     client = _client()
     csrf, admin_id = _stepped_up_admin(api_env, client)
 
-    created = client.post("/admin/invites", json={}, headers=csrf)
+    created = client.post(
+        "/admin/invites", json={"department_id": _department_id(api_env)}, headers=csrf
+    )
     assert created.status_code == 201, created.text
     body = created.json()
     assert "register_link=" not in str(body)  # sanity: no stray literal key name
@@ -316,9 +368,16 @@ def test_admin_create_list_and_revoke_invite(api_env: Engine) -> None:
 def test_admin_create_invite_ttl_is_bounded(api_env: Engine) -> None:
     client = _client()
     csrf, _ = _stepped_up_admin(api_env, client)
-    too_long = client.post("/admin/invites", json={"ttl_hours": 24 * 7 + 1}, headers=csrf)
+    dept_id = _department_id(api_env)
+    too_long = client.post(
+        "/admin/invites",
+        json={"department_id": dept_id, "ttl_hours": 24 * 7 + 1},
+        headers=csrf,
+    )
     assert too_long.status_code == 422
-    too_short = client.post("/admin/invites", json={"ttl_hours": 0}, headers=csrf)
+    too_short = client.post(
+        "/admin/invites", json={"department_id": dept_id, "ttl_hours": 0}, headers=csrf
+    )
     assert too_short.status_code == 422
 
 
@@ -330,7 +389,12 @@ def test_register_with_a_valid_invite_succeeds_in_invite_mode_only(
 ) -> None:
     client = _client()
     csrf, _ = _stepped_up_admin(api_env, client)
-    created = client.post("/admin/invites", json={}, headers=csrf)
+    dept_code = "software"
+    created = client.post(
+        "/admin/invites",
+        json={"department_id": _department_id(api_env, dept_code)},
+        headers=csrf,
+    )
     link = created.json()["register_link"]
     raw_token = link.rsplit("invite=", 1)[1]
 
@@ -340,7 +404,16 @@ def test_register_with_a_valid_invite_succeeds_in_invite_mode_only(
     )
     assert response.status_code == 202, response.text
     with Session(api_env) as session:
-        assert session.scalar(select(User).where(User.email == email)) is not None
+        user = session.scalar(select(User).where(User.email == email))
+        assert user is not None
+        # RED on old code: before this block, redeeming an invite left no membership row at
+        # all -- the new user now belongs to exactly the department the admin chose.
+        memberships = session.scalars(
+            select(Department.code)
+            .join(UserDepartment, UserDepartment.department_id == Department.id)
+            .where(UserDepartment.user_id == user.id)
+        ).all()
+        assert memberships == [dept_code]
 
     # The SAME token cannot be reused by a different registration.
     reuse = client.post(
@@ -359,7 +432,9 @@ def test_register_with_a_valid_invite_still_refused_in_enterprise_mode(
 ) -> None:
     client = _client()
     csrf, _ = _stepped_up_admin(api_env, client)
-    created = client.post("/admin/invites", json={}, headers=csrf)
+    created = client.post(
+        "/admin/invites", json={"department_id": _department_id(api_env)}, headers=csrf
+    )
     invite_id = created.json()["invite_id"]
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
 
@@ -414,7 +489,9 @@ def test_daily_new_account_cap_applies_to_invite_redemptions(
     )
     assert first.status_code == 201
 
-    created = client.post("/admin/invites", json={}, headers=csrf)
+    created = client.post(
+        "/admin/invites", json={"department_id": _department_id(api_env)}, headers=csrf
+    )
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
     before = metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap")._value.get()
     response = client.post(
@@ -462,7 +539,9 @@ def test_a_failed_user_insert_does_not_burn_the_invite(api_env: Engine) -> None:
         session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
         session.commit()
 
-    created = client.post("/admin/invites", json={}, headers=csrf)
+    created = client.post(
+        "/admin/invites", json={"department_id": _department_id(api_env)}, headers=csrf
+    )
     invite_id = created.json()["invite_id"]
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
 
@@ -500,7 +579,9 @@ def test_disposable_email_refusal_with_a_valid_invite_does_not_burn_it(api_env: 
     link. Proven by redeeming the SAME raw token again afterwards for a clean signup."""
     client = _client()
     csrf, _ = _stepped_up_admin(api_env, client)
-    created = client.post("/admin/invites", json={}, headers=csrf)
+    created = client.post(
+        "/admin/invites", json={"department_id": _department_id(api_env)}, headers=csrf
+    )
     invite_id = created.json()["invite_id"]
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
 
@@ -552,7 +633,9 @@ def test_signup_velocity_refusal_with_a_valid_invite_does_not_burn_it(
     app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
     client = TestClient(app, base_url=BASE_URL)
     csrf, _ = _stepped_up_admin(api_env, client)
-    created = client.post("/admin/invites", json={}, headers=csrf)
+    created = client.post(
+        "/admin/invites", json={"department_id": _department_id(api_env)}, headers=csrf
+    )
     invite_id = created.json()["invite_id"]
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
 
@@ -591,7 +674,9 @@ def test_invite_redeemed_audit_row_has_no_token_and_is_keyed_by_the_new_account(
 ) -> None:
     client = _client()
     csrf, _ = _stepped_up_admin(api_env, client)
-    created = client.post("/admin/invites", json={}, headers=csrf)
+    created = client.post(
+        "/admin/invites", json={"department_id": _department_id(api_env)}, headers=csrf
+    )
     invite_id = created.json()["invite_id"]
     raw_token = created.json()["register_link"].rsplit("invite=", 1)[1]
     email = f"audit-{uuid.uuid4().hex[:10]}@example.test"

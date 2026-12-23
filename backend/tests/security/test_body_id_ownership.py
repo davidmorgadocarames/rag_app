@@ -88,6 +88,11 @@ NOT_OWNED_BODY_ID_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
         # `validate_rollout_target` for `feature_id`.
         ("POST", "/admin/users", "department_id"),
         ("POST", "/admin/users/{user_id}/departments", "department_id"),
+        # Same reasoning as the two entries above: the admin chooses the department a
+        # redeemed invite will grant, not a per-requester owned object -- gated by
+        # `admin:users` + MFA step-up + CSRF, and the route 400s on an unknown/approval-gated
+        # department id before anything is written.
+        ("POST", "/admin/invites", "department_id"),
     }
 )
 

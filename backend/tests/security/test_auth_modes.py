@@ -144,11 +144,25 @@ def test_auth_allow_open_signup_restores_the_old_behaviour(
     monkeypatch.setenv("AUTH_MODE", "enterprise")
     monkeypatch.setenv("AUTH_ALLOW_OPEN_SIGNUP", "true")
     client = _client()
-    response = client.post(
-        "/auth/register",
-        json={"email": f"open-{uuid.uuid4().hex[:8]}@example.test", "password": _password()},
-    )
+    email = f"open-{uuid.uuid4().hex[:8]}@example.test"
+    response = client.post("/auth/register", json={"email": email, "password": _password()})
     assert response.status_code == 202
+
+    # RED on old code: before this block, a dev-only open-signup account got no department
+    # at all -- it now gets exactly the placeholder (read from `is_demo`, never the literal
+    # code), same "no account left without a department" invariant admin-created accounts
+    # already had.
+    with Session(api_env) as session:
+        from rag_app.db.models import UserDepartment
+
+        user = session.scalar(select(User).where(User.email == email))
+        assert user is not None
+        memberships = session.scalars(
+            select(Department.code)
+            .join(UserDepartment, UserDepartment.department_id == Department.id)
+            .where(UserDepartment.user_id == user.id)
+        ).all()
+        assert memberships == ["demo"]
 
 
 # --- T15.9.2: admin-created accounts ---------------------------------------------------------

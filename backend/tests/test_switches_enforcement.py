@@ -216,7 +216,11 @@ def test_invite_creation_is_also_refused_while_frozen(db_engine: Engine) -> None
     admin_headers = _admin_headers(db_engine)
     _set_switch(client, admin_headers, store.accounts_freeze_creation_id(), "accounts")
 
-    response = client.post("/admin/invites", headers=admin_headers, json={})
+    response = client.post(
+        "/admin/invites",
+        headers=admin_headers,
+        json={"department_id": _department_id(db_engine)},
+    )
     assert response.status_code == 403
     assert "frozen" in response.text
 

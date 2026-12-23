@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 
 from rag_app import audit
 from rag_app.crypto import generate_user_key, wrap_key
-from rag_app.db.models import User, UserKey
+from rag_app.db.models import Department, User, UserDepartment, UserKey
 from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
 from rag_app.password_policy import validate_password
 from rag_app.security import hash_password
@@ -89,6 +89,14 @@ def create_verified_user(session: Session, email: str, password: str, *, role: s
     session.add(user)
     session.flush()
     session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
+    # Every account gets exactly one department -- this CLI has no admin-chosen input to read
+    # one from (an operator running it is not "an admin picking a department for someone
+    # else"), so both the real admin-bootstrap path and the demo-account path always get the
+    # placeholder, read from the `is_demo` flag, never a hard-coded code.
+    demo_department_id = session.scalar(select(Department.id).where(Department.is_demo))
+    if demo_department_id is None:  # pragma: no cover - defensive, seed always exists
+        raise AdminCreateError("no placeholder department seeded -- run the migrations first")
+    session.add(UserDepartment(user_id=user.id, department_id=demo_department_id))
     if role == ADMIN_ROLE:
         # T15.3.2 ("role change"): the admin bootstrap CLI is the ONLY code path that ever
         # writes role='admin' (see the module docstring) -- this is that event. Not fired for

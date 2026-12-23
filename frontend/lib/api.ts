@@ -588,11 +588,16 @@ export interface AdminCreateInviteResponse {
   expires_at: string;
 }
 
-export function adminCreateInvite(ttlHours?: number): Promise<AdminCreateInviteResponse> {
-  return request("/admin/invites", {
-    method: "POST",
-    body: ttlHours ? JSON.stringify({ ttl_hours: ttlHours }) : JSON.stringify({}),
-  });
+// `department_id` is mandatory on the backend (every account created from a redeemed invite
+// needs one, no exceptions) -- the caller (components/admin/AccountsPanel.tsx) always has one
+// picked before this is ever called, same shape as `adminCreateUser` above.
+export function adminCreateInvite(
+  departmentId: string,
+  ttlHours?: number,
+): Promise<AdminCreateInviteResponse> {
+  const body: Record<string, string | number> = { department_id: departmentId };
+  if (ttlHours) body.ttl_hours = ttlHours;
+  return request("/admin/invites", { method: "POST", body: JSON.stringify(body) });
 }
 
 export type AdminInviteStatus = "pending" | "redeemed" | "revoked" | "expired";

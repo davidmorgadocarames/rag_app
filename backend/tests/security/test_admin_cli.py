@@ -11,7 +11,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from rag_app.admin import AdminCreateError, create_admin, create_verified_user, main
-from rag_app.db.models import User, UserKey
+from rag_app.db.models import Department, User, UserDepartment, UserKey
 from rag_app.erasure import request_erasure
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
@@ -44,6 +44,27 @@ def test_create_admin_sets_role_admin_verified_and_a_data_key(
         assert row is not None and row.role == "admin" and row.email_verified
         key = session.scalar(select(UserKey).where(UserKey.user_id == user.id))
         assert key is not None  # crypto-shred erasure needs a data key, same as register
+
+
+def test_create_admin_assigns_exactly_the_placeholder_department(
+    db_engine: Engine, master_key: str
+) -> None:
+    """RED on old code: this CLI has no admin-chosen input to read a department from (an
+    operator running it is not "an admin picking a department for someone else"), so the
+    bootstrap admin itself always gets the placeholder, read from the ``is_demo`` flag, never
+    a hard-coded code."""
+    email = _email()
+    with Session(db_engine) as session:
+        user = create_admin(session, email, "correct horse battery staple")
+        user_id = user.id
+
+    with Session(db_engine) as session:
+        memberships = session.scalars(
+            select(Department.code)
+            .join(UserDepartment, UserDepartment.department_id == Department.id)
+            .where(UserDepartment.user_id == user_id)
+        ).all()
+        assert memberships == ["demo"]
 
 
 def test_create_admin_refuses_a_duplicate_email(db_engine: Engine, master_key: str) -> None:
@@ -105,6 +126,23 @@ def test_create_verified_user_with_role_user_is_a_normal_verified_account(
         assert row is not None and row.role == "user" and row.email_verified
         key = session.scalar(select(UserKey).where(UserKey.user_id == user.id))
         assert key is not None
+
+
+def test_create_verified_user_demo_account_gets_exactly_the_placeholder_department(
+    db_engine: Engine, master_key: str
+) -> None:
+    email = _email()
+    with Session(db_engine) as session:
+        user = create_verified_user(session, email, "a-strong-random-password-1234", role="user")
+        user_id = user.id
+
+    with Session(db_engine) as session:
+        memberships = session.scalars(
+            select(Department.code)
+            .join(UserDepartment, UserDepartment.department_id == Department.id)
+            .where(UserDepartment.user_id == user_id)
+        ).all()
+        assert memberships == ["demo"]
 
 
 def test_demo_account_cli_shows_the_generated_password_exactly_once_never_logged(

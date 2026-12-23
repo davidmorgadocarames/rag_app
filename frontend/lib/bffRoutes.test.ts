@@ -192,7 +192,9 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   // T21.1.4 (block 21-B): department_id is now mandatory -- any non-empty id is fine here,
   // this guard only ever inspects the method+path a call resolves to, never the body.
   adminCreateUser: () => api.adminCreateUser("new@example.test", "dept-1"),
-  adminCreateInvite: () => api.adminCreateInvite(72),
+  // department_id is mandatory here too -- any non-empty id is fine, this guard only ever
+  // inspects the method+path a call resolves to, never the body.
+  adminCreateInvite: () => api.adminCreateInvite("dept-1", 72),
   adminListInvites: () => api.adminListInvites(),
   adminRevokeInvite: () => api.adminRevokeInvite("invite-1"),
   adminLabRun: () => api.adminLabRun(),

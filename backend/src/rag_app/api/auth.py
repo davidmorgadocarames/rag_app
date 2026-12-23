@@ -39,7 +39,15 @@ from rag_app.api.schemas import (
 from rag_app.config import get_settings
 from rag_app.crypto import generate_user_key, wrap_key
 from rag_app.csrf import CSRF_COOKIE_NAME, csrf_token, require_csrf, require_origin
-from rag_app.db.models import EmailVerificationToken, PasswordResetToken, User, UserKey, UserMfa
+from rag_app.db.models import (
+    Department,
+    EmailVerificationToken,
+    PasswordResetToken,
+    User,
+    UserDepartment,
+    UserKey,
+    UserMfa,
+)
 from rag_app.emailer import (
     send_already_registered_email,
     send_password_reset_email,
@@ -299,6 +307,7 @@ def register(
     settings = get_settings()
     invite_claimed = False
     invite_id: uuid.UUID | None = None
+    invite_department_id: uuid.UUID | None = None
     if not settings.auth_allow_open_signup:
         if settings.auth_mode == "invite" and request.invite:
             if not reserve_new_account(session, settings.new_account_daily_cap):
@@ -308,11 +317,25 @@ def register(
                 raise HTTPException(
                     status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached"
                 )
-            invite_id = redeem_invite(session, request.invite)
-            if invite_id is None:
+            redeemed = redeem_invite(session, request.invite)
+            if redeemed is None:
                 # Not yet committed (X10: the redeem attempt matched zero rows, nothing to
                 # undo) -- only the ALREADY-COMMITTED cap reservation above needs giving back.
                 release_new_account(session, settings.new_account_daily_cap)
+                metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="auth_mode_invite").inc()
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
+            invite_id, invite_department_id = redeemed
+            if invite_department_id is None:
+                # Fail-closed, not fail-open: a redeemed invite that cannot resolve to a real
+                # department (a corrupted/deleted FK -- never expected in practice, every row
+                # that could reach this point either carries one or was already revoked by the
+                # migration that added the column) must never produce an account with no
+                # membership. The redeem above is an UNCOMMITTED update on THIS session --
+                # roll it back first (same reasoning as the high-risk branch below) before the
+                # cap reservation's own commit, so this invite is not silently burned either.
+                session.rollback()
+                release_new_account(session, settings.new_account_daily_cap)
+                logger.error("register: invite redeemed with no resolvable department")
                 metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="auth_mode_invite").inc()
                 raise HTTPException(status.HTTP_403_FORBIDDEN, "signup blocked by risk check")
             invite_claimed = True
@@ -371,6 +394,20 @@ def register(
         session.add(user)
         session.flush()
         session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
+        # Every account gets exactly one membership row at creation, in the SAME transaction
+        # as the account itself -- "no account left without a department" by construction,
+        # never a follow-up step that could be skipped. An invite-redeemed account gets the
+        # department the issuing admin chose; dev-only open signup (no invite at all) gets the
+        # placeholder, read from the `is_demo` flag, never a hard-coded code -- own files and
+        # typed text only, same boundary `rag_app.authz.effective_permissions` enforces.
+        if invite_claimed:
+            assert invite_department_id is not None  # checked above before invite_claimed=True
+            session.add(UserDepartment(user_id=user.id, department_id=invite_department_id))
+        else:
+            demo_department_id = session.scalar(select(Department.id).where(Department.is_demo))
+            if demo_department_id is None:  # pragma: no cover - defensive, seed always exists
+                raise RuntimeError("no placeholder department seeded")
+            session.add(UserDepartment(user_id=user.id, department_id=demo_department_id))
         session.add(
             EmailVerificationToken(
                 user_id=user.id,

@@ -660,7 +660,19 @@ class SignupInvite(Base):
     pseudonymisation step (nulls it leaf-first, before the admin's own ``users`` row is
     removed) -- same split as ``AdminAction.admin_user_id``. ``redeemed_at``/``revoked_at``
     are each set by their own single atomic ``UPDATE ... WHERE ... RETURNING`` (X10, see
-    ``rag_app.invites.redeem_invite``/``revoke_invite``) -- never a SELECT-then-UPDATE."""
+    ``rag_app.invites.redeem_invite``/``revoke_invite``) -- never a SELECT-then-UPDATE.
+
+    ``department_id`` (the migration adding this column): the department the issuing admin
+    chose for whoever redeems this invite -- assigned to the new account in
+    the SAME transaction as the redemption (``rag_app.api.auth.register``). Nullable at the
+    database level for now (the expand half of an expand/contract split, see
+    docs/DEFINITION_OF_DONE.md "Expand/contract": a `NOT NULL` add on an existing table can
+    break an old, still-deployed image that does not set it) -- the column is NOT NULL in
+    practice because every write path that can still reach ``redeem_invite`` always sets it
+    (``rag_app.invites.create_invite`` takes it as a required keyword, no default; the
+    migration backfills or revokes every pre-existing row so none can ever be redeemed with a
+    missing value). A later promotion's own migration narrows this to `NOT NULL` once no
+    older image reads the old shape."""
 
     __tablename__ = "signup_invites"
 
@@ -668,6 +680,9 @@ class SignupInvite(Base):
     token_hash: Mapped[str] = mapped_column(String, unique=True, index=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("departments.id"), nullable=True, index=True
     )
     expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
     redeemed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

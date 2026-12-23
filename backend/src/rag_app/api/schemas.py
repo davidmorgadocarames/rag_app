@@ -484,8 +484,15 @@ class AdminCreateUserResponse(BaseModel):
 class AdminCreateInviteRequest(StrictModel):
     """Changes-since-plan item (a): default 72h, max 7 days (168h) -- bounded here so an
     out-of-range value is rejected with a plain 422, never reaching
-    ``rag_app.invites.create_invite``."""
+    ``rag_app.invites.create_invite``.
 
+    ``department_id``: mandatory, same invariant as ``AdminCreateUserRequest`` -- every account
+    needs a department, including one created through a redeemed invite, so the admin chooses
+    it when the invite is created, not after the fact. Must name a department whose
+    ``requires_approval`` is ``False`` (checked in the route, not here): an invite can never
+    pre-grant an approval-gated department."""
+
+    department_id: uuid.UUID
     ttl_hours: int = Field(default=72, ge=1, le=24 * 7)
 
 
