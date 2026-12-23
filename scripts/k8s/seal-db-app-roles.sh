@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# k8s-db-least-priv (review H1+M3+M8): seals the 4 new least-privilege DB credential keys
+# Least-privilege DB credential rewiring (review H1+M3+M8): seals the 4 new credential keys
 # (SECRAG_APP_PASSWORD, SECRAG_APP_DATABASE_URL, SECRAG_RETENTION_PASSWORD,
 # SECRAG_RETENTION_DATABASE_URL) into the EXISTING app-secrets SealedSecret document inside
 # deploy/k8s/overlays/local/sealed-secrets.yaml -- that file carries SIX SealedSecret documents
@@ -17,8 +17,8 @@
 # outside this k3d cluster ... never printed to a file, never reused anywhere else".
 #
 # MUST be run by a human, in their own terminal, against the already-running k3d cluster
-# (scripts/k8s/cluster-up.sh / cluster-start.sh) -- never by an agent (F43: no agent reads,
-# prints or generates real/cluster-bound secret material). This script never prints a generated
+# (scripts/k8s/cluster-up.sh / cluster-start.sh) -- never by an agent: no agent reads, prints or
+# generates real/cluster-bound secret material. This script never prints a generated
 # credential value, a connection string, or a key name -- only "sealed 4 keys" at the end.
 #
 # Refuses outright if any of the 4 keys already exist in app-secrets, unless `--rotate` is

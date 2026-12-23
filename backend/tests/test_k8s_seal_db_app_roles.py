@@ -1,4 +1,4 @@
-"""``scripts/k8s/seal-db-app-roles.sh`` (review H1+M3+M8, human-only seal step, F43): the script
+"""``scripts/k8s/seal-db-app-roles.sh`` (review H1+M3+M8, human-only seal step): the script
 builds the 4 new least-privilege DB credential keys and merges them into the EXISTING
 ``app-secrets`` SealedSecret document, refuses to overwrite a key that already exists unless
 ``--rotate``, and never prints a plaintext credential, connection string or key name.
@@ -59,8 +59,7 @@ spec:
 
 def _fixture_target(tmp_path: Path, *, existing_keys: tuple[str, ...] = ()) -> Path:
     # Built at runtime from os.urandom, never a literal ciphertext-shaped string in this
-    # tracked test file (F107/F109) -- and only ever written to pytest's own tmp_path, never
-    # committed.
+    # tracked test file, and only ever written to pytest's own tmp_path -- never committed.
     existing_value = "Zg" + os.urandom(24).hex()
     text = FIXTURE_APP_SECRETS.format(existing_value=existing_value)
     for key in existing_keys:
