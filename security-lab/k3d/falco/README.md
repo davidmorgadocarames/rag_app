@@ -41,7 +41,7 @@ load — nothing here is applied as part of this change.
 
 The LaTeX compiler service these rules target has not been deployed anywhere this project
 runs (no such Deployment exists in `deploy/k8s/` at the time this directory was written).
-`rules.yaml` follows PARALLEL_PLAN's own `touches` for that future block
+`rules.yaml` follows the manifest paths already planned for that future deployment
 (`deploy/k8s/base/texcompile/**`, `docker/texcompile/**`) and assumes the pod will be named
 `texcompile...`; whoever brings that pod up should check the `k8s.pod.name startswith`
 prefix in the `tex_compiler_pod` macro in `rules.yaml` still matches, and should run these

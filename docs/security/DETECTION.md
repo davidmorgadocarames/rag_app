@@ -91,7 +91,8 @@ from this block.
 
 **Boundary, stated plainly rather than claimed:** the LaTeX compiler pod these rules target
 is not deployed in this environment yet (the service that would run it has not merged); its
-expected name (`texcompile...`) follows PARALLEL_PLAN's own `touches` for that future block.
+expected name (`texcompile...`) follows the manifest paths already planned for that future
+deployment (`deploy/k8s/base/texcompile/**`, `docker/texcompile/**`).
 The rule group's logic is proven against a stand-in event (a synthetic "shell spawned in a
 pod named like the future compiler deployment" fixture) in
 `backend/tests/security/test_falco_compiler_rules.py` (lives under `backend/tests/` so the

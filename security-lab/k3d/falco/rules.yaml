@@ -12,8 +12,9 @@
 #
 # The compiler-pod group below targets the LaTeX compiler service's pod. That service is not
 # deployed in this environment yet, so the exact pod name is not known for certain; this file
-# follows PARALLEL_PLAN's own `touches` for that future block (`deploy/k8s/base/texcompile/**`,
-# `docker/texcompile/**`), so the pod is assumed to be named "texcompile..." -- update the
+# follows the manifest paths already planned for that future deployment
+# (`deploy/k8s/base/texcompile/**`, `docker/texcompile/**`), so the pod is assumed to be named
+# "texcompile..." -- update the
 # `k8s.pod.name startswith` prefix below once that deployment exists if it is named
 # differently. The prefix lives in exactly one place (the `tex_compiler_pod` macro below) so
 # a rename only touches one line.
