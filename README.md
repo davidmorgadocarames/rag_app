@@ -114,7 +114,7 @@ this project is built around them:
 
 ### Current evaluation baseline
 
-| Retrieval recall | Faithfulness | Correctness vs ground truth | Correct abstention |
+| Retrieval recall | Citation validity | Correctness vs ground truth | Correct abstention |
 |:---:|:---:|:---:|:---:|
 | 1.0 | 1.0 | 0.9 | 1.0 |
 

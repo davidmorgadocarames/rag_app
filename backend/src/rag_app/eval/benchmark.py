@@ -1,7 +1,7 @@
 """Benchmark: simple pipeline vs agentic router, on the golden set.
 
 Runs both pipelines over the golden set, measuring the same quality metrics
-(retrieval, faithfulness, correctness, abstention) plus wall-clock latency. The
+(retrieval, citation validity, correctness, abstention) plus wall-clock latency. The
 router is only worth keeping if it improves quality without unacceptable latency.
 The correctness judge is excluded from the latency (it is eval overhead, not user
 latency).
@@ -122,7 +122,7 @@ def run_pipeline(
 
 
 def _print_table(reports: list[PipelineReport]) -> None:
-    cols = ["correctness", "faithfulness", "retrieval_recall", "correct_abstention"]
+    cols = ["correctness", "citation_validity", "retrieval_recall", "correct_abstention"]
     header = f"{'pipeline':10} " + " ".join(f"{c:>18}" for c in cols)
     header += f" {'mean_lat_s':>11} {'max_lat_s':>10} {'rewrites':>9}"
     print(header)

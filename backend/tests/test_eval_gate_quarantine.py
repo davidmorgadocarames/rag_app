@@ -135,7 +135,7 @@ def test_quarantinable_metrics_allow_list_is_pinned() -> None:
     assert gate.QUARANTINABLE_METRICS == frozenset(
         {
             "correctness",
-            "faithfulness",
+            "citation_validity",
             "intent_accuracy",
             "follow_up_resolution",
             "conversational_reply_rate",
@@ -322,7 +322,7 @@ def test_two_entries_for_the_same_id_but_different_metrics_are_both_allowed(
     """Negative control: the duplicate check keys on (id, metric) together, not on id alone --
     the SAME item can legitimately be quarantined on two different metrics at once."""
     entry_a = _valid_entry(id="sqli-prepared", metric="correctness")
-    entry_b = _valid_entry(id="sqli-prepared", metric="faithfulness")
+    entry_b = _valid_entry(id="sqli-prepared", metric="citation_validity")
     path = tmp_path / "quarantine.json"
     _write(path, [entry_a, entry_b])
     entries = gate.load_quarantine(path)
@@ -372,9 +372,9 @@ def test_quarantined_ids_by_metric_groups_by_metric_name() -> None:
         )
 
     by_metric = gate._quarantined_ids_by_metric(
-        [_entry("a", "correctness"), _entry("b", "correctness"), _entry("c", "faithfulness")]
+        [_entry("a", "correctness"), _entry("b", "correctness"), _entry("c", "citation_validity")]
     )
-    assert by_metric == {"correctness": {"a", "b"}, "faithfulness": {"c"}}
+    assert by_metric == {"correctness": {"a", "b"}, "citation_validity": {"c"}}
 
 
 def test_v2_turn_id_is_dialogue_id_hash_turn_index() -> None:

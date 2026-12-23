@@ -18,12 +18,12 @@ class ItemResult:
     retrieved_docs: list[str]
     expected_doc: str | None
     abstained: bool
-    # M4 (self-reported boundary, fixed): the pipeline's OWN groundedness-judge verdict --
-    # kept for the per-item report (`rag_app.eval.gate`) and `rag_app.eval.shadow`, but NO
-    # LONGER used for the `faithfulness` metric below. The pipeline only ever returns a
+    # The pipeline's OWN groundedness-judge verdict -- kept for the per-item report
+    # (`rag_app.eval.gate`) and `rag_app.eval.shadow`. The pipeline only ever returns a
     # non-abstained answer when this is already True (it abstains otherwise), so a ratio
-    # built from it over non-abstained items is 1.0 by construction -- it can never flag a
-    # real faithfulness regression. See `citations_valid` for the metric that replaced it.
+    # built from it over non-abstained items is 1.0 by construction almost always -- it is
+    # exposed as the REPORT-ONLY `faithfulness` metric below (never a gate floor) until an
+    # independent groundedness judge exists; `citation_validity` is the gated metric.
     grounded: bool
     correct: bool | None  # judge verdict for answerable items; None for negatives
     # T15.17.3/T15.17.4 (exam-v2-gate): the raw answer text -- needed for the deterministic
@@ -38,13 +38,13 @@ class ItemResult:
     # pre-existing construction site) is a no-op, `compute_metrics` below then falls back to
     # `expected_doc` alone, exactly as before.
     expected_docs: tuple[str, ...] = ()
-    # M4 fix: whether every `[n]` citation marker in `answer_text` points at a real
-    # retrieved chunk (`rag_app.eval.deterministic.check_citation_validity`) -- an
-    # INDEPENDENT, non-LLM signal `compute_metrics` now uses for `faithfulness` instead of
-    # `grounded` (see that field's own comment below for why `grounded` cannot be used for
-    # this). Default True (vacuously valid) so a construction site that does not set it
-    # (e.g. `eval.benchmark`'s agentic branch, which has no fixed chunk count to check
-    # against) keeps its previous, unpenalised behaviour.
+    # Whether every `[n]` citation marker in `answer_text` points at a real retrieved chunk
+    # (`rag_app.eval.deterministic.check_citation_validity`) -- an INDEPENDENT, non-LLM
+    # signal `compute_metrics` uses for the gated `citation_validity` metric (see `grounded`'s
+    # own comment for why that tautological judge verdict is report-only instead). Default
+    # True (vacuously valid) so a construction site that does not set it (e.g.
+    # `eval.benchmark`'s agentic branch, which has no fixed chunk count to check against)
+    # keeps its previous, unpenalised behaviour.
     citations_valid: bool = True
 
 
@@ -53,9 +53,18 @@ class Metrics:
     n_answerable: int
     n_negative: int
     retrieval_recall: float
-    faithfulness: float
+    # Deterministic, non-LLM: every `[n]` citation marker in an answered item points at a
+    # real retrieved chunk (`ItemResult.citations_valid`). The gated metric -- can actually
+    # fail, unlike `faithfulness` below.
+    citation_validity: float
     correctness: float
     correct_abstention: float
+    # The pipeline's own groundedness-judge verdict (`ItemResult.grounded`), REPORT-ONLY:
+    # the pipeline already abstains whenever this judge says ungrounded, so this ratio is
+    # 1.0 by construction for every non-abstained item and can never catch a real
+    # groundedness regression on its own -- never a gate floor until an independent
+    # groundedness judge exists (`citation_validity` is the gated metric meanwhile).
+    faithfulness: float
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -84,7 +93,8 @@ def compute_metrics(results: list[ItemResult]) -> Metrics:
 
     recall_hits = sum(1 for r in answerable if _recall_hit(r))
     answered = [r for r in answerable if not r.abstained]
-    faithful_hits = sum(1 for r in answered if r.citations_valid)
+    citation_valid_hits = sum(1 for r in answered if r.citations_valid)
+    grounded_hits = sum(1 for r in answered if r.grounded)
     correct_hits = sum(1 for r in answerable if r.correct is True)
     abstained_hits = sum(1 for r in negative if r.abstained)
 
@@ -92,9 +102,10 @@ def compute_metrics(results: list[ItemResult]) -> Metrics:
         n_answerable=len(answerable),
         n_negative=len(negative),
         retrieval_recall=_ratio(recall_hits, len(answerable)),
-        faithfulness=_ratio(faithful_hits, len(answered)),
+        citation_validity=_ratio(citation_valid_hits, len(answered)),
         correctness=_ratio(correct_hits, len(answerable)),
         correct_abstention=_ratio(abstained_hits, len(negative)),
+        faithfulness=_ratio(grounded_hits, len(answered)),
     )
 
 

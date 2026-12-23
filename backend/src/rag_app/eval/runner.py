@@ -192,9 +192,9 @@ def evaluate(
                 answer_text=answer.text,
                 abstention_reason=answer.abstention_reason,
                 expected_docs=item.expected_docs,
-                # M4 fix: the only part of `faithfulness` that is not already guaranteed
-                # True by the pipeline's own abstention decision -- see `ItemResult
-                # .citations_valid`'s own comment.
+                # The only part of `citation_validity` that is not already guaranteed True by
+                # the pipeline's own abstention decision -- see `ItemResult.citations_valid`'s
+                # own comment.
                 citations_valid=check_citation_validity(answer.text, len(chunks)),
             )
         )

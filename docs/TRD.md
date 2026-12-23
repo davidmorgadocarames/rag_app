@@ -108,7 +108,11 @@ Retrieval and generation are measured **separately**, plus correctness against a
 ground truth (the key defense against *faithful-but-stale* answers).
 
 - **Retrieval** (deterministic, every push): context recall/precision, MRR, hit rate.
-- **Generation** (LLM-judge, PR/nightly): faithfulness, answer relevance, **correctness vs truth**.
+- **Generation**: a deterministic, non-LLM **citation validity** check (every `[n]` marker in the
+  answer points at a real retrieved chunk) is the gated metric; an LLM-judge **faithfulness**
+  (groundedness) ratio is also reported but is informational only — the pipeline already abstains
+  whenever its own judge says ungrounded, so that ratio cannot by itself catch a regression; plus
+  **correctness vs truth** (LLM-judge, PR/nightly, independent reference answer).
 - **Negative set**: correct-abstention rate on out-of-corpus questions.
 - **Judge validation**: the LLM-judge is validated against a human-labeled subset (agreement/kappa);
   `temperature=0`; re-validated whenever the judge model changes.
@@ -587,7 +591,8 @@ documented as pre-existing, not caused by this fix, in the ADR's "Known limitati
 
 - Q4 quantization; a single shared LLM; reranker on CPU.
 - **Benchmark harness** sweeps configs (chunk size, k, rerank on/off, router on/off) and reports
-  faithfulness / correctness / p95 latency / cost per query — so complexity is added by **evidence**.
+  citation validity / correctness / p95 latency / cost per query — so complexity is added by
+  **evidence**.
 - Semantic caching (invalidated on corpus change); parallelize independent tool calls.
 - **`num_ctx`**: `NUM_CTX_ANSWER`/`NUM_CTX_GROUNDEDNESS` (default 8192) bound the Ollama context
   window per call — large enough for the retrieved chunks + prompt, small enough to bound

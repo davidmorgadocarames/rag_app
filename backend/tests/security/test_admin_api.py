@@ -247,7 +247,7 @@ def test_admin_eval_reports_aggregate_metrics_only(api_env: Engine) -> None:
     body = response.json()
     assert {row["key"] for row in body["metrics"]} == {
         "retrieval_recall",
-        "faithfulness",
+        "citation_validity",
         "correctness",
         "correct_abstention",
     }

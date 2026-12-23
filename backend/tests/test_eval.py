@@ -41,16 +41,19 @@ def test_compute_metrics_all_good() -> None:
     m = compute_metrics(results)
     assert m.retrieval_recall == 1.0
     assert m.correctness == 1.0
+    assert m.citation_validity == 1.0
     assert m.faithfulness == 1.0
     assert m.correct_abstention == 1.0
     assert m.n_answerable == 2 and m.n_negative == 1
 
 
-def test_compute_metrics_faithfulness_penalizes_an_invalid_citation() -> None:
-    """M4 fix: fails on pre-fix code, where `faithfulness` was computed from `grounded`
+def test_compute_metrics_citation_validity_penalizes_an_invalid_citation() -> None:
+    """M4 fix: fails on pre-fix code, where the gated metric was computed from `grounded`
     (always True for a non-abstained answer BY CONSTRUCTION -- the pipeline abstains
     otherwise, see `ItemResult.grounded`'s own comment) and so could never drop below 1.0
-    no matter what `citations_valid` said."""
+    no matter what `citations_valid` said. `faithfulness` (built from `grounded`, report-only)
+    stays blind to the invalid citation on purpose -- that is exactly why it is never a gate
+    floor."""
     results = [
         ItemResult(
             id="a",
@@ -65,7 +68,8 @@ def test_compute_metrics_faithfulness_penalizes_an_invalid_citation() -> None:
         _answerable("doc2", ["doc2"], correct=True),
     ]
     m = compute_metrics(results)
-    assert m.faithfulness == 0.5
+    assert m.citation_validity == 0.5
+    assert m.faithfulness == 1.0
 
 
 def test_compute_metrics_penalizes_misses() -> None:
@@ -92,7 +96,8 @@ def test_abstaining_on_answerable_counts_as_incorrect() -> None:
     )
     m = compute_metrics([item])
     assert m.correctness == 0.0
-    # faithfulness has no answered items -> defaults to 1.0 (no penalty)
+    # No answered items -> both ratios default to 1.0 (no penalty)
+    assert m.citation_validity == 1.0
     assert m.faithfulness == 1.0
 
 
@@ -308,4 +313,4 @@ def test_evaluate_flags_a_hallucinated_citation_as_not_citations_valid(
 
     assert results[0].grounded is True
     assert results[0].citations_valid is False
-    assert compute_metrics(results).faithfulness == 0.0
+    assert compute_metrics(results).citation_validity == 0.0

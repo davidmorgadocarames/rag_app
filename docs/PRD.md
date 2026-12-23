@@ -33,7 +33,7 @@ evaluation gates, and CI/CD — not just a retrieval script.
 | Goal | Metric | Target (initial) |
 |------|--------|------------------|
 | Retrieve the right context | Context recall @5 | ≥ 0.80 |
-| Answer from the context | Faithfulness | ≥ 0.90 |
+| Answer from the context | Citation validity (deterministic; every `[n]` marker is real) | ≥ 0.90 |
 | Answer the actual truth | Correctness vs ground truth | ≥ 0.85 |
 | Don't hallucinate | Correct abstention rate (negative set) | ≥ 0.95 |
 | Responsiveness | p95 latency per answer | ≤ 4 s |

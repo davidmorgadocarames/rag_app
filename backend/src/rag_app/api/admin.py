@@ -156,7 +156,7 @@ from rag_app.usage_cap import today_answers
 # The eval gate's own metric keys/regression epsilon (rag_app.eval.gate): kept as a local
 # constant rather than importing the module-private ``_METRIC_KEYS``/``_REGRESSION_EPSILON``
 # so a refactor of that CLI tool's internals cannot silently change what the dashboard shows.
-EVAL_METRIC_KEYS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
+EVAL_METRIC_KEYS = ("retrieval_recall", "citation_validity", "correctness", "correct_abstention")
 EVAL_REGRESSION_EPSILON = 0.02
 
 # T13.1.8: the exact phrase an admin must type to erase another account -- never the target's

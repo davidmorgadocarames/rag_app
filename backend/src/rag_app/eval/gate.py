@@ -86,7 +86,12 @@ V2_RESULTS_PATH = EVAL_DIR / "golden_set_v2_results.json"
 ARTEFACTS_DIR = EVAL_DIR / "artefacts"
 
 _REGRESSION_EPSILON = 0.02
-_METRIC_KEYS = ("retrieval_recall", "faithfulness", "correctness", "correct_abstention")
+# `faithfulness` (Metrics, rag_app.eval.metrics) is deliberately NOT gated here: it is the
+# pipeline's own groundedness-judge verdict, 1.0 by construction for every non-abstained item
+# (the pipeline abstains otherwise), so it can never catch a real regression on its own --
+# report-only until an independent groundedness judge exists. `citation_validity` (a
+# deterministic, non-LLM check) is the gated metric in its place.
+_METRIC_KEYS = ("retrieval_recall", "citation_validity", "correctness", "correct_abstention")
 # Ratio metrics: higher >= floor is "met". Latency metrics (lower <= floor is "met") are listed
 # separately in _V2_LATENCY_KEYS so _check_v2 compares them the right way round.
 _V2_METRIC_KEYS = (
@@ -123,11 +128,11 @@ _V2_ROUTER_LATENCY_FLOOR_KEY = "router_p95_s_local"
 QUARANTINABLE_METRICS = frozenset(
     {
         "correctness",  # v1, LLM judge (rag_app.eval.judge.judge_correctness)
-        # M4 fix: now deterministic (rag_app.eval.deterministic.check_citation_validity, via
+        # Deterministic (rag_app.eval.deterministic.check_citation_validity, via
         # ItemResult.citations_valid) -- kept quarantinable rather than moved to
         # NEVER_QUARANTINABLE_METRICS, since reclassifying what the orchestrator may
         # quarantine is a policy call, not a parsing fix; still allowed, mechanically inert.
-        "faithfulness",
+        "citation_validity",
         "intent_accuracy",  # v2, depends on the router's live LLM call
         "follow_up_resolution",  # v2, depends on the router's live intent call
         "conversational_reply_rate",  # v2, depends on the router's live intent call
@@ -451,7 +456,9 @@ def _judge_validation_failure() -> str | None:
 # BEFORE handing the filtered list to compute_metrics/compute_dialogue_metrics.
 _V1_DENOMINATOR_COUNTERS: dict[str, Callable[[list[ItemResult]], int]] = {
     "correctness": lambda results: sum(1 for r in results if r.answerable),
-    "faithfulness": lambda results: sum(1 for r in results if r.answerable and not r.abstained),
+    "citation_validity": lambda results: sum(
+        1 for r in results if r.answerable and not r.abstained
+    ),
 }
 _V2_DENOMINATOR_COUNTERS: dict[str, Callable[[list[DialogueTurnResult]], int]] = {
     "intent_accuracy": lambda results: len(results),
