@@ -1,7 +1,7 @@
 """conversations.model_id (T15.16.1, block 15-model-be, dormant/X13)
 
-Revision ID: 0024_conversation_model
-Revises: 0023_doc_token_buckets
+Revision ID: 0025_conversation_model
+Revises: 0024_departments
 Create Date: 2026-12-21
 
 Written against `next`'s head at the time this block started (0023_doc_token_buckets); the
@@ -42,8 +42,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0024_conversation_model"
-down_revision: str | None = "0023_doc_token_buckets"
+revision: str = "0025_conversation_model"
+down_revision: str | None = "0024_departments"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
