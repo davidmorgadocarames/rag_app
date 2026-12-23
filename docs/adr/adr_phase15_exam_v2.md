@@ -300,7 +300,7 @@ check at all that it came from the current corpus version or golden-set content.
 
 **Blocking exit code.** `shadow.main` now exits 1 when the diff contains any `pass_to_fail`
 item, unless every one of those ids is listed in `--accept <id> ...` together with
-`--accept-ref <DEC-row>` — both the accepted ids and the DEC reference are written into
+`--accept-ref <ref>` — both the accepted ids and the decision reference are written into
 `shadow_report.json` so the acceptance is on the record next to the ids it covers, never a
 bare "trust me" in a terminal. `scripts/promote_corpus_version.sh`'s own invocation of this
 module never passes `--accept`: its existing generic "any non-zero exit from the shadow

@@ -195,8 +195,8 @@ class ShadowReport:
     items: list[ShadowDiffItem]
     # EG-M4 (triage, corpus-change skill step 4): an operator who reviewed every
     # pass_to_fail id as a known-good relabel/environment cause records which ids and the
-    # justifying DEC row here -- never a bare "trust me", always on the record in the report
-    # that also names the ids.
+    # justifying decision reference here -- never a bare "trust me", always on the record in
+    # the report that also names the ids.
     accepted_ids: tuple[str, ...] = ()
     accept_ref: str | None = None
 
@@ -413,8 +413,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--accept-ref",
         default=None,
-        metavar="DEC-xxx",
-        help="the DEC row that justifies --accept; required together with --accept",
+        metavar="REF",
+        help="the decision reference that justifies --accept; required together with --accept",
     )
     args = parser.parse_args(argv)
     if bool(args.accept) != bool(args.accept_ref):

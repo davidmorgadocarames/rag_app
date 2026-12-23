@@ -207,7 +207,7 @@ its problems one at a time, at the very end), the script now runs:
    the active version's own last results (`pass_to_fail`/`fail_to_pass`/
    `abstention_reason_changed`/`new_item`/`removed_item`/`unchanged`). **Any `pass_to_fail`
    item fails this step** (exit 1) unless every one of them was reviewed and passed via
-   `--accept <ids> --accept-ref <DEC-row>` -- `promote_corpus_version.sh` never does, so a
+   `--accept <ids> --accept-ref <ref>` -- `promote_corpus_version.sh` never does, so a
    real regression here always refuses to activate. A failure to even RUN it (not a finding
    IN its diff) also refuses to activate.
 
@@ -292,7 +292,7 @@ ingested (step 1 above is also not run in this block, same rule).
 - **(corpus-shadow-gate) The shadow exam blocks promotion, but `--accept` needs the operator
   to already know the DEC row.** `rag_app.eval.shadow.main` exits non-zero on any
   `pass_to_fail` item unless every one of them is listed in `--accept` together with
-  `--accept-ref <DEC-row>`; `promote_corpus_version.sh` never passes `--accept` itself, so in
+  `--accept-ref <ref>`; `promote_corpus_version.sh` never passes `--accept` itself, so in
   practice a real regression must be fixed in the golden set (or the corpus) before a
   promotion can proceed -- `--accept` exists for the standalone shadow-exam run (skill step
   3/4), not as a promotion-script flag.

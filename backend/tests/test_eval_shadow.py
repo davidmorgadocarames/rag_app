@@ -492,14 +492,14 @@ def test_main_exits_0_when_every_pass_to_fail_id_is_accepted_with_a_dec_ref(
             "--accept",
             "regressed-item",
             "--accept-ref",
-            "DEC-999",
+            "ref-1",
         ]
     )
 
     assert rc == 0
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["accepted_ids"] == ["regressed-item"]
-    assert data["accept_ref"] == "DEC-999"
+    assert data["accept_ref"] == "ref-1"
 
 
 def test_main_exits_1_when_accept_covers_only_some_of_the_pass_to_fail_ids(
@@ -523,7 +523,7 @@ def test_main_exits_1_when_accept_covers_only_some_of_the_pass_to_fail_ids(
             "--accept",
             "item-a",
             "--accept-ref",
-            "DEC-999",
+            "ref-1",
         ]
     )
 
