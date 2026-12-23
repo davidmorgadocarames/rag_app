@@ -935,28 +935,51 @@ step_security-suite() {
 # up before the one pytest file that needs it, torn down in a trap regardless of outcome.
 # Needs the gate DB like db-tests above (same `db`-tagged stack-up); kept as its own step so
 # db-tests never needs Dex reachable, and this step never runs the much larger db-tests pass.
+# Runs in a SUBSHELL on purpose, same reason as step_k8s-backup-objlock/backup_drill_objlock's
+# own comments: a function-level `trap … RETURN` is shell-wide, not scoped to the function
+# (it would tear this Dex container down on some LATER, unrelated function's own return too).
+# A subshell's `trap … EXIT` is scoped to that subshell's own process and cannot leak into the
+# caller -- but EXIT alone never fires on an uncaught SIGTERM (this step's own `timeout`
+# budget, scripts/gate.sh:36), so `trap … TERM` explicitly `exit`s to trigger it (same pattern
+# as `make_seed`/the top-level runner's own `trap 'exit 130' INT TERM`).
 SSO_DEX_PROJECT="secrag-ssodex-test"
 step_sso-dex() {
   need_venv || return 1
   docker info >/dev/null 2>&1 \
     || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }
-  local secret
-  secret="$(openssl rand -hex 16)"
-  trap 'docker compose -p "$SSO_DEX_PROJECT" -f "$REPO_ROOT/docker-compose.yml" --profile sso-test down -v --remove-orphans >/dev/null 2>&1' RETURN
-  DEX_TEST_CLIENT_SECRET="$secret" \
-    docker compose -p "$SSO_DEX_PROJECT" -f "$REPO_ROOT/docker-compose.yml" --profile sso-test \
-    up -d dex 2>&1 | sed 's/^/  /'
-  local tries
-  for tries in $(seq 1 20); do
-    curl -fsS -m 2 --resolve "dex:5556:127.0.0.1" "http://dex:5556/dex/.well-known/openid-configuration" \
-      >/dev/null 2>&1 && break
-    sleep 1
-  done
-  curl -fsS -m 2 --resolve "dex:5556:127.0.0.1" "http://dex:5556/dex/.well-known/openid-configuration" \
-    >/dev/null 2>&1 || { echo "  FAIL: Dex (sso-test profile) never answered its discovery endpoint"; return 1; }
-  (cd backend && SECRAG_REQUIRE_DB_TESTS=1 SECRAG_REQUIRE_DEX_TESTS=1 \
-    SSO_DEX_TEST_URL="http://127.0.0.1:5556/dex" SSO_DEX_TEST_CLIENT_SECRET="$secret" \
-    "$VENV/bin/pytest" -m dex -p no:cacheprovider -rs)
+  (
+    local secret dex_port tries rc
+    secret="$(openssl rand -hex 16)"
+    # shellcheck disable=SC2329 # invoked indirectly via `trap cleanup EXIT` below
+    cleanup() {
+      docker compose -p "$SSO_DEX_PROJECT" -f "$REPO_ROOT/docker-compose.yml" --profile sso-test \
+        down -v --remove-orphans >/dev/null 2>&1 || true
+    }
+    trap cleanup EXIT
+    trap 'exit 143' TERM
+    DEX_TEST_CLIENT_SECRET="$secret" \
+      docker compose -p "$SSO_DEX_PROJECT" -f "$REPO_ROOT/docker-compose.yml" --profile sso-test \
+      up -d dex 2>&1 | sed 's/^/  /'
+    # The published host port follows DEV_DEX_PORT (docker-compose.yml, read from
+    # REPO_ROOT/.env) -- ask Compose for the real mapping instead of assuming the 5556
+    # default, so a checkout that overrides it still passes.
+    dex_port="$(docker compose -p "$SSO_DEX_PROJECT" -f "$REPO_ROOT/docker-compose.yml" \
+      --profile sso-test port dex 5556 2>/dev/null | sed -E 's/.*:([0-9]+)[[:space:]]*$/\1/')"
+    dex_port="${dex_port:-5556}"
+    for tries in $(seq 1 20); do
+      curl -fsS -m 2 --resolve "dex:$dex_port:127.0.0.1" \
+        "http://dex:$dex_port/dex/.well-known/openid-configuration" >/dev/null 2>&1 && break
+      sleep 1
+    done
+    curl -fsS -m 2 --resolve "dex:$dex_port:127.0.0.1" \
+      "http://dex:$dex_port/dex/.well-known/openid-configuration" >/dev/null 2>&1 \
+      || { echo "  FAIL: Dex (sso-test profile) never answered its discovery endpoint"; exit 1; }
+    (cd backend && SECRAG_REQUIRE_DB_TESTS=1 SECRAG_REQUIRE_DEX_TESTS=1 \
+      SSO_DEX_TEST_URL="http://127.0.0.1:$dex_port/dex" SSO_DEX_TEST_CLIENT_SECRET="$secret" \
+      "$VENV/bin/pytest" -m dex -p no:cacheprovider -rs)
+    rc="$?"
+    exit "$rc"
+  )
 }
 
 # T13.3.6: every THREAT_MODEL-catalogue-keyed defence probe (rag_app.defence_lab) must match

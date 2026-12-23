@@ -202,10 +202,12 @@ services:
   # filesystem (no named volume) -- a fresh, empty test IdP every time it starts.
   # Compose interpolates every service's `environment:` block even for a profile that is
   # never started -- a REQUIRED (`:?`) var here would break the DEFAULT
-  # stack's render for anyone whose checkout/.env does not set it. The `:-` placeholder
-  # below only matters once `sso-test` is actually started; Dex itself refuses to start
-  # with an empty client secret, so a forgotten override still fails loudly at Dex, not at
-  # `docker compose config`.
+  # stack's render for anyone whose checkout/.env does not set it. The `:-unset` placeholder
+  # below only matters once `sso-test` is actually started: a forgotten override does NOT
+  # fail loudly -- Dex starts fine with that literal placeholder as its client secret.
+  # Harmless here (loopback-only, throwaway test IdP, never this app's own real client
+  # secret), but anything that drives a real login through this container (the gate's own
+  # sso-dex step, a manual check) sets a real one explicitly.
   dex:
     image: dexidp/dex@sha256:5d0656fce7d453c0e3b2706abf40c0d0ce5b371fb0b73b3cf714d05f35fa5f86
     profiles: ["sso-test"]

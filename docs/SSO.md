@@ -89,3 +89,14 @@ and the ID token's signature verification all go over the network, never mocked)
   anything that needs it — exactly the same reliance an ordinary local login already has
   today (neither path enforces a one-time code at the login step itself yet). A later
   change that adds that enforcement everywhere needs to cover this login path too.
+
+## Launch dependency
+
+This feature stays dormant — not launched on any deployment — until login-time
+multi-factor enforcement covers the single sign-on callback the same way it will cover a
+local login (an identity-provider-reported factor satisfying it, as above, or the
+application's own one-time code otherwise). This is not a setting a deployment can flip on
+its own: a dormant feature's routes are only ever mounted by a reviewed promotion
+("preview everything" is test-only and never applied to a real deployment), so that
+promotion review is where this dependency is checked — the feature cannot reach a real
+user before it is satisfied.

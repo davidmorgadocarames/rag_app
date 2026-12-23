@@ -19,10 +19,11 @@ can populate the mapping table, long before the feature is actually reachable.
 `sso_group_department_map` carries no user-linked column (same reasoning as `departments`
 itself): no purger grant, no erasure purge step. `sso_identities.user_id` IS a real FK to
 `users.id` (`ON DELETE CASCADE`) and has its own explicit erasure purge-step entry (leaf-
-first, before `users`, same shape as `user_departments`); the app only ever INSERTs a
-`sso_identities` row (first login), never deletes one itself, so `DELETE` is narrowed away
-from `secrag_app` and granted only to `secrag_purger` (same shape as `data_exports`/
-`doc_token_buckets`)."""
+first, before `users`, same shape as `user_departments`); the app itself INSERTs a
+`sso_identities` row on first login and UPDATEs its `department_id` on every later one (the
+department re-resolution this feature's login path does on every login), but never deletes
+one itself, so `DELETE` is narrowed away from `secrag_app` and granted only to
+`secrag_purger` (same shape as `data_exports`/`doc_token_buckets`)."""
 
 from __future__ import annotations
 

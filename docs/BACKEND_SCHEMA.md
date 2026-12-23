@@ -544,7 +544,7 @@ demo backfill alone never blocks it.
 
 ## 17. Migration 0025_sso_group_map (optional generic OIDC SSO, dormant/X13) — written
 against `next`'s head at the time this block started (0024_departments); renumbered onto
-`next`'s actual head at merge time if needed (DEC-075)
+`next`'s actual head at merge time if needed
 
 | Table | Columns (type; nullable = null) | Notes |
 |---|---|---|

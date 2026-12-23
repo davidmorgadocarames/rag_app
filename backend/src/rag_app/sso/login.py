@@ -38,7 +38,14 @@ def _apply_department(session: Session, identity: SsoIdentity, department: Depar
     here too, instead of the first-login assignment lasting forever. Only the department
     `identity.department_id` itself last granted is ever touched; any OTHER department
     membership an admin granted separately (the four-eyes `department_grants_pending` path)
-    is untouched -- this function only ever adds/removes the ONE row it itself owns."""
+    is untouched -- this function only ever adds/removes the ONE row it itself owns.
+
+    **Ownership, not just "the current one":** `identity.department_id` is only ever set to
+    a department whose `UserDepartment` row THIS function itself just inserted -- never one
+    that already existed (an admin grant). If the IdP-resolved department happens to be one
+    an admin already granted separately, this login leaves that row alone and simply forgets
+    it owns anything (`identity.department_id = None`) -- otherwise a later IdP group change
+    would delete the admin's own grant, not something SSO ever created."""
     if identity.department_id == department.id:
         return
     if identity.department_id is not None:
@@ -48,10 +55,11 @@ def _apply_department(session: Session, identity: SsoIdentity, department: Depar
                 UserDepartment.department_id == identity.department_id,
             )
         )
+        identity.department_id = None
     existing = session.get(UserDepartment, (identity.user_id, department.id))
     if existing is None:
         session.add(UserDepartment(user_id=identity.user_id, department_id=department.id))
-    identity.department_id = department.id
+        identity.department_id = department.id
     audit.record_event(
         session,
         audit.EVENT_SSO_DEPARTMENT_CHANGED,

@@ -305,3 +305,63 @@ def test_a_newly_mapped_group_grants_the_department_on_the_next_login(db_engine:
             select(Department).join(UserDepartment).where(UserDepartment.user_id == user_id)
         ).all()
         assert [d.code for d in depts] == ["engineering"]
+
+
+def test_sso_never_deletes_a_department_an_admin_granted_separately(db_engine: Engine) -> None:
+    """DA-21-sso-16 (low): the department this login path re-resolves on every login is
+    only ever the ONE it itself created a row for -- never one an admin granted
+    independently through the ordinary departments admin endpoints. If the IdP-resolved
+    department happens to already be an admin grant, this login must leave that row alone
+    forever, even once the IdP stops sending the matching group."""
+    engineering_id = _department_id(db_engine, "engineering")
+    subject = f"sub-{uuid.uuid4().hex[:8]}"
+    group_value = f"group-{uuid.uuid4().hex[:8]}"
+    with Session(db_engine) as session:
+        user, _created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=f"sso-{uuid.uuid4().hex[:8]}@example.test",
+            email_verified=True,
+            claim_group_values=[],  # falls back to demo on first login
+        )
+        session.commit()
+        user_id = user.id
+
+    # An admin independently grants "engineering" -- nothing to do with SSO.
+    with Session(db_engine) as session:
+        session.add(UserDepartment(user_id=user_id, department_id=engineering_id))
+        session.commit()
+
+    # The IdP now maps a group onto the SAME department the admin already granted.
+    _map_group(db_engine, group_value, "engineering")
+    with Session(db_engine) as session:
+        login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=None,
+            email_verified=True,
+            claim_group_values=[group_value],
+        )
+        session.commit()
+
+    # The IdP stops sending the group at all. The old (buggy) code had claimed ownership
+    # of "engineering" on the previous login and would delete it here -- it must not.
+    with Session(db_engine) as session:
+        login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=subject,
+            email=None,
+            email_verified=True,
+            claim_group_values=[],
+        )
+        session.commit()
+        codes = {
+            d.code
+            for d in session.scalars(
+                select(Department).join(UserDepartment).where(UserDepartment.user_id == user_id)
+            ).all()
+        }
+        assert "engineering" in codes

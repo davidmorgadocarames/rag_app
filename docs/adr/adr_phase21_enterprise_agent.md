@@ -184,5 +184,39 @@ no multi-factor claim present, a session is issued relying on this application's
 authenticator-app step-up for anything that needs it — exactly the same reliance an
 ordinary local login already has today (neither path enforces a one-time code at the login
 step itself yet). A later piece of work that adds that enforcement everywhere needs to
-cover this login path too, not just the local one; noted here as an explicit dependency
-rather than solved by this round.
+cover this login path too, not just the local one — and **this feature stays dormant until
+it does**: see "Decision — off by default, dormant until a reviewed promotion launches it"
+above, the same mechanism that enforces it. The promotion review is where a reviewer checks
+this dependency is satisfied before the routes are ever mounted on a real deployment; there
+is no configuration path that mounts them without that review.
+
+### Review fix round 2 (2026-12-23)
+
+~~Outstanding, by design: … noted here as an explicit dependency~~ **Made explicit, not
+just noted:** both `docs/SSO.md` and this ADR now state plainly that the feature stays
+dormant until login-time multi-factor enforcement covers this login path, and name the
+promotion-review mechanism that is the only way to turn it on as what checks it (see
+above).
+
+Also fixed in this round, each with its own test: the identity-provider's `email_verified`
+claim was cast with a plain `bool(...)`, so a string value of `"false"` (some providers send
+it as a string, not JSON `true`/`false`) was treated as verified — now only the literal
+boolean `True` counts; a forgotten-password request for a single-sign-on-only account had no
+test proving it is refused (the guard itself already existed) — added, alongside a local
+account control that still gets its reset token; the new gate step tearing down its own
+throwaway Dex container used a function-level `trap … RETURN`, the one shape this gate's own
+convention forbids (shell-wide, would fire again on a later, unrelated function's return,
+and never fires at all on the step's own timeout `SIGTERM`) — moved into a subshell with
+`trap … EXIT`/`trap … TERM`, and its discovery check now asks Compose for the real published
+port instead of assuming the default; a stray private cross-reference id was dropped from
+`docs/BACKEND_SCHEMA.md`.
+
+**Lows fixed:** a compose comment overstated what happens with the test identity provider's
+throwaway secret left unset (it starts, with that literal placeholder value, not a loud
+failure); the migration's own docstring still said the link table is only ever inserted into
+(it is now also updated, to track department re-resolution); the department row this
+feature re-resolves on every login could, if an admin had separately granted the exact same
+department first, be adopted as the one row this feature itself owns and later removed by a
+group change at the identity provider — the account-creation and re-resolution paths now
+only ever adopt/touch a department row this feature itself first granted, never one that
+predates its own link, with a test for the admin-granted-first case.

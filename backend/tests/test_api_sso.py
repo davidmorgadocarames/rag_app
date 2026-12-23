@@ -22,7 +22,7 @@ from rag_app.config import get_settings
 from rag_app.db.models import Department, SsoGroupDepartmentMap, UserDepartment
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.risk import SignupTracker
-from rag_app.sso import oidc, state
+from rag_app.sso import login, oidc, state
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
@@ -318,6 +318,34 @@ def test_an_unverified_email_at_an_existing_local_account_is_not_refused_and_not
         assert new_account.email is None
 
 
+def test_email_verified_sent_as_the_string_false_is_treated_as_unverified(
+    api_env: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-21-sso-12: some identity providers send ``email_verified`` as a JSON string, not
+    a boolean. ``bool("false")`` is ``True`` in Python -- a naive cast would store and link
+    an email the IdP never actually asserted as verified."""
+    email = f"sso-{uuid.uuid4().hex[:8]}@example.test"
+    subject = f"sub-{uuid.uuid4().hex[:8]}"
+    _mock_oidc(
+        monkeypatch,
+        {"iss": ISSUER, "sub": subject, "email": email, "email_verified": "false"},
+    )
+    client = _client()
+    client.cookies.set(STATE_COOKIE_NAME, _state_cookie())
+    response = client.get("/auth/sso/callback?code=abc&state=test-state", follow_redirects=False)
+    assert response.status_code == 302
+    with Session(api_env) as session:
+        from rag_app.db.models import SsoIdentity, User
+
+        identity = session.scalar(
+            select(SsoIdentity).where(SsoIdentity.issuer == ISSUER, SsoIdentity.subject == subject)
+        )
+        assert identity is not None
+        new_account = session.get(User, identity.user_id)
+        assert new_account is not None
+        assert new_account.email is None
+
+
 def test_a_state_mismatch_is_refused_before_any_idp_call(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -435,3 +463,61 @@ def test_the_break_glass_local_admin_still_logs_in_with_sso_configured(
     response = _client().post("/auth/login", json={"email": email, "password": password})
     assert response.status_code == 200, response.text
     assert "secrag_session" in response.headers.get("set-cookie", "")
+
+
+def test_forgot_password_refuses_an_sso_only_account_but_still_works_for_a_local_one(
+    api_env: Engine,
+) -> None:
+    """DA-21-sso-11: an SSO-linked account (even with a verified, stored email) must never
+    get a password-reset token minted -- `rag_app.sso.login` never gives it a local
+    password, so a reset would hand the attacker a local-password login path `docs/SSO.md`
+    says does not exist for such an account. A plain local account is the control: it still
+    gets a token, and both requests get the identical, enumeration-safe response."""
+    from rag_app.admin import create_verified_user
+    from rag_app.db.models import PasswordResetToken, SsoIdentity, User
+
+    sso_email = f"sso-forgot-{uuid.uuid4().hex[:10]}@example.test"
+    with Session(api_env) as session:
+        sso_user, created = login.find_or_create_user(
+            session,
+            issuer=ISSUER,
+            subject=f"sub-{uuid.uuid4().hex[:8]}",
+            email=sso_email,
+            email_verified=True,
+            claim_group_values=[],
+        )
+        session.commit()
+        assert created is True
+        sso_user_id = sso_user.id
+        assert session.scalar(
+            select(SsoIdentity).where(SsoIdentity.user_id == sso_user_id)
+        ), "setup: the account must actually be SSO-linked"
+
+    local_email = f"local-forgot-{uuid.uuid4().hex[:10]}@example.test"
+    local_password = "correct horse battery staple " + uuid.uuid4().hex[:6]
+    with Session(api_env) as session:
+        create_verified_user(session, local_email, local_password, role="user")
+        session.commit()
+
+    client = _client()
+    sso_response = client.post("/auth/forgot-password", json={"email": sso_email})
+    local_response = client.post("/auth/forgot-password", json={"email": local_email})
+    assert sso_response.status_code == 200
+    assert local_response.status_code == 200
+    assert sso_response.json()["detail"] == local_response.json()["detail"]
+
+    with Session(api_env) as session:
+        assert (
+            session.scalar(
+                select(PasswordResetToken).where(PasswordResetToken.user_id == sso_user_id)
+            )
+            is None
+        )
+        local_user = session.scalar(select(User).where(User.email == local_email))
+        assert local_user is not None
+        assert (
+            session.scalar(
+                select(PasswordResetToken).where(PasswordResetToken.user_id == local_user.id)
+            )
+            is not None
+        )

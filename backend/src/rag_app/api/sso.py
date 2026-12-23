@@ -155,7 +155,10 @@ def sso_callback(
             issuer=id_claims["iss"],
             subject=id_claims["sub"],
             email=id_claims.get("email"),
-            email_verified=bool(id_claims.get("email_verified")),
+            # Some identity providers send this claim as the STRING "false", not the JSON
+            # boolean -- `bool("false")` is `True` in Python, which would treat it as
+            # verified. Only the literal boolean `True` counts as verified.
+            email_verified=id_claims.get("email_verified") is True,
             claim_group_values=group_values,
         )
     except department_mapping.NoDemoDepartmentError:
