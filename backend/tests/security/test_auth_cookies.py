@@ -282,6 +282,50 @@ def test_erasure_revokes_every_session(api_env: Engine) -> None:
     assert remaining == 0
 
 
+# --- ASVS V11.2.2 (block asvs-crypto): rehash-on-login, wired end to end at /auth/login -----
+
+
+def test_login_rehashes_a_password_stored_under_stale_argon2_parameters(
+    api_env: Engine,
+) -> None:
+    """RED-on-old-code proof (test plan §4): a stored hash with deliberately weaker argon2
+    parameters than ``rag_app.security``'s current ``_hasher`` is UNCHANGED after a
+    successful login on the pre-block code (no rehash hook exists); post-block, the SAME
+    successful login rewrites it to the current parameters -- never on a failed attempt
+    (would be a new enumeration signal, T12.4.1)."""
+    from argon2 import PasswordHasher
+
+    client = _client()
+    creds, _login = _register_and_login(client)
+    stale_hash = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1).hash(creds["password"])
+    with api_env.begin() as conn:
+        conn.execute(
+            text("UPDATE users SET password_hash = :h WHERE email = :e"),
+            {"h": stale_hash, "e": creds["email"]},
+        )
+
+    # A WRONG password against the stale hash must never rehash it (failure path, T12.4.1).
+    wrong = client.post("/auth/login", json={**creds, "password": "not-the-password"})
+    assert wrong.status_code == 401
+    with api_env.connect() as conn:
+        after_failure = conn.execute(
+            text("SELECT password_hash FROM users WHERE email = :e"), {"e": creds["email"]}
+        ).scalar_one()
+    assert after_failure == stale_hash
+
+    # The CORRECT password succeeds and rehashes it to the current argon2 parameters.
+    response = client.post("/auth/login", json=creds)
+    assert response.status_code == 200
+    with api_env.connect() as conn:
+        rehashed = conn.execute(
+            text("SELECT password_hash FROM users WHERE email = :e"), {"e": creds["email"]}
+        ).scalar_one()
+    assert rehashed != stale_hash
+    # Login with the SAME plaintext password still works against the new hash.
+    again = client.post("/auth/login", json=creds)
+    assert again.status_code == 200
+
+
 # --- T15.2.1: /account/sessions ------------------------------------------------------------
 
 

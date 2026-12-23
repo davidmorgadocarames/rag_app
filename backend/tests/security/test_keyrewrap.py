@@ -26,6 +26,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
 from db_harness import apply_roles, create_database, drop_database, migrate
+from rag_app.crypto import unwrap_key
 from rag_app.keycheck import MasterKeyMismatchError, check_master_key_fingerprint, fingerprint
 from rag_app.keyrewrap import (
     DATABASE_URL_ENV,
@@ -224,6 +225,65 @@ def test_rewrap_is_all_or_nothing_when_one_row_fails_to_unwrap(
     assert _unwrap(key_a, bytes(good_wrapped)) == good_data_key
     assert _unwrap(stray_key, bytes(bad_wrapped))  # still the stray key, untouched
     assert check_master_key_fingerprint(rewrap_engine, key_a) == "match"  # untouched
+
+
+# --- block asvs-crypto: the app's own MultiFernet registry across a real rotation ----------
+
+
+def test_multifernet_registry_reads_every_ciphertext_before_and_after_a_real_rotation(
+    rewrap_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The single most important test in this block (see the brief's own risk note: a bug
+    here means real data loss). ``rag_app.crypto.unwrap_key`` -- the SAME function the
+    running app calls for every ``user_keys``/``user_mfa`` row -- must keep reading the
+    user's wrapped key THROUGHOUT a real rotation, never only before or only after:
+
+    - BEFORE ``rewrap()`` runs: the row is still wrapped under the OLD key; the app's
+      ``DATA_MASTER_KEY_PREVIOUS`` already lists it (an operator sets this the moment they
+      start rotating, before running the offline tool) -- the row must decrypt.
+    - AFTER ``rewrap()`` commits: the SAME row is now wrapped under the NEW (current) key --
+      it must still decrypt, and the registry must ALSO still list the old key (dropping it
+      is a separate, deliberate operator action -- never automatic, see
+      docs/security/KEY_MANAGEMENT.md): a DIFFERENT row that for any reason never got
+      rewrapped would otherwise become permanently unreadable the instant the old key is
+      dropped."""
+    key_a = Fernet.generate_key().decode()
+    key_b = Fernet.generate_key().decode()
+    user_id, data_key, totp_secret = _seed_user(rewrap_engine, key_wrap_master=key_a)
+    check_master_key_fingerprint(rewrap_engine, key_a)
+
+    monkeypatch.setenv("DATA_MASTER_KEY", key_b)
+    monkeypatch.setenv("DATA_MASTER_KEY_PREVIOUS", key_a)
+
+    def _load() -> tuple[bytes, bytes]:
+        with rewrap_engine.connect() as conn:
+            wrapped_key, mfa_secret = conn.execute(
+                text(
+                    "SELECT uk.wrapped_key, um.secret_encrypted FROM user_keys uk"
+                    " JOIN user_mfa um ON um.user_id = uk.user_id WHERE uk.user_id = :u"
+                ),
+                {"u": user_id},
+            ).one()
+            return bytes(wrapped_key), bytes(mfa_secret)
+
+    # BEFORE: still wrapped under key_a, read through the registry (key_b current, key_a
+    # listed as previous) -- never through a single, current-only Fernet.
+    wrapped_key, mfa_secret = _load()
+    assert unwrap_key(wrapped_key) == data_key
+    assert unwrap_key(mfa_secret) == totp_secret
+
+    # `rewrap()` reads its OWN env vars (OLD_DATA_MASTER_KEY/NEW_DATA_MASTER_KEY,
+    # KEY_REWRAP_DATABASE_URL -- an operator's explicit owner connection for the offline
+    # tool) -- distinct names from the app's own DATA_MASTER_KEY/DATA_MASTER_KEY_PREVIOUS
+    # set above, so this never touches the registry env already in place.
+    _set_env(monkeypatch, rewrap_engine, key_a, key_b)
+    assert rewrap(dry_run=False) == 0
+
+    # AFTER: now wrapped under key_b -- still reads through the SAME registry, and the old
+    # key is still LISTED (never auto-dropped).
+    wrapped_key, mfa_secret = _load()
+    assert unwrap_key(wrapped_key) == data_key
+    assert unwrap_key(mfa_secret) == totp_secret
 
 
 def test_rewrap_dry_run_changes_nothing(

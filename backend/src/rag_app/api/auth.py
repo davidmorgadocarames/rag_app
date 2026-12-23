@@ -66,6 +66,7 @@ from rag_app.security import (
     generate_verification_token,
     hash_password,
     hash_token,
+    maybe_rehash_password,
     verify_password,
 )
 from rag_app.signup_cap import release_new_account, reserve_new_account
@@ -902,6 +903,11 @@ def login(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "general lockdown is active")
 
     lockout.clear_lockout(session, settings.lockout_hmac_secret, request.email)
+    # ASVS V11.2.2 (block asvs-crypto): re-hash on a genuine success only (`valid` is
+    # already True and every other gate above has already passed), in the SAME
+    # transaction as the session-creation commit below -- never on a failure path, so this
+    # cannot become a new enumeration signal (T12.4.1).
+    maybe_rehash_password(user, request.password)
     # T12.5.3: login no longer returns a JWT -- only the session + CSRF cookies.
     # T15.2.1: a coarse device hint for /account/sessions, derived once at creation (never
     # re-derived or updated later -- the hint is a label for THIS session's own lifetime).
