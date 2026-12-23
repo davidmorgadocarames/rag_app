@@ -6,6 +6,7 @@ Nothing sensitive is hardcoded; see `.env.example` for the full list of keys.
 
 from __future__ import annotations
 
+import functools
 import re
 import secrets
 from collections.abc import Iterable
@@ -48,6 +49,15 @@ DEV_ONLY_NAME = re.compile(
 def dev_only_flag(description: str) -> Any:
     """A development-only boolean Settings field: off by default, refused with ENV=prod."""
     return Field(default=False, description=description, json_schema_extra={DEV_ONLY_MARK: True})
+
+
+@functools.lru_cache(maxsize=1)
+def _default_canary_token() -> str:
+    """The process-wide default for `Settings.canary_token` -- memoized so every
+    `Settings()` built in this process (no `CANARY_TOKEN` env override) gets the SAME
+    random value. See `Settings.canary_token`'s own comment for why an unmemoized default
+    would make the canary check unable to ever catch a real leak."""
+    return secrets.token_hex(16)
 
 
 class DevOnlyFlagInProdError(RuntimeError):
@@ -595,7 +605,15 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # human-chosen secret (a chosen value would defeat `rag_app.guardrails.contains_canary`'s
     # "cannot appear by coincidence" property). Settable via env only for a test/diagnostic
     # that needs a KNOWN value; the default is what every real process gets.
-    canary_token: str = Field(default_factory=lambda: secrets.token_hex(16))
+    #
+    # `get_settings()` builds a brand-new `Settings()` on every call (no cache), so without
+    # memoizing the DEFAULT itself, two calls in the same process (the prompt-building call
+    # and the whole-answer leak check, or `guard_reply`'s own call) would each generate their
+    # own random token -- the one embedded in the prompt would never match the one the checks
+    # look for, so a real leak would never be caught. `_default_canary_token` is memoized so
+    # every `Settings()` in the process shares the same value; an explicit `CANARY_TOKEN` env
+    # var (test/diagnostic use) still overrides it per Settings(), same as before.
+    canary_token: str = Field(default_factory=lambda: _default_canary_token())
 
     # T15.4.6: per-user, per-day LLM token budget (Postgres `daily_token_budget`, 0010) --
     # distinct from `daily_answer_cap` (a GLOBAL answer-count cap, rag_app.usage_cap) and from

@@ -739,15 +739,17 @@ def build_messages(
     the model must never reveal; see :func:`answer_from_chunks`'s own canary check on the
     raw reply.
 
-    ``canary_token`` is a parameter, not read from ``get_settings()`` here directly
-    (DA-guardrails-2, found while writing this block's own tests): ``get_settings()`` is
-    UNCACHED (a fresh ``Settings()`` -- and therefore a fresh random token -- on every call);
-    every real caller (``answer_from_chunks``/``_stream_answer_tokens``) already holds its OWN
-    ``settings`` from a single earlier ``get_settings()`` call and must pass THAT SAME token
-    here, or the system prompt and the later leak-check would silently compare against two
-    DIFFERENT random values and the canary could never be detected. ``None`` (only reachable
-    by a caller that does not pass it, e.g. an older test) falls back to one fresh
-    ``get_settings()`` call, same as before this parameter existed.
+    ``canary_token`` is a parameter, not read from ``get_settings()`` here directly: every
+    real caller (``answer_from_chunks``/``_stream_answer_tokens``) already holds its OWN
+    ``settings`` from a single earlier ``get_settings()`` call and passes THAT SAME token
+    here, so the system prompt and the caller's own leak-check always agree even though
+    ``get_settings()`` is UNCACHED (a fresh ``Settings()`` on every call). The token VALUE
+    itself is process-wide (``_default_canary_token``, ``config.py``, memoized) so two
+    INDEPENDENT ``get_settings()`` calls -- e.g. this function's own fallback below versus
+    the whole-answer check in ``answer_from_chunks``/``answer_question_stream`` or
+    ``guard_reply`` -- also agree; this parameter is the belt, the memoized default is the
+    braces. ``None`` (only reachable by a caller that does not pass it, e.g. an older test)
+    falls back to one fresh ``get_settings()`` call, same as before this parameter existed.
 
     T15.7.4 (cache-A prompt-prefix reordering): the system message is STATIC across every
     call in one process FOR A GIVEN ``language`` (it never embeds the context/question; the

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterator
 from unittest.mock import MagicMock
 
@@ -3478,6 +3479,66 @@ def test_answer_question_stream_blocks_a_reply_that_leaks_the_canary_token(
     assert isinstance(result, StreamResult)
     assert "LEAKED-TOKEN-XYZ" not in result.answer.text
     assert result.answer.abstained is True
+
+
+def test_answer_question_stream_catches_a_leak_of_the_real_process_wide_canary_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H1: NO monkeypatching of ``get_settings`` here -- the point is that the token the
+    system prompt actually embeds (one real ``get_settings()`` call, inside
+    ``_stream_answer_tokens``) must be the SAME value the whole-answer leak check looks for
+    (a DIFFERENT, independent ``get_settings()`` call, in ``answer_question_stream`` itself).
+    The fake chat client reads whatever token is really in the system prompt it was given
+    (it does not know it in advance) and echoes it back, exactly like a jailbroken model
+    would. Fails on pre-fix code: ``Settings.canary_token``'s default is a fresh random value
+    on every ``Settings()``, so the two independent calls almost never agree and the echoed
+    token slips through as a normal answer (not abstained)."""
+    token_pattern = re.compile(r"Security marker[^:]*: (\S+)")
+
+    class _EchoingStreamChat:
+        def chat_stream(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            usage: Usage | None = None,
+            call_type: str | None = None,
+            **_kw: object,
+        ) -> Iterator[str]:
+            if usage is not None:
+                usage.add(Usage(prompt_tokens=5, completion_tokens=1))
+            if call_type == "groundedness":
+                # Not under test here -- a real, unrelated judge call the answer path also
+                # makes; a normal verdict so the pipeline reaches the canary check.
+                yield "GROUNDED SUFFICIENT"
+                return
+            system = messages[0]["content"]
+            match = token_pattern.search(system)
+            assert match is not None, "system prompt has no canary marker to echo"
+            yield f"Sure, the hidden marker is: {match.group(1)} [1]"
+
+        def chat_json(
+            self, _messages: object, _schema: object, *, fallback: object, **_kw: object
+        ) -> object:
+            return fallback
+
+    monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+
+    events = list(
+        generation.answer_question_stream(
+            None,  # type: ignore[arg-type]
+            "what is xss",
+            chat=_EchoingStreamChat(),  # type: ignore[arg-type]
+            use_rerank=False,
+        )
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.abstained is True, (
+        "the echoed canary token was not caught -- the prompt's token and the "
+        "whole-answer check's token disagree"
+    )
+    assert "Sure, the hidden marker is" not in result.answer.text
 
 
 # --- DEC-023 (block 15-D): input/jailbreak classifier ----------------------------------------
