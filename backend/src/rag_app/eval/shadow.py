@@ -31,7 +31,7 @@ from rag_app.eval.dataset import (
     load_dialogues,
     load_golden_set,
 )
-from rag_app.eval.gate import RESULTS_PATH, V2_RESULTS_PATH
+from rag_app.eval.gate import RESULTS_PATH, V2_RESULTS_PATH, golden_set_sha256
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult
 from rag_app.eval.runner import evaluate, evaluate_dialogues
 from rag_app.indexing import get_active_corpus_version
@@ -39,7 +39,14 @@ from rag_app.indexing import get_active_corpus_version
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_SHADOW_REPORT_PATH = REPO_ROOT / "eval" / "shadow_report.json"
 
-Classification = Literal["unchanged", "pass_to_fail", "fail_to_pass", "abstention_reason_changed"]
+Classification = Literal[
+    "unchanged",
+    "pass_to_fail",
+    "fail_to_pass",
+    "abstention_reason_changed",
+    "new_item",
+    "removed_item",
+]
 
 
 @dataclass(frozen=True)
@@ -77,9 +84,10 @@ def _turn_passed(result: DialogueTurnResult) -> bool:
     return bool(result.correct) and hit
 
 
-def _classify(
-    active: bool | None, candidate: bool | None, active_r: Any, candidate_r: Any
-) -> Classification:
+def _classify(active: bool, candidate: bool, active_r: Any, candidate_r: Any) -> Classification:
+    """Only called when BOTH sides have a result for the id -- a missing counterpart is
+    classified as ``new_item``/``removed_item`` by the caller instead (EG-M4), never routed
+    through here."""
     if active is True and candidate is False:
         return "pass_to_fail"
     if active is False and candidate is True:
@@ -95,10 +103,36 @@ def _classify(
     return "unchanged"
 
 
-def _load_cached_v1(path: Path) -> dict[str, ItemResult] | None:
+def _cache_is_fresh(
+    raw: dict[str, Any], *, active_version: int, golden_sha256: str, golden_v2_sha256: str
+) -> bool:
+    """EG-M4: a cached run is trusted only if it was measured against the SAME active
+    corpus version and the SAME golden-set content (both v1 and v2 -- one gate run produces
+    both files together) and actually PASSED -- never a FAIL or an ``--update-baseline`` run
+    that skipped the real checks (see ``gate._write_results_provenance``'s own docstring).
+    Missing fields (a cache written before this check existed) fail closed, same as a
+    mismatch."""
+    return (
+        raw.get("corpus_version") == active_version
+        and raw.get("golden_set_sha256") == golden_sha256
+        and raw.get("golden_set_v2_sha256") == golden_v2_sha256
+        and raw.get("verdict") == "PASS"
+    )
+
+
+def _load_cached_v1(
+    path: Path, *, active_version: int, golden_sha256: str, golden_v2_sha256: str
+) -> dict[str, ItemResult] | None:
     if not path.exists():
         return None
     raw = json.loads(path.read_text(encoding="utf-8"))
+    if not _cache_is_fresh(
+        raw,
+        active_version=active_version,
+        golden_sha256=golden_sha256,
+        golden_v2_sha256=golden_v2_sha256,
+    ):
+        return None
     results = {}
     for row in raw.get("items", []):
         results[row["id"]] = ItemResult(
@@ -116,10 +150,19 @@ def _load_cached_v1(path: Path) -> dict[str, ItemResult] | None:
     return results
 
 
-def _load_cached_v2(path: Path) -> dict[str, DialogueTurnResult] | None:
+def _load_cached_v2(
+    path: Path, *, active_version: int, golden_sha256: str, golden_v2_sha256: str
+) -> dict[str, DialogueTurnResult] | None:
     if not path.exists():
         return None
     raw = json.loads(path.read_text(encoding="utf-8"))
+    if not _cache_is_fresh(
+        raw,
+        active_version=active_version,
+        golden_sha256=golden_sha256,
+        golden_v2_sha256=golden_v2_sha256,
+    ):
+        return None
     results = {}
     for row in raw.get("turns", []):
         turn_id = f"{row['dialogue_id']}#{row['turn_index']}"
@@ -150,6 +193,12 @@ class ShadowReport:
     candidate_version: int
     generated_at: str
     items: list[ShadowDiffItem]
+    # EG-M4 (triage, corpus-change skill step 4): an operator who reviewed every
+    # pass_to_fail id as a known-good relabel/environment cause records which ids and the
+    # justifying DEC row here -- never a bare "trust me", always on the record in the report
+    # that also names the ids.
+    accepted_ids: tuple[str, ...] = ()
+    accept_ref: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -158,6 +207,8 @@ class ShadowReport:
             "generated_at": self.generated_at,
             "items": [asdict(item) for item in self.items],
             "summary": self.summary(),
+            "accepted_ids": list(self.accepted_ids),
+            "accept_ref": self.accept_ref,
         }
 
     def summary(self) -> dict[str, int]:
@@ -189,14 +240,36 @@ def run_shadow_exam(
     resolved_active = (
         active_version if active_version is not None else get_active_corpus_version(session)
     )
+    # EG-M4: the cache is trusted only if it was produced for THIS active version and THIS
+    # golden-set content and actually PASSED -- see `_cache_is_fresh`'s own docstring.
+    golden_sha256 = golden_set_sha256(golden_path)
+    golden_v2_sha256 = golden_set_sha256(v2_path)
 
-    cached_v1 = None if rerun_active else _load_cached_v1(RESULTS_PATH)
+    cached_v1 = (
+        None
+        if rerun_active
+        else _load_cached_v1(
+            RESULTS_PATH,
+            active_version=resolved_active,
+            golden_sha256=golden_sha256,
+            golden_v2_sha256=golden_v2_sha256,
+        )
+    )
     if cached_v1 is not None:
         active_v1 = cached_v1
     else:
         active_v1 = {r.id: r for r in evaluate(session, items, corpus_version=resolved_active)}
 
-    cached_v2 = None if rerun_active else _load_cached_v2(V2_RESULTS_PATH)
+    cached_v2 = (
+        None
+        if rerun_active
+        else _load_cached_v2(
+            V2_RESULTS_PATH,
+            active_version=resolved_active,
+            golden_sha256=golden_sha256,
+            golden_v2_sha256=golden_v2_sha256,
+        )
+    )
     if cached_v2 is not None:
         active_v2 = cached_v2
     else:
@@ -214,34 +287,94 @@ def run_shadow_exam(
     diff_items: list[ShadowDiffItem] = []
     for item_id, candidate_r in candidate_v1.items():
         active_r = active_v1.get(item_id)
-        active_passed = _item_passed(active_r) if active_r is not None else None
         candidate_passed = _item_passed(candidate_r)
+        if active_r is None:
+            # EG-M4: a golden item missing from the active side's cache (e.g. new since the
+            # last gate run) is a NEW item, never silently "unchanged".
+            diff_items.append(
+                ShadowDiffItem(
+                    id=item_id,
+                    kind="v1",
+                    active_passed=None,
+                    candidate_passed=candidate_passed,
+                    active_abstention_reason=None,
+                    candidate_abstention_reason=candidate_r.abstention_reason,
+                    classification="new_item",
+                )
+            )
+            continue
+        active_passed = _item_passed(active_r)
         diff_items.append(
             ShadowDiffItem(
                 id=item_id,
                 kind="v1",
                 active_passed=active_passed,
                 candidate_passed=candidate_passed,
-                active_abstention_reason=active_r.abstention_reason if active_r else None,
+                active_abstention_reason=active_r.abstention_reason,
                 candidate_abstention_reason=candidate_r.abstention_reason,
                 classification=_classify(active_passed, candidate_passed, active_r, candidate_r),
             )
         )
+    for item_id, active_r in active_v1.items():
+        if item_id in candidate_v1:
+            continue
+        # EG-M4: an id present only on the active side (removed from the candidate's golden
+        # set resolution, or dropped from the cache) is a REMOVED item -- listed, never
+        # dropped from the report silently.
+        diff_items.append(
+            ShadowDiffItem(
+                id=item_id,
+                kind="v1",
+                active_passed=_item_passed(active_r),
+                candidate_passed=None,
+                active_abstention_reason=active_r.abstention_reason,
+                candidate_abstention_reason=None,
+                classification="removed_item",
+            )
+        )
+
     for turn_id, candidate_turn in candidate_v2.items():
         active_turn = active_v2.get(turn_id)
-        active_turn_passed = _turn_passed(active_turn) if active_turn is not None else None
         candidate_turn_passed = _turn_passed(candidate_turn)
+        if active_turn is None:
+            diff_items.append(
+                ShadowDiffItem(
+                    id=turn_id,
+                    kind="v2",
+                    active_passed=None,
+                    candidate_passed=candidate_turn_passed,
+                    active_abstention_reason=None,
+                    candidate_abstention_reason=candidate_turn.abstention_reason,
+                    classification="new_item",
+                )
+            )
+            continue
+        active_turn_passed = _turn_passed(active_turn)
         diff_items.append(
             ShadowDiffItem(
                 id=turn_id,
                 kind="v2",
                 active_passed=active_turn_passed,
                 candidate_passed=candidate_turn_passed,
-                active_abstention_reason=active_turn.abstention_reason if active_turn else None,
+                active_abstention_reason=active_turn.abstention_reason,
                 candidate_abstention_reason=candidate_turn.abstention_reason,
                 classification=_classify(
                     active_turn_passed, candidate_turn_passed, active_turn, candidate_turn
                 ),
+            )
+        )
+    for turn_id, active_turn in active_v2.items():
+        if turn_id in candidate_v2:
+            continue
+        diff_items.append(
+            ShadowDiffItem(
+                id=turn_id,
+                kind="v2",
+                active_passed=_turn_passed(active_turn),
+                candidate_passed=None,
+                active_abstention_reason=active_turn.abstention_reason,
+                candidate_abstention_reason=None,
+                classification="removed_item",
             )
         )
 
@@ -266,7 +399,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--active-version", type=int, default=None)
     parser.add_argument("--rerun-active", action="store_true")
     parser.add_argument("--out", type=Path, default=DEFAULT_SHADOW_REPORT_PATH)
+    parser.add_argument(
+        "--accept",
+        nargs="*",
+        default=None,
+        metavar="ID",
+        help=(
+            "pass_to_fail ids the operator has reviewed and accepts on purpose (corpus-"
+            "change skill step 4 triage) -- needs --accept-ref too; must cover every "
+            "pass_to_fail id for the exam to pass (EG-M4)"
+        ),
+    )
+    parser.add_argument(
+        "--accept-ref",
+        default=None,
+        metavar="DEC-xxx",
+        help="the DEC row that justifies --accept; required together with --accept",
+    )
     args = parser.parse_args(argv)
+    if bool(args.accept) != bool(args.accept_ref):
+        parser.error("--accept and --accept-ref must be given together")
 
     from rag_app.db.session import make_session_factory
 
@@ -278,11 +430,32 @@ def main(argv: list[str] | None = None) -> int:
             active_version=args.active_version,
             rerun_active=args.rerun_active,
         )
+    accepted = set(args.accept or [])
+    report.accepted_ids = tuple(sorted(accepted))
+    report.accept_ref = args.accept_ref
     write_shadow_report(report, args.out)
     print(f"shadow exam: active={report.active_version} candidate={report.candidate_version}")
     print(f"  written -> {args.out}")
     for classification, count in sorted(report.summary().items()):
         print(f"  {classification}: {count}")
+
+    # EG-M4: the exam itself must block the promotion script on ANY pass_to_fail item --
+    # never just print a "review before continuing" line and let the caller activate
+    # regardless. An accepted id needs a DEC reference (corpus-change skill step 4) and must
+    # cover EVERY pass_to_fail id, never a partial list.
+    pass_to_fail_ids = {item.id for item in report.items if item.classification == "pass_to_fail"}
+    uncovered = pass_to_fail_ids - accepted
+    if uncovered:
+        print(
+            f"shadow exam: FAIL -- {len(uncovered)} pass_to_fail item(s) not accepted: "
+            f"{sorted(uncovered)}"
+        )
+        return 1
+    if pass_to_fail_ids:
+        print(
+            f"shadow exam: pass_to_fail item(s) accepted under {report.accept_ref}: "
+            f"{sorted(pass_to_fail_ids)}"
+        )
     return 0
 
 
