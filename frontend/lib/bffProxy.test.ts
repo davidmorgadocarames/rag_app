@@ -373,6 +373,37 @@ test("FE-M1: a chunked body (no Content-Length) over the cap is rejected without
   assert.ok(pulled < totalChunks, `expected a bounded read, got all ${pulled} chunks`);
 });
 
+test("DA-bug-frontend-a-4: an over-cap chunked body is cancelled, not left half-read, once the cap is passed", async () => {
+  let cancelled = false;
+  let pulled = 0;
+  const totalChunks = 20; // far more than needed to pass the 8 KiB /csp-report cap
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulled >= totalChunks) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(new Uint8Array(6000));
+      pulled += 1;
+    },
+    cancel() {
+      // Only invoked if the BFF calls reader.cancel() on its reader -- without that call,
+      // the rest of this body stays unread on the underlying connection.
+      cancelled = true;
+    },
+  });
+  const fetchImpl = (async () => {
+    throw new Error("must never be called");
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(
+    baseRequest({ method: "POST", path: "/csp-report", body }),
+    baseConfig({ fetchImpl }),
+  );
+  assert.equal(response.status, 204);
+  assert.equal(cancelled, true);
+});
+
 test("FE-M1: a chunked body within the cap still reaches the upstream fetch unchanged", async () => {
   const encoder = new TextEncoder();
   const payload = encoder.encode('{"csp-report":{"violated-directive":"img-src"}}');

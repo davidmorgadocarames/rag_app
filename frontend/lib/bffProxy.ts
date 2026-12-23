@@ -93,7 +93,12 @@ async function readWithinLimit(
     const { done, value } = await reader.read();
     if (done) break;
     total += value.byteLength;
-    if (total > limit) return null;
+    if (total > limit) {
+      // DA-bug-frontend-a-4: without this, the rest of an oversized body is left unread on
+      // the underlying connection -- cancel() tells the source there is nothing more to send.
+      await reader.cancel();
+      return null;
+    }
     chunks.push(value);
   }
   return new ReadableStream<Uint8Array>({
