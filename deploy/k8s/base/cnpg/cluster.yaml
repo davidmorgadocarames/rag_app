@@ -60,6 +60,19 @@ spec:
         ensure: present
         createrole: true
         login: true
+  # root-cause fix for the class of failure described in the ADR: rag's own
+  # CREATEROLE above only lets rag CREATE a secrag_* role; PG16 self-grants ADMIN OPTION only
+  # to the role that itself runs CREATE ROLE, so rag can never repair a secrag_* role that
+  # already exists for any other reason (no SQL-level fix exists, confirmed by
+  # backend/tests/test_roles_createrole_pg16.py) -- a gap that, once it happens, survives every
+  # future redeploy because db/roles.sql's CREATE ROLE is IF NOT EXISTS. enableSuperuserAccess
+  # makes the roles Job (deploy/k8s/base/jobs/roles-job.yaml) connect as CNPG's own `postgres`
+  # superuser instead of `rag` -- a superuser never needs CREATEROLE/ADMIN for CREATE/ALTER ROLE,
+  # exactly restoring the same "owner has full power" model compose/Azure already have, so the
+  # whole class of failure (not just the ordering race the 2026-12-05 fix closes) is closed for
+  # good. CNPG creates/rotates the `secrag-pg-superuser` Secret (basic-auth: username/password);
+  # read by nothing except that one Job (automountServiceAccountToken: false, as before).
+  enableSuperuserAccess: true
   resources:
     requests:
       cpu: 250m

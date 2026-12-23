@@ -211,6 +211,32 @@ recreated k3d cluster (2026-12-05): the roles Job completed with no fix needed f
 run (CNPG reconciled `rag` well within the existing `CNPG_HEALTHY` wait), consistent with the
 race being real but narrow — the new wait makes it impossible rather than merely unlikely.
 
+**Follow-up: the wait above cannot repair a cluster that is already broken.** It only ever
+prevents the race at the moment a `secrag_*` role is first created; if a role already exists
+without `rag`'s ADMIN OPTION on it — for any reason, including a narrower timing window the
+existing wait does not cover, or simply a long-lived cluster/PVC whose roles predate that fix —
+there is no SQL-level repair (see `test_roles_createrole_pg16.py`), and `db/roles.sql`'s
+`CREATE ROLE IF NOT EXISTS` never retries the grant on a later run: the gap silently survives
+every subsequent redeploy until the roles Job's `ALTER ROLE ... LOGIN PASSWORD` step fails and
+is noticed. This boundary was not called out when the earlier fix landed; it should have been.
+**Permanent fix:** `cluster.yaml` now sets `enableSuperuserAccess: true`, and the roles Job
+(`deploy/k8s/base/jobs/roles-job.yaml`) connects as CNPG's own `postgres` superuser (the
+`secrag-pg-superuser` Secret CNPG creates/rotates) instead of as `rag`. A superuser never needs
+CREATEROLE/ADMIN to CREATE or ALTER any role, so `apply_roles.sh`'s steps become
+unconditionally idempotent on k8s too, closing the whole class of failure — not only the
+first-creation race — permanently, with no change to `db/roles.sql`/`apply_roles.sh` (X12: the
+same script every target runs). `rag`'s own `createrole: true` and the deploy-time wait above
+are left in place: harmless, and the wait is still what lets the apply script know CNPG's
+managed-role reconciliation of `rag` has settled before anything touches the database.
+**Security trade-off, accepted and scoped:** enabling superuser access makes the `postgres`
+account reachable over the network (previously its password was `NULL`, no network login at
+all) via a new cluster Secret, read by nothing except the roles Job
+(`automountServiceAccountToken: false`, unchanged). The namespace has no default-deny or
+database-specific `NetworkPolicy` today, so this does not widen reachability beyond what the
+existing `rag` credential already has; a `NetworkPolicy` restricting the database port to only
+the pods that need it would tighten both credentials and is flagged as a follow-up, not caused
+by this fix.
+
 `cnpg/scheduledbackup.yaml` is this block's answer to T16.1.6's "backup CronJobs": rather than
 re-pointing the Azure-Blob-specific `scripts/db/backup.sh --blob` at a different object store
 (which would duplicate what Barman Cloud/CNPG already does correctly for a cluster it manages —
