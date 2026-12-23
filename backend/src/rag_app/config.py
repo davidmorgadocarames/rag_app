@@ -618,9 +618,10 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # memoizing the DEFAULT itself, two calls in the same process (the prompt-building call
     # and the whole-answer leak check, or `guard_reply`'s own call) would each generate their
     # own random token -- the one embedded in the prompt would never match the one the checks
-    # look for, so a real leak would never be caught. `_default_canary_token` is memoized so
-    # every `Settings()` in the process shares the same value; an explicit `CANARY_TOKEN` env
-    # var (test/diagnostic use) still overrides it per Settings(), same as before.
+    # look for, so a real leak would never be caught. `_default_canary_token` always returns
+    # the SAME `_DEFAULT_CANARY_TOKEN`, resolved once and eagerly at import time, so every
+    # `Settings()` in the process shares the same value; an explicit `CANARY_TOKEN` env var
+    # (test/diagnostic use) still overrides it per Settings(), same as before.
     canary_token: str = Field(default_factory=lambda: _default_canary_token())
 
     # T15.4.6: per-user, per-day LLM token budget (Postgres `daily_token_budget`, 0010) --

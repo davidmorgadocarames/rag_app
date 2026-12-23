@@ -70,7 +70,7 @@ are a human/agent checklist.
   rule-based citation-only-or-empty/citation-invalid/missing-required-fact checks: a wrong
   answer there is a real, reproducible defect, not a flake, and an entry naming one fails the
   gate with the exact reason `quarantine-not-allowed`. The explicit allow-list of quarantinable judged metrics is
-  `rag_app.eval.gate.QUARANTINABLE_METRICS` (`correctness`, `faithfulness`, `intent_accuracy`,
+  `rag_app.eval.gate.QUARANTINABLE_METRICS` (`correctness`, `citation_validity`, `intent_accuracy`,
   `follow_up_resolution`, `conversational_reply_rate`, `clarification_rate`,
   `abstention_no_claims_rate`) — every one of them depends on a live LLM call (the router, a
   judge, a chit-chat/clarifying-question classification), which is exactly why it can

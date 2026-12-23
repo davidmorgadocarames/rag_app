@@ -7,7 +7,8 @@ import threading
 
 import pytest
 
-from rag_app import __version__, config as config_module
+from rag_app import __version__
+from rag_app import config as config_module
 from rag_app.config import Settings, get_settings
 
 

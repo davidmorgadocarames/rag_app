@@ -134,6 +134,19 @@ def test_parse_verdict_fails_closed_on_qualified_variants(raw: str) -> None:
     assert parse_verdict(raw) is False
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "**NOT** CORRECT",  # markdown emphasis broke the gap right after "NOT"
+        "CORRECT: NO",  # a bare "no" answer with no "?" at all
+    ],
+)
+def test_parse_verdict_fails_closed_on_da_bpa_1_reopened_variants(raw: str) -> None:
+    """DA-bpa-1 reopened (fix round 2): markdown emphasis around the negator, and a trailing
+    ``KEYWORD: NO`` with no "?", both used to parse as CORRECT."""
+    assert parse_verdict(raw) is False
+
+
 def test_cohen_kappa() -> None:
     assert cohen_kappa([True, False, True, False], [True, False, True, False]) == 1.0
     # chance-level agreement -> ~0

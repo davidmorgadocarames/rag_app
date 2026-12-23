@@ -816,52 +816,86 @@ _UNGROUNDED_RE = re.compile(r"\bUNGROUNDED\b")
 # negation split by a word or a newline ("NOT\nGROUNDED", "NOT FULLY GROUNDED"),
 # double spaces, a self-answered question ("GROUNDED? No. SUFFICIENT"), or a bare qualifier
 # with no "NOT" at all ("PARTIALLY CORRECT", "PARTIALLY GROUNDED"). Strict allow-list
-# instead: a keyword counts as positive only when none of three disqualifying shapes is
+# instead: a keyword counts as positive only when none of its disqualifying shapes is
 # present -- scoped near the keyword (not the whole line) so the pre-existing, legitimate
 # "GROUNDED PARTIAL ..." sufficiency verdict (PARTIAL as its OWN separate token, AFTER
 # "GROUNDED", describing a different axis) is never affected by a word that is not actually
 # negating or qualifying THIS keyword. The "qualifier word(s) before the keyword" gap a
-# "NOT" can bridge stops at the FIRST other recognised verdict keyword it would otherwise
+# negator can bridge stops at the FIRST other recognised verdict keyword it would otherwise
 # cross (the negative lookahead below): "NOT_GROUNDED SUFFICIENT" (two independent,
 # adjacent verdicts -- a pre-existing, still-valid fixture shape) must keep SUFFICIENT
 # unaffected by the "NOT" that only ever negated GROUNDED.
+#
+# Round 2 (DA-bpa-1 reopened): four real gaps still let a negated verdict parse positive --
+# markdown/quote characters breaking the gap the patterns below expect right next to the
+# negator or the keyword itself (``**NOT** GROUNDED``, ``NOT "GROUNDED"`` -- fixed in
+# :func:`normalize_verdict`, which now strips them outright instead of leaving them in
+# place); a negation spelled some other way than "NOT" (``ISN'T GROUNDED``, ``UN-GROUNDED``
+# -- the hyphen becomes a space below, so this is ``UN GROUNDED`` by the time the pattern
+# runs --, ``NEITHER GROUNDED NOR SUFFICIENT``); and a bare "no"/"false" answer right after
+# the keyword with no "?" at all (``GROUNDED: NO``, ``CORRECT: NO``). The negator
+# alternation below now also recognises ``ISN'T``/``ISNT``, ``UN``, ``NEITHER`` and ``NOR``
+# (scoped exactly like ``NOT``, never bridging past another verdict keyword); a new
+# ``bare_no`` pattern catches ``KEYWORD: NO``/``KEYWORD, FALSE`` -- deliberately never
+# ``NOT``, which legitimately follows a keyword when it negates a DIFFERENT, adjacent axis
+# (the pre-existing ``"GROUNDED NOT SUFFICIENT"`` and ``"GROUNDED, NOT ENOUGH"`` fixtures
+# both keep GROUNDED positive).
 _VERDICT_KEYWORDS = ("GROUNDED", "SUFFICIENT", "CORRECT", "INSUFFICIENT")
+_NEGATOR_WORDS = "NOT|NEITHER|NOR|ISN'T|ISNT|UN"
 
 
 @functools.lru_cache(maxsize=8)
-def _verdict_patterns(keyword: str) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
-    """Compiled per keyword (cached): a ``NOT`` within up to two qualifier words before the
-    keyword (``NOT GROUNDED``, ``NOT FULLY GROUNDED``, ``NOT\\nCORRECT``) -- never bridging
-    past another recognised verdict keyword in between; a ``PARTIAL``/``PARTIALLY`` directly
-    adjacent in front of it (an adverb weakening the keyword itself -- never the reversed,
-    separate "KEYWORD PARTIAL" token order used by the sufficiency axis); or a ``?`` right
-    after it followed by ``NOT``/``NO`` (the judge asking itself the verdict question and
-    then answering no, e.g. ``"GROUNDED? No"``)."""
+def _verdict_patterns(
+    keyword: str,
+) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    """Compiled per keyword (cached): a negator (``NOT``, ``ISN'T``/``ISNT``, ``UN``,
+    ``NEITHER`` or ``NOR``) within up to two qualifier words before the keyword (``NOT
+    GROUNDED``, ``NOT FULLY GROUNDED``, ``NOT\\nCORRECT``, ``UN GROUNDED``, ``NEITHER
+    GROUNDED``) -- never bridging past another recognised verdict keyword in between; a
+    ``PARTIAL``/``PARTIALLY`` directly adjacent in front of it (an adverb weakening the
+    keyword itself -- never the reversed, separate "KEYWORD PARTIAL" token order used by the
+    sufficiency axis); a ``?`` right after it followed by ``NOT``/``NO`` (the judge asking
+    itself the verdict question and then answering no, e.g. ``"GROUNDED? No"``); or (round 2)
+    the keyword followed by a ``:``/``,`` and a bare ``NO``/``FALSE`` answer, with no ``?``
+    at all (``"GROUNDED: NO"``, ``"CORRECT: NO"``)."""
     other_keywords = "|".join(w for w in _VERDICT_KEYWORDS if w != keyword)
     not_crossing_other_keyword = rf"(?:(?!\b(?:{other_keywords})\b)\w+\s+)"
-    before = re.compile(rf"\bNOT\b\s*{not_crossing_other_keyword}{{0,2}}{keyword}\b")
+    before = re.compile(
+        rf"\b(?:{_NEGATOR_WORDS})\b\s*{not_crossing_other_keyword}{{0,2}}{keyword}\b"
+    )
     partial = re.compile(rf"\bPARTIAL(?:LY)?\b\s+{keyword}\b")
     question = re.compile(rf"{keyword}\s*\?\s*(?:NOT|NO)\b")
-    return before, partial, question
+    bare_no = re.compile(rf"{keyword}\b\s*[:,]\s*(?:NO|FALSE)\b")
+    return before, partial, question, bare_no
 
 
 def normalize_verdict(raw: str) -> str:
-    """Upper-case and turn ``_``/``-`` runs into a single space, so every keyword
-    and negation check below sees ``NOT GROUNDED`` the same whether the judge wrote a space,
-    an underscore or a hyphen (``\\b`` does not fire inside an unbroken run of word
-    characters, and ``_`` counts as one)."""
-    return re.sub(r"[_\-]+", " ", raw.upper())
+    """Upper-case, strip markdown emphasis and quote marks outright (round 2, DA-bpa-1
+    reopened: so a gap right next to a negator or the keyword in the disqualifying patterns
+    below still lines up exactly as if the judge had written plain text -- ``**NOT**
+    GROUNDED`` and ``NOT "GROUNDED"`` both normalise to the same ``NOT GROUNDED``, never
+    breaking the ``\\s*`` the patterns expect there), and turn ``_``/``-`` runs into a single
+    space, so every keyword and negation check below sees ``NOT GROUNDED`` the same whether
+    the judge wrote a space, an underscore or a hyphen (``\\b`` does not fire inside an
+    unbroken run of word characters, and ``_`` counts as one)."""
+    stripped = re.sub(r"[*`\"']", "", raw.upper())
+    return re.sub(r"[_\-]+", " ", stripped)
 
 
 def verdict_is_positive(upper: str, keyword: str) -> bool:
     """Strict fail-closed allow-list: ``keyword`` (already upper-case, e.g.
     ``"GROUNDED"``, ``"SUFFICIENT"``, ``"CORRECT"``) counts as positive only when it is
     present in ``upper`` (already normalised, see :func:`normalize_verdict`) and none of
-    :func:`_verdict_patterns`'s three disqualifying shapes is present. Shared by this
+    :func:`_verdict_patterns`'s four disqualifying shapes is present. Shared by this
     module's groundedness/sufficiency parsing and ``eval.judge.parse_verdict`` so the same
     strict rule applies to every judge verdict in the pipeline."""
-    before, partial, question = _verdict_patterns(keyword)
-    if before.search(upper) or partial.search(upper) or question.search(upper):
+    before, partial, question, bare_no = _verdict_patterns(keyword)
+    if (
+        before.search(upper)
+        or partial.search(upper)
+        or question.search(upper)
+        or bare_no.search(upper)
+    ):
         return False
     return keyword in upper
 
@@ -869,10 +903,11 @@ def verdict_is_positive(upper: str, keyword: str) -> bool:
 def parse_groundedness(raw: str) -> bool:
     """Strict allow-list, fails closed: ``GROUNDED`` only counts as a positive
     verdict when none of :func:`_verdict_patterns`'s disqualifying shapes is present (covers
-    ``NOT_GROUNDED``/``NOT GROUNDED``/``NOT-GROUNDED``, a negation split across a line break
-    or an extra word, a self-answered "GROUNDED? No", and a bare ``PARTIALLY GROUNDED`` with
-    no "NOT" at all); ``UNGROUNDED`` (no space, so the patterns above cannot see it) is still
-    checked explicitly."""
+    ``NOT_GROUNDED``/``NOT GROUNDED``/``NOT-GROUNDED``, ``ISN'T GROUNDED``, ``UN-GROUNDED``,
+    ``NEITHER GROUNDED NOR SUFFICIENT``, a negation split across a line break or an extra
+    word, a self-answered "GROUNDED? No", a trailing "GROUNDED: NO"/"GROUNDED: FALSE", and a
+    bare ``PARTIALLY GROUNDED`` with no "NOT" at all); ``UNGROUNDED`` (no space, so the
+    patterns above cannot see it as a separate word) is still checked explicitly."""
     upper = normalize_verdict(raw)
     if _UNGROUNDED_RE.search(upper):
         return False
