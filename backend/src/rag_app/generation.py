@@ -62,7 +62,7 @@ from rag_app.guardrails import (
     strip_links,
     wrap_untrusted,
 )
-from rag_app.llm import ChatClient, Message, Usage, make_chat_client
+from rag_app.llm import ChatClient, Message, Usage, _estimate_prompt_tokens, make_chat_client
 from rag_app.metrics import observe_stage, observe_step
 from rag_app.retrieval import RetrievedChunk, embed_query, hybrid_search
 
@@ -2096,6 +2096,20 @@ def _stream_answer_tokens(
     finally:
         if stream_start is not None and not token_stream_recorded:
             timing.record_step("generating", "token_stream", time.perf_counter() - stream_start)
+        # Both providers report `usage` only in their FINAL streamed
+        # chunk (llm.py), so a stream cut short by an exception or a client disconnect
+        # (GeneratorExit thrown into whichever `yield` above is suspended) never fills it —
+        # `usage.total_tokens` would stay 0 even though a real generation call was made and
+        # billed by the provider. This `finally` runs on every exit from this generator
+        # (success, raised exception, GeneratorExit alike), so it is the one reliable place
+        # to charge an estimate instead of silently charging nothing: prompt length (chars/4,
+        # same convention as `_estimate_prompt_tokens`) plus this call's own `max_tokens`
+        # bound. Deliberately an approximation, not a reconstruction of the real cost — see
+        # the ADR note for the known over/under-charge bias.
+        if usage.total_tokens == 0:
+            usage.prompt_tokens = _estimate_prompt_tokens(messages)
+            usage.completion_tokens = max_tokens or 0
+            usage.estimated = True
 
 
 def answer_question_stream(
@@ -2110,8 +2124,18 @@ def answer_question_stream(
     summary: str | None = None,
     last_turn: str | None = None,
     previous_intent: str | None = None,
+    usage: Usage | None = None,
 ) -> Iterator[StreamEvent]:
     """Streaming RAG: emit stage/token events, then a final grounded (or abstained) result.
+
+    ``usage``: optional, additive, default ``None`` — when a caller
+    passes its own :class:`Usage` instance, every generation/groundedness call in this turn
+    fills THAT object directly (it is the one threaded into ``_stream_answer_tokens`` /
+    ``_check_groundedness_counted`` below), so the caller still sees whatever was billed so
+    far even if this generator is interrupted before yielding a final ``StreamResult`` — the
+    caller's object is mutated in place, not just returned once at the end. ``answer_question``
+    and the eval runner do not pass it and are unaffected (a fresh, private ``Usage()`` is
+    created here exactly as before).
 
     Mirrors ``answer_question`` but yields progress so the UI can show what is happening
     and stream the answer. ``answer_question`` itself is left untouched (eval gate) and
@@ -2210,7 +2234,7 @@ def answer_question_stream(
     settings = get_settings()
     top_n = top_n or settings.rerank_top_n
     chat = chat or make_chat_client()
-    usage = Usage()
+    usage = usage if usage is not None else Usage()
 
     with timing.recorder(streaming=True, on_stage=observe_stage, on_step=observe_step):
         yield StreamStage(stage="classifying")

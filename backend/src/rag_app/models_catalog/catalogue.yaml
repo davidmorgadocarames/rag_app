@@ -1,0 +1,34 @@
+# The model catalogue (T15.16.1, block 15-model-be). A reviewed, git-tracked file -- changed
+# only by a reviewed commit, same discipline as `rag_app.stage`'s own `stage` field (see
+# `rag_app.models_catalog.catalog`'s module docstring). `engine_model_name` is the ONLY field
+# that ties an entry to a concrete engine/model build (Ollama today, vLLM later -- 16b-vllm);
+# it is never serialised in an API response (`rag_app.api.models`'s `ModelSummary` carries
+# `id`/`label` only) -- the engine stays invisible to every caller ("engine never shown",
+# 16b-vllm's own rule).
+#
+# `eval_passed: true` MUST carry non-empty `evidence.exam_date` + `evidence.report` --
+# `rag_app.models_catalog.catalog.validate_catalogue_eval_claims` (called from
+# `eval/gate.py`'s own deterministic checks, so a bare/undocumented claim fails the REAL
+# gate, not merely a unit test) refuses a claim with no evidence. A model switched off
+# automatically after a *failed* exam (DEC-092 C7's own rule) is 16b-catalogue's job, not
+# this one -- here, `eval_passed` only ever moves by a human reviewing real exam evidence and
+# committing the new value.
+models:
+  - id: "qwen2.5-7b"
+    label: "Qwen2.5 7B (default)"
+    engine_model_name: "qwen2.5:7b-instruct-q4_K_M"
+    enabled: true
+    eval_passed: true
+    evidence:
+      exam_date: "2026-12-22"
+      # Durable evidence only (DA-15-model-be-3): never a git-ignored results file that every
+      # run overwrites. The blocking exam (`scripts/gate.sh --full`, `exam-env` + `eval`
+      # steps) examines the ONE model pinned (name + digest) in eval/exam_env.toml; the
+      # passing run is the `secrag/gate-full` commit status on the commit shipping this
+      # entry, its full log ~/secrag-gate-logs/gate-<UTC stamp>-<pid>.log (log name + SHA
+      # are recorded in the block hand-off). test_models_catalog.py checks the pin matches.
+      report: "secrag/gate-full commit status (scripts/gate.sh --full, exam-env + eval steps) on the commit shipping this entry"
+      model_pin: "eval/exam_env.toml [model] name"
+    limits:
+      max_tokens: null
+      num_ctx: null

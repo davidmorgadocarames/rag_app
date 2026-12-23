@@ -63,6 +63,11 @@ from rag_app.eval.metrics import (
 )
 from rag_app.eval.runner import evaluate, evaluate_dialogues
 from rag_app.indexing import get_active_corpus_version
+from rag_app.models_catalog.catalog import (
+    CatalogueError,
+    load_catalogue,
+    validate_catalogue_eval_claims,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 EVAL_DIR = REPO_ROOT / "eval"
@@ -962,6 +967,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"eval gate: FAIL — {exc}")
         return 1
 
+    # T15.16.1 (block 15-model-be): same "cheap, needs no stack" validation as the
+    # quarantine file above -- a model catalogue entry that claims eval_passed=true with no
+    # evidence must fail the REAL gate, not merely a unit test (see
+    # rag_app.models_catalog.catalog.validate_catalogue_eval_claims's own docstring).
+    try:
+        catalogue_failures = validate_catalogue_eval_claims(load_catalogue())
+    except CatalogueError as exc:
+        print(f"eval gate: FAIL — {exc}")
+        return 1
+
     if not _stack_available():
         if args.require_stack:
             settings = get_settings()
@@ -1090,6 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
         + _deterministic_failures_v2(v2_results, dialogues)
         + _abstention_reason_failures(results, items)
         + _abstention_reason_failures_v2(v2_results, dialogues)
+        + catalogue_failures
     )
     for entry in expired_quarantine:
         age = now - entry.expires_at
