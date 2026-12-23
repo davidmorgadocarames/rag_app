@@ -13,6 +13,13 @@
 import { isAllowedUpstreamPath } from "./bffRoutes.ts";
 import { extractClientIp, signClientIp } from "./clientIp.ts";
 
+// T15.11.3 (15-H-containers): server-only guard -- see bffConfig.ts's own comment for the
+// full reasoning (this module forwards cookies/signs the client IP; it must never run in a
+// browser).
+if (typeof window !== "undefined") {
+  throw new Error("bffProxy.ts is server-only and must never run in the browser");
+}
+
 export interface ProxyRequest {
   method: string;
   path: string; // upstream path, e.g. "/auth/login" -- no "/api" prefix

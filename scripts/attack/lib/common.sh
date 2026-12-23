@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# scripts/attack/lib/common.sh — shared helpers for every scripts/attack/*.sh wrapper.
+# Sourced, never executed directly:
+#   source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+#
+# Every wrapper follows the same shape: resolve a per-run results directory, refuse to touch
+# anything outside docs/security/PENTEST_ROE.md §1's target allow-list, honour the kill switch
+# (RoE §4), then either print the command it would run (the DEFAULT — DRY_RUN unset or
+# anything but "0") or run it for real (only the EXPLICIT `DRY_RUN=0`, never an
+# implicit/forgotten unset variable, ever runs it live).
+set -euo pipefail
+
+# ROE §1 allow-list: hostnames/URLs a wrapper may ever point at. Local targets only — Azure
+# passive scans are a separate, user-agreed window and are never driven by these wrappers.
+ATTACK_ALLOWED_TARGET_PATTERNS=(
+  '^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?(/.*)?$'
+  '^https?://secrag-attack[-_a-z0-9]*(:[0-9]+)?(/.*)?$'
+  '^https?://juice-?shop[-_a-z0-9]*(:[0-9]+)?(/.*)?$'
+)
+
+# attack_run_dir — one directory per run, outside the repo (RoE §5: raw output never committed).
+#   RUN_ID defaults to a timestamp; callers may set it to group several tools under one run.
+attack_run_dir() {
+  local base="${SECRAG_ATTACK_RESULTS_DIR:-$HOME/secrag-attack-results}"
+  local run_id="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
+  local dir="$base/$run_id"
+  mkdir -p "$dir"
+  printf '%s\n' "$dir"
+}
+
+# attack_kill_switch_check <run_dir> — RoE §4: a KILL file (any content, only its existence
+# matters) anywhere under the run directory stops the wrapper immediately.
+attack_kill_switch_check() {
+  local run_dir="$1"
+  if [[ -e "$run_dir/KILL" ]]; then
+    echo "scripts/attack: kill switch engaged ($run_dir/KILL exists) — stopping" >&2
+    return 1
+  fi
+}
+
+# attack_roe_guard <target_url> — RoE §1: refuses any target not matching the allow-list above.
+# Never warns-and-continues: a rejected target means the wrapper does not start.
+attack_roe_guard() {
+  local target="${1:?attack_roe_guard: target URL required}"
+  local pattern
+  for pattern in "${ATTACK_ALLOWED_TARGET_PATTERNS[@]}"; do
+    if [[ "$target" =~ $pattern ]]; then
+      return 0
+    fi
+  done
+  echo "scripts/attack: target '$target' is not in docs/security/PENTEST_ROE.md §1's allow-list — refusing" >&2
+  return 1
+}
+
+# attack_maybe_run <description> <cmd...> — DRY_RUN defaults to 1 ("never
+# unannounced" — a live run needs the EXPLICIT `DRY_RUN=0`, not an implicit/forgotten unset
+# variable). DRY_RUN!=0 prints the command (one line, shell-quoted) instead of running it;
+# only DRY_RUN=0 runs it for real. Every wrapper routes its final docker invocation through
+# this (or attack_run_with_kill_watch below) so tests can exercise the whole argument-building
+# path without Docker.
+attack_maybe_run() {
+  local description="$1"
+  shift
+  if [[ "${DRY_RUN:-1}" != "0" ]]; then
+    printf 'DRY_RUN %s:' "$description"
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+# attack_require_pinned_image <image_ref> — docs/security/PENTEST_ROE.md §6 and
+# security-lab/images.lock both promise "a wrapper that cannot resolve its pinned digest yet
+# refuses to run for real and only supports --dry-run"; this is what actually enforces that
+# promise. A bare tag (no `@sha256:`) is accepted for DRY_RUN (nothing runs, nothing to pin
+# matters yet) but refused the moment a wrapper would go live.
+attack_require_pinned_image() {
+  local image="${1:?attack_require_pinned_image: image ref required}"
+  if [[ "${DRY_RUN:-1}" != "0" ]]; then
+    return 0
+  fi
+  if [[ "$image" != *"@sha256:"* ]]; then
+    echo "scripts/attack: image '$image' is not pinned by digest (security-lab/images.lock) — refusing the live run (DRY_RUN=0); resolve its digest first" >&2
+    return 1
+  fi
+}
+
+# attack_poll_kill_switch <run_dir> <pid> <on_kill_cmd...> — RoE §4 "polls for [the kill
+# switch] during a long-running scan": while <pid> is alive, checks every
+# ATTACK_KILL_POLL_SECONDS (default 2s) for <run_dir>/KILL; the moment it appears, runs
+# <on_kill_cmd...> (e.g. `docker kill <container>`) once and returns. Meant to run as its OWN
+# background job alongside the tool process — the caller still `wait`s on the tool's own pid
+# for the real exit code (see attack_run_with_kill_watch).
+attack_poll_kill_switch() {
+  local run_dir="$1" pid="$2"
+  shift 2
+  local interval="${ATTACK_KILL_POLL_SECONDS:-2}"
+  while kill -0 "$pid" 2>/dev/null; do
+    if [[ -e "$run_dir/KILL" ]]; then
+      echo "scripts/attack: kill switch engaged mid-scan ($run_dir/KILL) — stopping pid $pid" >&2
+      "$@" || true
+      return 0
+    fi
+    sleep "$interval"
+  done
+}
+
+# attack_run_with_kill_watch <run_dir> <container_name> <description> <cmd...> —
+# the real (non-dry-run) counterpart of attack_maybe_run for anything long-running enough that
+# a mid-scan kill matters (a ZAP/Nuclei/Dalfox/sqlmap docker run). DRY_RUN!=0 just defers to
+# attack_maybe_run (nothing starts, nothing to watch). Live: <cmd...> MUST include
+# `--name <container_name>` so the watcher can `docker kill` it; starts <cmd...> in the
+# background, polls for the kill switch concurrently, and returns the TOOL's own exit code
+# (not the watcher's).
+attack_run_with_kill_watch() {
+  local run_dir="$1" container_name="$2" description="$3"
+  shift 3
+  if [[ "${DRY_RUN:-1}" != "0" ]]; then
+    attack_maybe_run "$description" "$@"
+    return $?
+  fi
+  "$@" &
+  local tool_pid=$!
+  attack_poll_kill_switch "$run_dir" "$tool_pid" docker kill "$container_name" &
+  local watcher_pid=$!
+  local rc=0
+  wait "$tool_pid" || rc=$?
+  kill "$watcher_pid" 2>/dev/null || true
+  wait "$watcher_pid" 2>/dev/null || true
+  return "$rc"
+}

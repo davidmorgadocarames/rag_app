@@ -429,6 +429,7 @@ def _pipeline_events(
     summary: str | None,
     last_turn: str | None,
     previous_intent: str | None = None,
+    usage: Usage | None = None,
 ) -> Generator[object | None, None, None]:
     """The pipeline's events, produced on a worker thread with its OWN session (committed
     after every event, so no read transaction stays open while the model generates).
@@ -439,7 +440,13 @@ def _pipeline_events(
     ``summary``/``last_turn``/``previous_intent`` (T14.2.5, DA-router-reliability-1): the
     conversation's memory, already read by the caller (``_load_memory``, on the OUTER
     session) before this worker thread's own session even exists — forwarded unchanged into
-    ``answer_question_stream``."""
+    ``answer_question_stream``.
+
+    ``usage``: the caller's own :class:`Usage` instance, forwarded
+    unchanged into ``answer_question_stream`` — mutated on the worker thread as the turn
+    generates/checks, readable by the caller (``_chat_events``) even if the pipeline raises
+    or is cancelled before a ``StreamResult`` ever reaches this queue (see that function's own
+    charging ``finally``)."""
     events: queue.Queue[object] = queue.Queue()
     cancel = threading.Event()
 
@@ -456,6 +463,7 @@ def _pipeline_events(
                     summary=summary,
                     last_turn=last_turn,
                     previous_intent=previous_intent,
+                    usage=usage,
                 ):
                     session.commit()  # ends the read transaction; a no-op when none is open
                     if cancel.is_set():
@@ -537,11 +545,44 @@ def _chat_events(
             return
         conv_id = str(conv.id)
         replied = False  # an assistant message (answer or marker) is stored for this turn
+        # `usage`/`_charge` are set up BEFORE the first `yield` below so
+        # a disconnect at that very first `yield` already has a safe (no-op, zero-token)
+        # `_charge` to call from the `except GeneratorExit` handler further down.
+        usage = Usage()
+        charged = False
+
+        def _charge() -> None:
+            # Charged exactly once per turn, on every exit from the block below (normal
+            # "done", the pipeline-exception branch, and a client disconnect) — not only on
+            # success, which used to leave a turn whose answer already streamed uncounted
+            # against both the global and the per-user budget. `usage` is the SAME object
+            # threaded into `answer_question_stream` (see `_pipeline_events`'s own
+            # docstring), so it already carries whatever was billed/estimated even when no
+            # `StreamResult` ever reached this generator.
+            nonlocal charged
+            if charged:
+                return
+            charged = True
+            if counted:
+                add_tokens(session, usage.total_tokens)
+            # T15.4.6: the per-user budget is a SEPARATE cap from the global one above (its
+            # own on/off via `daily_token_budget_per_user`) -- recorded unconditionally,
+            # regardless of `counted` (a chit-chat/fast-path turn's own `usage` is always 0
+            # here anyway, see `generation.answer_question_stream`'s chitchat/ambiguous/
+            # off_topic branches, which never thread a real token count into it).
+            add_user_tokens(session, user_id, usage.total_tokens)
+            result_holder["tokens"] = usage.total_tokens
+            if usage.estimated:
+                logger.info(
+                    "chat stream: charged an ESTIMATED token count (%d) for an interrupted"
+                    " turn — not a real provider-reported count",
+                    usage.total_tokens,
+                )
+
         try:
             yield _sse({"type": "conversation", "conversation_id": conv_id})
 
             answer: Answer | None = None
-            usage = Usage()
             used_fast_path = False
             observed_intent: str | None = None
             stage = "starting"
@@ -550,6 +591,7 @@ def _chat_events(
                 summary=memory_summary,
                 last_turn=memory_last_turn,
                 previous_intent=memory_previous_intent,
+                usage=usage,
             )
             try:
                 for event in pipeline:
@@ -590,19 +632,13 @@ def _chat_events(
                 _persist_error_marker(session, conv, key, code)
                 replied = True
                 result_holder["result"] = code
+                _charge()
                 yield _error_event(conv_id, code)
                 return
             finally:
                 pipeline.close()
 
-            if counted:
-                add_tokens(session, usage.total_tokens)
-            # T15.4.6: the per-user budget is a SEPARATE cap from the global one above (its
-            # own on/off via `daily_token_budget_per_user`) -- recorded unconditionally,
-            # regardless of `counted` (a chit-chat/fast-path turn's own `usage` is always 0
-            # here anyway, see `generation.answer_question_stream`'s chitchat/ambiguous/
-            # off_topic branches, which never thread a real token count into it).
-            add_user_tokens(session, user_id, usage.total_tokens)
+            _charge()
             # T14.5.4: estimated cost for THIS turn's tracked usage (generate + groundedness
             # -- the SAME `usage` the chat footer's existing token counts already come from).
             # Self-reported boundary (also in the ADR): the router's and the memory-summary
@@ -662,7 +698,6 @@ def _chat_events(
                     observed_intent=observed_intent,
                 )
             result_holder["result"] = "ok"
-            result_holder["tokens"] = usage.total_tokens
             yield _sse(
                 {
                     "type": "done",
@@ -688,6 +723,7 @@ def _chat_events(
                 logger.warning("chat stream: client disconnected; turn marked interrupted")
                 _persist_error_marker(session, conv, key, ERROR_INTERRUPTED)
                 result_holder["result"] = ERROR_INTERRUPTED
+            _charge()
             raise
 
 
