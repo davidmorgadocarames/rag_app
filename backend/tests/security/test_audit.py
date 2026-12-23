@@ -50,8 +50,15 @@ def test_record_event_writes_the_row(db_engine: Engine) -> None:
             ip_hmac_value="deadbeef",
         )
         session.commit()
+        # Scoped to THIS test's own user_id -- `db_engine`'s underlying database is
+        # session-scoped (shared, never truncated between tests), so an unscoped query for
+        # "the" EVENT_LOGIN_SUCCESS row is not safe once any other test in the same session
+        # also writes one (a real login elsewhere in the suite, e.g.).
         row = session.scalar(
-            select(AuditEvent).where(AuditEvent.event_type == audit.EVENT_LOGIN_SUCCESS)
+            select(AuditEvent).where(
+                AuditEvent.event_type == audit.EVENT_LOGIN_SUCCESS,
+                AuditEvent.user_id == user_id,
+            )
         )
         assert row is not None
         assert row.user_id == user_id
