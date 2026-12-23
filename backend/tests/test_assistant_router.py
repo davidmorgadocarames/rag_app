@@ -1393,12 +1393,13 @@ def test_bare_reference_stopwords_are_the_active_profiles_reference_stopwords() 
 
 
 def test_no_hard_coded_domain_literal_in_this_modules_own_code() -> None:
-    """A source scan (T15.23.4's own done-when): every regex/lookup previously hard-coded in
-    this module is now DATA read from the active profile -- this module's own CODE (every
-    regex, constant and function body, i.e. everything from ``_DELIMITER_RE`` onward) must
-    carry no domain-specific literal of its own any more. The understanding-step PROMPT text
-    above (``_ROUTER_SYSTEM``) is deliberately untouched by this block (no prompt change) and
-    is excluded from this scan on purpose -- it is not what the done-when is about."""
+    """A source scan: every regex/lookup previously hard-coded in this module is now DATA
+    read from the active profile -- this module's own CODE (every regex, constant and
+    function body, i.e. everything from ``_DELIMITER_RE`` onward) must carry no
+    domain-specific literal of its own any more. The understanding-step PROMPT text above
+    (``_ROUTER_SYSTEM``) is deliberately untouched (no prompt change here) and is excluded
+    from this scan on purpose -- it is a separate concern from the regex/lookup data moved
+    onto the active profile."""
     import inspect
 
     from rag_app.assistant import router as router_module

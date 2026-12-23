@@ -92,14 +92,14 @@ def _capped_topic_list(values: list[str], *, max_items: int) -> list[str]:
 
 
 class ConversationSummary(BaseModel):
-    """T14.2.6's schema: ``{topics, entities, open_questions}`` (every field has a default so
-    an empty/fresh summary -- the fallback on a dropped update -- is always a valid instance,
-    never a sentinel ``None`` the caller has to special-case), plus the CODE-written state
-    below.
+    """The LLM-written schema: ``{topics, entities, open_questions}`` (every field has a
+    default so an empty/fresh summary -- the fallback on a dropped update -- is always a
+    valid instance, never a sentinel ``None`` the caller has to special-case), plus the
+    CODE-written state below.
 
-    ``active_topics``/``recent_topics``/``scope`` (block chat-state-A's own split):
-    deliberately NEVER populated from this model's own LLM call (the prompt below does not
-    ask for them) -- only :func:`rag_app.api.conversations._update_conversation_summary`
+    ``active_topics``/``recent_topics``/``scope``: deliberately NEVER populated from this
+    model's own LLM call (the prompt below does not ask for them) -- only
+    :func:`rag_app.api.conversations._update_conversation_summary`
     writes them, computed from the raw message, on every answered turn, even when this
     module's own :func:`summarize_turn` dropped its update. ``active_topics`` (<=
     :data:`_ACTIVE_TOPICS_MAX_ITEMS`) is the short head of ``recent_topics`` (<=
