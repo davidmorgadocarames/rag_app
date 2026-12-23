@@ -40,8 +40,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 # module must not import a route module, or vice versa).
 CSP_REPORT_BODY_LIMIT = 8 * 1024
 # Every other JSON body this API accepts today is a handful of short fields (credentials,
-# TOTP codes, a chat message, an admin form) -- generous headroom over any real one. No route
-# needs more: there is no file-upload route mounted today (``docgen-bucket`` is dormant).
+# TOTP codes, a chat message, an admin form) -- generous headroom over any real one. No
+# currently-mounted route needs more: there is no file-upload route live today.
 DEFAULT_BODY_LIMIT = 64 * 1024
 
 BODY_LIMIT_OVERRIDES: dict[str, int] = {"/csp-report": CSP_REPORT_BODY_LIMIT}
