@@ -5,8 +5,6 @@
 - ``scripts/db/backup.sh`` file mode with a FAKE ``pg_dump`` and a THROWAWAY age key: only
   ciphertext is written, only the ``secrag_backup`` role and public keys are accepted, files
   older than the retention (by the time in their name) are removed, nothing else is.
-- Blob mode with a FAKE Azure SDK (``tests/fakes/azure``): upload of ciphertext only, never an
-  overwrite, the oldest-blob check (the real Blob check is row 42).
 - ``scripts/db/backup-pull.sh`` with a FAKE ``az``: latest dump + tombstone export, prune.
 - ``scripts/db/restore.sh`` refusals that need no database; the tombstone export format.
 - DB (harness): export → restored DB without the tombstone → union + replay re-erases.
@@ -16,26 +14,23 @@ The end-to-end drill (real pg_dump/pg_restore/age) is the gate step ``backup-dri
 from __future__ import annotations
 
 import datetime as dt
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import types
 import uuid
 from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine
 
-from rag_app import backup_blob, tombstones
+from rag_app import tombstones
 from rag_app.retention import BACKUP_RETENTION_DAYS
 
 REPO = Path(__file__).resolve().parents[2]
 DB_SCRIPTS = REPO / "scripts" / "db"
-FAKES = Path(__file__).resolve().parent / "fakes"
 AGE = shutil.which("age") and shutil.which("age-keygen")
 needs_age = pytest.mark.skipif(not AGE, reason="needs age + age-keygen")
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -212,104 +207,7 @@ def test_file_mode_refusals(tmp_path: Path, keys: tuple[Path, str]) -> None:
     assert not out_dir.exists() or not list(out_dir.iterdir())
 
 
-# --- Blob mode (fake Azure SDK) -------------------------------------------------------------
-
-
-class _MemoryContainer:
-    def __init__(self) -> None:
-        self.blobs: dict[str, tuple[bytes, dt.datetime]] = {}
-
-    def upload_blob(self, name: str, data, overwrite: bool = False) -> None:
-        if name in self.blobs and not overwrite:
-            raise RuntimeError("exists")
-        self.blobs[name] = (b"".join(data), dt.datetime.now(dt.UTC))
-
-    def get_blob_client(self, blob: str):
-        return types.SimpleNamespace(
-            get_blob_properties=lambda: types.SimpleNamespace(size=len(self.blobs[blob][0]))
-        )
-
-    def list_blobs(self, name_starts_with: str | None = None):
-        for name, (_data, created) in list(self.blobs.items()):
-            if name.startswith(name_starts_with or ""):
-                yield types.SimpleNamespace(name=name, creation_time=created)
-
-    def delete_blob(self, blob: str) -> None:
-        del self.blobs[blob]
-
-
-def test_blob_upload_accepts_only_ciphertext_and_never_overwrites() -> None:
-    client = _MemoryContainer()
-    name = f"backups/secrag-{_stamp(0)}.dump.age"
-    body = b"age-encryption.org/v1\n" + b"x" * 100
-    assert backup_blob.upload(client, name, io.BytesIO(body)) == len(body)
-    assert client.blobs[name][0] == body
-    with pytest.raises(backup_blob.BackupError, match="not age-encrypted"):
-        backup_blob.upload(client, f"backups/secrag-{_stamp(1)}.dump.age", io.BytesIO(b"PGDMP"))
-    with pytest.raises(backup_blob.BackupError, match="blob name"):
-        backup_blob.upload(client, "backups/other.bin", io.BytesIO(body))
-    with pytest.raises(RuntimeError):
-        backup_blob.upload(client, name, io.BytesIO(body))  # never overwrites
-
-
-def test_the_oldest_blob_check_enforces_the_retention() -> None:
-    client = _MemoryContainer()
-    with pytest.raises(backup_blob.BackupError, match="no backup blob"):
-        backup_blob.check(client)
-    now = dt.datetime.now(dt.UTC)
-    client.blobs[f"backups/secrag-{_stamp(1)}.dump.age"] = (b"", now - dt.timedelta(days=1))
-    client.blobs["tombstones/tombstones-20200101T000000Z.jsonl"] = (b"", now - dt.timedelta(999))
-    count, oldest, newest = backup_blob.check(client, now)
-    assert (count, round(oldest), round(newest)) == (1, 1, 1)
-    client.blobs[f"backups/secrag-{_stamp(15)}.dump.age"] = (
-        b"",
-        now - dt.timedelta(days=BACKUP_RETENTION_DAYS, hours=1),
-    )
-    with pytest.raises(backup_blob.BackupError, match="over the 14-day retention promise"):
-        backup_blob.check(client, now)
-
-
-@needs_age
-def test_blob_mode_end_to_end_with_the_fake_sdk(tmp_path: Path, keys: tuple[Path, str]) -> None:
-    key, recipient = keys
-    root = tmp_path / "blob"
-    env = {
-        "DATABASE_URL": BACKUP_URL,
-        "BACKUP_AGE_RECIPIENT": recipient,
-        "BACKUP_STORAGE_ACCOUNT": "secragbackups",
-        "AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
-        "FAKE_BLOB_ROOT": str(root),
-        "PYTHONPATH": f"{FAKES}:{REPO / 'backend' / 'src'}",
-    }
-    proc = _backup(tmp_path, "--blob", **env)
-    assert proc.returncode == 0, proc.stderr
-    blobs = list((root / "secrag-backups" / "backups").glob("secrag-*.dump.age"))
-    assert len(blobs) == 1
-    assert "backup_blob: 1 backup blob(s); oldest 0.0 days" in proc.stdout
-    connection = (root / "_connection").read_text()
-    assert connection.startswith("https://secragbackups.blob.core.windows.net ManagedIdentity")
-    plain = subprocess.run(
-        ["age", "-d", "-i", str(key), str(blobs[0])], check=True, capture_output=True
-    ).stdout
-    assert plain.startswith(b"PGDMP")
-    same_second = _backup(tmp_path, "--blob", **env)  # same name → never overwritten
-    if same_second.returncode != 0:
-        assert "ResourceExistsError" in same_second.stderr
-    for blob in (root / "secrag-backups" / "backups").glob("*"):
-        blob.unlink()
-    # an old blob the lifecycle rule failed to delete → the Job fails (X9)
-    stale = blobs[0].with_name(f"secrag-{_stamp(20)}.dump.age")
-    stale.parent.mkdir(parents=True, exist_ok=True)
-    stale.write_bytes(b"age-encryption.org/v1\n")
-    old = (dt.datetime.now() - dt.timedelta(days=20)).timestamp()
-    os.utime(stale, (old, old))
-    again = _backup(tmp_path, "--blob", **env)
-    assert again.returncode != 0 and "over the 14-day retention promise" in again.stderr
-    no_identity = _backup(tmp_path, "--blob", **{**env, "AZURE_CLIENT_ID": ""})
-    assert no_identity.returncode != 0 and "AZURE_CLIENT_ID" in no_identity.stderr
-
-
-# --- DA-F-2: a failed pg_dump never leaves a backup behind -----------------------------------
+# --- A failed pg_dump never leaves a backup behind --------------------------------------------
 
 
 @needs_age
@@ -325,32 +223,7 @@ def test_a_failing_pg_dump_keeps_no_file(tmp_path: Path, keys: tuple[Path, str])
     assert list(out_dir.iterdir()) == []  # neither a dump nor a .partial
 
 
-@needs_age
-def test_a_failing_pg_dump_uploads_no_blob(tmp_path: Path, keys: tuple[Path, str]) -> None:
-    _key, recipient = keys
-    root, scratch = tmp_path / "blob", tmp_path / "tmp"
-    scratch.mkdir()
-    env = {
-        "DATABASE_URL": BACKUP_URL,
-        "BACKUP_AGE_RECIPIENT": recipient,
-        "BACKUP_STORAGE_ACCOUNT": "secragbackups",
-        "AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
-        "FAKE_BLOB_ROOT": str(root),
-        "PYTHONPATH": f"{FAKES}:{REPO / 'backend' / 'src'}",
-        "TMPDIR": str(scratch),
-    }
-    failed = _backup(tmp_path, "--blob", **env, FAKE_PG_DUMP_FAIL="1")
-    assert failed.returncode != 0
-    assert "pg_dump (rc 3) or age (rc 0) failed" in failed.stderr
-    assert not root.exists() or not [p for p in root.rglob("*") if p.is_file()]
-    assert list(scratch.iterdir()) == []  # the temporary ciphertext is gone too
-    ok = _backup(tmp_path, "--blob", **env)  # the same set-up without the fault uploads
-    assert ok.returncode == 0, ok.stderr
-    assert len(list((root / "secrag-backups" / "backups").glob("secrag-*.dump.age"))) == 1
-    assert list(scratch.iterdir()) == []
-
-
-# --- DA-F-3: retention flags names it cannot judge and sweeps stale partial files ------------
+# --- Retention flags names it cannot judge and sweeps stale partial files ----------------------
 
 
 @needs_bash
@@ -859,33 +732,6 @@ def test_local_export_prune(tmp_path: Path) -> None:
     removed, problems = tombstones.prune_local_exports(tmp_path)
     assert removed == [_tomb(31)] and problems == []
     assert {p.name for p in tmp_path.iterdir()} == {_tomb(29), "other.txt"}
-
-
-def test_blob_tombstone_exports_upload_and_prune(tmp_path: Path) -> None:
-    client = _MemoryContainer()
-    now = dt.datetime.now(dt.UTC)
-    for days in (40, 35, 10):
-        client.blobs[f"tombstones/{_tomb(days)}"] = (b"", now)
-    client.blobs[f"backups/secrag-{_stamp(40)}.dump.age"] = (b"", now)  # not ours to touch
-    export = tmp_path / _tomb(0)
-    export.write_text("")
-    assert backup_blob.upload_tombstone_export(client, export) == f"tombstones/{export.name}"
-    with pytest.raises(RuntimeError):
-        backup_blob.upload_tombstone_export(client, export)  # never overwrites
-    with pytest.raises(backup_blob.BackupError):
-        backup_blob.upload_tombstone_export(client, tmp_path / "evil.jsonl")
-    deleted, problems = backup_blob.prune_tombstone_exports(client, now)
-    assert deleted == sorted([f"tombstones/{_tomb(40)}", f"tombstones/{_tomb(35)}"])
-    assert problems == []
-    assert set(client.blobs) == {
-        f"tombstones/{_tomb(10)}",
-        f"tombstones/{export.name}",
-        f"backups/secrag-{_stamp(40)}.dump.age",
-    }
-    client.blobs["tombstones/tombstones-20990101T000000Z.jsonl"] = (b"", now)
-    client.blobs[f"tombstones/{_tomb(45)}"] = (b"", now)
-    deleted, problems = backup_blob.prune_tombstone_exports(client, now)
-    assert deleted == [] and problems and f"tombstones/{_tomb(45)}" in client.blobs
 
 
 # --- DEC-145 = A (2026-12-16, block gaps-ops): the Docker-mode backup/drill metric ---------

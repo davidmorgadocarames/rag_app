@@ -29,23 +29,12 @@ def test_an_unknown_provider_is_also_free_not_an_error() -> None:
     assert estimate.amount == 0.0
 
 
-def test_azure_openai_cost_scales_with_tokens_using_the_configured_prices() -> None:
-    settings = Settings(
-        azure_openai_cost_per_1k_input_tokens=0.001,
-        azure_openai_cost_per_1k_output_tokens=0.002,
-    )
-    estimate = estimate_cost(
-        "azure_openai", prompt_tokens=2000, completion_tokens=1000, settings=settings
-    )
-    # 2000/1000 * 0.001 + 1000/1000 * 0.002 = 0.002 + 0.002 = 0.004
-    assert estimate.amount == 0.004
-    assert estimate.currency == "EUR"
-
-
-def test_azure_openai_zero_tokens_is_zero_cost() -> None:
+def test_any_provider_string_is_free_not_just_ollama() -> None:
+    """No priced provider exists today -- every provider string (including a stale
+    unsupported one) is free, never a pricing question."""
     settings = Settings()
     estimate = estimate_cost(
-        "azure_openai", prompt_tokens=0, completion_tokens=0, settings=settings
+        "azure_openai", prompt_tokens=2000, completion_tokens=1000, settings=settings
     )
     assert estimate.amount == 0.0
 

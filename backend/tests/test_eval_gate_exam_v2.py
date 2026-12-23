@@ -68,7 +68,6 @@ def _patch_pipeline(
     monkeypatch.setattr(gate, "make_session_factory", lambda: (lambda: _NullSession()))
     monkeypatch.setattr(gate, "evaluate", lambda *_a, **_kw: v1_results)
     monkeypatch.setattr(gate, "evaluate_dialogues", lambda *_a, **_kw: v2_results)
-    monkeypatch.setattr(gate, "_azure_cost_guard_or_none", lambda _max_eur: None)
 
 
 # --- T15.17.3: a bare "[1]" answer fails deterministically, 3/3 identical runs -------------
@@ -106,7 +105,7 @@ def test_a_bare_citation_only_answer_fails_the_gate_on_every_one_of_three_identi
 
     for _ in range(3):
         _patch_pipeline(monkeypatch, items, [bare], [], [])
-        rc = gate.main(["--max-eur", "1000"])
+        rc = gate.main([])
         out = capsys.readouterr().out
         assert rc == 1, out
         assert "EVAL GATE: FAIL" in out
@@ -142,7 +141,7 @@ def test_a_real_answer_with_a_citation_never_trips_the_deterministic_check(
         answer_text="Use parameterised queries to prevent SQL injection [1].",
     )
     _patch_pipeline(monkeypatch, items, [real], [], [])
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "deterministic[" not in out
@@ -177,7 +176,7 @@ def test_an_abstained_answer_is_never_checked_deterministically(
         answer_text="",
     )
     _patch_pipeline(monkeypatch, items, [abstained], [], [])
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "deterministic[" not in out
@@ -213,7 +212,7 @@ def test_a_citation_pointing_outside_the_retrieved_context_fails_the_gate(
         answer_text="Use parameterised queries [2].",  # [2] does not exist
     )
     _patch_pipeline(monkeypatch, items, [hallucinated], [], [])
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "deterministic[sqli-prepared]: citation-invalid" in out
@@ -272,7 +271,7 @@ def test_artefact_files_are_written_one_per_item_and_self_sufficient(
     )
     _patch_pipeline(monkeypatch, items, [bare], [dialogue], [turn_result])
 
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     capsys.readouterr()
     assert rc == 1
 
@@ -323,7 +322,7 @@ def test_artefact_filenames_never_escape_the_artefacts_directory(
         latency_s=0.1,
     )
     _patch_pipeline(monkeypatch, [], [], [dialogue], [turn_result])
-    gate.main(["--max-eur", "1000"])
+    gate.main([])
     capsys.readouterr()
     artefacts_dir = eval_dir / "artefacts"
     for path in artefacts_dir.iterdir():
@@ -363,7 +362,7 @@ def test_a_v1_item_missing_its_required_fact_fails_the_gate(
         answer_text="It ranks first in the list [1].",
     )
     _patch_pipeline(monkeypatch, items, [missing_fact], [], [])
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "deterministic[bac-rank-2021]: missing-required-fact: ['A01']" in out
@@ -407,7 +406,7 @@ def test_a_v2_turn_missing_its_required_fact_fails_the_gate(
         latency_s=0.1,
     )
     _patch_pipeline(monkeypatch, [], [], [dialogue], [turn_result])
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "deterministic[rank-dlg#0]: missing-required-fact: ['A03']" in out
@@ -442,7 +441,7 @@ def test_an_item_whose_answer_contains_its_required_fact_never_fails(
         answer_text="Broken access control is a01 (first) [1].",
     )
     _patch_pipeline(monkeypatch, items, [has_fact], [], [])
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "deterministic[" not in out
@@ -478,7 +477,7 @@ def test_artefact_file_also_reports_the_missing_required_fact(
         answer_text="It ranks first in the list [1].",
     )
     _patch_pipeline(monkeypatch, items, [missing_fact], [], [])
-    gate.main(["--max-eur", "1000"])
+    gate.main([])
     capsys.readouterr()
     artefact = json.loads((eval_dir / "artefacts" / "bac-rank-2021.json").read_text())
     assert artefact["deterministic_failures"] == ["missing-required-fact: ['A01']"]
@@ -521,7 +520,7 @@ def test_a_file_for_an_id_removed_from_the_golden_set_is_pruned_on_the_next_run(
         answer_text="Use parameterised queries [1].",
     )
     _patch_pipeline(monkeypatch, items, [real], [], [])
-    gate.main(["--max-eur", "1000"])
+    gate.main([])
     capsys.readouterr()
 
     assert not (artefacts_dir / "old-id.json").exists()
@@ -562,7 +561,7 @@ def test_pruning_never_touches_a_file_still_named_by_the_current_golden_set(
         answer_text="Use parameterised queries [1].",
     )
     _patch_pipeline(monkeypatch, items, [real], [], [])
-    gate.main(["--max-eur", "1000"])
+    gate.main([])
     capsys.readouterr()
     assert (artefacts_dir / "sqli-prepared.json").exists()
 

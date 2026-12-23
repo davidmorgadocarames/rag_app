@@ -6,7 +6,7 @@
 #
 #   rag_app WITHOUT torch/sentence-transformers/models (requirements-jobs.txt, same pins as
 #   requirements.txt) + alembic.ini + migrations/; PostgreSQL 16 client from PGDG (pg_dump
-#   for backups); age (backup encryption); the Azure Blob client (managed identity).
+#   for backups); age (backup encryption).
 #
 # Settings: Jobs read JobSettings only (DATABASE_URL, ENV) — no JWT_SECRET/DATA_MASTER_KEY.
 # The base is pinned by digest (X1: Jobs run the deployed digest; rebuilds are reproducible).

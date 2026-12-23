@@ -26,7 +26,7 @@ from rag_app.eval.gate import _abstention_reason_failures, _abstention_reason_fa
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult
 from rag_app.eval.runner import _PreparedReplyChat, evaluate
 from rag_app.generation import INSUFFICIENT, StreamResult
-from rag_app.llm import AzureOpenAIChat, OllamaChat, Usage, make_chat_client
+from rag_app.llm import OllamaChat, Usage, make_chat_client
 from rag_app.retrieval import RetrievedChunk
 
 # --- abstention.py: the pure contract -------------------------------------------------------
@@ -556,7 +556,3 @@ def test_make_chat_client_never_returns_the_prepared_reply_wrapper() -> None:
     ollama_client = make_chat_client(Settings(llm_provider="ollama"))
     assert isinstance(ollama_client, OllamaChat)
     assert not isinstance(ollama_client, _PreparedReplyChat)
-
-    azure_client = make_chat_client(Settings(llm_provider="azure_openai"))
-    assert isinstance(azure_client, AzureOpenAIChat)
-    assert not isinstance(azure_client, _PreparedReplyChat)

@@ -236,7 +236,7 @@ def generate_chitchat_reply(chat: ChatClient, query: str, language: str) -> str:
         reply = chat.chat(
             messages,
             temperature=0.7,
-            max_tokens=settings.effective_bound(CHITCHAT_REPLY_MAX_TOKENS, "chitchat"),
+            max_tokens=CHITCHAT_REPLY_MAX_TOKENS,
             num_ctx=settings.num_ctx_answer,
             call_type="chitchat",
         )

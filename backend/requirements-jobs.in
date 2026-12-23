@@ -12,6 +12,3 @@ alembic
 psycopg[binary]
 pgvector
 cryptography
-# Blob upload (backup Job, managed identity)
-azure-storage-blob
-azure-identity

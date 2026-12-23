@@ -76,7 +76,7 @@ def judge_correctness(chat: ChatClient, question: str, reference: str, candidate
         chat.chat(
             messages,
             temperature=0.0,
-            max_tokens=settings.effective_bound(JUDGE_MAX_TOKENS, "judge"),
+            max_tokens=JUDGE_MAX_TOKENS,
             num_ctx=settings.num_ctx_answer,
             call_type="judge",
         )
@@ -102,7 +102,7 @@ def judge_no_claims(chat: ChatClient, question: str, abstention_text: str) -> bo
         chat.chat(
             messages,
             temperature=0.0,
-            max_tokens=settings.effective_bound(JUDGE_MAX_TOKENS, "judge"),
+            max_tokens=JUDGE_MAX_TOKENS,
             num_ctx=settings.num_ctx_answer,
             call_type="judge",
         )

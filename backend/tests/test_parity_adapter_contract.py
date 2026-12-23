@@ -1,21 +1,18 @@
-"""Adapter-contract test scaffold (T15.10.2, X12 dual/three-target parity rule, DEC-073).
+"""Adapter-contract test scaffold (T15.10.2, X12 dual/three-target parity rule).
 
-``rag_app.llm.ChatClient`` is this codebase's one EXISTING multi-implementation adapter: a
-``Protocol`` with ``OllamaChat`` (the self-hosted targets' provider) and ``AzureOpenAIChat``
-(the cloud target's provider) both satisfying it (``llm.py``'s own docstring: "Two
-interchangeable providers implement the same ChatClient interface"), selected by
-``LLM_PROVIDER`` via ``make_chat_client``. This file is the reusable, PARAMETRIZED contract
-every current and future per-target adapter must satisfy -- ready for the next genuinely
-target-swappable capability (a storage/queue adapter, Phase 16) to plug its own two-or-more
-concrete implementations into the same pattern instead of inventing a new one. See
-``docs/DEPLOYMENT_TARGETS.md``, "Adapter contracts".
+``rag_app.llm.ChatClient`` is this codebase's multi-implementation adapter: a ``Protocol``
+every provider satisfies, selected by ``LLM_PROVIDER`` via ``make_chat_client``. This file
+is the reusable, PARAMETRIZED contract every current and future per-target adapter must
+satisfy -- ready for a future provider to plug its own implementation into the same
+pattern instead of inventing a new one. See ``docs/DEPLOYMENT_TARGETS.md``, "Adapter
+contracts".
 
 Deliberately narrower than ``test_llm.py``'s own per-provider tests: those exercise each
 provider's OWN wire-format quirks in isolation (and already cover, separately, things this
 file does not repeat -- e.g. the shared ``chat_json`` validate/retry/fallback contract, see
 ``test_llm_json.py``). This file asserts only the ONE contract `make_chat_client`'s callers
-actually depend on across both: the same adapter SURFACE, and the same return SHAPE, no matter
-which concrete provider answered -- mocked, no live Ollama/Azure OpenAI call."""
+actually depend on: the same adapter SURFACE, and the same return SHAPE -- mocked, no live
+Ollama call."""
 
 from __future__ import annotations
 
@@ -24,25 +21,17 @@ from typing import Any
 
 import pytest
 
-from rag_app.llm import AzureOpenAIChat, ChatClient, OllamaChat
+from rag_app.llm import ChatClient, OllamaChat
 
 
 def _ollama_adapter() -> ChatClient:
     return OllamaChat(host="http://fake-ollama", model="m")
 
 
-def _azure_adapter() -> ChatClient:
-    return AzureOpenAIChat(
-        endpoint="http://fake-azure", api_key="k", deployment="d", api_version="v"
-    )
-
-
 # (adapter id, factory, the wire-format payload ITS OWN provider needs to report the SAME
-# assistant text -- each provider's shape is deliberately different; the contract is that the
-# RETURNED text is identical regardless)
+# assistant text -- the contract is that the RETURNED text is identical regardless)
 _ADAPTERS: list[tuple[str, Callable[[], ChatClient], dict[str, Any]]] = [
     ("ollama", _ollama_adapter, {"message": {"content": "contract text"}}),
-    ("azure_openai", _azure_adapter, {"choices": [{"message": {"content": "contract text"}}]}),
 ]
 
 
@@ -84,15 +73,13 @@ def test_both_adapters_satisfy_the_full_chatclient_surface() -> None:
         assert callable(adapter.chat_json)
 
 
-def test_the_two_registered_adapters_are_exactly_the_ones_this_scaffold_covers() -> None:
-    """Guards against silent drift: if a THIRD provider is ever added to ``make_chat_client``
+def test_the_registered_adapters_are_exactly_the_ones_this_scaffold_covers() -> None:
+    """Guards against silent drift: if a new provider is ever added to ``make_chat_client``
     without extending ``_ADAPTERS`` above, this is the test that should start failing a human
     reviewer's attention, not a gap nobody notices."""
     from rag_app.config import Settings
     from rag_app.llm import make_chat_client
 
     ollama_client = make_chat_client(Settings(llm_provider="ollama"))
-    azure_client = make_chat_client(Settings(llm_provider="azure_openai"))
     assert isinstance(ollama_client, OllamaChat)
-    assert isinstance(azure_client, AzureOpenAIChat)
-    assert {name for name, _factory, _payload in _ADAPTERS} == {"ollama", "azure_openai"}
+    assert {name for name, _factory, _payload in _ADAPTERS} == {"ollama"}

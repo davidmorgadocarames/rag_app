@@ -171,7 +171,7 @@ jobs:
         run: docker build --build-context dbscripts=scripts/db -f backend/Dockerfile.jobs -t secrag-jobs:ci backend
       - name: rag_app.erasure imports; torch is not importable
         run: |
-          docker run --rm secrag-jobs:ci python -c 'import rag_app.erasure, rag_app.keycheck, azure.storage.blob, azure.identity; print("imports ok")'
+          docker run --rm secrag-jobs:ci python -c 'import rag_app.erasure, rag_app.keycheck; print("imports ok")'
           if docker run --rm secrag-jobs:ci python -c 'import torch' 2>/dev/null; then
             echo "::error::torch is importable in the jobs image"
             exit 1
@@ -186,7 +186,7 @@ jobs:
           want="$(sed -n 's/^BACKUP_RETENTION_DAYS = \([0-9]*\)$/\1/p' backend/src/rag_app/retention.py)"
           test -n "$want" && test "$days" = "$want"
           echo "backup.sh in the image: retention $days days"
-          docker run --rm secrag-jobs:ci python -c 'import rag_app.backup_blob, rag_app.tombstones; print("backup modules ok")'
+          docker run --rm secrag-jobs:ci python -c 'import rag_app.tombstones; print("backup modules ok")'
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"

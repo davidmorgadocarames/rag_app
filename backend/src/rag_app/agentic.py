@@ -69,7 +69,7 @@ def reformulate(chat: ChatClient, query: str) -> str:
     return chat.chat(
         messages,
         temperature=0.0,
-        max_tokens=settings.effective_bound(REWRITE_MAX_TOKENS, "rewrite"),
+        max_tokens=REWRITE_MAX_TOKENS,
         num_ctx=settings.num_ctx_answer,
         call_type="rewrite",
     ).strip()

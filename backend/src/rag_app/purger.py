@@ -15,12 +15,11 @@ One run:
    that another transaction holds, backs off exponentially (never a tight loop) and retries;
    after ``MAX_RETRIES`` the tombstone is ``failed`` (error class only) and the next run
    retries it. A killed run leaves ``running`` + its progress: the next run resumes;
-4. exports the tombstone list (``rag_app.tombstones`` format) on EVERY run — Blob
-   ``tombstones/`` when ``TOMBSTONE_STORAGE_ACCOUNT`` is set (the Azure Job's managed
-   identity), else a local folder (``--export-dir``, ``TOMBSTONE_EXPORT_DIR``, default
-   ``.tombstones`` in the working directory; git-ignored) — then prunes exports older than
-   ``TOMBSTONE_EXPORT_RETENTION_DAYS`` (30), always keeping the newest valid one (DA-F-8);
-   a name it cannot judge is reported, nothing is deleted and the run exits 1 (DA-F2-1).
+4. exports the tombstone list (``rag_app.tombstones`` format) on EVERY run to a local folder
+   (``--export-dir``, ``TOMBSTONE_EXPORT_DIR``, default ``.tombstones`` in the working
+   directory; git-ignored) — then prunes exports older than
+   ``TOMBSTONE_EXPORT_RETENTION_DAYS`` (30), always keeping the newest valid one;
+   a name it cannot judge is reported, nothing is deleted and the run exits 1.
 
 5. counts the tombstones still open (``pending``/``running``/``failed``) at the end — also
    when the run was skipped — and those open for more than ``PURGE_DEADLINE_HOURS`` (the
@@ -31,8 +30,8 @@ Also runs, in the SAME locked section as step 3: ``login_lockouts``/``signup_inv
 age-based retention sweeps, (DEC-128, block dsar-sweep) ``rag_app.privacy.export.
 purge_expired_exports`` — a never-downloaded, expired "export my data" blob + its row —, and
 (T15.11.2) ``rag_app.alerts.process_pending_alerts`` + ``purge_old_alerts`` — sends deduped
-security-alert e-mails (daily-capped) and purges resolved ones. None of these are new Azure
-Jobs; they all ride the SAME hourly schedule.
+security-alert e-mails (daily-capped) and purges resolved ones. None of these are a new
+scheduled job; they all ride the SAME hourly schedule.
 
 Output is counts only (never an id or an email). Exit 1 when a tombstone failed, the export
 failed, an export name needs a look, or an erasure is overdue (the WARNING line says which);
@@ -56,7 +55,6 @@ import logging
 import os
 import pkgutil
 import sys
-import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -321,22 +319,6 @@ class LocalExport:
             path = export_tombstones(session, self.directory)
         pruned, problems = prune_local_exports(self.directory)
         return str(path), pruned, problems
-
-
-@dataclass
-class BlobExport:
-    client: object  # rag_app.backup_blob.ContainerClient
-
-    def publish(self, engine: Engine) -> tuple[str, list[str], list[str]]:
-        from rag_app.backup_blob import prune_tombstone_exports, upload_tombstone_export
-        from rag_app.tombstones import export_tombstones
-
-        with tempfile.TemporaryDirectory(prefix="secrag-tombstones-") as tmp:
-            with Session(engine) as session:
-                path = export_tombstones(session, Path(tmp))
-            name = upload_tombstone_export(self.client, path)  # type: ignore[arg-type]
-        pruned, problems = prune_tombstone_exports(self.client)  # type: ignore[arg-type]
-        return f"blob {name}", pruned, problems
 
 
 def _sqlstate(exc: BaseException) -> str | None:
@@ -731,10 +713,6 @@ def run_one_in_background(request_id: uuid.UUID) -> None:
 def export_target(args: argparse.Namespace) -> ExportTarget | None:
     if args.no_export:
         return None
-    if os.environ.get("TOMBSTONE_STORAGE_ACCOUNT"):
-        from rag_app.backup_blob import container_client
-
-        return BlobExport(container_client("TOMBSTONE_STORAGE_ACCOUNT"))
     directory = args.export_dir or Path(os.environ.get("TOMBSTONE_EXPORT_DIR") or ".tombstones")
     return LocalExport(directory)
 

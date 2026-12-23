@@ -21,11 +21,10 @@ do not silently lower a floor just because another metric is still short." See t
 from __future__ import annotations
 
 import argparse
-import contextlib
 import datetime as dt
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,13 +35,6 @@ from sqlalchemy.orm import Session
 
 from rag_app.config import get_settings
 from rag_app.db.session import make_engine, make_session_factory
-from rag_app.eval.azure_side_by_side import (
-    CostCapExceeded,
-    CostGuard,
-    _patched_post,
-    make_guarded_post,
-    resolve_prices_path,
-)
 from rag_app.eval.dataset import (
     DEFAULT_GOLDEN_SET,
     DEFAULT_GOLDEN_SET_V2,
@@ -366,39 +358,6 @@ def _print_quarantine_status(
                 f"  QUARANTINED {entry.id} metric={entry.metric} debt={entry.debt_row} -- "
                 f"expires in {days_left:.1f} day(s)"
             )
-
-
-def _azure_cost_guard_or_none(max_eur: float) -> CostGuard | None:
-    """T15.4.8 (DEBT-070): ``None`` on the normal, free local Ollama path
-    (``LLM_PROVIDER != "azure_openai"``) -- this gate's own ``evaluate``/``evaluate_dialogues``
-    calls were built for that path and never needed a cost cap. If ``LLM_PROVIDER`` is EVER
-    ``azure_openai`` here (a misconfiguration this gate must not silently run away with), a
-    real :class:`~rag_app.eval.azure_side_by_side.CostGuard` is built from the SAME prices
-    file that tool uses (:func:`resolve_prices_path`, fails closed if missing) -- ONE guard,
-    shared across every Azure call ``main()`` makes (v1 AND v2 golden sets together), so the
-    cap bounds the gate's TOTAL spend, not each phase independently."""
-    settings = get_settings()
-    if settings.llm_provider != "azure_openai":
-        return None
-    return CostGuard.from_file(max_eur, resolve_prices_path())
-
-
-@contextlib.contextmanager
-def _patched_azure_calls(cost_guard: CostGuard | None) -> Iterator[None]:
-    """Patches the global ``httpx.post`` to go through ``cost_guard`` (reusing
-    ``eval.azure_side_by_side``'s own ``make_guarded_post``/``_patched_post`` machinery, the
-    SAME per-call reserve-then-settle discipline, not a new, independent guard) for the
-    duration of the ``with`` block -- a no-op when ``cost_guard`` is ``None`` (the free local
-    Ollama path, see :func:`_azure_cost_guard_or_none`)."""
-    if cost_guard is None:
-        yield
-        return
-    settings = get_settings()
-    guarded = make_guarded_post(
-        cost_guard, "eval_gate", azure_endpoint=settings.azure_openai_endpoint
-    )
-    with _patched_post(guarded):
-        yield
 
 
 def _stack_available() -> bool:
@@ -896,16 +855,6 @@ def main(argv: list[str] | None = None) -> int:
             "is missing, and never silently overwritten afterwards)"
         ),
     )
-    parser.add_argument(
-        "--max-eur",
-        type=float,
-        default=None,
-        help=(
-            "T15.4.8 (DEBT-070): EUR cost cap, enforced ONLY if LLM_PROVIDER=azure_openai "
-            "(a no-op on the normal free local Ollama path); default "
-            "Settings.adversarial_eval_max_eur"
-        ),
-    )
     args = parser.parse_args(argv)
 
     # T15.17.1 (DEC-090 D1 = A): validated before anything else -- cheap, needs no stack, and
@@ -930,17 +879,10 @@ def main(argv: list[str] | None = None) -> int:
         print("eval gate: SKIP (Postgres/Ollama not reachable)")
         return 0
 
-    max_eur = args.max_eur if args.max_eur is not None else get_settings().adversarial_eval_max_eur
-    cost_guard = _azure_cost_guard_or_none(max_eur)
     items = load_golden_set(args.golden)
     session_factory = make_session_factory()
-    try:
-        with _patched_azure_calls(cost_guard):
-            with session_factory() as session:
-                results = evaluate(session, items)
-    except CostCapExceeded as exc:
-        print(f"eval gate: FAIL — {exc}")
-        return 1
+    with session_factory() as session:
+        results = evaluate(session, items)
     metrics = compute_metrics(results)
 
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -956,18 +898,13 @@ def main(argv: list[str] | None = None) -> int:
     # Golden set v2 (T14.0.4/T14.0.5): same session/stack, a separate fixture and metrics —
     # never affects the v1 pass/fail below (see the module docstring and _check_v2).
     dialogues = load_dialogues(DEFAULT_GOLDEN_SET_V2)
-    try:
-        with _patched_azure_calls(cost_guard):
-            with session_factory() as v2_session:
-                v2_results = evaluate_dialogues(v2_session, dialogues)
-                # T-corpus-eval-process (DEC-151 Q2): resolve version-scoped labels against
-                # the SAME corpus version `evaluate_dialogues` just searched, so the
-                # deterministic/abstention-reason checks and artefacts below agree with it
-                # (see `_effective_dialogues`'s own docstring).
-                dialogues = _effective_dialogues(v2_session, dialogues, corpus_version=None)
-    except CostCapExceeded as exc:
-        print(f"eval gate: FAIL — {exc}")
-        return 1
+    with session_factory() as v2_session:
+        v2_results = evaluate_dialogues(v2_session, dialogues)
+        # T-corpus-eval-process (DEC-151 Q2): resolve version-scoped labels against
+        # the SAME corpus version `evaluate_dialogues` just searched, so the
+        # deterministic/abstention-reason checks and artefacts below agree with it
+        # (see `_effective_dialogues`'s own docstring).
+        dialogues = _effective_dialogues(v2_session, dialogues, corpus_version=None)
     v2_metrics = compute_dialogue_metrics(v2_results)
 
     V2_RESULTS_PATH.write_text(

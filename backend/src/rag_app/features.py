@@ -304,7 +304,7 @@ def probe_reranker_configured() -> HealthProbeResult:
 
 def probe_llm_provider_configured() -> HealthProbeResult:
     """Configuration-only check (T13.0.4, "no LLM generation calls"): never a real chat
-    completion, which would cost real tokens/latency and, on Azure OpenAI, real money."""
+    completion, which would cost real tokens/latency."""
     from rag_app.config import get_settings
 
     settings = get_settings()
@@ -312,10 +312,6 @@ def probe_llm_provider_configured() -> HealthProbeResult:
         if settings.ollama_host:
             return HealthProbeResult("ok", "configured: ollama")
         return HealthProbeResult("down", "OLLAMA_HOST not set")
-    if settings.llm_provider == "azure_openai":
-        if settings.azure_openai_endpoint and settings.azure_openai_deployment:
-            return HealthProbeResult("ok", "configured: azure_openai")
-        return HealthProbeResult("down", "azure OpenAI endpoint/deployment not set")
     return HealthProbeResult("down", f"unknown LLM_PROVIDER '{settings.llm_provider}'")
 
 
@@ -572,7 +568,7 @@ REGISTRY: tuple[FeatureEntry, ...] = (
     ),
     FeatureEntry(
         id="stack-llm-provider",
-        name="LLM provider (Ollama / Azure OpenAI)",
+        name="LLM provider (Ollama)",
         phase="10",
         status="enabled",
         health_probe=probe_llm_provider_configured,
@@ -1440,7 +1436,7 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         page="N/A -- infrastructure",
         prerequisites="LLM_PROVIDER + its own endpoint/model configured",
         steps="any chat question",
-        observable="probe reports 'configured: ollama' or 'configured: azure_openai'",
+        observable="probe reports 'configured: ollama'",
         key_files=("backend/src/rag_app/llm.py",),
     ),
     "stack-prometheus": FeatureDoc(

@@ -15,10 +15,12 @@ re-creatable example — the exact code/infra that ran through phase 14 is prese
 Azure-only deploy tooling were removed from `next`/`main` (DEC-098, 2026-12-10)** — not merely
 gated — so a debugging/fix branch off `next` never carries Azure-only code forward; they exist
 only on the `azure` branch now (`.github/workflows/cd.yml`, `scripts/cd/**`, `deploy/azure/**`,
-most of `scripts/azure/**`). The parity machinery below (the `azure_only` registry flags, the
-settings matrix, the adapter-contract pattern) is left in place rather than removed, since
-Azure can be brought back on request (`AZ-cycle`/`AZ-video`); it simply stops being exercised
-live.
+most of `scripts/azure/**`, the Azure OpenAI chat provider, and Blob-storage backup/restore
+support). `scripts/azure/key_recovery.py`/`.sh`, `diag_keys.py`, `exposed_files_check.sh` and
+`sql/diag_counts.sql` stay on `next` -- each one is explicitly dual-target (also runs locally).
+The parity machinery below (the `azure_only` registry flags, the settings matrix, the
+adapter-contract pattern) is left in place rather than removed, since Azure can be brought back
+on request (`AZ-cycle`/`AZ-video`); it simply stops being exercised live.
 
 ## The three targets
 
@@ -117,15 +119,15 @@ A capability that genuinely needs a different implementation per target is writt
 a shared interface, with one concrete adapter per target, and a **shared, parametrized contract
 test** that every adapter must pass — never a copy-pasted test per adapter that silently drifts.
 
-The project's own first (and, as of this block, only) example of this shape already exists:
-`rag_app.llm.ChatClient` (a `Protocol`), with `OllamaChat` (the self-hosted targets' adapter) and
-`AzureOpenAIChat` (the cloud target's adapter) both satisfying it, selected by `LLM_PROVIDER`
-(`make_chat_client`). `backend/tests/test_parity_adapter_contract.py` is the scaffold: a small,
-parametrized suite asserting the one contract every caller of `make_chat_client` actually relies
-on (both adapters return the extracted assistant text in the same shape, and both satisfy the
-full `ChatClient` surface) — ready for the next genuinely target-swappable capability (a
-storage/queue adapter, Phase 16) to add its own two-or-more concrete implementations to the same
-pattern instead of inventing a new one.
+The project's own first example of this shape already exists: `rag_app.llm.ChatClient` (a
+`Protocol`), with `OllamaChat` (the self-hosted targets' adapter) satisfying it, selected by
+`LLM_PROVIDER` (`make_chat_client`). `backend/tests/test_parity_adapter_contract.py` is the
+scaffold: a small, parametrized suite asserting the one contract every caller of
+`make_chat_client` actually relies on (the adapter returns the extracted assistant text in the
+same shape, and satisfies the full `ChatClient` surface) — ready for the next genuinely
+target-swappable capability (a storage/queue adapter, Phase 16, or a future second LLM
+provider) to add its own concrete implementation to the same pattern instead of inventing a new
+one.
 
 ## End of the project
 

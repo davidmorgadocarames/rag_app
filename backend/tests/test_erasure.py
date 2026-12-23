@@ -14,7 +14,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -1034,29 +1033,6 @@ def test_the_export_is_written_every_run_and_old_done_entries_are_left_out(
     assert result.ok and result.export and stale.name in result.pruned
     found, files = read_exports(exports)
     assert files == 1 and user_id in found and recent_done in found and old_done not in found
-
-
-@pytest.mark.db
-def test_the_blob_export_uploads_and_prunes(
-    db_engine: Engine, purger_engine: Engine, master_key: str
-) -> None:
-    from rag_app.purger import BlobExport, Purger
-    from test_backups import _MemoryContainer
-
-    client = _MemoryContainer()
-    now = dt.datetime.now(dt.UTC)
-    old = f"tombstones/tombstones-{now - dt.timedelta(days=31):%Y%m%dT%H%M%SZ}.jsonl"
-    client.blobs[old] = (b"", now)
-    user_id, _ = _make_user(db_engine, conversations=1, messages=1)
-    request_id = _request(db_engine, user_id)
-    result = Purger(purger_engine, sleep=_no_sleep, export=BlobExport(client)).run(only=request_id)
-    assert result.ok and result.pruned == [old]
-    names = [n for n in client.blobs if n.startswith("tombstones/")]
-    assert len(names) == 1 and str(user_id).encode() in client.blobs[names[0]][0]
-    client.blobs["tombstones/tombstones-20990101T000000Z.jsonl"] = (b"", now)  # DA-F2-1
-    time.sleep(1.1)  # a new export name (one per second; an existing blob is never overwritten)
-    again = Purger(purger_engine, sleep=_no_sleep, export=BlobExport(client)).run(only=request_id)
-    assert again.problems and not again.ok and again.pruned == []
 
 
 @pytest.mark.db

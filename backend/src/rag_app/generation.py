@@ -210,9 +210,10 @@ _CACHE_PROMPT_VERSION = hashlib.sha256(_SYSTEM_PROMPT.encode("utf-8")).hexdigest
 
 
 def _cache_model_identifier(chat: ChatClient) -> str:
-    """The model/deployment name T15.7.1's cache key needs -- ``OllamaChat.model`` or
-    ``AzureOpenAIChat.deployment``, neither part of the structural ``ChatClient`` Protocol
-    (deliberately: nothing else in this codebase needs either client to expose one)."""
+    """The model/deployment name T15.7.1's cache key needs -- ``OllamaChat.model`` today, or
+    a future provider's own ``.deployment``-shaped attribute; neither is part of the
+    structural ``ChatClient`` Protocol (deliberately: nothing else in this codebase needs
+    either client to expose one)."""
     return str(getattr(chat, "model", None) or getattr(chat, "deployment", None) or "unknown")
 
 
@@ -236,9 +237,6 @@ def _answer_cache_enabled() -> bool:
 # verdict (SUFFICIENT/PARTIAL/INSUFFICIENT) and, only on PARTIAL, a short "what is not covered"
 # phrase (max ~10 words), in the SAME call (cascade option C: 0 extra LLM calls). 48 is sized for
 # "NOT_GROUNDED\nINSUFFICIENT\nUNCOVERED: <~10 words>" with headroom, still a small, fixed cap --
-# both are the non-reasoning BASE bound -- ``settings.effective_bound(base, call_type)``
-# (config.py, 14.7-migration-live part 2g) adds a measured reasoning headroom on top when the
-# reasoning (gpt-5-mini) path is active; see that method's own docstring.
 GROUNDEDNESS_MAX_TOKENS = 48
 
 # F73 (block eval-flake-2025-fix2): F69's prose "ordinal rank word <-> context code" clause
@@ -1036,7 +1034,7 @@ def check_groundedness(
         raw = chat.chat(
             messages,
             temperature=0.0,
-            max_tokens=settings.effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness"),
+            max_tokens=GROUNDEDNESS_MAX_TOKENS,
             num_ctx=settings.num_ctx_groundedness,
             call_type="groundedness",
         )
@@ -1121,7 +1119,7 @@ def answer_from_chunks(
         )
 
     settings = get_settings()
-    max_tokens = settings.effective_bound(settings.max_tokens, "answer")
+    max_tokens = settings.max_tokens
     # T13.8.1: build_prompt/llm_first_token/parse_answer (pipeline stage "generating") -- a
     # separate channel from the unchanged "generate" stage total. The non-streaming path has
     # no incremental token stream (one blocking call): "llm_first_token" covers the WHOLE
@@ -2018,7 +2016,7 @@ def _stream_answer_tokens(
     full = ""
     settings = get_settings()
     guard = _StreamGuard(settings.canary_token)
-    max_tokens = settings.effective_bound(settings.max_tokens, "answer")
+    max_tokens = settings.max_tokens
     with timing.step("generating", "build_prompt"):
         messages = build_messages(
             query, chunks, canary_token=settings.canary_token, language=language
@@ -2673,7 +2671,7 @@ def _check_groundedness_counted(
             chat.chat_stream(
                 messages,
                 temperature=0.0,
-                max_tokens=settings.effective_bound(GROUNDEDNESS_MAX_TOKENS, "groundedness"),
+                max_tokens=GROUNDEDNESS_MAX_TOKENS,
                 usage=usage,
                 num_ctx=settings.num_ctx_groundedness,
                 call_type="groundedness",

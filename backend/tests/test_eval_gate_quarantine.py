@@ -612,7 +612,6 @@ def _patch_pipeline(
     monkeypatch.setattr(gate, "make_session_factory", lambda: (lambda: _NullSession()))
     monkeypatch.setattr(gate, "evaluate", lambda *_a, **_kw: v1_results)
     monkeypatch.setattr(gate, "evaluate_dialogues", lambda *_a, **_kw: v2_results)
-    monkeypatch.setattr(gate, "_azure_cost_guard_or_none", lambda _max_eur: None)
 
 
 def _flaky_v1_results() -> list[ItemResult]:
@@ -641,7 +640,7 @@ def test_main_fails_without_quarantine_on_the_two_known_flakes(
     (eval_dir / "quarantine.json").write_text("[]", encoding="utf-8")
     _patch_pipeline(monkeypatch, _flaky_v1_results(), _flaky_v2_results())
 
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "correctness" in out
@@ -667,7 +666,7 @@ def test_main_does_not_block_on_quarantined_flaky_items(
     )
     _patch_pipeline(monkeypatch, _flaky_v1_results(), _flaky_v2_results())
 
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "QUARANTINED sqli-prepared metric=correctness" in out
@@ -694,7 +693,7 @@ def test_main_fails_when_quarantine_empties_a_metrics_denominator(
     )
     _patch_pipeline(monkeypatch, _flaky_v1_results(), [])
 
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "quarantine-empties-metric" in out
@@ -732,7 +731,7 @@ def test_main_fails_on_an_expired_quarantine_entry_even_if_the_metric_itself_pas
     ]
     _patch_pipeline(monkeypatch, v1_results, v2_results)
 
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "quarantine-expired" in out
@@ -753,7 +752,7 @@ def test_main_fails_before_touching_the_stack_when_quarantine_json_is_malformed(
 
     monkeypatch.setattr(gate, "_stack_available", _must_not_be_called)
 
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "quarantine-malformed" in out
@@ -773,7 +772,7 @@ def test_main_fails_when_a_deterministic_metric_is_named_in_quarantine_json(
 
     monkeypatch.setattr(gate, "_stack_available", _must_not_be_called)
 
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "quarantine-not-allowed" in out
@@ -808,7 +807,7 @@ def test_main_fails_before_touching_the_stack_on_a_duplicate_quarantine_entry(
 
     monkeypatch.setattr(gate, "_stack_available", _must_not_be_called)
 
-    rc = gate.main(["--max-eur", "1000"])
+    rc = gate.main([])
     out = capsys.readouterr().out
     assert rc == 1, out
     assert "quarantine-duplicate" in out

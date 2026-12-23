@@ -820,10 +820,10 @@ def get_answer_cache() -> AnswerCache:
 
 def reset_answer_cache_for_tests() -> None:
     """Clears the singleton so the next :func:`get_answer_cache` call rebuilds it from
-    (possibly test-overridden) current settings -- tests only, same precedent as
-    ``rag_app.llm.reset_azure_pacers_for_tests``. Also resets the M-1 cross-process
-    generation tracker's own memory (DA-cache-A-fix) -- a freshly rebuilt cache should not
-    inherit a stale "known generation" from whatever the previous test last polled."""
+    (possibly test-overridden) current settings -- tests only, same "module-level-state
+    reset helper" pattern used elsewhere in this codebase. Also resets the M-1 cross-process
+    generation tracker's own memory -- a freshly rebuilt cache should not inherit a stale
+    "known generation" from whatever the previous test last polled."""
     _generation_tracker.reset_for_tests()
     global _answer_cache
     _answer_cache = None
