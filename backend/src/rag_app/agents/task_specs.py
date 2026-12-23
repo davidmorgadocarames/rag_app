@@ -1,26 +1,27 @@
-"""T17.0 task catalogue (T17.0.1/T17.0.2/T17.0.3, block 17-tasks, DEC-177) -- the four
-user-facing agent task types: study notes, a 2021-vs-2025 change report, a stack checklist,
-a threat model draft. DATA, not code: this module names, for each task kind, its input/
-output schema, its acceptance criteria, its read-only tool allow-list (DEC-153 H1
-per-task-kind lists, drawn from :mod:`rag_app.agents.tools`'s single registry) and -- for
-the stack checklist and the threat model only -- a typed citation slot a LATER block
-(T19.4.2, 19-C1) fills with real data (checklist -> CWE/KEV refs, threat model -> CAPEC
-refs). **No record tools and no CWE/CAPEC data are added here** -- the citation slot's
-example value in the golden tasks is an empty list, not invented content.
+"""The user-facing agent task catalogue -- the four task types: study notes, a
+2021-vs-2025 change report, a stack checklist, a threat model draft. DATA, not code: this
+module names, for each task kind, its input/output schema, its acceptance criteria, its
+read-only tool allow-list (per-task-kind lists, drawn from :mod:`rag_app.agents.tools`'s
+single registry) and -- for the stack checklist and the threat model only -- a typed
+citation slot a LATER piece of work fills with real data (checklist -> CWE/KEV refs,
+threat model -> CAPEC refs). **No record tools and no CWE/CAPEC data are added here** --
+the citation slot's example value in the golden tasks is an empty list, not invented
+content.
 
-Loop limits (DEC-092 C1) stay in :mod:`rag_app.agents.catalogue`, which this module reads
-from (never the reverse, to avoid a cycle): ``study_notes``/``stack_checklist`` are quick
-tasks (2 rounds -- bounded summarisation/cross-referencing); ``change_report``/
-``threat_model`` get the default 3 rounds (synthesis across two corpus versions, or a
-threat list with mitigations, has more to rework).
+Loop limits stay in :mod:`rag_app.agents.catalogue`, which this module reads from (never
+the reverse, to avoid a cycle): ``study_notes``/``stack_checklist`` are quick tasks (2
+rounds -- bounded summarisation/cross-referencing); ``change_report``/``threat_model`` get
+the default 3 rounds (synthesis across two corpus versions, or a threat list with
+mitigations, has more to rework).
 
-Untrusted-data handling (T15.4.1): :func:`wrap_task_input` wraps every free-text input value
-with :func:`rag_app.guardrails.wrap_untrusted` before a future writer/researcher step ever
-sees it -- the same contract every other user-supplied text in this codebase follows.
+Untrusted-data handling: :func:`wrap_task_input` wraps every free-text input value with
+:func:`rag_app.guardrails.wrap_untrusted` before a future writer/researcher step ever sees
+it -- the same contract every other user-supplied text in this codebase follows.
 
-17-G / 19-C1 reference a task kind by its string constant only (``STUDY_NOTES`` etc.).
-Nothing here is reachable from a live request yet (X13 dormant -- see the ADR): the router
-does not emit the ``artifact_request`` intent and no job worker loads :data:`TASK_SPECS`.
+Later agent-orchestrator and record-tool work references a task kind by its string
+constant only (``STUDY_NOTES`` etc.). Nothing here is reachable from a live request yet
+(dormant by design -- see the ADR): the router does not emit the ``artifact_request``
+intent and no job worker loads :data:`TASK_SPECS`.
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ THREAT_MODEL = "threat_model"
 
 TASK_KINDS: tuple[str, ...] = (STUDY_NOTES, CHANGE_REPORT, STACK_CHECKLIST, THREAT_MODEL)
 
-# Per-task-kind allow-list cap (DEC-153 H1). Deliberately its own constant, not an import of
+# Per-task-kind allow-list cap. Deliberately its own constant, not an import of
 # rag_app.agents.registry.MAX_VISIBLE_TOOLS: that one bounds a per-REQUEST allow-list (built
 # from router intent x department); this one bounds a per-TASK-KIND policy. Both happen to
 # be 5 today; importing one from the other would wire two independent policies together.
@@ -61,8 +62,8 @@ class TaskSpecError(ValueError):
 
 @dataclass(frozen=True)
 class TaskSpec:
-    """One T17.0 task type. ``citation_field`` is the typed slot T19.4.2 fills; ``None`` for
-    the two task kinds that cite nothing."""
+    """One user-facing task type. ``citation_field`` is the typed slot a later piece of work
+    fills; ``None`` for the two task kinds that cite nothing."""
 
     task_kind: str
     input_fields: tuple[str, ...]
@@ -158,9 +159,9 @@ validate_task_specs()
 
 
 def wrap_task_input(task_kind: str, raw_input: dict[str, str]) -> dict[str, str]:
-    """Wraps every input value as untrusted data (T15.4.1) before a future writer/researcher
-    step ever sees it. Fails closed: ``raw_input``'s keys must match the task's
-    ``input_fields`` exactly -- a stray or missing key is never silently forwarded."""
+    """Wraps every input value as untrusted data before a future writer/researcher step ever
+    sees it. Fails closed: ``raw_input``'s keys must match the task's ``input_fields``
+    exactly -- a stray or missing key is never silently forwarded."""
     spec = TASK_SPECS.get(task_kind)
     if spec is None:
         raise TaskSpecError(f"unknown task_kind {task_kind!r}")

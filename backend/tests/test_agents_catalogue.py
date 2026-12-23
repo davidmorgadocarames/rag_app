@@ -1,5 +1,5 @@
-"""Unit tests for ``rag_app.agents.catalogue`` (T17.1.2 loop-limit data, DEC-092 C1) and for
-``rag_app.agents.task_specs`` (T17.0 user-facing task catalogue, block 17-tasks)."""
+"""Unit tests for the loop-limit catalogue and for the user-facing task catalogue
+(``rag_app.agents.catalogue`` / ``rag_app.agents.task_specs``)."""
 
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ def test_default_task_kind_gets_three_rounds() -> None:
 
 
 def test_quick_task_kind_gets_two_rounds() -> None:
-    # "study_notes"/"stack_checklist" (T17.0, block 17-tasks) are the real quick kinds --
-    # the old "quick_task" placeholder is gone (see rag_app.agents.task_specs).
+    # "study_notes"/"stack_checklist" are the real quick kinds -- the old "quick_task"
+    # placeholder is gone (see rag_app.agents.task_specs).
     assert max_rounds_for("study_notes") == 2
     assert max_rounds_for("stack_checklist") == 2
 
@@ -42,7 +42,7 @@ def test_an_unknown_task_kind_falls_back_to_the_default() -> None:
     assert max_rounds_for("some_future_task_kind") == 3
 
 
-# --- T17.0 task catalogue (rag_app.agents.task_specs, block 17-tasks) --------------------
+# --- the user-facing task catalogue (rag_app.agents.task_specs) -------------------------
 
 
 def test_all_four_task_types_exist_and_validate() -> None:

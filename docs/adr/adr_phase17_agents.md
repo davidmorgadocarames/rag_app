@@ -3,16 +3,15 @@
 - **Status:** In progress. Created at block **17-C1** (task catalogue + agent orchestrator:
   T17.1.1–T17.1.4, T17.1.6, T17.1.8). T17.1.5 (checkpointer storage, its own Alembic
   migration) and T17.1.7 (OTel agent spans to Langfuse Cloud) are added by **17-C2**. Wiring
-  a live caller (job worker, router intent) is added by 17-C2/17-D1. The T17.0 user-facing
-  task catalogue (study notes / 2021-vs-2025 report / stack checklist / threat model: T17.0.1
-  input/output schema + acceptance criteria + tool allow-list, T17.0.2 golden tasks) is
-  added by **17-tasks** (Decision 6). Do not read this file as a complete phase-17 agents ADR
-  until those blocks land.
-- **Branch:** `blk/17-C1` (Decision 6: `blk/17-tasks`).
+  a live caller (job worker, router intent) is added by 17-C2/17-D1. Do not read this file
+  as a complete phase-17 agents ADR until those blocks land.
+- **Status update:** the user-facing task catalogue (study notes / 2021-vs-2025 report /
+  stack checklist / threat model: input/output schema, acceptance criteria, tool
+  allow-list, golden tasks) is added below (Decision 6).
+- **Branch:** `blk/17-C1`.
 - **Related:** `docs/ABSTENTION_CONTRACT.md` (the `loop_limit` reason code this block's loop
-  attaches on exhaustion); `docs/adr/adr_phase17_docgen_bucket.md`; DEC-094, DEC-092 C1/C5,
-  DEC-153 H1, DEC-177 (the architecture/loop-limit/demo-department/tool-allow-list/
-  task-catalogue decisions this ADR implements).
+  attaches on exhaustion); `docs/adr/adr_phase17_docgen_bucket.md`; DEC-094, DEC-092 C1/C5
+  (the architecture/loop-limit/demo-department decisions this ADR implements).
 
 ## Context
 
@@ -204,31 +203,31 @@ artifact, never a cached single-turn answer. Stated explicitly here (rather than
 implicit) per the rule that a design note must name what it deliberately does not do, not
 only what it builds.
 
-## Decision 6 (T17.0.1/T17.0.2, block 17-tasks) — the user-facing task catalogue
+## Decision 6 — the user-facing task catalogue
 
 `rag_app.agents.task_specs` adds the four task kinds `study_notes`, `change_report`
 (2021-vs-2025), `stack_checklist`, `threat_model`, each a `TaskSpec`: its input fields, the
 output artifact's required keys, a short acceptance-criteria list the reviewer step
 (Decision 2's loop) applies, and its own read-only tool allow-list drawn from this block's
-single tool registry (`rag_app.agents.tools.TOOL_SPECS` — DEC-153 H1 "explicit per-task-kind
-lists"; capped at 5, `MAX_TOOLS_PER_TASK`, the same cap `rag_app.agents.registry`'s
-per-request allow-list uses today, kept as an independent constant to avoid wiring two
-different policies together). `validate_task_specs()` runs at import time (same "raise,
-never trim" convention as `rag_app.agents.registry.validate_registry`): every input/output
-field name is non-empty and unique, every allowed tool is registered, and (DEC-092 C1) every
-task kind's `max_rounds_for` stays within `HARD_CAP`.
+single tool registry (`rag_app.agents.tools.TOOL_SPECS`, an explicit per-task-kind list;
+capped at 5, `MAX_TOOLS_PER_TASK`, the same cap `rag_app.agents.registry`'s per-request
+allow-list uses today, kept as an independent constant to avoid wiring two different
+policies together). `validate_task_specs()` runs at import time (same "raise, never trim"
+convention as `rag_app.agents.registry.validate_registry`): every input/output field name is
+non-empty and unique, every allowed tool is registered, and every task kind's
+`max_rounds_for` stays within `HARD_CAP`.
 
-**Loop limits (DEC-092 C1):** `study_notes` and `stack_checklist` are the real
-`QUICK_TASK_KINDS` (2 rounds) — bounded summarisation and cross-referencing a fixed list
-need less rework than synthesis. `change_report` and `threat_model` get the default 3 rounds
-— comparing two corpus versions, or listing threats with mitigations, has more to get wrong
-on a first draft. This replaces the old `"quick_task"` placeholder `rag_app.agents.
-catalogue` carried since 17-C1.
+**Loop limits:** `study_notes` and `stack_checklist` are the real `QUICK_TASK_KINDS` (2
+rounds) — bounded summarisation and cross-referencing a fixed list need less rework than
+synthesis. `change_report` and `threat_model` get the default 3 rounds — comparing two
+corpus versions, or listing threats with mitigations, has more to get wrong on a first
+draft. This replaces the old `"quick_task"` placeholder `rag_app.agents.catalogue` carried
+from its own first version.
 
 **Citation slot (typed, not filled here):** `stack_checklist.cwe_kev_refs` and
 `threat_model.capec_refs` are output fields this block declares but leaves empty — **no
-record tools and no CWE/CAPEC data are added in this block.** T19.4.2 (block 19-C1) is the
-one that populates them, using the record tools DEC-153/19-C1 add; the golden tasks in
+record tools and no CWE/CAPEC data are added in this block.** A later piece of work
+populates them, using record tools a later piece of work also adds; the golden tasks in
 `backend/eval/agent_golden_tasks.json` show the field as an empty list for exactly that
 reason, never an invented citation.
 
@@ -236,26 +235,26 @@ reason, never an invented citation.
 `rag_app.guardrails.wrap_untrusted` before a future writer/researcher step ever sees it —
 the input fields of a `study_notes`/`change_report`/`stack_checklist`/`threat_model` request
 are free text a user supplies (a topic, a stack description, a system description), same
-untrusted-data contract as every other user-supplied text in this codebase (T15.4.1). It
-also fails closed on a key mismatch: a stray or missing input key raises instead of being
-silently forwarded or silently dropped.
+untrusted-data contract as every other user-supplied text in this codebase. It also fails
+closed on a key mismatch: a stray or missing input key raises instead of being silently
+forwarded or silently dropped.
 
-**Golden tasks (T17.0.2):** `backend/eval/agent_golden_tasks.json` has >= 3 items per task
-kind, each validated against its kind's `TaskSpec` by `load_golden_tasks`/
-`validate_golden_task` (exact input/output key sets, non-empty values, the citation field a
-list). **These are drafts the implementing agent wrote** — the user reviews them before this
-block's status moves past `review` (no invented "expected" answers; see the block file).
+**Golden tasks:** `backend/eval/agent_golden_tasks.json` has >= 3 items per task kind, each
+validated against its kind's `TaskSpec` by `load_golden_tasks`/`validate_golden_task` (exact
+input/output key sets, non-empty values, the citation field a list). **These are drafts the
+implementing agent wrote** — the user reviews them before this work is considered final (no
+invented "expected" answers).
 
 **Residual risk (disclosed):** these task kinds are referenced by name only — nothing in
 this block builds a writer/reviewer prompt, calls `rag_app.agents.graph.run_agent_task` with
-one of them, or exercises the allow-list against a live tool call; that wiring is 17-G/19-C1
-(X13 dormant, same as Decision 4).
+one of them, or exercises the allow-list against a live tool call; that wiring is later work
+(dormant by design, same as Decision 4).
 
 ## What is NOT in this block
 
 T17.1.5 (checkpointer persistence + its migration) and T17.1.7 (OTel spans to Langfuse) —
 17-C2. A live router/job caller — 17-C2/17-D1 (Decision 4). The MCP-exposed, LLM-judged
 `verify_content_against_corpus` with a "contradicted" verdict — T17.4.7 (block 17-F). Record
-tools and real CWE/CAPEC citation data for the checklist/threat-model task kinds — T19.4.2
-(block 19-C1, Decision 6). A live writer/reviewer prompt or researcher step for any T17.0
-task kind — 17-G.
+tools and real CWE/CAPEC citation data for the checklist/threat-model task kinds, and any
+live writer/reviewer prompt or researcher step for a user-facing task kind, are added by
+later work (Decision 6).

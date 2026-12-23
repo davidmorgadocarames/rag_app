@@ -1,9 +1,9 @@
-"""T17.0.2 (block 17-tasks, DEC-177): ``backend/eval/agent_golden_tasks.json`` has >= 3
-golden tasks per T17.0 task kind and every item validates against its ``task_kind``'s
-:class:`rag_app.agents.task_specs.TaskSpec` (the schema check the §17.0 gate line names).
+"""``backend/eval/agent_golden_tasks.json`` has >= 3 golden tasks per user-facing agent
+task kind and every item validates against its ``task_kind``'s
+:class:`rag_app.agents.task_specs.TaskSpec`.
 
 These golden tasks are DRAFTS written by the implementing agent; the user reviews them
-before the block closes (no invented answers) -- see the block file."""
+before this work is considered final (no invented answers)."""
 
 from __future__ import annotations
 

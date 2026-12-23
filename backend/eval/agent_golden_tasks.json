@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "note": "T17.0.2 (block 17-tasks, DEC-177): >= 3 golden tasks per T17.0 task kind, validated against rag_app.agents.task_specs.TASK_SPECS by rag_app.agents.task_specs.load_golden_tasks. DRAFT written by the implementing agent -- the user reviews these before the block closes (no invented answers). The checklist/threat-model items' citation field is an empty list on purpose: no CWE/CAPEC data is added in this block, T19.4.2 fills it later.",
+  "note": ">= 3 golden tasks per user-facing agent task kind, validated against rag_app.agents.task_specs.TASK_SPECS by rag_app.agents.task_specs.load_golden_tasks. DRAFT written by the implementing agent -- the user reviews these before this work is considered final (no invented answers). The checklist/threat-model items' citation field is an empty list on purpose: no CWE/CAPEC data is added here; a later piece of work fills it.",
   "items": [
     {
       "id": "study-notes-01",
