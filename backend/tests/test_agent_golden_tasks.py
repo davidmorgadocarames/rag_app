@@ -15,6 +15,7 @@ import pytest
 
 from rag_app.agents.task_specs import (
     TASK_KINDS,
+    TASK_SPECS,
     TaskSpecError,
     load_golden_tasks,
     validate_golden_task,
@@ -51,6 +52,21 @@ def test_checklist_and_threat_model_items_carry_the_citation_field_as_a_list() -
             assert isinstance(item["expected_output"]["capec_refs"], list)
 
 
+def test_every_cited_field_element_is_a_checkable_text_plus_sources_object() -> None:
+    # DA-17-tasks-4: a plain string gave no per-item citation a schema check could fail.
+    # Every element of a cited_fields list is a {text, sources} object with a non-empty
+    # sources list -- the shape, not just the acceptance-criteria wording, now enforces
+    # "every <item> cites at least one corpus source".
+    items = load_golden_tasks(GOLDEN_TASKS_PATH)
+    for item in items:
+        spec = TASK_SPECS[item["task_kind"]]
+        for field in spec.cited_fields:
+            for element in item["expected_output"][field]:
+                assert set(element) == {"text", "sources"}
+                assert isinstance(element["text"], str) and element["text"]
+                assert isinstance(element["sources"], list) and element["sources"]
+
+
 def test_a_golden_task_missing_a_required_key_is_rejected() -> None:
     broken = {"id": "x", "task_kind": "study_notes", "input": {"topic": "x"}}
     with pytest.raises(TaskSpecError):
@@ -62,7 +78,26 @@ def test_a_golden_task_with_an_input_key_outside_its_task_kinds_spec_is_rejected
         "id": "x",
         "task_kind": "study_notes",
         "input": {"topic": "x", "stray_field": "y"},
-        "expected_output": {"summary": "s", "key_points": ["k"], "sources": ["s"]},
+        "expected_output": {
+            "summary": "s",
+            "key_points": [{"text": "k", "sources": ["s"]}],
+            "sources": ["s"],
+        },
+    }
+    with pytest.raises(TaskSpecError):
+        validate_golden_task(broken)
+
+
+def test_a_golden_task_with_a_cited_field_element_missing_sources_is_rejected() -> None:
+    broken = {
+        "id": "x",
+        "task_kind": "study_notes",
+        "input": {"topic": "x"},
+        "expected_output": {
+            "summary": "s",
+            "key_points": ["a plain string, not a {text, sources} object"],
+            "sources": ["s"],
+        },
     }
     with pytest.raises(TaskSpecError):
         validate_golden_task(broken)
@@ -84,7 +119,11 @@ def test_load_golden_tasks_rejects_a_duplicate_id(tmp_path: Path) -> None:
         "id": "dup",
         "task_kind": "study_notes",
         "input": {"topic": "x"},
-        "expected_output": {"summary": "s", "key_points": ["k"], "sources": ["s"]},
+        "expected_output": {
+            "summary": "s",
+            "key_points": [{"text": "k", "sources": ["s"]}],
+            "sources": ["s"],
+        },
     }
     dup_path = tmp_path / "dup.json"
     dup_path.write_text(json.dumps({"items": [item, item]}), encoding="utf-8")

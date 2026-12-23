@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "note": ">= 3 golden tasks per user-facing agent task kind, validated against rag_app.agents.task_specs.TASK_SPECS by rag_app.agents.task_specs.load_golden_tasks. DRAFT written by the implementing agent -- the user reviews these before this work is considered final (no invented answers). The checklist/threat-model items' citation field is an empty list on purpose: no CWE/CAPEC data is added here; a later piece of work fills it.",
+  "note": ">= 3 golden tasks per user-facing agent task kind, validated against rag_app.agents.task_specs.TASK_SPECS by rag_app.agents.task_specs.load_golden_tasks. Every per-item-cited field (key_points/changes/checklist_items/threats) is a list of {text, sources} objects; every source slug names a document scripts/fetch_corpus.py actually fetches (default or --extended), and the implementing agent checked each item's wording against that document's real text before writing it. DRAFT written by the implementing agent -- the user reviews these before this work is considered final (no invented answers). The checklist/threat-model items' top-level citation field is an empty list on purpose: no CWE/CAPEC data is added here; a later piece of work fills it.",
   "items": [
     {
       "id": "study-notes-01",
@@ -9,8 +9,14 @@
       "expected_output": {
         "summary": "A short, corpus-grounded overview of input validation practice.",
         "key_points": [
-          "Validate on the server side, never trust client-side checks alone.",
-          "Prefer allow-lists over deny-lists for structured input."
+          {
+            "text": "Validate on the server side even when the browser already checks the same fields -- client-side validation is bypassable.",
+            "sources": ["cs-input-validation"]
+          },
+          {
+            "text": "Prefer an allow-list (define what the application accepts and reject everything else) over a deny-list of known-bad values.",
+            "sources": ["cs-input-validation"]
+          }
         ],
         "sources": ["cs-input-validation"]
       }
@@ -22,8 +28,14 @@
       "expected_output": {
         "summary": "A short, corpus-grounded overview of password storage practice.",
         "key_points": [
-          "Store a salted, slow hash of the password, never the password itself.",
-          "Pick a work factor the current hardware makes expensive to brute force."
+          {
+            "text": "Store passwords with a strong, slow, memory-hard hash (Argon2id, bcrypt or PBKDF2) plus a unique salt per password, never in plain text.",
+            "sources": ["cs-password-storage"]
+          },
+          {
+            "text": "A legacy bcrypt deployment should use a work factor of 10 or more; a PBKDF2 deployment needing FIPS-140 compliance should use 600,000 or more iterations.",
+            "sources": ["cs-password-storage"]
+          }
         ],
         "sources": ["cs-password-storage"]
       }
@@ -35,8 +47,14 @@
       "expected_output": {
         "summary": "A short, corpus-grounded overview of session management practice.",
         "key_points": [
-          "Rotate the session identifier after a privilege change such as login.",
-          "Set a session timeout and an absolute session lifetime."
+          {
+            "text": "Renew or regenerate the session ID after any privilege-level change, most commonly during authentication, to prevent session fixation.",
+            "sources": ["cs-session-management"]
+          },
+          {
+            "text": "Set both an idle timeout and an absolute timeout for every session; the right values depend on how sensitive the application is.",
+            "sources": ["cs-session-management"]
+          }
         ],
         "sources": ["cs-session-management"]
       }
@@ -45,45 +63,61 @@
       "id": "change-report-01",
       "task_kind": "change_report",
       "input": {
-        "topic": "password storage guidance",
-        "document_slug": "cs-password-storage"
+        "topic": "OWASP Top 10 injection ranking",
+        "from_document": "top10-2021-a03-injection",
+        "to_document": "top10-2025-a05-injection"
       },
       "expected_output": {
-        "summary": "What changed in the password-storage guidance between the 2021 and the 2025 corpus version.",
+        "summary": "What changed in the OWASP Top 10's injection category between the 2021 and the 2025 edition.",
         "changes": [
-          "The 2025 version names a higher minimum work factor than the 2021 version."
+          {
+            "text": "Injection falls two spots in the ranking, from A03 (2021) to A05 (2025).",
+            "sources": ["top10-2021-a03-injection", "top10-2025-a05-injection"]
+          },
+          {
+            "text": "The 2025 edition maps 37 CWEs to the injection category, up from 33 CWEs mapped in the 2021 edition.",
+            "sources": ["top10-2021-a03-injection", "top10-2025-a05-injection"]
+          }
         ],
-        "sources": ["cs-password-storage"]
+        "sources": ["top10-2021-a03-injection", "top10-2025-a05-injection"]
       }
     },
     {
       "id": "change-report-02",
       "task_kind": "change_report",
       "input": {
-        "topic": "session management guidance",
-        "document_slug": "cs-session-management"
+        "topic": "OWASP Top 10 broken access control notable weaknesses",
+        "from_document": "top10-2021-a01-broken-access-control",
+        "to_document": "top10-2025-a01-broken-access-control"
       },
       "expected_output": {
-        "summary": "What changed in the session-management guidance between the 2021 and the 2025 corpus version.",
+        "summary": "What changed in the OWASP Top 10's broken access control category between the 2021 and the 2025 edition.",
         "changes": [
-          "The 2025 version adds an explicit absolute session lifetime the 2021 version lacks."
+          {
+            "text": "The 2025 edition's notable weaknesses for broken access control add CWE-918 Server-Side Request Forgery, which the 2021 edition's notable weakness list does not include.",
+            "sources": ["top10-2021-a01-broken-access-control", "top10-2025-a01-broken-access-control"]
+          }
         ],
-        "sources": ["cs-session-management"]
+        "sources": ["top10-2021-a01-broken-access-control", "top10-2025-a01-broken-access-control"]
       }
     },
     {
       "id": "change-report-03",
       "task_kind": "change_report",
       "input": {
-        "topic": "input validation guidance",
-        "document_slug": "cs-input-validation"
+        "topic": "OWASP Top 10 broken access control rank",
+        "from_document": "top10-2021-a01-broken-access-control",
+        "to_document": "top10-2025-a01-broken-access-control"
       },
       "expected_output": {
-        "summary": "What changed in the input-validation guidance between the 2021 and the 2025 corpus version.",
+        "summary": "Whether broken access control's rank changed between the 2021 and the 2025 OWASP Top 10 edition.",
         "changes": [
-          "The 2025 version recommends allow-lists where the 2021 version still allowed deny-lists."
+          {
+            "text": "Broken access control keeps the number 1 rank in both editions -- unlike injection, this category's position does not change.",
+            "sources": ["top10-2021-a01-broken-access-control", "top10-2025-a01-broken-access-control"]
+          }
         ],
-        "sources": ["cs-input-validation"]
+        "sources": ["top10-2021-a01-broken-access-control", "top10-2025-a01-broken-access-control"]
       }
     },
     {
@@ -95,11 +129,17 @@
       "expected_output": {
         "summary": "A security checklist for a Python + PostgreSQL + React + Docker stack.",
         "checklist_items": [
-          "PostgreSQL: use parameterized queries for every database-facing component.",
-          "Docker: run application containers as a non-root user."
+          {
+            "text": "PostgreSQL: use parameterized queries for every database-facing component instead of building SQL by string concatenation.",
+            "sources": ["cs-sql-injection-prevention"]
+          },
+          {
+            "text": "Docker: run the application process as a dedicated unprivileged user, never as root, inside the container.",
+            "sources": ["cs-docker-security"]
+          }
         ],
         "cwe_kev_refs": [],
-        "sources": ["cs-sql-injection-prevention"]
+        "sources": ["cs-sql-injection-prevention", "cs-docker-security"]
       }
     },
     {
@@ -111,27 +151,39 @@
       "expected_output": {
         "summary": "A security checklist for a Node.js + JWT + Nginx stack.",
         "checklist_items": [
-          "JWT: verify the signature and the expiry on every request, never trust an unverified claim.",
-          "Nginx: terminate TLS at the proxy and forward only over a trusted internal network."
+          {
+            "text": "JWT: verify the signature on every request -- it is what guarantees the token's claims were not tampered with after issuance.",
+            "sources": ["cs-json-web-token"]
+          },
+          {
+            "text": "JWT: TLS protects the token in transit, but its claims remain exposed to application logs, browser storage and any later intermediary that terminates TLS -- do not rely on transport encryption alone.",
+            "sources": ["cs-json-web-token"]
+          }
         ],
         "cwe_kev_refs": [],
-        "sources": ["cs-session-management"]
+        "sources": ["cs-json-web-token"]
       }
     },
     {
       "id": "stack-checklist-03",
       "task_kind": "stack_checklist",
       "input": {
-        "stack_description": "A Kubernetes cluster running microservices with a shared message queue"
+        "stack_description": "A Kubernetes cluster running several microservices"
       },
       "expected_output": {
-        "summary": "A security checklist for a Kubernetes microservices stack with a shared queue.",
+        "summary": "A security checklist for a Kubernetes microservices stack.",
         "checklist_items": [
-          "Kubernetes: apply network policies so a service only reaches the queue it needs.",
-          "Message queue: authenticate every producer and consumer, never an anonymous connection."
+          {
+            "text": "Kubernetes: use network policies so a pod can only reach the other pods and services it actually needs, instead of relying on an open cluster network.",
+            "sources": ["cs-kubernetes-security"]
+          },
+          {
+            "text": "Kubernetes: use a service mesh or mutual TLS so services authenticate each other, instead of trusting the cluster network implicitly.",
+            "sources": ["cs-kubernetes-security"]
+          }
         ],
         "cwe_kev_refs": [],
-        "sources": ["cs-input-validation"]
+        "sources": ["cs-kubernetes-security"]
       }
     },
     {
@@ -143,7 +195,10 @@
       "expected_output": {
         "summary": "A threat model draft for a public login form over a PostgreSQL user table.",
         "threats": [
-          "SQL injection against the login query could expose the user table; mitigate with parameterized queries."
+          {
+            "text": "SQL injection against the login query could expose the user table; mitigate with parameterized queries instead of string-built SQL.",
+            "sources": ["cs-sql-injection-prevention"]
+          }
         ],
         "capec_refs": [],
         "sources": ["cs-sql-injection-prevention"]
@@ -158,10 +213,13 @@
       "expected_output": {
         "summary": "A threat model draft for an e-mailed password-reset flow.",
         "threats": [
-          "A guessable or long-lived reset token lets an attacker take over the account; mitigate with a short-lived, high-entropy token."
+          {
+            "text": "A reset token that is not single-use and does not expire after a short period lets an attacker take over the account; mitigate with a single-use, time-limited token.",
+            "sources": ["cs-forgot-password"]
+          }
         ],
         "capec_refs": [],
-        "sources": ["cs-password-storage"]
+        "sources": ["cs-forgot-password"]
       }
     },
     {
@@ -173,7 +231,10 @@
       "expected_output": {
         "summary": "A threat model draft for a post-login session cookie.",
         "threats": [
-          "A session cookie without the Secure/HttpOnly flags can be stolen over XSS or a cleartext channel; mitigate by setting both flags."
+          {
+            "text": "A session cookie without the HttpOnly attribute can be read by injected JavaScript over XSS and stolen; mitigate by setting HttpOnly (and Secure, so it is only ever sent over an encrypted channel).",
+            "sources": ["cs-session-management"]
+          }
         ],
         "capec_refs": [],
         "sources": ["cs-session-management"]

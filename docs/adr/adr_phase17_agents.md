@@ -206,23 +206,44 @@ only what it builds.
 ## Decision 6 — the user-facing task catalogue
 
 `rag_app.agents.task_specs` adds the four task kinds `study_notes`, `change_report`
-(2021-vs-2025), `stack_checklist`, `threat_model`, each a `TaskSpec`: its input fields, the
-output artifact's required keys, a short acceptance-criteria list the reviewer step
-(Decision 2's loop) applies, and its own read-only tool allow-list drawn from this block's
-single tool registry (`rag_app.agents.tools.TOOL_SPECS`, an explicit per-task-kind list;
-capped at 5, `MAX_TOOLS_PER_TASK`, the same cap `rag_app.agents.registry`'s per-request
-allow-list uses today, kept as an independent constant to avoid wiring two different
-policies together). `validate_task_specs()` runs at import time (same "raise, never trim"
-convention as `rag_app.agents.registry.validate_registry`): every input/output field name is
-non-empty and unique, every allowed tool is registered, and every task kind's
-`max_rounds_for` stays within `HARD_CAP`.
+(a diff between two document editions, e.g. two OWASP Top 10 years), `stack_checklist`,
+`threat_model`, each a `TaskSpec`: its input fields, the output artifact's required keys,
+a short acceptance-criteria list the reviewer step (Decision 2's loop) applies, and its
+own read-only tool allow-list drawn from this block's single tool registry
+(`rag_app.agents.tools.TOOL_SPECS`, an explicit per-task-kind list; capped at 5,
+`MAX_TOOLS_PER_TASK`, the same cap `rag_app.agents.registry`'s per-request allow-list uses
+today, kept as an independent constant to avoid wiring two different policies together).
+`validate_task_specs()` runs at import time (same "raise, never trim" convention as
+`rag_app.agents.registry.validate_registry`): every input/output field name is non-empty
+and unique, every allowed tool is registered, every task kind's `max_rounds_for` stays
+within `HARD_CAP`, and -- the composition rule below -- every allowed tool is also in the
+general (no-department) per-request allow-list.
 
-**Loop limits:** `study_notes` and `stack_checklist` are the real `QUICK_TASK_KINDS` (2
-rounds) — bounded summarisation and cross-referencing a fixed list need less rework than
-synthesis. `change_report` and `threat_model` get the default 3 rounds — comparing two
-corpus versions, or listing threats with mitigations, has more to get wrong on a first
-draft. This replaces the old `"quick_task"` placeholder `rag_app.agents.catalogue` carried
-from its own first version.
+**Change report compares two document editions, not two corpus versions.** The default
+corpus names two edition pairs that share a topic under a different slug per edition (an
+OWASP Top 10 category moving between editions, e.g. injection's category code or a
+category's notable weaknesses list changing) -- never the SAME document slug reloaded
+under a different `corpus_versions` row, which is what the tools-layer corpus-version diff
+answers instead (a different, lower-level question: "did this exact document change
+between two index loads"). `change_report`'s input is `topic` + `from_document` +
+`to_document` (two slugs the writer step reads with `search_corpus`/`get_document_section`
+and diffs itself), not a single slug fed into the corpus-version tool.
+
+**Tool allow-list composition:** a task kind's `allowed_tools` must be a subset of the
+general per-request allow-list (`rag_app.agents.registry.build_allow_list` with no
+department) -- it may only narrow that list, never add a tool the router would never hand
+any request in the first place. The list one real REQUEST may call is a further
+intersection with the requesting department's own row (`effective_tools`): a department
+whose row forbids a tool the task kind names (e.g. the demo department, which only ever
+gets `simple=True` tools) never gets to call it even though the task kind lists it.
+
+**Loop limits:** `study_notes` is the one real `QUICK_TASK_KINDS` member (2 rounds) --
+bounded summarisation needs less rework than synthesis. `change_report`,
+`stack_checklist` and `threat_model` all get the default 3 rounds -- comparing two
+document editions, cross-referencing a stack with a per-item citation to verify, or
+listing threats with mitigations, all have more to get wrong on a first draft than a
+bounded summary. This replaces the old `"quick_task"` placeholder
+`rag_app.agents.catalogue` carried from its own first version.
 
 **Citation slot (typed, not filled here):** `stack_checklist.cwe_kev_refs` and
 `threat_model.capec_refs` are output fields this block declares but leaves empty — **no
@@ -231,19 +252,33 @@ populates them, using record tools a later piece of work also adds; the golden t
 `backend/eval/agent_golden_tasks.json` show the field as an empty list for exactly that
 reason, never an invented citation.
 
+**Per-item citations are a checkable shape, not just acceptance-criteria wording.** Every
+output field whose acceptance criterion reads "every X cites at least one corpus source"
+(`study_notes.key_points`, `change_report.changes`, `stack_checklist.checklist_items`,
+`threat_model.threats`, named by `TaskSpec.cited_fields`) is a list of
+`{"text": str, "sources": [str, ...]}` objects, never a plain string -- `sources` must be a
+non-empty list. A plain string or a missing/empty `sources` list fails
+`validate_golden_task` directly; the criterion is no longer only prose a reviewer has to
+remember to check.
+
 **Untrusted-data handling:** `wrap_task_input` wraps every raw input value with
 `rag_app.guardrails.wrap_untrusted` before a future writer/researcher step ever sees it —
 the input fields of a `study_notes`/`change_report`/`stack_checklist`/`threat_model` request
-are free text a user supplies (a topic, a stack description, a system description), same
-untrusted-data contract as every other user-supplied text in this codebase. It also fails
-closed on a key mismatch: a stray or missing input key raises instead of being silently
-forwarded or silently dropped.
+are free text a user supplies (a topic, two document slugs, a stack description, a system
+description), same untrusted-data contract as every other user-supplied text in this
+codebase. It also fails closed on a key mismatch (a stray or missing input key raises
+instead of being silently forwarded or silently dropped) and on a non-string value (an
+int, a list, `None`...), which is rejected rather than reaching `wrap_untrusted` unwrapped.
 
 **Golden tasks:** `backend/eval/agent_golden_tasks.json` has >= 3 items per task kind, each
 validated against its kind's `TaskSpec` by `load_golden_tasks`/`validate_golden_task` (exact
-input/output key sets, non-empty values, the citation field a list). **These are drafts the
-implementing agent wrote** — the user reviews them before this work is considered final (no
-invented "expected" answers).
+input/output key sets, non-empty values, the per-item citation element shape above, the
+citation field a list). Every `change_report` item's listed change and every item's source
+slugs were checked by the implementing agent against the real fetched text of the two
+documents named (e.g. an OWASP Top 10 category's rank or notable-weaknesses-list wording
+between two editions) -- no invented change, and no source slug cited for a topic that
+document does not actually cover. **These are drafts the implementing agent wrote** — the
+user reviews them before this work is considered final (no invented "expected" answers).
 
 **Residual risk (disclosed):** these task kinds are referenced by name only — nothing in
 this block builds a writer/reviewer prompt, calls `rag_app.agents.graph.run_agent_task` with

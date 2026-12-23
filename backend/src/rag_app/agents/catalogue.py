@@ -20,13 +20,14 @@ HARD_CAP = 4
 
 CODE_FIX_TASK_KIND = "code_fix"
 
-# The two task kinds bounded enough to need only 2 rounds -- "study_notes" (bounded
-# summarisation) and "stack_checklist" (cross-referencing a fixed list). Literal strings,
-# not an import of `rag_app.agents.task_specs`'s constants of the same name: task_specs
-# depends on this module (it calls max_rounds_for), so the reverse import would be a cycle.
-# "artifact_request", "change_report", "threat_model" and any other task kind default to
-# DEFAULT_MAX_ROUNDS.
-QUICK_TASK_KINDS: frozenset[str] = frozenset({"study_notes", "stack_checklist"})
+# The one task kind bounded enough to need only 2 rounds -- "study_notes" (bounded
+# summarisation). Literal string, not an import of `rag_app.agents.task_specs`'s constant
+# of the same name: task_specs depends on this module (it calls max_rounds_for), so the
+# reverse import would be a cycle.
+# "stack_checklist" also gets per-item citations to verify now, so -- same as
+# "artifact_request"/"change_report"/"threat_model" and any other task kind -- it falls
+# back to DEFAULT_MAX_ROUNDS.
+QUICK_TASK_KINDS: frozenset[str] = frozenset({"study_notes"})
 
 
 def max_rounds_for(task_kind: str) -> int:

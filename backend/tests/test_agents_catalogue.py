@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 
 from rag_app.agents.catalogue import HARD_CAP, max_rounds_for
+from rag_app.agents.registry import DEMO_DEPARTMENT
 from rag_app.agents.task_specs import (
     CHANGE_REPORT,
     STACK_CHECKLIST,
@@ -14,9 +15,11 @@ from rag_app.agents.task_specs import (
     TASK_SPECS,
     THREAT_MODEL,
     TaskSpecError,
+    effective_tools,
     validate_task_specs,
     wrap_task_input,
 )
+from rag_app.agents.tools import VERIFY_CONTENT_AGAINST_CORPUS
 
 
 def test_default_task_kind_gets_three_rounds() -> None:
@@ -24,10 +27,11 @@ def test_default_task_kind_gets_three_rounds() -> None:
 
 
 def test_quick_task_kind_gets_two_rounds() -> None:
-    # "study_notes"/"stack_checklist" are the real quick kinds -- the old "quick_task"
-    # placeholder is gone (see rag_app.agents.task_specs).
+    # "study_notes" is the one real quick kind -- the old "quick_task" placeholder is gone
+    # (see rag_app.agents.task_specs). "stack_checklist" now carries per-item citations to
+    # verify, so it gets the default rounds like every other task kind.
     assert max_rounds_for("study_notes") == 2
-    assert max_rounds_for("stack_checklist") == 2
+    assert max_rounds_for("stack_checklist") == 3
 
 
 def test_code_fix_gets_four_rounds() -> None:
@@ -111,3 +115,40 @@ def test_wrap_task_input_rejects_a_stray_or_missing_input_key() -> None:
 def test_wrap_task_input_rejects_an_unknown_task_kind() -> None:
     with pytest.raises(TaskSpecError):
         wrap_task_input("not_a_real_task_kind", {})
+
+
+def test_wrap_task_input_rejects_a_non_string_value() -> None:
+    with pytest.raises(TaskSpecError):
+        wrap_task_input(STUDY_NOTES, {"topic": 123})  # type: ignore[dict-item]
+
+
+# --- tool allow-list composition (task-kind list vs per-request list) -------------------
+
+
+def test_a_task_spec_naming_a_tool_outside_the_per_request_allow_list_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rag_app.agents.task_specs as task_specs_mod
+
+    # VERIFY_CONTENT_AGAINST_CORPUS is today visible in the general (no-department)
+    # artifact-request row, so threat_model's own use of it is valid -- simulate a
+    # narrower general row (e.g. a future row change) to prove the composition check
+    # catches a task kind that would then name a tool outside it.
+    monkeypatch.setattr(
+        task_specs_mod, "build_allow_list", lambda *a, **k: (TASK_SPECS[STUDY_NOTES].allowed_tools)
+    )
+    with pytest.raises(TaskSpecError):
+        validate_task_specs()
+
+
+def test_effective_tools_narrows_but_never_widens_the_task_kinds_own_list() -> None:
+    # threat_model's own allow-list includes VERIFY_CONTENT_AGAINST_CORPUS (simple=False);
+    # the demo department's per-request row only ever names simple=True tools, so the demo
+    # department must never get to call it even though the task kind names it.
+    general = effective_tools(THREAT_MODEL)
+    demo = effective_tools(THREAT_MODEL, DEMO_DEPARTMENT)
+    assert VERIFY_CONTENT_AGAINST_CORPUS in general
+    assert VERIFY_CONTENT_AGAINST_CORPUS not in demo
+    # Narrowing only: the demo list is always a subset of both the task's own list and the
+    # general (no-department) effective list -- never a tool outside either.
+    assert set(demo) <= set(general) <= set(TASK_SPECS[THREAT_MODEL].allowed_tools)
