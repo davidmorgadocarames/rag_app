@@ -11,6 +11,10 @@
     },
     {
       "method": "DELETE",
+      "path": "/admin/users/{user_id}/departments/{department_id}"
+    },
+    {
+      "method": "DELETE",
       "path": "/conversations/{conversation_id}"
     },
     {
@@ -40,6 +44,10 @@
     {
       "method": "GET",
       "path": "/admin/audit/events"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/departments"
     },
     {
       "method": "GET",
@@ -92,6 +100,10 @@
     {
       "method": "GET",
       "path": "/admin/switches"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/users"
     },
     {
       "method": "GET",
@@ -196,6 +208,14 @@
     {
       "method": "POST",
       "path": "/admin/users/erase"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/users/{user_id}/departments"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/users/{user_id}/departments/{department_id}/approve"
     },
     {
       "method": "POST",
