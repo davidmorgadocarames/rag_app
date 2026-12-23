@@ -7,6 +7,13 @@ k3d cluster makes ``kubectl apply`` reject the new one ("field is immutable").
 
 This test fails on the pre-fix code: before this round, ``stage_roles_job`` neither called
 ``scripts/k8s/roles-admin-repair.sh`` nor deleted a stale ``roles`` Job at all.
+
+Also covers a review finding on ``roles-admin-repair.sh`` itself: an empty ``currentPrimary``
+must fail closed (the cluster is already confirmed Ready + reconciled by the time this script
+runs, so an empty value is an anomaly, not a normal "nothing to do yet" case -- the caller
+already `fail_closed`s on a nonzero exit), and a real `kubectl exec`/`psql` failure while
+checking a role's existence must never be swallowed the same way as "the role does not exist"
+(no blanket ``|| true`` around that check).
 """
 
 from __future__ import annotations
@@ -54,3 +61,34 @@ def test_stage_roles_job_never_touches_a_cluster_in_dry_run_mode() -> None:
         idx = body.index(needle)
         guard = body.rindex('[ "$DRY_RUN" -eq 0 ]', 0, idx)
         assert guard != -1 and guard < idx, f"{needle!r} is not guarded by a DRY_RUN check"
+
+
+def test_empty_primary_fails_closed_instead_of_silently_skipping() -> None:
+    """Review finding: a cluster that is already confirmed Ready + reconciled by the time this
+    script runs should always report a currentPrimary -- an empty value is an anomaly and must
+    exit 1 (the caller's `|| fail_closed` already handles that), never exit 0."""
+    src = REPAIR_SCRIPT.read_text(encoding="utf-8")
+    assert "exit 0" not in src, "roles-admin-repair.sh must never silently succeed"
+
+    marker = 'if [ -z "$primary" ]'
+    assert marker in src, src
+    idx = src.index(marker)
+    block = src[idx : idx + 200]
+    assert "exit 1" in block, f"empty-primary branch does not fail closed:\n{block}"
+
+
+def test_per_role_existence_check_never_swallows_a_real_command_failure() -> None:
+    """Review finding: a real `kubectl exec`/`psql` failure while checking a role's existence
+    must be reported (exit 1), never treated the same as the query running fine and finding no
+    matching role."""
+    src = REPAIR_SCRIPT.read_text(encoding="utf-8")
+    assert "|| true" not in src, (
+        "a blanket `|| true` would treat a real kubectl exec/psql failure the same as"
+        " 'the role does not exist'"
+    )
+
+    marker = 'if ! exists="$('
+    assert marker in src, src
+    idx = src.index(marker)
+    block = src[idx : idx + 400]
+    assert "exit 1" in block, f"existence-check failure does not fail closed:\n{block}"

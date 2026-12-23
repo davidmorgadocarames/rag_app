@@ -27,16 +27,32 @@ log() { echo "[roles-admin-repair] $*"; }
 
 command -v kubectl >/dev/null || { log "kubectl not found (scripts/k8s/install-tools.sh kubectl)"; exit 1; }
 
-primary="$(kubectl -n "$NS" get cluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}' 2>/dev/null || true)"
+# By the time deploy-local.sh calls this script, stage_cnpg has already waited for the Cluster
+# to be Ready (do_check CNPG_HEALTHY) AND for `rag` to be a reconciled managed role
+# (check_cnpg_roles_reconciled) -- a cluster that satisfies both should always report a
+# currentPrimary. An empty value here signals an anomaly (e.g. a failover mid-flight), not a
+# normal "nothing to do yet" case, so this fails loudly instead of silently skipping the repair
+# right before the roles Job runs (the caller already fail_closes on a nonzero exit).
+if ! primary="$(kubectl -n "$NS" get cluster "$CLUSTER" -o jsonpath='{.status.currentPrimary}')"; then
+  log "FAIL: kubectl get cluster/$CLUSTER in namespace $NS failed -- see error above"
+  exit 1
+fi
 if [ -z "$primary" ]; then
-  log "no current primary for cluster/$CLUSTER in namespace $NS -- nothing to repair yet"
-  exit 0
+  log "FAIL: cluster/$CLUSTER in namespace $NS reports no current primary -- refusing to skip the repair"
+  exit 1
 fi
 
 log "repairing $OWNER's ADMIN membership on existing secrag_* roles via pod/$primary (local socket, no network superuser)"
 for role in "${ROLES[@]}"; do
-  exists="$(kubectl -n "$NS" exec "$primary" -c postgres -- \
-    psql -X -q -tA -U postgres -d rag -c "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '$role'" 2>/dev/null || true)"
+  # A real `kubectl exec`/`psql` failure (nonzero exit) must never be treated the same as "the
+  # query ran fine and the role does not exist yet" (empty result) -- swallowing the command's
+  # own exit status here would silently skip the repair on a transient exec error instead of
+  # reporting it.
+  if ! exists="$(kubectl -n "$NS" exec "$primary" -c postgres -- \
+    psql -X -q -tA -U postgres -d rag -c "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '$role'")"; then
+    log "FAIL: kubectl exec/psql failed while checking whether $role exists -- see error above"
+    exit 1
+  fi
   if [ "$exists" != "1" ]; then
     log "  $role: does not exist yet -- skip"
     continue
