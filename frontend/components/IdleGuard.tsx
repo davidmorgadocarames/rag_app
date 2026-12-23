@@ -19,6 +19,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { isProtectedPath } from "@/lib/authGuard";
+import { createCrossTabActivity } from "@/lib/crossTabActivity";
 import { createIdleWatch, type IdleWatch } from "@/lib/idleTimer";
 import { logout } from "@/lib/api";
 
@@ -52,7 +53,19 @@ export default function IdleGuard({ children }: { children: React.ReactNode }) {
     });
     watchRef.current = watch;
 
-    const touch = () => watch.touch();
+    // FE-M5 (bugs-now, 2026-12-23): without this, each tab's watch was fed ONLY by that
+    // tab's own activity events -- an idle tab (e.g. this chat page, left open in the
+    // background while the user works in an admin tab) still called `logout()` after 15
+    // minutes and killed the session both tabs shared. `null` (no `BroadcastChannel` in
+    // this runtime) means there are no other tabs to coordinate with: falls back to the
+    // local-only behaviour above, never less safe than before this fix.
+    const crossTab = createCrossTabActivity();
+    const unsubscribeCrossTab = crossTab?.subscribe(() => watch.touch());
+
+    const touch = () => {
+      watch.touch();
+      crossTab?.notify();
+    };
     for (const evt of ACTIVITY_EVENTS) {
       window.addEventListener(evt, touch, { passive: true });
     }
@@ -61,6 +74,8 @@ export default function IdleGuard({ children }: { children: React.ReactNode }) {
       for (const evt of ACTIVITY_EVENTS) {
         window.removeEventListener(evt, touch);
       }
+      unsubscribeCrossTab?.();
+      crossTab?.close();
     };
   }, [pathname]);
 
