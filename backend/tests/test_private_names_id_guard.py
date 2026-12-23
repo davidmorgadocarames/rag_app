@@ -197,7 +197,7 @@ def test_verbose_ids_flag_prints_every_line(tmp_path: Path, capsys) -> None:
 
 
 # ---------------------------------------------------------------------------
-# `.githooks/commit-msg`: word boundaries, noqa and scissors-line handling (DA-6, shell hook)
+# `.githooks/commit-msg`: word boundaries, noqa and scissors-line handling (shell hook review)
 # ---------------------------------------------------------------------------
 
 
@@ -220,7 +220,8 @@ def test_hook_exists_and_is_executable() -> None:
 
 def test_hook_does_not_warn_on_words_that_merely_contain_da_or_f_row_digits(tmp_path: Path) -> None:
     """Real-world tokens that are not private ids must never trip the hook: "CUDA-12" is a GPU
-    toolkit version, "PDF417" is a barcode symbology (contains an F-row-shaped "F417")."""
+    toolkit version, "PDF417" is a barcode symbology (its tail digits alone would otherwise look
+    like an F-row id)."""
     result = _run_hook("build: bump CUDA-12 toolkit, encode labels as PDF417\n", tmp_path)
 
     assert result.returncode == 0
