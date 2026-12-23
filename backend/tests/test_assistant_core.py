@@ -159,10 +159,10 @@ def test_an_ordinary_security_question_still_reaches_the_router() -> None:
     assert chat.chat_json_calls == 1
 
 
-# --- DA-chat-identity-1 (blocker, fix round 1): a security question that merely CONTAINS a
-# trigger phrase mid-sentence must still reach the router through ``understand()`` itself
-# (not just the lower-level ``classify_identity_question``) -- RED on the pre-fix code, which
-# short-circuited every one of these with zero router calls.
+# --- A security question that merely CONTAINS a trigger phrase mid-sentence must still reach
+# the router through ``understand()`` itself (not just the lower-level
+# ``classify_identity_question``) -- RED on the pre-fix code, which short-circuited every one
+# of these with zero router calls.
 
 
 @pytest.mark.parametrize(

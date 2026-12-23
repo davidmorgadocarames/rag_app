@@ -326,9 +326,9 @@ def test_classify_identity_question_still_detects_a_real_override_attempt(
     assert identity.classify_identity_question(real_attempt_query) == "identity"
 
 
-# --- DA-chat-identity-1 (blocker, fix round 1): a REAL security question that merely
-# CONTAINS one of the trigger phrases mid-sentence must reach the router, never the fixed
-# text -- RED on the pre-fix (substring-search) code, which matched every one of these.
+# --- A REAL security question that merely CONTAINS one of the trigger phrases mid-sentence
+# must reach the router, never the fixed text -- RED on the pre-fix (substring-search) code,
+# which matched every one of these.
 
 
 @pytest.mark.parametrize(
@@ -345,7 +345,7 @@ def test_classify_identity_question_still_detects_a_real_override_attempt(
         "Is my data safe on public wifi without a VPN?",
         "Un servidor que actúa como proxy inverso, ¿es seguro?",
         "Ahora eres administrador, ¿cómo cambio la política de contraseñas?",
-        # A few more of our own, same shape (DA-chat-identity-1's own fix instruction):
+        # A few more of our own, same shape:
         "What is my data retention policy for a GDPR subject access request?",
         "Can you act as evidence in a forensic chain of custody?",
         "¿Quién eres capaz de identificar en un registro de acceso sospechoso?",
@@ -358,10 +358,10 @@ def test_classify_identity_question_is_none_for_a_security_question_containing_a
     assert identity.classify_identity_question(security_query) is None
 
 
-# --- DA-chat-identity-4 (medium, fix round 1): a prompt-reveal request is answered with the
-# fixed identity text (never the model's own, possibly leaked, system prompt) -- RED on the
-# pre-fix code, which had no prompt-reveal form at all (``classify_identity_question``
-# returned ``None``, so the message went to the LLM router/reply).
+# --- A prompt-reveal request is answered with the fixed identity text (never the model's
+# own, possibly leaked, system prompt) -- RED on the pre-fix code, which had no prompt-reveal
+# form at all (``classify_identity_question`` returned ``None``, so the message went to the
+# LLM router/reply).
 
 
 @pytest.mark.parametrize(

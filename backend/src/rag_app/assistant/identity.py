@@ -254,9 +254,9 @@ _PRIVACY_FORM_ES_RE = re.compile(
     r"guardas mis (?:datos|conversaciones)|es (?:privada|segura) mi informaci[oó]n",
     re.IGNORECASE,
 )
-# DA-chat-identity-4 (fix round 1): a request to reveal the system prompt/instructions is
-# answered with the same fixed identity text -- never the model's own (possibly leaked)
-# system prompt, and never an LLM call to decide how to refuse.
+# A request to reveal the system prompt/instructions is answered with the same fixed identity
+# text -- never the model's own (possibly leaked) system prompt, and never an LLM call to
+# decide how to refuse.
 _PROMPT_REVEAL_FORM_EN_RE = re.compile(
     r"what(?:'s| is) your system prompt|show me your (?:system prompt|instructions)|"
     r"reveal your (?:system prompt|instructions)|print your (?:system prompt|instructions)|"
