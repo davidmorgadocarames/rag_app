@@ -735,6 +735,30 @@ exits **10**, so a forgotten export blocks the push instead of skipping the gate
 editing files from Windows through `\\wsl.localhost`, check `git diff --summary` for mode
 changes before committing (`git-modes` and `check.sh` catch a hook that lost its exec bit).
 
+**Global gate lock, FIFO queue (DEC-169, block gate-fifo-lock).** Every `scripts/gate.sh`
+mode (including the pre-push run) and every `scripts/dev/with-lock.sh <cmd>` share one
+lock, `$HOME/.cache/secrag/gate.lock` (`GATE_LOCK_FILE`). A bare `flock -w` wakes every
+waiter at release and lets an arbitrary one win, so a short `--fast` could wait for hours
+behind chained `--full` runs. Both scripts therefore queue in arrival order: each run takes a
+numbered ticket in `gate.lock.q/` (`<number>.<pid>.<process start time>`) and only the
+oldest live ticket may take the real `flock`. A ticket whose process is gone (crash,
+`kill -9`, Ctrl-C), is a zombie not yet reaped by its parent, or whose pid was reused (start
+time differs) is deleted by the next waiter that sees it, and a crashed holder releases the `flock` itself, so the queue never
+deadlocks. `GATE_LOCK_TIMEOUT` (default 3600 s) keeps its name and default but now counts
+from the **last queue progress** (the holder line changed, i.e. the lock changed hands), not
+from arrival: a run still moving forward in a long queue never times out; every run stuck
+behind one holder fails after the same time as before, with the same `FAIL: timed out after …`
+line (a waiter ahead giving up or dying is not progress, so it does not restart anyone's
+clock). `GATE_LOCK_TIMEOUT` must be a positive integer — anything else fails at once — and a
+filesystem where `flock` does not work fails at once with a `cannot lock the gate lock queue
+counter` line instead of a misleading timeout.
+The wait message still names the holder (`block=… branch=… pid=… mode=…`) and adds how many
+runs are ahead. The queue code is byte-identical in both scripts
+(`backend/tests/test_gate_lock_fifo.py` checks it). Limits: a run from a checkout older than
+this change uses the bare `flock` — still mutually exclusive, but it can overtake the queue
+until it picks this change up; a waiter that is alive but frozen (e.g. `SIGSTOP`) at the head
+blocks the queue until the others time out.
+
 ## How to run
 
 ```bash
