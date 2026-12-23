@@ -82,10 +82,17 @@ def _warn_if_may_overflow(
 
 @dataclass
 class Usage:
-    """Token accounting for one or more LLM calls (from Ollama's *_count fields)."""
+    """Token accounting for one or more LLM calls (from Ollama's *_count fields).
+
+    ``estimated``: set by a caller that filled this object with an
+    approximation (prompt length + the interrupted call's ``max_tokens`` bound) instead of a
+    real provider-reported count, because the stream was cut short before the final chunk
+    (both providers report ``usage`` only there — see ``chat_stream``'s own callers). Never
+    set by ``add()`` itself, which only ever combines real provider counts."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    estimated: bool = False
 
     @property
     def total_tokens(self) -> int:
