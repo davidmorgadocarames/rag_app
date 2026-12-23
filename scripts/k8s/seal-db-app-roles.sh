@@ -4,13 +4,17 @@
 # SECRAG_RETENTION_DATABASE_URL) into the EXISTING app-secrets SealedSecret document inside
 # deploy/k8s/overlays/local/sealed-secrets.yaml -- that file carries SIX SealedSecret documents
 # today (app-secrets, secrag-db-credentials, seaweedfs-credentials, seaweedfs-s3-config,
-# valkey-credentials, seaweedfs-admin-credentials). Uses `kubeseal --merge-into`, which adds
-# only the keys present in the Secret piped to it into the matching document (by namespace +
-# name) and leaves every other document in the file, and every pre-existing key of app-secrets
-# itself, byte-identical -- unlike scripts/k8s/seal-seaweedfs-identities.sh's own document-
-# replace approach (correct there because that script regenerates every key of the 3 Secrets it
-# owns; wrong here, since regenerating the whole app-secrets document from only these 4 keys
-# would drop its other 8 already-sealed keys).
+# valkey-credentials, seaweedfs-admin-credentials).
+#
+# `kubeseal --merge-into` does NOT merge correctly when pointed straight at a multi-document
+# file: confirmed live (fix round 2) -- it rewrote the whole file down to a single document,
+# silently dropping the other 5. Instead, same extract/operate/splice-back shape as
+# scripts/k8s/seal-seaweedfs-identities.sh's own document handling: the app-secrets document is
+# extracted to its own single-document temp file first, `--merge-into` runs against THAT file
+# (merging the 4 new keys into its existing 8, which is the shape --merge-into is actually
+# documented and observed to handle correctly), and the result is spliced back into the real
+# target in the app-secrets document's own place -- the header comment and the other 5
+# documents are never touched.
 #
 # Same convention the existing sealed-secrets.yaml header already documents for every value in
 # that file: "a disposable, randomly generated, local-development-only value with no meaning
@@ -133,7 +137,63 @@ stringData:
 EOF
 chmod 600 "$secret_file"
 
+# Extract ONLY the app-secrets document (no header comment, no other document, no leading
+# separator) into its own single-document file -- `--merge-into` is only documented and
+# observed to merge correctly against a file that IS one SealedSecret document.
+current_doc_file="$tmp_dir/current-app-secrets-doc.yaml"
+python3 - "$TARGET" "$SECRET_NAME" "$current_doc_file" <<'PYEOF'
+import re
+import sys
+
+target_path, name, out_path = sys.argv[1:4]
+with open(target_path, encoding="utf-8") as f:
+    text = f.read()
+m = re.search(r"^apiVersion:", text, re.MULTILINE)
+body = text[m.start() :] if m else text
+pattern = re.compile(r"^metadata:\n  name: " + re.escape(name) + r"\n", re.MULTILINE)
+for doc in body.split("\n---\n"):
+    if pattern.search(doc):
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(doc.strip("\n") + "\n")
+        break
+else:
+    sys.exit(f"no {name} document found in {target_path}")
+PYEOF
+
 kubeseal --format=yaml --controller-name="$controller_name" --controller-namespace=kube-system \
-  --merge-into "$TARGET" < "$secret_file"
+  --merge-into "$current_doc_file" < "$secret_file"
+
+# Splice the merged single document back into the real target, in its own place -- the leading
+# header comment and the other 5 documents are read and rewritten byte-identical.
+python3 - "$TARGET" "$current_doc_file" "$SECRET_NAME" <<'PYEOF'
+import re
+import sys
+
+target_path, doc_path, name = sys.argv[1:4]
+with open(target_path, encoding="utf-8") as f:
+    head_text = f.read()
+with open(doc_path, encoding="utf-8") as f:
+    new_doc = f.read().strip("\n")
+new_doc = re.sub(r"^-{3}\s*\n", "", new_doc)  # belt-and-suspenders, same guard as the recovery
+
+m = re.search(r"^apiVersion:", head_text, re.MULTILINE)
+header = head_text[: m.start()] if m else ""
+body = head_text[m.start() :] if m else head_text
+
+pattern = re.compile(r"^metadata:\n  name: " + re.escape(name) + r"\n", re.MULTILINE)
+docs = body.split("\n---\n")
+replaced = 0
+for i, doc in enumerate(docs):
+    if pattern.search(doc):
+        docs[i] = new_doc
+        replaced += 1
+if replaced != 1:
+    sys.exit(f"expected exactly 1 {name} document in {target_path}, found {replaced}")
+result = header + "\n---\n".join(docs)
+if not result.endswith("\n"):
+    result += "\n"
+with open(target_path, "w", encoding="utf-8") as f:
+    f.write(result)
+PYEOF
 
 echo "sealed 4 keys"

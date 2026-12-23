@@ -79,12 +79,38 @@ def _make_stub(bin_dir: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
 
+# Simulates `kubeseal --merge-into <single-doc-file>`'s REAL, documented behaviour (confirmed
+# live, fix round 2): given a Secret on stdin and a target file that is truly one SealedSecret
+# document, it adds the new keys' (fake, deterministic, never-plaintext) ciphertext into that
+# document's existing `encryptedData` map, keeping every key already there. A crude but
+# sufficient stand-in parser for the `  KEY: "value"` lines this script's own `stringData`
+# always uses -- no real YAML/crypto needed to prove the script's own extract/merge/splice
+# plumbing is correct.
+_FAKE_MERGE_PY = """\
+import re
+import sys
+
+target, secret_path = sys.argv[1:3]
+with open(secret_path, encoding="utf-8") as f:
+    secret_text = f.read()
+pairs = re.findall(r'^  ([A-Za-z0-9_]+): "(.*)"$', secret_text, re.MULTILINE)
+with open(target, encoding="utf-8") as f:
+    doc = f.read()
+insertion = "".join(f"    {k}: FAKESEALED_{k}\\n" for k, _v in pairs)
+doc = re.sub(r"(  encryptedData:\\n)", r"\\1" + insertion, doc, count=1)
+with open(target, "w", encoding="utf-8") as f:
+    f.write(doc)
+"""
+
+
 def _stub_path(tmp_path: Path, *, namespace_exit: int = 0) -> tuple[Path, Path, Path]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log_file = tmp_path / "invocations.log"
     log_file.write_text("", encoding="utf-8")
     stdin_capture = tmp_path / "kubeseal_stdin.yaml"
+    fake_merge_py = bin_dir / "fake_merge.py"
+    fake_merge_py.write_text(_FAKE_MERGE_PY, encoding="utf-8")
 
     _make_stub(
         bin_dir,
@@ -102,6 +128,15 @@ esac
         "kubeseal",
         f"""echo "kubeseal $*" >> "{log_file}"
 cat > "{stdin_capture}"
+merge_target=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--merge-into" ]; then merge_target="$a"; fi
+  prev="$a"
+done
+if [ -n "$merge_target" ]; then
+  python3 "{fake_merge_py}" "$merge_target" "{stdin_capture}"
+fi
 exit 0
 """,
     )
@@ -226,3 +261,30 @@ def test_cleans_up_its_temp_dir(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     after = set((tmp_path).glob("seal-db-app-roles.*"))
     assert after == before
+
+
+def test_merge_only_touches_the_app_secrets_document_other_documents_survive(
+    tmp_path: Path,
+) -> None:
+    """Fix round 2: `kubeseal --merge-into` pointed straight at the real multi-document target
+    silently collapsed it down to one document, dropping the other 5 (confirmed live). The
+    script now extracts the app-secrets document into its own single-document file, merges
+    there, then splices the result back -- this proves the OTHER document in a multi-document
+    target, and the existing key already on app-secrets, both survive byte-for-byte."""
+    bin_dir, _log_file, _stdin = _stub_path(tmp_path)
+    target = _fixture_target(tmp_path)
+    before_text = target.read_text(encoding="utf-8")
+    secrag_db_doc_before = before_text.split("\n---\n")[1]
+
+    result = _run(target, bin_dir, tmp_path)
+    assert result.returncode == 0, result.stderr
+
+    after_text = target.read_text(encoding="utf-8")
+    docs = after_text.split("\n---\n")
+    assert len(docs) == 2, "the other document must not be dropped or a new one appended"
+    assert docs[1] == secrag_db_doc_before, "secrag-db-credentials must be byte-identical"
+
+    app_secrets_doc = docs[0]
+    assert "CSRF_SECRET:" in app_secrets_doc, "the pre-existing app-secrets key must survive"
+    for key in NEW_KEYS:
+        assert f"    {key}: FAKESEALED_{key}\n" in app_secrets_doc
