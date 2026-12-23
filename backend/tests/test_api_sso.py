@@ -321,9 +321,9 @@ def test_an_unverified_email_at_an_existing_local_account_is_not_refused_and_not
 def test_email_verified_sent_as_the_string_false_is_treated_as_unverified(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DA-21-sso-12: some identity providers send ``email_verified`` as a JSON string, not
-    a boolean. ``bool("false")`` is ``True`` in Python -- a naive cast would store and link
-    an email the IdP never actually asserted as verified."""
+    """Some identity providers send ``email_verified`` as a JSON string, not a boolean.
+    ``bool("false")`` is ``True`` in Python -- a naive cast would store and link an email
+    the IdP never actually asserted as verified."""
     email = f"sso-{uuid.uuid4().hex[:8]}@example.test"
     subject = f"sub-{uuid.uuid4().hex[:8]}"
     _mock_oidc(
@@ -468,11 +468,11 @@ def test_the_break_glass_local_admin_still_logs_in_with_sso_configured(
 def test_forgot_password_refuses_an_sso_only_account_but_still_works_for_a_local_one(
     api_env: Engine,
 ) -> None:
-    """DA-21-sso-11: an SSO-linked account (even with a verified, stored email) must never
-    get a password-reset token minted -- `rag_app.sso.login` never gives it a local
-    password, so a reset would hand the attacker a local-password login path `docs/SSO.md`
-    says does not exist for such an account. A plain local account is the control: it still
-    gets a token, and both requests get the identical, enumeration-safe response."""
+    """An SSO-linked account (even with a verified, stored email) must never get a
+    password-reset token minted -- `rag_app.sso.login` never gives it a local password, so a
+    reset would hand the attacker a local-password login path `docs/SSO.md` says does not
+    exist for such an account. A plain local account is the control: it still gets a token,
+    and both requests get the identical, enumeration-safe response."""
     from rag_app.admin import create_verified_user
     from rag_app.db.models import PasswordResetToken, SsoIdentity, User
 
