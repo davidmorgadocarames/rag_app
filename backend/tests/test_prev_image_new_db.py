@@ -221,24 +221,22 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     the two newest MODEL-CHANGING migrations add, so the INSERT/SELECT test below is a real
     proof, not a no-op that would pass regardless of what those migrations did.
 
-    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
-    17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
-    block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
-    plain FILE-position window would have silently anchored AFTER 0020/0021's real class
-    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0020
-    (``data_exports``, block dsar-export -- adds ``DataExport``) and 0021 (``request_log``,
-    block 15-reqpanel-be, renumbered from 0020 onto `next`'s actual head at update-merge
-    time, DEC-075 -- adds ``RequestLog``); this assertion slides forward (via that function)
-    every time a later block's migration actually touches `db/models.py`; a future such
-    block's own assertions need updating to match, same as THIS merge did for 0018/0020
-    (``Switch`` dropped out of the window once 0021 `RequestLog` took its place as the newer
-    of the two model-touching migrations, so the "previous image" model now has `Switch`
-    again, same as it had before 0018 dropped out `MfaLockout`)."""
+    Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha`: some
+    migrations are "ormless" (raw SQL only, no `db.models` class, see each such migration's
+    own docstring for why) -- the window this assertion anchors on always skips those, so it
+    always lands right before the two NEWEST migrations that actually touched
+    `db/models.py`, whatever file-position gap an ormless migration in between would
+    otherwise introduce. The two newest model-touching migrations today add the
+    `departments`/`user_departments`/`department_grants_pending` tables and a new column on
+    the pre-existing `signup_invites` table; this assertion slides forward (via that
+    function) every time a later block's migration actually touches `db/models.py`; a
+    future such block's own assertions need updating to match, same as this update did."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
-    assert hasattr(old, "Switch")
-    assert not hasattr(old, "DataExport")
-    assert not hasattr(old, "RequestLog")
+    assert hasattr(old, "RequestLog")
+    assert not hasattr(old, "Department")
+    assert not hasattr(old, "UserDepartment")
+    assert "department_id" not in old.SignupInvite.__table__.columns
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------
