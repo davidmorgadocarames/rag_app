@@ -516,6 +516,13 @@ _RATELIMIT_REMAINING_REQUESTS_HEADER = "x-ratelimit-remaining-requests"
 _RATELIMIT_REMAINING_TOKENS_HEADER = "x-ratelimit-remaining-tokens"
 _RETRY_AFTER_HEADER = "retry-after"
 _RETRY_AFTER_MS_HEADER = "retry-after-ms"
+# L6 fix: a quota-exhausted deployment can answer a 429 with an arbitrarily large
+# `retry-after`/`retry-after-ms` value -- sleeping it uncapped would hold the request's
+# worker thread (and, for a request kept alive by SSE keep-alives, the whole stream) for
+# however long the server says. Capped here instead of removing the header-driven wait
+# entirely: honouring a SHORT real `retry-after` is still the better-behaved choice, only an
+# unreasonably long one is refused.
+_MAX_RETRY_AFTER_SECONDS = 10.0
 
 
 def _header_float(response: httpx.Response, header: str) -> float | None:
@@ -536,14 +543,16 @@ def _header_float(response: httpx.Response, header: str) -> float | None:
 
 def _retry_after_seconds(response: httpx.Response, *, default: float) -> float:
     """``retry-after-ms`` (higher precision) wins over ``retry-after`` (whole seconds);
-    falls back to ``default`` when the response carries neither. Never negative."""
+    falls back to ``default`` when the response carries neither. Never negative, and never
+    more than :data:`_MAX_RETRY_AFTER_SECONDS` (L6 fix -- the server-supplied value is NOT
+    trusted to be reasonable)."""
     ms = _header_float(response, _RETRY_AFTER_MS_HEADER)
     if ms is not None:
-        return max(0.0, ms / 1000.0)
+        return min(max(0.0, ms / 1000.0), _MAX_RETRY_AFTER_SECONDS)
     seconds = _header_float(response, _RETRY_AFTER_HEADER)
     if seconds is not None:
-        return max(0.0, seconds)
-    return default
+        return min(max(0.0, seconds), _MAX_RETRY_AFTER_SECONDS)
+    return min(default, _MAX_RETRY_AFTER_SECONDS)
 
 
 @dataclass

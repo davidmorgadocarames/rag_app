@@ -55,6 +55,27 @@ def test_retry_after_falls_back_to_the_default_when_neither_header_is_present() 
     assert _retry_after_seconds(response, default=3.5) == 3.5
 
 
+def test_retry_after_caps_an_unreasonably_long_server_header() -> None:
+    """L6 fix: a quota-exhausted deployment can answer with an arbitrarily large
+    ``retry-after`` -- fails on pre-fix code, which slept for the FULL server-supplied
+    value (3600 s here) with no ceiling at all."""
+    response = _rate_limited_response(**{"retry-after": "3600"})
+    assert _retry_after_seconds(response, default=1.0) == 10.0
+
+
+def test_retry_after_ms_caps_an_unreasonably_long_server_header() -> None:
+    response = _rate_limited_response(**{"retry-after-ms": "3600000"})
+    assert _retry_after_seconds(response, default=1.0) == 10.0
+
+
+def test_retry_after_caps_an_unreasonably_long_default_too() -> None:
+    """The growing fallback backoff (``_AZURE_DEFAULT_RETRY_BACKOFF_SECONDS * (attempt +
+    1)``) is also capped -- it is never asked to sleep for the server's EXACT instruction,
+    but a future change to that formula must not reopen the same unbounded-wait gap."""
+    response = _rate_limited_response()
+    assert _retry_after_seconds(response, default=120.0) == 10.0
+
+
 # --- _call_with_bounded_retries: the "fake 429 server" ---------------------------------------
 
 
@@ -76,6 +97,26 @@ def test_call_with_bounded_retries_retries_a_429_then_succeeds(
     assert response.status_code == 200
     assert attempts["n"] == 2
     assert sleeps == [1.0]
+
+
+def test_call_with_bounded_retries_caps_the_sleep_for_a_huge_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L6 fix: fails on pre-fix code -- the worker thread would sleep the full 3600 s the
+    (fake, quota-exhausted) server asked for, holding the request open that whole time."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm.time, "sleep", sleeps.append)
+    attempts = {"n": 0}
+
+    def fake_call() -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return _rate_limited_response(**{"retry-after": "3600"})
+        return _ok_response()
+
+    response = _call_with_bounded_retries(fake_call)
+    assert response.status_code == 200
+    assert sleeps == [10.0]
 
 
 def test_call_with_bounded_retries_gives_up_after_max_retries(
