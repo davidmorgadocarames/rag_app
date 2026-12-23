@@ -11,7 +11,7 @@
 // (lib/adminAccounts.ts) -- never written to localStorage/sessionStorage, never passed to
 // console.* anywhere in this file (changes-since-plan item (b)).
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import {
   type AdminInvitesResponse,
@@ -28,6 +28,10 @@ import {
   inviteStatusTone,
   ONE_TIME_LINK_NOTE,
 } from "@/lib/adminAccounts";
+// T21.1.4 (block 21-B): department is mandatory on every admin-created account -- the list
+// comes from the SAME "Users & departments" feature file (app/admin/departments/api.ts,
+// T15.10.1) that page itself uses, never a second, independently-maintained copy.
+import { type DepartmentOut, adminListDepartments } from "@/app/admin/departments/api";
 
 import StatusBadge from "./StatusBadge";
 
@@ -81,10 +85,36 @@ function OneTimeLink({ label, link }: { label: string; link: string }) {
 
 function CreateUserForm() {
   const [email, setEmail] = useState("");
+  // T21.1.4 (block 21-B): department is mandatory on the backend -- a `requires_approval`
+  // department (``hr`` in this demo) is filtered out here, same rule the backend itself
+  // enforces (400): create the account with another department first, then request it on
+  // the "Users & departments" page's own four-eyes flow.
+  const [departments, setDepartments] = useState<DepartmentOut[]>([]);
+  const [departmentId, setDepartmentId] = useState("");
+  const [departmentsError, setDepartmentsError] = useState<string | null>(null);
   const [link, setLink] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    adminListDepartments()
+      .then((res) => {
+        if (cancelled) return;
+        const assignable = res.departments.filter((d) => !d.requires_approval);
+        setDepartments(assignable);
+        setDepartmentId(assignable[0]?.id ?? "");
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDepartmentsError(err instanceof ApiError ? err.message : "Could not load departments.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -93,7 +123,7 @@ function CreateUserForm() {
     setMessage(null);
     setSubmitting(true);
     try {
-      const res = await adminCreateUser(email);
+      const res = await adminCreateUser(email, departmentId);
       setMessage(res.detail);
       setLink(res.set_password_link);
       setEmail("");
@@ -121,9 +151,25 @@ function CreateUserForm() {
           className="mt-1 w-full border border-vault-steel-dark bg-transparent px-2 py-1 text-vault-steel-light"
         />
       </label>
+      <label className="text-xs text-vault-text-muted">
+        Department
+        <select
+          required
+          value={departmentId}
+          onChange={(e) => setDepartmentId(e.target.value)}
+          className="mt-1 w-full border border-vault-steel-dark bg-transparent px-2 py-1 text-vault-steel-light"
+        >
+          {departments.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {departmentsError && <p className="text-xs text-vault-danger-text">{departmentsError}</p>}
       <button
         type="submit"
-        disabled={submitting}
+        disabled={submitting || !departmentId}
         className="w-fit cursor-pointer border border-vault-amber px-3 py-1 text-xs tracking-[0.1em] text-vault-amber disabled:opacity-50"
       >
         Create user

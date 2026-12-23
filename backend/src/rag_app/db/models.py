@@ -106,6 +106,13 @@ class User(Base):
     conversations: Mapped[list[Conversation]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
+    # 0024 (T21.1.1): read-only convenience join -- the admin API writes membership rows
+    # directly (``UserDepartment``/``DepartmentGrantPending``), never through this collection,
+    # so it stays ``viewonly`` rather than taking on SQLAlchemy's collection-mutation
+    # semantics for a relationship that is never actually mutated this way.
+    departments: Mapped[list[Department]] = relationship(
+        secondary="user_departments", viewonly=True, order_by="Department.code"
+    )
 
 
 class UserKey(Base):
@@ -767,6 +774,89 @@ class DefenceRun(Base):
     passed: Mapped[bool] = mapped_column(Boolean)
     evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     run_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Department(Base):
+    """Phase 21 department (0024, T21.1.1, block 21-B): a data-driven, domain-agnostic
+    ACL/permission grouping -- the actual codes/names (``hr``, ``engineering``, ``software``,
+    ``leadership`` for this fictitious Acme Ltd demo, plus the placeholder ``demo``,
+    T21.1.4) are SEED DATA inserted by the migration, never a CHECK constraint or a
+    hard-coded Python literal, so a future department (the product may serve a different
+    kind of organisation entirely -- user 2026-12-21) is one admin-created row, not a
+    schema/code change.
+
+    ``is_demo`` (exactly one row, by convention) marks the placeholder every account
+    without a real department assignment falls back to (T21.1.4): own files and typed text
+    only, never a company document (21-C's ACL) or an enterprise tool (21-D's allow-list) --
+    checked by reading this flag, never by matching the literal string ``"demo"``.
+    ``requires_approval`` is the generic "four-eyes" flag (T21.1.3) -- seeded ``True`` only
+    for ``hr`` in this demo (salary/PII-sensitive documents, E2 canaries), but equally
+    available to any future sensitive department, never a hard-coded "granting hr" special
+    case in code."""
+
+    __tablename__ = "departments"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    code: Mapped[str] = mapped_column(String, unique=True, index=True)
+    name: Mapped[str] = mapped_column(String)
+    is_demo: Mapped[bool] = mapped_column(Boolean, server_default="false", default=False)
+    requires_approval: Mapped[bool] = mapped_column(Boolean, server_default="false", default=False)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class UserDepartment(Base):
+    """Many-to-many membership (0024, T21.1.1): a user may belong to more than one
+    department at once (e.g. ``leadership`` + ``engineering``) -- this is why department
+    membership is a join table, never a second single-value column on ``users`` (unlike
+    ``role``, which stays the existing admin/user access tier, UNTOUCHED by Phase 21 -- see
+    migration 0024's own module docstring for why the original plan wording "role CHECK
+    extended" is superseded by this many-to-many design)."""
+
+    __tablename__ = "user_departments"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    department_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("departments.id", ondelete="CASCADE"), primary_key=True
+    )
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class DepartmentGrantPending(Base):
+    """Four-eyes request (0024, T21.1.3): a ``requires_approval`` department (``hr`` in this
+    demo) is never granted by the single admin who proposed it -- a row here is the proposal,
+    consumed (deleted) the moment a SECOND, different admin approves it (at which point the
+    real membership is inserted into ``user_departments``) or rejects it (the row is simply
+    deleted, no membership ever created). Kept in its OWN table rather than nullable columns
+    on ``user_departments`` so that table stays a plain "is a member, since when" association
+    with nothing to filter out.
+
+    ``requested_by_admin_id`` is deliberately left to its own ``ON DELETE CASCADE`` alone (no
+    batched purge step -- see ``rag_app.erasure.X3_EXEMPTIONS``' entry for this column): a
+    pending request has no remaining value once either party is erased."""
+
+    __tablename__ = "department_grants_pending"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    department_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("departments.id", ondelete="CASCADE"), index=True
+    )
+    requested_by_admin_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE")
+    )
+    requested_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
 
 class PasswordResetToken(Base):

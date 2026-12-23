@@ -8,8 +8,16 @@ from __future__ import annotations
 
 import secrets
 import time
+from types import SimpleNamespace
 
-from rag_app.security import dummy_password_hash, hash_password, verify_password
+from argon2 import PasswordHasher
+
+from rag_app.security import (
+    dummy_password_hash,
+    hash_password,
+    maybe_rehash_password,
+    verify_password,
+)
 
 
 def test_password_roundtrip() -> None:
@@ -91,3 +99,45 @@ def test_login_timing_does_not_distinguish_a_real_account_from_a_missing_one() -
         " could time-distinguish them (tolerance documented above: both pay the same real"
         " argon2 cost)"
     )
+
+
+# --- ASVS V11.2.2 (block asvs-crypto): rehash-on-login mechanism (crypto agility) -----------
+
+
+def test_maybe_rehash_password_rehashes_a_hash_with_stale_argon2_parameters() -> None:
+    """RED-on-old-code proof: pre-block, ``rag_app.security`` has no
+    ``maybe_rehash_password`` at all (an ``ImportError`` above would already fail this whole
+    module). Deliberately weaker params than ``_hasher``'s current defaults (time_cost=3,
+    memory_cost=65536, parallelism=4) simulate a password hashed under yesterday's argon2
+    configuration."""
+    stale_hasher = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+    password = "a-real-password-" + secrets.token_hex(8)
+    stale_hash = stale_hasher.hash(password)
+    user = SimpleNamespace(password_hash=stale_hash)
+
+    maybe_rehash_password(user, password)
+
+    assert user.password_hash != stale_hash
+    assert verify_password(password, user.password_hash) is True
+
+
+def test_maybe_rehash_password_is_a_noop_when_the_hash_already_matches_current_params() -> None:
+    """A hash already produced under ``_hasher``'s CURRENT parameters (``hash_password``'s
+    own output) is left byte-for-byte unchanged -- every ordinary login today, before argon2
+    parameters are ever actually changed in ``security.py``."""
+    password = "a-real-password-" + secrets.token_hex(8)
+    current_hash = hash_password(password)
+    user = SimpleNamespace(password_hash=current_hash)
+
+    maybe_rehash_password(user, password)
+
+    assert user.password_hash == current_hash
+
+
+def test_maybe_rehash_password_does_nothing_without_a_stored_hash() -> None:
+    """A user with no password hash at all (SSO-only / invite-not-redeemed shape elsewhere in
+    this codebase) must never reach argon2's ``check_needs_rehash`` with ``None`` -- a no-op,
+    not a crash."""
+    user = SimpleNamespace(password_hash=None)
+    maybe_rehash_password(user, "irrelevant")
+    assert user.password_hash is None
