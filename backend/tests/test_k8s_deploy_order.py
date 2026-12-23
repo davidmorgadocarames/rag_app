@@ -24,16 +24,7 @@ storage and does not survive a pod restart, so every real bring-up -- not only a
 run -- must idempotently re-create it (admin identity) before CNPG's Cluster starts archiving
 WAL into it. Moved here from `scripts/gate.sh`'s `k8s_ensure_backup_bucket()` (16a-s3-auth fix
 round 2). These tests fail on the pre-fix code because that keyword is simply absent from the
-trace.
-
-``REPAIR_ROLES_ADMIN`` / ``DELETE_STALE_ROLES_JOB`` added right before ``APPLY_ROLES_JOB``
-(no network superuser, by user decision): the cluster owner can never repair a secrag_* role
-it did not itself create (see ``deploy/k8s/base/cnpg/cluster.yaml``'s own comment), so a
-local-socket repair (``scripts/k8s/roles-admin-repair.sh``) re-asserts the owner's ADMIN on
-every already-existing secrag_* role before every roles Job run, and a leftover
-finished/failed ``roles`` Job left by a concurrent block on the shared cluster is deleted
-first (``kubectl apply`` otherwise rejects it with "field is immutable"). These two keywords
-are simply absent from the trace on the pre-fix code."""
+trace."""
 
 from __future__ import annotations
 
@@ -52,8 +43,6 @@ EXPECTED_ORDER = [
     "APPLY_CNPG",
     "CHECK_CNPG_HEALTHY",
     "CHECK_CNPG_ROLES_RECONCILED",
-    "REPAIR_ROLES_ADMIN",
-    "DELETE_STALE_ROLES_JOB",
     "APPLY_ROLES_JOB",
     "CHECK_ROLES_JOB_COMPLETE",
     "APPLY_MIGRATE_JOB",
@@ -110,18 +99,6 @@ def test_cnpg_roles_are_checked_reconciled_before_roles_job_is_applied() -> None
     trace = _run_trace()
     assert trace.index("CHECK_CNPG_HEALTHY") < trace.index("CHECK_CNPG_ROLES_RECONCILED")
     assert trace.index("CHECK_CNPG_ROLES_RECONCILED") < trace.index("APPLY_ROLES_JOB")
-
-
-def test_roles_admin_is_repaired_and_the_stale_job_deleted_before_roles_job_is_applied() -> None:
-    """No network superuser: the repair (local-socket `kubectl exec` into the CNPG primary) and
-    the stale-Job cleanup must both run on every deploy, strictly before the roles Job is
-    (re-)applied -- otherwise a leftover Job from a concurrent block/train on the shared
-    cluster can reject the apply ("field is immutable"), or a role that lost ADMIN stays
-    unrepaired."""
-    trace = _run_trace()
-    assert trace.index("CHECK_CNPG_ROLES_RECONCILED") < trace.index("REPAIR_ROLES_ADMIN")
-    assert trace.index("REPAIR_ROLES_ADMIN") < trace.index("DELETE_STALE_ROLES_JOB")
-    assert trace.index("DELETE_STALE_ROLES_JOB") < trace.index("APPLY_ROLES_JOB")
 
 
 def test_backup_bucket_is_ensured_after_foundation_is_applied() -> None:

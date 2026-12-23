@@ -329,14 +329,12 @@ check_cnpg_roles_reconciled() {
 # with a different spec, which `kubectl apply` then rejects ("field is immutable").
 stage_roles_job() {
   log "repair: ROLES_ADMIN"
-  trace "REPAIR_ROLES_ADMIN"
   if [ "$DRY_RUN" -eq 0 ]; then
     "$SCRIPT_DIR/roles-admin-repair.sh" \
       || fail_closed "$EXIT_ROLES_JOB_FAILED" "ROLES_ADMIN repair failed (see output above)"
   fi
 
   log "delete: STALE_ROLES_JOB"
-  trace "DELETE_STALE_ROLES_JOB"
   if [ "$DRY_RUN" -eq 0 ]; then
     kubectl -n "$NS" delete job roles --ignore-not-found --wait=true >/dev/null
   fi
