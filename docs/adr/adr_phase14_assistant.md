@@ -3913,8 +3913,8 @@ small talk/meta question about the assistant", so an identity/capability/privacy
 always conceptually a chitchat question; what changes is that it is now answered
 deterministically instead of model-generated. `assistant.fast_path.generate_chitchat_reply`
 (the one function every `chitchat` call site already funnels through) checks the same
-classifier BEFORE making any LLM call -- the exact precedent the chitchat-jokes block (§ above)
-already set for a joke request -- and returns the fixed text instead. Both ends together mean
+classifier BEFORE making any LLM call -- the exact precedent the joke-request decision (§
+above) already set -- and returns the fixed text instead. Both ends together mean
 zero LLM calls AND a reply that is never model-generated, with **no change needed in
 `generation.py` at all**: its existing `if decision.intent == "chitchat": reply =
 generate_chitchat_reply(...)` branch is untouched.
