@@ -22,9 +22,9 @@ export default function AccountPage() {
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   // Security review 2026-12-22 M1: the dialog proves the account's current password AND a
-  // one-time TOTP/recovery code (FE-L6: a `submitting` guard, same shape as
+  // one-time TOTP/recovery code; a `submitting` guard, same shape as
   // components/admin/SwitchesPanel.tsx's SetSwitchForm -- a 2nd click while in flight must
-  // never send a 2nd DELETE).
+  // never send a 2nd DELETE.
   const [currentPassword, setCurrentPassword] = useState("");
   const [deleteCode, setDeleteCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -84,7 +84,7 @@ export default function AccountPage() {
 
   async function onDelete(e: FormEvent) {
     e.preventDefault();
-    if (submitting) return; // FE-L6: a 2nd click while in flight sends no 2nd request
+    if (submitting) return; // a 2nd click while in flight sends no 2nd request
     setError(null);
     setSubmitting(true);
     try {
@@ -96,9 +96,9 @@ export default function AccountPage() {
         return;
       }
       if (err instanceof ApiError && err.status === 403) {
-        // FE-L6: the backend's generic "re-authentication required" detail is deliberately
-        // the SAME for a wrong password, a wrong code and a replayed code (no oracle) --
-        // shown without leaving the page, same as the backend's own non-committal body.
+        // The backend's generic "re-authentication required" detail is deliberately the
+        // SAME for a wrong password, a wrong code and a replayed code (no oracle) -- shown
+        // without leaving the page, same as the backend's own non-committal body.
         setError("Password or code is wrong.");
       } else {
         setError(err instanceof Error ? err.message : "Something went wrong");

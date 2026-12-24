@@ -477,7 +477,7 @@ def test_a_lock_timeout_on_delete_account_is_a_retryable_503(
     assert retry.status_code == 202, retry.text
 
 
-# --- Security review 2026-12-22 M1: re-authentication before erasure (DEC-188 P05 = A) ----
+# --- Security review 2026-12-22 M1: re-authentication before erasure ----------------------
 
 
 def _delete(client, auth, password, code):  # noqa: ANN001, ANN201 - TestClient/dict, local helper
@@ -640,7 +640,7 @@ def test_delete_account_with_repeated_wrong_codes_locks_out_like_any_other_mfa_c
 def test_delete_account_on_a_null_password_hash_account_is_403_never_500(
     db_engine: Engine, master_key: str
 ) -> None:
-    """DEC-189 (sec-erasure-reauth decisions applied): defensive only -- a row with
+    """Defensive only -- a row with
     ``password_hash IS NULL`` (today: created by the set-password-link flow before the link
     is used, ``api/admin.py``'s invite path) cannot self-erase through this route either,
     the same as it cannot log in. ``require_fresh_reauth`` already refuses it; this proves
@@ -660,8 +660,8 @@ def test_delete_account_on_a_null_password_hash_account_is_403_never_500(
 def test_concurrent_delete_account_calls_with_the_same_code_let_exactly_one_through(
     db_engine: Engine, master_key: str
 ) -> None:
-    """Concurrent erasure requests (e.g. a doubled click, FE-L6's own `submitting` guard is
-    client-side only): two simultaneous calls presenting the SAME one-time code must never
+    """Concurrent erasure requests (e.g. a doubled click -- the frontend's own `submitting`
+    guard is client-side only): two simultaneous calls presenting the SAME one-time code must never
     both succeed -- ``claim_totp_step``'s atomic UPDATE (X10) lets exactly one through,
     whatever the database's scheduling, and the account ends up erased exactly once."""
     import threading

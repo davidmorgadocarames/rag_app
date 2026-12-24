@@ -206,8 +206,8 @@ def run() -> int:
                 _fail(f"login of the synthetic user: HTTP {login.status_code}")
             cookies = {SESSION_COOKIE_NAME: login.cookies.get(SESSION_COOKIE_NAME) or ""}
             csrf = {CSRF_HEADER_NAME: login.cookies.get(CSRF_COOKIE_NAME) or ""}
-            # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): DELETE /account is not on the
-            # login-MFA allow-list -- `_seed()` always enables MFA on every synthetic user.
+            # DELETE /account is not on the login-MFA allow-list -- `_seed()` always enables
+            # MFA on every synthetic user.
             if login.json().get("mfa_required"):
                 mfa = client.post(
                     "/auth/login/mfa",
