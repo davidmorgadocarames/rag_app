@@ -788,6 +788,19 @@ def _active_corpus_version_or_none(session: Session) -> int | None:
         return None
 
 
+def _active_model_identity() -> str:
+    """The model that answered THIS run's items -- ``Settings.llm_model`` (the ``LLM_MODEL``
+    env var), read fresh on every call (``get_settings()`` is uncached, see its own
+    docstring) so this reflects whatever a caller set up right before invoking ``main()``.
+    Written into the results provenance below so a consumer
+    (``rag_app.eval.shadow._cache_is_fresh``) can tell a cached run was produced by the SAME
+    model it is about to trust as "the active model's last real run", never a CANDIDATE's --
+    ``rag_app.models_catalog.exam_gate.run_model_exam`` overrides ``LLM_MODEL`` for the
+    duration of one candidate exam and (separately) redirects this module's own
+    ``RESULTS_PATH``/``V2_RESULTS_PATH`` so a candidate run never even writes to this file."""
+    return get_settings().llm_model
+
+
 def golden_set_sha256(path: Path) -> str:
     """Full sha256 hex digest of a golden-set file's raw bytes -- cache-provenance metadata
     written into ``results.json``/``golden_set_v2_results.json`` so a
@@ -800,21 +813,31 @@ def golden_set_sha256(path: Path) -> str:
 
 
 def _write_results_provenance(
-    *, corpus_version: int | None, golden_sha256: str, golden_v2_sha256: str, verdict: str
+    *,
+    corpus_version: int | None,
+    golden_sha256: str,
+    golden_v2_sha256: str,
+    verdict: str,
+    active_model: str,
 ) -> None:
-    """Patches ``corpus_version``/the two golden-set hashes/``verdict`` into the payloads
-    already written to ``RESULTS_PATH``/``V2_RESULTS_PATH`` -- read
+    """Patches ``corpus_version``/the two golden-set hashes/``verdict``/``active_model`` into
+    the payloads already written to ``RESULTS_PATH``/``V2_RESULTS_PATH`` -- read
     back from disk rather than threaded through every early-return branch in ``main()``, so
     this always reflects the actual verdict of THIS run regardless of which return point was
     taken. ``verdict`` is ``"update-baseline"`` (never ``"PASS"``) when ``--update-baseline``
     skipped the real checks, so a stale/incomplete run is never mistaken for a passing one by
-    a consumer (``rag_app.eval.shadow``) that only trusts ``verdict == "PASS"``."""
+    a consumer (``rag_app.eval.shadow``) that only trusts ``verdict == "PASS"``. ``active_model``
+    is the model identity (``_active_model_identity()``) a consumer must also match before
+    trusting the cache -- a cache written for a different model (e.g. a candidate exam that,
+    for whatever reason, is not writing to its own isolated path) can never be mistaken for
+    the active model's."""
     for path in (RESULTS_PATH, V2_RESULTS_PATH):
         payload = json.loads(path.read_text(encoding="utf-8"))
         payload["corpus_version"] = corpus_version
         payload["golden_set_sha256"] = golden_sha256
         payload["golden_set_v2_sha256"] = golden_v2_sha256
         payload["verdict"] = verdict
+        payload["active_model"] = active_model
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
@@ -998,11 +1021,12 @@ def main(argv: list[str] | None = None) -> int:
     cost_guard = _azure_cost_guard_or_none(max_eur)
     items = load_golden_set(args.golden)
     # Provenance written into results.json/golden_set_v2_results.json below, so a consumer
-    # (`rag_app.eval.shadow`) can tell a cached run matches the CURRENT corpus version and
-    # golden-set content before trusting it, instead of trusting any file that happens to
-    # be on disk.
+    # (`rag_app.eval.shadow`) can tell a cached run matches the CURRENT corpus version, the
+    # CURRENT golden-set content and the CURRENT active model before trusting it, instead of
+    # trusting any file that happens to be on disk.
     golden_sha256 = golden_set_sha256(args.golden)
     golden_v2_sha256 = golden_set_sha256(DEFAULT_GOLDEN_SET_V2)
+    active_model = _active_model_identity()
     session_factory = make_session_factory()
     try:
         with _patched_azure_calls(cost_guard):
@@ -1101,6 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
             golden_sha256=golden_sha256,
             golden_v2_sha256=golden_v2_sha256,
             verdict="update-baseline",
+            active_model=active_model,
         )
         return 0
 
@@ -1128,6 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
             golden_sha256=golden_sha256,
             golden_v2_sha256=golden_v2_sha256,
             verdict="FAIL",
+            active_model=active_model,
         )
         return 1
     print("\nEVAL GATE: PASS")
@@ -1136,6 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
         golden_sha256=golden_sha256,
         golden_v2_sha256=golden_v2_sha256,
         verdict="PASS",
+        active_model=active_model,
     )
     return 0
 

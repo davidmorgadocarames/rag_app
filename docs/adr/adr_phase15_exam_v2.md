@@ -339,3 +339,48 @@ a shrinking or stale golden set would produce.
   golden set itself before re-running the script. That is the existing `corpus-change` skill
   discipline (triage happens before the one promotion, never at promotion time), not a new
   gap this block introduces.
+
+## Candidate model exams can never clobber the active model's own cache (2026-12-24)
+
+A post-merge review found that `rag_app.models_catalog.exam_gate.run_model_exam` (a per-model
+exam runner, dormant today — it has no caller outside its own module and tests) overrides
+`LLM_MODEL` to point the golden-set v2 exam at a CANDIDATE catalogue entry and then calls
+`gate.main([])` unmodified. Before this fix, that call wrote the candidate's own answers into
+the exact same `eval/results.json`/`eval/golden_set_v2_results.json` that the cache-provenance
+check described above (2026-12-23) trusts as "the ACTIVE model's last real gate run" — the
+provenance match was on `corpus_version` + both golden-set hashes + `verdict == "PASS"` alone,
+with no model identity at all, so a candidate run with the same corpus version and golden set
+could silently replace the active model's cached evidence with a different model's answers.
+
+**Two independent fixes, applied together (defence in depth, not either/or).**
+
+1. **Path isolation.** `run_model_exam` now also redirects `gate.RESULTS_PATH` /
+   `gate.V2_RESULTS_PATH` to a candidate-only subdirectory (`eval/candidates/<model id>/`) for
+   the duration of the call and restores the previous paths afterwards — the same
+   override/restore shape already used for `LLM_MODEL`. A candidate exam and a real active
+   gate run are then simply two different files on disk, so neither can clobber the other even
+   if they happen to run concurrently.
+2. **Model identity in the cache key.** `gate._write_results_provenance` now also writes
+   `active_model` (`Settings.llm_model` / `LLM_MODEL` at the time of the run, read fresh —
+   `get_settings()` is uncached). `rag_app.eval.shadow._cache_is_fresh` now also requires this
+   field to match the CURRENT active model before trusting a cached run; a missing field (a
+   cache written before this fix) or a mismatched one (a different model, or the same model at
+   a different engine tag/quantisation — treated as a different identity) both fail closed,
+   same direction as every other provenance mismatch already described above.
+
+**Corrupted cache files never crash the shadow exam.** `_load_cached_v1`/`_load_cached_v2` now
+catch a malformed or non-object JSON cache file and treat it exactly like a missing one (re-run
+the active side) instead of propagating the parse error.
+
+### Self-reported boundaries
+
+- **`run_model_exam` is dormant today.** No route, cron or script calls it yet (confirmed by
+  the post-merge review that found this gap). Both fixes above apply regardless, since the
+  provenance/path-isolation discipline has to exist before the first caller is wired up, not
+  be retrofitted once it ships live.
+- **The model identity is the literal `LLM_MODEL` string (engine tag), not a separate
+  "digest" field.** The catalogue has no independent digest/hash per entry today; the engine
+  tag already encodes the build/quantisation distinction this fix needs (two different tags
+  of "the same" logical model compare as different identities), but a future catalogue change
+  that reuses one tag for two different underlying artefacts would not be caught by this check
+  alone.

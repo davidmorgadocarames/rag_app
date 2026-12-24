@@ -6,6 +6,18 @@ only a temporary override of that one setting around the existing exam, never a 
 judge/scorer or a copy of the floor numbers (:func:`run_model_exam` reuses
 ``rag_app.eval.gate.main`` as-is).
 
+A CANDIDATE model's exam must never be mistaken for the ACTIVE model's own last real gate
+run -- ``rag_app.eval.shadow`` trusts ``eval/results.json``/``eval/golden_set_v2_results.json``
+as exactly that (``corpus-change`` skill step 3). :func:`run_model_exam` therefore redirects
+``gate.RESULTS_PATH``/``gate.V2_RESULTS_PATH`` to a candidate-only subdirectory
+(``eval/candidates/<model id>/``) for the duration of the call and restores the module's
+previous paths afterwards -- the exact same override/restore shape as the ``LLM_MODEL``
+override just below -- so a candidate exam can never clobber the active run's own files, even
+one running concurrently with the other. ``gate.py`` also writes the active run's own model
+identity into its provenance (``_write_results_provenance``'s ``active_model`` field, checked
+by ``rag_app.eval.shadow._cache_is_fresh``) as a second, independent safeguard against the
+same mix-up.
+
 On a FAILED exam the model is retired -- the ``models:retire:<id>`` switch
 (``rag_app.switches.store``), never the catalogue YAML itself, which stays a reviewed,
 human-changed-only file (see ``rag_app.models_catalog.catalog``'s own docstring) -- and a
@@ -18,6 +30,7 @@ so the two are deliberately indistinguishable to anyone reading the switch panel
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -57,6 +70,35 @@ def _llm_model_override(engine_model_name: str) -> Iterator[None]:
             os.environ["LLM_MODEL"] = previous
 
 
+_UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+
+
+@contextmanager
+def _candidate_results_paths_override(model_id: str) -> Iterator[None]:
+    """Redirects ``gate.RESULTS_PATH``/``gate.V2_RESULTS_PATH`` to a candidate-only
+    subdirectory (``eval/candidates/<safe model id>/``) for the duration of the call, then
+    restores the module's previous paths -- same override/restore shape as
+    :func:`_llm_model_override` above. Without this, the real exam runner's ``gate.main([])``
+    call would write THIS candidate's answers into the exact same ``eval/results.json`` /
+    ``eval/golden_set_v2_results.json`` that ``rag_app.eval.shadow`` trusts as the ACTIVE
+    model's own last real run (see the module docstring); isolating the path means that is
+    true even if a candidate exam and a real gate run happen to overlap in time, since they
+    are then simply two different files on disk, never the same mutable one."""
+    from rag_app.eval import gate
+
+    safe_id = _UNSAFE_PATH_CHARS.sub("_", model_id) or "unknown"
+    candidate_dir = gate.EVAL_DIR / "candidates" / safe_id
+    previous_results_path = gate.RESULTS_PATH
+    previous_v2_results_path = gate.V2_RESULTS_PATH
+    gate.RESULTS_PATH = candidate_dir / "results.json"
+    gate.V2_RESULTS_PATH = candidate_dir / "golden_set_v2_results.json"
+    try:
+        yield
+    finally:
+        gate.RESULTS_PATH = previous_results_path
+        gate.V2_RESULTS_PATH = previous_v2_results_path
+
+
 def _default_exam_runner() -> int:
     """The real exam, imported lazily so a caller that injects a fake ``runner`` (every unit
     test here) never has to import the whole exam machinery."""
@@ -68,9 +110,12 @@ def _default_exam_runner() -> int:
 def run_model_exam(entry: ModelEntry, *, runner: ExamRunner = _default_exam_runner) -> ExamOutcome:
     """Runs the golden-set v2 exam against ``entry``'s own engine/model (never whatever is
     globally configured) and reports pass/fail. ``runner`` defaults to the real exam's own
-    CLI entry point; a test injects a fake one so the env-override and pass/fail mapping here
-    are checked without a live model."""
-    with _llm_model_override(entry.engine_model_name):
+    CLI entry point; a test injects a fake one so the env-override, path-isolation and
+    pass/fail mapping here are checked without a live model."""
+    with (
+        _llm_model_override(entry.engine_model_name),
+        _candidate_results_paths_override(entry.id),
+    ):
         exit_code = runner()
     return ExamOutcome(model_id=entry.id, passed=exit_code == 0, exit_code=exit_code)
 
