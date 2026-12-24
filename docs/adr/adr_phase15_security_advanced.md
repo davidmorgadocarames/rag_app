@@ -2324,17 +2324,30 @@ failure mode of its own. If the probe never recovers within the budget, the real
 never even attempted (a `WakeUpError` propagates instead) -- a single-use code is still only
 ever one HTTP attempt, just now preceded by one that is safe to repeat.
 
-Self-reported boundaries:
-- This doubles the request count for a WARM backend too (one `GET /auth/me` plus the real
-  call, where there used to be only the real call) -- an accepted, small, same-origin round
-  trip, not a behaviour change worth a setting; nothing in these four flows is
-  latency-sensitive enough to justify skipping the probe just because the common case is
-  already warm.
-- `loginMfa`/`mfaEnroll`/`mfaConfirm`/`mfaStepUp` now ACCEPT an optional wake-hooks parameter
-  (so `onWaking`/`onRecovered` CAN fire), but none of their three call sites
-  (`frontend/app/login/LoginPanel.tsx`'s MFA step, `frontend/app/account/security/page.tsx`,
-  `frontend/app/account/export/page.tsx`) pass one yet -- each already wires a visible
-  waking banner into its OTHER calls (`login()`, `me()`), so the mechanism this fix adds is
-  ready to use, but a real user still sees no banner on these four specific calls until a
-  follow-up wires it. Out of this fix's own scope (a library-layer correction, not a UI
-  change); flagged for whichever block next touches those three files.
+Self-reported boundary: this doubles the request count for a WARM backend too (one
+`GET /auth/me` plus the real call, where there used to be only the real call) -- an accepted,
+small, same-origin round trip, not a behaviour change worth a setting; nothing in these four
+flows is latency-sensitive enough to justify skipping the probe just because the common case
+is already warm.
+
+**All three call sites are wired (same block, follow-up commit).**
+`frontend/app/login/LoginPanel.tsx`'s MFA step, `frontend/app/account/security/page.tsx` and
+`frontend/app/account/export/page.tsx` now pass `onWaking`/`onRecovered` into
+`loginMfa`/`mfaEnroll`/`mfaConfirm`/`mfaStepUp`, reusing the existing
+`WakeBanner`/`useWakeState` pair every other page already wires into its OTHER calls -- no new
+UI. A `WakeUpError` (the probe never proved the backend awake, so the single-use code itself
+was never sent) keeps the typed code intact and shows the failed/Retry banner, instead of
+clearing the field the way a real post-send failure does.
+
+**Stale-closure fix on `account/security/page.tsx`'s shared Retry (`lib/pendingRetry.ts`).**
+That page has four single-use actions (first enrol, re-enrol, confirm, step-up) sharing one
+Retry button. The first wiring attempt stored the FAILED attempt's own closure (e.g.
+`doReenroll`, captured at the render where that attempt started) in a ref and called it
+straight from Retry -- replaying whatever the field held AT THAT TIME: editing the code after
+the failure and before pressing Retry would resend the OLD value, not the new one. Fixed by
+`createPendingRetry`: it remembers only WHICH action failed (a plain key), never a closure
+over its field; `retry()` takes a FRESH `{ isEmpty, run }` map on every call, built inline by
+the page from its current state, so Retry always reads whatever is on screen the instant it is
+pressed. Starting a different action discards the old pending key outright, and an empty field
+at Retry time sends nothing at all. Reuses the existing `createRetryGuard` (not a second
+guard) for the same synchronous double-click protection every other Retry button already has.

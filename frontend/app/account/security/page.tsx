@@ -32,7 +32,7 @@ import {
   mfaEnroll,
   mfaStepUp,
 } from "@/lib/api";
-import { createRetryGuard } from "@/lib/retryGuard";
+import { createPendingRetry } from "@/lib/pendingRetry";
 import { useWakeState } from "@/lib/useWakeState";
 import { WakeUpError } from "@/lib/wakeUp";
 
@@ -76,25 +76,33 @@ export default function AccountSecurityPage() {
   const [error, setError] = useState<string | null>(null);
   // Single-use MFA calls (enrol/re-enrol/confirm/step-up): only one of the four forms below
   // is ever visible/submittable at a time (the `stage` state machine), so one shared
-  // wake/retry-guard pair is enough -- same pattern `app/chat/page.tsx`'s own `onRetryWake`
-  // uses for a single call, generalised here (via `pendingRetryRef`, the exact "remember
-  // what to retry" role chat's own `lastQuestionRef` plays) to the four different actions
-  // this page can have in flight.
+  // wake/pending-retry pair is enough -- same pattern `app/chat/page.tsx`'s own
+  // `onRetryWake`/`lastQuestionRef` uses for a single action, generalised here to four via
+  // `createPendingRetry` (`lib/pendingRetry.ts`): it remembers only WHICH action failed, never
+  // a closure over its field's value, so editing the field after a failure and before Retry
+  // sends the NEW value, never the one that was on screen when the attempt failed.
   const wake = useWakeState();
-  const retryGuardRef = useRef(createRetryGuard());
+  const pendingRetry = useRef(createPendingRetry<"firstEnroll" | "reenroll" | "confirm" | "stepUp">()).current;
   const [retrying, setRetrying] = useState(false);
   const [busy, setBusy] = useState(false);
-  const pendingRetryRef = useRef<(() => Promise<void>) | null>(null);
 
   async function onRetryWake() {
-    await retryGuardRef.current.run(async () => {
-      setRetrying(true);
-      try {
-        await pendingRetryRef.current?.();
-      } finally {
-        setRetrying(false);
-      }
-    });
+    setRetrying(true);
+    try {
+      // Each `{ isEmpty, run }` below is built fresh on THIS render, so it reads whatever is
+      // on screen right now -- never a snapshot from whichever attempt originally failed.
+      await pendingRetry.retry({
+        firstEnroll: { isEmpty: () => !currentPassword, run: doStartFirstEnroll },
+        reenroll: {
+          isEmpty: () => !currentPassword || !reenrollCode.trim(),
+          run: doReenroll,
+        },
+        confirm: { isEmpty: () => !currentPassword || !confirmCode.trim(), run: doConfirm },
+        stepUp: { isEmpty: () => !stepUpCode.trim(), run: doStepUp },
+      });
+    } finally {
+      setRetrying(false);
+    }
   }
 
   function handleError(err: unknown) {
@@ -137,7 +145,7 @@ export default function AccountSecurityPage() {
   }
 
   async function doStartFirstEnroll() {
-    pendingRetryRef.current = doStartFirstEnroll;
+    pendingRetry.clear(); // a fresh attempt starting discards any older pending retry
     setBusy(true);
     setError(null);
     try {
@@ -151,6 +159,7 @@ export default function AccountSecurityPage() {
       setStage("enrolling");
     } catch (err) {
       if (err instanceof WakeUpError) {
+        pendingRetry.set("firstEnroll");
         wake.onFailed();
         return;
       }
@@ -165,7 +174,7 @@ export default function AccountSecurityPage() {
   }
 
   async function doReenroll() {
-    pendingRetryRef.current = doReenroll;
+    pendingRetry.clear();
     setBusy(true);
     setError(null);
     try {
@@ -182,7 +191,9 @@ export default function AccountSecurityPage() {
     } catch (err) {
       if (err instanceof WakeUpError) {
         // The probe never proved the backend awake -- the re-enrolment code was never sent,
-        // so it is still valid; keep it typed in, just show the failed/Retry banner.
+        // so it is still valid; keep it typed in, just show the failed/Retry banner. Retry
+        // itself reads the CURRENT `reenrollCode` (lib/pendingRetry.ts), never this attempt's.
+        pendingRetry.set("reenroll");
         wake.onFailed();
         return;
       }
@@ -207,7 +218,7 @@ export default function AccountSecurityPage() {
   }
 
   async function doConfirm() {
-    pendingRetryRef.current = doConfirm;
+    pendingRetry.clear();
     setBusy(true);
     setError(null);
     try {
@@ -220,6 +231,7 @@ export default function AccountSecurityPage() {
       setStage("confirmed");
     } catch (err) {
       if (err instanceof WakeUpError) {
+        pendingRetry.set("confirm");
         wake.onFailed();
         return;
       }
@@ -240,7 +252,7 @@ export default function AccountSecurityPage() {
   }
 
   async function doStepUp() {
-    pendingRetryRef.current = doStepUp;
+    pendingRetry.clear();
     setBusy(true);
     setError(null);
     setStepUpMessage(null);
@@ -251,6 +263,7 @@ export default function AccountSecurityPage() {
       await probeAdmin();
     } catch (err) {
       if (err instanceof WakeUpError) {
+        pendingRetry.set("stepUp");
         wake.onFailed();
         return;
       }
@@ -312,7 +325,7 @@ export default function AccountSecurityPage() {
 
       {error && <p className="text-sm text-vault-danger-text">{error}</p>}
       {/* One shared banner for all four single-use calls below -- only one is ever in
-          flight at a time (see `pendingRetryRef`'s own comment above). */}
+          flight at a time (see `pendingRetry`'s own comment above). */}
       <WakeBanner state={wake.state} onRetry={() => void onRetryWake()} retrying={retrying} />
 
       {stage === "loading" && <p className="text-sm text-vault-steel">Loading…</p>}
