@@ -285,11 +285,17 @@ are a human/agent checklist.
   in T11c.E3 without renaming the job). **Right after the promotion
   push** (DA-C-4), check locally that the status really exists for the pushed SHA:
   `bash scripts/cd/gate_status.sh verify <sha> --wait 300 --creator <owner>` → `deploy
-  allowed`. **(DEC-098, 2026-12-10) this check is now a convention the orchestrator runs by
-  hand, not something a CD pipeline enforces** — `cd.yml` and the rest of the Azure-only CD
-  code were removed from `next`/`main`, not just gated; `scripts/cd/gate_status.sh` itself
-  stayed (`scripts/gate.sh` still calls it, via `gate_publish.sh`, on every real `--full` run,
-  on any target). **Recovery** when the status is missing (the detached background publisher
+  allowed`. **(DEC-098, 2026-12-10; CI-M2 fix, main-gate-evidence)** `cd.yml` and the rest of
+  the Azure-only CD code were removed from `next`/`main`, not just gated, so nothing
+  automated used to enforce this before a promotion — it was a convention the orchestrator
+  ran by hand. That gap is now closed on both ends: **`.githooks/pre-push` never skips the
+  `--full` gate on a push to `refs/heads/main`** just because the SHA is already known on a
+  remote ref (every promotion SHA is, via `origin/next`) — it skips only when
+  `scripts/cd/gate_status.sh verify <sha>` already confirms a success status for that exact
+  SHA; and the **`main-ci` ruleset itself requires the `secrag/gate-full` context**
+  (`scripts/github/apply_governance.sh`), so GitHub refuses the merge even if the local hook
+  were bypassed. `scripts/cd/gate_status.sh` itself stayed (`scripts/gate.sh` still calls it,
+  via `gate_publish.sh`, on every real `--full` run, on any target). **Recovery** when the status is missing (the detached background publisher
   was killed outright — a machine sleep, a Docker Desktop/WSL restart, a reboot — between its
   "waiting" log line and ever posting or timing out, 11b block D; see
   `.git/secrag-gate/publish-status.log`): after a `--full` PASS for that SHA,
@@ -302,22 +308,25 @@ are a human/agent checklist.
   accepted short-window effects. CD never rolls back; a migration's downgrade is never the
   rollback path. 11a's is in the
   [ADR phase 11 — Rollback](adr/adr_phase11_stability.md#rollback).
-- **Gate status, convention not CD-enforced since the freeze (Phase 11+, D-2026-09-27-7 b;
-  DEC-098, 2026-12-10)** — a `--full` PASS on a clean tree publishes the GitHub commit status
-  **`secrag/gate-full` = success for exactly that SHA** (`scripts/cd/gate_status.sh`, via
-  `gh`) exactly as before. Historically, CD's `gate-status` job and the `deploy` job
-  themselves refused a SHA whose newest `secrag/gate-full` status was missing, not `success`,
-  or not posted by the repository owner (`vars.GATE_STATUS_CREATOR` overrides) — **that
-  automatic refusal no longer exists on `next`/`main`**: `cd.yml` (the only thing that ever
-  checked this status automatically) was removed with the rest of the Azure-only CD code; the
-  pipeline that still enforces it lives only on the read-only `azure` branch. Posting/verifying
-  the status is unchanged and still required by the "Promotion evidence" rule above, by
-  convention. Under the pre-push hook the commit is not on GitHub yet, so a detached publisher
-  posts the status once the push lands (log: `.git/secrag-gate/publish-status.log`). A dirty
-  tree (at start or end), a HEAD that moved during the run, a missing `gh` or
-  `SECRAG_GATE_PUBLISH=0` → no status (said in the gate output). By hand, after a `--full` PASS
-  on a pushed SHA: `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted
-  without running the gate — that is a deliberate act, not an accident (accepted in D-7).
+- **Gate status, enforced again since CI-M2 (Phase 11+, D-2026-09-27-7 b; DEC-098,
+  2026-12-10; main-gate-evidence)** — a `--full` PASS on a clean tree publishes the GitHub
+  commit status **`secrag/gate-full` = success for exactly that SHA**
+  (`scripts/cd/gate_status.sh`, via `gh`) exactly as before. Historically, CD's
+  `gate-status` job and the `deploy` job themselves refused a SHA whose newest
+  `secrag/gate-full` status was missing, not `success`, or not posted by the repository owner
+  (`vars.GATE_STATUS_CREATOR` overrides) — that automatic refusal went away with `cd.yml`
+  (removed with the rest of the Azure-only CD code; the pipeline that still enforces it that
+  way lives only on the read-only `azure` branch), and for a while this was a convention the
+  orchestrator ran by hand with no automated check at all. Two independent checks now replace
+  it: the `main-ci` ruleset requires the `secrag/gate-full` context before `main` accepts a
+  push, and `.githooks/pre-push` itself never lets a push to `refs/heads/main` skip the
+  `--full` gate without that exact-SHA status already verified. Under the pre-push hook the
+  commit is not on GitHub yet, so a detached publisher posts the status once the push lands
+  (log: `.git/secrag-gate/publish-status.log`). A dirty tree (at start or end), a HEAD that
+  moved during the run, a missing `gh` or `SECRAG_GATE_PUBLISH=0` → no status (said in the
+  gate output). By hand, after a `--full` PASS on a pushed SHA:
+  `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted without
+  running the gate — that is a deliberate act, not an accident (accepted in D-7).
 - **Phase 15+ (untrusted-data wrapping, T15.4.1)** — any new piece of text a prompt sends to
   an LLM that did not come from our own fixed system-prompt constants (a retrieved chunk, a
   conversation summary/last turn, the user's own message, a corpus-derived hint) is wrapped
@@ -336,7 +345,7 @@ are a human/agent checklist.
 | Mode | When | What |
 |---|---|---|
 | `--fast` (default) | pre-push on phase branches | every step marked `-` below; no stack needed |
-| `--full` | pre-push to `main` (promotion), before a PR is ready | fast + stack steps in the gate project: up → roles → migrate → seed → steps → `down -v`. A missing tool or an unreachable stack **fails** (never skips). A PASS on a clean tree publishes `secrag/gate-full` for the SHA (see above) |
+| `--full` | the promotion candidate (the train tip), before a PR is ready | fast + stack steps in the gate project: up → roles → migrate → seed → steps → `down -v`. A missing tool or an unreachable stack **fails** (never skips). A PASS on a clean tree publishes `secrag/gate-full` for the SHA (see above). The pre-push to `main` itself re-runs this unless the exact-SHA `secrag/gate-full` status is already verified for the pushed SHA; `main-ci` also requires that status |
 | `--only a,b` | closing a sub-phase, debugging, CI `cheap-checks` | just the named steps (the gate project is started only if one needs it). A missing tool **fails**, as in `--full` — a step that was asked for never passes without running |
 | `--make-seed` | once per alembic head, and whenever the corpus (`data/chunks/chunks.jsonl`) or the embedding model build (Ollama digest) changes | builds the git-ignored seed in the gate project, under **its own alembic head's directory** `.gate/seeds/<alembic_head>/seed.dump` (documents + chunks, embedded with Ollama); `seed.meta` alongside it records corpus hash, `embed_model` digest and `alembic_head`, and `eval`/`latency`/`e2e` fail on any mismatch. `.gate/` is shared across every worktree of the repo (F31, 2026-11-25): one seed PER HEAD means a branch on migration head A never sees — or clobbers — another worktree's seed for head B; the DB-up/migrate step always resolves the seed by its OWN current head, never a hardcoded path. A pre-F31 tree's legacy top-level `.gate/seed.dump`/`seed.meta` is still used as a fallback as long as its recorded `alembic_head` matches; `--make-seed` never writes there again |
 | `--k8s` (T16.1.8) | local-only, after `deploy/k8s/**`/probe/scaling changes, before pushing them | `k8s-chaos`, `k8s-autoscale`, `k8s-policies`, `k8s-restart-check`, `k8s-eval` against an **already-running** k3d cluster (`scripts/k8s/cluster-up.sh`) — this mode never brings one up or tears one down itself. A step whose real prerequisite does not exist yet in this codebase (KEDA/16-D, Kyverno/16-E, no scripted app-image build+push step yet) is an explicit **SKIP with a named reason**, never a fake PASS. A PASS writes `.gate/k8s-pass` (exact SHA) — see "pre-push `--k8s` scoping" below. **`.gate/k8s-pass` is a self-attested, non-cryptographic local marker** (DA-16-C-2), the same trust model as every other git-ignored `.gate/` state file in this repo — nothing stops a developer from hand-writing a false PASS for the SHA they are about to push. The exact-SHA match (`scripts/gate.sh`, `.githooks/pre-push`) only prevents *stale* reuse across commits, not forgery. Accepted as a residual risk for this solo-dev workflow, backstopped by CI's own `k8s-manifests-kind` job (a real kind cluster + Kyverno Audit, independent of this marker) and by 16-F's exact-SHA `--k8s` run at the promotion SHA |
