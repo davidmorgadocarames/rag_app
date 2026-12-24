@@ -120,10 +120,25 @@ documented exception, flagged for a one-line relocation once that block merges.
   account is not listed; it is managed from `/admin/switches`). A lock timeout in the shared
   last-admin guard now maps to the DEC-035 503 + `Retry-After` on `DELETE /account`,
   `POST /admin/switches` and the requests-panel actions, and the guard locks admin rows in
-  `ORDER BY id`. **Residual boundary:** an admin who hand-types a reason starting with that
-  prefix on `/admin/switches` and is later erased produces a row the predicate reads as an
-  inactivity suspension (deliberate mimicry plus erasure; a dedicated marker column would
-  close it and is not built here, DEC-100).
+  `ORDER BY id`.
+
+**Fix round 3 (reason-spoof fix, closes round 1's own residual boundary above).** Round 1's
+predicate was still text-based: a human admin could simply type
+`AUTO_DEACTIVATED_REASON_PREFIX` into a manual reason through `/admin/switches` or
+`/admin/requests/.../actions`, and combined with the SAME erasure-nulls-`admin_user_id`
+effect, produce a row that read as an inactivity suspension. Added
+`switches.deactivation_kind`: set **only** by `rag_app.accounts.inactivity`'s own cycle (no
+field in either route's request body can set it), so it never depends on wording or on what
+happens to `admin_user_id` later. `is_inactivity_suspension` now reads only this column --
+`reason`/`admin_user_id` are no longer read at all. `rag_app.switches.store.set_switch` (the
+one place both routes write through) also refuses, as defence in depth for the audit trail,
+a human-provided reason that merely *looks like* the prefix after normalizing leading/
+trailing whitespace, case, zero-width characters and NFKC-foldable unicode variants (a plain
+cross-script homoglyph, e.g. a Cyrillic look-alike letter, is not covered -- it would need a
+confusables table this project does not depend on; self-reported boundary). A pre-existing
+row that already matched round 1's exact shape (`admin_user_id IS NULL` + the prefix reason)
+is backfilled to the same classification it already read -- this fix stops any NEW row from
+being created that way, it does not retroactively reclassify history.
 
 ## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
 
