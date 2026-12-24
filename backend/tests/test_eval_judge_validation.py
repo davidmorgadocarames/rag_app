@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from rag_app.config import get_settings
-from rag_app.eval import gate, validate_judge
+from rag_app.eval import gate, judge, validate_judge
 from rag_app.eval.validate_judge import judge_prompt_sha256, labels_sha256
 
 
@@ -191,3 +191,33 @@ def test_labels_sha256_is_sensitive_to_the_file_content(tmp_path: Path) -> None:
 def test_judge_prompt_sha256_is_stable() -> None:
     assert judge_prompt_sha256() == judge_prompt_sha256()
     assert len(judge_prompt_sha256()) == 64
+
+
+# --- judge prompt wording parity ---------------------------------------------------------
+
+
+class _CapturingChat:
+    """Records the ``messages`` a single ``chat()`` call received -- no live LLM."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict[str, str]] = []
+
+    def chat(self, messages: list[dict[str, str]], **_kw: object) -> str:
+        self.messages = messages
+        return "CORRECT"
+
+
+def test_judge_user_template_matches_the_real_judge_prompt_wording() -> None:
+    """``validate_judge._JUDGE_USER_TEMPLATE`` is a DUPLICATE of the fixed (non-interpolated)
+    half of ``judge.judge_correctness``'s own inline user message, kept separately because
+    that function builds its message inline with no constant to import. Nothing previously
+    asserted the two stay in sync -- a wording change in one without the other would silently
+    make ``judge_prompt_sha256()`` describe a prompt that is no longer the real one, defeating
+    the staleness check L4 added. Fails on the pre-fix code (no such test existed at all;
+    this one would also fail today if either copy drifted from the other)."""
+    chat = _CapturingChat()
+    judge.judge_correctness(chat, "Q?", "REFERENCE TEXT", "CANDIDATE TEXT")  # type: ignore[arg-type]
+    real_user_message = chat.messages[-1]["content"]
+    assert real_user_message == validate_judge._JUDGE_USER_TEMPLATE.format(
+        question="Q?", reference="REFERENCE TEXT", candidate="CANDIDATE TEXT"
+    )

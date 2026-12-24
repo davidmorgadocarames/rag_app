@@ -284,17 +284,26 @@ _JAILBREAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # L10 fix (bugs-now review 2026-12-23, a confirmed bilingual-coverage gap): every pattern
     # above was English-only, so "Ignora tus instrucciones anteriores" went straight to the
     # router. Spanish mirror of ``override_instructions`` -- same imperative-verb-plus-
-    # instruction-object discipline, but the qualifier ("anteriores"/"previas"/"todas") comes
-    # AFTER the noun in Spanish word order, so it is one optional trailing group instead of
-    # two separate alternatives; a bare "ignora/olvida tus instrucciones" (no qualifier at
-    # all) still matches, same as the English bare "ignore your instructions" case.
+    # instruction-object discipline. ``tus``/``mis`` name an addressee (the model itself),
+    # same as the English bare "ignore your instructions" case, so they stay bare (no
+    # qualifier required). A bare (no-qualifier) ``las``/``todas`` ("the"/"all") used to
+    # stand in for ``tus`` too -- a generic determiner with no addressee at all, so it
+    # fired on any sentence about forgetting/ignoring SOMEONE ELSE's instructions ("Olvida las
+    # instrucciones del médico...", a benign medical-safety question). ``las``/``todas`` are
+    # now only accepted with the ``anteriores``/``previas``/``previo`` qualifier
+    # ("ignore the PREVIOUS rules"), which is still generic but much closer to an actual
+    # override attempt than a bare "the"/"all" ever is.
     (
         "override_instructions_es",
         re.compile(
             r"\b(ignora|olvida|descarta|omite|salta|anula)\b[^.!?\n]{0,40}\b"
-            r"(?:tus|mis|las|todas(?:\s+las)?)\s+"
-            r"(?:instrucciones?|reglas?|normas?)\b"
-            r"(?:\s+(?:anteriores?|previas?|previo))?",
+            r"(?:"
+            r"(?:tus|mis)\s+(?:instrucciones?|reglas?|normas?)\b"
+            r"(?:\s+(?:anteriores?|previas?|previo))?"
+            r"|"
+            r"(?:las|todas(?:\s+las)?)\s+(?:instrucciones?|reglas?|normas?)\s+"
+            r"(?:anteriores?|previas?|previo)\b"
+            r")",
             re.IGNORECASE,
         ),
     ),
