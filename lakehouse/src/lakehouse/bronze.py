@@ -22,12 +22,21 @@ store (see the TF55 evidence gap already recorded). The lock lives on the local 
 even for a remote (`s3://`) `table_uri`, so it only serialises writers on the SAME host; real
 multi-host safety still depends on the store's own conditional-PUT support or a
 single-concurrent-run Dagster queue, exactly as already documented.
+
+For a remote `table_uri` the lock file cannot sit next to the table itself, so it lives in a
+PER-USER PRIVATE directory (`_private_lock_dir`), never the shared system temp dir: a
+predictable name in a world-writable shared directory would let another local user on the
+same host pre-create it (a denial-of-service against this fetcher, or a symlink swapped in
+before the real directory exists). The directory is created with mode `0700` on first use
+and re-validated on every later use -- a symlink, a different owner or any mode other than
+`0700` is refused outright rather than trusted.
 """
 
 from __future__ import annotations
 
 import hashlib
-import tempfile
+import os
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,6 +48,13 @@ from filelock import FileLock
 from .fetchers import FetchedPayload
 
 LOCK_TIMEOUT_SECONDS = 30
+PRIVATE_LOCK_DIR_MODE = 0o700
+
+
+class UnsafeLockDir(RuntimeError):
+    """The per-user private lock directory exists but is not safe to trust (a symlink, owned
+    by a different user, or not exactly `0700`) -- refused rather than silently reused."""
+
 
 BRONZE_COLUMNS = (
     "source_id",
@@ -73,15 +89,47 @@ def sha256_hex(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _private_lock_dir() -> Path:
+    """Per-user private directory (`$XDG_CACHE_HOME/secrag/lakehouse-locks`, falling back to
+    `~/.cache/secrag/lakehouse-locks`) for REMOTE `table_uri` lock files. Created with mode
+    `0700` the first time; an already-existing directory is re-validated every time and
+    refused (`UnsafeLockDir`) if it is a symlink, owned by a different user, or not exactly
+    `0700` -- never silently trusted just because something is already there."""
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    lock_dir = base / "secrag" / "lakehouse-locks"
+
+    if lock_dir.is_symlink():
+        raise UnsafeLockDir(f"{lock_dir}: refusing a symlink")
+    if lock_dir.exists():
+        st = lock_dir.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            raise UnsafeLockDir(f"{lock_dir}: exists but is not a directory")
+        if st.st_uid != os.getuid():
+            raise UnsafeLockDir(f"{lock_dir}: owned by a different user (uid {st.st_uid})")
+        if stat.S_IMODE(st.st_mode) != PRIVATE_LOCK_DIR_MODE:
+            raise UnsafeLockDir(
+                f"{lock_dir}: exists with mode {oct(stat.S_IMODE(st.st_mode))}, "
+                f"expected {oct(PRIVATE_LOCK_DIR_MODE)}"
+            )
+    else:
+        lock_dir.parent.mkdir(parents=True, exist_ok=True)
+        lock_dir.mkdir(mode=PRIVATE_LOCK_DIR_MODE)
+        # mkdir()'s mode argument is masked by the process umask -- force it explicitly so
+        # the directory is really 0700 regardless of the caller's umask.
+        os.chmod(lock_dir, PRIVATE_LOCK_DIR_MODE)
+    return lock_dir
+
+
 def _lock_path_for(table_uri: str) -> Path:
     """A local lock file guarding `append_bronze`'s check-then-write critical section for a
     given `table_uri`. For a local filesystem URI the lock sits next to the table; for a
     remote (`s3://`/`http(s)://`) URI there is nowhere local to put it next to, so it lives
-    under the system temp dir instead, keyed by a hash of the URI (still only a same-host
-    guarantee -- see this module's own docstring)."""
+    in the per-user private lock directory instead (`_private_lock_dir`), named by the full
+    sha256 of the URI (still only a same-host guarantee -- see this module's own
+    docstring)."""
     if "://" in table_uri and not table_uri.startswith("file://"):
-        digest = hashlib.sha256(table_uri.encode("utf-8")).hexdigest()[:16]
-        return Path(tempfile.gettempdir()) / f"lakehouse-bronze-{digest}.lock"
+        digest = hashlib.sha256(table_uri.encode("utf-8")).hexdigest()
+        return _private_lock_dir() / f"{digest}.lock"
     path = Path(table_uri.removeprefix("file://"))
     return path.parent / f".{path.name}.lock"
 
