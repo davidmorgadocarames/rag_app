@@ -17,7 +17,15 @@ RUN npm run build
 FROM ${NODE_IMAGE} AS runner
 WORKDIR /app
 ENV NODE_ENV=production
-COPY --from=builder /app/.next/standalone ./
-COPY --from=builder /app/.next/static ./.next/static
+COPY --from=builder --chown=node:node /app/.next/standalone ./
+COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 EXPOSE 3000
+# T15.11.3 (15-H-containers): never root at run time. `node:22-slim` already ships a
+# non-root `node` user (uid 1000) -- no `useradd` needed, unlike backend/Dockerfile's slim
+# base. The standalone server writes nothing under /app at run time (no ISR/`next/image`
+# optimisation cache in this app, confirmed by grep — see 15-H-containers block report);
+# the compose/k8s read-only root FS (docker-compose.yml) needs only a `/tmp` tmpfs, same as
+# any other Node process. Numeric on purpose (DA-15-H-containers-3): k8s `runAsNonRoot` can
+# only verify a numeric uid -- a bare name makes the kubelet refuse to start the pod.
+USER 1000:1000
 CMD ["node", "server.js"]
