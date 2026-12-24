@@ -3,20 +3,38 @@ import { test } from "node:test";
 
 import { createCrossTabActivity, createStorageFallbackActivity } from "./crossTabActivity.ts";
 
+// A fixed `setTimeout` wait for BroadcastChannel delivery is flaky under load: a busy test
+// runner (e.g. many `node --test` files running concurrently in CI) can push the real
+// delivery past a small fixed delay even though nothing is actually broken (CI frontend-lint
+// job failure, 2026-12-24). Poll the real counter instead, bounded only by a generous
+// deadlock guard that only fires if delivery is genuinely broken. `performance.now()` is used
+// for the guard (not `Date.now()`) so it still works in the one test below that mocks `Date`.
+async function waitForCount(getCount: () => number, want: number, timeoutMs = 2000): Promise<void> {
+  const start = performance.now();
+  while (getCount() < want) {
+    if (performance.now() - start > timeoutMs) {
+      throw new Error(
+        `timed out after ${timeoutMs}ms waiting for count to reach ${want} (got ${getCount()})`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
 test("FE-M5: a ping from one tab is received by another tab on the same channel", async () => {
   const tabA = createCrossTabActivity("fe-m5-test-1");
   const tabB = createCrossTabActivity("fe-m5-test-1");
   assert.ok(tabA && tabB);
   try {
-    let received = false;
+    let receivedCount = 0;
     const unsubscribe = tabB!.subscribe(() => {
-      received = true;
+      receivedCount += 1;
     });
     try {
       tabA!.notify();
       // BroadcastChannel delivery is asynchronous even within one process.
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      assert.equal(received, true);
+      await waitForCount(() => receivedCount, 1);
+      assert.equal(receivedCount, 1);
     } finally {
       unsubscribe();
     }
@@ -30,54 +48,79 @@ test("FE-M5: a ping from one tab is received by another tab on the same channel"
 
 test("FE-M5: a tab never receives its OWN notify() as an activity ping", async () => {
   const tab = createCrossTabActivity("fe-m5-test-2");
-  assert.ok(tab);
+  // A second, independent tab on the SAME channel: used only to confirm the ping was truly
+  // delivered before asserting the sender's own subscribe was never called -- otherwise the
+  // "never received" assertion could pass vacuously while delivery was still in flight.
+  const witness = createCrossTabActivity("fe-m5-test-2");
+  assert.ok(tab && witness);
   try {
     let received = false;
+    let witnessCount = 0;
     tab!.subscribe(() => {
       received = true;
     });
+    witness!.subscribe(() => {
+      witnessCount += 1;
+    });
     tab!.notify();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForCount(() => witnessCount, 1);
     assert.equal(received, false);
   } finally {
     tab!.close();
+    witness!.close();
   }
 });
 
 test("FE-M5: two tabs on DIFFERENT channel names never see each other's pings", async () => {
   const tabA = createCrossTabActivity("fe-m5-test-3a");
   const tabB = createCrossTabActivity("fe-m5-test-3b");
-  assert.ok(tabA && tabB);
+  // A witness on tabA's OWN channel: confirms tabA's ping was actually delivered somewhere
+  // before asserting tabB (a different channel) never saw it.
+  const witnessA = createCrossTabActivity("fe-m5-test-3a");
+  assert.ok(tabA && tabB && witnessA);
   try {
     let received = false;
+    let witnessCount = 0;
     tabB!.subscribe(() => {
       received = true;
     });
+    witnessA!.subscribe(() => {
+      witnessCount += 1;
+    });
     tabA!.notify();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForCount(() => witnessCount, 1);
     assert.equal(received, false);
   } finally {
     tabA!.close();
     tabB!.close();
+    witnessA!.close();
   }
 });
 
 test("FE-M5: unsubscribe stops further delivery to that listener", async () => {
   const tabA = createCrossTabActivity("fe-m5-test-4");
   const tabB = createCrossTabActivity("fe-m5-test-4");
-  assert.ok(tabA && tabB);
+  // A witness on the same channel, subscribed AFTER tabB unsubscribes: confirms the ping was
+  // actually delivered to the channel before asserting tabB's (unsubscribed) count stayed 0.
+  const witness = createCrossTabActivity("fe-m5-test-4");
+  assert.ok(tabA && tabB && witness);
   try {
     let count = 0;
+    let witnessCount = 0;
     const unsubscribe = tabB!.subscribe(() => {
       count += 1;
     });
     unsubscribe();
+    witness!.subscribe(() => {
+      witnessCount += 1;
+    });
     tabA!.notify();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForCount(() => witnessCount, 1);
     assert.equal(count, 0);
   } finally {
     tabA!.close();
     tabB!.close();
+    witness!.close();
   }
 });
 
@@ -125,12 +168,12 @@ test("notify() is throttled -- two calls in quick succession produce only one pi
     tabA!.notify(); // e.g. two scroll events a few ms apart -- must not post a second time
     // BroadcastChannel delivery is asynchronous even within one process (same wait the
     // other tests in this file already use) -- a real timer, unaffected by the mocked Date.
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForCount(() => count, 1);
     assert.equal(count, 1);
 
     t.mock.timers.tick(6_000); // past NOTIFY_THROTTLE_MS
     tabA!.notify();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForCount(() => count, 2);
     assert.equal(count, 2);
   } finally {
     tabA!.close();
