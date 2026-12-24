@@ -31,6 +31,20 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ENV", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_live_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A well-formed ``/csp-report`` POST (the one test in this file that reaches the
+    route's own 204 instead of being dropped earlier) schedules that route's background
+    audit write, which opens its own engine from ``DATABASE_URL`` at call time -- same
+    reason ``tests/test_csp_report.py`` pins this env var to a deliberately unreachable
+    address rather than leaving it unset/absent: an unset var would fall back to the
+    app's own dev-Postgres default, and an ambient value left over from an earlier test
+    in the same process would let the write silently succeed against whatever database
+    happens to be reachable, instead of failing closed as this file's own "no DB needed"
+    docstring promises."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://x:x@127.0.0.1:1/x")
+
+
 def _client() -> TestClient:
     return TestClient(create_app())
 
