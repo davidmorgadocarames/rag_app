@@ -30,7 +30,7 @@ here calls an LLM at all.
    fact is unambiguous and stable (T15.17.7); every other item is deliberately left unset
    where wording legitimately varies (see the ADR).
 
-   **Negation fix.** a plain substring match alone is negation-blind -- a
+   **Negation fix.** A plain substring match alone is negation-blind -- a
    required fact ``"use X"`` is still a literal, contiguous substring of an answer that
    actually says the opposite ("do **not** use X"), so the original check incorrectly
    reported the fact as present. :func:`check_required_facts` now rejects a match whose
