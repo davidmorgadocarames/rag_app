@@ -8,8 +8,9 @@
 // a reviewed promotion flips the backend's own registration to "launched" -- this page is
 // unreachable in prod until then, same as the feature itself.
 import { useRouter } from "next/navigation";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 
+import WakeBanner from "@/components/WakeBanner";
 import {
   ApiError,
   isForcedPasswordChangeError,
@@ -24,6 +25,9 @@ import {
   dataExportStatus,
   requestDataExport,
 } from "@/lib/api/dataExport";
+import { createRetryGuard } from "@/lib/retryGuard";
+import { useWakeState } from "@/lib/useWakeState";
+import { WakeUpError } from "@/lib/wakeUp";
 
 type Stage = "loading" | "noMfa" | "ready";
 
@@ -33,6 +37,11 @@ export default function AccountExportPage() {
   const [stepUpCode, setStepUpCode] = useState("");
   const [exportStatus, setExportStatus] = useState<DataExportOut | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Single-use step-up code, same wake-first shape as the other MFA pages.
+  const wake = useWakeState();
+  const retryGuardRef = useRef(createRetryGuard());
+  const [retrying, setRetrying] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   function handleError(err: unknown) {
     if (isForcedPasswordChangeError(err)) {
@@ -78,16 +87,41 @@ export default function AccountExportPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- refreshStatus/handleError are stable enough here
   }, [router]);
 
-  async function onStepUpAndRequest(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  async function stepUpAndRequest() {
+    setBusy(true);
     setError(null);
     try {
-      await mfaStepUp(stepUpCode);
+      await mfaStepUp(stepUpCode, { onWaking: wake.onWaking, onRecovered: wake.onRecovered });
+      wake.reset();
       setStepUpCode("");
       setExportStatus(await requestDataExport());
     } catch (err) {
+      if (err instanceof WakeUpError) {
+        // The probe never proved the backend awake -- the step-up code was never sent, so it
+        // is still valid; keep it typed in, just show the failed/Retry banner.
+        wake.onFailed();
+        return;
+      }
       handleError(err);
+    } finally {
+      setBusy(false);
     }
+  }
+
+  async function onStepUpAndRequest(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    await stepUpAndRequest();
+  }
+
+  async function onRetryWake() {
+    await retryGuardRef.current.run(async () => {
+      setRetrying(true);
+      try {
+        await stepUpAndRequest();
+      } finally {
+        setRetrying(false);
+      }
+    });
   }
 
   return (
@@ -101,6 +135,7 @@ export default function AccountExportPage() {
       </p>
 
       {error && <p className="text-sm text-vault-danger-text">{error}</p>}
+      <WakeBanner state={wake.state} onRetry={() => void onRetryWake()} retrying={retrying} />
 
       {stage === "loading" && <p className="text-sm text-vault-steel">Loading…</p>}
 
@@ -135,7 +170,8 @@ export default function AccountExportPage() {
             </label>
             <button
               type="submit"
-              className="w-fit cursor-pointer border border-vault-amber px-4 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright"
+              disabled={busy}
+              className="w-fit cursor-pointer border border-vault-amber px-4 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright disabled:opacity-40"
             >
               Request export
             </button>

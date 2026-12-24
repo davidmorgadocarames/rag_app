@@ -106,9 +106,24 @@ export default function LoginPanel() {
     setBusy(true);
     setError(null);
     try {
-      await loginMfa(mfaCode.trim());
+      // Same wake-first shape as submitLogin above: onWaking/onRecovered now fire for this
+      // single-use code too (frontend/lib/api.ts's loginMfa wakes the backend first, through
+      // a harmless probe, before ever sending the code itself -- never auto-resent).
+      wake.startPending();
+      try {
+        await loginMfa(mfaCode.trim(), { onWaking: wake.onWaking, onRecovered: wake.onRecovered });
+      } finally {
+        wake.clearPending();
+      }
+      wake.reset();
       router.push("/chat");
     } catch (err) {
+      if (err instanceof WakeUpError) {
+        // The probe never proved the backend awake -- the code itself was never sent, so it
+        // is still valid; keep it typed in, just show the same failed/Retry banner.
+        wake.onFailed();
+        return;
+      }
       setError(err instanceof Error ? err.message : "Something went wrong");
       setMfaCode("");
     } finally {
@@ -126,11 +141,14 @@ export default function LoginPanel() {
     await submitMfaCode();
   }
 
-  async function onRetryLogin() {
+  // Shared by both steps (password and MFA code) -- only one is ever visible/in flight at a
+  // time (the `mfaStep` toggle below), so one guard/one banner is enough, same as every other
+  // page that reuses this exact wake/retryGuard pair for more than one call.
+  async function onRetryWake() {
     await retryGuardRef.current.run(async () => {
       setRetrying(true);
       try {
-        await submitLogin();
+        await (mfaStep ? submitMfaCode() : submitLogin());
       } finally {
         setRetrying(false);
       }
@@ -181,6 +199,7 @@ export default function LoginPanel() {
               className="border-0 border-b border-vault-steel-dark bg-transparent px-0.5 py-2 text-vault-steel-light outline-none placeholder:text-vault-steel-dark focus:border-vault-amber"
             />
             {error && <p className="text-xs text-vault-danger-text">{error}</p>}
+            <WakeBanner state={wake.state} onRetry={() => void onRetryWake()} retrying={retrying} />
             <button
               type="submit"
               disabled={busy}
@@ -215,7 +234,7 @@ export default function LoginPanel() {
             />
             {message && <p className="text-xs text-vault-steel">{message}</p>}
             {error && <p className="text-xs text-vault-danger-text">{error}</p>}
-            <WakeBanner state={wake.state} onRetry={() => void onRetryLogin()} retrying={retrying} />
+            <WakeBanner state={wake.state} onRetry={() => void onRetryWake()} retrying={retrying} />
             {showResend && (
               <button
                 type="button"

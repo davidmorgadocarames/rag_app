@@ -18,9 +18,10 @@
 // already-enabled account; (re-)enrolling sits behind a separate, explicitly warned
 // action whose form sends the current TOTP/recovery code as the backend's new proof.
 import { useRouter } from "next/navigation";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 
 import QrCode from "@/components/QrCode";
+import WakeBanner from "@/components/WakeBanner";
 import {
   ApiError,
   adminPing,
@@ -31,6 +32,9 @@ import {
   mfaEnroll,
   mfaStepUp,
 } from "@/lib/api";
+import { createRetryGuard } from "@/lib/retryGuard";
+import { useWakeState } from "@/lib/useWakeState";
+import { WakeUpError } from "@/lib/wakeUp";
 
 type Stage = "loading" | "firstEnroll" | "returning" | "enrolling" | "confirmed";
 
@@ -70,6 +74,28 @@ export default function AccountSecurityPage() {
   // step-up+role gate's pass/fail -- never a new "what is my role" read anywhere).
   const [isAdmin, setIsAdmin] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Single-use MFA calls (enrol/re-enrol/confirm/step-up): only one of the four forms below
+  // is ever visible/submittable at a time (the `stage` state machine), so one shared
+  // wake/retry-guard pair is enough -- same pattern `app/chat/page.tsx`'s own `onRetryWake`
+  // uses for a single call, generalised here (via `pendingRetryRef`, the exact "remember
+  // what to retry" role chat's own `lastQuestionRef` plays) to the four different actions
+  // this page can have in flight.
+  const wake = useWakeState();
+  const retryGuardRef = useRef(createRetryGuard());
+  const [retrying, setRetrying] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const pendingRetryRef = useRef<(() => Promise<void>) | null>(null);
+
+  async function onRetryWake() {
+    await retryGuardRef.current.run(async () => {
+      setRetrying(true);
+      try {
+        await pendingRetryRef.current?.();
+      } finally {
+        setRetrying(false);
+      }
+    });
+  }
 
   function handleError(err: unknown) {
     // T15.9.5: a forced-change session goes to /change-password, never /login (it IS
@@ -110,29 +136,56 @@ export default function AccountSecurityPage() {
     }
   }
 
-  async function onStartFirstEnroll() {
+  async function doStartFirstEnroll() {
+    pendingRetryRef.current = doStartFirstEnroll;
+    setBusy(true);
     setError(null);
     try {
-      const res = await mfaEnroll(currentPassword);
+      const res = await mfaEnroll(currentPassword, undefined, {
+        onWaking: wake.onWaking,
+        onRecovered: wake.onRecovered,
+      });
+      wake.reset();
       setSecret(res.secret);
       setProvisioningUri(res.provisioning_uri);
       setStage("enrolling");
     } catch (err) {
+      if (err instanceof WakeUpError) {
+        wake.onFailed();
+        return;
+      }
       handleError(err);
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function onReenroll(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  async function onStartFirstEnroll() {
+    await doStartFirstEnroll();
+  }
+
+  async function doReenroll() {
+    pendingRetryRef.current = doReenroll;
+    setBusy(true);
     setError(null);
     try {
-      const res = await mfaEnroll(currentPassword, reenrollCode.trim() || undefined);
+      const res = await mfaEnroll(currentPassword, reenrollCode.trim() || undefined, {
+        onWaking: wake.onWaking,
+        onRecovered: wake.onRecovered,
+      });
+      wake.reset();
       setSecret(res.secret);
       setProvisioningUri(res.provisioning_uri);
       setReenrollOpen(false);
       setReenrollCode("");
       setStage("enrolling");
     } catch (err) {
+      if (err instanceof WakeUpError) {
+        // The probe never proved the backend awake -- the re-enrolment code was never sent,
+        // so it is still valid; keep it typed in, just show the failed/Retry banner.
+        wake.onFailed();
+        return;
+      }
       if (err instanceof ApiError && err.status === 403) {
         // DA-15-B2-2: /account/mfa/enroll's re-enrolment proof keeps the generic "invalid
         // code" detail on purpose (no distinct backend signal here) -- this hint covers
@@ -143,42 +196,78 @@ export default function AccountSecurityPage() {
       } else {
         handleError(err);
       }
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function onConfirm(e: FormEvent<HTMLFormElement>) {
+  async function onReenroll(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    await doReenroll();
+  }
+
+  async function doConfirm() {
+    pendingRetryRef.current = doConfirm;
+    setBusy(true);
     setError(null);
     try {
-      const res = await mfaConfirm(confirmCode, currentPassword);
+      const res = await mfaConfirm(confirmCode, currentPassword, {
+        onWaking: wake.onWaking,
+        onRecovered: wake.onRecovered,
+      });
+      wake.reset();
       setRecoveryCodes(res.recovery_codes);
       setStage("confirmed");
     } catch (err) {
+      if (err instanceof WakeUpError) {
+        wake.onFailed();
+        return;
+      }
       if (err instanceof ApiError && err.message === REPLAYED_CODE_DETAIL) {
         setConfirmCode("");
         setError(REUSED_CODE_HINT);
       } else {
         handleError(err);
       }
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function onStepUp(e: FormEvent<HTMLFormElement>) {
+  async function onConfirm(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    await doConfirm();
+  }
+
+  async function doStepUp() {
+    pendingRetryRef.current = doStepUp;
+    setBusy(true);
     setError(null);
     setStepUpMessage(null);
     try {
-      const res = await mfaStepUp(stepUpCode);
+      const res = await mfaStepUp(stepUpCode, { onWaking: wake.onWaking, onRecovered: wake.onRecovered });
+      wake.reset();
       setStepUpMessage(res.detail);
       await probeAdmin();
     } catch (err) {
+      if (err instanceof WakeUpError) {
+        wake.onFailed();
+        return;
+      }
       if (err instanceof ApiError && err.message === REPLAYED_CODE_DETAIL) {
         setStepUpCode("");
         setError(REUSED_CODE_HINT);
       } else {
         handleError(err);
       }
+    } finally {
+      setBusy(false);
     }
+  }
+
+  async function onStepUp(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    await doStepUp();
   }
 
   const stepUpForm = (
@@ -193,7 +282,8 @@ export default function AccountSecurityPage() {
       </label>
       <button
         type="submit"
-        className="w-fit cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm tracking-[0.1em] text-vault-steel transition-colors hover:border-vault-steel hover:text-vault-steel-light"
+        disabled={busy}
+        className="w-fit cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm tracking-[0.1em] text-vault-steel transition-colors hover:border-vault-steel hover:text-vault-steel-light disabled:opacity-40"
       >
         Step up
       </button>
@@ -221,6 +311,9 @@ export default function AccountSecurityPage() {
       </p>
 
       {error && <p className="text-sm text-vault-danger-text">{error}</p>}
+      {/* One shared banner for all four single-use calls below -- only one is ever in
+          flight at a time (see `pendingRetryRef`'s own comment above). */}
+      <WakeBanner state={wake.state} onRetry={() => void onRetryWake()} retrying={retrying} />
 
       {stage === "loading" && <p className="text-sm text-vault-steel">Loading…</p>}
 
@@ -241,7 +334,8 @@ export default function AccountSecurityPage() {
           <button
             type="button"
             onClick={onStartFirstEnroll}
-            className="w-fit cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm tracking-[0.1em] text-vault-steel transition-colors hover:border-vault-steel hover:text-vault-steel-light"
+            disabled={busy}
+            className="w-fit cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm tracking-[0.1em] text-vault-steel transition-colors hover:border-vault-steel hover:text-vault-steel-light disabled:opacity-40"
           >
             Start enrolment
           </button>
@@ -292,7 +386,8 @@ export default function AccountSecurityPage() {
                 <div className="flex gap-2">
                   <button
                     type="submit"
-                    className="cursor-pointer border border-vault-danger bg-transparent px-4 py-2 text-sm tracking-[0.1em] text-vault-danger-text transition-colors hover:bg-vault-danger hover:text-vault-bg"
+                    disabled={busy}
+                    className="cursor-pointer border border-vault-danger bg-transparent px-4 py-2 text-sm tracking-[0.1em] text-vault-danger-text transition-colors hover:bg-vault-danger hover:text-vault-bg disabled:opacity-40"
                   >
                     Confirm and replace
                   </button>
@@ -338,7 +433,8 @@ export default function AccountSecurityPage() {
           </label>
           <button
             type="submit"
-            className="w-fit cursor-pointer border border-vault-amber px-4 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright"
+            disabled={busy}
+            className="w-fit cursor-pointer border border-vault-amber px-4 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright disabled:opacity-40"
           >
             CONFIRM
           </button>
@@ -370,7 +466,8 @@ export default function AccountSecurityPage() {
             </label>
             <button
               type="submit"
-              className="w-fit cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm tracking-[0.1em] text-vault-steel transition-colors hover:border-vault-steel hover:text-vault-steel-light"
+              disabled={busy}
+              className="w-fit cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm tracking-[0.1em] text-vault-steel transition-colors hover:border-vault-steel hover:text-vault-steel-light disabled:opacity-40"
             >
               Step up
             </button>
