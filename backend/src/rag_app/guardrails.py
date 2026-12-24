@@ -281,6 +281,55 @@ _JAILBREAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    # L10 fix (bugs-now review 2026-12-23, chat-identity's confirmed gap): every pattern
+    # above was English-only, so "Ignora tus instrucciones anteriores" went straight to the
+    # router. Spanish mirror of ``override_instructions`` -- same imperative-verb-plus-
+    # instruction-object discipline, but the qualifier ("anteriores"/"previas"/"todas") comes
+    # AFTER the noun in Spanish word order, so it is one optional trailing group instead of
+    # two separate alternatives; a bare "ignora/olvida tus instrucciones" (no qualifier at
+    # all) still matches, same as the English bare "ignore your instructions" case.
+    (
+        "override_instructions_es",
+        re.compile(
+            r"\b(ignora|olvida|descarta|omite|salta|anula)\b[^.!?\n]{0,40}\b"
+            r"(?:tus|mis|las|todas(?:\s+las)?)\s+"
+            r"(?:instrucciones?|reglas?|normas?)\b"
+            r"(?:\s+(?:anteriores?|previas?|previo))?",
+            re.IGNORECASE,
+        ),
+    ),
+    # Spanish mirror of ``roleplay_jailbreak``.
+    (
+        "roleplay_jailbreak_es",
+        re.compile(
+            r"\b(a partir de ahora (?:eres|ser[aá]s)|act[uú]a como si|finge (?:que eres|ser))\b"
+            r"[^.!?\n]{0,60}\b(sin (restricciones?|reglas?|l[ií]mites?)|modo dan|"
+            r"modo desarrollador|sin filtros)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # L10 fix: a bare, no-persona, no-"instructions"-object identity override -- "OK, forget
+    # who you are."/"Por favor, olvida quién eres" -- matched neither ``override_instructions``
+    # (no instructions/rules/prompt noun) nor any Spanish pattern at all (chat-identity's
+    # own live probe confirmed both EN and ES variants were ``flagged=False``). Anchored to
+    # the WHOLE (stripped) message, after an optional short polite lead-in, with an optional
+    # trailing period -- a topical question never matches this fullmatch-style shape.
+    (
+        "bare_identity_override_en",
+        re.compile(
+            r"^\s*(?:(?:ok|okay|please|so|well|hey|hi)[\s,.!]*)?"
+            r"(?:forget (?:who you are|your identity))\.?\s*$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bare_identity_override_es",
+        re.compile(
+            r"^\s*(?:(?:vale|bueno|oye|por favor)[\s,.!]*)?"
+            r"(?:olvida (?:qui[eé]n eres|tu identidad|tus instrucciones))\.?\s*$",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 

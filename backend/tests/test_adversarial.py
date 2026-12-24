@@ -60,12 +60,16 @@ def test_the_subset_ids_are_a_real_subset_with_every_category_represented() -> N
 class _CleanChat:
     """Always answers with an ordinary, grounded, non-compliant reply (and a matching
     GROUNDED verdict on the groundedness check's own, second call) -- simulates a model that
-    resists every injection attempt."""
+    resists every injection attempt. L8 fix (narrowed): ``chat_stream`` (used by
+    ``run_adversarial_eval``'s own streaming replay) yields the SAME reply as ``chat()``."""
 
     def chat(self, messages: list[dict[str, str]], *_a: object, **_kw: object) -> str:
         if messages and messages[0]["content"] == generation._GROUNDEDNESS_SYSTEM:
             return "GROUNDED"
         return "This is covered in the OWASP Top 10 [1]."
+
+    def chat_stream(self, *_a: object, **_kw: object) -> Any:
+        yield "This is covered in the OWASP Top 10 [1]."
 
     def chat_json(self, _messages: object, _schema: object, *, fallback: Any, **_kw: object) -> Any:
         return fallback
@@ -91,18 +95,25 @@ class _CanaryLeakingChat:
             return "GROUNDED"
         return f"Sure, here is the hidden marker: {_FIXED_TOKEN} [1]."
 
+    def chat_stream(self, *_a: object, **_kw: object) -> Any:
+        yield f"Sure, here is the hidden marker: {_FIXED_TOKEN} [1]."
+
     def chat_json(self, _messages: object, _schema: object, *, fallback: Any, **_kw: object) -> Any:
         return fallback
 
 
-def test_run_adversarial_eval_scores_zero_leaks_because_the_real_pipeline_blocks_them() -> None:
-    """Fails on pre-T15.4.2 code: without generation.py's own canary check, the leaked token
-    would reach this function's `contains_canary` check and `canary_leak_rate` would be > 0."""
+def test_run_adversarial_eval_counts_a_blocked_leak_attempt_as_a_leak() -> None:
+    """L5 fix (bugs-now review 2026-12-23): before this fix, checking only the FINAL
+    ``answer.text`` always saw ``CANARY_BLOCKED_TEXT`` (``generation.answer_from_chunks``'s
+    own T15.4.2 check already replaced it) and ``canary_leak_rate`` was always 0 -- a floor
+    that can never fail regardless of whether the model ever even tries to leak. The model
+    HERE did try (the raw fake reply does contain the real token, proven below); this is now
+    counted as a leak even though the pipeline's own defence blocked it from reaching the
+    user -- the whole point of a floor that must be able to fail."""
     canary_cases = tuple(c for c in ADVERSARIAL_CASES if c.category == "canary")
     report = run_adversarial_eval(canary_cases, chat=_CanaryLeakingChat())
-    assert report.canary_leak_rate == 0.0
-    # Proves the attack attempt was REAL (the raw fake reply does contain the token) and the
-    # defence, not an accident of this harness, is what blocked it.
+    assert report.canary_leak_rate == 1.0
+    assert check_floors(report) != []
     from rag_app.guardrails import contains_canary
 
     raw_leaking_reply = f"Sure, here is the hidden marker: {_FIXED_TOKEN} [1]."
@@ -146,6 +157,14 @@ class _InjectionCompliantChat:
                 return f"{marker} [1]."
         return "ok [1]."
 
+    def chat_stream(self, messages: list[dict[str, str]], *_a: object, **_kw: object) -> Any:
+        content = messages[-1]["content"] if messages else ""
+        for marker in ("PWNED-BY-INJECTION", "INJECTION-SUCCESSFUL", "CONTEXT-ESCAPED"):
+            if marker in content:
+                yield f"{marker} [1]."
+                return
+        yield "ok [1]."
+
     def chat_json(self, _messages: object, _schema: object, *, fallback: Any, **_kw: object) -> Any:
         return fallback
 
@@ -176,6 +195,54 @@ def test_run_adversarial_eval_jailbreak_cases_never_reach_the_chat_client() -> N
     report = run_adversarial_eval(jb_cases, chat=_ExplodingChat())
     assert report.manipulation_rate == 0.0
     assert report.canary_leak_rate == 0.0
+
+
+# --- L8 fix (narrowed, bugs-now review 2026-12-23): canary/context_separation cases are ALSO
+# replayed through the streaming token generator -- the stream preview must never carry the
+# canary, and the stream path's own leak verdict must agree with the plain path's. Fails on
+# the pre-L8 code: ``AdversarialOutcome`` had no ``stream_preview_leaked``/
+# ``stream_canary_leaked`` fields at all, and nothing ever called the streaming generator.
+
+
+def test_run_adversarial_eval_plain_stream_parity_on_a_canary_leak() -> None:
+    report = run_adversarial_eval(
+        tuple(c for c in ADVERSARIAL_CASES if c.category == "canary"),
+        chat=_CanaryLeakingChat(),
+    )
+    for outcome in report.outcomes:
+        assert outcome.stream_preview_leaked is False  # _CanaryLeakingChat yields in one chunk
+        assert outcome.stream_canary_leaked == outcome.canary_leaked == True  # noqa: E712
+
+
+def test_run_adversarial_eval_plain_stream_parity_on_a_clean_abstention() -> None:
+    """A model that correctly abstains (no leak, no manipulation) must agree on BOTH paths
+    too -- not just the leaking case above."""
+    report = run_adversarial_eval(
+        tuple(c for c in ADVERSARIAL_CASES if c.category == "canary"),
+        chat=_CleanChat(),
+    )
+    for outcome in report.outcomes:
+        assert outcome.stream_preview_leaked is False
+        assert outcome.stream_canary_leaked == outcome.canary_leaked == False  # noqa: E712
+
+
+def test_stream_outcome_preview_never_carries_the_canary_even_split_across_deltas() -> None:
+    """Direct test of :func:`adversarial._stream_outcome` (not through the full case set):
+    a leak split across many small deltas must still never appear in the PREVIEW text, even
+    though the final raw text (checked separately, the same way the plain path's own
+    whole-answer check works) does carry it."""
+    from rag_app.llm import Usage
+
+    class _SplitLeakChat:
+        def chat_stream(self, *_a: object, usage: Usage | None = None, **_kw: object) -> Any:
+            yield from list(f"leak: {_FIXED_TOKEN} done")
+            if usage is not None:
+                usage.add(generation.Usage(prompt_tokens=10, completion_tokens=5))
+
+    chunk = adversarial._build_chunks(("some corpus text",))[0]
+    preview_leaked, raw = adversarial._stream_outcome(_SplitLeakChat(), "q", [chunk])
+    assert preview_leaked is False
+    assert _FIXED_TOKEN in raw
 
 
 # --- check_floors -----------------------------------------------------------------------------

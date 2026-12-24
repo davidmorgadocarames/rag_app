@@ -24,8 +24,49 @@ from rag_app.assistant.replies import (
     generate_offtopic_reply,
     is_joke_request,
     joke_reply,
+    match_coverage_followup_language,
     partial_coverage_note,
 )
+
+# --- L1 fix (bugs-now review 2026-12-23): match_coverage_followup_language is anchored to --
+# the WHOLE message -- fails on the pre-fix code, which used `.search` and matched a real NEW
+# question that merely contained one of the fixed phrasings anywhere in the sentence.
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What's missing in my CSP header to stop XSS?",
+        "¿Qué falta por cubrir en mi política CSP para XSS?",
+    ],
+)
+def test_match_coverage_followup_language_does_not_swallow_a_real_new_question(
+    query: str,
+) -> None:
+    assert match_coverage_followup_language(query) is None
+
+
+@pytest.mark.parametrize(
+    ("query", "language"),
+    [
+        ("What is left to explain?", "en"),
+        ("What's left to explain?", "en"),
+        ("What did you not cover?", "en"),
+        ("OK, what is missing?", "en"),
+        ("¿Qué falta por explicar?", "es"),
+        ("¿Qué no cubriste?", "es"),
+        ("Por favor, ¿qué te falta por cubrir?", "es"),
+    ],
+)
+def test_match_coverage_followup_language_still_recognises_the_fixed_phrasings(
+    query: str, language: str
+) -> None:
+    assert match_coverage_followup_language(query) == language
+
+
+def test_match_coverage_followup_language_rejects_an_overlong_message() -> None:
+    assert match_coverage_followup_language("what is left to explain? " + "x" * 100) is None
+
 
 # --- clarifying_reply (T15.21.2): a FIXED question, never the router's own free text ------
 

@@ -62,6 +62,8 @@ from rag_app.eval.metrics import (
     compute_metrics,
 )
 from rag_app.eval.runner import evaluate, evaluate_dialogues
+from rag_app.eval.validate_judge import _MIN_LABELED_ITEMS, judge_prompt_sha256, labels_sha256
+from rag_app.eval.validate_judge import LABELS_PATH as JUDGE_LABELS_PATH
 from rag_app.models_catalog.catalog import (
     CatalogueError,
     load_catalogue,
@@ -427,14 +429,50 @@ def _load_json(path: Path) -> dict[str, float]:
     return data
 
 
+# L4 fix (bugs-now review 2026-12-23): the old check trusted ANY stored kappa at or above the
+# threshold, even an empty report (`cohen_kappa` undefined gives 1.0 by
+# `eval.metrics.cohen_kappa`'s own n=0 convention) or one measured for a different judge
+# model/prompt/labels set -- bug-pipeline-a changed the groundedness/correctness verdict
+# parse this judge's `parse_verdict` reuses, so a kappa recorded before that change no longer
+# describes today's judge. A report missing any of these fields, measured with a different
+# model/prompt/labels, or with too few labeled items now fails closed the same way a missing
+# report already did.
+_JUDGE_VALIDATION_REQUIRED_FIELDS = (
+    "n",
+    "cohen_kappa",
+    "threshold",
+    "judge_model",
+    "judge_prompt_sha256",
+    "labels_sha256",
+    "generated_at",
+)
+
+
 def _judge_validation_failure() -> str | None:
-    """The correctness metric is only trustworthy if the judge was validated."""
-    report = _load_json(JUDGE_VALIDATION_PATH)
+    """The correctness metric is only trustworthy if the judge was validated against the
+    CURRENT model, prompt and labels set."""
+    report = _load_json_any(JUDGE_VALIDATION_PATH)
     if not report:
         return "judge not validated (run: python -m rag_app.eval.validate_judge)"
-    kappa = report.get("cohen_kappa")
-    threshold = report.get("threshold", 0.6)
-    if kappa is None or kappa < threshold:
+    missing = [f for f in _JUDGE_VALIDATION_REQUIRED_FIELDS if report.get(f) is None]
+    if missing:
+        return f"judge validation report missing field(s): {', '.join(missing)}"
+    n = report["n"]
+    if n < _MIN_LABELED_ITEMS:
+        return f"judge validation n={n} < minimum {_MIN_LABELED_ITEMS}"
+    current_model = get_settings().llm_model
+    if report["judge_model"] != current_model:
+        return (
+            f"judge validation measured model {report['judge_model']!r}, "
+            f"current is {current_model!r}"
+        )
+    if report["judge_prompt_sha256"] != judge_prompt_sha256():
+        return "judge validation measured a different judge prompt (hash mismatch)"
+    if JUDGE_LABELS_PATH.exists() and report["labels_sha256"] != labels_sha256(JUDGE_LABELS_PATH):
+        return "judge validation measured a different labels file (hash mismatch)"
+    kappa = report["cohen_kappa"]
+    threshold = report["threshold"]
+    if kappa < threshold:
         return f"judge validation kappa {kappa} < {threshold}"
     return None
 

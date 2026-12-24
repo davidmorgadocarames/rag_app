@@ -158,6 +158,33 @@ def test_stream_emits_real_answer_tokens() -> None:
     assert items[-1] == "Use parameterized queries [1]"
 
 
+# --- L2 fix (bugs-now review 2026-12-23): a real answer that merely STARTS with text that
+# shares a prefix with the "INSUFFICIENT_CONTEXT" sentinel must still stream normally --
+# fails on the pre-fix code, which held back anything containing "INSUFF" (any case) forever.
+
+
+def test_stream_does_not_hold_back_a_real_answer_that_starts_like_insufficient() -> None:
+    chat = _FakeChat(
+        ["Insufficient ", "Logging ", "& Monitoring ", "(A10:2017) ", "is often overlooked [1]."]
+    )
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert tokens == "Insufficient Logging & Monitoring (A10:2017) is often overlooked [1]."
+    assert tokens != ""  # the old bug held this back forever (never crossed into `emitting`)
+
+
+def test_stream_still_hides_the_exact_sentinel_even_padded_with_extra_text() -> None:
+    """A model that writes the exact sentinel word somewhere mid-reply (not the documented
+    bare-sentinel abstention shape, but still the literal token) must never leak it either --
+    the whole-token check, independent of the simple prefix check above."""
+    chat = _FakeChat(["Let me check. ", INSUFFICIENT, " is what I must reply."])
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert INSUFFICIENT not in tokens
+
+
 # --- DA-15-D-1 (block 15-stream-be): the streaming canary/PII look-behind -----------------
 
 

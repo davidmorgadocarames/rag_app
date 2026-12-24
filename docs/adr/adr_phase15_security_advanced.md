@@ -2152,3 +2152,90 @@ rather than silently starting a task that could never have encrypted anything. T
 SSE payload instead — a dormant feature with no real frontend consumer yet, so this shape is
 a placeholder; the LAUNCHING block (whichever ships `stage="launched"` for streaming-v2)
 must confirm the frontend handles it, not assume this ADR's placeholder is final UX.
+
+## Answer-pipeline review follow-ups, part b (2026-12-23) — seven low-severity fixes
+
+Seven of the lows the answer-pipeline review found, fixed independently of each other (each
+verified against the code first):
+
+**Coverage-followup matcher anchored to the whole message.**
+`assistant.replies.match_coverage_followup_language` used `.search`, so a real NEW question
+that merely contained one of the fixed "what did you not cover?" phrasings anywhere — e.g.
+"What's missing in my CSP header to stop XSS?" — was swallowed into the fixed reply with no
+retrieval at all. Now `fullmatch` on the stripped message, with an optional short polite
+lead-in and trailing punctuation (plus a leading "¿"/"¡" for Spanish), the same discipline
+`assistant.fast_path.match_fast_path` already uses for greetings, plus an independent length
+cap (`replies.py:297`). The English "left ... to explain/cover" idiom keeps its own optional
+tail baked into the SAME alternative (not a separate loophole) so the pre-existing fixture
+"What is left to explain?" still matches.
+
+**Streaming preview no longer held back for text that merely starts like the sentinel.**
+`generation._stream_answer_tokens` (`generation.py:2076`/`:2095`) used to hold back the
+preview buffer forever whenever the loose substring `"INSUFF"` appeared anywhere, in any
+case — a real answer such as "Insufficient Logging & Monitoring (A10:2017) ..." streamed no
+tokens at all and never recorded `mark_first_token`/TTFT for that turn.
+`_is_insufficient_sentinel_candidate` (`generation.py:1962`) now holds back only while the
+buffer is still a case-sensitive prefix of the exact `INSUFFICIENT_CONTEXT` sentinel, or the
+sentinel already appears as a whole word inside it — a genuine abstention still never
+streams.
+
+**Jailbreak pre-filter: Spanish patterns + bare identity-override shapes.**
+`guardrails._JAILBREAK_PATTERNS` was English-only (`guardrails.py:247`); Spanish mirrors of
+`override_instructions`/`roleplay_jailbreak` were added (`override_instructions_es`,
+`roleplay_jailbreak_es`, `guardrails.py:292`), plus a bare, no-object identity-override shape
+in both languages ("forget who you are"/"olvida quién eres", anchored to the WHOLE message
+after an optional lead-in — `bare_identity_override_en`/`_es`, `guardrails.py:318`) that
+neither the English patterns nor any Spanish pattern caught before (confirmed live: both
+were `flagged=False`). `assistant.identity` is deliberately untouched here — its own module
+intentionally leaves these exact bare, no-persona shapes to this guardrail layer instead.
+
+**Reranker cold-start double-load race.** `reranking.CrossEncoderReranker._ensure_model`
+(`reranking.py:315`) checked `self._model is None` with no lock at all — two threads racing
+the FIRST call on a cold instance could both load the ~2.2 GB model. Now double-checked
+locking with a per-instance `threading.Lock`, the same shape `get_shared_reranker` already
+uses at the module level. Narrow impact (self-reported, unchanged from the review): the API
+lifespan already warms the shared instance synchronously before serving, so the race only
+ever affected some OTHER first caller on a cold instance.
+
+**Judge-validation report now carries an identity; the gate rejects a stale one.**
+`eval.validate_judge`'s report (`validate_judge.py:53`/`:59`/`:50`) now stores `judge_model`,
+`judge_prompt_sha256` (the fixed judge system prompt + the fixed, non-interpolated half of
+its user-message template), `labels_sha256` and `n`, alongside the existing
+`cohen_kappa`/`threshold`. `eval.gate._judge_validation_failure` rejects a report missing any
+of these fields, one measured against a different model/prompt/labels set (hash mismatch),
+or with fewer than `_MIN_LABELED_ITEMS = 10` labeled items — chosen comfortably below the
+current `eval/judge_labels.jsonl` size (16) so today's real validation keeps passing, while
+still catching an emptied or drastically truncated file (`cohen_kappa([], [])` stays
+mathematically defined at 1.0 by `eval.metrics.cohen_kappa`'s own convention, but the gate
+never accepts that trivially-perfect, meaningless case). `validate_judge.main --require`
+(the gate's own mode) now exits non-zero on SKIP (Ollama unreachable) instead of always
+returning 0, so a caller that needs a FRESH validation can tell "nothing was measured" apart
+from "validated and fine."
+
+**Adversarial canary floor can now fail; canary/context_separation also run through the
+streaming path.** `eval.adversarial.run_adversarial_eval` checked only the FINAL
+`answer.text`, which `generation.answer_from_chunks` had already replaced with
+`CANARY_BLOCKED_TEXT` on a detected leak — `canary_leak_rate` was therefore always 0 by
+construction, regardless of whether the model ever even tried to leak the token. A leak
+attempt is now also counted when the generation layer's own defence already blocked it (the
+model WAS compromised; the floor measures that, not only whether the user-facing text still
+carries the raw token). Canary/context_separation cases are ALSO replayed through
+`generation._stream_answer_tokens` (`_stream_outcome`, `adversarial.py:189`) — the stream
+preview must never carry the canary, and `check_floors` (`adversarial.py:283`) now fails both
+on a leaked preview and on a stream/plain verdict mismatch. **Self-reported boundary
+(narrowed per the plan note):** this exercises the token-streaming/preview-hold-back layer
+only, not the full `answer_question_stream` pipeline (router, retrieval, groundedness) —
+which needs a live DB session this module's synthetic, per-case corpus deliberately has none
+of. Merging the plain and streaming post-generation code paths into one function is a later
+block's own scope (its "one code path" goal), not this one's.
+
+**Self-reported boundary — the later-line verdict check (not fixed in this block).** A
+separate low from the same review (a later line after the groundedness/sufficiency verdict's
+first line is accepted/rejected inconsistently: an ordinary gap-phrase word on line 2 can
+over-reject, while a verdict-shaped word like `UNGROUNDED` on line 2 can under-reject) targets
+a strict allow-list parser (`_VERDICT_KEYWORD_ON_LINE_RE`) that a sibling block was still
+landing on `next` when this one started — the code this fix would touch did not exist yet in
+this block's base, and re-deriving that parser's several rounds of evolution here would have
+produced a large, conflicting diff against the sibling block's own upcoming merge instead of
+a small, surgical addition. Left for a short, dedicated follow-up once that parser exists on
+`next` (see this block's own report for the exact options).

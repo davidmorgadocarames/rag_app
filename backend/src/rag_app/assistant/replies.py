@@ -286,17 +286,35 @@ def extract_uncovered_note(last_turn: str) -> str | None:
     return text or None
 
 
+# L1 fix (bugs-now review 2026-12-23): these two patterns used `.search`, so a real NEW
+# question that merely contains one of these phrasings anywhere -- e.g. "What's missing in
+# my CSP header to stop XSS?" -- was swallowed into this fixed reply with no retrieval at
+# all. Anchored to the WHOLE (stripped) message now, the same discipline
+# `rag_app.assistant.fast_path.match_fast_path` already uses for greetings: an optional short
+# polite lead-in, the fixed phrasing itself (the EN "left ... to explain/cover" idiom keeps
+# its own optional tail, already part of that one fixed phrase, not a loophole for extra
+# text), then only trailing punctuation/whitespace (plus a leading "¿"/"¡" for Spanish).
+_COVERAGE_FOLLOWUP_MAX_LEN = 80
+_COVERAGE_FOLLOWUP_LEAD_IN = (
+    r"(?:(?:ok|okay|please|so|well|hey|hi|vale|bueno|oye|por favor)[\s,.!]*)?"
+)
 _COVERAGE_FOLLOWUP_RE_EN = re.compile(
-    r"what(?:'s| is| was) (?:left|not covered|missing)"
+    r"\s*" + _COVERAGE_FOLLOWUP_LEAD_IN + r"(?:what(?:'s| is| was) (?:left|not covered|missing)"
+    r"(?: (?:for (?:you|me) )?to (?:explain|cover))?"
     r"|what (?:else )?(?:is|was) (?:not covered|missing)"
     r"|what did(?:n'?t) (?:you|it) cover"
-    r"|what did (?:you|it) not cover",
+    r"|what did (?:you|it) not cover)"
+    r"[\s?!.,]*",
     re.IGNORECASE,
 )
 _COVERAGE_FOLLOWUP_RE_ES = re.compile(
-    r"qu[ée] (?:falta|queda) por (?:explicar|cubrir)"
+    r"\s*"
+    + _COVERAGE_FOLLOWUP_LEAD_IN
+    + r"[¿¡]?\s*"
+    + r"(?:qu[ée] (?:falta|queda) por (?:explicar|cubrir)"
     r"|qu[ée] no (?:cubriste|cubri[oó]|se cubri[oó])"
-    r"|qu[ée] (?:te )?falta (?:por )?(?:cubrir|explicar)",
+    r"|qu[ée] (?:te )?falta (?:por )?(?:cubrir|explicar))"
+    r"[\s?!.,¿¡]*",
     re.IGNORECASE,
 )
 
@@ -308,10 +326,15 @@ def match_coverage_followup_language(query: str) -> str | None:
     a later block, not assumed here), else ``None``. Deliberately independent of the LLM
     router: this is a meta-question about the ASSISTANT's OWN PREVIOUS REPLY, not a security
     question a retrieval pass could ever answer, so it is resolved the same way the chit-chat
-    fast path is -- before any model call."""
-    if _COVERAGE_FOLLOWUP_RE_EN.search(query):
+    fast path is -- before any model call. L1 fix: the WHOLE (stripped) message must match --
+    a short length cap is checked first (independent of the regex engine) so a long, unrelated
+    message can never be mistaken for this fixed phrasing."""
+    q = query.strip()
+    if not q or len(q) > _COVERAGE_FOLLOWUP_MAX_LEN:
+        return None
+    if _COVERAGE_FOLLOWUP_RE_EN.fullmatch(q):
         return "en"
-    if _COVERAGE_FOLLOWUP_RE_ES.search(query):
+    if _COVERAGE_FOLLOWUP_RE_ES.fullmatch(q):
         return "es"
     return None
 

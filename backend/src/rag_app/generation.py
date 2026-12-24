@@ -1959,6 +1959,21 @@ class _StreamGuard:
         return stripped
 
 
+def _is_insufficient_sentinel_candidate(buffer: str) -> bool:
+    """L2 fix: the preview buffer is only held back while it could still turn into the
+    exact, case-sensitive ``INSUFFICIENT_CONTEXT`` sentinel (:data:`INSUFFICIENT`) -- the
+    old check matched the loose substring ``"INSUFF"`` anywhere, in any case, which held
+    back a real answer such as "Insufficient Logging & Monitoring (A10:2017) ..." forever
+    (``mark_first_token``/TTFT were never recorded for that turn). A buffer is still a
+    candidate exactly when its left-stripped text is a (case-sensitive) prefix of the
+    sentinel, or the sentinel already appears as a whole word inside it -- a model that pads
+    the sentinel with extra text before or after it must still never leak it."""
+    stripped = buffer.lstrip()
+    if INSUFFICIENT.startswith(stripped):
+        return True
+    return re.search(rf"\b{re.escape(INSUFFICIENT)}\b", buffer) is not None
+
+
 def _stream_answer_tokens(
     chat: ChatClient,
     query: str,
@@ -2058,8 +2073,8 @@ def _stream_answer_tokens(
                     yield StreamToken(text=released)
                 continue
             buffer += delta
-            if INSUFFICIENT[:6] in buffer.upper():
-                continue  # likely abstaining — do not stream the sentinel
+            if _is_insufficient_sentinel_candidate(buffer):
+                continue  # might still become the sentinel — do not stream it yet
             # F70 (block answer-empty-citations) gates WHETHER anything starts releasing at
             # all (a citation-only/empty buffer never crosses into `emitting`); DA-15-D-1's
             # `_StreamGuard` gates WHAT SUBSET of whatever is released is actually safe to
@@ -2077,7 +2092,7 @@ def _stream_answer_tokens(
         if (
             not emitting
             and buffer
-            and INSUFFICIENT[:6] not in buffer.upper()
+            and not _is_insufficient_sentinel_candidate(buffer)
             and not _is_citation_only_or_empty(buffer)
         ):
             released = guard.feed(buffer)
