@@ -168,8 +168,9 @@ def dummy_totp_secret() -> str:
     """A REAL, well-formed base32 secret -- never any account's own -- computed once per
     process (lazily) and cached, same precedent as ``rag_app.security.dummy_password_hash``.
     A caller that must verify a submitted code against an account with NO enabled MFA record
-    (defensive-only today, DEC-156 forces enrolment) runs the SAME ``verify_totp_code_with_
-    step`` computation against this secret instead of skipping the call outright -- so
+    (defensive-only today -- every account is expected to enrol MFA) runs the SAME
+    ``verify_totp_code_with_step`` computation against this secret instead of skipping the
+    call outright -- so
     "was there a real record to check against" never becomes a timing/branch signal of its
     own, the same discipline ``dummy_password_hash`` already applies to a missing account."""
     global _dummy_totp_secret
@@ -279,9 +280,9 @@ def claim_recovery_code(session: Session, user_id: uuid.UUID, code: str) -> bool
 def recovery_code_valid(session: Session, user_id: uuid.UUID, code: str) -> bool:
     """Read-only counterpart of :func:`claim_recovery_code` -- a plain ``EXISTS``, never a
     write. Callers that must evaluate the password AND the code together before deciding
-    anything (``rag_app.api.auth.delete_account``, DA-sec-erasure-reauth-1: a password
-    failure must never skip the code work, or its absence becomes its own oracle) check
-    validity with this function FIRST and only call the atomic, stateful
+    anything (``rag_app.api.auth.delete_account``: a password failure must never skip the
+    code work, or its absence becomes its own oracle) check validity with this function
+    FIRST and only call the atomic, stateful
     :func:`claim_recovery_code` once every other proof (password, lockout) has ALSO passed --
     this function alone never consumes/burns the code, so a request that fails for an
     unrelated reason (e.g. the wrong password) never costs the user their one-time code.

@@ -555,8 +555,8 @@ def test_delete_account_with_wrong_password_and_wrong_code_is_403(
 def test_delete_account_with_wrong_password_and_a_valid_code_does_not_consume_the_code(
     db_engine: Engine, master_key: str
 ) -> None:
-    """DA-sec-erasure-reauth-1 fix: a wrong password must never burn an otherwise-valid
-    code -- the SAME code still works once the correct password is given afterwards."""
+    """A wrong password must never burn an otherwise-valid code -- the SAME code still
+    works once the correct password is given afterwards."""
     import pyotp
 
     client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
@@ -574,11 +574,11 @@ def test_delete_account_with_wrong_password_and_a_valid_code_does_not_consume_th
 def test_delete_account_while_mfa_locked_returns_429_regardless_of_the_password(
     db_engine: Engine, master_key: str
 ) -> None:
-    """DA-sec-erasure-reauth-1 (blocker): before this fix, a correct password during an
-    active MFA lockout returned 429 while a wrong password short-circuited to 403 --
-    a status-code oracle letting a stolen-cookie attacker binary-search the real password
-    without ever needing a valid code. Post-fix, both return the SAME 429 body -- the lock
-    is checked FIRST and answered identically whatever the password is."""
+    """RED on the old short-circuiting code: a correct password during an active MFA
+    lockout returned 429 while a wrong password short-circuited to 403 -- a status-code
+    oracle letting a stolen-cookie attacker binary-search the real password without ever
+    needing a valid code. Fixed: both return the SAME 429 body -- the lock is checked FIRST
+    and answered identically whatever the password is."""
     from rag_app import mfa as mfa_service
 
     client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
@@ -599,8 +599,8 @@ def test_delete_account_while_mfa_locked_returns_429_regardless_of_the_password(
 def test_delete_account_always_runs_both_verifiers_regardless_of_which_proof_is_wrong(
     db_engine: Engine, master_key: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DA-sec-erasure-reauth-1: a wrong password must never skip the code check (or vice
-    versa) -- a timing oracle even before any lockout. Wall-clock timing parity is too flaky
+    """A wrong password must never skip the code check (or vice versa) -- a timing oracle
+    even before any lockout. Wall-clock timing parity is too flaky
     to assert directly in CI, so this spies on both verifiers to prove the WORK is constant:
     both run on every attempt, whichever proof is wrong."""
     import pyotp

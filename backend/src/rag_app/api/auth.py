@@ -1176,8 +1176,8 @@ def delete_account(
     the caller proves the account's CURRENT password AND a one-time TOTP/recovery code, in
     this SAME call. Every failure (missing/wrong password, missing/wrong/replayed code)
     returns the SAME 403 body -- no oracle that tells an attacker which half was wrong, and
-    specifically NOT ``require_fresh_reauth`` (DA-sec-erasure-reauth-1 fix round): that
-    helper raises on a bad password alone, before anything about the code is even looked at,
+    specifically NOT ``require_fresh_reauth``: that helper raises on a bad password alone,
+    before anything about the code is even looked at,
     which is itself a status-code AND timing oracle once an MFA lockout is in play (a correct
     password would additionally hit the lockout read + decrypt + TOTP computation an
     already-raised 403 never reaches). The lockout state is read FIRST and, if locked,
