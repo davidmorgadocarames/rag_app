@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 from rag_app.features import REGISTRY
 from rag_app.security_signoff import (
@@ -176,3 +180,84 @@ def test_dormant_gate_report_does_not_mix_up_dormant_entries_with_signoff_requir
     exit_code, messages = dormant_gate_report("--warn", entries=(entry,))
     assert exit_code == 0
     assert not any("FAIL" in m for m in messages)
+
+
+# --- launch-signoff-fix: the grandfather list is a literal, not a live computation ----------
+#
+# Before this fix, `_GRANDFATHERED_IDS` was `frozenset(e.id for e in REGISTRY if e.stage ==
+# "launched")`, computed at import time -- so flipping ANY dormant entry's `stage` to
+# `"launched"` grandfathered it automatically, and `check_signoffs` never actually asked for
+# a sign-off on a real launch. This is the structural proof of that fix, run against the
+# REAL dormant answer-cache entry rather than a synthetic id (a synthetic id was already
+# covered above, but it was never in the computed grandfather set to begin with -- it would
+# never have caught the real bug).
+
+
+def test_flipping_the_real_dormant_entry_to_launched_needs_a_signoff_today() -> None:
+    """Sanity check of `check_signoffs` itself against the real, current `rag-answer-cache`
+    entry -- it is not (and must not become) grandfathered. Does not, on its own, prove the
+    import-time bug is fixed (see the subprocess proof below for that -- a frozenset that is
+    already computed in THIS process cannot be told apart from a frozen literal by patching
+    `entries=` alone, only by what happens the moment the module is freshly imported)."""
+    dormant_entry = next(e for e in REGISTRY if e.id == "rag-answer-cache")
+    assert dormant_entry.stage == "dormant"
+    flipped = replace(dormant_entry, stage="launched")
+    problems = check_signoffs(entries=(flipped,))
+    assert len(problems) == 1
+    assert "rag-answer-cache" in problems[0]
+    assert "no security sign-off" in problems[0]
+
+
+def test_a_source_level_flip_of_the_real_dormant_entry_no_longer_self_grandfathers() -> None:
+    """The actual bug this fix closes, reproduced in a FRESH process -- the same "stage
+    edited in source, then the process restarts" scenario a real deploy hits. A frozenset
+    already computed in the current pytest process cannot tell a one-off computation apart
+    from a genuinely frozen literal (both are just an immutable set once built); only
+    importing the module FRESH, after the flip, can -- same reason `test_dormant_check_sh.py`
+    above subprocesses the real script rather than importing it in-process.
+
+    RED on the pre-fix module (`_GRANDFATHERED_IDS` was recomputed from the patched
+    `REGISTRY` at import time and silently absorbed the flip -- `check_signoffs` found
+    nothing wrong); GREEN now that the literal ignores `REGISTRY`'s contents entirely."""
+    code = (
+        "import dataclasses\n"
+        "from rag_app import features\n"
+        "features.REGISTRY = tuple(\n"
+        "    dataclasses.replace(e, stage='launched') if e.id == 'rag-answer-cache' else e\n"
+        "    for e in features.REGISTRY\n"
+        ")\n"
+        "from rag_app import security_signoff\n"
+        "flipped = next(e for e in features.REGISTRY if e.id == 'rag-answer-cache')\n"
+        "problems = security_signoff.check_signoffs(entries=(flipped,))\n"
+        "assert len(problems) == 1, problems\n"
+        "assert 'rag-answer-cache' in problems[0]\n"
+        "assert 'no security sign-off' in problems[0]\n"
+        "print('OK')\n"
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    src = repo_root / "backend" / "src"
+    env = {**os.environ, "PYTHONPATH": str(src)}
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
+
+
+# DEC-039-style pin (same reasoning as `rag_app.features._DOD_GRANDFATHERED_IDS`): the
+# literal may only SHRINK. Closing a grandfathered entry (giving it a real sign-off instead)
+# -> remove its id AND lower this number in the same change; raising it is never allowed.
+SECURITY_GRANDFATHERED_COUNT = 42
+
+
+def test_the_grandfather_list_is_frozen_and_only_lists_real_entries() -> None:
+    from rag_app.security_signoff import _GRANDFATHERED_IDS
+
+    assert len(_GRANDFATHERED_IDS) == SECURITY_GRANDFATHERED_COUNT, (
+        "the security sign-off grandfather list changed size -- it may only shrink (lower"
+        " SECURITY_GRANDFATHERED_COUNT with the id you closed); never add a new id to it"
+    )
+    registry_ids = {entry.id for entry in REGISTRY}
+    stale = sorted(_GRANDFATHERED_IDS - registry_ids)
+    assert not stale, f"grandfathered ids that are no longer in the registry: {stale}"
+    assert "rag-answer-cache" not in _GRANDFATHERED_IDS

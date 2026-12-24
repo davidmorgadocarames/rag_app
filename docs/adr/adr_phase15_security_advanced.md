@@ -1223,6 +1223,14 @@ deliberately separate, idempotent registries now own that:
   forever) spans both backend packages and both frontend extension points — the literal
   T15.10.1 done-when test (`test_registry_dummy_feature.py`) added the fixture's OWN files
   only, with no edit to any pre-existing file needed to wire it in on the backend.
+- **Fixed (launch-signoff-fix).** `rag_app.security_signoff`'s grandfather list is now a
+  frozen literal rather than a value recomputed from the registry at import time, so a new
+  launch always needs a real code-hash sign-off instead of inheriting one automatically; the
+  same fix gives every router registered through `rag_app.api.registry` a matching entry in
+  `rag_app.features.REGISTRY` (or an explicit allow-list entry), closing the related gap
+  where a feature with no registry entry at all was invisible to that check regardless of
+  its own stage. See `docs/adr/adr_phase15_dormant_mechanism.md` for the sign-off mechanism's
+  own design.
 
 **Self-reported boundary (frontend auto-discovery gap, written at design time per the
 DA-13-J2-1 rule).** The backend's `pkgutil` scan has no frontend equivalent without extra

@@ -26,11 +26,25 @@ def test_every_launch_target_is_a_known_promotion_id() -> None:
             ), f"{entry.id}: launch_target {entry.launch_target!r} is not in PROMOTION_ORDER"
 
 
-def test_rag_answer_cache_declares_the_15_p_launch_target() -> None:
-    """DA-cache-A-3: the dormant cache built in cache-A must declare a launch_target."""
+def test_rag_answer_cache_declares_the_16b_p_launch_target() -> None:
+    """The cache's Valkey/concurrency hardening moved its launch target later than the
+    original `15-P` plan."""
     entry = next(e for e in REGISTRY if e.id == "rag-answer-cache")
     assert entry.stage == "dormant"
-    assert entry.launch_target == "15-P"
+    assert entry.launch_target == "16b-P"
+
+
+def test_watched_list_completeness_launch_targets() -> None:
+    """launch-signoff-fix: every one of the four previously-untracked dormant features now
+    declares (or honestly leaves unset) its own launch target -- taken from each feature's
+    own ADR/plan entry, never invented."""
+    by_id = {e.id: e for e in REGISTRY}
+    assert by_id["models-catalog"].launch_target == "16b-P"
+    assert by_id["docgen-bucket"].launch_target == "17-P"
+    assert by_id["data-export"].launch_target == "15-P"
+    # No promotion has actually claimed this feature yet -- its own ADR says so explicitly,
+    # and the brief this fix follows says to report that gap rather than invent one.
+    assert by_id["streaming-v2"].launch_target is None
 
 
 def test_is_launch_target_exceeded_true_at_or_past_current() -> None:
