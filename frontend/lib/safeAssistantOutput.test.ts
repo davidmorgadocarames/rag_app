@@ -22,7 +22,7 @@ function flattenText(nodes: readonly SafeContentNode[]): string {
   return out;
 }
 
-describe("sanitizeHref: scheme/variant table (DEC-215 c)", () => {
+describe("sanitizeHref: scheme/variant table", () => {
   const cases: Array<[string, string, boolean]> = [
     ["plain https", "https://example.com/doc", true],
     ["plain http", "http://example.com/doc", true],

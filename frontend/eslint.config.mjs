@@ -16,7 +16,7 @@ const eslintConfig = [
     ],
   },
   ...nextCoreWebVitals,
-  // Client-side output-rendering hardening (DEC-215 c): fail the build if any future renderer
+  // Client-side output-rendering hardening: fail the build if any future renderer
   // reaches for `dangerouslySetInnerHTML` or a literal `javascript:` string instead of
   // `SafeAssistantOutput.tsx`/`lib/safeAssistantOutput.ts`. `react/no-danger` is provided by
   // the `react` plugin `nextCoreWebVitals` already registers for every `.{js,jsx,ts,tsx}` file

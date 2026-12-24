@@ -1,6 +1,6 @@
 "use client";
 
-// Client-side output-rendering hardening (DEC-215 c). The one React component any future
+// Client-side output-rendering hardening. The one React component any future
 // renderer of model/tool output must use instead of hand-rolling its own escaping promise
 // (`PlanPanel.tsx`, `NotFoundVault.tsx`, `QrCode.tsx` each currently carry their own
 // hand-written "never dangerouslySetInnerHTML" comment -- this is the shared mechanism that
@@ -57,7 +57,7 @@ function renderNode(node: SafeContentNode, key: number): ReactNode {
         </pre>
       );
     case "link":
-      // rel="noopener noreferrer" (T15.11.x-equivalent hygiene, already required by
+      // rel="noopener noreferrer" (standard target="_blank" hygiene, already required by
       // eslint-plugin-react's `jsx-no-target-blank`): `href` is always an already-sanitized
       // http(s)/mailto URL -- `sanitizeAssistantOutput` never produces a `link` node for any
       // other scheme (see `sanitizeHref` in `lib/safeAssistantOutput.ts`).
