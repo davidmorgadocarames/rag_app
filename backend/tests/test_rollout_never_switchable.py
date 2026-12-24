@@ -105,7 +105,7 @@ def test_pinned_ids_that_exist_today_are_still_real_registry_entries() -> None:
 
 
 def test_switchable_defaults_to_false_for_every_entry_that_does_not_opt_in() -> None:
-    """T15.10.7: fail-closed by construction -- every entry added before this block (every
+    """Fail-closed by construction -- every entry added before this change (every
     entry today) stays non-switchable with zero code change."""
     assert all(not entry.switchable for entry in REGISTRY)
 

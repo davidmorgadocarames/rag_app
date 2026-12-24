@@ -130,8 +130,8 @@ defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dorman
 
 `rag_app.rollout` only builds the VALIDATION boundary ("launched ids only") -- the
 PERSISTENT store, the admin-panel UI and the audit log entry for every rollout change are
-all `15-switches-be`'s own table (the project's own execution plan notes that rollout rows
-live in the switches table). That block's write path must call
+a separate, later table (the project's own execution plan notes that rollout rows
+live in the switches table). That later write path must call
 `validate_rollout_target` before every insert/update rather than re-deriving the rule.
 
 **Closed (2026-12-24):** the per-user percentage/group evaluation promised above is now
