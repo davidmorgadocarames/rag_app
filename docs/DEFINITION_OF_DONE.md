@@ -614,13 +614,21 @@ non-empty target restore nothing.
 database on the gate server; three synthetic users with **100,000 messages** each; the real
 API in a child process (pool 5 + 10 overflow); 8 workers of sessions (login, then listings
 and a read; a few stub chat calls — no GPU) while each synthetic user sends
-`DELETE /account` → **request < 200 ms** (median of the three, and each request's work
-outside its COMMIT's WAL flush < 200 ms — a laptop disk flush can stall any commit; every
-sample is printed), 202 with the 14-day constant, token refused and key/email gone right
-after; **pool never exhausted** (peak below capacity, no checkout timeout); **no failed load
-request, no lock error**; the purger as `secrag_purger` (real login) is SIGKILLed mid-way
-(tombstone `running`), an overlapping run is skipped, the next run leaves every tombstone
-**`done`** with 0 rows; the longest purger transaction < 2 s.
+`DELETE /account` → **each request's erasure work, outside the WAL flush of its own
+COMMIT, < 200 ms** (the pass/fail measure; `_erasure_timing`), 202 with the 14-day constant,
+token refused and key/email gone right after; **pool never exhausted** (peak below capacity,
+no checkout timeout); **no failed load request, no lock error**; the purger as
+`secrag_purger` (real login) is SIGKILLed mid-way (tombstone `running`), an overlapping run
+is skipped, the next run leaves every tombstone **`done`** with 0 rows; the longest purger
+transaction < 2 s. A laptop Docker-volume flush can stall any COMMIT by ~0.3–0.9 s
+regardless of erasure work; that time is excluded from the check and is only printed
+(full round trip, informational) with any COMMIT over `FLUSH_STALL_MS` (150 ms) flagged as a
+host-disk outlier — never failed on. The earlier single check (median of the full round
+trip, flush included) was flaky (~2/7 runs) whenever 2 or more of the 3 samples hit a
+flush stall; unit tests (`TestErasureScaleTiming`, no database) cover a real erasure
+slowdown (still fails), a slow-flush-only sample set (passes, reported) and the edge cases
+(one outlier, every sample slow, empty set, a single sample, the no-COMMIT-observed
+sentinel).
 
 `restart-check` (T11.2.8, `scripts/restart_check.sh`; not in `--fast`): the **real**
 `docker-compose.yml` plus `scripts/restart_check.compose.yml`, which swaps the external dev
