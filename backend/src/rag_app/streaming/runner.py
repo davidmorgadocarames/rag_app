@@ -115,6 +115,7 @@ def run_stream_chat_task(
         for event in pipeline:
             task = store.get_task(task_id)
             if task is None:  # the task row vanished (should not happen outside a test)
+                logger.warning("stream v2: task row vanished mid-run; nothing to write to")
                 return
             if task.cancel_requested:
                 _flush_tokens(store, task_id, user_key, batcher)
@@ -165,6 +166,19 @@ def run_stream_chat_task(
                 )
                 store.set_status(task_id, "done")
                 return
+        # The pipeline generator is exhausted (the `for` loop above ran
+        # out of events) WITHOUT ever hitting one of its own terminal `return`s above -- e.g.
+        # an internal `return` inside `answer_question_stream` that is not an exception, so
+        # no `StreamResult` was ever yielded. Falling through here used to leave the task at
+        # whatever status it already had ("running") forever, with no event explaining why.
+        # Same shape as the `except Exception` block right below: one best-effort `error`
+        # event + terminal status.
+        logger.warning("stream v2 task ended with no terminal event (pipeline exhausted)")
+        try:
+            _append(store, task_id, user_key, "error", {"code": "generation_failed"})
+            store.set_status(task_id, "error")
+        except Exception:  # noqa: BLE001 - best effort; the task stays at its last state
+            logger.warning("stream v2: could not record the error event")
     except Exception as exc:  # noqa: BLE001 - surfaced as an `error` event, never a raise
         logger.warning("stream v2 task failed (%s)", type(exc).__name__)
         try:
