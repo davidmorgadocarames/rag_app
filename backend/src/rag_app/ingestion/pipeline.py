@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from rag_app.guardrails import build_corpus_manifest
+from rag_app.hidden_text import reason_codes, scan_document
 from rag_app.ingestion.chunking import chunk_markdown, normalize_markdown
 from rag_app.ingestion.convert import pdf_to_markdown, read_markdown
 
@@ -213,6 +214,22 @@ def run_ingestion(
         slug = item["slug"]
         (markdown_dir / f"{slug}.md").write_text(markdown, encoding="utf-8")
 
+        # T21.4.6 (DEC-212 P39, DEC-213 layered model): the detector runs PER DOCUMENT, not
+        # per chunk -- a PDF's colour/size/bbox/OCG information only exists on the raw file
+        # (`ingestion/convert.py`'s own docstring: `pdf_to_markdown` already discarded all of
+        # that by the time `markdown` above exists), so this must see `source_path` directly.
+        # A hit flags EVERY chunk of this document (document-level granularity, exactly as
+        # the brief's own wording says: "marks affected chunks" of a flagged document) --
+        # correlating a specific span to a specific downstream chunk is not attempted (no
+        # text copy, DEC-213: a flag only adds visibility on top of the existing untrusted-
+        # wrapper control, it never refuses ingestion -- FLAG never REFUSE, same convention
+        # as `rag_app.indexing.scan_for_embedded_instructions`).
+        doc_findings = scan_document(
+            raw_markdown, pdf_path=source_path if item["kind"] == "pdf" else None
+        )
+        doc_hidden_text = bool(doc_findings)
+        doc_reasons = reason_codes(doc_findings)
+
         # DEC-149 (fix round 2, DA-corpus-v2-superset-1 BLOCKER): only a slug that
         # actually collides with the default manifest gets a namespaced id -- every other
         # id (the overwhelming majority, including every default-manifest ingestion
@@ -246,6 +263,11 @@ def run_ingestion(
                     "ordinal": chunk.ordinal,
                     "text": chunk.text,
                     "char_len": chunk.char_len,
+                    # T21.4.6: document-level hidden-text flag (DEC-212 P39) -- NOT hashed by
+                    # `build_corpus_manifest` (it only reads "id"/"text", confirmed by reading
+                    # that function), so this addition does not change the hash manifest.
+                    "hidden_text": doc_hidden_text,
+                    "hidden_text_reasons": doc_reasons,
                 }
             )
             stats.chars += chunk.char_len
