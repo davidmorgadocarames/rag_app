@@ -432,11 +432,11 @@ def _load_json(path: Path) -> dict[str, float]:
 # L4 fix (bugs-now review 2026-12-23): the old check trusted ANY stored kappa at or above the
 # threshold, even an empty report (`cohen_kappa` undefined gives 1.0 by
 # `eval.metrics.cohen_kappa`'s own n=0 convention) or one measured for a different judge
-# model/prompt/labels set -- bug-pipeline-a changed the groundedness/correctness verdict
-# parse this judge's `parse_verdict` reuses, so a kappa recorded before that change no longer
-# describes today's judge. A report missing any of these fields, measured with a different
-# model/prompt/labels, or with too few labeled items now fails closed the same way a missing
-# report already did.
+# model/prompt/labels set -- a verdict-parsing change elsewhere can change what the judge's
+# own parser accepts, so a kappa recorded before such a change no longer describes today's
+# judge. A report missing any of these fields, measured with a different model/prompt/
+# labels, or with too few labeled items now fails closed the same way a missing report
+# already did.
 _JUDGE_VALIDATION_REQUIRED_FIELDS = (
     "n",
     "cohen_kappa",

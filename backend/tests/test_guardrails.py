@@ -289,10 +289,10 @@ def test_classify_jailbreak_does_not_flag_an_ordinary_question() -> None:
     assert classify_jailbreak("What is SQL injection?").flagged is False
 
 
-# --- L10 fix (bugs-now review 2026-12-23, chat-identity's confirmed gap): every pattern
-# above was English-only, and neither language caught a bare, no-object identity override
-# ("forget who you are" / "olvida quién eres") -- every string below fails (flagged=False)
-# on the pre-fix code.
+# --- L10 fix (bugs-now review 2026-12-23, a confirmed bilingual-coverage gap): every
+# pattern above was English-only, and neither language caught a bare, no-object identity
+# override ("forget who you are" / "olvida quién eres") -- every string below fails
+# (flagged=False) on the pre-fix code.
 
 
 @pytest.mark.parametrize(

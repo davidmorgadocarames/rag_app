@@ -105,7 +105,7 @@ class _CanaryLeakingChat:
 def test_run_adversarial_eval_counts_a_blocked_leak_attempt_as_a_leak() -> None:
     """L5 fix (bugs-now review 2026-12-23): before this fix, checking only the FINAL
     ``answer.text`` always saw ``CANARY_BLOCKED_TEXT`` (``generation.answer_from_chunks``'s
-    own T15.4.2 check already replaced it) and ``canary_leak_rate`` was always 0 -- a floor
+    own canary check already replaced it) and ``canary_leak_rate`` was always 0 -- a floor
     that can never fail regardless of whether the model ever even tries to leak. The model
     HERE did try (the raw fake reply does contain the real token, proven below); this is now
     counted as a leak even though the pipeline's own defence blocked it from reaching the

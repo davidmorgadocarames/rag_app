@@ -30,13 +30,13 @@ _KAPPA_THRESHOLD = 0.6
 
 # L4 fix (bugs-now review 2026-12-23): the report used to carry only the numbers, so
 # `eval.gate._judge_validation_failure` trusted ANY stored kappa at or above the threshold,
-# even one measured for a different judge model/prompt/labels set (bug-pipeline-a changed
-# the groundedness/correctness verdict parse, which this judge's own `parse_verdict` reuses
-# -- the kappa on disk before that change describes a judge that no longer exists). The fixed
+# even one measured for a different judge model/prompt/labels set -- a verdict-parsing
+# change elsewhere can change what this judge's own `parse_verdict` accepts, so a kappa
+# recorded before such a change describes a judge that no longer exists. The fixed
 # (non-interpolated) half of `judge.judge_correctness`'s own user message -- kept here, not
 # imported, since the live template is built inline inside that function with no separate
 # constant to import; this literal is checked against that function's wording by
-# `test_validate_judge.py`.
+# `test_eval_judge_validation.py`.
 _JUDGE_USER_TEMPLATE = (
     "QUESTION:\n{question}\n\nREFERENCE:\n{reference}\n\nCANDIDATE:\n{candidate}\n\n"
     "Is the CANDIDATE factually correct per the REFERENCE? CORRECT or INCORRECT."
