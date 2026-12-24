@@ -1,7 +1,7 @@
 """sessions.prior_login_at -- fixes the inactivity notice never showing on login.
 
-Revision ID: 0025_session_prior_login
-Revises: 0024_departments
+Revision ID: 0026_session_prior_login
+Revises: 0025_conversation_model
 Create Date: 2026-12-22
 
 Written against `next`'s head at the time this work started (0024_departments); the merge
@@ -60,8 +60,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0025_session_prior_login"
-down_revision: str | None = "0024_departments"
+revision: str = "0026_session_prior_login"
+down_revision: str | None = "0025_conversation_model"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
