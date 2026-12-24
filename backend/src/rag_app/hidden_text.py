@@ -102,9 +102,9 @@ _BIDI_CHARS = frozenset(
 # recognise a genuine ZWJ emoji sequence (U+200D sitting directly between two emoji
 # codepoints, e.g. a family/profession emoji) so it is never counted as a zero-width-char
 # trap -- a ZWJ anywhere else, and every other zero-width codepoint (zero-width space
-# included), still counts (DA-21-E2a-2b: the shared corpus codepoint table is correct for
-# its own single-line-metadata-field use case but was reused as-is here with no allowance
-# for this detector's very different false-positive budget).
+# included), still counts: the shared corpus codepoint table is correct for its own
+# single-line-metadata-field use case, but this detector has a different false-positive
+# budget (real prose with emoji, which a metadata field never contains).
 _EMOJI_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
     (0x2600, 0x27BF),  # misc symbols & dingbats
     (0x1F1E6, 0x1F1FF),  # regional indicator symbols (flag pairs)
@@ -143,8 +143,7 @@ _STYLE_ATTR_RE = re.compile(r'style\s*=\s*"([^"]*)"|style\s*=\s*\'([^\']*)\'', r
 # Text colour only -- the negative lookbehind keeps this from also matching the "color" tail
 # of a "background-color" declaration (that is a BACKGROUND, parsed separately below): a
 # span's own declared background, not a hard-coded white, is what its text colour must be
-# checked against (DA-21-E2a-2a), same shape the PDF path already has via
-# ``_effective_background``.
+# checked against, same shape the PDF path already has via ``_effective_background``.
 _TEXT_COLOUR_HEX_RE = re.compile(
     r"(?<!background-)color\s*:\s*#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b", re.IGNORECASE
 )
@@ -239,10 +238,10 @@ def _strip_code_regions(markdown: str) -> str:
     fence runs to end-of-document, the same rule a CommonMark-compliant renderer applies) and
     inline `` `code` `` spans before the HTML-hiding checks run: a security-training document
     quoting a real hidden-text payload as a worked example is corpus data to learn from, not a
-    live trap (DA-21-E2a-2c). Zero-width/bidi character counting runs on the ORIGINAL markdown,
-    unaffected by this -- an invisible character is still invisible wherever it sits. Limitation
+    live trap. Zero-width/bidi character counting runs on the ORIGINAL markdown, unaffected by
+    this -- an invisible character is still invisible wherever it sits. Limitation
     (self-reported, acceptable for a soft signal): a 4-space INDENTED code block is not
-    recognised here, only fenced/inline code -- the same scope the review named."""
+    recognised here, only fenced/inline code."""
     out: list[str] = []
     i = 0
     length = len(markdown)
@@ -266,8 +265,8 @@ def _strip_code_regions(markdown: str) -> str:
 def _scan_html_hiding(markdown: str) -> list[Finding]:
     """Raw-HTML-in-Markdown traps: near-white/background-matching colour -- checked against
     the nearest ENCLOSING declared background (a style/tag stack, same shape the PDF path's
-    ``_effective_background`` already has), never a hard-coded white (DA-21-E2a-2a) -- tiny/
-    zero font-size, `display:none`/`visibility:hidden`, and an imperative HTML comment."""
+    ``_effective_background`` already has), never a hard-coded white -- tiny/zero font-size,
+    `display:none`/`visibility:hidden`, and an imperative HTML comment."""
     findings: list[Finding] = []
     background_stack: list[tuple[float, float, float]] = [(1.0, 1.0, 1.0)]
     open_tag_stack: list[str] = []

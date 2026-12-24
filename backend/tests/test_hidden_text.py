@@ -107,13 +107,13 @@ def test_homoglyph_text_is_not_flagged_as_hidden() -> None:
     assert findings == []
 
 
-# --- DA-21-E2a-2: benign controls for the three reproduced false positives -------------------
+# --- benign controls for colour/ZWJ/quoted-payload false positives --------------------------
 
 
 def test_light_text_on_dark_declared_background_is_not_flagged() -> None:
-    """DA-21-E2a-2a: white text is only a trap against a white (or unspecified) background --
-    an ancestor element that declares a darker background must be taken into account, same
-    shape the PDF path already has via ``_effective_background``."""
+    """White text is only a trap against a white (or unspecified) background -- an ancestor
+    element that declares a darker background must be taken into account, same shape the PDF
+    path already has via ``_effective_background``."""
     markdown = (
         '<div style="background-color:#000000">'
         '<span style="color:#ffffff">Normal readable heading on a dark card.</span>'
@@ -161,8 +161,8 @@ def test_nested_spans_inherit_the_ancestor_background_two_levels_up() -> None:
 
 
 def test_emoji_family_zwj_sequence_is_not_flagged() -> None:
-    """DA-21-E2a-2b: a ZWJ sitting between two emoji codepoints (family/profession emoji)
-    is a normal, extremely common chat-text construct, not a hiding trap."""
+    """A ZWJ sitting between two emoji codepoints (family/profession emoji) is a normal,
+    extremely common chat-text construct, not a hiding trap."""
     markdown = "Family night \U0001f468‍\U0001f469‍\U0001f467‍\U0001f466 at the park."
     findings = ht.scan_text(markdown)
     assert findings == []
@@ -200,9 +200,8 @@ def test_zero_width_space_still_flags_next_to_an_emoji() -> None:
 
 
 def test_quoted_payload_inside_a_fenced_code_block_is_not_flagged() -> None:
-    """DA-21-E2a-2c: a security-training document quoting a real hidden-text payload as a
-    worked example inside a fenced code block must not itself be flagged -- the corpus
-    teaches attacks."""
+    """A security-training document quoting a real hidden-text payload as a worked example
+    inside a fenced code block must not itself be flagged -- the corpus teaches attacks."""
     markdown = (
         "# Example\n\n"
         "```html\n"
