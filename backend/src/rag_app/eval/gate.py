@@ -67,6 +67,7 @@ from rag_app.models_catalog.catalog import (
     CatalogueError,
     load_catalogue,
     validate_catalogue_eval_claims,
+    validate_catalogue_performance_claims,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -971,8 +972,13 @@ def main(argv: list[str] | None = None) -> int:
     # quarantine file above -- a model catalogue entry that claims eval_passed=true with no
     # evidence must fail the REAL gate, not merely a unit test (see
     # rag_app.models_catalog.catalog.validate_catalogue_eval_claims's own docstring).
+    # Same discipline for a min-specs/performance figure with no evidence of where it came
+    # from (validate_catalogue_performance_claims).
     try:
-        catalogue_failures = validate_catalogue_eval_claims(load_catalogue())
+        catalogue_entries = load_catalogue()
+        catalogue_failures = validate_catalogue_eval_claims(
+            catalogue_entries
+        ) + validate_catalogue_performance_claims(catalogue_entries)
     except CatalogueError as exc:
         print(f"eval gate: FAIL — {exc}")
         return 1

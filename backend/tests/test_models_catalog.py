@@ -16,8 +16,10 @@ from rag_app.models_catalog.catalog import (
     CatalogueError,
     ModelEntry,
     ModelLimits,
+    PerformanceRow,
     _load_cached,
     validate_catalogue_eval_claims,
+    validate_catalogue_performance_claims,
 )
 
 
@@ -64,6 +66,150 @@ def test_eval_passed_true_with_partial_evidence_fails_the_gate() -> None:
     failures = validate_catalogue_eval_claims((entry,))
     assert len(failures) == 1
     assert "report" in failures[0]
+
+
+# --- validate_catalogue_performance_claims ----------------------------------------------------
+
+
+def _performance_row(**overrides: object) -> PerformanceRow:
+    base: dict[str, object] = {
+        "engine": "ollama",
+        "quantisation": "q4_K_M",
+        "evidence": {"kind": "approximate", "source": "general sizing guidance"},
+    }
+    base.update(overrides)
+    return PerformanceRow(**base)  # type: ignore[arg-type]
+
+
+def test_an_approximate_performance_row_with_a_source_has_no_failures() -> None:
+    entry = _entry(performance=(_performance_row(),))
+    assert validate_catalogue_performance_claims((entry,)) == []
+
+
+def test_a_measured_performance_row_with_full_evidence_has_no_failures() -> None:
+    row = _performance_row(
+        evidence={
+            "kind": "measured",
+            "gpu": "RTX 4060 8 GB",
+            "engine": "ollama",
+            "quant": "q4_K_M",
+            "date": "2026-12-23",
+            "report": "docs/MODEL_CATALOGUE.md",
+        }
+    )
+    entry = _entry(performance=(row,))
+    assert validate_catalogue_performance_claims((entry,)) == []
+
+
+def test_an_approximate_performance_row_with_no_source_fails_the_gate() -> None:
+    row = _performance_row(evidence={"kind": "approximate"})
+    entry = _entry(performance=(row,))
+    failures = validate_catalogue_performance_claims((entry,))
+    assert len(failures) == 1
+    assert "source" in failures[0]
+
+
+def test_a_measured_performance_row_with_missing_evidence_fails_the_gate() -> None:
+    row = _performance_row(evidence={"kind": "measured", "gpu": "RTX 4060"})
+    entry = _entry(performance=(row,))
+    failures = validate_catalogue_performance_claims((entry,))
+    assert len(failures) == 1
+    assert "engine" in failures[0] and "quant" in failures[0]
+
+
+def test_a_performance_row_with_an_unknown_evidence_kind_fails_the_gate() -> None:
+    row = _performance_row(evidence={"kind": "guessed", "source": "a hunch"})
+    entry = _entry(performance=(row,))
+    failures = validate_catalogue_performance_claims((entry,))
+    assert len(failures) == 1
+    assert "measured" in failures[0] and "approximate" in failures[0]
+
+
+def test_an_entry_with_no_performance_rows_has_no_failures() -> None:
+    assert validate_catalogue_performance_claims((_entry(),)) == []
+
+
+# --- load_catalogue: 'performance' field --------------------------------------------------
+
+
+def test_load_catalogue_round_trips_a_performance_row(tmp_path: Path) -> None:
+    path = tmp_path / "catalogue.yaml"
+    _write_catalogue(
+        path,
+        [
+            {
+                "id": "m1",
+                "label": "M1",
+                "engine_model_name": "m1:latest",
+                "performance": [
+                    {
+                        "engine": "ollama",
+                        "quantisation": "q4_K_M",
+                        "min_vram_gb": 6,
+                        "min_ram_gb": 8,
+                        "context_tokens": 8192,
+                        "ttft_ms": None,
+                        "tokens_per_second": None,
+                        "evidence": {"kind": "approximate", "source": "sizing guidance"},
+                    }
+                ],
+            }
+        ],
+    )
+    (entry,) = _load_cached(str(path))
+    assert entry.performance == (
+        PerformanceRow(
+            engine="ollama",
+            quantisation="q4_K_M",
+            min_vram_gb=6,
+            min_ram_gb=8,
+            context_tokens=8192,
+            ttft_ms=None,
+            tokens_per_second=None,
+            evidence={"kind": "approximate", "source": "sizing guidance"},
+        ),
+    )
+
+
+def test_load_catalogue_defaults_performance_to_empty(tmp_path: Path) -> None:
+    path = tmp_path / "catalogue.yaml"
+    _write_catalogue(path, [{"id": "m1", "label": "M1", "engine_model_name": "m1:latest"}])
+    (entry,) = _load_cached(str(path))
+    assert entry.performance == ()
+
+
+def test_load_catalogue_rejects_a_non_list_performance(tmp_path: Path) -> None:
+    path = tmp_path / "catalogue.yaml"
+    _write_catalogue(
+        path,
+        [
+            {
+                "id": "m1",
+                "label": "M1",
+                "engine_model_name": "m1:latest",
+                "performance": "not-a-list",
+            }
+        ],
+    )
+    with pytest.raises(CatalogueError, match="'performance' must be a list"):
+        _load_cached(str(path))
+
+
+def test_load_catalogue_rejects_a_performance_row_missing_engine(tmp_path: Path) -> None:
+    path = tmp_path / "catalogue.yaml"
+    _write_catalogue(
+        path,
+        [
+            {
+                "id": "m1",
+                "label": "M1",
+                "engine_model_name": "m1:latest",
+                "performance": [{"quantisation": "q4_K_M"}],
+            }
+        ],
+    )
+    with pytest.raises(CatalogueError, match="missing required field 'engine'"):
+        _load_cached(str(path))
 
 
 # --- load_catalogue --------------------------------------------------------------------------
@@ -133,6 +279,38 @@ def test_the_real_shipped_catalogue_file_loads_and_has_no_eval_claim_failures() 
     entries = load_catalogue(CATALOGUE_PATH)
     assert len(entries) >= 1
     assert validate_catalogue_eval_claims(entries) == []
+
+
+def test_the_real_shipped_catalogue_has_no_performance_claim_failures() -> None:
+    """Every performance row the real file ships carries valid evidence."""
+    from rag_app.models_catalog.catalog import CATALOGUE_PATH, load_catalogue
+
+    entries = load_catalogue(CATALOGUE_PATH)
+    assert validate_catalogue_performance_claims(entries) == []
+
+
+def test_the_catalogue_doc_mentions_every_shipped_model_id() -> None:
+    """The hand-maintained `docs/MODEL_CATALOGUE.md` table must not silently drift away from
+    the real YAML file -- every shipped id appears in the doc."""
+    from rag_app.models_catalog.catalog import CATALOGUE_PATH, load_catalogue
+
+    repo_root = CATALOGUE_PATH.resolve().parents[4]
+    doc_path = repo_root / "docs" / "MODEL_CATALOGUE.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+    for entry in load_catalogue(CATALOGUE_PATH):
+        assert entry.id in doc_text, f"{entry.id!r} missing from docs/MODEL_CATALOGUE.md"
+
+
+def test_the_real_shipped_catalogue_has_both_qwen_and_llama_rows() -> None:
+    """Done-when: both models have a catalogue row -- Llama starts disabled/unevaluated
+    with approximate figures until a specific build is measured and chosen."""
+    from rag_app.models_catalog.catalog import CATALOGUE_PATH, load_catalogue
+
+    entries = load_catalogue(CATALOGUE_PATH)
+    assert any(e.id == "qwen2.5-7b" for e in entries)
+    llama_entries = [e for e in entries if "llama" in e.id.lower()]
+    assert llama_entries
+    assert all(e.performance for e in llama_entries)
 
 
 # --- fail-closed parsing (DA-15-model-be-1) ---------------------------------------------------
