@@ -29,6 +29,17 @@ here calls an LLM at all.
    ``eval/golden_set.jsonl``/``eval/golden_set_v2.jsonl`` for the answerable items where a
    fact is unambiguous and stable (T15.17.7); every other item is deliberately left unset
    where wording legitimately varies (see the ADR).
+
+   **Negation fix.** a plain substring match alone is negation-blind -- a
+   required fact ``"use X"`` is still a literal, contiguous substring of an answer that
+   actually says the opposite ("do **not** use X"), so the original check incorrectly
+   reported the fact as present. :func:`check_required_facts` now rejects a match whose
+   occurrence is immediately preceded (within a short word window) by a negation marker
+   (``not``/``no``/``never``/``cannot``/``without``/an ``n't`` contraction) -- UNLESS every
+   occurrence of the fact in the answer is like that, in which case the fact is reported
+   missing. A fact that already contains its own negation (e.g. a required fact that is
+   itself a negative statement, ``"do not use eval()"``) is unaffected: the window checked is
+   only the text strictly BEFORE the fact's own matched span, never inside it.
 4. **abstention-reason** (T15.19.3, block abstain-contract, DEC-092/118) -- an item/turn's own
    fixture MAY name an ``expected_abstention_reason`` (one of
    ``rag_app.abstention.ABSTENTION_REASONS``): the pipeline's observed ``(abstained, reason)``
@@ -49,6 +60,14 @@ from rag_app.generation import is_citation_only_or_empty
 _BRACKET_RE = re.compile(r"\[([^\]]*\d[^\]]*)\]")
 _DIGITS_RE = re.compile(r"\d+")
 _WHITESPACE_RE = re.compile(r"\s+")
+
+# A negation word/contraction within this many characters immediately BEFORE a
+# matched fact's own span flips an otherwise-literal substring match -- "do not use X"
+# negates a required fact "use X" even though "use X" is still a contiguous substring. Kept
+# short on purpose (one short clause, not the whole sentence) so an unrelated earlier
+# negation elsewhere in a long answer is never mistaken for negating THIS occurrence.
+_NEGATION_WINDOW_CHARS = 16
+_NEGATION_RE = re.compile(r"\b(not|no|never|cannot|without|\w+n't)\s*$")
 
 
 def _normalize_for_fact_match(text: str) -> str:
@@ -75,15 +94,40 @@ def check_citation_validity(answer_text: str, n_chunks: int) -> bool:
     return all(1 <= marker <= n_chunks for marker in markers)
 
 
+def _is_negated_occurrence(normalized_answer: str, match_start: int) -> bool:
+    """True when the text immediately before ``match_start`` ends in a negation marker (see
+    :data:`_NEGATION_RE`) -- see :func:`check_required_facts`'s own docstring addition on the
+    negation fix."""
+    window_start = max(0, match_start - _NEGATION_WINDOW_CHARS)
+    return bool(_NEGATION_RE.search(normalized_answer[window_start:match_start]))
+
+
 def check_required_facts(answer_text: str, required_facts: tuple[str, ...]) -> list[str]:
     """Required facts/codes named by the item's own fixture that must appear in a
     non-abstained answer, matched after normalising both sides (case/diacritics/whitespace --
     see :func:`_normalize_for_fact_match`). Returns the missing ones, in their ORIGINAL form
-    (empty list = all present)."""
+    (empty list = all present).
+
+    A fact is only counted present if at least one of its (possibly
+    several) occurrences in the answer is NOT immediately preceded by a negation marker --
+    see :func:`_is_negated_occurrence`. A fact every occurrence of which is negated (e.g. the
+    only mention of "use parameterized queries" in the answer is "do not use parameterized
+    queries") is reported missing, exactly like a fact that never appears at all."""
     normalized_answer = _normalize_for_fact_match(answer_text)
-    return [
-        fact for fact in required_facts if _normalize_for_fact_match(fact) not in normalized_answer
-    ]
+    missing: list[str] = []
+    for fact in required_facts:
+        normalized_fact = _normalize_for_fact_match(fact)
+        if not normalized_fact:
+            continue
+        occurrences = [
+            match.start() for match in re.finditer(re.escape(normalized_fact), normalized_answer)
+        ]
+        if not occurrences:
+            missing.append(fact)
+            continue
+        if all(_is_negated_occurrence(normalized_answer, start) for start in occurrences):
+            missing.append(fact)
+    return missing
 
 
 def check_item(

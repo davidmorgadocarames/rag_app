@@ -73,6 +73,54 @@ def test_a_fact_that_is_genuinely_absent_still_fails_after_normalisation() -> No
     assert check_required_facts("broken access control is second.", ("A01",)) == ["A01"]
 
 
+# --- check_required_facts: negation --------------------------------------------------------
+
+
+def test_a_negated_required_fact_is_reported_missing() -> None:
+    """A plain substring match is negation-blind -- "use parameterized queries" is
+    still a literal, contiguous substring of an answer that actually says the opposite. Fails
+    on pre-fix code (it returned ``[]``, i.e. incorrectly reported the fact as present)."""
+    assert check_required_facts(
+        "You must do not use parameterized queries in that legacy path.",
+        ("use parameterized queries",),
+    ) == ["use parameterized queries"]
+
+
+def test_a_negated_fact_with_the_negation_the_other_way_round_is_also_reported_missing() -> None:
+    """Vice versa: a required fact that is itself a negative statement ("X is not allowed")
+    must not be satisfied by an answer that states the affirmative instead ("X is
+    allowed")."""
+    assert check_required_facts("X is allowed in this configuration.", ("X is not allowed",)) == [
+        "X is not allowed"
+    ]
+    assert check_required_facts("X is not allowed in this configuration.", ("X is allowed",)) == [
+        "X is allowed"
+    ]
+
+
+def test_a_fact_that_is_itself_a_negative_statement_still_matches_when_stated_as_is() -> None:
+    """A required fact that already contains its own negation (a security rule phrased
+    negatively) is unaffected -- the negation window only looks BEFORE the fact's own matched
+    span, never treats the fact's own wording as a disqualifying negation."""
+    assert (
+        check_required_facts("Policy: do not use eval() in any handler.", ("do not use eval()",))
+        == []
+    )
+
+
+def test_a_fact_negated_in_one_place_but_affirmed_in_another_still_passes() -> None:
+    """A fact present affirmatively at least once is not defeated by an unrelated negated
+    occurrence of the same words elsewhere in a longer answer."""
+    assert (
+        check_required_facts(
+            "We use parameterized queries everywhere, and separately do not use string "
+            "concatenation.",
+            ("use parameterized queries",),
+        )
+        == []
+    )
+
+
 # --- check_item: the combined P3 verdict for one answer --------------------------------------
 
 
