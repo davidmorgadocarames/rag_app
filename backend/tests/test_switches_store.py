@@ -346,16 +346,14 @@ def test_is_model_retired(db_engine: Engine) -> None:
         assert store.is_model_retired(session, "gpt-4.1-mini") is True
 
 
-# --- per-test restore proof (switches-test-isolation) ---------------------------------------
+# --- per-test restore proof -------------------------------------------------------------
 #
 # ``conftest.py``'s own ``_switches_table_restored`` autouse fixture snapshots/restores the
 # whole table around every ``db`` test -- proven here directly, rather than only by inference
 # from every OTHER test in this file never bothering to clean up after itself: a test that
-# deliberately sets a switch and leaves it "on" (no cleanup, the exact shape of the real bug
-# this block fixes) must not leak into ANY later test, in this file or another, including one
-# that runs alphabetically/definition-order BEFORE it -- fails without the fixture (confirmed
-# against `08afb7b`, this block's own base commit, with `test_account_creation_is_refused_
-# while_frozen` playing the role of "the test that leaks").
+# deliberately sets a switch and leaves it "on" (no cleanup) must not leak into ANY later
+# test, in this file or another, including one that runs alphabetically/definition-order
+# BEFORE it -- fails without the fixture.
 
 
 def test_zz_a_switch_deliberately_left_on_here_does_not_survive_this_test(

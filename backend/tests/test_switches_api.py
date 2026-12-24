@@ -129,9 +129,16 @@ def test_admin_switches_set_then_list_round_trips_and_is_audited(db_engine: Engi
     assert [s["switch_id"] for s in listed["switches"]] == ["chat:pause_all"]
 
     with Session(db_engine) as session:
-        action = session.scalar(select(AdminAction).where(AdminAction.action == "switch_set"))
+        # Narrowed by target (same pattern as `..._clear_removes_it_and_is_audited` below):
+        # this file's own `db_url` is session-scoped, and another file's own switch_set audit
+        # row for a DIFFERENT switch_id could otherwise be the first one this unfiltered query
+        # finds, whenever that file's tests ran earlier in the same session.
+        action = session.scalar(
+            select(AdminAction).where(
+                AdminAction.action == "switch_set", AdminAction.target == "chat:pause_all"
+            )
+        )
         assert action is not None
-        assert action.target == "chat:pause_all"
         assert action.result == "on"
 
     # Fix round 1: this file's own `db_url` is session-scoped (one shared database for every
