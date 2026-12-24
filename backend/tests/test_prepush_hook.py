@@ -69,12 +69,12 @@ def test_push_to_main_runs_full_and_skips_deletions() -> None:
     assert "refs/heads/tmp: deletion" in proc.stdout
 
 
-# CI-M2 (main-gate-evidence): a push to `refs/heads/main` is never skipped just because the
-# SHA is "already known on a remote ref" (a promotion's SHA is always already on
-# `origin/next`) -- it is skipped only when `scripts/cd/gate_status.sh verify <sha>` (no
-# --wait) confirms a `secrag/gate-full` success status for that EXACT sha. These tests use a
-# throwaway repo (never the real clone's hook or `.gate/` state) with a stub
-# `scripts/cd/gate_status.sh`, same pattern as `test_prepush_remote_skip.py`'s `_make_repo`.
+# A push to `refs/heads/main` is never skipped just because the SHA is "already known on a
+# remote ref" (a promotion's SHA is always already on `origin/next`) -- it is skipped only
+# when `scripts/cd/gate_status.sh verify <sha>` (no --wait) confirms a `secrag/gate-full`
+# success status for that EXACT sha. These tests use a throwaway repo (never the real clone's
+# hook or `.gate/` state) with a stub `scripts/cd/gate_status.sh`, same pattern as
+# `test_prepush_remote_skip.py`'s `_make_repo`.
 
 GATE_STATUS_VERIFIED = """#!/usr/bin/env bash
 echo "gate_status: secrag/gate-full=success for $2 (posted by owner) -- deploy allowed"

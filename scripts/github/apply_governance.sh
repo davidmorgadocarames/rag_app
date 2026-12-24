@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# scripts/github/apply_governance.sh -- T15.12.1 (block 15-OSS-gh), extended by
-# main-gate-evidence (CI/supply review 2026-12-23 CI-M2/CI-M3/CI-M5/CI-L8/CI-L9).
+# scripts/github/apply_governance.sh -- T15.12.1 (block 15-OSS-gh)
 #
 # The ONE idempotent script the repository OWNER runs, in their own terminal, to apply the
 # GitHub *settings* that only an account with admin rights on the repo can change (the
@@ -57,11 +56,11 @@
 #
 #   6. Private vulnerability reporting: enabled (see SECURITY.md).
 #
-#   7. Actions permissions (main-actions-pin's settings, encoded here so a later change to
-#      allowed actions/SHA pinning is reviewed the same way as every other governance change):
-#      `allowed_actions=selected`, `sha_pinning_required=true`, and the selected-actions allow
-#      list (GitHub-owned actions + the `docker/setup-buildx-action@*` /
-#      `docker/build-push-action@*` patterns `ci.yml` already SHA-pins).
+#   7. Actions permissions (encoded here so a later change to allowed actions/SHA pinning is
+#      reviewed the same way as every other governance change): `allowed_actions=selected`,
+#      `sha_pinning_required=true`, and the selected-actions allow list (GitHub-owned actions
+#      + the `docker/setup-buildx-action@*` / `docker/build-push-action@*` patterns `ci.yml`
+#      already SHA-pins).
 #
 #   8. First-time-contributor workflow-run approval: GitHub has no REST endpoint for this
 #      setting (Settings > Actions > General > "Fork pull request workflows"); the
@@ -271,7 +270,7 @@ api PATCH "" "$(jq -n '{
 # --- 6: private vulnerability reporting ------------------------------------------------------
 api PUT "private-vulnerability-reporting" ""
 
-# --- 7: actions permissions (main-actions-pin) ---------------------------------------------
+# --- 7: actions permissions ------------------------------------------------------------------
 api PUT "actions/permissions" "$(jq -n '{
   enabled: true,
   allowed_actions: "selected",

@@ -285,7 +285,7 @@ are a human/agent checklist.
   in T11c.E3 without renaming the job). **Right after the promotion
   push** (DA-C-4), check locally that the status really exists for the pushed SHA:
   `bash scripts/cd/gate_status.sh verify <sha> --wait 300 --creator <owner>` → `deploy
-  allowed`. **(DEC-098, 2026-12-10; CI-M2 fix, main-gate-evidence)** `cd.yml` and the rest of
+  allowed`. **(DEC-098, 2026-12-10)** `cd.yml` and the rest of
   the Azure-only CD code were removed from `next`/`main`, not just gated, so nothing
   automated used to enforce this before a promotion — it was a convention the orchestrator
   ran by hand. That gap is now closed on both ends: **`.githooks/pre-push` never skips the
@@ -308,9 +308,9 @@ are a human/agent checklist.
   accepted short-window effects. CD never rolls back; a migration's downgrade is never the
   rollback path. 11a's is in the
   [ADR phase 11 — Rollback](adr/adr_phase11_stability.md#rollback).
-- **Gate status, enforced again since CI-M2 (Phase 11+, D-2026-09-27-7 b; DEC-098,
-  2026-12-10; main-gate-evidence)** — a `--full` PASS on a clean tree publishes the GitHub
-  commit status **`secrag/gate-full` = success for exactly that SHA**
+- **Gate status, enforced again (Phase 11+, D-2026-09-27-7 b; DEC-098, 2026-12-10)** — a
+  `--full` PASS on a clean tree publishes the GitHub commit status
+  **`secrag/gate-full` = success for exactly that SHA**
   (`scripts/cd/gate_status.sh`, via `gh`) exactly as before. Historically, CD's
   `gate-status` job and the `deploy` job themselves refused a SHA whose newest
   `secrag/gate-full` status was missing, not `success`, or not posted by the repository owner

@@ -1,7 +1,7 @@
 """The pre-push hook (DEBT-079 fix, AZ-freeze-fix, 2026-12-10): a commit already reachable
 from a TRUSTED known remote-tracking ref skips the gate (and the --k8s requirement) entirely
--- except for a push to `refs/heads/main` itself, which is never skipped this way (CI-M2,
-see `test_prepush_hook.py` for that case).
+-- except for a push to `refs/heads/main` itself, which is never skipped this way (see
+`test_prepush_hook.py` for that case).
 
 2026-12-10 incident: creating the read-only branch `azure` at an old `main` commit (DEC-098)
 pointed a brand-new ref at a commit that was already pushed (and already gated) long ago --
@@ -14,11 +14,11 @@ ref, so real work stays fail-closed (second test below). Scoped to `origin` only
 tracking ref (a fork, a mirror, a one-off comparison clone) was never gated by this hook on
 that remote, so it must NOT be allowed to skip the gate (last test below).
 
-CI-L10 (main-gate-evidence, 2026-12-23 CI/supply review): "known on origin" must also be
-scoped to the NAMESPACES this hook itself ever gates a push to (`main`, `next`, `azure`,
-`blk/*`, `train/*`) -- never a ref GitHub itself creates and this hook never gated, such as a
-`dependabot/*` branch or a merge queue's `gh-readonly-queue/*`. The safety argument ("a ref
-this same hook already gated on a push to origin") does not hold for those.
+"Known on origin" must also be scoped to the NAMESPACES this hook itself ever gates a push to
+(`main`, `next`, `azure`, `blk/*`, `train/*`) -- never a ref GitHub itself creates and this
+hook never gated, such as a `dependabot/*` branch or a merge queue's
+`gh-readonly-queue/*`. The safety argument ("a ref this same hook already gated on a push to
+origin") does not hold for those.
 
 Same throwaway-repo pattern as `test_k8s_prepush_scope.py`'s `_make_repo` (never touches the
 real clone's hook or `.gate/` state, never runs the real gate — `scripts/gate.sh` is stubbed

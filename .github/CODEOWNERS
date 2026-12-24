@@ -54,11 +54,11 @@
 # The allow-list that tells gitleaks to stop flagging a specific (verified-safe) match.
 /.gitleaksignore                @davidmorgadocarames
 
-# Supply-chain and gate/CI control files (CI-L9, main-gate-evidence): the broader allow-list
-# gitleaks itself runs with, the local pre-commit/gate hooks, Dependabot's own schedule and
-# scope, this inventory file, the Dockerfiles that become the shipped images, the lock files
-# that pin every dependency those images install, the pin/checksum tables the installers use,
-# and the dependency-audit tool the gate's supply-chain step runs.
+# Supply-chain and gate/CI control files: the broader allow-list gitleaks itself runs with,
+# the local pre-commit/gate hooks, Dependabot's own schedule and scope, this inventory file,
+# the Dockerfiles that become the shipped images, the lock files that pin every dependency
+# those images install, the pin/checksum tables the installers use, and the dependency-audit
+# tool the gate's supply-chain step runs.
 /.gitleaks.toml                  @davidmorgadocarames
 /.pre-commit-config.yaml         @davidmorgadocarames
 /.githooks/                      @davidmorgadocarames

@@ -1,5 +1,4 @@
-"""Pytest for scripts/github/apply_governance.sh (T15.12.1, block 15-OSS-gh; extended by
-main-gate-evidence, CI/supply review 2026-12-23 CI-M2/CI-M3/CI-M5/CI-L8/CI-L9).
+"""Pytest for scripts/github/apply_governance.sh (T15.12.1, block 15-OSS-gh).
 
 Runs the real script as a subprocess, with a FAKE `gh` on PATH (never the real one, never
 network) plus the real `jq`, and parses the exact JSON payloads it prints. The fake `gh`
@@ -18,8 +17,8 @@ What it proves:
   - the required checks are exactly the set required today plus the new jobs/status, and
     every context except `secrag/gate-full` is a real job `name:` parsed from
     .github/workflows/ci.yml;
-  - actions permissions (main-actions-pin's settings) and the non-provider secret-scanning
-    pattern backstop (CI-M3) are both written;
+  - actions permissions (SHA pinning required, a selected-actions allow list) and the
+    non-provider secret-scanning pattern backstop (CI-M3) are both written;
   - a failed ruleset lookup aborts --apply before any write (no duplicate ruleset);
   - a snapshot of every current ruleset is saved and rollback commands are printed first;
   - nothing about deployment targets or Azure (DEC-123), and no token is ever printed.
@@ -43,9 +42,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "github" / "apply_governance.sh"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
-# The contexts "main-ci" requires after main-gate-evidence (CI-M2/CI-M5): the live set
-# (read-only GET, 2026-12-22) plus the image/manifests jobs ci.yml already builds and the
-# `secrag/gate-full` commit status (CI-M2 -- not a ci.yml job name, checked separately).
+# The contexts "main-ci" requires now: the live set (read-only GET, 2026-12-22) plus the
+# image/manifests jobs ci.yml already builds and the `secrag/gate-full` commit status (not a
+# ci.yml job name, checked separately).
 JOB_NAME_REQUIRED = {
     "Backend (lint, types, tests incl. DB)",
     "Frontend (lint, types, build)",
@@ -314,9 +313,8 @@ def test_never_prints_a_token(env: dict[str, str]) -> None:
         assert "Authorization" not in stream
 
 
-# CI-L9 (main-gate-evidence): CODEOWNERS must list the supply-chain control files it was
-# missing -- every path cited below must actually exist in the tree (F20), and the owned-path
-# list must name every one of them.
+# CODEOWNERS must list the supply-chain control files it was missing -- every path cited
+# below must actually exist in the tree, and the owned-path list must name every one of them.
 CODEOWNERS = REPO_ROOT / ".github" / "CODEOWNERS"
 CI_L9_PATHS = [
     ".gitleaks.toml",

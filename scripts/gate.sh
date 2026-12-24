@@ -480,12 +480,12 @@ step_adr-links() { need_venv && "$PY" -m rag_app.devtools.adr_links --root "$REP
 # DEBT-026: no public, tracked Markdown file names a private planning file.
 step_private-names() { need_venv && "$PY" -m rag_app.devtools.private_names --root "$REPO_ROOT"; }
 
-# DA-15OSS-7 (main-gate-evidence): scripts/github/test_apply_governance.py used to run only
-# when someone happened to invoke it by hand -- neither the gate nor CI ever ran it, so a
-# regression there (e.g. a dropped required check or bypass actor) protected nothing
-# automatically. The pre-push hook's own tests already live under backend/tests/ and are
-# already covered by the `pytest`/`ci-parity` steps above. Same "standalone pytest file,
-# outside the backend/tests tree" shape as step_backup-drill's test_s3_objlock.py call.
+# scripts/github/test_apply_governance.py used to run only when someone happened to invoke
+# it by hand -- neither the gate nor CI ever ran it, so a regression there (e.g. a dropped
+# required check or bypass actor) protected nothing automatically. The pre-push hook's own
+# tests already live under backend/tests/ and are already covered by the `pytest`/`ci-parity`
+# steps above. Same "standalone pytest file, outside the backend/tests tree" shape as
+# step_backup-drill's test_s3_objlock.py call.
 step_governance() {
   need_venv || return 1
   "$VENV/bin/pytest" -p no:cacheprovider "$REPO_ROOT/scripts/github/test_apply_governance.py"
