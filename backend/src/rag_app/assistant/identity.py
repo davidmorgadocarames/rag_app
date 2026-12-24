@@ -170,10 +170,26 @@ def _feature_is_active(feature_id: str) -> bool:
     right now (``features.is_live``, which reads the ``stage`` field -- ``dormant``/
     ``retired`` are excluded, same as a live request would see). An unknown id (a typo in
     :data:`_USER_FACING_CAPABILITY_IDS`) is treated as inactive, never raises -- a capability
-    sentence must fail closed (silently dropped), not crash the reply."""
+    sentence must fail closed (silently dropped), not crash the reply.
+
+    A ``switchable`` entry ALSO needs its rollout mode to be
+    ``"on"`` (everyone) -- read from the process-wide cache ``rag_app.rollout`` already
+    keeps for :func:`rag_app.rollout.is_enabled_for` (TTL-bounded, refreshed on write; no DB
+    session is threaded through this module's fast, no-LLM-call reply path, so this reads the
+    cache's own implicit default, never forcing a DB round trip here). ``"percentage"``/
+    ``"groups"`` are never advertised (the assistant would otherwise over-claim to the
+    fraction of callers it is NOT enabled for) -- only a flat ``"on"`` makes the sentence
+    appear. A non-switchable id (every security/privacy control, e.g. the erasure sentence
+    above) is unaffected: it stays gated by ``status``/``stage`` alone, exactly as before."""
     for entry in features.REGISTRY:
         if entry.id == feature_id:
-            return entry.status == "enabled" and features.is_live(entry)
+            if not (entry.status == "enabled" and features.is_live(entry)):
+                return False
+            if not entry.switchable:
+                return True
+            from rag_app.rollout import cached_rollout_mode
+
+            return cached_rollout_mode(feature_id) == "on"
     return False
 
 

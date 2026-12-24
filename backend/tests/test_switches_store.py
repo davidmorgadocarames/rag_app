@@ -25,6 +25,28 @@ def _master_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
 
 
+@pytest.fixture()
+def switchable_feature_id(monkeypatch: pytest.MonkeyPatch) -> str:
+    """No real launched feature is switchable today (see
+    ``test_rollout_never_switchable.py``) -- the mode-shape tests below (percentage range,
+    non-empty groups) need a target that CLEARS ``validate_rollout_target`` to reach their
+    own, later checks, so this patches one real entry's ``switchable`` flag, via
+    ``rag_app.rollout``'s own ``REGISTRY`` binding (its lazy lookup reads this at call
+    time)."""
+    import dataclasses
+
+    import rag_app.rollout as rollout_module
+    from rag_app.features import REGISTRY
+
+    feature_id = "stack-health-endpoint"
+    patched = tuple(
+        dataclasses.replace(entry, switchable=True) if entry.id == feature_id else entry
+        for entry in REGISTRY
+    )
+    monkeypatch.setattr(rollout_module, "REGISTRY", patched)
+    return feature_id
+
+
 def _make_admin(session: Session) -> uuid.UUID:
     user = User(email=f"{uuid.uuid4().hex}@example.test", password_hash="x", role="admin")
     session.add(user)
@@ -105,26 +127,30 @@ def test_set_switch_rollout_delegates_to_validate_rollout_target(db_engine: Engi
             )
 
 
-def test_set_switch_rollout_percentage_needs_an_in_range_integer(db_engine: Engine) -> None:
+def test_set_switch_rollout_percentage_needs_an_in_range_integer(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
     with Session(db_engine) as session:
         admin_id = _make_admin(session)
         with pytest.raises(store.SwitchValidationError, match="percentage"):
             store.set_switch(
                 session,
-                switch_id=store.rollout_id("stack-health-endpoint"),
+                switch_id=store.rollout_id(switchable_feature_id),
                 category="rollout",
                 mode="percentage",
                 admin_user_id=admin_id,
             )
 
 
-def test_set_switch_rollout_groups_needs_a_non_empty_list(db_engine: Engine) -> None:
+def test_set_switch_rollout_groups_needs_a_non_empty_list(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
     with Session(db_engine) as session:
         admin_id = _make_admin(session)
         with pytest.raises(store.SwitchValidationError, match="group list"):
             store.set_switch(
                 session,
-                switch_id=store.rollout_id("stack-health-endpoint"),
+                switch_id=store.rollout_id(switchable_feature_id),
                 category="rollout",
                 mode="groups",
                 admin_user_id=admin_id,

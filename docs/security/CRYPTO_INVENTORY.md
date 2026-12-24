@@ -63,6 +63,7 @@ only) and re-hashes in place when the stored hash's own embedded parameters no l
 | `hashlib.sha256` | `guardrails.py:293` | Guardrail-content hash | no |
 | `hashlib.sha256` | `security.py:47` | `hash_token`: stores a hash of verification/reset/session tokens, never the raw token | no (one-way; the token itself is the secret) |
 | `hashlib.sha256` | `security_signoff.py:65` | Sign-off source digest (audit trail, not a secret) | no |
+| `hashlib.sha256` | `rollout.py:249` | Deterministic per-user rollout-percentage bucketing (`sha256(f"{feature_id}:{user_id}") % 100`) — never a secret, never reversed to anything sensitive | no |
 
 ## 6. CSPRNG token generation (`secrets` module)
 

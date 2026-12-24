@@ -129,11 +129,21 @@ defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dorman
 ## Follow-up for `15-switches-be` (soft dependency, not done in this block)
 
 `rag_app.rollout` only builds the VALIDATION boundary ("launched ids only") -- the
-PERSISTENT store, the admin-panel UI, the per-user percentage/group evaluation and the audit
-log entry for every rollout change are all `15-switches-be`'s own table (the project's own
-execution plan notes that rollout rows live in the switches table). That block's write path
-must call
+PERSISTENT store, the admin-panel UI and the audit log entry for every rollout change are
+all `15-switches-be`'s own table (the project's own execution plan notes that rollout rows
+live in the switches table). That block's write path must call
 `validate_rollout_target` before every insert/update rather than re-deriving the rule.
+
+**Closed (2026-12-24):** the per-user percentage/group evaluation promised above is now
+built -- `rag_app.rollout.is_enabled_for` resolves `"percentage"`/`"groups"` server-side,
+per caller; `GET /me/features`'s new `enabled_for_me` field carries that answer to the
+frontend. The validation boundary itself also gained a `switchable` opt-in
+(`FeatureEntry.switchable`, default `False`): a rollout write/read now only ever applies to
+a feature that has explicitly opted in -- every security/privacy/stack/admin control never
+does, by construction, closing a gap a follow-up review found (rollout was writable for ANY
+launched id, including `identity-mfa`/`privacy-asynchronous-erasure`/`admin-api`, with
+nothing in the request path actually reading it). See `docs/adr/adr_phase15_switches.md`'s
+"Rollout enforcement" section for the full design.
 
 ## Self-reported boundaries (not hidden)
 
@@ -149,9 +159,11 @@ must call
   itself is unchanged for that narrower, genuinely-code-free case.
   `backend/tests/test_dormant_security_signoff.py` proves a route-only entry's hash now
   changes when its module's source changes.
-- `isFeatureVisible` (`frontend/lib/features.ts`) treats `"percentage"`/`"groups"` rollout as
-  visible -- the PER-USER evaluation of those two modes (e.g. "is THIS user in the rolled-out
-  10%") is `15-switches-be`'s own server-side answer, not built here.
+- **Fixed (2026-12-24 -- was a self-reported boundary).**
+  `isFeatureVisible` (`frontend/lib/features.ts`) used to treat `"percentage"`/`"groups"`
+  rollout as unconditionally visible, with no per-user evaluation at all. It now reads the
+  backend's own server-computed `enabled_for_me` field directly (`rag_app.rollout.
+  is_enabled_for`) -- the per-user answer this note used to say was not built is.
 - "Only the orchestrator may edit `rag_app.security_signoff.SIGNOFFS`" is a PROCESS rule
   today (reviewed commit), not yet CODEOWNERS-enforced -- `15-OSS-gh` (T15.12.1) is where
   that enforcement lands.

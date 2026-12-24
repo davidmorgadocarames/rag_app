@@ -30,8 +30,15 @@ from typing import Literal
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from rag_app.db.models import Switch
+from rag_app.db.models import Department, Switch
 from rag_app.rollout import ROLLOUT_MODES, RolloutMode, validate_rollout_target
+
+# The fixed half of a rollout `groups` row's vocabulary -- a
+# user's OWN role, never a second source of truth for "what roles exist" (duplicated here,
+# not imported from `rag_app.authz.ROLE_PERMISSIONS`, specifically to avoid a real import
+# cycle: `authz` imports `rag_app.api.auth`, which imports `rag_app.api.deps`, which imports
+# THIS module -- see `rollout.require_rollout`'s own docstring for the same constraint).
+_VALID_ROLE_GROUPS: frozenset[str] = frozenset({"user", "admin"})
 
 SwitchCategory = Literal["chat", "agent_tools", "accounts", "email", "models", "general", "rollout"]
 
@@ -143,8 +150,20 @@ def rollout_id(feature_id: str) -> str:
 # --- validation (the one gate every write goes through) ------------------------------------
 
 
+def _valid_group_codes(session: Session) -> frozenset[str]:
+    """The full vocabulary a rollout ``groups`` row may reference right now -- the
+    fixed role names plus every department ``code`` that currently exists (data-driven, per
+    ``Department``'s own docstring: a future department is a seeded row, never a code
+    change). Queried at WRITE time only (an admin action, not a per-request hot path) so a
+    typo'd or since-deleted department code is refused immediately rather than silently
+    matching nobody forever."""
+    codes = session.scalars(select(Department.code)).all()
+    return _VALID_ROLE_GROUPS | frozenset(codes)
+
+
 def _validate(
     *,
+    session: Session,
     switch_id: str,
     category: str,
     mode: str,
@@ -175,6 +194,12 @@ def _validate(
         if mode == "groups":
             if not groups:
                 raise SwitchValidationError("rollout mode 'groups' needs a non-empty group list")
+            unknown = sorted(set(groups) - _valid_group_codes(session))
+            if unknown:
+                raise SwitchValidationError(
+                    f"rollout mode 'groups' has unknown group(s): {', '.join(unknown)}"
+                    " (must be a role name or an existing department code)"
+                )
         elif groups:
             raise SwitchValidationError("groups is only meaningful for mode='groups'")
         return
@@ -222,7 +247,12 @@ def set_switch(
     constraint). Caller commits and audits (``rag_app.admin_audit.record_admin_action``) in
     the same transaction -- see this module's own docstring."""
     _validate(
-        switch_id=switch_id, category=category, mode=mode, percentage=percentage, groups=groups
+        session=session,
+        switch_id=switch_id,
+        category=category,
+        mode=mode,
+        percentage=percentage,
+        groups=groups,
     )
     row = session.scalar(select(Switch).where(Switch.switch_id == switch_id))
     now = dt.datetime.now(dt.UTC)
