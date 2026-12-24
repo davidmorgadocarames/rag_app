@@ -20,6 +20,12 @@ WITHIN a stage (e.g. ``retrieving``/``embed_query``). Unlike ``add()``/``on_stag
 durations are forwarded straight to ``on_step`` and never added to ``durations_s``, so they
 never appear in the per-answer JSON log line -- that line keeps EXACTLY the stage vocabulary
 it already had (see ``test_no_pii_in_the_timing_record``'s allow-list).
+
+T16.5.4 (block 16-T) reuses the same hooks for per-request tracing: ``recorder`` opens the
+trace's ``request`` root span, ``stage``/``record`` a span per stage and ``step``/``record_step``
+a child span per step (``rag_app.tracing``; anonymous metadata only, a no-op while
+``TRACING_ENABLED`` is off). Like the hooks themselves, spans only exist inside an active
+recorder.
 """
 
 from __future__ import annotations
@@ -32,6 +38,8 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+
+from rag_app import tracing
 
 logger = logging.getLogger("rag_app.timing")
 
@@ -121,12 +129,16 @@ def recorder(
     """Open one timing recorder for the current answer and emit it on exit (always —
     partial data from a failed/interrupted answer is still useful and still carries no PII)."""
     rec = TimingRecorder(streaming=streaming, on_stage=on_stage, on_step=on_step)
-    token = _current.set(rec)
-    try:
-        yield rec
-    finally:
-        _current.reset(token)
-        rec.emit()
+    # T16.5.4: the same recorder is the trace's root span (a no-op while tracing is off).
+    with tracing.span(tracing.ROOT_SPAN, {"secrag.streaming": streaming}):
+        token = _current.set(rec)
+        try:
+            yield rec
+        finally:
+            _current.reset(token)
+            rec.emit()
+            if rec.ttft_s is not None:
+                tracing.set_attributes({"secrag.ttft_ms": round(rec.ttft_s * 1000, 1)})
 
 
 @contextmanager
@@ -136,11 +148,12 @@ def stage(name: str) -> Iterator[None]:
     if rec is None:
         yield
         return
-    start = time.perf_counter()
-    try:
-        yield
-    finally:
-        rec.add(name, time.perf_counter() - start)
+    with tracing.span(tracing.stage_span_name(name), {"secrag.stage": name}):
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            rec.add(name, time.perf_counter() - start)
 
 
 def record(name: str, elapsed_s: float) -> None:
@@ -148,6 +161,7 @@ def record(name: str, elapsed_s: float) -> None:
     rec = _current.get()
     if rec is not None:
         rec.add(name, elapsed_s)
+        tracing.record_span(tracing.stage_span_name(name), elapsed_s, {"secrag.stage": name})
 
 
 @contextmanager
@@ -171,19 +185,20 @@ def step(stage_name: str, step_name: str) -> Iterator[None]:
     if rec is None:
         yield
         return
-    start = time.perf_counter()
-    try:
-        yield
-    except BaseException:
+    with tracing.span(step_name, {"secrag.step_stage": stage_name}):
+        start = time.perf_counter()
         try:
+            yield
+        except BaseException:
+            try:
+                rec.add_step(stage_name, step_name, time.perf_counter() - start)
+            except Exception:
+                logger.exception(
+                    "rag_app.timing.step: failed to record step (%r, %r)", stage_name, step_name
+                )
+            raise
+        else:
             rec.add_step(stage_name, step_name, time.perf_counter() - start)
-        except Exception:
-            logger.exception(
-                "rag_app.timing.step: failed to record step (%r, %r)", stage_name, step_name
-            )
-        raise
-    else:
-        rec.add_step(stage_name, step_name, time.perf_counter() - start)
 
 
 def record_step(stage_name: str, step_name: str, elapsed_s: float) -> None:
@@ -192,6 +207,7 @@ def record_step(stage_name: str, step_name: str, elapsed_s: float) -> None:
     rec = _current.get()
     if rec is not None:
         rec.add_step(stage_name, step_name, elapsed_s)
+        tracing.record_span(step_name, elapsed_s, {"secrag.step_stage": stage_name})
 
 
 def mark_first_token() -> None:

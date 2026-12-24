@@ -74,6 +74,7 @@ only) and re-hashes in place when the stored hash's own embedded parameters no l
 | `secrets.token_hex(16)` | `config.py:605` | `canary_token` default (`Settings`, dev-only guard) | 128 |
 | `secrets.token_bytes(32)` | `email_abuse.py:95` | Per-process HMAC salt for recipient hashing (§3) | 256 |
 | `secrets.token_urlsafe(...)` / `secrets.token_hex(...)` | `admin.py:129`, `devtools/erasure_scale.py`, `devtools/negative_control.py` | Demo-account password; dev-only load-test/negative-control tool fixtures (throwaway emails, db names, in-process secrets for an isolated test database) — never reachable from the running API | n/a |
+| `secrets.token_hex(nbytes)` | `tracing.py:529` | `_new_id`: OTLP trace id (`nbytes=16`) / span id (`nbytes=8`) — a non-secret correlation identifier attached to telemetry spans, never a key, token or anything reversible to one; not security-relevant (CSPRNG used only because a predictable id would let two concurrent requests collide) | 128 (trace) / 64 (span) |
 
 **Not covered by the drift test's regex scan (documented limitation, see the ADR):**
 `mfa.py`'s `pyotp.random_base32()` (TOTP secret, 160 bits) and `secrets.choice` (MFA
