@@ -13,6 +13,13 @@
 import { isAllowedUpstreamPath } from "./bffRoutes.ts";
 import { extractClientIp, signClientIp } from "./clientIp.ts";
 
+// T15.11.3 (15-H-containers): server-only guard -- see bffConfig.ts's own comment for the
+// full reasoning (this module forwards cookies/signs the client IP; it must never run in a
+// browser).
+if (typeof window !== "undefined") {
+  throw new Error("bffProxy.ts is server-only and must never run in the browser");
+}
+
 export interface ProxyRequest {
   method: string;
   path: string; // upstream path, e.g. "/auth/login" -- no "/api" prefix
@@ -111,6 +118,62 @@ const FORWARDED_REQUEST_HEADERS = [
 ];
 const CLIENT_IP_HEADER = "x-secrag-client-ip";
 
+// FE-M1 (bugs-now, 2026-12-23): neither this file nor the backend capped a request body
+// before T15-era review -- an anonymous, CSRF-exempt POST (`/csp-report`) with no declared
+// `Content-Length` could stream an unbounded chunked body all the way to the backend, which
+// buffered the whole thing in memory before its own size check ran. These caps are enforced
+// here too (not only on the backend) so an oversized body never even reaches the upstream
+// `fetch` call. Matches `backend/src/rag_app/api/body_limit.py`'s caps; kept as separate
+// constants on purpose (a Python module and a TypeScript one cannot share a literal).
+const CSP_REPORT_BODY_LIMIT = 8 * 1024;
+const DEFAULT_BODY_LIMIT = 64 * 1024;
+const BODY_LIMIT_OVERRIDES: Record<string, number> = { "/csp-report": CSP_REPORT_BODY_LIMIT };
+// rag_app.csp_report's own contract: a bad/oversized report is ALWAYS a silent 204, never a
+// distinguishable error -- matches `backend/src/rag_app/api/body_limit.py`'s
+// `SILENT_REJECT_PATHS`. Every other route gets a plain 413.
+const SILENT_REJECT_PATHS = new Set<string>(["/csp-report"]);
+
+function bodyLimitFor(path: string): number {
+  return BODY_LIMIT_OVERRIDES[path] ?? DEFAULT_BODY_LIMIT;
+}
+
+function bodyTooLargeResponse(path: string): Response {
+  if (SILENT_REJECT_PATHS.has(path)) return new Response(null, { status: 204 });
+  return jsonResponse(413, "request body too large");
+}
+
+/** Reads `stream` ahead of time, up to `limit + 1` bytes: `null` once the running total
+ * passes `limit` (the caller never forwards it anywhere), otherwise a fresh stream replaying
+ * the exact bytes read -- the only way to know a stream with no declared length stays within
+ * the cap is to read it, and reading stops the moment the cap is exceeded, so memory use is
+ * always bounded by `limit`, never by whatever the client chooses to send. */
+async function readWithinLimit(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+): Promise<ReadableStream<Uint8Array> | null> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      // Without this, the rest of an oversized body is left unread on the underlying
+      // connection -- cancel() tells the source there is nothing more to send.
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+}
+
 function jsonResponse(status: number, detail: string): Response {
   return new Response(JSON.stringify({ detail }), {
     status,
@@ -178,6 +241,20 @@ export async function proxyToBackend(req: ProxyRequest, config: ProxyConfig): Pr
     return jsonResponse(404, "not found");
   }
 
+  const limit = bodyLimitFor(req.path);
+  const declaredLength = req.headers.get("content-length");
+  let body = req.body;
+  if (declaredLength !== null) {
+    const declared = Number(declaredLength);
+    if (!Number.isFinite(declared) || declared > limit) {
+      return bodyTooLargeResponse(req.path);
+    }
+  } else if (body) {
+    const capped = await readWithinLimit(body, limit);
+    if (capped === null) return bodyTooLargeResponse(req.path);
+    body = capped;
+  }
+
   const fetchImpl = config.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
@@ -186,9 +263,9 @@ export async function proxyToBackend(req: ProxyRequest, config: ProxyConfig): Pr
     upstream = await fetchImpl(`${config.backendUrl}${safeEncodedPath(req.path)}${req.search}`, {
       method: req.method,
       headers: buildUpstreamHeaders(req, config),
-      body: req.body,
+      body,
       // Node's fetch (undici) requires `duplex` to send a streamed request body.
-      duplex: req.body ? "half" : undefined,
+      duplex: body ? "half" : undefined,
       signal: controller.signal,
     } as RequestInit & { duplex?: "half" });
   } catch (err) {

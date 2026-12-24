@@ -1,0 +1,27 @@
+# security-lab/k3d/falco/values.yaml — Helm values for the falcosecurity/falco chart,
+# scoped to this lab's k3d target. Not applied here (same convention as
+# ../audit-policy.yaml): the k3d cluster belongs to the orchestrator, who wires these values
+# into a `helm install` when a Falco run starts (see README.md, which pins the chart
+# version). This file's keys match that pinned chart's values schema -- `falco.rules_files`
+# (plural), not the older `falco.rules_file` -- so re-check this file against the pinned
+# chart's own `values.yaml` before the real install if the pin above is ever bumped.
+driver:
+  # Modern eBPF probe -- needs BTF. Confirmed present on this host's kernel
+  # (/sys/kernel/btf/vmlinux) AND inside a running k3d node (Docker-based k3d shares the
+  # host kernel), so plan A applies: no fallback driver, no k8s-API-audit-only substitute.
+  kind: modern_ebpf
+
+collectors:
+  kubernetes:
+    enabled: true
+
+falco:
+  jsonOutput: true
+  rules_files:
+    - /etc/falco/falco_rules.yaml
+    - /etc/falco/rules.d/rules.yaml
+
+# The orchestrator's own `helm install` supplies the custom rule file content with
+# `--set-file customRules.rules\.yaml=security-lab/k3d/falco/rules.yaml` rather than this
+# values file inlining it, so the rule file in this directory stays the one source of truth
+# (no copy to drift out of sync).

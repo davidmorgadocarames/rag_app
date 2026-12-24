@@ -205,8 +205,11 @@ its problems one at a time, at the very end), the script now runs:
    --active-version <rollback_version> --out eval/shadow_report.json`): runs the eval
    against `<new_version>` explicitly, WITHOUT activating it, and writes a per-item diff vs
    the active version's own last results (`pass_to_fail`/`fail_to_pass`/
-   `abstention_reason_changed`/`unchanged`) for human review. A failure to even RUN it (not
-   a finding IN its diff) also refuses to activate.
+   `abstention_reason_changed`/`new_item`/`removed_item`/`unchanged`). **Any `pass_to_fail`
+   item fails this step** (exit 1) unless every one of them was reviewed and passed via
+   `--accept <ids> --accept-ref <ref>` -- `promote_corpus_version.sh` never does, so a
+   real regression here always refuses to activate. A failure to even RUN it (not a finding
+   IN its diff) also refuses to activate.
 
 ```bash
 scripts/promote_corpus_version.sh 2 1
@@ -279,11 +282,20 @@ ingested (step 1 above is also not run in this block, same rule).
   default `rag_app.eval.shadow.run_shadow_exam` reads the ACTIVE version's results from the
   last real gate run's cached `eval/results.json`/`eval/golden_set_v2_results.json` rather
   than re-running it (half the heavy LLM calls, and that run already IS the active
-  version's own, already-verified result) -- if those files are stale (edited golden set,
-  code change, or simply old), the diff compares against an outdated baseline. `--rerun-active`
-  forces a fresh pass when that matters; `promote_corpus_version.sh` does not pass it by
-  default, so a human reviewing `eval/shadow_report.json` should check its own freshness
-  (the gate always overwrites these two files on every run) before trusting the diff.
+  version's own, already-verified result). `--rerun-active` forces a fresh pass when a human
+  wants one regardless. **Resolved automatically otherwise:** `rag_app.eval.gate` now writes
+  the corpus version, both golden-set sha256 hashes and the run's own verdict into both
+  cache files, and `run_shadow_exam` only trusts a cache whose version/hashes match the
+  CURRENT active version and golden sets and whose verdict is `PASS` -- any other case
+  (edited golden set, a different active version, a FAIL/`--update-baseline` run) re-runs the
+  active side instead of comparing against stale data.
+- **The shadow exam blocks promotion, but `--accept` needs the operator to already know the
+  decision reference.** `rag_app.eval.shadow.main` exits non-zero on any
+  `pass_to_fail` item unless every one of them is listed in `--accept` together with
+  `--accept-ref <ref>`; `promote_corpus_version.sh` never passes `--accept` itself, so in
+  practice a real regression must be fixed in the golden set (or the corpus) before a
+  promotion can proceed -- `--accept` exists for the standalone shadow-exam run (skill step
+  3/4), not as a promotion-script flag.
 - **(corpus-eval-process) `scripts/ci/check_ollama_num_parallel.sh` only inspects a NATIVE
   `ollama serve` process** (no `docker inspect` fallback for a containerised Ollama, unlike
   `gate.sh`'s own `require_ollama_num_parallel`) -- this project's documented dev workflow

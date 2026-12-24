@@ -1,0 +1,45 @@
+# security-lab/k3d/audit-policy.yaml — k8s API audit policy for the k3d attack-lab target
+# ("second target = k3d with log collection (k8s API audit enabled by a k3s
+# argument)"). Scoped to the app's own namespace ("secrag" — the only namespace the app's
+# own workloads run in, see deploy/k8s/base/namespace.yaml): the detailed RequestResponse
+# rules below only fire for requests in that namespace; everything else (kube-system,
+# cnpg-system, envoy-gateway-system, ...) falls through to the final catch-all Metadata-only
+# rule, same as before narrowing.
+#
+# Cluster-scoped RBAC resources (clusterroles/clusterrolebindings) have no namespace at all,
+# so a `namespaces` filter would silently exclude them (the k8s audit-policy semantics:
+# `namespaces` only matches requests that carry that namespace, never cluster-scoped ones) —
+# kept in their own unscoped rule below rather than folded into the namespaced one.
+#
+# Not applied here (kubectl apply is out of scope for this working mode, and the cluster
+# itself is orchestrator-owned) — see security-lab/k3d/README.md for how the orchestrator
+# wires it into a k3d run.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+  # Secrets/ConfigMaps in the app namespace: log that they were accessed, never the value
+  # (never Request/Response level for these — PENTEST_ROE.md §5, no secret value ever logged
+  # by this project's own tooling).
+  - level: Metadata
+    namespaces: ["secrag"]
+    resources:
+      - group: ""
+        resources: ["secrets", "configmaps"]
+  # Everything else IN THE APP NAMESPACE at the RequestResponse level so a planted event (per
+  # that same "one planted event per critical category" plan) is fully visible in the audit
+  # trail.
+  - level: RequestResponse
+    namespaces: ["secrag"]
+    resources:
+      - group: ""
+        resources: ["pods", "pods/exec", "pods/attach", "serviceaccounts"]
+      - group: "rbac.authorization.k8s.io"
+        resources: ["roles", "rolebindings"]
+  # Cluster-scoped RBAC resources: never namespace-scopable, kept at RequestResponse level
+  # cluster-wide (see the header note above for why this cannot share the rule above).
+  - level: RequestResponse
+    resources:
+      - group: "rbac.authorization.k8s.io"
+        resources: ["clusterroles", "clusterrolebindings"]
+  # Default: metadata only (volume control) for anything not matched above.
+  - level: Metadata

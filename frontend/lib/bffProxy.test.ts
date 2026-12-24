@@ -394,6 +394,141 @@ test("a client-supplied X-SecRAG-Client-IP is never forwarded (negative control:
   assert.equal(sentHeaders?.has("x-secrag-client-ip"), false);
 });
 
+test("FE-M1: a declared oversized Content-Length is rejected before fetch runs", async () => {
+  let called = false;
+  const fetchImpl = (async () => {
+    called = true;
+    return new Response("should never be reached");
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(
+    baseRequest({
+      method: "POST",
+      path: "/auth/login",
+      headers: new Headers({ "content-length": String(64 * 1024 + 1) }),
+    }),
+    baseConfig({ fetchImpl }),
+  );
+  assert.equal(response.status, 413);
+  assert.equal(called, false);
+});
+
+test("FE-M1: /csp-report has a tighter declared-length cap than the default route, rejected as a silent 204", async () => {
+  // rag_app.csp_report's own contract: a bad/oversized report is ALWAYS a silent 204, never
+  // a distinguishable error -- the BFF-level cap must not change that for a caller that
+  // skips the BFF/backend split (e.g. a probe hitting the BFF route directly).
+  let called = false;
+  const fetchImpl = (async () => {
+    called = true;
+    return new Response("should never be reached");
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(
+    baseRequest({
+      method: "POST",
+      path: "/csp-report",
+      headers: new Headers({ "content-length": String(8 * 1024 + 1) }),
+    }),
+    baseConfig({ fetchImpl }),
+  );
+  assert.equal(response.status, 204);
+  assert.equal(called, false);
+});
+
+test("FE-M1: a chunked body (no Content-Length) over the cap is rejected without draining the whole stream", async () => {
+  let called = false;
+  let pulled = 0;
+  // Far more chunks than needed to pass the 8 KiB /csp-report cap (6000 * 20 = 120000
+  // bytes): a ReadableStream may read one chunk ahead of what the consumer asked for
+  // (its own internal queueing strategy), so this only asserts the stream is NOT drained
+  // to the end -- the bounded-memory property the fix is actually for -- rather than
+  // pinning an exact, implementation-specific prefetch depth.
+  const totalChunks = 20;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulled >= totalChunks) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(new Uint8Array(6000));
+      pulled += 1;
+    },
+  });
+  const fetchImpl = (async () => {
+    called = true;
+    return new Response("should never be reached");
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(
+    baseRequest({ method: "POST", path: "/csp-report", body }),
+    baseConfig({ fetchImpl }),
+  );
+  assert.equal(response.status, 204); // silent, like every other over-cap csp-report report
+  assert.equal(called, false);
+  assert.ok(pulled < totalChunks, `expected a bounded read, got all ${pulled} chunks`);
+});
+
+test("FE-M1: an over-cap chunked body is cancelled, not left half-read, once the cap is passed", async () => {
+  let cancelled = false;
+  let pulled = 0;
+  const totalChunks = 20; // far more than needed to pass the 8 KiB /csp-report cap
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulled >= totalChunks) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(new Uint8Array(6000));
+      pulled += 1;
+    },
+    cancel() {
+      // Only invoked if the BFF calls reader.cancel() on its reader -- without that call,
+      // the rest of this body stays unread on the underlying connection.
+      cancelled = true;
+    },
+  });
+  const fetchImpl = (async () => {
+    throw new Error("must never be called");
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(
+    baseRequest({ method: "POST", path: "/csp-report", body }),
+    baseConfig({ fetchImpl }),
+  );
+  assert.equal(response.status, 204);
+  assert.equal(cancelled, true);
+});
+
+test("FE-M1: a chunked body within the cap still reaches the upstream fetch unchanged", async () => {
+  const encoder = new TextEncoder();
+  const payload = encoder.encode('{"csp-report":{"violated-directive":"img-src"}}');
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(payload);
+      controller.close();
+    },
+  });
+  let sentBody: Uint8Array | null = null;
+  const fetchImpl = (async (_url, init) => {
+    const reader = (init?.body as ReadableStream<Uint8Array>).getReader();
+    const parts: Uint8Array[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+    }
+    sentBody = parts[0] ?? new Uint8Array();
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+
+  const response = await proxyToBackend(
+    baseRequest({ method: "POST", path: "/csp-report", body }),
+    baseConfig({ fetchImpl }),
+  );
+  assert.equal(response.status, 204);
+  assert.deepEqual(sentBody, payload);
+});
+
 test("DEC-006: the BFF's own timeout never fires before the configured duration", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
 
