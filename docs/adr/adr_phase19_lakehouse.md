@@ -25,27 +25,49 @@ request time, and nothing here decides which corpus version is active — only a
 human-reviewed promotion (a manually-triggered load into the live corpus, a later phase of
 work) moves anything from this lakehouse into what the app actually serves.
 
-**One allow-list, enforced at two points.** `lakehouse.catalogue.get_source()` rejects any
-`source_id` outside the catalogue (fetchers can only read a cataloged source), and every
-catalogue row's `personal_data` field must be the literal string `"none"` (checked at load
-time) — the five rejected categories (CVs, e-mail drafts, uploads, conversations, traces,
-images) can never enter this store. The Dagster asset factories (`lakehouse.assets.
+**The allow-list is enforced at THREE points, not two.** `lakehouse.catalogue.get_source()`
+rejects any `source_id` outside the catalogue (fetchers can only read a cataloged source),
+and every catalogue row's `personal_data` field must be the literal string `"none"` (checked
+at load time) — the five rejected categories (CVs, e-mail drafts, uploads, conversations,
+traces, images) can never enter this store. The Dagster asset factories (`lakehouse.assets.
 make_bronze_asset`/`make_nvd_asset`/`make_owasp_family_asset`) call `get_source()` again, at
 DEFINITION-LOAD time: an asset for an unknown `source_id` fails to even load, not just to
-materialize — the earliest point this scope rule can bite.
+materialize. Neither of those two points checks the actual URL an OWASP-family item fetches,
+though — that URL comes from Dagster RUN CONFIG at materialization time, not from the fixed
+catalogue, so it is untrusted input even once the `source_id` itself is known-good. The third
+point, `fetchers.fetch_owasp_family`, validates every item's URL before any network request:
+scheme must be `https`, no userinfo, no IP-literal host, and the host must exactly match
+`OWASP_ALLOWED_HOST` (`raw.githubusercontent.com`, the only host the real corpus fetcher ever
+builds a URL for) — a lookalike/subdomain host, an `http://` downgrade or an embedded
+credential are all refused outright (`UntrustedManifestItemUrl`). The request itself disables
+redirects, so a 3xx response is never followed onto a different host either
+(`RedirectRefused`).
 
-**Append-only with sha256-keyed idempotency, not a dedup-on-write overwrite.**
-`lakehouse.bronze.append_bronze` appends one row per fetched payload, but skips a payload
-whose sha256 is unchanged from the latest known row for the same URL — fetching the same
-upstream document twice yields one row; a genuine upstream change always appends a new row,
-so the table stays a full, append-only history.
+**Append-only with sha256-keyed idempotency, not a dedup-on-write overwrite — and safe under
+concurrent writers.** `lakehouse.bronze.append_bronze` appends one row per fetched payload,
+but skips a payload whose sha256 is unchanged from the latest known row for the same URL —
+fetching the same upstream document twice yields one row; a genuine upstream change always
+appends a new row, so the table stays a full, append-only history. The read-latest/decide/
+write sequence is a check-then-act, and Delta's own optimistic-concurrency commit protocol
+does not prevent two overlapping writers from each independently deciding "no row yet" and
+each appending the same unchanged payload (appending is commutative at the Delta level, so
+both commits simply land as two distinct versions — no conflict is ever raised). The whole
+critical section is instead serialised per `table_uri` with a real OS file lock
+(`filelock.FileLock`) rather than relying on a Delta commit-conflict retry: a lock is simpler
+to reason about and test than depending on exactly how the pinned store's commit semantics
+behave under contention, which is unproven for the real S3 store (the same TF55 evidence gap
+already recorded). This only serialises writers on the same host; real multi-host safety
+still depends on the store's own conditional-PUT support or a single-concurrent-run Dagster
+queue, exactly as already documented.
 
 **Public rate limits get backoff, never a crash.** NVD and CISA both rate-limit (403/429);
 `lakehouse.fetchers._get_with_backoff` retries with exponential backoff instead of raising
-on the first rate-limited response, and only raises `FetchFailed` once the retry budget is
-exhausted. NVD stays keyless by default — an optional API key, if the user typed one into
-their own local `.env`, is sent as a request header but is never written to a log line (a
-fetch failure's own log message names only the URL and HTTP status).
+on the first rate-limited response, honouring a `Retry-After` response header (seconds or
+HTTP-date form, capped at 120 seconds) when the server sends one, and only raises
+`FetchFailed` once the retry budget is exhausted. NVD stays keyless by default — an optional
+API key, if the user typed one into their own local `.env`, is sent as a request header but
+is never written to a log line (a fetch failure's own log message names only the URL and
+HTTP status).
 
 **The re-fetch dry run's hash wording.** `data/corpus_manifest.json`/
 `data/corpus_manifest_extended.json` carry no hash field at all (their fields are `slug,

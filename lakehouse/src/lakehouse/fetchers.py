@@ -19,13 +19,16 @@ time, never the thing that decides which corpus version the app serves.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import requests
 
@@ -34,14 +37,22 @@ from .catalogue import Source, get_source
 logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUSES = frozenset({403, 429})
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 MAX_ATTEMPTS = 5
 BACKOFF_BASE_SECONDS = 1.0
 REQUEST_TIMEOUT_SECONDS = 30
+RETRY_AFTER_MAX_SECONDS = 120.0  # cap: never honour an absurdly long server-requested wait
 
 NVD_DATE_WINDOW = timedelta(days=365 * 3)
 NVD_MAX_RESULTS_PER_PAGE = 2000
 NVD_MAX_TOTAL_RESULTS = 100_000  # plan decision: CVEs for corpus CWEs, last 3 years, <= 100k
 NVD_API_KEY_ENV_VAR = "NVD_API_KEY"  # optional, local .env only -- never a k8s secret, never CI
+
+# The only host every OWASP-family manifest item's URL may point to (the real corpus fetcher,
+# scripts/fetch_corpus.py, only ever builds raw.githubusercontent.com URLs). A manifest item
+# comes from Dagster run config at materialization time, not from the fixed catalogue, so its
+# URL is untrusted input -- see `_validate_owasp_item_url`.
+OWASP_ALLOWED_HOST = "raw.githubusercontent.com"
 
 
 class HttpResponse(Protocol):
@@ -54,8 +65,44 @@ class HttpResponse(Protocol):
 
 class HttpSession(Protocol):
     def get(
-        self, url: str, *, headers: dict[str, str] | None = None, timeout: float | None = None
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        allow_redirects: bool = True,
     ) -> HttpResponse: ...
+
+
+class UntrustedManifestItemUrl(ValueError):
+    """An OWASP-family manifest item's URL failed the scheme/host check -- refused before any
+    network request is made."""
+
+
+class RedirectRefused(RuntimeError):
+    """A fetch that disabled redirects (OWASP-family items) got a 3xx response anyway -- it is
+    never followed."""
+
+
+def _validate_owasp_item_url(url: str) -> None:
+    """https only, no userinfo, no IP-literal host, host must be exactly
+    `OWASP_ALLOWED_HOST` (never a lookalike such as a subdomain or a suffix trick)."""
+    parts = urlsplit(url)
+    if parts.scheme != "https":
+        raise UntrustedManifestItemUrl(f"{url!r}: only https is allowed, got {parts.scheme!r}")
+    if parts.username or parts.password:
+        raise UntrustedManifestItemUrl(f"{url!r}: a URL with userinfo is never allowed")
+    host = parts.hostname or ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise UntrustedManifestItemUrl(f"{url!r}: an IP-literal host is never allowed")
+    if host.lower() != OWASP_ALLOWED_HOST:
+        raise UntrustedManifestItemUrl(
+            f"{url!r}: host {host!r} is not the allowed OWASP host {OWASP_ALLOWED_HOST!r}"
+        )
 
 
 @dataclass(frozen=True)
@@ -76,6 +123,32 @@ class FetchFailed(RuntimeError):
     """A fetch exhausted its retry budget against a retryable (403/429) status."""
 
 
+def _retry_after_seconds(
+    response: HttpResponse, *, now: Callable[[], datetime] = lambda: datetime.now(UTC)
+) -> float | None:
+    """Parses a `Retry-After` response header (seconds or HTTP-date form, RFC 9110 §10.2.3).
+    Returns `None` on an absent or unparseable value (the caller falls back to exponential
+    backoff) or a non-negative number of seconds, capped at `RETRY_AFTER_MAX_SECONDS` so a
+    malicious or misconfigured upstream can never stall a fetch for an absurd duration."""
+    raw = response.headers.get("Retry-After") or response.headers.get("retry-after")
+    if not raw:
+        return None
+    raw = raw.strip()
+    if raw.isdigit():
+        seconds = float(raw)
+    else:
+        try:
+            when = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - now()).total_seconds()
+    return max(0.0, min(seconds, RETRY_AFTER_MAX_SECONDS))
+
+
 def _get_with_backoff(
     session: HttpSession,
     url: str,
@@ -83,14 +156,24 @@ def _get_with_backoff(
     headers: dict[str, str] | None = None,
     max_attempts: int = MAX_ATTEMPTS,
     sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    allow_redirects: bool = True,
 ) -> HttpResponse:
     """GET with exponential backoff on HTTP 403/429 (the NVD/CISA public rate limits) instead
-    of crashing. Never logs `headers` -- an optional API key may be in there (TF51); only the
-    URL and status code ever reach the logger."""
+    of crashing, honouring a `Retry-After` response header when the server sends one. Never
+    logs `headers` -- an optional API key may be in there; only the URL and status code ever
+    reach the logger. When `allow_redirects=False` (the OWASP-family path), a 3xx response is
+    never followed -- it is refused outright (`RedirectRefused`)."""
     attempt = 0
     while True:
         attempt += 1
-        response = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS)
+        response = session.get(
+            url, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS, allow_redirects=allow_redirects
+        )
+        if not allow_redirects and response.status_code in REDIRECT_STATUSES:
+            raise RedirectRefused(
+                f"GET {url} returned a redirect (HTTP {response.status_code}) -- never followed"
+            )
         if response.status_code not in RETRYABLE_STATUSES:
             response.raise_for_status()
             return response
@@ -98,14 +181,18 @@ def _get_with_backoff(
             raise FetchFailed(
                 f"GET {url} failed after {attempt} attempts (last status {response.status_code})"
             )
-        wait = BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
+        retry_after = _retry_after_seconds(response, now=now)
+        wait = (
+            retry_after if retry_after is not None else BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
+        )
         logger.warning(
-            "GET %s got HTTP %s, backing off %.1fs (attempt %d/%d)",
+            "GET %s got HTTP %s, backing off %.1fs (attempt %d/%d)%s",
             url,
             response.status_code,
             wait,
             attempt,
             max_attempts,
+            " [Retry-After honoured]" if retry_after is not None else "",
         )
         sleep(wait)
 
@@ -233,15 +320,23 @@ def fetch_owasp_family(
 ) -> list[FetchedPayload]:
     """Re-fetches each given corpus-v2 manifest item's own URL -- bronze lineage tracking for
     the OWASP document families. The caller selects which items to pass in
-    (`select_manifest_items_for_source`); this function does not filter further."""
+    (`select_manifest_items_for_source`); this function does not filter further.
+
+    Each item's URL is untrusted input (it comes from Dagster run config at materialization
+    time, not from the fixed catalogue): every URL is checked against
+    `_validate_owasp_item_url` BEFORE any network request, and the request itself disables
+    redirects (`RedirectRefused` on any 3xx) so a compromised/misconfigured upstream cannot
+    smuggle the fetch onto a different host via a redirect either."""
     sess = session or requests.Session()
     payloads = []
     for item in manifest_items:
-        response = _get_with_backoff(sess, str(item["url"]))
+        url = str(item["url"])
+        _validate_owasp_item_url(url)
+        response = _get_with_backoff(sess, url, allow_redirects=False)
         payloads.append(
             FetchedPayload(
                 source_id=source.source_id,
-                url=str(item["url"]),
+                url=url,
                 payload=response.content,
                 etag=_etag(response),
                 last_modified=_last_modified(response),

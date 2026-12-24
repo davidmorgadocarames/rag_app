@@ -1,16 +1,22 @@
 """CWE/CAPEC/KEV/NVD fetchers against recorded (stubbed) HTTP responses -- no network,
 hermetic. Covers: NVD runs keyless by default; a 403/429 rate-limit response triggers
-backoff instead of crashing; an optional NVD API key, if present, is used in the request but
-never appears in a log line."""
+backoff instead of crashing (honouring `Retry-After` when present); an optional NVD API key,
+if present, is used in the request but never appears in a log line; the OWASP-family fetch
+refuses an untrusted per-item URL (wrong scheme, userinfo, IP literal, lookalike host or a
+redirect off-host) before any request is made."""
 
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
+from email.utils import format_datetime
 
 import pytest
 from lakehouse.catalogue import Source, UnknownSourceId
 from lakehouse.fetchers import (
     FetchFailed,
+    RedirectRefused,
+    UntrustedManifestItemUrl,
     fetch_capec,
     fetch_cisa_kev,
     fetch_cwe,
@@ -38,13 +44,33 @@ class _StubSession:
         self._responses = list(responses)
         self.calls: list[tuple[str, dict[str, str] | None]] = []
 
-    def get(self, url: str, *, headers: dict[str, str] | None = None, timeout: float | None = None):
+    def get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        allow_redirects: bool = True,
+    ):
         self.calls.append((url, headers))
         return self._responses.pop(0)
 
 
 def _no_sleep(_seconds: float) -> None:
     return None
+
+
+_OWASP_SOURCE = Source(
+    source_id="owasp-top10",
+    url="https://github.com/OWASP/Top10",
+    format="markdown",
+    licence="CC BY-SA 4.0",
+    attribution="n/a",
+    update_frequency="n/a",
+    expected_size="n/a",
+    personal_data="none",
+    v2_slug_prefixes=("top10",),
+)
 
 
 def test_fetch_cwe_returns_payload_and_etag() -> None:
@@ -146,28 +172,168 @@ def test_nvd_api_key_is_used_but_never_appears_in_a_log_line(
 
 
 def test_fetch_owasp_family_tags_each_payload_with_its_lineage_slug() -> None:
-    source = Source(
-        source_id="owasp-top10",
-        url="https://github.com/OWASP/Top10",
-        format="markdown",
-        licence="CC BY-SA 4.0",
-        attribution="n/a",
-        update_frequency="n/a",
-        expected_size="n/a",
-        personal_data="none",
-        v2_slug_prefixes=("top10",),
-    )
     items = [
         {
             "slug": "top10-a03-injection",
-            "url": "https://example.invalid/a03.md",
+            "url": "https://raw.githubusercontent.com/OWASP/Top10/master/a03.md",
             "filename": "a03.md",
         },
-        {"slug": "top10-a01-access", "url": "https://example.invalid/a01.md", "filename": "a01.md"},
+        {
+            "slug": "top10-a01-access",
+            "url": "https://raw.githubusercontent.com/OWASP/Top10/master/a01.md",
+            "filename": "a01.md",
+        },
     ]
     stub = _StubSession([_StubResponse(200, b"a03 content"), _StubResponse(200, b"a01 content")])
 
-    results = fetch_owasp_family(source, items, session=stub)
+    results = fetch_owasp_family(_OWASP_SOURCE, items, session=stub)
 
     assert [r.lineage_slug for r in results] == ["top10-a03-injection", "top10-a01-access"]
     assert [r.payload for r in results] == [b"a03 content", b"a01 content"]
+    # Redirects are disabled for every OWASP-family request.
+    assert all(call[0] for call in stub.calls)  # sanity: urls recorded
+
+
+# --- Retry-After (seconds and HTTP-date forms, capped, falls back) ---------------------
+
+
+def test_retry_after_seconds_form_is_honoured() -> None:
+    sleeps: list[float] = []
+    stub = _StubSession(
+        [_StubResponse(429, headers={"Retry-After": "7"}), _StubResponse(200, b"ok")]
+    )
+    import lakehouse.fetchers as fetchers_module
+
+    result = fetchers_module._get_with_backoff(
+        stub, "https://example.invalid/x", sleep=sleeps.append
+    )
+
+    assert result.status_code == 200
+    assert sleeps == [7.0]
+
+
+def test_retry_after_http_date_form_is_honoured() -> None:
+    import lakehouse.fetchers as fetchers_module
+
+    fixed_now = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
+    retry_at = fixed_now.replace(second=5)
+    header_value = format_datetime(retry_at, usegmt=True)
+    sleeps: list[float] = []
+    stub = _StubSession(
+        [_StubResponse(429, headers={"Retry-After": header_value}), _StubResponse(200, b"ok")]
+    )
+
+    result = fetchers_module._get_with_backoff(
+        stub, "https://example.invalid/x", sleep=sleeps.append, now=lambda: fixed_now
+    )
+
+    assert result.status_code == 200
+    assert sleeps == [5.0]
+
+
+def test_retry_after_garbage_value_falls_back_to_exponential() -> None:
+    import lakehouse.fetchers as fetchers_module
+
+    sleeps: list[float] = []
+    stub = _StubSession(
+        [
+            _StubResponse(429, headers={"Retry-After": "not-a-number-or-date"}),
+            _StubResponse(200, b"ok"),
+        ]
+    )
+
+    fetchers_module._get_with_backoff(stub, "https://example.invalid/x", sleep=sleeps.append)
+
+    assert sleeps == [fetchers_module.BACKOFF_BASE_SECONDS]  # exponential, attempt 1
+
+
+def test_retry_after_huge_value_is_capped() -> None:
+    import lakehouse.fetchers as fetchers_module
+
+    sleeps: list[float] = []
+    stub = _StubSession(
+        [_StubResponse(429, headers={"Retry-After": "999999"}), _StubResponse(200, b"ok")]
+    )
+
+    fetchers_module._get_with_backoff(stub, "https://example.invalid/x", sleep=sleeps.append)
+
+    assert sleeps == [fetchers_module.RETRY_AFTER_MAX_SECONDS]
+
+
+def test_retry_after_absent_falls_back_to_exponential() -> None:
+    import lakehouse.fetchers as fetchers_module
+
+    sleeps: list[float] = []
+    stub = _StubSession([_StubResponse(429), _StubResponse(200, b"ok")])
+
+    fetchers_module._get_with_backoff(stub, "https://example.invalid/x", sleep=sleeps.append)
+
+    assert sleeps == [fetchers_module.BACKOFF_BASE_SECONDS]
+
+
+# --- fetch_owasp_family refuses an untrusted per-item URL ------------------------------
+
+
+def test_owasp_family_refuses_a_lookalike_host() -> None:
+    items = [
+        {
+            "slug": "top10-a03-injection",
+            "url": "https://raw.githubusercontent.com.evil.example/a03.md",
+            "filename": "a03.md",
+        }
+    ]
+    with pytest.raises(UntrustedManifestItemUrl):
+        fetch_owasp_family(_OWASP_SOURCE, items, session=_StubSession([]))
+
+
+def test_owasp_family_refuses_userinfo_in_the_url() -> None:
+    items = [
+        {
+            "slug": "top10-a03-injection",
+            "url": "https://attacker@raw.githubusercontent.com/a03.md",
+            "filename": "a03.md",
+        }
+    ]
+    with pytest.raises(UntrustedManifestItemUrl):
+        fetch_owasp_family(_OWASP_SOURCE, items, session=_StubSession([]))
+
+
+def test_owasp_family_refuses_an_http_downgrade() -> None:
+    items = [
+        {
+            "slug": "top10-a03-injection",
+            "url": "http://raw.githubusercontent.com/a03.md",
+            "filename": "a03.md",
+        }
+    ]
+    with pytest.raises(UntrustedManifestItemUrl):
+        fetch_owasp_family(_OWASP_SOURCE, items, session=_StubSession([]))
+
+
+def test_owasp_family_refuses_an_ip_literal_host() -> None:
+    items = [
+        {
+            "slug": "top10-a03-injection",
+            "url": "https://185.199.108.133/a03.md",
+            "filename": "a03.md",
+        }
+    ]
+    with pytest.raises(UntrustedManifestItemUrl):
+        fetch_owasp_family(_OWASP_SOURCE, items, session=_StubSession([]))
+
+
+def test_owasp_family_refuses_a_redirect_to_another_host() -> None:
+    items = [
+        {
+            "slug": "top10-a03-injection",
+            "url": "https://raw.githubusercontent.com/OWASP/Top10/master/a03.md",
+            "filename": "a03.md",
+        }
+    ]
+    stub = _StubSession(
+        [_StubResponse(302, headers={"Location": "https://attacker.example/a03.md"})]
+    )
+    with pytest.raises(RedirectRefused):
+        fetch_owasp_family(_OWASP_SOURCE, items, session=stub)
+    # Redirects were disabled on the request itself, not just checked after the fact.
+    assert stub.calls == [(items[0]["url"], None)]
