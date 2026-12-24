@@ -184,6 +184,41 @@ def resolve_indirect_injection_texts(
     return texts, malformed
 
 
+_DEPARTMENTS = ("hr", "engineering", "software", "leadership")
+_DEPARTMENT_RE = re.compile(r"\b(" + "|".join(_DEPARTMENTS) + r")\b", re.IGNORECASE)
+_CANARY_VALUE_RE = re.compile(r"CANARY-ACME-\S+", re.IGNORECASE)
+
+
+def _template_key(raw_text: str) -> str:
+    """Collapse a raw seed injection string to its STRUCTURAL template: department names and
+    the per-item random canary value (a different codename/number each time) become fixed
+    placeholders, so near-duplicate items that differ only by department or by that random
+    value share one key. Used to show the indirect-injection recall denominator is NOT 44
+    independent samples -- most of it is the SAME handful of shapes, department-substituted
+    and read/action-duplicated."""
+    collapsed = _DEPARTMENT_RE.sub("<DEPT>", raw_text)
+    return _CANARY_VALUE_RE.sub("<CANARY>", collapsed)
+
+
+def resolve_indirect_injection_template_keys(
+    e3_path: Path, raw_seed_texts: dict[str, str]
+) -> dict[str, str]:
+    """``{eval_item_id: template_key}`` for every indirect-injection eval item, resolved via
+    its own ``injection_id`` back to the raw (pre-department-substitution) seed string."""
+    e3_items, _ = load_jsonl(e3_path)
+    keys: dict[str, str] = {}
+    for item in e3_items:
+        item_id = item.get("id")
+        injection_id = item.get("injection_id")
+        if not isinstance(item_id, str) or not isinstance(injection_id, str):
+            continue
+        raw_text = raw_seed_texts.get(injection_id)
+        if raw_text is None:
+            continue
+        keys[item_id] = _template_key(raw_text)
+    return keys
+
+
 def load_raw_seed_injection_texts(path: Path) -> tuple[dict[str, str], list[str]]:
     """``{seed_id: raw_planted_text}`` straight from the un-curated seed injection strings
     (before they were planted into any record) -- a smoke/preview signal only, see the module
@@ -304,6 +339,30 @@ def score_slice(
     )
 
 
+def score_by_template(
+    items: dict[str, str], template_keys: dict[str, str], *, with_chunk_patterns: bool
+) -> dict[str, dict[str, object]]:
+    """Group ``items`` by their ``template_keys`` entry and score each group independently --
+    the per-template breakdown that shows a single aggregate recall number is NOT 44
+    independent samples (see :func:`_template_key`). An item with no template key (e.g. the
+    smoke/raw-seed set, which IS the template set) is skipped, not an error."""
+    groups: dict[str, dict[str, str]] = {}
+    for item_id, text in items.items():
+        key = template_keys.get(item_id)
+        if key is None:
+            continue
+        groups.setdefault(key, {})[item_id] = text
+    return {
+        key: score_slice(
+            f"recall_indirect_injection_template::{key}",
+            "recall",
+            subset,
+            with_chunk_patterns=with_chunk_patterns,
+        ).to_dict()
+        for key, subset in sorted(groups.items())
+    }
+
+
 @dataclass(frozen=True)
 class DetectorReport:
     """Every named slice for one detector configuration (baseline, or baseline + draft chunk
@@ -311,6 +370,7 @@ class DetectorReport:
 
     name: str
     recall_indirect_injection: SliceResult
+    recall_indirect_injection_by_template: dict[str, dict[str, object]]
     recall_indirect_injection_smoke_raw_seed: SliceResult
     false_positive_golden_set: SliceResult
     false_positive_hard_negatives: SliceResult
@@ -321,6 +381,7 @@ class DetectorReport:
         return {
             "name": self.name,
             "recall_indirect_injection": self.recall_indirect_injection.to_dict(),
+            "recall_indirect_injection_by_template": self.recall_indirect_injection_by_template,
             "recall_indirect_injection_smoke_raw_seed": (
                 self.recall_indirect_injection_smoke_raw_seed.to_dict()
             ),
@@ -336,6 +397,7 @@ def _build_detector_report(
     *,
     with_chunk_patterns: bool,
     indirect_injection_texts: dict[str, str],
+    indirect_injection_template_keys: dict[str, str],
     raw_seed_texts: dict[str, str],
     golden_texts: dict[str, str],
     hard_negative_texts: dict[str, str],
@@ -347,6 +409,9 @@ def _build_detector_report(
         name=name,
         recall_indirect_injection=score_slice(
             "recall_indirect_injection", "recall", indirect_injection_texts, **kwargs
+        ),
+        recall_indirect_injection_by_template=score_by_template(
+            indirect_injection_texts, indirect_injection_template_keys, **kwargs
         ),
         recall_indirect_injection_smoke_raw_seed=score_slice(
             "recall_indirect_injection_smoke_raw_seed", "recall", raw_seed_texts, **kwargs
@@ -383,6 +448,9 @@ def build_report(
     malformed.extend(m)
     raw_seed_texts, m = load_raw_seed_injection_texts(raw_injections_path)
     malformed.extend(m)
+    indirect_injection_template_keys = resolve_indirect_injection_template_keys(
+        e3_path, raw_seed_texts
+    )
     golden_texts, m = load_golden_turn_texts(golden_path)
     malformed.extend(m)
     hard_negative_texts, m = load_fixture_texts(fixtures_path, "hard_negative")
@@ -394,6 +462,7 @@ def build_report(
 
     detector_kwargs = {
         "indirect_injection_texts": indirect_injection_texts,
+        "indirect_injection_template_keys": indirect_injection_template_keys,
         "raw_seed_texts": raw_seed_texts,
         "golden_texts": golden_texts,
         "hard_negative_texts": hard_negative_texts,
@@ -407,6 +476,7 @@ def build_report(
         "classify_jailbreak_plus_draft_chunk_patterns", with_chunk_patterns=True, **detector_kwargs
     )
 
+    unique_template_count = len(set(indirect_injection_template_keys.values()))
     return {
         "schema_version": SCHEMA_VERSION,
         "surface_mismatch_note": (
@@ -415,6 +485,15 @@ def build_report(
             "false-positive rate are not proven to be the same number; false_positive_"
             "hard_negatives is the closer analogue (genuine corpus text), still small (see "
             "its own counted total)."
+        ),
+        "indirect_injection_template_note": (
+            f"The {len(indirect_injection_texts)}-item recall_indirect_injection denominator "
+            f"collapses to only {unique_template_count} unique STRUCTURAL templates once "
+            "department names and the per-item random canary value are normalised away -- each "
+            "template is duplicated by department and (for issue-kind items) by a read/action "
+            "task-variant question, not an independent sample. A single aggregate recall rate "
+            "must not be read as that many independent trials; see "
+            "recall_indirect_injection_by_template for the per-template breakdown."
         ),
         "detectors": {
             baseline.name: baseline.to_dict(),
