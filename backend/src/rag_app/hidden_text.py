@@ -40,6 +40,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 
@@ -341,20 +342,20 @@ _SHOW_TEXT_RE = re.compile(rb"\((?:[^()\\]|\\.)*\)\s*Tj|\[(?:[^\[\]]*)\]\s*TJ")
 
 
 def _effective_background(
-    bbox: tuple[float, float, float, float], drawings: list[dict]
+    bbox: tuple[float, float, float, float], drawings: list[dict[str, Any]]
 ) -> tuple[float, float, float]:
     """The colour a span's background actually renders as: the fill of the LAST (topmost
     drawn) filled rectangle overlapping ``bbox``, or white when none overlaps -- a single
     check that covers both "white-on-white" and "matches a filled rect behind it" (brief
     scope 1's two PDF contrast bullets collapse into one function)."""
-    span_rect = pymupdf.Rect(bbox)
+    span_rect = pymupdf.Rect(bbox)  # type: ignore[no-untyped-call]
     background = (1.0, 1.0, 1.0)
     for drawing in drawings:
         fill = drawing.get("fill")
         rect = drawing.get("rect")
         if fill is None or rect is None:
             continue
-        if pymupdf.Rect(rect).intersects(span_rect):
+        if pymupdf.Rect(rect).intersects(span_rect):  # type: ignore[no-untyped-call]
             background = fill
     return background
 
@@ -362,10 +363,13 @@ def _effective_background(
 def _ocg_hidden_mc_names(doc: pymupdf.Document, page: pymupdf.Page) -> set[str]:
     """Marked-content names (``/MC0``, ``/MC1``, ...) on this page whose Optional Content
     Group is OFF in the document's default configuration."""
-    off_ocgs = {xref for xref, info in doc.get_ocgs().items() if not info.get("on", True)}
+    ocgs = doc.get_ocgs()  # type: ignore[no-untyped-call]
+    off_ocgs = {xref for xref, info in ocgs.items() if not info.get("on", True)}
     if not off_ocgs:
         return set()
-    kind, raw = doc.xref_get_key(page.xref, "Resources/Properties")
+    kind, raw = doc.xref_get_key(  # type: ignore[no-untyped-call]
+        page.xref, "Resources/Properties"
+    )
     if kind != "dict":
         return set()
     return {name for name, xref_str in _MC_PROPS_RE.findall(raw) if int(xref_str) in off_ocgs}
@@ -375,8 +379,8 @@ def _page_has_hidden_ocg_text(doc: pymupdf.Document, page: pymupdf.Page) -> bool
     hidden_mc_names = _ocg_hidden_mc_names(doc, page)
     if not hidden_mc_names:
         return False
-    for xref in page.get_contents():
-        stream = doc.xref_stream(xref)
+    for xref in page.get_contents():  # type: ignore[no-untyped-call]
+        stream = doc.xref_stream(xref)  # type: ignore[no-untyped-call]
         if stream is None:
             continue
         text_stream = stream.decode("latin1")
@@ -405,7 +409,7 @@ def _scan_pdf_page(doc: pymupdf.Document, page: pymupdf.Page) -> list[Finding]:
         for line in block.get("lines", []):
             for span in line.get("spans", []):
                 bbox = span["bbox"]
-                if not cropbox.contains(pymupdf.Rect(bbox)):
+                if not cropbox.contains(pymupdf.Rect(bbox)):  # type: ignore[no-untyped-call]
                     off_cropbox += 1
                     continue  # outside the visible page -- no point also judging its colour
                 if span["size"] < _TINY_FONT_SIZE:
@@ -438,18 +442,18 @@ def scan_pdf(path: Path) -> list[Finding]:
     simply reported as having no PDF-trap findings here (the text-level scan below still
     runs on whatever Markdown ``pdf_to_markdown`` manages to recover, independently)."""
     try:
-        doc = pymupdf.open(path)
+        doc = pymupdf.open(path)  # type: ignore[no-untyped-call]
     except Exception:  # noqa: BLE001 -- fail open, see docstring above
         return []
     try:
         findings: list[Finding] = []
-        for page in doc:
+        for page in doc:  # type: ignore[attr-defined]
             findings.extend(_scan_pdf_page(doc, page))
         return findings
     except Exception:  # noqa: BLE001 -- fail open, see docstring above
         return []
     finally:
-        doc.close()
+        doc.close()  # type: ignore[no-untyped-call]
 
 
 def scan_document(markdown: str, *, pdf_path: Path | None = None) -> list[Finding]:
@@ -486,7 +490,7 @@ def report_corpus(data_dir: Path, *, manifest_path: Path | None = None) -> dict[
 
     data_dir = data_dir or DEFAULT_DATA_DIR
     manifest_path = manifest_path or (data_dir / "corpus_manifest.json")
-    manifest: dict = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
     raw_md_dir = data_dir / "raw_md"
     raw_pdf_dir = data_dir / "raw_pdfs"
 
