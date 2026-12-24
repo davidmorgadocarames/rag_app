@@ -16,12 +16,12 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, delete
 from sqlalchemy.orm import Session
 
 from rag_app.api import registry as feature_registry
 from rag_app.api.app import create_app
-from rag_app.db.models import Switch, User
+from rag_app.db.models import Department, Switch, User
 from rag_app.features import REGISTRY
 from rag_app.rollout import (
     RolloutNotSwitchableError,
@@ -164,6 +164,45 @@ def _clear_rollout_row(db_engine: Engine, feature_id: str) -> None:
         session.commit()
 
 
+def test_request_path_cache_serves_stale_within_ttl_then_refreshes_past_it(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Time-mocked proof for the REQUEST-PATH cache (``is_enabled_for``/
+    ``_cached_rollout_row``): a row changed directly in the DB (simulating a DIFFERENT
+    replica's write, never this process's own ``refresh_rollout_cache`` call) is NOT seen
+    while the cache is still fresh, and IS seen the moment ``time.monotonic`` crosses
+    ``ROLLOUT_CACHE_TTL_SECONDS`` -- the TTL is what bounds the staleness, not a promise of
+    immediate consistency."""
+    import time as time_module
+
+    import rag_app.rollout as rollout_module
+
+    feature_id = f"__test_fixture_ttl_{uuid.uuid4().hex[:8]}__"
+    path = _register_fixture_feature(monkeypatch, feature_id)
+    try:
+        _set_rollout_row(db_engine, feature_id, "on")
+        _user_id, raw = _make_user(db_engine)
+        assert _client().get(path, headers=_cookie(raw)).status_code == 200
+
+        # Flip the row directly (no HTTP admin write -> no refresh_rollout_cache call) --
+        # the cache this process already populated is still fresh, so this must not be
+        # visible yet.
+        _set_rollout_row(db_engine, feature_id, "off")
+        assert _client().get(path, headers=_cookie(raw)).status_code == 200
+
+        # Advance the clock past the TTL with no explicit refresh -- the NEXT read must
+        # re-fetch from the DB and see the new value.
+        real_monotonic = time_module.monotonic()
+        monkeypatch.setattr(
+            rollout_module.time,
+            "monotonic",
+            lambda: real_monotonic + rollout_module.ROLLOUT_CACHE_TTL_SECONDS + 1,
+        )
+        assert _client().get(path, headers=_cookie(raw)).status_code == 404
+    finally:
+        _clear_rollout_row(db_engine, feature_id)
+
+
 def test_fixture_router_404s_when_rollout_is_off(
     db_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -241,7 +280,7 @@ def test_fixture_router_groups_mode_checks_the_callers_own_role(
     feature_id = f"__test_fixture_grp_{uuid.uuid4().hex[:8]}__"
     path = _register_fixture_feature(monkeypatch, feature_id)
     try:
-        _set_rollout_row(db_engine, feature_id, "groups", groups=["admin"])
+        _set_rollout_row(db_engine, feature_id, "groups", groups=["role:admin"])
         _user_id, user_raw = _make_user(db_engine, role="user")
         _admin_id, admin_raw = _make_user(db_engine, role="admin")
 
@@ -249,6 +288,55 @@ def test_fixture_router_groups_mode_checks_the_callers_own_role(
         assert _client().get(path, headers=_cookie(admin_raw)).status_code == 200
     finally:
         _clear_rollout_row(db_engine, feature_id)
+
+
+@pytest.mark.parametrize("department_code", ["admin", "user", "Admin", " admin", "ADMIN "])
+def test_fixture_router_groups_mode_a_department_coded_like_a_role_never_satisfies_the_role(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch, department_code: str
+) -> None:
+    """``ROLE_GROUP_PREFIX``/``DEPARTMENT_GROUP_PREFIX`` keep the two vocabularies disjoint
+    -- a department whose own code equals a role name, or a case/whitespace variant of one,
+    must never satisfy a role-scoped ``groups`` row (or vice versa)."""
+    from rag_app.db.models import UserDepartment
+
+    feature_id = f"__test_fixture_grp_dept_{uuid.uuid4().hex[:8]}__"
+    path = _register_fixture_feature(monkeypatch, feature_id)
+    try:
+        _set_rollout_row(db_engine, feature_id, "groups", groups=["role:admin"])
+        with Session(db_engine) as session:
+            dept = Department(code=department_code, name="role/department collision fixture")
+            session.add(dept)
+            session.flush()
+            plain_user = User(
+                email=f"rollout-dept-collision-{uuid.uuid4().hex[:8]}@example.test",
+                password_hash="x",
+                email_verified=True,
+                role="user",
+            )
+            session.add(plain_user)
+            session.flush()
+            session.add(UserDepartment(user_id=plain_user.id, department_id=dept.id))
+            raw_session = create_session(session, plain_user)
+            session.commit()
+
+        # A plain "user"-role member of a department coded like the "admin" role (any
+        # case/whitespace variant) must still be refused -- the department code is NOT the
+        # role, whatever string it shares.
+        assert _client().get(path, headers=_cookie(raw_session)).status_code == 404
+
+        reset_rollout_cache_for_tests()
+        _set_rollout_row(db_engine, feature_id, "groups", groups=[f"dept:{department_code}"])
+        # The SAME caller IS a member of that exact department -- the department grant
+        # (never the role) now admits them.
+        assert _client().get(path, headers=_cookie(raw_session)).status_code == 200
+    finally:
+        _clear_rollout_row(db_engine, feature_id)
+        # `db_engine`'s own database is session-scoped (shared by every test in the run,
+        # incl. `test_switches_store.py`'s own department-code tests) -- this department's
+        # own `code` column is UNIQUE, so this row must not outlive this test.
+        with Session(db_engine) as session:
+            session.execute(delete(Department).where(Department.code == department_code))
+            session.commit()
 
 
 def test_security_control_router_can_never_carry_a_rollout_binding() -> None:

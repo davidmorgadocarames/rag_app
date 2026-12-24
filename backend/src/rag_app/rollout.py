@@ -32,6 +32,7 @@ own TTL."""
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 import time
 import uuid
@@ -44,6 +45,8 @@ from rag_app.features import REGISTRY, FeatureEntry
 if TYPE_CHECKING:
     from rag_app.db.models import User
 
+logger = logging.getLogger("rag_app.rollout")
+
 RolloutMode = Literal["off", "percentage", "groups", "on"]
 
 ROLLOUT_MODES: tuple[RolloutMode, ...] = ("off", "percentage", "groups", "on")
@@ -52,6 +55,17 @@ ROLLOUT_MODES: tuple[RolloutMode, ...] = ("off", "percentage", "groups", "on")
 # missed an admin write's own refresh-on-write call (a DIFFERENT process) still learns about
 # the change within a bounded, short window -- never unboundedly stale.
 ROLLOUT_CACHE_TTL_SECONDS = 5.0
+
+# DA review: a rollout `groups` row used to check the caller's role and department codes
+# against the SAME, unprefixed string vocabulary -- a department seeded/admin-created with
+# the code "admin" (or "user") would then satisfy a `groups=["admin"]` row meant for the
+# ADMIN ROLE, a real privilege-escalation-shaped collision. Every group value is now
+# NAMESPACED by which vocabulary it names: `ROLE_GROUP_PREFIX` for a role, DEPARTMENT_
+# GROUP_PREFIX for a department code -- the two can never collide, whatever a department is
+# ever named. `rag_app.switches.store` imports both (the write-side validator) rather than
+# redefining them, so the two sides can never drift.
+ROLE_GROUP_PREFIX = "role:"
+DEPARTMENT_GROUP_PREFIX = "dept:"
 
 
 class RolloutValidationError(ValueError):
@@ -152,12 +166,21 @@ def refresh_rollout_cache(session: Session, feature_id: str) -> None:
     refresh_block_ip_cache``). Called by the admin write route right after its own commit;
     a DIFFERENT replica that never saw the write still picks it up within
     :data:`ROLLOUT_CACHE_TTL_SECONDS` of its own next read (see :func:`_cached_rollout_row`).
-    Best-effort: a transient DB problem here is logged by the caller's own request-handling
-    path, never raised past this function -- a refresh failure simply leaves the previous
-    entry in place until the TTL forces a retry."""
+
+    Best-effort and fail-SAFE: a transient DB problem here is logged, never raised past this
+    function, and leaves the cache exactly as it was (missing, or the previous, now-stale
+    entry) -- a problem reading this one row must never crash the caller. A missing/stale
+    entry reads as "not enabled"/"not advertised" everywhere this cache is read (see
+    :func:`_cached_rollout_row`/:func:`cached_rollout_mode`), so a DB outage can only ever
+    make a switchable feature LESS visible, never more -- the fail-safe direction DA review
+    required: an unreachable row must never be read as "on" by default."""
     from rag_app.switches import store  # deferred: store imports from this module
 
-    record = store.get_switch(session, store.rollout_id(feature_id))
+    try:
+        record = store.get_switch(session, store.rollout_id(feature_id))
+    except Exception:  # noqa: BLE001 - best-effort refresh, never crashes the caller
+        logger.warning("rollout cache refresh failed for %s; leaving the cache as-is", feature_id)
+        return
     if record is None or store.is_expired(record):
         mode: RolloutMode = "on"
         percentage: int | None = None
@@ -170,31 +193,53 @@ def refresh_rollout_cache(session: Session, feature_id: str) -> None:
         _rollout_cache[feature_id] = (mode, percentage, groups, time.monotonic())
 
 
-def _cached_rollout_row(session: Session, feature_id: str) -> _CacheRow:
+def _fresh_cache_row(feature_id: str) -> _CacheRow | None:
+    """The cached row for ``feature_id`` IF one exists and is still within
+    :data:`ROLLOUT_CACHE_TTL_SECONDS` of its own last refresh -- ``None`` for "never
+    refreshed at all" and for "stale" alike, so every caller has exactly one fail-safe
+    branch for both ("unknown state") rather than two separately-reasoned-about cases."""
     with _rollout_cache_lock:
         cached = _rollout_cache.get(feature_id)
-    now = time.monotonic()
-    if cached is None or now - cached[3] > ROLLOUT_CACHE_TTL_SECONDS:
-        refresh_rollout_cache(session, feature_id)
-        with _rollout_cache_lock:
-            cached = _rollout_cache[feature_id]
+    if cached is None:
+        return None
+    if time.monotonic() - cached[3] > ROLLOUT_CACHE_TTL_SECONDS:
+        return None
     return cached
 
 
-def cached_rollout_mode(feature_id: str) -> RolloutMode:
+def _cached_rollout_row(session: Session, feature_id: str) -> _CacheRow | None:
+    """Fresh cached row for ``feature_id``, refreshing first when missing/stale. Still
+    ``None`` afterwards means the refresh itself failed (a DB error, see
+    :func:`refresh_rollout_cache`'s own fail-safe) -- the caller (:func:`is_enabled_for`)
+    must then fail safe too, never fall back to an implicit "on"."""
+    fresh = _fresh_cache_row(feature_id)
+    if fresh is not None:
+        return fresh
+    refresh_rollout_cache(session, feature_id)
+    return _fresh_cache_row(feature_id)
+
+
+def cached_rollout_mode(feature_id: str) -> RolloutMode | None:
     """A cache-ONLY read of ``feature_id``'s rollout mode: no DB session, no
     refresh-on-miss (unlike :func:`_cached_rollout_row`, which a request-path caller with a
-    live session always has) -- returns the cache's own implicit default (``"on"``) for an
-    id this process has never refreshed yet. Used by ``assistant.identity``'s capability
-    text, which has no DB session on its fast, zero-LLM-call reply path (see that module's
-    own docstring): a switchable feature with no admin write yet is correctly treated as
-    fully ``"on"`` (the same default an eventual refresh would compute anyway); once ANY
-    session-bearing caller (a real ``/me/features``/rollout-gated request, or the admin
-    write route itself) has refreshed this feature at least once in this process, this
-    reader sees the real value too, with no cache of its own to go stale separately."""
-    with _rollout_cache_lock:
-        cached = _rollout_cache.get(feature_id)
-    return cached[0] if cached is not None else "on"
+    live session always has). Used by ``assistant.identity``'s capability text, which has no
+    DB session on its fast, zero-LLM-call reply path (see that module's own docstring).
+
+    Returns ``None`` -- never a guessed mode -- for "never refreshed by any session-bearing
+    caller in this process" AND for "refreshed once, but that refresh is now older than
+    :data:`ROLLOUT_CACHE_TTL_SECONDS`" alike: a capability must never be ADVERTISED on an
+    unknown or stale state (DA review: the previous version defaulted an unrefreshed/stale
+    entry to ``"on"`` with no TTL of its own, so a replica could keep advertising a
+    since-switched-off feature forever). The caller treats ``None`` as "not enabled" -- the
+    safe direction, since this is capability ADVERTISING, never enforcement (a caller that
+    genuinely IS in the rolled-out set still reaches the route itself; only the text that
+    PROMISES the capability up front is ever suppressed by this). Once ANY session-bearing
+    caller (a real ``/me/features``/rollout-gated request, or the admin write route itself)
+    refreshes this feature, this reader sees that real value immediately, and keeps seeing
+    it until it goes stale again -- no cache of its own to go stale separately from the one
+    the request path already maintains."""
+    cached = _fresh_cache_row(feature_id)
+    return cached[0] if cached is not None else None
 
 
 def reset_rollout_cache_for_tests() -> None:
@@ -210,9 +255,16 @@ def _user_group_codes(user: User) -> frozenset[str]:
     rollout ``groups`` row is checked against (see :func:`is_enabled_for`). Lazily reads
     ``user.departments`` through the SAME session the request already has open (a request
     gated by :func:`require_rollout` always has one); a user with no department membership
-    at all simply has one group (their role)."""
-    codes = {user.role}
-    codes.update(department.code for department in (user.departments or ()))
+    at all simply has one group (their role).
+
+    Each code is namespaced (:data:`ROLE_GROUP_PREFIX`/:data:`DEPARTMENT_GROUP_PREFIX`) so a
+    department named the same as a role (e.g. a department literally coded ``"admin"``) can
+    never satisfy a ``groups`` row meant for the ADMIN role, or vice versa -- the two
+    vocabularies share no string at all, by construction, whatever either is ever named."""
+    codes = {f"{ROLE_GROUP_PREFIX}{user.role}"}
+    codes.update(
+        f"{DEPARTMENT_GROUP_PREFIX}{department.code}" for department in (user.departments or ())
+    )
     return frozenset(codes)
 
 
@@ -234,13 +286,20 @@ def is_enabled_for(session: Session, feature_id: str, user: User) -> bool:
       ``sha256(f"{feature_id}:{user_id}")`` (stable across requests/replicas, no per-user
       state stored); ``"groups"`` checks the caller's own role + department codes against
       the row's ``groups`` list.
+    - the cache genuinely cannot say (a DB error on refresh, with nothing fresh already
+      cached -- see :func:`_cached_rollout_row`): ``False``, the same fail-safe direction
+      every other unknown-state case here already takes -- an unreachable row must never be
+      read as "on" by default.
     """
     entry = next((e for e in REGISTRY if e.id == feature_id), None)
     if entry is None or entry.stage != "launched":
         return False
     if not entry.switchable:
         return True
-    mode, percentage, groups, _fetched_at = _cached_rollout_row(session, feature_id)
+    row = _cached_rollout_row(session, feature_id)
+    if row is None:
+        return False
+    mode, percentage, groups, _fetched_at = row
     if mode == "on":
         return True
     if mode == "off":

@@ -31,14 +31,24 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from rag_app.db.models import Department, Switch
-from rag_app.rollout import ROLLOUT_MODES, RolloutMode, validate_rollout_target
+from rag_app.rollout import (
+    DEPARTMENT_GROUP_PREFIX,
+    ROLE_GROUP_PREFIX,
+    ROLLOUT_MODES,
+    RolloutMode,
+    validate_rollout_target,
+)
 
 # The fixed half of a rollout `groups` row's vocabulary -- a
 # user's OWN role, never a second source of truth for "what roles exist" (duplicated here,
 # not imported from `rag_app.authz.ROLE_PERMISSIONS`, specifically to avoid a real import
 # cycle: `authz` imports `rag_app.api.auth`, which imports `rag_app.api.deps`, which imports
 # THIS module -- see `rollout.require_rollout`'s own docstring for the same constraint).
-_VALID_ROLE_GROUPS: frozenset[str] = frozenset({"user", "admin"})
+# Namespaced with `ROLE_GROUP_PREFIX` (DA review): a department whose code happens to equal
+# a role name (e.g. one literally coded "admin") must never satisfy a role-scoped group.
+_VALID_ROLE_GROUPS: frozenset[str] = frozenset(
+    {f"{ROLE_GROUP_PREFIX}user", f"{ROLE_GROUP_PREFIX}admin"}
+)
 
 SwitchCategory = Literal["chat", "agent_tools", "accounts", "email", "models", "general", "rollout"]
 
@@ -152,13 +162,14 @@ def rollout_id(feature_id: str) -> str:
 
 def _valid_group_codes(session: Session) -> frozenset[str]:
     """The full vocabulary a rollout ``groups`` row may reference right now -- the
-    fixed role names plus every department ``code`` that currently exists (data-driven, per
-    ``Department``'s own docstring: a future department is a seeded row, never a code
-    change). Queried at WRITE time only (an admin action, not a per-request hot path) so a
-    typo'd or since-deleted department code is refused immediately rather than silently
-    matching nobody forever."""
+    fixed, namespaced role names plus every department ``code`` that currently exists,
+    namespaced the SAME way `rag_app.rollout._user_group_codes` reads a caller's own
+    membership (data-driven, per ``Department``'s own docstring: a future department is a
+    seeded row, never a code change). Queried at WRITE time only (an admin action, not a
+    per-request hot path) so a typo'd or since-deleted department code is refused
+    immediately rather than silently matching nobody forever."""
     codes = session.scalars(select(Department.code)).all()
-    return _VALID_ROLE_GROUPS | frozenset(codes)
+    return _VALID_ROLE_GROUPS | frozenset(f"{DEPARTMENT_GROUP_PREFIX}{code}" for code in codes)
 
 
 def _validate(

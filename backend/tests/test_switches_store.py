@@ -157,6 +157,60 @@ def test_set_switch_rollout_groups_needs_a_non_empty_list(
             )
 
 
+def test_set_switch_rollout_groups_rejects_an_unprefixed_name(
+    db_engine: Engine, switchable_feature_id: str
+) -> None:
+    """DA review: a bare, unnamespaced role/department string (e.g. ``"admin"``, the shape
+    the pre-fix code accepted) is now an "unknown group" -- the admin must say which
+    vocabulary (``role:``/``dept:``) they mean."""
+    with Session(db_engine) as session:
+        admin_id = _make_admin(session)
+        with pytest.raises(store.SwitchValidationError, match="unknown group"):
+            store.set_switch(
+                session,
+                switch_id=store.rollout_id(switchable_feature_id),
+                category="rollout",
+                mode="groups",
+                admin_user_id=admin_id,
+                groups=["admin"],
+            )
+
+
+@pytest.mark.parametrize("department_code", ["accounting", "Accounting", " accounting", "SALES "])
+def test_set_switch_rollout_groups_accepts_a_real_department_code_namespaced(
+    db_engine: Engine, switchable_feature_id: str, department_code: str
+) -> None:
+    """A real, existing department code (any case/whitespace it was actually seeded with --
+    no normalisation happens anywhere, same as the pre-existing ``Department.code`` column
+    itself) is accepted VERBATIM as ``dept:<code>``. The actual role/department NAMESPACE
+    collision this exists to guard against (a department literally coded ``"admin"``) is
+    proven end to end, through the real read side, by
+    ``backend/tests/test_rollout_enforce.py::
+    test_fixture_router_groups_mode_a_department_named_admin_never_satisfies_the_admin_role``
+    -- not repeated here, since ``role:admin``/``role:user`` are themselves always valid
+    group names (they ARE real roles), so asserting their refusal for a same-named
+    department would be testing the wrong thing."""
+    from rag_app.db.models import Department
+
+    with Session(db_engine) as session:
+        admin_id = _make_admin(session)
+        session.add(Department(code=department_code, name="department-code fixture"))
+        session.flush()
+
+        record = store.set_switch(
+            session,
+            switch_id=store.rollout_id(switchable_feature_id),
+            category="rollout",
+            mode="groups",
+            admin_user_id=admin_id,
+            groups=[f"dept:{department_code}"],
+        )
+        assert record.groups == (f"dept:{department_code}",)
+        # Never committed (same discipline as every other test here reading/writing
+        # against the session-scoped shared database) -- the `with Session(...)` block
+        # closing without a commit discards this test's Department row and switch write.
+
+
 # --- round trip, expiry, clear -----------------------------------------------------------
 
 
