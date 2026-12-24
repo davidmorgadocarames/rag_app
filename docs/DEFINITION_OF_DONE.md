@@ -372,7 +372,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 |---|---|---|---|
 | `k8s-chaos` | 300 s | `k8s-restart-check` | 10 s (SKIP today) |
 | `k8s-autoscale` | 10 s (SKIP today) | `k8s-eval` | 10 s (SKIP today) |
-| `k8s-policies` | 10 s (SKIP today) | | |
+| `k8s-policies` | 10 s (SKIP today) | `lakehouse` | 300 s |
 
 `manifests` (T16.1.7, fast tier + CI's `cheap-checks` job): `kustomize build` of both overlays
 (`--load-restrictor LoadRestrictionsNone` — the roles Job's `configMapGenerator` reads
@@ -442,6 +442,21 @@ exists yet (self-reported boundary, 16-B-fix) — there is no real backend to ex
 against in-cluster. None of these ever manage the k3d cluster's own lifecycle (bring-up/
 tear-down stays the operator's explicit, separate step, for RAM reasons when a concurrent
 block's `--full` needs the same Docker Desktop budget).
+
+`lakehouse` (Phase 19 bronze): runs `lakehouse/`'s own unit tests in its own venv
+(`lakehouse/.venv`, never the backend venv), pinned-deps (`pip-audit` over
+`lakehouse/requirements.lock.txt`) and `ruff` check/format over `lakehouse/` (closing a
+previously recorded gap in that project's own gate coverage), then — against the real
+lakehouse S3 store, via
+`kubectl port-forward` — a re-fetch dry run that never writes a bronze row: it re-fetches
+every OWASP-family corpus-v2 manifest item over the network and compares its sha256 against
+the sha256 of the local raw file the manifest already points to (`data/raw_md*/<filename>`,
+keyed by slug; the corpus manifests carry no hash field, so this is the resolved wording for
+"hashes match"). Zero compared items is always a FAIL, never a silent pass. The git-ignored
+`data/corpus_manifest_extended.json` is copied in from `MAIN_ROOT` first when absent. Fails
+the same way as `k8s-chaos` when no cluster is reachable, and again if the lakehouse identity
+has not been sealed yet or the bucket does not exist (self-reported boundaries, see
+`lakehouse/README.md`).
 
 **Pre-push `--k8s` scoping (T16.1.8; `^scripts/k8s/`/`^backend/tests/test_k8s_` added
 DEBT-083, block `gate-nodemods`).** `.githooks/pre-push` additionally requires a

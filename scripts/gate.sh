@@ -223,6 +223,7 @@ k8s-policies       10
 k8s-restart-check  10
 k8s-eval           10
 k8s-backup-objlock 60
+lakehouse         300
 "
 k8s_step_names() { awk 'NF==2 {print $1}' <<<"$K8S_STEP_TABLE"; }
 k8s_step_budget() { awk -v n="$1" 'NF==2 && $1==n {print $2}' <<<"$K8S_STEP_TABLE"; }
@@ -880,6 +881,75 @@ step_k8s-backup-objlock() {
     rc="${PIPESTATUS[0]}"
     [ "$rc" = 0 ] || { echo "  FAIL: verify-auth-enforced against the in-cluster seaweedfs (rc $rc)"; exit 1; }
     echo "  in-cluster SeaweedFS Object Lock parity proven (test bucket $bucket, never the real secrag-backups)"
+  )
+}
+
+# lakehouse/ unit tests (own venv, history/audit scope -- see lakehouse/README.md) +
+# pinned-deps/ruff (a previously recorded gap in that project's own gate coverage) + a
+# re-fetch dry run against the real lakehouse S3 store (never writes a bronze row -- see
+# lakehouse/scripts/refetch_dry_run.py's own header). Runs in a SUBSHELL for the port-forward
+# for the same leaking-trap reason as step_k8s-backup-objlock's own comment.
+step_lakehouse() {
+  command -v kubectl >/dev/null || { missing_tool "kubectl (scripts/k8s/install-tools.sh kubectl)"; return; }
+  k8s_cluster_reachable || { echo "  FAIL: no k3d cluster reachable -- run scripts/k8s/cluster-up.sh first"; return 1; }
+
+  local lakehouse_py="$REPO_ROOT/lakehouse/.venv/bin/python"
+  [ -x "$lakehouse_py" ] || {
+    missing_tool "lakehouse/.venv (cd lakehouse && uv venv --python 3.12 .venv && uv pip sync requirements.lock.txt --python .venv/bin/python && uv pip install --python .venv/bin/python pytest==8.3.4)"
+    return
+  }
+  need_venv || return 1
+
+  echo "  lakehouse/: pinned-deps (pip-audit) + ruff"
+  "$VENV/bin/python" -m pip_audit -r "$REPO_ROOT/lakehouse/requirements.lock.txt" --no-deps --disable-pip 2>&1 | sed 's/^/  /'
+  local audit_rc="${PIPESTATUS[0]}"
+  "$VENV/bin/python" -m ruff check "$REPO_ROOT/lakehouse" --config "$REPO_ROOT/backend/pyproject.toml" 2>&1 | sed 's/^/  /'
+  local ruff_rc="${PIPESTATUS[0]}"
+  "$VENV/bin/python" -m ruff format --check "$REPO_ROOT/lakehouse" --config "$REPO_ROOT/backend/pyproject.toml" 2>&1 | sed 's/^/  /'
+  local fmt_rc="${PIPESTATUS[0]}"
+  { [ "$audit_rc" = 0 ] && [ "$ruff_rc" = 0 ] && [ "$fmt_rc" = 0 ]; } \
+    || { echo "  FAIL: lakehouse/ pinned-deps or ruff check failed"; return 1; }
+
+  echo "  lakehouse/tests/ (own venv)"
+  (cd "$REPO_ROOT/lakehouse" && PYTHONPATH=src "$lakehouse_py" -m pytest tests/ -p no:cacheprovider) 2>&1 | sed 's/^/  /'
+  local test_rc="${PIPESTATUS[0]}"
+  [ "$test_rc" = 0 ] || { echo "  FAIL: lakehouse/tests/"; return 1; }
+
+  kubectl -n "$K8S_NS" wait --for=condition=Available deployment/lakehouse-s3 --timeout=60s \
+    || { echo "  FAIL: lakehouse-s3 Deployment never became Available"; return 1; }
+
+  local access_key secret_key
+  access_key="$(kubectl -n "$K8S_NS" get secret lakehouse-credentials -o jsonpath='{.data.ACCESS_KEY_ID}' 2>/dev/null | base64 -d)"
+  secret_key="$(kubectl -n "$K8S_NS" get secret lakehouse-credentials -o jsonpath='{.data.SECRET_ACCESS_KEY}' 2>/dev/null | base64 -d)"
+  [ -n "$access_key" ] && [ -n "$secret_key" ] \
+    || { echo "  FAIL: lakehouse-credentials Secret has no ACCESS_KEY_ID/SECRET_ACCESS_KEY -- run scripts/k8s/seal-lakehouse-identity.sh"; return 1; }
+
+  (
+    local port=18340 pf_pid rc=0 elapsed=0
+    kubectl -n "$K8S_NS" port-forward svc/lakehouse-s3 "$port:8333" >/dev/null 2>&1 &
+    pf_pid=$!
+    # shellcheck disable=SC2329 # invoked indirectly via `trap cleanup EXIT` below
+    cleanup() { kill "$pf_pid" >/dev/null 2>&1 || true; wait "$pf_pid" 2>/dev/null || true; }
+    trap cleanup EXIT
+    while [ "$elapsed" -lt 15 ] && ! kill -0 "$pf_pid" 2>/dev/null; do sleep 1; elapsed=$((elapsed + 1)); done
+    sleep 2
+
+    ACCESS_KEY_ID="$access_key" SECRET_ACCESS_KEY="$secret_key" \
+      "$PY" "$REPO_ROOT/scripts/backup/local/s3_objlock.py" mirror-bucket \
+      --endpoint "http://127.0.0.1:$port" --bucket lakehouse --dest-dir "$(mktemp -d)" \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: lakehouse-s3 bucket not reachable via port-forward (run the manual init-plain-bucket command in scripts/k8s/seal-lakehouse-identity.sh's header first)"; exit 1; }
+
+    local extended_manifest="$REPO_ROOT/data/corpus_manifest_extended.json"
+    local main_arg=()
+    [ -f "$extended_manifest" ] || [ "$REPO_ROOT" = "$MAIN_ROOT" ] || main_arg=(--main-root "$MAIN_ROOT")
+
+    "$lakehouse_py" "$REPO_ROOT/lakehouse/scripts/refetch_dry_run.py" \
+      --repo-root "$REPO_ROOT" "${main_arg[@]}" \
+      2>&1 | sed 's/^/  /'
+    rc="${PIPESTATUS[0]}"
+    [ "$rc" = 0 ] || { echo "  FAIL: re-fetch dry run (sha256 mismatch or zero compared items)"; exit 1; }
   )
 }
 

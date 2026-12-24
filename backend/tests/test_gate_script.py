@@ -464,10 +464,15 @@ def test_k8s_steps_are_listed_but_never_part_of_fast_full_or_only(tmp_path: Path
     assert listed.returncode == 0, listed.stdout
     assert "k8s-chaos" in listed.stdout
     assert "k8s-autoscale" in listed.stdout
+    assert "lakehouse" in listed.stdout
 
     fast = _gate(repo, "--fast")
     assert "k8s-chaos" not in fast.stdout
     assert "k8s-autoscale" not in fast.stdout
+    assert "lakehouse" not in fast.stdout
+    # --full/--only reuse the SAME STEP_TABLE as --fast (never K8S_STEP_TABLE) -- "lakehouse"
+    # is declared only in K8S_STEP_TABLE, so it cannot leak into --full/--only by construction;
+    # a --full run itself needs a real Docker stack this throwaway repo does not have.
 
 
 @needs_tools
@@ -491,6 +496,19 @@ def test_k8s_chaos_fails_cleanly_without_a_reachable_cluster(tmp_path: Path) -> 
     lifecycle itself) -- k8s-chaos must FAIL with an actionable message, never hang or crash.
     (``--only`` stays scoped to STEP_TABLE; ``--k8s`` is the one mode that runs k8s-chaos.)"""
     proc = _gate(_make_repo(tmp_path), "--k8s")
+    assert "no k3d cluster reachable" in proc.stdout
+    assert proc.returncode != 0
+
+
+@needs_tools
+def test_lakehouse_fails_cleanly_without_a_reachable_cluster(tmp_path: Path) -> None:
+    """The `lakehouse` step has the same contract as k8s-chaos -- no real cluster in this
+    throwaway repo (the scratch HOME has no kubeconfig), so the step must FAIL with the same
+    actionable message, never hang, crash, or silently SKIP (the repo has no lakehouse/ dir
+    at all, so this also proves the cluster check runs BEFORE the lakehouse/.venv presence
+    check)."""
+    proc = _gate(_make_repo(tmp_path), "--k8s")
+    assert "lakehouse" in proc.stdout
     assert "no k3d cluster reachable" in proc.stdout
     assert proc.returncode != 0
 
