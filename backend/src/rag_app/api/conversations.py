@@ -68,9 +68,14 @@ from rag_app.api.schemas import (
     MessageResponse,
     RenameRequest,
 )
-from rag_app.assistant.core import record_chat_request
-from rag_app.assistant.fast_path import match_fast_path
-from rag_app.assistant.memory import previous_intent_from_summary, select_last_turn, summarize_turn
+from rag_app.assistant.core import named_owasp_version, record_chat_request
+from rag_app.assistant.fast_path import escape_delimiter_markers, match_fast_path
+from rag_app.assistant.memory import (
+    ConversationSummary,
+    previous_intent_from_summary,
+    select_last_turn,
+    summarize_turn,
+)
 from rag_app.authz import declare_owned_route, require_permission
 from rag_app.config import get_settings
 from rag_app.cost import estimate_cost
@@ -370,6 +375,72 @@ def _start_turn(
     return conv, summary, last_turn, previous_intent
 
 
+# A conversation state turn adds no new topic/version on these two intents (red-team change
+# 10: a bare "hi"/a redirected off-topic reply has no security subject worth remembering).
+_NO_TOPIC_INTENTS = frozenset({"chitchat", "off_topic"})
+_TOPIC_MAX_CHARS = 60
+_RECENT_TOPICS_WINDOW = 4
+_ACTIVE_TOPICS_MAX = 2
+
+
+def _parse_summary_best_effort(summary: str | None) -> ConversationSummary:
+    """Never raise on an absent/unparseable stored summary -- same "never crash on bad
+    stored data" discipline as every other reader of this encrypted JSON column."""
+    if not summary:
+        return ConversationSummary()
+    try:
+        return ConversationSummary.model_validate_json(summary)
+    except Exception:  # noqa: BLE001 - any parse failure -> start from an empty summary
+        return ConversationSummary()
+
+
+def _code_written_state(
+    previous_summary: str | None,
+    new_summary: str | None,
+    *,
+    question: str,
+    observed_intent: str | None,
+) -> str:
+    """Build the conversation state written by CODE (red-team change 10, the single biggest
+    behavioural change here): ``active_topics``/``recent_topics``/``scope``/``last_intent``
+    are refreshed on every answered turn, even when ``summarize_turn`` dropped its own
+    update (``new_summary`` is ``None``) -- the LLM-derived prose fields (``topics``/
+    ``entities``/``open_questions``) fall back to the OLD summary's own values in that case,
+    never regenerated here (``summarize_turn``'s own contract for those fields, unchanged).
+
+    The new topic is taken from ``question`` alone -- never from ``new_summary``'s own
+    prose -- escaped the same way every other untrusted text fed back into a prompt is
+    before it is stored (and later replayed as an ``assistant.router`` active topic), then
+    capped to ``_TOPIC_MAX_CHARS``. Chitchat/off-topic turns add no topic (and detect no new
+    version). ``scope["version"]`` carries forward from the previous turn when this turn
+    does not itself name an edition."""
+    previous = _parse_summary_best_effort(previous_summary)
+    prose_source = _parse_summary_best_effort(new_summary) if new_summary is not None else previous
+
+    recent_topics = list(previous.recent_topics)
+    scope = dict(previous.scope)
+    if observed_intent not in _NO_TOPIC_INTENTS:
+        topic = escape_delimiter_markers(question.strip())[:_TOPIC_MAX_CHARS]
+        if topic:
+            recent_topics.append(topic)
+        version = named_owasp_version(question)
+        if version:
+            scope["version"] = version
+    recent_topics = recent_topics[-_RECENT_TOPICS_WINDOW:]
+    active_topics = recent_topics[-_ACTIVE_TOPICS_MAX:]
+
+    updated = ConversationSummary(
+        topics=prose_source.topics,
+        entities=prose_source.entities,
+        open_questions=prose_source.open_questions,
+        active_topics=active_topics,
+        recent_topics=recent_topics,
+        scope=scope,
+        last_intent=observed_intent,
+    )
+    return updated.model_dump_json()
+
+
 def _update_conversation_summary(
     session: Session,
     conv: Conversation,
@@ -385,16 +456,22 @@ def _update_conversation_summary(
     persisted by the caller), BEFORE the stream's own ``done`` event. Best-effort by design:
     ANY failure (an unreachable LLM, a damaged key, storage) is logged and otherwise
     swallowed — memory is a quality feature, it must never turn an already-successful answer
-    into a failed stream. ``summarize_turn`` itself already turns an invalid/unreachable
-    update into ``None`` ("dropped"); the try/except here additionally covers the
-    encrypt/commit step.
+    into a failed stream.
 
     ``observed_intent`` (DA-router-reliability-1): THIS turn's own ``decision.intent``
     (from the pipeline's final ``StreamResult``), written onto the new summary's
     ``last_intent`` so the NEXT turn's :func:`_load_memory` can read it back as
     ``previous_intent``. Only reaches this far when the caller did not skip this call for
     an exact fast-path turn (see ``generation.answer_question_stream``'s own self-reported
-    staleness note for that narrow case)."""
+    staleness note for that narrow case).
+
+    The LLM call below (``summarize_turn``) is best-effort and may raise or drop its own
+    update — caught in its OWN try/except, never allowed to skip the code-written state
+    update that follows: ``_code_written_state`` always runs, independent of whether the
+    call above succeeded, failed, or was never reachable at all. Only the final
+    encrypt/commit step has its own, separate try/except (storage is the one remaining way
+    this whole function can still fail)."""
+    new_summary: str | None = None
     try:
         chat = make_chat_client()
         new_summary = summarize_turn(
@@ -405,12 +482,18 @@ def _update_conversation_summary(
             answer=answer,
             observed_intent=observed_intent,
         )
-        if new_summary is not None:
-            conv.summary_encrypted = encrypt(key, new_summary)
-            session.commit()
+    except Exception as exc:  # noqa: BLE001 - the LLM call is best-effort, see docstring
+        logger.warning("chat stream: conversation summary call failed (%s)", type(exc).__name__)
+
+    updated = _code_written_state(
+        previous_summary, new_summary, question=question, observed_intent=observed_intent
+    )
+    try:
+        conv.summary_encrypted = encrypt(key, updated)
+        session.commit()
     except Exception as exc:  # noqa: BLE001 - memory is best-effort, see docstring
         session.rollback()
-        logger.warning("chat stream: conversation summary not updated (%s)", type(exc).__name__)
+        logger.warning("chat stream: conversation summary not stored (%s)", type(exc).__name__)
 
 
 class _PipelineFailed:
@@ -429,6 +512,7 @@ def _pipeline_events(
     summary: str | None,
     last_turn: str | None,
     previous_intent: str | None = None,
+    usage: Usage | None = None,
 ) -> Generator[object | None, None, None]:
     """The pipeline's events, produced on a worker thread with its OWN session (committed
     after every event, so no read transaction stays open while the model generates).
@@ -439,7 +523,13 @@ def _pipeline_events(
     ``summary``/``last_turn``/``previous_intent`` (T14.2.5, DA-router-reliability-1): the
     conversation's memory, already read by the caller (``_load_memory``, on the OUTER
     session) before this worker thread's own session even exists — forwarded unchanged into
-    ``answer_question_stream``."""
+    ``answer_question_stream``.
+
+    ``usage``: the caller's own :class:`Usage` instance, forwarded
+    unchanged into ``answer_question_stream`` — mutated on the worker thread as the turn
+    generates/checks, readable by the caller (``_chat_events``) even if the pipeline raises
+    or is cancelled before a ``StreamResult`` ever reaches this queue (see that function's own
+    charging ``finally``)."""
     events: queue.Queue[object] = queue.Queue()
     cancel = threading.Event()
 
@@ -456,6 +546,7 @@ def _pipeline_events(
                     summary=summary,
                     last_turn=last_turn,
                     previous_intent=previous_intent,
+                    usage=usage,
                 ):
                     session.commit()  # ends the read transaction; a no-op when none is open
                     if cancel.is_set():
@@ -537,11 +628,44 @@ def _chat_events(
             return
         conv_id = str(conv.id)
         replied = False  # an assistant message (answer or marker) is stored for this turn
+        # `usage`/`_charge` are set up BEFORE the first `yield` below so
+        # a disconnect at that very first `yield` already has a safe (no-op, zero-token)
+        # `_charge` to call from the `except GeneratorExit` handler further down.
+        usage = Usage()
+        charged = False
+
+        def _charge() -> None:
+            # Charged exactly once per turn, on every exit from the block below (normal
+            # "done", the pipeline-exception branch, and a client disconnect) — not only on
+            # success, which used to leave a turn whose answer already streamed uncounted
+            # against both the global and the per-user budget. `usage` is the SAME object
+            # threaded into `answer_question_stream` (see `_pipeline_events`'s own
+            # docstring), so it already carries whatever was billed/estimated even when no
+            # `StreamResult` ever reached this generator.
+            nonlocal charged
+            if charged:
+                return
+            charged = True
+            if counted:
+                add_tokens(session, usage.total_tokens)
+            # T15.4.6: the per-user budget is a SEPARATE cap from the global one above (its
+            # own on/off via `daily_token_budget_per_user`) -- recorded unconditionally,
+            # regardless of `counted` (a chit-chat/fast-path turn's own `usage` is always 0
+            # here anyway, see `generation.answer_question_stream`'s chitchat/ambiguous/
+            # off_topic branches, which never thread a real token count into it).
+            add_user_tokens(session, user_id, usage.total_tokens)
+            result_holder["tokens"] = usage.total_tokens
+            if usage.estimated:
+                logger.info(
+                    "chat stream: charged an ESTIMATED token count (%d) for an interrupted"
+                    " turn — not a real provider-reported count",
+                    usage.total_tokens,
+                )
+
         try:
             yield _sse({"type": "conversation", "conversation_id": conv_id})
 
             answer: Answer | None = None
-            usage = Usage()
             used_fast_path = False
             observed_intent: str | None = None
             stage = "starting"
@@ -550,6 +674,7 @@ def _chat_events(
                 summary=memory_summary,
                 last_turn=memory_last_turn,
                 previous_intent=memory_previous_intent,
+                usage=usage,
             )
             try:
                 for event in pipeline:
@@ -590,19 +715,13 @@ def _chat_events(
                 _persist_error_marker(session, conv, key, code)
                 replied = True
                 result_holder["result"] = code
+                _charge()
                 yield _error_event(conv_id, code)
                 return
             finally:
                 pipeline.close()
 
-            if counted:
-                add_tokens(session, usage.total_tokens)
-            # T15.4.6: the per-user budget is a SEPARATE cap from the global one above (its
-            # own on/off via `daily_token_budget_per_user`) -- recorded unconditionally,
-            # regardless of `counted` (a chit-chat/fast-path turn's own `usage` is always 0
-            # here anyway, see `generation.answer_question_stream`'s chitchat/ambiguous/
-            # off_topic branches, which never thread a real token count into it).
-            add_user_tokens(session, user_id, usage.total_tokens)
+            _charge()
             # T14.5.4: estimated cost for THIS turn's tracked usage (generate + groundedness
             # -- the SAME `usage` the chat footer's existing token counts already come from).
             # Self-reported boundary (also in the ADR): the router's and the memory-summary
@@ -662,7 +781,6 @@ def _chat_events(
                     observed_intent=observed_intent,
                 )
             result_holder["result"] = "ok"
-            result_holder["tokens"] = usage.total_tokens
             yield _sse(
                 {
                     "type": "done",
@@ -688,6 +806,7 @@ def _chat_events(
                 logger.warning("chat stream: client disconnected; turn marked interrupted")
                 _persist_error_marker(session, conv, key, ERROR_INTERRUPTED)
                 result_holder["result"] = ERROR_INTERRUPTED
+            _charge()
             raise
 
 
