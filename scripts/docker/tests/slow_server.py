@@ -1,4 +1,4 @@
-"""Minimal stand-in app server for scripts/docker/tests/test_blue_green.sh (16a-docker).
+"""Minimal stand-in app server for scripts/docker/tests/test_blue_green.sh.
 
 Stdlib only, on purpose: this fixture proves scripts/docker/blue_green_switch.sh's own
 mechanics (health-gated start, graceful Caddy reload, drain-before-stop) in isolation from the

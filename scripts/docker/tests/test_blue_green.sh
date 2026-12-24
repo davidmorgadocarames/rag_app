@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves scripts/docker/blue_green_switch.sh's own mechanics (T16.7.3, 16a-docker), against the
+# Proves scripts/docker/blue_green_switch.sh's own mechanics, against the
 # deterministic fixture in this directory (never the slow-to-build real app images -- see
 # slow_server.py / fixture-compose.yml's own headers). Two scenarios:
 #

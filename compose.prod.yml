@@ -1,4 +1,4 @@
-# Docker single-server production mode (T16.7.3, X12 "Docker single server" target).
+# Docker single-server production mode.
 # STANDALONE on purpose -- never `-f docker-compose.yml -f compose.prod.yml`: that dev file's
 # own assumptions (native-Ollama host.docker.internal, open 127.0.0.1 ports, no TLS, a single
 # backend/frontend pair) do not apply to a prod single-server install, so this file re-declares
@@ -8,19 +8,19 @@
 #   docker compose -f compose.prod.yml --profile blue up -d --build   # first boot (blue live)
 #   scripts/docker/blue_green_switch.sh green                          # zero-downtime upgrade
 #
-# Image convention reused, not re-derived (15-H-containers, landed on `next`): backend/Dockerfile
-# runs as uid 10001 (`secrag`), frontend/Dockerfile runs as the image's own `node` user (1000),
-# both read-only root FS + a `/tmp` tmpfs. `db`/`caddy` are third-party images used as-is, same
-# precedent as `docker-compose.yml`'s own `prometheus`/`mailpit`/`alertmanager` (no `user:`
-# override forced onto an upstream image this project does not control).
+# Image convention reused, not re-derived (already landed on the development image): backend/
+# Dockerfile runs as uid 10001 (`secrag`), frontend/Dockerfile runs as the image's own `node`
+# user (1000), both read-only root FS + a `/tmp` tmpfs. `db`/`caddy` are third-party images used
+# as-is, same precedent as `docker-compose.yml`'s own `prometheus`/`mailpit`/`alertmanager` (no
+# `user:` override forced onto an upstream image this project does not control).
 #
 # Blue/green: `backend-<color>`/`frontend-<color>` pairs, gated by compose profiles `blue`/
 # `green` so only the live color (plus whichever color an upgrade is starting) ever runs. The
 # `x-backend`/`x-frontend` anchors below are a YAML merge-key template (`<<: *anchor`), not a
 # service of their own -- `x-`-prefixed top-level keys are ignored by the Compose Specification,
 # so there is nothing to accidentally start. Caddy is the only service with a host port; it
-# terminates TLS (its own internal CA -- self-signed, browser warning expected, same "local CA
-# for dev" shape 16a-tls documents for the Docker target) and reverse-proxies to the LIVE
+# terminates TLS (its own internal CA -- self-signed, browser warning expected, the same "local
+# CA for dev" shape used for the Kubernetes target's TLS) and reverse-proxies to the LIVE
 # color's `frontend-<color>` only -- the frontend's own BFF routes already proxy to
 # `backend-<color>` server-side (same pattern as `docker-compose.yml`), so nothing but Caddy and
 # the live frontend needs a published/exposed path. `db`/`migrate` are shared across both colors
@@ -29,8 +29,8 @@
 #
 # Secrets (DATA_MASTER_KEY, CSRF_SECRET, LOCKOUT_HMAC_SECRET, CLIENT_IP_HMAC_KEYS,
 # SECRAG_APP_PASSWORD, ...): read the SAME way `docker-compose.yml` reads them (shell env or an
-# optional root `.env`, see `.env.example`) -- 16a-install (T16.7.4) is the block that generates
-# and places them for an operator; this file only declares what it needs, the same `${VAR:?}`
+# optional root `.env`, see `.env.example`) -- a future installer is expected to generate and
+# place them for an operator; this file only declares what it needs, the same `${VAR:?}`
 # fail-fast pattern as `docker-compose.yml`.
 
 x-backend-env: &backend-env
@@ -80,7 +80,7 @@ x-backend: &backend
 
 x-frontend-env: &frontend-env
   CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS}
-  # Caddy terminates TLS and adds exactly one X-Forwarded-For hop (T12.1.6/15-F-fix2 parity note).
+  # Caddy terminates TLS and adds exactly one X-Forwarded-For hop (signed client IP parity note).
   CLIENT_IP_TRUSTED_HOPS: ${CLIENT_IP_TRUSTED_HOPS:-1}
   # Next's standalone server.js binds to $HOSTNAME if set, and Docker sets that var to the
   # container's own short id by default -- which is bound to the container's real interface,
@@ -143,7 +143,7 @@ services:
         condition: service_healthy
     restart: "no"
 
-  # One-shot: migrations, shared by both colors (expand-only guard, 15-migr-guard-static --
+  # One-shot: migrations, shared by both colors (expand-only migration guard --
   # the live color's DB schema is always forward-compatible with the previous release).
   migrate:
     build:
@@ -204,12 +204,13 @@ services:
         condition: service_healthy
 
   # Caddy: the only service with a published port. `tls internal` = Caddy's own local CA
-  # (self-signed, browser warning expected -- same "local CA for dev" shape 16a-tls documents).
-  # Listens on an UNPRIVILEGED container port (8443) precisely so it never needs root/
-  # NET_BIND_SERVICE for the real :443 -- the host-side publish below does the privileged-port
-  # mapping, not the process inside the container. Known boundary: this is still the official
-  # image's own default root user (not covered by 15-H-containers' non-root audit, same as
-  # `docker-compose.yml`'s own `prometheus`/`mailpit`/`alertmanager`) -- see the block report.
+  # (self-signed, browser warning expected -- the same "local CA for dev" shape used for the
+  # Kubernetes target's TLS). Listens on an UNPRIVILEGED container port (8443) precisely so it
+  # never needs root/NET_BIND_SERVICE for the real :443 -- the host-side publish below does the
+  # privileged-port mapping, not the process inside the container. Known boundary: this is
+  # still the official image's own default root user (the non-root hardening this stack reuses
+  # covers only `backend`/`frontend`/the jobs image, same as `docker-compose.yml`'s own
+  # `prometheus`/`mailpit`/`alertmanager`) -- see the ADR.
   caddy:
     image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     environment:

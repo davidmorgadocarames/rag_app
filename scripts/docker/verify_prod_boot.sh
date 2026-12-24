@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proves compose.prod.yml's own basic promise (T16.7.3, 16a-docker): a fresh prod stack boots
+# Proves compose.prod.yml's own basic promise: a fresh prod stack boots
 # to a healthy, TLS-served page with non-root backend/frontend containers -- the one thing
 # scripts/docker/tests/test_blue_green.sh's fixture never exercises (the real images).
 #

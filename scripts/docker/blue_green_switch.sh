@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Blue/green zero-downtime switch for the Docker single-server prod stack (T16.7.3, 16a-docker).
+# Blue/green zero-downtime switch for the Docker single-server production stack.
 #
 #   scripts/docker/blue_green_switch.sh <blue|green>
 #
@@ -8,8 +8,9 @@
 # real compose.prod.yml -- there is no app-specific logic here, only: start the idle color,
 # poll Docker's own healthcheck status, flip Caddy's upstream (reload, never restart -- a
 # reload never drops an already-accepted connection), then stop the old color after a drain
-# window. 16a-release's `upgrade.sh` is the only other caller; the stable interface it relies
-# on is exactly this script's name, argument and the three exit codes below -- nothing else.
+# window. Any future release/upgrade tooling is expected to be the only other caller; the
+# stable interface it relies on is exactly this script's name, argument and the three exit
+# codes below -- nothing else.
 #
 #   rc 0 -- switched (or already live: no-op). New connections go to <target>; the previous
 #           color is stopped only after the drain window (an in-flight request on it keeps

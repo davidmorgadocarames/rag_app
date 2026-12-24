@@ -1,7 +1,7 @@
-# Docker single-server TLS termination (T16.7.3, 16a-docker). Caddy's own internal CA issues a
+# Docker single-server TLS termination. Caddy's own internal CA issues a
 # self-signed leaf certificate for SECRAG_DOMAIN (compose env, default "localhost") -- no
-# company CA/ACME wiring here, matching 16a-tls's "local CA for dev" shape for the Docker
-# target; a browser warning on first visit is expected (the same `tls internal` directive
+# company CA/ACME wiring here, the same "local CA for dev" shape used for the Kubernetes
+# target's TLS; a browser warning on first visit is expected (the same `tls internal` directive
 # doubles as the documented "bring-your-own cert" extension point: swap it for
 # `tls /path/to/cert /path/to/key` once an operator has a real certificate). A named host is
 # REQUIRED here, not a bare `:8443` catch-all: Caddy can only pre-issue a certificate for a

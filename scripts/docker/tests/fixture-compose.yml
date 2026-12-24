@@ -1,4 +1,4 @@
-# Deterministic fixture for scripts/docker/tests/test_blue_green.sh (16a-docker). Proves
+# Deterministic fixture for scripts/docker/tests/test_blue_green.sh. Proves
 # scripts/docker/blue_green_switch.sh's own mechanics (health-gated start, graceful Caddy
 # reload, drain-before-stop) against a tiny stand-in app instead of the real, slow-to-build
 # backend/frontend images -- see slow_server.py's own docstring. `app-<color>` is the ONE base
