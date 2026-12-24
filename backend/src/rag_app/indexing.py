@@ -366,6 +366,15 @@ def index_chunks(
                 embedding=vector,
                 version=record["version"],
                 effective_date=_parse_date(record.get("effective_date")),
+                # T21.4.6 (DEC-212 P39): `.get` with a default -- a `chunks.jsonl` written
+                # by a pre-21-E2a ingestion run has neither key, same "pre-existing corpus"
+                # tolerance as `load_corpus_manifest`'s own docstring.
+                hidden_text=record.get("hidden_text", False),
+                hidden_text_reasons=(
+                    ",".join(record["hidden_text_reasons"])
+                    if record.get("hidden_text_reasons")
+                    else None
+                ),
             )
         )
         chunk_uids.append(record["id"])

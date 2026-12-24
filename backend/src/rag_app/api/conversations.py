@@ -206,9 +206,28 @@ def _citation_dicts(answer: Answer) -> list[dict[str, Any]]:
             "heading": c.heading,
             "version": c.version,
             "effective_date": c.effective_date,
+            "hidden_text": c.hidden_text,
+            "hidden_text_reasons": list(c.hidden_text_reasons),
         }
         for c in answer.citations
     ]
+
+
+def _record_hidden_text_citations(session: Session, user_id: uuid.UUID, answer: Answer) -> None:
+    """T21.4.6/scope 3 (DEC-212 P39, DEC-211 frame 7): one audit event per flagged citation
+    actually shown to a user this turn -- the user-facing "incident" (DEC-213), never the
+    chunk's own text (``target`` is the opaque ``chunk_uid`` only). Caller commits alongside
+    the message write (same transaction, same convention as every other ``audit.record_event``
+    call site in this codebase)."""
+    for citation in answer.citations:
+        if citation.hidden_text:
+            audit.record_event(
+                session,
+                audit.EVENT_HIDDEN_TEXT_DETECTED,
+                user_id=user_id,
+                target=citation.chunk_uid,
+                result=",".join(citation.hidden_text_reasons) or "n/a",
+            )
 
 
 # --- lookup / aggregation helpers -------------------------------------------
@@ -747,6 +766,19 @@ def _chat_events(
             try:
                 _persist_message(session, conv, key, "assistant", payload, usage)
                 replied = True
+                # T21.4.6/scope 3 (DEC-212 P39): best-effort, never breaks an already-stored
+                # answer (same "never breaks the stream" convention as the memory-summary
+                # write below) -- a failure here only means this turn's admin audit entry is
+                # missing, not that the answer/citations themselves are lost.
+                try:
+                    _record_hidden_text_citations(session, conv.user_id, answer)
+                    session.commit()
+                except Exception as exc:  # noqa: BLE001 - best effort, see comment above
+                    session.rollback()
+                    logger.warning(
+                        "chat stream: hidden-text audit event not recorded (%s)",
+                        type(exc).__name__,
+                    )
                 total = _total_tokens(_messages(session, conv.id))
             except Exception as exc:  # noqa: BLE001 - the answer exists but cannot be stored
                 logger.warning("chat stream: answer not stored (%s)", type(exc).__name__)

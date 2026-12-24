@@ -52,6 +52,11 @@ class RetrievedChunk:
     version: str
     effective_date: str | None
     score: float
+    # T21.4.6 (DEC-212 P39): the hidden-text detector's document-level flag, threaded through
+    # to `generation.Citation`/the admin audit log. Defaulted so every pre-existing direct
+    # construction (17 test files) is unaffected.
+    hidden_text: bool = False
+    hidden_text_reasons: tuple[str, ...] = ()
 
 
 def reciprocal_rank_fusion(
@@ -214,13 +219,15 @@ def _load_chunks(
     if not uids:
         return {}
     sql = text(
-        "SELECT chunk_uid, heading, text, version, effective_date "
+        "SELECT chunk_uid, heading, text, version, effective_date, hidden_text, "
+        "hidden_text_reasons "
         "FROM chunks WHERE chunk_uid IN :uids "
         f"AND corpus_version = {_ACTIVE_CORPUS_VERSION_SQL}"
     ).bindparams(bindparam("uids", expanding=True))
     result: dict[str, RetrievedChunk] = {}
     for row in session.execute(sql, {"uids": uids, "corpus_version": corpus_version}):
         effective = row.effective_date.isoformat() if row.effective_date else None
+        reasons = tuple(row.hidden_text_reasons.split(",")) if row.hidden_text_reasons else ()
         result[row.chunk_uid] = RetrievedChunk(
             chunk_uid=row.chunk_uid,
             heading=row.heading,
@@ -228,6 +235,8 @@ def _load_chunks(
             version=row.version,
             effective_date=effective,
             score=0.0,
+            hidden_text=bool(row.hidden_text),
+            hidden_text_reasons=reasons,
         )
     return result
 

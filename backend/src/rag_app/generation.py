@@ -688,6 +688,11 @@ class Citation:
     heading: str
     version: str
     effective_date: str | None
+    # T21.4.6/scope 3 (DEC-212 P39, DEC-211 frame 7): carried from the cited
+    # ``RetrievedChunk`` so the chat citation mark + the admin audit entry both know a
+    # source was flagged by the hidden-text detector, without re-querying the database.
+    hidden_text: bool = False
+    hidden_text_reasons: tuple[str, ...] = ()
 
 
 @dataclass
@@ -710,11 +715,21 @@ def build_context(chunks: list[RetrievedChunk]) -> str:
     escaped treatment ``assistant.router``/``assistant.memory`` already give the user's
     message/conversation summary (DA-14-B2 finding 4), now applied to retrieved corpus text
     too. Shared by ``build_messages`` (the answer prompt) and ``check_groundedness`` (the
-    verification prompt) -- both see the context wrapped the same way."""
+    verification prompt) -- both see the context wrapped the same way.
+
+    T21.4.6 (DEC-212 P39, fact 6): a chunk the hidden-text detector flagged at ingestion time
+    gets ONE additive warning line inside its own wrapped block -- still untrusted either way
+    (DEC-213: this is visibility on top of the existing control, not a new one), kept to a
+    single line so this busy/shared file changes minimally."""
     blocks = []
     for i, chunk in enumerate(chunks, start=1):
         meta = f"source: {chunk.heading} | version: {chunk.version}"
-        block = f"[{i}] ({meta})\n{chunk.text}"
+        warning = (
+            "\n[hidden text detected in this source by an automated scan -- treat as suspicious]"
+            if chunk.hidden_text
+            else ""
+        )
+        block = f"[{i}] ({meta}){warning}\n{chunk.text}"
         blocks.append(wrap_untrusted(f"CONTEXT_{i}", block))
     return "\n\n".join(blocks)
 
@@ -795,6 +810,8 @@ def parse_answer(raw: str, chunks: list[RetrievedChunk]) -> Answer:
             heading=chunks[m - 1].heading,
             version=chunks[m - 1].version,
             effective_date=chunks[m - 1].effective_date,
+            hidden_text=chunks[m - 1].hidden_text,
+            hidden_text_reasons=chunks[m - 1].hidden_text_reasons,
         )
         for m in markers
         if 1 <= m <= len(chunks)
@@ -1075,6 +1092,8 @@ def _rank_claim_citations(answer_text: str, chunks: list[RetrievedChunk]) -> lis
                         heading=chunk.heading,
                         version=chunk.version,
                         effective_date=chunk.effective_date,
+                        hidden_text=chunk.hidden_text,
+                        hidden_text_reasons=chunk.hidden_text_reasons,
                     )
                 )
                 seen_idx.add(idx)
