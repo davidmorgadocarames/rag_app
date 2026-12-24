@@ -1,7 +1,0 @@
-docs: describe the reason-spoof fix by behaviour, not by review/block ids
-
-No code behaviour change -- docstring/comment wording only, per the project's private-ids
-discipline for anything committed to the shared repo.
-
-Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01XNbmwhjcMBLJHemKkxnF5W
