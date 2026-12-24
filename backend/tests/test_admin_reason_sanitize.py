@@ -148,11 +148,14 @@ def test_truncation_can_land_between_the_two_codepoints_of_a_flag_emoji() -> Non
 
 def test_truncation_can_separate_a_zero_width_joiner_from_what_it_was_joining() -> None:
     # A ZWJ family emoji ("man ZWJ woman ZWJ girl") is several codepoints held together by
-    # U+200D; a cut right after a joiner leaves it dangling with nothing left to join.
-    family = "\U0001f468‍\U0001f469‍\U0001f467"  # man-ZWJ-woman-ZWJ-girl
+    # the zero-width joiner codepoint 0x200D; a cut right after a joiner leaves it dangling
+    # with nothing left to join. Built from that codepoint via chr(), never a string-literal
+    # escape (same Trojan-Source concern as the bidi/line-separator codepoints above).
+    zwj = chr(0x200D)
+    family = f"\U0001f468{zwj}\U0001f469{zwj}\U0001f467"  # man-ZWJ-woman-ZWJ-girl
     cleaned = sanitise_free_text(family, max_len=2)
-    assert cleaned == "\U0001f468‍"
-    assert cleaned[-1] == "‍"
+    assert cleaned == f"\U0001f468{zwj}"
+    assert cleaned[-1] == zwj
     cleaned.encode("utf-8")  # still valid, re-encodable Unicode
 
 
@@ -185,36 +188,50 @@ def test_sanitising_an_already_clean_string_twice_is_idempotent() -> None:
     assert once == twice == text
 
 
-def test_alerts_events_source_has_no_raw_bidi_or_line_separator_codepoints() -> None:
-    """Trojan-Source guard (CVE-2021-42574 class). ``alerts/events.py`` builds its
-    control-character denylist from codepoint integers via ``chr()`` specifically so a
-    source-code formatter can never "simplify" a ``\\uXXXX`` escape back into the literal
-    invisible character -- found happening for real to an earlier, escape-literal version of
-    that same line. Scans the actual file bytes (not the compiled regex), so a future
-    formatting pass that undoes this is caught immediately rather than silently
-    re-introducing the exact class of character this sanitiser exists to strip."""
-    source_path = Path(__file__).resolve().parents[1] / "src" / "rag_app" / "alerts" / "events.py"
-    source = source_path.read_text(encoding="utf-8")
-    forbidden = {
-        0x85,
-        0x2028,
-        0x2029,
-        0x200E,
-        0x200F,
-        0x202A,
-        0x202B,
-        0x202C,
-        0x202D,
-        0x202E,
-        0x2066,
-        0x2067,
-        0x2068,
-        0x2069,
+# Trojan-Source guard (CVE-2021-42574 class): bidi/line-separator controls, plus the
+# zero-width/invisible codepoints this very file's own adversarial test data (ZWJ emoji
+# sequences) also has to handle -- any of these, found as a RAW character in either file's
+# own source, means a formatter has "simplified" a deliberate chr()/`\uXXXX` construction
+# back into the literal invisible byte it was built to avoid.
+_FORBIDDEN_RAW_CODEPOINTS = frozenset(
+    {
+        0x85,  # NEL
+        0x200B,  # ZERO WIDTH SPACE
+        0x200D,  # ZERO WIDTH JOINER
+        0x200E,  # LEFT-TO-RIGHT MARK
+        0x200F,  # RIGHT-TO-LEFT MARK
+        0x202A,  # LEFT-TO-RIGHT EMBEDDING
+        0x202B,  # RIGHT-TO-LEFT EMBEDDING
+        0x202C,  # POP DIRECTIONAL FORMATTING
+        0x202D,  # LEFT-TO-RIGHT OVERRIDE
+        0x202E,  # RIGHT-TO-LEFT OVERRIDE
+        0x2028,  # LINE SEPARATOR
+        0x2029,  # PARAGRAPH SEPARATOR
+        0x2060,  # WORD JOINER
+        0x2066,  # LEFT-TO-RIGHT ISOLATE
+        0x2067,  # RIGHT-TO-LEFT ISOLATE
+        0x2068,  # FIRST STRONG ISOLATE
+        0x2069,  # POP DIRECTIONAL ISOLATE
+        0xFEFF,  # ZERO WIDTH NO-BREAK SPACE / BOM
     }
-    found = sorted({hex(ord(ch)) for ch in source if ord(ch) in forbidden})
-    assert (
-        not found
-    ), f"raw bidi/line-separator codepoints found in alerts/events.py source: {found}"
+)
+_SOURCE_FILES_TO_SCAN = (
+    Path(__file__).resolve().parents[1] / "src" / "rag_app" / "alerts" / "events.py",
+    Path(__file__).resolve(),
+)
+
+
+@pytest.mark.parametrize("source_path", _SOURCE_FILES_TO_SCAN, ids=lambda p: p.name)
+def test_source_file_has_no_raw_invisible_or_bidi_codepoints(source_path: Path) -> None:
+    """Trojan-Source guard (CVE-2021-42574 class). Both ``alerts/events.py`` (the sanitiser's
+    own denylist) and this test file (its adversarial bidi/ZWJ/line-separator test data) build
+    every such character from a codepoint integer via ``chr()``, never a ``\\uXXXX`` escape
+    inside a string literal -- found happening for real to earlier, escape-literal versions of
+    both. Scans the actual file bytes (not a compiled pattern or a Python string value), so a
+    future formatting pass that undoes this is caught immediately."""
+    source = source_path.read_text(encoding="utf-8")
+    found = sorted({hex(ord(ch)) for ch in source if ord(ch) in _FORBIDDEN_RAW_CODEPOINTS})
+    assert not found, f"raw invisible/bidi codepoints found in {source_path.name}: {found}"
 
 
 # --- Part 2: rag_app.switches.store.set_switch -- the real writer path ------------------
