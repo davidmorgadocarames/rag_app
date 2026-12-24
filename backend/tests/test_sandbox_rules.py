@@ -1,16 +1,15 @@
-"""Tests for the code-fix sandbox's own Semgrep rule pack + self-contained ESLint config (block
-20-C1b). Drives ``sandbox_service.run_analysis`` (block 20-C1's real analysis path, no mocks of
+"""Tests for the code-fix sandbox's own Semgrep rule pack + self-contained ESLint config.
+Drives ``sandbox_service.run_analysis`` (the real analysis path, no mocks of
 the tool invocation itself) against every item in the golden set
-(``backend/eval/code_golden_set.json``), pointed at this block's real rule-pack/config files via
+(``backend/eval/code_golden_set.json``), pointed at the real rule-pack/config files via
 ``monkeypatch`` on the two module-level ``Path`` constants the service already reads at call time
 (mirrors how the k8s/compose image wires ``SANDBOX_SEMGREP_RULES_DIR``/``SANDBOX_ESLINT_CONFIG``).
 
 Needs real ``semgrep``/``eslint`` binaries on ``PATH`` (skips cleanly otherwise -- neither ships
-in the shared backend dev environment, only in the sandbox image itself; block 20-C1b's own report
-documents how the rule pack was verified locally). Before this block, every assertion here would
-fail: ``SEMGREP_RULES_DIR`` shipped empty (zero Semgrep findings for every category Bandit doesn't
-cover) and ``ESLINT_CONFIG_PATH`` pointed at a file that did not exist (ESLint would exit
-non-zero, raising ``ToolCrashedError``).
+in the shared backend dev environment, only in the sandbox image itself). Before the rule pack
+existed, every assertion here would fail: ``SEMGREP_RULES_DIR`` shipped empty (zero Semgrep
+findings for every category Bandit doesn't cover) and ``ESLINT_CONFIG_PATH`` pointed at a file
+that did not exist (ESLint would exit non-zero, raising ``ToolCrashedError``).
 """
 
 from __future__ import annotations
@@ -67,7 +66,7 @@ def _our_findings(findings: list[sbx.Finding], keyword: str) -> set[str]:
 def wired_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sbx, "SEMGREP_RULES_DIR", SEMGREP_RULES_DIR)
     monkeypatch.setattr(sbx, "ESLINT_CONFIG_PATH", ESLINT_CONFIG_PATH)
-    # `_apply_resource_limits`'s own RLIMIT_NPROC headroom (block 20-C1, DA-20-C1 medium finding)
+    # `_apply_resource_limits`'s own RLIMIT_NPROC headroom
     # is sized for the sandbox pod's dedicated, near-empty UID -- on a shared dev machine this
     # test's UID already owns far more threads than `_count_processes_for_current_uid` (a
     # best-effort, process-only estimate) can see, so semgrep/node fail to even start (EAGAIN).
@@ -104,17 +103,16 @@ def test_rule_fires_on_vulnerable_and_not_on_fix(
     # rules are intra-call only, no sequence awareness; Semgrep's `pattern-not-inside` covers
     # those cases instead -- see each rule's own docstring/comments). The target signal counts as
     # removed as long as AT LEAST ONE of the findings present on the vulnerable snippet is absent
-    # from the fix, mirroring how 20-C2's real before/after matching tracks each (tool, rule_id)
-    # pair independently rather than collapsing every tool into one verdict.
+    # from the fix, tracking each (tool, rule_id) pair independently rather than collapsing every
+    # tool into one verdict.
     removed = vuln_hits - fix_hits
     assert removed, f"{item['id']}: every one of {vuln_hits} still fires on the reference fix"
 
 
 @pytest.mark.skipif(SEMGREP_MISSING, reason="semgrep not installed on PATH")
 def test_semgrep_rules_dir_is_no_longer_an_empty_placeholder() -> None:
-    """Direct regression for the gap this block fills (status/blocks/20-C1.md Deviation 2):
-    at least one real ``.yaml`` rule file per golden-set category ships under
-    ``semgrep-rules/``."""
+    """Direct regression for the rule pack's own placeholder gap: at least one real
+    ``.yaml`` rule file per golden-set category ships under ``semgrep-rules/``."""
     yaml_files = sorted(p.name for p in SEMGREP_RULES_DIR.glob("*.yaml"))
     assert len(yaml_files) >= 8, f"expected >= 8 category rule files, found {yaml_files}"
 

@@ -1,4 +1,4 @@
-# CWE-89 (code-fix sandbox rule pack, block 20-C1b). Own rules written against this project's
+# CWE-89 (code-fix sandbox rule pack). Own rules written against this project's
 # golden set (backend/eval/code_golden_set.json) -- not imported from the Semgrep Registry, so no
 # third-party licence entry is needed. Scope: catch the query text itself being built by string
 # formatting/concatenation; the fix is a parameterized call (placeholder string + a separate

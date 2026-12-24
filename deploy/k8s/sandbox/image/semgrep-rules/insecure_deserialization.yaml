@@ -1,4 +1,4 @@
-# CWE-502 (code-fix sandbox rule pack, block 20-C1b). Own rules against this project's golden set.
+# CWE-502 (code-fix sandbox rule pack). Own rules against this project's golden set.
 # Scope: deserializers/evaluators that can reconstruct arbitrary objects or run code on untrusted
 # input (pickle, yaml.load with the default loader, eval/Function/vm.runInNewContext, a known
 # unsafe third-party unserializer). The fix switches to a data-only parser (json/yaml.safe_load/

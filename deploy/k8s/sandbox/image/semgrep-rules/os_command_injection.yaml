@@ -1,4 +1,4 @@
-# CWE-78 (code-fix sandbox rule pack, block 20-C1b). Own rules against this project's golden set.
+# CWE-78 (code-fix sandbox rule pack). Own rules against this project's golden set.
 # Scope: a shell-interpreted call (os.system/os.popen/subprocess with shell=True, or the Node
 # exec/execSync/spawn-with-shell family) whose command text is built by formatting/concatenation.
 # The fix calls the program directly with an argument list (no shell re-parsing), which never

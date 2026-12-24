@@ -1,4 +1,4 @@
-# CWE-862/863/639 (code-fix sandbox rule pack, block 20-C1b). Own rules against this project's
+# CWE-862/863/639 (code-fix sandbox rule pack). Own rules against this project's
 # golden set. Scope: a route handler for a sensitive action with no authorization
 # decorator/middleware/check at all, or an authorization decision taken from a client-controlled
 # value (a request header/body field) instead of the authenticated session. The fix adds a

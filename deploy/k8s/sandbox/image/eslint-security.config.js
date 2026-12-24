@@ -1,4 +1,4 @@
-// Self-contained ESLint flat config for the code-fix sandbox (block 20-C1b). No network fetch at
+// Self-contained ESLint flat config for the code-fix sandbox. No network fetch at
 // sandbox run time: only `eslint` + `@typescript-eslint/parser` ship in the image (pinned in the
 // Dockerfile), and every security rule below is a small local plugin defined IN this file --
 // never a third-party security plugin (`eslint-plugin-security` et al. only cover a handful of
@@ -7,7 +7,7 @@
 // most of this project's golden-set categories; see
 // backend/eval/code_golden_set.json). Each rule below targets one golden-set category (CWE in
 // its own docstring) and was written/tested against that category's own vulnerable_snippet/
-// reference_fix pairs (block 20-C1b's coverage report has the per-item results).
+// reference_fix pairs.
 "use strict";
 
 const tsParser = require("@typescript-eslint/parser");

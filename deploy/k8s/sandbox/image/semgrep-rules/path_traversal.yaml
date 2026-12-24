@@ -1,4 +1,4 @@
-# CWE-22 (code-fix sandbox rule pack, block 20-C1b). Own rules against this project's golden set.
+# CWE-22 (code-fix sandbox rule pack). Own rules against this project's golden set.
 # Scope: a filesystem/archive sink called with a path built directly from untrusted input (string
 # concatenation/f-string/template literal, or an archive member name used as-is). The fix either
 # resolves the path and checks containment first, sanitizes the filename, or validates it with an

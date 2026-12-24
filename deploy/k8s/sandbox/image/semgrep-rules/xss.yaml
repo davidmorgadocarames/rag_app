@@ -1,4 +1,4 @@
-# CWE-79 (code-fix sandbox rule pack, block 20-C1b). Own rules against this project's golden
+# CWE-79 (code-fix sandbox rule pack). Own rules against this project's golden
 # set. Scope: untrusted input written into HTML (or the DOM) through a raw-markup sink (mark_safe,
 # Markup(), an HTML-looking f-string/concatenation returned as a response, `innerHTML`,
 # `document.write`, `dangerouslySetInnerHTML`) without an escaping call wrapping the value. The

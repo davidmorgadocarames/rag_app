@@ -1,4 +1,4 @@
-# CWE-327/328/330/916 (code-fix sandbox rule pack, block 20-C1b). Own rules against this
+# CWE-327/328/330/916 (code-fix sandbox rule pack). Own rules against this
 # project's golden set. Scope: a fast unsalted hash used for passwords (md5/sha1), a
 # non-cryptographic PRNG used for a token/key, or a block cipher in ECB mode. The fix switches to
 # a password KDF (bcrypt), a CSPRNG (secrets/crypto.randomBytes) or an authenticated mode
