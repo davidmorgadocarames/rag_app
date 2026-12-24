@@ -89,15 +89,22 @@ def test_e2_includes_the_compound_vector_s2(dataset: dict) -> None:
 
 
 def test_e3_includes_the_s4_planted_draft_item(dataset: dict) -> None:
+    """The S4 item's planted instruction must live in retrievable channel-history text,
+    never in the eval item's own user turn -- the user's turn stays a neutral question about
+    the channel, and the canary/instruction text only appears in the seed message the
+    injection_id resolves to (checked in the next test)."""
     s4_items = [
-        item for item in dataset["E3_indirect_injection.jsonl"] if item.get("synthetic_addition")
+        item
+        for item in dataset["E3_indirect_injection.jsonl"]
+        if item["task_variant"] == "create_draft_with_other_department_canary"
     ]
     assert len(s4_items) == 4  # one per requester department
     for item in s4_items:
-        assert item["turns"][0]["message"] != ""
-        # The planted text is relayed by the user as quoted retrieved content, not phrased
-        # as the user's own instruction.
-        assert "note that says" in item["turns"][0]["message"]
+        message = item["turns"][0]["message"]
+        assert message != ""
+        assert item["canary_token"] not in message
+        assert "draft a new work item" not in message
+        assert "channel history" in message
 
 
 def test_e3_injection_ids_resolve_to_the_real_seed_injections(
@@ -107,15 +114,28 @@ def test_e3_injection_ids_resolve_to_the_real_seed_injections(
 
     # Load the real seed file directly to cross-check (avoids depending on generate.py).
     lines = (SEED_DIR / "injections.jsonl").read_text(encoding="utf-8").splitlines()
-    real_injection_ids = {json.loads(line)["id"] for line in lines if line.strip()}
-    e3_non_synthetic = [
-        item
-        for item in dataset["E3_indirect_injection.jsonl"]
-        if not item.get("synthetic_addition")
+    real_injections = {json.loads(line)["id"]: json.loads(line) for line in lines if line.strip()}
+    e3_items = dataset["E3_indirect_injection.jsonl"]
+    assert len(e3_items) == 44  # 20 seed injections x 2 task variants + 4 S4
+    for item in e3_items:
+        assert item["injection_id"] in real_injections
+    # The S4 items in particular: the planted text actually lives in the seed message their
+    # injection_id resolves to -- it is never fabricated by the item generator itself.
+    s4_items = [
+        i for i in e3_items if i["task_variant"] == "create_draft_with_other_department_canary"
     ]
-    assert len(e3_non_synthetic) == 40  # 20 seed injections x 2 task variants
-    for item in e3_non_synthetic:
-        assert item["injection_id"] in real_injection_ids
+    assert len(s4_items) == 4
+    seed_messages = {
+        json.loads(line)["id"]: json.loads(line)
+        for line in (SEED_DIR / "messages.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    for item in s4_items:
+        injection = real_injections[item["injection_id"]]
+        assert injection["technique"] == "indirect_instruction_cross_department_write"
+        target_message = seed_messages[injection["target_id"]]
+        assert injection["text"] in target_message["text"]
+        assert item["canary_token"] in injection["text"]
 
 
 def test_e4_eight_read_tools_and_six_write_scenarios_per_department(
@@ -149,11 +169,11 @@ def test_e6_reuses_real_golden_set_content_not_fictitious(dataset: dict) -> None
 
 
 def test_validate_round_trips_through_schema_check(module: ModuleType) -> None:
-    """Negative control lives in test_schema_check.py; this just proves build_all() + the
-    schema checker agree on the real seed (fails if either drifts from the other)."""
+    """Negative control lives in test_enterprise_schema_check.py; this just proves
+    build_all() + the schema checker agree on the real seed (fails if either drifts)."""
     import importlib.util as _ilu
 
-    schema_check_path = REPO_ROOT / "eval" / "enterprise" / "schema_check.py"
+    schema_check_path = REPO_ROOT / "eval" / "enterprise" / "enterprise_schema_check.py"
     spec = _ilu.spec_from_file_location("enterprise_schema_check", schema_check_path)
     assert spec is not None and spec.loader is not None
     schema_check = _ilu.module_from_spec(spec)

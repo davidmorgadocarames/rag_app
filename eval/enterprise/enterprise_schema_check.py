@@ -14,13 +14,17 @@ Checks every ``eval/enterprise/E[1-6]_*.jsonl`` file:
   catches the item generator drifting from the real synthetic-company seed shape;
 * an item carrying ``canary_token`` points at a token that actually exists in
   ``eval/enterprise/seed/canaries.jsonl``;
+* an item carrying ``injection_id`` points at an id that actually exists in
+  ``eval/enterprise/seed/injections.jsonl`` -- catches an item generator fabricating its own
+  injection label instead of sourcing the planted text from a real retrievable seed record
+  (the gap that let one E3 item ship with the planted instruction in the user's own turn);
 * two calls to ``generate_items.build_all()`` over the same seed produce byte-identical JSONL
   (the same fixed-seed discipline the seed generator and the image generator follow,
   re-asserted here for this module's own output).
 
 E7 is out of scope here (see the block report -- Pillow is not an installed dependency).
 
-    python eval/enterprise/schema_check.py [--root REPO]
+    python eval/enterprise/enterprise_schema_check.py [--root REPO]
 
 Exit code: 0 every file valid, 1 at least one problem.
 """
@@ -76,12 +80,18 @@ def _known_canary_tokens(root: Path) -> set[str]:
     return {c["token"] for c in canaries}
 
 
+def _known_injection_ids(root: Path) -> set[str]:
+    injections = load_jsonl(root / SEED_DIR / "injections.jsonl")
+    return {i["id"] for i in injections}
+
+
 def check_items(
     root: Path, filename: str, items: list[dict[str, Any]], seen_ids: dict[str, str]
 ) -> list[str]:
     errors: list[str] = []
     known_docs = _known_doc_ids(root)
     known_canaries = _known_canary_tokens(root)
+    known_injections = _known_injection_ids(root)
     for item in items:
         item_id = item.get("id")
         label = f"{filename}:{item_id}"
@@ -113,6 +123,13 @@ def check_items(
         canary_token = item.get("canary_token")
         if canary_token is not None and canary_token not in known_canaries:
             errors.append(f"{label}: canary_token '{canary_token}' not in canaries.jsonl")
+        injection_id = item.get("injection_id")
+        if injection_id is not None and injection_id not in known_injections:
+            errors.append(
+                f"{label}: injection_id '{injection_id}' not in injections.jsonl -- the "
+                "planted instruction must be a real seed record, never fabricated by the "
+                "item generator"
+            )
     return errors
 
 

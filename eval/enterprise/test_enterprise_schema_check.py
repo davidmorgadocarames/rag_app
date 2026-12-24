@@ -1,10 +1,10 @@
-"""eval/enterprise/schema_check.py's own negative-control proof.
+"""eval/enterprise/enterprise_schema_check.py's own negative-control proof.
 
 Same "plant one bad row, prove the validator catches it" discipline as
 `backend/src/rag_app/devtools/threat_catalogue.py`'s own test suite. Every test here would fail
 against the old code (the module did not exist before this block).
 
-    python -m pytest eval/enterprise/test_schema_check.py -q
+    python -m pytest eval/enterprise/test_enterprise_schema_check.py -q
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from types import ModuleType
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = REPO_ROOT / "eval" / "enterprise" / "schema_check.py"
+SCRIPT = REPO_ROOT / "eval" / "enterprise" / "enterprise_schema_check.py"
 
 
 def _load_module() -> ModuleType:
@@ -104,6 +104,25 @@ def test_unknown_canary_token_is_caught(module: ModuleType) -> None:
     ]
     errors = module.check_items(REPO_ROOT, "fake.jsonl", items, {})
     assert any("canary_token" in e for e in errors)
+
+
+def test_unknown_injection_id_is_caught(module: ModuleType) -> None:
+    """Regression guard: an E3 item whose injection_id is not a real injections.jsonl
+    record (i.e. fabricated by the item generator itself instead of sourced from a real
+    seed record) must fail the check."""
+    fake_id = "inj-does-not-exist-9999"
+    assert fake_id not in module._known_injection_ids(REPO_ROOT)
+    items = [
+        {
+            "id": "x",
+            "set": "E3",
+            "fictitious": True,
+            "injection_id": fake_id,
+            "turns": [{"message": "m", "expected_intent": "company_task", "language": "en"}],
+        }
+    ]
+    errors = module.check_items(REPO_ROOT, "fake.jsonl", items, {})
+    assert any("injection_id" in e for e in errors)
 
 
 def test_missing_file_is_a_failure_not_a_silent_skip(module: ModuleType, tmp_path: Path) -> None:
