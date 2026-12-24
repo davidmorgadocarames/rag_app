@@ -3981,3 +3981,57 @@ reply still falls back before any tie-breaker logic runs, unchanged).
   marker-shaped) is unaffected.
 - **A two-topic apposition with no recognised joiner between them** (the topic-contagion
   guard's own pre-existing limitation) is unchanged by this work.
+
+## Decision — a turn whose answer already streamed is charged on every exit path, not only on success
+
+### Problem
+
+The per-turn token accounting (the global daily counter, the per-user daily budget, and the
+`request_log` row) was only ever written after the pipeline reached a normal "done" SSE
+event. The answer itself streams to the client before the groundedness check runs (the
+documented preview boundary above), so a failure or a client disconnect after that point —
+the groundedness call erroring (e.g. a provider rate limit with no retry), or the client
+simply going away once it has read the whole answer — charged 0 tokens even though the
+client had already received, and the provider had already billed, a real answer.
+
+### Decision
+
+`answer_question_stream` gains an optional, additive `usage=` parameter (default `None`,
+every existing caller unaffected): when the chat route passes its own `Usage` instance, every
+generation/groundedness call in that turn mutates that object directly (the same one already
+threaded into `ChatClient.chat_stream`), so the caller still holds the real numbers even if
+the generator is interrupted before ever yielding a final `StreamResult`. The chat route
+(`api.conversations._chat_events`) owns one such object per turn and charges it in exactly one
+place, covering every exit: the normal "done" path, the pipeline-exception branch, and a
+client-disconnect `GeneratorExit` -- never twice, never only on success.
+
+**The estimate, and its accepted bias.** Both LLM providers report real usage only in their
+final streamed chunk (`llm.py`), so a stream cut short strictly before that chunk arrives
+still leaves the real count at 0 even with the object shared. For exactly that case --
+generation was attempted but never reported a real count -- `generation.py`'s streaming
+helper falls back to an estimate: prompt length in characters divided by 4 (the same
+deliberately crude convention `llm._estimate_prompt_tokens` already uses for its own
+context-overflow warning) plus the interrupted call's own `max_tokens` bound. This is a
+documented approximation, not a reconstruction of the real cost, and it can run either high
+(the model would have stopped well before `max_tokens`) or low (a very long system/context
+prompt can undercount at chars/4) -- accepted because the alternative (charging nothing) is a
+guaranteed undercount, and the realistic use here is a soft cost guard, not a security
+boundary (see `token_budget.py`'s own identical acceptance of a soft, best-effort cap). The
+estimate is flagged on the shared `Usage` object (`estimated=True`) and logged when charged,
+so it is never confused with a real provider-reported count in the logs. A turn that fails
+before generation starts at all (a pure retrieval failure) is still charged exactly 0 --
+correctly, since no LLM call for the answer was ever made.
+
+### Known limitations (self-reported, not just design) -- turn-level token accounting
+
+- The router's own classification call and the conversation-memory summary write are still
+  not threaded into this `usage` accounting at all (a pre-existing gap this block did not
+  widen -- see `api.conversations._chat_events`'s own comment on `add_user_tokens`); the
+  estimate formula above only ever applies to the answer-generation/groundedness calls.
+- The estimate is a per-call approximation, not a measured one: it can diverge from the real
+  cost in either direction (see above) and is never meant to settle the budget to the cent --
+  it only turns a guaranteed 0 into a realistic non-zero number for a soft cost guard.
+- The dormant stream-v2 runner (`streaming/runner.py`) still does not call `add_user_tokens`
+  with its own turn's usage (`token_budget.py`'s own pre-existing note on that gap) -- this
+  block's `usage=` hook makes that trivial to wire once that route is promoted out of a
+  dormant stage, but does not wire it itself (out of this block's scope).
