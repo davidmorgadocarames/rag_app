@@ -346,23 +346,28 @@ a routine corpus-mix precaution, not a language-specific fix.
 parameterized queries" is still a literal, contiguous substring of an answer that actually
 says "do not use parameterized queries" — the check reported the fact as present when the
 answer in fact negates it. Fixed by rejecting a match with a negation marker (EN
-`not`/`no`/`never`/`cannot`/`without`/an `n't` contraction, ES `nunca`/`jamas`/`tampoco`/`ni`)
-anywhere in the SAME clause up to a few words before it, UNLESS at least one other occurrence
-of the same fact in the answer is not negated. A first version of this fix anchored the
-negation marker to the exact character position right before the match, so one intervening
-filler or modal word ("do **not actually** use X", "no **debe** usar X", "it is **not
-recommended to** use X") already defeated detection — that narrower real boundary is corrected
-here: the check now scans a bounded same-clause WORD window (clause boundaries are `.`/`;`/`:`
-and the conjunctions `but`/`pero`/`sino`), so it survives 1-2 filler/modal words. Two
-constructions that contain a negation marker but are not actually a negation — double negation
-("not uncommon to use X", "no es raro usar X") and the "not only X but also Y" / "no solo X
-sino tambien Y" correlative — are matched as fixed exceptions, not general morphology. **The
-boundary that remains, for the record:** the window is bounded to the CURRENT clause only (a
-negation several clauses earlier in a long answer is correctly ignored by design), and the
-marker/exception lists are fixed phrases, not open-ended NLP — a negation expressed through
-wording none of those lists cover is out of scope for a plain-Python check and would need the
-judge instead; see `backend/tests/test_eval_deterministic.py` for the exact covered/uncovered
-cases.
+`not`/`no`/`never`/`cannot`/`without`/an `n't` contraction, ES
+`sin`/`nunca`/`jamas`/`tampoco`/`ni`) anywhere in the SAME clause up to a few words before it,
+UNLESS at least one other occurrence of the same fact in the answer is not negated. A first
+version of this fix anchored the negation marker to the exact character position right before
+the match, so one intervening filler or modal word ("do **not actually** use X", "no **debe**
+usar X", "it is **not recommended to** use X") already defeated detection — that narrower real
+boundary was corrected by scanning a bounded same-clause WORD window instead (clause
+boundaries are `.`/`;`/`:`/`,` and the conjunctions `but`/`pero`/`sino`), so it survives 1-2
+filler/modal words. Widening the window to WORDS instead of characters then over-fired on set
+phrases built on a negation marker that are not themselves negating the fact that follows —
+"Without further ado, use X.", "Never forget to use X." — caught by a DA re-check; fixed by
+treating a comma as a clause boundary too, plus a fixed list of idioms that are not a real
+negation even when the comma is missing (`without further ado/doubt/question/fail`,
+`sin duda`/`sin falta`, `never forget`, `no olvides`/`nunca olvides`). Double negation ("not
+uncommon to use X", "no es raro usar X") and the "not only X but also Y" / "no solo X sino
+tambien Y" correlative are matched as fixed exceptions the same way. **The boundary that
+remains, for the record:** the window is bounded to the CURRENT clause only (a negation several
+clauses earlier in a long answer is correctly ignored by design), and the marker/exception
+lists are fixed phrases, not open-ended NLP — a negation, or a negation-marker idiom that is
+not a real negation, expressed through wording none of those lists cover is out of scope for a
+plain-Python check and would need the judge instead; see
+`backend/tests/test_eval_deterministic.py` for the exact covered/uncovered cases.
 
 **User review of a sample.** 10 of the 40 items (at least 3 sufficiency, 2 Spanish, 2
 ungrounded) were picked for the user's own review, written to a short private sheet outside

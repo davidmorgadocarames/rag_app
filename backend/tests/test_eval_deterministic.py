@@ -212,6 +212,61 @@ def test_a_negation_before_a_but_conjunction_does_not_flip_the_fact_after_it() -
     )
 
 
+# --- check_required_facts: idioms built on a negation marker that are NOT negating the fact
+# (DA-exam-v2-quality-2: the widened word window regressed on both of these) ----------------
+
+
+@pytest.mark.parametrize(
+    ("answer_text", "fact"),
+    [
+        pytest.param(
+            "Without further ado, use parameterized queries.",
+            "use parameterized queries",
+            id="en-without-further-ado-comma",
+        ),
+        pytest.param(
+            "Never forget to use parameterized queries.",
+            "use parameterized queries",
+            id="en-never-forget-no-comma",
+        ),
+        pytest.param(
+            "Without further ado lets use parameterized queries right now.",
+            "use parameterized queries",
+            id="en-without-further-ado-no-comma-at-all",
+        ),
+        pytest.param(
+            "Sin duda, hay que usar consultas parametrizadas en este caso.",
+            "usar consultas parametrizadas",
+            id="es-sin-duda-comma",
+        ),
+        pytest.param(
+            "Sin duda hay que usar consultas parametrizadas para evitar la inyeccion SQL.",
+            "usar consultas parametrizadas",
+            id="es-sin-duda-no-comma",
+        ),
+        pytest.param(
+            "Sin falta usa consultas parametrizadas en cada consulta.",
+            "consultas parametrizadas",
+            id="es-sin-falta-no-comma",
+        ),
+        pytest.param(
+            "No olvides usar consultas parametrizadas en cada consulta.",
+            "usar consultas parametrizadas",
+            id="es-no-olvides",
+        ),
+        pytest.param(
+            "Nunca olvides usar consultas parametrizadas en cada consulta.",
+            "usar consultas parametrizadas",
+            id="es-nunca-olvides",
+        ),
+    ],
+)
+def test_idioms_built_on_a_negation_marker_are_not_treated_as_negation(
+    answer_text: str, fact: str
+) -> None:
+    assert check_required_facts(answer_text, (fact,)) == []
+
+
 # --- check_item: the combined P3 verdict for one answer --------------------------------------
 
 

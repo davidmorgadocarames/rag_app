@@ -78,17 +78,32 @@ _WHITESPACE_RE = re.compile(r"\s+")
 # answer is never mistaken for negating THIS occurrence. EN+ES markers (an accented ES marker
 # is already accent-stripped by `_normalize_for_fact_match` before this ever runs).
 _NEGATION_WINDOW_WORDS = 6
-_CLAUSE_BOUNDARY_CHARS = frozenset(".;:")
+# A comma is also a clause boundary -- "Without further ado, use X." must not let the leading
+# "without" reach across the comma to negate "use X" in the next clause.
+_CLAUSE_BOUNDARY_CHARS = frozenset(".;:,")
 _CLAUSE_CONJUNCTIONS = frozenset({"but", "pero", "sino"})
-_NEGATION_MARKER_RE = re.compile(r"\b(not|no|never|cannot|without|nunca|jamas|tampoco|ni|\w+n't)\b")
-# Two deliberate exceptions where a negation marker is present but the sentence as a whole is
-# NOT a negation: double negation ("not uncommon to use X", "no es raro usar X" -- both mean
-# the opposite is common/expected) and the "not only X but also Y" / "no solo X sino tambien
-# Y" correlative construction (the fact is still being asserted, just not EXCLUSIVELY). Both
-# are detected as fixed phrases rather than general morphology/NLP, matching this module's own
-# "plain-Python check, no fuzzy/LLM matching" rule (see the module docstring).
+_NEGATION_MARKER_RE = re.compile(
+    r"\b(not|no|never|cannot|without|sin|nunca|jamas|tampoco|ni|\w+n't)\b"
+)
+# Deliberate exceptions where a negation marker is present but the sentence as a whole is NOT
+# a negation -- detected as fixed phrases rather than general morphology/NLP, matching this
+# module's own "plain-Python check, no fuzzy/LLM matching" rule (see the module docstring):
+# - double negation ("not uncommon to use X", "no es raro usar X" -- both mean the opposite is
+#   common/expected);
+# - the "not only X but also Y" / "no solo X sino tambien Y" correlative (the fact is still
+#   being asserted, just not EXCLUSIVELY);
+# - set phrases built on "without"/"sin" or "never"/"no"/"nunca" that are not actually negating
+#   the fact that follows them ("without further ado, use X", "sin duda, usa X", "never forget
+#   to use X", "no olvides usar X") -- these still fire the marker regex above when the comma
+#   boundary above does not apply (e.g. no comma at all), so they are matched explicitly.
 _DOUBLE_NEGATION_RE = re.compile(r"\bnot\s+un\w+\b|\bno\s+es\s+(raro|infrecuente|inusual)\b")
 _CORRELATIVE_RE = re.compile(r"\bnot\s+only\b|\bno\s+solo\b")
+_IDIOM_NOT_NEGATION_RE = re.compile(
+    r"\bwithout\s+(further\s+ado|doubt|question|fail)\b"
+    r"|\bsin\s+(duda|falta)\b"
+    r"|\bnever\s+forget\b"
+    r"|\b(no|nunca)\s+olvides\b"
+)
 
 
 def _normalize_for_fact_match(text: str) -> str:
@@ -137,11 +152,15 @@ def _is_negated_occurrence(normalized_answer: str, match_start: int) -> bool:
     """True when the same-clause window immediately before ``match_start`` (see
     :func:`_same_clause_window`) contains a negation marker -- see
     :func:`check_required_facts`'s own docstring addition on the negation fix -- UNLESS that
-    window is actually a double negation or a "not only ... but also" correlative, both of
-    which are NOT a real negation of the fact (see :data:`_DOUBLE_NEGATION_RE`/
-    :data:`_CORRELATIVE_RE`)."""
+    window is actually a double negation, a "not only ... but also" correlative, or a fixed
+    idiom built on a negation marker that is not itself negating the fact (see
+    :data:`_DOUBLE_NEGATION_RE`/:data:`_CORRELATIVE_RE`/:data:`_IDIOM_NOT_NEGATION_RE`)."""
     window = _same_clause_window(normalized_answer, match_start)
-    if _DOUBLE_NEGATION_RE.search(window) or _CORRELATIVE_RE.search(window):
+    if (
+        _DOUBLE_NEGATION_RE.search(window)
+        or _CORRELATIVE_RE.search(window)
+        or _IDIOM_NOT_NEGATION_RE.search(window)
+    ):
         return False
     return bool(_NEGATION_MARKER_RE.search(window))
 
