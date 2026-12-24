@@ -213,7 +213,8 @@ def test_a_negation_before_a_but_conjunction_does_not_flip_the_fact_after_it() -
 
 
 # --- check_required_facts: idioms built on a negation marker that are NOT negating the fact
-# (DA-exam-v2-quality-2: the widened word window regressed on both of these) ----------------
+# (a pure word-window widening regressed on both of these -- see the ADR's own boundary
+# sentence) --------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
