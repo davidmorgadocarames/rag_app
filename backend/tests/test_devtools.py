@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
-import os
 import re
 import shutil
 import sqlite3
@@ -964,6 +964,24 @@ def _run_gitleaks_git(repo_dir: Path, report_path: Path) -> list[dict[str, Any]]
     return json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
 
 
+def _deterministic_high_entropy_blob(label: str, nbytes: int) -> str:
+    """A fixed (never random) base64 value, long/high-entropy enough to represent a pasted
+    secret, built from a hash of `label` rather than `os.urandom` -- a random draw made these
+    detection tests genuinely flaky: gitleaks' own default `generic-api-key` rule suppresses a
+    match whose captured value happens to CONTAIN one of ~1450 common-word "stopwords" (noise
+    reduction against English text that merely looks key-like), and a long enough random base64
+    string has a real, measured chance (about 10% at 320 chars, about 40% at 2000 chars -- the
+    longer the blob, the more chances for a coincidental hit) of containing one by pure luck.
+    `label` was chosen, once, by checking the derived value offline against that same stopword
+    list; it is not itself secret-shaped so it never trips gitleaks scanning this source file."""
+    raw = b""
+    counter = 1
+    while len(raw) < nbytes:
+        raw += hashlib.sha256(f"{label}{counter}".encode()).digest()
+        counter += 1
+    return base64.b64encode(raw[:nbytes]).decode()
+
+
 @needs_gitleaks_binary
 def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
     tmp_path: Path,
@@ -997,7 +1015,7 @@ def test_gitleaks_catches_a_base64_blob_in_a_plain_secret_outside_sealed_secrets
     """A 2 KB base64 TLS key pasted into a plain `kind: Secret` manifest that is NOT the
     one allow-listed sealed-secrets path is still detected -- the allow-list's path scoping
     never reaches an unrelated file."""
-    blob = base64.b64encode(os.urandom(1500)).decode()
+    blob = _deterministic_high_entropy_blob("secrag-tls-cert-fixture-v1", 1500)
     target = tmp_path / "repo" / "deploy" / "k8s" / "overlays" / "local" / "tls-cert.yaml"
     target.parent.mkdir(parents=True)
     target.write_text(
@@ -1017,7 +1035,7 @@ def test_gitleaks_catches_a_base64_blob_without_the_ag_prefix_inside_sealed_secr
     when it does NOT start with the SealedSecret v2 ciphertext prefix `Ag` -- proving the
     allow-list checks the value shape, not just the file path. Fails on a config that
     allow-lists the whole file by path alone."""
-    raw = base64.b64encode(os.urandom(240)).decode()
+    raw = _deterministic_high_entropy_blob("secrag-sealed-secrets-non-ag-fixture-v1", 240)
     blob = "Zz" + raw[2:]  # force a non-"Ag" prefix, same length/shape otherwise
     assert not blob.startswith("Ag")
     repo_dir = tmp_path / "repo"
