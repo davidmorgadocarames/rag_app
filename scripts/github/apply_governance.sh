@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# scripts/github/apply_governance.sh -- T15.12.1 (block 15-OSS-gh)
+# scripts/github/apply_governance.sh -- T15.12.1 (block 15-OSS-gh), extended by
+# main-gate-evidence (CI/supply review 2026-12-23 CI-M2/CI-M3/CI-M5/CI-L8/CI-L9).
 #
 # The ONE idempotent script the repository OWNER runs, in their own terminal, to apply the
 # GitHub *settings* that only an account with admin rights on the repo can change (the
@@ -22,8 +23,12 @@
 #
 #   1. Ruleset "main-ci" on `main`, NO bypass actors (enforced on everyone, the admin
 #      included -- exactly as today): no branch deletion, no force-push, and the required CI
-#      status checks. The required list is exactly the set required today; every entry is a
-#      job `name:` in .github/workflows/ci.yml (the test checks both).
+#      status checks. Every entry except `secrag/gate-full` is a job `name:` in
+#      .github/workflows/ci.yml (the test checks both). `secrag/gate-full` (CI-M2) is the
+#      commit status `scripts/gate.sh --full` posts for exactly the SHA it ran a clean PASS
+#      on (`scripts/cd/gate_status.sh`) -- requiring it here is the server-side backstop for
+#      the pre-push hook's own exact-SHA check (`.githooks/pre-push`): even a bypassed or
+#      skipped local hook cannot make a SHA mergeable without that evidence existing.
 #
 #   2. Ruleset "main-review" on `main`: >=1 approving review + code-owner review for any
 #      `.github/CODEOWNERS` zone, and a linear history. Its only bypass actor is the
@@ -38,11 +43,27 @@
 #      linear-history rule without a bypass would reject those pushes. Placed here, it makes
 #      contributor pull requests squash/rebase-only while promotions keep working.
 #
-#   3. Secret scanning + push protection: enabled at the repository level.
+#   3. Ruleset "next-safety" (CI-L8) on `next`, NO bypass actors: no branch deletion, no
+#      force-push. `next` is the shared integration branch every block merges into and every
+#      promotion is cut from; unlike `main` it had no protection at all.
 #
-#   4. Private vulnerability reporting: enabled (see SECURITY.md).
+#   4. Ruleset "tags-immutable" (CI-L8), target `tag`: no deletion, no moving an existing tag,
+#      for `refs/tags/phase-*`, `refs/tags/azure-final` and `refs/tags/v*` (creating a NEW tag
+#      stays allowed -- only `deletion`/`update` are restricted). Covers the phase tags already
+#      on the repo and the frozen Azure tag, and any future signed release tag.
 #
-#   5. First-time-contributor workflow-run approval: GitHub has no REST endpoint for this
+#   5. Secret scanning + push protection + non-provider secret patterns (CI-M3 backstop):
+#      enabled at the repository level.
+#
+#   6. Private vulnerability reporting: enabled (see SECURITY.md).
+#
+#   7. Actions permissions (main-actions-pin's settings, encoded here so a later change to
+#      allowed actions/SHA pinning is reviewed the same way as every other governance change):
+#      `allowed_actions=selected`, `sha_pinning_required=true`, and the selected-actions allow
+#      list (GitHub-owned actions + the `docker/setup-buildx-action@*` /
+#      `docker/build-push-action@*` patterns `ci.yml` already SHA-pins).
+#
+#   8. First-time-contributor workflow-run approval: GitHub has no REST endpoint for this
 #      setting (Settings > Actions > General > "Fork pull request workflows"); the
 #      Actions-permissions endpoints that exist do not cover it, so it is printed as a
 #      MANUAL step in both modes.
@@ -54,7 +75,7 @@
 # (`gh auth status`); this script never reads, prints or stores a token itself.
 set -euo pipefail
 
-usage() { sed -n '2,56p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,75p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 MODE="dry-run"
 while [ $# -gt 0 ]; do
@@ -110,6 +131,8 @@ ruleset_id() {
 }
 ci_id="$(ruleset_id main-ci)" || exit 1
 review_id="$(ruleset_id main-review)" || exit 1
+next_safety_id="$(ruleset_id next-safety)" || exit 1
+tags_immutable_id="$(ruleset_id tags-immutable)" || exit 1
 
 backup_dir="${GOVERNANCE_BACKUP_DIR:-$HOME/github-governance-backups}"
 mkdir -p "$backup_dir" || die "cannot create backup dir $backup_dir"
@@ -126,7 +149,8 @@ log "snapshot of all current rulesets saved to $backup"
 
 restore_filter='{name, target, enforcement, conditions, bypass_actors, rules}'
 echo "[apply_governance] ROLLBACK (only if you need to undo an --apply). Snapshot: $backup"
-for pair in "main-ci:$ci_id" "main-review:$review_id"; do
+for pair in "main-ci:$ci_id" "main-review:$review_id" "next-safety:$next_safety_id" \
+            "tags-immutable:$tags_immutable_id"; do
   name="${pair%%:*}" id="${pair#*:}"
   if [ -n "$id" ]; then
     echo "  - restore $name exactly as it was:"
@@ -139,8 +163,10 @@ for pair in "main-ci:$ci_id" "main-review:$review_id"; do
 done
 echo "  - or in the web UI: Settings > Rules > Rulesets > <ruleset> > Enforcement status: Disabled."
 echo "  - private vulnerability reporting off again: gh api -X DELETE repos/$GH_REPO/private-vulnerability-reporting"
+echo "  - actions permissions off again: gh api -X PUT repos/$GH_REPO/actions/permissions -F enabled=true -f allowed_actions=all -F sha_pinning_required=false"
 
-# --- 1: "main-ci" -- no bypass, same controls and same required checks as today -----------
+# --- 1: "main-ci" -- no bypass, same controls as today, plus secrag/gate-full (CI-M2) and the
+#        image/manifests jobs ci.yml already builds (CI-M5's required-checks part) ----------
 ci_body="$(jq -n '{
   name: "main-ci",
   target: "branch",
@@ -157,8 +183,12 @@ ci_body="$(jq -n '{
           { context: "Backend (lint, types, tests incl. DB)" },
           { context: "Frontend (lint, types, build)" },
           { context: "Jobs image (build, no torch, pg_dump 16, audit)" },
+          { context: "Backend image (build, reranker baked in, offline rerank)" },
+          { context: "Ollama image (build, bge-m3 baked in, offline embed)" },
+          { context: "k8s manifests (kind cluster, Kyverno Audit, stub images)" },
           { context: "Secret scan" },
-          { context: "Gate cheap checks (git modes, shellcheck, venv, dependency-audit, adr-links)" }
+          { context: "Gate cheap checks (git modes, shellcheck, venv, dependency-audit, adr-links)" },
+          { context: "secrag/gate-full" }
         ]
       } }
   ]
@@ -185,6 +215,36 @@ review_body="$(jq -n '{
   ]
 }')"
 
+# --- 3: "next-safety" (CI-L8) -- the shared integration branch gets the same no-bypass
+#        deletion/force-push protection `main-ci` already had ----------------------------
+next_safety_body="$(jq -n '{
+  name: "next-safety",
+  target: "branch",
+  enforcement: "active",
+  conditions: { ref_name: { include: ["refs/heads/next"], exclude: [] } },
+  bypass_actors: [],
+  rules: [
+    { type: "deletion" },
+    { type: "non_fast_forward" }
+  ]
+}')"
+
+# --- 4: "tags-immutable" (CI-L8) -- phase tags, the frozen Azure tag and any future signed
+#        release tag can be created but never deleted or moved ----------------------------
+tags_immutable_body="$(jq -n '{
+  name: "tags-immutable",
+  target: "tag",
+  enforcement: "active",
+  conditions: { ref_name: {
+    include: ["refs/tags/phase-*", "refs/tags/azure-final", "refs/tags/v*"], exclude: []
+  } },
+  bypass_actors: [],
+  rules: [
+    { type: "deletion" },
+    { type: "update" }
+  ]
+}')"
+
 upsert() { # upsert <name> <id-or-empty> <body>
   if [ -n "$2" ]; then
     log "ruleset '$1' exists (id $2) -- updating"
@@ -196,19 +256,34 @@ upsert() { # upsert <name> <id-or-empty> <body>
 }
 upsert main-ci "$ci_id" "$ci_body"
 upsert main-review "$review_id" "$review_body"
+upsert next-safety "$next_safety_id" "$next_safety_body"
+upsert tags-immutable "$tags_immutable_id" "$tags_immutable_body"
 
-# --- 3: secret scanning + push protection --------------------------------------------------
+# --- 5: secret scanning + push protection + non-provider patterns (CI-M3 backstop) ---------
 api PATCH "" "$(jq -n '{
   security_and_analysis: {
     secret_scanning: { status: "enabled" },
-    secret_scanning_push_protection: { status: "enabled" }
+    secret_scanning_push_protection: { status: "enabled" },
+    secret_scanning_non_provider_patterns: { status: "enabled" }
   }
 }')"
 
-# --- 4: private vulnerability reporting ------------------------------------------------------
+# --- 6: private vulnerability reporting ------------------------------------------------------
 api PUT "private-vulnerability-reporting" ""
 
-# --- 5: first-time-contributor workflow approval (no REST endpoint -- manual) ---------------
+# --- 7: actions permissions (main-actions-pin) ---------------------------------------------
+api PUT "actions/permissions" "$(jq -n '{
+  enabled: true,
+  allowed_actions: "selected",
+  sha_pinning_required: true
+}')"
+api PUT "actions/permissions/selected-actions" "$(jq -n '{
+  github_owned_allowed: true,
+  verified_allowed: false,
+  patterns_allowed: ["docker/setup-buildx-action@*", "docker/build-push-action@*"]
+}')"
+
+# --- 8: first-time-contributor workflow approval (no REST endpoint -- manual) ---------------
 cat <<'EOF'
 [apply_governance] MANUAL STEP (no REST API for this setting): GitHub Settings for this
   repository -> Actions -> General -> "Fork pull request workflows" -> select "Require

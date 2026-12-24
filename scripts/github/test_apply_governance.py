@@ -1,4 +1,5 @@
-"""Pytest for scripts/github/apply_governance.sh (T15.12.1, block 15-OSS-gh).
+"""Pytest for scripts/github/apply_governance.sh (T15.12.1, block 15-OSS-gh; extended by
+main-gate-evidence, CI/supply review 2026-12-23 CI-M2/CI-M3/CI-M5/CI-L8/CI-L9).
 
 Runs the real script as a subprocess, with a FAKE `gh` on PATH (never the real one, never
 network) plus the real `jq`, and parses the exact JSON payloads it prints. The fake `gh`
@@ -7,11 +8,18 @@ call if it is ever asked for a write (``-X ...`` or ``--input``) -- so a passing
 proves no write was attempted, not just that the script *says* "DRY-RUN".
 
 What it proves:
-  - two rulesets on `main`: "main-ci" (deletion, non_fast_forward, required checks) with NO
-    bypass, and "main-review" (pull_request + linear history) whose only bypass is the
-    repository admin role -- so the admin bypass never lifts force-push/deletion/checks;
-  - the required checks are exactly the set required today, each one a job `name:` parsed
-    from .github/workflows/ci.yml;
+  - two rulesets on `main`: "main-ci" (deletion, non_fast_forward, required checks incl.
+    `secrag/gate-full`) with NO bypass, and "main-review" (pull_request + linear history)
+    whose only bypass is the repository admin role -- so the admin bypass never lifts
+    force-push/deletion/checks;
+  - two more rulesets (CI-L8): "next-safety" (`refs/heads/next`, no bypass, deletion +
+    non_fast_forward) and "tags-immutable" (target `tag`, `phase-*`/`azure-final`/`v*`, no
+    bypass, deletion + update -- creation stays allowed);
+  - the required checks are exactly the set required today plus the new jobs/status, and
+    every context except `secrag/gate-full` is a real job `name:` parsed from
+    .github/workflows/ci.yml;
+  - actions permissions (main-actions-pin's settings) and the non-provider secret-scanning
+    pattern backstop (CI-M3) are both written;
   - a failed ruleset lookup aborts --apply before any write (no duplicate ruleset);
   - a snapshot of every current ruleset is saved and rollback commands are printed first;
   - nothing about deployment targets or Azure (DEC-123), and no token is ever printed.
@@ -35,14 +43,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "github" / "apply_governance.sh"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
-# The contexts the live "main-ci" ruleset requires today (read-only GET, 2026-12-22).
-LIVE_REQUIRED = {
+# The contexts "main-ci" requires after main-gate-evidence (CI-M2/CI-M5): the live set
+# (read-only GET, 2026-12-22) plus the image/manifests jobs ci.yml already builds and the
+# `secrag/gate-full` commit status (CI-M2 -- not a ci.yml job name, checked separately).
+JOB_NAME_REQUIRED = {
     "Backend (lint, types, tests incl. DB)",
     "Frontend (lint, types, build)",
     "Jobs image (build, no torch, pg_dump 16, audit)",
+    "Backend image (build, reranker baked in, offline rerank)",
+    "Ollama image (build, bge-m3 baked in, offline embed)",
+    "k8s manifests (kind cluster, Kyverno Audit, stub images)",
     "Secret scan",
     "Gate cheap checks (git modes, shellcheck, venv, dependency-audit, adr-links)",
 }
+GATE_FULL_STATUS = "secrag/gate-full"
 ADMIN_BYPASS = [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
 
 FAKE_GH = """#!/usr/bin/env bash
@@ -86,7 +100,9 @@ def env(tmp_path: Path) -> dict[str, str]:
     }
 
 
-def run(env: dict[str, str], *args: str, rc: int = 0, **extra: str) -> subprocess.CompletedProcess[str]:
+def run(
+    env: dict[str, str], *args: str, rc: int = 0, **extra: str
+) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         ["bash", str(SCRIPT), *args],
         env={**env, **extra},
@@ -112,7 +128,11 @@ def _json_blocks(stdout: str) -> list[dict]:
         if lines[i].startswith("DRY-RUN:") and lines[i].rstrip().endswith("--input -"):
             j = i + 1
             buf = []
-            while j < len(lines) and not lines[j].startswith(("DRY-RUN:", "[apply_governance]")) and lines[j].strip():
+            while (
+                j < len(lines)
+                and not lines[j].startswith(("DRY-RUN:", "[apply_governance]"))
+                and lines[j].strip()
+            ):
                 buf.append(lines[j])
                 j += 1
             blocks.append(json.loads("\n".join(buf)))
@@ -129,7 +149,7 @@ def _ruleset(stdout: str, name: str) -> dict:
 def _ci_job_names() -> set[str]:
     """Job-level `name:` values (4-space indent) under the top-level `jobs:` key of ci.yml."""
     text = CI_YML.read_text()
-    jobs = text[text.index("\njobs:\n"):]
+    jobs = text[text.index("\njobs:\n") :]
     return {m.strip().strip("'\"") for m in re.findall(r"^    name:\s*(.+)$", jobs, re.M)}
 
 
@@ -143,7 +163,11 @@ def test_default_mode_is_dry_run(env: dict[str, str]) -> None:
 def test_main_ci_keeps_its_controls_with_no_bypass(env: dict[str, str]) -> None:
     ci = _ruleset(run(env).stdout, "main-ci")
     assert ci["bypass_actors"] == []
-    assert {r["type"] for r in ci["rules"]} == {"deletion", "non_fast_forward", "required_status_checks"}
+    assert {r["type"] for r in ci["rules"]} == {
+        "deletion",
+        "non_fast_forward",
+        "required_status_checks",
+    }
     assert ci["target"] == "branch"
     assert ci["conditions"]["ref_name"]["include"] == ["refs/heads/main"]
     assert ci["enforcement"] == "active"
@@ -164,20 +188,66 @@ def test_required_checks_are_exactly_todays_set_and_real_ci_job_names(env: dict[
     rule = next(r for r in ci["rules"] if r["type"] == "required_status_checks")
     contexts = [c["context"] for c in rule["parameters"]["required_status_checks"]]
     assert len(contexts) == len(set(contexts))
-    assert set(contexts) == LIVE_REQUIRED
+    assert GATE_FULL_STATUS in contexts
+    job_contexts = set(contexts) - {GATE_FULL_STATUS}
+    assert job_contexts == JOB_NAME_REQUIRED
     job_names = _ci_job_names()
     assert len(job_names) >= 8, job_names  # parser sanity: ci.yml has 8 jobs today
-    assert set(contexts) <= job_names, set(contexts) - job_names
+    assert job_contexts <= job_names, job_contexts - job_names
+
+
+def test_next_safety_ruleset_has_no_bypass_and_targets_next(env: dict[str, str]) -> None:
+    ns = _ruleset(run(env).stdout, "next-safety")
+    assert ns["bypass_actors"] == []
+    assert {r["type"] for r in ns["rules"]} == {"deletion", "non_fast_forward"}
+    assert ns["target"] == "branch"
+    assert ns["conditions"]["ref_name"]["include"] == ["refs/heads/next"]
+    assert ns["enforcement"] == "active"
+
+
+def test_tags_immutable_ruleset_covers_phase_azure_and_v_tags_no_bypass(
+    env: dict[str, str],
+) -> None:
+    tags = _ruleset(run(env).stdout, "tags-immutable")
+    assert tags["bypass_actors"] == []
+    assert {r["type"] for r in tags["rules"]} == {"deletion", "update"}
+    assert tags["target"] == "tag"
+    include = tags["conditions"]["ref_name"]["include"]
+    assert "refs/tags/phase-*" in include
+    assert "refs/tags/azure-final" in include
+    assert "refs/tags/v*" in include
+    # Creation is never restricted: only deletion/update rule types are present.
+    assert "creation" not in {r["type"] for r in tags["rules"]}
+
+
+def test_actions_permissions_require_sha_pinning_and_selected_actions(env: dict[str, str]) -> None:
+    blocks = _json_blocks(run(env).stdout)
+    perms = next(b for b in blocks if "allowed_actions" in b)
+    assert perms["allowed_actions"] == "selected"
+    assert perms["sha_pinning_required"] is True
+    selected = next(b for b in blocks if "patterns_allowed" in b)
+    assert selected["github_owned_allowed"] is True
+    assert "docker/setup-buildx-action@*" in selected["patterns_allowed"]
+    assert "docker/build-push-action@*" in selected["patterns_allowed"]
 
 
 def test_existing_rulesets_are_updated_in_place_never_duplicated(env: dict[str, str]) -> None:
-    listing = json.dumps([{"id": 111, "name": "main-ci"}, {"id": 222, "name": "main-review"},
-                          {"id": 333, "name": "other"}])
+    listing = json.dumps(
+        [
+            {"id": 111, "name": "main-ci"},
+            {"id": 222, "name": "main-review"},
+            {"id": 444, "name": "next-safety"},
+            {"id": 555, "name": "tags-immutable"},
+            {"id": 333, "name": "other"},
+        ]
+    )
     out = run(env, FAKE_RULESETS=listing).stdout
     calls = [line for line in out.splitlines() if line.startswith("DRY-RUN:")]
     assert "DRY-RUN: gh api -X PUT repos/owner/repo/rulesets/111 --input -" in calls
     assert "DRY-RUN: gh api -X PUT repos/owner/repo/rulesets/222 --input -" in calls
-    assert not any("POST" in c for c in calls)
+    assert "DRY-RUN: gh api -X PUT repos/owner/repo/rulesets/444 --input -" in calls
+    assert "DRY-RUN: gh api -X PUT repos/owner/repo/rulesets/555 --input -" in calls
+    assert not any("rulesets" in c and "POST" in c for c in calls)
     assert not any("rulesets/333" in c for c in calls)
 
 
@@ -185,7 +255,9 @@ def test_lookup_failure_aborts_apply_before_any_write(env: dict[str, str]) -> No
     res = run(env, "--apply", rc=1, FAKE_GH_FAIL="1")
     assert "ABORT" in res.stderr
     assert gh_calls(env) == ["api repos/owner/repo/rulesets"]  # the one failed GET, no write
-    assert not Path(env["GOVERNANCE_BACKUP_DIR"]).exists() or not any(Path(env["GOVERNANCE_BACKUP_DIR"]).iterdir())
+    assert not Path(env["GOVERNANCE_BACKUP_DIR"]).exists() or not any(
+        Path(env["GOVERNANCE_BACKUP_DIR"]).iterdir()
+    )
 
 
 def test_duplicate_ruleset_name_aborts(env: dict[str, str]) -> None:
@@ -205,9 +277,13 @@ def test_snapshot_saved_and_rollback_printed_before_changes(env: dict[str, str])
     assert all("rules" in s for s in snap)  # full rulesets, not the rule-less list entries
     rollback = out.index("ROLLBACK")
     assert rollback < out.index("DRY-RUN:")
-    assert f"select(.id == 111)" in out and str(backups[0]) in out
-    assert "gh api -X PUT repos/owner/repo/rulesets/111 --input -" in out[rollback:out.index("DRY-RUN:")]
-    assert "enforcement=disabled" in out  # main-review is new here -> disable/delete steps
+    assert "select(.id == 111)" in out and str(backups[0]) in out
+    assert (
+        "gh api -X PUT repos/owner/repo/rulesets/111 --input -"
+        in out[rollback : out.index("DRY-RUN:")]
+    )
+    # main-review/next-safety/tags-immutable are all new here -> disable/delete steps x3.
+    assert out.count("enforcement=disabled") == 3
     assert "Enforcement status: Disabled" in out
 
 
@@ -216,6 +292,8 @@ def test_secret_scanning_and_push_protection_enabled(env: dict[str, str]) -> Non
     sa = repo_patch["security_and_analysis"]
     assert sa["secret_scanning"]["status"] == "enabled"
     assert sa["secret_scanning_push_protection"]["status"] == "enabled"
+    # CI-M3 backstop: the server-side non-provider secret pattern scan.
+    assert sa["secret_scanning_non_provider_patterns"]["status"] == "enabled"
 
 
 def test_no_azure_prod_environment_anywhere(env: dict[str, str]) -> None:
