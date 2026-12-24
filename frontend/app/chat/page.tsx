@@ -23,6 +23,7 @@ import {
 } from "@/lib/api";
 import { formatCostFooter, type TurnUsage } from "@/lib/chatCost";
 import { conversationLoadError } from "@/lib/chatStream";
+import { createLatestWinsGuard } from "@/lib/latestWins";
 import { createRetryGuard } from "@/lib/retryGuard";
 import { usePlanSteps } from "@/lib/usePlanSteps";
 import { useWakeState } from "@/lib/useWakeState";
@@ -111,6 +112,11 @@ export default function ChatPage() {
   // look; `retryGuardRef` (a plain ref) is the actual guard.
   const retryGuardRef = useRef(createRetryGuard());
   const [retrying, setRetrying] = useState(false);
+  // FE-M2 (bugs-now, 2026-12-23): `selectConversation` has no cancellation of its own --
+  // two quick sidebar clicks fire two `getConversation` calls, and a slower one for the
+  // FIRST click can resolve after a faster one for the SECOND, overwriting the screen with
+  // the wrong conversation. Only the most recently started call is ever applied.
+  const selectGuardRef = useRef(createLatestWinsGuard());
 
   const refreshConversations = useCallback(async () => {
     try {
@@ -180,9 +186,18 @@ export default function ChatPage() {
   }, [messages, stage]);
 
   async function selectConversation(id: string) {
+    // FE-M2 (bugs-now, 2026-12-23): never switch away from the conversation an answer is
+    // still streaming into -- the stream's callbacks (onToken/onDone/...) always write to
+    // "whatever thread is currently shown", so switching mid-stream silently appended A's
+    // remaining tokens to B's last bubble and then sent the next question into the wrong
+    // conversation. `ChatSidebar`'s own `disabled` prop already hides this from a mouse
+    // click; this guard also covers a keyboard activation or a future programmatic caller.
+    if (busy) return;
     setSidebarOpen(false);
+    const token = selectGuardRef.current.start();
     try {
       const detail = await getConversation(id);
+      if (!selectGuardRef.current.isCurrent(token)) return; // a later click already won
       setActiveId(id);
       setMessages(
         detail.messages.map((m) => ({
@@ -205,6 +220,7 @@ export default function ChatPage() {
       // -- switching to another conversation starts with no "last answer" to show.
       setLastUsage(null);
     } catch (err) {
+      if (!selectGuardRef.current.isCurrent(token)) return; // a later click already won
       const status = err instanceof ApiError ? err.status : undefined;
       if (status === 401) {
         router.replace("/login");
@@ -226,6 +242,8 @@ export default function ChatPage() {
   }
 
   function newChat() {
+    if (busy) return; // FE-M2: never abandon a conversation that is still streaming
+    selectGuardRef.current.start(); // invalidates any in-flight selectConversation() call too
     setActiveId(null);
     setMessages([]);
     setConvTotal(0);
@@ -235,6 +253,7 @@ export default function ChatPage() {
   }
 
   async function onDelete(id: string) {
+    if (busy) return; // FE-M2: never delete out from under a streaming conversation
     await apiDeleteConversation(id);
     if (id === activeId) newChat();
     void refreshConversations();
@@ -259,6 +278,15 @@ export default function ChatPage() {
   }
 
   async function sendQuestion(question: string, conversationId: string | null) {
+    // A question can be submitted while an earlier sidebar click's own
+    // `getConversation()` is still in flight (clicking B, then pressing Enter before it
+    // resolves, with `busy` still false at that point). Without this, the late
+    // `selectConversation` resolution still looks "current" (nothing invalidated its token)
+    // and overwrites `activeId`/`messages` with B's content mid-stream, so this turn's
+    // onToken/onDone callbacks then patch the wrong conversation's bubble. Starting a new
+    // token here invalidates any such in-flight select, exactly like `newChat()` already
+    // does for the same reason.
+    selectGuardRef.current.start();
     lastQuestionRef.current = { question, conversationId };
     setBusy(true);
     setStage("classifying");
@@ -408,6 +436,9 @@ export default function ChatPage() {
           onNew={newChat}
           onDelete={onDelete}
           onRename={onRename}
+          // FE-M2: select/new/delete all silently no-op while busy (the guards above); this
+          // also disables them visually instead of a click that does nothing.
+          disabled={busy}
         />
       </div>
 

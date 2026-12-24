@@ -22,6 +22,7 @@ from cryptography.fernet import Fernet
 from rag_app import generation
 from rag_app.crypto import decrypt
 from rag_app.llm import Usage
+from rag_app.streaming import runner
 from rag_app.streaming.events import EventEnvelope, StreamTaskRecord
 from rag_app.streaming.runner import STOPPED_TEXT, run_stream_chat_task
 
@@ -243,3 +244,56 @@ def test_run_stream_chat_task_records_an_error_event_on_pipeline_failure(
 
     assert store.events[-1].type == "error"
     assert store.status == "error"
+
+
+def test_run_stream_chat_task_ends_in_error_when_the_pipeline_exhausts_without_a_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pipeline that ends (no exception, no ``StreamResult`` -- e.g. an internal
+    ``return`` inside ``answer_question_stream`` that is not an exception) must still leave
+    the task in a terminal status, never ``running`` forever."""
+
+    def _exhausts_without_a_result(*_a: object, **_kw: object) -> Iterator[object]:
+        yield generation.StreamStage(stage="classifying")
+        return
+
+    monkeypatch.setattr(runner, "answer_question_stream", _exhausts_without_a_result)
+    store = _FakeEventStore(task_id=uuid.uuid4())
+
+    run_stream_chat_task(
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
+    )
+
+    assert store.events[-1].type == "error"
+    assert store.status == "error"
+
+
+def test_run_stream_chat_task_returns_cleanly_when_the_task_row_vanishes_mid_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing task row is logged, never raised -- it already returns early and there is
+    nothing to write to (unchanged behaviour)."""
+    chat = _FakeChat(["one ", "two "])
+    _patch_pipeline(monkeypatch, chat)
+
+    @dataclass
+    class _VanishingStore(_FakeEventStore):
+        def get_task(self, task_id: uuid.UUID) -> StreamTaskRecord | None:
+            return None
+
+    store = _VanishingStore(task_id=uuid.uuid4())
+
+    run_stream_chat_task(
+        store,
+        session=None,
+        task_id=store.task_id,
+        query="q",
+        user_key=_USER_KEY,  # type: ignore[arg-type]
+    )
+
+    assert store.events == []
+    assert store.status == "running"  # unchanged -- nothing to write to

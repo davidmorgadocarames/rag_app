@@ -60,6 +60,14 @@ services:
   db-roles:
     image: pgvector/pgvector:pg16
     entrypoint: ["bash", "/secrag/scripts/db/apply_roles.sh"]
+    # T15.11.3 (15-H-containers): this service overrides the image's own entrypoint (which
+    # normally re-execs itself as `postgres` via gosu) with a plain `bash` call, so without
+    # this line it would run the whole script AS ROOT. `postgres` (uid 999, baked into the
+    # pgvector image) only ever reads the two `:ro` mounts below and talks to `db` over the
+    # network -- no root privilege is needed. Read-only root FS: the script writes nothing
+    # to disk (psql + a client-side SCRAM verifier, no temp files).
+    user: postgres
+    read_only: true
     environment:
       DATABASE_URL: postgresql://rag:rag@db:5432/rag
       SECRAG_PURGER_PASSWORD: ${SECRAG_PURGER_PASSWORD:-}
@@ -88,6 +96,12 @@ services:
       additional_contexts:
         dbscripts: ./scripts/db
     command: ["alembic", "upgrade", "head"]
+    # T15.11.3 (15-H-containers): Dockerfile.jobs already runs as uid 10001 (never root).
+    # Read-only root FS: Alembic itself writes nothing to disk; `/tmp` stays available for
+    # any library that expects it (same tmpfs size as the other jobs-image services below).
+    read_only: true
+    tmpfs:
+      - /tmp
     environment:
       DATABASE_URL: postgresql+psycopg://rag:rag@db:5432/rag
       ENV: ${ENV:-prod}
@@ -121,6 +135,13 @@ services:
       - --export-dir
       - /tombstones
     user: "${SECRAG_UID:-1000}:${SECRAG_GID:-1000}"
+    # T15.11.3 (15-H-containers): read-only root FS except the two explicit writable mounts
+    # this loop actually needs -- the `/tombstones` bind mount above (the export itself) and
+    # a `/tmp` tmpfs (BlobExport's `tempfile.TemporaryDirectory()`, rag_app/purger.py; unused
+    # by the local LocalExport path this compose service runs, but harmless to provide).
+    read_only: true
+    tmpfs:
+      - /tmp
     environment:
       DATABASE_URL: postgresql+psycopg://secrag_purger:${SECRAG_PURGER_PASSWORD:-}@db:5432/rag
       ENV: ${ENV:-prod}
@@ -153,6 +174,11 @@ services:
       - loop
       - --interval
       - "${AUDIT_RETENTION_INTERVAL_SECONDS:-86400}"
+    # T15.11.3 (15-H-containers): same reasoning as `migrate` above -- the image's own uid
+    # 10001 user, read-only root FS, a `/tmp` tmpfs for anything that expects one.
+    read_only: true
+    tmpfs:
+      - /tmp
     environment:
       DATABASE_URL: >-
         postgresql+psycopg://secrag_retention:${SECRAG_RETENTION_PASSWORD:-}@db:5432/rag
@@ -198,6 +224,16 @@ services:
     build: ./backend
     ports:
       - "127.0.0.1:${DEV_BACKEND_PORT:-8000}:8000"
+    # T15.11.3 (15-H-containers): backend/Dockerfile already runs as uid 10001 (never root)
+    # with the baked HF reranker cache relocated under /app (owned by that user). Read-only
+    # root FS: confirmed locally (offline rerank still succeeds with --read-only --tmpfs
+    # /tmp, no other writable path needed) -- the cross-encoder's own cache-read file locks
+    # under HF_HOME live inside this tmpfs-less read-only tree and still succeed (huggingface_
+    # hub does not need to WRITE a new lock when the lock file already exists from the build,
+    # see the block report).
+    read_only: true
+    tmpfs:
+      - /tmp
     environment:
       # T15.3.7/15-C2: secrag_app, not the DB owner (migrations still run as the owner --
       # see the `migrate` service above, unchanged). Proven least-privilege by
@@ -287,6 +323,13 @@ services:
       context: ./frontend
     ports:
       - "127.0.0.1:${DEV_FRONTEND_PORT:-3000}:3000"
+    # T15.11.3 (15-H-containers): frontend/Dockerfile already runs as the image's built-in
+    # `node` user (never root). Read-only root FS: this app uses neither ISR nor
+    # `next/image` optimisation, so the standalone server writes nothing under /app at run
+    # time -- confirmed locally (the health endpoint answers under --read-only --tmpfs /tmp).
+    read_only: true
+    tmpfs:
+      - /tmp
     environment:
       # The BFF's route handlers (T12.1.5, P12-D1): server-side only, never built into the
       # client bundle. Since T12.1.7 the UI calls only relative /api/... paths (no build-time
