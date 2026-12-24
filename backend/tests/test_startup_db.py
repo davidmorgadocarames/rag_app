@@ -51,6 +51,19 @@ def _alembic(url: URL, script_location: Path | None = None) -> Config:
     return cfg
 
 
+def _revision_by_slug(script_location: Path, slug: str):
+    """Resolve a migration's current revision by its filename slug instead of a hardcoded
+    ``NNNN_<slug>`` id -- the merge train renumbers a block's own new migrations onto the
+    current head at merge time, so a literal id breaks the moment the number shifts
+    underneath it (``revision.endswith(f"_{slug}")`` survives that renumbering)."""
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(script_location))
+    script = ScriptDirectory.from_config(cfg)
+    matches = [s for s in script.walk_revisions() if s.revision.endswith(f"_{slug}")]
+    assert len(matches) == 1, f"expected exactly one revision ending in _{slug}, got {matches}"
+    return matches[0]
+
+
 def _head_revision() -> str:
     """The real migrations' current head -- read dynamically so a fake test-only revision
     (``test_a_broken_downgrade_fails_the_round_trip``) always stacks on top of it instead of
@@ -993,8 +1006,10 @@ def test_0025_backfills_prior_login_at_for_a_session_that_predates_this_migratio
     ``users.created_at``, which can trip the warn threshold immediately on an old account
     even though it has been logging in all along. On the OLD migration (a plain
     ``ADD COLUMN``, no backfill) this assertion fails (``prior_login_at`` stays ``NULL``)."""
+    migrations_dir = BACKEND_DIR / "migrations"
+    this_revision = _revision_by_slug(migrations_dir, "session_prior_login")
     cfg = _alembic(fresh_db)
-    command.upgrade(cfg, "0024_departments")
+    command.upgrade(cfg, this_revision.down_revision)
     engine = _engine(fresh_db)
     try:
         user_id = uuid.uuid4()
@@ -1015,7 +1030,7 @@ def test_0025_backfills_prior_login_at_for_a_session_that_predates_this_migratio
                 ),
                 {"s": uuid.uuid4().hex, "u": user_id},
             )
-        command.upgrade(cfg, "0025_session_prior_login")
+        command.upgrade(cfg, this_revision.revision)
         with engine.connect() as conn:
             prior = conn.execute(
                 text("SELECT prior_login_at FROM sessions WHERE user_id = :u"), {"u": user_id}
