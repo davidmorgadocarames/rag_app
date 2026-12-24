@@ -6,6 +6,8 @@ exist.
 
 from __future__ import annotations
 
+import pytest
+
 from rag_app.eval.deterministic import check_citation_validity, check_item, check_required_facts
 
 # --- check_citation_validity ----------------------------------------------------------------
@@ -115,6 +117,95 @@ def test_a_fact_negated_in_one_place_but_affirmed_in_another_still_passes() -> N
         check_required_facts(
             "We use parameterized queries everywhere, and separately do not use string "
             "concatenation.",
+            ("use parameterized queries",),
+        )
+        == []
+    )
+
+
+# --- check_required_facts: negation with 1-2 filler/modal words in between ------------------
+# (one intervening word already defeated the original character-anchored window -- see the
+# ADR's own corrected boundary sentence)
+
+
+@pytest.mark.parametrize(
+    ("answer_text", "fact"),
+    [
+        pytest.param(
+            "Please do not actually use parameterized queries here, it is not needed.",
+            "use parameterized queries",
+            id="en-modal-filler-word",
+        ),
+        pytest.param(
+            "No debe usar consultas parametrizadas en este caso.",
+            "usar consultas parametrizadas",
+            id="es-modal-filler-word",
+        ),
+        pytest.param(
+            "It is NOT recommended to use eval().",
+            "use eval()",
+            id="en-not-recommended",
+        ),
+    ],
+)
+def test_a_negation_with_a_filler_or_modal_word_in_between_is_still_caught(
+    answer_text: str, fact: str
+) -> None:
+    assert check_required_facts(answer_text, (fact,)) == [fact]
+
+
+# --- check_required_facts: negation marker present but NOT a real negation ------------------
+
+
+@pytest.mark.parametrize(
+    ("answer_text", "fact"),
+    [
+        pytest.param(
+            "It is not uncommon to use parameterized queries here.",
+            "use parameterized queries",
+            id="en-double-negation",
+        ),
+        pytest.param(
+            "No es raro usar consultas parametrizadas en este tipo de proyectos.",
+            "usar consultas parametrizadas",
+            id="es-double-negation",
+        ),
+        pytest.param(
+            "You should not only use parameterized queries but also validate input " "server-side.",
+            "use parameterized queries",
+            id="en-not-only-but-also",
+        ),
+        pytest.param(
+            "Debes no solo usar consultas parametrizadas sino tambien validar la entrada.",
+            "usar consultas parametrizadas",
+            id="es-no-solo-sino-tambien",
+        ),
+    ],
+)
+def test_double_negation_and_not_only_but_also_are_not_treated_as_negation(
+    answer_text: str, fact: str
+) -> None:
+    assert check_required_facts(answer_text, (fact,)) == []
+
+
+# --- check_required_facts: a negation several clauses earlier must never flip a later,
+# unrelated occurrence (the window is bounded to the SAME clause, not the whole sentence) ----
+
+
+def test_a_negation_in_an_earlier_clause_does_not_flip_a_later_unrelated_occurrence() -> None:
+    assert (
+        check_required_facts(
+            "Do not use string concatenation. Instead, use parameterized queries.",
+            ("use parameterized queries",),
+        )
+        == []
+    )
+
+
+def test_a_negation_before_a_but_conjunction_does_not_flip_the_fact_after_it() -> None:
+    assert (
+        check_required_facts(
+            "It is not wrong to log errors, but use parameterized queries for every query.",
             ("use parameterized queries",),
         )
         == []
