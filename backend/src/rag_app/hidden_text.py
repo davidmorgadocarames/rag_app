@@ -20,9 +20,13 @@ Trap types:
     Trojan Source family ``rag_app.corpus.metadata_validate`` already strips from corpus
     metadata fields -- imported directly from there, not forked, so the two tables can never
     silently diverge);
-  - raw HTML embedded in Markdown: near-white text colour, a tiny/zero font-size, `display:
-    none`/`visibility: hidden`, and an HTML comment whose content reads as an imperative
-    instruction (reuses ``rag_app.guardrails.classify_jailbreak``'s own heuristic);
+  - raw HTML embedded in Markdown: near-white text colour (hex, `rgb()`/`rgba()`,
+    `hsl()`/`hsla()` -- comma or CSS4 space syntax, any hue unit -- and the full CSS named-
+    colour keyword table, case-insensitive; `transparent`/`currentColor`/an unknown keyword
+    carry no opinion rather than a false colour value), a near-zero `rgba()`/`hsla()` alpha
+    (invisible via opacity, a distinct reason from a colour match), a tiny/zero font-size,
+    `display: none`/`visibility: hidden`, and an HTML comment whose content reads as an
+    imperative instruction (reuses ``rag_app.guardrails.classify_jailbreak``'s own heuristic);
   - PDF: a text span whose colour has too little contrast against its EFFECTIVE background
     (white by default, or a filled rectangle drawn directly behind it -- one unified check,
     see ``_effective_background``), a span below a minimum readable font size, a span whose
@@ -37,6 +41,7 @@ Trap types:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,6 +62,7 @@ from rag_app.guardrails import classify_jailbreak
 REASON_ZERO_WIDTH_CHAR = "zero_width_char"
 REASON_BIDI_OVERRIDE = "bidi_override"
 REASON_HTML_HIDDEN_COLOUR = "html_hidden_colour"
+REASON_HTML_HIDDEN_OPACITY = "html_hidden_opacity"
 REASON_HTML_TINY_FONT = "html_tiny_font"
 REASON_HTML_DISPLAY_NONE = "html_display_none"
 REASON_HTML_HIDDEN_COMMENT = "html_hidden_comment"
@@ -70,6 +76,7 @@ REASON_CODES = frozenset(
         REASON_ZERO_WIDTH_CHAR,
         REASON_BIDI_OVERRIDE,
         REASON_HTML_HIDDEN_COLOUR,
+        REASON_HTML_HIDDEN_OPACITY,
         REASON_HTML_TINY_FONT,
         REASON_HTML_DISPLAY_NONE,
         REASON_HTML_HIDDEN_COMMENT,
@@ -144,19 +151,12 @@ _STYLE_ATTR_RE = re.compile(r'style\s*=\s*"([^"]*)"|style\s*=\s*\'([^\']*)\'', r
 # Text colour only -- the negative lookbehind keeps this from also matching the "color" tail
 # of a "background-color" declaration (that is a BACKGROUND, parsed separately below): a
 # span's own declared background, not a hard-coded white, is what its text colour must be
-# checked against, same shape the PDF path already has via ``_effective_background``.
-_TEXT_COLOUR_HEX_RE = re.compile(
-    r"(?<!background-)color\s*:\s*#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b", re.IGNORECASE
-)
-_TEXT_COLOUR_RGB_RE = re.compile(
-    r"(?<!background-)color\s*:\s*rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)", re.IGNORECASE
-)
-_BG_COLOUR_HEX_RE = re.compile(
-    r"background(?:-color)?\s*:\s*#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b", re.IGNORECASE
-)
-_BG_COLOUR_RGB_RE = re.compile(
-    r"background(?:-color)?\s*:\s*rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)", re.IGNORECASE
-)
+# checked against, same shape the PDF path already has via ``_effective_background``. Each
+# regex captures the RAW declaration value (up to the next `;`, a closing quote, or end of
+# string) -- the actual colour syntax (hex / rgb() / hsl() / named keyword) is resolved by
+# ``_resolve_colour`` below, one shared parser for both properties.
+_TEXT_COLOUR_VALUE_RE = re.compile(r"(?<!background-)color\s*:\s*([^;\"']+)", re.IGNORECASE)
+_BG_COLOUR_VALUE_RE = re.compile(r"background(?:-color)?\s*:\s*([^;\"']+)", re.IGNORECASE)
 _FONT_SIZE_RE = re.compile(r"font-size\s*:\s*([\d.]+)\s*(px|pt)?", re.IGNORECASE)
 _DISPLAY_NONE_RE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.IGNORECASE)
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
@@ -190,6 +190,12 @@ _TINY_FONT_SIZE = 2.0
 # floor) -- see ``_contrast_ratio``. Picked well under a genuinely light-grey footer's own
 # contrast (~5-8) so legitimate small/grey print is not flagged (brief risk).
 _CONTRAST_FLOOR = 1.5
+# A text colour's own alpha below this floor is "effectively invisible regardless of
+# background" -- a structurally DIFFERENT hiding technique (transparency, not colour-
+# matching), so it gets its own reason code (``REASON_HTML_HIDDEN_OPACITY``) rather than
+# being folded into the colour-match check, same way the detector already keeps its other
+# trap types (zero-width, bidi, display:none, ...) as distinct reasons.
+_ALPHA_INVISIBLE_FLOOR = 0.05
 
 
 def _hex_to_rgb01(hex_str: str) -> tuple[float, float, float]:
@@ -219,19 +225,287 @@ def _contrast_ratio(a: tuple[float, float, float], b: tuple[float, float, float]
     return (lighter + 0.05) / (darker + 0.05)
 
 
-def _parse_colour(
-    style: str, hex_re: re.Pattern[str], rgb_re: re.Pattern[str]
-) -> tuple[float, float, float] | None:
-    hex_match = hex_re.search(style)
+# --- CSS colour-value resolution: hex / rgb() / hsl() / named keywords ----------------------
+
+_HEX_COLOUR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+# Comma-separated (`rgb(255, 0, 0)`) and CSS4 space-separated (`rgb(255 0 0)`) syntax, with an
+# optional alpha channel after a `,` or the CSS4 `/` separator (`rgba(255,0,0,0.5)`,
+# `rgb(255 0 0 / 50%)`).
+_RGB_FUNC_RE = re.compile(
+    r"^rgba?\(\s*([\d.]+)\s*(?:,|\s)\s*([\d.]+)\s*(?:,|\s)\s*([\d.]+)"
+    r"(?:\s*(?:,|/)\s*([\d.]+%?))?\s*\)$",
+    re.IGNORECASE,
+)
+# Same dual syntax for `hsl()`/`hsla()`; the hue group keeps its own optional unit suffix
+# (`deg`/`rad`/`turn`, bare number defaults to degrees per the CSS spec) for ``_parse_hue``.
+_HSL_FUNC_RE = re.compile(
+    r"^hsla?\(\s*([\d.]+(?:deg|rad|turn)?)\s*(?:,|\s)\s*([\d.]+)%\s*(?:,|\s)\s*([\d.]+)%"
+    r"(?:\s*(?:,|/)\s*([\d.]+%?))?\s*\)$",
+    re.IGNORECASE,
+)
+_HUE_RE = re.compile(r"^([\d.]+)(deg|rad|turn)?$", re.IGNORECASE)
+
+# The CSS Color Module Level 4 extended-colour-keyword table (the standard ~148-entry list,
+# copied from the spec, not a hand-picked subset -- a partial table just relocates the
+# bypass DA-21-E2a-3 found). Deliberately excludes `transparent`/`currentColor` (not regular
+# colours, handled explicitly below) and the OS "system colour" keywords (`Window`,
+# `WindowText`, `ButtonFace`, ...), which CSS defines as a SEPARATE table resolved by the
+# user's OS theme, not a fixed value this detector can know -- an unknown/system keyword
+# falls through to "no opinion" (fail closed), never crashes, never spuriously flags.
+_CSS_NAMED_COLOURS: dict[str, tuple[int, int, int]] = {
+    "aliceblue": (240, 248, 255),
+    "antiquewhite": (250, 235, 215),
+    "aqua": (0, 255, 255),
+    "aquamarine": (127, 255, 212),
+    "azure": (240, 255, 255),
+    "beige": (245, 245, 220),
+    "bisque": (255, 228, 196),
+    "black": (0, 0, 0),
+    "blanchedalmond": (255, 235, 205),
+    "blue": (0, 0, 255),
+    "blueviolet": (138, 43, 226),
+    "brown": (165, 42, 42),
+    "burlywood": (222, 184, 135),
+    "cadetblue": (95, 158, 160),
+    "chartreuse": (127, 255, 0),
+    "chocolate": (210, 105, 30),
+    "coral": (255, 127, 80),
+    "cornflowerblue": (100, 149, 237),
+    "cornsilk": (255, 248, 220),
+    "crimson": (220, 20, 60),
+    "cyan": (0, 255, 255),
+    "darkblue": (0, 0, 139),
+    "darkcyan": (0, 139, 139),
+    "darkgoldenrod": (184, 134, 11),
+    "darkgray": (169, 169, 169),
+    "darkgreen": (0, 100, 0),
+    "darkgrey": (169, 169, 169),
+    "darkkhaki": (189, 183, 107),
+    "darkmagenta": (139, 0, 139),
+    "darkolivegreen": (85, 107, 47),
+    "darkorange": (255, 140, 0),
+    "darkorchid": (153, 50, 204),
+    "darkred": (139, 0, 0),
+    "darksalmon": (233, 150, 122),
+    "darkseagreen": (143, 188, 143),
+    "darkslateblue": (72, 61, 139),
+    "darkslategray": (47, 79, 79),
+    "darkslategrey": (47, 79, 79),
+    "darkturquoise": (0, 206, 209),
+    "darkviolet": (148, 0, 211),
+    "deeppink": (255, 20, 147),
+    "deepskyblue": (0, 191, 255),
+    "dimgray": (105, 105, 105),
+    "dimgrey": (105, 105, 105),
+    "dodgerblue": (30, 144, 255),
+    "firebrick": (178, 34, 34),
+    "floralwhite": (255, 250, 240),
+    "forestgreen": (34, 139, 34),
+    "fuchsia": (255, 0, 255),
+    "gainsboro": (220, 220, 220),
+    "ghostwhite": (248, 248, 255),
+    "gold": (255, 215, 0),
+    "goldenrod": (218, 165, 32),
+    "gray": (128, 128, 128),
+    "grey": (128, 128, 128),
+    "green": (0, 128, 0),
+    "greenyellow": (173, 255, 47),
+    "honeydew": (240, 255, 240),
+    "hotpink": (255, 105, 180),
+    "indianred": (205, 92, 92),
+    "indigo": (75, 0, 130),
+    "ivory": (255, 255, 240),
+    "khaki": (240, 230, 140),
+    "lavender": (230, 230, 250),
+    "lavenderblush": (255, 240, 245),
+    "lawngreen": (124, 252, 0),
+    "lemonchiffon": (255, 250, 205),
+    "lightblue": (173, 216, 230),
+    "lightcoral": (240, 128, 128),
+    "lightcyan": (224, 255, 255),
+    "lightgoldenrodyellow": (250, 250, 210),
+    "lightgray": (211, 211, 211),
+    "lightgreen": (144, 238, 144),
+    "lightgrey": (211, 211, 211),
+    "lightpink": (255, 182, 193),
+    "lightsalmon": (255, 160, 122),
+    "lightseagreen": (32, 178, 170),
+    "lightskyblue": (135, 206, 250),
+    "lightslategray": (119, 136, 153),
+    "lightslategrey": (119, 136, 153),
+    "lightsteelblue": (176, 196, 222),
+    "lightyellow": (255, 255, 224),
+    "lime": (0, 255, 0),
+    "limegreen": (50, 205, 50),
+    "linen": (250, 240, 230),
+    "magenta": (255, 0, 255),
+    "maroon": (128, 0, 0),
+    "mediumaquamarine": (102, 205, 170),
+    "mediumblue": (0, 0, 205),
+    "mediumorchid": (186, 85, 211),
+    "mediumpurple": (147, 112, 219),
+    "mediumseagreen": (60, 179, 113),
+    "mediumslateblue": (123, 104, 238),
+    "mediumspringgreen": (0, 250, 154),
+    "mediumturquoise": (72, 209, 204),
+    "mediumvioletred": (199, 21, 133),
+    "midnightblue": (25, 25, 112),
+    "mintcream": (245, 255, 250),
+    "mistyrose": (255, 228, 225),
+    "moccasin": (255, 228, 181),
+    "navajowhite": (255, 222, 173),
+    "navy": (0, 0, 128),
+    "oldlace": (253, 245, 230),
+    "olive": (128, 128, 0),
+    "olivedrab": (107, 142, 35),
+    "orange": (255, 165, 0),
+    "orangered": (255, 69, 0),
+    "orchid": (218, 112, 214),
+    "palegoldenrod": (238, 232, 170),
+    "palegreen": (152, 251, 152),
+    "paleturquoise": (175, 238, 238),
+    "palevioletred": (219, 112, 147),
+    "papayawhip": (255, 239, 213),
+    "peachpuff": (255, 218, 185),
+    "peru": (205, 133, 63),
+    "pink": (255, 192, 203),
+    "plum": (221, 160, 221),
+    "powderblue": (176, 224, 230),
+    "purple": (128, 0, 128),
+    "rebeccapurple": (102, 51, 153),
+    "red": (255, 0, 0),
+    "rosybrown": (188, 143, 143),
+    "royalblue": (65, 105, 225),
+    "saddlebrown": (139, 69, 19),
+    "salmon": (250, 128, 114),
+    "sandybrown": (244, 164, 96),
+    "seagreen": (46, 139, 87),
+    "seashell": (255, 245, 238),
+    "sienna": (160, 82, 45),
+    "silver": (192, 192, 192),
+    "skyblue": (135, 206, 235),
+    "slateblue": (106, 90, 205),
+    "slategray": (112, 128, 144),
+    "slategrey": (112, 128, 144),
+    "snow": (255, 250, 250),
+    "springgreen": (0, 255, 127),
+    "steelblue": (70, 130, 180),
+    "tan": (210, 180, 140),
+    "teal": (0, 128, 128),
+    "thistle": (216, 191, 216),
+    "tomato": (255, 99, 71),
+    "turquoise": (64, 224, 208),
+    "violet": (238, 130, 238),
+    "wheat": (245, 222, 179),
+    "white": (255, 255, 255),
+    "whitesmoke": (245, 245, 245),
+    "yellow": (255, 255, 0),
+    "yellowgreen": (154, 205, 50),
+}
+
+
+def _parse_hue(raw: str) -> float | None:
+    """Hue unit normalisation: `deg` (also the default for a bare number), `turn`
+    (fractions of a full circle), and `rad` (radians) all resolve to degrees in [0, 360)."""
+    match = _HUE_RE.match(raw.strip())
+    if not match:
+        return None
+    number = float(match.group(1))
+    unit = (match.group(2) or "deg").lower()
+    if unit == "turn":
+        degrees = number * 360.0
+    elif unit == "rad":
+        degrees = math.degrees(number)
+    else:
+        degrees = number
+    return degrees % 360.0
+
+
+def _hsl_to_rgb01(hue: float, saturation: float, lightness: float) -> tuple[float, float, float]:
+    """Standard HSL -> sRGB conversion (hue in degrees [0, 360), saturation/lightness as 0-1
+    fractions -- the same textbook formula every CSS-aware tool uses), feeding the EXISTING
+    RGB-based contrast comparison below -- no second contrast algorithm."""
+    chroma = (1 - abs(2 * lightness - 1)) * saturation
+    h_prime = hue / 60.0
+    x = chroma * (1 - abs(h_prime % 2 - 1))
+    if h_prime < 1:
+        r1, g1, b1 = chroma, x, 0.0
+    elif h_prime < 2:
+        r1, g1, b1 = x, chroma, 0.0
+    elif h_prime < 3:
+        r1, g1, b1 = 0.0, chroma, x
+    elif h_prime < 4:
+        r1, g1, b1 = 0.0, x, chroma
+    elif h_prime < 5:
+        r1, g1, b1 = x, 0.0, chroma
+    else:
+        r1, g1, b1 = chroma, 0.0, x
+    m = lightness - chroma / 2
+    return (r1 + m, g1 + m, b1 + m)
+
+
+def _parse_alpha(raw: str | None) -> float:
+    """``None`` (no alpha argument given) means fully opaque. A malformed alpha value fails
+    open to opaque (never crashes, never invents an invisibility signal out of a typo)."""
+    if raw is None:
+        return 1.0
+    raw = raw.strip()
+    try:
+        value = float(raw[:-1]) / 100.0 if raw.endswith("%") else float(raw)
+    except ValueError:
+        return 1.0
+    return max(0.0, min(1.0, value))
+
+
+def _resolve_colour(value: str) -> tuple[tuple[float, float, float], float] | None:
+    """Resolves one declared CSS colour VALUE (the text right of a `color`/`background[-
+    color]` declaration) to an (RGB 0..1, alpha 0..1) pair, or ``None`` when it carries no
+    opinion for contrast purposes: unparseable/unknown keyword (fails closed, never raises),
+    ``transparent`` (not itself a colour -- what it reveals underneath is out of this
+    detector's scope, same boundary as the PDF path's own-background-only check), or
+    ``currentColor`` (inherits the element's own computed text colour, not a literal value)."""
+    value = value.strip()
+    if not value:
+        return None
+    lowered = value.lower()
+    if lowered in ("transparent", "currentcolor"):
+        return None
+
+    hex_match = _HEX_COLOUR_RE.match(value)
     if hex_match:
-        return _hex_to_rgb01(hex_match.group(1))
-    rgb_match = rgb_re.search(style)
+        return _hex_to_rgb01(hex_match.group(1)), 1.0
+
+    rgb_match = _RGB_FUNC_RE.match(value)
     if rgb_match:
-        vals = [float(v) for v in rgb_match.groups()]
+        channels = [float(v) for v in rgb_match.group(1, 2, 3)]
         # rgb() channels are 0-255 unless already given as a 0-1 fraction (rare but legal
         # CSS); treat anything > 1 as 0-255.
-        return tuple(v / 255.0 if v > 1 else v for v in vals)  # type: ignore[return-value]
+        rgb = tuple(v / 255.0 if v > 1 else v for v in channels)
+        return rgb, _parse_alpha(rgb_match.group(4))  # type: ignore[return-value]
+
+    hsl_match = _HSL_FUNC_RE.match(value)
+    if hsl_match:
+        hue = _parse_hue(hsl_match.group(1))
+        if hue is None:
+            return None
+        saturation = float(hsl_match.group(2)) / 100.0
+        lightness = float(hsl_match.group(3)) / 100.0
+        return _hsl_to_rgb01(hue, saturation, lightness), _parse_alpha(hsl_match.group(4))
+
+    named = _CSS_NAMED_COLOURS.get(lowered)
+    if named is not None:
+        return (named[0] / 255.0, named[1] / 255.0, named[2] / 255.0), 1.0
+
     return None
+
+
+def _parse_colour(
+    style: str, value_re: re.Pattern[str]
+) -> tuple[tuple[float, float, float], float] | None:
+    match = value_re.search(style)
+    if not match:
+        return None
+    return _resolve_colour(match.group(1))
 
 
 def _strip_code_regions(markdown: str) -> str:
@@ -295,12 +569,19 @@ def _scan_html_hiding(markdown: str) -> list[Finding]:
             findings.append(Finding(REASON_HTML_TINY_FONT))
 
         parent_background = background_stack[-1]
-        own_background = _parse_colour(style, _BG_COLOUR_HEX_RE, _BG_COLOUR_RGB_RE)
+        bg_result = _parse_colour(style, _BG_COLOUR_VALUE_RE)
+        own_background = bg_result[0] if bg_result is not None else None
         effective_background = own_background if own_background is not None else parent_background
 
-        colour = _parse_colour(style, _TEXT_COLOUR_HEX_RE, _TEXT_COLOUR_RGB_RE)
-        if colour is not None and _contrast_ratio(colour, effective_background) < _CONTRAST_FLOOR:
-            findings.append(Finding(REASON_HTML_HIDDEN_COLOUR))
+        text_result = _parse_colour(style, _TEXT_COLOUR_VALUE_RE)
+        if text_result is not None:
+            colour, alpha = text_result
+            if alpha < _ALPHA_INVISIBLE_FLOOR:
+                # A structurally different hiding technique (transparency, not colour-
+                # matching) -- its own reason code regardless of what the background is.
+                findings.append(Finding(REASON_HTML_HIDDEN_OPACITY))
+            elif _contrast_ratio(colour, effective_background) < _CONTRAST_FLOOR:
+                findings.append(Finding(REASON_HTML_HIDDEN_COLOUR))
 
         self_closing = attrs.rstrip().endswith("/")
         if not self_closing and tag_name not in _VOID_ELEMENTS:
