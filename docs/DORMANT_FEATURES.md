@@ -144,8 +144,7 @@ must call
   grandfather set automatically on the next process start, so the real sign-off check never
   fired for a genuine launch. Now a literal, pinned by an exact-size test the same way
   `_DOD_GRANDFATHERED_IDS` already is -- only a reviewed edit can ever change it, and it may
-  only shrink. Alongside this, every `register_router` id that ships real product code
-  (`streaming-v2`, `models-catalog`, `docgen-bucket`, `data-export`, `inactive-accounts`) now
+  only shrink. Alongside this, every `register_router` id that ships real product code now
   has a matching `REGISTRY` entry too, closing a second, related gap: a feature with NO
   `REGISTRY` entry at all was structurally invisible to `check_signoffs`, whatever its own
   `stage`. `NOT_IN_REGISTRY` is the explicit allow-list for the ids that genuinely stay off

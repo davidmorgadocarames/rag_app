@@ -714,10 +714,9 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # (a reviewed commit, per X13) is therefore the ONLY change needed to turn the
         # cache on for real traffic.
         stage="dormant",
-        # T15.10.6: moved from `15-P` -- the cache needs the singleflight/shared-store
-        # (Valkey) hardening landing in 16b before it is safe to turn on for real traffic,
-        # so `16b-P` is the honest `launch_target` now (the gate warns, never fails, if
-        # `16b-P` is reached and this is still dormant).
+        # Moved later -- the cache needs the singleflight/shared-store (Valkey) hardening
+        # landing before it is safe to turn on for real traffic, so the gate warns, never
+        # fails, only once that later promotion is reached and this is still dormant.
         launch_target="16b-P",
     ),
     # --- Quality ---------------------------------------------------------------------
@@ -1018,7 +1017,7 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         modules=("rag_app.api.admin",),
         docs="docs/security/THREAT_MODEL.md",
     ),
-    # --- Watched-list completeness (launch-signoff-fix): every `register_router` id that
+    # --- Watched-list completeness: every `register_router` id that
     # ships real product code now has a matching REGISTRY entry too, so a future launch of
     # any of these is checked by `check_signoffs` instead of being structurally invisible to
     # it (see `NOT_IN_REGISTRY` below for the handful of ids that deliberately stay off this
@@ -1921,7 +1920,7 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         e2e=(),
         mode="mutating",
     ),
-    # --- Watched-list completeness (launch-signoff-fix) -----------------------------------
+    # --- Watched-list completeness ---------------------------------------------------------
     "streaming-v2": FeatureDoc(
         page="N/A today -- no page of its own; dormant (X13), reachable only with"
         " create_app(preview_all=True)",

@@ -182,7 +182,7 @@ def test_dormant_gate_report_does_not_mix_up_dormant_entries_with_signoff_requir
     assert not any("FAIL" in m for m in messages)
 
 
-# --- launch-signoff-fix: the grandfather list is a literal, not a live computation ----------
+# --- The grandfather list is a literal, not a live computation ------------------------------
 #
 # Before this fix, `_GRANDFATHERED_IDS` was `frozenset(e.id for e in REGISTRY if e.stage ==
 # "launched")`, computed at import time -- so flipping ANY dormant entry's `stage` to
@@ -244,9 +244,9 @@ def test_a_source_level_flip_of_the_real_dormant_entry_no_longer_self_grandfathe
     assert "OK" in result.stdout
 
 
-# DEC-039-style pin (same reasoning as `rag_app.features._DOD_GRANDFATHERED_IDS`): the
-# literal may only SHRINK. Closing a grandfathered entry (giving it a real sign-off instead)
-# -> remove its id AND lower this number in the same change; raising it is never allowed.
+# Pinned the same way `rag_app.features._DOD_GRANDFATHERED_IDS` already is: the literal may
+# only SHRINK. Closing a grandfathered entry (giving it a real sign-off instead) -> remove
+# its id AND lower this number in the same change; raising it is never allowed.
 SECURITY_GRANDFATHERED_COUNT = 42
 
 

@@ -1,4 +1,4 @@
-"""Watched-list completeness (T15.10.6, launch-signoff-fix, P02): every id ever passed to
+"""Watched-list completeness: every id ever passed to
 `rag_app.api.registry.register_router` must now be either a real `rag_app.features.REGISTRY`
 entry or on the explicit `rag_app.features.NOT_IN_REGISTRY` allow-list -- closing the gap
 `security_signoff.check_signoffs` could never see in the first place (a feature that never

@@ -35,9 +35,9 @@ def test_rag_answer_cache_declares_the_16b_p_launch_target() -> None:
 
 
 def test_watched_list_completeness_launch_targets() -> None:
-    """launch-signoff-fix: every one of the four previously-untracked dormant features now
-    declares (or honestly leaves unset) its own launch target -- taken from each feature's
-    own ADR/plan entry, never invented."""
+    """Every one of the four previously-untracked dormant features now declares (or
+    honestly leaves unset) its own launch target -- taken from each feature's own ADR/plan
+    entry, never invented."""
     by_id = {e.id: e for e in REGISTRY}
     assert by_id["models-catalog"].launch_target == "16b-P"
     assert by_id["docgen-bucket"].launch_target == "17-P"

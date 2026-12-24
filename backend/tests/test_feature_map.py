@@ -73,9 +73,9 @@ def test_coverage_numbers_match_what_the_report_quotes() -> None:
     instead of only in a hand-typed report. Block 14-B2 added "assistant-conversational-core"
     (covered by auth.spec.ts, so `without_e2e` is unchanged). Block 15-G1 added
     "auth-closed-signup" (no e2e yet -- the admin "Accounts" UI is 15-G3's job). Block
-    cache-A added "rag-answer-cache" (dormant, no UI/route yet -- no e2e either). The
-    watched-list completeness fix added five more entries (streaming-v2, models-catalog,
-    docgen-bucket, data-export, inactive-accounts), none with e2e coverage of their own yet."""
+    cache-A added "rag-answer-cache" (dormant, no UI/route yet -- no e2e either). A later fix
+    added five more entries for previously-untracked features, none with e2e coverage of
+    their own yet."""
     total = len(REGISTRY)
     without_e2e = len([entry for entry in REGISTRY if not FEATURE_DOCS[entry.id].e2e])
     assert total == 47
