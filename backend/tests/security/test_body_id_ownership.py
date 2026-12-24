@@ -79,6 +79,15 @@ NOT_OWNED_BODY_ID_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
         # `record_admin_action`); `rag_app.rollout.validate_rollout_target` also refuses an
         # unknown/dormant/dev-only id before anything is written.
         ("POST", "/admin/requests/{request_id}/actions", "feature_id"),
+        # T21.1.1/T21.1.4 (block 21-B): `department_id` names a department row (an
+        # org-wide grouping, not a per-requester owned object) -- the control on both
+        # routes is admin authorisation (`admin:users`, the second one also + MFA step-up +
+        # CSRF), same shape as `switch_id`/`feature_id` above: the route itself also 400s/
+        # 404s on an unknown department id (`session.get(Department, ...)` returns `None`)
+        # before anything is written, same "validated before use" discipline as
+        # `validate_rollout_target` for `feature_id`.
+        ("POST", "/admin/users", "department_id"),
+        ("POST", "/admin/users/{user_id}/departments", "department_id"),
     }
 )
 

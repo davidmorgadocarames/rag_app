@@ -62,7 +62,10 @@ test("the allow-listed backend routes pass", () => {
 
 test("the admin allow-list is /admin/* only -- no wider (T13.2.9)", () => {
   assert.equal(isAllowedUpstreamPath("GET", "/admin"), false);
-  assert.equal(isAllowedUpstreamPath("GET", "/admin/users"), false);
+  // T21.1.3 (block 21-B): GET /admin/users is now a REAL, listed route (the "Users &
+  // departments" page) -- the still-invalid example moved to a path/method that is not,
+  // and never has been, on the allow-list.
+  assert.equal(isAllowedUpstreamPath("POST", "/admin/users/erase/extra"), false);
   assert.equal(isAllowedUpstreamPath("DELETE", "/admin/users/erase"), false);
   assert.equal(isAllowedUpstreamPath("POST", "/admin/erasure/abc-123/delete-forever"), false);
   assert.equal(isAllowedUpstreamPath("GET", "/admin/erasure/abc-123/purge-now"), false);
@@ -186,7 +189,9 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   adminErasurePurgeNow: () => api.adminErasurePurgeNow("req-1"),
   adminErasureRetry: () => api.adminErasureRetry("req-1"),
   adminEraseUser: () => api.adminEraseUser("new@example.test", "ERASE"),
-  adminCreateUser: () => api.adminCreateUser("new@example.test"),
+  // T21.1.4 (block 21-B): department_id is now mandatory -- any non-empty id is fine here,
+  // this guard only ever inspects the method+path a call resolves to, never the body.
+  adminCreateUser: () => api.adminCreateUser("new@example.test", "dept-1"),
   adminCreateInvite: () => api.adminCreateInvite(72),
   adminListInvites: () => api.adminListInvites(),
   adminRevokeInvite: () => api.adminRevokeInvite("invite-1"),

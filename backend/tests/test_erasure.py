@@ -116,6 +116,13 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # data_exports/daily_token_budget above -- a pure usage counter (web/mcp token-bucket
         # state), before users.
         "doc_token_buckets",
+        # T21.1.1 (0024, block 21-B): membership rows, same "still explicit" shape as
+        # data_exports/doc_token_buckets above -- before users.
+        "user_departments",
+        # T21.1.3 (0024, block 21-B): the MEMBER side of a pending four-eyes request --
+        # same shape as user_departments above. The requesting-admin side is cascade-only
+        # (see the exempt set below).
+        "department_grants_pending",
         "users",
     ]
     for step in erasure.PURGE_STEPS:
@@ -128,6 +135,9 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # stream_tasks (0015, T15.13.1, block 15-stream-be): ON DELETE CASCADE from
         # conversations, not a batched PurgeStep -- see erasure.py's own comment.
         ("stream_tasks", "conversation_id"),
+        # department_grants_pending.requested_by_admin_id (0024, block 21-B): ON DELETE
+        # CASCADE from users, same shape as stream_tasks.conversation_id above.
+        ("department_grants_pending", "requested_by_admin_id"),
     }
     assert set(erasure.X3_EXEMPTIONS) == exempt
 
@@ -770,6 +780,11 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # T17.3b.6 (0023, block docgen-bucket, dormant/X13): this user never made a document
         # request, so no doc_token_buckets row exists for them either.
         "doc_token_buckets": 0,
+        # T21.1.1/T21.1.3 (0024, block 21-B): ``_make_user`` creates this account AFTER the
+        # migration's own one-off backfill already ran, so it has no department row at all
+        # (never auto-backfilled after the fact) and no four-eyes request either.
+        "user_departments": 0,
+        "department_grants_pending": 0,
         "users": 1,
     }
     assert result.batches >= 8 + 1 + 1 + 1 and result.max_transaction_seconds < 2
@@ -791,6 +806,8 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "daily_token_budget",
         "data_exports",
         "doc_token_buckets",
+        "user_departments",
+        "department_grants_pending",
         "users",
     ]
     gone = _counts(db_engine, user_id)

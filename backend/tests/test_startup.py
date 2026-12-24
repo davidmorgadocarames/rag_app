@@ -370,8 +370,14 @@ def test_the_api_lifespan_passes_the_configured_bind_addr_to_the_metrics_server(
         calls.append((port, addr))
         return port
 
+    # test-port-fix: `start_metrics_server` is faked above (no real bind either way), but this
+    # test is specifically about the PASS-THROUGH of `settings.metrics_port` -- pin it
+    # explicitly rather than rely on conftest.py's test-wide `METRICS_PORT=0` default, so the
+    # assertion below keeps proving the real call-site wiring, not the test default.
     monkeypatch.setattr(
-        app_module, "get_settings", lambda: _settings(metrics_bind_addr="127.0.0.1")
+        app_module,
+        "get_settings",
+        lambda: _settings(metrics_port=9100, metrics_bind_addr="127.0.0.1"),
     )
     monkeypatch.setattr(app_module, "check_master_key_fingerprint", lambda *_a: "match")
     monkeypatch.setattr(app_module.metrics, "start_metrics_server", _fake_start)

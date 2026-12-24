@@ -129,9 +129,10 @@ def test_pii_patterns_worst_case_length_fits_the_streaming_lookbehind_window() -
     from rag_app.guardrails import _CARD_RE, _EMAIL_RE, _IBAN_RE, _PHONE_RE, MAX_PII_MATCH_CHARS
 
     worst_case_candidates = {
-        # DA-gaps-sec-4: the domain half now REQUIRES a literal dot (30 + 1 + 31 = 62,
-        # same total bound) -- a dot-free 62-char domain no longer matches at all.
-        "email": ("a" * 64) + "@" + ("b" * 30) + "." + ("c" * 31),
+        # L8 fix (2026-12-22, sec-small-1): the domain's first label is now 63 chars (RFC
+        # 1035's DNS label limit, was 30) -- 64 (local) + 1 ("@") + 63 (label) + 1 (".") +
+        # 31 (rest) = 160. The domain half still REQUIRES a literal dot (DA-gaps-sec-4).
+        "email": ("a" * 64) + "@" + ("b" * 63) + "." + ("c" * 31),
         "phone": "+" + "1" * 27,  # 1 leading digit + 25-char middle + 1 trailing digit
         "card_or_id_number": "1" * 19,
         "iban": "AA00" + "A" * 30,
@@ -196,15 +197,63 @@ def test_a_domain_with_a_dot_is_still_redacted_as_an_email() -> None:
 
 def test_email_local_part_longer_than_its_bound_never_matches_past_it() -> None:
     """A single greedy match can never exceed the bound checked above -- not just on this
-    constructed worst case, but on an even LONGER run: the regex's own ``{1,64}``/``{1,62}``
+    constructed worst case, but on an even LONGER run: the regex's own ``{1,64}``/``{1,63}``
     caps make a longer value simply not match as an email at all (consistent with how
     ``_CARD_RE``/``_IBAN_RE`` already treat an over-length digit/alnum run), never a partial
     match whose length creeps past the documented bound."""
-    from rag_app.guardrails import _EMAIL_RE
+    from rag_app.guardrails import _EMAIL_RE, MAX_PII_MATCH_CHARS
 
     oversized = ("a" * 150) + "@example.com"
     match = _EMAIL_RE.search(oversized)
-    assert match is None or len(match.group(0)) <= 127
+    assert match is None or len(match.group(0)) <= MAX_PII_MATCH_CHARS
+
+
+# --- L8 fix (2026-12-22, security review, block sec-small-1): the first domain label is
+# now 1-63 characters (RFC 1035's own DNS label limit), not 1-30 -- previously an address
+# with a long first label (e.g. a long company/subdomain name before the first dot) was not
+# redacted AT ALL, an under-redaction leak in the streaming guard and the logs. --------------
+
+
+def test_redact_personal_data_redacts_an_email_with_a_long_first_domain_label() -> None:
+    """Fails on the pre-fix regex (``[\\w-]{1,30}``): this is literally the proposal's own
+    repro address -- a first domain label of 42 characters, well past the old 30-char cap but
+    under the new 63-char one."""
+    text = "contact x@a-very-long-company-subdomain-name-here.example for details"
+    redacted, kinds = redact_personal_data(text)
+    assert "a-very-long-company-subdomain-name-here" not in redacted
+    assert "[REDACTED:email]" in redacted
+    assert kinds == ("email",)
+
+
+def test_redact_personal_data_redacts_an_email_with_a_63_char_first_domain_label() -> None:
+    """The exact RFC 1035 boundary: a first label of 63 characters (the max a single DNS
+    label may have) must still be redacted -- not just something comfortably under it."""
+    label = "a" * 63
+    text = f"contact x@{label}.example for details"
+    redacted, kinds = redact_personal_data(text)
+    assert label not in redacted
+    assert "[REDACTED:email]" in redacted
+    assert kinds == ("email",)
+
+
+def test_email_regex_has_no_catastrophic_backtracking_on_a_long_adversarial_input() -> None:
+    """Widening the first domain label to 63 chars must not turn ``_EMAIL_RE`` into a
+    catastrophic-backtracking ("ReDoS") pattern: every quantifier stays a small, FIXED upper
+    bound (never nested/unbounded), so a single ``search`` over a long adversarial string
+    (long word-character runs, no literal '@' to anchor on, forcing the engine to attempt --
+    and fail -- a local-part/domain match at many start positions) must still complete in a
+    fraction of a second, not degrade catastrophically with input length."""
+    import time
+
+    from rag_app.guardrails import _EMAIL_RE
+
+    adversarial = "a" * 200_000  # no '@' anywhere: every position is a failed attempt
+    start = time.perf_counter()
+    match = _EMAIL_RE.search(adversarial)
+    elapsed = time.perf_counter() - start
+
+    assert match is None
+    assert elapsed < 2.0, f"_EMAIL_RE.search took {elapsed:.2f}s on a 200k-char input"
 
 
 # --- DEC-023: input / jailbreak classifier ---------------------------------------------------
