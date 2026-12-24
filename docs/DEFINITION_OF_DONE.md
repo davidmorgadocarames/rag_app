@@ -719,12 +719,16 @@ runs the same step in the `cheap-checks` job.
 **Links.** `adr-links` checks every relative link and heading anchor in tracked Markdown;
 with `RUNBOOK_PATH=<private runbook>` it also checks the runbook (unset → explicit SKIP).
 
-**Private names (DEBT-026).** `private-names` scans the same tracked Markdown files for the
+**Private names (DEBT-026).** `private-names` scans every tracked Markdown file, plus every
+tracked source/text file (`*.py`, `*.sh`, `*.ts`/`*.tsx`, `*.yaml`/`*.yml`, `*.toml`, `*.json`/
+`*.jsonl`, `*.txt`, `*.mjs`, `*.sql`, `*.tmpl`, `*.css`, `*.ini`/`*.in`, `*.mako`, `*.pl`, every
+`Dockerfile`, everything under `.github/` and the root `.gitignore`/`.gitleaksignore`), for the
 bare names of the private, git-excluded planning files (the internal cost/task-planning
 notes, status log, task list, runbook, etc.) and for a path shaped like the private
 per-phase archive (a folder named `status`, holding files named `phase-<id>.md`); a hit
 fails. Rewording keeps the reasoning in public docs; it never carries the private file's
-name.
+name. The checker's own module and its regression-test files are exempt (they must name the
+patterns to define/exercise them).
 
 **Pre-push hook.** `.githooks/pre-push` reads the pushed refs from stdin: only deletions →
 exit 0; any ref to `refs/heads/main` → `--full`, otherwise `--fast`. It runs the gate from a

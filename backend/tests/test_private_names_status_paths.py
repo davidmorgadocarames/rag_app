@@ -7,7 +7,8 @@ and `status/sessions/` are the same private, git-excluded `status/` tree (ORCHES
 DEBT-105 adds: the private-name check (`check_file`) is extended from Markdown-only to the
 same tracked source files (`*.py`/`*.sh`/`*.ts`/`*.tsx`/`*.yaml`/`*.yml`/`*.toml`) the
 wording denylist already scans (`tracked_source`) -- a comment/docstring in source is just as
-public as a Markdown doc.
+public as a Markdown doc. Later widened again to the remaining tracked text types (data/config/
+template files, every `Dockerfile`, `.github/**` and the root dotfiles) -- see the tests below.
 """
 
 from __future__ import annotations
@@ -188,3 +189,56 @@ def test_a_bare_or_non_public_runbook_azure_mention_still_fails(tmp_path: Path) 
     )
     hits = private_names.check_file(doc)
     assert [h.line for h in hits] == [1, 2]
+
+
+# --- private-names-py: _SOURCE_GLOBS widened past DEBT-105's source-file set ----------------
+
+
+def test_data_and_template_text_types_are_caught(tmp_path: Path) -> None:
+    """A private name in a tracked `.json`, `.txt` or `Dockerfile` comment/string is just as
+    public as one in a `.py` comment -- caught the same way (was unscanned before this
+    widening)."""
+    repo = _git_repo_with(
+        tmp_path,
+        {
+            "fixture.json": '{"note": "see PARALLEL_PLAN.md for the graph"}\n',
+            "notes.txt": "per PHASE_PLANNING's migration map\n",
+            "frontend/Dockerfile": "# see DEBT_REGISTER.md before touching this stage\n",
+        },
+    )
+    tracked = private_names.tracked_source(repo)
+    hits = [h for path in tracked for h in private_names.check_file(path)]
+    assert len(hits) == 3
+    assert private_names.main(["--root", str(repo)]) == 1
+
+
+def test_github_dir_and_root_dotfiles_are_caught(tmp_path: Path) -> None:
+    """`.github/**` workflow files and the root `.gitignore`/`.gitleaksignore` dotfiles are
+    tracked and public too -- a private name in their comments must fail, not be silently
+    skipped for lacking a file extension."""
+    repo = _git_repo_with(
+        tmp_path,
+        {
+            ".github/workflows/example.yml": "# PARALLEL_PLAN tracks this job\n",
+            ".gitignore": "# per PHASE_PLANNING, ignore the scratch dir\nscratch/\n",
+            ".gitleaksignore": "# reviewed per PHASE_STATUS\n",
+        },
+    )
+    tracked = private_names.tracked_source(repo)
+    hits = [h for path in tracked for h in private_names.check_file(path)]
+    assert len(hits) == 3
+    assert private_names.main(["--root", str(repo)]) == 1
+
+
+def test_legitimate_text_in_the_new_types_still_passes(tmp_path: Path) -> None:
+    """Ordinary content in the newly-scanned types (no private name) keeps passing."""
+    repo = _git_repo_with(
+        tmp_path,
+        {
+            "fixture.json": '{"note": "see the project plan for the graph"}\n',
+            "notes.txt": "per the project plan's migration map\n",
+            "frontend/Dockerfile": "FROM node:22-slim\n",
+            ".gitignore": "scratch/\n",
+        },
+    )
+    assert private_names.main(["--root", str(repo)]) == 0
