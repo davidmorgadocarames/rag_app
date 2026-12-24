@@ -29,6 +29,7 @@ import sys
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from rag_app.accounts.inactivity import AUTO_DEACTIVATED_REASON_PREFIX
 from rag_app.admin import USER_ROLE, AdminCreateError, create_verified_user
 from rag_app.config import get_settings
 from rag_app.db.models import User
@@ -76,13 +77,18 @@ def main(argv: list[str] | None = None) -> int:
                 text("UPDATE users SET last_login_at = :ts WHERE id = :uid"),
                 {"ts": deactivated_at, "uid": deactivated_user.id},
             )
+            # Reason must start with AUTO_DEACTIVATED_REASON_PREFIX and admin_user_id must be
+            # None -- that is the exact shape `is_inactivity_suspension` requires to tell this
+            # apart from a human incident suspension (see accounts/inactivity.py). A plain
+            # free-text reason here used to make the admin list's own inactivity-vs-incident
+            # check wrongly hide this seeded row.
             set_switch(
                 session,
                 switch_id=accounts_suspend_user_id(deactivated_user.id),
                 category="accounts",
                 mode="on",
                 admin_user_id=None,
-                reason="e2e seed: inactive-accounts.spec.ts fixture",
+                reason=f"{AUTO_DEACTIVATED_REASON_PREFIX} e2e seed fixture",
             )
             session.commit()
         print("e2e_seed_inactive_accounts: seeded warned + deactivated accounts")
