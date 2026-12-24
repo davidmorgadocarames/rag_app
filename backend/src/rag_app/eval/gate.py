@@ -796,8 +796,9 @@ def _active_model_identity() -> str:
     (``rag_app.eval.shadow._cache_is_fresh``) can tell a cached run was produced by the SAME
     model it is about to trust as "the active model's last real run", never a CANDIDATE's --
     ``rag_app.models_catalog.exam_gate.run_model_exam`` overrides ``LLM_MODEL`` for the
-    duration of one candidate exam and (separately) redirects this module's own
-    ``RESULTS_PATH``/``V2_RESULTS_PATH`` so a candidate run never even writes to this file."""
+    duration of one candidate exam and (separately) calls this module's ``main()`` with its
+    own explicit ``results_path``/``v2_results_path`` so a candidate run never even writes to
+    this module's default files."""
     return get_settings().llm_model
 
 
@@ -819,19 +820,24 @@ def _write_results_provenance(
     golden_v2_sha256: str,
     verdict: str,
     active_model: str,
+    results_path: Path,
+    v2_results_path: Path,
 ) -> None:
     """Patches ``corpus_version``/the two golden-set hashes/``verdict``/``active_model`` into
-    the payloads already written to ``RESULTS_PATH``/``V2_RESULTS_PATH`` -- read
-    back from disk rather than threaded through every early-return branch in ``main()``, so
-    this always reflects the actual verdict of THIS run regardless of which return point was
-    taken. ``verdict`` is ``"update-baseline"`` (never ``"PASS"``) when ``--update-baseline``
-    skipped the real checks, so a stale/incomplete run is never mistaken for a passing one by
-    a consumer (``rag_app.eval.shadow``) that only trusts ``verdict == "PASS"``. ``active_model``
-    is the model identity (``_active_model_identity()``) a consumer must also match before
-    trusting the cache -- a cache written for a different model (e.g. a candidate exam that,
-    for whatever reason, is not writing to its own isolated path) can never be mistaken for
-    the active model's."""
-    for path in (RESULTS_PATH, V2_RESULTS_PATH):
+    the payloads already written to ``results_path``/``v2_results_path`` (explicit
+    parameters, never the module-level ``RESULTS_PATH``/``V2_RESULTS_PATH`` globals directly
+    -- see ``main()``'s own docstring for why: this makes two concurrent ``main()`` calls in
+    the same process, each with its own paths, genuinely independent, never a race over one
+    shared mutable module attribute) -- read back from disk rather than threaded through every
+    early-return branch in ``main()``, so this always reflects the actual verdict of THIS run
+    regardless of which return point was taken. ``verdict`` is ``"update-baseline"`` (never
+    ``"PASS"``) when ``--update-baseline`` skipped the real checks, so a stale/incomplete run
+    is never mistaken for a passing one by a consumer (``rag_app.eval.shadow``) that only
+    trusts ``verdict == "PASS"``. ``active_model`` is the model identity
+    (``_active_model_identity()``) a consumer must also match before trusting the cache -- a
+    cache written for a different model (e.g. a candidate exam that, for whatever reason, is
+    not writing to its own isolated path) can never be mistaken for the active model's."""
+    for path in (results_path, v2_results_path):
         payload = json.loads(path.read_text(encoding="utf-8"))
         payload["corpus_version"] = corpus_version
         payload["golden_set_sha256"] = golden_sha256
@@ -946,7 +952,21 @@ def _write_v2_artefacts(
         )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    results_path: Path | None = None,
+    v2_results_path: Path | None = None,
+) -> int:
+    """Run the eval gate. ``results_path``/``v2_results_path`` default to the module-level
+    ``RESULTS_PATH``/``V2_RESULTS_PATH`` globals (read at call time, so an existing caller or
+    test that monkeypatches those module attributes keeps working unchanged) -- but a caller
+    that passes them explicitly (``rag_app.models_catalog.exam_gate.run_model_exam`` does,
+    for a candidate model's own isolated results files) gets genuine per-call isolation: two
+    concurrent ``main()`` calls with different explicit paths in the SAME process never share
+    any mutable state, unlike monkeypatching a module attribute (which both calls would see)."""
+    results_path = results_path if results_path is not None else RESULTS_PATH
+    v2_results_path = v2_results_path if v2_results_path is not None else V2_RESULTS_PATH
     parser = argparse.ArgumentParser(description="Run the RAG evaluation gate.")
     parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_SET)
     parser.add_argument(
@@ -1039,11 +1059,15 @@ def main(argv: list[str] | None = None) -> int:
     metrics = compute_metrics(results)
 
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
+    # A caller-supplied `results_path` may be nested deeper than EVAL_DIR itself (e.g. a
+    # candidate's own `eval/candidates/<id>/` subdirectory) -- its own parent is created
+    # separately rather than assumed to already exist.
+    results_path.parent.mkdir(parents=True, exist_ok=True)
     v1_payload: dict[str, Any] = {
         "metrics": metrics.as_dict(),
         "items": [vars(r) for r in results],
     }
-    RESULTS_PATH.write_text(json.dumps(v1_payload, indent=2), encoding="utf-8")
+    results_path.write_text(json.dumps(v1_payload, indent=2), encoding="utf-8")
 
     print("eval metrics:")
     for key, value in metrics.as_dict().items():
@@ -1066,11 +1090,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     v2_metrics = compute_dialogue_metrics(v2_results)
 
+    v2_results_path.parent.mkdir(parents=True, exist_ok=True)
     v2_payload: dict[str, Any] = {
         "metrics": v2_metrics.as_dict(),
         "turns": [vars(r) for r in v2_results],
     }
-    V2_RESULTS_PATH.write_text(json.dumps(v2_payload, indent=2), encoding="utf-8")
+    v2_results_path.write_text(json.dumps(v2_payload, indent=2), encoding="utf-8")
     print("\ngolden set v2 metrics (per-metric floor enforcement -- see the ADR):")
     for key, value in v2_metrics.as_dict().items():
         print(f"  {key}: {value}")
@@ -1126,6 +1151,8 @@ def main(argv: list[str] | None = None) -> int:
             golden_v2_sha256=golden_v2_sha256,
             verdict="update-baseline",
             active_model=active_model,
+            results_path=results_path,
+            v2_results_path=v2_results_path,
         )
         return 0
 
@@ -1154,6 +1181,8 @@ def main(argv: list[str] | None = None) -> int:
             golden_v2_sha256=golden_v2_sha256,
             verdict="FAIL",
             active_model=active_model,
+            results_path=results_path,
+            v2_results_path=v2_results_path,
         )
         return 1
     print("\nEVAL GATE: PASS")
@@ -1163,6 +1192,8 @@ def main(argv: list[str] | None = None) -> int:
         golden_v2_sha256=golden_v2_sha256,
         verdict="PASS",
         active_model=active_model,
+        results_path=results_path,
+        v2_results_path=v2_results_path,
     )
     return 0
 

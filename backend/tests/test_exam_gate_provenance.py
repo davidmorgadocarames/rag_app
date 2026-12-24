@@ -5,18 +5,24 @@ results-path isolation.
 (``_active_model_identity``, read from ``Settings.llm_model`` / ``LLM_MODEL``) into
 ``results.json``/``golden_set_v2_results.json`` -- a consumer (``rag_app.eval.shadow``, see
 its own tests) must match this value before trusting a cached run as the active model's.
-``rag_app.models_catalog.exam_gate.run_model_exam`` also redirects ``gate.RESULTS_PATH``/
-``gate.V2_RESULTS_PATH`` to a candidate-only subdirectory for the duration of a candidate
-exam, so it can never write into those same files at all. Every test here fails on code
-before this fix: ``_active_model_identity`` did not exist, ``_write_results_provenance``
-raised ``TypeError`` on an ``active_model`` keyword argument, and ``run_model_exam`` never
-touched ``gate.RESULTS_PATH``/``gate.V2_RESULTS_PATH``.
+``rag_app.models_catalog.exam_gate.run_model_exam`` calls ``gate.main()`` with EXPLICIT
+``results_path``/``v2_results_path`` arguments pointing at a candidate-only, traversal-proof
+directory -- never by mutating the module-level ``gate.RESULTS_PATH``/``gate.V2_RESULTS_PATH``
+globals, so two concurrent candidate exams (or a candidate and the real active gate run) in
+the same process never race over shared mutable state. Every test here fails on code before
+this fix: ``_active_model_identity`` did not exist, ``_write_results_provenance`` raised
+``TypeError`` on an ``active_model``/explicit-path keyword argument, ``gate.main`` took no
+``results_path``/``v2_results_path`` keywords at all, and ``_candidate_results_dir`` did not
+exist (a model id of ``".."`` would have sanitised to itself unchanged, pointing straight at
+``eval/`` -- the active results directory).
 """
 
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -35,6 +41,9 @@ def _entry(**overrides: object) -> ModelEntry:
     }
     base.update(overrides)
     return ModelEntry(**base)  # type: ignore[arg-type]
+
+
+# --- _active_model_identity / _write_results_provenance --------------------------------------
 
 
 def test_active_model_identity_reads_the_configured_llm_model(
@@ -56,15 +65,11 @@ def test_active_model_identity_reflects_a_change_with_no_caching(
     assert gate._active_model_identity() == "model-b:tag"
 
 
-def test_write_results_provenance_records_the_active_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_write_results_provenance_records_the_active_model(tmp_path: Path) -> None:
     results_path = tmp_path / "results.json"
     v2_results_path = tmp_path / "v2_results.json"
     results_path.write_text(json.dumps({"items": []}), encoding="utf-8")
     v2_results_path.write_text(json.dumps({"turns": []}), encoding="utf-8")
-    monkeypatch.setattr(gate, "RESULTS_PATH", results_path)
-    monkeypatch.setattr(gate, "V2_RESULTS_PATH", v2_results_path)
 
     gate._write_results_provenance(
         corpus_version=1,
@@ -72,6 +77,8 @@ def test_write_results_provenance_records_the_active_model(
         golden_v2_sha256="golden-v2-hash",
         verdict="PASS",
         active_model="llama3.1:8b-instruct-q4_K_M",
+        results_path=results_path,
+        v2_results_path=v2_results_path,
     )
 
     v1_payload = json.loads(results_path.read_text(encoding="utf-8"))
@@ -80,9 +87,7 @@ def test_write_results_provenance_records_the_active_model(
     assert v2_payload["active_model"] == "llama3.1:8b-instruct-q4_K_M"
 
 
-def test_write_results_provenance_records_a_different_model_distinctly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_write_results_provenance_records_a_different_model_distinctly(tmp_path: Path) -> None:
     """Two runs of the same catalogue model id but a different engine tag/quantisation
     (a 'different digest' of the same logical model) must be recorded as two DIFFERENT
     ``active_model`` strings -- the full engine tag, not just a catalogue id, is what gets
@@ -91,8 +96,6 @@ def test_write_results_provenance_records_a_different_model_distinctly(
     v2_results_path = tmp_path / "v2_results.json"
     results_path.write_text(json.dumps({"items": []}), encoding="utf-8")
     v2_results_path.write_text(json.dumps({"turns": []}), encoding="utf-8")
-    monkeypatch.setattr(gate, "RESULTS_PATH", results_path)
-    monkeypatch.setattr(gate, "V2_RESULTS_PATH", v2_results_path)
 
     gate._write_results_provenance(
         corpus_version=1,
@@ -100,6 +103,8 @@ def test_write_results_provenance_records_a_different_model_distinctly(
         golden_v2_sha256="h2",
         verdict="PASS",
         active_model="qwen2.5:7b-instruct-q4_K_M",
+        results_path=results_path,
+        v2_results_path=v2_results_path,
     )
     first = json.loads(results_path.read_text(encoding="utf-8"))["active_model"]
 
@@ -109,10 +114,111 @@ def test_write_results_provenance_records_a_different_model_distinctly(
         golden_v2_sha256="h2",
         verdict="PASS",
         active_model="qwen2.5:7b-instruct-q8_0",
+        results_path=results_path,
+        v2_results_path=v2_results_path,
     )
     second = json.loads(results_path.read_text(encoding="utf-8"))["active_model"]
 
     assert first != second
+
+
+def test_gate_main_writes_to_an_explicit_results_path_instead_of_the_module_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A direct, minimal proof that ``main()`` honours explicit ``results_path``/
+    ``v2_results_path`` arguments -- the module-level defaults are never even read when they
+    are supplied."""
+    default_results = tmp_path / "default" / "results.json"
+    default_v2_results = tmp_path / "default" / "golden_set_v2_results.json"
+    monkeypatch.setattr(gate, "RESULTS_PATH", default_results)
+    monkeypatch.setattr(gate, "V2_RESULTS_PATH", default_v2_results)
+    monkeypatch.setattr(gate, "_stack_available", lambda: True)
+    monkeypatch.setattr(gate, "load_golden_set", lambda _path: [])
+    monkeypatch.setattr(gate, "load_dialogues", lambda _path: [])
+    monkeypatch.setattr(gate, "make_session_factory", lambda: (lambda: _NullSession()))
+    monkeypatch.setattr(gate, "evaluate", lambda *_a, **_kw: [])
+    monkeypatch.setattr(gate, "evaluate_dialogues", lambda *_a, **_kw: [])
+    monkeypatch.setattr(gate, "_azure_cost_guard_or_none", lambda _max_eur: None)
+    monkeypatch.setattr(gate, "load_catalogue", lambda: [])
+    monkeypatch.setattr(gate, "validate_catalogue_eval_claims", lambda *_a, **_kw: [])
+    monkeypatch.setattr(gate, "validate_catalogue_performance_claims", lambda *_a, **_kw: [])
+    monkeypatch.setattr(gate, "EVAL_DIR", tmp_path)
+
+    explicit_results = tmp_path / "explicit" / "results.json"
+    explicit_v2_results = tmp_path / "explicit" / "golden_set_v2_results.json"
+
+    gate.main([], results_path=explicit_results, v2_results_path=explicit_v2_results)
+
+    assert explicit_results.exists()
+    assert explicit_v2_results.exists()
+    assert not default_results.exists()
+    assert not default_v2_results.exists()
+
+
+class _NullSession:
+    def __enter__(self) -> _NullSession:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+
+# --- _candidate_results_dir: traversal-proof, collision-resistant directory naming -----------
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    ["..", ".", "", "../x", "a/../../b", "/etc/passwd", "....//....//", "x" * 5000],
+    ids=[
+        "dotdot",
+        "dot",
+        "empty",
+        "dotdot-slash-x",
+        "a-dotdot-dotdot-b",
+        "absolute-path",
+        "many-dots-slashes",
+        "very-long-id",
+    ],
+)
+def test_candidate_results_dir_never_escapes_the_candidates_root(model_id: str) -> None:
+    """The literal blocker this fix targets: a model id of exactly ``".."`` (or ``"."``) must
+    never resolve to ``eval/candidates/..`` == ``eval/`` -- the ACTIVE results directory."""
+    candidate_dir = exam_gate._candidate_results_dir(model_id)
+    candidates_root = (gate.EVAL_DIR / "candidates").resolve()
+    assert candidate_dir == candidates_root or candidates_root in candidate_dir.parents
+    assert candidate_dir != candidates_root  # always a real subdirectory, never the root itself
+    assert ".." not in candidate_dir.relative_to(candidates_root).parts
+    assert "." not in candidate_dir.relative_to(candidates_root).parts
+
+
+def test_candidate_results_dir_handles_a_unicode_id_safely() -> None:
+    candidate_dir = exam_gate._candidate_results_dir("模型:v1é")
+    candidates_root = (gate.EVAL_DIR / "candidates").resolve()
+    assert candidates_root in candidate_dir.parents
+    # a plain ASCII filesystem name -- no raw unicode/control characters leaked into the path
+    assert candidate_dir.name.encode("ascii", errors="strict")
+
+
+def test_candidate_results_dir_is_stable_for_the_same_id() -> None:
+    assert exam_gate._candidate_results_dir("same-id") == exam_gate._candidate_results_dir(
+        "same-id"
+    )
+
+
+def test_two_ids_that_sanitise_to_the_same_slug_get_different_dirs() -> None:
+    """``"model!!!"``/``"model???"`` both sanitise to the slug ``"model"`` -- the hash suffix
+    (derived from the RAW id, not the slug) must still keep them apart."""
+    dir_a = exam_gate._candidate_results_dir("model!!!")
+    dir_b = exam_gate._candidate_results_dir("model???")
+    assert dir_a != dir_b
+    assert dir_a.name.startswith("model-")
+    assert dir_b.name.startswith("model-")
+
+
+def test_two_different_normal_ids_get_two_different_dirs() -> None:
+    assert exam_gate._candidate_results_dir("candidate-a") != exam_gate._candidate_results_dir(
+        "candidate-b"
+    )
 
 
 # --- run_model_exam: candidate results-path isolation ----------------------------------------
@@ -120,76 +226,112 @@ def test_write_results_provenance_records_a_different_model_distinctly(
 # A candidate exam must never write its answers into the SAME eval/results.json /
 # eval/golden_set_v2_results.json that a real active-model gate run writes (and that
 # rag_app.eval.shadow trusts as the active model's own last run) -- these tests fail on code
-# before this fix, where run_model_exam never touched gate.RESULTS_PATH/V2_RESULTS_PATH at all.
+# before this fix, where run_model_exam never passed any results_path/v2_results_path to
+# gate.main() at all.
 
 
-def test_run_model_exam_redirects_gate_results_paths_during_the_call() -> None:
-    original_results = gate.RESULTS_PATH
-    original_v2_results = gate.V2_RESULTS_PATH
-    seen: dict[str, Path] = {}
+def test_run_model_exam_default_runner_calls_gate_main_with_the_isolated_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
 
-    def runner_that_reads_gate_paths() -> int:
-        seen["results"] = gate.RESULTS_PATH
-        seen["v2_results"] = gate.V2_RESULTS_PATH
+    def fake_main(_argv: list[str], *, results_path: Path, v2_results_path: Path) -> int:
+        calls.append({"results_path": results_path, "v2_results_path": v2_results_path})
         return 0
 
-    exam_gate.run_model_exam(_entry(id="candidate-1"), runner=runner_that_reads_gate_paths)
+    monkeypatch.setattr(gate, "main", fake_main)
 
-    assert seen["results"] != original_results
-    assert seen["v2_results"] != original_v2_results
-    assert "candidate-1" in str(seen["results"])
-    assert "candidate-1" in str(seen["v2_results"])
-    # restored to the original (active) paths once the call is over
-    assert gate.RESULTS_PATH == original_results
-    assert gate.V2_RESULTS_PATH == original_v2_results
+    exam_gate.run_model_exam(_entry(id="candidate-1"))
+
+    expected_dir = exam_gate._candidate_results_dir("candidate-1")
+    assert calls == [
+        {
+            "results_path": expected_dir / "results.json",
+            "v2_results_path": expected_dir / "golden_set_v2_results.json",
+        }
+    ]
 
 
-def test_run_model_exam_restores_gate_results_paths_even_on_a_runner_exception() -> None:
-    original_results = gate.RESULTS_PATH
-    original_v2_results = gate.V2_RESULTS_PATH
+def test_run_model_exam_restores_llm_model_even_when_gate_main_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_MODEL", "original:tag")
 
-    def failing_runner() -> int:
+    def boom(*_a: Any, **_kw: Any) -> int:
         raise RuntimeError("boom")
 
+    monkeypatch.setattr(gate, "main", boom)
+
     with pytest.raises(RuntimeError):
-        exam_gate.run_model_exam(_entry(id="candidate-2"), runner=failing_runner)
+        exam_gate.run_model_exam(_entry(id="candidate-2", engine_model_name="candidate:tag"))
 
-    assert gate.RESULTS_PATH == original_results
-    assert gate.V2_RESULTS_PATH == original_v2_results
+    import os
+
+    assert os.environ.get("LLM_MODEL") == "original:tag"
 
 
-def test_two_candidates_get_two_different_isolated_paths() -> None:
-    """Concurrent-looking candidate runs (one nested inside the other here, the same
-    process-level effect a true overlap would have) never share a file -- each model id gets
-    its own subdirectory."""
-    seen: list[Path] = []
+def test_run_model_exam_with_an_injected_runner_never_calls_gate_main(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre-existing zero-argument ``ExamRunner`` contract is unchanged: a caller-supplied
+    ``runner`` is still called with no arguments, exactly like before this fix."""
 
-    def outer_runner() -> int:
-        seen.append(gate.RESULTS_PATH)
+    def boom(*_a: Any, **_kw: Any) -> int:
+        raise AssertionError("gate.main must not be called when an explicit runner is given")
 
-        def inner_runner() -> int:
-            seen.append(gate.RESULTS_PATH)
-            return 0
+    monkeypatch.setattr(gate, "main", boom)
 
-        exam_gate.run_model_exam(_entry(id="candidate-b"), runner=inner_runner)
-        seen.append(gate.RESULTS_PATH)  # back to candidate-a's own path, not candidate-b's
+    outcome = exam_gate.run_model_exam(_entry(id="candidate-3"), runner=lambda: 0)
+    assert outcome.passed is True
+
+
+def test_two_concurrent_candidate_exams_never_touch_each_others_files_or_the_active_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fails on pre-fix code: the old implementation redirected the module-level
+    ``gate.RESULTS_PATH``/``gate.V2_RESULTS_PATH`` globals, so two overlapping calls in the
+    same process raced over that shared, mutable state. Here, a barrier forces genuine overlap
+    between two threads; ``fake_main`` only ever touches the explicit paths it was called
+    with, never the module globals -- proving the active files are never written by either
+    candidate run."""
+    active_results = tmp_path / "active" / "results.json"
+    active_v2_results = tmp_path / "active" / "golden_set_v2_results.json"
+    active_results.parent.mkdir(parents=True)
+    active_results.write_text("UNTOUCHED", encoding="utf-8")
+    active_v2_results.write_text("UNTOUCHED", encoding="utf-8")
+    monkeypatch.setattr(gate, "RESULTS_PATH", active_results)
+    monkeypatch.setattr(gate, "V2_RESULTS_PATH", active_v2_results)
+
+    barrier = threading.Barrier(2)
+
+    def fake_main(_argv: list[str], *, results_path: Path, v2_results_path: Path) -> int:
+        barrier.wait(timeout=5)  # force the two calls to overlap in time
+        results_path.parent.mkdir(parents=True, exist_ok=True)
+        results_path.write_text(f"written by {results_path.parent.name}", encoding="utf-8")
+        v2_results_path.write_text("v2", encoding="utf-8")
         return 0
 
-    exam_gate.run_model_exam(_entry(id="candidate-a"), runner=outer_runner)
+    monkeypatch.setattr(gate, "main", fake_main)
 
-    assert seen[0] != seen[1]
-    assert seen[0] == seen[2]
+    errors: list[BaseException] = []
 
+    def run(model_id: str) -> None:
+        try:
+            exam_gate.run_model_exam(_entry(id=model_id))
+        except BaseException as exc:  # pragma: no cover - surfaced via `errors` below
+            errors.append(exc)
 
-def test_candidate_model_id_with_unsafe_filesystem_characters_is_sanitised() -> None:
-    seen: dict[str, Path] = {}
+    threads = [threading.Thread(target=run, args=(mid,)) for mid in ("cand-x", "cand-y")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
 
-    def runner() -> int:
-        seen["results"] = gate.RESULTS_PATH
-        return 0
-
-    exam_gate.run_model_exam(_entry(id="weird/../id:v2"), runner=runner)
-
-    candidates_dir = gate.EVAL_DIR / "candidates"
-    assert candidates_dir in seen["results"].parents
-    assert ".." not in seen["results"].relative_to(candidates_dir).parts
+    assert not errors
+    dir_x = exam_gate._candidate_results_dir("cand-x")
+    dir_y = exam_gate._candidate_results_dir("cand-y")
+    assert dir_x != dir_y
+    assert (dir_x / "results.json").read_text(encoding="utf-8") == f"written by {dir_x.name}"
+    assert (dir_y / "results.json").read_text(encoding="utf-8") == f"written by {dir_y.name}"
+    assert active_results.read_text(encoding="utf-8") == "UNTOUCHED"
+    assert active_v2_results.read_text(encoding="utf-8") == "UNTOUCHED"

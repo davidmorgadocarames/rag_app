@@ -354,12 +354,27 @@ could silently replace the active model's cached evidence with a different model
 
 **Two independent fixes, applied together (defence in depth, not either/or).**
 
-1. **Path isolation.** `run_model_exam` now also redirects `gate.RESULTS_PATH` /
-   `gate.V2_RESULTS_PATH` to a candidate-only subdirectory (`eval/candidates/<model id>/`) for
-   the duration of the call and restores the previous paths afterwards — the same
-   override/restore shape already used for `LLM_MODEL`. A candidate exam and a real active
-   gate run are then simply two different files on disk, so neither can clobber the other even
-   if they happen to run concurrently.
+1. **Explicit, traversal-proof path isolation — never a mutable global.** `gate.main()` now
+   accepts optional `results_path`/`v2_results_path` keyword arguments (defaulting to the
+   existing `RESULTS_PATH`/`V2_RESULTS_PATH` module attributes, read at call time, so every
+   existing caller/test is unaffected). `run_model_exam` computes a candidate-only directory
+   (`eval/candidates/<sanitised slug>-<12 hex chars of the RAW model id's own sha256>/`, see
+   `exam_gate._candidate_results_dir`) and passes it to `gate.main()` as these EXPLICIT
+   arguments — it never mutates `gate.RESULTS_PATH`/`gate.V2_RESULTS_PATH` at all. Two
+   candidate exams, or a candidate and a real active gate run, can therefore run
+   **concurrently in the same process** and never race over shared mutable state, not just
+   "never clobber the same file" (an earlier version of this fix redirected the module globals
+   for the call's duration, which protected against two SEQUENTIAL calls but not two
+   overlapping ones in the same process — a devil's-advocate review caught this and it was
+   fixed before merge). The directory name's hash suffix is derived from the RAW id, never
+   just the sanitised slug, so two ids that sanitise to the same (or an empty) slug still get
+   two different directories; the slug alphabet excludes `.` and `/` entirely, so it can never
+   spell `.` or `..` or add a path component (the earlier version's sanitiser allowed `.`,
+   so a model id of exactly `".."` passed through unchanged and resolved to `eval/candidates/..`
+   == `eval/` — the active results directory; also caught before merge). As a final,
+   independent safety net, `_candidate_results_dir` asserts the resolved directory is inside
+   the resolved `eval/candidates` root before returning it, failing closed rather than trusting
+   the construction above alone.
 2. **Model identity in the cache key.** `gate._write_results_provenance` now also writes
    `active_model` (`Settings.llm_model` / `LLM_MODEL` at the time of the run, read fresh —
    `get_settings()` is uncached). `rag_app.eval.shadow._cache_is_fresh` now also requires this
