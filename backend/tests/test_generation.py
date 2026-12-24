@@ -608,8 +608,8 @@ def _spy_on_security_alerts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, 
 
 
 def _audit_event_types_added(session: MagicMock) -> list[str]:
-    """T15.23.1 (DEC-205): ``session`` is a plain ``MagicMock`` (no real DB) -- this reads
-    back the ``event_type`` of every REAL ``AuditEvent`` the real, unmocked
+    """``session`` is a plain ``MagicMock`` (no real DB) -- this reads back the
+    ``event_type`` of every REAL ``AuditEvent`` the real, unmocked
     ``audit.record_event`` added to it, so the assertion exercises the actual production call
     (not a spy on ``audit.record_event`` itself)."""
     from rag_app.db.models import AuditEvent
@@ -634,8 +634,8 @@ def test_jailbreak_guard_records_a_security_alert_when_a_session_is_given(
     )
     assert blocked is not None
     assert calls == [("jailbreak_blocked", "jailbreak_blocked")]
-    # T15.23.1 (DEC-205, gap 3/G083): also lands in the permanent audit log (90-day
-    # retention), same call, same session -- not only the 30-day alert table above.
+    # Also lands in the permanent audit log (90-day retention), same call, same session --
+    # not only the 30-day alert table above.
     assert _audit_event_types_added(session) == [audit.EVENT_JAILBREAK_BLOCKED]
 
 
@@ -668,8 +668,8 @@ def test_answer_from_chunks_records_a_security_alert_on_a_canary_leak(
     )
     assert answer.abstained is True
     assert calls == [("canary_leak", "canary_leak")]
-    # T15.23.1 (DEC-205, gap 3/G083): same permanent audit row as the jailbreak case above,
-    # no leaked token/prompt/answer text in the recorded event (ids/kinds only).
+    # Same permanent audit row as the jailbreak case above, no leaked token/prompt/answer
+    # text in the recorded event (ids/kinds only).
     assert _audit_event_types_added(session) == [audit.EVENT_CANARY_LEAK]
 
 
@@ -748,9 +748,9 @@ def test_output_guard_canary_recheck_records_a_security_alert_when_a_session_is_
 def test_output_guard_identity_override_records_a_security_alert_and_audit_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T15.23.1 (DEC-205, gap 3/G083): the third of the three kinds -- an identity/
-    capability override claim caught by ``guard_reply`` -- also lands in the permanent audit
-    log, same as the canary-leak and jailbreak-blocked cases above."""
+    """The third of the three kinds -- an identity/capability override claim caught by
+    ``guard_reply`` -- also lands in the permanent audit log, same as the canary-leak and
+    jailbreak-blocked cases above."""
     from rag_app.assistant import output_guard
 
     calls: list[tuple[str, str]] = []

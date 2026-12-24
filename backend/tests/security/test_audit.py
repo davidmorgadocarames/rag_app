@@ -20,7 +20,8 @@ pytestmark = pytest.mark.db
 EXPECTED_EVENT_TYPE_COUNT = 26  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
 # T15.11.1: +1 mfa_lockout (block 15-H-mfa)
 # T15.19.1: +2 export_requested/export_downloaded (block dsar-export, dormant/X13)
-# T15.23.1: +3 canary_leak/jailbreak_blocked/identity_override (DEC-205)
+# +3 canary_leak/jailbreak_blocked/identity_override (also written to the permanent audit
+# log now, not only the 30-day security-alert e-mail table)
 
 
 def test_event_types_count_is_pinned() -> None:
@@ -28,10 +29,9 @@ def test_event_types_count_is_pinned() -> None:
 
 
 def test_the_three_security_alert_kinds_are_audit_event_types() -> None:
-    """T15.23.1 (DEC-205, gap 3/G083): the e-mail alert ``kind`` strings
-    (``record_security_event_safe(kind=...)`` at the ``generation.py``/``output_guard.py``
-    call sites) and the audit event types must be the SAME literal strings -- no translation
-    layer between the two tables."""
+    """The e-mail alert ``kind`` strings (``record_security_event_safe(kind=...)`` at the
+    ``generation.py``/``output_guard.py`` call sites) and the audit event types must be the
+    SAME literal strings -- no translation layer between the two tables."""
     assert audit.EVENT_CANARY_LEAK == "canary_leak"
     assert audit.EVENT_JAILBREAK_BLOCKED == "jailbreak_blocked"
     assert audit.EVENT_IDENTITY_OVERRIDE == "identity_override"

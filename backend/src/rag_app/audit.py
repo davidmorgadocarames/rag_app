@@ -83,12 +83,12 @@ EVENT_INVITE_REVOKED = "invite_revoked"
 # SAME atomic one-use token-consuming statement's caller, never on a mere status poll.
 EVENT_EXPORT_REQUESTED = "export_requested"
 EVENT_EXPORT_DOWNLOADED = "export_downloaded"
-# T15.23.1 (DEC-205, gap 3/G083): a canary leak, a blocked jailbreak attempt or an identity/
-# capability override claim already trigger a ``rag_app.alerts.record_security_event_safe``
-# e-mail (30-day dedup row) -- these three ALSO get a permanent row here (90-day
-# AUDIT_RETENTION_DAYS, same as every other event type) so an attempt older than the alert
-# table's retention still leaves a trace. No new mechanism: same call sites, same session,
-# same "caller commits" contract as every other ``record_event`` call.
+# A canary leak, a blocked jailbreak attempt or an identity/capability override claim
+# already trigger a ``rag_app.alerts.record_security_event_safe`` e-mail (30-day dedup row)
+# -- these three ALSO get a permanent row here (90-day AUDIT_RETENTION_DAYS, same as every
+# other event type) so an attempt older than the alert table's retention still leaves a
+# trace. No new mechanism: same call sites, same session, same "caller commits" contract as
+# every other ``record_event`` call.
 EVENT_CANARY_LEAK = "canary_leak"
 EVENT_JAILBREAK_BLOCKED = "jailbreak_blocked"
 EVENT_IDENTITY_OVERRIDE = "identity_override"
