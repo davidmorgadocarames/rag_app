@@ -96,9 +96,7 @@ departments` inline.
   literal new ROLE (there is none): department-gated behaviour will be proven by 21-C's
   own retrieval-leak suite instead, once it exists.
 
-## 21-E2a (2026-12-24) — Hidden-text detector, document half
-
-**Branch:** `blk/21-E2a` (from `next` @ `b73ce30`).
+## 2026-12-24 — Hidden-text detector, document half
 
 ### Decision — document-level flag, not per-span
 
