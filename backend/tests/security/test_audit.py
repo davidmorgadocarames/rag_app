@@ -49,6 +49,70 @@ def test_record_event_rejects_an_unknown_event_type(db_engine: Engine) -> None:
             audit.record_event(session, "not_a_real_event", result="n/a")
 
 
+def test_record_event_safe_swallows_an_unknown_event_type_and_leaves_the_session_usable(
+    db_engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``record_event_safe`` never raises even on the same bad input that makes the plain
+    ``record_event`` raise (above) -- and the caller's own session must stay usable
+    afterwards (the SAVEPOINT rolled back only the failed row, never the outer
+    transaction)."""
+    user_id = uuid.uuid4()
+    with caplog.at_level("WARNING", logger="rag_app.audit"):
+        with Session(db_engine) as session:
+            audit.record_event_safe(session, "not_a_real_event", result="n/a")
+            # The session is still perfectly usable for the caller's own work.
+            session.execute(
+                text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
+                {"u": user_id, "e": f"{user_id.hex}@example.test"},
+            )
+            audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user_id)
+            session.commit()
+    assert "not_a_real_event" in caplog.text
+    with db_engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT event_type FROM audit_events WHERE user_id = :u"), {"u": user_id}
+        ).one()
+    assert row.event_type == audit.EVENT_LOGIN_SUCCESS
+
+
+def test_record_event_safe_swallows_a_flush_time_failure(
+    db_engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failure that only surfaces at flush time (not immediately on ``session.add``, e.g.
+    a NOT NULL violation on ``result``) must also be caught here, never at the caller's own
+    later commit -- the exact gap a bare ``session.add`` + deferred flush would leave open
+    on a hot path that commits once per streamed event."""
+    with caplog.at_level("WARNING", logger="rag_app.audit"):
+        with Session(db_engine) as session:
+            audit.record_event_safe(
+                session,
+                audit.EVENT_LOGIN_SUCCESS,
+                result=None,  # type: ignore[arg-type] -- NOT NULL column, flush-time failure
+            )
+            # Still usable: an unrelated, valid write on the same session commits cleanly.
+            # A different event type from the one above -- never `EVENT_LOGIN_SUCCESS`,
+            # which `test_record_event_writes_the_row` queries for unscoped.
+            audit.record_event(session, audit.EVENT_MFA_ENROLL, result="success")
+            session.commit()
+    assert "login_success" in caplog.text
+
+
+def test_record_event_safe_swallows_a_begin_nested_failure(
+    db_engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Even a failure to open the SAVEPOINT itself (e.g. the connection is already broken)
+    must not propagate."""
+
+    def _broken_begin_nested() -> None:
+        raise RuntimeError("connection lost")
+
+    with caplog.at_level("WARNING", logger="rag_app.audit"):
+        with Session(db_engine) as session:
+            session.begin_nested = _broken_begin_nested  # type: ignore[method-assign]
+            audit.record_event_safe(session, audit.EVENT_LOGIN_SUCCESS)
+    assert "login_success" in caplog.text
+
+
 def test_record_event_writes_the_row(db_engine: Engine) -> None:
     user_id = uuid.uuid4()
     with Session(db_engine) as session:
@@ -65,8 +129,15 @@ def test_record_event_writes_the_row(db_engine: Engine) -> None:
             ip_hmac_value="deadbeef",
         )
         session.commit()
+        # Scoped by `user_id` (not just `event_type`): the harness database is shared,
+        # uncommitted-rollback-free across tests in this module, and other tests in this
+        # file now also write `EVENT_LOGIN_SUCCESS` rows with their own `user_id` -- an
+        # unscoped query would otherwise non-deterministically pick up one of those instead.
         row = session.scalar(
-            select(AuditEvent).where(AuditEvent.event_type == audit.EVENT_LOGIN_SUCCESS)
+            select(AuditEvent).where(
+                AuditEvent.event_type == audit.EVENT_LOGIN_SUCCESS,
+                AuditEvent.user_id == user_id,
+            )
         )
         assert row is not None
         assert row.user_id == user_id
