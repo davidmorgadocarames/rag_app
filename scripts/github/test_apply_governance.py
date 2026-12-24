@@ -312,3 +312,49 @@ def test_never_prints_a_token(env: dict[str, str]) -> None:
         assert "ghp_" not in stream
         assert "gho_" not in stream
         assert "Authorization" not in stream
+
+
+# CI-L9 (main-gate-evidence): CODEOWNERS must list the supply-chain control files it was
+# missing -- every path cited below must actually exist in the tree (F20), and the owned-path
+# list must name every one of them.
+CODEOWNERS = REPO_ROOT / ".github" / "CODEOWNERS"
+CI_L9_PATHS = [
+    ".gitleaks.toml",
+    ".pre-commit-config.yaml",
+    ".githooks/pre-push",
+    "scripts/gate.sh",
+    ".github/dependabot.yml",
+    ".github/CODEOWNERS",
+    "backend/Dockerfile",
+    "backend/Dockerfile.jobs",
+    "frontend/Dockerfile",
+    "ollama/Dockerfile",
+    "backend/requirements.lock.txt",
+    "backend/requirements-dev.lock.txt",
+    "backend/requirements-torch.lock.txt",
+    "frontend/package-lock.json",
+    "scripts/prereqs/install.sh",
+    "scripts/k8s/install-tools.sh",
+    "backend/src/rag_app/devtools/dependency_audit.py",
+]
+
+
+def _codeowners_paths() -> list[str]:
+    """Every `/path ...` entry's path column (leading `/`, trailing whitespace stripped)."""
+    paths = []
+    for line in CODEOWNERS.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        paths.append(line.split()[0].lstrip("/"))
+    return paths
+
+
+def test_codeowners_lists_the_supply_chain_control_files_and_they_all_exist() -> None:
+    owned = _codeowners_paths()
+    for rel in CI_L9_PATHS:
+        assert any(
+            rel == owned_path or rel.startswith(owned_path) for owned_path in owned
+        ), f"{rel} is not an owned CODEOWNERS zone"
+        target = REPO_ROOT / rel
+        assert target.exists(), f"CODEOWNERS cites {rel}, which does not exist at {target}"

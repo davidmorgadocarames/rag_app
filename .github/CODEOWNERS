@@ -53,3 +53,26 @@
 
 # The allow-list that tells gitleaks to stop flagging a specific (verified-safe) match.
 /.gitleaksignore                @davidmorgadocarames
+
+# Supply-chain and gate/CI control files (CI-L9, main-gate-evidence): the broader allow-list
+# gitleaks itself runs with, the local pre-commit/gate hooks, Dependabot's own schedule and
+# scope, this inventory file, the Dockerfiles that become the shipped images, the lock files
+# that pin every dependency those images install, the pin/checksum tables the installers use,
+# and the dependency-audit tool the gate's supply-chain step runs.
+/.gitleaks.toml                  @davidmorgadocarames
+/.pre-commit-config.yaml         @davidmorgadocarames
+/.githooks/                      @davidmorgadocarames
+/scripts/gate.sh                 @davidmorgadocarames
+/.github/dependabot.yml          @davidmorgadocarames
+/.github/CODEOWNERS              @davidmorgadocarames
+/backend/Dockerfile              @davidmorgadocarames
+/backend/Dockerfile.jobs         @davidmorgadocarames
+/frontend/Dockerfile             @davidmorgadocarames
+/ollama/Dockerfile                @davidmorgadocarames
+/backend/requirements.lock.txt         @davidmorgadocarames
+/backend/requirements-dev.lock.txt     @davidmorgadocarames
+/backend/requirements-torch.lock.txt   @davidmorgadocarames
+/frontend/package-lock.json      @davidmorgadocarames
+/scripts/prereqs/install.sh      @davidmorgadocarames
+/scripts/k8s/install-tools.sh    @davidmorgadocarames
+/backend/src/rag_app/devtools/dependency_audit.py   @davidmorgadocarames
