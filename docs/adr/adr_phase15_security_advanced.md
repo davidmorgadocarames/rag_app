@@ -2178,12 +2178,35 @@ checks could not reach):**
 
 Before this change, `DELETE /account` needed only a cookie-authenticated, CSRF-protected
 session — no password, no second-factor check. This adds `DeleteAccountRequest`
-(`current_password` + `code`) and, in `delete_account`: `require_fresh_reauth` first (the
-account's current password, same constant-time discipline as every other caller), then the
-SAME atomic anti-replay claim (`claim_totp_step`/`claim_recovery_code`) every other MFA
-route uses, counted by the SAME per-account MFA lockout. Every failure — missing/wrong
-password, missing/wrong/replayed code — returns the identical `403 "re-authentication
-required"` body; no part of the account changes on any failure path.
+(`current_password` + `code`) and, in `delete_account`: the account's per-account MFA
+lockout is read FIRST — if locked, every request gets the SAME `429`, whatever the
+password, nothing else is even checked. Otherwise the password check and the code check
+BOTH always run in full, never short-circuiting on either one alone (a dummy password hash
+and a dummy TOTP secret keep the SAME work on a missing password/record, same discipline as
+`login()`'s own `dummy_password_hash`) — only once both are read-only confirmed right does
+the code's atomic anti-replay claim (`claim_totp_step`/`claim_recovery_code`, the SAME one
+every other MFA route uses) actually run. Every failure — missing/wrong password, missing/
+wrong/replayed code — returns the identical `403 "re-authentication required"` body; no
+part of the account changes on any failure path.
+
+**Fix round (a status-code AND timing oracle, found in review).** An earlier version of
+this change called the existing password-only re-auth helper FIRST, which raises
+immediately on a wrong password — before the lockout read, the decrypt or the TOTP
+computation. Once an account was MFA-locked, a correct password therefore returned `429`
+while a wrong password still short-circuited to `403`: a stolen session+CSRF cookie (e.g.
+via XSS) could binary-search the real password from the status code alone, with no code
+needed at all, and even before any lockout, the extra lockout-read/decrypt/TOTP work only
+ever ran on the correct-password path, a timing signal. Fixed by moving the lockout read to
+the very front (answered identically regardless of the password) and making the password
+and code checks both unconditional, combined into one outcome before any branch.
+
+**Lockout semantics (documented, not incidental).** The per-account MFA-lockout counter
+tracks CODE guesses specifically, never password guesses (which have their own, separate
+account lockout, `rag_app.lockout`, keyed by email): a failure is recorded if and only if
+the CODE was wrong, regardless of the password. A wrong password with the RIGHT code is
+still refused (both proofs must pass) but neither burns the code nor counts as an MFA
+failure — the caller demonstrably knew the code, so there is no brute-force signal to
+record, and the code stays usable for a later attempt with the correct password.
 
 **Same-transaction claim, never a separate commit.** The code's claim runs on the SAME
 `Session` as `request_erasure` below it, with no commit in between — a lock/statement-
@@ -2194,8 +2217,9 @@ failure mode.
 
 **Password-less accounts — no code branch here.** Every account gets a system-generated
 password (built elsewhere, a later/parallel change); this change's own test coverage for a
-`password_hash IS NULL` row is purely defensive (`require_fresh_reauth` already refuses it)
-— proving a 403, never a 500, not a distinct SSO/IdP re-auth path.
+`password_hash IS NULL` row is purely defensive (the password check always evaluates to
+false for it, by construction) — proving a 403, never a 500, not a distinct SSO/IdP
+re-auth path.
 
 **Self-reported boundaries:**
 - No dedicated audit event for a failed erasure re-auth attempt beyond the existing

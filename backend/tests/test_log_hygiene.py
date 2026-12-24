@@ -387,7 +387,8 @@ def test_the_whole_auth_flow_logs_no_email_or_token(
         # a one-time TOTP/recovery code.
         import pyotp
 
-        erase_body = {"current_password": password, "code": pyotp.TOTP(mfa_secret).now()}
+        erasure_code = pyotp.TOTP(mfa_secret).now()
+        erase_body = {"current_password": password, "code": erasure_code}
         assert server.call("DELETE", "/account", erase_body, cookie=cookie, csrf=csrf)[0] == 202
         assert server.call("GET", "/auth/me", cookie=cookie)[0] == 401
         assert server.call("POST", "/auth/login", {"email": email, "password": password})[0] == 401
@@ -402,7 +403,7 @@ def test_the_whole_auth_flow_logs_no_email_or_token(
     names = {r.name for r in captured_logs.records}
     assert "uvicorn.access" in names and "sqlalchemy.engine.Engine" in names  # really captured
     local_part = email.split("@", 1)[0]
-    secrets = [email, local_part, password, *issued, *session_cookies, *csrf_tokens]
+    secrets = [email, local_part, password, erasure_code, *issued, *session_cookies, *csrf_tokens]
     assert not _leaks(captured_logs.rendered, secrets)
 
     # the erasure scrubbed the address, so nothing is left to leak later either

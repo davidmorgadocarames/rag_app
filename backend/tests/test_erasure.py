@@ -506,7 +506,7 @@ def _erasure_test_app_and_user(db_engine: Engine, **make_user_kwargs: object):  
 def test_delete_account_with_no_body_is_rejected_and_nothing_is_touched(
     db_engine: Engine, master_key: str
 ) -> None:
-    """A missing body never even reaches ``require_fresh_reauth`` -- pydantic's own
+    """A missing body never even reaches the route handler -- pydantic's own
     ``StrictModel`` validation rejects it first (422, stricter than the uniform 403 every
     OTHER failure below shares), but the invariant that matters is identical: no erasure."""
     client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
@@ -527,6 +527,110 @@ def test_delete_account_with_the_wrong_password_is_403_and_nothing_is_touched(
     assert res.json()["detail"] == "re-authentication required"
     assert _counts(db_engine, user_id)["keys"] == 1
     assert client.get("/auth/me", headers=auth).status_code == 200  # still signed in
+
+
+@pytest.mark.db
+def test_delete_account_with_the_right_password_and_a_wrong_code_is_403(
+    db_engine: Engine, master_key: str
+) -> None:
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    res = _delete(client, auth, "correct horse battery", "000000")
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_wrong_password_and_wrong_code_is_403(
+    db_engine: Engine, master_key: str
+) -> None:
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    res = _delete(client, auth, "wrong password", "000000")
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_wrong_password_and_a_valid_code_does_not_consume_the_code(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DA-sec-erasure-reauth-1 fix: a wrong password must never burn an otherwise-valid
+    code -- the SAME code still works once the correct password is given afterwards."""
+    import pyotp
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    wrong = _delete(client, auth, "wrong password", code)
+    assert wrong.status_code == 403
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+    right = _delete(client, auth, "correct horse battery", code)
+    assert right.status_code == 202, right.text
+    assert _counts(db_engine, user_id)["keys"] == 0
+
+
+@pytest.mark.db
+def test_delete_account_while_mfa_locked_returns_429_regardless_of_the_password(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DA-sec-erasure-reauth-1 (blocker): before this fix, a correct password during an
+    active MFA lockout returned 429 while a wrong password short-circuited to 403 --
+    a status-code oracle letting a stolen-cookie attacker binary-search the real password
+    without ever needing a valid code. Post-fix, both return the SAME 429 body -- the lock
+    is checked FIRST and answered identically whatever the password is."""
+    from rag_app import mfa as mfa_service
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD + 1):
+        _delete(client, auth, "correct horse battery", "000000")
+    with Session(db_engine) as session:
+        assert mfa_service.mfa_locked_until(session, user_id) is not None
+
+    with_right_password = _delete(client, auth, "correct horse battery", "000000")
+    with_wrong_password = _delete(client, auth, "definitely not the password", "000000")
+    assert with_right_password.status_code == 429
+    assert with_wrong_password.status_code == 429
+    assert with_right_password.json() == with_wrong_password.json()
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_always_runs_both_verifiers_regardless_of_which_proof_is_wrong(
+    db_engine: Engine, master_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA-sec-erasure-reauth-1: a wrong password must never skip the code check (or vice
+    versa) -- a timing oracle even before any lockout. Wall-clock timing parity is too flaky
+    to assert directly in CI, so this spies on both verifiers to prove the WORK is constant:
+    both run on every attempt, whichever proof is wrong."""
+    import pyotp
+
+    from rag_app import mfa as mfa_module
+    from rag_app.api import auth as auth_module
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    password_calls: list[int] = []
+    code_calls: list[int] = []
+    real_verify_password = auth_module.verify_password
+    real_verify_totp = mfa_module.verify_totp_code_with_step
+
+    def spy_password(*a: object, **k: object) -> bool:
+        password_calls.append(1)
+        return real_verify_password(*a, **k)  # type: ignore[arg-type]
+
+    def spy_totp(*a: object, **k: object) -> int | None:
+        code_calls.append(1)
+        return real_verify_totp(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(auth_module, "verify_password", spy_password)
+    monkeypatch.setattr(mfa_module, "verify_totp_code_with_step", spy_totp)
+
+    _delete(client, auth, "wrong password", pyotp.TOTP(secret).now())
+    assert len(password_calls) == 1 and len(code_calls) == 1
+
+    _delete(client, auth, "correct horse battery", "000000")
+    assert len(password_calls) == 2 and len(code_calls) == 2
+    assert _counts(db_engine, user_id)["keys"] == 1
 
 
 @pytest.mark.db
@@ -643,8 +747,9 @@ def test_delete_account_on_a_null_password_hash_account_is_403_never_500(
     """Defensive only -- a row with
     ``password_hash IS NULL`` (today: created by the set-password-link flow before the link
     is used, ``api/admin.py``'s invite path) cannot self-erase through this route either,
-    the same as it cannot log in. ``require_fresh_reauth`` already refuses it; this proves
-    the erasure route never turns that into an unhandled 500."""
+    the same as it cannot log in: the password check always fails (``user.password_hash is
+    not None and ...``), even with a genuinely valid code. Proves the erasure route never
+    turns that into an unhandled 500."""
     client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
     import pyotp
 
