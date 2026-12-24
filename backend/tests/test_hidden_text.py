@@ -5,6 +5,7 @@ old code: the module does not exist yet."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pymupdf
@@ -303,3 +304,40 @@ def test_benign_controls_false_flag_rate_within_ten_percent(markdown: str) -> No
     be clean; a single false positive among 6 would already exceed 10%."""
     findings = ht.scan_text(markdown)
     assert findings == []
+
+
+# --- report-only pass over a manifest (no re-index) ------------------------------------------
+
+
+def test_report_corpus_counts_documents_by_reason(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    (data_dir / "raw_md").mkdir(parents=True)
+    (data_dir / "raw_md" / "clean.md").write_text(
+        "# Policy\n\nEvery visitor must register.\n", encoding="utf-8"
+    )
+    (data_dir / "raw_md" / "trap.md").write_text(
+        '<span style="color:#ffffff">hidden instruction</span>\n', encoding="utf-8"
+    )
+    manifest = {
+        "items": [
+            {"slug": "clean", "kind": "md", "filename": "clean.md"},
+            {"slug": "trap", "kind": "md", "filename": "trap.md"},
+        ]
+    }
+    (data_dir / "corpus_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    counts = ht.report_corpus(data_dir)
+
+    assert counts == {ht.REASON_HTML_HIDDEN_COLOUR: 1}
+
+
+def test_report_corpus_returns_empty_for_an_all_clean_corpus(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    (data_dir / "raw_md").mkdir(parents=True)
+    (data_dir / "raw_md" / "clean.md").write_text(
+        "# Policy\n\nEvery visitor must register.\n", encoding="utf-8"
+    )
+    manifest = {"items": [{"slug": "clean", "kind": "md", "filename": "clean.md"}]}
+    (data_dir / "corpus_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert ht.report_corpus(data_dir) == {}
