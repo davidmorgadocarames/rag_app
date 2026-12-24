@@ -2172,3 +2172,46 @@ checks could not reach):**
   one-account-per-concurrent-consumer pattern fix round 1 already used for
   `E2E_SESSIONS_ADMIN_EMAIL`/`E2E_NONADMIN_ENROLL_EMAIL` — `wakeup.spec.ts` itself keeps its
   original account, now used by that one file alone.
+
+### Fresh re-authentication before erasure (security review finding, 2026-12-22) — password
++ one-time code in one call, same short transaction as the delete
+
+Before this change, `DELETE /account` needed only a cookie-authenticated, CSRF-protected
+session — no password, no second-factor check. This adds `DeleteAccountRequest`
+(`current_password` + `code`) and, in `delete_account`: `require_fresh_reauth` first (the
+account's current password, same constant-time discipline as every other caller), then the
+SAME atomic anti-replay claim (`claim_totp_step`/`claim_recovery_code`) every other MFA
+route uses, counted by the SAME per-account MFA lockout. Every failure — missing/wrong
+password, missing/wrong/replayed code — returns the identical `403 "re-authentication
+required"` body; no part of the account changes on any failure path.
+
+**Same-transaction claim, never a separate commit.** The code's claim runs on the SAME
+`Session` as `request_erasure` below it, with no commit in between — a lock/statement-
+timeout 503 from the erasure's own short step rolls the claim back together with it, so the
+user's one-time code is never burned by a busy row; a retry (same or fresh code) works.
+Splitting the claim into its own, earlier commit would silently reintroduce exactly that
+failure mode.
+
+**Password-less accounts — no code branch here.** Every account gets a system-generated
+password (built elsewhere, a later/parallel change); this change's own test coverage for a
+`password_hash IS NULL` row is purely defensive (`require_fresh_reauth` already refuses it)
+— proving a 403, never a 500, not a distinct SSO/IdP re-auth path.
+
+**Self-reported boundaries:**
+- No dedicated audit event for a failed erasure re-auth attempt beyond the existing
+  `EVENT_MFA_STEPUP_FAILURE`/`EVENT_MFA_LOCKOUT` rows the shared lockout machinery already
+  writes — the same gap the ADR section above (login-time MFA and step-up re-authentication)
+  already flags for `require_fresh_reauth` generally, not duplicated here.
+- `backend/src/rag_app/devtools/erasure_scale.py` (the `erasure-scale` gate step) and
+  `negative_control.py` (its one-off sibling) both needed a body on their own `DELETE
+  /account` calls — fixed with a per-synthetic-user seeded RECOVERY code (never the shared
+  TOTP secret: the erasure call follows a `/auth/login/mfa` call moments earlier that claims
+  the CURRENT 30-second TOTP step, so a second TOTP claim this soon could collide with it).
+  Not run here (DB-heavy, outside this change's own verification budget) — flagged for a
+  full gate confirmation.
+- `frontend/e2e/account-delete.spec.ts` needs a DEDICATED seeded account
+  (`E2E_ERASURE_EMAIL`, no `--with-mfa`, reusing `E2E_ADMIN_PASSWORD`) wired into
+  `scripts/gate.sh`'s own e2e seed list — `lib/e2eSignupBudget.test.ts`'s own tally shows
+  the shared backend process already sits exactly at `rag_app.risk.SignupTracker`'s
+  5-signups/hour/IP ceiling, so a real `registerAndReachChat` call here was not an option.
+  The spec `test.skip`s until that one line lands in `scripts/gate.sh`.

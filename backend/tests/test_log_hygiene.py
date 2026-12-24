@@ -378,12 +378,17 @@ def test_the_whole_auth_flow_logs_no_email_or_token(
         with Session(db_engine) as mfa_session:
             session_row = mfa_session.get(UserSession, hash_token(raw_session_cookie))
             assert session_row is not None
-            ensure_mfa_enrolled(mfa_session, session_row.user_id)
+            mfa_secret = ensure_mfa_enrolled(mfa_session, session_row.user_id)
             set_mfa_verified(mfa_session, raw_session_cookie)
             mfa_session.commit()
         assert server.call("GET", "/auth/me", cookie=cookie)[0] == 200
         assert server.call("GET", "/conversations", cookie=cookie)[0] == 200
-        assert server.call("DELETE", "/account", cookie=cookie, csrf=csrf)[0] == 202
+        # Security review 2026-12-22 M1: DELETE /account now needs the current password plus
+        # a one-time TOTP/recovery code.
+        import pyotp
+
+        erase_body = {"current_password": password, "code": pyotp.TOTP(mfa_secret).now()}
+        assert server.call("DELETE", "/account", erase_body, cookie=cookie, csrf=csrf)[0] == 202
         assert server.call("GET", "/auth/me", cookie=cookie)[0] == 401
         assert server.call("POST", "/auth/login", {"email": email, "password": password})[0] == 401
         time.sleep(0.2)

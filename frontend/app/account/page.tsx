@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 
 import {
   ApiError,
@@ -21,6 +21,13 @@ export default function AccountPage() {
   const [user, setUser] = useState<UserInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  // Security review 2026-12-22 M1: the dialog proves the account's current password AND a
+  // one-time TOTP/recovery code (FE-L6: a `submitting` guard, same shape as
+  // components/admin/SwitchesPanel.tsx's SetSwitchForm -- a 2nd click while in flight must
+  // never send a 2nd DELETE).
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [deleteCode, setDeleteCode] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
   // The server's 202 message after an erasure (it states the purge and backup deadlines).
   const [deleted, setDeleted] = useState<string | null>(null);
@@ -75,16 +82,30 @@ export default function AccountPage() {
     router.push("/login");
   }
 
-  async function onDelete() {
+  async function onDelete(e: FormEvent) {
+    e.preventDefault();
+    if (submitting) return; // FE-L6: a 2nd click while in flight sends no 2nd request
+    setError(null);
+    setSubmitting(true);
     try {
-      const res = await deleteAccount();
+      const res = await deleteAccount(currentPassword, deleteCode);
       setDeleted(res.detail);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login");
         return;
       }
-      setError(err instanceof Error ? err.message : "Something went wrong");
+      if (err instanceof ApiError && err.status === 403) {
+        // FE-L6: the backend's generic "re-authentication required" detail is deliberately
+        // the SAME for a wrong password, a wrong code and a replayed code (no oracle) --
+        // shown without leaving the page, same as the backend's own non-committal body.
+        setError("Password or code is wrong.");
+      } else {
+        setError(err instanceof Error ? err.message : "Something went wrong");
+      }
+      setDeleteCode("");
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -175,22 +196,50 @@ export default function AccountPage() {
         </p>
         {error && <p className="mt-2 text-sm text-vault-danger-text">{error}</p>}
         {confirming ? (
-          <div className="mt-3 flex gap-2">
-            <button
-              type="button"
-              onClick={onDelete}
-              className="cursor-pointer border border-vault-danger bg-transparent px-4 py-2 text-sm tracking-[0.1em] text-vault-danger-text transition-colors hover:bg-vault-danger hover:text-vault-bg"
-            >
-              Confirm deletion
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirming(false)}
-              className="cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm text-vault-steel transition-colors hover:text-vault-steel-light"
-            >
-              Cancel
-            </button>
-          </div>
+          // Security review 2026-12-22 M1: no mockup exists for this dialog -- same
+          // password/code input style as app/account/security/page.tsx's re-enrolment form.
+          <form onSubmit={onDelete} className="mt-3 flex flex-col gap-3">
+            <label className="text-sm text-vault-steel-light">
+              Current password:
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                className="mt-1 w-full border border-vault-steel-dark bg-transparent px-3 py-2 text-vault-steel-light"
+              />
+            </label>
+            <label className="text-sm text-vault-steel-light">
+              6-digit code or a recovery code:
+              <input
+                value={deleteCode}
+                onChange={(e) => setDeleteCode(e.target.value)}
+                className="mt-1 w-full border border-vault-steel-dark bg-transparent px-3 py-2 text-vault-steel-light"
+              />
+            </label>
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={submitting}
+                className="cursor-pointer border border-vault-danger bg-transparent px-4 py-2 text-sm tracking-[0.1em] text-vault-danger-text transition-colors hover:bg-vault-danger hover:text-vault-bg disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Confirm deletion
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  setConfirming(false);
+                  setCurrentPassword("");
+                  setDeleteCode("");
+                  setError(null);
+                }}
+                className="cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm text-vault-steel transition-colors hover:text-vault-steel-light disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
         ) : (
           <button
             type="button"

@@ -27,6 +27,7 @@ from rag_app.api.schemas import (
     AccountSessionOut,
     AccountSessionsResponse,
     ChangePasswordRequest,
+    DeleteAccountRequest,
     ForgotPasswordRequest,
     LoginMfaRequest,
     LoginRequest,
@@ -1164,18 +1165,69 @@ def me(user: CurrentUserDep, session: SessionDep) -> UserOut:
     tags=["privacy"],
     dependencies=[Depends(require_csrf), Depends(rate_limit_account("delete_account"))],
 )
-def delete_account(user: CurrentUserDep, session: SessionDep) -> MessageResponse:
+def delete_account(
+    request: DeleteAccountRequest, http: Request, user: CurrentUserDep, session: SessionDep
+) -> MessageResponse:
     """GDPR erasure, asynchronous (D-ER, T11.2b.2): one short transaction deletes the data key
     (crypto-shred), scrubs the email and password hash, marks the account deleted and queues
     the tombstone; the batched purger removes the remaining rows within 24 h. 202 Accepted.
 
+    Security review 2026-12-22 M1: a session cookie + CSRF token alone is no longer enough --
+    the caller proves the account's CURRENT password (``require_fresh_reauth``, same
+    constant-time discipline as every other re-auth check) AND a one-time TOTP/recovery code,
+    in this SAME call. Every failure (missing/wrong password, missing/wrong/replayed code)
+    returns the SAME 403 body as ``require_fresh_reauth`` itself -- no oracle that tells an
+    attacker which half was wrong. A wrong code counts against the account's existing MFA
+    lockout (``rag_app.mfa.mfa_locked_until``/``record_mfa_failure``), same as
+    ``/auth/login/mfa``.
+
+    The code's atomic anti-replay claim (``claim_totp_step``/``claim_recovery_code``) runs on
+    THIS session with no commit of its own, so it shares the SAME transaction as
+    ``request_erasure`` below: a 503 (lock/statement timeout) rolls the claim back together
+    with the erasure's own partial writes -- a busy row never burns the user's one-time code,
+    it can retry with a fresh one.
+
     See docs/adr/adr_phase06_gdpr_erasure.md and docs/adr/adr_phase11_stability.md.
     """
+    require_fresh_reauth(user, request.current_password)
+
+    lock = mfa_service.mfa_locked_until(session, user.id)
+    if lock is not None and lock > dt.datetime.now(dt.UTC):
+        retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
+        metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
+        audit.record_event(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
+        session.commit()
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "too many failed attempts; MFA temporarily locked",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    record = session.get(UserMfa, user.id)
+    verified = False
+    if record is not None and record.enabled:
+        secret = unwrap_key(record.secret_encrypted).decode()
+        step = mfa_service.verify_totp_code_with_step(secret, request.code)
+        verified = step is not None and claim_totp_step(session, user.id, step)
+        if not verified:
+            verified = claim_recovery_code(session, user.id, request.code)
+
+    if not verified:
+        audit.record_event(
+            session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
+        )
+        mfa_service.record_mfa_failure(session, user.id)
+        session.commit()
+        spray_guard.record_spray_failure(http, "mfa")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "re-authentication required")
+
     try:
         request_erasure(session, user.id)
     except OperationalError as exc:
         # The short transaction hit its lock/statement timeout (another transaction holds the
         # user's row): nothing was changed (rolled back) — a retryable 503, not a 500 (DA-G1-4).
+        # Rolls back the TOTP/recovery claim above too (never committed on its own) -- the
+        # user's code is not burned, a retry with a fresh one works.
         session.rollback()
         if getattr(exc.orig, "sqlstate", None) in ERASURE_RETRYABLE_SQLSTATES:
             raise HTTPException(

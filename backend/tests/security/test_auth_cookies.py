@@ -263,9 +263,26 @@ def test_erasure_revokes_every_session(api_env: Engine) -> None:
     assert secret is not None
     _complete_login_mfa(client, second_login, secret)
 
+    # Security review 2026-12-22 M1: DELETE /account now also needs the current password
+    # plus a one-time TOTP/recovery code -- a fresh, unused recovery code (never the TOTP
+    # secret's CURRENT code, which `_complete_login_mfa` just claimed for this same 30s
+    # step) sidesteps any timing coincidence between the two claims.
+    from rag_app.db.models import MfaRecoveryCode
+    from rag_app.mfa import hash_recovery_code
+
+    recovery_code = f"{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}".upper()
+    with Session(api_env) as session:
+        session.add(MfaRecoveryCode(user_id=user_id, code_hash=hash_recovery_code(recovery_code)))
+        session.commit()
+
     # The client's cookie jar now carries the SECOND session's cookie (login overwrote the
     # first one), so this cookie-authenticated DELETE needs ITS CSRF token, not the first's.
-    erase = client.delete("/account", headers=_csrf_header(second_login))
+    erase = client.request(
+        "DELETE",
+        "/account",
+        headers=_csrf_header(second_login),
+        json={"current_password": creds["password"], "code": recovery_code},
+    )
     assert erase.status_code == 202
 
     for stale_cookie in (first_cookie, second_cookie):

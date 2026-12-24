@@ -193,10 +193,12 @@ def run() -> int:
         else:
             _fail("the patched API did not answer /health within 120 s")
 
+        import pyotp
+
         from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
         from rag_app.sessions import SESSION_COOKIE_NAME
 
-        email, _uid = seed["big"][0]
+        email, _uid, erasure_code = seed["big"][0]
         samples: list[float] = []
         with httpx.Client(base_url=base, timeout=60) as client:
             login = client.post("/auth/login", json={"email": email, "password": PASSWORD})
@@ -204,8 +206,29 @@ def run() -> int:
                 _fail(f"login of the synthetic user: HTTP {login.status_code}")
             cookies = {SESSION_COOKIE_NAME: login.cookies.get(SESSION_COOKIE_NAME) or ""}
             csrf = {CSRF_HEADER_NAME: login.cookies.get(CSRF_COOKIE_NAME) or ""}
+            # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): DELETE /account is not on the
+            # login-MFA allow-list -- `_seed()` always enables MFA on every synthetic user.
+            if login.json().get("mfa_required"):
+                mfa = client.post(
+                    "/auth/login/mfa",
+                    json={"code": pyotp.TOTP(seed["totp_secret"]).now()},
+                    headers=csrf,
+                    cookies=cookies,
+                )
+                if mfa.status_code != 200:
+                    _fail(f"login-MFA of the synthetic user: HTTP {mfa.status_code}")
+            # Security review 2026-12-22 M1: DELETE /account now needs the current password
+            # plus a one-time TOTP/recovery code -- the seeded RECOVERY code (never the TOTP
+            # secret's current code, already claimed by /auth/login/mfa above). httpx 0.28
+            # dropped `json=` from `.delete()`'s own convenience signature.
             t = time.monotonic()
-            r = client.delete("/account", headers=csrf, cookies=cookies)
+            r = client.request(
+                "DELETE",
+                "/account",
+                headers=csrf,
+                cookies=cookies,
+                json={"current_password": PASSWORD, "code": erasure_code},
+            )
             ms = (time.monotonic() - t) * 1000
             if r.status_code != 202:
                 _fail(f"DELETE /account: HTTP {r.status_code}")

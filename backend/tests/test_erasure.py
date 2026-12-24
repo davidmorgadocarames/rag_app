@@ -344,18 +344,29 @@ def test_x3_nonobvious_registry_is_enforced_not_just_declared(
 def test_delete_account_is_a_short_step_then_202_and_the_session_dies(
     db_engine: Engine, master_key: str
 ) -> None:
+    import pyotp
     from fastapi.testclient import TestClient
 
-    from conftest import cookie_auth_headers
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
     from rag_app.api.app import create_app
 
     user_id, email = _make_user(db_engine)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, user_id)
+        session.commit()
     client = TestClient(create_app())  # no lifespan: the fingerprint is not under test here
     # T12.5.3: no Bearer -- a real session (see conftest.cookie_auth_headers).
     auth = cookie_auth_headers(db_engine, user_id)
     assert client.get("/auth/me", headers=auth).status_code == 200
 
-    res = client.delete("/account", headers=auth)
+    # Security review 2026-12-22 M1: DELETE /account now needs the current password plus a
+    # one-time TOTP/recovery code.
+    res = client.request(
+        "DELETE",
+        "/account",
+        headers=auth,
+        json={"current_password": "correct horse battery", "code": pyotp.TOTP(secret).now()},
+    )
     assert res.status_code == 202
     assert res.json() == {"detail": erasure.ERASURE_ACCEPTED_MESSAGE}
     assert f"{BACKUP_RETENTION_DAYS} days" in res.json()["detail"]
@@ -430,20 +441,31 @@ def test_a_lock_timeout_on_delete_account_is_a_retryable_503(
     db_engine: Engine, master_key: str
 ) -> None:
     """DA-G1-4: the API maps the request path's lock timeout to 503 + Retry-After (not a
-    generic 500); nothing changed, and the same request succeeds once the lock is gone."""
+    generic 500); nothing changed, and the same request succeeds once the lock is gone.
+
+    Security review 2026-12-22 M1 (Risks): the TOTP code's atomic claim shares the SAME
+    transaction as the erasure short step -- a lock-timeout 503 rolls BOTH back, so the
+    exact SAME one-time code (never claimed) still works on the retry below. If a future
+    change split the claim into its own, earlier commit, this would start failing (403 on
+    the retry, "code already used") instead of silently burning the user's code."""
+    import pyotp
     from fastapi.testclient import TestClient
 
-    from conftest import cookie_auth_headers
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
     from rag_app.api.app import create_app
 
     user_id, _ = _make_user(db_engine, conversations=1, messages=1)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, user_id)
+        session.commit()
     # T12.5.3: no Bearer -- a real session (see conftest.cookie_auth_headers).
     auth = cookie_auth_headers(db_engine, user_id)
     client = TestClient(create_app(), raise_server_exceptions=False)
+    body = {"current_password": "correct horse battery", "code": pyotp.TOTP(secret).now()}
     with db_engine.connect() as holder:
         holder.begin()
         holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": user_id})
-        busy = client.delete("/account", headers=auth)
+        busy = client.request("DELETE", "/account", headers=auth, json=body)
         holder.rollback()
     assert busy.status_code == 503, busy.text
     assert busy.headers["Retry-After"] == str(erasure.ERASURE_RETRY_AFTER_SECONDS)
@@ -451,7 +473,221 @@ def test_a_lock_timeout_on_delete_account_is_a_retryable_503(
     state = _counts(db_engine, user_id)
     assert state["keys"] == 1 and state["tombstone"] is None  # nothing changed
     assert client.get("/auth/me", headers=auth).status_code == 200  # still signed in
-    assert client.delete("/account", headers=auth).status_code == 202
+    retry = client.request("DELETE", "/account", headers=auth, json=body)
+    assert retry.status_code == 202, retry.text
+
+
+# --- Security review 2026-12-22 M1: re-authentication before erasure (DEC-188 P05 = A) ----
+
+
+def _delete(client, auth, password, code):  # noqa: ANN001, ANN201 - TestClient/dict, local helper
+    return client.request(
+        "DELETE", "/account", headers=auth, json={"current_password": password, "code": code}
+    )
+
+
+def _erasure_test_app_and_user(db_engine: Engine, **make_user_kwargs: object):  # noqa: ANN201
+    """Common setup for the re-auth tests below: a user, MFA enrolled with a KNOWN secret,
+    and a cookie-authenticated client -- returns ``(client, auth, secret)``."""
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers, ensure_mfa_enrolled
+    from rag_app.api.app import create_app
+
+    user_id, _ = _make_user(db_engine, conversations=0, token=False, **make_user_kwargs)
+    with Session(db_engine) as session:
+        secret = ensure_mfa_enrolled(session, user_id)
+        session.commit()
+    auth = cookie_auth_headers(db_engine, user_id)
+    return TestClient(create_app()), auth, secret, user_id
+
+
+@pytest.mark.db
+def test_delete_account_with_no_body_is_rejected_and_nothing_is_touched(
+    db_engine: Engine, master_key: str
+) -> None:
+    """A missing body never even reaches ``require_fresh_reauth`` -- pydantic's own
+    ``StrictModel`` validation rejects it first (422, stricter than the uniform 403 every
+    OTHER failure below shares), but the invariant that matters is identical: no erasure."""
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    res = client.request("DELETE", "/account", headers=auth)
+    assert res.status_code == 422
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_the_wrong_password_is_403_and_nothing_is_touched(
+    db_engine: Engine, master_key: str
+) -> None:
+    import pyotp
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    res = _delete(client, auth, "wrong password", pyotp.TOTP(secret).now())
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+    assert client.get("/auth/me", headers=auth).status_code == 200  # still signed in
+
+
+@pytest.mark.db
+def test_delete_account_with_the_right_password_and_a_recovery_code_is_202(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The recovery-code path, never exercised by the TOTP-only happy-path test above."""
+    from rag_app.db.models import MfaRecoveryCode
+    from rag_app.mfa import hash_recovery_code
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    # mfa_recovery_codes.code_hash is UNIQUE across every account (not scoped per user) --
+    # a fresh code per test, never a shared literal, avoids colliding with another test.
+    code = f"{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}".upper()
+    with Session(db_engine) as session:
+        session.add(MfaRecoveryCode(user_id=user_id, code_hash=hash_recovery_code(code)))
+        session.commit()
+    res = _delete(client, auth, "correct horse battery", code)
+    assert res.status_code == 202, res.text
+    assert _counts(db_engine, user_id)["keys"] == 0
+
+
+@pytest.mark.db
+def test_delete_account_with_an_already_used_recovery_code_is_403_and_nothing_is_touched(
+    db_engine: Engine, master_key: str
+) -> None:
+    from rag_app.db.models import MfaRecoveryCode
+    from rag_app.mfa import hash_recovery_code
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = f"{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}-{uuid.uuid4().hex[:4]}".upper()
+    with Session(db_engine) as session:
+        session.add(
+            MfaRecoveryCode(
+                user_id=user_id, code_hash=hash_recovery_code(code), used_at=dt.datetime.now(dt.UTC)
+            )
+        )
+        session.commit()
+    res = _delete(client, auth, "correct horse battery", code)
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_a_stale_out_of_window_totp_code_is_403(
+    db_engine: Engine, master_key: str
+) -> None:
+    """ "Expired code" edge case: a code from well outside the +/-1 step tolerance
+    (``verify_totp_code_with_step``'s own window) is rejected exactly like a wrong one --
+    never a distinct signal (no oracle)."""
+    import pyotp
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    stale_time = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+    stale_code = pyotp.TOTP(secret).at(stale_time)
+    res = _delete(client, auth, "correct horse battery", stale_code)
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_a_replayed_totp_code_is_403_and_nothing_is_touched(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The SAME anti-replay claim as everywhere else (``claim_totp_step``) -- a code already
+    claimed by an UNRELATED MFA action (here: directly, at the DB level, same precedent as
+    ``test_mfa.py``'s own concurrency tests) cannot be claimed again by erasure."""
+    import pyotp
+
+    from rag_app.mfa import claim_totp_step, verify_totp_code_with_step
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    step = verify_totp_code_with_step(secret, code)
+    assert step is not None
+    with Session(db_engine) as session:
+        assert claim_totp_step(session, user_id, step) is True
+        session.commit()
+
+    res = _delete(client, auth, "correct horse battery", code)
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_with_repeated_wrong_codes_locks_out_like_any_other_mfa_check(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Rate limiting of attempts: the SAME per-account MFA lockout ``/auth/login/mfa`` and
+    ``/account/mfa/step-up`` already enforce also counts a wrong erasure code -- the account
+    is locked out of erasure guesses too, not just login, once the free-attempt budget
+    (``MFA_LOCKOUT_THRESHOLD``) is spent."""
+    from rag_app import mfa as mfa_service
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    # The lock engages once failed_count would exceed the threshold (mfa.py's own SQL:
+    # `failed_count + 1 > threshold`) -- one MORE failure than the threshold itself.
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD + 1):
+        attempt = _delete(client, auth, "correct horse battery", "000000")
+        assert attempt.status_code == 403
+    locked = _delete(client, auth, "correct horse battery", "000000")
+    assert locked.status_code == 429
+    assert "Retry-After" in locked.headers
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_on_a_null_password_hash_account_is_403_never_500(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DEC-189 (sec-erasure-reauth decisions applied): defensive only -- a row with
+    ``password_hash IS NULL`` (today: created by the set-password-link flow before the link
+    is used, ``api/admin.py``'s invite path) cannot self-erase through this route either,
+    the same as it cannot log in. ``require_fresh_reauth`` already refuses it; this proves
+    the erasure route never turns that into an unhandled 500."""
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    import pyotp
+
+    with db_engine.begin() as conn:
+        conn.execute(text("UPDATE users SET password_hash = NULL WHERE id = :u"), {"u": user_id})
+    res = _delete(client, auth, "correct horse battery", pyotp.TOTP(secret).now())
+    assert res.status_code == 403
+    assert res.json()["detail"] == "re-authentication required"
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_concurrent_delete_account_calls_with_the_same_code_let_exactly_one_through(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Concurrent erasure requests (e.g. a doubled click, FE-L6's own `submitting` guard is
+    client-side only): two simultaneous calls presenting the SAME one-time code must never
+    both succeed -- ``claim_totp_step``'s atomic UPDATE (X10) lets exactly one through,
+    whatever the database's scheduling, and the account ends up erased exactly once."""
+    import threading
+
+    import pyotp
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    barrier = threading.Barrier(2)
+    results: list[int] = []
+    lock = threading.Lock()
+
+    def call() -> None:
+        barrier.wait()
+        res = _delete(client, auth, "correct horse battery", code)
+        with lock:
+            results.append(res.status_code)
+
+    threads = [threading.Thread(target=call) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert sorted(results) == [202, 403]
+    assert _counts(db_engine, user_id)["keys"] == 0  # erased exactly once, never twice
 
 
 @pytest.mark.db

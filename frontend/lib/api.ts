@@ -290,8 +290,15 @@ export function forgotPassword(email: string): Promise<{ detail: string }> {
   return request("/auth/forgot-password", { method: "POST", body: JSON.stringify({ email }) });
 }
 
-export function deleteAccount(): Promise<{ detail: string }> {
-  return request("/account", { method: "DELETE" });
+// Security review 2026-12-22 M1: the account's current password AND a one-time TOTP/
+// recovery code, same single-use-code precedent as mfaEnroll/mfaConfirm/mfaStepUp above
+// (`neverRetry: true` -- a retried DELETE must never resubmit the same already-claimed code).
+export function deleteAccount(currentPassword: string, code: string): Promise<{ detail: string }> {
+  return request(
+    "/account",
+    { method: "DELETE", body: JSON.stringify({ current_password: currentPassword, code }) },
+    { neverRetry: true },
+  );
 }
 
 // --- forced password change (T15.9.2/T15.9.5, DEC-072 = E1) -------------------------------
