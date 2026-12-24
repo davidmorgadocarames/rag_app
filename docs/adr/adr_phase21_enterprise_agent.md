@@ -90,8 +90,66 @@ departments` inline.
 - **The offline `create_admin` CLI and the dev-only open signup** also create accounts
   with no department yet; they are owned by the follow-up block together with the invite
   path. Until then the last-department rule only protects accounts that have one.
-- **The T12.3.6 role × route matrix** automatically covers this block's two new GET
+- **The role × route matrix** automatically covers this block's two new GET
   routes (`/admin/departments`, `/admin/users`, both `matrix=True`, no path params) with
   no new test code, per its existing design — but does NOT grow by a
   literal new ROLE (there is none): department-gated behaviour will be proven by 21-C's
   own retrieval-leak suite instead, once it exists.
+
+## 21-E2a (2026-12-24) — Hidden-text detector, document half
+
+**Branch:** `blk/21-E2a` (from `next` @ `b73ce30`).
+
+### Decision — document-level flag, not per-span
+
+The detector scans a whole document (its raw Markdown/HTML, and its raw PDF before layout
+information is discarded) and, on any hit, flags EVERY chunk of that document with the same
+set of reason codes. Correlating one specific finding (a single PDF span, a single HTML tag)
+to the specific downstream chunk it ends up in was deliberately not attempted: it would need
+threading byte offsets through the Markdown converter and the chunker, for a benefit (a more
+precise flag) that does not change what the control actually does — a flagged chunk is still
+only ever treated as untrusted, exactly like any other chunk, with or without the flag. This
+keeps the module self-contained and the ingestion change to one pass per document.
+
+### Decision — a soft signal, visibility only
+
+A hit never refuses ingestion, never deletes or rewrites the suspect content, and never
+changes what the retrieval/generation pipeline does with a chunk's text (it was already
+wrapped as untrusted data before this detector existed). The flag only adds visibility: one
+additive line inside the model's own context block, a mark on the citation shown to the
+user, and an audit-log entry recorded once a flagged citation is actually shown to someone —
+not at ingestion time, so the admin's "incidents" view is a short, user-impact-scoped list
+rather than every historical detector hit.
+
+### Decision — PDF contrast as one unified check
+
+"White text on a white page" and "text coloured to match a filled rectangle drawn behind it"
+collapse into a single contrast check against the span's EFFECTIVE background (the topmost
+filled rectangle overlapping its bounding box, or white when none exists), rather than two
+separate rules — simpler, and it generalises to any solid-colour background, not just white.
+
+### Self-reported boundaries (written at design time, this block)
+
+- **No per-span location in the persisted flag.** As above: a chunk is flagged wholesale,
+  never with a pointer to which exact span triggered it. An admin reviewing the incidents
+  log sees the document and the reason code(s), never a page/line number.
+- **Text/HTML and PDF traps only — no image/QR detection.** The planned image-attachment
+  half of this detector (OCR-region contrast, QR decode) is out of this block's scope; it
+  extends the same module, not a second one, once its own dependency (an OCR path for image
+  attachments) is ready.
+- **Deterministic code only, by design.** No vision model, no page-render comparison — a
+  layout that LOOKS suspicious to a human eye but produces no detectable contrast/size/
+  CropBox/OCG signature in the underlying PDF structure is not caught. This is a documented
+  trade-off, not an oversight: a model-based check was explicitly ruled out for this
+  control.
+- **The report-only pass over the active corpus could not be run with real data in this
+  worktree** — the corpus manifest and raw sources are fetched separately and were not
+  present. The function and its CLI entry point are implemented and unit-tested against a
+  synthetic manifest; running it for real numbers, and deciding whether the active corpus
+  needs a full re-ingest, is left to whoever next has the corpus fetched locally.
+- **The citation mark's exact visual match against the approved mockup has not been
+  screenshot-verified end-to-end in this block** (no tool to open the mockup artifact was
+  available in this session; the same content was found already committed as static HTML
+  elsewhere in the repo and used as the reference instead). The behaviour/content matches
+  that reference exactly; a visual comparison against a rendered screenshot is still
+  outstanding.
