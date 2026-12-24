@@ -8,6 +8,11 @@ k3d cluster makes ``kubectl apply`` reject the new one ("field is immutable").
 This test fails on the pre-fix code: before this round, ``stage_roles_job`` neither called
 ``scripts/k8s/roles-admin-repair.sh`` nor deleted a stale ``roles`` Job at all.
 
+Also covers a follow-up finding: the stale-Job delete itself must fail closed (not just the
+repair step) -- a failed delete previously fell through silently to ``do_apply ROLES_JOB``,
+which then failed later with kubectl's generic "field is immutable" instead of a clear
+``FAIL-CLOSED`` message naming the real cause.
+
 Also covers a review finding on ``roles-admin-repair.sh`` itself: an empty ``currentPrimary``
 must fail closed (the cluster is already confirmed Ready + reconciled by the time this script
 runs, so an empty value is an anomaly, not a normal "nothing to do yet" case -- the caller
@@ -51,6 +56,18 @@ def test_stage_roles_job_repairs_admin_before_deleting_the_stale_job_before_appl
         f"expected repair ({repair_pos}) < delete stale job ({delete_pos})"
         f" < apply ROLES_JOB ({apply_pos})"
     )
+
+
+def test_stale_job_delete_fails_closed_on_a_real_kubectl_error() -> None:
+    """A previous `roles` Job left by a concurrent block/train on the shared cluster is deleted
+    before re-applying -- but if that delete itself fails (e.g. a stuck finalizer, an API
+    timeout), the stage must stop via `fail_closed` with a clear message, not fall through to
+    `do_apply ROLES_JOB` and fail later with kubectl's generic "field is immutable" error (which
+    does point at the right symptom but not the right cause)."""
+    body = _stage_roles_job_body()
+    delete_pos = body.index("delete job roles")
+    tail = body[delete_pos : delete_pos + 200]
+    assert "fail_closed" in tail, f"stale-job delete does not fail closed:\n{tail}"
 
 
 def test_stage_roles_job_never_touches_a_cluster_in_dry_run_mode() -> None:

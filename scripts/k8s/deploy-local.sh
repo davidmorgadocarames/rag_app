@@ -336,7 +336,8 @@ stage_roles_job() {
 
   log "delete: STALE_ROLES_JOB"
   if [ "$DRY_RUN" -eq 0 ]; then
-    kubectl -n "$NS" delete job roles --ignore-not-found --wait=true >/dev/null
+    kubectl -n "$NS" delete job roles --ignore-not-found --wait=true >/dev/null \
+      || fail_closed "$EXIT_ROLES_JOB_FAILED" "could not delete the stale roles Job (see kubectl output above)"
   fi
 
   local files=()
