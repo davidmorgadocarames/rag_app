@@ -7,12 +7,12 @@
 #
 # This Job always runs TODAY's db/roles.sql as-is (it reads the repo's own file at
 # kustomize-build time, nothing hardcoded) -- `secrag_app`/`secrag_retention` already live
-# there alongside `secrag_purger`/`secrag_backup`. KNOWN BOUNDARY: `SECRAG_APP_PASSWORD` below
-# is wired the same optional way as the other passwords, but `app-secrets` has no such key
-# sealed yet -- `secrag_app` stays NOLOGIN in this cluster until a human seals one (human-only
-# seal step, no agent reads/prints real credential material); `deploy/k8s/base/backend/
-# deployment.yaml`'s `DATABASE_URL` already points at the least-privilege key name for when it
-# exists.
+# there alongside `secrag_purger`/`secrag_backup`. `SECRAG_APP_PASSWORD` below is wired the same
+# optional way as the other passwords, and `app-secrets` now carries that key sealed (committed
+# ciphertext, human-only seal step, no agent reads/prints real credential material) -- what is
+# still pending is a cluster apply + smoke showing `secrag_app` actually gets LOGIN from it;
+# `deploy/k8s/base/backend/deployment.yaml`'s `DATABASE_URL` already points at the
+# least-privilege key name.
 #
 # Must run and complete BEFORE the migrate Job (ALTER DEFAULT PRIVILEGES must be set by the
 # OWNER role before any table is created) and before the backend Deployment is rolled out.
