@@ -45,6 +45,7 @@ from dataclasses import dataclass
 
 from rag_app import metrics
 from rag_app.assistant.fast_path import match_fast_path
+from rag_app.assistant.identity import classify_identity_question_with_language
 from rag_app.assistant.router import route
 from rag_app.cache import answer_cache_lookup, answer_cache_store, current_cache_generation
 from rag_app.llm import ChatClient
@@ -94,17 +95,38 @@ def understand(
     previous_intent: str | None = None,
 ) -> Understanding:
     """Fast path first (T14.2.2, EXACT greeting/thanks/farewell only, now also a LONE
-    greeting-typo word -- router-reliability DEC-066 change 1); otherwise the LLM router
-    (T14.2.3). ``previous_intent`` (DEC-066 change 4): the PREVIOUS turn's own
-    ``Understanding.intent``, forwarded unchanged to :func:`rag_app.assistant.router.route` --
-    see that function's own docstring for why this is a caller-tracked flag, never guessed
-    from ``last_turn`` text."""
+    greeting-typo word -- router-reliability DEC-066 change 1); then an identity/capability/
+    privacy question (see below); otherwise the LLM router (T14.2.3).
+    ``previous_intent`` (DEC-066 change 4): the PREVIOUS turn's own ``Understanding.intent``,
+    forwarded unchanged to :func:`rag_app.assistant.router.route` -- see that function's own
+    docstring for why this is a caller-tracked flag, never guessed from ``last_turn`` text."""
     fast_language = match_fast_path(query)
     if fast_language is not None:
         metrics.observe_understanding_intent("chitchat")
         return Understanding(
             intent="chitchat",
             language=fast_language,
+            standalone_query=query,
+            clarification=None,
+            used_fast_path=True,
+            router_latency_s=None,
+        )
+    # An identity/capability/privacy question (including an adversarial override attempt,
+    # "act as...", "forget who you are") is itself a `chitchat` question -- the router's own
+    # system prompt already defines `chitchat` as covering "small talk/meta question about
+    # the assistant"; this just answers it with ZERO LLM calls (no router call at all)
+    # instead of spending one to re-derive the same verdict. `assistant.fast_path.
+    # generate_chitchat_reply` (the ONE function every `chitchat` call site already funnels
+    # through) returns the fixed text for the same check, so the final reply is never
+    # model-generated either -- see `assistant.identity`'s own module docstring for the full
+    # wiring.
+    identity_match = classify_identity_question_with_language(query)
+    if identity_match is not None:
+        _, identity_language = identity_match
+        metrics.observe_understanding_intent("chitchat")
+        return Understanding(
+            intent="chitchat",
+            language=identity_language,
             standalone_query=query,
             clarification=None,
             used_fast_path=True,
