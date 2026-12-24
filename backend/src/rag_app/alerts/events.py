@@ -41,16 +41,26 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger("rag_app.alerts.events")
 
-# Strip CR/LF and other C0 control characters (never allowed in a mail header or a sane log
-# line); cap length so one caller's pathological input can never bloat a row or an e-mail body
-# unboundedly. Applied to BOTH kind and detail -- kind is caller-controlled too (a literal
-# constant today, but nothing stops a future caller building it from less-trusted input).
-_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f]")
+# Strip CR/LF, other C0 control characters and DEL (never allowed in a mail header or a sane
+# log line); also the handful of non-ASCII characters that behave like a line break or a
+# text-direction override in a terminal/log viewer/mail client even though they are not in
+# the C0 range: NEL (U+0085), LINE/PARAGRAPH SEPARATOR (U+2028/U+2029) and the bidi
+# mark/embedding/override/isolate characters (U+200E/U+200F, U+202A-U+202E, U+2066-U+2069).
+# Cap length so one caller's pathological input can never bloat a row or an e-mail body
+# unboundedly. Reused by every free-text admin/caller-controlled field across the codebase
+# (kind/detail here, an admin-typed "reason" elsewhere) so this is the one place such input
+# ever needs stripping.
+_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f" r"\u0085  " r"‎‏‪-‮⁦-⁩]")
 _MAX_KIND_LEN = 64
 _MAX_DETAIL_LEN = 500
 
 
-def _sanitise(value: str, *, max_len: int) -> str:
+def sanitise_free_text(value: str, *, max_len: int) -> str:
+    """Strip the control/line-break/bidi characters above and cap to ``max_len`` **code
+    points**. Python ``str`` indexing/slicing is always by code point (never a raw UTF-16
+    surrogate half), so the result is always valid, re-encodable Unicode -- a truncation can
+    still land mid multi-codepoint grapheme (e.g. an emoji + a combining modifier), which is a
+    display-only concern, not a decoding or storage one."""
     return _CONTROL_CHARS_RE.sub(" ", value)[:max_len]
 
 
@@ -82,12 +92,14 @@ def record_security_event(
     before they ever reach the ``security_alerts`` row -- no CR/LF or other control
     character, bounded length.
     """
-    clean_detail = _sanitise(detail, max_len=_MAX_DETAIL_LEN) if detail is not None else None
+    clean_detail = (
+        sanitise_free_text(detail, max_len=_MAX_DETAIL_LEN) if detail is not None else None
+    )
     session.execute(
         text(_RECORD_EVENT_SQL),
         {
             "dedup_key": dedup_key,
-            "kind": _sanitise(kind, max_len=_MAX_KIND_LEN),
+            "kind": sanitise_free_text(kind, max_len=_MAX_KIND_LEN),
             "detail": clean_detail,
         },
     )
