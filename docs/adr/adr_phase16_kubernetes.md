@@ -1357,3 +1357,88 @@ the intended callers can reach the S3 port, on either target, through any route 
 `16a-s3-auth`. The gate's own `step_backup-drill`/`backup_drill_objlock` (a standalone `weed`
 binary on the host, never through `compose.backup.yml`) — untouched and unaffected, since it
 never used `backup-store`'s host port to begin with.
+
+## Docker single-server production mode (2026-12-24)
+
+**Decision.** `compose.prod.yml` is a brand-new, **standalone** compose file at the repo root
+(never `-f docker-compose.yml -f compose.prod.yml`): the dev file's own assumptions (native
+Ollama via `host.docker.internal`, loopback-only published ports, no TLS, one backend/frontend
+pair) do not hold for a self-hosted production box, so overlaying it risked leaking a dev-only
+bind mount or port into production; re-declaring the service topology was the smaller, safer
+change. It reuses, not re-derives, the non-root image convention already adopted for the
+backend and frontend images (`backend` uid 10001, `frontend` the image's own `node` user, both
+read-only root FS + a `/tmp` tmpfs).
+
+**Blue/green design.** One compose project, `backend-<color>`/`frontend-<color>` service pairs
+gated by compose profiles `blue`/`green` (a YAML merge-key template, `x-backend`/`x-frontend`,
+keeps both colors' service bodies identical except `profiles:`/`container_name:` — `x`-prefixed
+top-level keys are ignored by the Compose Specification, so the template itself is never
+started). `db`/`migrate` are shared by both colors — one database, only the app code differs
+between colors, matching the project's own expand-only migration guard. Caddy is the only
+service with a published port and only ever reverse-proxies to the LIVE color's
+`frontend-<color>` (the frontend's own BFF routes already proxy to `backend-<color>`
+server-side, same pattern as `docker-compose.yml`) — nothing else needs a published/exposed
+path. `scripts/docker/blue_green_switch.sh <blue|green>` is the one script that drives a
+switch: start the idle color, poll Docker's own `healthcheck` status (never an app-specific
+check — this is what makes the script reusable against both the real compose file and a tiny
+test fixture), rewrite Caddy's upstream snippet and `caddy reload` (a **graceful** reload, never
+a restart — an already-accepted connection to the old color is never interrupted by the
+reload itself), update the on-disk active-color state file, then stop the old color only after
+a drain window. Exit codes are the script's stable interface for whatever release/upgrade
+tooling ends up driving it: 0 = switched (or already live, no-op), 1 = the target never became
+healthy within the timeout (rolled back: the half-started target is stopped, Caddy's upstream
+is left untouched, the previous color keeps serving throughout), 2 = usage error.
+
+**TLS.** Caddy's own internal CA (`tls internal`), the same "local CA for dev" shape already
+used for the Kubernetes target's TLS — no company CA/ACME wiring in this stack, and the same
+directive is the documented extension point for a real certificate later. The Caddyfile's site
+address is `{$SECRAG_DOMAIN:localhost}:8443`, a NAMED host, not a bare `:8443` catch-all: Caddy
+can only pre-issue a certificate for a domain it knows ahead of time, and a client that sends no
+SNI at all (e.g. connecting straight to a bare IP) has nothing to present — found live, the
+first attempt at a bare-port site address produced a `tlsv1 alert internal error` on every
+connection with no cert ever issued. `SECRAG_DOMAIN` defaults to `localhost` for a single local
+operator; a real install sets it to the server's own hostname. Caddy listens on container port
+8443 (unprivileged) and only the HOST side of the port mapping is privileged
+(`${PROD_HTTPS_PORT:-443}:8443`), so this container never needs root/`NET_BIND_SERVICE` for
+that reason — it still runs as the official image's own default root user for other reasons,
+see "Known boundary" below.
+
+**Readiness probes.** Docker `healthcheck:` blocks hit the exact same endpoints the Kubernetes
+probes already use (cross-target parity): `backend-<color>` polls `GET /health/ready` with
+`python -c ...` (already in the image, no new binary), `frontend-<color>` polls
+`GET /api/health` with `node -e ...`. Found live: Next's standalone `server.js` binds to
+`$HOSTNAME`, and Docker sets that variable to the container's own short id by default — bound
+to the container's real network interface, not loopback — so the in-container healthcheck
+(which connects via `localhost`) got `ECONNREFUSED` even though Caddy, a *different*
+container, reached the exact same service fine over the compose network the whole time. Fixed
+with an explicit `HOSTNAME: "0.0.0.0"` in the frontend environment (listen on every interface,
+loopback included) rather than rewriting the healthcheck to use the container's own IP, which
+the healthcheck command has no portable way to discover from inside the container anyway.
+
+**Tests.** `scripts/docker/tests/test_blue_green.sh` proves the switch script's own mechanics
+against a tiny, deterministic fixture (`fixture-compose.yml` + `slow_server.py`, stdlib-only
+stand-in services, never the slow-to-build real app images) — a drain scenario (an in-flight
+request on `blue`, started before a concurrent switch to `green`, still completes and is
+answered by `blue`; a new request right after the switch lands on `green`; `blue` is stopped
+only after the drain window) and a rollback scenario (`green`'s healthcheck is broken, the
+switch returns 1, every request during and after the attempt still answers `blue`, the
+never-promoted `green` container ends up stopped). `scripts/docker/verify_prod_boot.sh` proves
+the one thing the fixture cannot: a fresh `compose.prod.yml` boots the REAL images to a page
+served over TLS through Caddy, with `backend-blue`/`frontend-blue` confirmed non-root
+(`id -u` inside each container: 10001 / 1000) — found both real bugs above. Both scripts use a
+throwaway Compose project name, a random high host port and fresh random secrets, and tear
+down everything they start on exit.
+
+**Known boundary (self-reported).** Caddy's own container runs as the official image's default
+root user. The non-root hardening this stack reuses covers exactly `backend`, `frontend` and
+the jobs image; Caddy and the other third-party infra images in this stack (`db`) are used
+as-is, matching the existing `docker-compose.yml` precedent for
+`prometheus`/`mailpit`/`alertmanager`/`node-exporter` (no `user:` override forced onto an
+upstream image this project does not control, either). Not re-derived here; a later ASVS pass
+that wants every container non-root, including third-party ones, would need to revisit this.
+
+**Not touched.** `backend/Dockerfile`, `frontend/Dockerfile`, `Dockerfile.jobs` — the non-root
+convention they already carry is reused, not re-derived. `docker-compose.yml` (the dev stack)
+and `compose.gate.yml` (the gate stack) — unrelated, standalone files by design (see "Decision"
+above). Whatever future release/upgrade tooling ends up calling `blue_green_switch.sh` — out of
+scope here; it is the only other caller, by name and exit code only, not built in this change.

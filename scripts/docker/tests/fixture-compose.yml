@@ -1,0 +1,55 @@
+# Deterministic fixture for scripts/docker/tests/test_blue_green.sh (16a-docker). Proves
+# scripts/docker/blue_green_switch.sh's own mechanics (health-gated start, graceful Caddy
+# reload, drain-before-stop) against a tiny stand-in app instead of the real, slow-to-build
+# backend/frontend images -- see slow_server.py's own docstring. `app-<color>` is the ONE base
+# service name (BG_SERVICES=app when the switch script runs against this fixture).
+services:
+  app-blue:
+    image: python:3.12-alpine
+    profiles: ["blue"]
+    working_dir: /srv
+    volumes:
+      - ./slow_server.py:/srv/slow_server.py:ro
+    command: ["python3", "/srv/slow_server.py"]
+    environment:
+      COLOR: blue
+      DELAY_SECONDS: "${BLUE_DELAY_SECONDS:-0}"
+      BROKEN: "${BLUE_BROKEN:-0}"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://localhost:8080/health', timeout=2)"]
+      interval: 1s
+      timeout: 2s
+      retries: 2
+      start_period: 1s
+    networks: [fixturenet]
+
+  app-green:
+    image: python:3.12-alpine
+    profiles: ["green"]
+    working_dir: /srv
+    volumes:
+      - ./slow_server.py:/srv/slow_server.py:ro
+    command: ["python3", "/srv/slow_server.py"]
+    environment:
+      COLOR: green
+      DELAY_SECONDS: "${GREEN_DELAY_SECONDS:-0}"
+      BROKEN: "${GREEN_BROKEN:-0}"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://localhost:8080/health', timeout=2)"]
+      interval: 1s
+      timeout: 2s
+      retries: 2
+      start_period: 1s
+    networks: [fixturenet]
+
+  caddy:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    ports:
+      - "127.0.0.1:${FIXTURE_HTTPS_PORT:-18443}:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${FIXTURE_ACTIVE_DIR}:/etc/caddy/active
+    networks: [fixturenet]
+
+networks:
+  fixturenet:

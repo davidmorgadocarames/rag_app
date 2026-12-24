@@ -1,0 +1,237 @@
+# Docker single-server production mode (T16.7.3, X12 "Docker single server" target).
+# STANDALONE on purpose -- never `-f docker-compose.yml -f compose.prod.yml`: that dev file's
+# own assumptions (native-Ollama host.docker.internal, open 127.0.0.1 ports, no TLS, a single
+# backend/frontend pair) do not apply to a prod single-server install, so this file re-declares
+# the service topology rather than overlaying it (duplication is the lesser risk here -- an
+# overlay would otherwise leak dev-only bind mounts/ports into a production box).
+#
+#   docker compose -f compose.prod.yml --profile blue up -d --build   # first boot (blue live)
+#   scripts/docker/blue_green_switch.sh green                          # zero-downtime upgrade
+#
+# Image convention reused, not re-derived (15-H-containers, landed on `next`): backend/Dockerfile
+# runs as uid 10001 (`secrag`), frontend/Dockerfile runs as the image's own `node` user (1000),
+# both read-only root FS + a `/tmp` tmpfs. `db`/`caddy` are third-party images used as-is, same
+# precedent as `docker-compose.yml`'s own `prometheus`/`mailpit`/`alertmanager` (no `user:`
+# override forced onto an upstream image this project does not control).
+#
+# Blue/green: `backend-<color>`/`frontend-<color>` pairs, gated by compose profiles `blue`/
+# `green` so only the live color (plus whichever color an upgrade is starting) ever runs. The
+# `x-backend`/`x-frontend` anchors below are a YAML merge-key template (`<<: *anchor`), not a
+# service of their own -- `x-`-prefixed top-level keys are ignored by the Compose Specification,
+# so there is nothing to accidentally start. Caddy is the only service with a host port; it
+# terminates TLS (its own internal CA -- self-signed, browser warning expected, same "local CA
+# for dev" shape 16a-tls documents for the Docker target) and reverse-proxies to the LIVE
+# color's `frontend-<color>` only -- the frontend's own BFF routes already proxy to
+# `backend-<color>` server-side (same pattern as `docker-compose.yml`), so nothing but Caddy and
+# the live frontend needs a published/exposed path. `db`/`migrate` are shared across both colors
+# (one database, only the app code differs between colors) --
+# `scripts/docker/blue_green_switch.sh` never starts a second `db`.
+#
+# Secrets (DATA_MASTER_KEY, CSRF_SECRET, LOCKOUT_HMAC_SECRET, CLIENT_IP_HMAC_KEYS,
+# SECRAG_APP_PASSWORD, ...): read the SAME way `docker-compose.yml` reads them (shell env or an
+# optional root `.env`, see `.env.example`) -- 16a-install (T16.7.4) is the block that generates
+# and places them for an operator; this file only declares what it needs, the same `${VAR:?}`
+# fail-fast pattern as `docker-compose.yml`.
+
+x-backend-env: &backend-env
+  OLLAMA_HOST: ${OLLAMA_HOST:?set OLLAMA_HOST (native Ollama reachable from this host)}
+  CSRF_SECRET: ${CSRF_SECRET:?set CSRF_SECRET}
+  LOCKOUT_HMAC_SECRET: ${LOCKOUT_HMAC_SECRET:?set LOCKOUT_HMAC_SECRET}
+  CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS}
+  DATA_MASTER_KEY: ${DATA_MASTER_KEY:?set DATA_MASTER_KEY}
+  PURGER_DATABASE_URL: postgresql+psycopg://secrag_purger:${SECRAG_PURGER_PASSWORD:-}@db:5432/rag
+  ENV: prod
+  DAILY_ANSWER_CAP: ${DAILY_ANSWER_CAP:-1000}
+  AUTH_MODE: ${AUTH_MODE:?set AUTH_MODE (enterprise or invite)}
+  NEW_ACCOUNT_DAILY_CAP: ${NEW_ACCOUNT_DAILY_CAP:-20}
+  FRONTEND_ORIGIN: ${PUBLIC_APP_URL:?set PUBLIC_APP_URL}
+  PUBLIC_APP_URL: ${PUBLIC_APP_URL:?set PUBLIC_APP_URL}
+  SMTP_HOST: ${SMTP_HOST:-}
+  # Settings.smtp_port is an int with its own default (587) when the var is absent entirely --
+  # unlike SMTP_HOST, it can never be interpolated to an empty string here (config.py has no
+  # "" int fallback), so this default must stay a valid port even when SMTP_HOST is also unset.
+  SMTP_PORT: ${SMTP_PORT:-587}
+
+x-backend: &backend
+  build: ./backend
+  read_only: true
+  tmpfs: [/tmp]
+  networks: [internal]
+  # No host port, no `extra_hosts` default (this is a real server, not WSL2 Docker Desktop):
+  # OLLAMA_HOST above must point at wherever the native Ollama (or another reachable inference
+  # endpoint) actually listens on this box.
+  depends_on:
+    db:
+      condition: service_healthy
+    db-roles:
+      condition: service_completed_successfully
+    migrate:
+      condition: service_completed_successfully
+  healthcheck: &backend-healthcheck
+    test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request as u; u.urlopen("http://localhost:8000/health/ready", timeout=3)
+    interval: 5s
+    timeout: 5s
+    retries: 5
+    start_period: 30s
+
+x-frontend-env: &frontend-env
+  CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set CLIENT_IP_HMAC_KEYS}
+  # Caddy terminates TLS and adds exactly one X-Forwarded-For hop (T12.1.6/15-F-fix2 parity note).
+  CLIENT_IP_TRUSTED_HOPS: ${CLIENT_IP_TRUSTED_HOPS:-1}
+  # Next's standalone server.js binds to $HOSTNAME if set, and Docker sets that var to the
+  # container's own short id by default -- which is bound to the container's real interface,
+  # not loopback, so a healthcheck run FROM INSIDE the container (localhost) would otherwise
+  # get ECONNREFUSED even though Caddy (a different container) can still reach it fine over
+  # the compose network. Override to listen on every interface, loopback included.
+  HOSTNAME: "0.0.0.0"
+
+x-frontend: &frontend
+  build:
+    context: ./frontend
+  read_only: true
+  tmpfs: [/tmp]
+  networks: [internal]
+  healthcheck: &frontend-healthcheck
+    test:
+      - CMD
+      - node
+      - -e
+      - require("http").get("http://localhost:3000/api/health",(r)=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))
+    interval: 5s
+    timeout: 5s
+    retries: 5
+    start_period: 20s
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: rag
+    volumes:
+      - prod_pgdata:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  db-roles:
+    image: pgvector/pgvector:pg16
+    entrypoint: ["bash", "/secrag/scripts/db/apply_roles.sh"]
+    user: postgres
+    read_only: true
+    environment:
+      DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/rag
+      SECRAG_PURGER_PASSWORD: ${SECRAG_PURGER_PASSWORD:-}
+      SECRAG_BACKUP_PASSWORD: ${SECRAG_BACKUP_PASSWORD:-}
+      SECRAG_RETENTION_PASSWORD: ${SECRAG_RETENTION_PASSWORD:-}
+      SECRAG_APP_PASSWORD: ${SECRAG_APP_PASSWORD:?set SECRAG_APP_PASSWORD}
+    volumes:
+      - ./db:/secrag/db:ro
+      - ./scripts/db:/secrag/scripts/db:ro
+    networks: [internal]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # One-shot: migrations, shared by both colors (expand-only guard, 15-migr-guard-static --
+  # the live color's DB schema is always forward-compatible with the previous release).
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.jobs
+      additional_contexts:
+        dbscripts: ./scripts/db
+    command: ["alembic", "upgrade", "head"]
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      DATABASE_URL: postgresql+psycopg://rag:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/rag
+      ENV: prod
+    networks: [internal]
+    depends_on:
+      db:
+        condition: service_healthy
+      db-roles:
+        condition: service_completed_successfully
+    restart: "no"
+
+  # --- blue --------------------------------------------------------------------------------
+
+  backend-blue:
+    <<: *backend
+    profiles: ["blue"]
+    environment:
+      <<: *backend-env
+      DATABASE_URL: postgresql+psycopg://secrag_app:${SECRAG_APP_PASSWORD}@db:5432/rag
+
+  frontend-blue:
+    <<: *frontend
+    profiles: ["blue"]
+    environment:
+      <<: *frontend-env
+      BACKEND_URL: http://backend-blue:8000
+    depends_on:
+      backend-blue:
+        condition: service_healthy
+
+  # --- green -------------------------------------------------------------------------------
+
+  backend-green:
+    <<: *backend
+    profiles: ["green"]
+    environment:
+      <<: *backend-env
+      DATABASE_URL: postgresql+psycopg://secrag_app:${SECRAG_APP_PASSWORD}@db:5432/rag
+
+  frontend-green:
+    <<: *frontend
+    profiles: ["green"]
+    environment:
+      <<: *frontend-env
+      BACKEND_URL: http://backend-green:8000
+    depends_on:
+      backend-green:
+        condition: service_healthy
+
+  # Caddy: the only service with a published port. `tls internal` = Caddy's own local CA
+  # (self-signed, browser warning expected -- same "local CA for dev" shape 16a-tls documents).
+  # Listens on an UNPRIVILEGED container port (8443) precisely so it never needs root/
+  # NET_BIND_SERVICE for the real :443 -- the host-side publish below does the privileged-port
+  # mapping, not the process inside the container. Known boundary: this is still the official
+  # image's own default root user (not covered by 15-H-containers' non-root audit, same as
+  # `docker-compose.yml`'s own `prometheus`/`mailpit`/`alertmanager`) -- see the block report.
+  caddy:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    environment:
+      # The hostname Caddy's internal CA issues its certificate for (see the Caddyfile's own
+      # comment on why a bare port with no host can never get one) -- default "localhost" only
+      # suits a single local operator; set this to the real server hostname otherwise.
+      SECRAG_DOMAIN: ${SECRAG_DOMAIN:-localhost}
+    ports:
+      - "${PROD_HTTPS_PORT:-443}:8443"
+    volumes:
+      - ./deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/docker/active:/etc/caddy/active
+      - caddy_data:/data
+    tmpfs: [/config]
+    networks: [internal]
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  # Named, NOT external (unlike `docker-compose.yml`'s dev `pgdata`): a production host has
+  # exactly one prod stack, so there is no cross-worktree collision risk to guard against here.
+  prod_pgdata:
+  caddy_data:
