@@ -1,4 +1,4 @@
-"""Unit tests for the offline question/answer language-mismatch measurement (DEC-204 step 1).
+"""Unit tests for the offline question/answer language-mismatch measurement.
 
 No DB/LLM involved: `detect_language` is a pure stopword-ratio heuristic and the loaders
 read committed JSON/JSONL fixtures only.

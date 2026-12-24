@@ -1,4 +1,4 @@
-"""Offline measurement of question-language vs. answer-language mismatch (DEC-204 step 1).
+"""Offline measurement of how often the answer's language differs from the question's.
 
 Scans existing COMMITTED eval artefacts for records that carry both a question and an
 answer-like text field, detects each one's natural language with a dependency-free
@@ -20,8 +20,8 @@ are both gitignored, never committed. The two artefacts this script finds instea
   own language, not a model output. EN + ES.
 
 Both are measured and reported as what they are (reference/calibration text, not live
-model output) -- see the module-level ``NOTES`` in the report and the ADR section this
-block adds for what a real post-model measurement would need.
+model output) -- see the module-level ``NOTES`` in the report and the ADR note this
+module's measurement is described in for what a real post-model measurement would need.
 """
 
 from __future__ import annotations
@@ -419,8 +419,8 @@ def load_all_items(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Measure question-language vs. answer-language mismatch over committed "
-        "eval artefacts (offline, no LLM calls)."
+        description="Measure how often the answer's language differs from the question's "
+        "over committed eval artefacts (offline, no LLM calls)."
     )
     parser.add_argument("--judge-labels", type=Path, default=JUDGE_LABELS_PATH)
     parser.add_argument("--golden-set-v2", type=Path, default=GOLDEN_SET_V2_PATH)
