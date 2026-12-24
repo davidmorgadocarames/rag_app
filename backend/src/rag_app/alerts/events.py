@@ -42,15 +42,39 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger("rag_app.alerts.events")
 
 # Strip CR/LF, other C0 control characters and DEL (never allowed in a mail header or a sane
-# log line); also the handful of non-ASCII characters that behave like a line break or a
+# log line); also a handful of non-ASCII characters that behave like a line break or a
 # text-direction override in a terminal/log viewer/mail client even though they are not in
-# the C0 range: NEL (U+0085), LINE/PARAGRAPH SEPARATOR (U+2028/U+2029) and the bidi
-# mark/embedding/override/isolate characters (U+200E/U+200F, U+202A-U+202E, U+2066-U+2069).
-# Cap length so one caller's pathological input can never bloat a row or an e-mail body
-# unboundedly. Reused by every free-text admin/caller-controlled field across the codebase
-# (kind/detail here, an admin-typed "reason" elsewhere) so this is the one place such input
-# ever needs stripping.
-_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f" r"\u0085  " r"‎‏‪-‮⁦-⁩]")
+# the C0 range: NEL, LINE/PARAGRAPH SEPARATOR and the bidi mark/embedding/override/isolate
+# characters. Built from codepoint integers via ``chr()`` below, deliberately NEVER as a
+# ``\uXXXX`` escape inside a string literal: a source-code formatter that "simplifies" such
+# an escape back into the literal character would plant the exact invisible bidi-override/
+# line-separator bytes a Trojan-Source-style attack relies on straight into this file's own
+# source (CVE-2021-42574 class issue) -- found happening for real to an earlier,
+# escape-literal version of this same line (``test_admin_reason_sanitize.py`` pins the
+# regression). Cap length so one caller's pathological input can never bloat a row or an
+# e-mail body unboundedly. Reused by every free-text admin/caller-controlled field across the
+# codebase (kind/detail here, an admin-typed "reason" elsewhere) so this is the one place such
+# input ever needs stripping.
+_EXTRA_CONTROL_CODEPOINTS = (
+    0x85,  # NEL (next line)
+    0x2028,  # LINE SEPARATOR
+    0x2029,  # PARAGRAPH SEPARATOR
+    0x200E,  # LEFT-TO-RIGHT MARK
+    0x200F,  # RIGHT-TO-LEFT MARK
+    0x202A,  # LEFT-TO-RIGHT EMBEDDING
+    0x202B,  # RIGHT-TO-LEFT EMBEDDING
+    0x202C,  # POP DIRECTIONAL FORMATTING
+    0x202D,  # LEFT-TO-RIGHT OVERRIDE
+    0x202E,  # RIGHT-TO-LEFT OVERRIDE
+    0x2066,  # LEFT-TO-RIGHT ISOLATE
+    0x2067,  # RIGHT-TO-LEFT ISOLATE
+    0x2068,  # FIRST STRONG ISOLATE
+    0x2069,  # POP DIRECTIONAL ISOLATE
+)
+_EXTRA_CONTROL_CHARS = "".join(chr(codepoint) for codepoint in _EXTRA_CONTROL_CODEPOINTS)
+_CONTROL_CHARS_RE = re.compile(
+    "[" + r"\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f" + _EXTRA_CONTROL_CHARS + "]"
+)
 _MAX_KIND_LEN = 64
 _MAX_DETAIL_LEN = 500
 

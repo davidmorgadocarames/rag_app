@@ -14,15 +14,16 @@ Two layers:
    ``api.admin_switches``'s ``SetSwitchRequest.reason`` both forward straight into it) -- plus
    one end-to-end HTTP test through the existing ``/admin/switches`` route.
 
-The planned DSAR/erasure admin-reason field (soft-dep ``sec-dsar-erasure``) does not exist in
-the codebase yet -- there is no writer path to test until that block lands; wiring it through
-``sanitise_free_text`` is that block's own follow-up, not this one's.
+A separately planned DSAR/erasure admin-reason field does not exist in the codebase yet --
+there is no writer path to test until it is built; wiring it through ``sanitise_free_text`` is
+that future feature's own follow-up, not this file's.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
@@ -72,14 +73,23 @@ def test_a_reason_of_only_control_characters_collapses_to_whitespace_not_a_crash
 
 
 def test_unicode_line_and_paragraph_separators_are_stripped() -> None:
-    cleaned = sanitise_free_text("line one line two line three", max_len=500)
-    assert " " not in cleaned
-    assert " " not in cleaned
+    # Built from codepoint integers, never typed as a literal \uXXXX escape in a string
+    # literal -- a formatter that "simplifies" such an escape back into the raw character
+    # would otherwise plant the exact invisible line/paragraph-separator bytes this test (and
+    # the sanitiser's own denylist, see alerts/events.py) exists to catch, straight into this
+    # file's own source.
+    line_separator = chr(0x2028)
+    paragraph_separator = chr(0x2029)
+    text = f"line one{line_separator}line two{paragraph_separator}line three"
+    cleaned = sanitise_free_text(text, max_len=500)
+    assert line_separator not in cleaned
+    assert paragraph_separator not in cleaned
 
 
 def test_nel_next_line_character_is_stripped() -> None:
-    cleaned = sanitise_free_text("line one\u0085line two", max_len=500)
-    assert "\u0085" not in cleaned
+    nel = chr(0x85)
+    cleaned = sanitise_free_text(f"line one{nel}line two", max_len=500)
+    assert nel not in cleaned
 
 
 def test_ansi_escape_sequence_is_neutralised() -> None:
@@ -96,21 +106,63 @@ def test_nul_byte_is_stripped() -> None:
 
 def test_bidi_override_characters_are_stripped() -> None:
     # U+202E (RIGHT-TO-LEFT OVERRIDE) is the classic "rename evil.exe to look like evil.txt"
-    # trick -- never allowed to reach a stored reason either.
-    cleaned = sanitise_free_text("evil‮txt.exe", max_len=500)
-    for bidi_char in "‎‏‪‫‬‭‮⁦⁧⁨⁩":
-        assert bidi_char not in cleaned
+    # trick -- never allowed to reach a stored reason either. Every bidi char here is built
+    # from its codepoint integer, never a literal \uXXXX escape in a string literal (same
+    # Trojan-Source concern as alerts/events.py's own denylist construction -- a formatter
+    # "simplifying" the escape back into the raw character would otherwise embed exactly the
+    # invisible bidi-override bytes this test exists to catch, straight into this file).
+    rlo = chr(0x202E)
+    cleaned = sanitise_free_text(f"evil{rlo}txt.exe", max_len=500)
+    bidi_codepoints = (
+        0x200E,
+        0x200F,
+        0x202A,
+        0x202B,
+        0x202C,
+        0x202D,
+        0x202E,
+        0x2066,
+        0x2067,
+        0x2068,
+        0x2069,
+    )
+    for codepoint in bidi_codepoints:
+        assert chr(codepoint) not in cleaned
 
 
-def test_a_far_over_cap_unicode_string_is_truncated_without_breaking_encoding() -> None:
-    # A flag emoji is two REGIONAL INDICATOR code points; repeat well past any max_len so the
-    # cut point is very likely to land mid-pair, and assert the result is still valid,
-    # re-encodable Unicode (Python str slicing is always by code point, never a raw UTF-16
-    # surrogate half, so this can never raise).
-    long_text = "\U0001f1ea\U0001f1f8" * 400  # "ES" flag emoji, repeated -> far over 500 chars
-    cleaned = sanitise_free_text(long_text, max_len=500)
-    assert len(cleaned) <= 500
-    cleaned.encode("utf-8")  # must not raise
+def test_truncation_can_land_between_the_two_codepoints_of_a_flag_emoji() -> None:
+    # A regional-indicator flag emoji is two codepoints (e.g. U+1F1EA U+1F1F8 = "ES"). An
+    # odd max_len relative to that 2-codepoint width guarantees the cut lands BETWEEN the
+    # pair -- unlike an even cap on an exact multiple of 2, which could never actually
+    # exercise this path. "never splits a surrogate pair" (Python str is always indexed by
+    # code point) does not mean "never splits a user-perceived character" -- this asserts
+    # that honestly documented trade-off for real, not just that encoding happens not to
+    # raise.
+    flag = "\U0001f1ea\U0001f1f8"  # "ES"
+    long_text = flag * 10  # 20 code points
+    cleaned = sanitise_free_text(long_text, max_len=15)  # odd -> cuts mid-pair
+    assert len(cleaned) == 15
+    assert cleaned[-1] == "\U0001f1ea"  # the lone first half of a split flag
+    cleaned.encode("utf-8")  # still valid, re-encodable Unicode -- just a split grapheme
+
+
+def test_truncation_can_separate_a_zero_width_joiner_from_what_it_was_joining() -> None:
+    # A ZWJ family emoji ("man ZWJ woman ZWJ girl") is several codepoints held together by
+    # U+200D; a cut right after a joiner leaves it dangling with nothing left to join.
+    family = "\U0001f468‍\U0001f469‍\U0001f467"  # man-ZWJ-woman-ZWJ-girl
+    cleaned = sanitise_free_text(family, max_len=2)
+    assert cleaned == "\U0001f468‍"
+    assert cleaned[-1] == "‍"
+    cleaned.encode("utf-8")  # still valid, re-encodable Unicode
+
+
+def test_truncation_can_drop_a_combining_accent_from_its_base_letter() -> None:
+    # "e" + COMBINING ACUTE ACCENT (two codepoints) renders as an accented "e"; a cut right
+    # after the base letter silently drops the accent rather than raising or mangling bytes.
+    text = "cafe" + "́"  # base letters + a combining accent on the final "e"
+    cleaned = sanitise_free_text(text, max_len=4)
+    assert cleaned == "cafe"  # the combining accent is gone, not mangled
+    cleaned.encode("utf-8")
 
 
 def test_mixed_english_spanish_text_with_accents_and_emoji_passes_through_unchanged() -> None:
@@ -131,6 +183,38 @@ def test_sanitising_an_already_clean_string_twice_is_idempotent() -> None:
     once = sanitise_free_text(text, max_len=500)
     twice = sanitise_free_text(once, max_len=500)
     assert once == twice == text
+
+
+def test_alerts_events_source_has_no_raw_bidi_or_line_separator_codepoints() -> None:
+    """Trojan-Source guard (CVE-2021-42574 class). ``alerts/events.py`` builds its
+    control-character denylist from codepoint integers via ``chr()`` specifically so a
+    source-code formatter can never "simplify" a ``\\uXXXX`` escape back into the literal
+    invisible character -- found happening for real to an earlier, escape-literal version of
+    that same line. Scans the actual file bytes (not the compiled regex), so a future
+    formatting pass that undoes this is caught immediately rather than silently
+    re-introducing the exact class of character this sanitiser exists to strip."""
+    source_path = Path(__file__).resolve().parents[1] / "src" / "rag_app" / "alerts" / "events.py"
+    source = source_path.read_text(encoding="utf-8")
+    forbidden = {
+        0x85,
+        0x2028,
+        0x2029,
+        0x200E,
+        0x200F,
+        0x202A,
+        0x202B,
+        0x202C,
+        0x202D,
+        0x202E,
+        0x2066,
+        0x2067,
+        0x2068,
+        0x2069,
+    }
+    found = sorted({hex(ord(ch)) for ch in source if ord(ch) in forbidden})
+    assert (
+        not found
+    ), f"raw bidi/line-separator codepoints found in alerts/events.py source: {found}"
 
 
 # --- Part 2: rag_app.switches.store.set_switch -- the real writer path ------------------
