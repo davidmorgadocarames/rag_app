@@ -266,7 +266,7 @@ def test_four_space_indented_code_is_not_treated_as_a_fence_and_does_not_crash()
     assert any(f.reason == ht.REASON_HTML_HIDDEN_COLOUR for f in findings)
 
 
-# --- hsl()/hsla() colour syntax + CSS named colours (DA-21-E2a-3 follow-up) ------------------
+# --- hsl()/hsla() colour syntax + CSS named colours ------------------------------------------
 
 
 def test_hsl_comma_syntax_white_on_white_is_flagged() -> None:
@@ -349,9 +349,9 @@ def test_named_colour_background_shorthand_white_on_white_is_flagged() -> None:
 
 def test_transparent_background_inherits_ancestor_background_not_treated_as_white() -> None:
     """`transparent` must not be mistaken for a literal white background (no false claim
-    about what is actually behind a transparent element, DEC-213's "not a renderer" boundary)
-    -- white text readable over a genuinely dark ancestor through a transparent override must
-    not be flagged."""
+    about what is actually behind a transparent element -- this detector is a soft signal,
+    never a renderer) -- white text readable over a genuinely dark ancestor through a
+    transparent override must not be flagged."""
     markdown = (
         '<div style="background-color:#000000">'
         '<span style="background-color:transparent;color:white">Still readable.</span>'

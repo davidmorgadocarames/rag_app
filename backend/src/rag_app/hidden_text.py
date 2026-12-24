@@ -246,8 +246,8 @@ _HSL_FUNC_RE = re.compile(
 _HUE_RE = re.compile(r"^([\d.]+)(deg|rad|turn)?$", re.IGNORECASE)
 
 # The CSS Color Module Level 4 extended-colour-keyword table (the standard ~148-entry list,
-# copied from the spec, not a hand-picked subset -- a partial table just relocates the
-# bypass DA-21-E2a-3 found). Deliberately excludes `transparent`/`currentColor` (not regular
+# copied from the spec, not a hand-picked subset -- a partial table just relocates whatever
+# colour syntax was left out). Deliberately excludes `transparent`/`currentColor` (not regular
 # colours, handled explicitly below) and the OS "system colour" keywords (`Window`,
 # `WindowText`, `ButtonFace`, ...), which CSS defines as a SEPARATE table resolved by the
 # user's OS theme, not a fixed value this detector can know -- an unknown/system keyword
