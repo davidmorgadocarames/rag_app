@@ -119,6 +119,10 @@
     },
     {
       "method": "GET",
+      "path": "/conversations/{conversation_id}/model"
+    },
+    {
+      "method": "GET",
       "path": "/dummy-feature/ping"
     },
     {
@@ -135,6 +139,10 @@
     },
     {
       "method": "GET",
+      "path": "/models"
+    },
+    {
+      "method": "GET",
       "path": "/stream/v2/{task_id}"
     },
     {
@@ -144,6 +152,10 @@
     {
       "method": "PATCH",
       "path": "/conversations/{conversation_id}"
+    },
+    {
+      "method": "PATCH",
+      "path": "/conversations/{conversation_id}/model"
     },
     {
       "method": "POST",

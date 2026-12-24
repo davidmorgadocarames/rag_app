@@ -86,6 +86,17 @@ EXCLUDED_BACKEND_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/docs"): "dev-only API docs, never proxied by design (ENV=dev only)",
     ("GET", "/redoc"): "dev-only API docs, never proxied by design (ENV=dev only)",
     ("GET", "/openapi.json"): "dev-only API docs, never proxied by design (ENV=dev only)",
+    # Model-catalogue backend routes (rag_app.api.models): registered stage="dormant", so
+    # plain prod never mounts them at all; the frontend model picker that would call them
+    # through the BFF has not landed yet. Drop this exclusion once a BFF allow-list entry
+    # exists for these paths.
+    ("GET", "/models"): "dormant backend route, no BFF/frontend caller exists yet",
+    ("GET", "/conversations/{conversation_id}/model"): (
+        "dormant backend route, no BFF/frontend caller exists yet"
+    ),
+    ("PATCH", "/conversations/{conversation_id}/model"): (
+        "dormant backend route, no BFF/frontend caller exists yet"
+    ),
 }
 
 
