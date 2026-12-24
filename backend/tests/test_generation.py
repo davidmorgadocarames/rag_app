@@ -835,10 +835,9 @@ class _FailingAuditSession:
 def test_jailbreak_guard_survives_an_audit_write_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DA-audit-security-events-1: a failing audit write must never turn the blocked reply
-    into an unhandled error. Fails on the old code (a bare ``audit.record_event`` call):
-    this ``FakeSession`` would propagate the ``RuntimeError`` straight out of
-    ``_jailbreak_guard``."""
+    """A failing audit write must never turn the blocked reply into an unhandled error.
+    Fails on the old code (a bare ``audit.record_event`` call): this ``FakeSession`` would
+    propagate the ``RuntimeError`` straight out of ``_jailbreak_guard``."""
     calls = _spy_on_security_alerts(monkeypatch)
     session = _FailingAuditSession()
 
