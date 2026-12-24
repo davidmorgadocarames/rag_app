@@ -27,9 +27,15 @@ For a remote `table_uri` the lock file cannot sit next to the table itself, so i
 PER-USER PRIVATE directory (`_private_lock_dir`), never the shared system temp dir: a
 predictable name in a world-writable shared directory would let another local user on the
 same host pre-create it (a denial-of-service against this fetcher, or a symlink swapped in
-before the real directory exists). The directory is created with mode `0700` on first use
-and re-validated on every later use -- a symlink, a different owner or any mode other than
-`0700` is refused outright rather than trusted.
+before the real directory exists). EVERY path component below the (untouched) cache root --
+both `<cache_root>/secrag` and `<cache_root>/secrag/lakehouse-locks` -- is validated the same
+way, not just the leaf: a symlink or a different owner is always refused, and a directory
+writable by group or other is refused too (a world-readable cache root such as `~/.cache` is
+normal; a world/group-WRITABLE `secrag` directory under it is not). A missing component is
+created at mode `0700`. The cache root itself (`$XDG_CACHE_HOME`/`~/.cache`) is never
+touched or validated -- it is shared system-wide and outside this project's control; a
+relative or empty `XDG_CACHE_HOME` is ignored per the XDG Base Directory spec, falling back
+to `~/.cache` rather than ever resolving against the current working directory.
 """
 
 from __future__ import annotations
@@ -52,8 +58,9 @@ PRIVATE_LOCK_DIR_MODE = 0o700
 
 
 class UnsafeLockDir(RuntimeError):
-    """The per-user private lock directory exists but is not safe to trust (a symlink, owned
-    by a different user, or not exactly `0700`) -- refused rather than silently reused."""
+    """A directory component on the path to the per-user private lock directory exists but
+    is not safe to trust (a symlink, owned by a different user, or writable by group/other)
+    -- refused rather than silently reused."""
 
 
 BRONZE_COLUMNS = (
@@ -89,34 +96,52 @@ def sha256_hex(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _private_lock_dir() -> Path:
-    """Per-user private directory (`$XDG_CACHE_HOME/secrag/lakehouse-locks`, falling back to
-    `~/.cache/secrag/lakehouse-locks`) for REMOTE `table_uri` lock files. Created with mode
-    `0700` the first time; an already-existing directory is re-validated every time and
-    refused (`UnsafeLockDir`) if it is a symlink, owned by a different user, or not exactly
-    `0700` -- never silently trusted just because something is already there."""
-    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    lock_dir = base / "secrag" / "lakehouse-locks"
+def _xdg_cache_home() -> Path:
+    """Per the XDG Base Directory spec: an unset OR EMPTY `XDG_CACHE_HOME` falls back to
+    `~/.cache`, and a RELATIVE value is invalid and must be ignored the exact same way --
+    never resolved against the current working directory."""
+    raw = os.environ.get("XDG_CACHE_HOME", "")
+    if raw and Path(raw).is_absolute():
+        return Path(raw)
+    return Path.home() / ".cache"
 
-    if lock_dir.is_symlink():
-        raise UnsafeLockDir(f"{lock_dir}: refusing a symlink")
-    if lock_dir.exists():
-        st = lock_dir.lstat()
+
+def _ensure_safe_dir_component(path: Path) -> None:
+    """Validates (or creates) ONE path component this project owns below the untouched cache
+    root. Refuses (`UnsafeLockDir`) a symlink, a different owner, or a directory writable by
+    group or other; creates a missing component at mode `0700`. Called once per component
+    (parent before child) so a compromised intermediate directory can never hide behind a
+    safe-looking leaf."""
+    if path.is_symlink():
+        raise UnsafeLockDir(f"{path}: refusing a symlink")
+    if path.exists():
+        st = path.lstat()
         if not stat.S_ISDIR(st.st_mode):
-            raise UnsafeLockDir(f"{lock_dir}: exists but is not a directory")
+            raise UnsafeLockDir(f"{path}: exists but is not a directory")
         if st.st_uid != os.getuid():
-            raise UnsafeLockDir(f"{lock_dir}: owned by a different user (uid {st.st_uid})")
-        if stat.S_IMODE(st.st_mode) != PRIVATE_LOCK_DIR_MODE:
+            raise UnsafeLockDir(f"{path}: owned by a different user (uid {st.st_uid})")
+        if stat.S_IMODE(st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH):
             raise UnsafeLockDir(
-                f"{lock_dir}: exists with mode {oct(stat.S_IMODE(st.st_mode))}, "
-                f"expected {oct(PRIVATE_LOCK_DIR_MODE)}"
+                f"{path}: group/other-writable (mode {oct(stat.S_IMODE(st.st_mode))}), refusing"
             )
     else:
-        lock_dir.parent.mkdir(parents=True, exist_ok=True)
-        lock_dir.mkdir(mode=PRIVATE_LOCK_DIR_MODE)
+        path.mkdir(mode=PRIVATE_LOCK_DIR_MODE)
         # mkdir()'s mode argument is masked by the process umask -- force it explicitly so
         # the directory is really 0700 regardless of the caller's umask.
-        os.chmod(lock_dir, PRIVATE_LOCK_DIR_MODE)
+        os.chmod(path, PRIVATE_LOCK_DIR_MODE)
+
+
+def _private_lock_dir() -> Path:
+    """Per-user private directory (`$XDG_CACHE_HOME/secrag/lakehouse-locks`, falling back to
+    `~/.cache/secrag/lakehouse-locks` -- see `_xdg_cache_home`) for REMOTE `table_uri` lock
+    files. Every component below the cache root (`secrag`, then `lakehouse-locks`) is
+    validated or created by `_ensure_safe_dir_component` -- never just the leaf."""
+    cache_root = _xdg_cache_home()
+    cache_root.mkdir(parents=True, exist_ok=True)  # the cache root itself is never validated
+    secrag_dir = cache_root / "secrag"
+    lock_dir = secrag_dir / "lakehouse-locks"
+    for component in (secrag_dir, lock_dir):
+        _ensure_safe_dir_component(component)
     return lock_dir
 
 
