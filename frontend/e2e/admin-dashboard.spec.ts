@@ -251,10 +251,14 @@ test("an already-enrolled admin steps up in a brand-new session without re-enrol
     // Re-enrolling without a code is rejected in the UI (403 shown nicely, no QR code
     // appears, the account stays untouched) -- the separate, warned action, not the
     // default view. Submitted by pressing Enter in the (empty) code field, not a button
-    // click, proving the re-enrol form is a real <form onSubmit> too.
+    // click, proving the re-enrol form is a real <form onSubmit> too. The CURRENT password
+    // is filled first (required on this form too, same backend check as first enrolment) --
+    // leaving it empty would 422 on that check before the code is ever evaluated, which is
+    // a different rejection than the one this test means to prove.
     await freshPage
       .getByRole("button", { name: "Replace my two-factor authentication" })
       .click();
+    await freshPage.getByLabel(/Confirm your current password/).fill(ADMIN_PASSWORD as string);
     await freshPage.getByLabel(/Current 6-digit code or a recovery code/).press("Enter");
     await expect(freshPage.getByText(/didn't match/)).toBeVisible();
     await expect(freshPage.getByTestId("mfa-qr-code")).toHaveCount(0);

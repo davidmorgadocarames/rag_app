@@ -981,6 +981,135 @@ def test_migrations_chain12_is_stable_across_different_absolute_paths(tmp_path: 
 
 
 # ---------------------------------------------------------------------------
+# ensure_e2e_env's stale-cache detection: a cached e2e.env written before this function
+# learned to write a new key used to pass its own "[ -f "$E2E_ENV" ] && return 0" guard
+# unchanged, leaving the new key unset in the shell that later sources it — `set -u` then
+# failed the whole step with "unbound variable" on first use. These tests exercise
+# ensure_e2e_env() directly via gate.sh's own --ensure-e2e-env-for-test re-entrant entry
+# point (same pattern as --migrations-chain12 above): a throwaway $GATE_STATE under the
+# throwaway repo, a stubbed venv python (so no real cryptography/pyotp install is needed),
+# no Docker/DB/lock/log/real e2e stack. Fails on the pre-fix gate.sh, whose guard would
+# have reported REUSED (and left the new key missing) for every "missing a key" case below.
+# ---------------------------------------------------------------------------
+
+ENSURE_E2E_ENV_KEYS = (
+    "E2E_CSRF_SECRET",
+    "E2E_LOCKOUT_SECRET",
+    "E2E_CLIENT_IP_KEY",
+    "E2E_MASTER_KEY",
+    "E2E_ADMIN_PASSWORD",
+    "E2E_TOTP_SECRET",
+)
+
+
+def _stub_venv_python(repo: Path) -> Path:
+    """A fake `$VENV/bin/python` that answers any `-c ...` call with a fixed, non-empty
+    string -- ensure_e2e_env() only cares that the two `"$PY" -c ...` calls it makes
+    (cryptography's Fernet key, pyotp's base32 secret) produce SOME value, never which."""
+    venv = repo / "stub-venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/usr/bin/env bash\necho stub-generated-value\n", encoding="utf-8")
+    python.chmod(0o755)
+    return venv
+
+
+def _ensure_e2e_env_for_test(repo: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(repo / "scripts" / "gate.sh"), "--ensure-e2e-env-for-test"],
+        cwd=repo,
+        env=_gate_env(repo, GATE_VENV=str(_stub_venv_python(repo)), **env),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@needs_tools
+def test_ensure_e2e_env_generates_a_missing_file_from_scratch(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout, f"{key} missing from a freshly generated file"
+    e2e_env = repo / ".gate" / "e2e.env"
+    assert e2e_env.is_file()
+    assert stat.S_IMODE(e2e_env.stat().st_mode) == 0o600
+
+
+@needs_tools
+def test_ensure_e2e_env_reuses_a_file_that_already_has_every_key(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    original = "\n".join(f"{key}=original-{key}" for key in ENSURE_E2E_ENV_KEYS) + "\n"
+    e2e_env.write_text(original, encoding="utf-8")
+    e2e_env.chmod(0o600)
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REUSED" in proc.stdout
+    assert e2e_env.read_text(encoding="utf-8") == original  # untouched, not rewritten
+
+
+@needs_tools
+def test_ensure_e2e_env_regenerates_a_stale_file_missing_one_key(tmp_path: Path) -> None:
+    """The exact shape of the reproduced bug: every OTHER key present, only the newest one
+    (added after the rest, by a later change) missing from a cache written before it
+    existed."""
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    stale_keys = [k for k in ENSURE_E2E_ENV_KEYS if k != "E2E_TOTP_SECRET"]
+    stale = "\n".join(f"{key}=stale-{key}" for key in stale_keys) + "\n"
+    e2e_env.write_text(stale, encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout
+    # Regenerated wholesale, not patched in place: the old placeholder values are gone too.
+    assert "stale-E2E_CSRF_SECRET" not in e2e_env.read_text(encoding="utf-8")
+
+
+@needs_tools
+def test_ensure_e2e_env_regenerates_an_empty_file(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    (gate_dir / "e2e.env").write_text("", encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout
+
+
+@needs_tools
+def test_ensure_e2e_env_treats_a_present_but_empty_value_as_not_stale(tmp_path: Path) -> None:
+    """Documents a boundary, not a new guarantee: the staleness check only asks whether a
+    `KEY=` line exists, not whether its value is non-empty -- a key present with an empty
+    value (never produced by this function itself; openssl/python always print something)
+    is reused as-is, same as any other complete file."""
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    lines = [
+        f"{key}=" if key == "E2E_TOTP_SECRET" else f"{key}=original-{key}"
+        for key in ENSURE_E2E_ENV_KEYS
+    ]
+    original = "\n".join(lines) + "\n"
+    e2e_env.write_text(original, encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REUSED" in proc.stdout
+    assert e2e_env.read_text(encoding="utf-8") == original
+
+
+# ---------------------------------------------------------------------------
 # gate_check_replicas_preflight (gaps-ops, THREAT_MODEL.md:332-338): in-memory rate limiters
 # are correct only for exactly one live replica until the shared store (16-D/DEBT-097) lands --
 # the gate refuses any rendered manifest whose replicas/maxReplicaCount is > 1. Exercised via

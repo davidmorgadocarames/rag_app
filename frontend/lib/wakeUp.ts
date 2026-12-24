@@ -90,6 +90,17 @@ export interface WakeRetryOptions<T> {
   classifyError: (err: unknown) => WakeClass;
   /** True when retrying the SAME call again, even after an "unsafe" signal, is harmless. */
   idempotent: boolean;
+  /** Bypasses the whole classify/retry loop: the very first failure is rethrown unchanged,
+   * even one `classifyError` would call "safe". "Safe" means "provably never reached the
+   * backend" for a genuine network-level failure (DNS, connection refused) -- that
+   * assumption can be wrong for a call whose own route handler runs in the SAME process as
+   * the fetch that reports the failure (a same-origin BFF route under heavy local resource
+   * contention can forward the request and get a real answer from downstream, yet still
+   * fail to deliver the response back to the browser in time): a caller whose action has a
+   * single-use side effect (consuming a one-time code, say) needs that one attempt to be
+   * final rather than guessed-safe, because resending it after a REAL success only ever
+   * produces a confusing failure, never a second success. */
+  neverRetry?: boolean;
   /** Called once, the first time the loop enters the waking state. */
   onWaking?: () => void;
   /** Called when an attempt finally succeeds after at least one waking retry. */
@@ -117,6 +128,7 @@ export async function withWakeRetry<T>(opts: WakeRetryOptions<T>): Promise<T> {
       if (waking) opts.onRecovered?.();
       return value;
     } catch (err) {
+      if (opts.neverRetry) throw err;
       const cls = opts.classifyError(err);
       if (cls === "none") throw err;
 

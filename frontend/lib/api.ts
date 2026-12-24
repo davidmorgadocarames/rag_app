@@ -118,6 +118,7 @@ export class ApiError extends Error {
 // by default; everything else is not, UNLESS the caller knows better -- see `login` below).
 export interface WakeHooks {
   idempotent?: boolean;
+  neverRetry?: boolean;
   onWaking?: () => void;
   onRecovered?: () => void;
   // Test-only override of the retry budget/clock, threaded straight through to
@@ -175,6 +176,7 @@ export async function request<T>(
     classifyError: (err) =>
       err instanceof ApiError ? classifyWakeSignal(err.status ?? null, err.message) : "none",
     idempotent: wake.idempotent ?? method === "GET",
+    neverRetry: wake.neverRetry,
     onWaking: wake.onWaking,
     onRecovered: wake.onRecovered,
     budgetMs: wake.budgetMs,
@@ -234,8 +236,21 @@ export function login(
 
 // T15.24.1: the second step of a login for an account that already has MFA enabled -- the
 // SAME session cookie `login()` just set, now carrying a TOTP/recovery code.
+//
+// `neverRetry: true` (found running the e2e suite for real, under host load): a TOTP/
+// recovery code is single-use, so unlike `login()` (idempotent: true, a password resend has
+// no side effect either way) this call must never be resent automatically even on a "safe"
+// classification (status === null, the browser's own fetch to this same-origin route
+// failed to come back) -- under heavy local resource contention the route can genuinely
+// have already reached the backend and claimed the code before the response made it back,
+// so "safe" is not a guarantee here the way it is for a true network-level failure. A
+// single real failure surfaces immediately; the user types a fresh code.
 export function loginMfa(code: string): Promise<{ detail: string }> {
-  return request("/auth/login/mfa", { method: "POST", body: JSON.stringify({ code }) });
+  return request(
+    "/auth/login/mfa",
+    { method: "POST", body: JSON.stringify({ code }) },
+    { neverRetry: true },
+  );
 }
 
 export function logout(): Promise<{ detail: string }> {
@@ -365,24 +380,38 @@ export interface MfaConfirmResponse {
 // `require_fresh_reauth`) -- T13.7.4/DEBT-051's `code` stays optional, required only to
 // re-enrol an ALREADY-ENABLED record (the backend's `MfaEnrollRequest.code`, DEC-041),
 // omitted entirely for first-time enrolment, where there is nothing yet to prove.
+// `neverRetry: true` on all three calls below, same reasoning as `loginMfa`: the
+// re-enrolment `code`/confirm `code`/step-up `code` are each a single-use atomic claim --
+// an automatic "safe" retry could resubmit one that the backend already consumed on an
+// attempt whose own response just failed to come back in time, turning a real success into
+// a confusing "already used" failure.
 export function mfaEnroll(currentPassword: string, code?: string): Promise<MfaEnrollResponse> {
-  return request("/account/mfa/enroll", {
-    method: "POST",
-    body: JSON.stringify(code ? { current_password: currentPassword, code } : { current_password: currentPassword }),
-  });
+  return request(
+    "/account/mfa/enroll",
+    {
+      method: "POST",
+      body: JSON.stringify(code ? { current_password: currentPassword, code } : { current_password: currentPassword }),
+    },
+    { neverRetry: true },
+  );
 }
 
 // T15.24.2: `currentPassword` is now required (the backend's `require_fresh_reauth`) --
 // confirm is the step that actually turns MFA on.
 export function mfaConfirm(code: string, currentPassword: string): Promise<MfaConfirmResponse> {
-  return request("/account/mfa/confirm", {
-    method: "POST",
-    body: JSON.stringify({ code, current_password: currentPassword }),
-  });
+  return request(
+    "/account/mfa/confirm",
+    { method: "POST", body: JSON.stringify({ code, current_password: currentPassword }) },
+    { neverRetry: true },
+  );
 }
 
 export function mfaStepUp(code: string): Promise<{ detail: string }> {
-  return request("/account/mfa/step-up", { method: "POST", body: JSON.stringify({ code }) });
+  return request(
+    "/account/mfa/step-up",
+    { method: "POST", body: JSON.stringify({ code }) },
+    { neverRetry: true },
+  );
 }
 
 export function adminPing(): Promise<{ detail: string }> {

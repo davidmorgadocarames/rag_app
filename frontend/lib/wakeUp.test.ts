@@ -177,3 +177,43 @@ test("withWakeRetry: an 'unsafe' failure on an idempotent call IS retried, like 
   assert.equal(result, "ok");
   assert.equal(calls, 2);
 });
+
+test("withWakeRetry: neverRetry rethrows a 'safe' failure immediately -- no auto-retry even though 'safe' is otherwise always retried", async () => {
+  let calls = 0;
+  const { now, sleep } = fakeClock();
+  const original = new Error("connect failed");
+  await assert.rejects(
+    () =>
+      withWakeRetry({
+        attempt: async () => {
+          calls += 1;
+          throw original;
+        },
+        classifyError: () => "safe",
+        idempotent: false,
+        neverRetry: true,
+        now,
+        sleep,
+      }),
+    (err: unknown) => err === original, // the ORIGINAL error, never a WakeUpError wrapper
+  );
+  assert.equal(calls, 1);
+});
+
+test("withWakeRetry: neverRetry still lets a genuine success through on the first attempt", async () => {
+  let calls = 0;
+  const { now, sleep } = fakeClock();
+  const result = await withWakeRetry({
+    attempt: async () => {
+      calls += 1;
+      return "ok";
+    },
+    classifyError: () => "safe",
+    idempotent: false,
+    neverRetry: true,
+    now,
+    sleep,
+  });
+  assert.equal(result, "ok");
+  assert.equal(calls, 1);
+});

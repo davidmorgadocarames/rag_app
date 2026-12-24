@@ -2151,3 +2151,24 @@ real, working MFA path, closing the two boundaries above for the gate's own run:
   boundary): `scripts/gate.sh`'s own `erasure-scale`/`restart-check` steps themselves
   (`--full`-only, Docker-heavy, outside this round's budget) — flagged for the
   orchestrator's own `--full`/CI confirmation.
+
+**Fix round 2 (a real e2e run surfaced two further gaps fix round 1's component-level
+checks could not reach):**
+- `frontend/e2e/admin-dashboard.spec.ts`'s re-enrolment test pressed Enter on an EMPTY code
+  field without first filling the (now-required) current-password field, so the request
+  422'd on that field's own validation before the code check it meant to exercise ever ran
+  — a test gap this block's own password field introduced, not a pre-existing one. Fixed by
+  filling the correct password first, so the request reaches the intended "invalid code"
+  403 path.
+- `E2E_WAKEUP_EMAIL` was shared across THREE spec files (`wakeup.spec.ts`,
+  `wakeup-slow.spec.ts`, `wakeup-pipeline.spec.ts`) that `playwright.config.ts`'s multi-worker
+  run schedules concurrently. Before this block, a shared bare-login account across
+  concurrent files was safe (plain logins never contend); once login itself needs a
+  login-MFA TOTP claim, the account's single-use step became a real resource those three
+  files' concurrent real logins raced for, rejecting each other as "code already used" —
+  reproduced running the e2e suite for real twice, a different pair of specs failing each
+  time (the signature of a race, not a deterministic bug). Fixed with two further dedicated
+  `--with-mfa` accounts (`E2E_WAKEUP_SLOW_EMAIL`, `E2E_WAKEUP_PIPELINE_EMAIL`), the same
+  one-account-per-concurrent-consumer pattern fix round 1 already used for
+  `E2E_SESSIONS_ADMIN_EMAIL`/`E2E_NONADMIN_ENROLL_EMAIL` — `wakeup.spec.ts` itself keeps its
+  original account, now used by that one file alone.
