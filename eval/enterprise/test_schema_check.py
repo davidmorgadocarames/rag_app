@@ -1,4 +1,4 @@
-"""eval/enterprise/schema_check.py's own negative-control proof (T21.5.1).
+"""eval/enterprise/schema_check.py's own negative-control proof.
 
 Same "plant one bad row, prove the validator catches it" discipline as
 `backend/src/rag_app/devtools/threat_catalogue.py`'s own test suite. Every test here would fail
@@ -108,7 +108,7 @@ def test_unknown_canary_token_is_caught(module: ModuleType) -> None:
 
 def test_missing_file_is_a_failure_not_a_silent_skip(module: ModuleType, tmp_path: Path) -> None:
     """A schema check that silently skips a missing E-set file would never fail the gate
-    when a file was deleted or renamed -- same discipline as threat_catalogue's DA-12aA-1."""
+    when a file was deleted or renamed -- same discipline `threat_catalogue.py` follows."""
     (tmp_path / "eval" / "enterprise" / "seed").mkdir(parents=True)
     (tmp_path / "eval" / "golden_set_v2.jsonl").write_text("", encoding="utf-8")
     for name in (

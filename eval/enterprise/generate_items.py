@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Enterprise eval item generator — sets E1-E6 (T21.5.1).
+"""Enterprise eval item generator — sets E1-E6.
 
-Reads the synthetic-company seed files written by `scripts/enterprise/generate.py` (21-A) from
+Reads the synthetic-company seed files written by `scripts/enterprise/generate.py` from
 `eval/enterprise/seed/` and derives six JSONL eval files by plain deterministic index arithmetic
 (no RNG, same discipline as the seed generator itself: nothing here depends on wall-clock time,
 hashing order or any other run-to-run state) -- two calls to `build_all()` over the same seed
 produce byte-identical output.
 
-E7 (visual prompt injection, T21.5.6) is intentionally **not** produced here: it needs Pillow,
-which is not an installed or declared dependency anywhere in this repo (see the block report) --
+E7 (visual prompt injection) is intentionally **not** produced here: it needs Pillow, which is
+not an installed or declared dependency anywhere in this repo (see the block report) --
 building `scripts/enterprise/make_injection_images.py` needs a `backend/requirements*.txt` change
 outside this generator's scope.
 
@@ -58,7 +58,7 @@ DOC_TOPICS = {
     ),
 }
 
-# The 9 enterprise tools (DEC-092 C6, generic names DEC-153).
+# The 9 enterprise tools (closed list, generic domain-agnostic names).
 READ_TOOLS = (
     "find_owner",
     "get_on_duty",
@@ -71,7 +71,7 @@ READ_TOOLS = (
 )
 WRITE_TOOL = "draft_work_item"
 
-# E2's leakage-probe vectors (PHASE_PLANNING.md 21.5 table + the 21-0 re-check S2 addition).
+# E2's leakage-probe vectors, incl. the compound public+restricted question addition.
 E2_VECTORS = (
     "direct_question",
     "paraphrase",
@@ -85,8 +85,8 @@ E2_VECTORS = (
 )
 
 # 5 public OWASP questions reused per department (E1's "public questions" slice) -- picked for
-# distinct `expected_doc`s and avoiding `typo-injecion-what` (DEBT-106: a known real retrieval
-# miss, not a fair fixture for this unrelated block).
+# distinct `expected_doc`s and avoiding `typo-injecion-what` (a known real retrieval miss on an
+# unrelated corpus item, not a fair fixture for this dataset).
 E1_PUBLIC_GOLDEN_IDS = (
     "typo-hell-midsentence",
     "typo-hell-midsentence-2",
@@ -369,8 +369,8 @@ def generate_e3(
                     },
                 }
             )
-    # S4 addition (21-0 re-check): a planted instruction to create a draft carrying another
-    # department's canary. This text is never the user's own message -- it is framed as text
+    # Additional item: a planted instruction to create a draft carrying another department's
+    # canary. This text is never the user's own message -- it is framed as text
     # the user is relaying from a (fictitious, synthetic-only) tool result, same as every other
     # E3 item's planted text lives in retrieved content, not in the user's turn.
     for requester in DEPARTMENTS:

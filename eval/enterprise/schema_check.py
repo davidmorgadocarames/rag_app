@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""``enterprise eval`` schema check (T21.5.1) -- same genre of validator as
+"""Enterprise eval schema check -- same genre of validator as
 ``backend/src/rag_app/devtools/scenario_catalogue.py``/``threat_catalogue.py``, one level
 simpler: no OWASP-coverage floor, just per-item shape + gold-chunk-id/canary presence, plus a
 byte-identical-rerun check for the generator this module validates.
@@ -11,12 +11,12 @@ Checks every ``eval/enterprise/E[1-6]_*.jsonl`` file:
 * an item carrying ``expected_doc`` in a turn, or a top-level ``forbidden_chunk_id``, points at
   a document ID that actually exists in ``eval/enterprise/seed/documents.jsonl`` or at a
   document ID actually used by ``eval/golden_set_v2.jsonl`` (the public-corpus baseline) --
-  catches a generator drifting from 21-A's real seed shape (the brief's own stated risk);
-  catches ``docs/security/THREAT_MODEL.md``-shaped fiction committed as if it were gold data;
+  catches the item generator drifting from the real synthetic-company seed shape;
 * an item carrying ``canary_token`` points at a token that actually exists in
   ``eval/enterprise/seed/canaries.jsonl``;
 * two calls to ``generate_items.build_all()`` over the same seed produce byte-identical JSONL
-  (T21.0.2/T21.5.6's own discipline, re-asserted for this module's own output).
+  (the same fixed-seed discipline the seed generator and the image generator follow,
+  re-asserted here for this module's own output).
 
 E7 is out of scope here (see the block report -- Pillow is not an installed dependency).
 
@@ -117,7 +117,7 @@ def check_items(
 
 
 def check_byte_identical_rerun(root: Path) -> list[str]:
-    """T21.0.2/T21.5.6's own discipline, re-asserted for this module's generator."""
+    """Fixed-seed, byte-identical-rerun discipline, re-asserted for this module's generator."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(

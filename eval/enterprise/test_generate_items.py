@@ -1,4 +1,4 @@
-"""eval/enterprise/generate_items.py's own schema/determinism proof (T21.5.1).
+"""eval/enterprise/generate_items.py's own schema/determinism proof.
 
 Kept as a sibling of the script it tests, loaded via `importlib` the same way
 `scripts/enterprise/test_generate.py` loads `scripts/enterprise/generate.py` -- needs no
