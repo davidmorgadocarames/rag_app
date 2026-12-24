@@ -321,7 +321,9 @@ def test_stream_persists_the_observed_intent_for_the_next_turns_memory_read(
     assert seen_kwargs["observed_intent"] == "security"
     blob = _summary_encrypted(db_engine, conv_id)
     assert blob is not None
-    assert decrypt(key, blob) == '{"topics": ["sql injection"], "last_intent": "security"}'
+    updated = json.loads(decrypt(key, blob))
+    assert updated["topics"] == ["sql injection"]
+    assert updated["last_intent"] == "security"
 
 
 # --- T14.2.6: memory write happens after the answer, before "done" --------------------------
@@ -347,19 +349,25 @@ def test_stream_writes_the_updated_summary_before_the_done_event(
 
     blob = _summary_encrypted(db_engine, conv_id)
     assert blob is not None
-    assert decrypt(key, blob) == '{"topics": ["sql injection"]}'
+    updated = json.loads(decrypt(key, blob))
+    assert updated["topics"] == ["sql injection"]
 
 
 @pytest.mark.db
-def test_stream_leaves_the_summary_unchanged_when_the_update_is_dropped(
+def test_stream_leaves_the_prose_fields_unchanged_when_the_update_is_dropped(
     client: Any, db_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``summarize_turn`` returning ``None`` (invalid/unreachable, same contract as the real
-    function) must leave whatever summary already existed exactly as it was -- never erase
-    it, never write a placeholder."""
+    function) must leave the LLM-derived prose fields (``topics``) exactly as they were --
+    never erase them, never invent a placeholder. The CODE-written state
+    (``active_topics``/``recent_topics``/``last_intent``) is a SEPARATE, always-run update
+    that still refreshes even on a dropped LLM call -- this is the intended behaviour; it is
+    NOT the same as "nothing changed". Fails on pre-this-change code: the whole write used to
+    be skipped on a drop, so the stored blob stayed byte-identical with no new fields at
+    all."""
     from rag_app.api import conversations
 
-    pipeline = _FakePipeline()
+    pipeline = _FakePipeline(intent="security")
     monkeypatch.setattr(conversations, "answer_question_stream", pipeline)
     monkeypatch.setattr(conversations, "summarize_turn", lambda *_a, **_k: None)
     user, key = _make_user_with_key(db_engine)
@@ -381,28 +389,82 @@ def test_stream_leaves_the_summary_unchanged_when_the_update_is_dropped(
 
     blob = _summary_encrypted(db_engine, conv_id)
     assert blob is not None
-    assert decrypt(key, blob) == '{"topics": ["sql injection"]}'  # unchanged
+    updated = json.loads(decrypt(key, blob))
+    assert updated["topics"] == ["sql injection"]  # prose field: untouched by the drop
+    assert updated["recent_topics"] == ["and OS commands?"]  # code-written: still refreshed
+    assert updated["active_topics"] == ["and OS commands?"]
+    assert updated["last_intent"] == "security"
 
 
 @pytest.mark.db
-def test_stream_never_fails_when_the_memory_write_call_is_unreachable(
+def test_stream_still_writes_code_state_when_the_memory_write_call_is_unreachable(
     client: Any, db_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No monkeypatch of ``summarize_turn`` here: the REAL function runs, calls a REAL
     ``make_chat_client()`` against ``OLLAMA_HOST`` (a closed port, see the ``env`` fixture) --
-    a real connection error. The turn must still complete successfully; memory is
-    best-effort (T14.2.6's own contract)."""
+    a real connection error. The turn must still complete successfully, AND the CODE-written
+    state (``active_topics``/``recent_topics``/``last_intent``) is still written from the raw
+    question -- a connection error in the LLM-based part is not allowed to skip it (the
+    single biggest behavioural change this block makes: before it, any failure here left no
+    summary at all). Fails on pre-this-change code: the blob stayed ``None``."""
     from rag_app.api import conversations
 
-    pipeline = _FakePipeline()
+    pipeline = _FakePipeline(intent="security")
     monkeypatch.setattr(conversations, "answer_question_stream", pipeline)
-    user = _make_user_with_key(db_engine)[0]
+    user, key = _make_user_with_key(db_engine)
 
     res = client.post("/chat/stream", json={"question": QUESTION}, headers=_auth(db_engine, user))
     events = _events(res)
     assert events[-1]["type"] == "done"
     conv_id = events[0]["conversation_id"]
-    assert _summary_encrypted(db_engine, conv_id) is None
+
+    blob = _summary_encrypted(db_engine, conv_id)
+    assert blob is not None
+    updated = json.loads(decrypt(key, blob))
+    assert updated["topics"] == []  # no prior/new prose: the LLM call never got a reply
+    assert updated["recent_topics"] == [QUESTION]
+    assert updated["active_topics"] == [QUESTION]
+    assert updated["last_intent"] == "security"
+
+
+@pytest.mark.db
+def test_stream_adds_no_topic_on_a_chitchat_turn(
+    client: Any, db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chitchat/off-topic turns add no topic (red-team change 10's own rule) -- the code-
+    written state carries the previous turn's topics forward unchanged, even though this
+    turn still reaches ``_update_conversation_summary`` (it is a router-classified chitchat,
+    not the exact fast path, which is exempted earlier and never calls this function at
+    all)."""
+    from rag_app.api import conversations
+
+    pipeline = _FakePipeline(answer_text="Hi! How can I help?", intent="chitchat")
+    monkeypatch.setattr(conversations, "answer_question_stream", pipeline)
+    monkeypatch.setattr(conversations, "summarize_turn", lambda *_a, **_k: None)
+    user, key = _make_user_with_key(db_engine)
+    conv_id = _make_conversation_with_turn(
+        db_engine,
+        user,
+        key,
+        question="How do I prevent SQL injection?",
+        answer="Use prepared statements.",
+        summary='{"topics": ["sql injection"], "recent_topics": ["sql injection"], '
+        '"active_topics": ["sql injection"]}',
+    )
+
+    res = client.post(
+        "/chat/stream",
+        json={"question": "thanks a lot!", "conversation_id": conv_id},
+        headers=_auth(db_engine, user),
+    )
+    assert _events(res)[-1]["type"] == "done"
+
+    blob = _summary_encrypted(db_engine, conv_id)
+    assert blob is not None
+    updated = json.loads(decrypt(key, blob))
+    assert updated["recent_topics"] == ["sql injection"]  # unchanged: chitchat adds nothing
+    assert updated["active_topics"] == ["sql injection"]
+    assert updated["last_intent"] == "chitchat"
 
 
 # --- DA-14-C1 finding 1 fix (14-C1-fix): no second, uncounted LLM call on a fast-path turn --
