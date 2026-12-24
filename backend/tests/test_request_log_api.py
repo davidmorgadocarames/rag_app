@@ -6,14 +6,16 @@ no TOTP round trip)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, text, update
 from sqlalchemy.orm import Session
 
+from rag_app import audit
 from rag_app.admin import create_admin
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
@@ -21,6 +23,7 @@ from rag_app.config import get_settings
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
 from rag_app.db.models import AdminAction, User
 from rag_app.email_abuse import EmailAbuseLimiter
+from rag_app.erasure import ERASURE_RETRY_AFTER_SECONDS
 from rag_app.request_log import store as request_log_store
 from rag_app.risk import SignupTracker
 from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
@@ -56,6 +59,44 @@ def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
         "Cookie": f"{SESSION_COOKIE_NAME}={raw}; {CSRF_COOKIE_NAME}={csrf}",
         CSRF_HEADER_NAME: csrf,
     }
+
+
+def _admin_headers_and_id(
+    db_engine: Engine, *, stepped_up: bool
+) -> tuple[dict[str, str], uuid.UUID]:
+    """Same as :func:`_admin_headers` but also returns the created admin's own id -- the
+    last-active-admin and self-block-ip guard tests below need to act AS that admin against
+    a request-log row that names the admin's own account/IP."""
+    creds_email = f"reqpanel-admin-{uuid.uuid4().hex[:10]}@example.test"
+    with Session(db_engine) as session:
+        user = create_admin(session, creds_email, "correct horse battery staple 9")
+        admin_id = user.id
+        raw = create_session(session, user)
+        if stepped_up:
+            set_mfa_verified(session, raw)
+        session.commit()
+    csrf = csrf_token(get_settings().csrf_secret, raw)
+    headers = {
+        "Cookie": f"{SESSION_COOKIE_NAME}={raw}; {CSRF_COOKIE_NAME}={csrf}",
+        CSRF_HEADER_NAME: csrf,
+    }
+    return headers, admin_id
+
+
+def _retire_every_other_live_admin(db_engine: Engine, keep_id: uuid.UUID) -> None:
+    """Test-only clean slate for the last-active-admin guard test below (same reasoning as
+    ``backend/tests/security/test_admin_api.py``'s own ``_retire_every_live_admin``):
+    ``db_url`` is session-scoped (one physical database for the whole pytest run), so
+    earlier tests have already created other admin accounts that are still live and active.
+    Marks every one OTHER than ``keep_id`` ``deleted_at`` only (not a real erasure), so
+    ``keep_id`` is deterministically the only remaining active admin."""
+    with Session(db_engine) as session:
+        session.execute(
+            update(User)
+            .where(User.role == "admin", User.deleted_at.is_(None), User.id != keep_id)
+            .values(deleted_at=dt.datetime.now(dt.UTC))
+        )
+        session.commit()
 
 
 def _make_user(db_engine: Engine) -> uuid.UUID:
@@ -202,6 +243,67 @@ def test_suspend_user_action_400s_when_the_row_has_no_user(db_engine: Engine) ->
     assert response.status_code == 400
 
 
+def test_suspend_user_action_409s_on_the_only_remaining_active_admin(db_engine: Engine) -> None:
+    """Security review 2026-12-22 M2: this action reused the already-enforced
+    ``accounts:suspend_user:<id>`` switch but had NO last-active-admin guard at all -- an
+    admin acting on a row that names their OWN account (or the only other admin's) could
+    suspend the last active admin, with no in-API recovery. Fails on the old code (the old
+    ``admin_requests_action`` called ``switch_store.set_switch`` directly, with no guard in
+    between)."""
+    client = _client()
+    headers, admin_id = _admin_headers_and_id(db_engine, stepped_up=True)
+    _retire_every_other_live_admin(db_engine, admin_id)
+    request_id = _add_log_row(db_engine, kind="chat", result="ok", user_id=admin_id)
+
+    response = client.post(
+        f"/admin/requests/{request_id}/actions",
+        headers=headers,
+        json={"action": "suspend_user"},
+    )
+    assert response.status_code == 409, response.text
+    assert "only remaining active admin" in response.json()["detail"]
+
+    with Session(db_engine) as session:
+        assert switch_store.is_user_suspended(session, admin_id) is False
+
+
+def test_suspend_user_action_lock_timeout_is_a_retryable_503(db_engine: Engine) -> None:
+    """DA-sec-last-admin-3: the shared last-admin guard's ``FOR UPDATE`` timing out is the
+    DEC-035 503 + Retry-After here too (old code: a 500)."""
+    app = create_app()
+    app.dependency_overrides[get_signup_tracker] = SignupTracker
+    app.dependency_overrides[get_email_abuse_limiter] = EmailAbuseLimiter
+    client = TestClient(app, base_url=BASE_URL, raise_server_exceptions=False)
+    headers = _admin_headers(db_engine, stepped_up=True)
+    with Session(db_engine) as session:
+        target = create_admin(
+            session,
+            f"reqpanel-busy-target-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        bystander = create_admin(
+            session,
+            f"reqpanel-busy-bystander-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        target_id, bystander_id = target.id, bystander.id
+        session.commit()
+    request_id = _add_log_row(db_engine, kind="chat", result="ok", user_id=target_id)
+    with db_engine.connect() as holder:
+        holder.begin()
+        holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": bystander_id})
+        busy = client.post(
+            f"/admin/requests/{request_id}/actions",
+            headers=headers,
+            json={"action": "suspend_user"},
+        )
+        holder.rollback()
+    assert busy.status_code == 503, busy.text
+    assert busy.headers["Retry-After"] == str(ERASURE_RETRY_AFTER_SECONDS)
+    with Session(db_engine) as session:
+        assert switch_store.is_user_suspended(session, target_id) is False
+
+
 # --- actions: block_ip ---------------------------------------------------------------------
 
 
@@ -233,6 +335,28 @@ def test_block_ip_action_400s_when_the_row_has_no_ip(db_engine: Engine) -> None:
         f"/admin/requests/{request_id}/actions", headers=headers, json={"action": "block_ip"}
     )
     assert response.status_code == 400
+
+
+def test_block_ip_action_409s_on_the_acting_admins_own_current_ip(db_engine: Engine) -> None:
+    """Security review 2026-12-22 M2: block_ip had no exemption for the acting admin's own
+    IP -- blocking it would lock the admin out of the admin panel, with no in-API recovery.
+    Starlette's ``TestClient`` reports ``"testclient"`` as the connection address by
+    default (same constant ``test_block_ip_enforce.py`` uses); this test builds the SAME
+    ``ip_hmac`` the route computes for the acting admin's own current request, for a log row
+    that therefore names "my own IP". Fails on the old code (no exemption existed at all)."""
+    client = _client()
+    headers = _admin_headers(db_engine, stepped_up=True)
+    own_ip_hmac = audit.ip_hmac(get_settings().lockout_hmac_secret, "testclient")
+    request_id = _add_log_row(db_engine, kind="chat", result="ok", ip_hmac=own_ip_hmac)
+
+    response = client.post(
+        f"/admin/requests/{request_id}/actions", headers=headers, json={"action": "block_ip"}
+    )
+    assert response.status_code == 409, response.text
+    assert "acting from" in response.json()["detail"]
+
+    with Session(db_engine) as session:
+        assert switch_store.is_engaged(session, f"accounts:block_ip:{own_ip_hmac}") is False
 
 
 # --- actions: switch_off_feature ------------------------------------------------------------

@@ -6,6 +6,7 @@ expiry, and the per-category convenience read helpers every real call site (``au
 from __future__ import annotations
 
 import datetime as dt
+import threading
 import uuid
 
 import pytest
@@ -31,6 +32,26 @@ def _make_admin(session: Session) -> uuid.UUID:
     session.flush()
     session.commit()
     return user.id
+
+
+def _retire_every_live_admin(engine: Engine) -> None:
+    """Test-only clean slate for the last-active-admin guard tests below (same reasoning as
+    ``backend/tests/security/test_admin_api.py``'s own helper of the same name, DEC-033):
+    ``db_engine`` is session-scoped (one physical database for the whole pytest run), so
+    earlier tests in THIS file and others have already created other admin accounts that
+    are still live and not suspended -- without this, the guard's own "any OTHER active
+    admin" check always finds one of those unrelated accounts and the test below would pass
+    for the wrong reason (never actually exercising "only two admins left"). Marks every
+    live admin ``deleted_at`` only (never a real erasure)."""
+    from sqlalchemy import update
+
+    with Session(engine) as session:
+        session.execute(
+            update(User)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .values(deleted_at=dt.datetime.now(dt.UTC))
+        )
+        session.commit()
 
 
 # --- validation ------------------------------------------------------------------------------
@@ -344,3 +365,97 @@ def test_is_model_retired(db_engine: Engine) -> None:
         )
         session.commit()
         assert store.is_model_retired(session, "gpt-4.1-mini") is True
+
+
+# --- last-active-admin guard (security review 2026-12-22 M2) --------------------------------
+
+
+def test_set_switch_guard_is_race_safe_when_two_admins_suspend_each_other(
+    db_engine: Engine,
+) -> None:
+    """Two admins racing to suspend EACH OTHER at the same instant must never both succeed
+    (that would leave zero active admins) and must never both be refused (one of them is
+    always still allowed, since two admins start out active) -- the ``FOR UPDATE`` row lock
+    in :func:`store.guard_last_active_admin` serialises the two attempts on the same admin
+    rows: whichever wins the lock first suspends the other and commits; the second only
+    re-reads the switches table (now showing one admin suspended) once the first has
+    released the lock, and is refused because the target would then be the last one left."""
+    _retire_every_live_admin(db_engine)  # exactly these two admins are live below
+    with Session(db_engine) as session:
+        admin_a = _make_admin(session)
+        admin_b = _make_admin(session)
+
+    barrier = threading.Barrier(2)
+    results: dict[str, str] = {}
+    lock = threading.Lock()
+
+    def _suspend(label: str, acting_admin_id: uuid.UUID, target_id: uuid.UUID) -> None:
+        barrier.wait()
+        with Session(db_engine) as session:
+            try:
+                store.set_switch(
+                    session,
+                    switch_id=store.accounts_suspend_user_id(target_id),
+                    category="accounts",
+                    mode="on",
+                    admin_user_id=acting_admin_id,
+                    reason="race test",
+                )
+                session.commit()
+                outcome = "ok"
+            except store.LastActiveAdminError:
+                session.rollback()
+                outcome = "refused"
+        with lock:
+            results[label] = outcome
+
+    t1 = threading.Thread(target=_suspend, args=("a_suspends_b", admin_a, admin_b))
+    t2 = threading.Thread(target=_suspend, args=("b_suspends_a", admin_b, admin_a))
+    t1.start()
+    t2.start()
+    t1.join(timeout=60)
+    t2.join(timeout=60)
+
+    assert set(results.values()) == {
+        "ok",
+        "refused",
+    }, f"exactly one of the two concurrent suspensions must win, got {results}"
+    with Session(db_engine) as session:
+        suspended = {
+            "a": store.is_user_suspended(session, admin_a),
+            "b": store.is_user_suspended(session, admin_b),
+        }
+    assert (
+        sum(suspended.values()) == 1
+    ), f"exactly one admin must end up suspended, never both or neither: {suspended}"
+
+    # Cleanup: db_engine is session-scoped across the whole run.
+    with Session(db_engine) as session:
+        store.clear_switch(session, store.accounts_suspend_user_id(admin_a))
+        store.clear_switch(session, store.accounts_suspend_user_id(admin_b))
+        session.commit()
+
+
+def test_guard_last_live_admin_refuses_when_the_target_is_the_only_live_admin(
+    db_engine: Engine,
+) -> None:
+    """``guard_last_live_admin`` backs ``DELETE /account``'s self-erase path (security
+    review 2026-12-22 M2) -- same ``FOR UPDATE`` count shape as DEC-033's own guard, but it
+    cares about ANY other live admin row regardless of suspension (a suspended admin can
+    still be reactivated)."""
+    _retire_every_live_admin(db_engine)
+    with Session(db_engine) as session:
+        only_admin = _make_admin(session)
+        with pytest.raises(store.LastActiveAdminError, match="only remaining admin"):
+            store.guard_last_live_admin(session, only_admin)
+        session.rollback()
+
+
+def test_guard_last_live_admin_allows_erasing_one_admin_while_another_stays_live(
+    db_engine: Engine,
+) -> None:
+    with Session(db_engine) as session:
+        _other_admin = _make_admin(session)
+        target_admin = _make_admin(session)
+        store.guard_last_live_admin(session, target_admin)  # must not raise
+        session.rollback()

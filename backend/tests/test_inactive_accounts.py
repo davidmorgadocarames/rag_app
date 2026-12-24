@@ -13,6 +13,8 @@ from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
 from rag_app.accounts.inactivity import (
+    AUTO_DEACTIVATED_REASON_PREFIX,
+    SecuritySuspensionError,
     account_status,
     list_expiring_accounts,
     reactivate_account,
@@ -79,9 +81,33 @@ def _make_user(
                 category="accounts",
                 mode="on",
                 admin_user_id=None,
+                # The exact shape the cycle's own deactivate step writes.
+                reason=f"{AUTO_DEACTIVATED_REASON_PREFIX} inactive for 120 day(s)",
             )
         session.commit()
     return user_id
+
+
+def _incident_suspend_then_erase_admin(engine: Engine, user_id: uuid.UUID) -> None:
+    """A human incident suspension whose acting admin is later erased: ``rag_app.erasure``
+    nulls ``switches.admin_user_id`` (DA-sec-last-admin-1), the row then looks like a
+    system one by that column alone."""
+    acting_admin_id = _make_user(engine, role="admin", created_at=NOW)
+    with Session(engine) as session:
+        set_switch(
+            session,
+            switch_id=accounts_suspend_user_id(user_id),
+            category="accounts",
+            mode="on",
+            admin_user_id=acting_admin_id,
+            reason="incident response",
+        )
+        session.commit()
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE switches SET admin_user_id = NULL WHERE admin_user_id = :a"),
+            {"a": acting_admin_id},
+        )
 
 
 def _is_live(engine: Engine, user_id: uuid.UUID) -> bool:
@@ -302,3 +328,71 @@ def test_reactivate_account_is_false_when_not_suspended(db_engine: Engine) -> No
     user_id = _make_user(db_engine, created_at=NOW - dt.timedelta(days=1))
     with Session(db_engine) as session:
         assert reactivate_account(session, user_id) is False
+
+
+def test_reactivate_account_refuses_a_human_admin_suspension(db_engine: Engine) -> None:
+    """Security review 2026-12-22 L4: inactivity deactivation and an incident-response
+    suspension (``/admin/switches``, ``/admin/requests/.../actions``) both write the exact
+    same ``accounts:suspend_user:<id>`` switch -- a human admin action always carries a
+    non-null ``admin_user_id`` (this module's own automatic cycle always writes ``None``, see
+    ``_set_system_switch``). ``reactivate_account`` must refuse (raise), never silently lift
+    the security suspension. Fails on the old code (the old ``reactivate_account`` cleared
+    ANY suspend switch unconditionally)."""
+    user_id = _make_user(db_engine, created_at=NOW - dt.timedelta(days=1))
+    acting_admin_id = _make_user(db_engine, role="admin", created_at=NOW)
+    with Session(db_engine) as session:
+        set_switch(
+            session,
+            switch_id=accounts_suspend_user_id(user_id),
+            category="accounts",
+            mode="on",
+            admin_user_id=acting_admin_id,
+            reason="incident response",
+        )
+        session.commit()
+
+    with Session(db_engine) as session:
+        with pytest.raises(SecuritySuspensionError):
+            reactivate_account(session, user_id)
+        session.rollback()
+
+    with Session(db_engine) as session:
+        assert is_user_suspended(session, user_id) is True  # still suspended, not cleared
+
+
+def test_reactivate_refuses_a_human_suspension_whose_admin_was_later_erased(
+    db_engine: Engine,
+) -> None:
+    """DA-sec-last-admin-1: ``admin_user_id IS NULL`` alone is not the inactivity marker --
+    erasing the acting admin nulls it. Fails on the old code (cleared the switch)."""
+    user_id = _make_user(db_engine, created_at=NOW - dt.timedelta(days=1))
+    _incident_suspend_then_erase_admin(db_engine, user_id)
+    with Session(db_engine) as session:
+        with pytest.raises(SecuritySuspensionError):
+            reactivate_account(session, user_id)
+        session.rollback()
+    with Session(db_engine) as session:
+        assert is_user_suspended(session, user_id) is True
+
+
+def test_cycle_never_erases_an_incident_suspended_account(db_engine: Engine) -> None:
+    """DA-sec-last-admin-2: past ``erase_days`` an incident suspension (human, even with its
+    ``admin_user_id`` later nulled) is evidence and is never auto-erased. Fails on the old
+    code (erased any suspended account past the threshold)."""
+    user_id = _make_user(db_engine, last_login_at=NOW - dt.timedelta(days=181))
+    _incident_suspend_then_erase_admin(db_engine, user_id)
+    result = run_inactivity_cycle(db_engine, now=NOW)
+    assert result.erased == 0
+    assert _is_live(db_engine, user_id) is True
+    with Session(db_engine) as session:
+        assert is_user_suspended(session, user_id) is True
+
+
+def test_list_expiring_accounts_omits_an_incident_suspended_account(db_engine: Engine) -> None:
+    """DA-sec-last-admin-2: the inactive-accounts list never shows an incident suspension as
+    an inactivity "deactivated" row. Fails on the old code (listed as "deactivated")."""
+    user_id = _make_user(db_engine, last_login_at=NOW - dt.timedelta(days=125))
+    _incident_suspend_then_erase_admin(db_engine, user_id)
+    with Session(db_engine) as session:
+        accounts = list_expiring_accounts(session, now=NOW)
+    assert user_id not in {a.id for a in accounts}
