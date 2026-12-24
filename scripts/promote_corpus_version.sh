@@ -96,13 +96,23 @@ if ! "$ROOT/scripts/ci/check_ollama_num_parallel.sh"; then
 fi
 
 # Skill step 3: the shadow exam searches <new_version> explicitly WITHOUT activating it --
-# the active flag is still untouched at this point. A failure to even RUN it (not a finding
-# IN its diff, which is for human review) also refuses to activate.
+# the active flag is still untouched at this point. A failure to even RUN it (a crash) and
+# a clean run that found an unaccepted regression (rag_app.eval.shadow's own "pass_to_fail
+# item(s) not accepted" line) both refuse to activate, but the operator reading the
+# terminal gets a different message for each -- the shadow exam's own stdout is captured to
+# tell the two apart.
 echo "== shadow exam: corpus version $NEW_VERSION vs active results (rollback target $ROLLBACK_VERSION) =="
-if ! (cd "$ROOT/backend" && "$PY" -m rag_app.eval.shadow --candidate-version "$NEW_VERSION" --active-version "$ROLLBACK_VERSION" --out "$ROOT/eval/shadow_report.json"); then
-  echo "== shadow exam FAILED TO RUN: refusing to activate corpus version $NEW_VERSION =="
+SHADOW_OUTPUT="$(mktemp)"
+if ! (cd "$ROOT/backend" && "$PY" -m rag_app.eval.shadow --candidate-version "$NEW_VERSION" --active-version "$ROLLBACK_VERSION" --out "$ROOT/eval/shadow_report.json") | tee "$SHADOW_OUTPUT"; then
+  if grep -q "pass_to_fail item(s) not accepted" "$SHADOW_OUTPUT"; then
+    echo "== shadow exam found an unaccepted regression: refusing to activate corpus version $NEW_VERSION (see $ROOT/eval/shadow_report.json) =="
+  else
+    echo "== shadow exam FAILED TO RUN: refusing to activate corpus version $NEW_VERSION =="
+  fi
+  rm -f "$SHADOW_OUTPUT"
   exit 1
 fi
+rm -f "$SHADOW_OUTPUT"
 echo "Review the shadow report above (and $ROOT/eval/shadow_report.json) before continuing."
 
 echo "== activating corpus version $NEW_VERSION =="
