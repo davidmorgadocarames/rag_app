@@ -41,9 +41,9 @@ LABELS_PATH = REPO_ROOT / "eval" / "groundedness_labels.jsonl"
 VALIDATION_PATH = REPO_ROOT / "eval" / "groundedness_validation.json"
 _KAPPA_THRESHOLD = 0.6
 # Below this many items the kappa number is not worth reporting as a pass/fail gate at all
-# (the ADR's "exam-v2-quality decision" section explains why a 3-class kappa on a handful of
-# items is noisy by construction) -- a guard that silently "passed" on, say, 2 items would be
-# worse than no guard.
+# (see this module's own ADR section for why a 3-class kappa on a handful of items is noisy
+# by construction) -- a guard that silently "passed" on, say, 2 items would be worse than no
+# guard.
 _MIN_N = 20
 _MIN_SUFFICIENCY_N = 5
 

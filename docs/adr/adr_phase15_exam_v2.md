@@ -291,7 +291,7 @@ use. `eval/golden_set.jsonl` is now 17 items (14 original + `neg-no-chunks` + th
 `backend/tests/test_eval_dialogue.py`'s two hard-coded counts are updated to match (same
 pattern as the previous `14 -> 15` fix in `c646ec2`).
 
-## exam-v2-quality decision
+## Groundedness/sufficiency judge validation decision
 
 The two deterministic checks (citation-only, citation-validity) and the `required_facts`
 check are pure Python — they never need validating against a human label. The pipeline's own
