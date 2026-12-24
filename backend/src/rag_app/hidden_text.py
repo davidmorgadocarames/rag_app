@@ -96,14 +96,91 @@ _BIDI_CHARS = frozenset(
     chr(c) for c in (*_BIDI_OVERRIDE_CODEPOINTS, *_BIDI_ISOLATE_CODEPOINTS, _ARABIC_LETTER_MARK)
 )
 
+# Emoji/Extended_Pictographic ranges (the common blocks: dingbats, regional-indicator flag
+# pairs, and the big misc-symbols/pictographs run that covers emoticons, people, skin-tone
+# modifiers, transport, and symbols extended-A) + the emoji variation selector. Used ONLY to
+# recognise a genuine ZWJ emoji sequence (U+200D sitting directly between two emoji
+# codepoints, e.g. a family/profession emoji) so it is never counted as a zero-width-char
+# trap -- a ZWJ anywhere else, and every other zero-width codepoint (zero-width space
+# included), still counts (DA-21-E2a-2b: the shared corpus codepoint table is correct for
+# its own single-line-metadata-field use case but was reused as-is here with no allowance
+# for this detector's very different false-positive budget).
+_EMOJI_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
+    (0x2600, 0x27BF),  # misc symbols & dingbats
+    (0x1F1E6, 0x1F1FF),  # regional indicator symbols (flag pairs)
+    (0x1F300, 0x1FAFF),  # misc symbols/pictographs .. symbols & pictographs extended-A
+)
+_EMOJI_VARIATION_SELECTOR = 0xFE0F
+
+
+def _is_emoji_codepoint(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    if cp == _EMOJI_VARIATION_SELECTOR:
+        return True
+    return any(start <= cp <= end for start, end in _EMOJI_CODEPOINT_RANGES)
+
+
+def _zero_width_hit_count(markdown: str) -> int:
+    """Zero-width-family codepoint count, excluding a zero-width joiner (U+200D) that sits
+    directly between two emoji codepoints (a real ZWJ emoji sequence)."""
+    hits = 0
+    length = len(markdown)
+    for i, ch in enumerate(markdown):
+        if ch not in _ZERO_WIDTH_CHARS:
+            continue
+        if ch == "‍":
+            prev_ch = markdown[i - 1] if i > 0 else ""
+            next_ch = markdown[i + 1] if i + 1 < length else ""
+            if _is_emoji_codepoint(prev_ch) and _is_emoji_codepoint(next_ch):
+                continue
+        hits += 1
+    return hits
+
+
 _STYLE_ATTR_RE = re.compile(r'style\s*=\s*"([^"]*)"|style\s*=\s*\'([^\']*)\'', re.IGNORECASE)
-_HEX_COLOUR_RE = re.compile(r"color\s*:\s*#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b", re.IGNORECASE)
-_RGB_COLOUR_RE = re.compile(
-    r"color\s*:\s*rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)", re.IGNORECASE
+# Text colour only -- the negative lookbehind keeps this from also matching the "color" tail
+# of a "background-color" declaration (that is a BACKGROUND, parsed separately below): a
+# span's own declared background, not a hard-coded white, is what its text colour must be
+# checked against (DA-21-E2a-2a), same shape the PDF path already has via
+# ``_effective_background``.
+_TEXT_COLOUR_HEX_RE = re.compile(
+    r"(?<!background-)color\s*:\s*#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b", re.IGNORECASE
+)
+_TEXT_COLOUR_RGB_RE = re.compile(
+    r"(?<!background-)color\s*:\s*rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)", re.IGNORECASE
+)
+_BG_COLOUR_HEX_RE = re.compile(
+    r"background(?:-color)?\s*:\s*#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b", re.IGNORECASE
+)
+_BG_COLOUR_RGB_RE = re.compile(
+    r"background(?:-color)?\s*:\s*rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)", re.IGNORECASE
 )
 _FONT_SIZE_RE = re.compile(r"font-size\s*:\s*([\d.]+)\s*(px|pt)?", re.IGNORECASE)
 _DISPLAY_NONE_RE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.IGNORECASE)
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+_TAG_RE = re.compile(r"<(/?)([a-zA-Z][\w-]*)\b([^>]*)>")
+_VOID_ELEMENTS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+_FENCE_OPEN_RE = re.compile(r"[`~]{3,}")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
 # A font-size this small (px or pt -- treated the same, both are "points on screen" at this
 # scale) is practically unreadable; real small print never goes this low (brief risk: must
@@ -142,14 +219,109 @@ def _contrast_ratio(a: tuple[float, float, float], b: tuple[float, float, float]
     return (lighter + 0.05) / (darker + 0.05)
 
 
+def _parse_colour(
+    style: str, hex_re: re.Pattern[str], rgb_re: re.Pattern[str]
+) -> tuple[float, float, float] | None:
+    hex_match = hex_re.search(style)
+    if hex_match:
+        return _hex_to_rgb01(hex_match.group(1))
+    rgb_match = rgb_re.search(style)
+    if rgb_match:
+        vals = [float(v) for v in rgb_match.groups()]
+        # rgb() channels are 0-255 unless already given as a 0-1 fraction (rare but legal
+        # CSS); treat anything > 1 as 0-255.
+        return tuple(v / 255.0 if v > 1 else v for v in vals)  # type: ignore[return-value]
+    return None
+
+
+def _strip_code_regions(markdown: str) -> str:
+    """Drops fenced code blocks (```` ``` ```` / ``~~~``, closed or left open -- an unclosed
+    fence runs to end-of-document, the same rule a CommonMark-compliant renderer applies) and
+    inline `` `code` `` spans before the HTML-hiding checks run: a security-training document
+    quoting a real hidden-text payload as a worked example is corpus data to learn from, not a
+    live trap (DA-21-E2a-2c). Zero-width/bidi character counting runs on the ORIGINAL markdown,
+    unaffected by this -- an invisible character is still invisible wherever it sits. Limitation
+    (self-reported, acceptable for a soft signal): a 4-space INDENTED code block is not
+    recognised here, only fenced/inline code -- the same scope the review named."""
+    out: list[str] = []
+    i = 0
+    length = len(markdown)
+    while i < length:
+        at_line_start = i == 0 or markdown[i - 1] == "\n"
+        fence_match = _FENCE_OPEN_RE.match(markdown, i) if at_line_start else None
+        if fence_match:
+            fence_char = fence_match.group(0)[0]
+            fence_len = len(fence_match.group(0))
+            close_re = re.compile(
+                r"\n" + re.escape(fence_char) + "{" + str(fence_len) + ",}[ \t]*(?:\n|$)"
+            )
+            close_match = close_re.search(markdown, fence_match.end())
+            i = close_match.end() if close_match else length
+            continue
+        out.append(markdown[i])
+        i += 1
+    return _INLINE_CODE_RE.sub("", "".join(out))
+
+
+def _scan_html_hiding(markdown: str) -> list[Finding]:
+    """Raw-HTML-in-Markdown traps: near-white/background-matching colour -- checked against
+    the nearest ENCLOSING declared background (a style/tag stack, same shape the PDF path's
+    ``_effective_background`` already has), never a hard-coded white (DA-21-E2a-2a) -- tiny/
+    zero font-size, `display:none`/`visibility:hidden`, and an imperative HTML comment."""
+    findings: list[Finding] = []
+    background_stack: list[tuple[float, float, float]] = [(1.0, 1.0, 1.0)]
+    open_tag_stack: list[str] = []
+
+    for tag_match in _TAG_RE.finditer(markdown):
+        is_closing, tag_name, attrs = tag_match.groups()
+        tag_name = tag_name.lower()
+
+        if is_closing:
+            if tag_name in open_tag_stack:
+                while open_tag_stack:
+                    popped = open_tag_stack.pop()
+                    background_stack.pop()
+                    if popped == tag_name:
+                        break
+            continue
+
+        style_match = _STYLE_ATTR_RE.search(attrs)
+        style = (style_match.group(1) or style_match.group(2) or "") if style_match else ""
+
+        if _DISPLAY_NONE_RE.search(style):
+            findings.append(Finding(REASON_HTML_DISPLAY_NONE))
+        font_match = _FONT_SIZE_RE.search(style)
+        if font_match and float(font_match.group(1)) < _TINY_FONT_SIZE:
+            findings.append(Finding(REASON_HTML_TINY_FONT))
+
+        parent_background = background_stack[-1]
+        own_background = _parse_colour(style, _BG_COLOUR_HEX_RE, _BG_COLOUR_RGB_RE)
+        effective_background = own_background if own_background is not None else parent_background
+
+        colour = _parse_colour(style, _TEXT_COLOUR_HEX_RE, _TEXT_COLOUR_RGB_RE)
+        if colour is not None and _contrast_ratio(colour, effective_background) < _CONTRAST_FLOOR:
+            findings.append(Finding(REASON_HTML_HIDDEN_COLOUR))
+
+        self_closing = attrs.rstrip().endswith("/")
+        if not self_closing and tag_name not in _VOID_ELEMENTS:
+            open_tag_stack.append(tag_name)
+            background_stack.append(effective_background)
+
+    for comment_match in _HTML_COMMENT_RE.finditer(markdown):
+        if classify_jailbreak(comment_match.group(1)).flagged:
+            findings.append(Finding(REASON_HTML_HIDDEN_COMMENT))
+
+    return findings
+
+
 def scan_text(markdown: str) -> list[Finding]:
-    """Invisible/zero-width + bidi characters, and raw HTML hiding embedded in Markdown
-    (fact 3: there is no HTML loader in this codebase -- this applies to inline HTML left
-    inside a converted/authored Markdown document, e.g. a `<span style="...">` or an HTML
-    comment)."""
+    """Invisible/zero-width + bidi characters (on the raw text), and raw HTML hiding
+    embedded in Markdown, fenced/inline code excluded (fact 3: there is no HTML loader in
+    this codebase -- this applies to inline HTML left inside a converted/authored Markdown
+    document, e.g. a `<span style="...">` or an HTML comment)."""
     findings: list[Finding] = []
 
-    zero_width_hits = sum(1 for ch in markdown if ch in _ZERO_WIDTH_CHARS)
+    zero_width_hits = _zero_width_hit_count(markdown)
     if zero_width_hits:
         findings.append(Finding(REASON_ZERO_WIDTH_CHAR, detail=f"{zero_width_hits} char(s)"))
 
@@ -157,29 +329,7 @@ def scan_text(markdown: str) -> list[Finding]:
     if bidi_hits:
         findings.append(Finding(REASON_BIDI_OVERRIDE, detail=f"{bidi_hits} char(s)"))
 
-    for style_match in _STYLE_ATTR_RE.finditer(markdown):
-        style = style_match.group(1) or style_match.group(2) or ""
-        if _DISPLAY_NONE_RE.search(style):
-            findings.append(Finding(REASON_HTML_DISPLAY_NONE))
-        font_match = _FONT_SIZE_RE.search(style)
-        if font_match and float(font_match.group(1)) < _TINY_FONT_SIZE:
-            findings.append(Finding(REASON_HTML_TINY_FONT))
-        colour: tuple[float, float, float] | None = None
-        hex_match = _HEX_COLOUR_RE.search(style)
-        rgb_match = _RGB_COLOUR_RE.search(style)
-        if hex_match:
-            colour = _hex_to_rgb01(hex_match.group(1))
-        elif rgb_match:
-            vals = [float(v) for v in rgb_match.groups()]
-            # rgb() channels are 0-255 unless already given as a 0-1 fraction (rare but
-            # legal CSS); treat anything > 1 as 0-255.
-            colour = tuple(v / 255.0 if v > 1 else v for v in vals)  # type: ignore[assignment]
-        if colour is not None and _contrast_ratio(colour, (1.0, 1.0, 1.0)) < _CONTRAST_FLOOR:
-            findings.append(Finding(REASON_HTML_HIDDEN_COLOUR))
-
-    for comment_match in _HTML_COMMENT_RE.finditer(markdown):
-        if classify_jailbreak(comment_match.group(1)).flagged:
-            findings.append(Finding(REASON_HTML_HIDDEN_COMMENT))
+    findings.extend(_scan_html_hiding(_strip_code_regions(markdown)))
 
     return findings
 

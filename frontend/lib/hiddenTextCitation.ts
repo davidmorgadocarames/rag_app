@@ -32,8 +32,8 @@ export function hiddenTextTooltip(reasons: readonly string[]): string {
   const cause = described ? ` (${described})` : "";
   return (
     `The document contained text the detector could not find a legitimate reason to hide` +
-    `${cause}. It was excluded from the answer and treated as untrusted, same as any other` +
-    ` unverified input.`
+    `${cause}. It was kept as untrusted reference data and flagged; nothing in it is treated` +
+    ` as an instruction.`
   );
 }
 

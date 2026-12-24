@@ -17,7 +17,10 @@ test("hiddenTextReasonLabel: an unknown reason code falls back to the raw code (
 test("hiddenTextTooltip: no reasons still renders a generic explanation", () => {
   const text = hiddenTextTooltip([]);
   assert.match(text, /could not find a legitimate reason to hide/);
-  assert.match(text, /treated as untrusted/);
+  // The chunk stays in context (DEC-213 soft signal) -- the tooltip must never claim
+  // exclusion, only that it was flagged and kept as untrusted reference data.
+  assert.match(text, /kept as untrusted reference data/);
+  assert.doesNotMatch(text, /excluded/i);
 });
 
 test("hiddenTextTooltip: includes every reason's human label", () => {
