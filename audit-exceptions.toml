@@ -5,9 +5,18 @@
 #   package   affected package; ecosystem: pypi | npm
 #   reason    why it is accepted: how (or whether) the vulnerable code is reachable in
 #             SecRAG, and what removes the entry
+#   severity  the advisory's own reported severity: critical | high | medium | low
+#             (transcribed by hand from pip-audit/npm audit/OSV, same manual-entry trust
+#             model as reason/expires -- see docs/security/DEPENDENCY_POLICY.md)
+#   added     TOML date the exception was opened (manual entry, no automated source)
 #   expires   TOML date; a past date FAILS the gate (review, fix or re-justify)
-# An unlisted advisory fails the gate; a duplicated (ecosystem, package, advisory) is invalid.
-# Keep entries sorted by ecosystem/package.
+# ASVS V15.1.1/V15.2.1 (DEC-156): `expires - added` must not exceed the severity's SLA --
+# critical 7 d / high 30 d / medium 90 d / low 180 d (docs/security/DEPENDENCY_POLICY.md) --
+# or the gate fails even before the expiry date arrives. An unlisted advisory fails the gate;
+# a duplicated (ecosystem, package, advisory) is invalid. Keep entries sorted by
+# ecosystem/package. Fix the dependency first -- an exception is the backstop for advisories
+# that genuinely cannot be fixed yet, not the default response to a new CVE (see the policy
+# doc's "fix first" principle).
 #
 # Expiry policy (D-2026-09-27-6):
 # - INTERIM entries expire with the block that fixes them. None are left: cryptography, PyJWT,
