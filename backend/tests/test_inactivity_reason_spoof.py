@@ -1,4 +1,4 @@
-"""Reason-spoof fix (block inactivity-reason-spoof): an admin used to be able to type
+"""Reason-spoof fix: an admin used to be able to type
 ``AUTO_DEACTIVATED_REASON_PREFIX`` into a manual deactivation reason, making
 ``is_inactivity_suspension`` misclassify an incident suspension as an inactivity one (which
 may auto-reactivate, or be treated more leniently, than a real incident suspension). Covers
@@ -90,7 +90,7 @@ def test_a_spoofed_row_with_no_deactivation_kind_is_never_classified_as_inactivi
 ) -> None:
     """The exact shape the OLD classifier trusted (``admin_user_id IS NULL`` + the prefix
     reason) -- simulating a human incident suspension typed with the spoofed prefix and
-    later nulled by erasure (DA-sec-last-admin-1), written directly so this test is not
+    later nulled by the acting admin's own erasure, written directly so this test is not
     itself blocked by the write-side guard below. Fails on the old code: the old
     ``is_inactivity_suspension`` read exactly this shape as ``True``."""
     user_id = _make_user(db_engine)

@@ -55,19 +55,19 @@ this module's own :func:`_set_system_switch`; no HTTP request body exposes the f
 by parsing ``reason``/checking ``admin_user_id``. That closes the PREVIOUS residual boundary
 here: an admin could type :data:`AUTO_DEACTIVATED_REASON_PREFIX` into a manual reason
 through ``/admin/switches`` and, combined with ``rag_app.erasure`` later nulling
-``admin_user_id`` (DA-sec-last-admin-1, the FK's ``ON DELETE SET NULL``), produce a row the
-OLD text-based check read as an inactivity suspension -- ``rag_app.switches.store.
-set_switch`` now also refuses that reason outright at write time (a human caller can never
-even get it stored), and the classifier no longer reads ``reason`` even if it somehow were.
+``admin_user_id`` (the FK's ``ON DELETE SET NULL``), produce a row the OLD text-based check
+read as an inactivity suspension -- ``rag_app.switches.store.set_switch`` now also refuses
+that reason outright at write time (a human caller can never even get it stored), and the
+classifier no longer reads ``reason`` even if it somehow were.
 :func:`reactivate_account` raises :class:`SecuritySuspensionError` for anything else, the
 cycle's erase step never erases it and the expiring-accounts list never shows it as
-``"deactivated"`` (DA-sec-last-admin-2) -- the inactive-accounts panel can never undo, or
-destroy the evidence of, an incident suspension. Remaining self-reported boundary: a row
-written BEFORE this block's migration (0026) that happened to match the old classifier's
-exact shape (``admin_user_id IS NULL`` + the prefix reason) through deliberate admin
-mimicry followed by erasure is backfilled to ``deactivation_kind = "inactivity"`` by that
-migration, same as it already read before -- this does not re-open the gap, it only
-freezes that one pre-existing case rather than silently reclassifying it.
+``"deactivated"`` -- the inactive-accounts panel can never undo, or destroy the evidence of,
+an incident suspension. Remaining self-reported boundary: a row written before the
+``deactivation_kind`` column existed that happened to match the old classifier's exact shape
+(``admin_user_id IS NULL`` + the prefix reason) through deliberate admin mimicry followed by
+erasure is backfilled to ``deactivation_kind = "inactivity"`` by the migration that added
+the column, same as it already read before -- this does not re-open the gap, it only freezes
+that one pre-existing case rather than silently reclassifying it.
 
 **Last-active-admin guard, shared (security review 2026-12-22 M2).** The admin-deactivate
 step below used to carry its own copy of the ``FOR UPDATE``-locked-count guard (P13-D8) --
@@ -134,11 +134,10 @@ def is_inactivity_suspension(session: Session, user_id: uuid.UUID | str) -> bool
     this module's cycle ever sets (reason-spoof fix: this used to check
     ``admin_user_id is None`` AND the :data:`AUTO_DEACTIVATED_REASON_PREFIX` reason instead,
     but BOTH were attacker-reachable -- a human admin could type the same prefix into a
-    manual reason (the spoof this block closes; :func:`rag_app.switches.store.set_switch`
+    manual reason (the spoof this fix closes; :func:`rag_app.switches.store.set_switch`
     now also refuses that input at the write side), and erasure nulls ``admin_user_id`` on
-    ANY switch whose acting admin is later erased (DA-sec-last-admin-1/2), so that column
-    alone never told them apart either). ``reason``/``admin_user_id`` are no longer read
-    here at all."""
+    ANY switch whose acting admin is later erased, so that column alone never told them
+    apart either). ``reason``/``admin_user_id`` are no longer read here at all."""
     record = get_switch(session, accounts_suspend_user_id(user_id))
     return (
         record is not None

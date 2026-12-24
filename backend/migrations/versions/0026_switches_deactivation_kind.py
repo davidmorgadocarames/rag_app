@@ -1,12 +1,12 @@
-"""switches.deactivation_kind (block inactivity-reason-spoof)
+"""switches.deactivation_kind
 
 Revision ID: 0026_switches_deactivation_kind
 Revises: 0025_conversation_model
 Create Date: 2026-12-24
 
-Written against `next`'s head at the time this block started (0025_conversation_model); the
-merge script (`tools/ops/wt_merge.sh`, DEC-075) renumbers this onto `next`'s ACTUAL head at
-merge time if another block has landed a migration there first -- never renumbered by hand.
+Written against `next`'s head at the time this migration was authored
+(0025_conversation_model); the merge script renumbers this onto `next`'s ACTUAL head at
+merge time if another change has landed a migration there first -- never renumbered by hand.
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new, nullable column.
 
