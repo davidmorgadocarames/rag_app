@@ -11,6 +11,8 @@ import {
   type AccountSession,
   ApiError,
   isForcedPasswordChangeError,
+  isMfaEnrollmentRequiredError,
+  isMfaVerificationRequiredError,
   listSessions,
   logoutEverywhere,
 } from "@/lib/api";
@@ -31,6 +33,16 @@ export default function AccountSessionsPage() {
     // T15.9.5: a forced-change session goes to /change-password, never /login.
     if (isForcedPasswordChangeError(err)) {
       router.replace("/change-password");
+      return;
+    }
+    // T15.24.1: an unenrolled session goes to the forced enrolment flow; one that has not
+    // yet verified THIS login goes back to /login.
+    if (isMfaEnrollmentRequiredError(err)) {
+      router.replace("/account/security");
+      return;
+    }
+    if (isMfaVerificationRequiredError(err)) {
+      router.replace("/login");
       return;
     }
     if (err instanceof ApiError && err.status === 401) {

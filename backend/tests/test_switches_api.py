@@ -43,12 +43,22 @@ def _client() -> TestClient:
 
 
 def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
+    """T15.24.1: ``ensure_mfa_enrolled`` is unconditional (the login-MFA gate refuses every
+    route for an unenrolled account regardless of ``stepped_up``); ``stepped_up=False``
+    stamps ``mfa_verified_at`` in the PAST (decayed) rather than never, so this session
+    still satisfies the login gate and the 403 these tests expect keeps coming from the
+    admin step-up check (``require_permission_and_mfa``), not the broader login gate."""
+    from conftest import ensure_mfa_enrolled
+
     creds_email = f"switches-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, creds_email, "correct horse battery staple 9")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     return {
@@ -237,6 +247,9 @@ def test_admin_switches_set_refuses_to_suspend_the_only_remaining_active_admin(
         acting_admin = create_admin(session, acting_email, "correct horse battery staple 9")
         acting_admin_id = acting_admin.id
         raw = create_session(session, acting_admin)
+        from conftest import ensure_mfa_enrolled
+
+        ensure_mfa_enrolled(session, acting_admin_id)
         set_mfa_verified(session, raw)
         other_admin = create_admin(
             session,

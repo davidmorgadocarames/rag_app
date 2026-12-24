@@ -73,10 +73,17 @@ def _set_reference(engine: Engine, user_id: uuid.UUID, *, days_ago: int) -> None
 
 
 def _user_headers(db_engine: Engine, *, days_ago: int) -> dict[str, str]:
+    """T15.24.1: the login-MFA gate now refuses every route for an unenrolled account, so
+    this helper's session needs an enabled ``UserMfa`` row + its own login-time proof too,
+    same as ``conftest.cookie_auth_headers``'s default."""
+    from conftest import ensure_mfa_enrolled
+
     email = f"inactive-user-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_verified_user(session, email, "correct horse battery staple 9", role="user")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
+        set_mfa_verified(session, raw)
         session.commit()
         user_id = user.id
     _set_reference(db_engine, user_id, days_ago=days_ago)
@@ -88,12 +95,20 @@ def _user_headers(db_engine: Engine, *, days_ago: int) -> dict[str, str]:
 
 
 def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
+    """T15.24.1: ``ensure_mfa_enrolled`` is unconditional; ``stepped_up=False`` decays
+    ``mfa_verified_at`` into the past rather than never setting it, so the login-MFA gate
+    still passes and only the admin step-up check is exercised."""
+    from conftest import ensure_mfa_enrolled
+
     email = f"inactive-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, email, "correct horse battery staple 9")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     return {
