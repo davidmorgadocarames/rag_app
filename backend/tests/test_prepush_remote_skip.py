@@ -160,10 +160,11 @@ def test_a_commit_known_only_on_a_non_origin_remote_ref_does_not_skip_the_gate(
 def test_a_commit_known_only_on_a_dependabot_origin_ref_does_not_skip_the_gate(
     tmp_path: Path,
 ) -> None:
-    """CI-L10: a commit reachable only from `refs/remotes/origin/dependabot/*` (a
+    """A commit reachable only from `refs/remotes/origin/dependabot/*` (a
     server-created branch this hook never gated) must NOT skip the gate on its first push to
     a trusted ref, even though it IS under `refs/remotes/origin/*`. This fails (incorrectly
-    skips) against the hook before CI-L10's namespace scoping."""
+    skips) against a hook that scans every `refs/remotes/origin/*` ref instead of only the
+    trusted namespaces."""
     repo = _make_repo(tmp_path)
     base = _git(repo, "rev-parse", "HEAD")
     new = _commit_file(repo, "README2.md", "unrelated change\n")
@@ -175,8 +176,9 @@ def test_a_commit_known_only_on_a_dependabot_origin_ref_does_not_skip_the_gate(
 
 
 def test_a_commit_known_on_origin_blk_or_train_still_skips(tmp_path: Path) -> None:
-    """CI-L10 did not drop the legitimate namespaces: `blk/*` and `train/*` (this hook's own
-    push targets) still skip, same as `main`/`next`/`azure`."""
+    """Scoping the remote-ref scan to trusted namespaces did not drop the legitimate ones:
+    `blk/*` and `train/*` (this hook's own push targets) still skip, same as
+    `main`/`next`/`azure`."""
     repo = _make_repo(tmp_path)
     base = _git(repo, "rev-parse", "HEAD")
     new = _commit_file(repo, "README2.md", "unrelated change\n")

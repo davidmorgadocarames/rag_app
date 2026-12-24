@@ -11,14 +11,14 @@ What it proves:
     `secrag/gate-full`) with NO bypass, and "main-review" (pull_request + linear history)
     whose only bypass is the repository admin role -- so the admin bypass never lifts
     force-push/deletion/checks;
-  - two more rulesets (CI-L8): "next-safety" (`refs/heads/next`, no bypass, deletion +
+  - two more rulesets: "next-safety" (`refs/heads/next`, no bypass, deletion +
     non_fast_forward) and "tags-immutable" (target `tag`, `phase-*`/`azure-final`/`v*`, no
     bypass, deletion + update -- creation stays allowed);
   - the required checks are exactly the set required today plus the new jobs/status, and
     every context except `secrag/gate-full` is a real job `name:` parsed from
     .github/workflows/ci.yml;
   - actions permissions (SHA pinning required, a selected-actions allow list) and the
-    non-provider secret-scanning pattern backstop (CI-M3) are both written;
+    non-provider secret-scanning pattern are both written;
   - a failed ruleset lookup aborts --apply before any write (no duplicate ruleset);
   - a snapshot of every current ruleset is saved and rollback commands are printed first;
   - nothing about deployment targets or Azure (DEC-123), and no token is ever printed.
@@ -291,7 +291,7 @@ def test_secret_scanning_and_push_protection_enabled(env: dict[str, str]) -> Non
     sa = repo_patch["security_and_analysis"]
     assert sa["secret_scanning"]["status"] == "enabled"
     assert sa["secret_scanning_push_protection"]["status"] == "enabled"
-    # CI-M3 backstop: the server-side non-provider secret pattern scan.
+    # Server-side non-provider secret pattern scan, enabled alongside the existing scan.
     assert sa["secret_scanning_non_provider_patterns"]["status"] == "enabled"
 
 

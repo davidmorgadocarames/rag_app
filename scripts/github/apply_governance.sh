@@ -23,7 +23,7 @@
 #   1. Ruleset "main-ci" on `main`, NO bypass actors (enforced on everyone, the admin
 #      included -- exactly as today): no branch deletion, no force-push, and the required CI
 #      status checks. Every entry except `secrag/gate-full` is a job `name:` in
-#      .github/workflows/ci.yml (the test checks both). `secrag/gate-full` (CI-M2) is the
+#      .github/workflows/ci.yml (the test checks both). `secrag/gate-full` is the
 #      commit status `scripts/gate.sh --full` posts for exactly the SHA it ran a clean PASS
 #      on (`scripts/cd/gate_status.sh`) -- requiring it here is the server-side backstop for
 #      the pre-push hook's own exact-SHA check (`.githooks/pre-push`): even a bypassed or
@@ -42,16 +42,16 @@
 #      linear-history rule without a bypass would reject those pushes. Placed here, it makes
 #      contributor pull requests squash/rebase-only while promotions keep working.
 #
-#   3. Ruleset "next-safety" (CI-L8) on `next`, NO bypass actors: no branch deletion, no
+#   3. Ruleset "next-safety" on `next`, NO bypass actors: no branch deletion, no
 #      force-push. `next` is the shared integration branch every block merges into and every
 #      promotion is cut from; unlike `main` it had no protection at all.
 #
-#   4. Ruleset "tags-immutable" (CI-L8), target `tag`: no deletion, no moving an existing tag,
+#   4. Ruleset "tags-immutable", target `tag`: no deletion, no moving an existing tag,
 #      for `refs/tags/phase-*`, `refs/tags/azure-final` and `refs/tags/v*` (creating a NEW tag
 #      stays allowed -- only `deletion`/`update` are restricted). Covers the phase tags already
 #      on the repo and the frozen Azure tag, and any future signed release tag.
 #
-#   5. Secret scanning + push protection + non-provider secret patterns (CI-M3 backstop):
+#   5. Secret scanning + push protection + non-provider secret patterns:
 #      enabled at the repository level.
 #
 #   6. Private vulnerability reporting: enabled (see SECURITY.md).
@@ -164,8 +164,8 @@ echo "  - or in the web UI: Settings > Rules > Rulesets > <ruleset> > Enforcemen
 echo "  - private vulnerability reporting off again: gh api -X DELETE repos/$GH_REPO/private-vulnerability-reporting"
 echo "  - actions permissions off again: gh api -X PUT repos/$GH_REPO/actions/permissions -F enabled=true -f allowed_actions=all -F sha_pinning_required=false"
 
-# --- 1: "main-ci" -- no bypass, same controls as today, plus secrag/gate-full (CI-M2) and the
-#        image/manifests jobs ci.yml already builds (CI-M5's required-checks part) ----------
+# --- 1: "main-ci" -- no bypass, same controls as today, plus secrag/gate-full and the
+#        image/manifests jobs ci.yml already builds ------------------------------------------
 ci_body="$(jq -n '{
   name: "main-ci",
   target: "branch",
@@ -214,7 +214,7 @@ review_body="$(jq -n '{
   ]
 }')"
 
-# --- 3: "next-safety" (CI-L8) -- the shared integration branch gets the same no-bypass
+# --- 3: "next-safety" -- the shared integration branch gets the same no-bypass
 #        deletion/force-push protection `main-ci` already had ----------------------------
 next_safety_body="$(jq -n '{
   name: "next-safety",
@@ -228,7 +228,7 @@ next_safety_body="$(jq -n '{
   ]
 }')"
 
-# --- 4: "tags-immutable" (CI-L8) -- phase tags, the frozen Azure tag and any future signed
+# --- 4: "tags-immutable" -- phase tags, the frozen Azure tag and any future signed
 #        release tag can be created but never deleted or moved ----------------------------
 tags_immutable_body="$(jq -n '{
   name: "tags-immutable",
@@ -258,7 +258,7 @@ upsert main-review "$review_id" "$review_body"
 upsert next-safety "$next_safety_id" "$next_safety_body"
 upsert tags-immutable "$tags_immutable_id" "$tags_immutable_body"
 
-# --- 5: secret scanning + push protection + non-provider patterns (CI-M3 backstop) ---------
+# --- 5: secret scanning + push protection + non-provider patterns --------------------------
 api PATCH "" "$(jq -n '{
   security_and_analysis: {
     secret_scanning: { status: "enabled" },
