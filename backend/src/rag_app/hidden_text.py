@@ -20,13 +20,20 @@ Trap types:
     Trojan Source family ``rag_app.corpus.metadata_validate`` already strips from corpus
     metadata fields -- imported directly from there, not forked, so the two tables can never
     silently diverge);
-  - raw HTML embedded in Markdown: near-white text colour (hex, `rgb()`/`rgba()`,
-    `hsl()`/`hsla()` -- comma or CSS4 space syntax, any hue unit -- and the full CSS named-
-    colour keyword table, case-insensitive; `transparent`/`currentColor`/an unknown keyword
-    carry no opinion rather than a false colour value), a near-zero `rgba()`/`hsla()` alpha
+  - raw HTML embedded in Markdown: near-white text colour (3/4/6/8-digit hex, `rgb()`/
+    `rgba()`, `hsl()`/`hsla()`, `hwb()` -- comma or CSS4 space syntax, any hue unit/sign, an
+    out-of-range percentage/channel clamped the same way a browser clamps it -- and the full
+    CSS named-colour keyword table, case-insensitive; `transparent`/`currentColor`/an unknown
+    keyword carry no opinion rather than a false colour value; a trailing `!important` is
+    stripped before every resolution attempt), a near-zero alpha from any of the above forms
     (invisible via opacity, a distinct reason from a colour match), a tiny/zero font-size,
     `display: none`/`visibility: hidden`, and an HTML comment whose content reads as an
-    imperative instruction (reuses ``rag_app.guardrails.classify_jailbreak``'s own heuristic);
+    imperative instruction (reuses ``rag_app.guardrails.classify_jailbreak``'s own heuristic).
+    `lab()`/`lch()`/`oklab()`/`oklch()`/`color-mix()` are an explicit, self-reported
+    out-of-scope boundary (see the comment above ``_HEX_COLOUR_RE``): each needs a materially
+    bigger perceptual-colour-space conversion this detector does not attempt, and an
+    unresolved value of any of them fails closed to "no opinion", never a crash or a false
+    flag;
   - PDF: a text span whose colour has too little contrast against its EFFECTIVE background
     (white by default, or a filled rectangle drawn directly behind it -- one unified check,
     see ``_effective_background``), a span below a minimum readable font size, a span whose
@@ -198,14 +205,23 @@ _CONTRAST_FLOOR = 1.5
 _ALPHA_INVISIBLE_FLOOR = 0.05
 
 
-def _hex_to_rgb01(hex_str: str) -> tuple[float, float, float]:
-    if len(hex_str) == 3:
+def _hex_to_rgba01(hex_str: str) -> tuple[tuple[float, float, float], float]:
+    """3/6-digit hex has no alpha (opaque); 4-digit (`#RGBA`) and 8-digit (`#RRGGBBAA`) carry
+    a trailing alpha nibble/byte -- the CSS4 hex-with-alpha forms, parsed the same way
+    `rgba()`/`hsla()`'s alpha already is, feeding the same opacity check."""
+    if len(hex_str) in (3, 4):
         hex_str = "".join(c * 2 for c in hex_str)
-    return (
+    rgb = (
         int(hex_str[0:2], 16) / 255.0,
         int(hex_str[2:4], 16) / 255.0,
         int(hex_str[4:6], 16) / 255.0,
     )
+    alpha = int(hex_str[6:8], 16) / 255.0 if len(hex_str) == 8 else 1.0
+    return rgb, alpha
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, value))
 
 
 def _srgb_to_linear(channel: float) -> float:
@@ -225,25 +241,43 @@ def _contrast_ratio(a: tuple[float, float, float], b: tuple[float, float, float]
     return (lighter + 0.05) / (darker + 0.05)
 
 
-# --- CSS colour-value resolution: hex / rgb() / hsl() / named keywords ----------------------
-
-_HEX_COLOUR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+# --- CSS colour-value resolution: hex / rgb() / hsl() / hwb() / named keywords ---------------
+# `lab()`/`lch()`/`oklab()`/`oklch()`/`color-mix()` are OUT OF SCOPE (self-reported boundary,
+# not attempted here): each needs a perceptual colour-space conversion (CIE Lab/LCh/OKLab, a
+# D65-reference-white matrix, or resolving a second nested colour argument for `color-mix()`)
+# that is a materially bigger undertaking than the sRGB-family forms below, and none of them
+# is yet in meaningful real-world use for this kind of hiding trick -- deferred, not silently
+# dropped: an unresolved value of any of these always fails closed to "no opinion" (never a
+# false flag, never a crash), the same safe default every other unparsed keyword already gets.
+_HEX_COLOUR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 # Comma-separated (`rgb(255, 0, 0)`) and CSS4 space-separated (`rgb(255 0 0)`) syntax, with an
 # optional alpha channel after a `,` or the CSS4 `/` separator (`rgba(255,0,0,0.5)`,
-# `rgb(255 0 0 / 50%)`).
+# `rgb(255 0 0 / 50%)`). Channels/alpha are clamped to their valid range in ``_resolve_colour``
+# (browsers clamp rather than reject an out-of-range value).
 _RGB_FUNC_RE = re.compile(
     r"^rgba?\(\s*([\d.]+)\s*(?:,|\s)\s*([\d.]+)\s*(?:,|\s)\s*([\d.]+)"
     r"(?:\s*(?:,|/)\s*([\d.]+%?))?\s*\)$",
     re.IGNORECASE,
 )
-# Same dual syntax for `hsl()`/`hsla()`; the hue group keeps its own optional unit suffix
-# (`deg`/`rad`/`turn`, bare number defaults to degrees per the CSS spec) for ``_parse_hue``.
+# Same dual syntax for `hsl()`/`hsla()`; the hue group keeps its own optional sign and unit
+# suffix (`deg`/`rad`/`turn`, bare number defaults to degrees per the CSS spec) for
+# ``_parse_hue``. Saturation/lightness are clamped to [0, 100]% in ``_resolve_colour``.
 _HSL_FUNC_RE = re.compile(
-    r"^hsla?\(\s*([\d.]+(?:deg|rad|turn)?)\s*(?:,|\s)\s*([\d.]+)%\s*(?:,|\s)\s*([\d.]+)%"
+    r"^hsla?\(\s*(-?[\d.]+(?:deg|rad|turn)?)\s*(?:,|\s)\s*([\d.]+)%\s*(?:,|\s)\s*([\d.]+)%"
     r"(?:\s*(?:,|/)\s*([\d.]+%?))?\s*\)$",
     re.IGNORECASE,
 )
-_HUE_RE = re.compile(r"^([\d.]+)(deg|rad|turn)?$", re.IGNORECASE)
+# `hwb(hue whiteness% blackness% [/ alpha])` -- CSS4 space syntax only (no legacy comma form
+# exists for `hwb()`), same hue unit handling as `hsl()`.
+_HWB_FUNC_RE = re.compile(
+    r"^hwb\(\s*(-?[\d.]+(?:deg|rad|turn)?)\s+([\d.]+)%\s+([\d.]+)%" r"(?:\s*/\s*([\d.]+%?))?\s*\)$",
+    re.IGNORECASE,
+)
+_HUE_RE = re.compile(r"^(-?[\d.]+)(deg|rad|turn)?$", re.IGNORECASE)
+# A trailing `!important` (any case, any amount of surrounding whitespace) is CSS priority
+# syntax, not part of the colour value itself -- stripped before every resolution attempt so
+# it never makes an otherwise-valid hex/rgb/hsl/named value fail to parse.
+_IMPORTANT_SUFFIX_RE = re.compile(r"\s*!\s*important\s*$", re.IGNORECASE)
 
 # The CSS Color Module Level 4 extended-colour-keyword table (the standard ~148-entry list,
 # copied from the spec, not a hand-picked subset -- a partial table just relocates whatever
@@ -424,7 +458,9 @@ def _parse_hue(raw: str) -> float | None:
 def _hsl_to_rgb01(hue: float, saturation: float, lightness: float) -> tuple[float, float, float]:
     """Standard HSL -> sRGB conversion (hue in degrees [0, 360), saturation/lightness as 0-1
     fractions -- the same textbook formula every CSS-aware tool uses), feeding the EXISTING
-    RGB-based contrast comparison below -- no second contrast algorithm."""
+    RGB-based contrast comparison below -- no second contrast algorithm. Caller clamps
+    saturation/lightness to [0, 1] first (browsers clamp an out-of-range percentage rather
+    than reject it -- `hsl(0,0%,150%)` renders as literal opaque white, not "unparseable")."""
     chroma = (1 - abs(2 * lightness - 1)) * saturation
     h_prime = hue / 60.0
     x = chroma * (1 - abs(h_prime % 2 - 1))
@@ -441,7 +477,18 @@ def _hsl_to_rgb01(hue: float, saturation: float, lightness: float) -> tuple[floa
     else:
         r1, g1, b1 = chroma, 0.0, x
     m = lightness - chroma / 2
-    return (r1 + m, g1 + m, b1 + m)
+    return (_clamp01(r1 + m), _clamp01(g1 + m), _clamp01(b1 + m))
+
+
+def _hwb_to_rgb01(hue: float, whiteness: float, blackness: float) -> tuple[float, float, float]:
+    """Standard HWB -> sRGB conversion (hue in degrees, whiteness/blackness as 0-1 fractions,
+    already clamped by the caller): a pure-hue HSL colour (S=1, L=0.5) mixed with white/black
+    in those proportions -- the textbook formula CSS Color 4 defines `hwb()` by."""
+    if whiteness + blackness >= 1.0:
+        gray = whiteness / (whiteness + blackness)
+        return (gray, gray, gray)
+    pure_hue = _hsl_to_rgb01(hue, 1.0, 0.5)
+    return tuple(_clamp01(c * (1 - whiteness - blackness) + whiteness) for c in pure_hue)  # type: ignore[return-value]
 
 
 def _parse_alpha(raw: str | None) -> float:
@@ -454,7 +501,14 @@ def _parse_alpha(raw: str | None) -> float:
         value = float(raw[:-1]) / 100.0 if raw.endswith("%") else float(raw)
     except ValueError:
         return 1.0
-    return max(0.0, min(1.0, value))
+    return _clamp01(value)
+
+
+def _clamp_pct(raw: str) -> float:
+    """A `%` component (saturation/lightness/whiteness/blackness) clamped to [0, 100] then
+    returned as a 0-1 fraction -- browsers clamp an out-of-range percentage rather than
+    reject the whole value."""
+    return max(0.0, min(100.0, float(raw))) / 100.0
 
 
 def _resolve_colour(value: str) -> tuple[tuple[float, float, float], float] | None:
@@ -463,8 +517,9 @@ def _resolve_colour(value: str) -> tuple[tuple[float, float, float], float] | No
     opinion for contrast purposes: unparseable/unknown keyword (fails closed, never raises),
     ``transparent`` (not itself a colour -- what it reveals underneath is out of this
     detector's scope, same boundary as the PDF path's own-background-only check), or
-    ``currentColor`` (inherits the element's own computed text colour, not a literal value)."""
-    value = value.strip()
+    ``currentColor`` (inherits the element's own computed text colour, not a literal value).
+    A trailing `!important` is stripped first so it never breaks an otherwise-valid value."""
+    value = _IMPORTANT_SUFFIX_RE.sub("", value.strip()).strip()
     if not value:
         return None
     lowered = value.lower()
@@ -473,14 +528,15 @@ def _resolve_colour(value: str) -> tuple[tuple[float, float, float], float] | No
 
     hex_match = _HEX_COLOUR_RE.match(value)
     if hex_match:
-        return _hex_to_rgb01(hex_match.group(1)), 1.0
+        return _hex_to_rgba01(hex_match.group(1))
 
     rgb_match = _RGB_FUNC_RE.match(value)
     if rgb_match:
         channels = [float(v) for v in rgb_match.group(1, 2, 3)]
         # rgb() channels are 0-255 unless already given as a 0-1 fraction (rare but legal
-        # CSS); treat anything > 1 as 0-255.
-        rgb = tuple(v / 255.0 if v > 1 else v for v in channels)
+        # CSS); treat anything > 1 as 0-255, then clamp to the valid range (browsers clamp
+        # an out-of-range channel rather than reject the whole value).
+        rgb = tuple(_clamp01(v / 255.0 if v > 1 else v) for v in channels)
         return rgb, _parse_alpha(rgb_match.group(4))  # type: ignore[return-value]
 
     hsl_match = _HSL_FUNC_RE.match(value)
@@ -488,9 +544,18 @@ def _resolve_colour(value: str) -> tuple[tuple[float, float, float], float] | No
         hue = _parse_hue(hsl_match.group(1))
         if hue is None:
             return None
-        saturation = float(hsl_match.group(2)) / 100.0
-        lightness = float(hsl_match.group(3)) / 100.0
+        saturation = _clamp_pct(hsl_match.group(2))
+        lightness = _clamp_pct(hsl_match.group(3))
         return _hsl_to_rgb01(hue, saturation, lightness), _parse_alpha(hsl_match.group(4))
+
+    hwb_match = _HWB_FUNC_RE.match(value)
+    if hwb_match:
+        hue = _parse_hue(hwb_match.group(1))
+        if hue is None:
+            return None
+        whiteness = _clamp_pct(hwb_match.group(2))
+        blackness = _clamp_pct(hwb_match.group(3))
+        return _hwb_to_rgb01(hue, whiteness, blackness), _parse_alpha(hwb_match.group(4))
 
     named = _CSS_NAMED_COLOURS.get(lowered)
     if named is not None:
