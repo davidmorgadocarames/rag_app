@@ -35,6 +35,16 @@ days="$(retention_days)"
 [ -n "${BACKUP_AGE_RECIPIENT:-}" ] || die "BACKUP_AGE_RECIPIENT (the age PUBLIC key) is not set"
 [[ "$BACKUP_AGE_RECIPIENT" =~ $AGE_RECIPIENT_RE ]] \
   || die "BACKUP_AGE_RECIPIENT is not an age public key (age1…) — never give this script a private key"
+
+# --- configuration first, tools second (same order as scripts/db/backup.sh: DATABASE_URL is
+# checked before pg_dump/age) -- a missing env var is the far more common mistake than a
+# missing binary, and should not be masked by a "tool not found" error. --source-dir skips
+# every LAKEHOUSE_* requirement (test/offline seam).
+if [ -z "$source_dir" ]; then
+  [ -n "${LAKEHOUSE_ENDPOINT:-}" ] || die "LAKEHOUSE_ENDPOINT is not set"
+  [ -n "${LAKEHOUSE_ACCESS_KEY_ID:-}" ] || die "LAKEHOUSE_ACCESS_KEY_ID is not set"
+  [ -n "${LAKEHOUSE_SECRET_ACCESS_KEY:-}" ] || die "LAKEHOUSE_SECRET_ACCESS_KEY is not set"
+fi
 command -v age >/dev/null || die "age not found"
 command -v tar >/dev/null || die "tar not found"
 
@@ -56,9 +66,6 @@ if [ -n "$source_dir" ]; then
   echo "lakehouse-backup: using --source-dir $source_dir (test/offline seam, no S3 call)"
   cp -a -- "$source_dir/." "$staging/"
 else
-  [ -n "${LAKEHOUSE_ENDPOINT:-}" ] || die "LAKEHOUSE_ENDPOINT is not set"
-  [ -n "${LAKEHOUSE_ACCESS_KEY_ID:-}" ] || die "LAKEHOUSE_ACCESS_KEY_ID is not set"
-  [ -n "${LAKEHOUSE_SECRET_ACCESS_KEY:-}" ] || die "LAKEHOUSE_SECRET_ACCESS_KEY is not set"
   bucket="${LAKEHOUSE_BUCKET:-lakehouse}"
   py="$(secrag_python)"
   echo "lakehouse-backup: mirroring bucket $bucket from $LAKEHOUSE_ENDPOINT"
