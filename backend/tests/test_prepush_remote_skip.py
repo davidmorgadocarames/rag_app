@@ -1,5 +1,7 @@
 """The pre-push hook (DEBT-079 fix, AZ-freeze-fix, 2026-12-10): a commit already reachable
-from a known remote-tracking ref skips the gate (and the --k8s requirement) entirely.
+from a TRUSTED known remote-tracking ref skips the gate (and the --k8s requirement) entirely
+-- except for a push to `refs/heads/main` itself, which is never skipped this way (CI-M2,
+see `test_prepush_hook.py` for that case).
 
 2026-12-10 incident: creating the read-only branch `azure` at an old `main` commit (DEC-098)
 pointed a brand-new ref at a commit that was already pushed (and already gated) long ago --
@@ -10,9 +12,17 @@ fixes this: a commit that is itself, or is an ancestor of, some already-known
 ref, so real work stays fail-closed (second test below). Scoped to `origin` only
 (DA-AZ-freeze-fix-2, AZ-freeze-fix-fix): a commit known only under a DIFFERENT remote's
 tracking ref (a fork, a mirror, a one-off comparison clone) was never gated by this hook on
-that remote, so it must NOT be allowed to skip the gate (last test below). Same throwaway-repo
-pattern as `test_k8s_prepush_scope.py`'s `_make_repo` (never touches the real clone's hook or
-`.gate/` state, never runs the real gate — `scripts/gate.sh` is stubbed to always exit 0).
+that remote, so it must NOT be allowed to skip the gate (last test below).
+
+CI-L10 (main-gate-evidence, 2026-12-23 CI/supply review): "known on origin" must also be
+scoped to the NAMESPACES this hook itself ever gates a push to (`main`, `next`, `azure`,
+`blk/*`, `train/*`) -- never a ref GitHub itself creates and this hook never gated, such as a
+`dependabot/*` branch or a merge queue's `gh-readonly-queue/*`. The safety argument ("a ref
+this same hook already gated on a push to origin") does not hold for those.
+
+Same throwaway-repo pattern as `test_k8s_prepush_scope.py`'s `_make_repo` (never touches the
+real clone's hook or `.gate/` state, never runs the real gate — `scripts/gate.sh` is stubbed
+to always exit 0).
 """
 
 from __future__ import annotations
@@ -145,3 +155,33 @@ def test_a_commit_known_only_on_a_non_origin_remote_ref_does_not_skip_the_gate(
     assert proc.returncode == 0, proc.stderr
     assert "(worktree" in proc.stdout  # the gate actually ran for this SHA
     assert "already present on a known remote ref" not in proc.stdout
+
+
+def test_a_commit_known_only_on_a_dependabot_origin_ref_does_not_skip_the_gate(
+    tmp_path: Path,
+) -> None:
+    """CI-L10: a commit reachable only from `refs/remotes/origin/dependabot/*` (a
+    server-created branch this hook never gated) must NOT skip the gate on its first push to
+    a trusted ref, even though it IS under `refs/remotes/origin/*`. This fails (incorrectly
+    skips) against the hook before CI-L10's namespace scoping."""
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    new = _commit_file(repo, "README2.md", "unrelated change\n")
+    _set_ref(repo, "refs/remotes/origin/dependabot/npm_and_yarn/x", new)
+    proc = _run_hook(repo, f"refs/heads/feature {new} refs/heads/feature {base}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert "(worktree" in proc.stdout  # the gate actually ran for this SHA
+    assert "already present on a known remote ref" not in proc.stdout
+
+
+def test_a_commit_known_on_origin_blk_or_train_still_skips(tmp_path: Path) -> None:
+    """CI-L10 did not drop the legitimate namespaces: `blk/*` and `train/*` (this hook's own
+    push targets) still skip, same as `main`/`next`/`azure`."""
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    new = _commit_file(repo, "README2.md", "unrelated change\n")
+    _set_ref(repo, "refs/remotes/origin/blk/some-block", new)
+    proc = _run_hook(repo, f"refs/heads/feature {new} refs/heads/feature {base}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert "already present on a known remote ref" in proc.stdout
+    assert "(worktree" not in proc.stdout
