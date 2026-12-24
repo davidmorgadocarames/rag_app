@@ -346,7 +346,7 @@ class Report:
     examples: dict[str, list[dict[str, str | None]]]
     notes: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return {
             "n_total": self.n_total,
             "n_match": self.n_match,
