@@ -127,9 +127,19 @@ function restoreCodeBlocks(
 
 // Ordered alternation, tried left-to-right at each position by the regex engine: inline code
 // first (so backticked content is never re-interpreted), then image syntax (always degraded
-// to literal text -- see module doc), then link, then bold, then italic. Every alternative
-// uses a negated character class for its body, so none of them can backtrack catastrophically
-// on a long adversarial input (the >50 KB edge case).
+// to literal text -- see module doc), then link, then bold, then italic.
+//
+// Every negated-class body below is LENGTH-BOUNDED (`{0,N}`/`{1,N}` instead of `*`/`+`). This
+// is not cosmetic: an unbounded negated class lets `matchAll` retry the link/image alternative
+// at every one of n starting positions, and each failed attempt (no closing `]`/backtick/`*`
+// ever found) scans forward to the end of the remaining string before giving up -- O(n) work
+// at each of n positions, i.e. O(n^2) overall for an input such as `"[".repeat(n)` or
+// `"![a](".repeat(n)` (measured: ~9s/~6s at 200 KB before this bound existed). Bounding the
+// body caps a single failed attempt at O(N), so the total cost is O(n*N) = linear in n. The
+// trade-off (a disclosed boundary, not a bug): a link/image whose text or href is longer than
+// the bound below never matches as a link/image at all -- it degrades to plain text instead,
+// same as any other unsupported construct. 512 chars is generous for real link text/alt text;
+// 2048 for a URL (longer than most browsers' practical address-bar limits already).
 //
 // Plain (non-named) capturing groups: `tsconfig.json`'s `target` (ES2017, shared by the whole
 // app, not this module's to change) makes TypeScript reject named-group regex LITERALS with
@@ -137,7 +147,7 @@ function restoreCodeBlocks(
 // shared config. Group indices: 1 code, 2 imgAlt, 3 imgSrc, 4 linkText, 5 linkHref, 6 bold, 7
 // italic (exactly one is ever defined per match, by construction of the alternation).
 const INLINE_RE =
-  /`([^`\n]+)`|!\[([^\]]*)\]\(([^)\s]*)\)|\[([^\]]*)\]\(([^)\s]*)\)|\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*/g;
+  /`([^`\n]{1,2000})`|!\[([^\]]{0,512})\]\(([^)\s]{0,2048})\)|\[([^\]]{0,512})\]\(([^)\s]{0,2048})\)|\*\*([^*\n]{1,2000}?)\*\*|\*([^*\n]{1,2000}?)\*/g;
 
 function tokenizeInline(text: string): SafeContentNode[] {
   const nodes: SafeContentNode[] = [];

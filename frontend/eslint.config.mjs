@@ -27,6 +27,27 @@ const eslintConfig = [
       "no-script-url": "error",
     },
   },
+  // `react/no-danger` only sees a literal JSXAttribute (`<div dangerouslySetInnerHTML={x} />`)
+  // -- a prop-spread (`<div {...{ dangerouslySetInnerHTML: x }} />`) reaches the DOM the same
+  // way without ever writing that literal attribute, so it slips past that rule and a
+  // `name=`-only text match. This AST selector matches the identifier wherever it is spelled
+  // as a real token -- object-literal key, bare identifier reference, or JSX attribute name --
+  // regardless of whether it then reaches JSX via a literal attribute or a spread.
+  {
+    files: ["**/*.tsx"],
+    ignores: ["components/SafeAssistantOutput.tsx"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "Identifier[name='dangerouslySetInnerHTML'], JSXIdentifier[name='dangerouslySetInnerHTML'], Literal[value='dangerouslySetInnerHTML']",
+          message:
+            "dangerouslySetInnerHTML (including via a spread or a computed key) is only allowed inside SafeAssistantOutput.tsx.",
+        },
+      ],
+    },
+  },
 ];
 
 export default eslintConfig;

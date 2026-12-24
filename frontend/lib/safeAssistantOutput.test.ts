@@ -2,6 +2,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { ESLint } from "eslint";
 import {
   sanitizeHref,
   sanitizeAssistantOutput,
@@ -203,6 +204,49 @@ describe("sanitizeAssistantOutput: allowMarkdown=true, narrow subset", () => {
       assert.deepEqual(sanitizeAssistantOutput(longInput, { allowMarkdown: true }), expectedLong);
     }
   });
+
+  test("a link/image whose text exceeds the length bound degrades to plain text, not a dropped char", () => {
+    // Disclosed trade-off (see the module doc above `INLINE_RE`): bounding the negated-class
+    // body to stay linear means a link/image text longer than the bound can no longer match
+    // as a link/image at all.
+    const hugeText = "x".repeat(600); // over the 512-char linkText/imgAlt bound
+    const input = `[${hugeText}](https://example.com)`;
+    const nodes = sanitizeAssistantOutput(input, { allowMarkdown: true });
+    assert.equal(nodes.some((n) => n.type === "link"), false);
+    assert.equal(flattenText(nodes), input);
+  });
+});
+
+// `INLINE_RE`'s negated-class bodies must be length-bounded so a failed match attempt costs
+// O(1), not O(remaining-length) -- otherwise a long run of unmatched `[`/`![`/backtick/`*`
+// turns every one of n starting positions into an O(n) scan, i.e. O(n^2) overall (measured on
+// an unbounded version of this regex: ~9s for `"[".repeat(200_000)`, ~6s for
+// `"![a](".repeat(40_000)`). Each case below is exactly 200 KB of a single adversarial shape,
+// plus one mixed-garbage case combining all of them.
+describe("tokenizeInline: linear time on adversarial input (no algorithmic-complexity DoS)", () => {
+  const TIME_BUDGET_MS = 500; // generous vs. the pre-fix multi-second hang, to avoid CI flakes
+  const cases: Array<[string, string]> = [
+    ["200 KB of unmatched '['", "[".repeat(200_000)],
+    ["200 KB of unmatched '![a]('", "![a](".repeat(40_000)],
+    ["200 KB of unmatched ']('", "](".repeat(100_000)],
+    ["200 KB of unmatched backticks", "`".repeat(200_000)],
+    ["200 KB of unmatched '**'", "**".repeat(100_000)],
+    ["200 KB of mixed adversarial garbage", "[`*!(a)".repeat(Math.ceil(200_000 / 7))],
+  ];
+  for (const [label, input] of cases) {
+    test(label, () => {
+      assert.ok(input.length >= 200_000, `fixture too short: ${input.length}`);
+      const start = Date.now();
+      const nodes = sanitizeAssistantOutput(input, { allowMarkdown: true });
+      const elapsedMs = Date.now() - start;
+      assert.ok(elapsedMs < TIME_BUDGET_MS, `${label} took ${elapsedMs}ms (budget ${TIME_BUDGET_MS}ms)`);
+      // Smoke check only here -- the mixed-garbage case can legitimately match stray
+      // constructs (e.g. two of its backticks forming a valid, if meaningless, code span),
+      // so a full-text round-trip is not the right assertion; per-construct correctness is
+      // already covered by the dedicated tests above.
+      assert.ok(Array.isArray(nodes) && nodes.length > 0);
+    });
+  }
 });
 
 // Gate check (brief point 4): no `.tsx` file other than `SafeAssistantOutput.tsx` may contain
@@ -211,10 +255,21 @@ describe("sanitizeAssistantOutput: allowMarkdown=true, narrow subset", () => {
 // which the rest of this file deliberately never does).
 const MARKDOWN_LIBRARY_IMPORT_RE =
   /from\s+["'](react-markdown|remark[a-z0-9-]*|rehype[a-z0-9-]*|markdown-it|marked|dompurify|html-react-parser)["']/;
-// The prop assignment itself (`dangerouslySetInnerHTML={...}`), not a comment that merely
-// names it in prose (several files, e.g. `PlanPanel.tsx`, carry a "NEVER
-// dangerouslySetInnerHTML" comment documenting that they deliberately avoid it).
-const DANGEROUS_PROP_RE = /dangerouslySetInnerHTML\s*=/;
+// The prop assignment itself, either as a literal JSX attribute (`dangerouslySetInnerHTML=`)
+// or as an object-literal key (`dangerouslySetInnerHTML:`, reachable via `{...spreadObj}`) --
+// not a comment that merely names it in prose (several files, e.g. `PlanPanel.tsx`, carry a
+// "NEVER dangerouslySetInnerHTML" comment documenting that they deliberately avoid it).
+const DANGEROUS_PROP_RE = /dangerouslySetInnerHTML\s*[=:]/;
+// Best-effort catch for the identifier built via string concatenation
+// (`"dangerouslySet" + "InnerHTML"`) rather than written as one contiguous token.
+const SPLIT_IDENTIFIER_RE = /dangerouslySet['"`]?\s*\+\s*['"`]?InnerHTML/;
+// A bare object spread (`{...x}`) hides whatever keys `x` carries from every regex above --
+// if the file ALSO mentions the bare identifier anywhere (e.g. the object being spread was
+// built a few lines up with a `dangerouslySetInnerHTML` key), flag it too. This can false-
+// positive on an unrelated spread + an unrelated comment in the same file; that is an accepted
+// trade-off against a silent bypass of the prop check via a spread.
+const SPREAD_RE = /\{\s*\.\.\./;
+const DANGEROUS_IDENTIFIER_RE = /dangerouslySetInnerHTML/;
 
 function findDangerousRenderingViolations(frontendRoot: string): string[] {
   const violations: string[] = [];
@@ -228,7 +283,12 @@ function findDangerousRenderingViolations(frontendRoot: string): string[] {
       if (!entry.name.endsWith(".tsx") || entry.name === "SafeAssistantOutput.tsx") continue;
       const filePath = path.join(dir, entry.name);
       const content = fs.readFileSync(filePath, "utf8");
-      if (DANGEROUS_PROP_RE.test(content) || MARKDOWN_LIBRARY_IMPORT_RE.test(content)) {
+      if (
+        DANGEROUS_PROP_RE.test(content) ||
+        MARKDOWN_LIBRARY_IMPORT_RE.test(content) ||
+        SPLIT_IDENTIFIER_RE.test(content) ||
+        (SPREAD_RE.test(content) && DANGEROUS_IDENTIFIER_RE.test(content))
+      ) {
         violations.push(filePath);
       }
     }
@@ -263,6 +323,32 @@ describe("gate check: no dangerous rendering outside SafeAssistantOutput.tsx", (
     try {
       const violations = findDangerousRenderingViolations(frontendRoot);
       assert.ok(violations.includes(scratchPath));
+    } finally {
+      fs.unlinkSync(scratchPath);
+    }
+    assert.deepEqual(findDangerousRenderingViolations(frontendRoot), []);
+  });
+
+  // Neither a `name=`-only regex nor `react/no-danger` (both AST/text-matching a literal
+  // JSXAttribute) sees a prop-spread carrying the same dangerous prop under an object-literal
+  // key. Both checks below must now catch it.
+  test("a scratch dangerouslySetInnerHTML via an object spread is caught by the gate check and the ESLint rule", async () => {
+    const scratchPath = path.join(frontendRoot, "components", "__scratchSpreadBypass.tsx");
+    const scratchSource =
+      'const danger = { dangerouslySetInnerHTML: { __html: "<img src=x onerror=alert(1)>" } };\n' +
+      "export const ScratchSpread = () => <div {...danger} />;\n";
+    fs.writeFileSync(scratchPath, scratchSource);
+    try {
+      const violations = findDangerousRenderingViolations(frontendRoot);
+      assert.ok(violations.includes(scratchPath), "gate check did not flag the spread bypass");
+
+      const eslint = new ESLint({ cwd: frontendRoot });
+      const results = await eslint.lintFiles([scratchPath]);
+      const ruleIds = results.flatMap((r) => r.messages.map((m) => m.ruleId));
+      assert.ok(
+        ruleIds.includes("no-restricted-syntax"),
+        `ESLint did not flag the spread bypass (got: ${ruleIds.join(", ")})`,
+      );
     } finally {
       fs.unlinkSync(scratchPath);
     }

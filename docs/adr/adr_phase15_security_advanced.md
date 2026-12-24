@@ -2204,12 +2204,15 @@ carry their own hand-written code comment promising they never use
 `dangerouslySetInnerHTML`/a markdown renderer -- correct today, but each one is a separate,
 unenforced promise with nothing that fails if a fourth component breaks the pattern. Two
 mechanical checks now make that an enforced property instead: an ESLint rule pair
-(`react/no-danger`, `no-script-url`) fails `npm run lint` the moment either pattern appears
-anywhere, and a filesystem-walking test (run as part of the existing unit-test command) fails
-if any `.tsx` file other than the sanitizing wrapper's own component contains a
-markdown-library import or a `dangerouslySetInnerHTML` prop assignment (matched on the actual
-prop usage, `dangerouslySetInnerHTML\s*=`, specifically so it does not also flag the three
-existing comments above that merely name the prop in prose).
+(`react/no-danger`, `no-script-url`) fails `npm run lint` the moment the prop appears as a
+literal JSX attribute, and a filesystem-walking test (run as part of the existing unit-test
+command) fails if any `.tsx` file other than the sanitizing wrapper's own component contains a
+markdown-library import, a `dangerouslySetInnerHTML` prop assignment/object-literal key
+(`\s*[=:]`), the identifier split across a string concatenation (`"dangerouslySet" +
+"InnerHTML"`-shaped), or BOTH an object spread (`{...x}`) and the bare identifier anywhere in
+the same file (a prop-spread wrapper that forwards the dangerous prop under a different local
+name reaches the identifier via the spread object, not a literal attribute, so the
+spread+identifier combination is flagged even though neither half alone proves anything).
 
 ### Self-reported boundaries (written at design time, not discovered later)
 
@@ -2234,3 +2237,22 @@ existing comments above that merely name the prop in prose).
   not a substitute control.** It blocks inline/unnonced script execution; it has no opinion
   on a malicious `<img>`/`<a>` DOM node a future markdown library might otherwise render,
   which is exactly the gap this wrapper closes at the DOM-construction level instead.
+- **The inline tokenizer's negated-class capture bodies are length-bounded (512 chars for
+  link/image text, 2048 for an href/src), not unbounded.** An unbounded negated class lets a
+  long run of unmatched `[`/`![` turn every failed match attempt into an O(remaining-length)
+  scan, i.e. O(n^2) overall on adversarial input (measured: seconds on a 200 KB message of
+  nothing but `[` before this bound existed) -- a real availability risk once this module
+  reads retrieved/tool text, which this app already treats as untrusted. The length bound
+  caps each attempt at O(1), making the whole pass linear; the trade-off is that a link/image
+  whose text or href exceeds the bound never matches as a link/image, degrading to plain text
+  like any other unsupported construct -- an accepted, disclosed loss of markup fidelity
+  on an already-adversarial-shaped input, not a silent correctness bug.
+- **The gate check and the ESLint rule are both still pattern/AST-based against a known set of
+  evasions, not a complete prohibition.** `react/no-danger` sees a literal `JSXAttribute`,
+  not a value reached through a spread, a computed key built at runtime, or re-exported through
+  an intermediate helper component; the filesystem-walking regex is stronger after this round
+  (object-literal key, spread+identifier, one split-literal shape) but is still text matching,
+  not a full AST walk -- a sufficiently indirect construction (e.g. building the key name
+  character-by-character, or funnelling it through a non-`.tsx` file the walker does not scan)
+  would not be caught. Moving to an AST-based custom ESLint rule would close more of this gap;
+  not done here because it is a larger, separate piece of work than this fix round's scope.
