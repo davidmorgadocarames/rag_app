@@ -46,22 +46,28 @@ deliberate (the account genuinely has not shown any new activity), not a bug, bu
 override -- a future block could add an explicit, audited "exempt from this cycle until
 <date>" switch if that boundary ever needs closing.
 
-**Reactivate never lifts a security suspension (security review 2026-12-22 L4, fixed here).**
-Inactivity deactivation and an incident-response suspension (``/admin/switches`` or
-``/admin/requests/.../actions``) both write the exact same ``accounts:suspend_user:<id>``
-switch -- :func:`is_inactivity_suspension` tells them apart: ``admin_user_id is None``
-(this module's own :func:`_set_system_switch`) **and** the reason starts with
-:data:`AUTO_DEACTIVATED_REASON_PREFIX`. ``admin_user_id`` alone is not enough
-(DA-sec-last-admin-1): ``rag_app.erasure`` nulls ``switches.admin_user_id`` when the acting
-admin is later erased (and the FK is ``ON DELETE SET NULL``), which would turn an incident
-suspension into a look-alike of an inactivity one. :func:`reactivate_account` raises
-:class:`SecuritySuspensionError` for anything else, the cycle's erase step never erases it
-and the expiring-accounts list never shows it as ``"deactivated"`` (DA-sec-last-admin-2) --
-the inactive-accounts panel can never undo, or destroy the evidence of, an incident
-suspension. Residual boundary: an admin who hand-types a reason starting with the same
-prefix through ``/admin/switches`` and is later erased produces a row this check reads as
-an inactivity suspension (deliberate admin mimicry plus erasure; not worth a second marker
-column today).
+**Reactivate never lifts a security suspension (security review 2026-12-22 L4, fixed here;
+reason-spoof fix widened it further).** Inactivity deactivation and an incident-response
+suspension (``/admin/switches`` or ``/admin/requests/.../actions``) both write the exact
+same ``accounts:suspend_user:<id>`` switch -- :func:`is_inactivity_suspension` tells them
+apart by a dedicated ``switches.deactivation_kind`` column (``"inactivity"``, set ONLY by
+this module's own :func:`_set_system_switch`; no HTTP request body exposes the field), not
+by parsing ``reason``/checking ``admin_user_id``. That closes the PREVIOUS residual boundary
+here: an admin could type :data:`AUTO_DEACTIVATED_REASON_PREFIX` into a manual reason
+through ``/admin/switches`` and, combined with ``rag_app.erasure`` later nulling
+``admin_user_id`` (DA-sec-last-admin-1, the FK's ``ON DELETE SET NULL``), produce a row the
+OLD text-based check read as an inactivity suspension -- ``rag_app.switches.store.
+set_switch`` now also refuses that reason outright at write time (a human caller can never
+even get it stored), and the classifier no longer reads ``reason`` even if it somehow were.
+:func:`reactivate_account` raises :class:`SecuritySuspensionError` for anything else, the
+cycle's erase step never erases it and the expiring-accounts list never shows it as
+``"deactivated"`` (DA-sec-last-admin-2) -- the inactive-accounts panel can never undo, or
+destroy the evidence of, an incident suspension. Remaining self-reported boundary: a row
+written BEFORE this block's migration (0026) that happened to match the old classifier's
+exact shape (``admin_user_id IS NULL`` + the prefix reason) through deliberate admin
+mimicry followed by erasure is backfilled to ``deactivation_kind = "inactivity"`` by that
+migration, same as it already read before -- this does not re-open the gap, it only
+freezes that one pre-existing case rather than silently reclassifying it.
 
 **Last-active-admin guard, shared (security review 2026-12-22 M2).** The admin-deactivate
 step below used to carry its own copy of the ``FOR UPDATE``-locked-count guard (P13-D8) --
@@ -84,6 +90,7 @@ from rag_app.alerts import record_security_event
 from rag_app.config import Settings, get_settings
 from rag_app.erasure import request_erasure
 from rag_app.switches.store import (
+    AUTO_DEACTIVATED_REASON_PREFIX,
     LastActiveAdminError,
     accounts_suspend_user_id,
     clear_switch,
@@ -98,9 +105,17 @@ ADMIN_ROLE = "admin"
 
 AccountStatus = Literal["ok", "warn", "deactivated"]
 
-# The reason every automatic inactivity deactivation is written with -- half of the
-# "inactivity vs. incident suspension" check (see `is_inactivity_suspension`).
-AUTO_DEACTIVATED_REASON_PREFIX = "auto-deactivated:"
+# AUTO_DEACTIVATED_REASON_PREFIX itself is re-exported, unchanged, from the import above --
+# `rag_app.switches.store` is its canonical home now (that module's own write path needs it
+# for the spoof guard, so a reverse import from here would be circular). Kept importable
+# from here for backward compatibility with existing importers (tests, the e2e seed
+# script); no longer the thing `is_inactivity_suspension` actually classifies on -- see
+# `DEACTIVATION_KIND_INACTIVITY` below.
+
+# The dedicated `switches.deactivation_kind` value this module's own cycle writes (and
+# ONLY this module -- no HTTP request body exposes the field, see `rag_app.switches.store`'s
+# module docstring). `is_inactivity_suspension` below checks this, and only this, now.
+DEACTIVATION_KIND_INACTIVITY = "inactivity"
 
 
 class SecuritySuspensionError(Exception):
@@ -115,16 +130,21 @@ class SecuritySuspensionError(Exception):
 
 def is_inactivity_suspension(session: Session, user_id: uuid.UUID | str) -> bool:
     """``True`` only for a live ``accounts:suspend_user:<id>`` row written by this module's
-    own cycle: no ``admin_user_id`` AND the :data:`AUTO_DEACTIVATED_REASON_PREFIX` reason
-    (DA-sec-last-admin-1/2 -- erasure of the acting admin nulls ``admin_user_id`` on a human
-    incident suspension, so that column alone cannot tell them apart)."""
+    own cycle: ``deactivation_kind == "inactivity"`` -- a dedicated, non-text column only
+    this module's cycle ever sets (reason-spoof fix: this used to check
+    ``admin_user_id is None`` AND the :data:`AUTO_DEACTIVATED_REASON_PREFIX` reason instead,
+    but BOTH were attacker-reachable -- a human admin could type the same prefix into a
+    manual reason (the spoof this block closes; :func:`rag_app.switches.store.set_switch`
+    now also refuses that input at the write side), and erasure nulls ``admin_user_id`` on
+    ANY switch whose acting admin is later erased (DA-sec-last-admin-1/2), so that column
+    alone never told them apart either). ``reason``/``admin_user_id`` are no longer read
+    here at all."""
     record = get_switch(session, accounts_suspend_user_id(user_id))
     return (
         record is not None
         and record.mode == "on"
         and not is_expired(record)
-        and record.admin_user_id is None
-        and (record.reason or "").startswith(AUTO_DEACTIVATED_REASON_PREFIX)
+        and record.deactivation_kind == DEACTIVATION_KIND_INACTIVITY
     )
 
 
@@ -252,7 +272,14 @@ def reactivate_account(session: Session, user_id: uuid.UUID) -> bool:
     return cleared
 
 
-def _set_system_switch(session: Session, switch_id: str, *, category: str, reason: str) -> None:
+def _set_system_switch(
+    session: Session,
+    switch_id: str,
+    *,
+    category: str,
+    reason: str,
+    deactivation_kind: str | None = None,
+) -> None:
     set_switch(
         session,
         switch_id=switch_id,
@@ -260,6 +287,7 @@ def _set_system_switch(session: Session, switch_id: str, *, category: str, reaso
         mode="on",
         admin_user_id=None,  # system-triggered, not a human admin action
         reason=reason,
+        deactivation_kind=deactivation_kind,
     )
 
 
@@ -313,6 +341,7 @@ def run_inactivity_cycle(
                         accounts_suspend_user_id(user_id),
                         category="accounts",
                         reason=f"{AUTO_DEACTIVATED_REASON_PREFIX} inactive for {int(age)} day(s)",
+                        deactivation_kind=DEACTIVATION_KIND_INACTIVITY,
                     )
                 except LastActiveAdminError:
                     session.rollback()

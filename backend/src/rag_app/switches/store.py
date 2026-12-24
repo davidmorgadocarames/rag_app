@@ -27,11 +27,25 @@ same, race-safe (``FOR UPDATE`` row lock) check without re-implementing it: the 
 ``/admin/switches`` route, the requests-panel ``suspend_user`` action
 (``rag_app.api.admin_requests``), and the inactivity cycle's own admin-deactivate step
 (``rag_app.accounts.inactivity.run_inactivity_cycle``) all go through this one gate now.
+
+**``deactivation_kind`` -- structured origin, not text parsing (reason-spoof fix).**
+``rag_app.accounts.inactivity.is_inactivity_suspension`` used to tell an automatic
+inactivity deactivation apart from a human incident suspension by checking whether
+``reason`` started with :data:`AUTO_DEACTIVATED_REASON_PREFIX` AND ``admin_user_id`` was
+``None`` -- both were attacker-reachable in different ways (a human could type the prefix
+into a manual reason; erasure nulls ``admin_user_id`` on ANY switch via the FK). This column
+is the dedicated, non-text replacement: only ``rag_app.accounts.inactivity``'s own cycle
+ever passes ``deactivation_kind="inactivity"`` to :func:`set_switch` (no HTTP request body
+exposes the field), so it stays ``NULL`` for every human-originated switch regardless of
+what ``reason`` says or whether ``admin_user_id`` is later nulled. :func:`set_switch` also
+refuses a human-provided ``reason`` that merely LOOKS like the old prefix (see its own
+docstring) -- defence in depth for the audit trail, not the classifier itself any more.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Literal
@@ -93,6 +107,7 @@ class SwitchRecord:
     groups: tuple[str, ...]
     reason: str | None
     admin_user_id: uuid.UUID | None
+    deactivation_kind: str | None
     expires_at: dt.datetime | None
     created_at: dt.datetime
     updated_at: dt.datetime
@@ -107,6 +122,7 @@ def _to_record(row: Switch) -> SwitchRecord:
         groups=tuple(row.groups) if row.groups else (),
         reason=row.reason,
         admin_user_id=row.admin_user_id,
+        deactivation_kind=row.deactivation_kind,
         expires_at=row.expires_at,
         created_at=row.created_at,
         updated_at=row.updated_at,
@@ -142,6 +158,41 @@ _SUSPEND_USER_PREFIX = "accounts:suspend_user:"
 
 def accounts_suspend_user_id(user_id: uuid.UUID | str) -> str:
     return f"{_SUSPEND_USER_PREFIX}{user_id}"
+
+
+# The reason text ``rag_app.accounts.inactivity``'s own hourly cycle writes on every
+# automatic inactivity deactivation -- lives HERE, not in that module, because the spoof
+# guard below (``set_switch``) is the one place that must recognise it, and
+# ``rag_app.accounts.inactivity`` already imports a dozen names from this module (the
+# reverse import would be circular). That module re-exports this same name for its own,
+# pre-existing callers (its docstring/devtools seed script).
+AUTO_DEACTIVATED_REASON_PREFIX = "auto-deactivated:"
+
+# Zero-width/invisible code points with no visible glyph (zero-width space/non-joiner/
+# joiner, byte-order-mark-as-ZWNBSP) -- a human reason could otherwise splice one of these
+# into the middle of the prefix and still read as it to a person, while defeating a naive
+# `.startswith()` check.
+_INVISIBLE_CHARS = "​‌‍﻿"
+
+
+def _normalize_reason_for_spoof_check(reason: str) -> str:
+    """Strips invisible characters, NFKC-normalizes (folds compatibility variants --
+    full-width Latin letters/colon, etc. -- onto their plain ASCII form) and casefolds, so
+    the spoof guard below cannot be dodged with leading whitespace, a different case, or a
+    cosmetic unicode variant of the same prefix. Does NOT catch a cross-script homoglyph
+    (e.g. Cyrillic 'а' U+0430 standing in for Latin 'a') -- that needs a confusables table
+    this project does not depend on; a self-reported residual boundary, not a silent gap."""
+    for ch in _INVISIBLE_CHARS:
+        reason = reason.replace(ch, "")
+    return unicodedata.normalize("NFKC", reason).strip().casefold()
+
+
+def _reason_spoofs_auto_deactivated(reason: str | None) -> bool:
+    if not reason:
+        return False
+    return _normalize_reason_for_spoof_check(reason).startswith(
+        AUTO_DEACTIVATED_REASON_PREFIX.casefold()
+    )
 
 
 def accounts_block_ip_id(ip_hmac: str) -> str:
@@ -304,16 +355,46 @@ def set_switch(
     expires_at: dt.datetime | None = None,
     percentage: int | None = None,
     groups: list[str] | None = None,
+    deactivation_kind: str | None = None,
 ) -> SwitchRecord:
     """Validates FIRST (raises :class:`SwitchValidationError`/``RolloutValidationError``,
     never writes a row that fails), then the last-active-admin guard (raises
     :class:`LastActiveAdminError`, also never writes a row that fails it), then upserts by
     ``switch_id`` (its own unique constraint). Caller commits and audits
     (``rag_app.admin_audit.record_admin_action``) in the same transaction -- see this
-    module's own docstring."""
+    module's own docstring.
+
+    **Spoof guard (the single choke point every write goes through).** A HUMAN caller
+    (``admin_user_id is not None`` -- every real route always passes the acting admin's own
+    id, never ``None``) may never set an ``accounts:suspend_user:<id>`` switch's ``reason``
+    to something that reads, after normalization, as :data:`AUTO_DEACTIVATED_REASON_PREFIX`
+    (raises :class:`SwitchValidationError`, a 400 at every caller) -- that text used to be
+    HALF of how ``rag_app.accounts.inactivity.is_inactivity_suspension`` told an automatic
+    deactivation apart from a human incident suspension, so typing it let an admin disguise
+    one as the other. That classifier no longer reads ``reason`` at all (see
+    ``deactivation_kind`` below), so this is now pure defence in depth -- keeping the audit
+    trail honest for a human reading the switches list -- rather than the only thing standing
+    between the two.
+
+    ``deactivation_kind`` (new column, expand-only): the dedicated, non-text origin marker a
+    reader can trust regardless of ``reason``'s wording or whether ``admin_user_id`` was
+    later nulled by erasure (``rag_app.erasure``'s FK ``ON DELETE SET NULL``). Deliberately
+    NOT settable through any HTTP request body -- ``rag_app.api.admin_switches``'s
+    ``SetSwitchRequest``/``rag_app.api.admin_requests``'s ``RequestActionRequest`` have no
+    such field, so the only Python caller that can pass it is
+    ``rag_app.accounts.inactivity``'s own cycle."""
     _validate(
         switch_id=switch_id, category=category, mode=mode, percentage=percentage, groups=groups
     )
+    if (
+        admin_user_id is not None
+        and switch_id.startswith(_SUSPEND_USER_PREFIX)
+        and _reason_spoofs_auto_deactivated(reason)
+    ):
+        raise SwitchValidationError(
+            "reason cannot start with the system's own automatic-deactivation prefix"
+            f" ({AUTO_DEACTIVATED_REASON_PREFIX!r})"
+        )
     guard_last_active_admin(session, switch_id, mode)
     row = session.scalar(select(Switch).where(Switch.switch_id == switch_id))
     now = dt.datetime.now(dt.UTC)
@@ -326,6 +407,7 @@ def set_switch(
     row.groups = list(groups) if groups else None
     row.reason = reason
     row.admin_user_id = admin_user_id
+    row.deactivation_kind = deactivation_kind
     row.expires_at = expires_at
     row.updated_at = now
     session.flush()

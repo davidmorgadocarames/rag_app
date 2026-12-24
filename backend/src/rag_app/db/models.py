@@ -510,7 +510,14 @@ class Switch(Base):
 
     ``admin_user_id`` (FK ``users.id``, ``ON DELETE SET NULL``): same "pseudonymise, keep the
     row" shape as ``AdminAction.admin_user_id``/``SignupInvite.created_by`` -- see the
-    ``switches`` entry added to ``rag_app.erasure.PURGE_STEPS``."""
+    ``switches`` entry added to ``rag_app.erasure.PURGE_STEPS``.
+
+    ``deactivation_kind`` (0026, reason-spoof fix): ``NULL`` for every switch except one an
+    automatic cycle itself engaged -- ``rag_app.accounts.inactivity``'s hourly inactivity
+    sweep sets it to ``"inactivity"`` on its own ``accounts:suspend_user:<id>`` write; no
+    HTTP request body exposes this field, so a human admin action can never set it, no
+    matter what ``reason`` says or what later happens to ``admin_user_id``. See
+    ``rag_app.switches.store``'s own module docstring for the full reasoning."""
 
     __tablename__ = "switches"
 
@@ -524,6 +531,7 @@ class Switch(Base):
     admin_user_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    deactivation_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
     expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

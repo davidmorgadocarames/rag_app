@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from rag_app.accounts.inactivity import (
     AUTO_DEACTIVATED_REASON_PREFIX,
+    DEACTIVATION_KIND_INACTIVITY,
     SecuritySuspensionError,
     account_status,
     list_expiring_accounts,
@@ -85,6 +86,7 @@ def _make_user(
                 admin_user_id=None,
                 # The exact shape the cycle's own deactivate step writes.
                 reason=f"{AUTO_DEACTIVATED_REASON_PREFIX} inactive for 120 day(s)",
+                deactivation_kind=DEACTIVATION_KIND_INACTIVITY,
             )
         session.commit()
     return user_id
