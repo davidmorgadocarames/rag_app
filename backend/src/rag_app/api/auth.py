@@ -1192,21 +1192,27 @@ def delete_account(
     ``claim_totp_step``/``claim_recovery_code`` at this stage, so a wrong password can never
     burn a code that was otherwise right.
 
-    **Lockout semantics (documented, not incidental):** the per-account MFA-lockout counter
-    tracks CODE guesses specifically, never password guesses (which have their own, separate
-    account lockout, ``rag_app.lockout``, keyed by email) -- a failure is recorded if and
-    only if the CODE was wrong, regardless of the password. A wrong password with the RIGHT
-    code is refused (both proofs must pass) but neither burns the code nor counts as an MFA
-    failure: the caller demonstrably knew the code, so there is no brute-force signal to
-    record, and the code stays usable for a later attempt with the correct password.
+    **Lockout semantics (documented, not incidental; fix round 2).** The per-account
+    MFA-lockout counter (``rag_app.mfa.record_mfa_failure``/``mfa_locked_until``) counts
+    EVERY failed attempt uniformly -- wrong password, wrong code, or both -- never only code
+    failures: counting code failures alone let an attacker holding ONE still-valid code
+    brute-force the password at the generic per-route rate limiter's throughput with no
+    account-level lockout at all (the code is never consumed on ANY failure path, so it
+    never ran out). A single counter, incremented the same way whatever failed, is itself no
+    oracle (unlike splitting it by proof, which would let the lockout's OWN onset time leak
+    which half was wrong). A wrong password still never burns a valid code -- only a
+    SUCCESSFUL attempt reaches the atomic claim below. A genuine success clears this SAME
+    counter (``clear_mfa_lockout``), the same reset rule every other MFA route already
+    follows.
 
     Only once BOTH proofs are confirmed right does the code's atomic anti-replay claim
     (``claim_totp_step``/``claim_recovery_code``) actually run -- on THIS session, with no
     commit of its own, so it shares the SAME transaction as ``request_erasure`` below: a 503
     (lock/statement timeout) rolls the claim back together with the erasure's own partial
     writes, a busy row never burns the user's one-time code, and a lost race against a
-    concurrent claim of the SAME code is treated as an ordinary re-auth failure (403), not a
-    500.
+    concurrent claim of the SAME code (both proofs genuinely right, just unlucky timing --
+    not a guess) is treated as an ordinary re-auth failure (403), never counted toward the
+    lockout, and never a 500.
 
     See docs/adr/adr_phase06_gdpr_erasure.md and docs/adr/adr_phase11_stability.md.
     """
@@ -1248,18 +1254,18 @@ def delete_account(
         )
 
     if not (password_ok and code_ok):
-        if not code_ok:
-            # Lockout tracks CODE guesses specifically (see the docstring above) -- a wrong
-            # password with a RIGHT code reaches the `else` branch instead: refused, but
-            # neither a lockout failure nor a burned code.
-            audit.record_event(
-                session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
-            )
-            mfa_service.record_mfa_failure(session, user.id)
-            session.commit()
-            spray_guard.record_spray_failure(http, "mfa")
-        else:
-            session.rollback()
+        # Every failed attempt counts toward the SAME lockout, whichever proof was wrong --
+        # a wrong password with an otherwise-valid code must NOT get a free pass to brute-
+        # force the password at the generic rate limiter's throughput alone (a still-valid
+        # code would otherwise never cost the attacker anything, since the code itself is
+        # never consumed here either way -- the claim only runs in the success branch
+        # below). One uniform counter for every failure kind is itself no oracle.
+        audit.record_event(
+            session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
+        )
+        mfa_service.record_mfa_failure(session, user.id)
+        session.commit()
+        spray_guard.record_spray_failure(http, "mfa")
         raise HTTPException(status.HTTP_403_FORBIDDEN, "re-authentication required")
 
     # Both proofs confirmed right -- NOW, and only now, actually claim the code atomically.
@@ -1267,10 +1273,15 @@ def delete_account(
         step is None and claim_recovery_code(session, user.id, request.code)
     )
     if not verified:
-        # Lost a race against a concurrent claim of the SAME code (X10) -- an ordinary re-auth
-        # failure, never a 500; nothing erased.
+        # Lost a race against a concurrent claim of the SAME code (X10): both proofs were
+        # genuinely right, just unlucky timing -- not a guess, so it does not count toward
+        # the lockout above. An ordinary re-auth failure, never a 500; nothing erased.
         session.rollback()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "re-authentication required")
+
+    # A genuine success resets the SAME counter the failures above increment -- the existing
+    # rule every other MFA route already follows (`mfa_step_up`/`login_mfa`).
+    mfa_service.clear_mfa_lockout(session, user.id)
 
     try:
         request_erasure(session, user.id)

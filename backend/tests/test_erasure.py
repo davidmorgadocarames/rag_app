@@ -571,6 +571,125 @@ def test_delete_account_with_wrong_password_and_a_valid_code_does_not_consume_th
 
 
 @pytest.mark.db
+def test_delete_account_repeated_wrong_password_with_a_valid_code_locks_out_code_unburnt(
+    db_engine: Engine, master_key: str
+) -> None:
+    """RED on the previous fix round: a wrong password with a STILL-VALID code never
+    incremented the MFA lockout at all (only a wrong code did), so an attacker holding one
+    valid code could brute-force the password indefinitely with no account-level lockout --
+    the code is never consumed on a failure either way, so it never ran out. Fixed: every
+    failed attempt counts toward the SAME lockout, whichever proof was wrong; proves the
+    account locks out at the usual threshold AND the code still works once unlocked."""
+    import pyotp
+
+    from rag_app import mfa as mfa_service
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD + 1):
+        attempt = _delete(client, auth, "wrong password", code)
+        assert attempt.status_code == 403
+    locked = _delete(client, auth, "wrong password", code)
+    assert locked.status_code == 429
+    with Session(db_engine) as session:
+        assert mfa_service.mfa_locked_until(session, user_id) is not None
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+    # Simulate the lock expiring (same technique as test_mfa_lockout.py's own reset-gap
+    # test) -- the SAME code, never consumed by any of the failures above, still works.
+    with db_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE mfa_lockouts SET locked_until = now() - interval '1 second'"
+                " WHERE user_id = :u"
+            ),
+            {"u": user_id},
+        )
+    unlocked = _delete(client, auth, "correct horse battery", code)
+    assert unlocked.status_code == 202, unlocked.text
+    assert _counts(db_engine, user_id)["keys"] == 0
+
+
+@pytest.mark.db
+def test_delete_account_lockout_counts_mixed_failure_kinds_together(
+    db_engine: Engine, master_key: str
+) -> None:
+    """One uniform counter: a mix of wrong-password and wrong-code attempts accumulates
+    toward the SAME threshold, proving the lockout is not split per failure kind."""
+    import pyotp
+
+    from rag_app import mfa as mfa_service
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    code = pyotp.TOTP(secret).now()
+    kinds = [
+        ("wrong password", code),  # wrong password, right code
+        ("correct horse battery", "000000"),  # right password, wrong code
+        ("wrong password", "000000"),  # both wrong
+    ]
+    failures = 0
+    while failures <= mfa_service.MFA_LOCKOUT_THRESHOLD:
+        password, attempt_code = kinds[failures % len(kinds)]
+        res = _delete(client, auth, password, attempt_code)
+        assert res.status_code == 403
+        failures += 1
+    locked = _delete(client, auth, "correct horse battery", code)
+    assert locked.status_code == 429
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
+def test_delete_account_a_successful_attempt_clears_the_lockout_counter(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Documents the reset rule: a genuine success clears the SAME counter the failures
+    above increment, the same rule every other MFA route already follows."""
+    from rag_app import mfa as mfa_service
+
+    client, auth, secret, user_id = _erasure_test_app_and_user(db_engine)
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD - 1):
+        _delete(client, auth, "wrong password", "000000")
+    with db_engine.connect() as conn:
+        failed_count_before = conn.execute(
+            text("SELECT failed_count FROM mfa_lockouts WHERE user_id = :u"), {"u": user_id}
+        ).scalar_one()
+    assert failed_count_before == mfa_service.MFA_LOCKOUT_THRESHOLD - 1
+
+    import pyotp
+
+    code = pyotp.TOTP(secret).now()
+    res = _delete(client, auth, "correct horse battery", code)
+    assert res.status_code == 202, res.text
+
+    with db_engine.connect() as conn:
+        failed_count = conn.execute(
+            text("SELECT failed_count FROM mfa_lockouts WHERE user_id = :u"), {"u": user_id}
+        ).scalar_one()
+    assert failed_count == 0
+
+
+@pytest.mark.db
+def test_delete_account_lockout_is_shared_with_account_mfa_step_up_no_bypass_by_alternating(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The lockout this route uses is the SAME per-account counter `/account/mfa/step-up`
+    uses -- documented, not an accident: an attacker cannot reset or dodge the budget by
+    alternating between the two endpoints. Driving it to the threshold via `DELETE /account`
+    also locks out `/account/mfa/step-up` for the SAME account."""
+    from rag_app import mfa as mfa_service
+
+    client, auth, _secret, user_id = _erasure_test_app_and_user(db_engine)
+    for _ in range(mfa_service.MFA_LOCKOUT_THRESHOLD + 1):
+        _delete(client, auth, "correct horse battery", "000000")
+    with Session(db_engine) as session:
+        assert mfa_service.mfa_locked_until(session, user_id) is not None
+
+    step_up = client.post("/account/mfa/step-up", headers=auth, json={"code": "000000"})
+    assert step_up.status_code == 429
+    assert _counts(db_engine, user_id)["keys"] == 1
+
+
+@pytest.mark.db
 def test_delete_account_while_mfa_locked_returns_429_regardless_of_the_password(
     db_engine: Engine, master_key: str
 ) -> None:

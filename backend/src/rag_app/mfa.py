@@ -23,10 +23,14 @@ one-per-user (``user_id`` is the primary key) -- it cascades away with the accou
 **"Finite MFA request budget" is this SAME mechanism**, not a second, separate budget:
 the first ``MFA_LOCKOUT_THRESHOLD`` failures cost nothing (the account's finite free
 budget, same wording as ``rag_app.lockout``'s own ``LOCKOUT_THRESHOLD`` docstring); the
-next one locks, growing exponentially. Wired only into ``/account/mfa/step-up`` today
-(``rag_app.api.admin.mfa_step_up``) -- ``/account/mfa/confirm`` and ``/account/mfa/
-enroll``'s re-enrolment proof stay on the existing time-windowed ``_rate_limit_mfa`` token
-bucket only (self-reported boundary, unchanged from before this block -- see the ADR)."""
+next one locks, growing exponentially. Shared, PER ACCOUNT, by ``/account/mfa/step-up``
+(``rag_app.api.admin.mfa_step_up``), ``/auth/login/mfa`` (``rag_app.api.auth.login_mfa``)
+and ``DELETE /account``'s re-authentication (``rag_app.api.auth.delete_account``) -- a
+deliberate choice, not an oversight: an attacker cannot dodge or reset the budget by
+alternating between these routes against the same account. ``/account/mfa/confirm`` and
+``/account/mfa/enroll``'s re-enrolment proof stay on the existing time-windowed
+``_rate_limit_mfa`` token bucket only (self-reported boundary, unchanged from before this
+block -- see the ADR)."""
 
 from __future__ import annotations
 

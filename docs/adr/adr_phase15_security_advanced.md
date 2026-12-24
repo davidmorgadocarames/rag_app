@@ -2200,13 +2200,22 @@ ever ran on the correct-password path, a timing signal. Fixed by moving the lock
 the very front (answered identically regardless of the password) and making the password
 and code checks both unconditional, combined into one outcome before any branch.
 
-**Lockout semantics (documented, not incidental).** The per-account MFA-lockout counter
-tracks CODE guesses specifically, never password guesses (which have their own, separate
-account lockout, `rag_app.lockout`, keyed by email): a failure is recorded if and only if
-the CODE was wrong, regardless of the password. A wrong password with the RIGHT code is
-still refused (both proofs must pass) but neither burns the code nor counts as an MFA
-failure — the caller demonstrably knew the code, so there is no brute-force signal to
-record, and the code stays usable for a later attempt with the correct password.
+**Lockout semantics (documented, not incidental; a second review round corrected this).**
+The per-account MFA-lockout counter counts EVERY failed attempt uniformly — wrong password,
+wrong code, or both — never only code failures. An earlier version counted code failures
+only, on the reasoning that a right code with a wrong password "demonstrably knew the code,
+so there is no brute-force signal". That reasoning missed the actual risk: with the code
+never consumed on a failure either way, an attacker holding ONE still-valid code (e.g. a
+leaked recovery code) could brute-force the password indefinitely at the generic per-route
+rate limiter's own throughput, with no account-level lockout ever engaging — effectively
+unlimited password guessing per stolen session. Fixed: one counter, incremented the same
+way whatever proof failed (still never the code itself — the code is only ever consumed on
+a full success, below). A single uniform counter is itself no oracle (splitting it by proof
+would let the lockout's own onset time leak which half was wrong); a genuine success clears
+it, the same reset rule every other MFA route already follows. This is the SAME per-account
+counter `/account/mfa/step-up` and `/auth/login/mfa` already share — deliberately, so an
+attacker cannot dodge or reset the budget by alternating between endpoints against the same
+account.
 
 **Same-transaction claim, never a separate commit.** The code's claim runs on the SAME
 `Session` as `request_erasure` below it, with no commit in between — a lock/statement-
