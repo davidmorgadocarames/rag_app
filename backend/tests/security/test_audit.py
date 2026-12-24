@@ -17,13 +17,30 @@ pytestmark = pytest.mark.db
 # T13.16.1-style pin (same spirit as test_features.py's DoD-grandfathered-ids count): a
 # future PR adding a new event type must touch this number deliberately, not silently widen
 # the vocabulary a test never checks.
-EXPECTED_EVENT_TYPE_COUNT = 23  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
+EXPECTED_EVENT_TYPE_COUNT = 26  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
 # T15.11.1: +1 mfa_lockout (block 15-H-mfa)
 # T15.19.1: +2 export_requested/export_downloaded (block dsar-export, dormant/X13)
+# T15.23.1: +3 canary_leak/jailbreak_blocked/identity_override (DEC-205)
 
 
 def test_event_types_count_is_pinned() -> None:
     assert len(audit.EVENT_TYPES) == EXPECTED_EVENT_TYPE_COUNT
+
+
+def test_the_three_security_alert_kinds_are_audit_event_types() -> None:
+    """T15.23.1 (DEC-205, gap 3/G083): the e-mail alert ``kind`` strings
+    (``record_security_event_safe(kind=...)`` at the ``generation.py``/``output_guard.py``
+    call sites) and the audit event types must be the SAME literal strings -- no translation
+    layer between the two tables."""
+    assert audit.EVENT_CANARY_LEAK == "canary_leak"
+    assert audit.EVENT_JAILBREAK_BLOCKED == "jailbreak_blocked"
+    assert audit.EVENT_IDENTITY_OVERRIDE == "identity_override"
+    for event_type in (
+        audit.EVENT_CANARY_LEAK,
+        audit.EVENT_JAILBREAK_BLOCKED,
+        audit.EVENT_IDENTITY_OVERRIDE,
+    ):
+        assert event_type in audit.EVENT_TYPES
 
 
 def test_record_event_rejects_an_unknown_event_type(db_engine: Engine) -> None:

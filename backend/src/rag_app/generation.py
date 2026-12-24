@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy.orm import Session
 
-from rag_app import metrics, timing
+from rag_app import audit, metrics, timing
 from rag_app.abstention import AbstentionReason
 from rag_app.assistant.core import (
     generation_query,
@@ -1326,12 +1326,21 @@ def answer_from_chunks(
 # for every other kind, with no new code here. The import is deferred for the same reason
 # `lockout.py`/`mfa.py` defer it: this module's own callers (the eval harness, `agentic.py`)
 # must stay importable with no `rag_app.alerts` -> `emailer` chain.
+#
+# T15.23.1 (DEC-205, gap 3/G083): the SAME ``session``, in the SAME call, also gets a
+# permanent `audit.record_event` row (90-day retention) -- never the 30-day alert table
+# alone any more. `audit.record_event` only ever adds the row (caller commits, same
+# convention as every other emitter in `rag_app.audit`); it never raises for these two
+# kinds (both are now in `audit.EVENT_TYPES`), so this adds no new failure mode. No
+# user_id/target carried here (neither helper is given one) -- the event type itself is the
+# whole payload, no prompt/answer text, no PII.
 def _record_canary_leak_alert(session: Session | None) -> None:
     if session is None:
         return
     from rag_app.alerts import record_security_event_safe
 
     record_security_event_safe(session, kind="canary_leak", dedup_key="canary_leak")
+    audit.record_event(session, audit.EVENT_CANARY_LEAK)
 
 
 def _record_jailbreak_blocked_alert(session: Session | None) -> None:
@@ -1340,6 +1349,7 @@ def _record_jailbreak_blocked_alert(session: Session | None) -> None:
     from rag_app.alerts import record_security_event_safe
 
     record_security_event_safe(session, kind="jailbreak_blocked", dedup_key="jailbreak_blocked")
+    audit.record_event(session, audit.EVENT_JAILBREAK_BLOCKED)
 
 
 def _jailbreak_guard(query: str, session: Session | None = None) -> Answer | None:
