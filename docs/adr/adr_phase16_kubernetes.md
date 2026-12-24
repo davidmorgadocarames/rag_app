@@ -1429,6 +1429,22 @@ served over TLS through Caddy, with `backend-blue`/`frontend-blue` confirmed non
 throwaway Compose project name, a random high host port and fresh random secrets, and tear
 down everything they start on exit.
 
+**Recovery.** `db`, `caddy` and both `backend-<color>`/`frontend-<color>` pairs (via the
+`x-backend`/`x-frontend` templates) carry `restart: unless-stopped` — a crash, OOM-kill, or a
+host reboot brings the stack back up on its own, matching the recovery a Kubernetes Deployment
+gives for free (Compose's own default, `restart: "no"`, does not). `db-roles`/`migrate` stay
+`restart: "no"`: they are one-shot jobs that must run to completion exactly once per boot/
+upgrade, not be restarted. This never fights `blue_green_switch.sh`: compose profiles still
+gate which color's containers exist at all, and the script's own `compose stop` on the drained
+color is an *explicit* stop, which Docker's restart manager honors (it does not auto-restart a
+container someone/something just told it to stop) — proven by
+`scripts/docker/tests/test_blue_green.sh`'s drain scenario, which now also re-checks the
+stopped color a few seconds later to rule out a delayed auto-restart, against a fixture whose
+own `restart: unless-stopped` mirrors this file's policy on purpose.
+`scripts/docker/tests/test_restart_policy.py` is a static check (PyYAML, resolves the merge-key
+templates) that every long-running service has a restart policy and every one-shot service
+stays `"no"` — it fails loud if a future service is ever added to this file without one.
+
 **Known boundary (self-reported).** Caddy's own container runs as the official image's default
 root user. The non-root hardening this stack reuses covers exactly `backend`, `frontend` and
 the jobs image; Caddy and the other third-party infra images in this stack (`db`) are used
@@ -1436,6 +1452,15 @@ as-is, matching the existing `docker-compose.yml` precedent for
 `prometheus`/`mailpit`/`alertmanager`/`node-exporter` (no `user:` override forced onto an
 upstream image this project does not control, either). Not re-derived here; a later ASVS pass
 that wants every container non-root, including third-party ones, would need to revisit this.
+On top of that still-root boundary, Caddy's Linux capabilities are reduced to the minimum: every
+capability is dropped (`cap_drop: [ALL]`) and only `NET_BIND_SERVICE` is added back (Caddy itself
+never actually needs it here — it listens on the unprivileged container port 8443; the host-side
+`ports:` mapping does the privileged `:443` binding, not the process inside the container — the
+capability is kept only in case the Caddyfile is ever pointed at a privileged port directly), plus
+`security_opt: ["no-new-privileges:true"]` (the process and its children can never gain more
+privileges than they start with, e.g. via a setuid binary). Verified live with
+`scripts/docker/verify_prod_boot.sh` on the hardened container: the TLS-served page through Caddy
+still comes back unaffected.
 
 **Not touched.** `backend/Dockerfile`, `frontend/Dockerfile`, `Dockerfile.jobs` — the non-root
 convention they already carry is reused, not re-derived. `docker-compose.yml` (the dev stack)

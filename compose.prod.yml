@@ -57,6 +57,12 @@ x-backend: &backend
   read_only: true
   tmpfs: [/tmp]
   networks: [internal]
+  # Crash/OOM/host-reboot recovery (k8s Deployment parity: a pod that dies comes back). Never
+  # fights scripts/docker/blue_green_switch.sh: compose profiles still gate which color's
+  # containers exist at all, and the drained color's `compose stop` is an explicit stop Docker
+  # honors (an "unless-stopped" container someone/something explicitly stopped is NOT
+  # auto-restarted) -- proven by scripts/docker/tests/test_blue_green.sh.
+  restart: unless-stopped
   # No host port, no `extra_hosts` default (this is a real server, not WSL2 Docker Desktop):
   # OLLAMA_HOST above must point at wherever the native Ollama (or another reachable inference
   # endpoint) actually listens on this box.
@@ -95,6 +101,8 @@ x-frontend: &frontend
   read_only: true
   tmpfs: [/tmp]
   networks: [internal]
+  # Same crash/reboot-recovery rationale as `x-backend` above.
+  restart: unless-stopped
   healthcheck: &frontend-healthcheck
     test:
       - CMD
@@ -117,6 +125,7 @@ services:
     volumes:
       - prod_pgdata:/var/lib/postgresql/data
     networks: [internal]
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
       interval: 5s
@@ -226,6 +235,16 @@ services:
       - caddy_data:/data
     tmpfs: [/config]
     networks: [internal]
+    restart: unless-stopped
+    # Still the image's own default root user (see "Known boundary" in the ADR), but every
+    # Linux capability it does not need is dropped. NET_BIND_SERVICE is added back only in
+    # case the Caddyfile is ever pointed at a privileged container port directly -- Caddy
+    # itself listens on the unprivileged 8443 here (the host-side `ports:` mapping above does
+    # the privileged :443 binding, not the process inside the container), proven unaffected
+    # by scripts/docker/verify_prod_boot.sh's TLS check.
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
 
 networks:
   internal:

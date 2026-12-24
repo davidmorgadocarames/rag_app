@@ -3,6 +3,9 @@
 # reload, drain-before-stop) against a tiny stand-in app instead of the real, slow-to-build
 # backend/frontend images -- see slow_server.py's own docstring. `app-<color>` is the ONE base
 # service name (BG_SERVICES=app when the switch script runs against this fixture).
+# `restart: unless-stopped` mirrors compose.prod.yml's own policy on purpose: the drain
+# scenario below proves the switch script's `compose stop` on the drained color is still
+# honored as an explicit stop (never auto-restarted) under that policy.
 services:
   app-blue:
     image: python:3.12-alpine
@@ -22,6 +25,7 @@ services:
       retries: 2
       start_period: 1s
     networks: [fixturenet]
+    restart: unless-stopped
 
   app-green:
     image: python:3.12-alpine
@@ -41,6 +45,7 @@ services:
       retries: 2
       start_period: 1s
     networks: [fixturenet]
+    restart: unless-stopped
 
   caddy:
     image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
@@ -50,6 +55,7 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ${FIXTURE_ACTIVE_DIR}:/etc/caddy/active
     networks: [fixturenet]
+    restart: unless-stopped
 
 networks:
   fixturenet:

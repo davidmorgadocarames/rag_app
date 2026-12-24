@@ -88,6 +88,13 @@ scenario_drain() (
   blue_state="$(compose_state "$project" app-blue)"
   [ "$blue_state" = exited ] || { echo "FAIL: blue should be stopped after the drain window, is '$blue_state'" >&2; exit 1; }
 
+  # The fixture's `restart: unless-stopped` (mirroring compose.prod.yml's own policy) must
+  # never fight this explicit stop: give Docker's restart manager a few seconds, then recheck
+  # that blue is still exited, not auto-restarted.
+  sleep 3
+  blue_state_after_wait="$(compose_state "$project" app-blue)"
+  [ "$blue_state_after_wait" = exited ] || { echo "FAIL: blue was auto-restarted after an explicit stop (restart: unless-stopped should honor it), is '$blue_state_after_wait'" >&2; exit 1; }
+
   echo "PASS: drain scenario"
 )
 
