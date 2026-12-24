@@ -40,13 +40,23 @@ pytestmark = pytest.mark.db
 APPLY_ROLES = Path(__file__).resolve().parents[2] / "scripts" / "db" / "apply_roles.sh"
 
 
+_ROLE_PASSWORD_ENV_VARS = (
+    "SECRAG_PURGER_PASSWORD",
+    "SECRAG_BACKUP_PASSWORD",
+    "SECRAG_APP_PASSWORD",
+    "SECRAG_RETENTION_PASSWORD",
+)
+
+
 def _run_apply_roles(url: URL, purger_password: str) -> subprocess.CompletedProcess[str]:
     assert shutil.which("psql"), "psql is required for this test (CI and the gate have it)"
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"PGPASSWORD", "SECRAG_PURGER_PASSWORD", "SECRAG_BACKUP_PASSWORD"}
-    }
+    # This test only grants the throwaway owner ADMIN on secrag_purger (see the repair GRANT
+    # below), so apply_roles.sh must only attempt that one role's ALTER. gate.sh's own stack_up
+    # exports SECRAG_APP_PASSWORD into its process environment for other tests (conftest.py's
+    # db_url fixture) -- every one of the four role-password vars has to be stripped from the
+    # ambient environment, not just purger/backup, or an inherited SECRAG_APP_PASSWORD/
+    # SECRAG_RETENTION_PASSWORD makes this subprocess try to ALTER a role it has no ADMIN on.
+    env = {k: v for k, v in os.environ.items() if k not in {"PGPASSWORD", *_ROLE_PASSWORD_ENV_VARS}}
     env["SECRAG_PURGER_PASSWORD"] = purger_password
     return subprocess.run(
         ["bash", str(APPLY_ROLES), url.render_as_string(hide_password=False)],
