@@ -265,7 +265,13 @@ class UserSession(Base):
     (0010, T15.2.1) is a short, coarse browser/OS label derived from ``User-Agent`` at
     creation time — never the raw header, never an IP (``rag_app.sessions.device_hint_
     from_user_agent``) — shown on ``/account/sessions`` so an owner can recognise which
-    device is which; ``NULL`` for a session created before this column existed."""
+    device is which; ``NULL`` for a session created before this column existed.
+    ``prior_login_at`` (0025) is the account's
+    own ``users.last_login_at`` as it stood immediately BEFORE the login that created this
+    session — captured once at creation (``rag_app.sessions.create_session``), never updated
+    again; ``NULL`` for the account's very first-ever session (or one created before this
+    column existed). Lets the inactivity notice measure the gap that existed BEFORE this
+    login rather than the just-stamped value, which would otherwise always read as 0 days."""
 
     __tablename__ = "sessions"
 
@@ -281,6 +287,9 @@ class UserSession(Base):
         DateTime(timezone=True), nullable=True
     )
     device_hint: Mapped[str | None] = mapped_column(String, nullable=True)
+    prior_login_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class UserMfa(Base):

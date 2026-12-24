@@ -75,10 +75,16 @@ is the declared file, `rag_app.api.features.reqpanel` is the one-line
   declared touches (and several are concurrently owned). The panel is fully functional
   against rows written directly through `rag_app.request_log.store.record_request` (proven
   end-to-end by this block's own tests); wiring real call sites is a follow-up.
-- **The retention sweep is not yet wired into a compose service or a k8s CronJob.** Same
+- **The retention sweep is not yet wired into a compose service or a k8s CronJob.** ~~Same
   shape as `audit-retention-cronjob.yaml` shipping suspended ahead of `audit_events`
   existing — the CLI/role exist and are tested (`test_request_log_store.py`'s retention
-  tests call the sweep function directly), but no scheduler invokes them yet.
+  tests call the sweep function directly), but no scheduler invokes them yet.~~ **Closed:
+  `rag_app.audit`'s own daily `retain`/`loop`
+  job now also sweeps `request_log`, on the same `secrag_retention` connection, so the
+  existing compose `audit-retention` service and k8s `audit-retention` CronJob cover it —
+  no new role/service/CronJob was needed. See `docs/adr/adr_phase16_kubernetes.md`'s own
+  update for the k8s side (still `suspend: true` pending a sealed secret value + real
+  images).**
 
 ## Update (T15.15.3, block `reqpanel-wire`, DEC-129) — wiring real request paths
 

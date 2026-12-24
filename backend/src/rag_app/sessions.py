@@ -116,12 +116,21 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
+# `create_session`'s own `prior_login_at` parameter needs a
+# way to distinguish "the caller did not pass one -- compute it from `users.last_login_at`
+# as usual" from "the caller explicitly wants `None`" (a real, valid value: the account's
+# very first-ever session). A plain `None` default cannot carry that distinction; this
+# sentinel can.
+_COMPUTE_PRIOR_LOGIN_AT = object()
+
+
 def create_session(
     session: Session,
     user: User,
     *,
     now: dt.datetime | None = None,
     device_hint: str | None = None,
+    prior_login_at: dt.datetime | None | object = _COMPUTE_PRIOR_LOGIN_AT,
 ) -> str:
     """Insert a new session row for ``user``; return the RAW token (never stored — only its
     hash is). ``device_hint`` (T15.2.1) is the caller's already-derived, coarse label (see
@@ -136,10 +145,29 @@ def create_session(
     ``user.last_login_at = moment`` -- the same reason: the ORM ``User`` model (``rag_app.
     db.models``) is owned by that same concurrently-running block, so this column is never
     declared as a mapped attribute, only read/written through ``text()`` (the purger/erasure
-    modules already do most of their own work this way)."""
+    modules already do most of their own work this way).
+
+    The account's CURRENT ``last_login_at`` is
+    read BEFORE it is overwritten below and copied onto the new session row's own
+    ``prior_login_at`` -- otherwise a notice endpoint reading ``last_login_at`` after this
+    call always sees "now" (the bug this fixes; see ``rag_app.sessions.prior_login_at``'s own
+    docstring and migration 0025).
+
+    ``rotate`` (the MFA step-up path) passes its OLD
+    session's own ``prior_login_at`` through explicitly, the same way it already keeps
+    ``device_hint`` -- without this, re-computing it here from ``users.last_login_at`` would
+    read the value the ORIGINAL login of the SAME session just stamped moments earlier
+    (step-up is not a new login), collapsing the notice's reference point to "now" and
+    silently losing it right when an admin needs it most."""
     moment = now if now is not None else _now()
     raw = secrets.token_urlsafe(SESSION_ID_BYTES)
     role = user.role or "user"
+    if prior_login_at is _COMPUTE_PRIOR_LOGIN_AT:
+        previous_login_at = session.execute(
+            text("SELECT last_login_at FROM users WHERE id = :uid"), {"uid": user.id}
+        ).scalar_one_or_none()
+    else:
+        previous_login_at = prior_login_at
     session.add(
         UserSession(
             id=hash_token(raw),
@@ -149,6 +177,7 @@ def create_session(
             idle_expires_at=moment + _idle_timeout(role),
             absolute_expires_at=moment + _absolute_timeout(role),
             device_hint=device_hint,
+            prior_login_at=previous_login_at,
         )
     )
     session.execute(
@@ -203,6 +232,25 @@ def check_still_valid(session: Session, raw: str, *, now: dt.datetime | None = N
     if moment >= row.idle_expires_at or moment >= row.absolute_expires_at:
         return None
     return session.scalar(select(User).where(User.id == row.user_id, User.deleted_at.is_(None)))
+
+
+def prior_login_at(session: Session, raw: str) -> dt.datetime | None:
+    """The live session's own ``prior_login_at``: the account's ``last_login_at`` as it
+    stood immediately BEFORE the login that created THIS session -- captured once, at
+    ``create_session`` time, never recomputed.
+    ``None`` when the session does not name a live row, or when the account had never
+    logged in before this session's own login (its first-ever session -- the caller falls
+    back to the account's own ``created_at``, same "never logged in" convention
+    ``rag_app.accounts.inactivity`` already uses for the hourly cycle). A read-only lookup,
+    same shape as ``mfa_verified_at`` below -- ``get_current_user`` exposes the result on
+    ``request.state`` for ``rag_app.api.features.inactivity.account_inactivity_notice``;
+    this is what lets that endpoint measure inactivity from BEFORE the current login rather
+    than the just-stamped ``last_login_at``, which would otherwise always read as 0 days old
+    (the bug this fixes)."""
+    row = _row(session, raw)
+    if row is None:
+        return None
+    return row.prior_login_at
 
 
 def mfa_verified_at(
@@ -289,15 +337,20 @@ def rotate(session: Session, raw: str, *, now: dt.datetime | None = None) -> str
     user; ``None`` when ``raw`` does not name a live session (the old ID is still gone,
     whatever the reason — never silently kept). The new row keeps the OLD one's
     ``device_hint`` (T15.2.1) -- a step-up rotation is the same physical device, not a new
-    one to re-derive a hint for (no ``Request`` is threaded through rotate at all). Caller
-    commits."""
+    one to re-derive a hint for (no ``Request`` is threaded through rotate at all) -- and
+    the OLD one's own ``prior_login_at``, for the same
+    reason: a step-up is not a new login, so the inactivity notice's reference point must
+    not reset to "now" just because the session was rotated. Caller commits."""
     moment = now if now is not None else _now()
     row = _row(session, raw)
     if row is None:
         return None
     user = session.scalar(select(User).where(User.id == row.user_id))
     device_hint = row.device_hint
+    prior_login = row.prior_login_at
     _delete_row(session, row.id)
     if user is None:
         return None
-    return create_session(session, user, now=moment, device_hint=device_hint)
+    return create_session(
+        session, user, now=moment, device_hint=device_hint, prior_login_at=prior_login
+    )

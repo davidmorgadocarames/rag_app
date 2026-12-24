@@ -24,7 +24,8 @@ from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
 from rag_app.db.models import User
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.risk import SignupTracker
-from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
+from rag_app.security import hash_token
+from rag_app.sessions import SESSION_COOKIE_NAME, create_session, rotate, set_mfa_verified
 from rag_app.switches.store import accounts_suspend_user_id, set_switch
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
@@ -87,6 +88,36 @@ def _user_headers(db_engine: Engine, *, days_ago: int) -> dict[str, str]:
     }
 
 
+def _user_headers_with_prior_login(
+    db_engine: Engine, *, prior_days_ago: int | None
+) -> dict[str, str]:
+    """Same shape as ``_user_headers`` above, but sets the NEW session's own
+    ``prior_login_at`` directly -- the fixed notice endpoint
+    reads THIS column, never ``users.last_login_at`` (which ``create_session`` has already
+    stamped with "now" by the time any route runs). ``prior_days_ago=None`` leaves it
+    ``NULL`` (first-ever login, ``account_inactivity_notice`` falls back to the account's
+    own ``created_at``)."""
+    email = f"inactive-user-{uuid.uuid4().hex[:10]}@example.test"
+    with Session(db_engine) as session:
+        user = create_verified_user(session, email, "correct horse battery staple 9", role="user")
+        raw = create_session(session, user)
+        session.commit()
+    if prior_days_ago is not None:
+        with db_engine.begin() as conn:
+            conn.execute(
+                text("UPDATE sessions SET prior_login_at = :t WHERE id = :id"),
+                {
+                    "t": dt.datetime.now(dt.UTC) - dt.timedelta(days=prior_days_ago),
+                    "id": hash_token(raw),
+                },
+            )
+    csrf = csrf_token(get_settings().csrf_secret, raw)
+    return {
+        "Cookie": f"{SESSION_COOKIE_NAME}={raw}; {CSRF_COOKIE_NAME}={csrf}",
+        CSRF_HEADER_NAME: csrf,
+    }
+
+
 def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
     email = f"inactive-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
@@ -104,16 +135,79 @@ def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
 
 def test_account_inactivity_notice_is_null_when_not_in_warn_window(db_engine: Engine) -> None:
     client = _client()
-    headers = _user_headers(db_engine, days_ago=1)
+    headers = _user_headers_with_prior_login(db_engine, prior_days_ago=1)
     response = client.get("/account/inactivity-notice", headers=headers)
     assert response.status_code == 200, response.text
     assert response.json()["notice"] is None
 
 
+def test_account_inactivity_notice_is_null_for_a_brand_new_account(db_engine: Engine) -> None:
+    """``prior_login_at`` is ``NULL`` on an account's very first-ever session -- the notice
+    falls back to ``created_at`` (just created, so never "warn")."""
+    client = _client()
+    headers = _user_headers_with_prior_login(db_engine, prior_days_ago=None)
+    response = client.get("/account/inactivity-notice", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["notice"] is None
+
+
+def test_notice_still_shows_after_an_mfa_step_up_rotates_the_session(db_engine: Engine) -> None:
+    """``rotate()`` (the MFA step-up path,
+    ``rag_app.api.admin.mfa_step_up``) must carry the old session's own ``prior_login_at``
+    to the new one, the same way it already keeps ``device_hint`` -- otherwise every
+    step-up throws away the inactivity reference point and the notice disappears right
+    when an admin needs it most."""
+    client = _client()
+    headers = _user_headers_with_prior_login(db_engine, prior_days_ago=95)
+    raw = headers["Cookie"].split(f"{SESSION_COOKIE_NAME}=", 1)[1].split(";", 1)[0]
+    with Session(db_engine) as session:
+        new_raw = rotate(session, raw)
+        session.commit()
+    assert new_raw is not None
+    csrf = csrf_token(get_settings().csrf_secret, new_raw)
+    new_headers = {
+        "Cookie": f"{SESSION_COOKIE_NAME}={new_raw}; {CSRF_COOKIE_NAME}={csrf}",
+        CSRF_HEADER_NAME: csrf,
+    }
+    response = client.get("/account/inactivity-notice", headers=new_headers)
+    assert response.status_code == 200, response.text
+    notice = response.json()["notice"]
+    assert notice is not None
+    assert "inactive" in notice.lower()
+
+
 def test_account_inactivity_notice_is_set_in_warn_window(db_engine: Engine) -> None:
     client = _client()
-    headers = _user_headers(db_engine, days_ago=95)
+    headers = _user_headers_with_prior_login(db_engine, prior_days_ago=95)
     response = client.get("/account/inactivity-notice", headers=headers)
+    assert response.status_code == 200, response.text
+    notice = response.json()["notice"]
+    assert notice is not None
+    assert "inactive" in notice.lower()
+
+
+def test_login_after_long_inactivity_shows_the_notice_on_its_first_call(
+    db_engine: Engine,
+) -> None:
+    """Regression test, exercised through the REAL ``/auth/login`` route (not
+    ``create_session`` called directly, unlike the helpers above) -- reproduces the bug
+    exactly as a browser would trigger it: logging in stamps
+    ``users.last_login_at`` with "now" (``rag_app.sessions.create_session``) BEFORE this
+    test's own call to ``GET /account/inactivity-notice``; the notice must still reflect
+    the inactivity that existed immediately BEFORE this login, not the just-stamped value,
+    or it would never show "on next login" at all (the bug)."""
+    client = _client()
+    email = f"inactive-real-login-{uuid.uuid4().hex[:10]}@example.test"
+    password = "correct horse battery staple 9"
+    with Session(db_engine) as session:
+        user = create_verified_user(session, email, password, role="user")
+        user_id = user.id
+        session.commit()
+    _set_reference(db_engine, user_id, days_ago=95)  # the account's last login was 95 days ago
+    login = client.post("/auth/login", json={"email": email, "password": password})
+    assert login.status_code == 200, login.text
+    # TestClient's own cookie jar already holds the session the login response just set.
+    response = client.get("/account/inactivity-notice")
     assert response.status_code == 200, response.text
     notice = response.json()["notice"]
     assert notice is not None

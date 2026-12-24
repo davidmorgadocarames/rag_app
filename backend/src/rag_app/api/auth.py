@@ -230,6 +230,9 @@ def get_current_user(session: SessionDep, http: Request) -> User:
     http.state.user_id = user.id  # T12.1.6: rate_limit_chat keys on this, not just the IP
     # T12.3.5: admin-grade routes (rag_app.authz.require_permission_and_mfa) read this.
     http.state.mfa_verified_at = session_service.mfa_verified_at(session, cookie_raw)
+    # rag_app.api.features.inactivity.account_inactivity_notice reads this instead of the
+    # just-stamped users.last_login_at.
+    http.state.session_prior_login_at = session_service.prior_login_at(session, cookie_raw)
     return user
 
 

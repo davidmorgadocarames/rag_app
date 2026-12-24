@@ -24,12 +24,23 @@ never duplicates that logic, it only tells the caller WHICH user/IP a given log 
 
 **Retention (DEC-106, 7 days).** :func:`retention_sweep` is the standalone CLI's own query
 below (``python -m rag_app.request_log retain|loop``, run as ``secrag_retention``) -- same
-batched, own-lock/statement-timeout shape as ``rag_app.audit.retention_sweep``. Not yet
-wired into a compose service or a k8s CronJob (self-reported boundary, see this block's own
-report): ``rag_app.purger.py`` already belongs to a concurrently-running sibling block at
-the time this one was written (the orchestration rules' "Concurrency": never edit another running
-block's declared files), so the sweep ships as its own CLI/role first, the same way
-``audit-retention-cronjob.yaml`` shipped suspended ahead of ``audit_events`` existing.
+batched, own-lock/statement-timeout shape as ``rag_app.audit.retention_sweep``.
+
+**Wired via ``rag_app.audit``'s own daily job, not a new one.** At the time this module was
+written, folding the sweep into
+``rag_app.purger.py`` was ruled out because that file belonged to a concurrently-running
+sibling block (the orchestration rules' "Concurrency": never edit another running block's
+declared files) -- this module shipped its own CLI/role first, same shape as
+``audit-retention-cronjob.yaml`` shipping suspended ahead of ``audit_events`` existing. Once
+that concurrency window closed, the natural home turned out to be ``rag_app.audit``'s
+existing daily job rather than a brand-new compose service/role/CronJob: ``request_log``'s
+own grant (migration ``0021_request_log``) is to the exact same ``secrag_retention`` role
+``rag_app.audit``'s own sweep already runs as, so ``rag_app.audit.main``'s ``retain``/``loop``
+commands call this module's :func:`retention_sweep` right after their own, on the same
+connection -- the local compose ``audit-retention`` service and the k8s
+``audit-retention`` CronJob (``deploy/k8s/base/jobs/audit-retention-cronjob.yaml``) now
+retain both tables with no new scheduling primitive. The CLI here (``retain``/``loop``)
+stays, for a manual/ad-hoc run with its own ``--retention-days``/``--batch-size``.
 
 **Wiring into real request paths (T15.15.3, block reqpanel-wire, DEC-129).**
 :func:`record_request_safe` below is the failure-tolerant entry point every real request
@@ -77,14 +88,25 @@ import logging
 import threading
 import uuid
 from dataclasses import dataclass
+from types import ModuleType
 
 from sqlalchemy import Engine, create_engine, delete, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from rag_app import metrics
 from rag_app.db.models import RequestLog
 
 logger = logging.getLogger("rag_app.request_log.store")
+
+# This module is now imported, at module level, by `rag_app.audit` (the slim jobs image's
+# `audit-retention` CLI/CronJob) -- same reasoning and shape as
+# `rag_app.erasure`/`rag_app.purger`'s own guard: the slim jobs image
+# (`requirements-jobs.txt`) has no `prometheus_client` at all, so this import must degrade
+# to a no-op rather than make the whole jobs image's retention job unimportable.
+_metrics: ModuleType | None
+try:
+    from rag_app import metrics as _metrics
+except ImportError:  # pragma: no cover - exercised by the jobs image, not this venv
+    _metrics = None
 
 # DEC-106 (2026-12-10 19:16): 7 days, configurable -- change this constant and nowhere else
 # (same "module constant is the one source of truth" convention as rag_app.audit.
@@ -225,7 +247,8 @@ def record_request_safe(
             )
             session.commit()
     except Exception as exc:  # noqa: BLE001 - best-effort, see docstring
-        metrics.REQUEST_LOG_WRITE_FAILED_TOTAL.inc()
+        if _metrics is not None:  # no-op in the slim jobs image (no prometheus_client)
+            _metrics.REQUEST_LOG_WRITE_FAILED_TOTAL.inc()
         logger.warning("request_log row not written (kind=%s): %s", kind, type(exc).__name__)
 
 
@@ -275,10 +298,19 @@ def delete_request_for_test(session: Session, request_id: uuid.UUID) -> None:
 
 # --- retention (age-based, no X3 purge step: this is NOT a per-user batch) -----------------
 
+# No `FOR UPDATE SKIP LOCKED` here -- same reasoning as
+# `rag_app.audit`'s own `_RETENTION_SQL`: `secrag_retention` only has SELECT + DELETE
+# (migration 0021), and Postgres requires the UPDATE privilege for the row-lock a `SELECT
+# ... FOR UPDATE` takes, not just SELECT. The lock bought nothing real anyway -- this sweep
+# runs in the SAME scheduled, non-concurrent job as the audit_events one above
+# (`concurrencyPolicy: Forbid` on the k8s CronJob; one compose instance); a manual overlap
+# is still possible but harmless, same reasoning as `rag_app.audit`'s own comment -- the
+# `DELETE` statement below locks exactly the rows it removes regardless, so an overlapping
+# run just waits and deletes fewer rows (already gone), never errors or double-deletes.
 _RETENTION_SQL = """
     WITH victim AS (
         SELECT id FROM request_log WHERE created_at < now() - make_interval(days => :days)
-         LIMIT :n FOR UPDATE SKIP LOCKED)
+         LIMIT :n)
     DELETE FROM request_log WHERE id IN (SELECT id FROM victim)
 """
 
@@ -304,7 +336,8 @@ def retention_sweep(
     return deleted
 
 
-# --- CLI (not yet wired into a compose service/CronJob -- see this module's own docstring) --
+# --- CLI (the scheduled run is rag_app.audit's own daily job calling retention_sweep above
+# directly -- this CLI is for a manual/ad-hoc run; see this module's own docstring) ----------
 
 
 def main(argv: list[str] | None = None) -> int:

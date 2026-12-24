@@ -1,17 +1,21 @@
-# Audit retention CronJob (T16.1.6) -- KNOWN BOUNDARY, self-reported per the orchestrator's
-# instruction (DEC-051's same spirit): Phase 15's "audit log = append-only Postgres table"
-# (D15.2, the project plan's 15.2) has NOT merged to `main` yet as of this branch's base (confirmed:
-# no audit_log table in backend/src/rag_app/db/models.py, no retention CLI command anywhere in
-# backend/src/rag_app -- grepped the real repo, read-only, before writing this file). There is
-# today no table to retain and no command to run against it. `suspend: true` ships the manifest
-# SHAPE now (so kustomize build/kubeconform/kube-linter exercise it, and the CronJob exists and
-# is ready the moment Phase 15 lands) without pretending it does real work it cannot do yet.
-# The command below is a PLACEHOLDER module path (`rag_app.audit retain`) that does not exist
-# yet -- whichever Phase-15 block adds the real audit log + retention command must (a) implement
-# that module/command and (b) flip `suspend` to `false` here. Schedule mirrors the purge
-# CronJob's cadence class (daily, not hourly -- retention is a housekeeping sweep, not a
-# user-facing SLA) at 02:00, ahead of the CNPG ScheduledBackup's 03:00 (T16.1.4) so a backup
-# always reflects the already-retained state.
+# Audit + request_log retention CronJob (T16.1.6; command/secret/boundary updated to cover
+# request_log too). The module and command now genuinely exist (`rag_app.audit.main`'s
+# `retain` sweeps `audit_events` AND `request_log` -- same `secrag_retention` role both
+# tables already grant, see `rag_app.audit`'s own module docstring) -- the ORIGINAL reason
+# this CronJob shipped suspended (no table, no command) no longer applies.
+#
+# KNOWN BOUNDARY, still self-reported, for a DIFFERENT reason now: `suspend: true` stays
+# until (a) a real `SECRAG_RETENTION_DATABASE_URL` value is sealed into the `app-secrets`
+# SealedSecret (same shape as `SECRAG_PURGER_DATABASE_URL` below/in `purge-cronjob.yaml`) --
+# only the cluster-owning orchestrator can run `kubeseal` against the live controller, not an
+# agent — and (b) the real (non-`:placeholder`) jobs image lands (tracked separately).
+# `DATABASE_URL` below already points at the least-privilege
+# key name (not the DB owner's `secrag-db-credentials`, which this file used as a stand-in
+# placeholder before either table/command existed) -- `roles-job.yaml` already wires
+# `SECRAG_RETENTION_PASSWORD` (optional) so the role gets LOGIN the moment that same secret
+# value exists. Schedule mirrors the purge CronJob's cadence class (daily, not hourly --
+# retention is a housekeeping sweep, not a user-facing SLA) at 02:00, ahead of the CNPG
+# ScheduledBackup's 03:00 (T16.1.4) so a backup always reflects the already-retained state.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -21,7 +25,7 @@ metadata:
     app.kubernetes.io/name: audit-retention
     app.kubernetes.io/part-of: secrag
   annotations:
-    secrag.io/known-boundary: "suspended until Phase 15's audit_log table + retention command land (see this file's header comment)"
+    secrag.io/known-boundary: "suspended pending a sealed SECRAG_RETENTION_DATABASE_URL value and the real jobs image (see this file's header comment)"
 spec:
   schedule: "0 2 * * *"
   suspend: true
@@ -53,8 +57,8 @@ spec:
                 - name: DATABASE_URL
                   valueFrom:
                     secretKeyRef:
-                      name: secrag-db-credentials
-                      key: database-url
+                      name: app-secrets
+                      key: SECRAG_RETENTION_DATABASE_URL
               resources:
                 requests:
                   cpu: 50m

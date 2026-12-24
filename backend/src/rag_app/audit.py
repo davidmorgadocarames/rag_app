@@ -29,6 +29,19 @@ pseudonymisation step (nulls ``user_id``, row kept) -- see that module.
 **Retention (T15.3.4).** ``retention_sweep`` below is the daily audit-retention Job's own
 query (``secrag_retention``, ``DELETE`` only) -- age-based, same shape as
 ``rag_app.lockout.purge_expired_lockouts``.
+
+**Also retains ``request_log``.** The
+``retain``/``loop`` CLI below runs ``rag_app.request_log.store.retention_sweep`` right after
+its own ``audit_events`` sweep, on the SAME connection/engine. ``request_log``'s own grant
+(migration ``0021_request_log``) is to this exact same ``secrag_retention`` role -- bundling
+both age-based sweeps onto this one daily job/CronJob needs no new DB role, no new compose
+service and no new CronJob, only this one extra function call. This mirrors
+``rag_app.purger``'s own "ride one schedule, several sweeps" shape (its hourly loop also
+runs the login-lockout/signup-invite/export/alert sweeps), but keyed on the *retention* role
+here rather than the *purge* role: ``request_log`` was deliberately NOT folded into
+``rag_app.purger`` instead (see ``docs/adr/adr_phase15_requests_panel.md``'s retention
+paragraph) because that would need widening ``secrag_purger``'s own grant to include a
+``DELETE`` it has no other reason to hold -- one role, one reason, per ``db/roles.sql``.
 """
 
 from __future__ import annotations
@@ -41,6 +54,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
 from rag_app.db.models import AuditEvent
+from rag_app.request_log import store as request_log_store
 
 # --- event types (T15.3.2) -----------------------------------------------------------------
 
@@ -164,10 +178,23 @@ def record_event(
 
 AUDIT_RETENTION_DAYS = 90
 
+# No `FOR UPDATE SKIP LOCKED` here: Postgres treats the
+# row-lock a `SELECT ... FOR UPDATE` takes as requiring the UPDATE privilege, not just
+# SELECT -- and `secrag_retention` (the role this actually runs as, in compose and the k8s
+# CronJob) only ever gets SELECT + DELETE (migrations 0010/0021), by design, so this role
+# must never gain UPDATE just to run its own sweep. The lock bought nothing real anyway:
+# the k8s CronJob is `concurrencyPolicy: Forbid` and the compose service is a single
+# instance, so no SCHEDULED second sweep ever runs concurrently to skip past -- a manual
+# overlap (`kubectl create job --from=cronjob/...`, `compose run ... retain` while the
+# scheduled one is mid-run) is still possible, but harmless: the `DELETE` statement below
+# takes its own row lock on exactly the rows it removes, so an overlapping run just waits
+# and then deletes fewer rows (already gone by the time it gets there), never errors and
+# never double-deletes (confirmed against a real Postgres 16: `SELECT ... FOR UPDATE SKIP
+# LOCKED` as a SELECT+DELETE-only role raises `permission denied for table`).
 _RETENTION_SQL = """
     WITH victim AS (
         SELECT id FROM audit_events WHERE created_at < now() - make_interval(days => :days)
-         LIMIT :n FOR UPDATE SKIP LOCKED)
+         LIMIT :n)
     DELETE FROM audit_events WHERE id IN (SELECT id FROM victim)
 """
 
@@ -193,7 +220,20 @@ def retention_sweep(
     return deleted
 
 
-# --- CLI (the local compose loop + the Azure daily Job) -------------------------------------
+# --- CLI (the local compose loop + the k8s daily CronJob) -----------------------------------
+
+
+def _run_retention_once(engine: Engine, *, retention_days: int, batch_size: int) -> None:
+    """One pass of every age-based sweep this daily job owns -- ``audit_events`` (this
+    module's own table) then ``request_log``, both as ``secrag_retention``, same
+    connection. Each sweep prints its own count so a log reader can tell the two apart."""
+    deleted = retention_sweep(engine, retention_days=retention_days, batch_size=batch_size)
+    print(f"audit retention: {deleted} row(s) deleted (older than {retention_days} d)")
+    rl_deleted = request_log_store.retention_sweep(engine)
+    print(
+        f"request_log retention: {rl_deleted} row(s) deleted (older than "
+        f"{request_log_store.REQUEST_LOG_RETENTION_DAYS} d)"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -205,10 +245,10 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="python -m rag_app.audit")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    retain = sub.add_parser("retain", help="one retention sweep over audit_events")
+    retain = sub.add_parser("retain", help="one retention sweep over audit_events and request_log")
     retain.add_argument("--retention-days", type=int, default=AUDIT_RETENTION_DAYS)
     retain.add_argument("--batch-size", type=int, default=1000)
-    loop = sub.add_parser("loop", help="run the retention sweep every --interval seconds")
+    loop = sub.add_parser("loop", help="run the retention sweeps every --interval seconds")
     loop.add_argument("--interval", type=int, default=86400)
     loop.add_argument("--retention-days", type=int, default=AUDIT_RETENTION_DAYS)
     loop.add_argument("--batch-size", type=int, default=1000)
@@ -217,16 +257,14 @@ def main(argv: list[str] | None = None) -> int:
     engine = make_engine()
     try:
         if args.cmd == "retain":
-            deleted = retention_sweep(
+            _run_retention_once(
                 engine, retention_days=args.retention_days, batch_size=args.batch_size
             )
-            print(f"audit retention: {deleted} row(s) deleted (older than {args.retention_days} d)")
             return 0
         while True:  # loop: the local compose runner
-            deleted = retention_sweep(
+            _run_retention_once(
                 engine, retention_days=args.retention_days, batch_size=args.batch_size
             )
-            print(f"audit retention: {deleted} row(s) deleted (older than {args.retention_days} d)")
             sys.stdout.flush()
             time.sleep(max(1, args.interval))
     finally:

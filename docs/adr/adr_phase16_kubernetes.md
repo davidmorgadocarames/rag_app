@@ -294,6 +294,21 @@ manifest SHAPE now with `suspend: true` and an explicit `secrag.io/known-boundar
 referencing a placeholder `rag_app.audit retain` module path that does not exist yet — whichever
 Phase-15 block adds the real table/command must also flip `suspend` to `false` here.
 
+**Update (historical paragraph above left as written):** the table and the
+`rag_app.audit retain`/`loop` command exist now (the `audit_events` retention work plus the
+original audit work), and a later fix also
+wired `request_log`'s own retention sweep into this same command/role. `suspend` is still
+`true`, but for a different, narrower reason now: `audit-retention-cronjob.yaml`'s
+`DATABASE_URL` was switched from the DB owner's `secrag-db-credentials` secret (a
+placeholder stand-in, never least-privilege) to the correct `app-secrets` /
+`SECRAG_RETENTION_DATABASE_URL` key — which has not been sealed into the live cluster's
+`app-secrets` SealedSecret yet (only the orchestrator, who holds the Sealed Secrets
+controller, can run `kubeseal` for that) — same `optional: true` pattern `roles-job.yaml`
+already uses for `SECRAG_PURGER_PASSWORD`/`SECRAG_BACKUP_PASSWORD` now covers
+`SECRAG_RETENTION_PASSWORD` too, so the role is ready to get `LOGIN` the moment that value
+exists. `suspend` flips to `false` once that secret is sealed AND the real
+(non-`:placeholder`) jobs image lands.
+
 **Self-reported boundary (namespace bug, found by the cluster smoke, not a design review).** A
 `configMapGenerator`-produced ConfigMap (`roles-scripts`) has no `metadata.namespace` of its own
 (generators never set one) — on `kubectl apply` it silently landed in the cluster's `default`

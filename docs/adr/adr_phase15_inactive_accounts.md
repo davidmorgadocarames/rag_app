@@ -121,3 +121,37 @@ documented exception, flagged for a one-line relocation once that block merges.
   a new category of exposed data.
 - ~~BFF allow-list placement is a temporary exception~~ — **closed in fix round 1** (see
   "Decision" above): relocated to `bffRoutesFeatures.ts` once `dsar-export` merged.
+
+## Update — fix: the notice never actually showed on login
+
+**The bug.** `rag_app.sessions.create_session` stamps `users.last_login_at` with "now" as
+part of THIS VERY login (see that function's own comment, lines 131-139 at the time this
+block started) — before this login's own `GET /account/inactivity-notice` call could ever
+read the OLD value. The self-reported boundary above ("a user who never logs back in during
+their own warn window never sees it") undersold the real defect: a user who DID log back in
+during the warn window *also* never saw it, because the column they were inactive against
+was already overwritten by the very login that was supposed to trigger the notice. The
+"notice on next login" this ADR's own title promises never fired for anyone, on any login.
+
+**The fix.** A new nullable `sessions.prior_login_at` column (migration `0025`): `create_
+session` reads the account's CURRENT `last_login_at` BEFORE overwriting it and copies that
+old value onto the new session row, once, at creation — no new PII, the exact same
+timestamp merely captured one step earlier. `rag_app.api.auth.get_current_user` exposes it
+on `request.state.session_prior_login_at` (same mechanism as `mfa_verified_at` just above
+it); `account_inactivity_notice` reads that instead of `users.last_login_at` directly,
+falling back to the account's own `created_at` only for a first-ever session (same "never
+logged in" convention `run_inactivity_cycle` already uses). See `backend/tests/
+test_inactive_accounts_api.py::test_login_after_long_inactivity_shows_the_notice_on_its_
+first_call` for the end-to-end regression (through the real `/auth/login` route, not
+`create_session` called directly).
+
+**Rollout boundary, fixed round 2.** The new column starts NULL on every session row that
+already existed when migration `0025` runs — left as-is, the fallback above would treat
+those as "first-ever session" and could show a false notice against the account's
+`created_at`. `0025`'s own `upgrade()` now backfills those rows from `users.last_login_at`,
+the only value still on hand; see the migration's own docstring for why that value can only
+under-report inactivity, never produce a false notice. The backfill runs once, at migration
+time: a session the OLD image still inserts during the short revision-swap window (after
+`0025` has run but before every old instance is stopped) is created by code that never sets
+this column, so it stays NULL — accepted, since that window is on the order of a rollout's
+own duration, not a lasting gap.

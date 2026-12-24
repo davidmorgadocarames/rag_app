@@ -158,9 +158,14 @@ services:
 
   # The audit-retention sweep (T15.3.4): the local runner of the Azure daily retention Job —
   # same slim jobs image, least-privilege role `secrag_retention` (DELETE on audit_events
-  # only, LOGIN only when SECRAG_RETENTION_PASSWORD is set). One run every
+  # AND request_log only, LOGIN only when SECRAG_RETENTION_PASSWORD is set). One run every
   # AUDIT_RETENTION_INTERVAL_SECONDS (default 86400): old audit_events rows age out without
-  # manual action.
+  # manual action. The SAME run also sweeps
+  # `request_log` (7-day retention) now -- `rag_app.audit.main`'s `retain`/`loop` commands
+  # call `rag_app.request_log.store.retention_sweep` right after their own sweep, since
+  # `request_log`'s own grant (migration 0021) is to this exact role already; no new
+  # service/role was needed, only the extra call (see `rag_app.audit`'s own module
+  # docstring).
   audit-retention:
     build:
       context: ./backend
