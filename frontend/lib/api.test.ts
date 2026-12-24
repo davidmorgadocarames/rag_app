@@ -255,40 +255,120 @@ test("adminFeatures (a GET): an ambiguous 503 is retried automatically even thou
   assert.equal(calls, 2);
 });
 
-// --- single-use MFA code submissions never auto-retry (neverRetry) --------------------
+// --- single-use MFA code submissions: wake first, then send exactly once (neverRetry) -----
 //
-// Fails on the pre-fix code: a "safe" classification (status === null, the browser's own
-// fetch to the same-origin route itself failed) used to be retried unconditionally,
-// whatever the HTTP method -- harmless for login() (a password resend has no side effect
-// either way) but wrong for a call that claims a single-use TOTP/recovery code, where a
-// resend after the first attempt actually reached the backend turns a real success into a
-// confusing "already used" failure.
+// Fails on the pre-fix code in two different ways:
+//  - the actual single-use submission (below the probe) must never be resubmitted
+//    automatically, whatever its failure looks like -- a "safe" classification (status ===
+//    null, the browser's own fetch to the same-origin route itself failed) used to be
+//    retried unconditionally, whatever the HTTP method, which is wrong for a call that
+//    claims a single-use TOTP/recovery code (a resend after the first attempt actually
+//    reached the backend turns a real success into a confusing "already used" failure).
+//  - a bare `neverRetry: true` ALSO used to swallow the cold-start "waking" banner outright
+//    on a genuine cold start, because it bypasses the whole retry loop on the very first
+//    failure -- these calls now probe `GET /auth/me` first (freely retried, like any other
+//    idempotent call) so the banner still shows, and only send the real code once that
+//    probe proves the backend is awake.
 
-test("loginMfa: a 'safe' failure (no response at all) is never auto-retried -- one attempt only", async () => {
-  const original = globalThis.fetch;
-  let calls = 0;
-  globalThis.fetch = (async () => {
-    calls += 1;
-    throw new TypeError("fetch failed"); // status === null, classified "safe"
+function mfaFetchStub(
+  probeResponse: () => Response,
+  realResponse: () => Response,
+): { fetch: typeof fetch; probeCalls: () => number; realCalls: () => number } {
+  let probeCalls = 0;
+  let realCalls = 0;
+  const fetchImpl = (async (url: string | URL | Request) => {
+    if (String(url) === "/api/auth/me") {
+      probeCalls += 1;
+      return probeResponse();
+    }
+    realCalls += 1;
+    return realResponse();
   }) as typeof fetch;
+  return { fetch: fetchImpl, probeCalls: () => probeCalls, realCalls: () => realCalls };
+}
+
+const warmMeResponse = () =>
+  new Response(JSON.stringify({ id: "u1", email: "a@b.test", email_verified: true, mfa_enabled: true }), {
+    status: 200,
+  });
+
+test("mfaEnroll: common case -- a warm backend, one probe, one enrol call, no waking banner", async () => {
+  const original = globalThis.fetch;
+  const stub = mfaFetchStub(warmMeResponse, () =>
+    new Response(JSON.stringify({ secret: "abc", provisioning_uri: "otpauth://x" }), { status: 200 }),
+  );
+  globalThis.fetch = stub.fetch;
+  let waking = false;
+  try {
+    const result = await mfaEnroll("hunter2x", undefined, { onWaking: () => (waking = true) });
+    assert.equal(result.secret, "abc");
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(stub.probeCalls(), 1);
+  assert.equal(stub.realCalls(), 1);
+  assert.equal(waking, false);
+});
+
+test("loginMfa: backend asleep then wakes -- onWaking/onRecovered fire via the probe, the code is still sent exactly once", async () => {
+  const original = globalThis.fetch;
+  let probeAttempt = 0;
+  const stub = mfaFetchStub(
+    () => {
+      probeAttempt += 1;
+      return probeAttempt < 3
+        ? new Response(JSON.stringify({ detail: "upstream unreachable" }), { status: 502 })
+        : warmMeResponse();
+    },
+    () => new Response(JSON.stringify({ detail: "ok" }), { status: 200 }),
+  );
+  globalThis.fetch = stub.fetch;
+  const { now, sleep } = fakeClock();
+  let waking = false;
+  let recovered = false;
+  try {
+    const result = await loginMfa("123456", {
+      now,
+      sleep,
+      onWaking: () => (waking = true),
+      onRecovered: () => (recovered = true),
+    });
+    assert.equal(result.detail, "ok");
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(stub.probeCalls(), 3, "the probe retries until the backend wakes up");
+  assert.equal(stub.realCalls(), 1, "the single-use code is still submitted exactly once");
+  assert.equal(waking, true);
+  assert.equal(recovered, true);
+});
+
+test("mfaConfirm: the wake probe never recovers -- the single-use code is never sent at all", async () => {
+  const original = globalThis.fetch;
+  const stub = mfaFetchStub(
+    () => new Response(JSON.stringify({ detail: "upstream timed out" }), { status: 502 }),
+    () => new Response(JSON.stringify({ detail: "ok" }), { status: 200 }),
+  );
+  globalThis.fetch = stub.fetch;
+  const { now, sleep } = fakeClock();
   try {
     await assert.rejects(
-      () => loginMfa("123456"),
-      (err: unknown) => err instanceof ApiError && err.status === undefined,
+      () => mfaConfirm("123456", "hunter2x", { now, sleep, budgetMs: 3_000 }),
+      (err: unknown) => err instanceof WakeUpError && err.phase === "exhausted",
     );
   } finally {
     globalThis.fetch = original;
   }
-  assert.equal(calls, 1, "a single-use code must never be resubmitted automatically");
+  assert.ok(stub.probeCalls() > 1, "the probe retries before giving up");
+  assert.equal(stub.realCalls(), 0, "a single-use code must never be sent while the backend cannot be proven awake");
 });
 
-test("mfaStepUp/mfaConfirm/mfaEnroll: the same 'safe' failure is never auto-retried either", async () => {
+test("mfaStepUp/mfaConfirm/mfaEnroll: after a warm probe, a 'safe'-looking failure on the real call (e.g. a network drop mid-request) is still never auto-retried", async () => {
   const original = globalThis.fetch;
-  let calls = 0;
-  globalThis.fetch = (async () => {
-    calls += 1;
+  const stub = mfaFetchStub(warmMeResponse, () => {
     throw new TypeError("fetch failed");
-  }) as typeof fetch;
+  });
+  globalThis.fetch = stub.fetch;
   try {
     await assert.rejects(() => mfaStepUp("123456"));
     await assert.rejects(() => mfaConfirm("123456", "hunter2x"));
@@ -296,7 +376,29 @@ test("mfaStepUp/mfaConfirm/mfaEnroll: the same 'safe' failure is never auto-retr
   } finally {
     globalThis.fetch = original;
   }
-  assert.equal(calls, 3, "exactly one attempt per call, never a retry");
+  assert.equal(stub.probeCalls(), 3, "one warm probe per call");
+  assert.equal(stub.realCalls(), 3, "exactly one real attempt per call, never a retry");
+});
+
+test("loginMfa: a double click fires two independent single-use attempts, neither one internally retried", async () => {
+  const original = globalThis.fetch;
+  let realCalls = 0;
+  const stub = mfaFetchStub(warmMeResponse, () => {
+    realCalls += 1;
+    return realCalls === 1
+      ? new Response(JSON.stringify({ detail: "ok" }), { status: 200 })
+      : new Response(JSON.stringify({ detail: "code already used" }), { status: 409 });
+  });
+  globalThis.fetch = stub.fetch;
+  try {
+    const [first, second] = await Promise.allSettled([loginMfa("123456"), loginMfa("123456")]);
+    assert.equal(first.status, "fulfilled");
+    assert.equal(second.status, "rejected");
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(stub.probeCalls(), 2, "each click runs its own probe");
+  assert.equal(stub.realCalls(), 2, "each click sends its own single attempt -- neither one is auto-resent");
 });
 
 function sseBody(...lines: string[]): ReadableStream<Uint8Array> {

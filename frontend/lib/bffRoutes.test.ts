@@ -133,7 +133,12 @@ function stripApiPrefix(url: string): string {
   return url.slice(4) || "/";
 }
 
-/** Runs `invoke`, capturing the single upstream (method, path) its mocked `fetch` used. */
+/** Runs `invoke`, capturing the upstream (method, path) its mocked `fetch` used -- the LAST
+ * one when `invoke` makes more than one (the single-use MFA calls now send a harmless
+ * `GET /auth/me` wake-up probe first, see api.ts's `requestOnceAfterWake`; the probe's own
+ * path is already covered by the plain allow-list assertions above and by `me`'s own entry
+ * in ROUTE_CALLS below, so the route this guard actually cares about per invocation is the
+ * one `invoke` itself names -- its real, final call). */
 async function captureRoute(invoke: () => Promise<unknown>): Promise<CapturedCall> {
   const calls: CapturedCall[] = [];
   const original = globalThis.fetch;
@@ -155,8 +160,8 @@ async function captureRoute(invoke: () => Promise<unknown>): Promise<CapturedCal
   } finally {
     globalThis.fetch = original;
   }
-  assert.equal(calls.length, 1, "expected exactly one fetch call for this invocation");
-  return calls[0];
+  assert.ok(calls.length >= 1, "expected at least one fetch call for this invocation");
+  return calls[calls.length - 1];
 }
 
 // Every api.ts export that reaches the BFF, paired with one representative, valid-shaped

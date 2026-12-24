@@ -5,7 +5,7 @@
 // `__Host-secrag_csrf` cookie on every state-changing request.
 
 import { consumeChatStream, refusedStream } from "./chatStream.ts";
-import { classifyWakeSignal, WakeUpError, withWakeRetry } from "./wakeUp.ts";
+import { classifyWakeSignal, wakeThenRunOnce, WakeUpError, withWakeRetry } from "./wakeUp.ts";
 
 // --- CSRF (P12-D2): pure, DOM-light helpers so they stay directly testable -----------------
 
@@ -186,6 +186,33 @@ export async function request<T>(
   });
 }
 
+// Follow-up fix: `neverRetry: true` alone (as every single-use MFA call below needs) also
+// swallowed the cold-start "waking" banner, because it bypasses the classify/retry loop on
+// the VERY FIRST failure too (see wakeUp.ts's own `neverRetry` doc). This wrapper proves the
+// backend is awake FIRST, with one harmless `GET /auth/me` probe sent through the ordinary
+// safe/idempotent retry loop (so `onWaking`/`onRecovered` fire exactly as they do for any
+// other call while cold-starting), and only once that probe succeeds does it send the real
+// request -- still exactly once, still never resent whatever that single attempt's failure
+// looks like. `GET /auth/me` is deliberately reused as the probe rather than a dedicated
+// health route: every one of these four calls already requires a cookie that resolves on
+// that exact route (it sits on every MFA-gated allow-list these calls need to pass through,
+// see auth.py's MFA_ENROLL_ALLOWED_ROUTES/LOGIN_MFA_ALLOWED_ROUTES), so a session that cannot
+// reach it would not reach the real route either.
+function requestOnceAfterWake<T>(path: string, options: RequestInit, wake: WakeHooks): Promise<T> {
+  const method = (options.method ?? "GET").toUpperCase();
+  return wakeThenRunOnce({
+    probe: () => doRequest<UserInfo>("/auth/me", {}, "GET"),
+    classifyProbeError: (err) =>
+      err instanceof ApiError ? classifyWakeSignal(err.status ?? null, err.message) : "none",
+    payload: () => doRequest<T>(path, options, method),
+    onWaking: wake.onWaking,
+    onRecovered: wake.onRecovered,
+    budgetMs: wake.budgetMs,
+    now: wake.now,
+    sleep: wake.sleep,
+  });
+}
+
 // T12.4.4: a generic 202, no session/token any more -- the caller never learns whether the
 // address was new or already registered (only the real owner, by email, does).
 // T15.9.4/T15.9.5 (DEC-072 = D1): `invite` is the one-time token from a `/register?invite=…`
@@ -238,19 +265,19 @@ export function login(
 // T15.24.1: the second step of a login for an account that already has MFA enabled -- the
 // SAME session cookie `login()` just set, now carrying a TOTP/recovery code.
 //
-// `neverRetry: true` (found running the e2e suite for real, under host load): a TOTP/
-// recovery code is single-use, so unlike `login()` (idempotent: true, a password resend has
-// no side effect either way) this call must never be resent automatically even on a "safe"
-// classification (status === null, the browser's own fetch to this same-origin route
-// failed to come back) -- under heavy local resource contention the route can genuinely
-// have already reached the backend and claimed the code before the response made it back,
-// so "safe" is not a guarantee here the way it is for a true network-level failure. A
-// single real failure surfaces immediately; the user types a fresh code.
-export function loginMfa(code: string): Promise<{ detail: string }> {
-  return request(
+// The code itself is still sent exactly once, never auto-retried (found running the e2e
+// suite for real, under host load: a TOTP/recovery code is single-use, and unlike `login()`
+// -- idempotent: true, a password resend has no side effect either way -- even a "safe"
+// classification here is not a guarantee a resend is harmless: under heavy local resource
+// contention the route can genuinely have already reached the backend and claimed the code
+// before the response made it back). `requestOnceAfterWake` (see its own comment above)
+// wraps that single attempt with a wake-up probe first, so a genuine cold start still shows
+// the banner instead of a bare failure.
+export function loginMfa(code: string, wake: WakeHooks = {}): Promise<{ detail: string }> {
+  return requestOnceAfterWake(
     "/auth/login/mfa",
     { method: "POST", body: JSON.stringify({ code }) },
-    { neverRetry: true },
+    wake,
   );
 }
 
@@ -381,37 +408,46 @@ export interface MfaConfirmResponse {
 // `require_fresh_reauth`) -- T13.7.4/DEBT-051's `code` stays optional, required only to
 // re-enrol an ALREADY-ENABLED record (the backend's `MfaEnrollRequest.code`, DEC-041),
 // omitted entirely for first-time enrolment, where there is nothing yet to prove.
-// `neverRetry: true` on all three calls below, same reasoning as `loginMfa`: the
+// `requestOnceAfterWake` on all three calls below, same reasoning as `loginMfa`: the
 // re-enrolment `code`/confirm `code`/step-up `code` are each a single-use atomic claim --
-// an automatic "safe" retry could resubmit one that the backend already consumed on an
-// attempt whose own response just failed to come back in time, turning a real success into
-// a confusing "already used" failure.
-export function mfaEnroll(currentPassword: string, code?: string): Promise<MfaEnrollResponse> {
-  return request(
+// an automatic retry could resubmit one that the backend already consumed on an attempt
+// whose own response just failed to come back in time, turning a real success into a
+// confusing "already used" failure -- but the backend is still proven awake FIRST, so a
+// genuine cold start shows the same banner every other call gets.
+export function mfaEnroll(
+  currentPassword: string,
+  code?: string,
+  wake: WakeHooks = {},
+): Promise<MfaEnrollResponse> {
+  return requestOnceAfterWake(
     "/account/mfa/enroll",
     {
       method: "POST",
       body: JSON.stringify(code ? { current_password: currentPassword, code } : { current_password: currentPassword }),
     },
-    { neverRetry: true },
+    wake,
   );
 }
 
 // T15.24.2: `currentPassword` is now required (the backend's `require_fresh_reauth`) --
 // confirm is the step that actually turns MFA on.
-export function mfaConfirm(code: string, currentPassword: string): Promise<MfaConfirmResponse> {
-  return request(
+export function mfaConfirm(
+  code: string,
+  currentPassword: string,
+  wake: WakeHooks = {},
+): Promise<MfaConfirmResponse> {
+  return requestOnceAfterWake(
     "/account/mfa/confirm",
     { method: "POST", body: JSON.stringify({ code, current_password: currentPassword }) },
-    { neverRetry: true },
+    wake,
   );
 }
 
-export function mfaStepUp(code: string): Promise<{ detail: string }> {
-  return request(
+export function mfaStepUp(code: string, wake: WakeHooks = {}): Promise<{ detail: string }> {
+  return requestOnceAfterWake(
     "/account/mfa/step-up",
     { method: "POST", body: JSON.stringify({ code }) },
-    { neverRetry: true },
+    wake,
   );
 }
 

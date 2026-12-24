@@ -2302,3 +2302,39 @@ checks could not reach):**
   one-account-per-concurrent-consumer pattern fix round 1 already used for
   `E2E_SESSIONS_ADMIN_EMAIL`/`E2E_NONADMIN_ENROLL_EMAIL` — `wakeup.spec.ts` itself keeps its
   original account, now used by that one file alone.
+
+**Follow-up: the single-use MFA calls' `neverRetry` also silently dropped the cold-start
+"waking" banner (frontend/lib/wakeUp.ts, lib/api.ts).** `loginMfa`/`mfaEnroll`/
+`mfaConfirm`/`mfaStepUp` pass `neverRetry: true` to `withWakeRetry` so a single-use TOTP/
+recovery code is never resubmitted automatically (see the earlier reasoning above for
+`loginMfa`). A re-check after this block closed found that `neverRetry` bypasses the whole
+classify/retry loop on the VERY FIRST failure too -- it never reaches the step that flips
+into the "waking" state at all, so a genuine cold start on one of these four calls surfaced
+as a bare, unexplained failure instead of the same banner every other call shows.
+
+Fix: `wakeThenRunOnce` (`lib/wakeUp.ts`) sends a harmless, freely-retryable `GET /auth/me`
+probe first -- through the ordinary safe/idempotent retry loop, so `onWaking`/`onRecovered`
+fire exactly as they do anywhere else -- and only once that probe resolves does it send the
+real request, still exactly once, still never resent whatever that single attempt's own
+failure looks like. `GET /auth/me` is reused as the probe rather than a dedicated health
+route because it already sits on every allow-list these four calls themselves need to pass
+through (`MFA_ENROLL_ALLOWED_ROUTES`/`LOGIN_MFA_ALLOWED_ROUTES` in `rag_app/api/auth.py`): a
+session that cannot reach it would not reach the real route either, so the probe adds no new
+failure mode of its own. If the probe never recovers within the budget, the real request is
+never even attempted (a `WakeUpError` propagates instead) -- a single-use code is still only
+ever one HTTP attempt, just now preceded by one that is safe to repeat.
+
+Self-reported boundaries:
+- This doubles the request count for a WARM backend too (one `GET /auth/me` plus the real
+  call, where there used to be only the real call) -- an accepted, small, same-origin round
+  trip, not a behaviour change worth a setting; nothing in these four flows is
+  latency-sensitive enough to justify skipping the probe just because the common case is
+  already warm.
+- `loginMfa`/`mfaEnroll`/`mfaConfirm`/`mfaStepUp` now ACCEPT an optional wake-hooks parameter
+  (so `onWaking`/`onRecovered` CAN fire), but none of their three call sites
+  (`frontend/app/login/LoginPanel.tsx`'s MFA step, `frontend/app/account/security/page.tsx`,
+  `frontend/app/account/export/page.tsx`) pass one yet -- each already wires a visible
+  waking banner into its OTHER calls (`login()`, `me()`), so the mechanism this fix adds is
+  ready to use, but a real user still sees no banner on these four specific calls until a
+  follow-up wires it. Out of this fix's own scope (a library-layer correction, not a UI
+  change); flagged for whichever block next touches those three files.

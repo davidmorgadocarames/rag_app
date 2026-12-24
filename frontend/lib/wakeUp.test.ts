@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { backoffDelayMs, classifyWakeSignal, WakeUpError, withWakeRetry } from "./wakeUp.ts";
+import {
+  backoffDelayMs,
+  classifyWakeSignal,
+  wakeThenRunOnce,
+  WakeUpError,
+  withWakeRetry,
+} from "./wakeUp.ts";
 
 // --- classifyWakeSignal (pure) -----------------------------------------------------------
 
@@ -223,4 +229,141 @@ test("withWakeRetry: neverRetry still lets a genuine success through on the firs
   });
   assert.equal(result, "ok");
   assert.equal(calls, 1);
+});
+
+// --- wakeThenRunOnce -----------------------------------------------------------------------
+//
+// Fails on the pre-fix code: a bare `neverRetry: true` call rethrows unchanged on its very
+// first failure, before `withWakeRetry` ever reaches the classify step that flips into the
+// waking state -- so a single-use call never showed the banner even on a genuine cold start.
+
+test("wakeThenRunOnce: the common case -- a warm probe, then the payload exactly once, no banner", async () => {
+  let probeCalls = 0;
+  let payloadCalls = 0;
+  let waking = 0;
+  const result = await wakeThenRunOnce({
+    probe: async () => {
+      probeCalls += 1;
+      return "me";
+    },
+    classifyProbeError: () => "none",
+    payload: async () => {
+      payloadCalls += 1;
+      return "done";
+    },
+    onWaking: () => {
+      waking += 1;
+    },
+  });
+  assert.equal(result, "done");
+  assert.equal(probeCalls, 1);
+  assert.equal(payloadCalls, 1);
+  assert.equal(waking, 0, "a warm backend never shows the waking banner");
+});
+
+test("wakeThenRunOnce: a cold backend that wakes -- onWaking/onRecovered fire via the probe, the payload still runs exactly once", async () => {
+  let probeCalls = 0;
+  let payloadCalls = 0;
+  let waking = 0;
+  let recovered = 0;
+  const { now, sleep } = fakeClock();
+  const result = await wakeThenRunOnce({
+    probe: async () => {
+      probeCalls += 1;
+      if (probeCalls < 3) throw new Error("connect failed");
+      return "me";
+    },
+    classifyProbeError: () => "safe",
+    payload: async () => {
+      payloadCalls += 1;
+      return "done";
+    },
+    onWaking: () => {
+      waking += 1;
+    },
+    onRecovered: () => {
+      recovered += 1;
+    },
+    now,
+    sleep,
+    rand: () => 0.5,
+  });
+  assert.equal(result, "done");
+  assert.equal(probeCalls, 3, "the probe retries on its own, same as any other idempotent call");
+  assert.equal(payloadCalls, 1, "the single-use payload is still sent exactly once");
+  assert.equal(waking, 1);
+  assert.equal(recovered, 1);
+});
+
+test("wakeThenRunOnce: a probe that never recovers -- the payload is never even attempted", async () => {
+  let probeCalls = 0;
+  let payloadCalls = 0;
+  const { now, sleep } = fakeClock();
+  await assert.rejects(
+    () =>
+      wakeThenRunOnce({
+        probe: async () => {
+          probeCalls += 1;
+          throw new Error("still cold");
+        },
+        classifyProbeError: () => "safe",
+        payload: async () => {
+          payloadCalls += 1;
+          return "done";
+        },
+        budgetMs: 5_000,
+        now,
+        sleep,
+        rand: () => 0.5,
+      }),
+    (err: unknown) => err instanceof WakeUpError && err.phase === "exhausted",
+  );
+  assert.ok(probeCalls > 1, "the probe retries before giving up");
+  assert.equal(payloadCalls, 0, "a single-use payload must never be sent while the backend cannot be proven awake");
+});
+
+test("wakeThenRunOnce: the payload itself fails once after a successful probe -- never resent, even for a 'safe'-looking failure", async () => {
+  let probeCalls = 0;
+  let payloadCalls = 0;
+  const original = new Error("connection reset mid-request");
+  await assert.rejects(
+    () =>
+      wakeThenRunOnce({
+        probe: async () => {
+          probeCalls += 1;
+          return "me";
+        },
+        classifyProbeError: () => "none",
+        payload: async () => {
+          payloadCalls += 1;
+          throw original; // e.g. a network drop mid-request, after the code already landed
+        },
+      }),
+    (err: unknown) => err === original,
+  );
+  assert.equal(probeCalls, 1);
+  assert.equal(payloadCalls, 1, "exactly one attempt, never auto-resent");
+});
+
+test("wakeThenRunOnce: two concurrent calls (a double click) each run their own probe+payload, with no cross-talk", async () => {
+  let probeCalls = 0;
+  let payloadCalls = 0;
+  const results = await Promise.all(
+    [0, 1].map(() =>
+      wakeThenRunOnce({
+        probe: async () => {
+          probeCalls += 1;
+          return "me";
+        },
+        classifyProbeError: () => "none",
+        payload: async () => {
+          payloadCalls += 1;
+          return payloadCalls; // each call sees its own distinct outcome
+        },
+      }),
+    ),
+  );
+  assert.equal(probeCalls, 2, "each click runs its own probe");
+  assert.equal(payloadCalls, 2, "each click sends its own payload exactly once");
+  assert.deepEqual(new Set(results), new Set([1, 2]));
 });

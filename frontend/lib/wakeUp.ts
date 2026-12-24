@@ -163,3 +163,50 @@ export async function withWakeRetry<T>(opts: WakeRetryOptions<T>): Promise<T> {
     }
   }
 }
+
+// Follow-up fix: a caller with `neverRetry: true` (a single-use TOTP/recovery code, see the
+// doc on `neverRetry` above) used to lose the onWaking/onRecovered banner outright, because
+// `withWakeRetry` rethrows unchanged on the VERY FIRST failure when `neverRetry` is set --
+// it never even reaches the classify step that would otherwise flip into the waking state.
+// `wakeThenRunOnce` fixes this without weakening the single-use guarantee: it first proves
+// the backend is awake with a harmless, freely-retryable `probe` (the normal safe/idempotent
+// loop above, so a genuine cold start still shows the banner and recovers on its own), and
+// only once that probe has resolved does it send `payload` -- still exactly once, still never
+// retried whatever the failure looks like.
+export interface WakeThenOnceOptions<T> {
+  /** A harmless, repeatable call -- its own resolved value is discarded; only "it eventually
+   * succeeded" matters. Retried exactly like any other idempotent call while cold-starting. */
+  probe: () => Promise<unknown>;
+  /** Classifies a `probe` failure, same contract as `WakeRetryOptions.classifyError`. */
+  classifyProbeError: (err: unknown) => WakeClass;
+  /** The single-use call -- sent exactly once, after `probe` resolves, and never resent even
+   * on a failure that would otherwise look "safe" to retry. Never attempted at all if `probe`
+   * never resolves (its own WakeUpError propagates instead). */
+  payload: () => Promise<T>;
+  onWaking?: () => void;
+  onRecovered?: () => void;
+  budgetMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  rand?: () => number;
+}
+
+export async function wakeThenRunOnce<T>(opts: WakeThenOnceOptions<T>): Promise<T> {
+  await withWakeRetry({
+    attempt: opts.probe,
+    classifyError: opts.classifyProbeError,
+    idempotent: true,
+    onWaking: opts.onWaking,
+    onRecovered: opts.onRecovered,
+    budgetMs: opts.budgetMs,
+    now: opts.now,
+    sleep: opts.sleep,
+    rand: opts.rand,
+  });
+  return withWakeRetry({
+    attempt: opts.payload,
+    classifyError: () => "none", // irrelevant: neverRetry bypasses the classify step entirely
+    idempotent: false,
+    neverRetry: true,
+  });
+}
