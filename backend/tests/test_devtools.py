@@ -982,6 +982,15 @@ def _deterministic_high_entropy_blob(label: str, nbytes: int) -> str:
     return base64.b64encode(raw[:nbytes]).decode()
 
 
+def _deterministic_fernet_key(label: str) -> str:
+    """A fixed, structurally valid Fernet key (32 raw bytes, urlsafe-base64, same shape
+    `Fernet.generate_key()` produces) derived from a hash of `label` instead of `os.urandom` --
+    `Fernet.generate_key()` is as flaky here as the base64 blobs above, for the same reason
+    (see `_deterministic_high_entropy_blob`). `label` was checked offline the same way."""
+    raw = hashlib.sha256(label.encode()).digest()
+    return base64.urlsafe_b64encode(raw).decode()
+
+
 @needs_gitleaks_binary
 def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
     tmp_path: Path,
@@ -991,7 +1000,7 @@ def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
     the way `scripts/gate.sh`'s `step_gitleaks` does. Also proves the real ciphertext values
     already in the manifest are never flagged alongside it."""
     manifest = SEALED_SECRETS_MANIFEST.read_text(encoding="utf-8")
-    fresh_key = Fernet.generate_key().decode()
+    fresh_key = _deterministic_fernet_key("secrag-fresh-secret-fixture-v1")
     injected = manifest + (
         "\n# test fixture: a real-looking secret that was never run through kubeseal.\n"
         f"DATA_MASTER_KEY={fresh_key}\n"
