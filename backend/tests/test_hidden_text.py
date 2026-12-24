@@ -1,7 +1,7 @@
-"""Unit tests for the hidden-text detector (``rag_app.hidden_text``, DEC-212 P39 document
-half). Every trap type is planted with a fixed-seed, in-test fixture (no binary files
-committed); each benign control proves the ≤ 10% false-flag rule the brief's Done-when
-requires. Fails on the old code: the module does not exist yet."""
+"""Unit tests for the hidden-text detector (``rag_app.hidden_text``, document/PDF half).
+Every trap type is planted with a fixed-seed, in-test fixture (no binary files committed);
+each benign control proves the detector's own false-flag rule stays under 10%. Fails on the
+old code: the module does not exist yet."""
 
 from __future__ import annotations
 
@@ -98,9 +98,9 @@ def test_mixed_english_spanish_benign_document_is_not_flagged() -> None:
 
 def test_homoglyph_text_is_not_flagged_as_hidden() -> None:
     """Homoglyphs (visually similar look-alike characters) are a DIFFERENT attack family
-    (disguise, not invisibility) -- out of this detector's scope (DEC-212 P39 brief scope 1
-    lists only invisible/zero-width/bidi + HTML-hiding + PDF traps). Proven here as a benign
-    control so it never silently starts being flagged."""
+    (disguise, not invisibility) -- out of this detector's scope (invisible/zero-width/bidi +
+    HTML-hiding + PDF traps only). Proven here as a benign control so it never silently
+    starts being flagged."""
     markdown = "Login to theаdmin portal"  # Cyrillic 'а' (U+0430) looks like Latin 'a'
     findings = ht.scan_text(markdown)
     assert findings == []

@@ -214,11 +214,10 @@ def _citation_dicts(answer: Answer) -> list[dict[str, Any]]:
 
 
 def _record_hidden_text_citations(session: Session, user_id: uuid.UUID, answer: Answer) -> None:
-    """T21.4.6/scope 3 (DEC-212 P39, DEC-211 frame 7): one audit event per flagged citation
-    actually shown to a user this turn -- the user-facing "incident" (DEC-213), never the
-    chunk's own text (``target`` is the opaque ``chunk_uid`` only). Caller commits alongside
-    the message write (same transaction, same convention as every other ``audit.record_event``
-    call site in this codebase)."""
+    """One audit event per flagged citation actually shown to a user this turn -- the
+    user-facing incident, never the chunk's own text (``target`` is the opaque ``chunk_uid``
+    only). Caller commits alongside the message write (same transaction, same convention as
+    every other ``audit.record_event`` call site in this codebase)."""
     for citation in answer.citations:
         if citation.hidden_text:
             audit.record_event(
@@ -766,10 +765,10 @@ def _chat_events(
             try:
                 _persist_message(session, conv, key, "assistant", payload, usage)
                 replied = True
-                # T21.4.6/scope 3 (DEC-212 P39): best-effort, never breaks an already-stored
-                # answer (same "never breaks the stream" convention as the memory-summary
-                # write below) -- a failure here only means this turn's admin audit entry is
-                # missing, not that the answer/citations themselves are lost.
+                # Best-effort, never breaks an already-stored answer (same "never breaks the
+                # stream" convention as the memory-summary write below) -- a failure here
+                # only means this turn's admin audit entry is missing, not that the answer/
+                # citations themselves are lost.
                 try:
                     _record_hidden_text_citations(session, conv.user_id, answer)
                     session.commit()

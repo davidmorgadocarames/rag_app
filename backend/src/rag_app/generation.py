@@ -688,9 +688,9 @@ class Citation:
     heading: str
     version: str
     effective_date: str | None
-    # T21.4.6/scope 3 (DEC-212 P39, DEC-211 frame 7): carried from the cited
-    # ``RetrievedChunk`` so the chat citation mark + the admin audit entry both know a
-    # source was flagged by the hidden-text detector, without re-querying the database.
+    # Carried from the cited ``RetrievedChunk`` so the chat citation mark + the admin audit
+    # entry both know a source was flagged by the hidden-text detector, without re-querying
+    # the database.
     hidden_text: bool = False
     hidden_text_reasons: tuple[str, ...] = ()
 
@@ -717,10 +717,10 @@ def build_context(chunks: list[RetrievedChunk]) -> str:
     too. Shared by ``build_messages`` (the answer prompt) and ``check_groundedness`` (the
     verification prompt) -- both see the context wrapped the same way.
 
-    T21.4.6 (DEC-212 P39, fact 6): a chunk the hidden-text detector flagged at ingestion time
-    gets ONE additive warning line inside its own wrapped block -- still untrusted either way
-    (DEC-213: this is visibility on top of the existing control, not a new one), kept to a
-    single line so this busy/shared file changes minimally."""
+    A chunk the hidden-text detector flagged at ingestion time gets ONE additive warning line
+    inside its own wrapped block -- still untrusted either way (this is visibility on top of
+    the existing control, not a new one), kept to a single line so this busy/shared file
+    changes minimally."""
     blocks = []
     for i, chunk in enumerate(chunks, start=1):
         meta = f"source: {chunk.heading} | version: {chunk.version}"

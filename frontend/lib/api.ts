@@ -34,9 +34,9 @@ export interface Citation {
   heading: string;
   version: string;
   effective_date: string | null;
-  // DEC-212 P39 / DEC-211 frame 7: the hidden-text detector flagged this source's document
-  // at ingestion time -- default-falsy so an older stored turn (neither key present) renders
-  // as a normal, unflagged citation.
+  // The hidden-text detector flagged this source's document at ingestion time --
+  // default-falsy so an older stored turn (neither key present) renders as a normal,
+  // unflagged citation.
   hidden_text?: boolean;
   hidden_text_reasons?: string[];
 }

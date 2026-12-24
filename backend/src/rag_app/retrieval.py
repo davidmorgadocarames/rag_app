@@ -52,9 +52,9 @@ class RetrievedChunk:
     version: str
     effective_date: str | None
     score: float
-    # T21.4.6 (DEC-212 P39): the hidden-text detector's document-level flag, threaded through
-    # to `generation.Citation`/the admin audit log. Defaulted so every pre-existing direct
-    # construction (17 test files) is unaffected.
+    # The hidden-text detector's document-level flag, threaded through to
+    # `generation.Citation`/the admin audit log. Defaulted so every pre-existing direct
+    # construction (across many test files) is unaffected.
     hidden_text: bool = False
     hidden_text_reasons: tuple[str, ...] = ()
 

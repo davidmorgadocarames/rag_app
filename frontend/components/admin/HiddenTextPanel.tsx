@@ -1,12 +1,11 @@
 "use client";
 
-// DEC-212 P39 (backend ``rag_app.hidden_text``) / DEC-211 frame 7 ("Admin -- hidden-text
-// events"). DEC-213 (layered model): this is the "incident" view -- a flagged citation
-// actually shown to a user -- kept separate from the generic SECURITY AUDIT LOG's own
-// telemetry table right above it in the same Audit section, same split frame 7's own mockup
-// draws between a normal citation and the admin's dedicated card. Fed by the SAME
-// already-fetched `/admin/audit/events` list AuditPanel.tsx uses (no new backend call, same
-// C5 pattern as SwitchesPanel.tsx's `switchAuditTrail`).
+// The admin "hidden-text events" incidents view: a flagged citation actually shown to a user
+// -- kept separate from the generic SECURITY AUDIT LOG's own telemetry table right above it
+// in the same Audit section, same split the approved mockup draws between a normal citation
+// and the admin's dedicated card. Fed by the SAME already-fetched `/admin/audit/events` list
+// AuditPanel.tsx uses (no new backend call, same C5 pattern as SwitchesPanel.tsx's
+// `switchAuditTrail`).
 
 import type { AdminAuditEventsResponse } from "@/lib/api";
 import { hiddenTextAuditTrail, hiddenTextReasonsLabel } from "@/lib/adminHiddenText";

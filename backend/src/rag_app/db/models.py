@@ -68,11 +68,11 @@ class Chunk(Base):
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIM))
     version: Mapped[str] = mapped_column(String, index=True)
     effective_date: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
-    # 00NN (T21.4.6, DEC-212 P39): the hidden-text detector's document-level flag (DEC-213
-    # layered model -- a SOFT signal, never a refusal; the chunk text is always wrapped as
-    # untrusted data regardless of this flag's value, see rag_app.guardrails.wrap_untrusted).
-    # `hidden_text_reasons` is a comma-joined list of opaque reason codes
-    # (rag_app.hidden_text.REASON_CODES) -- NEVER the flagged span's own text (no-copy rule).
+    # The hidden-text detector's document-level flag -- a SOFT signal, never a refusal; the
+    # chunk text is always wrapped as untrusted data regardless of this flag's value, see
+    # rag_app.guardrails.wrap_untrusted. `hidden_text_reasons` is a comma-joined list of
+    # opaque reason codes (rag_app.hidden_text.REASON_CODES) -- NEVER the flagged span's own
+    # text (no-copy rule).
     hidden_text: Mapped[bool] = mapped_column(Boolean, server_default="false", default=False)
     hidden_text_reasons: Mapped[str | None] = mapped_column(Text, nullable=True)
 

@@ -49,14 +49,13 @@ const STAGE_LABELS: Record<string, string> = {
   checking: "Checking grounding…",
 };
 
-// DEC-212 P39 (backend hidden-text detector) / DEC-211 frame 7: a citation whose source
-// document the detector flagged at ingestion time renders the "hidden text detected" mark
-// instead of the normal chip -- clicking it expands an explanation (the mockup's "Citation —
-// flagged (collapsed)" / "Citation — flagged (expanded)" states). Visual tokens reused from
-// the EXISTING vault palette (vault-warn*, already used by the admin dashboard's status
-// pills) -- the full UI2 re-skin (mixed typography, DEC-197/198) is a separate, not-yet-landed
-// block (UI2-base); this mark will be re-styled with it, same precedent as
-// components/admin/AuditPanel.tsx's own "reuse the existing pattern" note.
+// A citation whose source document the hidden-text detector flagged at ingestion time
+// renders the "hidden text detected" mark instead of the normal chip -- clicking it expands
+// an explanation (collapsed/expanded states). Visual tokens reused from the EXISTING vault
+// palette (vault-warn*, already used by the admin dashboard's status pills) -- the full
+// mixed-typography re-skin has not landed yet on this page; this mark will be re-styled with
+// it, same precedent as components/admin/AuditPanel.tsx's own "reuse the existing pattern"
+// note.
 function Citations({ citations }: { citations: Citation[] }) {
   const [expandedMarker, setExpandedMarker] = useState<number | null>(null);
   if (!citations || citations.length === 0) return null;

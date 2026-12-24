@@ -30,9 +30,9 @@ class CitationOut(BaseModel):
     heading: str
     version: str
     effective_date: str | None
-    # T21.4.6/scope 3 (DEC-212 P39, DEC-211 frame 7): new, optional-shaped fields (default
-    # falsy) -- an older stored message's decrypted payload has neither key, same backwards
-    # compatibility convention as ``MessageOut.abstention_reason``.
+    # New, optional-shaped fields (default falsy) -- an older stored message's decrypted
+    # payload has neither key, same backwards compatibility convention as
+    # ``MessageOut.abstention_reason``.
     hidden_text: bool = False
     hidden_text_reasons: list[str] = []
 

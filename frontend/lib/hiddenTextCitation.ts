@@ -1,8 +1,7 @@
-// DEC-212 P39 (backend ``rag_app.hidden_text``) / DEC-211 frame 7 ("hidden text detected" mark
-// on a citation + its admin log). Pure helpers so `node --test lib/*.test.ts` (this repo's
-// ONLY unit-test convention; no component-rendering harness exists here, see
-// components/admin/AuditPanel.tsx's own comment) can exercise the actual logic, not just read
-// it off the chat page's Citations component.
+// Pure helpers behind the "hidden text detected" citation mark + its admin log, so
+// `node --test lib/*.test.ts` (this repo's ONLY unit-test convention; no component-rendering
+// harness exists here, see components/admin/AuditPanel.tsx's own comment) can exercise the
+// actual logic, not just read it off the chat page's Citations component.
 
 import type { Citation } from "./api.ts";
 

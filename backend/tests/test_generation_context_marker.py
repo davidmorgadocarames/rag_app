@@ -1,5 +1,5 @@
-"""T21.4.6 (DEC-212 P39, fact 6): a chunk the hidden-text detector flagged carries an
-additive warning line inside its OWN wrapped-untrusted block in ``build_context``, and the
+"""A chunk the hidden-text detector flagged carries an additive warning line inside its OWN
+wrapped-untrusted block in ``build_context``, and the
 flag survives into ``Citation`` via ``parse_answer`` -- the chat citation mark + the admin
 audit log both read it from there. Fails on the old code: neither ``RetrievedChunk`` nor
 ``Citation`` had a ``hidden_text`` field, and ``build_context`` never added a warning line.

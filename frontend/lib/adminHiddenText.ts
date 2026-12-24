@@ -1,7 +1,7 @@
-// DEC-212 P39 (backend ``rag_app.hidden_text``) / DEC-211 frame 7 ("Admin -- hidden-text
-// events"). Same C5 extraction pattern as adminSwitches.ts/adminAccounts.ts/adminAudit.ts
-// etc.: pure helpers over the SAME already-fetched `/admin/audit/events` list the generic
-// Audit section uses -- never a new backend call, never a new endpoint.
+// The admin "hidden-text events" incidents view's pure helpers. Same C5 extraction pattern
+// as adminSwitches.ts/adminAccounts.ts/adminAudit.ts etc.: pure helpers over the SAME
+// already-fetched `/admin/audit/events` list the generic Audit section uses -- never a new
+// backend call, never a new endpoint.
 
 import type { AuditEventOut } from "./api.ts";
 import { hiddenTextReasonLabel } from "./hiddenTextCitation.ts";

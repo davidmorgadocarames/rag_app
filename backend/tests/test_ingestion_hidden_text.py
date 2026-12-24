@@ -1,5 +1,5 @@
-"""T21.4.6 (DEC-212 P39): ``run_ingestion`` runs the hidden-text detector per document and
-marks every chunk of a flagged document ``hidden_text: true`` + reason codes; a clean
+"""``run_ingestion`` runs the hidden-text detector per document and marks every chunk of a
+flagged document ``hidden_text: true`` + reason codes; a clean
 document's chunks stay ``hidden_text: false``. Also proves the hash manifest is unaffected
 (``build_corpus_manifest`` only ever hashes ``id``/``text``). Fails on the old code: no
 chunk record ever carried a ``hidden_text`` key at all.

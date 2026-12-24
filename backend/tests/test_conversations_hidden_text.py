@@ -1,7 +1,7 @@
-"""T21.4.6/scope 3 (DEC-212 P39, DEC-211 frame 7): ``_citation_dicts`` carries the hidden-text
-flag into the persisted/API payload, and ``_record_hidden_text_citations`` writes exactly one
-audit event per flagged citation -- the admin-queryable "incident" (DEC-213). No database
-required: ``audit.record_event`` only ever calls ``session.add``, proven here with a plain
+"""``_citation_dicts`` carries the hidden-text flag into the persisted/API payload, and
+``_record_hidden_text_citations`` writes exactly one audit event per flagged citation -- the
+admin-queryable incident. No database required: ``audit.record_event`` only ever calls
+``session.add``, proven here with a plain
 mock session (same style as ``tests/test_indexing.py``'s ``_ExplodingSession``). Fails on the
 old code: ``_citation_dicts`` had no hidden-text keys at all, and
 ``_record_hidden_text_citations`` did not exist.

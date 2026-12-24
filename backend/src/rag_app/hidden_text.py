@@ -1,21 +1,21 @@
-"""Hidden-text detector, document half (DEC-212 P39, split from the unified 21-E2 brief).
+"""Hidden-text detector, document/PDF half.
 
-Pure functions, deterministic, no network, no model (DEC-140 Q6: "deterministic code only,
-no page render-compare, no vision model"). Covers the DOCUMENT/PDF trap types only -- the
-image/QR half is 21-E2b's addition to this same module (no second module, same touches).
+Pure functions, deterministic, no network, no model: no page render-compare, no vision
+model. Covers the document/PDF trap types only -- image/QR trap types are a planned addition
+to this same module, no second module, same touches.
 
-**Layered model (DEC-213): this is a SOFT signal.** A hit here never refuses ingestion and
-never deletes/rewrites the suspect content -- it only flags, the same "FLAG never REFUSE"
-convention ``rag_app.indexing.scan_for_embedded_instructions`` already established for the
-jailbreak classifier. The retrieved text stays wrapped as untrusted data regardless of
-whether anything here ever fires (``rag_app.guardrails.wrap_untrusted``); a flag only adds
-visibility (admin log, a citation mark) on top of that existing control, same reasoning.
+**This is a SOFT signal.** A hit here never refuses ingestion and never deletes/rewrites the
+suspect content -- it only flags, the same "FLAG never REFUSE" convention
+``rag_app.indexing.scan_for_embedded_instructions`` already established for the jailbreak
+classifier. The retrieved text stays wrapped as untrusted data regardless of whether anything
+here ever fires (``rag_app.guardrails.wrap_untrusted``); a flag only adds visibility (admin
+log, a citation mark) on top of that existing control, same reasoning.
 
-**No text copy (X4-style, "no PII"/no raw secret convention extended to attacker payloads):**
-every :class:`Finding` carries a reason CODE and a short, pre-defined, non-attacker-controlled
+**No text copy** (the "no PII"/no raw secret convention extended to attacker payloads): every
+:class:`Finding` carries a reason CODE and a short, pre-defined, non-attacker-controlled
 ``detail`` (a page number, a span count) -- never the flagged span's own text content.
 
-Trap types (brief scope 1):
+Trap types:
   - text: invisible/zero-width characters, bidi override/isolate characters (the same
     Trojan Source family ``rag_app.corpus.metadata_validate`` already strips from corpus
     metadata fields -- imported directly from there, not forked, so the two tables can never
@@ -304,9 +304,9 @@ def scan_pdf(path: Path) -> list[Finding]:
 
 
 def scan_document(markdown: str, *, pdf_path: Path | None = None) -> list[Finding]:
-    """Runs every applicable trap type for one ingested document (T21.4.6): the text/HTML
-    scan always, plus the PDF-specific scan when ``pdf_path`` is given (``item["kind"] ==
-    "pdf"``, see ``rag_app.ingestion.pipeline``)."""
+    """Runs every applicable trap type for one ingested document: the text/HTML scan
+    always, plus the PDF-specific scan when ``pdf_path`` is given (``item["kind"] == "pdf"``,
+    see ``rag_app.ingestion.pipeline``)."""
     findings = scan_text(markdown)
     if pdf_path is not None:
         findings.extend(scan_pdf(pdf_path))
@@ -320,9 +320,9 @@ def reason_codes(findings: list[Finding]) -> list[str]:
     return sorted({f.reason for f in findings})
 
 
-# --- report-only pass over an already-ingested corpus (brief scope 4, DEC-212 open ---------
-# question 1 = (a): never re-indexes anything, only counts/prints what the detector would
-# have flagged on the sources already on disk, for the block report. -------------------------
+# --- report-only pass over an already-ingested corpus ---------------------------------------
+# Never re-indexes anything, only counts/prints what the detector would have flagged on the
+# sources already on disk. ---------------------------------------------------------------
 
 
 def report_corpus(data_dir: Path, *, manifest_path: Path | None = None) -> dict[str, int]:

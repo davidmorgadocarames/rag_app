@@ -1,22 +1,22 @@
-"""chunks.hidden_text + chunks.hidden_text_reasons (T21.4.6, DEC-212 P39).
+"""chunks.hidden_text + chunks.hidden_text_reasons.
 
 Revision ID: 0026_chunk_hidden_text
 Revises: 0025_conversation_model
 Create Date: 2026-12-24
 
 Written against `next`'s head at the time this block started (0025_conversation_model); the
-merge script (`tools/ops/wt_merge.sh`, DEC-075) renumbers this onto `next`'s ACTUAL head at
-merge time if another block has landed a migration there first -- never renumbered by hand.
+merge script (`tools/ops/wt_merge.sh`) renumbers this onto `next`'s ACTUAL head at merge time
+if another block has landed a migration there first -- never renumbered by hand.
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): two brand-new, defaulted columns
 on an existing table; the previous image never reads or writes either.
 
 ``hidden_text`` (boolean, NOT NULL, default false): the hidden-text detector's document-level
-flag (DEC-213 layered model -- a SOFT signal set at ingestion time, never a refusal; a chunk
-is always wrapped as untrusted data regardless of this flag, see
-``rag_app.guardrails.wrap_untrusted``). ``hidden_text_reasons`` (text, nullable): a
-comma-joined list of opaque reason codes (``rag_app.hidden_text.REASON_CODES``) -- never the
-flagged span's own text (no-copy rule, same "no PII" discipline as ``rag_app.audit``).
+flag -- a SOFT signal set at ingestion time, never a refusal; a chunk is always wrapped as
+untrusted data regardless of this flag, see ``rag_app.guardrails.wrap_untrusted``.
+``hidden_text_reasons`` (text, nullable): a comma-joined list of opaque reason codes
+(``rag_app.hidden_text.REASON_CODES``) -- never the flagged span's own text (no-copy rule,
+same "no PII" discipline as ``rag_app.audit``).
 
 Purge (X3): no new ``PURGE_STEPS`` entry -- these columns live on the ``chunks`` row itself
 (not per-user data; ``chunks`` is not in the erasure purge steps today either).
