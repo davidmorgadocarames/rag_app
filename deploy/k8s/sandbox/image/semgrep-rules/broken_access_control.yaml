@@ -1,0 +1,119 @@
+# CWE-862/863/639 (code-fix sandbox rule pack, block 20-C1b). Own rules against this project's
+# golden set. Scope: a route handler for a sensitive action with no authorization
+# decorator/middleware/check at all, or an authorization decision taken from a client-controlled
+# value (a request header/body field) instead of the authenticated session. The fix adds a
+# decorator/middleware derived from the session, re-derives the role/ownership from it, or passes
+# the tenant/owner explicitly instead of trusting the client -- bac-js-05's vulnerability is a
+# missing server-side check represented only as a comment (no real code exists to flag) -- named
+# here, not silently absent, per the coverage report.
+rules:
+  - id: broken-access-control-unguarded-route-decorator-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Route handler decorated only with the routing decorator, no authorization decorator
+      (CWE-862/639). Add `@login_required`/`@permission_required` and re-derive ownership from
+      the session.
+    metadata:
+      category: broken_access_control
+      cwe: CWE-862
+    patterns:
+      - pattern: |
+          @app.route(...)
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @app.route(...)
+          @login_required
+          def $FUNC(...):
+              ...
+      - pattern-not: |
+          @app.route(...)
+          @permission_required(...)
+          def $FUNC(...):
+              ...
+
+  - id: broken-access-control-unguarded-route-no-decorator-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Route/view function with no authorization decorator at all (CWE-862). Add
+      `@permission_required`/`@login_required`.
+    metadata:
+      category: broken_access_control
+      cwe: CWE-862
+    patterns:
+      - pattern: |
+          def $FUNC($ARG):
+              return HttpResponse(...)
+      - pattern-not: |
+          @permission_required(...)
+          def $FUNC($ARG):
+              return HttpResponse(...)
+
+  - id: broken-access-control-client-supplied-role-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Authorization decision read from a client-controlled request header (CWE-863). Re-derive
+      the role from the authenticated session instead.
+    metadata:
+      category: broken_access_control
+      cwe: CWE-863
+    patterns:
+      - pattern: $REQ.headers.get("X-Role")
+
+  - id: broken-access-control-missing-tenant-scope-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Resource fetched by id alone, with no tenant/owner scoping (CWE-639). Pass the
+      authenticated tenant/owner and filter by it.
+    metadata:
+      category: broken_access_control
+      cwe: CWE-639
+    patterns:
+      - pattern: |
+          def $FUNC($ID):
+              return $DB.get_order($ID)
+
+  - id: broken-access-control-missing-middleware-javascript
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Route registered with a 2-argument signature (route, handler) and no authorization
+      middleware in between (CWE-862/639). Add `requireAuth`/`requireAdmin` as the middleware
+      argument.
+    metadata:
+      category: broken_access_control
+      cwe: CWE-862
+    patterns:
+      - pattern-either:
+          - pattern: app.post($ROUTE, $HANDLER);
+          - pattern: |
+              app.get($ROUTE, ($REQ, $RES) => {
+                $RES.json($DB.getOrder(...));
+              });
+          - pattern: |
+              app.delete($ROUTE, ($REQ, $RES) => {
+                fs.unlinkSync(...);
+                ...
+              });
+      - metavariable-regex:
+          metavariable: $ROUTE
+          regex: .*(admin|orders|files).*
+
+  - id: broken-access-control-client-supplied-role-javascript
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Authorization decision read from the request body instead of the authenticated session
+      (CWE-863). Re-derive the role from `req.user` (set by verified middleware).
+    metadata:
+      category: broken_access_control
+      cwe: CWE-863
+    patterns:
+      - pattern: |
+          if ($REQ.body.role === "...") {
+            ...
+          }

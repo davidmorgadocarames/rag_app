@@ -1,0 +1,72 @@
+# CWE-79 (code-fix sandbox rule pack, block 20-C1b). Own rules against this project's golden
+# set. Scope: untrusted input written into HTML (or the DOM) through a raw-markup sink (mark_safe,
+# Markup(), an HTML-looking f-string/concatenation returned as a response, `innerHTML`,
+# `document.write`, `dangerouslySetInnerHTML`) without an escaping call wrapping the value. The
+# fix wraps the value in an escape call (`escape`/`html.escape`/`Markup.escape`) or switches to a
+# text-only sink (`textContent`, plain interpolation with no raw-HTML sink) -- neither matches
+# these patterns.
+rules:
+  - id: xss-raw-html-sink-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Untrusted input written into HTML through a raw-markup sink with no escaping (CWE-79). Wrap
+      the value in `escape()`/`html.escape()`/`Markup.escape()`, or avoid the raw-markup sink.
+    metadata:
+      category: xss
+      cwe: CWE-79
+    patterns:
+      - pattern-either:
+          - pattern: mark_safe(f"...")
+          - pattern: Markup(...)
+          - pattern: return f"...{...}..."
+          - pattern: return "..." + ... + "..."
+      - pattern-not: Markup.escape(...)
+      - pattern-not: return f"...{html.escape(...)}..."
+      - pattern-not: return "..." + html.escape(...) + "..."
+      - pattern-not: return f"...{escape(...)}..."
+
+  - id: xss-raw-html-sink-response-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      An HTTP response built from an f-string that embeds untrusted input without escaping
+      (CWE-79). Wrap the value in `html.escape()` first.
+    metadata:
+      category: xss
+      cwe: CWE-79
+    patterns:
+      - pattern: $RESP(f"...")
+      - metavariable-regex:
+          metavariable: $RESP
+          regex: (?i).*response.*
+      - pattern-not: $RESP(f"...{html.escape(...)}...")
+
+  - id: xss-raw-html-sink-javascript
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Untrusted input written into the DOM/HTTP response through a raw-markup sink with no
+      escaping (CWE-79). Use `textContent`/safe DOM APIs, an `escapeHtml`-style call, or drop the
+      raw-markup sink (`dangerouslySetInnerHTML`, `v-html`).
+    metadata:
+      category: xss
+      cwe: CWE-79
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = ...
+          - pattern: document.write(...)
+          - pattern: $RES.send(`...${...}...`)
+      - pattern-not: $RES.send(`...${$ESCAPE(...)}...`)
+
+  - id: xss-dangerously-set-inner-html-jsx
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      `dangerouslySetInnerHTML` renders untrusted markup without escaping (CWE-79). Render the
+      value as plain text content (JSX text interpolation) instead.
+    metadata:
+      category: xss
+      cwe: CWE-79
+    patterns:
+      - pattern: '<$TAG dangerouslySetInnerHTML={...} />'

@@ -287,11 +287,16 @@ def _bandit_spec() -> ToolSpec:
 def _eslint_spec() -> ToolSpec:
     return ToolSpec(
         name="eslint",
+        # ESLint 9's flat config (the "eslint.config.js"-style file ESLINT_CONFIG_PATH points
+        # at, block 20-C1b) already ignores any ambient .eslintrc.* file on its own -- unlike
+        # ESLint 8's classic config mode, flat config has no "--no-eslintrc" flag at all. Passing
+        # it is a hard CLI parse error on ESLint 9 (exit code 2, "Invalid option"), which the
+        # ToolCrashedError check below (code outside {0, 1}) would otherwise report as a crash
+        # against every JavaScript snippet.
         build_command=lambda path: [
             "eslint",
             "--format",
             "json",
-            "--no-eslintrc",
             "-c",
             str(ESLINT_CONFIG_PATH),
             str(path),

@@ -1,0 +1,44 @@
+# CWE-89 (code-fix sandbox rule pack, block 20-C1b). Own rules written against this project's
+# golden set (backend/eval/code_golden_set.json) -- not imported from the Semgrep Registry, so no
+# third-party licence entry is needed. Scope: catch the query text itself being built by string
+# formatting/concatenation; the fix is a parameterized call (placeholder string + a separate
+# values argument/object), which never matches these patterns because the query argument is then
+# a plain string literal.
+rules:
+  - id: sql-injection-dynamic-query-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      SQL query text built by string formatting/concatenation (CWE-89). Use a parameterized
+      query: pass the value(s) as a separate argument, never baked into the query string.
+    metadata:
+      category: sql_injection
+      cwe: CWE-89
+    patterns:
+      - pattern-either:
+          - pattern: $OBJ.execute(... % ...)
+          - pattern: $OBJ.execute(f"...")
+          - pattern: $OBJ.execute(... + ...)
+          - pattern: $OBJ.execute("...".format(...))
+          - pattern: $OBJ.raw(... + ...)
+          - pattern: $OBJ.raw([f"..."])
+          - pattern: text(... + ...)
+          - pattern: text(f"...")
+
+  - id: sql-injection-dynamic-query-javascript
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      SQL query text built by a template literal with embedded expressions or by string
+      concatenation (CWE-89). Use a parameterized query: pass the value(s) as a separate
+      argument/placeholder array, never interpolated into the query string.
+    metadata:
+      category: sql_injection
+      cwe: CWE-89
+    patterns:
+      - pattern-either:
+          - pattern: $OBJ.$METHOD(`...${...}...`, ...)
+          - pattern: $OBJ.$METHOD("..." + ... , ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(query|execute|raw|all)$

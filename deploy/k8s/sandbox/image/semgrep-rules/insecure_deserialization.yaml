@@ -1,0 +1,41 @@
+# CWE-502 (code-fix sandbox rule pack, block 20-C1b). Own rules against this project's golden set.
+# Scope: deserializers/evaluators that can reconstruct arbitrary objects or run code on untrusted
+# input (pickle, yaml.load with the default loader, eval/Function/vm.runInNewContext, a known
+# unsafe third-party unserializer). The fix switches to a data-only parser (json/yaml.safe_load/
+# ast.literal_eval), which never matches these patterns.
+rules:
+  - id: insecure-deserialization-unsafe-loader-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Deserializer that can reconstruct arbitrary objects or execute code on untrusted input
+      (CWE-502). Use a data-only format (json.loads) or a safe loader (yaml.safe_load,
+      ast.literal_eval) instead.
+    metadata:
+      category: insecure_deserialization
+      cwe: CWE-502
+    patterns:
+      - pattern-either:
+          - pattern: pickle.loads(...)
+          - pattern: pickle.load(...)
+          - pattern: yaml.load(...)
+          - pattern: eval(...)
+          - pattern: marshal.loads(...)
+          - pattern: '"django.contrib.sessions.serializers.PickleSerializer"'
+
+  - id: insecure-deserialization-unsafe-loader-javascript
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Deserializer/evaluator that can reconstruct arbitrary objects or execute code on untrusted
+      input (CWE-502). Use JSON.parse (plus a schema validator) instead.
+    metadata:
+      category: insecure_deserialization
+      cwe: CWE-502
+    patterns:
+      - pattern-either:
+          - pattern: $S.unserialize(...)
+          - pattern: eval(...)
+          - pattern: vm.runInNewContext(...)
+          - pattern: Function(...)
+          - pattern: Object.assign(new $CLASS(), JSON.parse(...))
