@@ -25,7 +25,7 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 
@@ -33,8 +33,8 @@ from rag_app.config import get_settings
 from rag_app.eval.dataset import REPO_ROOT
 from rag_app.eval.exam_env import ExamEnvError, load_exam_env
 from rag_app.eval.metrics import cohen_kappa
-from rag_app.generation import _GROUNDEDNESS_SYSTEM, GroundednessVerdict, check_groundedness
-from rag_app.llm import OllamaChat
+from rag_app.generation import _GROUNDEDNESS_SYSTEM, check_groundedness
+from rag_app.llm import ChatClient, OllamaChat
 from rag_app.retrieval import RetrievedChunk
 
 LABELS_PATH = REPO_ROOT / "eval" / "groundedness_labels.jsonl"
@@ -149,8 +149,8 @@ def _provenance() -> dict[str, str]:
 
 
 def run_validation(
-    labels: list[GroundednessLabel], chat: object, threshold: float = _KAPPA_THRESHOLD
-) -> dict[str, object]:
+    labels: list[GroundednessLabel], chat: ChatClient, threshold: float = _KAPPA_THRESHOLD
+) -> dict[str, Any]:
     """Run ``check_groundedness`` over every label and build the report dict (no file I/O,
     no process exit -- :func:`main` wraps this with the CLI/exit-code contract so tests can
     call this directly with a fake chat)."""
@@ -162,9 +162,7 @@ def run_validation(
     bucket_hits: dict[str, int] = defaultdict(int)
 
     for item in labels:
-        verdict: GroundednessVerdict = check_groundedness(
-            chat, item.question, item.answer, list(item.chunks)
-        )
+        verdict = check_groundedness(chat, item.question, item.answer, list(item.chunks))
         grounded_true.append(item.label_grounded)
         grounded_pred.append(verdict.grounded)
         bucket_totals[item.bucket] += 1
@@ -203,7 +201,7 @@ def run_validation(
         for true_label in ("sufficient", "partial", "insufficient")
     }
 
-    report: dict[str, object] = {
+    report: dict[str, Any] = {
         "n": n,
         "accuracy": accuracy,
         "grounded_kappa": grounded_kappa,
@@ -220,16 +218,14 @@ def run_validation(
     return report
 
 
-def _passes(report: dict[str, object], threshold: float) -> bool:
-    n = int(report["n"])  # type: ignore[arg-type]
-    n_sufficiency = int(report["n_sufficiency"])  # type: ignore[arg-type]
-    if n < _MIN_N:
+def _passes(report: dict[str, Any], threshold: float) -> bool:
+    if report["n"] < _MIN_N:
         return False
-    if n_sufficiency < _MIN_SUFFICIENCY_N:
+    if report["n_sufficiency"] < _MIN_SUFFICIENCY_N:
         return False
-    if float(report["grounded_kappa"]) < threshold:  # type: ignore[arg-type]
+    if report["grounded_kappa"] < threshold:
         return False
-    if float(report["sufficiency_kappa"]) < threshold:  # type: ignore[arg-type]
+    if report["sufficiency_kappa"] < threshold:
         return False
     return True
 
@@ -254,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  grounded_kappa={report['grounded_kappa']:.3f}")
     print(f"  n_sufficiency={report['n_sufficiency']}")
     print(f"  sufficiency_kappa={report['sufficiency_kappa']:.3f}")
-    for bucket, acc in report["per_bucket_accuracy"].items():  # type: ignore[union-attr]
+    for bucket, acc in report["per_bucket_accuracy"].items():
         print(f"  bucket {bucket}: {acc:.3f}")
 
     if _passes(report, args.threshold):
