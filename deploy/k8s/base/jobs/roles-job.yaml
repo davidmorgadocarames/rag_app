@@ -19,6 +19,13 @@
 # Job, then the apps -- the same "images -> migrate Job -> apps -> Jobs" order X1 already uses
 # for the Azure CD pipeline. Fail-closed: deploy-local.sh exits non-zero (never reaching the
 # migrate/apps stages) if this Job does not Complete in time.
+#
+# Connects as `rag` (the cluster owner, same credential as every other target -- X12), never
+# as a network superuser (user decision: no network superuser, even via a cluster-only
+# Secret). If `rag` ever lacks ADMIN on an already-existing secrag_* role -- see the ADR for
+# why that can happen and why rag alone can never repair it -- scripts/k8s/deploy-local.sh
+# runs scripts/k8s/roles-admin-repair.sh right before this Job on every deploy, re-asserting
+# rag's ADMIN via a local-socket `kubectl exec` into the primary pod (never the network).
 apiVersion: batch/v1
 kind: Job
 metadata:
