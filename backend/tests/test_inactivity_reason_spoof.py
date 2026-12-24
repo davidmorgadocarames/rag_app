@@ -114,7 +114,7 @@ def test_reactivate_refuses_the_spoofed_row_even_without_deactivation_kind(
     db_engine: Engine,
 ) -> None:
     """Same shape as above, through the public ``reactivate_account`` entry point the
-    inactive-accounts panel actually calls."""
+    admin panel actually calls."""
     user_id = _make_user(db_engine)
     with db_engine.begin() as conn:
         conn.execute(

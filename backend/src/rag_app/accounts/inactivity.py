@@ -61,8 +61,8 @@ that reason outright at write time (a human caller can never even get it stored)
 classifier no longer reads ``reason`` even if it somehow were.
 :func:`reactivate_account` raises :class:`SecuritySuspensionError` for anything else, the
 cycle's erase step never erases it and the expiring-accounts list never shows it as
-``"deactivated"`` -- the inactive-accounts panel can never undo, or destroy the evidence of,
-an incident suspension. Remaining self-reported boundary: a row written before the
+``"deactivated"`` -- this admin panel can never undo, or destroy the evidence of, an
+incident suspension. Remaining self-reported boundary: a row written before the
 ``deactivation_kind`` column existed that happened to match the old classifier's exact shape
 (``admin_user_id IS NULL`` + the prefix reason) through deliberate admin mimicry followed by
 erasure is backfilled to ``deactivation_kind = "inactivity"`` by the migration that added
