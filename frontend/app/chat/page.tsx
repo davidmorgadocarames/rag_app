@@ -21,6 +21,7 @@ import {
 } from "@/lib/api";
 import { formatCostFooter, type TurnUsage } from "@/lib/chatCost";
 import { conversationLoadError } from "@/lib/chatStream";
+import { hiddenTextTooltip, isFlaggedCitation } from "@/lib/hiddenTextCitation";
 import { createLatestWinsGuard } from "@/lib/latestWins";
 import { createRetryGuard } from "@/lib/retryGuard";
 import { usePlanSteps } from "@/lib/usePlanSteps";
@@ -48,20 +49,53 @@ const STAGE_LABELS: Record<string, string> = {
   checking: "Checking grounding…",
 };
 
+// DEC-212 P39 (backend hidden-text detector) / DEC-211 frame 7: a citation whose source
+// document the detector flagged at ingestion time renders the "hidden text detected" mark
+// instead of the normal chip -- clicking it expands an explanation (the mockup's "Citation —
+// flagged (collapsed)" / "Citation — flagged (expanded)" states). Visual tokens reused from
+// the EXISTING vault palette (vault-warn*, already used by the admin dashboard's status
+// pills) -- the full UI2 re-skin (mixed typography, DEC-197/198) is a separate, not-yet-landed
+// block (UI2-base); this mark will be re-styled with it, same precedent as
+// components/admin/AuditPanel.tsx's own "reuse the existing pattern" note.
 function Citations({ citations }: { citations: Citation[] }) {
+  const [expandedMarker, setExpandedMarker] = useState<number | null>(null);
   if (!citations || citations.length === 0) return null;
   return (
     <div className="mt-3 flex flex-col gap-1">
       <p className="text-xs uppercase tracking-[0.18em] text-vault-steel">Sources</p>
-      {citations.map((c) => (
-        <span
-          key={c.marker}
-          className="w-fit border border-vault-steel-dark bg-vault-plate px-2 py-1 text-xs text-vault-steel"
-        >
-          [{c.marker}] {c.heading} · {c.version}
-          {c.effective_date ? ` · ${c.effective_date}` : ""}
-        </span>
-      ))}
+      <div className="flex flex-wrap gap-1.5">
+        {citations.map((c) => {
+          const flagged = isFlaggedCitation(c);
+          const expanded = expandedMarker === c.marker;
+          return (
+            <div key={c.marker} className="flex flex-col gap-1">
+              {flagged ? (
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  onClick={() => setExpandedMarker(expanded ? null : c.marker)}
+                  className="w-fit rounded-full border border-vault-warn-border bg-vault-warn-bg px-2.5 py-1 text-xs text-vault-warn"
+                >
+                  [{c.marker}] {c.heading} <span aria-hidden="true">⚠</span> hidden text
+                </button>
+              ) : (
+                <span className="w-fit border border-vault-steel-dark bg-vault-plate px-2 py-1 text-xs text-vault-steel">
+                  [{c.marker}] {c.heading} · {c.version}
+                  {c.effective_date ? ` · ${c.effective_date}` : ""}
+                </span>
+              )}
+              {flagged && expanded && (
+                <div className="w-fit max-w-md rounded-lg border border-vault-warn-border bg-vault-plate px-3 py-2 text-xs text-vault-steel">
+                  <strong className="text-vault-steel-light">
+                    Hidden text detected in this source.
+                  </strong>{" "}
+                  {hiddenTextTooltip(c.hidden_text_reasons ?? [])}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

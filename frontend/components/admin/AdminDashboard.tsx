@@ -54,6 +54,7 @@ import DefenceLabPanel from "./DefenceLabPanel";
 import DocBucketPanel from "./DocBucketPanel";
 import ErasurePanel from "./ErasurePanel";
 import FeatureDrawer from "./FeatureDrawer";
+import HiddenTextPanel from "./HiddenTextPanel";
 import InactiveAccountsPanel from "./InactiveAccountsPanel";
 import LatencyPanel from "./LatencyPanel";
 import QualityPanel from "./QualityPanel";
@@ -718,12 +719,15 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
             <ErasurePanel erasure={erasure} onChanged={refreshErasure} />
           )}
           {section === "audit" && (
-            <AuditPanel
-              events={auditEvents}
-              loading={auditLoading}
-              error={auditError}
-              onRefresh={refreshAudit}
-            />
+            <div className="flex flex-col gap-4">
+              <AuditPanel
+                events={auditEvents}
+                loading={auditLoading}
+                error={auditError}
+                onRefresh={refreshAudit}
+              />
+              <HiddenTextPanel events={auditEvents} />
+            </div>
           )}
           {section === "accounts" && <AccountsPanel />}
           {section === "switches" && <SwitchesPanel />}
