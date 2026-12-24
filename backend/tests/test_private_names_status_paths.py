@@ -191,7 +191,7 @@ def test_a_bare_or_non_public_runbook_azure_mention_still_fails(tmp_path: Path) 
     assert [h.line for h in hits] == [1, 2]
 
 
-# --- private-names-py: _SOURCE_GLOBS widened past DEBT-105's source-file set ----------------
+# --- _SOURCE_GLOBS widened past the Markdown/.py/.sh/.ts/.yaml/.toml set ---------------------
 
 
 def test_data_and_template_text_types_are_caught(tmp_path: Path) -> None:
