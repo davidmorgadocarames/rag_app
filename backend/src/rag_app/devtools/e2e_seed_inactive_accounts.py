@@ -29,15 +29,16 @@ import sys
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from rag_app.accounts.inactivity import (
-    AUTO_DEACTIVATED_REASON_PREFIX,
-    DEACTIVATION_KIND_INACTIVITY,
-)
+from rag_app.accounts.inactivity import DEACTIVATION_KIND_INACTIVITY
 from rag_app.admin import USER_ROLE, AdminCreateError, create_verified_user
 from rag_app.config import get_settings
 from rag_app.db.models import User
 from rag_app.db.session import make_engine
-from rag_app.switches.store import accounts_suspend_user_id, set_switch
+from rag_app.switches.store import (
+    AUTO_DEACTIVATED_REASON_PREFIX,
+    accounts_suspend_user_id,
+    set_switch,
+)
 
 
 def _ensure_user(session: Session, email: str, password: str) -> User:

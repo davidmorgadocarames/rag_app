@@ -90,7 +90,9 @@ from rag_app.alerts import record_security_event
 from rag_app.config import Settings, get_settings
 from rag_app.erasure import request_erasure
 from rag_app.switches.store import (
-    AUTO_DEACTIVATED_REASON_PREFIX,
+    AUTO_DEACTIVATED_REASON_PREFIX as AUTO_DEACTIVATED_REASON_PREFIX,  # explicit re-export
+)
+from rag_app.switches.store import (
     LastActiveAdminError,
     accounts_suspend_user_id,
     clear_switch,
@@ -105,12 +107,13 @@ ADMIN_ROLE = "admin"
 
 AccountStatus = Literal["ok", "warn", "deactivated"]
 
-# AUTO_DEACTIVATED_REASON_PREFIX itself is re-exported, unchanged, from the import above --
-# `rag_app.switches.store` is its canonical home now (that module's own write path needs it
-# for the spoof guard, so a reverse import from here would be circular). Kept importable
-# from here for backward compatibility with existing importers (tests, the e2e seed
-# script); no longer the thing `is_inactivity_suspension` actually classifies on -- see
-# `DEACTIVATION_KIND_INACTIVITY` below.
+# AUTO_DEACTIVATED_REASON_PREFIX itself is re-exported, unchanged, from the import above
+# (the `as AUTO_DEACTIVATED_REASON_PREFIX` makes the re-export explicit for mypy's
+# `implicit_reexport=False`) -- `rag_app.switches.store` is its canonical home now (that
+# module's own write path needs it for the spoof guard, so a reverse import from here would
+# be circular). Kept importable from here for backward compatibility with existing
+# importers (tests); no longer the thing `is_inactivity_suspension` actually classifies on
+# -- see `DEACTIVATION_KIND_INACTIVITY` below.
 
 # The dedicated `switches.deactivation_kind` value this module's own cycle writes (and
 # ONLY this module -- no HTTP request body exposes the field, see `rag_app.switches.store`'s
