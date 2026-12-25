@@ -3900,3 +3900,138 @@ are equally model-generated. Costs nothing on today's real corpus (the 0/90 meas
 above holds with no exemption at all); a future corpus that genuinely needs to quote such
 text would need a different mechanism -- a structural `<cite>`-style marker the generation
 pipeline itself controls, never free text the model wrote -- not attempted in this block.
+
+## Decision — conversation state written by code, and the understanding step's own vocabulary moved onto the active corpus profile
+
+**Conversation state.** `ConversationSummary` (`assistant/memory.py`) gains `active_topics`
+(<= 2 items), `recent_topics` (a sliding window of <= 4) and a generic `scope` map, all
+computed and written by `api/conversations._update_conversation_summary`, from the raw
+message alone -- never from the memory LLM call's own prose, and never skipped just because
+that call failed or was dropped. This is the single biggest behavioural change here: before
+it, any failure in the memory-write LLM call (timeout, unreachable model, an invalid reply)
+left the WHOLE summary untouched, including the parts that do not depend on the model at
+all. Now the LLM call's own prose fields (`topics`/`entities`/`open_questions`) keep their
+old "drop on failure" contract unchanged, but the code-written fields always refresh, in a
+path outside the try/except that catches the LLM call's own failure -- only the final
+encrypt/commit step keeps its own separate, best-effort try/except. A chitchat/off-topic
+turn adds no topic and detects no new edition (there is nothing security-specific to
+remember); every other turn's topic is escaped the same way every other untrusted text fed
+back into a prompt is, then capped to 60 characters, before it is stored or later replayed
+as an `assistant.router` active topic.
+
+The previous, model-written `owasp_version` field is removed outright, not kept alongside
+`scope`: a conversation summary written before this change persisted the discussed edition
+under that field's own literal JSON key; `ConversationSummary` now folds that value into
+`scope["version"]` on load (a `model_validator(mode="before")`, no migration, same encrypted
+JSON column) rather than exposing a second, differently-named field side by side with the
+new one -- "both present" only ever happens for a genuinely old row, and the new field, once
+present, is never overwritten by the legacy one. The legacy key's own literal name lives on
+`rag_app.corpus.profile` (imported, not duplicated), the one place this phase's domain
+vocabulary is meant to live, so this module's own source carries no domain-specific literal
+of its own any more.
+
+**Vocabulary moved onto the active profile.** `assistant.router`'s `_SECURITY_TERM_RE` (the
+recognisable-domain-term regex) and `_BARE_REFERENCE_STOPWORDS` (the generic reference-word
+set) are now built once, at import time, from `CorpusProfile.domain_terms`/
+`.reference_stopwords` -- copied verbatim from the previous hard-coded literals, so today's
+compiled pattern is byte-identical and every existing router test (including the ones that
+pin `intent_accuracy`/`follow_up_resolution`) is unaffected. `assistant.core.named_owasp_version`
+keeps its exact name and signature (two existing call sites import it by name) and now reads
+`CorpusProfile.version_labels` instead of a hard-coded `2017|2021|2025` alternation -- a
+profile-parameterised wrapper, not a new required parameter anywhere. `CorpusProfile` itself
+gains `language` (`"en"` on the default profile, byte-identical behaviour),
+`domain_description` and the three vocabulary fields above; `validated_fields()` and the
+render-safety validator are unaffected.
+
+### A follow-up resolution could crowd out the user's own question, fixed here
+
+A standalone review of the router/agents layer (prompted by the same split that opened this
+block) found that two of the existing memory-assembled rewrites (the bare-reference
+tie-breaker and the topic-contagion correction) build `"<subject> <query>"` and then let
+`route()`'s own final length cap truncate the COMBINED string from the end. Once a
+long-running conversation's own `subject` (the summary's `topics`/`entities`, joined) grows
+past the cap on its own, the truncation cut into the SUFFIX -- the user's own question --
+instead of the memory-derived prefix, so a bare follow-up could reach retrieval and
+generation with its own question missing entirely. Fixed with a small helper
+(`_prefix_subject_without_dropping_query`) that works out the remaining budget for `subject`
+from `len(query)` first, so `query` always survives intact; only `subject` is ever
+shortened. The same review also found the suspicious-output screen (the delimiter/role-
+prefix check that defends against a model echoing an injected instruction) ran exactly once,
+before any tie-breaker -- so a rewrite the tie-breakers THEMSELVES assembled from stored
+memory was never screened at all. The screen now also runs again after every tie-breaker has
+had its say, belt-and-braces, without weakening the original check (a suspicious RAW model
+reply still falls back before any tie-breaker logic runs, unchanged).
+
+### Known limitations (self-reported, not just design)
+
+- **The new topic is the raw message, not the router's resolved query.** `_update_conversation_summary`
+  only has the raw `question` to work with -- the router's own English, resolved
+  `standalone_query` is not threaded this far (doing so would need a change to the pipeline's
+  `StreamResult`, outside this block's own file list). A non-English or elliptical message's
+  own topic string is therefore less immediately useful to a future reader than the resolved
+  query would be; `scope["version"]` detection has the same limitation, mitigated by the
+  edition regex being language-neutral (a literal year matches regardless of the surrounding
+  language).
+- **`scope`/`active_topics`/`recent_topics` have no consumer yet.** This block only adds and
+  writes them; nothing reads them back for routing/prompting decisions -- that is the
+  understanding-step rework that follows this one.
+- **The suspicious-output screen's second pass only catches a forged delimiter/role-prefix
+  marker**, the same narrow signal the first pass already looked for -- it is not a general
+  content filter, and a memory-assembled rewrite that is merely factually wrong (rather than
+  marker-shaped) is unaffected.
+- **A two-topic apposition with no recognised joiner between them** (the topic-contagion
+  guard's own pre-existing limitation) is unchanged by this work.
+
+## Decision — a turn whose answer already streamed is charged on every exit path, not only on success
+
+### Problem
+
+The per-turn token accounting (the global daily counter, the per-user daily budget, and the
+`request_log` row) was only ever written after the pipeline reached a normal "done" SSE
+event. The answer itself streams to the client before the groundedness check runs (the
+documented preview boundary above), so a failure or a client disconnect after that point —
+the groundedness call erroring (e.g. a provider rate limit with no retry), or the client
+simply going away once it has read the whole answer — charged 0 tokens even though the
+client had already received, and the provider had already billed, a real answer.
+
+### Decision
+
+`answer_question_stream` gains an optional, additive `usage=` parameter (default `None`,
+every existing caller unaffected): when the chat route passes its own `Usage` instance, every
+generation/groundedness call in that turn mutates that object directly (the same one already
+threaded into `ChatClient.chat_stream`), so the caller still holds the real numbers even if
+the generator is interrupted before ever yielding a final `StreamResult`. The chat route
+(`api.conversations._chat_events`) owns one such object per turn and charges it in exactly one
+place, covering every exit: the normal "done" path, the pipeline-exception branch, and a
+client-disconnect `GeneratorExit` -- never twice, never only on success.
+
+**The estimate, and its accepted bias.** Both LLM providers report real usage only in their
+final streamed chunk (`llm.py`), so a stream cut short strictly before that chunk arrives
+still leaves the real count at 0 even with the object shared. For exactly that case --
+generation was attempted but never reported a real count -- `generation.py`'s streaming
+helper falls back to an estimate: prompt length in characters divided by 4 (the same
+deliberately crude convention `llm._estimate_prompt_tokens` already uses for its own
+context-overflow warning) plus the interrupted call's own `max_tokens` bound. This is a
+documented approximation, not a reconstruction of the real cost, and it can run either high
+(the model would have stopped well before `max_tokens`) or low (a very long system/context
+prompt can undercount at chars/4) -- accepted because the alternative (charging nothing) is a
+guaranteed undercount, and the realistic use here is a soft cost guard, not a security
+boundary (see `token_budget.py`'s own identical acceptance of a soft, best-effort cap). The
+estimate is flagged on the shared `Usage` object (`estimated=True`) and logged when charged,
+so it is never confused with a real provider-reported count in the logs. A turn that fails
+before generation starts at all (a pure retrieval failure) is still charged exactly 0 --
+correctly, since no LLM call for the answer was ever made.
+
+### Known limitations (self-reported, not just design) -- turn-level token accounting
+
+- The router's own classification call and the conversation-memory summary write are still
+  not threaded into this `usage` accounting at all (a pre-existing gap this block did not
+  widen -- see `api.conversations._chat_events`'s own comment on `add_user_tokens`); the
+  estimate formula above only ever applies to the answer-generation/groundedness calls.
+- The estimate is a per-call approximation, not a measured one: it can diverge from the real
+  cost in either direction (see above) and is never meant to settle the budget to the cent --
+  it only turns a guaranteed 0 into a realistic non-zero number for a soft cost guard.
+- The dormant stream-v2 runner (`streaming/runner.py`) still does not call `add_user_tokens`
+  with its own turn's usage (`token_budget.py`'s own pre-existing note on that gap) -- this
+  block's `usage=` hook makes that trivial to wire once that route is promoted out of a
+  dormant stage, but does not wire it itself (out of this block's scope).

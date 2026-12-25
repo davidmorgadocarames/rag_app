@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 import IdleGuard from "@/components/IdleGuard";
+import SourceCodeLink from "@/components/SourceCodeLink";
 
 // D12.2 (T12.2.2/T12.2.3): every page under this layout renders dynamically (SSR), never
 // statically pre-rendered -- proxy.ts generates a FRESH nonce per request and the CSP
@@ -32,6 +33,7 @@ export default function RootLayout({
         className="min-h-screen bg-vault-bg text-vault-steel-light antialiased"
       >
         <IdleGuard>{children}</IdleGuard>
+        <SourceCodeLink />
       </body>
     </html>
   );

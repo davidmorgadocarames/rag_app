@@ -20,6 +20,7 @@ elsewhere under ``src/`` reuses the cached download layer; a ``reranker_model``/
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import yaml
@@ -172,3 +173,44 @@ def test_ci_builds_the_backend_image_with_the_gha_layer_cache() -> None:
     with_ = build_step.get("with", {})
     assert "type=gha" in with_.get("cache-from", "")
     assert "type=gha" in with_.get("cache-to", "")
+
+
+def _instructions() -> list[str]:
+    """Instruction lines with backslash continuations joined, so a multi-line ``RUN`` reads
+    as one instruction (``_lines()`` keeps physical lines only)."""
+    joined: list[str] = []
+    buf = ""
+    for line in _lines():
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        joined.append((buf + stripped).strip())
+        buf = ""
+    return [line for line in joined if line]
+
+
+def test_dockerfile_never_chowns_the_app_tree_recursively() -> None:
+    """DA-15-H-containers-1: a ``chown -R`` over /app after the ~2.1-2.3 GB download copies
+    the whole snapshot into a second layer (overlay copy-up) and, after ``COPY src``, re-runs
+    on every commit (defeats DA-11bC-1). It also hands app code to the runtime user."""
+    for line in _instructions():
+        assert not re.search(r"\bchown\s+(-R|--recursive)\b", line), line
+        if line.startswith("COPY"):
+            assert "--chown" not in line, f"app files must stay root-owned: {line}"
+
+
+def test_dockerfile_downloads_the_model_as_the_non_root_user_into_its_own_cache() -> None:
+    """DA-15-H-containers-1: the user exists and owns only $HF_HOME BEFORE the download, the
+    download runs as uid 10001, and nothing after ``COPY src`` changes ownership."""
+    lines = _instructions()
+    useradd_idx = next(i for i, line in enumerate(lines) if "useradd" in line and "10001" in line)
+    chown_line = lines[useradd_idx]
+    assert re.search(r'chown secrag:secrag "?\$HF_HOME"?$', chown_line), chown_line
+    user_idx = next(i for i, line in enumerate(lines) if line == "USER 10001")
+    download_idx = next(i for i, line in enumerate(lines) if "snapshot_download" in line)
+    full_copy_idx = lines.index("COPY src ./src")
+    assert useradd_idx < user_idx < download_idx < full_copy_idx
+    assert not any("chown" in line for line in lines[full_copy_idx:])
+    users = [line for line in lines if line.startswith("USER")]
+    assert users == ["USER 10001"], users

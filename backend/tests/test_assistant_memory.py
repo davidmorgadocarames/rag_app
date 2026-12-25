@@ -69,8 +69,73 @@ def test_conversation_summary_defaults_are_all_empty() -> None:
     summary = ConversationSummary()
     assert summary.topics == []
     assert summary.entities == []
-    assert summary.owasp_version is None
     assert summary.open_questions == []
+    assert summary.active_topics == []
+    assert summary.recent_topics == []
+    assert summary.scope == {}
+
+
+# --- ConversationSummary: a legacy stored field is read-compatible, never migrated ----------
+
+
+def test_scope_version_reads_back_an_old_stored_legacy_version_field() -> None:
+    """A summary written before ``scope`` existed persisted the discussed edition under a
+    different, now-removed field name -- read-compat only (no migration, same encrypted JSON
+    column): loading that old JSON must still surface the value at ``scope["version"]``."""
+    old_stored_json = '{"topics": ["sql injection"], "owasp_version": "2021"}'
+    summary = ConversationSummary.model_validate_json(old_stored_json)
+    assert summary.scope == {"version": "2021"}
+
+
+def test_scope_version_already_present_is_never_overwritten_by_the_legacy_field() -> None:
+    """ "Both present is not an error" -- when a stored row somehow carries both, the NEW
+    field (``scope``) always wins, never the old one."""
+    old_stored_json = '{"scope": {"version": "2025"}, "owasp_version": "2017"}'
+    summary = ConversationSummary.model_validate_json(old_stored_json)
+    assert summary.scope == {"version": "2025"}
+
+
+def test_new_writes_never_populate_the_legacy_version_field() -> None:
+    """A freshly constructed summary has no attribute named after the old field at all --
+    the model itself no longer defines it, so a round trip through JSON never emits it."""
+    summary = ConversationSummary(scope={"version": "2025"})
+    dumped = summary.model_dump_json()
+    assert "owasp_version" not in dumped
+    assert json.loads(dumped)["scope"] == {"version": "2025"}
+
+
+# --- ConversationSummary: every topic/entity/active/recent list is capped -------------------
+
+
+def test_topics_and_entities_are_capped_to_four_items_of_sixty_chars() -> None:
+    long_item = "x" * 200
+    summary = ConversationSummary(
+        topics=[long_item] * 6, entities=[long_item] * 6, open_questions=[]
+    )
+    assert len(summary.topics) == 4
+    assert len(summary.entities) == 4
+    assert all(len(t) == 60 for t in summary.topics)
+    assert all(len(e) == 60 for e in summary.entities)
+
+
+def test_active_topics_capped_to_two_recent_topics_capped_to_four() -> None:
+    long_item = "y" * 200
+    summary = ConversationSummary(active_topics=[long_item] * 5, recent_topics=[long_item] * 5)
+    assert len(summary.active_topics) == 2
+    assert len(summary.recent_topics) == 4
+    assert all(len(t) == 60 for t in summary.active_topics)
+    assert all(len(t) == 60 for t in summary.recent_topics)
+
+
+def test_no_hard_coded_domain_literal_in_this_module() -> None:
+    """A source scan (done-when): the legacy field's own literal name lives on the active
+    profile (imported here, never written out in this module's own source)."""
+    import inspect
+
+    from rag_app.assistant import memory as memory_module
+
+    source = inspect.getsource(memory_module)
+    assert "owasp" not in source.lower()
 
 
 # --- build_memory_messages: delimited untrusted data ----------------------------------------
@@ -132,7 +197,7 @@ def test_build_memory_messages_escapes_a_literal_delimiter_marker_in_every_untru
 
 def test_summarize_turn_returns_the_structured_reply_serialized() -> None:
     result = ConversationSummary(
-        topics=["sql injection"], entities=["CWE-89"], owasp_version="2021", open_questions=[]
+        topics=["sql injection"], entities=["CWE-89"], scope={"version": "2021"}, open_questions=[]
     )
     chat = _FakeChat(result=result)
     out = summarize_turn(
