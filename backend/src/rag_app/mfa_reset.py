@@ -267,8 +267,8 @@ def execute_due_requests(
     session: Session, *, now: dt.datetime | None = None, limit: int = 100
 ) -> int:
     """Called by ``rag_app.purger.Purger.run`` on its usual hourly cadence (same "ride the
-    existing sweep" shape as the alerts/inactive-accounts blocks right next to it there) --
-    never a new Azure Job. Processes up to ``limit`` DUE (``waiting`` and
+    existing sweep" shape as the other maintenance sweeps already running right next to it
+    there) -- never a new Azure Job. Processes up to ``limit`` DUE (``waiting`` and
     ``executes_at <= now``) requests, each in its OWN short transaction (``FOR UPDATE SKIP
     LOCKED``, same batching discipline as ``rag_app.erasure.PURGE_STEPS``): clearing MFA,
     revoking EVERY session (queried live, at execute time -- a session created during the

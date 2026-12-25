@@ -28,7 +28,7 @@ export default function AccountSessionsPage() {
   const [sessions, setSessions] = useState<AccountSession[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loggedOutEverywhere, setLoggedOutEverywhere] = useState(false);
-  // ASVS V7.1.2 (block asvs-auth-recovery): "an older session was signed out because you
+  // ASVS V7.1.2: "an older session was signed out because you
   // reached the session limit" -- shown once, from the backend's own one-time flag.
   const [sessionCapNotice, setSessionCapNotice] = useState(false);
 

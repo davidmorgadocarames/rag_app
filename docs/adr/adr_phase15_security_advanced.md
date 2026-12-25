@@ -2340,7 +2340,7 @@ one row with the caller's own reason (clearing an admin-assisted reset vs. a bre
 one) instead.
 
 **The executor rides the hourly purger, not a new Azure Job** (same try/except isolation as
-the alerts/inactive-accounts sweeps already there) — a per-feature, stage-gated job-step
+the other maintenance sweeps already there) — a per-feature, stage-gated job-step
 registry exists elsewhere in this codebase and was considered, but not used here: that
 registry's gating is for a feature that can be dormant/launched/retired, and this executor
 is a core, always-on security control with no such lifecycle; using it would have required
