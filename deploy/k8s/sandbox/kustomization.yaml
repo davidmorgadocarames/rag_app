@@ -1,0 +1,14 @@
+# Standalone Kustomize root for the static-verification sandbox runner (T20.3.1, block 20-C1).
+# Deliberately NOT referenced by deploy/k8s/base/kustomization.yaml's `resources:` list or by
+# any overlay (X13, dormant) -- `kubectl apply -k deploy/k8s/base` (local or aks) never applies
+# this directory. Every resource below already sets its own `namespace: secrag-sandbox`
+# explicitly; the `namespace:` transformer is a backstop for any future generated resource (same
+# reasoning as deploy/k8s/base/kustomization.yaml's own comment).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: secrag-sandbox
+resources:
+  - namespace.yaml
+  - networkpolicy.yaml
+  - deployment.yaml
+  - service.yaml

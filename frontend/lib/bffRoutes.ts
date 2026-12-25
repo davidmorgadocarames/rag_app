@@ -13,6 +13,13 @@
 import { allowedFeatureRoutes } from "./bffRoutesFeatures.ts";
 import { type Stage } from "./stage.ts";
 
+// T15.11.3 (15-H-containers): server-only guard -- see bffConfig.ts's own comment for the
+// full reasoning. This file's own allow-list is not itself a secret, but it is part of the
+// BFF's trust boundary and must only ever run server-side like every other bff*.ts module.
+if (typeof window !== "undefined") {
+  throw new Error("bffRoutes.ts is server-only and must never run in the browser");
+}
+
 export interface AllowedRoute {
   method: string;
   pattern: RegExp;
