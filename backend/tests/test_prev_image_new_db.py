@@ -39,8 +39,10 @@ time, DEC-075) slides it once more, dropping 0018 `Switch` out in turn; 0022 `la
 and 0023 `doc_token_buckets` are themselves ormless too (raw SQL only, same reasoning as
 0017/0019 -- neither `users.last_login_at` nor the doc-token-bucket tables are ever mapped
 as `db.models` classes), so the next real slide comes from 0024 `departments`
-(`Department`/`UserDepartment`/`DepartmentGrantPending`) and 0025 `session_prior_login`
-(`UserSession.prior_login_at`), dropping 0020 `DataExport` out of the window in turn)."""
+(`Department`/`UserDepartment`/`DepartmentGrantPending`) and 0026 `session_prior_login`
+(`UserSession.prior_login_at`) -- 0025 `conversation_model` sits between the two but is
+itself ormless (raw SQL only, same precedent as 0022/0023 above) so it does not slide the
+window on its own -- dropping 0020 `DataExport` out of the window in turn)."""
 
 from __future__ import annotations
 
@@ -232,13 +234,14 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     class), so the plain FILE-position window would silently anchor past real class
     additions instead of before them. The two newest MODEL-CHANGING migrations are now 0024
     (``departments`` -- adds ``Department``/``UserDepartment``/
-    ``DepartmentGrantPending``) and 0025 (``session_prior_login`` -- adds
-    ``UserSession.prior_login_at``); this assertion slides forward (via that function) every
-    time a later block's migration actually touches `db/models.py`; a future such block's
-    own assertions need updating to match, same as THIS update did for 0020/0021 (``DataExport``/
-    ``RequestLog``) dropping out of the window once 0024/0025 took their place as the two
-    newest model-touching migrations, so the "previous image" model now has `RequestLog`
-    again, same as it had before 0024 dropped out `DataExport`)."""
+    ``DepartmentGrantPending``) and 0026 (``session_prior_login`` -- adds
+    ``UserSession.prior_login_at``; 0025 ``conversation_model`` sits in between but is itself
+    ormless so it does not count as one of the two); this assertion slides forward (via that
+    function) every time a later block's migration actually touches `db/models.py`; a future
+    such block's own assertions need updating to match, same as THIS update did for 0020/0021
+    (``DataExport``/``RequestLog``) dropping out of the window once 0024/0026 took their place
+    as the two newest model-touching migrations, so the "previous image" model now has
+    `RequestLog` again, same as it had before 0024 dropped out `DataExport`)."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "RequestLog")

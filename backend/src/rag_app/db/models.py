@@ -266,7 +266,7 @@ class UserSession(Base):
     creation time — never the raw header, never an IP (``rag_app.sessions.device_hint_
     from_user_agent``) — shown on ``/account/sessions`` so an owner can recognise which
     device is which; ``NULL`` for a session created before this column existed.
-    ``prior_login_at`` (0025) is the account's
+    ``prior_login_at`` (0026) is the account's
     own ``users.last_login_at`` as it stood immediately BEFORE the login that created this
     session — captured once at creation (``rag_app.sessions.create_session``), never updated
     again; ``NULL`` for the account's very first-ever session (or one created before this

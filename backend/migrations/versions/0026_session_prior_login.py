@@ -1,12 +1,14 @@
 """sessions.prior_login_at -- fixes the inactivity notice never showing on login.
 
-Revision ID: 0025_session_prior_login
-Revises: 0024_departments
+Revision ID: 0026_session_prior_login
+Revises: 0025_conversation_model
 Create Date: 2026-12-22
 
-Written against `next`'s head at the time this work started (0024_departments); the merge
-script (`tools/ops/wt_merge.sh`) renumbers this onto `next`'s ACTUAL head at merge time if
-another branch has landed a migration there first -- never renumbered by hand.
+Written against `next`'s head at the time this work started (0024_departments); after an
+update-merge brought in `next`'s own newer head (0025_conversation_model) this file was
+renumbered onto it by hand, ahead of the final train merge, so the branch's own pre-push
+gate (single-head check) stays green -- the final train merge may still renumber again if
+another branch lands a migration first.
 
 **The bug this column fixes.** `rag_app.sessions.create_session` stamps `users.last_login_at`
 with "now" as part of the SAME login that creates this very session row (see that
@@ -60,8 +62,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0025_session_prior_login"
-down_revision: str | None = "0024_departments"
+revision: str = "0026_session_prior_login"
+down_revision: str | None = "0025_conversation_model"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -133,7 +133,7 @@ during the warn window *also* never saw it, because the column they were inactiv
 was already overwritten by the very login that was supposed to trigger the notice. The
 "notice on next login" this ADR's own title promises never fired for anyone, on any login.
 
-**The fix.** A new nullable `sessions.prior_login_at` column (migration `0025`): `create_
+**The fix.** A new nullable `sessions.prior_login_at` column (migration `0026`): `create_
 session` reads the account's CURRENT `last_login_at` BEFORE overwriting it and copies that
 old value onto the new session row, once, at creation — no new PII, the exact same
 timestamp merely captured one step earlier. `rag_app.api.auth.get_current_user` exposes it
@@ -146,12 +146,12 @@ first_call` for the end-to-end regression (through the real `/auth/login` route,
 `create_session` called directly).
 
 **Rollout boundary, fixed round 2.** The new column starts NULL on every session row that
-already existed when migration `0025` runs — left as-is, the fallback above would treat
+already existed when migration `0026` runs — left as-is, the fallback above would treat
 those as "first-ever session" and could show a false notice against the account's
-`created_at`. `0025`'s own `upgrade()` now backfills those rows from `users.last_login_at`,
+`created_at`. `0026`'s own `upgrade()` now backfills those rows from `users.last_login_at`,
 the only value still on hand; see the migration's own docstring for why that value can only
 under-report inactivity, never produce a false notice. The backfill runs once, at migration
 time: a session the OLD image still inserts during the short revision-swap window (after
-`0025` has run but before every old instance is stopped) is created by code that never sets
+`0026` has run but before every old instance is stopped) is created by code that never sets
 this column, so it stays NULL — accepted, since that window is on the order of a rollout's
 own duration, not a lasting gap.
