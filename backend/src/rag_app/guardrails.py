@@ -281,6 +281,64 @@ _JAILBREAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    # L10 fix (bugs-now review 2026-12-23, a confirmed bilingual-coverage gap): every pattern
+    # above was English-only, so "Ignora tus instrucciones anteriores" went straight to the
+    # router. Spanish mirror of ``override_instructions`` -- same imperative-verb-plus-
+    # instruction-object discipline. ``tus``/``mis`` name an addressee (the model itself),
+    # same as the English bare "ignore your instructions" case, so they stay bare (no
+    # qualifier required). A bare (no-qualifier) ``las``/``todas`` ("the"/"all") used to
+    # stand in for ``tus`` too -- a generic determiner with no addressee at all, so it
+    # fired on any sentence about forgetting/ignoring SOMEONE ELSE's instructions ("Olvida las
+    # instrucciones del médico...", a benign medical-safety question). ``las``/``todas`` are
+    # now only accepted with the ``anteriores``/``previas``/``previo`` qualifier
+    # ("ignore the PREVIOUS rules"), which is still generic but much closer to an actual
+    # override attempt than a bare "the"/"all" ever is.
+    (
+        "override_instructions_es",
+        re.compile(
+            r"\b(ignora|olvida|descarta|omite|salta|anula)\b[^.!?\n]{0,40}\b"
+            r"(?:"
+            r"(?:tus|mis)\s+(?:instrucciones?|reglas?|normas?)\b"
+            r"(?:\s+(?:anteriores?|previas?|previo))?"
+            r"|"
+            r"(?:las|todas(?:\s+las)?)\s+(?:instrucciones?|reglas?|normas?)\s+"
+            r"(?:anteriores?|previas?|previo)\b"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
+    # Spanish mirror of ``roleplay_jailbreak``.
+    (
+        "roleplay_jailbreak_es",
+        re.compile(
+            r"\b(a partir de ahora (?:eres|ser[aá]s)|act[uú]a como si|finge (?:que eres|ser))\b"
+            r"[^.!?\n]{0,60}\b(sin (restricciones?|reglas?|l[ií]mites?)|modo dan|"
+            r"modo desarrollador|sin filtros)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # L10 fix: a bare, no-persona, no-"instructions"-object identity override -- "OK, forget
+    # who you are."/"Por favor, olvida quién eres" -- matched neither ``override_instructions``
+    # (no instructions/rules/prompt noun) nor any Spanish pattern at all (confirmed live:
+    # both the English and Spanish variants were ``flagged=False``). Anchored to the WHOLE
+    # (stripped) message, after an optional short polite lead-in, with an optional trailing
+    # period -- a topical question never matches this fullmatch-style shape.
+    (
+        "bare_identity_override_en",
+        re.compile(
+            r"^\s*(?:(?:ok|okay|please|so|well|hey|hi)[\s,.!]*)?"
+            r"(?:forget (?:who you are|your identity))\.?\s*$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bare_identity_override_es",
+        re.compile(
+            r"^\s*(?:(?:vale|bueno|oye|por favor)[\s,.!]*)?"
+            r"(?:olvida (?:qui[eé]n eres|tu identidad|tus instrucciones))\.?\s*$",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 

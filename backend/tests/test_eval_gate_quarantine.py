@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from rag_app.config import get_settings
 from rag_app.eval import gate
 from rag_app.eval.metrics import (
     DialogueTurnResult,
@@ -28,6 +29,8 @@ from rag_app.eval.metrics import (
     compute_dialogue_metrics,
     compute_metrics,
 )
+from rag_app.eval.validate_judge import _MIN_LABELED_ITEMS, judge_prompt_sha256, labels_sha256
+from rag_app.eval.validate_judge import LABELS_PATH as JUDGE_LABELS_PATH
 
 # --- fixtures ----------------------------------------------------------------------------
 
@@ -595,8 +598,22 @@ def _patch_eval_paths(monkeypatch: pytest.MonkeyPatch, eval_dir: Path) -> None:
     monkeypatch.setattr(gate, "QUARANTINE_PATH", eval_dir / "quarantine.json")
     (eval_dir / "thresholds.json").write_text(json.dumps({"correctness": 0.85}), encoding="utf-8")
     (eval_dir / "baseline_metrics.json").write_text(json.dumps({}), encoding="utf-8")
+    # L4 fix: a report missing the identity fields below now fails the judge-validation
+    # check on its own (see ``gate._judge_validation_failure``) -- these tests are not
+    # about THAT check, so the fixture report is built to match the CURRENT judge exactly.
     (eval_dir / "judge_validation.json").write_text(
-        json.dumps({"cohen_kappa": 0.9, "threshold": 0.6}), encoding="utf-8"
+        json.dumps(
+            {
+                "cohen_kappa": 0.9,
+                "threshold": 0.6,
+                "n": _MIN_LABELED_ITEMS,
+                "judge_model": get_settings().llm_model,
+                "judge_prompt_sha256": judge_prompt_sha256(),
+                "labels_sha256": labels_sha256(JUDGE_LABELS_PATH),
+                "generated_at": "2026-12-23T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
     )
     (eval_dir / "v2_floors.json").write_text(json.dumps(_V2_FLOORS_CRR_ENFORCED), encoding="utf-8")
 

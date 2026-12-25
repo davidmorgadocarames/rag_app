@@ -158,6 +158,75 @@ def test_stream_emits_real_answer_tokens() -> None:
     assert items[-1] == "Use parameterized queries [1]"
 
 
+# --- L2 fix (bugs-now review 2026-12-23): a real answer that merely STARTS with text that
+# shares a prefix with the "INSUFFICIENT_CONTEXT" sentinel must still stream normally --
+# fails on the pre-fix code, which held back anything containing "INSUFF" (any case) forever.
+
+
+def test_stream_does_not_hold_back_a_real_answer_that_starts_like_insufficient() -> None:
+    chat = _FakeChat(
+        ["Insufficient ", "Logging ", "& Monitoring ", "(A10:2017) ", "is often overlooked [1]."]
+    )
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert tokens == "Insufficient Logging & Monitoring (A10:2017) is often overlooked [1]."
+    assert tokens != ""  # the old bug held this back forever (never crossed into `emitting`)
+
+
+def test_stream_still_hides_the_exact_sentinel_even_padded_with_extra_text() -> None:
+    """A model that writes the exact sentinel word somewhere mid-reply (not the documented
+    bare-sentinel abstention shape, but still the literal token) must never leak it either --
+    the whole-token check, independent of the simple prefix check above."""
+    chat = _FakeChat(["Let me check. ", INSUFFICIENT, " is what I must reply."])
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert INSUFFICIENT not in tokens
+
+
+# --- The sentinel must never leak when a long-enough preamble pushes the FIRST release
+# past the length threshold before the sentinel word itself is complete, splitting it
+# across the one-shot release boundary and a later, unchecked delta. Covers the boundary
+# explicitly: preamble lengths at, just under, and just over ``len(INSUFFICIENT)`` (21),
+# and every split point of the sentinel itself.
+
+
+@pytest.mark.parametrize("preamble_len", [0, 13, 20, 21, 22, 40])
+@pytest.mark.parametrize("split", list(range(len(INSUFFICIENT) + 1)))
+def test_stream_never_leaks_the_sentinel_split_across_deltas_at_any_boundary(
+    preamble_len: int, split: int
+) -> None:
+    # The filler ends in a space so the sentinel fragment always starts at a real word
+    # boundary (gluing it directly onto a word character would make the final
+    # ``\bINSUFFICIENT_CONTEXT\b`` match itself fail to fire -- not the scenario under test,
+    # which is about the RELEASE-THRESHOLD boundary, not about word-boundary detection).
+    filler = "x" * preamble_len
+    deltas = [
+        f"Random preamble text {filler} {INSUFFICIENT[:split]}",
+        f"{INSUFFICIENT[split:]} is my answer.",
+    ]
+    chat = _FakeChat(deltas)
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert (
+        INSUFFICIENT not in tokens
+    ), f"leaked with preamble_len={preamble_len}, split={split}, tokens={tokens!r}"
+
+
+def test_stream_still_hides_the_sentinel_when_the_preamble_hits_the_threshold_exactly() -> None:
+    """A 21-char preamble (exactly at the release-length threshold) followed by the
+    sentinel split right after its first word-like fragment. Fails on the pre-fix code, which
+    released the whole buffer (including the "INSUFF" fragment) in one shot and switched to
+    an unchecked raw feed for the rest."""
+    chat = _FakeChat(["Random preamble text INSUFF", "ICIENT_CONTEXT is my answer."])
+    usage = Usage()
+    items = list(_stream_answer_tokens(chat, "q", [_chunk()], usage))  # type: ignore[arg-type]
+    tokens = "".join(i.text for i in items if isinstance(i, StreamToken))
+    assert INSUFFICIENT not in tokens
+
+
 # --- DA-15-D-1 (block 15-stream-be): the streaming canary/PII look-behind -----------------
 
 

@@ -470,6 +470,57 @@ def test_get_shared_reranker_constructs_the_model_only_once_across_many_calls(
     assert len(calls) == 1
 
 
+# --- L7 fix (bugs-now review 2026-12-23): `_ensure_model` had no lock at all, so two threads
+# racing the FIRST call on a cold instance could both load the model. Fails on the pre-fix
+# code (no `self._model_lock`/double-checked locking): both threads check the bare
+# ``self._model is None`` before either has a chance to set it, and a slow fake load widens
+# that window so both get past the check before either finishes -- `load_cross_encoder`
+# ends up called twice on the old code, once on the fixed, locked one.
+
+
+def test_ensure_model_loads_only_once_under_a_concurrent_cold_start_race(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    import rag_app.reranking as reranking
+
+    calls: list[int] = []
+    started = threading.Event()
+
+    class _Fake:
+        def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            return [0.5 for _ in pairs]
+
+    def fake_load(model_name: str, revision: str, *, max_length: int, quantize: bool) -> object:
+        calls.append(1)
+        started.set()
+        time.sleep(0.2)  # widen the race window well past the other thread's own check
+        return _Fake()
+
+    monkeypatch.setattr(reranking, "load_cross_encoder", fake_load)
+    reranker = reranking.CrossEncoderReranker()
+
+    errors: list[BaseException] = []
+
+    def ensure() -> None:
+        try:
+            reranker._ensure_model()
+        except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=ensure) for _ in range(2)]
+    threads[0].start()
+    started.wait(timeout=2)  # thread 0 is now inside the slow load, model still None
+    threads[1].start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert not errors
+    assert len(calls) == 1
+
+
 # --- DA-11bC-2: concurrent predict() on the shared reranker -----------------------------
 
 

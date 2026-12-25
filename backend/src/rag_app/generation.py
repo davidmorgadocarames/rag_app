@@ -1959,6 +1959,36 @@ class _StreamGuard:
         return stripped
 
 
+def _is_insufficient_sentinel_candidate(buffer: str) -> bool:
+    """L2 fix: the preview buffer is only held back while it could still turn into the
+    exact, case-sensitive ``INSUFFICIENT_CONTEXT`` sentinel (:data:`INSUFFICIENT`) -- the
+    old check matched the loose substring ``"INSUFF"`` anywhere, in any case, which held
+    back a real answer such as "Insufficient Logging & Monitoring (A10:2017) ..." forever
+    (``mark_first_token``/TTFT were never recorded for that turn). A buffer is still a
+    candidate exactly when its left-stripped text is a (case-sensitive) prefix of the
+    sentinel, or the sentinel already appears as a whole word inside it -- a model that pads
+    the sentinel with extra text before or after it must still never leak it."""
+    stripped = buffer.lstrip()
+    if INSUFFICIENT.startswith(stripped):
+        return True
+    return re.search(rf"\b{re.escape(INSUFFICIENT)}\b", buffer) is not None
+
+
+# How many trailing characters of the not-yet-released buffer `_stream_answer_tokens`
+# always keeps unreleased once it starts streaming -- same look-behind shape as
+# `_StreamGuard`'s own `_LOOKBEHIND_CHARS`. Without this, the first release once the buffer
+# crossed the length threshold handed over the WHOLE accumulated text in one shot and
+# switched to a raw per-delta feed with no sentinel check at all -- a partially-formed
+# sentinel sitting at the tail of that one-shot release (e.g. "...preamble text INSUFF" |
+# "ICIENT_CONTEXT is my answer.") streamed its first half immediately and its second half
+# unchecked on the very next delta, leaking the whole literal split across two preview
+# tokens. One proper prefix of the 21-char sentinel is at most 20 characters long, so
+# retaining that many trailing characters guarantees any partial match is still fully
+# inside the buffer the next time `_is_insufficient_sentinel_candidate` runs on it, whether
+# or not streaming has already started.
+_INSUFFICIENT_TAIL_CHARS = len(INSUFFICIENT) - 1
+
+
 def _stream_answer_tokens(
     chat: ChatClient,
     query: str,
@@ -2052,32 +2082,43 @@ def _stream_answer_tokens(
                 stream_start = time.perf_counter()
                 first_delta = False
             full += delta
-            if emitting:
-                released = guard.feed(delta)
-                if released:
-                    yield StreamToken(text=released)
-                continue
             buffer += delta
-            if INSUFFICIENT[:6] in buffer.upper():
-                continue  # likely abstaining — do not stream the sentinel
-            # F70 (block answer-empty-citations) gates WHETHER anything starts releasing at
-            # all (a citation-only/empty buffer never crosses into `emitting`); DA-15-D-1's
-            # `_StreamGuard` gates WHAT SUBSET of whatever is released is actually safe to
-            # put on the wire (its own trailing look-behind window for a canary/PII fragment
-            # split across deltas) -- the two checks compose, neither replaces the other.
-            if len(buffer) >= len(INSUFFICIENT) and not _is_citation_only_or_empty(buffer):
-                released = guard.feed(buffer)
-                buffer = ""
+            if _is_insufficient_sentinel_candidate(buffer):
+                continue  # might still become/contain the sentinel — do not stream it yet
+            if not emitting:
+                # F70 (block answer-empty-citations) gates WHETHER anything starts
+                # releasing at all (a citation-only/empty buffer never crosses into
+                # `emitting`); DA-15-D-1's `_StreamGuard` gates WHAT SUBSET of whatever is
+                # released is actually safe to put on the wire (its own trailing
+                # look-behind window for a canary/PII fragment split across deltas) -- the
+                # two checks compose, neither replaces the other.
+                if len(buffer) < len(INSUFFICIENT) or _is_citation_only_or_empty(buffer):
+                    continue
                 emitting = True
-                if released:
-                    yield StreamToken(text=released)
+            # Never hand over the WHOLE buffer in one shot -- keep the trailing
+            # `_INSUFFICIENT_TAIL_CHARS` unreleased so a sentinel starting to form right at
+            # the tail of what is about to stream is still fully inside `buffer` the next
+            # time the candidate check above runs on it, even though `emitting` is already
+            # `True`.
+            release_len = len(buffer) - _INSUFFICIENT_TAIL_CHARS
+            if release_len <= 0:
+                continue
+            to_release, buffer = buffer[:release_len], buffer[release_len:]
+            released = guard.feed(to_release)
+            if released:
+                yield StreamToken(text=released)
         if stream_start is not None:
             timing.record_step("generating", "token_stream", time.perf_counter() - stream_start)
             token_stream_recorded = True
+        # The stream is now known to be finished -- no more text could still be completing
+        # a split sentinel, so whatever is still retained in `buffer` (the look-behind tail
+        # above, or the whole response if it never reached the emitting threshold) is safe
+        # to release in full, UNLESS it is itself still a sentinel candidate (a whole-word
+        # match already found inside it) or citation-only/empty -- same rule as every other
+        # release, just run one last time.
         if (
-            not emitting
-            and buffer
-            and INSUFFICIENT[:6] not in buffer.upper()
+            buffer
+            and not _is_insufficient_sentinel_candidate(buffer)
             and not _is_citation_only_or_empty(buffer)
         ):
             released = guard.feed(buffer)

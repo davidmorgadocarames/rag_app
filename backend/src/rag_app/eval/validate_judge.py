@@ -9,22 +9,57 @@ the judge model or prompt changes. Needs Ollama; skips gracefully if it is not r
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 
 from rag_app.config import get_settings
 from rag_app.eval.dataset import REPO_ROOT
-from rag_app.eval.judge import judge_correctness
+from rag_app.eval.judge import _JUDGE_SYSTEM, judge_correctness
 from rag_app.eval.metrics import cohen_kappa
 from rag_app.llm import OllamaChat
 
 LABELS_PATH = REPO_ROOT / "eval" / "judge_labels.jsonl"
 VALIDATION_PATH = REPO_ROOT / "eval" / "judge_validation.json"
 _KAPPA_THRESHOLD = 0.6
+
+# L4 fix (bugs-now review 2026-12-23): the report used to carry only the numbers, so
+# `eval.gate._judge_validation_failure` trusted ANY stored kappa at or above the threshold,
+# even one measured for a different judge model/prompt/labels set -- a verdict-parsing
+# change elsewhere can change what this judge's own `parse_verdict` accepts, so a kappa
+# recorded before such a change describes a judge that no longer exists. The fixed
+# (non-interpolated) half of `judge.judge_correctness`'s own user message -- kept here, not
+# imported, since the live template is built inline inside that function with no separate
+# constant to import; this literal is checked against that function's wording by
+# `test_eval_judge_validation.py`.
+_JUDGE_USER_TEMPLATE = (
+    "QUESTION:\n{question}\n\nREFERENCE:\n{reference}\n\nCANDIDATE:\n{candidate}\n\n"
+    "Is the CANDIDATE factually correct per the REFERENCE? CORRECT or INCORRECT."
+)
+# A kappa computed from too few labeled items is not trustworthy (a single flipped label
+# swings it by 1/n), and below this the three bucket splits (found/edge/abstain) are barely
+# represented at all. Chosen comfortably below the current `eval/judge_labels.jsonl` size (16)
+# so today's real validation keeps passing, while still catching an emptied or drastically
+# truncated labels file (n=0 gives `cohen_kappa` a mathematically-defined but meaningless 1.0,
+# see that function's own docstring).
+_MIN_LABELED_ITEMS = 10
+
+
+def judge_prompt_sha256() -> str:
+    """Identity hash of the FIXED judge prompt (system + user template, no interpolated
+    values) -- used by both this script's report and the gate's staleness check."""
+    return hashlib.sha256((_JUDGE_SYSTEM + _JUDGE_USER_TEMPLATE).encode("utf-8")).hexdigest()
+
+
+def labels_sha256(path: Path = LABELS_PATH) -> str:
+    """Identity hash of the raw labels file -- used by both this script's report and the
+    gate's staleness check."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -71,11 +106,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate the correctness judge.")
     parser.add_argument("--labels", type=Path, default=LABELS_PATH)
     parser.add_argument("--threshold", type=float, default=_KAPPA_THRESHOLD)
+    # L4 fix: the gate's own mode. SKIP used to return 0 (a non-failure) and leave a
+    # stale/missing report in place either way -- a gate run that needs a fresh validation
+    # must be able to tell "Ollama was down, nothing was measured" apart from "validated and
+    # fine". With `--require`, SKIP writes nothing new (unchanged) AND exits non-zero.
+    parser.add_argument("--require", action="store_true")
     args = parser.parse_args(argv)
 
     if not _ollama_up():
         print("judge validation: SKIP (Ollama not reachable)")
-        return 0
+        return 1 if args.require else 0
 
     labels = load_labels(args.labels)
     chat = OllamaChat()
@@ -115,6 +155,13 @@ def main(argv: list[str] | None = None) -> int:
             b: bucket_hits[b] / bucket_totals[b] for b in sorted(bucket_totals)
         },
         "threshold": args.threshold,
+        # L4 fix: identity of what was actually measured, so a stale report (a different
+        # judge model, prompt wording or labels file) can be told apart from a current one --
+        # see `rag_app.eval.gate._judge_validation_failure`.
+        "judge_model": chat.model,
+        "judge_prompt_sha256": judge_prompt_sha256(),
+        "labels_sha256": labels_sha256(args.labels),
+        "generated_at": datetime.now(UTC).isoformat(),
     }
     VALIDATION_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
 

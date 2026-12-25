@@ -304,19 +304,31 @@ class CrossEncoderReranker:
             else settings.retrieval_framework_score_penalty
         )
         self._model: CrossEncoder | _QuantizedCrossEncoder | None = None
+        # L7 fix (bugs-now review 2026-12-23): the old check (``if self._model is None``)
+        # had no lock at all, so two threads racing the FIRST ``_ensure_model()`` call on a
+        # cold instance could both load the ~2.2 GB model (memory spike). The API lifespan
+        # already warms this synchronously before serving (``api.app``'s own startup), so the
+        # race only matters for any OTHER first caller on a cold instance -- same
+        # double-checked-locking shape as ``get_shared_reranker()`` below.
+        self._model_lock = threading.Lock()
 
     def _ensure_model(self) -> CrossEncoder | _QuantizedCrossEncoder:
-        if self._model is None:
-            # Measured separately from inference (T11.3.1): the first request after a cold
-            # start pays this once (warm-up removes it from later requests, T11.4.1).
-            with timing.stage("rerank_load"):
-                self._model = load_cross_encoder(
-                    self.model_name,
-                    self.revision,
-                    max_length=self.max_length,
-                    quantize=self.quantize,
-                )
-        return self._model
+        model = self._model
+        if model is None:
+            with self._model_lock:
+                model = self._model
+                if model is None:
+                    # Measured separately from inference (T11.3.1): the first request after
+                    # a cold start pays this once (warm-up removes it from later requests,
+                    # T11.4.1).
+                    with timing.stage("rerank_load"):
+                        model = self._model = load_cross_encoder(
+                            self.model_name,
+                            self.revision,
+                            max_length=self.max_length,
+                            quantize=self.quantize,
+                        )
+        return model
 
     def rerank(
         self, query: str, candidates: list[RetrievedChunk], top_n: int
