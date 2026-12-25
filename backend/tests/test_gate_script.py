@@ -11,6 +11,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -517,25 +518,17 @@ def test_docker_prod_static_fails_red_when_restart_policy_is_dropped(tmp_path: P
         '    restart: "no"\n',
         encoding="utf-8",
     )
-    # A real backend venv is needed for pytest/PyYAML -- reuse the shared venv gate.sh
-    # itself would resolve (dirname of `git rev-parse --git-common-dir`, same MAIN_ROOT
-    # logic as scripts/gate.sh: in a worktree this is the main checkout, not the worktree
-    # itself). Read-only: this only *runs* pytest against a copied test file, never
-    # installs anything into it.
-    git_common = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    ).stdout.strip()
-    main_venv = (
-        Path(git_common).parent / "backend" / ".venv"
-        if git_common
-        else REPO_ROOT / "backend" / ".venv"
-    )
-    if not (main_venv / "bin" / "python").exists():
-        pytest.skip("no backend venv available to run pytest/PyYAML")
-    good = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(main_venv))
+    # pytest/PyYAML are needed to run the step -- both are guaranteed on the CURRENT
+    # interpreter's own venv (sys.prefix), since this very test is itself a backend test
+    # and PyYAML is a pinned backend/requirements-dev.txt dependency: whatever venv runs
+    # THIS test already has both. Point GATE_VENV straight at sys.prefix instead of
+    # resolving a separate backend/.venv path by convention, so the check never depends on
+    # that directory existing on disk (DA finding: the "Backend" CI job has no
+    # backend/.venv, which made this test silently skip there).
+    current_venv = Path(sys.prefix)
+    if not (current_venv / "bin" / "python").exists():  # practically never true
+        pytest.fail(f"no python at {current_venv}/bin/python -- cannot run the check")
+    good = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(current_venv))
     assert good.returncode == 0, good.stdout
 
     compose.write_text(
@@ -550,7 +543,7 @@ def test_docker_prod_static_fails_red_when_restart_policy_is_dropped(tmp_path: P
         '    restart: "no"\n',
         encoding="utf-8",
     )
-    bad = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(main_venv))
+    bad = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(current_venv))
     assert bad.returncode != 0, bad.stdout
 
 
