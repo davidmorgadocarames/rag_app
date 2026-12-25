@@ -102,6 +102,7 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # (self-request and self-approval are refused separately, 403, by the route itself).
         ("POST", "/admin/users/{user_id}/mfa-reset/request"),
         ("POST", "/admin/users/{user_id}/mfa-reset/{request_id}/approve"),
+        ("POST", "/admin/users/{user_id}/mfa-reset/{request_id}/cancel"),
     }
 )
 

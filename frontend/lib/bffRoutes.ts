@@ -121,6 +121,7 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   // backend; this allow-list only decides what reaches it at all).
   { method: "POST", pattern: /^\/admin\/users\/[^/]+\/mfa-reset\/request$/ },
   { method: "POST", pattern: /^\/admin\/users\/[^/]+\/mfa-reset\/[^/]+\/approve$/ },
+  { method: "POST", pattern: /^\/admin\/users\/[^/]+\/mfa-reset\/[^/]+\/cancel$/ },
 ];
 
 /** Whether ``method path`` (upstream path, no "/api" prefix) is on the allow-list.

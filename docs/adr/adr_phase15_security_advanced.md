@@ -2389,3 +2389,20 @@ left to show "this happened" is the surviving, new session the eviction made roo
 - **The concurrent-session cap stays its own setting**, not folded into the request-rate
   limiter elsewhere in this codebase — a DB-row eviction on login and a request-rate token
   bucket are different mechanisms. No code collision today.
+
+### Fix round — the warning now arrives BEFORE the irreversible step, plus a cancel route
+
+A review found that the account's only e-mail arrived at (or after) the moment MFA was
+already cleared and every session already killed -- a receipt, not the warning the wait
+duration's own documented rationale assumed existed ("the owner has time to react before it
+executes"). Fixed: the account owner is now e-mailed the moment a request first becomes
+``waiting`` (immediately for a non-admin target, at approval time for an admin one), naming
+who requested it and when it will execute; the post-execution receipt is unchanged. A new
+admin-only cancel route stops an open request -- any admin may cancel (including the
+original requester or the target's own admin; unlike approve there is no "must be a
+different admin" rule, since stopping a reset is never the sensitive half of this
+workflow) -- row-locked against the executor exactly like approve is, so a request that is
+already executing can never be "cancelled" out from under it. Also added: a partial unique
+index (one open request per target) backing the existing sequential check with a real
+DB-level guard, proven with a genuine concurrent-transaction test (not just two sequential
+calls).

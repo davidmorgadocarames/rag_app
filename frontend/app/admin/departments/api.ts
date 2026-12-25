@@ -105,3 +105,10 @@ export function adminApproveMfaReset(
 ): Promise<MfaResetRequestOut> {
   return request(`/admin/users/${userId}/mfa-reset/${requestId}/approve`, { method: "POST" });
 }
+
+export function adminCancelMfaReset(
+  userId: string,
+  requestId: string,
+): Promise<MfaResetRequestOut> {
+  return request(`/admin/users/${userId}/mfa-reset/${requestId}/cancel`, { method: "POST" });
+}

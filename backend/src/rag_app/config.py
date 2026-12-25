@@ -639,6 +639,7 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     inactive_user_deactivate_days: int = Field(default=120, ge=1)
     inactive_user_erase_days: int = Field(default=180, ge=1)
     inactive_admin_warn_days: int = Field(default=30, ge=1)
+    inactive_admin_deactivate_days: int = Field(default=45, ge=1)
 
     # --- Admin-assisted lost-MFA reset (ASVS V6.4.4) ---
     # A short wait between an admin requesting/approving a reset and it actually executing,
@@ -653,7 +654,6 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # not folded into the request-rate limiter (rag_app.ratelimit): a DB-row eviction on login
     # and a request-rate token bucket are different mechanisms.
     max_sessions_per_account: int = Field(default=10, ge=1)
-    inactive_admin_deactivate_days: int = Field(default=45, ge=1)
 
     @model_validator(mode="after")
     def _inactive_accounts_thresholds_ordered(self) -> Settings:

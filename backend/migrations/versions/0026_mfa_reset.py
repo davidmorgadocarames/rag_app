@@ -69,6 +69,17 @@ TARGET_INDEX = (
 )
 STATUS_INDEX = "CREATE INDEX ix_mfa_reset_requests_status ON mfa_reset_requests (status)"
 
+# DA review fix (concurrent double-create): `create_request`'s own existing-open-request
+# check is a plain SELECT, not a row lock -- two genuinely concurrent transactions could
+# both pass it before either commits. This partial unique index is the real guard (DB-level,
+# not application-level): at most one OPEN (awaiting_approval/waiting) row per target,
+# whatever the application race looks like. `create_request` maps the resulting
+# `IntegrityError` to the same `OpenRequestExists` the sequential check already raises.
+OPEN_STATUS_UNIQUE_INDEX = (
+    "CREATE UNIQUE INDEX ux_mfa_reset_requests_target_open ON mfa_reset_requests"
+    " (target_user_id) WHERE status IN ('awaiting_approval', 'waiting')"
+)
+
 SESSIONS_EVICTED_COLUMN = (
     "ALTER TABLE sessions ADD COLUMN evicted_other_on_create boolean NOT NULL DEFAULT false"
 )
@@ -103,6 +114,7 @@ def upgrade() -> None:
     op.execute(MFA_RESET_REQUESTS_TABLE)
     op.execute(TARGET_INDEX)
     op.execute(STATUS_INDEX)
+    op.execute(OPEN_STATUS_UNIQUE_INDEX)
     op.execute(SESSIONS_EVICTED_COLUMN)
 
     # UPDATE (target_user_id) is required IN ADDITION to SELECT/DELETE -- the X3 purge

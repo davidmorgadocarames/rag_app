@@ -18,6 +18,7 @@ import {
   adminApproveDepartment,
   adminApproveMfaReset,
   adminAssignDepartment,
+  adminCancelMfaReset,
   adminListUsers,
   adminRemoveDepartment,
   adminRequestMfaReset,
@@ -157,9 +158,31 @@ function UserRow({
             >
               approve
             </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                run(() => adminCancelMfaReset(user.id, user.mfa_reset_request_id as string))
+              }
+              className="cursor-pointer text-vault-danger-text underline disabled:opacity-50"
+            >
+              cancel
+            </button>
           </span>
-        ) : user.mfa_reset_pending === "waiting" ? (
-          <span className="text-vault-text-muted">reset scheduled</span>
+        ) : user.mfa_reset_pending === "waiting" && user.mfa_reset_request_id ? (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-vault-text-muted">reset scheduled</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                run(() => adminCancelMfaReset(user.id, user.mfa_reset_request_id as string))
+              }
+              className="cursor-pointer text-vault-danger-text underline disabled:opacity-50"
+            >
+              cancel
+            </button>
+          </span>
         ) : (
           <button
             type="button"

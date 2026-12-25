@@ -25,6 +25,7 @@ on already existed from T12.4.7.
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import smtplib
 from email.message import EmailMessage
@@ -205,6 +206,27 @@ def send_password_reset_unknown_account_email(to_email: str) -> None:
         " uses it. If this was you, you may not have an account yet -- try registering"
         " instead. If it wasn't you, no action is needed.",
         kind="password_reset_unknown",
+    )
+
+
+def send_mfa_reset_scheduled_email(
+    to_email: str, *, requested_by_email: str, executes_at: dt.datetime
+) -> None:
+    """ASVS V6.4.4: sent the MOMENT an admin-assisted MFA reset enters its wait -- a genuine
+    WARNING, not a receipt, which is what makes the "the owner has time to react before it
+    executes" rationale for the wait actually true. Names who requested it and when it will
+    execute, and says how to stop it (ask an administrator to cancel it) -- to the ACCOUNT's
+    own address only, NEVER the requesting/approving admin's."""
+    when = executes_at.astimezone(dt.UTC).strftime("%Y-%m-%d %H:%M UTC")
+    _send(
+        to_email,
+        "Your SecRAG multi-factor authentication reset has been scheduled",
+        f"An administrator ({requested_by_email}) has requested a reset of your account's"
+        f" multi-factor authentication. Unless it is cancelled, it will execute at {when},"
+        " after which every session will be signed out and you will need to set up"
+        " multi-factor authentication again. If you did not expect this, contact an"
+        " administrator immediately so they can cancel it before it executes.",
+        kind="mfa_reset_scheduled",
     )
 
 

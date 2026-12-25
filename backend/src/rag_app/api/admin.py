@@ -164,6 +164,7 @@ from rag_app.mfa_reset import (
     RequestNotPending,
     SelfActionNotAllowed,
     approve_request,
+    cancel_request,
     create_request,
 )
 from rag_app.purger import run_one_in_background
@@ -1877,6 +1878,45 @@ def admin_mfa_reset_approve(
     session.commit()
     return MfaResetRequestOut(
         request_id=str(row.id), status=row.status, detail="MFA reset approved; now scheduled."
+    )
+
+
+@router.post(
+    "/admin/users/{user_id}/mfa-reset/{request_id}/cancel",
+    response_model=MfaResetRequestOut,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users",
+                route=("POST", "/admin/users/{user_id}/mfa-reset/{request_id}/cancel"),
+                matrix=False,
+            )
+        ),
+        Depends(rate_limit_account("admin_mfa_reset_cancel")),
+    ],
+)
+def admin_mfa_reset_cancel(
+    user_id: uuid.UUID, request_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> MfaResetRequestOut:
+    """DA review fix (ASVS V6.4.4): stops an OPEN request before it executes -- any admin
+    may cancel (including the original requester, the approving admin or the target's own
+    admin; unlike approve, there is no "must be a different admin" rule, since stopping a
+    reset is never the sensitive half of this workflow). Same ``with_for_update`` race guard
+    against the executor as ``admin_mfa_reset_approve`` above: an already-``executed``
+    request refuses (409), never silently "cancels" a reset that already ran."""
+    try:
+        row = cancel_request(session, admin=admin, request_id=request_id)
+    except RequestNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except RequestNotPending as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    if row.target_user_id != user_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no pending request for that account")
+    session.commit()
+    return MfaResetRequestOut(
+        request_id=str(row.id), status=row.status, detail="MFA reset cancelled."
     )
 
 

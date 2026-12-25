@@ -14,8 +14,14 @@ module docstring).
   immediately at request time for a non-admin target, or at approval time for an admin one.
 - ``executed``: MFA cleared, every session revoked, the account notified, forced re-enrolment
   in effect at the next login (``rag_app.api.auth``'s own "no enabled UserMfa record" gate).
-- ``cancelled``: refused or expired before it ran -- the row is KEPT (its own short audit
-  trail of what was requested and why it never completed), never deleted.
+- ``cancelled``: cancelled, refused or expired before it ran -- the row is KEPT (its own
+  short audit trail of what was requested and why it never completed), never deleted.
+
+**Two notices, not one (DA review fix).** The account owner is e-mailed TWICE:
+:func:`_notify_waiting_started` fires the MOMENT the row first becomes ``waiting`` -- a real
+WARNING, naming who requested it and when it will execute, before anything irreversible has
+happened -- and :func:`_notify_executed_best_effort` fires the post-execution RECEIPT. Any
+admin may stop it in between with :func:`cancel_request`.
 
 **No self-request, no self-approval (open question 1, resolved: disallow self-request
 outright).** An admin who lost their own MFA factor has the break-glass CLI (if they are the
@@ -43,6 +49,7 @@ import logging
 import uuid
 
 from sqlalchemy import Engine, delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from rag_app import audit
@@ -140,6 +147,10 @@ def create_request(
         )
     if requesting_admin.id == target.id:
         raise SelfActionNotAllowed("an admin may not request a reset of their own MFA")
+    # The sequential-case guard (DA review: not sufficient alone -- two genuinely concurrent
+    # transactions could both pass this SELECT before either commits). The real guard is the
+    # partial unique index `ux_mfa_reset_requests_target_open` (0026); the IntegrityError it
+    # raises on a genuine race is caught and mapped to the SAME OpenRequestExists below.
     existing = session.scalar(
         select(MfaResetRequest).where(
             MfaResetRequest.target_user_id == target.id,
@@ -161,10 +172,16 @@ def create_request(
         executes_at=executes_at,
     )
     session.add(row)
-    session.flush()
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        session.rollback()
+        raise OpenRequestExists("a reset request for this account is already open") from exc
     record_admin_action(
         session, requesting_admin.id, "mfa_reset_request", target=str(target.id), result=status
     )
+    if status == STATUS_WAITING:
+        _notify_waiting_started(target, requesting_admin, row)
     return row
 
 
@@ -214,6 +231,37 @@ def approve_request(
         target=str(row.target_user_id),
         result="approved",
     )
+    requester = session.get(User, row.requesting_admin_id) if row.requesting_admin_id else None
+    _notify_waiting_started(target, requester, row)
+    return row
+
+
+def cancel_request(session: Session, *, admin: User, request_id: uuid.UUID) -> MfaResetRequest:
+    """DA review fix: stops an OPEN (``awaiting_approval``/``waiting``) request -- a
+    cancelled request can never execute (:func:`execute_due_requests` only ever selects
+    ``waiting`` rows, so once this commits the row drops out of its own query on the very
+    next run). Row-locked (``with_for_update``) before the status check -- the SAME guard
+    :func:`approve_request` uses: a concurrent cancel racing the executor's own row lock on
+    the SAME row blocks until whichever side gets there first commits, then re-reads the
+    row's committed state (an already-``executed`` row raises :class:`RequestNotPending`,
+    never silently "succeeds" against a reset that already ran).
+
+    Any admin may cancel -- including the ORIGINAL requester, the approving admin, or the
+    TARGET account's own admin: unlike approve, there is no "must be a different admin"
+    rule here, since stopping a reset is never the sensitive half of this workflow, only
+    letting one run is. Caller commits. Raises :class:`RequestNotFound`/
+    :class:`RequestNotPending`."""
+    row = session.scalar(
+        select(MfaResetRequest).where(MfaResetRequest.id == request_id).with_for_update()
+    )
+    if row is None:
+        raise RequestNotFound("no such reset request")
+    if row.status not in OPEN_STATUSES:
+        raise RequestNotPending("this request is no longer open")
+    row.status = STATUS_CANCELLED
+    record_admin_action(
+        session, admin.id, "mfa_reset_cancel", target=str(row.target_user_id), result="cancelled"
+    )
     return row
 
 
@@ -247,20 +295,50 @@ def _revoke_all_sessions(session: Session, user_id: uuid.UUID, *, result: str) -
     audit.record_event(session, audit.EVENT_SESSION_REVOKED, user_id=user_id, result=result)
 
 
-def _notify_best_effort(email: str) -> None:
-    """Best-effort notice to the ACCOUNT's own address (never the acting admin's) -- same
-    fire-and-forget discipline every other transactional e-mail in this codebase already
-    has (``rag_app.emailer._send`` never raises on a transport error); the import is
-    deferred so a caller that never actually executes a reset (e.g. just creating/approving
-    a request) never pulls in ``rag_app.emailer`` -> ``rag_app.metrics`` ->
-    ``prometheus_client``, which the slim Jobs image this executor also runs in does not
-    install (same reasoning as ``rag_app.mfa.record_mfa_failure``'s own deferred import)."""
+def _notify_executed_best_effort(email: str) -> None:
+    """Best-effort RECEIPT, sent once the reset has actually executed -- to the ACCOUNT's own
+    address (never the acting admin's). Same fire-and-forget discipline every other
+    transactional e-mail in this codebase already has (``rag_app.emailer._send`` never
+    raises on a transport error); the import is deferred so a caller that never reaches this
+    point never pulls in ``rag_app.emailer`` -> ``rag_app.metrics`` -> ``prometheus_client``,
+    which the slim Jobs image this executor also runs in does not install (same reasoning as
+    ``rag_app.mfa.record_mfa_failure``'s own deferred import)."""
     try:
         from rag_app.emailer import send_mfa_reset_notice_email
 
         send_mfa_reset_notice_email(email)
     except Exception:  # noqa: BLE001 - a notice failure must never undo an already-committed reset
         logger.warning("mfa reset: notice e-mail not sent (%s)", "see server logs for SMTP state")
+
+
+def _notify_waiting_started(
+    target: User, requesting_admin: User | None, row: MfaResetRequest
+) -> None:
+    """DA review fix: a genuine WARNING, sent the moment ``row`` first becomes ``waiting``
+    (end of :func:`create_request` for a non-admin target, end of :func:`approve_request`
+    for an admin one) -- not only the post-execution receipt below. This is what makes the
+    documented "the owner has time to react before it executes" rationale for the wait
+    actually true: without it, the FIRST the account owner ever hears about the reset was
+    the receipt, sent after MFA was already cleared and every session already killed. Names
+    who requested it and when it will execute, and says how to stop it (ask an administrator
+    to cancel it, :func:`cancel_request`) -- best-effort, same deferred-import/fire-and-
+    forget discipline as :func:`_notify_executed_best_effort`; a failure here never blocks
+    or undoes the already-committed request/approval."""
+    if not target.email or row.executes_at is None:
+        return
+    try:
+        from rag_app.emailer import send_mfa_reset_scheduled_email
+
+        send_mfa_reset_scheduled_email(
+            target.email,
+            requested_by_email=(requesting_admin.email if requesting_admin else None)
+            or "an administrator",
+            executes_at=row.executes_at,
+        )
+    except Exception:  # noqa: BLE001 - a notice failure must never undo an already-committed step
+        logger.warning(
+            "mfa reset: scheduled e-mail not sent (%s)", "see server logs for SMTP state"
+        )
 
 
 def execute_due_requests(
@@ -318,7 +396,7 @@ def execute_due_requests(
         row.executed_at = moment
         session.commit()
         if target.email:
-            _notify_best_effort(target.email)
+            _notify_executed_best_effort(target.email)
         executed += 1
     return executed
 
@@ -346,5 +424,5 @@ def break_glass_reset(session: Session, *, target: User) -> bool:
     _revoke_all_sessions(session, target.id, result="mfa_reset_break_glass")
     session.commit()
     if target.email:
-        _notify_best_effort(target.email)
+        _notify_executed_best_effort(target.email)
     return True

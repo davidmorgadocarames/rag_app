@@ -16,6 +16,7 @@ import {
   adminApproveDepartment,
   adminApproveMfaReset,
   adminAssignDepartment,
+  adminCancelMfaReset,
   adminListDepartments,
   adminListUsers,
   adminRemoveDepartment,
@@ -58,6 +59,7 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   adminRemoveDepartment: () => adminRemoveDepartment("user-1", "dept-1"),
   adminRequestMfaReset: () => adminRequestMfaReset("user-1"),
   adminApproveMfaReset: () => adminApproveMfaReset("user-1", "request-1"),
+  adminCancelMfaReset: () => adminCancelMfaReset("user-1", "request-1"),
 };
 
 test("every route this page's api.ts calls is on the BFF allow-list", async () => {
@@ -78,6 +80,7 @@ test("every route this page's api.ts calls is on the BFF allow-list", async () =
     "POST /admin/users/user-1/departments/dept-1/approve",
     "POST /admin/users/user-1/mfa-reset/request",
     "POST /admin/users/user-1/mfa-reset/request-1/approve",
+    "POST /admin/users/user-1/mfa-reset/request-1/cancel",
   ]);
 });
 

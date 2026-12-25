@@ -553,6 +553,10 @@ on a NEW session's own row when its creation evicted the account's oldest sessio
 reaching the concurrent-session cap; read-and-cleared by `GET /account/sessions` (one-time
 notice, same convention as a recovery code shown once).
 
+A partial unique index, `ux_mfa_reset_requests_target_open`, enforces at most one OPEN
+(`awaiting_approval`/`waiting`) row per `target_user_id` — the real, DB-level guard behind
+the sequential application check, closing a genuine concurrent-create race.
+
 **Erasure (X3).** `mfa_reset_requests.target_user_id` gets an explicit leaf-first
 `PURGE_STEPS` DELETE entry (same "still explicit, defence in depth with `ON DELETE CASCADE`"
 shape as `sessions`/`user_mfa`), right before `users`. The two admin-id columns are
@@ -566,15 +570,18 @@ LOCKED` takes, same shape as 0024's own grant); 0026 checks that `secrag_purger`
 first, same existence-check precedent as 0005 onward. The new `sessions` column needs no new
 grant — the existing table-level grant already covers it.
 
-**Admin API.** `POST /admin/users/{id}/mfa-reset/request` and `POST /admin/users/{id}/
-mfa-reset/{request_id}/approve` (`admin:users` + MFA step-up + CSRF; self-request/
-self-approval refused, 403; the only remaining admin refused outright, 403, pointing at the
-local break-glass CLI; an already-open request, 409; an expired, never-approved request,
-409). `GET /admin/users` now also returns each account's own open-request status/id. The
-executor that actually clears MFA once a request's wait elapses rides the existing hourly
-purger — no new Azure Job. See `docs/adr/adr_phase15_security_advanced.md`'s own section for
-the full design and self-reported boundaries (notably: the executor's hourly cadence can lag
-the nominal wait by up to an hour).
+**Admin API.** `POST /admin/users/{id}/mfa-reset/request`, `POST /admin/users/{id}/
+mfa-reset/{request_id}/approve` and `POST /admin/users/{id}/mfa-reset/{request_id}/cancel`
+(`admin:users` + MFA step-up + CSRF; self-request/self-approval refused, 403; the only
+remaining admin refused outright, 403, pointing at the local break-glass CLI; an
+already-open request, 409; an expired, never-approved request, 409; cancelling an
+already-executed request, 409). `GET /admin/users` now also returns each account's own
+open-request status/id. The account owner is e-mailed TWICE: once the moment the wait
+starts (naming who requested it, when it will execute and how to stop it) and once more
+after execution. The executor that actually clears MFA once a request's wait elapses rides
+the existing hourly purger — no new Azure Job. See `docs/adr/adr_phase15_security_advanced.
+md`'s own section for the full design and self-reported boundaries (notably: the executor's
+hourly cadence can lag the nominal wait by up to an hour).
 
 **Downgrade.** Refuses while any `mfa_reset_requests` row exists or any session has
 `evicted_other_on_create` set — the row IS the audit trail of what was requested, approved

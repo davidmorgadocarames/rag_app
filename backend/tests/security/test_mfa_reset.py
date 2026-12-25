@@ -7,8 +7,12 @@ and the break-glass CLI (``rag_app.admin``). Same cookie/CSRF harness as
 from __future__ import annotations
 
 import datetime as dt
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 from cryptography.fernet import Fernet
@@ -30,6 +34,7 @@ from rag_app.mfa_reset import (
     RequestNotPending,
     SelfActionNotAllowed,
     approve_request,
+    cancel_request,
     create_request,
     execute_due_requests,
 )
@@ -54,6 +59,43 @@ def _creds() -> dict[str, str]:
         "email": f"mfareset-{uuid.uuid4().hex[:10]}@example.test",
         "password": "correct horse battery staple " + uuid.uuid4().hex[:6],
     }
+
+
+def _in_thread(call: Callable[[], Any]) -> tuple[threading.Thread, dict[str, Any]]:
+    """Same helper as ``test_admin_departments.py``'s own copy: runs ``call`` on a
+    background thread, capturing its return value (or exception) in ``out`` -- used for a
+    REAL concurrency race, never a sequential re-ordering of two plain calls."""
+    out: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            out["response"] = call()
+        except Exception as exc:  # an unhandled server error surfaces here (TestClient)
+            out["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    return worker, out
+
+
+def _wait_until_blocked_by(engine: Engine, blocker_pid: int, worker: threading.Thread) -> None:
+    """Same helper as ``test_admin_departments.py``'s own copy: polls until some backend is
+    waiting on ``blocker_pid``'s locks -- deterministic, no fixed sleep deciding the race."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        with engine.connect() as probe:
+            waiting = probe.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE :pid = ANY(pg_blocking_pids(pid))"
+                ),
+                {"pid": blocker_pid},
+            ).scalar_one()
+        if waiting:
+            return
+        assert worker.is_alive(), "the request finished without ever reaching the locked row"
+        time.sleep(0.05)
+    pytest.fail("the request never blocked on the held row lock")
 
 
 def _admin_with_id(engine: Engine) -> tuple[dict[str, str], str]:
@@ -123,14 +165,22 @@ def test_the_request_route_requires_admin_and_step_up(api_env: Engine) -> None:
 def test_full_cycle_clears_mfa_revokes_sessions_audits_and_notifies(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """RED->GREEN done-when: request (non-admin target, wait starts immediately) ->
+    """RED->GREEN done-when: request (non-admin target, wait starts immediately) -> a
+    SCHEDULED notice fires right away (DA review fix: a real warning, not a receipt) ->
     wait elapses -> the executor clears MFA, revokes every session, writes ONE audit row
-    and sends ONE notice e-mail to the ACCOUNT's own address (never the admin's)."""
+    and sends the post-execution RECEIPT to the ACCOUNT's own address (never the admin's)."""
     monkeypatch.setenv("MFA_RESET_WAIT_SECONDS", "1")  # minimum allowed; no real sleep needed
     sent: list[tuple[str, str]] = []
     monkeypatch.setattr(
         "rag_app.emailer.send_mfa_reset_notice_email",
         lambda to_email: sent.append(("mfa_reset_notice", to_email)),
+    )
+    scheduled: list[tuple[str, str, object]] = []
+    monkeypatch.setattr(
+        "rag_app.emailer.send_mfa_reset_scheduled_email",
+        lambda to_email, *, requested_by_email, executes_at: scheduled.append(
+            (to_email, requested_by_email, executes_at)
+        ),
     )
     headers, admin_id = _admin_with_id(api_env)
     target_id = _make_live_user(api_env)
@@ -146,6 +196,11 @@ def test_full_cycle_clears_mfa_revokes_sessions_audits_and_notifies(
     assert resp.status_code == 202, resp.text
     body = resp.json()
     assert body["status"] == "waiting"
+    # The SCHEDULED notice (the real warning) already went out -- before anything executes.
+    assert len(scheduled) == 1
+    assert scheduled[0][0] == target_email
+    assert "@" in scheduled[0][1]  # the requesting admin's own email, not a placeholder
+    assert sent == []  # the receipt has not fired yet
 
     with Session(api_env) as session:
         due_check = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=5)
@@ -207,6 +262,11 @@ def test_a_different_admin_can_approve_and_it_then_executes(
 ) -> None:
     monkeypatch.setenv("MFA_RESET_WAIT_SECONDS", "1")
     monkeypatch.setattr("rag_app.emailer.send_mfa_reset_notice_email", lambda to_email: None)
+    scheduled: list[str] = []
+    monkeypatch.setattr(
+        "rag_app.emailer.send_mfa_reset_scheduled_email",
+        lambda to_email, **_kwargs: scheduled.append(to_email),
+    )
     requesting_headers, _ = _admin_with_id(api_env)
     approving_headers, approving_id = _admin_with_id(api_env)
     with Session(api_env) as session:
@@ -217,12 +277,16 @@ def test_a_different_admin_can_approve_and_it_then_executes(
     client = _client()
     resp = client.post(f"/admin/users/{target_id}/mfa-reset/request", headers=requesting_headers)
     request_id = resp.json()["request_id"]
+    # An ADMIN target's request never starts the wait -- no scheduled notice yet.
+    assert scheduled == []
 
     resp = client.post(
         f"/admin/users/{target_id}/mfa-reset/{request_id}/approve", headers=approving_headers
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "waiting"
+    # The wait starts at APPROVAL time for an admin target -- the notice fires now.
+    assert len(scheduled) == 1
 
     with Session(api_env) as session:
         row = session.get(MfaResetRequest, uuid.UUID(request_id))
@@ -517,3 +581,146 @@ def test_self_approval_check_compares_admin_identity_not_a_session(db_engine: En
         same_admin_again = session.get(User, requester.id)
         with pytest.raises(SelfActionNotAllowed):
             approve_request(session, approving_admin=same_admin_again, request_id=row.id)
+
+
+# --- DA review fix: admin cancel route --------------------------------------------------
+
+
+def test_cancel_stops_a_waiting_request_before_it_executes(
+    api_env: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MFA_RESET_WAIT_SECONDS", "1")
+    headers, _ = _admin_with_id(api_env)
+    target_id = _make_live_user(api_env)
+    client = _client()
+    resp = client.post(f"/admin/users/{target_id}/mfa-reset/request", headers=headers)
+    request_id = resp.json()["request_id"]
+
+    resp = client.post(f"/admin/users/{target_id}/mfa-reset/{request_id}/cancel", headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "cancelled"
+
+    with Session(api_env) as session:
+        due_check = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=5)
+        # A cancelled request can never execute -- it no longer matches the "waiting" filter.
+        assert execute_due_requests(session, now=due_check) == 0
+        row = session.get(MfaResetRequest, uuid.UUID(request_id))
+        assert row is not None and row.status == "cancelled" and row.executed_at is None
+        record = session.get(UserMfa, target_id)
+        assert record is not None and record.enabled is True  # untouched
+
+
+def test_the_original_requester_may_cancel_their_own_request(api_env: Engine) -> None:
+    """Unlike approve, cancel has no "must be a different admin" rule -- the requester
+    themselves (or the target's own admin, or an unrelated third admin) may stop a reset
+    they started."""
+    headers, _ = _admin_with_id(api_env)
+    target_id = _make_live_user(api_env)
+    client = _client()
+    resp = client.post(f"/admin/users/{target_id}/mfa-reset/request", headers=headers)
+    request_id = resp.json()["request_id"]
+    resp = client.post(f"/admin/users/{target_id}/mfa-reset/{request_id}/cancel", headers=headers)
+    assert resp.status_code == 200, resp.text
+
+
+def test_cancel_an_unknown_request_is_404(api_env: Engine) -> None:
+    headers, _ = _admin_with_id(api_env)
+    target_id = _make_live_user(api_env)
+    client = _client()
+    resp = client.post(f"/admin/users/{target_id}/mfa-reset/{uuid.uuid4()}/cancel", headers=headers)
+    assert resp.status_code == 404
+
+
+def test_cancel_an_already_executed_request_is_409_not_a_silent_success(
+    db_engine: Engine,
+) -> None:
+    requester = _mk_admin(db_engine)
+    canceller = _mk_admin(db_engine)
+    target_id = _make_live_user(db_engine)
+    with Session(db_engine) as session:
+        row = create_request(
+            session,
+            requesting_admin=session.get(User, requester.id),
+            target=session.get(User, target_id),
+            now=dt.datetime.now(dt.UTC) - dt.timedelta(seconds=61),
+        )
+        session.commit()
+        assert execute_due_requests(session) == 1
+        with pytest.raises(RequestNotPending):
+            cancel_request(session, admin=session.get(User, canceller.id), request_id=row.id)
+
+
+def test_a_concurrent_cancel_against_the_executor_never_wins_once_executed(
+    api_env: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DA review fix (cancel-vs-execute race): the executor's own row lock on a DUE request
+    is held for the SAME short transaction that marks it ``executed`` -- a concurrent cancel
+    attempt on that exact row blocks on the lock, then re-reads the row's committed
+    ``executed`` state and refuses (409), never silently "cancelling" a reset that already
+    ran."""
+    monkeypatch.setattr("rag_app.emailer.send_mfa_reset_notice_email", lambda to_email: None)
+    monkeypatch.setattr(
+        "rag_app.emailer.send_mfa_reset_scheduled_email", lambda to_email, **_kwargs: None
+    )
+    headers, _ = _admin_with_id(api_env)
+    target_id = _make_live_user(api_env)
+    client = _client()
+    resp = client.post(f"/admin/users/{target_id}/mfa-reset/request", headers=headers)
+    request_id = resp.json()["request_id"]
+
+    with api_env.connect() as racer:
+        # The "executor": holds the row lock mid-transaction, having already decided to
+        # execute it (same lock `execute_due_requests` itself takes via `with_for_update`).
+        tx = racer.begin()
+        racer.execute(
+            text("SELECT id FROM mfa_reset_requests WHERE id = :id FOR UPDATE"),
+            {"id": request_id},
+        )
+        racer_pid = racer.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        worker, out = _in_thread(
+            lambda: client.post(
+                f"/admin/users/{target_id}/mfa-reset/{request_id}/cancel", headers=headers
+            )
+        )
+        _wait_until_blocked_by(api_env, racer_pid, worker)
+        racer.execute(
+            text(
+                "UPDATE mfa_reset_requests SET status = 'executed', executed_at = now()"
+                " WHERE id = :id"
+            ),
+            {"id": request_id},
+        )
+        tx.commit()
+    worker.join(30)
+    assert "error" not in out, out.get("error")
+    assert out["response"].status_code == 409, out["response"].text
+
+
+# --- DA review fix: DB-level guard against a genuine concurrent double-create -------------
+
+
+def test_a_concurrent_second_create_request_is_a_409_not_a_500(api_env: Engine) -> None:
+    headers, _ = _admin_with_id(api_env)
+    target_id = _make_live_user(api_env)
+    client = _client()
+    with api_env.connect() as racer:
+        # The "other admin": its identical open request is inserted but not yet committed,
+        # so the route's own pre-check cannot see it and the route's insert must wait on the
+        # partial unique index (ux_mfa_reset_requests_target_open).
+        tx = racer.begin()
+        racer.execute(
+            text(
+                "INSERT INTO mfa_reset_requests (target_user_id, status)"
+                " VALUES (:uid, 'waiting')"
+            ),
+            {"uid": target_id},
+        )
+        racer_pid = racer.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        worker, out = _in_thread(
+            lambda: client.post(f"/admin/users/{target_id}/mfa-reset/request", headers=headers)
+        )
+        _wait_until_blocked_by(api_env, racer_pid, worker)
+        tx.commit()
+    worker.join(30)
+    assert "error" not in out, out.get("error")
+    assert out["response"].status_code == 409, out["response"].text
