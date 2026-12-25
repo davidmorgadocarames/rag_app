@@ -15,11 +15,14 @@ test("an unknown route returns a real HTTP 404 and shows the vault 404 page", as
   await expect(page.getByText("404")).toBeVisible();
   await expect(page.getByText("room not found")).toBeVisible();
 
-  // Exactly one way out, and nothing else clickable on the page.
+  // Exactly one way out of the vault, plus the always-visible "Source code" link every
+  // page renders from the root layout (AGPL source-availability requirement) — nothing
+  // else clickable on the page.
   const links = page.locator("a");
-  await expect(links).toHaveCount(1);
+  await expect(links).toHaveCount(2);
   const button = page.getByRole("link", { name: "Back to login" });
   await expect(button).toBeVisible();
+  await expect(page.getByRole("link", { name: "Source code" })).toBeVisible();
   await expect(page.getByRole("button")).toHaveCount(0);
 });
 
