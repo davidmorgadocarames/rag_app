@@ -4,7 +4,10 @@ Fake-LLM trajectories only -- no live LLM, no database (T17.1.6)."""
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
+import threading
+import time
 
 import pytest
 
@@ -108,8 +111,11 @@ def test_research_runs_search_corpus_when_allowed() -> None:
     ctx = ToolContext(session=None)
     allow_list = (SEARCH_CORPUS,)
     limits = graph.GraphLimits()
-    tool_calls = graph.research(["q1", "q2"], allow_list=allow_list, ctx=ctx, limits=limits)
+    tool_calls, tool_outputs = graph.research(
+        ["q1", "q2"], allow_list=allow_list, ctx=ctx, limits=limits
+    )
     assert tool_calls == (SEARCH_CORPUS, SEARCH_CORPUS)
+    assert len(tool_outputs) == 2
 
 
 def test_research_raises_once_max_tool_calls_is_exceeded() -> None:
@@ -126,6 +132,83 @@ def test_research_raises_once_the_timeout_is_exceeded() -> None:
     limits = graph.GraphLimits(timeout_s=0.0)
     with pytest.raises(graph.StepBudgetExceededError):
         graph.research(["q1"], allow_list=allow_list, ctx=ctx, limits=limits, started_at=0.0)
+
+
+def test_research_enforces_the_timeout_during_a_single_slow_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4: the old code only checked the elapsed time BEFORE each call -- with a single
+    sub-query there is no "next iteration" to notice a call that itself overruns, so the
+    old `research` returned normally after sleeping well past the budget. Fails on old
+    code (no exception raised; old `call_tool(...)` call is never wrapped with a deadline)."""
+
+    def _slow_call_tool(*_args: object, **_kwargs: object) -> str:
+        time.sleep(0.2)
+        return "late"
+
+    monkeypatch.setattr(graph, "call_tool", _slow_call_tool)
+    ctx = ToolContext(session=None)
+    allow_list = (SEARCH_CORPUS,)
+    limits = graph.GraphLimits(timeout_s=0.02)
+    with pytest.raises(graph.StepBudgetExceededError):
+        graph.research(["only one query"], allow_list=allow_list, ctx=ctx, limits=limits)
+
+
+def test_research_refuses_when_unfinished_timed_out_calls_fill_the_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-SAB-2: every timed-out call leaves its (uncancellable) thread running. Fails on
+    the fix-round-0 code, which created a fresh executor per call and so let orphaned
+    threads accumulate without limit: here the second call must be refused while the first
+    one's thread is still running, and accepted again once it has finished."""
+    release = threading.Event()
+
+    def _stuck_call_tool(*_args: object, **_kwargs: object) -> str:
+        release.wait(timeout=5)
+        return "late"
+
+    monkeypatch.setattr(graph, "call_tool", _stuck_call_tool)
+    monkeypatch.setattr(graph, "_TOOL_SLOTS", threading.BoundedSemaphore(1))
+    ctx = ToolContext(session=None)
+    allow_list = (SEARCH_CORPUS,)
+    limits = graph.GraphLimits(timeout_s=0.02)
+    with pytest.raises(graph.StepBudgetExceededError, match="mid-call"):
+        graph.research(["q1"], allow_list=allow_list, ctx=ctx, limits=limits)
+    with pytest.raises(graph.StepBudgetExceededError, match="saturated"):
+        graph.research(["q2"], allow_list=allow_list, ctx=ctx, limits=limits)
+    release.set()
+    deadline = time.monotonic() + 5
+    while not graph._TOOL_SLOTS.acquire(blocking=False):  # wait for the slot to come back
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    graph._TOOL_SLOTS.release()
+    monkeypatch.setattr(graph, "call_tool", lambda *_a, **_k: "ok")
+    assert graph.research(["q3"], allow_list=allow_list, ctx=ctx, limits=graph.GraphLimits())[
+        1
+    ] == ("ok",)
+
+
+def test_research_worker_sees_the_callers_contextvars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DA-SAB-2: a bare executor.submit runs the tool in an EMPTY context, so per-request
+    contextvars (rag_app.timing's TimingRecorder) silently vanish. Fails on the
+    fix-round-0 code."""
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("marker", default="unset")
+
+    def _reads_marker(*_args: object, **_kwargs: object) -> str:
+        return marker.get()
+
+    monkeypatch.setattr(graph, "call_tool", _reads_marker)
+    token = marker.set("from-caller")
+    try:
+        _, outputs = graph.research(
+            ["q"],
+            allow_list=(SEARCH_CORPUS,),
+            ctx=ToolContext(session=None),
+            limits=graph.GraphLimits(),
+        )
+    finally:
+        marker.reset(token)
+    assert outputs == ("from-caller",)
 
 
 # --- planner: reuses the router's sub_queries when present (changes-since-plan item 1) ------
@@ -158,7 +241,7 @@ def test_run_agent_task_builds_the_full_planner_researcher_writer_reviewer_traje
     ctx = ToolContext(session=None)
     allow_list = build_allow_list("artifact_request")
 
-    def write_fn(_critique: str | None) -> str:
+    def write_fn(_critique: str | None, _research_context: str) -> str:
         return "final draft"
 
     def review_fn(_draft: str) -> graph.ReviewVerdict:
@@ -170,3 +253,26 @@ def test_run_agent_task_builds_the_full_planner_researcher_writer_reviewer_traje
     roles = [step.role for step in result.trajectory]
     assert roles == ["planner", "researcher", "writer", "reviewer"]
     assert result.status == "accepted"
+
+
+def test_run_agent_task_feeds_the_researchers_actual_output_to_the_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M4 functional bug: `research()`'s tool output used to be thrown away before the
+    writer ever saw it -- `write_fn` only ever took a `critique` argument. Fails on old
+    code (the old `write_fn(critique)` signature cannot even be called with two positional
+    arguments, so this proves the fix, not just a behaviour change)."""
+    ctx = ToolContext(session=None)
+    allow_list = (SEARCH_CORPUS,)
+    monkeypatch.setattr(graph, "call_tool", lambda *_a, **_kw: "the actual research finding")
+    received: dict[str, str] = {}
+
+    def write_fn(_critique: str | None, research_context: str) -> str:
+        received["research_context"] = research_context
+        return "draft"
+
+    def review_fn(_draft: str) -> graph.ReviewVerdict:
+        return graph.ReviewVerdict(accepted=True)
+
+    graph.run_agent_task("artifact_request", "q", None, allow_list, ctx, write_fn, review_fn)
+    assert "the actual research finding" in received["research_context"]
