@@ -25,6 +25,20 @@
 #                                     /16-E, no scripted app-image build+push yet) is an
 #                                     explicit SKIP with a reason, never a fake PASS.
 #   scripts/gate.sh --list            step names, modes and time budgets
+#   scripts/gate.sh --timing          runs ONLY the "timing" step class (erasure-scale,
+#                                     latency -- wall-clock-threshold assertions, sensitive
+#                                     to machine load). Refuses to start if the 1-min load
+#                                     average is above GATE_TIMING_MAX_LOAD (default 4;
+#                                     configurable). Aborts and prints GATE: INCONCLUSIVE
+#                                     (exit 4, never a PASS) if load rises above that
+#                                     threshold between steps. Records the result (sha,
+#                                     PASS/FAIL/INCONCLUSIVE, timestamp) under
+#                                     ~/.cache/secrag/timing-lane.state.
+#   scripts/gate.sh --full --no-timing   same as --full but skips the timing step class (for
+#                                     merge trains: timing steps run in the separate
+#                                     --timing lane instead, never duplicated per train).
+#                                     Plain --full is unchanged and still runs every step.
+#   scripts/gate.sh --timing-status   prints the last recorded --timing result
 #
 # Gate log (C8c, T11c.E1): every real run's full output is also written to a file under
 # GATE_LOG_DIR (default ~/secrag-gate-logs) -- never under /tmp, which is tmpfs and is wiped
@@ -104,6 +118,19 @@ ROLES_ENV="$GATE_STATE/roles.env"   # local role passwords (git-ignored, 0600; T
 # `secrag/gate-full` promotion-evidence pattern) -- git-ignored, same directory as every
 # other gate-local state file above.
 K8S_PASS_MARKER="$GATE_STATE/k8s-pass"
+# The last `--timing` lane result (sha/result/at), same git-ignored-state-file shape as
+# K8S_PASS_MARKER above but under ~/.cache/secrag/ (already home to the global
+# gate lock, GATE_LOCK_FILE) rather than per-worktree $GATE_STATE -- the timing lane is run
+# once machine-wide by the driver, not per worktree. GATE_TIMING_STATE_FILE overrides it
+# (tests only). GATE_TIMING_MAX_LOAD is the 1-min load-average refusal/abort threshold
+# (configurable; the default is a conservative "machine is doing real other work" line, not
+# tuned to any particular CPU count).
+GATE_TIMING_STATE="${GATE_TIMING_STATE_FILE:-$HOME/.cache/secrag/timing-lane.state}"
+GATE_TIMING_MAX_LOAD="${GATE_TIMING_MAX_LOAD:-4}"
+# Test-only hook (same shape as GATE_LOCK_TEST_SLEEP): default 0 = no-op, the real code path
+# never sets it. Gives a test a deterministic window to rewrite GATE_LOADAVG_FILE between
+# two timing steps without racing the real (sub-second) step execution.
+GATE_TIMING_TEST_STEP_DELAY="${GATE_TIMING_TEST_STEP_DELAY:-0}"
 # F31 (2026-11-25): one seed per alembic head under $GATE_STATE/seeds/<head>/{seed.dump,
 # seed.meta} -- $GATE_STATE is shared across every worktree (MAIN_ROOT), so a single
 # top-level seed.dump/seed.meta broke every branch whose alembic head differed from
@@ -211,6 +238,49 @@ STACK_BUDGET=300   # up + migrate + seed restore
 step_names() { awk 'NF==3 {print $1}' <<<"$STEP_TABLE"; }
 step_field() { awk -v n="$1" -v f="$2" 'NF==3 && $1==n {print $f}' <<<"$STEP_TABLE"; }
 is_step() { [ -n "$(step_field "$1" 1)" ]; }
+
+# The "timing" step class -- steps whose OWN pass/fail assertion compares measured
+# wall-clock time against a fixed threshold, which makes them fail on a correct commit if
+# the machine is merely busy (a false FAIL, not a real regression). A deliberate, separate
+# list rather than a 4th STEP_TABLE column: keeps the table above single-purpose (stack
+# need + budget) and readable, while still letting --full/--only run these steps exactly as
+# before (membership here only changes behaviour under --timing/--no-timing). The
+# backend/tests/security/ anti-timing-attack tests (test_register_timing.py,
+# test_password_reset.py) also measure wall-clock time but are a security control that must
+# always run, with their own jitter-tolerant design (ABBA-ordered, median of 3 trials); they
+# stay in `security-suite` and are deliberately NOT in this list.
+TIMING_STEPS="${GATE_TIMING_STEPS:-erasure-scale latency}"  # GATE_TIMING_STEPS: tests only
+is_timing_step() {
+  local n
+  for n in $TIMING_STEPS; do [ "$n" = "$1" ] && return 0; done
+  return 1
+}
+
+# resolve_steps_for_mode <mode> <exclude_timing 0|1>: one step name per line. The single
+# source of truth for "which steps does mode X run", shared by main() and the
+# --resolve-steps test-only introspection below -- `only` is NOT handled here (it has its
+# own user-supplied list + unknown-step validation in main()).
+resolve_steps_for_mode() {
+  local mode="$1" exclude="${2:-0}" steps=() s
+  case "$mode" in
+    fast) mapfile -t steps < <(awk 'NF==3 && $2=="-" {print $1}' <<<"$STEP_TABLE") ;;
+    full | final)
+      mapfile -t steps < <(step_names)
+      if [ "$exclude" -eq 1 ] 2>/dev/null; then
+        local kept=()
+        for s in "${steps[@]}"; do is_timing_step "$s" || kept+=("$s"); done
+        steps=("${kept[@]}")
+      fi
+      ;;
+    k8s) mapfile -t steps < <(k8s_step_names) ;;
+    timing)
+      # shellcheck disable=SC2206 # TIMING_STEPS is our own fixed, space-separated list (no
+      # globbing/injection risk) -- intentional word splitting, one step name per element.
+      steps=($TIMING_STEPS)
+      ;;
+  esac
+  printf '%s\n' "${steps[@]}"
+}
 
 # T16.1.8: `--k8s` mode steps. A SEPARATE table from STEP_TABLE above -- these need an
 # ALREADY-RUNNING k3d cluster (scripts/k8s/cluster-up.sh), never the compose gate stack, and
@@ -2490,6 +2560,82 @@ publish_gate_status() {
     --state-dir "$GIT_COMMON/secrag-gate" || true
 }
 
+# --- the --timing lane (load guard + result state) -------------------------------------
+
+# read_load_avg: the 1-minute load average (field 1 of /proc/loadavg), or empty if
+# unreadable (non-Linux, no /proc) -- callers treat empty as "unknown, don't block" rather
+# than a false refusal.
+read_load_avg() {
+  local file="${GATE_LOADAVG_FILE:-/proc/loadavg}"
+  [ -r "$file" ] || return 0
+  awk '{print $1}' "$file" 2>/dev/null
+}
+
+# over_timing_load_threshold: true (exit 0) iff the current 1-min load average is strictly
+# above GATE_TIMING_MAX_LOAD. Float comparison via awk (bash has none); an unreadable/empty
+# load average is never "over" (fail open on the check itself -- the manual-background-
+# launch guard earlier in this file already fails open the same way when /proc is
+# unavailable).
+over_timing_load_threshold() {
+  local load
+  load="$(read_load_avg)"
+  [ -n "$load" ] || return 1
+  awk -v l="$load" -v m="$GATE_TIMING_MAX_LOAD" 'BEGIN { exit !(l > m) }'
+}
+
+# write_timing_state <sha> <result>: PASS/FAIL/INCONCLUSIVE for the exact sha the --timing
+# run started at (GATE_START_SHA) -- read back by --timing-status and --timing-check.
+write_timing_state() {
+  local sha="$1" result="$2"
+  (umask 077 && mkdir -p "$(dirname "$GATE_TIMING_STATE")") 2>/dev/null
+  {
+    printf 'sha=%s\n' "$sha"
+    printf 'result=%s\n' "$result"
+    printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } >"$GATE_TIMING_STATE" 2>/dev/null
+  chmod 600 "$GATE_TIMING_STATE" 2>/dev/null || true
+}
+
+timing_state_field() { awk -F= -v k="$1" '$1==k {print $2}' "$GATE_TIMING_STATE" 2>/dev/null; }
+
+# --timing-status: human-readable dump of the state file (or a clear "absent" message).
+print_timing_status() {
+  if [ -r "$GATE_TIMING_STATE" ]; then
+    cat "$GATE_TIMING_STATE"
+  else
+    echo "no --timing lane result recorded ($GATE_TIMING_STATE)"
+  fi
+}
+
+# --timing-check <commit-ish>: the promotion helper -- usable before a push to main. FAILs (non-zero, message on stderr) unless the LAST recorded --timing result is
+# PASS AND its sha is an ancestor of (or equal to) the commit being promoted. Absent state
+# file, a FAIL/INCONCLUSIVE result, or a recorded PASS for a sha that is not an ancestor
+# (e.g. an unrelated branch, or a newer sha than the one being promoted) all FAIL --
+# "absent -> fail" is deliberate, never a silent PASS.
+timing_check() {
+  local target="${1:-}" sha result
+  if [ -z "$target" ]; then
+    echo "FAIL: --timing-check needs a commit-ish argument" >&2
+    return 2
+  fi
+  if [ ! -r "$GATE_TIMING_STATE" ]; then
+    echo "FAIL: no --timing lane result recorded ($GATE_TIMING_STATE) -- run scripts/gate.sh --timing first" >&2
+    return 1
+  fi
+  sha="$(timing_state_field sha)"
+  result="$(timing_state_field result)"
+  if [ "$result" != PASS ]; then
+    echo "FAIL: last --timing lane result is ${result:-<unreadable>}, not PASS ($GATE_TIMING_STATE)" >&2
+    return 1
+  fi
+  if [ -z "$sha" ] || ! git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$target" 2>/dev/null; then
+    echo "FAIL: last --timing lane PASS ($sha) is not an ancestor of $target -- re-run scripts/gate.sh --timing" >&2
+    return 1
+  fi
+  echo "OK: --timing lane PASS at $sha, an ancestor of $target"
+  return 0
+}
+
 # --- runner -----------------------------------------------------------------------------
 
 declare -a RESULTS=()
@@ -2547,7 +2693,7 @@ run_step() {
 usage() { sed -n '2,39p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 main() {
-  local mode=fast only="" arg
+  local mode=fast only="" arg exclude_timing=0 timing_check_target=""
   while [ $# -gt 0 ]; do
     arg="$1"
     case "$arg" in
@@ -2560,9 +2706,15 @@ main() {
       --only=*) mode=only; only="$only,${arg#--only=}" ;;
       --make-seed) mode=seed ;;
       --k8s) mode=k8s ;;
+      --timing) mode=timing ;;
+      --no-timing) exclude_timing=1 ;;
+      --timing-status) mode=timing-status ;;
+      --timing-check) shift; mode=timing-check; timing_check_target="${1:-}" ;;
       --list)
         echo "step             stack budget(s)"
         awk 'NF==3' <<<"$STEP_TABLE"
+        echo ""
+        echo "timing class (--timing runs only these; --full --no-timing skips them): $TIMING_STEPS"
         echo ""
         echo "--k8s step        budget(s)  (needs an already-running k3d cluster)"
         awk 'NF==2' <<<"$K8S_STEP_TABLE"
@@ -2572,6 +2724,15 @@ main() {
     esac
     shift
   done
+
+  if [ "$mode" = timing-status ]; then
+    print_timing_status
+    return 0
+  fi
+  if [ "$mode" = timing-check ]; then
+    timing_check "$timing_check_target"
+    return $?
+  fi
 
   # Native steps only ever see gate endpoints: the gate DB port (nothing listens there
   # until the gate project is up) and the gate's Ollama. Never the dev DB on 5432.
@@ -2587,22 +2748,30 @@ main() {
 
   local steps=() name
   case "$mode" in
-    fast) mapfile -t steps < <(awk 'NF==3 && $2=="-" {print $1}' <<<"$STEP_TABLE") ;;
-    full | final) mapfile -t steps < <(step_names) ;;
     only)
       IFS=, read -ra steps <<<"${only#,}"
       for name in "${steps[@]}"; do
         is_step "$name" || { echo "unknown step: $name (see --list)" >&2; return 2; }
       done ;;
-    k8s) mapfile -t steps < <(k8s_step_names) ;;
+    *) mapfile -t steps < <(resolve_steps_for_mode "$mode" "$exclude_timing") ;;
   esac
   case "$mode" in
-    full | only | k8s | final) export GATE_MODE="$mode" ;;
+    full | only | k8s | final | timing) export GATE_MODE="$mode" ;;
     *) export GATE_MODE=fast ;;
   esac
+  [ "$exclude_timing" -eq 1 ] && [ "$mode" != full ] && [ "$mode" != final ] \
+    && echo "note: --no-timing has no effect outside --full/--final" >&2
   # T15.10.6 (DEC-076): read by step_dormant -- --final is the only mode where "still
   # dormant" is a hard failure rather than a warning.
   if [ "$mode" = final ]; then export GATE_FINAL=1; else export GATE_FINAL=0; fi
+
+  # --timing refuses to even start on a busy machine -- a false FAIL on a correct commit
+  # costs the same long re-run as a real one, which is exactly what this mode exists to
+  # avoid. Checked before anything else (venv resolve, stack up) so the refusal is fast.
+  if [ "$mode" = timing ] && over_timing_load_threshold; then
+    echo "FAIL: scripts/gate.sh --timing refuses to start -- 1-min load average ($(read_load_avg)) is above the GATE_TIMING_MAX_LOAD threshold ($GATE_TIMING_MAX_LOAD). Wait for the machine to go idle, or raise GATE_TIMING_MAX_LOAD if this is a deliberately busier box." >&2
+    return 1
+  fi
 
   echo "gate: mode=$mode, tree=$REPO_ROOT${REPO_ROOT:+ @ $(git rev-parse --short HEAD 2>/dev/null)}"
   check_ollama_num_parallel
@@ -2652,8 +2821,23 @@ main() {
     RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' stack "$stack_status" "$((SECONDS - s0))" "$STACK_BUDGET")")
   fi
 
+  local inconclusive=0
   for name in "${steps[@]}"; do
+    # For --timing only, a load rise BETWEEN steps aborts the rest of the run as
+    # INCONCLUSIVE rather than letting a now-busy machine produce false FAILs on the
+    # remaining steps. Checked before each step, never mid-step (a single step's own
+    # elapsed time is its own problem to measure).
+    if [ "$mode" = timing ] && [ "$inconclusive" -eq 0 ] && over_timing_load_threshold; then
+      echo ""
+      echo "INCONCLUSIVE: 1-min load average rose above $GATE_TIMING_MAX_LOAD before step '$name' -- aborting the rest of the --timing lane. Never treated as a PASS." >&2
+      inconclusive=1
+    fi
+    [ "$inconclusive" -eq 1 ] && break
     run_step "$name"
+    if [ "$mode" = timing ]; then
+      # shellcheck disable=SC2015 # test-only hook, not a real error-handling chain
+      [ "$GATE_TIMING_TEST_STEP_DELAY" != 0 ] 2>/dev/null && sleep "$GATE_TIMING_TEST_STEP_DELAY"
+    fi
   done
   stack_down
 
@@ -2666,6 +2850,12 @@ main() {
   if [ "$mode" = full ] && [ "$total" -gt "$FULL_TARGET_SECONDS" ]; then
     echo "WARNING: --full took ${total}s, over the ${FULL_TARGET_SECONDS}s target (X5)"
   fi
+  if [ "$mode" = timing ] && [ "$inconclusive" -eq 1 ]; then
+    echo "GATE: INCONCLUSIVE — load rose mid-run; re-run --timing once the machine is idle (never treated as PASS)"
+    echo "============================================"
+    write_timing_state "$GATE_START_SHA" INCONCLUSIVE
+    return 4
+  fi
   if [ "$fail" -eq 0 ]; then
     echo "GATE: PASS"
   else
@@ -2677,6 +2867,9 @@ main() {
     { printf 'sha=%s\n' "$GATE_START_SHA"; printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } \
       >"$K8S_PASS_MARKER" 2>/dev/null \
       && echo "k8s-pass marker recorded for $GATE_START_SHA ($K8S_PASS_MARKER) -- .githooks/pre-push reads this"
+  fi
+  if [ "$mode" = timing ]; then
+    write_timing_state "$GATE_START_SHA" "$([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
   fi
   publish_gate_status "$mode" "$fail" "$total"
   return "$fail"
@@ -2693,10 +2886,25 @@ case "${1:-}" in
     main "$@"
     exit $?
     ;;
+  --timing-status | --timing-check)
+    # Read-only queries against the state file -- never a gate run, so (like --list) they
+    # never take the global gate lock or open a log file.
+    main "$@"
+    exit $?
+    ;;
   --resolve-seed-files)
     shift
     resolve_seed_files_cli "$1"
     exit $?
+    ;;
+  --resolve-steps)
+    # Test-only re-entrant entry point, same shape as --resolve-seed-files:
+    # prints the step list a real run of `--full`/`--timing`/etc. would use, with no
+    # stack/venv/lock/log needed -- lets a test prove "which steps does mode X run" without
+    # actually running any of them.
+    shift
+    resolve_steps_for_mode "$1" "${2:-0}"
+    exit 0
     ;;
   --migrations-chain12)
     # Test-only re-entrant entry point (T13.20.8), same shape as --resolve-seed-files:
