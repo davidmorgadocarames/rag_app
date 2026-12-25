@@ -13,16 +13,29 @@ DEC-092 C1 loop limits: the writer/reviewer rework loop stops at
 byte-for-byte ("no progress"). Exhaustion is an explicit `loop_limit` abstention
 (`rag_app.abstention`, T15.19.3) -- never a generic error, never a result that looks
 validated.
+
+**M4 (security review 2026-12-22):** two fixes to this module. (1) :func:`research`'s
+``limits.timeout_s`` used to be checked only BEFORE each call, so one call that itself ran
+long had nothing to stop it -- each call now runs in a worker thread and the WAIT on it is
+bounded by the remaining budget (``future.result(timeout=...)``), not just the gap between
+calls. See the ADR for this approach's one disclosed boundary (the worker thread is not
+actually cancelled on timeout; the shared pool caps how many such threads can be left
+running, and refuses new calls once it is saturated). (2) :func:`research`'s tool output
+used to be discarded -- :func:`run_agent_task` now threads it through to ``write_fn`` as
+``research_context``.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextvars
 import hashlib
 import logging
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from rag_app.abstention import AbstentionReason, check_abstention_contract
 from rag_app.agents.catalogue import max_rounds_for
@@ -78,6 +91,35 @@ class StepBudgetExceededError(RuntimeError):
     """A research step asked for more tool calls, or ran longer, than `GraphLimits` allow."""
 
 
+# M4 / DA-SAB-2: a timed-out tool call cannot be cancelled (Python threads are not
+# interruptible), so its thread keeps running -- possibly holding a DB connection -- after
+# the caller has given up on it. One small executor is shared per process and a slot is
+# freed only when the worker thread ACTUALLY finishes, so repeated timeouts can never pile
+# up more than this many orphaned threads: once every slot is taken, `research` refuses
+# (fail closed) instead of starting another thread. The live caller (a future job worker)
+# must use process/async cancellation instead -- see the ADR's disclosed boundary.
+MAX_INFLIGHT_TOOL_CALLS = 4
+_TOOL_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=MAX_INFLIGHT_TOOL_CALLS, thread_name_prefix="agent-tool"
+)
+_TOOL_SLOTS = threading.BoundedSemaphore(MAX_INFLIGHT_TOOL_CALLS)
+
+
+def _submit_tool_call(*args: Any, **kwargs: Any) -> concurrent.futures.Future[str]:
+    slots = _TOOL_SLOTS
+    if not slots.acquire(blocking=False):
+        raise StepBudgetExceededError("tool worker pool saturated by unfinished calls")
+    try:
+        # copy_context: the worker sees the caller's contextvars (e.g. the request's
+        # TimingRecorder, rag_app.timing) instead of an empty context.
+        future = _TOOL_POOL.submit(contextvars.copy_context().run, call_tool, *args, **kwargs)
+    except BaseException:
+        slots.release()
+        raise
+    future.add_done_callback(lambda _f: slots.release())
+    return future
+
+
 def _hash_draft(draft: str) -> str:
     return hashlib.sha256(draft.encode("utf-8")).hexdigest()
 
@@ -104,21 +146,37 @@ def research(
     limits: GraphLimits,
     *,
     started_at: float | None = None,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Researcher step (T17.1.2): calls ``search_corpus`` for each sub-query through
     :func:`rag_app.agents.registry.call_tool` (so an out-of-allow-list call refuses the SAME
     way an unknown tool does), stopping with :class:`StepBudgetExceededError` once
-    ``limits.max_tool_calls`` or ``limits.timeout_s`` is exceeded (T17.1.4)."""
+    ``limits.max_tool_calls`` is exceeded or ``limits.timeout_s`` is exceeded -- including
+    DURING a single call (M4), not only checked before the next one starts: each call runs
+    on the shared, bounded tool pool (:data:`MAX_INFLIGHT_TOOL_CALLS`) and the wait on it is
+    bounded by the remaining budget; a saturated pool refuses with the same error.
+
+    Returns ``(tool_names, tool_outputs)`` -- M4 fixed a bug where the second half was
+    computed and then thrown away; the caller (:func:`run_agent_task`) feeds it to the
+    writer."""
     started_at = started_at if started_at is not None else time.monotonic()
     tool_names: list[str] = []
+    tool_outputs: list[str] = []
     for i, query in enumerate(sub_queries):
         if i >= limits.max_tool_calls:
             raise StepBudgetExceededError("max_tool_calls exceeded")
-        if time.monotonic() - started_at > limits.timeout_s:
+        remaining = limits.timeout_s - (time.monotonic() - started_at)
+        if remaining <= 0:
             raise StepBudgetExceededError("timeout_s exceeded")
-        call_tool(SEARCH_CORPUS, allow_list, ctx, query=query)
+        future = _submit_tool_call(SEARCH_CORPUS, allow_list, ctx, query=query)
+        try:
+            output = future.result(timeout=remaining)
+        except concurrent.futures.TimeoutError as exc:
+            # The thread itself is not cancelled, only the caller's wait on it is bounded;
+            # it keeps its pool slot until it finishes (see _submit_tool_call).
+            raise StepBudgetExceededError("timeout_s exceeded mid-call") from exc
         tool_names.append(SEARCH_CORPUS)
-    return tuple(tool_names)
+        tool_outputs.append(output)
+    return tuple(tool_names), tuple(tool_outputs)
 
 
 def run_writer_reviewer_loop(
@@ -181,19 +239,29 @@ def run_agent_task(
     router_sub_queries: Sequence[str] | None,
     allow_list: tuple[str, ...],
     ctx: ToolContext,
-    write_fn: Callable[[str | None], str],
+    write_fn: Callable[[str | None, str], str],
     review_fn: Callable[[str], ReviewVerdict],
     limits: GraphLimits | None = None,
 ) -> LoopResult:
     """The full graph (T17.1.2): planner -> researcher -> writer/reviewer. Not reachable
     from the live chat endpoint yet (X13 dormant -- see the ADR); ``write_fn``/``review_fn``
-    are the fake-LLM seams T17.1.6's tests inject."""
+    are the fake-LLM seams T17.1.6's tests inject.
+
+    ``write_fn(critique, research_context)`` -- M4 fix: ``research_context`` is the
+    researcher step's own tool output (joined), so the writer actually sees what was
+    retrieved. Before this fix it was computed by :func:`research` and never passed
+    anywhere; the writer only ever saw the previous round's critique."""
     limits = limits or GraphLimits()
     sub_queries = plan_sub_queries(standalone_query, router_sub_queries)
     planner_step = AgentStep(role="planner", round_no=0)
-    research_tools = research(sub_queries, allow_list, ctx, limits)
+    research_tools, research_outputs = research(sub_queries, allow_list, ctx, limits)
     researcher_step = AgentStep(role="researcher", round_no=0, tool_calls=research_tools)
-    loop_result = run_writer_reviewer_loop(task_kind, write_fn, review_fn)
+    research_context = "\n\n".join(output for output in research_outputs if output)
+
+    def _write_with_research(critique: str | None) -> str:
+        return write_fn(critique, research_context)
+
+    loop_result = run_writer_reviewer_loop(task_kind, _write_with_research, review_fn)
     return LoopResult(
         status=loop_result.status,
         trajectory=(planner_step, researcher_step, *loop_result.trajectory),

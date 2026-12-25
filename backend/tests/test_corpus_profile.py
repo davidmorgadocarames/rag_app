@@ -49,6 +49,28 @@ def test_default_profile_is_owasp_and_known() -> None:
     assert get_profile("owasp") is DEFAULT_PROFILE
 
 
+def test_default_profile_language_is_english() -> None:
+    assert DEFAULT_PROFILE.language == "en"
+
+
+def test_a_second_profile_with_another_language_and_vocabulary_is_looked_up_by_name() -> None:
+    other_profile = CorpusProfile(
+        name="other-language-test",
+        collections=("docs",),
+        versions=("1.0",),
+        attribution="Example project, CC BY-SA 4.0.",
+        language="fr",
+        domain_description="exemple",
+        version_labels=("1.0", "2.0"),
+        reference_stopwords=("le", "la", "quel"),
+        domain_terms=(r"exemple\w*", "sécurité"),
+    )
+    register_profile(other_profile)
+    assert get_profile("other-language-test") is other_profile
+    assert other_profile.language == "fr"
+    assert other_profile.domain_terms == (r"exemple\w*", "sécurité")
+
+
 def test_unknown_profile_name_raises() -> None:
     with pytest.raises(KeyError):
         get_profile("does-not-exist")
