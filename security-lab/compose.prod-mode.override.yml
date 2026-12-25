@@ -1,0 +1,61 @@
+# security-lab/compose.prod-mode.override.yml — T22 ("Docker prod mode" target, X12): layered
+# on top of the repo-root `docker-compose.yml` (never edited directly — it is the shared dev
+# stack every worktree uses), under its OWN project name, so the attack lab also has a target
+# that matches the REAL prod shape, not just `compose.attack.yml`'s dev-flavoured one:
+#
+#   ENV is left UNSET here -> `rag_app.config.Settings.env` defaults to "prod" (fail-closed) ->
+#   `docs_url`/`openapi_url` are both None (backend/src/rag_app/api/app.py: `docs_enabled =
+#   settings.env == "dev"`) -> no interactive API docs route exists at all.
+#   AUTH_ALLOW_OPEN_SIGNUP is explicitly forced to "false" below -- the root compose file's
+#   own default (`${AUTH_ALLOW_OPEN_SIGNUP:-true}`, meant for local dev convenience) would
+#   otherwise flow straight into this prod-mode target too, and `auth_allow_open_signup` is a
+#   `dev_only_flag` (backend/src/rag_app/config.py): ENV=prod with it true makes the backend
+#   REFUSE TO START at all (`DevOnlyFlagInProdError`), not just silently ignore it — found by
+#   this block's own `docker compose config` dry-run check (no containers started).
+#
+# Usage (heavy — builds images — scheduled by the orchestrator, not run as part of this
+# change; see security-lab/README.md "Bringing the lab up"):
+#
+#   docker compose -p secrag-attack-prod -f ../docker-compose.yml \
+#     -f compose.prod-mode.override.yml up -d backend frontend
+#
+# `secrag_attack_net` is the SAME network every `scripts/attack/*.sh` wrapper joins
+# (`ATTACK_NETWORK`, `scripts/attack/lib/common.sh`) — declared `external: true` here because
+# `compose.attack.yml` (the dev target, brought up first) already creates it; both targets are
+# reachable from ONE tool network without the two projects sharing anything else.
+#
+# `ports` is a merge-BY-KEY field in the Compose Specification, not simply replaced -- a plain
+# `ports: [<new entry>]` here would be UNIONED with the base's own entry (confirmed with
+# `docker compose config`, no containers started), publishing BOTH the dev stack's own
+# `127.0.0.1:8000`/`127.0.0.1:3000`/`127.0.0.1:5432` (a bind conflict the moment the dev stack
+# is already up) AND this project's new ports. `!override` discards the inherited entry AND
+# sets the new one (`!reset` alone only clears, confirmed it drops a value given alongside it
+# too — db below wants exactly that: no host port at all).
+networks:
+  secrag_attack_net:
+    external: true
+
+services:
+  backend:
+    container_name: secrag-attack-prod-backend
+    networks:
+      default: {}
+      secrag_attack_net: {}
+    ports: !override
+      - "127.0.0.1:${ATTACK_PROD_BACKEND_PORT:-18100}:8000"
+    environment:
+      AUTH_ALLOW_OPEN_SIGNUP: "false"
+
+  frontend:
+    container_name: secrag-attack-prod-frontend
+    networks:
+      default: {}
+      secrag_attack_net: {}
+    ports: !override
+      - "127.0.0.1:${ATTACK_PROD_FRONTEND_PORT:-13100}:3000"
+
+  db:
+    # No host port at all for this project's db -- scripts/attack/*.sh never target the DB
+    # directly, and a second project publishing 127.0.0.1:5432 would collide with the dev
+    # stack's own `docker-compose.yml`.
+    ports: !reset []

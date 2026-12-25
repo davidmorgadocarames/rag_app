@@ -30,6 +30,18 @@ assert_contains "$out" "zap-full-scan.py -t http://localhost:3000/" "zap.sh dry-
 out="$(./nuclei.sh http://127.0.0.1:8000/ 2>&1)"
 assert_contains "$out" "-u http://127.0.0.1:8000/" "nuclei.sh dry-run builds the right command"
 
+# T22 (network reach): every tool joins secrag_attack_net, never localhost/host.docker.internal.
+out="$(./nuclei.sh http://secrag-attack-backend:8000/ 2>&1)"
+assert_contains "$out" "--network secrag_attack_net" "nuclei.sh joins the attack network"
+out="$(./wapiti.sh http://secrag-attack-backend:8000/ 2>&1)"
+assert_contains "$out" "--network secrag_attack_net" "wapiti.sh joins the attack network"
+out="$(./nikto.sh http://secrag-attack-backend:8000/ 2>&1)"
+assert_contains "$out" "-h http://secrag-attack-backend:8000/" "nikto.sh dry-run builds the right command"
+out="$(./schemathesis.sh http://secrag-attack-backend:8000/openapi.json 2>&1)"
+assert_contains "$out" "run http://secrag-attack-backend:8000/openapi.json" "schemathesis.sh dry-run builds the right command"
+out="$(./garak.sh http://secrag-attack-ollama:11434 2>&1)"
+assert_contains "$out" "--model_type rest" "garak.sh dry-run builds the right command"
+
 out="$(./dalfox.sh http://secrag-attack-backend:8000/ 2>&1)"
 assert_contains "$out" "url http://secrag-attack-backend:8000/" "dalfox.sh dry-run builds the right command"
 

@@ -18,6 +18,16 @@ ATTACK_ALLOWED_TARGET_PATTERNS=(
   '^https?://juice-?shop[-_a-z0-9]*(:[0-9]+)?(/.*)?$'
 )
 
+# A tool container joins THIS docker network (every wrapper's `docker run` adds
+# `--network "$ATTACK_NETWORK"`), never the host network and never `host.docker.internal` --
+# `localhost`/`127.0.0.1` from inside a bridge-networked tool container is the tool container
+# itself, not the target (the actual bug this fixes: every wrapper used to run with no
+# `--network` at all). `security-lab/compose.attack.yml` and `compose.juiceshop.yml` both
+# declare this network (`internal: true`, kept) with container names/aliases matching the
+# `secrag-attack*`/`juice-?shop*` allow-list patterns above, so a wrapper joined to it can
+# resolve the target by that DNS name instead of `localhost`.
+ATTACK_NETWORK="${ATTACK_NETWORK:-secrag_attack_net}"
+
 # attack_run_dir — one directory per run, outside the repo (RoE §5: raw output never committed).
 #   RUN_ID defaults to a timestamp; callers may set it to group several tools under one run.
 attack_run_dir() {
