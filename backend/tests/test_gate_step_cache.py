@@ -188,6 +188,67 @@ def test_unknown_step_raises_undeclared_not_a_silent_match(tmp_path: Path) -> No
         gate_cache.key("no-such-step", repo, sha_a)
 
 
+@needs_git
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        "db/roles.sql",
+        "scripts/db/apply_roles.sh",
+        "deploy/docker/Caddyfile",
+        "deploy/docker/active/color",
+        "backend/Dockerfile.jobs",
+        "backend/alembic.ini",
+        "backend/requirements-jobs.txt",
+        "backend/src/rag_app/some_module.py",
+        "frontend/app/some_page.tsx",
+    ],
+)
+def test_docker_prod_fingerprint_covers_every_real_compose_prod_input(
+    tmp_path: Path, changed_path: str
+) -> None:
+    """compose.prod.yml's real boot (verify_prod_boot.sh) depends on these paths (db-roles'
+    two bind mounts + roles.sql, the migrate service's own Dockerfile.jobs + its lock file,
+    caddy's two bind mounts, and the backend/frontend app source baked into their real
+    images) -- none of them were in STEP_FINGERPRINTS["docker-prod"] before this fix, so a
+    change to any one of them would have replayed a stale cached PASS over a real
+    regression."""
+    repo = tmp_path / "repo"
+    cache_dir = tmp_path / "cache"
+    _init_repo(repo)
+    sha_a = _commit(repo, {changed_path: "old\n"}, "initial")
+    key_a = gate_cache.key("docker-prod", repo, sha_a)
+    gate_cache.record("docker-prod", key_a, "PASS", sha_a, 1.0, cache_dir=cache_dir)
+
+    sha_b = _commit(repo, {changed_path: "new\n"}, f"change {changed_path}")
+    key_b = gate_cache.key("docker-prod", repo, sha_b)
+
+    assert key_b != key_a, f"docker-prod fingerprint did not invalidate on {changed_path}"
+    assert gate_cache.lookup("docker-prod", key_b, cache_dir=cache_dir) is None
+
+
+@needs_git
+def test_docker_prod_fingerprint_does_not_invalidate_on_an_unrelated_file(
+    tmp_path: Path,
+) -> None:
+    """Edge case for the fix above: a file outside every one of docker-prod's globs (and
+    outside ALWAYS_INVALIDATE) must still be a cache hit -- the fix must not have widened the
+    fingerprint into a full-repo match."""
+    repo = tmp_path / "repo"
+    cache_dir = tmp_path / "cache"
+    _init_repo(repo)
+    sha_a = _commit(repo, {"docker-compose.yml": "v1\n", "README.md": "before\n"}, "initial")
+    key_a = gate_cache.key("docker-prod", repo, sha_a)
+    gate_cache.record("docker-prod", key_a, "PASS", sha_a, 1.0, cache_dir=cache_dir)
+
+    sha_b = _commit(repo, {"README.md": "after\n"}, "unrelated doc change")
+    key_b = gate_cache.key("docker-prod", repo, sha_b)
+
+    assert key_a == key_b
+    hit = gate_cache.lookup("docker-prod", key_b, cache_dir=cache_dir)
+    assert hit is not None
+    assert hit["sha"] == sha_a
+
+
 # --- store: lookup() / record() -----------------------------------------------------------
 
 
