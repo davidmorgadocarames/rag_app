@@ -72,6 +72,7 @@ services:
       OLLAMA_HOST: http://mock-llm:11434
       CSRF_SECRET: ${ATTACK_CSRF_SECRET:?security-lab sets ATTACK_CSRF_SECRET (throwaway, generated per run)}
       LOCKOUT_HMAC_SECRET: ${ATTACK_LOCKOUT_HMAC_SECRET:?security-lab sets ATTACK_LOCKOUT_HMAC_SECRET}
+      AUDIT_CHAIN_HMAC_SECRET: ${ATTACK_AUDIT_CHAIN_HMAC_SECRET:?security-lab sets ATTACK_AUDIT_CHAIN_HMAC_SECRET}
       CLIENT_IP_HMAC_KEYS: ${ATTACK_CLIENT_IP_HMAC_KEYS:?security-lab sets ATTACK_CLIENT_IP_HMAC_KEYS}
       DATA_MASTER_KEY: ${ATTACK_DATA_MASTER_KEY:?security-lab sets ATTACK_DATA_MASTER_KEY (throwaway, never the real one)}
       ENV: dev

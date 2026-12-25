@@ -88,6 +88,7 @@ def test_valid_settings_still_pass_with_the_new_fields_present(
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("CSRF_SECRET", "c" * 32)
     monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "l" * 32)
+    monkeypatch.setenv("AUDIT_CHAIN_HMAC_SECRET", "a" * 32)
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     validate_api_settings(get_settings())  # must not raise
 

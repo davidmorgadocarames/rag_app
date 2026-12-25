@@ -28,10 +28,12 @@
 # Every published port is bound to 127.0.0.1 only. Compose reads its variables from the shell
 # or from an OPTIONAL repository-root .env (git-ignored; not created by the setup steps, and
 # not the same file as backend/.env, which compose does not read; keys: .env.example).
-# DATA_MASTER_KEY, CSRF_SECRET, LOCKOUT_HMAC_SECRET, CLIENT_IP_HMAC_KEYS and
-# SECRAG_APP_PASSWORD must all be set (15-F-fix2: CLIENT_IP_HMAC_KEYS joined the first
-# three; 15-C2/T15.3.7 added SECRAG_APP_PASSWORD -- the backend now connects as secrag_app,
-# least privilege, not the DB owner -- generate one the same way, see .env.example). ENV
+# DATA_MASTER_KEY, CSRF_SECRET, LOCKOUT_HMAC_SECRET, AUDIT_CHAIN_HMAC_SECRET,
+# CLIENT_IP_HMAC_KEYS and SECRAG_APP_PASSWORD must all be set (15-F-fix2: CLIENT_IP_HMAC_KEYS
+# joined the first three; 15-C2/T15.3.7 added SECRAG_APP_PASSWORD -- the backend now connects
+# as secrag_app, least privilege, not the DB owner; AUDIT_CHAIN_HMAC_SECRET is a SEPARATE,
+# dedicated key for the audit log's tamper-evidence hash chain, never the same value as
+# LOCKOUT_HMAC_SECRET -- generate one the same way, see .env.example). ENV
 # defaults to prod (fail-closed): with no
 # ENV in the shell or a root .env, dev-only features stay off — export ENV=dev (or add it
 # to a root .env) for local development.
@@ -245,6 +247,10 @@ services:
       # Login lockout (T12.4.2): required like CSRF_SECRET (always, not only with
       # ENV=prod) -- a throwaway dev value is fine, never a real secret.
       LOCKOUT_HMAC_SECRET: ${LOCKOUT_HMAC_SECRET:?set LOCKOUT_HMAC_SECRET}
+      # Audit log tamper-evidence hash chain: a DEDICATED key, required like
+      # LOCKOUT_HMAC_SECRET -- never set it to the SAME value as that one (the two protect
+      # different trust boundaries, see .env.example/rag_app.config).
+      AUDIT_CHAIN_HMAC_SECRET: ${AUDIT_CHAIN_HMAC_SECRET:?set AUDIT_CHAIN_HMAC_SECRET}
       # Signed client IP (T12.1.6, 15-F-fix2): ALWAYS required here now, like CSRF_SECRET/
       # LOCKOUT_HMAC_SECRET above -- not only with ENV=prod (the backend's own
       # validate_api_settings check). Reason: the frontend's own image bakes

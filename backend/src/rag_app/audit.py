@@ -27,8 +27,8 @@ module never calling ``UPDATE``/``DELETE`` itself.
 pseudonymisation step -- nulls ``user_id`` AND ``user_id_hmac`` together, in the SAME
 statement, row kept -- see that module. A GDPR erasure must leave no durably reversible
 link to the erased person: a ``user_id_hmac`` that survived erasure would be exactly that
-(a controller holding ``LOCKOUT_HMAC_SECRET`` and any retained list of historical user ids
--- a backup, a deletion-request record -- could re-derive which row belonged to whom), so
+(a controller holding ``AUDIT_CHAIN_HMAC_SECRET`` and any retained list of historical user
+ids -- a backup, a deletion-request record -- could re-derive which row belonged to whom), so
 ``user_id_hmac`` is pseudonymised in lock-step with ``user_id``, never left behind. The
 same erasure step ALSO scrubs ``target`` for ``login_failure``/``lockout`` rows (it carries
 a keyed pseudonym of the erased email) -- ``TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES`` below is
@@ -62,13 +62,13 @@ is meant to close). When both are NULL the check is a no-op: a documented residu
 limitation (indistinguishable from "never had a user"), not a gap unique to this field --
 see the ADR's wider account of what this control cannot catch.
 
-This reuses ``LOCKOUT_HMAC_SECRET`` (:func:`_chain_secret`, the one place key selection is
-decided) the same way ``ip_hmac`` below does; unlike ``ip_hmac`` (a correlation digest, same
-boundary as the chain's genesis marker below), this is a security-integrity primitive
-protecting a DIFFERENT boundary, so the reuse here is a disclosed, NOT-yet-confirmed
-simplification -- the user decides whether a dedicated secret is warranted (see the block
-report / ADR); :func:`_chain_secret` isolates the choice to one function so switching is a
-one-line change. ``rag_app.audit_chain_verify`` (same offline-CLI convention as every other
+This uses ``AUDIT_CHAIN_HMAC_SECRET`` (:func:`_chain_secret`, the one place key selection is
+decided) -- a DEDICATED key, never ``LOCKOUT_HMAC_SECRET`` (which ``ip_hmac`` below reuses
+for a different purpose, a correlation digest). This chain is a security-integrity primitive
+protecting a DIFFERENT trust boundary: a leaked ``LOCKOUT_HMAC_SECRET`` must never also let
+an attacker silently recompute/falsify the audit log's tamper-evidence chain. :func:`_chain_secret`
+isolates the choice to one function so a future rotation never needs a multi-call-site edit.
+``rag_app.audit_chain_verify`` (same offline-CLI convention as every other
 one-off operational script under ``rag_app``) walks the chain read-only and reports the
 first break. A hash chain is tamper-EVIDENCE, never tamper-PREVENTION: an attacker with
 both DB write access and the HMAC secret could recompute the whole chain after tampering,
@@ -243,12 +243,12 @@ _CHAIN_TIP_SQL = """
 
 
 def _chain_secret() -> str:
-    """The ONE place the hash chain's HMAC key is decided -- currently
-    ``LOCKOUT_HMAC_SECRET`` (reused, see the module docstring for why this is disclosed but
-    NOT yet confirmed). Isolated here so switching to a dedicated secret (e.g.
-    ``AUDIT_CHAIN_HMAC_SECRET``) is a one-line change in this one function, never a
-    multi-call-site edit."""
-    return get_settings().lockout_hmac_secret
+    """The ONE place the hash chain's HMAC key is decided -- ``AUDIT_CHAIN_HMAC_SECRET``, a
+    DEDICATED key, never ``LOCKOUT_HMAC_SECRET`` (see the module docstring for why).
+    Isolated here so every caller (``record_event``, ``rag_app.audit_chain_verify``) shares
+    the SAME key-selection logic, never a duplicated ``get_settings()`` read that could
+    silently drift."""
+    return get_settings().audit_chain_hmac_secret
 
 
 def chain_hash(

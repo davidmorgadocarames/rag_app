@@ -122,6 +122,17 @@ spec:
                 secretKeyRef:
                   name: app-secrets
                   key: LOCKOUT_HMAC_SECRET
+            # Audit log tamper-evidence hash chain: a DEDICATED key, required like
+            # LOCKOUT_HMAC_SECRET above -- never the same value (see rag_app.audit/
+            # rag_app.config). Requires a re-seal of the local overlay's `app-secrets`
+            # SealedSecret before this key exists there (see the block report's recipe) --
+            # until then the backend pod fails fast on this key, same as any other missing
+            # required secret, never a silent fallback.
+            - name: AUDIT_CHAIN_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: AUDIT_CHAIN_HMAC_SECRET
             - name: CLIENT_IP_HMAC_KEYS
               valueFrom:
                 secretKeyRef:

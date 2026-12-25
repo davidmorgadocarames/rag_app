@@ -84,6 +84,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> None:
     # which never enters the lifespan at all) -- both at least SECRET_MIN_LENGTH characters.
     monkeypatch.setenv("CSRF_SECRET", "c" * 48)
     monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "l" * 48)
+    monkeypatch.setenv("AUDIT_CHAIN_HMAC_SECRET", "a" * 48)
     monkeypatch.setenv("ENV", "dev")
     monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:9")  # any real LLM call would fail
     monkeypatch.setenv("DAILY_ANSWER_CAP", "3")

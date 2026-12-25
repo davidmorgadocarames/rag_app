@@ -497,6 +497,9 @@ def run(args: argparse.Namespace) -> int:
             # as DEBT-033, found running --full for real ("LOCKOUT_HMAC_SECRET must be at
             # least 32 characters").
             "LOCKOUT_HMAC_SECRET": secrets.token_urlsafe(48),
+            # AUDIT_CHAIN_HMAC_SECRET: a dedicated key, same unconditional requirement,
+            # same reasoning -- never the same value as LOCKOUT_HMAC_SECRET above.
+            "AUDIT_CHAIN_HMAC_SECRET": secrets.token_urlsafe(48),
             "ENV": "dev",
             "PYTHONPATH": str(BACKEND / "src"),
         }

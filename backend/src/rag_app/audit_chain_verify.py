@@ -39,8 +39,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from rag_app.audit import CHAIN_GENESIS_PREV_HASH, chain_hash, user_id_hmac_problem
-from rag_app.config import get_settings
+from rag_app.audit import CHAIN_GENESIS_PREV_HASH, _chain_secret, chain_hash, user_id_hmac_problem
 
 _FETCH_SQL = """
     SELECT id, event_type, result, ip_hmac, prev_hash, hash, created_at, target, user_id,
@@ -144,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
 
     engine = make_engine()
     try:
-        secret = get_settings().lockout_hmac_secret
+        secret = _chain_secret()
         with Session(engine) as session:
             ok, message = verify_chain(session, secret)
     finally:

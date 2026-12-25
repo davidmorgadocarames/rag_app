@@ -323,12 +323,13 @@ $env:PYTHONPATH = "src"
 Copy-Item ..\.env.example .env
 ```
 
-Fill in three required secrets in `backend/.env` (it is git-ignored and must never be
+Fill in four required secrets in `backend/.env` (it is git-ignored and must never be
 committed):
 
 ```bash
 python -c "import secrets; print('CSRF_SECRET=' + secrets.token_urlsafe(64))"
 python -c "import secrets; print('LOCKOUT_HMAC_SECRET=' + secrets.token_urlsafe(64))"
+python -c "import secrets; print('AUDIT_CHAIN_HMAC_SECRET=' + secrets.token_urlsafe(64))"
 python -c "from cryptography.fernet import Fernet; print('DATA_MASTER_KEY=' + Fernet.generate_key().decode())"
 chmod 600 .env                                 # secrets: owner-only (scripts/prereqs/check.sh checks it)
 ```
@@ -336,8 +337,10 @@ chmod 600 .env                                 # secrets: owner-only (scripts/pr
 Keep **one** `DATA_MASTER_KEY` per database, and keep a copy in your password manager: every
 user's data key is wrapped with it. Native runs read `backend/.env`; compose reads the shell or
 a root `.env` — use the same key in both. The API checks this at start-up: it validates
-`DATABASE_URL`, `CSRF_SECRET` (≥ 32 characters), `LOCKOUT_HMAC_SECRET` (same length rule,
-login lockout) and `DATA_MASTER_KEY` (a Fernet key), and it refuses to start when the
+`DATABASE_URL`, `CSRF_SECRET` (≥ 32 characters), `LOCKOUT_HMAC_SECRET` and
+`AUDIT_CHAIN_HMAC_SECRET` (same length rule as each other — but two DIFFERENT values: the
+audit log's tamper-evidence chain must never share a secret with the login-lockout counter)
+and `DATA_MASTER_KEY` (a Fernet key), and it refuses to start when the
 key is not the one the database was initialised with (a stored key fingerprint) — see
 [Recovering from a changed master key](#recovering-from-a-changed-master-key).
 `CLIENT_IP_HMAC_KEYS` (signed client IP) is required only with `ENV=prod` — leave it
@@ -546,8 +549,8 @@ the script's own re-entrant calls never write a log file; nothing prunes the dir
 ### Run everything with Docker
 
 The containers use a **native** Ollama (GPU, `ollama serve` in WSL2) by default. Compose
-requires five secrets up front — `DATA_MASTER_KEY`, `CSRF_SECRET`, `LOCKOUT_HMAC_SECRET`,
-`CLIENT_IP_HMAC_KEYS` and `SECRAG_APP_PASSWORD` (the backend
+requires six secrets up front — `DATA_MASTER_KEY`, `CSRF_SECRET`, `LOCKOUT_HMAC_SECRET`,
+`AUDIT_CHAIN_HMAC_SECRET`, `CLIENT_IP_HMAC_KEYS` and `SECRAG_APP_PASSWORD` (the backend
 connects as the least-privilege `secrag_app` role, never the DB owner; any value works, a
 throwaway local one is fine) — either in the shell or in an optional repository-root `.env`
 (not `backend/.env`, which compose does not read; keys in `.env.example`); a root `.env` is
@@ -558,14 +561,17 @@ OLLAMA_NUM_PARALLEL=1 ollama serve &             # listens on 127.0.0.1:11434 on
 ollama pull bge-m3 && ollama pull qwen2.5:7b-instruct-q4_K_M
 scripts/dev/create_dev_volume.sh                 # once
 
-# Generate the five required secrets into a root .env (git-ignored); CSRF_SECRET/
-# LOCKOUT_HMAC_SECRET/CLIENT_IP_HMAC_KEYS/SECRAG_APP_PASSWORD share the same value on every
-# run only if you keep this file -- a fresh value each time still works, it just forces a
-# re-login/re-signing (SECRAG_APP_PASSWORD: just a fresh db-roles grant on next `up`).
+# Generate the six required secrets into a root .env (git-ignored); CSRF_SECRET/
+# LOCKOUT_HMAC_SECRET/AUDIT_CHAIN_HMAC_SECRET/CLIENT_IP_HMAC_KEYS/SECRAG_APP_PASSWORD share
+# the same value on every run only if you keep this file -- a fresh value each time still
+# works, it just forces a re-login/re-signing (SECRAG_APP_PASSWORD: just a fresh db-roles
+# grant on next `up`). AUDIT_CHAIN_HMAC_SECRET must be a DIFFERENT value from
+# LOCKOUT_HMAC_SECRET -- never the same one.
 {
   echo "DATA_MASTER_KEY=$(python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")"
   echo "CSRF_SECRET=$(openssl rand -hex 32)"
   echo "LOCKOUT_HMAC_SECRET=$(openssl rand -hex 32)"
+  echo "AUDIT_CHAIN_HMAC_SECRET=$(openssl rand -hex 32)"
   echo "CLIENT_IP_HMAC_KEYS=$(openssl rand -hex 32)"
   echo "SECRAG_APP_PASSWORD=$(openssl rand -hex 32)"
 } > .env

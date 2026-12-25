@@ -41,6 +41,7 @@ def _settings(**overrides: str) -> Settings:
         "database_url": GOOD_URL,
         "csrf_secret": "c" * 32,
         "lockout_hmac_secret": "l" * 32,
+        "audit_chain_hmac_secret": "a" * 32,
         "client_ip_hmac_keys": "k" * 32,
         "data_master_key": Fernet.generate_key().decode(),
         "auth_mode": "enterprise",  # T15.9.1: no default with ENV=prod (this helper's default)
@@ -77,6 +78,14 @@ def test_jwt_secret_is_not_a_setting_at_all() -> None:
             "LOCKOUT_HMAC_SECRET must be at least 32 characters",
         ),
         ({"lockout_hmac_secret": ""}, "LOCKOUT_HMAC_SECRET must be at least 32 characters"),
+        (
+            {"audit_chain_hmac_secret": "short-secret-value"},
+            "AUDIT_CHAIN_HMAC_SECRET must be at least 32 characters",
+        ),
+        (
+            {"audit_chain_hmac_secret": ""},
+            "AUDIT_CHAIN_HMAC_SECRET must be at least 32 characters",
+        ),
         ({"data_master_key": "not-a-fernet-key-SECRETVALUE"}, "DATA_MASTER_KEY is not a valid"),
         ({"data_master_key": ""}, "DATA_MASTER_KEY is not a valid"),
         ({"database_url": "mysql://u:pw-not-echoed@h/db"}, "must be a PostgreSQL URL"),
@@ -138,6 +147,7 @@ def test_auth_mode_required_only_with_env_prod(monkeypatch: pytest.MonkeyPatch) 
         env="dev",
         csrf_secret="c" * 32,
         lockout_hmac_secret="l" * 32,
+        audit_chain_hmac_secret="a" * 32,
         data_master_key=Fernet.generate_key().decode(),
         database_url=GOOD_URL,
     )
@@ -250,6 +260,7 @@ def test_dev_accepts_the_development_database_default(monkeypatch: pytest.Monkey
         _env_file=None,
         csrf_secret="c" * 32,
         lockout_hmac_secret="l" * 32,
+        audit_chain_hmac_secret="a" * 32,
         data_master_key=Fernet.generate_key().decode(),
     )
     validate_api_settings(settings)
@@ -259,6 +270,7 @@ def test_database_url_from_the_environment_counts_as_set(monkeypatch: pytest.Mon
     monkeypatch.setenv("DATABASE_URL", GOOD_URL)
     monkeypatch.setenv("CSRF_SECRET", "c" * 32)
     monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "l" * 32)
+    monkeypatch.setenv("AUDIT_CHAIN_HMAC_SECRET", "a" * 32)
     monkeypatch.setenv("CLIENT_IP_HMAC_KEYS", "k" * 32)
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("AUTH_MODE", "enterprise")

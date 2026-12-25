@@ -187,6 +187,7 @@ def _valid(settings_cls: type[Settings]) -> Settings:
         jwt_secret="j" * 40,
         csrf_secret="c" * 40,
         lockout_hmac_secret="l" * 40,
+        audit_chain_hmac_secret="a" * 40,
         client_ip_hmac_keys="k" * 32,
         data_master_key=Fernet.generate_key().decode(),
         auth_mode="enterprise",  # T15.9.1: no default with ENV=prod

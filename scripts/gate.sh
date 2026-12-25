@@ -428,6 +428,7 @@ step_ci-parity() {
   workdir="$(mktemp -d)" || return 1
   (cd "$workdir" && env -u TEST_DATABASE_URL -u SECRAG_REQUIRE_DB_TESTS \
       -u DATABASE_URL -u DATA_MASTER_KEY -u CSRF_SECRET -u LOCKOUT_HMAC_SECRET \
+      -u AUDIT_CHAIN_HMAC_SECRET \
       -u CLIENT_IP_HMAC_KEYS -u JWT_SECRET -u PURGER_DATABASE_URL -u ENV \
       "$VENV/bin/pytest" -m "not db" -p no:cacheprovider "$REPO_ROOT/backend/tests")
   rc=$?
@@ -1457,7 +1458,13 @@ E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
 # key here is never a stale-data risk, only ever a throwaway local secret).
 E2E_ENV="$GATE_STATE/e2e.env"
 ensure_e2e_env() {
-  [ -f "$E2E_ENV" ] && return 0
+  # AUDIT_CHAIN_HMAC_SECRET landed after this file could already exist on disk (same
+  # "regenerated only when missing" cache as every key below) -- the guard also checks THIS
+  # one key by name, so an older cached file gets it appended once, every other key kept
+  # byte-identical (never a needless rotation of the others).
+  if [ -f "$E2E_ENV" ] && grep -q '^E2E_AUDIT_CHAIN_SECRET=' "$E2E_ENV"; then
+    return 0
+  fi
   mkdir -p "$GATE_STATE" || return 1
   chmod 700 "$GATE_STATE" || return 1
   (
@@ -1465,11 +1472,16 @@ ensure_e2e_env() {
     {
       echo "# Local secrets shared by the e2e/security-headers/zap-baseline native backends."
       echo "# Git-ignored; regenerated only when missing (see the comment above in gate.sh)."
-      echo "E2E_CSRF_SECRET=$(openssl rand -hex 24)"
-      echo "E2E_LOCKOUT_SECRET=$(openssl rand -hex 24)"
-      echo "E2E_CLIENT_IP_KEY=$(openssl rand -hex 16)"
-      echo "E2E_MASTER_KEY=$("$PY" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
-      echo "E2E_ADMIN_PASSWORD=$(openssl rand -hex 24)"
+      if [ -f "$E2E_ENV" ]; then
+        grep -v '^#' "$E2E_ENV"
+      else
+        echo "E2E_CSRF_SECRET=$(openssl rand -hex 24)"
+        echo "E2E_LOCKOUT_SECRET=$(openssl rand -hex 24)"
+        echo "E2E_CLIENT_IP_KEY=$(openssl rand -hex 16)"
+        echo "E2E_MASTER_KEY=$("$PY" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+        echo "E2E_ADMIN_PASSWORD=$(openssl rand -hex 24)"
+      fi
+      echo "E2E_AUDIT_CHAIN_SECRET=$(openssl rand -hex 24)"
     } >"$E2E_ENV.tmp" && mv -f "$E2E_ENV.tmp" "$E2E_ENV"
   )
 }
@@ -1559,6 +1571,7 @@ e2e_start_backend() {
   (cd "$REPO_ROOT/backend" && exec env \
       DATABASE_URL="$APP_DATABASE_URL" ENV=dev CSRF_SECRET="$E2E_CSRF_SECRET" \
       LOCKOUT_HMAC_SECRET="$E2E_LOCKOUT_SECRET" \
+      AUDIT_CHAIN_HMAC_SECRET="$E2E_AUDIT_CHAIN_SECRET" \
       DATA_MASTER_KEY="$E2E_MASTER_KEY" CLIENT_IP_HMAC_KEYS="$E2E_CLIENT_IP_KEY" \
       FRONTEND_ORIGIN="http://localhost:$E2E_FRONTEND_PORT" OLLAMA_HOST="$OLLAMA_HOST" \
       DAILY_ANSWER_CAP=1000 SMTP_HOST=127.0.0.1 SMTP_PORT="$GATE_MAILPIT_SMTP_PORT" \

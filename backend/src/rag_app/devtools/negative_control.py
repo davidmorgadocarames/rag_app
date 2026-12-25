@@ -160,6 +160,7 @@ def run() -> int:
             "JWT_SECRET": secrets.token_urlsafe(48),
             "CSRF_SECRET": secrets.token_urlsafe(48),
             "LOCKOUT_HMAC_SECRET": secrets.token_urlsafe(48),
+            "AUDIT_CHAIN_HMAC_SECRET": secrets.token_urlsafe(48),
             "ENV": "dev",
             "PYTHONPATH": str(worktree / "backend" / "src"),  # the PATCHED source
         }

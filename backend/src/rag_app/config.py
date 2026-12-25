@@ -64,7 +64,8 @@ class SettingsValidationError(RuntimeError):
 # refuses to start on it: production must say where its database is.
 DEV_DATABASE_URL = "postgresql+psycopg://rag:rag@localhost:5432/rag"
 # T15.2.5: renamed from JWT_SECRET_MIN_LENGTH -- JWT_SECRET itself is gone, but
-# CSRF_SECRET/LOCKOUT_HMAC_SECRET still share this same minimum-length rule.
+# CSRF_SECRET/LOCKOUT_HMAC_SECRET/AUDIT_CHAIN_HMAC_SECRET still share this same
+# minimum-length rule.
 SECRET_MIN_LENGTH = 32
 # DA-11bH-4 (block H fix, 11b): upper bound for EMBED_TIMEOUT_SECONDS. Budget: backend cold
 # ~60s + embed wait + answer ~5s must stay under Azure ingress's ~240s hard cutoff, so any
@@ -465,6 +466,14 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # work the same way in dev and prod, so a developer who forgets to set it finds out
     # immediately (validate_api_settings), not only once ENV=prod.
     lockout_hmac_secret: str = ""
+    # Audit log tamper-evidence hash chain (rag_app.audit): a DEDICATED HMAC key, never
+    # shared with LOCKOUT_HMAC_SECRET above. The lockout/IP digests and this chain protect
+    # two different trust boundaries (correlating repeat activity from one source, vs.
+    # integrity of the permanent audit record against a writer with direct database
+    # credentials) -- a leaked LOCKOUT_HMAC_SECRET must never also let an attacker silently
+    # recompute/falsify the audit chain. Same fail-fast treatment as LOCKOUT_HMAC_SECRET:
+    # always required, not only with ENV=prod, at least SECRET_MIN_LENGTH characters.
+    audit_chain_hmac_secret: str = ""
     # DEBT-048 (T15.3.8): a secrag_purger-scoped connection string for the API process' ONE
     # purger-adjacent code path, `rag_app.purger.run_one_in_background` (admin purge-now/
     # retry) -- deliberately a SEPARATE, OPTIONAL setting from `database_url`, never a
@@ -740,6 +749,8 @@ def validate_api_settings(settings: Settings) -> None:
     Checks ``DATABASE_URL`` (a PostgreSQL URL; explicitly set when ``ENV=prod``),
     ``CSRF_SECRET`` (at least ``SECRET_MIN_LENGTH`` characters, T12.1.4),
     ``LOCKOUT_HMAC_SECRET`` (same length rule, T12.4.2),
+    ``AUDIT_CHAIN_HMAC_SECRET`` (same length rule, dedicated key for the audit log's
+    tamper-evidence hash chain -- never shared with ``LOCKOUT_HMAC_SECRET``),
     ``DATA_MASTER_KEY`` (a valid Fernet key), ``DATA_MASTER_KEY_PREVIOUS`` (every
     comma-separated entry, if any, must also be a valid Fernet key -- block asvs-crypto)
     and ``ENV`` (``dev``/``prod``),
@@ -763,6 +774,8 @@ def validate_api_settings(settings: Settings) -> None:
         problems.append(f"CSRF_SECRET must be at least {SECRET_MIN_LENGTH} characters")
     if len(settings.lockout_hmac_secret) < SECRET_MIN_LENGTH:
         problems.append(f"LOCKOUT_HMAC_SECRET must be at least {SECRET_MIN_LENGTH} characters")
+    if len(settings.audit_chain_hmac_secret) < SECRET_MIN_LENGTH:
+        problems.append(f"AUDIT_CHAIN_HMAC_SECRET must be at least {SECRET_MIN_LENGTH} characters")
     if settings.env == "prod" and not any(
         k.strip() for k in settings.client_ip_hmac_keys.split(",")
     ):

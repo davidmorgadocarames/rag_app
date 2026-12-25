@@ -114,6 +114,7 @@ if command -v docker >/dev/null 2>&1; then
   rand() { "$PYBIN" -c 'import secrets; print(secrets.token_urlsafe(32))'; }
   master_key() { "$PYBIN" -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())'; }
   if ! CSRF_SECRET="$(rand)" CLIENT_IP_HMAC_KEYS="$(rand)" LOCKOUT_HMAC_SECRET="$(rand)" \
+      AUDIT_CHAIN_HMAC_SECRET="$(rand)" \
       SECRAG_APP_PASSWORD="$(rand)" DATA_MASTER_KEY="$(master_key)" \
       AUTH_ALLOW_OPEN_SIGNUP=false ENV=prod \
       docker compose -f "$REPO_ROOT/docker-compose.yml" config --quiet

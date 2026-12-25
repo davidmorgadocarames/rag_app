@@ -2165,11 +2165,16 @@ audit_chain_verify` is the offline, read-only CLI that walks the chain and repor
 first break.
 
 **Design.**
-- `hash = HMAC(secret, prev_hash || event_type || result || ip_hmac)`. `user_id` and
-  `target` are deliberately EXCLUDED: `rag_app.erasure`'s `audit_events` purge step nulls
-  `user_id`, and its separate target-scrub step (for `login_failure`/`lockout` rows) nulls
-  `target` too — both legitimate, post-write mutations that must never register as
-  tampering.
+- `hash = HMAC(secret, prev_hash || event_type || result || ip_hmac || target)`, with
+  `target` EXCLUDED only for `login_failure`/`lockout` rows (the two types
+  `rag_app.erasure`'s own target-scrub step ever mutates after the row is written) — every
+  other event type's `target` is covered, so tampering with e.g. a `role_change`/
+  `admin_action`/invite/session-revocation row's `target` is detected. `user_id` is
+  deliberately EXCLUDED from the hash itself (erasure legitimately nulls it); instead, a
+  separate per-row `user_id_hmac` column is checked INDEPENDENTLY — a reassignment to a
+  different live user, or the two columns left inconsistent (one `NULL`, the other not,
+  which a legitimate erasure — always nulling both together — never produces), is detected
+  without ever needing to recompute the whole chain for that check alone.
 - The chain's "previous row" is found by walking the `prev_hash`/`hash` LINKS themselves
   (the row whose `hash` no other row's `prev_hash` points at is the current tip), never by
   `created_at`/`id` order — `audit_events.id` is a random UUID with no implicit ordering
@@ -2189,19 +2194,17 @@ first break.
   as broken) by counting how many rows in the surviving table claim a previous hash that no
   longer exists: one is normal, more than one is a break.
 
-**Decision — secret reuse is NOT yet confirmed, unlike `ip_hmac`'s.** This reuses
-`LOCKOUT_HMAC_SECRET` rather than minting a dedicated secret, matching the one-HMAC-secret-
-per-purpose precedent already documented above for `ip_hmac` (`client_ip`/`csrf` kept their
-OWN secrets; only genuinely same-boundary purposes share one). Unlike `ip_hmac` (a
-correlation digest covering the SAME anomaly/lockout boundary `LOCKOUT_HMAC_SECRET` already
-protects), a tamper-evidence hash chain protects a DIFFERENT boundary (integrity of the
-permanent record itself against a privileged, partially-compromised writer) — reusing the
-same secret here is a disclosed simplification made to ship the control inside this block's
-estimate, not a considered application of the existing precedent, and it has NOT been
-confirmed with the user the way that precedent was. A follow-up block minting a dedicated
-`AUDIT_CHAIN_HMAC_SECRET` (stored the same way as every other secret, `docs/security/
-KEY_MANAGEMENT.md`) is the recommended next step if the user wants the boundary properly
-separated.
+**Decision — a DEDICATED secret, confirmed.** This chain is keyed by `AUDIT_CHAIN_HMAC_SECRET`,
+a secret of its own, never `LOCKOUT_HMAC_SECRET`. The one-HMAC-secret-per-purpose precedent
+already documented above for `client_ip`/`csrf` (each kept its own secret; only genuinely
+same-boundary purposes share one) is the right lens here too: `ip_hmac` legitimately shares
+`LOCKOUT_HMAC_SECRET` because it covers the SAME anomaly/lockout correlation boundary that
+secret already protects, but this hash chain protects a DIFFERENT boundary (integrity of the
+permanent record itself against a privileged, partially-compromised writer) — a leaked
+`LOCKOUT_HMAC_SECRET` must never also let an attacker recompute/falsify the audit log. An
+earlier draft of this block shipped reusing `LOCKOUT_HMAC_SECRET` as a disclosed,
+not-yet-confirmed simplification; the user has since confirmed the dedicated-secret design
+applied here (stored the same way as every other secret, `docs/security/KEY_MANAGEMENT.md`).
 
 **Known limitations (self-reported).**
 - **Tamper-evidence, not tamper-prevention.** An attacker with BOTH direct database write

@@ -12,7 +12,7 @@
 |---|---|---|---|
 | `DATA_MASTER_KEY` (+ `DATA_MASTER_KEY_PREVIOUS` during a rotation window) | Fernet, AES-128-CBC+HMAC-SHA256 | One value, shared by every replica of ONE deployment (native `.env`, Docker Compose env, k3d Sealed Secret, Azure Container App secret) — never a per-replica value | At most 2 holders at any time during a rotation (old + new); 1 outside a rotation. Never shared ACROSS deployments (dev/CI/Azure each have their OWN, unrelated key) |
 | Per-user data key | Fernet, generated once per user (`crypto.generate_user_key`) | Exactly ONE row in `user_keys`, wrapped by the master key — never held in plaintext outside process memory for the duration of one request | 1 holder by construction (the owning user's own data) |
-| `CSRF_SECRET`, `LOCKOUT_HMAC_SECRET`, `CLIENT_IP_HMAC_KEYS` | HMAC-SHA256 keys | One value per deployment, same storage as the master key | 1 each; deliberately NOT shared with each other (domain separation, see `CRYPTO_INVENTORY.md` §3) |
+| `CSRF_SECRET`, `LOCKOUT_HMAC_SECRET`, `CLIENT_IP_HMAC_KEYS`, `AUDIT_CHAIN_HMAC_SECRET` | HMAC-SHA256 keys | One value per deployment, same storage as the master key | 1 each; deliberately NOT shared with each other (domain separation, see `CRYPTO_INVENTORY.md` §3) — `AUDIT_CHAIN_HMAC_SECRET` protects the audit log's own tamper-evidence chain and must never be the same value as `LOCKOUT_HMAC_SECRET` |
 | Argon2id password hashes | Not a shared secret — a per-user, one-way derivation | `users.password_hash` | n/a (not a shared-secret key) |
 
 ## 2. Generation
@@ -22,9 +22,9 @@
   Never derived from a password or any other lower-entropy source.
 - Per-user data keys: `crypto.generate_user_key()` (the same `Fernet.generate_key()`), once
   at account creation, server-side — a user never supplies or sees their own data key.
-- HMAC secrets (`CSRF_SECRET`/`LOCKOUT_HMAC_SECRET`/`CLIENT_IP_HMAC_KEYS`): `openssl rand -hex
-  32` or equivalent, >= `SECRET_MIN_LENGTH` characters (enforced fail-fast by
-  `validate_api_settings`, `config.py`).
+- HMAC secrets (`CSRF_SECRET`/`LOCKOUT_HMAC_SECRET`/`CLIENT_IP_HMAC_KEYS`/
+  `AUDIT_CHAIN_HMAC_SECRET`): `openssl rand -hex 32` or equivalent, >= `SECRET_MIN_LENGTH`
+  characters (enforced fail-fast by `validate_api_settings`, `config.py`).
 
 ## 3. Storage
 

@@ -31,12 +31,20 @@ from rag_app.audit_chain_verify import verify_chain
 
 pytestmark = pytest.mark.db
 
+# AUDIT_CHAIN_HMAC_SECRET -- what every `record_event`/`verify_chain` call below is keyed
+# by. LOCKOUT_SECRET below is a DELIBERATELY DIFFERENT value: a dedicated, separate secret
+# (never the same one), so a test file that mixed the two up would fail loudly rather than
+# silently pass on a coincidentally-shared value.
 SECRET = "h" * 40
+# LOCKOUT_HMAC_SECRET -- only used by `rag_app.erasure`'s own email-keyed `target` scrub
+# (`lockout_key`, below) for `login_failure`/`lockout` rows; never the chain's own secret.
+LOCKOUT_SECRET = "k" * 40
 
 
 @pytest.fixture(autouse=True)
 def _chain_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LOCKOUT_HMAC_SECRET", SECRET)
+    monkeypatch.setenv("AUDIT_CHAIN_HMAC_SECRET", SECRET)
+    monkeypatch.setenv("LOCKOUT_HMAC_SECRET", LOCKOUT_SECRET)
 
 
 def _alembic(url: URL) -> Config:
@@ -164,6 +172,50 @@ def test_verify_chain_reports_clean_on_an_untouched_log(chain_engine: Engine) ->
         session.commit()
         ok, message = verify_chain(session, SECRET)
     assert ok, message
+
+
+# --- AUDIT_CHAIN_HMAC_SECRET is a DEDICATED key, never LOCKOUT_HMAC_SECRET ------------------
+
+
+def test_chain_secret_is_the_dedicated_audit_chain_setting_not_lockout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on pre-fix code, which read LOCKOUT_HMAC_SECRET for the chain: here the two
+    settings hold DIFFERENT values and only AUDIT_CHAIN_HMAC_SECRET may drive the chain."""
+    monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "totally-different-value-" + "z" * 20)
+    assert audit._chain_secret() == SECRET
+
+
+def test_chain_written_under_one_secret_does_not_verify_under_another(
+    chain_engine: Engine,
+) -> None:
+    """A chain written while AUDIT_CHAIN_HMAC_SECRET=SECRET must NOT verify against a
+    DIFFERENT candidate key -- the edge case a secret rotation (or an attacker guessing a
+    wrong/old key) would hit. Proves ``chain_hash`` genuinely depends on the secret, not just
+    on the row's own fields."""
+    with Session(chain_engine) as session:
+        audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, result="ok")
+        session.commit()
+        ok_same, _ = verify_chain(session, SECRET)
+        ok_other, message_other = verify_chain(session, "a-completely-different-key-" + "y" * 20)
+    assert ok_same
+    assert not ok_other
+    assert "stored hash does not match" in message_other
+
+
+def test_chain_verification_is_unaffected_by_rotating_lockout_hmac_secret(
+    chain_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Edge case: an operator rotates LOCKOUT_HMAC_SECRET (e.g. after a suspected leak)
+    without touching AUDIT_CHAIN_HMAC_SECRET at all -- the audit chain, a SEPARATE trust
+    boundary, must keep verifying exactly as before. Fails if the two settings were ever
+    silently merged back into one."""
+    with Session(chain_engine) as session:
+        audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, result="ok")
+        session.commit()
+        monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "rotated-lockout-secret-" + "w" * 20)
+        ok, message = verify_chain(session, audit._chain_secret())
+    assert ok, message
     assert "verified clean" in message
 
 
@@ -262,7 +314,7 @@ def test_chain_tolerates_the_erasure_pseudonymisation_write(chain_engine: Engine
     from rag_app.lockout import lockout_key
 
     user_id = uuid.uuid4()
-    target = lockout_key(SECRET, f"{user_id.hex}@example.test")
+    target = lockout_key(LOCKOUT_SECRET, f"{user_id.hex}@example.test")
     with Session(chain_engine) as session:
         session.execute(
             text("INSERT INTO users (id, email, password_hash) VALUES (:u, :e, 'x')"),
