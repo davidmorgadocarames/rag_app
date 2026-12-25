@@ -3,9 +3,11 @@
 Its own short-lived DB session -- never touches the request hot path, same convention as
 ``rag_app.audit``'s own CLI. Walks the chain by following the ``prev_hash``/``hash`` links
 ``rag_app.audit.record_event`` writes (never by ``created_at``/``id`` order -- see that
-module's docstring for why) and reports the first broken link, if any; also checks, for
-every row with a non-NULL ``user_id``, that it still matches the row's own ``user_id_hmac``
-(``rag_app.audit.user_id_matches_check`` -- catches a row reassigned to a different user).
+module's docstring for why) and reports the first broken link, if any; ALSO runs an
+independent, separate check per row (``rag_app.audit.user_id_hmac_problem``, never part of
+the chained hash itself -- see that module's docstring for why) that catches a row
+reassigned to a different live user, or ``user_id``/``user_id_hmac`` left inconsistent
+(one ``NULL``, the other not).
 
 (The plan originally named this file under a top-level ``tools/`` tree; this repo has no
 such tree -- every other one-off operational script lives under ``rag_app`` as a
@@ -23,8 +25,9 @@ row(s) outright (nothing downstream points at them) is not detectable from the d
 closing that specific gap needs an independent, periodically-refreshed record of the current
 tip hash kept somewhere this verifier's own database credentials cannot reach (e.g. exported
 alongside a backup); out of scope here, left for a dedicated follow-up. A direct-DB attacker
-NULLING a row's ``user_id`` (rather than reassigning it) is also not detectable here -- it is
-indistinguishable from a legitimate erasure, see ``rag_app.audit.user_id_matches_check``.
+NULLING BOTH ``user_id`` and ``user_id_hmac`` together (rather than reassigning them) is
+also not detectable here -- it is indistinguishable from a legitimate erasure, see
+``rag_app.audit.user_id_hmac_problem``.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from rag_app.audit import CHAIN_GENESIS_PREV_HASH, chain_hash, user_id_matches_check
+from rag_app.audit import CHAIN_GENESIS_PREV_HASH, chain_hash, user_id_hmac_problem
 from rag_app.config import get_settings
 
 _FETCH_SQL = """
@@ -108,23 +111,17 @@ def verify_chain(session: Session, secret: str) -> tuple[bool, str]:
 
     for row in order:
         expected = chain_hash(
-            secret,
-            row.prev_hash,
-            row.event_type,
-            row.result,
-            row.ip_hmac,
-            row.target,
-            row.user_id_hmac,
+            secret, row.prev_hash, row.event_type, row.result, row.ip_hmac, row.target
         )
         if expected != row.hash:
             return False, (
                 f"chain broken at row {row.id} ({row.event_type}, {row.created_at}):"
                 " stored hash does not match a recomputation of its own fields"
             )
-        if not user_id_matches_check(secret, row.user_id, row.user_id_hmac):
+        problem = user_id_hmac_problem(secret, row.user_id, row.user_id_hmac)
+        if problem is not None:
             return False, (
-                f"chain broken at row {row.id} ({row.event_type}, {row.created_at}):"
-                " user_id does not match its recorded check (reassigned to a different user?)"
+                f"chain broken at row {row.id} ({row.event_type}, {row.created_at}): {problem}"
             )
 
     if root.prev_hash == CHAIN_GENESIS_PREV_HASH:

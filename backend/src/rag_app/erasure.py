@@ -275,7 +275,12 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
     ),
     # audit_events (0010, T15.3.1/T15.3.5): NOT a delete -- same "pseudonymise, keep the row"
     # shape as the admin_actions step above (the audit log must outlive the account it is
-    # about). secrag_purger's grant here is UPDATE (user_id) only, never DELETE.
+    # about). Also nulls user_id_hmac IN THE SAME STATEMENT: a hash chain tamper-evidence
+    # block added `user_id_hmac` (HMAC(secret, user_id)) -- left behind, it would be exactly
+    # the durable, re-identifiable link erasure must not leave (a controller holding the
+    # secret and any retained list of historical user ids -- a backup, a deletion-request
+    # record -- could re-derive which row belonged to whom). secrag_purger's grant here is
+    # UPDATE (user_id, user_id_hmac) only, never DELETE.
     PurgeStep(
         name="audit_events",
         table="audit_events",
@@ -283,7 +288,8 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
             WITH victim AS (
                 SELECT id FROM audit_events WHERE user_id = :uid
                  LIMIT :n FOR UPDATE SKIP LOCKED)
-            UPDATE audit_events SET user_id = NULL WHERE id IN (SELECT id FROM victim)""",
+            UPDATE audit_events SET user_id = NULL, user_id_hmac = NULL
+             WHERE id IN (SELECT id FROM victim)""",
         remaining="SELECT EXISTS (SELECT 1 FROM audit_events WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM audit_events WHERE user_id = :uid",
     ),

@@ -255,8 +255,10 @@ def test_two_racing_writers_never_fork_the_chain(chain_url: URL) -> None:
 
 def test_chain_tolerates_the_erasure_pseudonymisation_write(chain_engine: Engine) -> None:
     """``rag_app.erasure``'s own ``target`` scrub (for ``login_failure``/``lockout`` rows)
-    and its ``audit_events`` ``PURGE_STEPS`` entry (nulls ``user_id``) both run on a
-    hash-chained row after this block -- neither must ever register as tampering."""
+    and its ``audit_events`` ``PURGE_STEPS`` entry (nulls ``user_id`` AND ``user_id_hmac``
+    together, in the SAME statement -- a GDPR erasure must leave no durably reversible
+    link) both run on a hash-chained row after this block -- neither must ever register as
+    tampering."""
     from rag_app.lockout import lockout_key
 
     user_id = uuid.uuid4()
@@ -283,9 +285,10 @@ def test_chain_tolerates_the_erasure_pseudonymisation_write(chain_engine: Engine
         session.commit()
 
         row = session.execute(
-            text("SELECT user_id, target FROM audit_events WHERE result = 'invalid'")
+            text("SELECT user_id, user_id_hmac, target FROM audit_events WHERE result = 'invalid'")
         ).one()
         assert row.user_id is None
+        assert row.user_id_hmac is None  # the durable link is gone too, not just user_id
         assert row.target is None
 
         ok, message = verify_chain(session, SECRET)
@@ -348,15 +351,44 @@ def test_verify_chain_detects_a_user_id_reassignment(chain_engine: Engine) -> No
     assert "user_id does not match" in message
 
 
-def test_verify_chain_tolerates_a_user_id_nulled_via_raw_sql(chain_engine: Engine) -> None:
-    """The counterpart to the reassignment test above: nulling (rather than reassigning)
-    `user_id` is tolerated -- `rag_app.audit.user_id_matches_check`'s documented line
-    between the two outcomes."""
+def test_verify_chain_tolerates_user_id_and_user_id_hmac_nulled_together(
+    chain_engine: Engine,
+) -> None:
+    """The counterpart to the reassignment test above: nulling BOTH `user_id` AND
+    `user_id_hmac` together (what erasure's own `PURGE_STEPS` step does, and the ONLY
+    shape erasure ever produces) is tolerated -- `rag_app.audit.user_id_hmac_problem`'s
+    documented line between the three outcomes."""
     user_id = uuid.uuid4()
     with Session(chain_engine) as session:
         audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user_id, result="ok")
         session.commit()
-        session.execute(text("UPDATE audit_events SET user_id = NULL"))
+        session.execute(text("UPDATE audit_events SET user_id = NULL, user_id_hmac = NULL"))
         session.commit()
         ok, message = verify_chain(session, SECRET)
     assert ok, message
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # user_id nulled but user_id_hmac left behind -- exactly the durable, re-identifiable
+        # link a legitimate erasure (which always nulls both together) must never leave.
+        "UPDATE audit_events SET user_id = NULL",
+        # the other direction: user_id_hmac nulled but user_id left behind.
+        "UPDATE audit_events SET user_id_hmac = NULL",
+    ],
+)
+def test_verify_chain_detects_user_id_hmac_inconsistency(chain_engine: Engine, sql: str) -> None:
+    """Erasure NEVER produces a row where exactly one of `user_id`/`user_id_hmac` is NULL
+    (its own `PURGE_STEPS` step nulls both in the SAME statement) -- a row in that shape is
+    reported as inconsistent, not silently tolerated like a genuine erasure. Fails on a
+    design that only ever checks `user_id`'s own value against a stale `user_id_hmac`."""
+    user_id = uuid.uuid4()
+    with Session(chain_engine) as session:
+        audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user_id, result="ok")
+        session.commit()
+        session.execute(text(sql))
+        session.commit()
+        ok, message = verify_chain(session, SECRET)
+    assert not ok
+    assert "inconsistency" in message

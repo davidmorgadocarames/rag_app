@@ -695,17 +695,21 @@ class AuditEvent(Base):
 
     Append-only for the real app role (T15.3.3, X4): ``secrag_app`` has ``INSERT, SELECT``
     only -- the 0010 migration ``REVOKE``s ``UPDATE``/``DELETE`` right after the broad grant
-    every other table gets. ``secrag_purger`` has ``UPDATE (user_id)`` only (pseudonymise);
-    ``secrag_retention`` has ``SELECT, DELETE`` only (the daily retention Job, T15.3.4).
+    every other table gets. ``secrag_purger`` has ``UPDATE (user_id, user_id_hmac)`` only
+    (pseudonymise -- both columns, in the SAME statement, never one without the other --
+    see ``rag_app.erasure``); ``secrag_retention`` has ``SELECT, DELETE`` only (the daily
+    retention Job, T15.3.4).
 
     ``prev_hash``/``hash``: the tamper-evidence hash chain ``rag_app.audit.record_event``
     computes at write time -- see that module's docstring for the formula and the offline
     verifier. ``target`` is covered by the chain for every event type EXCEPT
     ``rag_app.audit.TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES`` (the two erasure legitimately
-    pseudonymises). ``user_id_hmac`` is a separate, write-time-only ``HMAC(secret,
-    user_id)`` erasure never touches (only ``user_id`` itself is nulled) -- see
-    ``rag_app.audit.user_id_matches_check`` for how a reassigned (vs. erased) ``user_id`` is
-    told apart. ``NULL`` in ``prev_hash``/``hash`` on a row written before this pair existed
+    pseudonymises). ``user_id_hmac`` (``HMAC(secret, user_id)``, write-time only) is
+    deliberately NOT part of the chained hash -- erasure pseudonymises it alongside
+    ``user_id`` (a GDPR erasure must leave no durably reversible link), so it is checked
+    independently instead: see ``rag_app.audit.user_id_hmac_problem`` for how a reassigned
+    ``user_id``, or the two columns left inconsistent, are told apart from a legitimate
+    erasure. ``NULL`` in ``prev_hash``/``hash`` on a row written before this pair existed
     (an honest "unprotected" marker, never a backfilled chain)."""
 
     __tablename__ = "audit_events"
