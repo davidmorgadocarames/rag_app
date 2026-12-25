@@ -168,12 +168,11 @@ def test_an_identity_question_never_sets_the_unsupported_flag_in_practice() -> N
 def test_the_identity_short_circuit_still_threads_the_unsupported_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Wiring check (merge fix, output-language-detector x output-language-measure): the
-    identity/capability/privacy short-circuit branch must set ``Understanding.
-    unsupported_language`` from the SAME ``classify_language(query)`` call as the other two
-    return paths, not silently default it to False -- forced here with a stubbed
-    ``classify_language`` since no real query can hit both conditions at once (see the test
-    above)."""
+    """Wiring check: the identity/capability/privacy short-circuit branch must set
+    ``Understanding.unsupported_language`` from the SAME ``classify_language(query)`` call
+    as the other two return paths, not silently default it to False -- forced here with a
+    stubbed ``classify_language`` since no real query can hit both conditions at once (see
+    the test above)."""
     import rag_app.assistant.core as core_module
 
     monkeypatch.setattr(core_module, "classify_language", lambda _query: "unsupported")
