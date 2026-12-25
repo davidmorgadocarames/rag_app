@@ -1005,7 +1005,7 @@ step_third-party-licences() {
   need_venv && "$PY" -m rag_app.devtools.third_party_licenses --root "$REPO_ROOT" --check
 }
 
-# DA-16a-docker-3: compose.prod.yml's restart policy, checked by pure YAML parsing (no
+# compose.prod.yml's restart policy, checked by pure YAML parsing (no
 # Docker daemon needed) -- every long-running service must recover from a crash/OOM/host
 # reboot (restart: unless-stopped), every one-shot job must not (db-roles/migrate stay "no").
 # Cheap and Docker-less, so it runs in the fast tier and in CI's cheap-checks job; the live
@@ -1357,13 +1357,14 @@ step_restart-check() {
   return "${PIPESTATUS[0]}"
 }
 
-# DA-16a-docker-3: the live half of the compose.prod.yml proof -- blue/green drain+rollback
+# The live half of the compose.prod.yml proof -- blue/green drain+rollback
 # against a deterministic fixture (test_blue_green.sh, never the real images) and a full
 # boot of the REAL compose.prod.yml behind TLS with non-root containers (verify_prod_boot.sh,
 # builds the backend/frontend images). Each script owns its own throwaway compose
 # project/ports/secrets and tears itself down (EXIT trap) even on failure -- never the dev
 # stack, never the gate's own secrag-gate-rc* project above. --full/--only only (marker
-# `docker`, same idiom as restart-check), never --fast, never CI (DEC-218: local-only).
+# `docker`, same idiom as restart-check), never --fast, never CI: the image build + full
+# compose boot is kept local-only, same as restart-check today.
 step_docker-prod() {
   docker info >/dev/null 2>&1 \
     || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }

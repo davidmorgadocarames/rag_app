@@ -434,7 +434,7 @@ def test_manifests_is_a_fast_tier_step(tmp_path: Path) -> None:
     assert lines.get("manifests") == "-", "manifests must be a stack-free (fast-tier) step"
 
 
-# --- docker-prod-static / docker-prod (DA-16a-docker-3) ---------------------------------
+# --- docker-prod-static / docker-prod ---------------------------------------------------
 
 
 @needs_tools
@@ -497,8 +497,8 @@ def test_only_docker_prod_static_and_docker_prod_are_known_steps(tmp_path: Path)
 @needs_tools
 def test_docker_prod_static_fails_red_when_restart_policy_is_dropped(tmp_path: Path) -> None:
     """The gate step must actually run test_restart_policy.py, not just be listed: proves
-    the exact DA-16a-docker-3 regression (a stripped `restart:` line) fails through
-    `gate.sh --only docker-prod-static` the same way the bare script already proved it."""
+    a dropped `restart:` line fails through `gate.sh --only docker-prod-static` the same
+    way a bare invocation of the script already proves it red/green."""
     repo = _make_repo(tmp_path)
     scripts_docker = REPO_ROOT / "scripts" / "docker"
     dest = repo / "scripts" / "docker"
