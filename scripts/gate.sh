@@ -25,6 +25,36 @@
 #                                     /16-E, no scripted app-image build+push yet) is an
 #                                     explicit SKIP with a reason, never a fake PASS.
 #   scripts/gate.sh --list            step names, modes and time budgets
+#   scripts/gate.sh --timing          runs ONLY the "timing" step class (erasure-scale,
+#                                     latency -- wall-clock-threshold assertions, sensitive
+#                                     to machine load). Refuses to start if the 1-min load
+#                                     average is above GATE_TIMING_MAX_LOAD (default 4;
+#                                     configurable). Aborts and prints GATE: INCONCLUSIVE
+#                                     (exit 4, never a PASS) if load rises above that
+#                                     threshold between steps. Records the result (sha,
+#                                     PASS/FAIL/INCONCLUSIVE, timestamp) under
+#                                     ~/.cache/secrag/timing-lane.state.
+#   scripts/gate.sh --full --no-timing   same as --full but skips the timing step class (for
+#                                     merge trains: timing steps run in the separate
+#                                     --timing lane instead, never duplicated per train).
+#                                     Plain --full is unchanged and still runs every step.
+#   scripts/gate.sh --timing-status   prints the last recorded --timing result
+#   scripts/gate.sh ... --cache       OFF by default (plain --full/--only/--final behave
+#                                     exactly as before). With --cache, a named heavy step
+#                                     (eval, zap-baseline, security-headers, restart-check,
+#                                     backup-drill, the real --k8s steps) whose own declared
+#                                     fingerprint did not change since the last recorded PASS
+#                                     for this tree reuses that PASS ("PASS (reused from
+#                                     <sha>)") instead of running again; a FAIL is never
+#                                     reused (CACHE_STEPS below also lists `docker-prod`,
+#                                     added ahead of its own STEP_TABLE row landing). --full/
+#                                     --final with --cache also run only
+#                                     `ci-parity`, never the duplicate `pytest` (same test
+#                                     suite twice) -- a developer's own --fast is unaffected.
+#   scripts/gate.sh ... --no-cache    always wins over --cache, even passed together: every
+#                                     heavy step runs for real and the dedicated test suite is
+#                                     never dropped. Mandatory before a push to `main` and at a
+#                                     phase close (`--full --no-cache`).
 #
 # Gate log (C8c, T11c.E1): every real run's full output is also written to a file under
 # GATE_LOG_DIR (default ~/secrag-gate-logs) -- never under /tmp, which is tmpfs and is wiped
@@ -104,6 +134,24 @@ ROLES_ENV="$GATE_STATE/roles.env"   # local role passwords (git-ignored, 0600; T
 # `secrag/gate-full` promotion-evidence pattern) -- git-ignored, same directory as every
 # other gate-local state file above.
 K8S_PASS_MARKER="$GATE_STATE/k8s-pass"
+# The last `--timing` lane result (sha/result/at), same git-ignored-state-file shape as
+# K8S_PASS_MARKER above but under ~/.cache/secrag/ (already home to the global
+# gate lock, GATE_LOCK_FILE) rather than per-worktree $GATE_STATE -- the timing lane is run
+# once machine-wide by the driver, not per worktree. GATE_TIMING_STATE_FILE overrides it
+# (tests only). GATE_TIMING_MAX_LOAD is the 1-min load-average refusal/abort threshold
+# (configurable; the default is a conservative "machine is doing real other work" line, not
+# tuned to any particular CPU count).
+GATE_TIMING_STATE="${GATE_TIMING_STATE_FILE:-$HOME/.cache/secrag/timing-lane.state}"
+GATE_TIMING_MAX_LOAD="${GATE_TIMING_MAX_LOAD:-4}"
+# Test-only hook (same shape as GATE_LOCK_TEST_SLEEP): default 0 = no-op, the real code path
+# never sets it. Gives a test a deterministic window to rewrite GATE_LOADAVG_FILE between
+# two timing steps without racing the real (sub-second) step execution.
+GATE_TIMING_TEST_STEP_DELAY="${GATE_TIMING_TEST_STEP_DELAY:-0}"
+# scripts/gate_cache.py is stdlib-only (its own module docstring) -- it never needs the
+# backend venv that $PY points at, so the heavy-step cache uses a plain interpreter on PATH
+# instead of coupling it to resolve_venv()'s own (possibly failed) choice. GATE_CACHE_PY
+# overrides it (tests only).
+GATE_CACHE_PY="${GATE_CACHE_PY:-python3}"
 # F31 (2026-11-25): one seed per alembic head under $GATE_STATE/seeds/<head>/{seed.dump,
 # seed.meta} -- $GATE_STATE is shared across every worktree (MAIN_ROOT), so a single
 # top-level seed.dump/seed.meta broke every branch whose alembic head differed from
@@ -189,17 +237,18 @@ manifests        - 90
 migration-guard  - 20
 frontend         - 600
 dependency-audit - 240
+third-party-licences - 30
 db-tests         db 300
 security-suite   db 180
 defence-suite    db 240
 migrations-roundtrip db 180
 backup-drill     db 300
 erasure-scale    db 600
+latency          seed 900
 restart-check    docker 900
 exam-env         seed 30
 eval             seed 1200
 adversarial-eval seed 120
-latency          seed 900
 e2e              seed 600
 security-headers db 300
 zap-baseline     db 600
@@ -210,6 +259,66 @@ STACK_BUDGET=300   # up + migrate + seed restore
 step_names() { awk 'NF==3 {print $1}' <<<"$STEP_TABLE"; }
 step_field() { awk -v n="$1" -v f="$2" 'NF==3 && $1==n {print $f}' <<<"$STEP_TABLE"; }
 is_step() { [ -n "$(step_field "$1" 1)" ]; }
+
+# The "timing" step class -- steps whose OWN pass/fail assertion compares measured
+# wall-clock time against a fixed threshold, which makes them fail on a correct commit if
+# the machine is merely busy (a false FAIL, not a real regression). A deliberate, separate
+# list rather than a 4th STEP_TABLE column: keeps the table above single-purpose (stack
+# need + budget) and readable, while still letting --full/--only run these steps exactly as
+# before (membership here only changes behaviour under --timing/--no-timing). The
+# backend/tests/security/ anti-timing-attack tests (test_register_timing.py,
+# test_password_reset.py) also measure wall-clock time but are a security control that must
+# always run, with their own jitter-tolerant design (ABBA-ordered, median of 3 trials); they
+# stay in `security-suite` and are deliberately NOT in this list.
+#
+# STEP_TABLE above deliberately places BOTH timing-class steps (erasure-scale, latency)
+# before the LLM-heavy steps (restart-check, exam-env, eval, adversarial-eval): a local LLM
+# run under `eval` drives CPU load far above GATE_TIMING_MAX_LOAD for a while after it
+# finishes, which made `latency` (it used to run right after `eval`/`adversarial-eval`) false-
+# FAIL on a correct commit in a manual --full/--only that runs both classes together -- never
+# an issue for the dedicated --timing lane itself (it only ever runs TIMING_STEPS on their
+# own), but a real false-FAIL risk whenever a plain --full interleaves the two.
+TIMING_STEPS="${GATE_TIMING_STEPS:-erasure-scale latency}"  # GATE_TIMING_STEPS: tests only
+is_timing_step() {
+  local n
+  for n in $TIMING_STEPS; do [ "$n" = "$1" ] && return 0; done
+  return 1
+}
+
+# resolve_steps_for_mode <mode> <exclude_timing 0|1> <cache_enabled 0|1>: one step name per
+# line. The single source of truth for "which steps does mode X run", shared by main() and
+# the --resolve-steps test-only introspection below -- `only` is NOT handled here (it has
+# its own user-supplied list + unknown-step validation in main(): a caller that explicitly
+# asks for a step by name always gets it, never silently dropped).
+resolve_steps_for_mode() {
+  local mode="$1" exclude="${2:-0}" cache="${3:-0}" steps=() s
+  case "$mode" in
+    fast) mapfile -t steps < <(awk 'NF==3 && $2=="-" {print $1}' <<<"$STEP_TABLE") ;;
+    full | final)
+      mapfile -t steps < <(step_names)
+      if [ "$exclude" -eq 1 ] 2>/dev/null; then
+        local kept=()
+        for s in "${steps[@]}"; do is_timing_step "$s" || kept+=("$s"); done
+        steps=("${kept[@]}")
+      fi
+      if [ "$cache" -eq 1 ] 2>/dev/null; then
+        # A caller that enables the heavy-step cache also drops the plain `pytest` step: it
+        # is the exact same unit test suite `ci-parity` already runs, CI-strict -- running it
+        # twice only matters to a developer's own --fast, which never passes cache_enabled=1.
+        local kept2=()
+        for s in "${steps[@]}"; do [ "$s" = pytest ] && continue; kept2+=("$s"); done
+        steps=("${kept2[@]}")
+      fi
+      ;;
+    k8s) mapfile -t steps < <(k8s_step_names) ;;
+    timing)
+      # shellcheck disable=SC2206 # TIMING_STEPS is our own fixed, space-separated list (no
+      # globbing/injection risk) -- intentional word splitting, one step name per element.
+      steps=($TIMING_STEPS)
+      ;;
+  esac
+  printf '%s\n' "${steps[@]}"
+}
 
 # T16.1.8: `--k8s` mode steps. A SEPARATE table from STEP_TABLE above -- these need an
 # ALREADY-RUNNING k3d cluster (scripts/k8s/cluster-up.sh), never the compose gate stack, and
@@ -227,6 +336,24 @@ k8s-backup-objlock 60
 k8s_step_names() { awk 'NF==2 {print $1}' <<<"$K8S_STEP_TABLE"; }
 k8s_step_budget() { awk -v n="$1" 'NF==2 && $1==n {print $2}' <<<"$K8S_STEP_TABLE"; }
 is_k8s_step() { [ -n "$(k8s_step_budget "$1")" ]; }
+
+# Steps whose last recorded PASS the heavy-step cache (--cache, below) is allowed to reuse --
+# kept here as an explicit list, not derived from scripts/gate_cache.py at runtime, so a
+# surprising value coming back from that script never silently changes which STEP_TABLE/
+# K8S_STEP_TABLE rows this script treats as cacheable. scripts/gate_cache.py independently
+# refuses (prints UNDECLARED) for any step name it does not itself declare a fingerprint for,
+# so a mismatch between the two lists only ever falls back to running the step for real,
+# never to a silent cache hit.
+# docker-prod is not a STEP_TABLE row in this tree yet (a separate, in-review change adds
+# it) -- listed here ahead of time so it is cacheable from the moment that row lands; until
+# then it is simply never looked up (is_step()/step_field() never match a name STEP_TABLE
+# does not have, so run_step() never calls cache_try for it).
+CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
+is_cache_step() {
+  local n
+  for n in $CACHE_STEPS; do [ "$n" = "$1" ] && return 0; done
+  return 1
+}
 
 compose() { docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" "$@"; }
 
@@ -919,6 +1046,17 @@ step_dependency-audit() {
   [ -d frontend/node_modules ] || { missing_tool "frontend/node_modules (npm ci)"; return; }
   frontend_lock_fresh || return
   "$PY" -m rag_app.devtools.dependency_audit --root "$REPO_ROOT"
+}
+
+# The AGPL/copyleft trip-wire regenerate+compare needs a real caller, not just its own
+# fixture tests -- otherwise docs/THIRD_PARTY_LICENSES.md only documents the state at
+# whatever moment someone last ran the generator by hand and silently drifts from there.
+# `--check` regenerates in memory (no write) and fails on drift against the committed file,
+# or on a newly flagged copyleft/proprietary/unknown package not yet named in README.md's
+# "Licences and attribution" section. Cheap (reads two lock files + README; no network, no
+# Docker), so it runs with the gate's own synced venv in the fast tier.
+step_third-party-licences() {
+  need_venv && "$PY" -m rag_app.devtools.third_party_licenses --root "$REPO_ROOT" --check
 }
 
 step_db-tests() {
@@ -2478,6 +2616,219 @@ publish_gate_status() {
     --state-dir "$GIT_COMMON/secrag-gate" || true
 }
 
+# --- the --timing lane (load guard + result state) -------------------------------------
+
+# read_load_avg: the 1-minute load average (field 1 of /proc/loadavg), or empty if
+# unreadable (non-Linux, no /proc) -- callers treat empty as "unknown, don't block" rather
+# than a false refusal.
+read_load_avg() {
+  local file="${GATE_LOADAVG_FILE:-/proc/loadavg}"
+  [ -r "$file" ] || return 0
+  awk '{print $1}' "$file" 2>/dev/null
+}
+
+# over_timing_load_threshold: true (exit 0) iff the current 1-min load average is strictly
+# above GATE_TIMING_MAX_LOAD. Float comparison via awk (bash has none); an unreadable/empty
+# load average is never "over" (fail open on the check itself -- the manual-background-
+# launch guard earlier in this file already fails open the same way when /proc is
+# unavailable).
+over_timing_load_threshold() {
+  local load
+  load="$(read_load_avg)"
+  [ -n "$load" ] || return 1
+  awk -v l="$load" -v m="$GATE_TIMING_MAX_LOAD" 'BEGIN { exit !(l > m) }'
+}
+
+# write_timing_state <sha> <result>: PASS/FAIL/INCONCLUSIVE for the exact sha the --timing
+# run started at (GATE_START_SHA) -- read back by --timing-status and --timing-check. Writes
+# a temp file in the SAME directory (guaranteed same filesystem) then renames it over the
+# real path: a concurrent reader (--timing-status/--timing-check, which never take the gate
+# lock) always sees either the old complete file or the new complete one, never a half-
+# written one -- `mv`/`rename(2)` within one filesystem is atomic, a plain `>` redirect is not.
+write_timing_state() {
+  local sha="$1" result="$2" dir tmp
+  dir="$(dirname "$GATE_TIMING_STATE")"
+  (umask 077 && mkdir -p "$dir") 2>/dev/null
+  tmp="$(mktemp "$dir/.timing-lane.XXXXXX" 2>/dev/null)" || return 0
+  chmod 600 "$tmp" 2>/dev/null || true
+  {
+    printf 'sha=%s\n' "$sha"
+    printf 'result=%s\n' "$result"
+    printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } >"$tmp" 2>/dev/null
+  mv -f "$tmp" "$GATE_TIMING_STATE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+}
+
+timing_state_field() { awk -F= -v k="$1" '$1==k {print $2}' "$GATE_TIMING_STATE" 2>/dev/null; }
+
+# --timing-status: human-readable dump of the state file (or a clear "absent" message).
+print_timing_status() {
+  if [ -r "$GATE_TIMING_STATE" ]; then
+    cat "$GATE_TIMING_STATE"
+  else
+    echo "no --timing lane result recorded ($GATE_TIMING_STATE)"
+  fi
+}
+
+# --timing-check <commit-ish>: the promotion helper -- usable before a push to main. FAILs (non-zero, message on stderr) unless the LAST recorded --timing result is
+# PASS AND its sha is an ancestor of (or equal to) the commit being promoted. Absent state
+# file, a FAIL/INCONCLUSIVE result, or a recorded PASS for a sha that is not an ancestor
+# (e.g. an unrelated branch, or a newer sha than the one being promoted) all FAIL --
+# "absent -> fail" is deliberate, never a silent PASS.
+timing_check() {
+  local target="${1:-}" sha result
+  if [ -z "$target" ]; then
+    echo "FAIL: --timing-check needs a commit-ish argument" >&2
+    return 2
+  fi
+  if [ ! -r "$GATE_TIMING_STATE" ]; then
+    echo "FAIL: no --timing lane result recorded ($GATE_TIMING_STATE) -- run scripts/gate.sh --timing first" >&2
+    return 1
+  fi
+  sha="$(timing_state_field sha)"
+  result="$(timing_state_field result)"
+  if [ "$result" != PASS ]; then
+    echo "FAIL: last --timing lane result is ${result:-<unreadable>}, not PASS ($GATE_TIMING_STATE)" >&2
+    return 1
+  fi
+  if [ -z "$sha" ] || ! git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$target" 2>/dev/null; then
+    echo "FAIL: last --timing lane PASS ($sha) is not an ancestor of $target -- re-run scripts/gate.sh --timing" >&2
+    return 1
+  fi
+  echo "OK: --timing lane PASS at $sha, an ancestor of $target"
+  return 0
+}
+
+# --- heavy-step result cache ------------------------------------------------------------
+# OFF by default: a plain --full/--only/--final run never looks at the cache store at all,
+# so its behaviour is exactly what it was before this existed. A caller opts in with --cache
+# (a merge train passes it). --no-cache always wins over --cache, even given together, so
+# the --full --no-cache check required before a push to `main` and at a phase close never
+# reuses anything, however it was invoked.
+CACHE_MODE=0       # set by --cache
+NO_CACHE_FLAG=0    # set by --no-cache
+# cache_flags_on: the CLI flags alone, no tree-cleanliness check -- used by the train-mode
+# pytest/ci-parity dedupe (dropping a plain re-run of the SAME suite is safe on a dirty tree
+# too; it is not "reusing an old result" the way the heavy-step cache below is).
+cache_flags_on() { [ "$CACHE_MODE" -eq 1 ] && [ "$NO_CACHE_FLAG" -eq 0 ]; }
+# cache_enabled: flags on AND the tree is clean (GATE_START_DIRTY=0, computed once in
+# main() from `git status --porcelain` -- any tracked or untracked change anywhere, a
+# superset of "under some step's fingerprint" and deliberately so: a cache key only ever
+# hashes TRACKED blob shas, so an untracked file under a fingerprint path, or any uncommitted
+# edit at all, would never show up in the key at all otherwise and a stale PASS could be
+# reused right over it). Missing/unset GATE_START_DIRTY defaults to "dirty" (never a silent
+# allow before it is set). Used by cache_try/cache_save -- the actual PASS reuse.
+cache_enabled() { cache_flags_on && [ "${GATE_START_DIRTY:-1}" -eq 0 ]; }
+
+# --- tool-version probes for the cache key ------------------------------------------------
+# A declared fingerprint (scripts/gate_cache.py) only ever hashes TRACKED files, so it is
+# blind to an external, live-resolved pin changing under the same file content: an Ollama
+# model rebuilt under the same name/tag, or a different python/node/docker/kubectl on this
+# machine. Each probe prints a value on success or nothing when it cannot be determined right
+# now; step_tool_versions below refuses to cache (returns empty) a step whose own relevant
+# probe(s) came back empty -- the same "ante la duda se ejecuta" rule the fingerprint itself
+# follows, applied to a live tool pin instead of a tracked file.
+tool_version_python() { "$PY" --version 2>/dev/null; }
+tool_version_node() { command -v node >/dev/null 2>&1 && node --version 2>/dev/null; }
+tool_version_docker() {
+  local d c
+  d="$(docker --version 2>/dev/null)" || return 1
+  c="$(docker compose version 2>/dev/null)"
+  printf '%s | %s' "$d" "$c"
+}
+tool_version_k8s_tools() {
+  local k c
+  k="$(kubectl version --client 2>/dev/null)" || return 1
+  c="$(command -v k3d >/dev/null 2>&1 && k3d version 2>/dev/null)"
+  printf '%s | %s' "$k" "$c"
+}
+# resolved_llm_model/resolved_embed_model: the configured model NAMES (not their digests --
+# ollama_model_digest_probe below resolves the digest for whichever name this returns), read
+# from the app's own settings exactly like every other step that needs them.
+resolved_llm_model() {
+  (cd "$REPO_ROOT/backend" && "$PY" -c \
+    'from rag_app.config import get_settings; print(get_settings().llm_model)' 2>/dev/null)
+}
+resolved_embed_model() {
+  (cd "$REPO_ROOT/backend" && "$PY" -c \
+    'from rag_app.config import get_settings; print(get_settings().embed_model)' 2>/dev/null)
+}
+# ollama_model_digest_probe <model>: "<model> <digest>" (rag_app.devtools.ollama_digest's own
+# output shape) via the live server at $OLLAMA_HOST, or empty if unreachable/not served/no
+# model name was resolved at all.
+ollama_model_digest_probe() {
+  local model="$1"
+  [ -n "$model" ] || return 1
+  (cd "$REPO_ROOT/backend" && "$PY" -m rag_app.devtools.ollama_digest --host "$OLLAMA_HOST" --model "$model" 2>/dev/null)
+}
+
+# step_tool_versions <name>: the composed tool-versions string for `name`'s own cache key, or
+# empty (exit 1) if any probe that step actually needs could not resolve -- cache_try treats
+# an empty result as "do not cache this run" for that step.
+step_tool_versions() {
+  local name="$1" py node_v docker_v k8s_v chat embed
+  py="$(tool_version_python)" || return 1
+  [ -n "$py" ] || return 1
+  case "$name" in
+    eval)
+      chat="$(ollama_model_digest_probe "$(resolved_llm_model)")" || return 1
+      embed="$(ollama_model_digest_probe "$(resolved_embed_model)")" || return 1
+      printf 'py=%s chat=%s embed=%s' "$py" "$chat" "$embed" ;;
+    restart-check)
+      docker_v="$(tool_version_docker)" || return 1
+      chat="$(ollama_model_digest_probe "$(resolved_llm_model)")" || return 1
+      embed="$(ollama_model_digest_probe "$(resolved_embed_model)")" || return 1
+      printf 'py=%s docker=%s chat=%s embed=%s' "$py" "$docker_v" "$chat" "$embed" ;;
+    zap-baseline | security-headers)
+      node_v="$(tool_version_node)" || return 1
+      [ -n "$node_v" ] || return 1
+      printf 'py=%s node=%s' "$py" "$node_v" ;;
+    backup-drill | docker-prod)
+      docker_v="$(tool_version_docker)" || return 1
+      printf 'py=%s docker=%s' "$py" "$docker_v" ;;
+    k8s-chaos | k8s-backup-objlock | k8s-autoscale | k8s-policies | k8s-restart-check | k8s-eval)
+      k8s_v="$(tool_version_k8s_tools)" || return 1
+      printf 'py=%s k8s=%s' "$py" "$k8s_v" ;;
+    *) printf 'py=%s' "$py" ;;
+  esac
+}
+
+# cache_try <name>: iff caching is on (flags + a clean tree) AND `name` is in CACHE_STEPS AND
+# its tool-version probes all resolved AND scripts/gate_cache.py reports a stored PASS for
+# the current tree's fingerprint of that step, prints the reused PASS line, appends it to
+# RESULTS and returns 0 -- the caller skips running the step for real. Any doubt at all
+# (caching off, a dirty tree, an undeclared/empty key, an unresolved tool version, a
+# gate_cache.py error) returns 1 (run it for real); sets the global CACHE_KEY so a later
+# cache_save call can still record a real result for the same key.
+CACHE_KEY=""
+cache_try() {
+  local name="$1" hit reused tv
+  CACHE_KEY=""
+  cache_enabled && is_cache_step "$name" || return 1
+  tv="$(step_tool_versions "$name")" || return 1
+  CACHE_KEY="$("$GATE_CACHE_PY" "$REPO_ROOT/scripts/gate_cache.py" key "$name" --repo "$REPO_ROOT" \
+    --base-sha "$GATE_START_SHA" --tool-versions "$tv" 2>/dev/null)"
+  [ -n "$CACHE_KEY" ] && [ "$CACHE_KEY" != UNDECLARED ] || { CACHE_KEY=""; return 1; }
+  hit="$("$GATE_CACHE_PY" "$REPO_ROOT/scripts/gate_cache.py" lookup "$name" "$CACHE_KEY" 2>/dev/null)" \
+    || return 1
+  reused="${hit#HIT }"; reused="${reused%% *}"
+  echo "  PASS (reused from $reused)"
+  RESULTS+=("$(printf '%-20s %-5s reused from %s' "$name" PASS "$reused")")
+  return 0
+}
+
+# cache_save <name> <status> <elapsed>: records a real PASS/FAIL once run_step has one, for a
+# step cache_try actually computed a key for (CACHE_KEY non-empty); a no-op otherwise --
+# caching off, a dirty tree, the step not cacheable, an unresolved tool version, an undeclared
+# key, or a SKIP (scripts/gate_cache.py only ever stores PASS/FAIL).
+cache_save() {
+  local name="$1" status="$2" elapsed="$3"
+  [ -n "$CACHE_KEY" ] || return 0
+  { [ "$status" = PASS ] || [ "$status" = FAIL ]; } || return 0
+  "$GATE_CACHE_PY" "$REPO_ROOT/scripts/gate_cache.py" record "$name" "$CACHE_KEY" "$status" \
+    --sha "$GATE_START_SHA" --duration "$elapsed" >/dev/null 2>&1 || true
+}
+
 # --- runner -----------------------------------------------------------------------------
 
 declare -a RESULTS=()
@@ -2489,6 +2840,7 @@ run_step() {
     budget="$(k8s_step_budget "$name")"
     echo ""
     echo "== $name (budget ${budget}s) =="
+    if cache_try "$name"; then return; fi
     t0=$SECONDS
     timeout -k 10 "$budget" bash "$SELF" --run-step "$name"
     rc=$?
@@ -2502,11 +2854,13 @@ run_step() {
     [ "$status" = FAIL ] && fail=1
     echo "  $status (${elapsed}s)"
     RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' "$name" "$status" "$elapsed" "$budget")")
+    cache_save "$name" "$status" "$elapsed"
     return
   fi
   budget="$(step_field "$name" 3)"
   echo ""
   echo "== $name (budget ${budget}s) =="
+  if cache_try "$name"; then return; fi
   t0=$SECONDS
   local need
   need="$(step_field "$name" 2)"
@@ -2530,12 +2884,13 @@ run_step() {
   [ "$status" = FAIL ] && fail=1
   echo "  $status (${elapsed}s)"
   RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' "$name" "$status" "$elapsed" "$budget")")
+  cache_save "$name" "$status" "$elapsed"
 }
 
 usage() { sed -n '2,39p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 main() {
-  local mode=fast only="" arg
+  local mode=fast only="" arg exclude_timing=0 timing_check_target=""
   while [ $# -gt 0 ]; do
     arg="$1"
     case "$arg" in
@@ -2548,18 +2903,37 @@ main() {
       --only=*) mode=only; only="$only,${arg#--only=}" ;;
       --make-seed) mode=seed ;;
       --k8s) mode=k8s ;;
+      --timing) mode=timing ;;
+      --no-timing) exclude_timing=1 ;;
+      --timing-status) mode=timing-status ;;
+      --timing-check) shift; mode=timing-check; timing_check_target="${1:-}" ;;
+      --cache) CACHE_MODE=1 ;;
+      --no-cache) NO_CACHE_FLAG=1 ;;
       --list)
         echo "step             stack budget(s)"
         awk 'NF==3' <<<"$STEP_TABLE"
         echo ""
+        echo "timing class (--timing runs only these; --full --no-timing skips them): $TIMING_STEPS"
+        echo ""
         echo "--k8s step        budget(s)  (needs an already-running k3d cluster)"
         awk 'NF==2' <<<"$K8S_STEP_TABLE"
+        echo ""
+        echo "heavy-step cache (off by default; --cache reuses an unchanged step's last PASS, --no-cache always disables it; --full/--final --cache also drop the duplicate pytest step): $CACHE_STEPS"
         return 0 ;;
       -h | --help) usage; return 0 ;;
       *) echo "unknown argument: $arg" >&2; usage >&2; return 2 ;;
     esac
     shift
   done
+
+  if [ "$mode" = timing-status ]; then
+    print_timing_status
+    return 0
+  fi
+  if [ "$mode" = timing-check ]; then
+    timing_check "$timing_check_target"
+    return $?
+  fi
 
   # Native steps only ever see gate endpoints: the gate DB port (nothing listens there
   # until the gate project is up) and the gate's Ollama. Never the dev DB on 5432.
@@ -2575,22 +2949,30 @@ main() {
 
   local steps=() name
   case "$mode" in
-    fast) mapfile -t steps < <(awk 'NF==3 && $2=="-" {print $1}' <<<"$STEP_TABLE") ;;
-    full | final) mapfile -t steps < <(step_names) ;;
     only)
       IFS=, read -ra steps <<<"${only#,}"
       for name in "${steps[@]}"; do
         is_step "$name" || { echo "unknown step: $name (see --list)" >&2; return 2; }
       done ;;
-    k8s) mapfile -t steps < <(k8s_step_names) ;;
+    *) mapfile -t steps < <(resolve_steps_for_mode "$mode" "$exclude_timing" "$(cache_flags_on && echo 1 || echo 0)") ;;
   esac
   case "$mode" in
-    full | only | k8s | final) export GATE_MODE="$mode" ;;
+    full | only | k8s | final | timing) export GATE_MODE="$mode" ;;
     *) export GATE_MODE=fast ;;
   esac
+  [ "$exclude_timing" -eq 1 ] && [ "$mode" != full ] && [ "$mode" != final ] \
+    && echo "note: --no-timing has no effect outside --full/--final" >&2
   # T15.10.6 (DEC-076): read by step_dormant -- --final is the only mode where "still
   # dormant" is a hard failure rather than a warning.
   if [ "$mode" = final ]; then export GATE_FINAL=1; else export GATE_FINAL=0; fi
+
+  # --timing refuses to even start on a busy machine -- a false FAIL on a correct commit
+  # costs the same long re-run as a real one, which is exactly what this mode exists to
+  # avoid. Checked before anything else (venv resolve, stack up) so the refusal is fast.
+  if [ "$mode" = timing ] && over_timing_load_threshold; then
+    echo "FAIL: scripts/gate.sh --timing refuses to start -- 1-min load average ($(read_load_avg)) is above the GATE_TIMING_MAX_LOAD threshold ($GATE_TIMING_MAX_LOAD). Wait for the machine to go idle, or raise GATE_TIMING_MAX_LOAD if this is a deliberately busier box." >&2
+    return 1
+  fi
 
   echo "gate: mode=$mode, tree=$REPO_ROOT${REPO_ROOT:+ @ $(git rev-parse --short HEAD 2>/dev/null)}"
   check_ollama_num_parallel
@@ -2640,8 +3022,23 @@ main() {
     RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' stack "$stack_status" "$((SECONDS - s0))" "$STACK_BUDGET")")
   fi
 
+  local inconclusive=0
   for name in "${steps[@]}"; do
+    # For --timing only, a load rise BETWEEN steps aborts the rest of the run as
+    # INCONCLUSIVE rather than letting a now-busy machine produce false FAILs on the
+    # remaining steps. Checked before each step, never mid-step (a single step's own
+    # elapsed time is its own problem to measure).
+    if [ "$mode" = timing ] && [ "$inconclusive" -eq 0 ] && over_timing_load_threshold; then
+      echo ""
+      echo "INCONCLUSIVE: 1-min load average rose above $GATE_TIMING_MAX_LOAD before step '$name' -- aborting the rest of the --timing lane. Never treated as a PASS." >&2
+      inconclusive=1
+    fi
+    [ "$inconclusive" -eq 1 ] && break
     run_step "$name"
+    if [ "$mode" = timing ]; then
+      # shellcheck disable=SC2015 # test-only hook, not a real error-handling chain
+      [ "$GATE_TIMING_TEST_STEP_DELAY" != 0 ] 2>/dev/null && sleep "$GATE_TIMING_TEST_STEP_DELAY"
+    fi
   done
   stack_down
 
@@ -2654,6 +3051,12 @@ main() {
   if [ "$mode" = full ] && [ "$total" -gt "$FULL_TARGET_SECONDS" ]; then
     echo "WARNING: --full took ${total}s, over the ${FULL_TARGET_SECONDS}s target (X5)"
   fi
+  if [ "$mode" = timing ] && [ "$inconclusive" -eq 1 ]; then
+    echo "GATE: INCONCLUSIVE — load rose mid-run; re-run --timing once the machine is idle (never treated as PASS)"
+    echo "============================================"
+    write_timing_state "$GATE_START_SHA" INCONCLUSIVE
+    return 4
+  fi
   if [ "$fail" -eq 0 ]; then
     echo "GATE: PASS"
   else
@@ -2665,6 +3068,9 @@ main() {
     { printf 'sha=%s\n' "$GATE_START_SHA"; printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } \
       >"$K8S_PASS_MARKER" 2>/dev/null \
       && echo "k8s-pass marker recorded for $GATE_START_SHA ($K8S_PASS_MARKER) -- .githooks/pre-push reads this"
+  fi
+  if [ "$mode" = timing ]; then
+    write_timing_state "$GATE_START_SHA" "$([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
   fi
   publish_gate_status "$mode" "$fail" "$total"
   return "$fail"
@@ -2681,10 +3087,26 @@ case "${1:-}" in
     main "$@"
     exit $?
     ;;
+  --timing-status | --timing-check)
+    # Read-only queries against the state file -- never a gate run, so (like --list) they
+    # never take the global gate lock or open a log file.
+    main "$@"
+    exit $?
+    ;;
   --resolve-seed-files)
     shift
     resolve_seed_files_cli "$1"
     exit $?
+    ;;
+  --resolve-steps)
+    # Test-only re-entrant entry point, same shape as --resolve-seed-files:
+    # prints the step list a real run of `--full`/`--timing`/etc. would use, with no
+    # stack/venv/lock/log needed -- lets a test prove "which steps does mode X run" without
+    # actually running any of them. Third argument mirrors --cache's own effect (dropping the
+    # duplicate pytest step for full/final) without needing a real cache store.
+    shift
+    resolve_steps_for_mode "$1" "${2:-0}" "${3:-0}"
+    exit 0
     ;;
   --migrations-chain12)
     # Test-only re-entrant entry point (T13.20.8), same shape as --resolve-seed-files:

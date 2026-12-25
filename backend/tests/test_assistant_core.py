@@ -490,3 +490,16 @@ def test_named_owasp_version_ignores_a_year_elsewhere_in_the_text() -> None:
     """A real false-positive guard: the regex is word-bounded, so a longer number containing
     one of the edition digits (e.g. a CVE-style id) must not match."""
     assert named_owasp_version("See CWE-12021 for details") is None
+
+
+def test_named_owasp_version_pattern_is_built_from_the_active_profiles_version_labels() -> None:
+    """The edition labels live on the active profile's own data, not a hard-coded tuple in
+    this module -- behaviour-preserving (every test above still passes unchanged): the
+    compiled pattern matches exactly ``DEFAULT_PROFILE.version_labels``, nothing more, nothing
+    less."""
+    from rag_app.assistant.core import _OWASP_EDITION_RE
+    from rag_app.corpus.profile import DEFAULT_PROFILE
+
+    for label in DEFAULT_PROFILE.version_labels:
+        assert _OWASP_EDITION_RE.fullmatch(label)
+    assert not _OWASP_EDITION_RE.fullmatch("1999")

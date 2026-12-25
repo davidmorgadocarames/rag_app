@@ -7,15 +7,21 @@ rounds start — nothing here is applied as part of this change (`kubectl apply`
 scope for this working mode).
 
 - `audit-policy.yaml` — the k8s API audit policy ("k8s API audit enabled by a k3s
-  argument", per this project's own lab plan). Brought up with k3d's own
+  argument", per this project's own lab plan), scoped to the app's own namespace
+  (`secrag`) — see the file's own header for exactly which rules narrow and why. Brought up
+  with k3d's own
   `--k3s-arg "--kube-apiserver-arg=audit-policy-file=/etc/k3s/audit-policy.yaml@server:*"`
   (and a matching `--kube-apiserver-arg=audit-log-path=...`) — the orchestrator wires the
   exact flags into `scripts/k8s/cluster-up.sh` when it starts a k3d run for this lab (that
   script is orchestrator-owned; this file only supplies the policy content).
-- Falco is the other log-collection sensor here (added by a different, later piece of work)
-  — this directory only recorded the BTF pre-check Falco's modern eBPF probe
-  needs (`scripts/attack/check_btf.sh`, run once already: **BTF present** on this host's kernel,
-  `/sys/kernel/btf/vmlinux` exists — no plan-B/debt row needed here).
+  `backend/tests/security/test_k3d_audit_policy.py` proves the policy's structure (YAML
+  parse only, no cluster involved); it lives under `backend/tests/` so the gate and CI
+  actually collect it.
+- `falco/` — the other log-collection sensor here: Helm values + a custom rule file, see
+  `falco/README.md`. `scripts/attack/check_btf.sh`'s BTF pre-check was re-run both on this
+  host's kernel and inside a running k3d node container directly (Docker-based k3d shares the
+  host kernel) — **BTF present in both** (`/sys/kernel/btf/vmlinux` exists), so Falco's modern
+  eBPF probe applies; no plan-B/debt row needed here.
 
 ## Caldera RAM measurement (deferred)
 
