@@ -48,6 +48,7 @@ from rag_app.assistant.fast_path import match_fast_path
 from rag_app.assistant.router import route
 from rag_app.cache import answer_cache_lookup, answer_cache_store, current_cache_generation
 from rag_app.corpus.profile import DEFAULT_PROFILE, CorpusProfile
+from rag_app.language_check import classify_language
 from rag_app.llm import ChatClient
 
 # T15.7.1 (block cache-A, DEC-068 = options 4+7): re-exported here, not only importable from
@@ -76,7 +77,7 @@ __all__ += ["answer_cache_lookup", "answer_cache_store", "current_cache_generati
 class Understanding:
     """What :func:`understand` decided for one message (T14.2.1-T14.2.3)."""
 
-    intent: str  # chitchat | security | followup | ambiguous | off_topic
+    intent: str  # chitchat | security | followup | ambiguous | off_topic | unsupported_language
     language: str  # en | es
     standalone_query: str
     clarification: str | None
@@ -99,7 +100,27 @@ def understand(
     (T14.2.3). ``previous_intent`` (DEC-066 change 4): the PREVIOUS turn's own
     ``Understanding.intent``, forwarded unchanged to :func:`rag_app.assistant.router.route` --
     see that function's own docstring for why this is a caller-tracked flag, never guessed
-    from ``last_turn`` text."""
+    from ``last_turn`` text.
+
+    **Unsupported-language short circuit:** BEFORE the router is ever called, the raw
+    ``query`` is checked for ``language_check.classify_language(query) == "unsupported"`` --
+    a message with enough signal to carry a language, in neither English nor Spanish. On a
+    hit this returns the new ``"unsupported_language"`` intent directly
+    (``used_fast_path=True``, same as the greeting fast path above: no router call, no
+    retrieval, no generation, no conversation-memory summarisation -- no cost spent on a
+    turn no answer could ever be generated for). The router itself is never widened to
+    represent a third language (its own prompt stays a forced EN/ES binary) -- this is a
+    deliberately separate, cheap, pre-router check, never a model call."""
+    if classify_language(query) == "unsupported":
+        metrics.observe_understanding_intent("unsupported_language")
+        return Understanding(
+            intent="unsupported_language",
+            language="en",
+            standalone_query=query,
+            clarification=None,
+            used_fast_path=True,
+            router_latency_s=None,
+        )
     fast_language = match_fast_path(query)
     if fast_language is not None:
         metrics.observe_understanding_intent("chitchat")

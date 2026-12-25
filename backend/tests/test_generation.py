@@ -1769,6 +1769,53 @@ def test_answer_question_stream_off_topic_emits_responding_without_retrieval() -
     assert chat.calls == 0
 
 
+# --- a message in neither EN nor ES gets a fixed "language not supported" notice ----------
+
+_GERMAN_QUERY = (
+    "Ich spreche gerne über Softwaresicherheit und Datenschutz heute Abend bei uns "
+    "zuhause, denn das Thema interessiert mich wirklich sehr."
+)
+
+
+def test_answer_question_unsupported_language_returns_the_fixed_notice_without_retrieval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on the old code: ``understand`` never produces this intent, so the message
+    would fall through to the retrieve-and-answer path (and, with no router injected, the
+    conservative 'security' fallback) instead of the fixed notice."""
+
+    def _boom(*_a: object, **_k: object) -> object:
+        raise AssertionError("unsupported_language must never retrieve")
+
+    monkeypatch.setattr(generation, "hybrid_search", _boom)
+    chat = _FakeChatSync("should never be used")
+
+    answer = generation.answer_question(None, _GERMAN_QUERY, chat=chat, use_rerank=False)  # type: ignore[arg-type]
+
+    assert answer.abstained is False
+    assert answer.text == replies.TEMPLATE_UNSUPPORTED_LANGUAGE
+    assert chat.calls == 0, "no LLM call at all -- not even the router"
+
+
+def test_answer_question_stream_unsupported_language_emits_the_fixed_notice_without_retrieval() -> (
+    None
+):
+    chat = _FakeChatSync("should never be used")
+
+    events = list(
+        generation.answer_question_stream(None, _GERMAN_QUERY, chat=chat)  # type: ignore[arg-type]
+    )
+
+    result = events[-1]
+    assert isinstance(result, StreamResult)
+    assert result.answer.text == replies.TEMPLATE_UNSUPPORTED_LANGUAGE
+    assert result.answer.abstained is False
+    assert result.used_fast_path is True
+    tokens = "".join(e.text for e in events if isinstance(e, StreamToken))
+    assert tokens.strip() == replies.TEMPLATE_UNSUPPORTED_LANGUAGE
+    assert chat.calls == 0
+
+
 def test_answer_question_abstention_is_conversational_when_no_chunks_are_retrieved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

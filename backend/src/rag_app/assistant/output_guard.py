@@ -70,6 +70,7 @@ from rag_app.assistant.identity import identity_reply
 from rag_app.assistant.replies import TEMPLATE_ABSTENTION_EN, TEMPLATE_ABSTENTION_ES
 from rag_app.config import get_settings
 from rag_app.guardrails import contains_canary, redact_personal_data, strip_links
+from rag_app.language_check import classify_language
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -77,7 +78,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger("rag_app.assistant.output_guard")
 
 ReplyKind = Literal[
-    "grounded", "abstention", "chitchat", "off_topic", "clarification", "coverage_followup"
+    "grounded",
+    "abstention",
+    "chitchat",
+    "off_topic",
+    "clarification",
+    "coverage_followup",
+    # The fixed "language not supported" notice -- see guard_reply's own docstring for why
+    # it is exempt from the mismatch telemetry below (it is bilingual text, not a
+    # single-language reply).
+    "unsupported_language",
 ]
 # "coverage_followup" (T-answerability-check, DEC-151 block 2): the fixed, deterministic
 # "here is what my previous answer did not cover" reply -- behaves exactly like every OTHER
@@ -297,7 +307,15 @@ def guard_reply(
     also recorded as one ``record_security_event_safe(kind="canary_leak", ...)`` occurrence,
     same storm-wide dedup as ``generation.py``'s own two raw-reply canary checks. ``None``
     (the default -- every existing caller/test that does not pass it) skips the alert
-    silently, never a behaviour change to the returned text."""
+    silently, never a behaviour change to the returned text.
+
+    **Output-language telemetry:** once every check above has PASSED, ``text``'s own
+    detected language (``language_check.classify_language``) is compared against the
+    expected ``language`` -- a disagreement is logged and counted
+    (``metrics.observe_output_language_mismatch``) but NEVER changes what is returned here
+    (measure-and-log only, no block/regenerate). Skipped when ``language`` is not
+    ``"en"``/``"es"`` (nothing to compare against) or ``kind == "unsupported_language"``
+    (that reply is the fixed bilingual notice itself, not a single-language claim)."""
     try:
         settings = get_settings()
         if contains_canary(text, settings.canary_token):
@@ -331,7 +349,19 @@ def guard_reply(
         redacted, pii_kinds = redact_personal_data(text)
         if pii_kinds:
             metrics.observe_pii_redacted(pii_kinds)
-        return strip_links(redacted), True
+        final_text = strip_links(redacted)
+        if kind != "unsupported_language" and language in ("en", "es"):
+            detected = classify_language(final_text)
+            if detected in ("en", "es") and detected != language:
+                logger.info(
+                    "output_guard: a %s reply's detected language (%s) did not match the"
+                    " expected one (%s)",
+                    kind,
+                    detected,
+                    language,
+                )
+                metrics.observe_output_language_mismatch(kind)
+        return final_text, True
     except Exception:  # noqa: BLE001 - fail closed, never raise out of the validator
         logger.exception("output_guard: unexpected error validating a %s reply", kind)
         return _fallback_template(kind, language), False

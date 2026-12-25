@@ -40,6 +40,7 @@ from rag_app.assistant.replies import (
     generate_offtopic_reply,
     match_coverage_followup_language,
     partial_coverage_note,
+    unsupported_language_reply,
 )
 from rag_app.cache import (
     answer_cache_lookup,
@@ -1503,6 +1504,19 @@ def answer_question(
                 session=session,
             )
             return Answer(text=guarded, abstained=False, grounded=True)
+        if decision.intent == "unsupported_language":
+            # A FIXED, bilingual notice -- no router/retrieval/LLM call at all
+            # (``understand`` already short-circuited before the router, see its own
+            # docstring).
+            reply = unsupported_language_reply()
+            guarded, _ok = guard_reply(
+                reply,
+                kind="unsupported_language",
+                language=decision.language,
+                citation_count=0,
+                session=session,
+            )
+            return Answer(text=guarded, abstained=False, grounded=True)
 
         search_query = retrieval_query(decision, query)
         # B2 (block answer-followup-fix, DEBT-088): see this function's own module docstring
@@ -2278,19 +2292,26 @@ def answer_question_stream(
                 intent=decision.intent,
             )
             return
-        if decision.intent in ("ambiguous", "off_topic"):
+        if decision.intent in ("ambiguous", "off_topic", "unsupported_language"):
             # T14.3.1/T14.3.3 (block 14-D1): a clarifying question (ambiguous) or a polite
             # redirect (off_topic) -- never retrieval, never an uncited answer
             # (the project plan's 14.3). Reuses the SAME "responding"/"stream_canned_reply"
             # stage/step pair the chit-chat branch above already emits -- no new mechanism.
+            # ``unsupported_language`` -- the fixed bilingual "not supported" notice --
+            # joins the same dispatch, never a fourth, separate mechanism.
             yield StreamStage(stage="responding")
             with timing.stage("responding"):
                 if decision.intent == "ambiguous":
                     reply = clarifying_reply(decision.language)
-                    kind: Literal["clarification", "off_topic"] = "clarification"
-                else:
+                    kind: Literal["clarification", "off_topic", "unsupported_language"] = (
+                        "clarification"
+                    )
+                elif decision.intent == "off_topic":
                     reply = generate_offtopic_reply(decision.language)
                     kind = "off_topic"
+                else:
+                    reply = unsupported_language_reply()
+                    kind = "unsupported_language"
                 # T15.21.3/T15.21.4: see the chit-chat branch's identical comment above.
                 reply, _ok = guard_reply(
                     reply,
@@ -2305,7 +2326,10 @@ def answer_question_stream(
             yield StreamResult(
                 answer=Answer(text=reply, abstained=False, grounded=True),
                 usage=usage,
-                used_fast_path=decision.used_fast_path,  # always False here (router-only)
+                # ``ambiguous``/``off_topic`` are always router-only (False here);
+                # ``unsupported_language`` is set BEFORE the router is ever called
+                # (``understand``'s own short-circuit) -- always True here.
+                used_fast_path=decision.used_fast_path,
                 intent=decision.intent,
             )
             return

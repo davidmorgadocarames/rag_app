@@ -475,6 +475,9 @@ def test_allowed_intents_matches_the_reviewed_router_vocabulary() -> None:
         "followup",
         "ambiguous",
         "off_topic",
+        # Classified before the router is ever called -- never produced by the router
+        # itself, see `rag_app.assistant.core.understand`'s own short-circuit.
+        "unsupported_language",
     }
 
 

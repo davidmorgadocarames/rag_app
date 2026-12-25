@@ -116,6 +116,24 @@ def generate_offtopic_reply(language: str) -> str:
     return TEMPLATE_OFFTOPIC_ES if language == "es" else TEMPLATE_OFFTOPIC_EN
 
 
+# --- A message in neither English nor Spanish gets an explicit, FIXED notice -- never the --
+# router/retrieval/an LLM call. The notice itself is shown in BOTH supported languages at
+# once (never localised to the detected one -- by construction, this branch only ever fires
+# when NEITHER was detected), so a reader of either still understands it.
+
+TEMPLATE_UNSUPPORTED_LANGUAGE = (
+    "I can only answer in English or Spanish right now — could you ask again in one of "
+    "those languages? / Solo puedo responder en inglés o en español por ahora — "
+    "¿podrías repetir tu pregunta en uno de esos idiomas?"
+)
+
+
+def unsupported_language_reply() -> str:
+    """A FIXED, bilingual "language not supported" notice -- no language parameter (there
+    is nothing supported to localise to), no LLM call."""
+    return TEMPLATE_UNSUPPORTED_LANGUAGE
+
+
 # --- DEC-148 (block chitchat-jokes): a joke request is chitchat, answered by the app's own --
 # fixed pick, never the LLM -------------------------------------------------------------------
 

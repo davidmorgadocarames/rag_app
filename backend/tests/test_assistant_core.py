@@ -78,6 +78,43 @@ def test_a_lone_greeting_typo_is_now_fast_pathed_too() -> None:
     assert decision.language == "es"
 
 
+def test_a_genuine_third_language_message_short_circuits_before_the_router() -> None:
+    """A message in neither English nor Spanish, with enough signal to be classified
+    'unsupported', never reaches the router -- fails on the old code: the intent does not
+    exist and the fake chat would be called."""
+    chat = _FakeChat()
+    query = (
+        "Ich spreche gerne über Softwaresicherheit und Datenschutz heute Abend bei uns "
+        "zuhause, denn das Thema interessiert mich wirklich sehr."
+    )
+    decision = understand(chat, query)  # type: ignore[arg-type]
+    assert decision.intent == "unsupported_language"
+    assert decision.used_fast_path is True
+    assert decision.router_latency_s is None
+    assert chat.chat_json_calls == 0  # the router was never called
+    assert decision.standalone_query == query
+
+
+def test_understand_records_intent_distribution_for_an_unsupported_language_message() -> None:
+    _reset(metrics.UNDERSTANDING_INTENT_TOTAL, "unsupported_language")
+    query = (
+        "Ich spreche gerne über Softwaresicherheit und Datenschutz heute Abend bei uns "
+        "zuhause, denn das Thema interessiert mich wirklich sehr."
+    )
+    understand(_FakeChat(), query)  # type: ignore[arg-type]
+    assert _value(metrics.UNDERSTANDING_INTENT_TOTAL, "unsupported_language") == 1.0
+
+
+def test_a_short_technical_english_message_still_reaches_the_router_not_unsupported() -> None:
+    """The single most damaging failure mode: a short/technical EN/ES message must never
+    be misclassified as unsupported and short-circuited away from the router."""
+    result = RouterOutput(intent="security", language="en", standalone_query="x")
+    chat = _FakeChat(result=result)
+    decision = understand(chat, "CVE-2024-1234")  # type: ignore[arg-type]
+    assert decision.intent != "unsupported_language"
+    assert chat.chat_json_calls == 1
+
+
 def test_a_typo_word_inside_a_sentence_still_reaches_the_router() -> None:
     """The lone-word scope of change 1 does not widen to a sentence -- a security question
     with a typo'd greeting word embedded still goes through the real router, same as before.

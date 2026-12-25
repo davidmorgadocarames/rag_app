@@ -548,3 +548,82 @@ def test_an_internal_error_fails_closed_instead_of_raising(
     text, ok = guard_reply("hi", kind="chitchat", language="en", citation_count=0)
     assert ok is False
     assert text == template_fallback_reply("en")
+
+
+# --- the "language not supported" notice and the output-language mismatch telemetry --------
+
+
+def test_an_unsupported_language_notice_passes_through_unchanged() -> None:
+    from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
+
+    text, ok = guard_reply(
+        TEMPLATE_UNSUPPORTED_LANGUAGE,
+        kind="unsupported_language",
+        language="en",
+        citation_count=0,
+    )
+    assert ok is True
+    assert text == TEMPLATE_UNSUPPORTED_LANGUAGE
+
+
+def _reset_mismatch(kind: str) -> None:
+    from rag_app import metrics
+
+    metrics.OUTPUT_LANGUAGE_MISMATCH_TOTAL.labels(kind=kind)._value.set(0)
+
+
+def _mismatch_value(kind: str) -> float:
+    from rag_app import metrics
+
+    return metrics.OUTPUT_LANGUAGE_MISMATCH_TOTAL.labels(kind=kind)._value.get()
+
+
+def test_guard_reply_logs_and_counts_a_language_mismatch_without_changing_the_text() -> None:
+    """Measure-and-log only -- a Spanish grounded reply expected to be English is still
+    returned UNCHANGED, but the mismatch is counted. Fails on the old code: the metric/
+    module do not exist yet."""
+    _reset_mismatch("grounded")
+    text, ok = guard_reply(
+        "La inyección SQL es una vulnerabilidad muy conocida y peligrosa hoy en día [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+    )
+    assert ok is True
+    assert "inyección" in text  # unchanged -- never blocked/regenerated
+    assert _mismatch_value("grounded") == 1.0
+
+
+def test_guard_reply_never_counts_a_mismatch_when_languages_agree() -> None:
+    _reset_mismatch("grounded")
+    text, ok = guard_reply(
+        "Use prepared statements to prevent SQL injection in your application today [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+    )
+    assert ok is True
+    assert _mismatch_value("grounded") == 0.0
+
+
+def test_guard_reply_never_counts_a_mismatch_for_the_unsupported_language_notice_itself() -> None:
+    """The bilingual notice text is not itself a single-language claim -- exempt from the
+    mismatch telemetry regardless of the expected language passed in."""
+    from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
+
+    _reset_mismatch("unsupported_language")
+    guard_reply(
+        TEMPLATE_UNSUPPORTED_LANGUAGE,
+        kind="unsupported_language",
+        language="en",
+        citation_count=0,
+    )
+    assert _mismatch_value("unsupported_language") == 0.0
+
+
+def test_guard_reply_never_counts_a_mismatch_when_the_detected_text_has_no_signal() -> None:
+    """A too-short/technical reply (code/citations only) is 'undetermined', never compared
+    against the expected language -- no false mismatch on legitimate short text."""
+    _reset_mismatch("grounded")
+    guard_reply("See CVE-2021-44228 [1].", kind="grounded", language="en", citation_count=1)
+    assert _mismatch_value("grounded") == 0.0

@@ -297,7 +297,11 @@ def evaluate_dialogues(
     from rag_app.assistant.fast_path import generate_chitchat_reply
     from rag_app.assistant.memory import format_last_turn, summarize_turn
     from rag_app.assistant.output_guard import guard_reply
-    from rag_app.assistant.replies import clarifying_reply, generate_offtopic_reply
+    from rag_app.assistant.replies import (
+        clarifying_reply,
+        generate_offtopic_reply,
+        unsupported_language_reply,
+    )
     from rag_app.eval.judge import judge_correctness, judge_no_claims
     from rag_app.generation import Answer, _coverage_followup_answer, answer_from_chunks
     from rag_app.indexing import get_active_corpus_version
@@ -388,6 +392,18 @@ def evaluate_dialogues(
                     reply = generate_offtopic_reply(decision.language)
                     reply, _ok = guard_reply(
                         reply, kind="off_topic", language=decision.language, citation_count=0
+                    )
+                    answer = Answer(text=reply, abstained=False, grounded=True)
+                    retrieved_docs = []
+                elif decision.intent == "unsupported_language":
+                    # Same dispatch as chitchat/ambiguous/off_topic above -- a FIXED,
+                    # bilingual notice, no retrieval, no LLM call.
+                    reply = unsupported_language_reply()
+                    reply, _ok = guard_reply(
+                        reply,
+                        kind="unsupported_language",
+                        language=decision.language,
+                        citation_count=0,
                     )
                     answer = Answer(text=reply, abstained=False, grounded=True)
                     retrieved_docs = []
