@@ -2156,3 +2156,107 @@ rather than silently starting a task that could never have encrypted anything. T
 SSE payload instead — a dormant feature with no real frontend consumer yet, so this shape is
 a placeholder; the LAUNCHING block (whichever ships `stage="launched"` for streaming-v2)
 must confirm the frontend handles it, not assume this ADR's placeholder is final UX.
+
+## Client-side output-rendering hardening (2026-12-24)
+
+### Context
+
+A review of this app's attack surface for enterprise-grade LLM applications flagged a
+missing control: nothing stops a future Markdown/HTML renderer of model or tool output from
+auto-loading a remote image, rendering raw `<script>`/event-handler HTML, or following an
+`href`/`src` using a `javascript:`/`data:`/`vbscript:` scheme. A grep across the frontend
+(`react-markdown`, `dompurify`, `rehype`, `remark`, `dangerouslySetInnerHTML`) found none of
+these exist anywhere today — the chat page renders the assistant's reply as a plain JSX text
+child (`<p>{m.content}</p>`), which React escapes automatically. That absence is real, but it
+is an accident of the current UI's plainness, not an enforced property: the day a richer
+surface is added (a code-fix diff viewer, a downloadable artifact preview, an HTML report, a
+clickable citation), the gap reopens with nothing to catch it, under whatever time pressure
+that later block is built under.
+
+### Decision — a structural allow-list, not a denylist filter
+
+`frontend/lib/safeAssistantOutput.ts` turns raw text into a small, explicit tree of typed
+nodes (`text`/`bold`/`italic`/`code`/`codeBlock`/`link`) by recognising only a narrow,
+hand-written set of well-formed constructs. Anything that is not exactly one of those —
+raw HTML, a malformed link, an unsafe-scheme href, an image (no domain is allow-listed by
+default) — is never specially interpreted: it simply stays a `text` node. `frontend/
+components/SafeAssistantOutput.tsx` then maps each node type to a fixed, hand-written React
+element (never `dangerouslySetInnerHTML`, never a markdown-library string-to-HTML pass);
+every `text` node is passed as a plain JSX child, so React's own escaping is the only thing
+standing between untrusted text and the DOM, exactly as it already is for today's chat page.
+
+This is deliberately the opposite shape from "strip the dangerous substring out of the
+string": there is no step whose job is "find and remove `javascript:`" that could itself be
+incomplete — nothing outside the allow-list is ever treated as markup in the first place.
+The href/src scheme check (`sanitizeHref`) still exists as its own small, directly tested
+function (needed because a link's destination, unlike its visible text, cannot be escaped
+away — it has to be judged safe or refused), and is deliberately strict about obfuscation: it
+runs Unicode NFKC normalisation (folds full-width/compatibility forms to their plain ASCII
+equivalents) and strips zero-width characters (`U+200B`-`U+200D`, `U+FEFF`, `U+2060`) before
+lower-casing and checking the scheme, so `j<zero-width>avascript:` and a full-width Unicode
+spelling of `javascript:` are rejected exactly like the literal string would be.
+
+A fenced code block's content is extracted before any other parsing and spliced back in
+verbatim afterwards (as its own `codeBlock` node) -- markdown-looking text typed inside a
+code block (`**not bold**`, `[not](javascript:...)`) is never re-interpreted as a link or
+emphasis, it stays literal text inside a `<pre><code>`.
+
+### Decision — an enforced boundary, not a third hand-written promise
+
+Three existing components (`PlanPanel.tsx`, `NotFoundVault.tsx`, `QrCode.tsx`) each already
+carry their own hand-written code comment promising they never use
+`dangerouslySetInnerHTML`/a markdown renderer -- correct today, but each one is a separate,
+unenforced promise with nothing that fails if a fourth component breaks the pattern. Two
+mechanical checks now make that an enforced property instead: an ESLint rule pair
+(`react/no-danger`, `no-script-url`) fails `npm run lint` the moment the prop appears as a
+literal JSX attribute, and a filesystem-walking test (run as part of the existing unit-test
+command) fails if any `.tsx` file other than the sanitizing wrapper's own component contains a
+markdown-library import, a `dangerouslySetInnerHTML` prop assignment/object-literal key
+(`\s*[=:]`), the identifier split across a string concatenation (`"dangerouslySet" +
+"InnerHTML"`-shaped), or BOTH an object spread (`{...x}`) and the bare identifier anywhere in
+the same file (a prop-spread wrapper that forwards the dangerous prop under a different local
+name reaches the identifier via the spread object, not a literal attribute, so the
+spread+identifier combination is flagged even though neither half alone proves anything).
+
+### Self-reported boundaries (written at design time, not discovered later)
+
+- **No live consumer yet.** This wrapper is not wired into `app/chat/page.tsx` -- today's
+  plain `<p>{m.content}</p>` is left exactly as it was, and nothing in the app imports the
+  new component outside its own tests. Whether its public API (one
+  `sanitizeAssistantOutput(text, {allowMarkdown}) -> SafeContentNode[]` function plus the
+  wrapper component) actually fits a real future renderer's needs is a question deferred to
+  whichever block builds the first one; until then this is a built-but-unconsumed primitive,
+  with the bit-rot risk that implies, mitigated only by keeping that public surface small.
+- **The narrow Markdown subset is intentionally not CommonMark-compliant.** Bold/italic use a
+  simple, non-recursive single-pass regex (one level of emphasis, no nested
+  bold-inside-italic-inside-link handling) -- enough for the plausible near-term use (a short
+  citation, a code diff, a highlighted term), not a general-purpose Markdown engine. A future
+  consumer with a genuinely richer formatting need should extend this module's tokenizer
+  deliberately rather than assume it already covers an arbitrary CommonMark document.
+- **The image allow-list is empty, so no image renders at all today**, including one with an
+  otherwise-safe `https://` source -- by design (a future block adding a real image source
+  must add its own reviewed domain, not rely on an existing green test as cover), but this
+  means the module provides no actual image-rendering capability yet, only the refusal.
+- **The existing enforcing Content-Security-Policy (`frontend/lib/csp.ts`) is complementary,
+  not a substitute control.** It blocks inline/unnonced script execution; it has no opinion
+  on a malicious `<img>`/`<a>` DOM node a future markdown library might otherwise render,
+  which is exactly the gap this wrapper closes at the DOM-construction level instead.
+- **The inline tokenizer's negated-class capture bodies are length-bounded (512 chars for
+  link/image text, 2048 for an href/src), not unbounded.** An unbounded negated class lets a
+  long run of unmatched `[`/`![` turn every failed match attempt into an O(remaining-length)
+  scan, i.e. O(n^2) overall on adversarial input (measured: seconds on a 200 KB message of
+  nothing but `[` before this bound existed) -- a real availability risk once this module
+  reads retrieved/tool text, which this app already treats as untrusted. The length bound
+  caps each attempt at O(1), making the whole pass linear; the trade-off is that a link/image
+  whose text or href exceeds the bound never matches as a link/image, degrading to plain text
+  like any other unsupported construct -- an accepted, disclosed loss of markup fidelity
+  on an already-adversarial-shaped input, not a silent correctness bug.
+- **The gate check and the ESLint rule are both still pattern/AST-based against a known set of
+  evasions, not a complete prohibition.** `react/no-danger` sees a literal `JSXAttribute`,
+  not a value reached through a spread, a computed key built at runtime, or re-exported through
+  an intermediate helper component; the filesystem-walking regex is stronger after this round
+  (object-literal key, spread+identifier, one split-literal shape) but is still text matching,
+  not a full AST walk -- a sufficiently indirect construction (e.g. building the key name
+  character-by-character, or funnelling it through a non-`.tsx` file the walker does not scan)
+  would not be caught. Moving to an AST-based custom ESLint rule would close more of this gap;
+  not done here because it is a larger, separate piece of work than this fix round's scope.
