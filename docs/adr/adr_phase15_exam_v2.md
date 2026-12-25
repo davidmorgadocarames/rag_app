@@ -379,3 +379,52 @@ tooling, kept outside the public repository alongside the project's other mainte
 scripts — never blocking, and reading its engine from `eval/exam_env.toml` rather than
 hard-coding Ollama (the same rule every other piece of this exam environment already follows:
 a future alternative inference engine must work with the same thermometer unchanged).
+
+## Shadow exam now blocks promotion and verifies its own cache (2026-12-23)
+
+The eval-gates review found the corpus shadow exam (`rag_app.eval.shadow`, `corpus-change`
+skill step 3) structurally unable to block a promotion: `main()` always returned 0 regardless
+of its own diff, and the cache it reads for the active side's results was trusted with no
+check at all that it came from the current corpus version or golden-set content.
+
+**Blocking exit code.** `shadow.main` now exits 1 when the diff contains any `pass_to_fail`
+item, unless every one of those ids is listed in `--accept <id> ...` together with
+`--accept-ref <ref>` — both the accepted ids and the decision reference are written into
+`shadow_report.json` so the acceptance is on the record next to the ids it covers, never a
+bare "trust me" in a terminal. `scripts/promote_corpus_version.sh`'s own invocation of this
+module never passes `--accept`: its existing generic "any non-zero exit from the shadow
+step refuses to activate" check (already there before this block, for a crash) now also
+catches a real `pass_to_fail` finding, with no script change needed. `--accept` is for the
+STANDALONE shadow-exam run the skill's step 3/4 triage already calls for; a relabel accepted
+there is recorded in the golden set itself (with its own DEC row, skill step 4) before the
+next promotion attempt, never passed through to the promotion script as a live override.
+
+**Cache provenance.** `rag_app.eval.gate` now writes `corpus_version` (resolved from the
+SAME session `evaluate()`/`evaluate_dialogues()` just searched), both golden-set file
+sha256 hashes (`golden_set_sha256`, a new public helper) and the run's own `verdict`
+(`PASS`/`FAIL`/`update-baseline`) into `results.json`/`golden_set_v2_results.json`.
+`run_shadow_exam` only reads the cache when all four match the CURRENT active version and
+golden sets and the verdict is exactly `PASS`; any mismatch (a stale hash, a different
+active version, a FAIL or `--update-baseline` run) re-runs the active side instead of
+comparing against data that was never verified, or was verified against something else.
+
+**Missing-counterpart classification.** An id present only on the candidate side (missing
+from the active cache) is `new_item`; an id present only on the active cache (dropped from
+the candidate's own golden-set resolution) is `removed_item` and is now listed in the
+report — both used to be silently folded into `unchanged`, which hid exactly the two cases
+a shrinking or stale golden set would produce.
+
+### Self-reported boundaries
+
+- **The corpus-version lookup for cache provenance is best-effort.** `gate.py`'s
+  `_active_corpus_version_or_none` swallows any exception from the DB lookup (several
+  pre-existing gate tests pass a minimal session double with no real `execute`) and writes
+  `corpus_version: null` instead of crashing the gate over ancillary bookkeeping metadata.
+  The failure direction is safe either way: a `null` version can never equal a real active
+  version, so `run_shadow_exam` simply never trusts that cache and re-runs the active side.
+- **`--accept`/`--accept-ref` never reaches `promote_corpus_version.sh`.** By design (see
+  above) — but it means there is currently no scripted path from "the operator has reviewed
+  and accepted N `pass_to_fail` ids" to "the promotion proceeds" other than editing the
+  golden set itself before re-running the script. That is the existing `corpus-change` skill
+  discipline (triage happens before the one promotion, never at promotion time), not a new
+  gap this block introduces.
