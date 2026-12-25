@@ -593,9 +593,11 @@ class AdminUserOut(BaseModel):
     role: str
     departments: list[DepartmentOut]
     pending_grants: list[AdminPendingGrantOut]
-    # ASVS V6.4.4 (block asvs-auth-recovery): this account's own open MFA-reset request
-    # status ("awaiting_approval"/"waiting"), or None when it has no open request.
+    # ASVS V6.4.4 (block asvs-auth-recovery): this account's own open MFA-reset request --
+    # status ("awaiting_approval"/"waiting") and its id (needed by the approve button), or
+    # both None when it has no open request.
     mfa_reset_pending: str | None = None
+    mfa_reset_request_id: str | None = None
 
 
 class MfaResetRequestOut(BaseModel):

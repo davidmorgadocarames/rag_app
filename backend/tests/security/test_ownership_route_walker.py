@@ -96,6 +96,12 @@ NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/admin/users/{user_id}/departments"),
         ("POST", "/admin/users/{user_id}/departments/{department_id}/approve"),
         ("DELETE", "/admin/users/{user_id}/departments/{department_id}"),
+        # ASVS V6.4.4 (block asvs-auth-recovery): admin-assisted MFA reset on ANY user, same
+        # shape as the department actions above -- `admin:users` + MFA step-up gates WHO
+        # may call it, not WHICH `user_id`/`request_id`; `user_id` names the TARGET account
+        # (self-request and self-approval are refused separately, 403, by the route itself).
+        ("POST", "/admin/users/{user_id}/mfa-reset/request"),
+        ("POST", "/admin/users/{user_id}/mfa-reset/{request_id}/approve"),
     }
 )
 

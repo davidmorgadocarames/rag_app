@@ -1533,15 +1533,15 @@ def admin_list_users(
     # ASVS V6.4.4 (block asvs-auth-recovery): same "constant queries per page" discipline
     # (DA-21-B-9) as pending_by_user above -- one extra query for this whole page, never
     # one per row.
-    mfa_reset_pending_by_user: dict[uuid.UUID, str] = {}
+    mfa_reset_pending_by_user: dict[uuid.UUID, tuple[str, str]] = {}
     if users:
-        for target_user_id, reset_status in session.execute(
-            select(MfaResetRequest.target_user_id, MfaResetRequest.status).where(
+        for req_id, target_user_id, reset_status in session.execute(
+            select(MfaResetRequest.id, MfaResetRequest.target_user_id, MfaResetRequest.status).where(
                 MfaResetRequest.target_user_id.in_([u.id for u in users]),
                 MfaResetRequest.status.in_(MFA_RESET_OPEN_STATUSES),
             )
         ).all():
-            mfa_reset_pending_by_user[target_user_id] = reset_status
+            mfa_reset_pending_by_user[target_user_id] = (reset_status, str(req_id))
     return AdminUsersResponse(
         users=[
             AdminUserOut(
@@ -1550,7 +1550,8 @@ def admin_list_users(
                 role=u.role,
                 departments=[_department_out(d) for d in u.departments],
                 pending_grants=pending_by_user.get(u.id, []),
-                mfa_reset_pending=mfa_reset_pending_by_user.get(u.id),
+                mfa_reset_pending=mfa_reset_pending_by_user.get(u.id, (None, None))[0],
+                mfa_reset_request_id=mfa_reset_pending_by_user.get(u.id, (None, None))[1],
             )
             for u in users
         ],

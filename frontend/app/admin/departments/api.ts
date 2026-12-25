@@ -31,6 +31,16 @@ export interface AdminUserOut {
   role: string;
   departments: DepartmentOut[];
   pending_grants: AdminPendingGrantOut[];
+  // ASVS V6.4.4 (block asvs-auth-recovery): this account's own open MFA-reset request
+  // status ("awaiting_approval"/"waiting"), or null when it has no open request.
+  mfa_reset_pending: string | null;
+}
+
+// ASVS V6.4.4 (block asvs-auth-recovery): request/approve an admin-assisted MFA reset.
+export interface MfaResetRequestOut {
+  request_id: string;
+  status: string;
+  detail: string;
 }
 
 // DA-21-B-9: GET /admin/users is paginated (newest first); `total` counts every live
@@ -81,4 +91,15 @@ export function adminRemoveDepartment(
   departmentId: string,
 ): Promise<{ detail: string }> {
   return request(`/admin/users/${userId}/departments/${departmentId}`, { method: "DELETE" });
+}
+
+export function adminRequestMfaReset(userId: string): Promise<MfaResetRequestOut> {
+  return request(`/admin/users/${userId}/mfa-reset/request`, { method: "POST" });
+}
+
+export function adminApproveMfaReset(
+  userId: string,
+  requestId: string,
+): Promise<MfaResetRequestOut> {
+  return request(`/admin/users/${userId}/mfa-reset/${requestId}/approve`, { method: "POST" });
 }
