@@ -19,6 +19,9 @@ import { formatCompletedAt } from "@/lib/adminTime";
 interface AuditPanelProps {
   events: AdminAuditEventsResponse | null;
   loading: boolean;
+  // FE-M3 (bugs-now, 2026-12-23): the last `onRefresh` failure's message, if any -- shown
+  // instead of silently staying on whatever was rendered before (or forever "Refreshing…").
+  error?: string | null;
   onRefresh: () => void;
 }
 
@@ -38,7 +41,7 @@ function Th({ children, right }: { children: React.ReactNode; right?: boolean })
   );
 }
 
-export default function AuditPanel({ events, loading, onRefresh }: AuditPanelProps) {
+export default function AuditPanel({ events, loading, error, onRefresh }: AuditPanelProps) {
   const rows = events?.events ?? [];
 
   return (
@@ -65,6 +68,12 @@ export default function AuditPanel({ events, loading, onRefresh }: AuditPanelPro
       >
         {loading ? "Refreshing…" : "Refresh"}
       </button>
+
+      {error && (
+        <p data-testid="audit-error" role="alert" className="text-xs text-vault-danger-text">
+          {error}
+        </p>
+      )}
 
       <div className="overflow-x-auto">
         <table className="w-full min-w-[640px] border-collapse text-left text-sm">
