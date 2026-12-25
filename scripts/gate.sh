@@ -2707,21 +2707,107 @@ timing_check() {
 # reuses anything, however it was invoked.
 CACHE_MODE=0       # set by --cache
 NO_CACHE_FLAG=0    # set by --no-cache
-cache_enabled() { [ "$CACHE_MODE" -eq 1 ] && [ "$NO_CACHE_FLAG" -eq 0 ]; }
+# cache_flags_on: the CLI flags alone, no tree-cleanliness check -- used by the train-mode
+# pytest/ci-parity dedupe (dropping a plain re-run of the SAME suite is safe on a dirty tree
+# too; it is not "reusing an old result" the way the heavy-step cache below is).
+cache_flags_on() { [ "$CACHE_MODE" -eq 1 ] && [ "$NO_CACHE_FLAG" -eq 0 ]; }
+# cache_enabled: flags on AND the tree is clean (GATE_START_DIRTY=0, computed once in
+# main() from `git status --porcelain` -- any tracked or untracked change anywhere, a
+# superset of "under some step's fingerprint" and deliberately so: a cache key only ever
+# hashes TRACKED blob shas, so an untracked file under a fingerprint path, or any uncommitted
+# edit at all, would never show up in the key at all otherwise and a stale PASS could be
+# reused right over it). Missing/unset GATE_START_DIRTY defaults to "dirty" (never a silent
+# allow before it is set). Used by cache_try/cache_save -- the actual PASS reuse.
+cache_enabled() { cache_flags_on && [ "${GATE_START_DIRTY:-1}" -eq 0 ]; }
 
-# cache_try <name>: iff caching is on AND `name` is in CACHE_STEPS AND scripts/gate_cache.py
-# reports a stored PASS for the current tree's fingerprint of that step, prints the reused
-# PASS line, appends it to RESULTS and returns 0 -- the caller skips running the step for
-# real. Any doubt at all (caching off, an undeclared/empty key, a gate_cache.py error) returns
-# 1 (run it for real); sets the global CACHE_KEY so a later cache_save call can still record
-# a real result for the same key.
+# --- tool-version probes for the cache key ------------------------------------------------
+# A declared fingerprint (scripts/gate_cache.py) only ever hashes TRACKED files, so it is
+# blind to an external, live-resolved pin changing under the same file content: an Ollama
+# model rebuilt under the same name/tag, or a different python/node/docker/kubectl on this
+# machine. Each probe prints a value on success or nothing when it cannot be determined right
+# now; step_tool_versions below refuses to cache (returns empty) a step whose own relevant
+# probe(s) came back empty -- the same "ante la duda se ejecuta" rule the fingerprint itself
+# follows, applied to a live tool pin instead of a tracked file.
+tool_version_python() { "$PY" --version 2>/dev/null; }
+tool_version_node() { command -v node >/dev/null 2>&1 && node --version 2>/dev/null; }
+tool_version_docker() {
+  local d c
+  d="$(docker --version 2>/dev/null)" || return 1
+  c="$(docker compose version 2>/dev/null)"
+  printf '%s | %s' "$d" "$c"
+}
+tool_version_k8s_tools() {
+  local k c
+  k="$(kubectl version --client 2>/dev/null)" || return 1
+  c="$(command -v k3d >/dev/null 2>&1 && k3d version 2>/dev/null)"
+  printf '%s | %s' "$k" "$c"
+}
+# resolved_llm_model/resolved_embed_model: the configured model NAMES (not their digests --
+# ollama_model_digest_probe below resolves the digest for whichever name this returns), read
+# from the app's own settings exactly like every other step that needs them.
+resolved_llm_model() {
+  (cd "$REPO_ROOT/backend" && "$PY" -c \
+    'from rag_app.config import get_settings; print(get_settings().llm_model)' 2>/dev/null)
+}
+resolved_embed_model() {
+  (cd "$REPO_ROOT/backend" && "$PY" -c \
+    'from rag_app.config import get_settings; print(get_settings().embed_model)' 2>/dev/null)
+}
+# ollama_model_digest_probe <model>: "<model> <digest>" (rag_app.devtools.ollama_digest's own
+# output shape) via the live server at $OLLAMA_HOST, or empty if unreachable/not served/no
+# model name was resolved at all.
+ollama_model_digest_probe() {
+  local model="$1"
+  [ -n "$model" ] || return 1
+  (cd "$REPO_ROOT/backend" && "$PY" -m rag_app.devtools.ollama_digest --host "$OLLAMA_HOST" --model "$model" 2>/dev/null)
+}
+
+# step_tool_versions <name>: the composed tool-versions string for `name`'s own cache key, or
+# empty (exit 1) if any probe that step actually needs could not resolve -- cache_try treats
+# an empty result as "do not cache this run" for that step.
+step_tool_versions() {
+  local name="$1" py node_v docker_v k8s_v chat embed
+  py="$(tool_version_python)" || return 1
+  [ -n "$py" ] || return 1
+  case "$name" in
+    eval)
+      chat="$(ollama_model_digest_probe "$(resolved_llm_model)")" || return 1
+      embed="$(ollama_model_digest_probe "$(resolved_embed_model)")" || return 1
+      printf 'py=%s chat=%s embed=%s' "$py" "$chat" "$embed" ;;
+    restart-check)
+      docker_v="$(tool_version_docker)" || return 1
+      chat="$(ollama_model_digest_probe "$(resolved_llm_model)")" || return 1
+      embed="$(ollama_model_digest_probe "$(resolved_embed_model)")" || return 1
+      printf 'py=%s docker=%s chat=%s embed=%s' "$py" "$docker_v" "$chat" "$embed" ;;
+    zap-baseline | security-headers)
+      node_v="$(tool_version_node)" || return 1
+      [ -n "$node_v" ] || return 1
+      printf 'py=%s node=%s' "$py" "$node_v" ;;
+    backup-drill | docker-prod)
+      docker_v="$(tool_version_docker)" || return 1
+      printf 'py=%s docker=%s' "$py" "$docker_v" ;;
+    k8s-chaos | k8s-backup-objlock | k8s-autoscale | k8s-policies | k8s-restart-check | k8s-eval)
+      k8s_v="$(tool_version_k8s_tools)" || return 1
+      printf 'py=%s k8s=%s' "$py" "$k8s_v" ;;
+    *) printf 'py=%s' "$py" ;;
+  esac
+}
+
+# cache_try <name>: iff caching is on (flags + a clean tree) AND `name` is in CACHE_STEPS AND
+# its tool-version probes all resolved AND scripts/gate_cache.py reports a stored PASS for
+# the current tree's fingerprint of that step, prints the reused PASS line, appends it to
+# RESULTS and returns 0 -- the caller skips running the step for real. Any doubt at all
+# (caching off, a dirty tree, an undeclared/empty key, an unresolved tool version, a
+# gate_cache.py error) returns 1 (run it for real); sets the global CACHE_KEY so a later
+# cache_save call can still record a real result for the same key.
 CACHE_KEY=""
 cache_try() {
-  local name="$1" hit reused
+  local name="$1" hit reused tv
   CACHE_KEY=""
   cache_enabled && is_cache_step "$name" || return 1
+  tv="$(step_tool_versions "$name")" || return 1
   CACHE_KEY="$("$GATE_CACHE_PY" "$REPO_ROOT/scripts/gate_cache.py" key "$name" --repo "$REPO_ROOT" \
-    --base-sha "$GATE_START_SHA" 2>/dev/null)"
+    --base-sha "$GATE_START_SHA" --tool-versions "$tv" 2>/dev/null)"
   [ -n "$CACHE_KEY" ] && [ "$CACHE_KEY" != UNDECLARED ] || { CACHE_KEY=""; return 1; }
   hit="$("$GATE_CACHE_PY" "$REPO_ROOT/scripts/gate_cache.py" lookup "$name" "$CACHE_KEY" 2>/dev/null)" \
     || return 1
@@ -2733,8 +2819,8 @@ cache_try() {
 
 # cache_save <name> <status> <elapsed>: records a real PASS/FAIL once run_step has one, for a
 # step cache_try actually computed a key for (CACHE_KEY non-empty); a no-op otherwise --
-# caching off, the step not cacheable, an undeclared key, or a SKIP (scripts/gate_cache.py
-# only ever stores PASS/FAIL).
+# caching off, a dirty tree, the step not cacheable, an unresolved tool version, an undeclared
+# key, or a SKIP (scripts/gate_cache.py only ever stores PASS/FAIL).
 cache_save() {
   local name="$1" status="$2" elapsed="$3"
   [ -n "$CACHE_KEY" ] || return 0
@@ -2868,7 +2954,7 @@ main() {
       for name in "${steps[@]}"; do
         is_step "$name" || { echo "unknown step: $name (see --list)" >&2; return 2; }
       done ;;
-    *) mapfile -t steps < <(resolve_steps_for_mode "$mode" "$exclude_timing" "$(cache_enabled && echo 1 || echo 0)") ;;
+    *) mapfile -t steps < <(resolve_steps_for_mode "$mode" "$exclude_timing" "$(cache_flags_on && echo 1 || echo 0)") ;;
   esac
   case "$mode" in
     full | only | k8s | final | timing) export GATE_MODE="$mode" ;;

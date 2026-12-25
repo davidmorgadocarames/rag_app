@@ -6,6 +6,7 @@ clone's configuration, hooks or venv.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -1854,16 +1855,8 @@ def _cache_home(repo: Path) -> Path:
     return repo.parent / "scratch-home"
 
 
-def _cache_cli(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Drives the repo's own copy of gate_cache.py directly (setup/assertions only -- gate.sh
-    itself only ever calls it through cache_try/cache_save)."""
-    return subprocess.run(
-        ["python3", str(repo / "scripts" / "gate_cache.py"), *args],
-        env={**os.environ, "HOME": str(_cache_home(repo))},
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+def _store_path(repo: Path) -> Path:
+    return _cache_home(repo) / ".cache" / "secrag" / "gate-cache" / "store.json"
 
 
 def _inject_stub_functions(repo: Path, *defs: str) -> None:
@@ -1890,69 +1883,192 @@ STUB_STACK_OK = (
 )
 
 
+def _fake_venv(tmp_path: Path) -> Path:
+    """A `$GATE_VENV` whose `bin/python` is a real python3 -- `tool_version_python()` (and
+    gate.sh's own `resolve_venv`/need_venv) need a python that actually runs; nothing in this
+    block needs the rag_app package itself, since every stub below never imports it."""
+    venv = tmp_path / "fakevenv"
+    (venv / "bin").mkdir(parents=True)
+    python3 = shutil.which("python3") or shutil.which("python")
+    assert python3, "no python3 on PATH -- needed to fake a venv for the cache tests"
+    os.symlink(python3, venv / "bin" / "python")
+    return venv
+
+
+def _fake_node_bin(bin_dir: Path, version: str = "v22.13.0") -> Path:
+    """A directory with just a `node` script printing `version` -- `tool_version_node()`
+    only ever shells out to `node --version`, so this is enough without a real Node.js."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    node = bin_dir / "node"
+    node.write_text(f"#!/bin/sh\necho {version}\n", encoding="utf-8")
+    node.chmod(0o755)
+    return bin_dir
+
+
+def _security_headers_env(tmp_path: Path, node_version: str = "v22.13.0") -> dict[str, str]:
+    """`security-headers`'s own tool-versions probe needs `$PY` (python) and `node` to both
+    resolve -- the cheapest cacheable step to drive end to end without Docker/Ollama/k3d."""
+    venv = _fake_venv(tmp_path)
+    node_bin = _fake_node_bin(tmp_path / f"fakebin-{node_version}", version=node_version)
+    return {
+        "GATE_CACHE_PY": "python3",
+        "GATE_VENV": str(venv),
+        "PATH": f"{node_bin}:{os.environ.get('PATH', '')}",
+    }
+
+
 @needs_tools
 def test_cache_hit_skips_the_step_entirely(tmp_path: Path) -> None:
     repo = _make_cache_repo(tmp_path)
-    _inject_stub_functions(repo, "step_eval() { echo STUB-EVAL-RAN; return 0; }", *STUB_STACK_OK)
-    _commit(repo, "stub eval")
-    head = _rev_parse(repo)
-    k = _cache_cli(repo, "key", "eval", "--repo", str(repo), "--base-sha", head).stdout.strip()
-    assert k and k != "UNDECLARED"
-    rec = _cache_cli(repo, "record", "eval", k, "PASS", "--sha", head, "--duration", "1")
-    assert rec.returncode == 0, rec.stderr
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers")
+    env = _security_headers_env(tmp_path)
 
-    proc = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "STUB-EVAL-RAN" not in proc.stdout
-    assert f"PASS (reused from {head})" in proc.stdout
+    first = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "STUB-RAN" in first.stdout
+    assert "reused from" not in first.stdout  # nothing was cached yet
+
+    second = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "STUB-RAN" not in second.stdout  # the step itself was never invoked this time
+    assert f"PASS (reused from {_rev_parse(repo)})" in second.stdout
 
 
 @needs_tools
 def test_cache_miss_runs_the_step_for_real_and_then_records_it(tmp_path: Path) -> None:
     repo = _make_cache_repo(tmp_path)
-    _inject_stub_functions(repo, "step_eval() { echo STUB-EVAL-RAN; return 0; }", *STUB_STACK_OK)
-    _commit(repo, "stub eval")
-    head = _rev_parse(repo)
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers")
+    env = _security_headers_env(tmp_path)
 
-    proc = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
+    proc = _gate(repo, "--only", "security-headers", "--cache", **env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "STUB-EVAL-RAN" in proc.stdout  # ran for real -- nothing was cached yet
+    assert "STUB-RAN" in proc.stdout
     assert "reused from" not in proc.stdout
 
-    k = _cache_cli(repo, "key", "eval", "--repo", str(repo), "--base-sha", head).stdout.strip()
-    hit = _cache_cli(repo, "lookup", "eval", k)
-    assert hit.returncode == 0 and hit.stdout.startswith("HIT"), hit.stdout + hit.stderr
+    store = json.loads(_store_path(repo).read_text(encoding="utf-8"))
+    records = store["records"]["security-headers"]
+    assert len(records) == 1
+    ((_, record),) = records.items()
+    assert record["result"] == "PASS"
 
 
 @needs_tools
 def test_no_cache_always_wins_over_cache_even_with_a_stored_pass(tmp_path: Path) -> None:
     repo = _make_cache_repo(tmp_path)
-    _inject_stub_functions(repo, "step_eval() { echo STUB-EVAL-RAN; return 0; }", *STUB_STACK_OK)
-    _commit(repo, "stub eval")
-    head = _rev_parse(repo)
-    k = _cache_cli(repo, "key", "eval", "--repo", str(repo), "--base-sha", head).stdout.strip()
-    _cache_cli(repo, "record", "eval", k, "PASS", "--sha", head, "--duration", "1")
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers")
+    env = _security_headers_env(tmp_path)
+    _gate(repo, "--only", "security-headers", "--cache", **env)  # populates the store
 
-    proc = _gate(repo, "--only", "eval", "--cache", "--no-cache", GATE_CACHE_PY="python3")
+    proc = _gate(repo, "--only", "security-headers", "--cache", "--no-cache", **env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "STUB-EVAL-RAN" in proc.stdout
+    assert "STUB-RAN" in proc.stdout
     assert "reused from" not in proc.stdout
 
 
 @needs_tools
 def test_a_recorded_fail_is_never_reused(tmp_path: Path) -> None:
     repo = _make_cache_repo(tmp_path)
-    _inject_stub_functions(repo, "step_eval() { echo STUB-EVAL-RAN; return 0; }", *STUB_STACK_OK)
-    _commit(repo, "stub eval")
-    head = _rev_parse(repo)
-    k = _cache_cli(repo, "key", "eval", "--repo", str(repo), "--base-sha", head).stdout.strip()
-    rec = _cache_cli(repo, "record", "eval", k, "FAIL", "--sha", head, "--duration", "1")
-    assert rec.returncode == 0, rec.stderr
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 1; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers (always fails)")
+    env = _security_headers_env(tmp_path)
 
-    proc = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "STUB-EVAL-RAN" in proc.stdout  # the old FAIL was never reused -- ran for real
-    assert "reused from" not in proc.stdout
+    first = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert first.returncode == 1
+    assert "STUB-RAN" in first.stdout
+
+    second = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert second.returncode == 1
+    assert "STUB-RAN" in second.stdout  # the old FAIL was never reused -- ran for real again
+    assert "reused from" not in second.stdout
+
+
+@needs_tools
+def test_tool_version_change_misses_even_with_an_unchanged_fingerprint(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers")
+    env_v1 = _security_headers_env(tmp_path, node_version="v22.13.0")
+
+    _gate(repo, "--only", "security-headers", "--cache", **env_v1)
+    same = _gate(repo, "--only", "security-headers", "--cache", **env_v1)
+    assert "reused from" in same.stdout  # sanity: the SAME env really does hit
+
+    env_v2 = dict(env_v1)
+    env_v2["PATH"] = (
+        f"{_fake_node_bin(tmp_path / 'fakebin-v24.0.0', version='v24.0.0')}:"
+        f"{os.environ.get('PATH', '')}"
+    )
+    changed = _gate(repo, "--only", "security-headers", "--cache", **env_v2)
+    assert changed.returncode == 0, changed.stdout + changed.stderr
+    assert "STUB-RAN" in changed.stdout  # node version differs -- ran for real, not reused
+    assert "reused from" not in changed.stdout
+
+
+@needs_tools
+def test_unresolvable_tool_version_never_caches_the_step(tmp_path: Path) -> None:
+    """`eval`'s tool-versions probe needs `$PY` plus a real `backend/` package to resolve the
+    configured model names and reach Ollama -- none of that exists in this throwaway repo, so
+    it must never be cached, in either direction, however many times it runs."""
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(repo, "step_eval() { echo STUB-RAN; return 0; }", *STUB_STACK_OK)
+    _commit(repo, "stub eval")
+
+    first = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "STUB-RAN" in first.stdout
+    assert "reused from" not in first.stdout
+
+    second = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "STUB-RAN" in second.stdout  # never cached in the first place -- still runs
+    assert "reused from" not in second.stdout
+
+
+@needs_tools
+def test_dirty_tree_refuses_cache_lookup_and_save(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo,
+        "step_security-headers() { echo STUB-RAN; "
+        '[ -n "${STUB_FAIL:-}" ] && return 1; return 0; }',
+        *STUB_STACK_OK,
+    )
+    _commit(repo, "stub security-headers (togglable)")
+    env = _security_headers_env(tmp_path)
+
+    clean = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    store_before = json.loads(_store_path(repo).read_text(encoding="utf-8"))
+    records_before = store_before["records"]["security-headers"]
+    assert len(records_before) == 1
+
+    stray = repo / "stray-untracked.txt"
+    stray.write_text("dirty\n", encoding="utf-8")
+    try:
+        dirty = _gate(repo, "--only", "security-headers", "--cache", STUB_FAIL="1", **env)
+        assert dirty.returncode == 1, dirty.stdout + dirty.stderr  # the step itself FAILs
+        assert "STUB-RAN" in dirty.stdout  # a dirty tree refuses the lookup -- ran for real
+        assert "reused from" not in dirty.stdout
+    finally:
+        stray.unlink()
+
+    store_after = json.loads(_store_path(repo).read_text(encoding="utf-8"))
+    assert (
+        store_after["records"]["security-headers"] == records_before
+    ), "a dirty-tree run must never write to the cache store at all"
 
 
 @needs_tools
