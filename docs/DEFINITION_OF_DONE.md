@@ -640,8 +640,8 @@ connection scheme). It refuses the development projects/volumes, an existing thr
 volume and a busy API/Mailpit port, and removes everything it created. It can run while the
 development stack is up.
 
-`sandbox-image` (block sandbox-image-ci, `deploy/k8s/sandbox/image/smoke_test.sh`; not in
-`--fast`): builds the code-fix sandbox image and smoke-runs it with the real Deployment shape
+`sandbox-image` (`deploy/k8s/sandbox/image/smoke_test.sh`; not in `--fast`): builds the
+code-fix sandbox image and smoke-runs it with the real Deployment shape
 (`--network none`, non-root uid/gid, the two tmpfs mounts, read from
 `deploy/k8s/sandbox/deployment.yaml` itself) against 4 fixtures (SQLi, XSS, clean, malformed),
 the same script CI's own `sandbox-image` job (path-filtered to `deploy/k8s/sandbox/image/**`

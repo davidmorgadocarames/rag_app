@@ -253,9 +253,8 @@ jobs:
       - name: Image size (informational; ADR records a local before/after)
         run: docker images secrag-backend:ci --format "{{.Size}}"
 
-  # Code-fix sandbox image (sandbox-image-ci): deploy/k8s/sandbox/image/Dockerfile went
-  # unbuildable in `next` for days, unnoticed, because no CI job ever built it -- this job
-  # closes that gap. Path-filtered (own first step below, a plain `git diff`, no extra
+  # Code-fix sandbox image: deploy/k8s/sandbox/image/Dockerfile went unbuildable in `next`
+  # for days, unnoticed, because no CI job ever built it -- this job closes that gap. Path-filtered (own first step below, a plain `git diff`, no extra
   # action): a multi-stage image build + container boot is not a cheap check, so it only
   # runs when the image's own inputs actually changed. Builds through buildx with the GHA
   # cache (same `backend-image` discipline above), then hands the already-built image to

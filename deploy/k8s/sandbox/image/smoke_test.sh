@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Sandbox image build + behaviour smoke test (block sandbox-image-ci). Builds the real
-# code-fix sandbox image (deploy/k8s/sandbox/image/Dockerfile) and boots it with the SAME
+# Sandbox image build + behaviour smoke test. Builds the real code-fix sandbox image
+# (deploy/k8s/sandbox/image/Dockerfile) and boots it with the SAME
 # runtime shape deploy/k8s/sandbox/deployment.yaml actually enforces -- non-root uid/gid, a
 # read-only root filesystem, two tmpfs mounts sized/placed exactly as the manifest says
 # (read from the manifest itself at call time, never a hand-copied second value), and
@@ -291,9 +291,9 @@ malformed_body="$(sed -n '2p' <<<"$malformed_out")"
 "$PY" -c '
 import json, sys
 body = json.loads(sys.argv[1])
-# The SPECIFIC graceful shape (20-C1b): empty findings AND every registered tool still ran
-# -- a future error-swallowing regression (crash -> 200 with no tools_run) must still fail
-# this, not just "no 5xx".
+# The SPECIFIC graceful shape: empty findings AND every registered tool still ran -- a
+# future error-swallowing regression (crash -> 200 with no tools_run) must still fail this,
+# not just "no 5xx".
 expected = {"findings": [], "tools_run": ["bandit", "semgrep"]}
 if body != expected:
     sys.exit("expected the exact graceful-degrade shape for python, got " + repr(body))
