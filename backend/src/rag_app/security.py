@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+from typing import TYPE_CHECKING
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
+
+if TYPE_CHECKING:
+    from rag_app.db.models import User
 
 _hasher = PasswordHasher()
 
@@ -52,3 +56,20 @@ def verify_password(password: str, password_hash: str) -> bool:
         return _hasher.verify(password_hash, password)
     except VerifyMismatchError:
         return False
+
+
+def maybe_rehash_password(user: User, plain_password: str) -> None:
+    """ASVS V11.2.2 (crypto agility, block asvs-crypto): re-hash ``user``'s password in
+    place when its STORED hash carries argon2 parameters older than ``_hasher``'s CURRENT
+    ones (``check_needs_rehash`` compares the hash's own embedded parameters, never a
+    version number the caller tracks separately). Mutates ``user.password_hash`` only -- the
+    caller (``api.auth.login``) persists it by committing its OWN already-open transaction,
+    the SAME one that writes the new session; this function never calls ``session.commit()``
+    itself.
+
+    Only ever call this on the SUCCESS path, AFTER ``verify_password`` has already returned
+    ``True`` for ``plain_password`` against ``user.password_hash`` -- a wrong password must
+    never reach here (no new timing/enumeration signal on the failure path, T12.4.1). A
+    no-op on every ordinary login until argon2 parameters actually change."""
+    if user.password_hash is not None and _hasher.check_needs_rehash(user.password_hash):
+        user.password_hash = hash_password(plain_password)

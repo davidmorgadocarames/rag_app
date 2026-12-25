@@ -76,10 +76,17 @@ def _warn_if_may_overflow(
 
 @dataclass
 class Usage:
-    """Token accounting for one or more LLM calls (from Ollama's *_count fields)."""
+    """Token accounting for one or more LLM calls (from Ollama's *_count fields).
+
+    ``estimated``: set by a caller that filled this object with an
+    approximation (prompt length + the interrupted call's ``max_tokens`` bound) instead of a
+    real provider-reported count, because the stream was cut short before the final chunk
+    (both providers report ``usage`` only there — see ``chat_stream``'s own callers). Never
+    set by ``add()`` itself, which only ever combines real provider counts."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    estimated: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -322,10 +329,19 @@ class OllamaChat:
         return _chat_json_with_retry(_call, schema, fallback, call_type=call_type)
 
 
-def make_chat_client(settings: Settings | None = None) -> ChatClient:
-    """Return the chat client selected by ``LLM_PROVIDER`` (default and only local Ollama)."""
+def make_chat_client(
+    settings: Settings | None = None, *, model_override: str | None = None
+) -> ChatClient:
+    """Return the chat client selected by ``LLM_PROVIDER`` (default and only local Ollama).
+
+    ``model_override`` (T15.16.1, block 15-model-be): picks a specific model name for the
+    already-configured provider -- e.g. the model catalogue's
+    ``rag_app.models_catalog.catalog.build_chat_client`` passes a catalogue entry's own
+    ``engine_model_name`` here. ``None`` (the default) keeps today's exact behaviour -- the
+    client falls back to ``settings.llm_model``.
+    """
     settings = settings or get_settings()
     provider = settings.llm_provider
     if provider == "ollama":
-        return OllamaChat()
+        return OllamaChat(model=model_override)
     raise ValueError(f"unknown LLM_PROVIDER: {provider!r} (expected 'ollama')")
