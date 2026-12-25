@@ -172,6 +172,7 @@ def test_verify_chain_reports_clean_on_an_untouched_log(chain_engine: Engine) ->
         session.commit()
         ok, message = verify_chain(session, SECRET)
     assert ok, message
+    assert "verified clean" in message
 
 
 # --- AUDIT_CHAIN_HMAC_SECRET is a DEDICATED key, never LOCKOUT_HMAC_SECRET ------------------
@@ -216,7 +217,6 @@ def test_chain_verification_is_unaffected_by_rotating_lockout_hmac_secret(
         monkeypatch.setenv("LOCKOUT_HMAC_SECRET", "rotated-lockout-secret-" + "w" * 20)
         ok, message = verify_chain(session, audit._chain_secret())
     assert ok, message
-    assert "verified clean" in message
 
 
 def test_verify_chain_detects_a_hand_tampered_row(chain_engine: Engine) -> None:
