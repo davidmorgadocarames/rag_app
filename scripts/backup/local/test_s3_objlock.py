@@ -667,5 +667,122 @@ class VerifyBucketConfigDeniedTest(unittest.TestCase):
         self.assertIn("admin identity was DENIED (by the policy) PutBucketVersioning", out)
 
 
+class _FakePlainBucketClient:
+    """The lakehouse store's bucket has no Object Lock and no Deny policy -- a much
+    smaller surface than the backup store's init-bucket. Records whether create_bucket (plain,
+    no lock header) was called."""
+
+    def __init__(self, *, exists: bool = False) -> None:
+        self.exists = exists
+        self.create_bucket_calls: list[str] = []
+
+    def head_bucket(self, bucket: str) -> bool:
+        return self.exists
+
+    def create_bucket(self, bucket: str) -> None:
+        self.create_bucket_calls.append(bucket)
+
+
+class CmdInitPlainBucketTests(unittest.TestCase):
+    """cmd_init_plain_bucket: idempotent plain CreateBucket for the lakehouse S3
+    store, never the backup store's Object-Lock path."""
+
+    def _run(self, client: _FakePlainBucketClient) -> tuple[int, str]:
+        args = unittest.mock.Mock(bucket="lakehouse")
+        buf = io.StringIO()
+        with unittest.mock.patch.object(s3_objlock, "_client_from_args", return_value=client), \
+             contextlib.redirect_stdout(buf):
+            rc = s3_objlock.cmd_init_plain_bucket(args)
+        return rc, buf.getvalue()
+
+    def test_creates_bucket_when_absent(self) -> None:
+        client = _FakePlainBucketClient(exists=False)
+        rc, out = self._run(client)
+        self.assertEqual(rc, 0)
+        self.assertEqual(client.create_bucket_calls, ["lakehouse"])
+        self.assertIn("created lakehouse", out)
+
+    def test_idempotent_when_bucket_already_exists(self) -> None:
+        client = _FakePlainBucketClient(exists=True)
+        rc, out = self._run(client)
+        self.assertEqual(rc, 0)
+        self.assertEqual(client.create_bucket_calls, [], "must not re-create an existing bucket")
+        self.assertIn("already exists", out)
+
+
+class S3ClientCreateBucketPlainTests(unittest.TestCase):
+    """S3Client.create_bucket sends no Object-Lock header -- the one behavioural difference
+    from create_bucket_with_lock (the backup store's own method, untouched)."""
+
+    def test_sends_no_object_lock_header(self) -> None:
+        client = s3_objlock.S3Client("http://example.invalid", "ak", "sk")
+        captured: dict = {}
+
+        def fake_request(method, path, query, body, extra_headers):
+            captured["method"] = method
+            captured["path"] = path
+            captured["extra_headers"] = extra_headers
+            return 200, {}, b""
+
+        with unittest.mock.patch.object(client, "_request", side_effect=fake_request):
+            client.create_bucket("lakehouse")
+        self.assertEqual(captured["method"], "PUT")
+        self.assertEqual(captured["path"], "/lakehouse")
+        self.assertNotIn("x-amz-bucket-object-lock-enabled", captured["extra_headers"])
+
+    def test_raises_on_non_200(self) -> None:
+        client = s3_objlock.S3Client("http://example.invalid", "ak", "sk")
+        with unittest.mock.patch.object(client, "_request", return_value=(403, {}, b"denied")):
+            with self.assertRaises(s3_objlock.S3Error):
+                client.create_bucket("lakehouse")
+
+
+class _FakeMirrorClient:
+    """Serves a tiny fixed set of keys/bytes -- no network, no real SeaweedFS."""
+
+    def __init__(self, objects: dict[str, bytes]) -> None:
+        self._objects = objects
+
+    def list_prefix(self, bucket: str, prefix: str) -> list[str]:
+        return list(self._objects)
+
+    def get_object_plain(self, bucket: str, key: str) -> bytes:
+        return self._objects[key]
+
+
+class CmdMirrorBucketTests(unittest.TestCase):
+    """cmd_mirror_bucket (backup inclusion): downloads every object into --dest-dir."""
+
+    def test_copies_every_object_by_key(self) -> None:
+        import tempfile
+
+        objects = {"bronze_cwe.parquet": b"parquet-bytes", "_delta_log/0.json": b"{}"}
+        with tempfile.TemporaryDirectory() as dest:
+            args = unittest.mock.Mock(bucket="lakehouse", dest_dir=f"{dest}/staging")
+            client = _FakeMirrorClient(objects)
+            buf = io.StringIO()
+            with unittest.mock.patch.object(s3_objlock, "_client_from_args", return_value=client), \
+                 contextlib.redirect_stdout(buf):
+                rc = s3_objlock.cmd_mirror_bucket(args)
+            self.assertEqual(rc, 0)
+            staged = Path(dest) / "staging"
+            self.assertEqual((staged / "bronze_cwe.parquet").read_bytes(), b"parquet-bytes")
+            self.assertEqual((staged / "_delta_log" / "0.json").read_bytes(), b"{}")
+            self.assertIn("copied 2 object(s)", buf.getvalue())
+
+    def test_refuses_a_key_that_escapes_dest_dir(self) -> None:
+        import tempfile
+
+        objects = {"../../etc/passwd": b"nope"}
+        with tempfile.TemporaryDirectory() as dest:
+            staging = f"{dest}/staging"
+            args = unittest.mock.Mock(bucket="lakehouse", dest_dir=staging)
+            client = _FakeMirrorClient(objects)
+            with unittest.mock.patch.object(s3_objlock, "_client_from_args", return_value=client):
+                with self.assertRaises(s3_objlock.S3Error):
+                    s3_objlock.cmd_mirror_bucket(args)
+            self.assertFalse((Path(dest) / "etc" / "passwd").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
