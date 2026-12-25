@@ -696,7 +696,13 @@ class AuditEvent(Base):
     Append-only for the real app role (T15.3.3, X4): ``secrag_app`` has ``INSERT, SELECT``
     only -- the 0010 migration ``REVOKE``s ``UPDATE``/``DELETE`` right after the broad grant
     every other table gets. ``secrag_purger`` has ``UPDATE (user_id)`` only (pseudonymise);
-    ``secrag_retention`` has ``SELECT, DELETE`` only (the daily retention Job, T15.3.4)."""
+    ``secrag_retention`` has ``SELECT, DELETE`` only (the daily retention Job, T15.3.4).
+
+    ``prev_hash``/``hash``: the tamper-evidence hash chain ``rag_app.audit.record_event``
+    computes at write time -- see that module's docstring for the formula, why ``user_id``/
+    ``target`` are excluded, and the offline verifier. ``NULL`` in both columns on a row
+    written before this pair existed (an honest "unprotected" marker, never a backfilled
+    chain)."""
 
     __tablename__ = "audit_events"
 
@@ -711,6 +717,8 @@ class AuditEvent(Base):
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
+    prev_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    hash: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class DailyTokenBudget(Base):

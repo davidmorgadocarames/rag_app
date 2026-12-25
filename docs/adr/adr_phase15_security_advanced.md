@@ -2152,3 +2152,83 @@ rather than silently starting a task that could never have encrypted anything. T
 SSE payload instead — a dormant feature with no real frontend consumer yet, so this shape is
 a placeholder; the LAUNCHING block (whichever ships `stage="launched"` for streaming-v2)
 must confirm the frontend handles it, not assume this ADR's placeholder is final UX.
+
+## audit-tamper-evidence (2026-12-25) — per-row keyed hash chain on `audit_events`
+
+**Why.** The existing DB-role `REVOKE UPDATE, DELETE` on `audit_events` (0010, T15.3.3)
+stops the restricted application role from rewriting history, but nothing stopped a writer
+with DIRECT database credentials (a compromised application credential, a mis-scoped
+migration, a superuser session, a restored backup) from silently rewriting or truncating
+the log with no detection at all. `rag_app.audit.record_event` now also computes and stores
+a per-row keyed hash (`prev_hash`/`hash`, migration `0026_audit_hash_chain`); `rag_app.
+audit_chain_verify` is the offline, read-only CLI that walks the chain and reports the
+first break.
+
+**Design.**
+- `hash = HMAC(secret, prev_hash || event_type || result || ip_hmac)`. `user_id` and
+  `target` are deliberately EXCLUDED: `rag_app.erasure`'s `audit_events` purge step nulls
+  `user_id`, and its separate target-scrub step (for `login_failure`/`lockout` rows) nulls
+  `target` too — both legitimate, post-write mutations that must never register as
+  tampering.
+- The chain's "previous row" is found by walking the `prev_hash`/`hash` LINKS themselves
+  (the row whose `hash` no other row's `prev_hash` points at is the current tip), never by
+  `created_at`/`id` order — `audit_events.id` is a random UUID with no implicit ordering
+  guarantee, and this also makes the design robust to a retention sweep deleting the OLDEST
+  rows: the tip is unaffected, and the verifier simply starts from whatever row is now
+  first, never assuming row one of all time still exists.
+- A fixed Postgres advisory transaction lock (`pg_advisory_xact_lock`) serialises concurrent
+  writers before each one reads the tip and computes its own hash, so two racing inserts can
+  never both chain off the same previous row (a lost-update/fork) — proven by a dedicated
+  two-thread test racing real sessions against the same database.
+- Pre-migration rows get `NULL` in both columns — an honest "this row predates tamper-
+  evidence protection" marker, never a backfilled chain that would overstate a guarantee
+  that was never actually enforced at write time.
+- The verifier distinguishes an ordinary, legitimate retention sweep (deletes a contiguous
+  run of the OLDEST rows — exactly one remaining "root" afterwards) from a direct-DB-access
+  attacker deleting a row out of the MIDDLE (creates a second, disconnected "root" — flagged
+  as broken) by counting how many rows in the surviving table claim a previous hash that no
+  longer exists: one is normal, more than one is a break.
+
+**Decision — secret reuse is NOT yet confirmed, unlike `ip_hmac`'s.** This reuses
+`LOCKOUT_HMAC_SECRET` rather than minting a dedicated secret, matching the one-HMAC-secret-
+per-purpose precedent already documented above for `ip_hmac` (`client_ip`/`csrf` kept their
+OWN secrets; only genuinely same-boundary purposes share one). Unlike `ip_hmac` (a
+correlation digest covering the SAME anomaly/lockout boundary `LOCKOUT_HMAC_SECRET` already
+protects), a tamper-evidence hash chain protects a DIFFERENT boundary (integrity of the
+permanent record itself against a privileged, partially-compromised writer) — reusing the
+same secret here is a disclosed simplification made to ship the control inside this block's
+estimate, not a considered application of the existing precedent, and it has NOT been
+confirmed with the user the way that precedent was. A follow-up block minting a dedicated
+`AUDIT_CHAIN_HMAC_SECRET` (stored the same way as every other secret, `docs/security/
+KEY_MANAGEMENT.md`) is the recommended next step if the user wants the boundary properly
+separated.
+
+**Known limitations (self-reported).**
+- **Tamper-evidence, not tamper-prevention.** An attacker with BOTH direct database write
+  access AND the HMAC secret could recompute the entire chain after tampering, leaving no
+  detectable break. The realistic threat this defends against is a PARTIAL compromise: a
+  leaked application credential without the HMAC secret, an accidental or buggy direct
+  write, or a tampered backup/restore where the secret is kept separately (e.g. a key
+  vault), consistent with this project's existing key-management posture.
+- **Deleting the newest row(s) outright is undetectable from the data alone.** Nothing
+  downstream points at a deleted tip, so there is no internal inconsistency to find. Closing
+  this specific gap needs an independent, periodically-refreshed external record of the
+  current tip hash (e.g. exported alongside a database backup, or written to a separate,
+  more restricted store) — out of scope for this block, left for a dedicated follow-up
+  rather than silently accepted as closed.
+- **Secret rotation is out of scope.** The verifier assumes exactly one historical secret.
+  A rotation would need either re-verifying old segments with the retired secret (keyed by
+  a rotation timestamp) or accepting that everything written before a rotation becomes
+  unverifiable with the new one — a decision left for whichever block first needs rotation,
+  to keep this block's own estimate honest.
+- **Lock hold duration.** The advisory lock is transaction-scoped, not call-scoped: it is
+  held until the CALLER's own transaction commits or rolls back, not just for the duration
+  of the hash computation — the same trade-off a `SELECT ... FOR UPDATE`-based design would
+  have made. Acceptable given `audit_events` writes are not a per-token hot path, but worth
+  knowing before adding a new call site that holds a long-running transaction open.
+
+**File-path note.** The plan that scoped this block named the verifier CLI under a
+top-level `tools/ops/` tree; this application repository has no such tree — every other
+one-off operational script lives under `rag_app` as a `python -m` entry point (`rag_app.
+audit`'s own CLI, `rag_app.admin`, `rag_app.keyrewrap`), so `rag_app.audit_chain_verify`
+follows that same convention instead.

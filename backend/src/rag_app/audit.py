@@ -24,11 +24,40 @@ broad grant every other table gets) -- enforced at the database level, not just 
 module never calling ``UPDATE``/``DELETE`` itself.
 
 **Erasure (T15.3.5).** ``rag_app.erasure.PURGE_STEPS`` carries the ``audit_events``
-pseudonymisation step (nulls ``user_id``, row kept) -- see that module.
+pseudonymisation step (nulls ``user_id``, row kept) -- see that module. The same module
+ALSO scrubs ``target`` for ``login_failure``/``lockout`` rows (it carries a keyed pseudonym
+of the erased email) -- both ``user_id`` and ``target`` are therefore legitimately mutable
+after a row is written, which is why neither is part of the hash chain's input below.
+
+**Tamper-evidence.** ``record_event`` also maintains a per-row keyed hash chain
+(``prev_hash``/``hash`` on ``AuditEvent``): the restricted app role's ``REVOKE UPDATE,
+DELETE`` (above) stops the *application* from rewriting history, but nothing stops a writer
+with direct database credentials (a compromised ``secrag_app`` credential, a mis-scoped
+migration, a restored backup). Each new row's ``hash = HMAC(secret, prev_hash || event_type
+|| result || ip_hmac)``, chained from the previous row's own ``hash`` -- found by following
+the link, never by ``created_at``/``id`` order (``id`` carries no implicit ordering
+guarantee, and two rows can share the same ``created_at`` down to the column's own
+resolution). This reuses ``LOCKOUT_HMAC_SECRET`` the same way ``ip_hmac`` below does; unlike
+``ip_hmac`` (a correlation digest, same boundary as the chain's genesis marker below), this
+is a security-integrity primitive protecting a DIFFERENT boundary, so the reuse here is a
+disclosed, NOT-yet-confirmed simplification -- flagged for a dedicated
+``AUDIT_CHAIN_HMAC_SECRET`` follow-up rather than silently treated as settled (see the
+block report / ADR). ``rag_app.audit_chain_verify`` (same offline-CLI convention as every
+other one-off operational script under ``rag_app``) walks the chain read-only and reports
+the first break. A hash chain is tamper-EVIDENCE, never
+tamper-PREVENTION: an attacker with both DB write access and the HMAC secret could
+recompute the whole chain after tampering, and deleting the newest row(s) outright leaves
+no internal trace (nothing downstream points at them) -- see the ADR's own account of both
+limitations. Pre-migration rows carry ``NULL`` in both columns (an honest "unprotected"
+marker, never a backfilled chain that would overstate their guarantee); ``record_event``
+only ever looks at rows with a non-``NULL`` ``hash`` when finding the current chain tip, so
+legacy rows are simply invisible to new links, never a false break.
 
 **Retention (T15.3.4).** ``retention_sweep`` below is the daily audit-retention Job's own
 query (``secrag_retention``, ``DELETE`` only) -- age-based, same shape as
-``rag_app.lockout.purge_expired_lockouts``.
+``rag_app.lockout.purge_expired_lockouts``. Retention only ever deletes the OLDEST rows, so
+the chain's "first row" moves forward over time -- the verifier never assumes the very
+first row ever written still exists.
 """
 
 from __future__ import annotations
@@ -36,11 +65,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 import uuid
 
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
+from rag_app.config import get_settings
 from rag_app.db.models import AuditEvent
 
 logger = logging.getLogger("rag_app.audit")
@@ -149,6 +180,58 @@ def ip_hmac(secret: str, ip: str) -> str:
     return hmac.new(secret.encode(), ip.encode(), hashlib.sha256).hexdigest()
 
 
+# --- tamper-evidence hash chain (see the module docstring) --------------------------------
+
+# A fixed, documented sentinel -- never a real HMAC-SHA256 output (collision probability is
+# the same as finding a SHA-256 preimage) -- so the very first hash-protected row ever
+# written has something deterministic to chain from.
+CHAIN_GENESIS_PREV_HASH = "0" * 64
+
+# A fixed advisory-lock key (arbitrary, namespaced to this one purpose): every writer takes
+# this transaction-scoped lock before reading the current chain tip and computing its own
+# row's hash, serialising concurrent writers so two racing inserts can never both chain off
+# the same previous row (a lost-update/fork). Released automatically at commit/rollback.
+_CHAIN_ADVISORY_LOCK_KEY = 0x5EC_A0D17
+
+# The current tip: the hash-protected row (``hash IS NOT NULL``) that no other row's
+# ``prev_hash`` points at -- i.e. nothing has been chained onto it yet. Deliberately NOT
+# ``ORDER BY created_at DESC LIMIT 1`` (see the module docstring: no implicit ordering
+# guarantee); a retention sweep deleting the OLDEST rows never changes who the tip is.
+_CHAIN_TIP_SQL = """
+    SELECT hash FROM audit_events ae
+     WHERE hash IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM audit_events child WHERE child.prev_hash = ae.hash)
+     ORDER BY created_at DESC
+     LIMIT 1
+"""
+
+
+def chain_hash(
+    secret: str, prev_hash: str, event_type: str, result: str | None, ip_hmac_value: str | None
+) -> str:
+    """``HMAC-SHA256`` over the chained, immutable fields -- never ``user_id``/``target``
+    (both can be legitimately pseudonymised after the row is written, see the module
+    docstring). A ``None`` ``result``/``ip_hmac_value`` hashes as an empty field (the row
+    itself may still fail a NOT NULL constraint at flush time; this function never raises on
+    that, so the chain computation never masks that separate failure)."""
+    payload = "\x1f".join((prev_hash, event_type, result or "", ip_hmac_value or ""))
+    return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+
+
+_AUDIT_TEXT_DISALLOWED = re.compile(r"[^\x20-\x7e]")
+_AUDIT_TEXT_MAX_LEN = 256
+
+
+def sanitize_audit_text(value: str, *, max_len: int = _AUDIT_TEXT_MAX_LEN) -> str:
+    """Strip CRLF/ANSI/control characters and cap length -- the same discipline
+    ``rag_app.csp_report``'s own directive sanitiser already applies to the one audit field
+    an unauthenticated caller can influence today. Every existing ``record_event`` call site
+    passes ``target`` as an opaque identifier already and does not need this; reuse it for
+    any FUTURE event type whose ``target``/``result`` carries free text from an untrusted
+    source, rather than inventing a new ad hoc rule."""
+    return _AUDIT_TEXT_DISALLOWED.sub("", value)[:max_len]
+
+
 def record_event(
     session: Session,
     event_type: str,
@@ -161,9 +244,19 @@ def record_event(
     """Adds the row (caller commits, same convention as ``rag_app.admin_audit.
     record_admin_action`` / ``rag_app.erasure._enqueue``). Raises on an event type outside
     ``EVENT_TYPES`` -- a typo here must fail loudly, not silently create a new, unpinned
-    vocabulary entry."""
+    vocabulary entry. Also computes and stores this row's place in the tamper-evidence hash
+    chain (see the module docstring) -- the event-type check above runs FIRST, so a bad
+    event type never even takes the chain's advisory lock. Flushes (never commits) before
+    returning: the chain-tip lookup is a raw SQL statement, not an ORM query, so it would
+    otherwise never see an EARLIER, still-unflushed row from a previous call in the SAME
+    uncommitted session/transaction (e.g. two ``record_event`` calls before one shared
+    commit) and both would wrongly chain off the same previous row."""
     if event_type not in EVENT_TYPES:
         raise ValueError(f"unknown audit event type: {event_type!r}")
+    secret = get_settings().lockout_hmac_secret
+    session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _CHAIN_ADVISORY_LOCK_KEY})
+    prev_hash = session.execute(text(_CHAIN_TIP_SQL)).scalar() or CHAIN_GENESIS_PREV_HASH
+    new_hash = chain_hash(secret, prev_hash, event_type, result, ip_hmac_value)
     session.add(
         AuditEvent(
             event_type=event_type,
@@ -171,8 +264,11 @@ def record_event(
             target=target,
             result=result,
             ip_hmac=ip_hmac_value,
+            prev_hash=prev_hash,
+            hash=new_hash,
         )
     )
+    session.flush()
 
 
 def record_event_safe(

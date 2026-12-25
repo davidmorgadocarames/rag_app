@@ -1,5 +1,7 @@
 """``rag_app.audit`` (0010, T15.3.1-5, DEBT-007): the single writer every emitter call site
-uses, the event-type vocabulary, the IP digest helper and the retention sweep."""
+uses, the event-type vocabulary, the IP digest helper, the retention sweep and the
+field-sanitiser any future free-text event field must reuse (see
+``test_audit_hash_chain.py`` for the tamper-evidence hash chain itself)."""
 
 from __future__ import annotations
 
@@ -151,6 +153,29 @@ def test_ip_hmac_is_deterministic_and_never_the_raw_ip() -> None:
     assert digest == audit.ip_hmac("secret", "203.0.113.7")
     assert "203.0.113.7" not in digest
     assert digest != audit.ip_hmac("other-secret", "203.0.113.7")
+
+
+def test_sanitize_audit_text_strips_crlf_ansi_and_control_chars() -> None:
+    """The one audit field an unauthenticated caller can influence today
+    (``csp_report.py``'s own directive) already goes through an equivalent sanitiser;
+    ``sanitize_audit_text`` is the SAME discipline reused for any future ``record_event``
+    field that ever needs it (common failure: a forged multi-line log entry; unlikely-but-
+    plausible edge case: an oversized value)."""
+    forged_log_line = "safe\r\nadmin_action: fake-approved"
+    ansi_escape = "\x1b[31mred\x1b[0m"
+    cleaned = audit.sanitize_audit_text(forged_log_line + ansi_escape)
+    assert "\r" not in cleaned
+    assert "\n" not in cleaned
+    assert "\x1b" not in cleaned
+    assert "safe" in cleaned and "admin_action" in cleaned  # printable content survives
+
+
+def test_sanitize_audit_text_caps_length_and_never_returns_more_than_the_cap() -> None:
+    oversized = "a" * 10_000
+    cleaned = audit.sanitize_audit_text(oversized)
+    assert len(cleaned) == 256
+    cleaned_custom = audit.sanitize_audit_text(oversized, max_len=16)
+    assert len(cleaned_custom) == 16
 
 
 def test_retention_sweep_deletes_only_rows_older_than_the_cutoff(db_engine: Engine) -> None:

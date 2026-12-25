@@ -541,3 +541,33 @@ a department).
 request is pending — same discipline as 0006's role-downgrade refusal: once that data
 exists, downgrading is not a rollback path, roll back images instead. The initial seed +
 demo backfill alone never blocks it.
+
+## 17. Migration 0026_audit_hash_chain (block audit-tamper-evidence) — written against this
+worktree's head at the time this block started (0025_conversation_model); number/
+`down_revision` renumbered onto `next`'s actual head at merge time if needed (DEC-075)
+
+| Table / column | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `audit_events.prev_hash` (0026) | text, nullable | The previous row's `hash` at write time (or a fixed genesis sentinel for the first hash-protected row), set by `rag_app.audit.record_event`. `NULL` on every row written before this migration — an honest "unprotected" marker, never a backfilled chain. |
+| `audit_events.hash` (0026) | text, nullable | `HMAC-SHA256(secret, prev_hash \|\| event_type \|\| result \|\| ip_hmac)` — never `user_id`/`target` (both can be legitimately pseudonymised after the row is written by `rag_app.erasure`). `NULL` on every pre-migration row, same reasoning as `prev_hash`. |
+
+**Tamper-evidence, not tamper-prevention.** The existing DB-role `REVOKE UPDATE, DELETE`
+(0010, §6 above) stops the restricted application role from rewriting history; this hash
+chain additionally detects a writer with DIRECT database credentials rewriting or deleting a
+row, by following the `prev_hash`/`hash` links (never `created_at`/`id` order — `id` carries
+no implicit ordering guarantee) with `rag_app.audit_chain_verify` (offline, read-only).
+Deleting the NEWEST row(s) outright leaves no internal trace (nothing downstream points at
+them) — a known, documented limitation, not something this control claims to catch; see
+`docs/adr/adr_phase15_security_advanced.md`'s own account.
+
+**Grants (0026).** No new grant needed — both columns live on the already-granted
+`audit_events` table; `secrag_app`'s existing table-level `INSERT` (0010) already covers
+every column with no column-level restriction narrowing it.
+
+**Erasure (X3).** No `PURGE_STEPS` change — `rag_app.erasure`'s existing `audit_events`
+step (nulls `user_id`) and its separate `target`-scrub step (for `login_failure`/`lockout`
+rows) both already exclude `hash`/`prev_hash`, and the chain hash is computed only over
+fields neither step ever mutates.
+
+**Downgrade.** Always safe (unconditional `DROP COLUMN`) — a detection mechanism, nothing
+else in the schema depends on these columns existing.
