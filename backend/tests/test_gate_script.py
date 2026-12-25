@@ -7,11 +7,13 @@ clone's configuration, hooks or venv.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import stat
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,7 @@ from rag_app.devtools import ollama_digest, venv_sync
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GATE = REPO_ROOT / "scripts" / "gate.sh"
+GATE_CACHE = REPO_ROOT / "scripts" / "gate_cache.py"
 
 needs_tools = pytest.mark.skipif(
     shutil.which("bash") is None or shutil.which("git") is None, reason="needs bash and git"
@@ -1810,3 +1813,294 @@ def test_cnpg_failover_drill_passes_immediately_when_already_healthy(tmp_path: P
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "waited 0s" in proc.stdout
+
+
+# ===========================================================================================
+# Heavy-step result cache (--cache/--no-cache), train-mode pytest/ci-parity dedupe, the
+# timing-class step reorder, and the --timing lane's atomic state write.
+# ===========================================================================================
+
+
+def _commit(repo: Path, message: str = "init") -> None:
+    _git(repo, "add", "-A")
+    _git(
+        repo, "-c", "user.email=t@example.test", "-c", "user.name=t", "commit", "-q", "-m", message
+    )
+
+
+def _rev_parse(repo: Path, rev: str = "HEAD") -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", rev], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _make_cache_repo(tmp_path: Path) -> Path:
+    """Same minimal shape as _make_repo, plus a real commit (a cache key hashes the tracked
+    blob shas at HEAD, so there must be a HEAD) and a copy of scripts/gate_cache.py --
+    ALWAYS_INVALIDATE hashes that file too, and it must exist on disk for gate.sh's own
+    cache calls to run it."""
+    repo = _make_repo(tmp_path)
+    (repo / "scripts" / "gate_cache.py").write_text(
+        GATE_CACHE.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    _commit(repo)
+    return repo
+
+
+def _cache_home(repo: Path) -> Path:
+    """The same scratch HOME _gate_env() gives every call against `repo` -- gate_cache.py
+    resolves its default store under Path.home(), so a setup call made directly with this
+    HOME lands in the exact store a later _gate(repo, ...) call will read."""
+    return repo.parent / "scratch-home"
+
+
+def _cache_cli(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Drives the repo's own copy of gate_cache.py directly (setup/assertions only -- gate.sh
+    itself only ever calls it through cache_try/cache_save)."""
+    return subprocess.run(
+        ["python3", str(repo / "scripts" / "gate_cache.py"), *args],
+        env={**os.environ, "HOME": str(_cache_home(repo))},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _inject_stub_functions(repo: Path, *defs: str) -> None:
+    """Overrides one or more function definitions (step_*, stack_up/stack_down,
+    ollama_reachable) in the repo's own copy of gate.sh. Bash keeps only the LAST definition
+    of a given name encountered while sourcing the file, so inserting fresh ones right before
+    the runner section -- after every real step_*/stack_* definition, before the stub is ever
+    called -- wins over the original without needing a real Docker/Postgres/Ollama stack.
+    Re-stages the file so a cache key computed afterwards hashes the edited content, exactly
+    like a real code change would."""
+    path = repo / "scripts" / "gate.sh"
+    content = path.read_text(encoding="utf-8")
+    marker = "# --- runner " + "-" * 77
+    assert marker in content, "runner-section marker not found -- gate.sh layout changed"
+    content = content.replace(marker, "\n".join(defs) + "\n\n" + marker, 1)
+    path.write_text(content, encoding="utf-8")
+    _git(repo, "add", "-A")
+
+
+STUB_STACK_OK = (
+    'stack_up() { STACK_ERROR=""; SEED_ERROR=""; }',
+    "stack_down() { :; }",
+    "ollama_reachable() { return 1; }",
+)
+
+
+@needs_tools
+def test_cache_hit_skips_the_step_entirely(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(repo, "step_eval() { echo STUB-EVAL-RAN; return 0; }", *STUB_STACK_OK)
+    _commit(repo, "stub eval")
+    head = _rev_parse(repo)
+    k = _cache_cli(repo, "key", "eval", "--repo", str(repo), "--base-sha", head).stdout.strip()
+    assert k and k != "UNDECLARED"
+    rec = _cache_cli(repo, "record", "eval", k, "PASS", "--sha", head, "--duration", "1")
+    assert rec.returncode == 0, rec.stderr
+
+    proc = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "STUB-EVAL-RAN" not in proc.stdout
+    assert f"PASS (reused from {head})" in proc.stdout
+
+
+@needs_tools
+def test_cache_miss_runs_the_step_for_real_and_then_records_it(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(repo, "step_eval() { echo STUB-EVAL-RAN; return 0; }", *STUB_STACK_OK)
+    _commit(repo, "stub eval")
+    head = _rev_parse(repo)
+
+    proc = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "STUB-EVAL-RAN" in proc.stdout  # ran for real -- nothing was cached yet
+    assert "reused from" not in proc.stdout
+
+    k = _cache_cli(repo, "key", "eval", "--repo", str(repo), "--base-sha", head).stdout.strip()
+    hit = _cache_cli(repo, "lookup", "eval", k)
+    assert hit.returncode == 0 and hit.stdout.startswith("HIT"), hit.stdout + hit.stderr
+
+
+@needs_tools
+def test_no_cache_always_wins_over_cache_even_with_a_stored_pass(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(repo, "step_eval() { echo STUB-EVAL-RAN; return 0; }", *STUB_STACK_OK)
+    _commit(repo, "stub eval")
+    head = _rev_parse(repo)
+    k = _cache_cli(repo, "key", "eval", "--repo", str(repo), "--base-sha", head).stdout.strip()
+    _cache_cli(repo, "record", "eval", k, "PASS", "--sha", head, "--duration", "1")
+
+    proc = _gate(repo, "--only", "eval", "--cache", "--no-cache", GATE_CACHE_PY="python3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "STUB-EVAL-RAN" in proc.stdout
+    assert "reused from" not in proc.stdout
+
+
+@needs_tools
+def test_a_recorded_fail_is_never_reused(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(repo, "step_eval() { echo STUB-EVAL-RAN; return 0; }", *STUB_STACK_OK)
+    _commit(repo, "stub eval")
+    head = _rev_parse(repo)
+    k = _cache_cli(repo, "key", "eval", "--repo", str(repo), "--base-sha", head).stdout.strip()
+    rec = _cache_cli(repo, "record", "eval", k, "FAIL", "--sha", head, "--duration", "1")
+    assert rec.returncode == 0, rec.stderr
+
+    proc = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "STUB-EVAL-RAN" in proc.stdout  # the old FAIL was never reused -- ran for real
+    assert "reused from" not in proc.stdout
+
+
+@needs_tools
+def test_an_uncacheable_step_ignores_cache_entirely(tmp_path: Path) -> None:
+    """`git-modes` has no declared fingerprint -- --cache never changes its behaviour."""
+    repo = _make_cache_repo(tmp_path)
+    proc = _gate(repo, "--only", "git-modes", "--cache", GATE_CACHE_PY="python3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "reused from" not in proc.stdout
+
+
+@needs_tools
+def test_full_with_cache_drops_pytest_but_keeps_ci_parity(tmp_path: Path) -> None:
+    proc = _gate(_make_repo(tmp_path), "--resolve-steps", "full", "0", "1")
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert "pytest" not in lines
+    assert "ci-parity" in lines
+
+
+@needs_tools
+def test_full_without_cache_keeps_both_pytest_and_ci_parity(tmp_path: Path) -> None:
+    proc = _gate(_make_repo(tmp_path), "--resolve-steps", "full", "0", "0")
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert "pytest" in lines
+    assert "ci-parity" in lines
+
+
+@needs_tools
+def test_fast_mode_dedupe_argument_is_a_no_op(tmp_path: Path) -> None:
+    """A developer's own --fast run never drops pytest, whatever the 3rd arg is -- the dedupe
+    only applies to full/final in resolve_steps_for_mode()."""
+    proc = _gate(_make_repo(tmp_path), "--resolve-steps", "fast", "0", "1")
+    assert proc.returncode == 0, proc.stderr
+    assert "pytest" in proc.stdout.splitlines()
+
+
+@needs_tools
+def test_cache_cli_flags_parse_without_an_unknown_argument_error(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    proc = _gate(
+        repo,
+        "--full",
+        "--cache",
+        "--no-cache",
+        "--list",
+        HOME=str(_cache_home(repo)),
+        GATE_LOCK_FILE=str(tmp_path / "lock"),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "unknown argument" not in proc.stderr
+
+
+@needs_tools
+def test_timing_class_steps_run_before_eval_and_adversarial_eval_in_full_order(
+    tmp_path: Path,
+) -> None:
+    proc = _gate(_make_repo(tmp_path), "--resolve-steps", "full", "0", "0")
+    assert proc.returncode == 0, proc.stderr
+    order = proc.stdout.split()
+    assert order.index("erasure-scale") < order.index("eval")
+    assert order.index("latency") < order.index("eval")
+    assert order.index("latency") < order.index("adversarial-eval")
+    assert order.index("erasure-scale") < order.index("restart-check")
+    assert order.index("latency") < order.index("restart-check")
+
+
+# --- --timing state: atomic write, corrupt state, descendant sha, concurrent read ----------
+
+
+@needs_tools
+def test_timing_check_corrupt_state_file_is_a_clean_fail_not_a_crash(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    state = tmp_path / "state"
+    state.write_bytes(b"not-a-valid-state-file\n\x00binary-garbage\xff\n")
+    proc = _gate(repo, "--timing-check", "HEAD", GATE_TIMING_STATE_FILE=str(state))
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    assert "not PASS" in proc.stderr
+
+
+@needs_tools
+def test_timing_check_fails_when_the_recorded_sha_is_a_descendant_of_the_target(
+    tmp_path: Path,
+) -> None:
+    """The recorded PASS belongs to a commit NEWER than the one being promoted (on the SAME
+    linear history, unlike the sibling-branch case covered elsewhere) -- still not an
+    ancestor of the (older) target, so this must fail exactly like any other mismatch."""
+    repo = _make_repo(tmp_path)
+    _commit(repo, "base")
+    base = _rev_parse(repo)
+    (repo / "extra.txt").write_text("x\n", encoding="utf-8")
+    _commit(repo, "newer")
+    newer = _rev_parse(repo)
+    state = tmp_path / "state"
+    state.write_text(f"sha={newer}\nresult=PASS\nat=2026-12-25T00:00:00Z\n", encoding="utf-8")
+    proc = _gate(repo, "--timing-check", base, GATE_TIMING_STATE_FILE=str(state))
+    assert proc.returncode == 1
+    assert "not an ancestor" in proc.stderr
+
+
+@needs_tools
+def test_timing_state_write_is_atomic_under_concurrent_writers_and_readers(
+    tmp_path: Path,
+) -> None:
+    """Several real --timing runs (same state file, serialised by the shared gate lock) race
+    against several concurrent --timing-status reads (which never take that lock). Every read
+    must see either "absent" or a fully well-formed 3-line record -- never a half-written
+    file -- proving write_timing_state()'s temp-file-plus-rename is atomic."""
+    repo = _make_repo(tmp_path)
+    loadavg = tmp_path / "loadavg"
+    loadavg.write_text("0.1 0.1 0.1 1/1 1\n", encoding="utf-8")
+    state = tmp_path / "state"
+    lock = tmp_path / "lock"
+
+    def writer() -> subprocess.CompletedProcess[str]:
+        return _gate(
+            repo,
+            "--timing",
+            GATE_LOADAVG_FILE=str(loadavg),
+            GATE_TIMING_STEPS="secrets",
+            GATE_TIMING_STATE_FILE=str(state),
+            GATE_LOCK_FILE=str(lock),
+        )
+
+    def reader() -> subprocess.CompletedProcess[str]:
+        return _gate(repo, "--timing-status", GATE_TIMING_STATE_FILE=str(state))
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        writers = [pool.submit(writer) for _ in range(6)]
+        readers = [pool.submit(reader) for _ in range(10)]
+        writer_results = [f.result() for f in writers]
+        reader_results = [f.result() for f in readers]
+
+    for proc in writer_results:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    line_re = re.compile(r"^(sha=\S*|result=(PASS|FAIL|INCONCLUSIVE)|at=\S*)$")
+    for proc in reader_results:
+        out = proc.stdout.strip()
+        if "no --timing lane result recorded" in out:
+            continue
+        lines = out.splitlines()
+        assert len(lines) == 3, f"torn/partial read: {out!r}"
+        assert [line.split("=")[0] for line in lines] == ["sha", "result", "at"]
+        for line in lines:
+            assert line_re.match(line), f"corrupt line in a torn read: {line!r}"
+
+    final_lines = state.read_text(encoding="utf-8").splitlines()
+    assert len(final_lines) == 3

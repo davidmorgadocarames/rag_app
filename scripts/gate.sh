@@ -39,6 +39,22 @@
 #                                     --timing lane instead, never duplicated per train).
 #                                     Plain --full is unchanged and still runs every step.
 #   scripts/gate.sh --timing-status   prints the last recorded --timing result
+#   scripts/gate.sh ... --cache       OFF by default (plain --full/--only/--final behave
+#                                     exactly as before). With --cache, a named heavy step
+#                                     (eval, zap-baseline, security-headers, restart-check,
+#                                     backup-drill, the real --k8s steps) whose own declared
+#                                     fingerprint did not change since the last recorded PASS
+#                                     for this tree reuses that PASS ("PASS (reused from
+#                                     <sha>)") instead of running again; a FAIL is never
+#                                     reused (CACHE_STEPS below also lists `docker-prod`,
+#                                     added ahead of its own STEP_TABLE row landing). --full/
+#                                     --final with --cache also run only
+#                                     `ci-parity`, never the duplicate `pytest` (same test
+#                                     suite twice) -- a developer's own --fast is unaffected.
+#   scripts/gate.sh ... --no-cache    always wins over --cache, even passed together: every
+#                                     heavy step runs for real and the dedicated test suite is
+#                                     never dropped. Mandatory before a push to `main` and at a
+#                                     phase close (`--full --no-cache`).
 #
 # Gate log (C8c, T11c.E1): every real run's full output is also written to a file under
 # GATE_LOG_DIR (default ~/secrag-gate-logs) -- never under /tmp, which is tmpfs and is wiped
@@ -131,6 +147,11 @@ GATE_TIMING_MAX_LOAD="${GATE_TIMING_MAX_LOAD:-4}"
 # never sets it. Gives a test a deterministic window to rewrite GATE_LOADAVG_FILE between
 # two timing steps without racing the real (sub-second) step execution.
 GATE_TIMING_TEST_STEP_DELAY="${GATE_TIMING_TEST_STEP_DELAY:-0}"
+# scripts/gate_cache.py is stdlib-only (its own module docstring) -- it never needs the
+# backend venv that $PY points at, so the heavy-step cache uses a plain interpreter on PATH
+# instead of coupling it to resolve_venv()'s own (possibly failed) choice. GATE_CACHE_PY
+# overrides it (tests only).
+GATE_CACHE_PY="${GATE_CACHE_PY:-python3}"
 # F31 (2026-11-25): one seed per alembic head under $GATE_STATE/seeds/<head>/{seed.dump,
 # seed.meta} -- $GATE_STATE is shared across every worktree (MAIN_ROOT), so a single
 # top-level seed.dump/seed.meta broke every branch whose alembic head differed from
@@ -223,11 +244,11 @@ defence-suite    db 240
 migrations-roundtrip db 180
 backup-drill     db 300
 erasure-scale    db 600
+latency          seed 900
 restart-check    docker 900
 exam-env         seed 30
 eval             seed 1200
 adversarial-eval seed 120
-latency          seed 900
 e2e              seed 600
 security-headers db 300
 zap-baseline     db 600
@@ -249,6 +270,14 @@ is_step() { [ -n "$(step_field "$1" 1)" ]; }
 # test_password_reset.py) also measure wall-clock time but are a security control that must
 # always run, with their own jitter-tolerant design (ABBA-ordered, median of 3 trials); they
 # stay in `security-suite` and are deliberately NOT in this list.
+#
+# STEP_TABLE above deliberately places BOTH timing-class steps (erasure-scale, latency)
+# before the LLM-heavy steps (restart-check, exam-env, eval, adversarial-eval): a local LLM
+# run under `eval` drives CPU load far above GATE_TIMING_MAX_LOAD for a while after it
+# finishes, which made `latency` (it used to run right after `eval`/`adversarial-eval`) false-
+# FAIL on a correct commit in a manual --full/--only that runs both classes together -- never
+# an issue for the dedicated --timing lane itself (it only ever runs TIMING_STEPS on their
+# own), but a real false-FAIL risk whenever a plain --full interleaves the two.
 TIMING_STEPS="${GATE_TIMING_STEPS:-erasure-scale latency}"  # GATE_TIMING_STEPS: tests only
 is_timing_step() {
   local n
@@ -256,12 +285,13 @@ is_timing_step() {
   return 1
 }
 
-# resolve_steps_for_mode <mode> <exclude_timing 0|1>: one step name per line. The single
-# source of truth for "which steps does mode X run", shared by main() and the
-# --resolve-steps test-only introspection below -- `only` is NOT handled here (it has its
-# own user-supplied list + unknown-step validation in main()).
+# resolve_steps_for_mode <mode> <exclude_timing 0|1> <cache_enabled 0|1>: one step name per
+# line. The single source of truth for "which steps does mode X run", shared by main() and
+# the --resolve-steps test-only introspection below -- `only` is NOT handled here (it has
+# its own user-supplied list + unknown-step validation in main(): a caller that explicitly
+# asks for a step by name always gets it, never silently dropped).
 resolve_steps_for_mode() {
-  local mode="$1" exclude="${2:-0}" steps=() s
+  local mode="$1" exclude="${2:-0}" cache="${3:-0}" steps=() s
   case "$mode" in
     fast) mapfile -t steps < <(awk 'NF==3 && $2=="-" {print $1}' <<<"$STEP_TABLE") ;;
     full | final)
@@ -270,6 +300,14 @@ resolve_steps_for_mode() {
         local kept=()
         for s in "${steps[@]}"; do is_timing_step "$s" || kept+=("$s"); done
         steps=("${kept[@]}")
+      fi
+      if [ "$cache" -eq 1 ] 2>/dev/null; then
+        # A caller that enables the heavy-step cache also drops the plain `pytest` step: it
+        # is the exact same unit test suite `ci-parity` already runs, CI-strict -- running it
+        # twice only matters to a developer's own --fast, which never passes cache_enabled=1.
+        local kept2=()
+        for s in "${steps[@]}"; do [ "$s" = pytest ] && continue; kept2+=("$s"); done
+        steps=("${kept2[@]}")
       fi
       ;;
     k8s) mapfile -t steps < <(k8s_step_names) ;;
@@ -298,6 +336,24 @@ k8s-backup-objlock 60
 k8s_step_names() { awk 'NF==2 {print $1}' <<<"$K8S_STEP_TABLE"; }
 k8s_step_budget() { awk -v n="$1" 'NF==2 && $1==n {print $2}' <<<"$K8S_STEP_TABLE"; }
 is_k8s_step() { [ -n "$(k8s_step_budget "$1")" ]; }
+
+# Steps whose last recorded PASS the heavy-step cache (--cache, below) is allowed to reuse --
+# kept here as an explicit list, not derived from scripts/gate_cache.py at runtime, so a
+# surprising value coming back from that script never silently changes which STEP_TABLE/
+# K8S_STEP_TABLE rows this script treats as cacheable. scripts/gate_cache.py independently
+# refuses (prints UNDECLARED) for any step name it does not itself declare a fingerprint for,
+# so a mismatch between the two lists only ever falls back to running the step for real,
+# never to a silent cache hit.
+# docker-prod is not a STEP_TABLE row in this tree yet (a separate, in-review change adds
+# it) -- listed here ahead of time so it is cacheable from the moment that row lands; until
+# then it is simply never looked up (is_step()/step_field() never match a name STEP_TABLE
+# does not have, so run_step() never calls cache_try for it).
+CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
+is_cache_step() {
+  local n
+  for n in $CACHE_STEPS; do [ "$n" = "$1" ] && return 0; done
+  return 1
+}
 
 compose() { docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" "$@"; }
 
@@ -2584,16 +2640,23 @@ over_timing_load_threshold() {
 }
 
 # write_timing_state <sha> <result>: PASS/FAIL/INCONCLUSIVE for the exact sha the --timing
-# run started at (GATE_START_SHA) -- read back by --timing-status and --timing-check.
+# run started at (GATE_START_SHA) -- read back by --timing-status and --timing-check. Writes
+# a temp file in the SAME directory (guaranteed same filesystem) then renames it over the
+# real path: a concurrent reader (--timing-status/--timing-check, which never take the gate
+# lock) always sees either the old complete file or the new complete one, never a half-
+# written one -- `mv`/`rename(2)` within one filesystem is atomic, a plain `>` redirect is not.
 write_timing_state() {
-  local sha="$1" result="$2"
-  (umask 077 && mkdir -p "$(dirname "$GATE_TIMING_STATE")") 2>/dev/null
+  local sha="$1" result="$2" dir tmp
+  dir="$(dirname "$GATE_TIMING_STATE")"
+  (umask 077 && mkdir -p "$dir") 2>/dev/null
+  tmp="$(mktemp "$dir/.timing-lane.XXXXXX" 2>/dev/null)" || return 0
+  chmod 600 "$tmp" 2>/dev/null || true
   {
     printf 'sha=%s\n' "$sha"
     printf 'result=%s\n' "$result"
     printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  } >"$GATE_TIMING_STATE" 2>/dev/null
-  chmod 600 "$GATE_TIMING_STATE" 2>/dev/null || true
+  } >"$tmp" 2>/dev/null
+  mv -f "$tmp" "$GATE_TIMING_STATE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 }
 
 timing_state_field() { awk -F= -v k="$1" '$1==k {print $2}' "$GATE_TIMING_STATE" 2>/dev/null; }
@@ -2636,6 +2699,50 @@ timing_check() {
   return 0
 }
 
+# --- heavy-step result cache ------------------------------------------------------------
+# OFF by default: a plain --full/--only/--final run never looks at the cache store at all,
+# so its behaviour is exactly what it was before this existed. A caller opts in with --cache
+# (a merge train passes it). --no-cache always wins over --cache, even given together, so
+# the --full --no-cache check required before a push to `main` and at a phase close never
+# reuses anything, however it was invoked.
+CACHE_MODE=0       # set by --cache
+NO_CACHE_FLAG=0    # set by --no-cache
+cache_enabled() { [ "$CACHE_MODE" -eq 1 ] && [ "$NO_CACHE_FLAG" -eq 0 ]; }
+
+# cache_try <name>: iff caching is on AND `name` is in CACHE_STEPS AND scripts/gate_cache.py
+# reports a stored PASS for the current tree's fingerprint of that step, prints the reused
+# PASS line, appends it to RESULTS and returns 0 -- the caller skips running the step for
+# real. Any doubt at all (caching off, an undeclared/empty key, a gate_cache.py error) returns
+# 1 (run it for real); sets the global CACHE_KEY so a later cache_save call can still record
+# a real result for the same key.
+CACHE_KEY=""
+cache_try() {
+  local name="$1" hit reused
+  CACHE_KEY=""
+  cache_enabled && is_cache_step "$name" || return 1
+  CACHE_KEY="$("$GATE_CACHE_PY" "$REPO_ROOT/scripts/gate_cache.py" key "$name" --repo "$REPO_ROOT" \
+    --base-sha "$GATE_START_SHA" 2>/dev/null)"
+  [ -n "$CACHE_KEY" ] && [ "$CACHE_KEY" != UNDECLARED ] || { CACHE_KEY=""; return 1; }
+  hit="$("$GATE_CACHE_PY" "$REPO_ROOT/scripts/gate_cache.py" lookup "$name" "$CACHE_KEY" 2>/dev/null)" \
+    || return 1
+  reused="${hit#HIT }"; reused="${reused%% *}"
+  echo "  PASS (reused from $reused)"
+  RESULTS+=("$(printf '%-20s %-5s reused from %s' "$name" PASS "$reused")")
+  return 0
+}
+
+# cache_save <name> <status> <elapsed>: records a real PASS/FAIL once run_step has one, for a
+# step cache_try actually computed a key for (CACHE_KEY non-empty); a no-op otherwise --
+# caching off, the step not cacheable, an undeclared key, or a SKIP (scripts/gate_cache.py
+# only ever stores PASS/FAIL).
+cache_save() {
+  local name="$1" status="$2" elapsed="$3"
+  [ -n "$CACHE_KEY" ] || return 0
+  { [ "$status" = PASS ] || [ "$status" = FAIL ]; } || return 0
+  "$GATE_CACHE_PY" "$REPO_ROOT/scripts/gate_cache.py" record "$name" "$CACHE_KEY" "$status" \
+    --sha "$GATE_START_SHA" --duration "$elapsed" >/dev/null 2>&1 || true
+}
+
 # --- runner -----------------------------------------------------------------------------
 
 declare -a RESULTS=()
@@ -2647,6 +2754,7 @@ run_step() {
     budget="$(k8s_step_budget "$name")"
     echo ""
     echo "== $name (budget ${budget}s) =="
+    if cache_try "$name"; then return; fi
     t0=$SECONDS
     timeout -k 10 "$budget" bash "$SELF" --run-step "$name"
     rc=$?
@@ -2660,11 +2768,13 @@ run_step() {
     [ "$status" = FAIL ] && fail=1
     echo "  $status (${elapsed}s)"
     RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' "$name" "$status" "$elapsed" "$budget")")
+    cache_save "$name" "$status" "$elapsed"
     return
   fi
   budget="$(step_field "$name" 3)"
   echo ""
   echo "== $name (budget ${budget}s) =="
+  if cache_try "$name"; then return; fi
   t0=$SECONDS
   local need
   need="$(step_field "$name" 2)"
@@ -2688,6 +2798,7 @@ run_step() {
   [ "$status" = FAIL ] && fail=1
   echo "  $status (${elapsed}s)"
   RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' "$name" "$status" "$elapsed" "$budget")")
+  cache_save "$name" "$status" "$elapsed"
 }
 
 usage() { sed -n '2,39p' "$SELF" | sed 's/^# \{0,1\}//'; }
@@ -2710,6 +2821,8 @@ main() {
       --no-timing) exclude_timing=1 ;;
       --timing-status) mode=timing-status ;;
       --timing-check) shift; mode=timing-check; timing_check_target="${1:-}" ;;
+      --cache) CACHE_MODE=1 ;;
+      --no-cache) NO_CACHE_FLAG=1 ;;
       --list)
         echo "step             stack budget(s)"
         awk 'NF==3' <<<"$STEP_TABLE"
@@ -2718,6 +2831,8 @@ main() {
         echo ""
         echo "--k8s step        budget(s)  (needs an already-running k3d cluster)"
         awk 'NF==2' <<<"$K8S_STEP_TABLE"
+        echo ""
+        echo "heavy-step cache (off by default; --cache reuses an unchanged step's last PASS, --no-cache always disables it; --full/--final --cache also drop the duplicate pytest step): $CACHE_STEPS"
         return 0 ;;
       -h | --help) usage; return 0 ;;
       *) echo "unknown argument: $arg" >&2; usage >&2; return 2 ;;
@@ -2753,7 +2868,7 @@ main() {
       for name in "${steps[@]}"; do
         is_step "$name" || { echo "unknown step: $name (see --list)" >&2; return 2; }
       done ;;
-    *) mapfile -t steps < <(resolve_steps_for_mode "$mode" "$exclude_timing") ;;
+    *) mapfile -t steps < <(resolve_steps_for_mode "$mode" "$exclude_timing" "$(cache_enabled && echo 1 || echo 0)") ;;
   esac
   case "$mode" in
     full | only | k8s | final | timing) export GATE_MODE="$mode" ;;
@@ -2901,9 +3016,10 @@ case "${1:-}" in
     # Test-only re-entrant entry point, same shape as --resolve-seed-files:
     # prints the step list a real run of `--full`/`--timing`/etc. would use, with no
     # stack/venv/lock/log needed -- lets a test prove "which steps does mode X run" without
-    # actually running any of them.
+    # actually running any of them. Third argument mirrors --cache's own effect (dropping the
+    # duplicate pytest step for full/final) without needing a real cache store.
     shift
-    resolve_steps_for_mode "$1" "${2:-0}"
+    resolve_steps_for_mode "$1" "${2:-0}" "${3:-0}"
     exit 0
     ;;
   --migrations-chain12)

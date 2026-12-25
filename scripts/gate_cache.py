@@ -180,6 +180,19 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
     "k8s-policies": [],
     "k8s-restart-check": [],
     "k8s-eval": [],
+    # step_docker-prod() builds the production images and boots them with the real
+    # docker-compose.yml/compose.prod.yml (TLS included -- same "own compose files, not the
+    # gate stack" shape as restart-check above), then runs the blue/green switch and prod-boot
+    # verification scripts against them. Declared here ahead of its own STEP_TABLE row landing
+    # (a step gate_cache.py does not yet see in the tree is simply UNDECLARED -- always run,
+    # never a silent cache hit) so it is cacheable from the moment that row exists.
+    "docker-prod": [
+        "docker-compose.yml",
+        "compose.prod.yml",
+        "backend/Dockerfile",
+        "frontend/Dockerfile",
+        "scripts/docker/**",
+    ],
 }
 
 # Steps that boot the gate's own compose stack get compose.gate.yml added on top of their own

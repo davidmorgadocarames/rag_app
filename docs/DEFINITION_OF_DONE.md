@@ -325,6 +325,13 @@ are a human/agent checklist.
   an ancestor of the one being pushed, all FAIL — a red or missing timing lane blocks `main`
   regardless of what `--full`/CI say. On red, bisect the merge trains landed since the last
   green `--timing` run to find the regression.
+- **Heavy-step cache never reused before a push to `main` or at a phase close** — a merge
+  train opts into `--cache` (below), which can skip a heavy step whose own declared
+  fingerprint has not changed. The promotion/phase-close check is always `scripts/gate.sh
+  --full --no-cache`: every heavy step runs for real that time, so a promoted SHA is never
+  vouched for only on a reused result. If a step still fails there after being reused earlier
+  in a train, its fingerprint missed a file that actually matters — fix the fingerprint
+  (`scripts/gate_cache.py`) and record it as a process failure, not a one-off.
 - **Phase 15+ (untrusted-data wrapping, T15.4.1)** — any new piece of text a prompt sends to
   an LLM that did not come from our own fixed system-prompt constants (a retrieved chunk, a
   conversation summary/last turn, the user's own message, a corpus-derived hint) is wrapped
@@ -352,6 +359,8 @@ are a human/agent checklist.
 | `--timing` | once the machine is idle, at least nightly, and always before a push to `main` | runs ONLY the "timing" step class (`erasure-scale`, `latency` — the two steps whose own pass/fail assertion is a wall-clock threshold, so a busy machine can false-FAIL a correct commit). Refuses to start (clear message, non-zero exit) if the 1-min load average is above `GATE_TIMING_MAX_LOAD` (default 4, configurable); aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code 4 — never a PASS) if the load rises past that threshold between steps. Records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under `~/.cache/secrag/timing-lane.state` |
 | `--full --no-timing` | merge trains | same as `--full` minus the timing step class — the train runs the timing lane separately instead of repeating a 1 h+ `--full` over a false, load-caused FAIL. Plain `--full` is unchanged and still runs every step, timing included |
 | `--timing-status` / `--timing-check <commit-ish>` | — | prints the last recorded `--timing` result / fails (non-zero) unless that result is a `PASS` whose commit is an ancestor of (or equal to) the one given — absent state FAILs. The push-to-`main` gate requires this to pass for the commit being promoted |
+| `... --cache` | merge trains | OFF by default. A named heavy step (`eval`, `zap-baseline`, `security-headers`, `restart-check`, `backup-drill`, the live `--k8s` steps) whose own declared file fingerprint did not change since the last recorded PASS for this tree reuses that PASS ("`PASS (reused from <sha>)`") instead of running again; a `FAIL` is never reused. `--full`/`--final` with `--cache` also run only `ci-parity`, never the duplicate `pytest` step (same test suite, run twice otherwise) — a developer's own `--fast` is unaffected |
+| `... --no-cache` | mandatory before `main`/a phase close | always wins over `--cache`, even passed together: every heavy step runs for real and `pytest` is never dropped |
 
 Steps and time budgets (a step that exceeds its budget is killed and fails):
 
