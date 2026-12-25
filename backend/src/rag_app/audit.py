@@ -142,6 +142,28 @@ ANOMALY_EVENT_TYPES = frozenset(
     }
 )
 
+# Admin-action telemetry (soft dashboard signal, never a hard block on an admin):
+# ``EVENT_ADMIN_ACTION`` is one coarse event type covering every ``record_admin_action`` call
+# (``rag_app.admin_audit``), including harmless ones (``create_invite``, ``defence_lab_run``,
+# a non-accounts ``switch_set``). Counting the whole type would treat ordinary admin traffic
+# as anomalous, so the dashboard filters on the ACTION string this frozenset names instead of
+# adding ``EVENT_ADMIN_ACTION`` itself to ``ANOMALY_EVENT_TYPES``. Kept here (single source of
+# truth, same discipline as ``ANOMALY_EVENT_TYPES`` above) as the exact, explicit vocabulary of
+# destructive actions: erasing a user, blocking an IP, suspending a user and switching off a
+# feature via the request-log action route (``rag_app.api.admin_requests``) and the direct
+# erase-user route (``rag_app.api.admin``) -- each is stored as the literal action string, with
+# ``admin_audit.record_admin_action``'s own ``f"{action}:{target}"`` convention appending the
+# opaque target id after a colon, so a consumer matches on a ``"<action>:"`` prefix, never an
+# exact string.
+ADMIN_DESTRUCTIVE_ACTIONS = frozenset(
+    {
+        "erase_user",
+        "request_action:suspend_user",
+        "request_action:block_ip",
+        "request_action:switch_off_feature",
+    }
+)
+
 
 def ip_hmac(secret: str, ip: str) -> str:
     """``HMAC-SHA256(secret, ip)``, hex-encoded -- never the raw address (see the module

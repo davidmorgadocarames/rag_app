@@ -499,6 +499,9 @@ export interface AuditEventOut {
 
 export interface AdminAuditEventsResponse {
   events: AuditEventOut[];
+  // Soft signals, kept out of the `alerts` (incidents) list on purpose -- same
+  // `AdminAlertOut` shape, a separate array.
+  telemetry?: AdminAlertOut[];
 }
 
 export interface ErasureActionResponse {
