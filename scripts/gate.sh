@@ -189,6 +189,7 @@ manifests        - 90
 migration-guard  - 20
 frontend         - 600
 dependency-audit - 240
+third-party-licences - 30
 db-tests         db 300
 security-suite   db 180
 defence-suite    db 240
@@ -919,6 +920,17 @@ step_dependency-audit() {
   [ -d frontend/node_modules ] || { missing_tool "frontend/node_modules (npm ci)"; return; }
   frontend_lock_fresh || return
   "$PY" -m rag_app.devtools.dependency_audit --root "$REPO_ROOT"
+}
+
+# The AGPL/copyleft trip-wire regenerate+compare needs a real caller, not just its own
+# fixture tests -- otherwise docs/THIRD_PARTY_LICENSES.md only documents the state at
+# whatever moment someone last ran the generator by hand and silently drifts from there.
+# `--check` regenerates in memory (no write) and fails on drift against the committed file,
+# or on a newly flagged copyleft/proprietary/unknown package not yet named in README.md's
+# "Licences and attribution" section. Cheap (reads two lock files + README; no network, no
+# Docker), so it runs with the gate's own synced venv in the fast tier.
+step_third-party-licences() {
+  need_venv && "$PY" -m rag_app.devtools.third_party_licenses --root "$REPO_ROOT" --check
 }
 
 step_db-tests() {

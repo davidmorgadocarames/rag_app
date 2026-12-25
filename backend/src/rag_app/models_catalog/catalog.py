@@ -26,6 +26,13 @@ Dormant (X13): this is a plain-Python module -- nothing here for ``rag_app.stage
 to gate (that only governs routes/lifespan tasks/job steps, see that module's own docstring).
 ``rag_app.api.models``'s router is what ships ``stage="dormant"``; this module's own
 availability logic runs the same in every shape, and its tests do not need ``preview_all``.
+
+Each entry also carries ``performance``: a list of min-specs/expected-performance
+rows per (engine, quantisation), each tagged ``measured`` or ``approximate`` -- see
+:class:`PerformanceRow` and :func:`validate_catalogue_performance_claims`. An entry can be
+retired automatically after a failed per-model exam (``rag_app.models_catalog.exam_gate``) --
+never by editing this file, which stays a reviewed, human-changed-only artefact; only the
+``models:retire:<id>`` switch moves on its own.
 """
 
 from __future__ import annotations
@@ -68,6 +75,26 @@ class ModelLimits:
 
 
 @dataclass(frozen=True)
+class PerformanceRow:
+    """One min-specs/expected-performance figure for a (model, engine, quantisation)
+    combination. Metadata only, same status as :class:`ModelLimits` -- nothing in
+    the live pipeline reads this yet. ``evidence["kind"]`` is either ``"measured"`` (needs
+    ``gpu``, ``engine``, ``quant``, ``date``, ``report``) or ``"approximate"`` (needs
+    ``source``) -- checked by :func:`validate_catalogue_performance_claims`, the same
+    discipline :func:`validate_catalogue_eval_claims` already applies to ``eval_passed``.
+    Numeric fields are ``None`` when not yet estimated at all."""
+
+    engine: str
+    quantisation: str
+    min_vram_gb: float | None = None
+    min_ram_gb: float | None = None
+    context_tokens: int | None = None
+    ttft_ms: float | None = None
+    tokens_per_second: float | None = None
+    evidence: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ModelEntry:
     id: str
     label: str
@@ -76,6 +103,7 @@ class ModelEntry:
     eval_passed: bool
     evidence: dict[str, str] = field(default_factory=dict)
     limits: ModelLimits = field(default_factory=ModelLimits)
+    performance: tuple[PerformanceRow, ...] = field(default_factory=tuple)
 
 
 def _parse_limits(raw: dict[str, Any] | None) -> ModelLimits:
@@ -116,6 +144,32 @@ def _parse_evidence(raw: dict[str, Any]) -> dict[str, str]:
     return {str(key): _require_text(evidence, key) for key in evidence}
 
 
+def _parse_performance_row(raw: Any) -> PerformanceRow:
+    if not isinstance(raw, dict):
+        raise CatalogueError("catalogue performance row must be a mapping")
+    evidence = raw.get("evidence") or {}
+    if not isinstance(evidence, dict):
+        raise CatalogueError("catalogue performance row: 'evidence' must be a mapping")
+    return PerformanceRow(
+        engine=_require_text(raw, "engine"),
+        quantisation=_require_text(raw, "quantisation"),
+        min_vram_gb=raw.get("min_vram_gb"),
+        min_ram_gb=raw.get("min_ram_gb"),
+        context_tokens=raw.get("context_tokens"),
+        ttft_ms=raw.get("ttft_ms"),
+        tokens_per_second=raw.get("tokens_per_second"),
+        evidence={str(key): str(value) for key, value in evidence.items()},
+    )
+
+
+def _parse_performance(raw: Any) -> tuple[PerformanceRow, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise CatalogueError("catalogue entry 'performance' must be a list")
+    return tuple(_parse_performance_row(row) for row in raw)
+
+
 def _parse_entry(raw: dict[str, Any]) -> ModelEntry:
     if not isinstance(raw, dict):
         raise CatalogueError("catalogue entry must be a mapping")
@@ -127,6 +181,7 @@ def _parse_entry(raw: dict[str, Any]) -> ModelEntry:
         eval_passed=_require_flag(raw, "eval_passed"),
         evidence=_parse_evidence(raw),
         limits=_parse_limits(raw.get("limits")),
+        performance=_parse_performance(raw.get("performance")),
     )
 
 
@@ -145,6 +200,39 @@ def validate_catalogue_eval_claims(entries: tuple[ModelEntry, ...]) -> list[str]
             failures.append(
                 f"models_catalog: {entry.id!r} claims eval_passed=true with no evidence {missing}"
             )
+    return failures
+
+
+_MEASURED_PERFORMANCE_KEYS: tuple[str, ...] = ("gpu", "engine", "quant", "date", "report")
+_APPROXIMATE_PERFORMANCE_KEYS: tuple[str, ...] = ("source",)
+
+
+def validate_catalogue_performance_claims(entries: tuple[ModelEntry, ...]) -> list[str]:
+    """Every min-specs/performance figure is either ``"measured"`` (needs ``gpu``,
+    ``engine``, ``quant``, ``date``, ``report``) or ``"approximate"`` (needs ``source``) --
+    never a bare number with no evidence of where it came from. Same discipline, and same
+    real-gate caller, as :func:`validate_catalogue_eval_claims`."""
+    failures: list[str] = []
+    for entry in entries:
+        for row in entry.performance:
+            kind = row.evidence.get("kind")
+            if kind == "measured":
+                required = _MEASURED_PERFORMANCE_KEYS
+            elif kind == "approximate":
+                required = _APPROXIMATE_PERFORMANCE_KEYS
+            else:
+                failures.append(
+                    f"models_catalog: {entry.id!r} performance row "
+                    f"({row.engine}/{row.quantisation}) has evidence.kind {kind!r} -- must "
+                    "be 'measured' or 'approximate'"
+                )
+                continue
+            missing = [key for key in required if not row.evidence.get(key)]
+            if missing:
+                failures.append(
+                    f"models_catalog: {entry.id!r} performance row "
+                    f"({row.engine}/{row.quantisation}) claims {kind} with no evidence {missing}"
+                )
     return failures
 
 
