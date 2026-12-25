@@ -43,6 +43,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,128 @@ _GATE_STACK_FILES: list[str] = [
 # k8s-backup-objlock): any step driving a real k3d cluster depends on the manifests that
 # define what is actually deployed there.
 _K8S_BASE_FILES: list[str] = ["deploy/k8s/base/**", "deploy/k8s/overlays/**"]
+
+# --- restart-check's .env-value digest ----------------------------------------------------
+#
+# docker-compose.yml's `db-roles`/`migrate`/`backend` services are the ones restart-check's
+# own stack (scripts/restart_check.sh: `up backend`, which pulls in db-roles/migrate/mailpit
+# as dependencies) actually builds and boots. Their `environment:` blocks interpolate several
+# `${VAR}`/`${VAR:-default}`/`${VAR:?msg}` entries from an optional root .env or the process
+# environment (compose prefers the shell env over .env) -- a value change there can change
+# this step's outcome (e.g. AUTH_MODE, AUTH_ALLOW_OPEN_SIGNUP, DAILY_ANSWER_CAP) without any
+# TRACKED file changing.
+_RESTART_CHECK_ENV_SERVICES: tuple[str, ...] = ("db-roles", "migrate", "backend")
+
+# Credential-shaped names, by this repo's own naming convention (.env.example: CSRF_SECRET,
+# CLIENT_IP_HMAC_KEYS, DATA_MASTER_KEY, SECRAG_*_PASSWORD, ...) -- excluded below so a secret
+# VALUE is never read, not even to hash it. A suffix check (not a hand list of names)
+# generalises to any further credential added under the same convention.
+_SECRET_ENV_NAME_SUFFIXES: tuple[str, ...] = (
+    "_SECRET",
+    "_SECRETS",
+    "_KEY",
+    "_KEYS",
+    "_PASSWORD",
+    "_PASSWORDS",
+    "_TOKEN",
+    "_TOKENS",
+)
+
+_ENV_VALUE_SENTINEL = "<unset>"  # no .env file, or the name is absent from it/the process env
+
+_SERVICE_HEADER_RE = re.compile(r"^  (\S+):\s*$")
+_ENVIRONMENT_KEY_RE = re.compile(r"^    environment:\s*$")
+_COMPOSE_VAR_TOKEN_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:[:][-?][^}]*)?\}")
+
+
+def _is_secret_env_name(name: str) -> bool:
+    return name.endswith(_SECRET_ENV_NAME_SUFFIXES)
+
+
+def _compose_env_var_names(compose_text: str, service: str) -> list[str]:
+    """Variable names interpolated (`${VAR}`, `${VAR:-default}`, `${VAR:?msg}`) inside
+    `service`'s own `environment:` block of a docker-compose.yml's raw YAML text.
+
+    A line-based scan keyed on this repo's own fixed indentation (2-space service name,
+    4-space `environment:` key, >=6-space entries) rather than a YAML parser -- avoids a new
+    dependency for one narrow extraction. Returns [] if `service` or its `environment:` key
+    is not present.
+    """
+    in_service = False
+    in_env = False
+    names: list[str] = []
+    for line in compose_text.splitlines():
+        header = _SERVICE_HEADER_RE.match(line)
+        if header:
+            in_service = header.group(1) == service
+            in_env = False
+            continue
+        if not in_service:
+            continue
+        if _ENVIRONMENT_KEY_RE.match(line):
+            in_env = True
+            continue
+        if not in_env:
+            continue
+        if not line.strip():
+            continue
+        if not line.startswith("      "):  # dedent out of the environment: block
+            in_env = False
+            continue
+        names.extend(_COMPOSE_VAR_TOKEN_RE.findall(line))
+    return names
+
+
+def _restart_check_env_var_names(repo: Path) -> list[str]:
+    """Sorted, de-duplicated, non-secret variable names docker-compose.yml's restart-check
+    services actually interpolate (derived from the file itself every call -- never a
+    hand-maintained list, so it cannot drift from docker-compose.yml)."""
+    try:
+        compose_text = (repo / "docker-compose.yml").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    names: set[str] = set()
+    for service in _RESTART_CHECK_ENV_SERVICES:
+        names.update(_compose_env_var_names(compose_text, service))
+    return sorted(n for n in names if not _is_secret_env_name(n))
+
+
+def _env_file_values(env_path: Path, names: frozenset[str]) -> dict[str, str]:
+    """The last `NAME=value` assignment for each of `names` found in `env_path` (POSIX .env
+    syntax, no shell expansion) -- a narrow, per-name extraction: only lines whose key is
+    already in `names` are kept, never a bulk load of the file's other keys/values. Same
+    shape as scripts/gate.sh's own `resolve_ollama_host()`
+    (`sed -n 's/^OLLAMA_HOST=//p' "$MAIN_ROOT/.env"`), generalised to a caller-chosen name
+    set. Missing file -> {}."""
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    result: dict[str, str] = {}
+    for line in lines:
+        name, sep, value = line.partition("=")
+        if sep and name in names:
+            result[name] = value
+    return result
+
+
+def _restart_check_env_digest(repo: Path) -> str:
+    """sha256 over `name=value` for every name `_restart_check_env_var_names` returns, each
+    resolved from the process environment first (compose prefers it over .env), then the
+    optional root `.env`, then `_ENV_VALUE_SENTINEL`. Only this digest is ever exposed
+    (`key()`/`explain` below) -- the raw values themselves are never printed, stored or
+    logged anywhere."""
+    names = _restart_check_env_var_names(repo)
+    from_env_file = _env_file_values(repo / ".env", frozenset(names))
+    h = hashlib.sha256()
+    for name in names:
+        if name in os.environ:
+            value = os.environ[name]
+        else:
+            value = from_env_file.get(name, _ENV_VALUE_SENTINEL)
+        h.update(f"{name}={value}\n".encode())
+    return h.hexdigest()
+
 
 # name -> fingerprint glob list. fnmatch (not pathlib.Path.match / shell glob) does the
 # matching below, so `*` already crosses `/` -- `dir/**` and `dir/*` are equivalent here;
@@ -160,17 +283,17 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
     # uses its own compose files directly rather than the gate's compose.gate.yml, so these
     # are listed here rather than relying on _GATE_STACK_FILES.
     #
-    # Deliberately NOT fingerprinted: an optional root .env can override several of
-    # docker-compose.yml's `${VAR:-default}` entries this step's stack reads (e.g. AUTH_MODE,
-    # DAILY_ANSWER_CAP, AUTH_ALLOW_OPEN_SIGNUP) -- key() only ever hashes TRACKED content, so
-    # a host-local .env change would not bust this key. Not fixed here: the set of
-    # `${VAR:-default}` entries in docker-compose.yml is large and grows independently of
-    # this file, so a hardcoded allowlist of "the ones that matter" would itself be a second,
-    # unenforced source of truth that drifts the moment docker-compose.yml's own list changes
-    # -- worse than the gap it claims to close. The merge train runs from one controlled host
-    # with a known .env, not an arbitrary developer machine, which keeps the practical risk
-    # low; .env is also never readable for secret values here (key material, passwords) under
-    # any circumstance, which rules out the simplest "just hash the whole file" shortcut.
+    # An optional root .env (or the process environment, which compose prefers over .env) can
+    # override several of docker-compose.yml's `${VAR:-default}`/`${VAR:?}` entries this
+    # step's own services read (e.g. AUTH_MODE, DAILY_ANSWER_CAP, AUTH_ALLOW_OPEN_SIGNUP) --
+    # key() only ever hashes TRACKED content, so a host-local .env/env change would not bust
+    # this key by itself. key() additionally folds in a digest of those values (see
+    # `_restart_check_env_digest` below): the variable NAMES are parsed out of
+    # docker-compose.yml's own `db-roles`/`migrate`/`backend` services (never a hardcoded
+    # list, so it tracks that file automatically), credential-shaped names are excluded (never
+    # read a secret value, even to hash it), and only a sha256 digest of the rest is hashed in
+    # -- never the raw values, which stay out of the key string, `explain`'s output and any
+    # log line.
     "restart-check": [
         "backend/Dockerfile",
         "backend/Dockerfile.jobs",
@@ -337,13 +460,18 @@ def _glob_match(path: str, globs: list[str]) -> bool:
 def key(step: str, repo: Path, base_sha: str, tool_versions: str = "") -> str:
     """sha256 over the sorted (path, blob sha) pairs matching `step`'s fingerprint, plus
     `tool_versions` (caller-supplied, e.g. a container image digest -- not readable from git)
-    and the store schema version, so a schema change never collides with an old key."""
+    and the store schema version, so a schema change never collides with an old key.
+
+    `restart-check` additionally folds in `_restart_check_env_digest(repo)` -- see that
+    function's docstring and the fingerprint table's own comment above."""
     entries = matched_entries(step, repo, base_sha)
     h = hashlib.sha256()
     h.update(f"schema={SCHEMA_VERSION}\n".encode())
     h.update(f"tool_versions={tool_versions}\n".encode())
     for path, blob in entries:
         h.update(f"{blob}  {path}\n".encode())
+    if step == "restart-check":
+        h.update(f"env_digest={_restart_check_env_digest(repo)}\n".encode())
     return h.hexdigest()
 
 
@@ -514,6 +642,10 @@ def _cmd_explain(args: argparse.Namespace) -> int:
     print(f"matched {len(entries)} tracked file(s):")
     for path, blob in entries:
         print(f"  {blob}  {path}")
+    if args.step == "restart-check":
+        names = _restart_check_env_var_names(Path(args.repo))
+        shown = ", ".join(names) if names else "(none)"
+        print(f"restart-check .env/process-env value names (hashed, never shown): {shown}")
     print(f"key: {key(args.step, Path(args.repo), args.base_sha, args.tool_versions)}")
     return 0
 

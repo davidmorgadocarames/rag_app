@@ -142,7 +142,7 @@ def test_change_in_always_invalidate_set_misses_for_every_declared_step(
         assert gate_cache.lookup(step, key_b, cache_dir=cache_dir) is None
 
 
-# --- real-input coverage added by this block (gate-cache-fingerprints) -------------------
+# --- real-input coverage added by this fingerprint-completeness pass ---------------------
 #
 # Each test below targets one input the fingerprint table previously missed (an unrelated
 # file could change and the cache would still replay a stale PASS). Every case fails against
@@ -247,6 +247,191 @@ def test_restart_check_unrelated_file_does_not_invalidate(tmp_path: Path) -> Non
     key_b = gate_cache.key("restart-check", repo, sha_b)
     assert key_a == key_b
     assert gate_cache.lookup("restart-check", key_b, cache_dir=cache_dir) is not None
+
+
+# --- restart-check's ignored-.env-value digest --------------------------------------------
+#
+# docker-compose.yml's db-roles/migrate/backend services read several `${VAR:-default}`/
+# `${VAR:?}` entries from an optional root .env (or the process environment, which compose
+# prefers) -- key() folds a digest of those values into restart-check's own key. A minimal
+# synthetic docker-compose.yml (not the real repo's) keeps each case focused: one secret-named
+# var (SECRAG_APP_PASSWORD/DATA_MASTER_KEY/CLIENT_IP_HMAC_KEYS, by this repo's _SECRET/_KEY/
+# _PASSWORD suffix convention) and a few non-secret ones (ENV, AUTH_MODE, DAILY_ANSWER_CAP).
+
+# No literal "scheme://user:pass@host" connection string anywhere below (gitleaks'
+# secrag-postgres-url-with-password rule matches that shape even with a dev placeholder
+# password) -- only the `${VAR...}` interpolation forms this fixture actually needs to
+# exercise _compose_env_var_names().
+_MINIMAL_RESTART_CHECK_COMPOSE = """\
+services:
+  db:
+    image: pgvector/pgvector:pg16
+  db-roles:
+    image: pgvector/pgvector:pg16
+    environment:
+      SECRAG_APP_PASSWORD: ${SECRAG_APP_PASSWORD:?set it}
+  migrate:
+    build: ./backend
+    environment:
+      ENV: ${ENV:-prod}
+  backend:
+    build: ./backend
+    environment:
+      DATA_MASTER_KEY: ${DATA_MASTER_KEY:?set it}
+      AUTH_MODE: ${AUTH_MODE:-enterprise}
+      DAILY_ANSWER_CAP: ${DAILY_ANSWER_CAP:-1000}
+  frontend:
+    build: ./frontend
+    environment:
+      CLIENT_IP_HMAC_KEYS: ${CLIENT_IP_HMAC_KEYS:?set it}
+"""
+
+_ENV_DIGEST_ENV_VARS = (
+    "ENV",
+    "AUTH_MODE",
+    "DAILY_ANSWER_CAP",
+    "SECRAG_APP_PASSWORD",
+    "DATA_MASTER_KEY",
+    "CLIENT_IP_HMAC_KEYS",
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_env_digest_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """None of this suite's cases should be influenced by the real shell environment."""
+    for name in _ENV_DIGEST_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _commit_minimal_restart_check_repo(repo: Path) -> str:
+    return _commit(repo, {"docker-compose.yml": _MINIMAL_RESTART_CHECK_COMPOSE}, "minimal compose")
+
+
+@needs_git
+def test_restart_check_env_var_change_invalidates(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    cache_dir = tmp_path / "cache"
+    _init_repo(repo)
+    sha = _commit_minimal_restart_check_repo(repo)
+    key_a = gate_cache.key("restart-check", repo, sha)
+    gate_cache.record("restart-check", key_a, "PASS", sha, 1.0, cache_dir=cache_dir)
+
+    (repo / ".env").write_text("AUTH_MODE=dev\n", encoding="utf-8")
+    key_b = gate_cache.key("restart-check", repo, sha)
+
+    assert key_b != key_a, "a changed docker-compose.yml-interpolated .env value must invalidate"
+    assert gate_cache.lookup("restart-check", key_b, cache_dir=cache_dir) is None
+
+
+@needs_git
+def test_restart_check_unrelated_env_var_does_not_invalidate(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    cache_dir = tmp_path / "cache"
+    _init_repo(repo)
+    sha = _commit_minimal_restart_check_repo(repo)
+    key_a = gate_cache.key("restart-check", repo, sha)
+    gate_cache.record("restart-check", key_a, "PASS", sha, 1.0, cache_dir=cache_dir)
+
+    (repo / ".env").write_text("SOME_UNRELATED_SETTING=hello\n", encoding="utf-8")
+    key_b = gate_cache.key("restart-check", repo, sha)
+
+    assert key_b == key_a, "a .env var no restart-check service interpolates must not invalidate"
+    assert gate_cache.lookup("restart-check", key_b, cache_dir=cache_dir) is not None
+
+
+@needs_git
+def test_restart_check_secret_named_env_var_is_excluded_from_the_digest(tmp_path: Path) -> None:
+    """DATA_MASTER_KEY/SECRAG_APP_PASSWORD/CLIENT_IP_HMAC_KEYS are credential-shaped (this
+    repo's _KEY/_PASSWORD suffix convention) -- their VALUE is never read, so changing one
+    alone must not change restart-check's key."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    sha = _commit_minimal_restart_check_repo(repo)
+    key_a = gate_cache.key("restart-check", repo, sha)
+
+    (repo / ".env").write_text(
+        "DATA_MASTER_KEY=some-secret-value-one\n"
+        "SECRAG_APP_PASSWORD=some-secret-value-two\n"
+        "CLIENT_IP_HMAC_KEYS=some-secret-value-three\n",
+        encoding="utf-8",
+    )
+    key_b = gate_cache.key("restart-check", repo, sha)
+
+    assert key_b == key_a
+
+
+@needs_git
+def test_restart_check_missing_env_file_still_works(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    sha = _commit_minimal_restart_check_repo(repo)
+    assert not (repo / ".env").exists()
+
+    key_value = gate_cache.key("restart-check", repo, sha)
+
+    assert isinstance(key_value, str) and len(key_value) == 64  # sha256 hex digest, no crash
+
+
+@needs_git
+def test_restart_check_process_env_overrides_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """compose prefers the shell/process environment over an optional root .env -- the digest
+    must follow the same precedence."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    sha = _commit_minimal_restart_check_repo(repo)
+
+    (repo / ".env").write_text("AUTH_MODE=from-env-file\n", encoding="utf-8")
+    key_env_file = gate_cache.key("restart-check", repo, sha)
+
+    monkeypatch.setenv("AUTH_MODE", "from-process-env")
+    key_process_env = gate_cache.key("restart-check", repo, sha)
+    assert key_process_env != key_env_file
+
+    # Changing the (now-ignored) .env value while the process env var stays set must not
+    # move the key again -- the process env value wins outright, not merely "first write".
+    (repo / ".env").write_text("AUTH_MODE=a-different-env-file-value\n", encoding="utf-8")
+    key_process_env_again = gate_cache.key("restart-check", repo, sha)
+    assert key_process_env_again == key_process_env
+
+
+@needs_git
+def test_restart_check_env_value_never_appears_in_key_or_explain_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    sha = _commit_minimal_restart_check_repo(repo)
+    canary_value = "CANARY-" + "VALUE-SHOULD-NEVER-LEAK-9f3c2a"
+    (repo / ".env").write_text(
+        f"AUTH_MODE={canary_value}\nDATA_MASTER_KEY={canary_value}\n", encoding="utf-8"
+    )
+
+    key_value = gate_cache.key("restart-check", repo, sha)
+    assert canary_value not in key_value
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(GATE_CACHE_PY),
+            "explain",
+            "restart-check",
+            "--repo",
+            str(repo),
+            "--base-sha",
+            sha,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=str(repo),
+    )
+    assert canary_value not in proc.stdout
+    assert canary_value not in proc.stderr
+    captured = capsys.readouterr()
+    assert canary_value not in captured.out
+    assert canary_value not in captured.err
 
 
 @needs_git
