@@ -1,6 +1,6 @@
-// "Export my data" (T15.19.1, block dsar-export):
-// dormant until a reviewed promotion flips the backend's own registration to "launched" --
-// see bffRoutesFeatures.ts. Built on api.ts's own exported `request()` helper (same CSRF/
+// "Export my data" (T15.19.1, block dsar-export, dormant until a reviewed promotion flips the
+// backend's own registration to "launched" -- see bffRoutesFeatures.ts. Built on api.ts's own
+// exported `request()` helper (same CSRF/
 // wake-retry/same-origin-cookie machinery every other call in this codebase uses) instead of
 // editing api.ts itself -- the same "a future feature's own API-client file" pattern that
 // module's header comment names explicitly, and the one `frontend/lib/api/*.ts` files for

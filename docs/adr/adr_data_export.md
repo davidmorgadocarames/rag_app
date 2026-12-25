@@ -3,16 +3,15 @@
 - **Status:** Done. Ships **dormant** (X13, DEC-076): `rag_app.api.features.data_export`
   registers its router `stage="dormant"` — none of its three routes (`POST /account/export`,
   `GET /account/export/status`, `POST /account/export/download`) exist in the normal (prod)
-  shape until a reviewed promotion flips that one call site to `stage="launched"`. The page
-  itself (`frontend/app/account/export/page.tsx`) mirrors the same gate with its own
-  `PAGE_STAGE` constant + `notFound()`. Documented launch
-  target: **15-P** (prose only, not a `register_router`/code attribute — this block adds
+  shape until a reviewed promotion flips that one call site to `stage="launched"`. Documented
+  launch target: **15-P** (prose only, not a `register_router`/code attribute — this block adds
   no `rag_app.features.REGISTRY` entry at all, see "Self-reported boundaries" below). Frontend
   fragment (`frontend/lib/bffRoutesFeatures.ts`) mirrors the same stage, same "does not exist"
-  guarantee at the BFF layer.
-- **Branch:** `blk/dsar-export` (worktree-policy-v2); later hardened with
-  download-token removal, session binding, a fresh 2FA code at download, export completeness
-  and the page gate above.
+  guarantee at the BFF layer. The page itself (`frontend/app/account/export/page.tsx`) mirrors
+  the same gate with its own `PAGE_STAGE` constant + `notFound()`.
+- **Branch:** `blk/dsar-export` (worktree-policy-v2, DEC-074/075).
+- **Later hardened with:** download-token removal, session binding, a fresh 2FA code at
+  download, export completeness and the page gate above.
 - **Related:** the phase-22-scope cascade review
   sec. 2.1 point 3 (the decision this implements); `docs/adr/adr_phase06_gdpr_erasure.md`
   (crypto-shred, the same per-user data key this block reuses to encrypt the export's own
@@ -100,7 +99,7 @@ without being burned by someone else's problem. `consume_download_for_user` is o
 statement (a `FOR UPDATE`-locked CTE feeding an `UPDATE ... RETURNING` that reads the
 ciphertext it is about to erase in the same statement) that both claims the row and nulls the
 stored ZIP blob — never a SELECT-then-UPDATE. The old `download_token_hash`/
-`download_token_encrypted` columns remain on `data_exports` (expand-only, DEC-075) but are no
+`download_token_encrypted` columns remain on `data_exports` (expand-only) but are no
 longer written or read by this module.
 
 **Why the ZIP itself is encrypted at rest.** The built archive contains everything excluded
@@ -150,8 +149,8 @@ gives every other encrypted column.
 - **The frontend page's own `stage` gate has no live `previewAll` signal to read.** The BFF's
   route-handler (`frontend/app/api/[...path]/route.ts`) always calls `proxyToBackend` with
   the default `previewAll=false` — there is no wiring today from a real running instance into
-  a "preview-all" shape (same boundary `15-stream-fe`'s own ADR section already names for
-  `/chat/stream-v2`). `account/export/page.tsx`'s `PAGE_STAGE` constant is therefore checked
+  a "preview-all" shape (same boundary the streaming-v2 preview page's own ADR section already
+  names for `/chat/stream-v2`). `account/export/page.tsx`'s `PAGE_STAGE` constant is therefore checked
   with no `previewAll` argument either — the page stays a real 404 until a reviewed promotion
   edits that one constant to `"launched"`, exactly like the backend router's own
   `register_router(..., stage=...)` call site; this block's own e2e coverage

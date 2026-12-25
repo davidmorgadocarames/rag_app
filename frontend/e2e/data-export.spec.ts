@@ -1,4 +1,4 @@
-// T15.19.1 (block dsar-export), against the real, running app (scripts/gate.sh's step_e2e).
+// "Export my data", against the real, running app (scripts/gate.sh's step_e2e).
 //
 // (1) The dormant posture (X13): none of the three `/account/export*` routes exist through
 //     the BFF -- same zero-attack-surface guarantee `dormant.spec.ts`/`stream-v2.spec.ts`
