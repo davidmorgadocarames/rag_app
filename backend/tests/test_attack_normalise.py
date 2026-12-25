@@ -275,7 +275,7 @@ def test_normalise_run_dir_does_not_follow_a_symlinked_output_file(
     assert normalise.normalise_run_dir(tmp_path / "run") == []
 
 
-# -- DA-7: fragment redaction --------------------------------------------------------------
+# -- URL fragment redaction (OAuth-implicit-flow and bare opaque tokens) ------------------
 
 
 def test_url_or_route_redacts_secret_shaped_fragment_params(normalise: ModuleType) -> None:
@@ -304,7 +304,7 @@ def test_url_or_route_redacts_a_bare_opaque_token_fragment(normalise: ModuleType
     assert "REDACTED" in findings[0].url_or_route
 
 
-# -- DA-8: dedupe keys on the raw/canonical route, not the escaped display string ---------
+# -- dedupe keys on the raw/canonical route, not the escaped display string --------------
 
 
 def _zap_xss_raw(uri: str, evidence: str = "e") -> str:

@@ -523,7 +523,7 @@ def test_normalise_run_dir_does_not_follow_a_symlinked_tool_directory(tmp_path: 
     assert findings == []
 
 
-# -- DA-7: fragment redaction --------------------------------------------------------------
+# -- URL fragment redaction (OAuth-implicit-flow and bare opaque tokens) ------------------
 
 
 def test_url_or_route_redacts_secret_shaped_fragment_params() -> None:
@@ -558,7 +558,7 @@ def test_url_or_route_keeps_a_short_non_secret_fragment() -> None:
     assert findings[0].url_or_route == "http://t/docs#section1"
 
 
-# -- DA-8: dedupe keys on the raw/canonical route, not the escaped display string ---------
+# -- dedupe keys on the raw/canonical route, not the escaped display string --------------
 
 
 def _zap_xss_raw(uri: str, evidence: str = "e") -> str:
