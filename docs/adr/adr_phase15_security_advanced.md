@@ -1223,6 +1223,14 @@ deliberately separate, idempotent registries now own that:
   forever) spans both backend packages and both frontend extension points — the literal
   T15.10.1 done-when test (`test_registry_dummy_feature.py`) added the fixture's OWN files
   only, with no edit to any pre-existing file needed to wire it in on the backend.
+- **Fixed.** `rag_app.security_signoff`'s grandfather list is now a
+  frozen literal rather than a value recomputed from the registry at import time, so a new
+  launch always needs a real code-hash sign-off instead of inheriting one automatically; the
+  same fix gives every router registered through `rag_app.api.registry` a matching entry in
+  `rag_app.features.REGISTRY` (or an explicit allow-list entry), closing the related gap
+  where a feature with no registry entry at all was invisible to that check regardless of
+  its own stage. See `docs/adr/adr_phase15_dormant_mechanism.md` for the sign-off mechanism's
+  own design.
 
 **Self-reported boundary (frontend auto-discovery gap, written at design time per the
 DA-13-J2-1 rule).** The backend's `pkgutil` scan has no frontend equivalent without extra
@@ -1372,7 +1380,9 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
   that same fix had its own bug, fixed in 15-stream-be-fix (DA-15-stream-be-1, 2026-12-04),
   narrowed to a smaller, now genuinely-proven residual gap.**
   `generation._stream_answer_tokens` now routes every `StreamToken` delta through
-  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128`, chosen to
+  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128` at design
+  time, raised to 161 in the 2026-12-22 security review, block `sec-small-1`, to stay above the
+  widened email-domain-label bound — see `MAX_PII_MATCH_CHARS` in `guardrails.py` — chosen to
   cover the canary token — 32 hex chars — and the longest BOUNDED
   `guardrails.redact_personal_data` pattern, IBAN/card-or-id ~34-37 chars, with margin) is
   always held back and re-checked (`contains_canary`/`redact_personal_data`) before any text
@@ -1709,25 +1719,21 @@ not assumed):**
   variable nor an f-string placeholder is ever a literal secret) plus a handful of narrow
   literal allow-list regexes for the remaining doc/test placeholders — same convention as the
   pre-existing `rag:rag@` entry, never a path-level exemption.
-- `deploy/k8s/overlays/local/sealed-secrets.yaml`'s `JWT_SECRET` entry is a `kind:
-  SealedSecret` `encryptedData` value — ciphertext only decryptable by the k3d cluster's own
-  Sealed Secrets private key, which never leaves the cluster. **DA-15-E2-1 fix round
-  (2026-12-14):** the first version of this block allow-listed it by PATH
-  (`sealed-secrets.*\.yaml$`, unanchored) — the DA correctly flagged this as the exact
-  whole-file-exemption pattern DEBT-028 point (1) removed for `docker-compose.yml`: it would
-  have silently hidden a real plaintext secret pasted into the same file by mistake (e.g. a
-  forgotten `kubeseal` step), and the unanchored regex could grow to cover an unintended
-  future file. Replaced with a VALUE-SHAPE allow-list regex
-  (`[A-Za-z0-9+/]{300,}={0,2}`) in `.gitleaks.toml`'s `regexes`, scoped to the ciphertext
-  itself rather than any file: every live `encryptedData` value in the repo is 700+ base64
-  characters, while the longest real secret shape this repo's own rules/fixtures produce is
-  44 characters (a Fernet key) — proven by `backend/tests/test_devtools.py` against the real
-  `gitleaks` binary, both that the real file stays clean and that a real-looking secret
-  placed outside `encryptedData` in the same file is still caught. **Self-reported
-  boundary:** this is a length heuristic, not a cryptographic check — a hypothetical future
-  secret of 300+ unbroken base64 characters anywhere in the repo would also be allow-listed;
-  no real secret in this project is remotely that long (the next longest is two orders of
-  magnitude shorter), so the risk is theoretical, not practical, but it is not zero.
+- `deploy/k8s/overlays/local/sealed-secrets.yaml`'s `encryptedData` values are `kind:
+  SealedSecret` ciphertext — only decryptable by the k3d cluster's own Sealed Secrets
+  private key, which never leaves the cluster. The gitleaks allow-list for this ciphertext
+  checks BOTH the path (the one real sealed-secrets manifest, anchored, never any other
+  file) AND the line shape (an identifier, a colon, then a base64 run of 300+ characters
+  starting with the SealedSecret v2 ciphertext prefix `Ag`) — `condition = "and"` in
+  `.gitleaks.toml`. A real plaintext secret pasted into the same file (e.g. a forgotten
+  `kubeseal` step, so the value never got the `Ag` prefix), or a long base64 run anywhere
+  else in the repo, is still caught by whichever rule normally flags it — proven by
+  `backend/tests/test_devtools.py` against the real `gitleaks` binary (the real manifest
+  stays clean; an injected secret outside `encryptedData`, a base64 blob in an unrelated
+  file, and a non-`Ag`-prefixed blob at the same path are all still reported). An earlier
+  version of this allow-list exempted the base64 shape at ANY path, with no path check at
+  all — a long base64 run anywhere in the repo was allowed, not just in the one manifest
+  that actually needs it; this was fixed by adding the path condition described above.
 - The test fixtures proving the two new rules fire on a real-looking secret
   (`backend/tests/test_devtools.py`) are themselves literal secret-shaped strings in a
   tracked file — allow-listed by their exact value (same pattern as the pre-existing
@@ -1872,6 +1878,134 @@ SMTP hiccup (e.g. Mailpit's container not yet accepting connections right after 
 compose up`, which `_send()`'s own docstring documents as "never a 500") must not page
 anyone; 3+ failures inside 10 minutes, sustained for 5 minutes, is a real SMTP
 outage/misconfiguration.
+
+## 15-H-containers (2026-12-21) — Non-root + read-only containers, `.next` bundle secret scan, `server-only` BFF guards (T15.11.3)
+
+**Non-root images.** `backend/Dockerfile` now creates `secrag` (uid 10001, same convention as
+`Dockerfile.jobs`). The user is created right BEFORE the reranker download step (T11.4.2),
+together with its cache dir `HF_HOME=/app/.cache/huggingface` (moved from the default
+`/root/.cache`), and the download itself runs as uid 10001 — so the user owns exactly
+`$HF_HOME` and nothing else. Everything copied afterwards (`src/`, `migrations/`,
+`alembic.ini`) stays root-owned and world-readable: the runtime user can read but never
+rewrite app code, even where the root FS is not read-only (ACA). A first version ran a final
+`chown -R secrag:secrag /app` after `COPY src` instead (DA-15-H-containers-1): on overlayfs
+that copies the whole ~2.2 GB snapshot into a new layer (image 4.6 → 6.7 GB) and, sitting
+after `COPY src`, re-ran on every commit — defeating DA-11bC-1's cached download layer.
+`test_backend_image.py` now forbids any recursive `chown`/`COPY --chown` and pins the order
+user → `USER 10001` → download → `COPY src`. `frontend/Dockerfile` uses `node:22-slim`'s own
+built-in `node` user, declared NUMERICALLY (`USER 1000:1000`, DA-15-H-containers-3): k8s
+`runAsNonRoot` can only verify a numeric uid and refuses to start a pod whose image names a
+user.
+
+**Read-only root FS.** `docker-compose.yml` sets `read_only: true` on `backend`, `frontend`,
+`migrate`, `purger`, `audit-retention` (a `/tmp` tmpfs on each) and on `db-roles` (`user:
+postgres`, no tmpfs — the role script never writes to disk). `purger` additionally keeps its
+pre-existing `./.tombstones` bind mount (the one directory it is actually supposed to write
+to). Verified empirically, not assumed: `docker build` + `docker run --rm --network none
+--read-only --tmpfs /tmp --user 10001:10001` against the real `backend/Dockerfile` still
+reranks offline successfully — the CrossEncoder's own cache-read file lock under
+`HF_HOME/hub/.locks/**` (huggingface_hub takes a lock even on a pure cache READ) did not need
+a NEW write once that lock file already existed from the image build, so no second,
+lock-specific tmpfs mount was needed. `frontend`'s standalone server answers its health
+endpoint the same way (no ISR, no `next/image` optimisation in this app, confirmed by `grep`
+— neither writes to `.next` at run time).
+
+**`.next` built-bundle secret scan (the row's own Done-when).** `step_gitleaks` (and CI's own
+`gitleaks` job) only ever scan TRACKED/staged files — the Next.js build output under
+`frontend/.next` is git-ignored by design and never reaches either. A secret accidentally
+baked into it at build time — most importantly a real value behind a `NEXT_PUBLIC_` variable,
+which Next inlines into the CLIENT bundle (`frontend/.next/static`) and ships to every
+browser — would otherwise never fail the gate. `scripts/gate/bundle_secret_scan.sh <dir>`
+closes that gap: `gitleaks detect --no-git --source <dir>`, reusing the EXACT gitleaks binary
+`pre-commit` already built for `step_gitleaks` rather than a second, separately-pinned copy —
+the binary-vs-action drift class F109 already found once. The binary is resolved through
+pre-commit's own repo database by (repo, the `.pre-commit-config.yaml` `rev:`), never "the
+first `golangenv-default/bin/gitleaks` in the cache" (DA-15-H-containers-6: older revs stay
+cached until `pre-commit gc` and one could stand in for the pin); a source-built hook binary
+reports no version of its own, so that database key is the only reliable pin, and a missing
+pinned rev is a missing tool (FAIL under `--full`, SKIP under `--fast`).
+A NEXT_PUBLIC_ value lands in a minified chunk as a BARE string literal — the variable name
+is gone, so the repo's name-anchored `secrag-data-master-key` rule cannot fire on it
+(DA-15-H-containers-2). Two additions cover that: a bundle-only rule
+(`secrag-bundle-bare-fernet-key`) for a quoted 43-char urlsafe-base64 + `=` literal (the
+shape of every Fernet key in this app, `DATA_MASTER_KEY` included; entropy ≥ 3.5) — kept out
+of the root `.gitleaks.toml`, where the name rule is the precise one — and a build-time check,
+`bundle_secret_scan.sh --env frontend`, run in `step_frontend` BEFORE `npm run build`: every
+`NEXT_PUBLIC_*` variable in the environment and in `frontend/.env*` (never `*.example`) is
+written to a private temp file and scanned with the same rules (values never printed), so a
+secret-shaped value fails before Next can inline it. The app uses no `NEXT_PUBLIC_` variable
+today (T12.1.7), so that check normally scans zero variables. Wired into `step_frontend`, right
+after `npm run build`, against the real `frontend/.next`. A real `docker build`/`npm run
+build` of this block's own images, scanned clean; planting a 44-char fake `DATA_MASTER_KEY`-
+shaped value into the built output made the same scan fail (exit 1) — the pytest suite
+(`backend/tests/test_bundle_secret_scan_sh.py`) proves the same thing on a throwaway
+directory, generating the fake key at runtime (never a literal in the tracked test file,
+F107/F109). The scan's own config, `scripts/gate/bundle_secret_scan.gitleaks.toml`, extends
+the repo's `.gitleaks.toml` and allow-lists one class of noise specific to a built `.next`
+tree: Next.js's own internal preview/prerender signing metadata (`prerender-manifest.json`,
+`preview-props.json`, `server-reference-manifest.json`, `.rscinfo`, `.previewinfo`) — a
+random key Next generates itself at every build, unrelated to any app secret, which the
+default `generic-api-key` rule otherwise flags by shape alone; these filenames only exist
+inside `.next` (git-ignored), so the allow-list can never weaken the tracked-file scan.
+
+**`server-only` guards on the BFF modules.** `bffConfig.ts`, `bffProxy.ts`, `bffRoutes.ts`,
+`bffRoutesFeatures.ts` each throw at module-evaluation time when `typeof window !==
+"undefined"` — defence in depth against a future bundler mistake that pulls one of them into
+a client component (which would otherwise risk inlining `BACKEND_URL`/signing-key handling
+into the client bundle). This is a deliberate few-line guard, not the npm `server-only`
+package: these four files are "plain TypeScript, no Next.js imports" by design (their own
+header comments), tested directly with `node --test`; adding the real `server-only` package
+would have added a new `frontend/package.json`/`package-lock.json` dependency outside this
+block's declared `touches` for a guarantee this repo does not otherwise need yet (none of
+these modules is imported by any client component today — confirmed by `grep`). The throw
+alone is runtime-only — by the time it fires in a browser the module is already in the
+client bundle — so the build-time half (DA-15-H-containers-4) is
+`frontend/lib/bffClientImports.test.ts`: it walks every `"use client"` file's imports
+(`@/` and relative, transitively, `import type` excluded since TypeScript erases it) and
+fails `npm test` — hence the gate's `frontend` step, before `next build` — if any of them
+reaches `lib/bff*`. A node test rather than an ESLint `no-restricted-imports` rule: it also
+catches the transitive case (client file → helper → bff module) and keeps
+`eslint.config.mjs` untouched. The runtime guard is proven per module by
+`frontend/lib/bffServerOnly.test.ts` (DA-15-H-containers-5): ES modules evaluate their
+dependencies first, so a plain `window = {}` + `import("./bffProxy.ts")` would reject with a
+DEPENDENCY's error and stay green without bffProxy's own guard. Each module is therefore
+imported under a unique `?serverOnlyProbe=` URL with `window` defined only while that URL is
+on the call stack, and the rejection must carry that module's own message.
+
+**Self-reported boundaries.**
+- **The bare-literal bundle rule knows one shape.** `secrag-bundle-bare-fernet-key` matches
+  the Fernet-key shape only; a different bare secret (a random hex token, a password) inlined
+  without its name would still pass the post-build scan unless gitleaks' default/prefix rules
+  recognise it (AWS/GitHub/PEM/JWT/postgres URLs do). The `--env` pre-build check narrows the
+  gap for the only inlining path Next has (`NEXT_PUBLIC_*`), but it too judges values by the
+  same rules — the real control remains "no `NEXT_PUBLIC_` secrets", which the BFF design
+  (T12.1.7) already enforces by having none.
+- **The client-import walker is regex-based.** It reads `import … from "…"`, side-effect and
+  literal dynamic imports; a computed `import(variable)` or a `require()` in a client file is
+  not followed (neither is used in this codebase).
+- **Third-party images unchanged.** `db` (pgvector/pgvector), `ollama`, `mailpit`,
+  `prometheus`, `alertmanager`, `node-exporter` keep their own images' default user/FS mode —
+  changing those would mean maintaining a fork of each upstream Dockerfile, outside this
+  block's `touches` and this row's own scope (backend/frontend/jobs images + compose). The one
+  exception fixed here, `db-roles`, was a clear, low-risk gap this block happened to find: it
+  overrides the pgvector image's own entrypoint (which normally re-execs itself as `postgres`
+  via `gosu`) with a plain `bash` call, so without the new `user: postgres` it would have run
+  AS ROOT.
+- **`deploy/k8s/**` untouched by design.** `adr_phase16_kubernetes.md`'s own 16-C section
+  already defers the `run-as-non-root`/`no-read-only-root-fs` kube-linter exceptions to
+  "T16.4.2/16-E" — this block is that prerequisite (non-root, RO-FS-compatible images), never
+  the k8s-level enforcement itself. 16-E still needs to set `securityContext.runAsNonRoot: true`
+  / `readOnlyRootFilesystem: true` (+ matching `fsGroup`/volume mounts for `migrate`'s Job,
+  `purge-cronjob`/`audit-retention-cronjob`) on the manifests and re-run the kube-linter/PSA
+  restricted proof on an actual cluster — not re-proven here (Docker Compose only).
+  `scripts/db/backup_drill.sh`-triggered Jobs and the CNPG/Valkey/Prometheus sidecars are also
+  untouched for the same reason.
+- **`BlobExport`'s own `tempfile.TemporaryDirectory()` (Azure path, `rag_app/purger.py`) not
+  exercised under read-only.** The local compose `purger` service uses the `LocalExport` path
+  (writes straight into the `/tombstones` bind mount); `BlobExport` is reachable only with an
+  Azure Blob client configured, never through local compose. If a future local target ever
+  wires that path in, it will need its own `/tmp` write target — already provided by the
+  `/tmp` tmpfs this block added, but not proven against that specific code path.
 
 ## `asvs-crypto` (2026-12-22) — crypto inventory, key-management policy, crypto agility (ASVS V11.1.1/V11.1.2/V11.2.2)
 

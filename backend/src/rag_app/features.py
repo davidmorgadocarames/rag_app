@@ -146,6 +146,19 @@ class FeatureEntry:
     # WARNING (never a hard failure outside `--final`) the moment `CURRENT_PROMOTION` is at
     # or past this id and the feature is still dormant.
     launch_target: str | None = None
+    # One (English, Spanish) sentence fragment for the CHAT ASSISTANT's own "what can you
+    # do?" answer -- `None` for every entry that is
+    # not a conversational capability worth naming there (most of the registry: infra,
+    # quality probes, account/auth management, abuse/admin/browser-security concerns are
+    # real features, but not something the chat assistant itself would claim when asked what
+    # IT can do). `{domain}` is filled in by the caller from the active `CorpusProfile`, same
+    # placeholder convention `assistant.identity.identity_reply` already uses. Which ids get
+    # one is a reviewed, documented judgment call (`assistant.identity.
+    # _USER_FACING_CAPABILITY_IDS`'s own docstring) -- `test_features_capabilities.py`'s
+    # drift test fails the moment one of those ids has no sentence here, so the judgment call
+    # itself can drift (an id added/removed from that list) without ever silently shipping an
+    # empty capability line.
+    user_capability: tuple[str, str] | None = None
 
 
 def is_live(entry: FeatureEntry, *, preview_all: bool = False) -> bool:
@@ -213,14 +226,20 @@ def iter_routes(app: FastAPI) -> list[object]:
     return flat
 
 
-def route_probe(method: str, path: str) -> HealthProbe:
+def route_probe(method: str, path: str, *, preview_all: bool = False) -> HealthProbe:
     """Confirms a route is actually registered on the live app (table lookup only, no HTTP
-    call -- building the app does not start the DB/model warm-up a real request would)."""
+    call -- building the app does not start the DB/model warm-up a real request would).
+    ``preview_all=True`` is for a DORMANT feature's own probe: the prod shape never mounts a
+    dormant route at all, so a plain ``route_probe`` on one would always read ``down`` --
+    not a real outage, just the feature correctly not being live yet. Checking the
+    preview-all shape instead answers the question this probe actually exists for ("is the
+    route genuinely wired, code-wise") without the admin dashboard mistaking "not launched"
+    for "broken"."""
 
     def _probe() -> HealthProbeResult:
         from rag_app.api.app import create_app
 
-        app = create_app()
+        app = create_app(preview_all=preview_all)
         for route in iter_routes(app):
             methods = getattr(route, "methods", None) or ()
             if getattr(route, "path", None) == path and method in methods:
@@ -605,6 +624,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # since the health probe above names it directly as this entry's real backing code.
         modules=("rag_app.api.conversations", "rag_app.retrieval"),
         docs="docs/TRD.md",
+        user_capability=(
+            "answer questions grounded in {domain}, with citations",
+            "responder preguntas basándome en {domain}, con citas",
+        ),
     ),
     FeatureEntry(
         id="rag-rerank",
@@ -629,6 +652,12 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=module_probe("rag_app.generation", "_ABSTENTION_TEXT"),
         docs="docs/TRD.md",
+        user_capability=(
+            "tell you honestly when something is not covered in {domain}, instead of "
+            "making an answer up",
+            "decirte con honestidad cuando algo no está cubierto en {domain}, en lugar "
+            "de inventar una respuesta",
+        ),
     ),
     FeatureEntry(
         id="rag-chitchat",
@@ -637,6 +666,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         status="enabled",
         health_probe=module_probe("rag_app.generation", "_CHITCHAT_REPLY"),
         docs="docs/TRD.md",
+        user_capability=(
+            "chat casually (greetings, thanks, small talk)",
+            "charlar de forma distendida (saludos, agradecimientos, charla informal)",
+        ),
     ),
     FeatureEntry(
         id="rag-sse-token-usage",
@@ -648,6 +681,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # never per-user/per-conversation (see metrics.ESTIMATED_COST_TOTAL's own docstring).
         metrics=("secrag_estimated_cost_total",),
         docs="docs/TRD.md",
+        user_capability=(
+            "stream the answer live, as it is generated",
+            "mostrar la respuesta en directo, a medida que se genera",
+        ),
     ),
     FeatureEntry(
         id="rag-agentic-router",
@@ -680,6 +717,12 @@ REGISTRY: tuple[FeatureEntry, ...] = (
             "secrag_router_fallback_total",
         ),
         docs="docs/adr/adr_phase14_assistant.md",
+        user_capability=(
+            "remember the earlier part of this conversation, so you can ask a follow-up "
+            "question",
+            "recordar la parte anterior de esta conversación, para que puedas hacer una "
+            "pregunta de seguimiento",
+        ),
     ),
     FeatureEntry(
         id="rag-answer-cache",
@@ -708,11 +751,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # (a reviewed commit, per X13) is therefore the ONLY change needed to turn the
         # cache on for real traffic.
         stage="dormant",
-        # T15.10.6 (DA-cache-A-3): the cache is expected to actually get called from
-        # `generation.py` by block 15-D, a hard dependency of the `15-P` promotion -- so
-        # `15-P` is the honest `launch_target` (the gate warns, never fails, if `15-P` is
-        # reached and this is still dormant).
-        launch_target="15-P",
+        # Moved later -- the cache needs the singleflight/shared-store (Valkey) hardening
+        # landing before it is safe to turn on for real traffic, so the gate warns, never
+        # fails, only once that later promotion is reached and this is still dormant.
+        launch_target="16b-P",
     ),
     # --- Quality ---------------------------------------------------------------------
     FeatureEntry(
@@ -893,6 +935,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # `DELETE /account` is defined in `api.auth`.
         modules=("rag_app.api.auth",),
         docs="docs/adr/adr_phase06_gdpr_erasure.md",
+        user_capability=(
+            "delete your account and your data on request",
+            "eliminar tu cuenta y tus datos si lo solicitas",
+        ),
     ),
     FeatureEntry(
         id="privacy-deletion-replay",
@@ -1012,6 +1058,112 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         modules=("rag_app.api.admin",),
         docs="docs/security/THREAT_MODEL.md",
     ),
+    # --- Watched-list completeness: every `register_router` id that
+    # ships real product code now has a matching REGISTRY entry too, so a future launch of
+    # any of these is checked by `check_signoffs` instead of being structurally invisible to
+    # it (see `NOT_IN_REGISTRY` below for the handful of ids that deliberately stay off this
+    # list). Every entry below keeps `stage="dormant"` as it is registered today -- nothing
+    # here is launched by this change.
+    FeatureEntry(
+        id="streaming-v2",
+        name="Streaming v2 (durable chat-turn tasks, SSE replay + stop)",
+        phase="15",
+        status="enabled",
+        health_probe=route_probe("POST", "/stream/v2/chat", preview_all=True),
+        metrics=("secrag_rate_limit_hits_total",),
+        router_tags=("streaming-v2",),
+        modules=("rag_app.api.features.stream_v2",),
+        docs="docs/adr/adr_phase15_streaming_v2.md",
+        stage="dormant",
+        # No promotion has actually claimed this feature yet (its own ADR says so
+        # explicitly) -- left unset rather than guessed; the gate's overdue-target warning
+        # simply never fires for it until a real promotion is named here.
+        launch_target=None,
+    ),
+    FeatureEntry(
+        id="models-catalog",
+        name="Model catalogue + per-conversation model choice",
+        phase="15",
+        status="enabled",
+        health_probe=route_probe("GET", "/models", preview_all=True),
+        metrics=("secrag_rate_limit_hits_total",),
+        router_tags=("models-catalog",),
+        modules=("rag_app.api.models",),
+        docs="docs/adr/adr_phase15_model_catalog.md",
+        stage="dormant",
+        launch_target="16b-P",
+    ),
+    FeatureEntry(
+        id="docgen-bucket",
+        name="Document-generation token bucket (admin-editable, web + MCP)",
+        phase="17",
+        status="enabled",
+        health_probe=route_probe("GET", "/admin/doc-bucket/{user_id}", preview_all=True),
+        metrics=("secrag_rate_limit_hits_total",),
+        # Both routes already use the pre-existing "admin" tag (claimed by `admin-api`
+        # above) rather than a feature-specific one -- no new `router_tags` claim needed.
+        modules=("rag_app.api.features.doc_bucket",),
+        docs="docs/adr/adr_phase17_docgen_bucket.md",
+        stage="dormant",
+        launch_target="17-P",
+    ),
+    FeatureEntry(
+        id="data-export",
+        name='GDPR/UK GDPR "export my data" (ZIP, one-use download link)',
+        phase="15",
+        status="enabled",
+        health_probe=route_probe("POST", "/account/export", preview_all=True),
+        metrics=("secrag_rate_limit_hits_total",),
+        router_tags=("data-export",),
+        modules=("rag_app.api.data_export",),
+        docs="docs/adr/adr_data_export.md",
+        stage="dormant",
+        launch_target="15-P",
+    ),
+    FeatureEntry(
+        id="inactive-accounts",
+        name="Inactive-account lifecycle (warn / deactivate / crypto-erase)",
+        phase="15",
+        status="enabled",
+        health_probe=module_probe("rag_app.accounts.inactivity", "account_status"),
+        metrics=("secrag_rate_limit_hits_total",),
+        # Both routes already use the pre-existing "identity"/"admin" tags -- no new
+        # `router_tags` claim needed.
+        modules=("rag_app.api.features.inactivity", "rag_app.accounts.inactivity"),
+        docs="docs/adr/adr_phase15_inactive_accounts.md",
+        # Already live (registered `stage="launched"` since it shipped) -- grandfathered in
+        # `rag_app.security_signoff._GRANDFATHERED_IDS` alongside `auth-closed-signup`, not
+        # given a real sign-off retroactively (see that module's own comment).
+    ),
+)
+
+# Every id ever passed to `rag_app.api.registry.register_router` that is deliberately NOT a
+# `REGISTRY` entry above -- checked by `test_feature_registry_coverage.py` so a FUTURE
+# router can never again launch invisibly to `security_signoff.check_signoffs` (the gap
+# this list closes). Two kinds of id live here, never confused:
+#   - "dummy-feature": the permanent dormant-forever test fixture (`docs/DORMANT_FEATURES.md`)
+#     -- never meant to have a REGISTRY entry, by design.
+#   - every "core" router registered directly in `api.app.create_app()` before the
+#     per-feature `REGISTRY` convention existed (`auth`, `conversations`, `csp-report`,
+#     `wake`, `admin`, `me-features`) plus the two admin-panel features whose own discovery
+#     shim predates this fix (`reqpanel`, `switches`) -- all already covered by the OLDER,
+#     separate `router_tags` tag-claim check (`check_registry`'s check 1), just never under
+#     a 1:1 id match with a `REGISTRY` entry. Frozen here rather than retrofitted (same
+#     "freeze what already exists, enforce the rule for what's new" reasoning as
+#     `security_signoff._GRANDFATHERED_IDS`): giving each of these eight a full REGISTRY
+#     entry (probe + metric + doc) is real, separate product work, not part of this fix.
+NOT_IN_REGISTRY: frozenset[str] = frozenset(
+    {
+        "dummy-feature",
+        "auth",
+        "conversations",
+        "csp-report",
+        "wake",
+        "admin",
+        "me-features",
+        "reqpanel",
+        "switches",
+    }
 )
 
 
@@ -1809,6 +1961,71 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
         e2e=(),
         mode="mutating",
     ),
+    # --- Watched-list completeness ---------------------------------------------------------
+    "streaming-v2": FeatureDoc(
+        page="N/A today -- no page of its own; dormant (X13), reachable only with"
+        " create_app(preview_all=True)",
+        prerequisites="auth; owns the conversation the task belongs to",
+        steps="POST /stream/v2/chat to start a task, GET /stream/v2/{task_id} to follow its"
+        " SSE events (Last-Event-ID replay), POST /stream/v2/{task_id}/stop to cancel",
+        observable="unit/API tests pass (backend/tests/test_stream_v2_api.py); a plain 404"
+        " on all three routes outside preview-all",
+        key_files=(
+            "backend/src/rag_app/api/features/stream_v2.py",
+            "backend/src/rag_app/streaming/runner.py",
+            "backend/src/rag_app/streaming/events.py",
+        ),
+    ),
+    "models-catalog": FeatureDoc(
+        page="N/A today -- no page of its own; dormant (X13), reachable only with"
+        " create_app(preview_all=True)",
+        prerequisites="auth; owns the conversation for the per-conversation routes",
+        steps="GET /models for the offered list; GET/PATCH"
+        " /conversations/{conversation_id}/model to read/set a conversation's model",
+        observable="unit/API tests pass; a plain 404 on all three routes outside preview-all",
+        key_files=(
+            "backend/src/rag_app/api/models.py",
+            "backend/src/rag_app/models_catalog/catalog.py",
+        ),
+    ),
+    "docgen-bucket": FeatureDoc(
+        page="N/A today -- no page of its own; dormant (X13), reachable only with"
+        " create_app(preview_all=True)",
+        prerequisites="auth; role=admin; MFA step-up; CSRF (for the write route)",
+        steps="GET /admin/doc-bucket/{user_id} to read both channels' state; PUT"
+        " /admin/doc-bucket/{user_id}/{channel} to set custom capacity/refill limits",
+        observable="unit/API tests pass; a plain 404 on both routes outside preview-all",
+        key_files=(
+            "backend/src/rag_app/api/features/doc_bucket.py",
+            "backend/src/rag_app/quota/doc_bucket.py",
+        ),
+    ),
+    "data-export": FeatureDoc(
+        page="N/A today -- no page of its own; dormant (X13), reachable only with"
+        " create_app(preview_all=True)",
+        prerequisites="auth; MFA step-up (request only)",
+        steps="POST /account/export to request a ZIP, GET /account/export/status to poll,"
+        " GET /account/export/download?token=... to download once",
+        observable="unit/API tests pass; a plain 404 on all three routes outside preview-all",
+        key_files=(
+            "backend/src/rag_app/api/data_export.py",
+            "backend/src/rag_app/privacy/export.py",
+        ),
+        mode="mutating",
+    ),
+    "inactive-accounts": FeatureDoc(
+        page="N/A -- no page of its own yet",
+        prerequisites="auth for the self-service route; role=admin + MFA step-up + CSRF for"
+        " the admin routes",
+        steps="GET /account/inactivity-notice (self); GET /admin/inactive/accounts and POST"
+        " /admin/inactive/accounts/{user_id}/reactivate (admin)",
+        observable="a warned account's notice is non-null; a reactivated account's notice"
+        " clears",
+        key_files=(
+            "backend/src/rag_app/api/features/inactivity.py",
+            "backend/src/rag_app/accounts/inactivity.py",
+        ),
+    ),
 }
 
 
@@ -1928,6 +2145,14 @@ def generate_feature_map(
                 + ")"
             )
             lines.append(f"- Docs: `{entry.docs}`")
+            # The chat assistant's own "what can you do?" sentence for this feature, when it
+            # has one -- see `FeatureEntry.user_capability`'s own docstring for which entries
+            # get one and why.
+            if entry.user_capability is not None:
+                capability_en, capability_es = entry.user_capability
+                lines.append(
+                    f'- Chat capability sentence (EN/ES): "{capability_en}" / ' f'"{capability_es}"'
+                )
             lines.append("")
 
     no_e2e = [entry for entry in entries if not docs[entry.id].e2e]

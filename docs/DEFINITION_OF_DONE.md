@@ -318,6 +318,20 @@ are a human/agent checklist.
   `SECRAG_GATE_PUBLISH=0` → no status (said in the gate output). By hand, after a `--full` PASS
   on a pushed SHA: `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted
   without running the gate — that is a deliberate act, not an accident (accepted in D-7).
+- **Timing-lane PASS before a push to `main`** — `erasure-scale`/`latency`
+  (`--timing`, above) are checked separately from `--full`'s own gate status: before
+  promoting, `scripts/gate.sh --timing-check <sha>` must succeed for the SHA being pushed. An
+  absent, `FAIL`, or `INCONCLUSIVE` last result, or a recorded `PASS` on a commit that is not
+  an ancestor of the one being pushed, all FAIL — a red or missing timing lane blocks `main`
+  regardless of what `--full`/CI say. On red, bisect the merge trains landed since the last
+  green `--timing` run to find the regression.
+- **Heavy-step cache never reused before a push to `main` or at a phase close** — a merge
+  train opts into `--cache` (below), which can skip a heavy step whose own declared
+  fingerprint has not changed. The promotion/phase-close check is always `scripts/gate.sh
+  --full --no-cache`: every heavy step runs for real that time, so a promoted SHA is never
+  vouched for only on a reused result. If a step still fails there after being reused earlier
+  in a train, its fingerprint missed a file that actually matters — fix the fingerprint
+  (`scripts/gate_cache.py`) and record it as a process failure, not a one-off.
 - **Phase 15+ (untrusted-data wrapping, T15.4.1)** — any new piece of text a prompt sends to
   an LLM that did not come from our own fixed system-prompt constants (a retrieved chunk, a
   conversation summary/last turn, the user's own message, a corpus-derived hint) is wrapped
@@ -342,6 +356,11 @@ are a human/agent checklist.
 | `--k8s` (T16.1.8) | local-only, after `deploy/k8s/**`/probe/scaling changes, before pushing them | `k8s-chaos`, `k8s-autoscale`, `k8s-policies`, `k8s-restart-check`, `k8s-eval` against an **already-running** k3d cluster (`scripts/k8s/cluster-up.sh`) — this mode never brings one up or tears one down itself. A step whose real prerequisite does not exist yet in this codebase (KEDA/16-D, Kyverno/16-E, no scripted app-image build+push step yet) is an explicit **SKIP with a named reason**, never a fake PASS. A PASS writes `.gate/k8s-pass` (exact SHA) — see "pre-push `--k8s` scoping" below. **`.gate/k8s-pass` is a self-attested, non-cryptographic local marker** (DA-16-C-2), the same trust model as every other git-ignored `.gate/` state file in this repo — nothing stops a developer from hand-writing a false PASS for the SHA they are about to push. The exact-SHA match (`scripts/gate.sh`, `.githooks/pre-push`) only prevents *stale* reuse across commits, not forgery. Accepted as a residual risk for this solo-dev workflow, backstopped by CI's own `k8s-manifests-kind` job (a real kind cluster + Kyverno Audit, independent of this marker) and by 16-F's exact-SHA `--k8s` run at the promotion SHA |
 | `--final` (T15.10.6, DEC-076) | before Phase 22's freeze only | same steps as `--full`, PLUS: the `dormant` step additionally requires **zero** `rag_app.features.REGISTRY` entries with `stage == "dormant"` — the "every feature has actually launched" promotion gate. Sets `GATE_FINAL=1` for `step_dormant`'s own `--final` check (`scripts/gate/dormant_check.sh --final`); every other step is unaffected. A dormant feature still on the branch fails this mode (never `--full`, which only warns on an overdue `launch_target`) |
 | `--list` | — | step names, stack needs and budgets (plus the separate `--k8s` step table) |
+| `--timing` | once the machine is idle, at least nightly, and always before a push to `main` | runs ONLY the "timing" step class (`erasure-scale`, `latency` — the two steps whose own pass/fail assertion is a wall-clock threshold, so a busy machine can false-FAIL a correct commit). Refuses to start (clear message, non-zero exit) if the 1-min load average is above `GATE_TIMING_MAX_LOAD` (default 4, configurable); aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code 4 — never a PASS) if the load rises past that threshold between steps. Records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under `~/.cache/secrag/timing-lane.state` |
+| `--full --no-timing` | merge trains | same as `--full` minus the timing step class — the train runs the timing lane separately instead of repeating a 1 h+ `--full` over a false, load-caused FAIL. Plain `--full` is unchanged and still runs every step, timing included |
+| `--timing-status` / `--timing-check <commit-ish>` | — | prints the last recorded `--timing` result / fails (non-zero) unless that result is a `PASS` whose commit is an ancestor of (or equal to) the one given — absent state FAILs. The push-to-`main` gate requires this to pass for the commit being promoted |
+| `... --cache` | merge trains | OFF by default. A named heavy step (`eval`, `zap-baseline`, `security-headers`, `restart-check`, `backup-drill`, the live `--k8s` steps) whose own declared file fingerprint did not change since the last recorded PASS for this tree reuses that PASS ("`PASS (reused from <sha>)`") instead of running again; a `FAIL` is never reused. `--full`/`--final` with `--cache` also run only `ci-parity`, never the duplicate `pytest` step (same test suite, run twice otherwise) — a developer's own `--fast` is unaffected |
+| `... --no-cache` | mandatory before `main`/a phase close | always wins over `--cache`, even passed together: every heavy step runs for real and `pytest` is never dropped |
 
 Steps and time budgets (a step that exceeds its budget is killed and fails):
 
@@ -705,8 +724,11 @@ over the hash-locked `backend/requirements-dev.lock.txt` (dev venv) AND
 venv (DEBT-037: a long-lived venv's orphan transitive packages can no longer produce a
 false-positive finding for something never actually shipped) — plus `npm audit --omit=dev`
 over the frontend. Every advisory must match an entry of `audit-exceptions.toml` (advisory,
-package, ecosystem, reason, `expires` date); an expired entry fails even if the advisory is
-gone, and a duplicated entry is invalid. Each reason states how (or whether) the vulnerable
+package, ecosystem, reason, `severity`, `added` date, `expires` date); an expired entry fails
+even if the advisory is gone, and a duplicated entry is invalid. ASVS V15.1.1/V15.2.1
+(`docs/security/DEPENDENCY_POLICY.md`, DEC-156): an entry also fails if `expires - added`
+exceeds its severity's maximum lifetime (critical 7 d / high 30 d / medium 90 d / low 180 d).
+Each reason states how (or whether) the vulnerable
 code is reachable in SecRAG; `INTERIM` entries expire with the block that fixes them,
 `PERMANENT` ones (no fixed version) carry a re-review date. A package pip-audit cannot find
 on PyPI because of a local version label (`torch 2.14.0+cpu` from the PyTorch CPU index) is
@@ -731,6 +753,30 @@ the frontend gets `npm ci`). `SECRAG_PREPUSH_DRY_RUN=1` (tests only) prints the 
 exits **10**, so a forgotten export blocks the push instead of skipping the gate. After
 editing files from Windows through `\\wsl.localhost`, check `git diff --summary` for mode
 changes before committing (`git-modes` and `check.sh` catch a hook that lost its exec bit).
+
+**Global gate lock, FIFO queue (DEC-169, block gate-fifo-lock).** Every `scripts/gate.sh`
+mode (including the pre-push run) and every `scripts/dev/with-lock.sh <cmd>` share one
+lock, `$HOME/.cache/secrag/gate.lock` (`GATE_LOCK_FILE`). A bare `flock -w` wakes every
+waiter at release and lets an arbitrary one win, so a short `--fast` could wait for hours
+behind chained `--full` runs. Both scripts therefore queue in arrival order: each run takes a
+numbered ticket in `gate.lock.q/` (`<number>.<pid>.<process start time>`) and only the
+oldest live ticket may take the real `flock`. A ticket whose process is gone (crash,
+`kill -9`, Ctrl-C), is a zombie not yet reaped by its parent, or whose pid was reused (start
+time differs) is deleted by the next waiter that sees it, and a crashed holder releases the `flock` itself, so the queue never
+deadlocks. `GATE_LOCK_TIMEOUT` (default 3600 s) keeps its name and default but now counts
+from the **last queue progress** (the holder line changed, i.e. the lock changed hands), not
+from arrival: a run still moving forward in a long queue never times out; every run stuck
+behind one holder fails after the same time as before, with the same `FAIL: timed out after …`
+line (a waiter ahead giving up or dying is not progress, so it does not restart anyone's
+clock). `GATE_LOCK_TIMEOUT` must be a positive integer — anything else fails at once — and a
+filesystem where `flock` does not work fails at once with a `cannot lock the gate lock queue
+counter` line instead of a misleading timeout.
+The wait message still names the holder (`block=… branch=… pid=… mode=…`) and adds how many
+runs are ahead. The queue code is byte-identical in both scripts
+(`backend/tests/test_gate_lock_fifo.py` checks it). Limits: a run from a checkout older than
+this change uses the bare `flock` — still mutually exclusive, but it can overtake the queue
+until it picks this change up; a waiter that is alive but frozen (e.g. `SIGSTOP`) at the head
+blocks the queue until the others time out.
 
 ## How to run
 

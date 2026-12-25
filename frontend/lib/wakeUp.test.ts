@@ -15,10 +15,6 @@ test("classifyWakeSignal: a real 4xx/other 5xx is never a wake-up signal", () =>
   assert.equal(classifyWakeSignal(200, null), "none");
 });
 
-test("classifyWakeSignal: a connect-level failure (no response at all) is always safe", () => {
-  assert.equal(classifyWakeSignal(null, null), "safe");
-});
-
 test("classifyWakeSignal: the BFF's own 'upstream unreachable' 502 is safe (never reached the backend)", () => {
   assert.equal(classifyWakeSignal(502, "upstream unreachable"), "safe");
 });
@@ -28,6 +24,17 @@ test("classifyWakeSignal: a BFF timeout or any other 502/503/504 pass-through is
   assert.equal(classifyWakeSignal(503, "service unavailable"), "unsafe");
   assert.equal(classifyWakeSignal(504, "gateway timeout"), "unsafe");
   assert.equal(classifyWakeSignal(502, null), "unsafe");
+});
+
+test("FE-M4 (bugs-now, 2026-12-23): a client-side fetch rejection (no response at all) is 'unsafe', not 'safe'", () => {
+  // The browser's own `fetch()` to the BFF can also reject AFTER the request already
+  // reached the BFF and was forwarded upstream (a connection reset, a mobile network
+  // handover, the BFF process itself restarting mid-request) -- it is NOT proof the request
+  // never reached the backend, unlike the BFF's own "upstream unreachable" 502 above. Before
+  // this fix it was classified "safe", so a non-idempotent call (chat, an admin mutation,
+  // mfaConfirm, ...) was auto-resent on any such rejection -- see api.test.ts's own
+  // regression test for the end-to-end behaviour this classification drives.
+  assert.equal(classifyWakeSignal(null, null), "unsafe");
 });
 
 // --- backoffDelayMs (pure) --------------------------------------------------------------

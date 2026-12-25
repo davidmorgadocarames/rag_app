@@ -504,7 +504,10 @@ def test_a_retrieval_failure_writes_a_row_with_the_retrieval_failed_result(
         rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
     assert len(rows) == 1
     assert rows[0].result == "retrieval_failed"
-    assert rows[0].tokens is None
+    # The turn never reached generation (no LLM call for the answer was ever made), so it is
+    # now explicitly charged 0 -- correct, not a gap -- rather than left NULL (a `finally`-
+    # based charge now covers this exit path too, unlike before).
+    assert rows[0].tokens == 0
 
 
 def test_a_generation_failure_writes_a_row_with_the_generation_failed_result(
@@ -542,7 +545,112 @@ def test_a_generation_failure_writes_a_row_with_the_generation_failed_result(
         rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
     assert len(rows) == 1
     assert rows[0].result == "generation_failed"
-    assert rows[0].tokens is None
+    # The LLM call for the answer was actually attempted (reached `_stream_answer_tokens`)
+    # and failed before the provider ever reported real usage (the closed port refuses the
+    # connection outright) -- this is exactly the "reached generation, got 0 real tokens"
+    # case the estimate fallback covers, so the charged count is a non-zero approximation
+    # (prompt chars/4 + the call's `max_tokens` bound), never left NULL.
+    assert rows[0].tokens is not None
+    assert rows[0].tokens > 0
+
+
+# --- a turn whose answer already streamed before a LATER failure --------------------------
+
+
+def test_a_groundedness_failure_after_the_answer_streamed_still_charges_real_tokens(
+    db_engine: Engine, chat_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The documented gap (M1): the answer tokens are streamed before the groundedness
+    check; a groundedness-call failure AFTER that (e.g. an Azure 429 with no retry) used to
+    charge 0 against both the global counter and the per-user budget even though the client
+    already received the whole answer. The fake pipeline fills `usage` with REAL numbers (as
+    a completed generation call would) before raising, proving they are not discarded."""
+    from conftest import cookie_auth_headers
+    from rag_app.api import conversations
+    from rag_app.generation import StreamStage, StreamToken
+    from rag_app.llm import Usage
+    from rag_app.token_budget import user_tokens_used_today
+
+    def fails_after_answer_streamed(
+        _session: Session, _question: str, *, usage: Usage | None = None, **_kw: Any
+    ) -> Iterator[Any]:
+        yield StreamStage("generating")
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=120, completion_tokens=40))
+        yield StreamToken(text="Use prepared statements.")
+        yield StreamStage("checking")
+        raise RuntimeError("simulated groundedness-call failure (e.g. an Azure 429)")
+
+    monkeypatch.setattr(conversations, "answer_question_stream", fails_after_answer_streamed)
+    user_id = _make_chat_user(db_engine)
+    headers = cookie_auth_headers(db_engine, user_id)
+    res = chat_client.post(
+        "/chat/stream", json={"question": "How do I prevent SQL injection?"}, headers=headers
+    )
+    assert res.status_code == 200
+    assert '"type": "error"' in res.text, res.text
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
+        tokens_today = user_tokens_used_today(session, user_id)
+    assert len(rows) == 1
+    assert rows[0].result == "generation_failed"
+    assert rows[0].tokens == 160  # 120 + 40, the REAL numbers the fake filled -- not 0
+    assert tokens_today == 160  # the per-user daily budget was charged too
+
+
+def test_a_disconnect_during_checking_still_charges_real_tokens(
+    db_engine: Engine, chat_env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same gap (M1), the client-disconnect variant: a client that reads the `token` events
+    and goes away as soon as `stage: checking` arrives has received the whole answer, but
+    used to be charged 0."""
+    import json
+    import time
+
+    from rag_app.api import conversations
+    from rag_app.api.schemas import ChatStreamRequest
+    from rag_app.db.models import UserKey
+    from rag_app.generation import StreamStage, StreamToken
+    from rag_app.llm import Usage
+    from rag_app.token_budget import user_tokens_used_today
+
+    def fake_pipeline(
+        _session: Session, _question: str, *, usage: Usage | None = None, **_kw: Any
+    ) -> Iterator[Any]:
+        yield StreamStage("generating")
+        if usage is not None:
+            usage.add(Usage(prompt_tokens=80, completion_tokens=30))
+        yield StreamToken(text="Use prepared statements.")
+        yield StreamStage("checking")
+        time.sleep(5)
+
+    monkeypatch.setattr(conversations, "answer_question_stream", fake_pipeline)
+    user_id = _make_chat_user(db_engine)
+    with Session(db_engine) as session:
+        wrapped = (
+            session.scalars(select(UserKey).where(UserKey.user_id == user_id)).one().wrapped_key
+        )
+
+    events = conversations._chat_events_with_metrics(
+        user_id, bytes(wrapped), ChatStreamRequest(question="How do I prevent SQL injection?")
+    )
+    saw_checking = False
+    for raw in events:
+        payload = json.loads(raw[len("data: ") :])
+        if payload.get("type") == "stage" and payload.get("stage") == "checking":
+            saw_checking = True
+            break
+    assert saw_checking
+    events.close()  # the client went away
+
+    with Session(db_engine) as session:
+        rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
+        tokens_today = user_tokens_used_today(session, user_id)
+    assert len(rows) == 1
+    assert rows[0].result == "interrupted"
+    assert rows[0].tokens == 110  # 80 + 30, the REAL numbers the fake filled -- not 0
+    assert tokens_today == 110
 
 
 def test_an_interrupted_turn_writes_a_row_with_the_interrupted_result(
@@ -584,7 +692,10 @@ def test_an_interrupted_turn_writes_a_row_with_the_interrupted_result(
         rows = request_log_store.list_requests(session, kind="chat", user_id=user_id)
     assert len(rows) == 1
     assert rows[0].result == "interrupted"
-    assert rows[0].tokens is None
+    # Disconnected before the pipeline even started (closed right after the first
+    # "conversation" event) -- never reached generation, so still explicitly charged 0
+    # (correct, not a gap), not left NULL now that every exit past turn-start is charged.
+    assert rows[0].tokens == 0
 
 
 # --- record_request_safe's own pool, under load (fix round 1, DA-reqpanel-wire-1) ----------

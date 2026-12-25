@@ -1,0 +1,72 @@
+# The model catalogue (T15.16.1, block 15-model-be). A reviewed, git-tracked file -- changed
+# only by a reviewed commit, same discipline as `rag_app.stage`'s own `stage` field (see
+# `rag_app.models_catalog.catalog`'s module docstring). `engine_model_name` is the ONLY field
+# that ties an entry to a concrete engine/model build (Ollama today, vLLM later -- 16b-vllm);
+# it is never serialised in an API response (`rag_app.api.models`'s `ModelSummary` carries
+# `id`/`label` only) -- the engine stays invisible to every caller ("engine never shown",
+# 16b-vllm's own rule).
+#
+# `eval_passed: true` MUST carry non-empty `evidence.exam_date` + `evidence.report` --
+# `rag_app.models_catalog.catalog.validate_catalogue_eval_claims` (called from
+# `eval/gate.py`'s own deterministic checks, so a bare/undocumented claim fails the REAL
+# gate, not merely a unit test) refuses a claim with no evidence. A model switched off
+# automatically after a *failed* exam (DEC-092 C7's own rule) is 16b-catalogue's job, not
+# this one -- here, `eval_passed` only ever moves by a human reviewing real exam evidence and
+# committing the new value.
+#
+# `performance`: min-specs/expected-performance rows per (engine, quantisation). Every row's
+# `evidence.kind` is `"measured"` (needs `gpu`, `engine`, `quant`, `date`, `report`) or
+# `"approximate"` (needs `source`) -- checked by
+# `rag_app.models_catalog.catalog.validate_catalogue_performance_claims`, same discipline as
+# the eval claim above. Every row below is `approximate` today -- no dedicated multi-user GPU
+# measurement run has produced a `measured` figure yet; a later benchmark run fills those in
+# without changing this file's shape.
+models:
+  - id: "qwen2.5-7b"
+    label: "Qwen2.5 7B (default)"
+    engine_model_name: "qwen2.5:7b-instruct-q4_K_M"
+    enabled: true
+    eval_passed: true
+    evidence:
+      exam_date: "2026-12-22"
+      # Durable evidence only (DA-15-model-be-3): never a git-ignored results file that every
+      # run overwrites. The blocking exam (`scripts/gate.sh --full`, `exam-env` + `eval`
+      # steps) examines the ONE model pinned (name + digest) in eval/exam_env.toml; the
+      # passing run is the `secrag/gate-full` commit status on the commit shipping this
+      # entry, its full log ~/secrag-gate-logs/gate-<UTC stamp>-<pid>.log (log name + SHA
+      # are recorded in the block hand-off). test_models_catalog.py checks the pin matches.
+      report: "secrag/gate-full commit status (scripts/gate.sh --full, exam-env + eval steps) on the commit shipping this entry"
+      model_pin: "eval/exam_env.toml [model] name"
+    limits:
+      max_tokens: null
+      num_ctx: null
+    performance:
+      - engine: "ollama"
+        quantisation: "q4_K_M"
+        min_vram_gb: 6
+        min_ram_gb: 8
+        context_tokens: 8192
+        ttft_ms: null
+        tokens_per_second: null
+        evidence:
+          kind: "approximate"
+          source: "general sizing for a 7B-parameter GGUF model at Q4_K_M quantisation (roughly 4.5-5 GB of weights) plus context/KV-cache overhead; context_tokens is the value this stack is configured to use for answer generation today, not the model's maximum; no dedicated multi-user GPU run, and no single-token streaming measurement, has produced a TTFT/tokens-per-second figure yet"
+  - id: "llama-equivalent"
+    label: "Llama (candidate, size TBD)"
+    engine_model_name: "llama3.1:8b-instruct-q4_K_M"
+    enabled: false
+    eval_passed: false
+    limits:
+      max_tokens: null
+      num_ctx: null
+    performance:
+      - engine: "ollama"
+        quantisation: "q4_K_M"
+        min_vram_gb: 7
+        min_ram_gb: 8
+        context_tokens: 8192
+        ttft_ms: null
+        tokens_per_second: null
+        evidence:
+          kind: "approximate"
+          source: "general sizing for an 8B-parameter GGUF model at Q4_K_M quantisation, placeholder for a same-size candidate; no specific Llama build has been benchmarked on this stack yet, so these numbers and the final engine_model_name may still change once one is measured and chosen"

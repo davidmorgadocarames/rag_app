@@ -334,38 +334,66 @@ test("streamChat: a real 4xx (e.g. a vanished conversation, 404) is reported via
   assert.deepEqual(events, ["error:This conversation no longer exists (it was deleted). Your next message starts a new conversation.:null:true"]);
 });
 
-test("streamChat: a connect-level failure (cold start, nothing reached the backend) auto-retries, then streams through", async () => {
+test("FE-M4 (bugs-now, 2026-12-23): streamChat: a client-side fetch rejection does NOT auto-retry a non-idempotent call", async () => {
+  // Before this fix, a bare `fetch()` rejection (no response at all -- a connection reset,
+  // a mobile network handover, the BFF itself restarting mid-request, ANY of which can
+  // happen after the request already reached the backend) was classified "safe" and so
+  // auto-resent even for chat. A question could then be answered -- and charged against the
+  // daily budget -- twice. Exactly ONE attempt now; the caller sees `onWakeFailed`, never a
+  // silent resend, same as the BFF-timeout case just below.
   const original = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = (async () => {
     calls += 1;
-    if (calls < 3) throw new TypeError("fetch failed"); // ECONNREFUSED-shaped, no response at all
-    return new Response(sseBody('data: {"type":"token","text":"hi"}\n\n', 'data: {"type":"done"}\n\n'), {
-      status: 200,
-    });
+    throw new TypeError("fetch failed"); // a connection reset, no response at all
   }) as typeof fetch;
-  const { now, sleep } = fakeClock();
   const events: string[] = [];
-  let waking = false;
-  let recovered = false;
   try {
     await streamChat(
       { question: "How do I prevent SQL injection?" },
       {
-        onToken: (t) => events.push(`token:${t}`),
+        onToken: () => events.push("token"),
         onDone: () => events.push("done"),
-        onWaking: () => (waking = true),
-        onRecovered: () => (recovered = true),
+        onError: () => events.push("error"),
+        onWaking: () => events.push("waking"),
+        onWakeFailed: () => events.push("wake-failed"),
       },
-      { now, sleep },
     );
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(calls, 1, "a non-idempotent call's connect-level failure must never be resent");
+  assert.deepEqual(events, ["waking", "wake-failed"]);
+});
+
+test("FE-M4: login (idempotent by design) STILL auto-retries a client-side fetch rejection", async () => {
+  // The fix narrows automatic retry to idempotent calls for an unproven ("unsafe") signal --
+  // login is explicitly idempotent (repeating it has no harmful side effect, see wakeUp.ts's
+  // own header comment), so a connect-level failure here must keep retrying exactly like
+  // before, unlike the non-idempotent chat case above.
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (calls < 3) throw new TypeError("fetch failed");
+    return new Response(JSON.stringify({ detail: "ok" }), { status: 200 });
+  }) as typeof fetch;
+  const { now, sleep } = fakeClock();
+  let waking = false;
+  let recovered = false;
+  try {
+    await login("user@example.com", "correct-password", {
+      onWaking: () => (waking = true),
+      onRecovered: () => (recovered = true),
+      now,
+      sleep,
+    });
   } finally {
     globalThis.fetch = original;
   }
   assert.equal(calls, 3);
   assert.equal(waking, true);
   assert.equal(recovered, true);
-  assert.deepEqual(events, ["token:hi", "done"]);
 });
 
 test("streamChat: a BFF timeout (502 'upstream timed out') is NEVER auto-resubmitted -- onWakeFailed fires once, not onError", async () => {

@@ -1030,6 +1030,56 @@ Decisions 1–7, 9 and 10 landed in 11a (the italic notes say where); decisions 
    the isolated `secrag-gate` project (`down -v` after each run); `rag_ia_pgdata`'s
    `CreatedAt` unchanged throughout; native Ollama started only to satisfy the reachability
    check, stopped at the end; no Azure command.
+
+   **Addendum — a dedicated lane for the two load-sensitive steps.** `latency` above, and
+   separately `erasure-scale` (its own assertion is the erasure request's own wall-clock
+   latency under concurrent load), both compare measured wall-clock time against a fixed
+   threshold, so either one can FAIL on a correct commit if the machine running the gate is
+   simply busy with something else (another gate, a dev server, a background build) — a
+   false negative, not a caught regression. `scripts/gate.sh --timing` runs only this pair
+   on their own: it refuses to start if the current load is already above a configurable
+   threshold, and aborts the run as a distinct `INCONCLUSIVE` result (never treated as a
+   PASS) if the load rises between the two steps. `--full --no-timing` lets a batch of
+   automated runs skip this pair and rely on a separately scheduled `--timing` run instead,
+   recorded in a small state file so a later check can require the last recorded result to
+   be a PASS on an ancestor of the commit being promoted. **Known limitation, stated
+   up front:** a real slowdown introduced by a given change is only caught the next time the
+   `--timing` lane runs, not immediately — there is a window, bounded by how often the lane
+   runs, during which a regression has landed but not yet been flagged. The mitigating
+   control is that the lane is required to be green (and current) before anything reaches
+   `main`, and a red result is chased backward through whatever landed since the last green
+   run to find the culprit; the risk accepted here is a *detection delay*, never a missed
+   detection.
+
+   **Addendum — the two timing-class steps now run before the LLM-heavy ones.** A local LLM
+   run inside `eval` leaves CPU load well above `GATE_TIMING_MAX_LOAD` for a while after it
+   finishes, so a plain `--full`/`--only` run that still interleaves `eval`/`adversarial-eval`
+   with `latency` (the dedicated `--timing` lane above never does — it only ever runs its own
+   fixed pair, on their own) could false-FAIL `latency` on a correct commit purely from that
+   load, never a caught regression. Both timing-class steps now sit before the LLM-heavy
+   steps in the step order a `--full`/`--only` run uses, so the machine is still at its
+   pre-`eval` load when either one measures wall-clock time.
+
+   **Addendum — a step-result cache for the heaviest, most file-scoped steps.** `eval`,
+   `zap-baseline`, `security-headers`, `restart-check`, `backup-drill` and the live `--k8s`
+   steps each have an outcome that only depends on a small, explicitly declared set of
+   tracked files (plus `scripts/gate.sh` itself, the dependency lockfiles and database
+   migrations, which can change any of them). `scripts/gate_cache.py` hashes that declared
+   set against the current tree and stores the last outcome per (step, hash); a caller that
+   opts in with `scripts/gate.sh ... --cache` reuses a stored `PASS` instead of running the
+   step again — a stored `FAIL` is never reused, and a step with no declared fingerprint is
+   always run. This is off by default (a plain run never touches the cache at all); a merge
+   train is the intended caller, since the same unchanged corpus/code otherwise gets
+   re-verified by every train in a queue. `--full`/`--final` with `--cache` also stop running
+   the plain `pytest` step, which is the exact same unit test suite `ci-parity` already runs
+   in its CI-strict form.
+   **Known limitation, stated up front:** a declared fingerprint that is missing a file the
+   step actually depends on would let that step reuse a stale `PASS` instead of catching a
+   real regression, for as long as a train keeps passing `--cache`. The mitigating control is
+   the same shape as the timing lane's own: the mandatory, uncached `--full --no-cache` run
+   before a push to `main` and at every phase close always re-verifies every heavy step for
+   real, so a gap in a fingerprint is caught there at the latest — the risk accepted here is
+   again a *detection delay* within a train's own run, never a missed detection before `main`.
 9. Promotion hardening found while building 11a (R6-5 and the stream findings).
    *Landed in 11.2 (T11.2.15–17):* **log hygiene** — the emailer logs neither the address
    nor the link; the uvicorn access log redacts every query value (`/auth/verify?token=
