@@ -5,9 +5,10 @@ or an ordinary retention sweep could otherwise be confused for one another on.
 
 ``verify_chain`` reads the WHOLE ``audit_events`` table -- a property of the table, not of
 any one row -- so every test below that tampers with or deletes a row gets its OWN freshly
-migrated, throwaway database (``chain_db``) rather than the shared, session-scoped
-``db_url``/``db_engine`` every other test file's ``db`` tests share; corrupting that shared
-table would wrongly fail every test running after it in the same session.
+migrated, throwaway database (``chain_engine``/``chain_url``) rather than the shared,
+session-scoped ``db_url``/``db_engine`` every other test file's ``db`` tests share;
+corrupting that shared table would wrongly fail every test running after it in the same
+session.
 """
 
 from __future__ import annotations
