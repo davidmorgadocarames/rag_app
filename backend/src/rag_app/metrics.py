@@ -194,17 +194,7 @@ OLLAMA_WARMUP_TOTAL = Counter(
 # caller passes an already-classified ``Understanding.intent``/``RouterOutput.intent``, both
 # themselves Pydantic ``Literal``-typed, never a raw string).
 ALLOWED_INTENTS: frozenset[str] = frozenset(
-    {
-        "chitchat",
-        "security",
-        "followup",
-        "ambiguous",
-        "off_topic",
-        # A message in neither English nor Spanish, classified BEFORE the router is ever
-        # called -- never produced by `rag_app.assistant.router.route` itself (its own
-        # `Intent` Literal is unchanged).
-        "unsupported_language",
-    }
+    {"chitchat", "security", "followup", "ambiguous", "off_topic"}
 )
 
 

@@ -550,20 +550,55 @@ def test_an_internal_error_fails_closed_instead_of_raising(
     assert text == template_fallback_reply("en")
 
 
-# --- the "language not supported" notice and the output-language mismatch telemetry --------
+# --- the "language not supported" notice (appended, never a replacement) and the ----------
+# output-language mismatch telemetry ----------------------------------------------------------
 
 
-def test_an_unsupported_language_notice_passes_through_unchanged() -> None:
+def test_append_notice_is_appended_after_a_normal_reply_passes_every_check() -> None:
+    """The notice joins a NORMAL, already-validated reply -- never replaces it. Fails on the
+    old code: `append_notice` does not exist yet."""
     from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
 
     text, ok = guard_reply(
-        TEMPLATE_UNSUPPORTED_LANGUAGE,
-        kind="unsupported_language",
+        "Use prepared statements to prevent SQL injection [1].",
+        kind="grounded",
         language="en",
-        citation_count=0,
+        citation_count=1,
+        append_notice=TEMPLATE_UNSUPPORTED_LANGUAGE,
     )
     assert ok is True
-    assert text == TEMPLATE_UNSUPPORTED_LANGUAGE
+    assert text.startswith("Use prepared statements to prevent SQL injection [1].")
+    assert TEMPLATE_UNSUPPORTED_LANGUAGE in text
+
+
+def test_append_notice_is_never_added_when_not_given() -> None:
+    from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
+
+    text, ok = guard_reply(
+        "Use prepared statements to prevent SQL injection [1].",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+    )
+    assert ok is True
+    assert TEMPLATE_UNSUPPORTED_LANGUAGE not in text
+
+
+def test_append_notice_is_not_added_when_the_reply_fails_a_check() -> None:
+    """A guard failure still returns the safe fallback template -- the notice is not bolted
+    onto it (a rare, already-degraded path; the notice is not load-bearing there)."""
+    from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
+
+    text, ok = guard_reply(
+        "Use prepared statements.",  # grounded, no citation -> fails closed
+        kind="grounded",
+        language="en",
+        citation_count=0,
+        append_notice=TEMPLATE_UNSUPPORTED_LANGUAGE,
+    )
+    assert ok is False
+    assert text == TEMPLATE_ABSTENTION_EN
+    assert TEMPLATE_UNSUPPORTED_LANGUAGE not in text
 
 
 def _reset_mismatch(kind: str) -> None:
@@ -606,19 +641,21 @@ def test_guard_reply_never_counts_a_mismatch_when_languages_agree() -> None:
     assert _mismatch_value("grounded") == 0.0
 
 
-def test_guard_reply_never_counts_a_mismatch_for_the_unsupported_language_notice_itself() -> None:
-    """The bilingual notice text is not itself a single-language claim -- exempt from the
-    mismatch telemetry regardless of the expected language passed in."""
+def test_mismatch_telemetry_checks_the_original_text_not_the_notice_appended_to_it() -> None:
+    """The output-language comparison runs BEFORE the (deliberately bilingual) notice is
+    appended -- appending Spanish+English notice text to a clean English reply must never
+    itself trigger a false mismatch."""
     from rag_app.assistant.replies import TEMPLATE_UNSUPPORTED_LANGUAGE
 
-    _reset_mismatch("unsupported_language")
+    _reset_mismatch("grounded")
     guard_reply(
-        TEMPLATE_UNSUPPORTED_LANGUAGE,
-        kind="unsupported_language",
+        "Use prepared statements to prevent SQL injection in your application today [1].",
+        kind="grounded",
         language="en",
-        citation_count=0,
+        citation_count=1,
+        append_notice=TEMPLATE_UNSUPPORTED_LANGUAGE,
     )
-    assert _mismatch_value("unsupported_language") == 0.0
+    assert _mismatch_value("grounded") == 0.0
 
 
 def test_guard_reply_never_counts_a_mismatch_when_the_detected_text_has_no_signal() -> None:

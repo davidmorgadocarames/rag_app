@@ -1090,6 +1090,7 @@ def answer_from_chunks(
     *,
     language: str | None = None,
     session: Session | None = None,
+    append_notice: str | None = None,
 ) -> Answer:
     """Generate a grounded, cited answer from already-retrieved chunks (or abstain).
 
@@ -1108,6 +1109,11 @@ def answer_from_chunks(
     as one ``record_security_event_safe(kind="canary_leak", ...)`` occurrence -- ``None``
     (the default; every eval/``agentic.py`` caller) skips the alert silently, same
     "no DB session, no alert" contract ``_jailbreak_guard`` already follows.
+
+    ``append_notice``: forwarded unchanged to every :func:`guard_reply` call below (every
+    abstention variant AND the final grounded success) -- a message flagged as written in an
+    unsupported language still gets a real answer attempt here, with the fixed notice
+    attached to whichever outcome this function actually reaches.
     """
     if not chunks:
         guarded_text, _ok = guard_reply(
@@ -1116,6 +1122,7 @@ def answer_from_chunks(
             language=language,
             citation_count=0,
             session=session,
+            append_notice=append_notice,
         )
         return Answer(
             text=guarded_text, abstained=True, grounded=False, abstention_reason="no_chunks"
@@ -1190,6 +1197,7 @@ def answer_from_chunks(
                 language=language,
                 citation_count=0,
                 session=session,
+                append_notice=append_notice,
             )
             # T15.19.3: nothing survives to be a claim at all (citation-only or empty body) --
             # the same "a claim nothing backs" family as the no-citation case below.
@@ -1206,6 +1214,7 @@ def answer_from_chunks(
             language=language,
             citation_count=0,
             session=session,
+            append_notice=append_notice,
         )
         return answer
 
@@ -1238,6 +1247,7 @@ def answer_from_chunks(
             language=language,
             citation_count=0,
             session=session,
+            append_notice=append_notice,
         )
         return Answer(
             text=guarded_text,
@@ -1264,6 +1274,7 @@ def answer_from_chunks(
             language=language,
             citation_count=0,
             session=session,
+            append_notice=append_notice,
         )
         return Answer(
             text=guarded_text,
@@ -1279,6 +1290,7 @@ def answer_from_chunks(
             language=language,
             citation_count=0,
             session=session,
+            append_notice=append_notice,
         )
         # T15.19.3: the model cited real chunks, but the independent groundedness judge
         # decided the claim is not actually supported by them -- the citation points
@@ -1305,6 +1317,7 @@ def answer_from_chunks(
         language=language,
         citation_count=len(answer.citations),
         session=session,
+        append_notice=append_notice,
     )
     if not passed:
         # T15.19.3: a security backstop (canary/citation-validity), not one of the 5 reason
@@ -1474,6 +1487,11 @@ def answer_question(
     with timing.recorder(streaming=False, on_stage=observe_stage, on_step=observe_step):
         with timing.stage("classify"):
             decision = understand(chat, query, previous_intent=previous_intent)
+        # A message with positive evidence of a language that is neither English nor
+        # Spanish still gets a normal answer attempt (the router/retrieval/generation below
+        # are all unaffected) -- the fixed, bilingual notice is APPENDED to whatever reply
+        # comes back, through every `guard_reply` call below and inside `answer_from_chunks`.
+        notice = unsupported_language_reply() if decision.unsupported_language else None
         if decision.intent == "chitchat":
             reply = generate_chitchat_reply(chat, query, decision.language)
             guarded, _ok = guard_reply(
@@ -1482,6 +1500,7 @@ def answer_question(
                 language=decision.language,
                 citation_count=0,
                 session=session,
+                append_notice=notice,
             )
             return Answer(text=guarded, abstained=False, grounded=True)
         if decision.intent == "ambiguous":
@@ -1492,6 +1511,7 @@ def answer_question(
                 language=decision.language,
                 citation_count=0,
                 session=session,
+                append_notice=notice,
             )
             return Answer(text=guarded, abstained=False, grounded=True)
         if decision.intent == "off_topic":
@@ -1502,19 +1522,7 @@ def answer_question(
                 language=decision.language,
                 citation_count=0,
                 session=session,
-            )
-            return Answer(text=guarded, abstained=False, grounded=True)
-        if decision.intent == "unsupported_language":
-            # A FIXED, bilingual notice -- no router/retrieval/LLM call at all
-            # (``understand`` already short-circuited before the router, see its own
-            # docstring).
-            reply = unsupported_language_reply()
-            guarded, _ok = guard_reply(
-                reply,
-                kind="unsupported_language",
-                language=decision.language,
-                citation_count=0,
-                session=session,
+                append_notice=notice,
             )
             return Answer(text=guarded, abstained=False, grounded=True)
 
@@ -1576,10 +1584,18 @@ def answer_question(
                 # versions, content) to what produced `cached.answer` -- re-deriving
                 # citations with the EXISTING parser (never a second citation format) is
                 # always exact, never a guess.
-                return parse_answer(cached.answer, chunks)
+                cached_answer = parse_answer(cached.answer, chunks)
+                if notice:
+                    cached_answer.text = f"{cached_answer.text}\n\n{notice}"
+                return cached_answer
 
         answer = answer_from_chunks(
-            chat, gen_query, chunks, language=decision.language, session=session
+            chat,
+            gen_query,
+            chunks,
+            language=decision.language,
+            session=session,
+            append_notice=notice,
         )
         if cache_active:
             answer_cache_store(
@@ -2256,6 +2272,10 @@ def answer_question_stream(
             decision = understand(
                 chat, query, summary=summary, last_turn=last_turn, previous_intent=previous_intent
             )
+        # A message with positive evidence of a language that is neither English nor Spanish
+        # still gets a normal answer attempt below -- the fixed, bilingual notice is APPENDED
+        # to whatever reply comes back, through every `guard_reply` call in this function.
+        notice = unsupported_language_reply() if decision.unsupported_language else None
         # T14.4.1 (block 14-D2): the chat UI's visible-plan panel reuses this SAME StreamStep
         # contract (14-0 re-check #3, DEBT-062) -- "Understood: <intent>/<language>" is
         # emitted for EVERY turn, regardless of intent (chitchat/ambiguous/off_topic included
@@ -2281,6 +2301,7 @@ def answer_question_stream(
                     language=decision.language,
                     citation_count=0,
                     session=session,
+                    append_notice=notice,
                 )
                 with timing.step("responding", "stream_canned_reply"):
                     for word in reply.split(" "):
@@ -2292,26 +2313,19 @@ def answer_question_stream(
                 intent=decision.intent,
             )
             return
-        if decision.intent in ("ambiguous", "off_topic", "unsupported_language"):
+        if decision.intent in ("ambiguous", "off_topic"):
             # T14.3.1/T14.3.3 (block 14-D1): a clarifying question (ambiguous) or a polite
             # redirect (off_topic) -- never retrieval, never an uncited answer
             # (the project plan's 14.3). Reuses the SAME "responding"/"stream_canned_reply"
             # stage/step pair the chit-chat branch above already emits -- no new mechanism.
-            # ``unsupported_language`` -- the fixed bilingual "not supported" notice --
-            # joins the same dispatch, never a fourth, separate mechanism.
             yield StreamStage(stage="responding")
             with timing.stage("responding"):
                 if decision.intent == "ambiguous":
                     reply = clarifying_reply(decision.language)
-                    kind: Literal["clarification", "off_topic", "unsupported_language"] = (
-                        "clarification"
-                    )
-                elif decision.intent == "off_topic":
+                    kind: Literal["clarification", "off_topic"] = "clarification"
+                else:
                     reply = generate_offtopic_reply(decision.language)
                     kind = "off_topic"
-                else:
-                    reply = unsupported_language_reply()
-                    kind = "unsupported_language"
                 # T15.21.3/T15.21.4: see the chit-chat branch's identical comment above.
                 reply, _ok = guard_reply(
                     reply,
@@ -2319,6 +2333,7 @@ def answer_question_stream(
                     language=decision.language,
                     citation_count=0,
                     session=session,
+                    append_notice=notice,
                 )
                 with timing.step("responding", "stream_canned_reply"):
                     for word in reply.split(" "):
@@ -2326,10 +2341,7 @@ def answer_question_stream(
             yield StreamResult(
                 answer=Answer(text=reply, abstained=False, grounded=True),
                 usage=usage,
-                # ``ambiguous``/``off_topic`` are always router-only (False here);
-                # ``unsupported_language`` is set BEFORE the router is ever called
-                # (``understand``'s own short-circuit) -- always True here.
-                used_fast_path=decision.used_fast_path,
+                used_fast_path=decision.used_fast_path,  # always False here (router-only)
                 intent=decision.intent,
             )
             return
@@ -2394,6 +2406,7 @@ def answer_question_stream(
                 language=decision.language,
                 citation_count=0,
                 session=session,
+                append_notice=notice,
             )
             yield StreamResult(
                 answer=Answer(
@@ -2441,6 +2454,8 @@ def answer_question_stream(
                 # (the full text) rather than token-by-token, same simplification
                 # `answer_question`'s own non-streaming return already makes.
                 cached_answer = parse_answer(cached.answer, chunks)
+                if notice:
+                    cached_answer.text = f"{cached_answer.text}\n\n{notice}"
                 timing.mark_first_token()
                 yield StreamToken(text=cached_answer.text)
                 yield StreamResult(answer=cached_answer, usage=usage, intent=decision.intent)
@@ -2536,6 +2551,7 @@ def answer_question_stream(
                 language=decision.language,
                 citation_count=0,
                 session=session,
+                append_notice=notice,
             )
             # T15.19.3: same "citation-only or empty" family as the non-streaming path.
             answer = Answer(
@@ -2553,6 +2569,7 @@ def answer_question_stream(
                 language=decision.language,
                 citation_count=0,
                 session=session,
+                append_notice=notice,
             )
             yield StreamResult(answer=answer, usage=usage, intent=decision.intent)
             return
@@ -2575,6 +2592,7 @@ def answer_question_stream(
                 language=decision.language,
                 citation_count=0,
                 session=session,
+                append_notice=notice,
             )
             answer = Answer(
                 text=guarded_text,
@@ -2601,6 +2619,7 @@ def answer_question_stream(
                 language=decision.language,
                 citation_count=0,
                 session=session,
+                append_notice=notice,
             )
             answer = Answer(
                 text=guarded_text,
@@ -2616,6 +2635,7 @@ def answer_question_stream(
                 language=decision.language,
                 citation_count=0,
                 session=session,
+                append_notice=notice,
             )
             answer = Answer(
                 text=guarded_text,
@@ -2644,6 +2664,7 @@ def answer_question_stream(
                 language=decision.language,
                 session=session,
                 citation_count=len(answer.citations),
+                append_notice=notice,
             )
             if not passed:
                 answer = Answer(text=guarded_text, abstained=True, grounded=False)

@@ -77,7 +77,7 @@ __all__ += ["answer_cache_lookup", "answer_cache_store", "current_cache_generati
 class Understanding:
     """What :func:`understand` decided for one message (T14.2.1-T14.2.3)."""
 
-    intent: str  # chitchat | security | followup | ambiguous | off_topic | unsupported_language
+    intent: str  # chitchat | security | followup | ambiguous | off_topic
     language: str  # en | es
     standalone_query: str
     clarification: str | None
@@ -85,6 +85,14 @@ class Understanding:
     # Wall time of the LLM router call ALONE; ``None`` when the fast path matched (no router
     # call happened to time) -- never 0.0 as a stand-in for "not measured".
     router_latency_s: float | None
+    # Positive evidence the raw message is written in a language that is neither English nor
+    # Spanish (``language_check.classify_language(query) == "unsupported"``) -- never changes
+    # ``intent``/the normal fast-path/router flow below; a caller that wants to show the
+    # "language not supported" notice appends it to whatever reply the normal pipeline
+    # already produced (see ``assistant.replies.unsupported_language_reply`` and its call
+    # sites) instead of refusing to answer. The router itself is never widened to represent a
+    # third language (its own prompt stays a forced EN/ES binary).
+    unsupported_language: bool = False
 
 
 def understand(
@@ -102,25 +110,11 @@ def understand(
     see that function's own docstring for why this is a caller-tracked flag, never guessed
     from ``last_turn`` text.
 
-    **Unsupported-language short circuit:** BEFORE the router is ever called, the raw
-    ``query`` is checked for ``language_check.classify_language(query) == "unsupported"`` --
-    a message with enough signal to carry a language, in neither English nor Spanish. On a
-    hit this returns the new ``"unsupported_language"`` intent directly
-    (``used_fast_path=True``, same as the greeting fast path above: no router call, no
-    retrieval, no generation, no conversation-memory summarisation -- no cost spent on a
-    turn no answer could ever be generated for). The router itself is never widened to
-    represent a third language (its own prompt stays a forced EN/ES binary) -- this is a
-    deliberately separate, cheap, pre-router check, never a model call."""
-    if classify_language(query) == "unsupported":
-        metrics.observe_understanding_intent("unsupported_language")
-        return Understanding(
-            intent="unsupported_language",
-            language="en",
-            standalone_query=query,
-            clarification=None,
-            used_fast_path=True,
-            router_latency_s=None,
-        )
+    ``Understanding.unsupported_language`` is computed here from the raw ``query`` but never
+    changes anything below -- the fast path and the router still run exactly as before, for
+    every message, so a normal answer is still attempted even when the flag is set (see that
+    field's own docstring for why)."""
+    unsupported_language = classify_language(query) == "unsupported"
     fast_language = match_fast_path(query)
     if fast_language is not None:
         metrics.observe_understanding_intent("chitchat")
@@ -131,6 +125,7 @@ def understand(
             clarification=None,
             used_fast_path=True,
             router_latency_s=None,
+            unsupported_language=unsupported_language,
         )
     start = time.perf_counter()
     router_out = route(
@@ -152,6 +147,7 @@ def understand(
         clarification=router_out.clarification,
         used_fast_path=False,
         router_latency_s=router_latency_s,
+        unsupported_language=unsupported_language,
     )
 
 

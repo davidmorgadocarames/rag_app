@@ -78,16 +78,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("rag_app.assistant.output_guard")
 
 ReplyKind = Literal[
-    "grounded",
-    "abstention",
-    "chitchat",
-    "off_topic",
-    "clarification",
-    "coverage_followup",
-    # The fixed "language not supported" notice -- see guard_reply's own docstring for why
-    # it is exempt from the mismatch telemetry below (it is bilingual text, not a
-    # single-language reply).
-    "unsupported_language",
+    "grounded", "abstention", "chitchat", "off_topic", "clarification", "coverage_followup"
 ]
 # "coverage_followup" (T-answerability-check, DEC-151 block 2): the fixed, deterministic
 # "here is what my previous answer did not cover" reply -- behaves exactly like every OTHER
@@ -295,6 +286,7 @@ def guard_reply(
     language: str | None,
     citation_count: int,
     session: Session | None = None,
+    append_notice: str | None = None,
 ) -> tuple[str, bool]:
     """The one exit filter. Returns ``(text, True)`` unchanged when every check passes, or
     ``(fallback_template, False)`` on any failure -- the caller decides what, if anything, to
@@ -314,8 +306,14 @@ def guard_reply(
     expected ``language`` -- a disagreement is logged and counted
     (``metrics.observe_output_language_mismatch``) but NEVER changes what is returned here
     (measure-and-log only, no block/regenerate). Skipped when ``language`` is not
-    ``"en"``/``"es"`` (nothing to compare against) or ``kind == "unsupported_language"``
-    (that reply is the fixed bilingual notice itself, not a single-language claim)."""
+    ``"en"``/``"es"`` (nothing to compare against).
+
+    ``append_notice`` (optional): already-approved, static text (e.g.
+    ``assistant.replies.unsupported_language_reply()``) appended AFTER every check above has
+    passed and the output-language comparison has run on the ORIGINAL ``text`` alone (so the
+    notice itself -- deliberately bilingual, not a single-language claim -- never triggers a
+    false mismatch and is never itself re-validated by the checks above, same as any other
+    already-reviewed static text this module trusts by construction)."""
     try:
         settings = get_settings()
         if contains_canary(text, settings.canary_token):
@@ -350,7 +348,7 @@ def guard_reply(
         if pii_kinds:
             metrics.observe_pii_redacted(pii_kinds)
         final_text = strip_links(redacted)
-        if kind != "unsupported_language" and language in ("en", "es"):
+        if language in ("en", "es"):
             detected = classify_language(final_text)
             if detected in ("en", "es") and detected != language:
                 logger.info(
@@ -361,6 +359,8 @@ def guard_reply(
                     language,
                 )
                 metrics.observe_output_language_mismatch(kind)
+        if append_notice:
+            final_text = f"{final_text}\n\n{append_notice}"
         return final_text, True
     except Exception:  # noqa: BLE001 - fail closed, never raise out of the validator
         logger.exception("output_guard: unexpected error validating a %s reply", kind)
