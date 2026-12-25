@@ -541,3 +541,41 @@ a department).
 request is pending — same discipline as 0006's role-downgrade refusal: once that data
 exists, downgrading is not a rollback path, roll back images instead. The initial seed +
 demo backfill alone never blocks it.
+
+## 17. Migration 0026_mfa_reset (ASVS V6.4.4/V7.1.2) — admin-assisted lost-MFA-factor reset + concurrent-session cap
+
+| Table | Columns (type; nullable = null) | Notes |
+|---|---|---|
+| `mfa_reset_requests` (0026) | `id` uuid PK default `gen_random_uuid()` · `target_user_id` uuid → `users` (CASCADE), indexed · `requesting_admin_id` uuid → `users` (SET NULL), null · `approving_admin_id` uuid → `users` (SET NULL), null · `status` text, indexed · `requested_at` timestamptz default `now()` · `approved_at`/`executes_at`/`executed_at` timestamptz, null | The workflow object behind an admin-assisted MFA reset: `status` is `awaiting_approval` (an admin target, before a second, different admin approves it) / `waiting` (the wait timer is running) / `executed` / `cancelled`. `target_user_id` cascades with the account's own erasure; the two admin-id columns are `SET NULL` instead — an executed request is kept as its own audit trail, only the link to the now-erased admin is severed. |
+
+`sessions` (0006) gains one column: `evicted_other_on_create` boolean default `false` — set
+on a NEW session's own row when its creation evicted the account's oldest session for
+reaching the concurrent-session cap; read-and-cleared by `GET /account/sessions` (one-time
+notice, same convention as a recovery code shown once).
+
+**Erasure (X3).** `mfa_reset_requests.target_user_id` gets an explicit leaf-first
+`PURGE_STEPS` DELETE entry (same "still explicit, defence in depth with `ON DELETE CASCADE`"
+shape as `sessions`/`user_mfa`), right before `users`. The two admin-id columns are
+exempted (`ON DELETE SET NULL` alone, same reasoning as `AdminAction.admin_user_id`).
+
+**Grants (0026).** `secrag_app`'s default-privilege CRUD already covers everything (the
+admin API inserts/deletes its own rows directly) — no explicit grant, same as 0018's
+`switches`/0024's `departments`. `secrag_purger` gets an explicit `SELECT, DELETE, UPDATE
+(target_user_id)` on `mfa_reset_requests` (the `UPDATE` is for the row lock `FOR UPDATE SKIP
+LOCKED` takes, same shape as 0024's own grant); 0026 checks that `secrag_purger` exists
+first, same existence-check precedent as 0005 onward. The new `sessions` column needs no new
+grant — the existing table-level grant already covers it.
+
+**Admin API.** `POST /admin/users/{id}/mfa-reset/request` and `POST /admin/users/{id}/
+mfa-reset/{request_id}/approve` (`admin:users` + MFA step-up + CSRF; self-request/
+self-approval refused, 403; the only remaining admin refused outright, 403, pointing at the
+local break-glass CLI; an already-open request, 409; an expired, never-approved request,
+409). `GET /admin/users` now also returns each account's own open-request status/id. The
+executor that actually clears MFA once a request's wait elapses rides the existing hourly
+purger — no new Azure Job. See `docs/adr/adr_phase15_security_advanced.md`'s own section for
+the full design and self-reported boundaries (notably: the executor's hourly cadence can lag
+the nominal wait by up to an hour).
+
+**Downgrade.** Refuses while any `mfa_reset_requests` row exists or any session has
+`evicted_other_on_create` set — the row IS the audit trail of what was requested, approved
+or executed, same discipline as 0024's own refusal.
