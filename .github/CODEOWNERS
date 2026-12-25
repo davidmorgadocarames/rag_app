@@ -1,0 +1,55 @@
+# CODEOWNERS (T15.12.1, 15-OSS-gh)
+#
+# Every zone below touches something that is hard or dangerous to undo if it is wrong: a
+# schema change that ships before its rollback is proven, the deploy manifests, the CI/CD
+# workflows themselves, the backup/erasure/purger/retention jobs that handle real user data
+# and its deletion, the e-mail sender, the database role grants, or the two files that can
+# silently widen what is allowed to leak (the audit-exceptions allow-list and the gitleaks
+# ignore-list). The repository's branch ruleset on `main` requires a code-owner review on a
+# pull request that touches any of these paths (see scripts/github/apply_governance.sh).
+#
+# Single-maintainer repo today: every zone below is owned by the same person. The point of
+# listing them explicitly, rather than one blanket "* @owner" line, is that the list itself
+# is the inventory of sensitive zones -- a future second contributor is added here per zone,
+# not all at once, and a reviewer scanning a diff's file list already knows which of these
+# changed without reading GOVERNANCE docs first.
+
+# Default: no implicit owner. Every zone that needs a review is listed explicitly below.
+
+# Database migrations -- expand/contract discipline (DEC-xxx contract comment), no narrowing
+# or dropping a column the previous image still reads.
+/backend/migrations/           @davidmorgadocarames
+/backend/alembic.ini            @davidmorgadocarames
+
+# Deploy manifests (Kubernetes overlays, backup CronJobs, Prometheus alert rules).
+/deploy/                        @davidmorgadocarames
+
+# CI/CD workflows -- a change here can alter what secrets a workflow sees or what it is
+# allowed to push.
+/.github/workflows/             @davidmorgadocarames
+
+# Backup / restore.
+/backend/src/rag_app/backup_blob.py   @davidmorgadocarames
+/scripts/backup/                      @davidmorgadocarames
+/deploy/backup/                       @davidmorgadocarames
+
+# Erasure (GDPR right-to-erasure execution).
+/backend/src/rag_app/erasure.py       @davidmorgadocarames
+
+# Purger (scheduled deletion of expired data).
+/backend/src/rag_app/purger.py        @davidmorgadocarames
+
+# Retention (what a purge pass is allowed to keep/delete and for how long).
+/backend/src/rag_app/retention.py     @davidmorgadocarames
+
+# E-mail sender (security alerts, invites, exports -- a bug here can leak or flood).
+/backend/src/rag_app/emailer.py       @davidmorgadocarames
+
+# Database roles and their grants.
+/db/roles.sql                   @davidmorgadocarames
+
+# The allow-list that lets a specific audit-log gap pass the audit-coverage gate check.
+/audit-exceptions.toml          @davidmorgadocarames
+
+# The allow-list that tells gitleaks to stop flagging a specific (verified-safe) match.
+/.gitleaksignore                @davidmorgadocarames

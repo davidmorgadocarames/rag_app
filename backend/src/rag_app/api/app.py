@@ -13,6 +13,7 @@ from sqlalchemy import text
 from rag_app import __version__, audit, authz, csp_report, metrics, reranking, timing, wake, warmup
 from rag_app.api import admin, auth, conversations, me_features
 from rag_app.api import registry as feature_registry
+from rag_app.api.body_limit import BodyLimitMiddleware
 from rag_app.api.deps import (
     SessionDep,
     get_session_factory,
@@ -238,6 +239,14 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     # `_add_unexpected_error_handler`'s own docstring for why this is independent of the two
     # middlewares above (Starlette's ServerErrorMiddleware, not the `http` middleware stack).
     _add_unexpected_error_handler(app)
+    # FE-M1 (bugs-now, 2026-12-23): added LAST, so it ends up the OUTERMOST middleware --
+    # a too-large body is rejected before the IP-block check, the security headers wrapper,
+    # or any route/background task ever sees it. Pure ASGI, added via `add_middleware`
+    # (Starlette inserts at the front of its own list, so the last one added wins the
+    # outermost slot -- same rule `_add_ip_block_enforcement`'s docstring explains). Unrelated
+    # to `_add_unexpected_error_handler` above (a Starlette exception-handler registration, not
+    # a middleware), so the two calls' relative order does not matter to each other.
+    app.add_middleware(BodyLimitMiddleware)
     # T12.5.3: CORS removed entirely (the BFF-based frontend is the only caller, same-origin
     # server-to-server, never a browser preflight) -- the legacy Bearer-only frontend that
     # needed cross-origin access is gone (see `get_current_user` in `rag_app.api.auth`).
