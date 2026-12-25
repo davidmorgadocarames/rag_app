@@ -1780,10 +1780,10 @@ _GERMAN_QUERY = (
 def test_answer_question_still_answers_normally_and_appends_the_notice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DA-output-language-detector-1 fix: a message with positive evidence of another
-    language still gets a REAL answer -- the router IS called, retrieval DOES run -- with
-    the fixed notice appended to the end, never a refusal. Fails on the pre-fix short-circuit
-    code: ``chat.calls`` would be 0 and the text would be ONLY the notice."""
+    """A message with positive evidence of another language still gets a REAL answer -- the
+    router IS called, retrieval DOES run -- with the fixed notice appended to the end, never
+    a refusal. Fails on a short-circuit design: ``chat.calls`` would be 0 and the text would
+    be ONLY the notice."""
     router_output = RouterOutput(
         intent="security", language="en", standalone_query="How do I prevent SQL injection?"
     )
