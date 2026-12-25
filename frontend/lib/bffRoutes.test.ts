@@ -301,7 +301,7 @@ test("DEBT-073 guard, negative control: an unlisted path is refused (proves the 
 const DATA_EXPORT_ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   requestDataExport: () => dataExportApi.requestDataExport(),
   dataExportStatus: () => dataExportApi.dataExportStatus(),
-  // P10 part 1 (block sec-dsar-export): a real POST now (export id + a fresh one-time code
+  // A real POST now (export id + a fresh one-time code
   // in the body, never a URL query parameter) -- not `request()`-based, but it still calls
   // the SAME global `fetch`, so captureRoute() below sees it exactly like the other two.
   downloadDataExport: () =>

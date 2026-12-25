@@ -1,5 +1,5 @@
-"""``POST/GET /account/export*`` HTTP surface (T15.19.1, block dsar-export, dormant/X13;
-hardened by block sec-dsar-export, P10): dormant-by-default proof (same "two shapes"
+"""``POST/GET /account/export*`` HTTP surface (T15.19.1, block dsar-export, dormant/X13):
+dormant-by-default proof (same "two shapes"
 discipline as ``test_registry_dummy_feature.py``/``test_stream_v2_api.py``), MFA
 re-authentication gate, the schema test (every included category present, every excluded one
 absent), the 24h cap, and the session-bound, one-use, 15-minute, 2FA-re-checked download --
@@ -152,11 +152,11 @@ def test_request_route_exists_in_preview_all_but_needs_auth(api_env: Engine) -> 
     assert response.status_code in (401, 403)
 
 
-# --- P10 part 1: no `?token=` anywhere ------------------------------------------------------
+# --- no bearer token in a URL anywhere --------------------------------------------------------
 
 
 def test_no_query_string_download_token_anywhere_in_export_code() -> None:
-    """Done-when (block sec-dsar-export, scope 1): ``?token=`` is gone from backend,
+    """A download query-string token is gone from backend,
     frontend and BFF rows -- fails on pre-fix code, which built/consumed exactly that query
     string in every one of these files."""
     checked = [
@@ -233,7 +233,7 @@ def test_export_contains_every_included_category_and_none_of_the_excluded(
     assert status_response.status_code == 200, status_response.text
     status_body = status_response.json()
     assert status_body["status"] == "done", status_body  # TestClient runs BackgroundTasks inline
-    assert "download_token" not in status_body  # P10 part 1: no longer exposed at all
+    assert "download_token" not in status_body  # no longer exposed at all
 
     download = client.post(
         "/account/export/download",
@@ -291,7 +291,7 @@ def test_second_export_within_24h_is_refused(api_env: Engine) -> None:
     assert second.status_code == 429, second.text
 
 
-# --- P10 part 1+2+3: the download itself -----------------------------------------------------
+# --- the download itself: session binding, a fresh 2FA code, no bearer token ------------------
 
 
 def test_download_works_once_and_then_fails(api_env: Engine) -> None:
@@ -440,8 +440,8 @@ def test_download_refuses_another_users_export_id_the_same_generic_way(
 def test_a_different_session_of_the_same_user_cannot_download_and_the_code_is_not_burned(
     api_env: Engine,
 ) -> None:
-    """P10 part 2 (session binding) + Risk #2 (a correct code whose download claim then
-    fails for an unrelated reason is never burned): a SECOND login session of the SAME
+    """Session binding, plus: a correct code whose download claim then
+    fails for an unrelated reason is never burned: a SECOND login session of the SAME
     account, holding a real export id, gets the generic 404 (wrong session hash); the SAME
     code can then be retried from the ORIGINAL (correct) session and still works -- fails on
     pre-fix code, which had no session binding and committed on every attempt regardless."""

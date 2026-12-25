@@ -1,4 +1,4 @@
-// "Export my data" (T15.19.1, block dsar-export; hardened by block sec-dsar-export, P10):
+// "Export my data" (T15.19.1, block dsar-export):
 // dormant until a reviewed promotion flips the backend's own registration to "launched" --
 // see bffRoutesFeatures.ts. Built on api.ts's own exported `request()` helper (same CSRF/
 // wake-retry/same-origin-cookie machinery every other call in this codebase uses) instead of
@@ -25,7 +25,7 @@ export function dataExportStatus(): Promise<DataExportOut> {
   return request("/account/export/status");
 }
 
-/** P10 part 1: no more a query-string URL -- a real `POST` with the export id + a fresh one-time
+/** No more a query-string URL -- a real `POST` with the export id + a fresh one-time
  * code in a JSON body, same CSRF header every other state-changing call here sends. Not
  * `request()`-based (that helper always parses JSON): the response body here is the ZIP
  * itself, so this reads `document.cookie` directly (the exact same cookie `request()`'s own

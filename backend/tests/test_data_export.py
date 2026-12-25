@@ -119,7 +119,7 @@ def _make_done_export(
 def test_concurrent_downloads_of_the_same_export_let_exactly_one_through(
     db_engine: Engine, master_key: str
 ) -> None:
-    """X10 (block sec-dsar-export): ``consume_download_for_user`` is one atomic statement --
+    """X10: ``consume_download_for_user`` is one atomic statement --
     N threads racing the SAME export id + session hash must let exactly one through with the
     real ZIP bytes; every other thread gets ``None``, never a partial/garbled read."""
     user_id = _make_user(db_engine)
@@ -160,7 +160,7 @@ def test_concurrent_downloads_of_the_same_export_let_exactly_one_through(
 
 
 def test_download_refuses_a_non_matching_session_hash(db_engine: Engine, master_key: str) -> None:
-    """P10 part 2: a download whose presented session hash does not match the one
+    """A download whose presented session hash does not match the one
     ``request_export`` recorded is refused the SAME generic way as an unknown export id --
     fails on pre-fix code, which had no ``session_hash`` column/check at all."""
     user_id = _make_user(db_engine)
@@ -301,11 +301,11 @@ def test_purge_expired_exports_does_not_abort_on_one_failing_row(
         assert "@example.test" not in record.message
 
 
-# --- DL-M4 (block sec-dsar-export): export completeness ------------------------------------
+# --- export completeness -------------------------------------------------------------------
 
 
 def test_every_user_linked_table_has_an_export_section_or_a_documented_exclusion() -> None:
-    """DL-M4's own guard: every table with a column literally named ``user_id`` must be
+    """Every table with a column literally named ``user_id`` must be
     either read by ``build_export_payload`` (name it in ``_INCLUDED_USER_ID_TABLES`` below)
     or listed in ``EXPORT_EXCLUDED_USER_TABLES`` with a reason -- fails the moment a NEW
     table/migration adds a ``user_id`` column that is neither, same discipline as
@@ -335,7 +335,7 @@ def test_every_user_linked_table_has_an_export_section_or_a_documented_exclusion
 
 
 def test_export_payload_contains_the_dl_m4_sections(db_engine: Engine, master_key: str) -> None:
-    """DL-M4: the new sections (sessions, departments incl. a pending grant, request_log,
+    """The new sections (sessions, departments incl. a pending grant, request_log,
     usage, the decrypted conversation summary, the new profile fields) are present and
     correctly scoped to the one user -- fails on pre-fix code, which has none of them."""
     user_id = _make_user(db_engine)
@@ -400,7 +400,7 @@ def test_export_payload_contains_the_dl_m4_sections(db_engine: Engine, master_ke
 def test_export_payload_conversation_summary_decrypts_or_falls_back(
     db_engine: Engine, master_key: str
 ) -> None:
-    """DL-M4: ``conversations.summary_encrypted`` decrypts with the user's own key, same
+    """``conversations.summary_encrypted`` decrypts with the user's own key, same
     "cannot be decrypted" fallback as a message's own content on a wrong/missing key --
     fails on pre-fix code, which never read this column at all (no ``summary`` key)."""
     user_id = _make_user(db_engine)

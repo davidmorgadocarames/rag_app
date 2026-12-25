@@ -5,8 +5,8 @@
 // existing account-page style and say so") -- kept in the SAME CSR-after-middleware-guard
 // convention and vault-steel/border styling as /account, /account/security and
 // /account/sessions. Dormant (X13): these three routes do not exist in the normal shape until
-// a reviewed promotion flips the backend's own registration to "launched" -- hardened by block
-// sec-dsar-export (FE-L2): the page itself now mirrors that SAME `stage` gate (`PAGE_STAGE`
+// a reviewed promotion flips the backend's own registration to "launched". The page itself now
+// mirrors that SAME `stage` gate (`PAGE_STAGE`
 // below) instead of relying only on its API calls 404ing -- `notFound()` renders the real
 // vault 404 page (app/not-found.tsx) with a real HTTP 404 whenever the feature is not mounted,
 // exactly as if the backend router never existed. There is no live `previewAll` wiring from a
@@ -108,7 +108,7 @@ export default function AccountExportPage() {
     }
   }
 
-  // P10 part 1-3 (block sec-dsar-export): the download now needs a fresh one-time code,
+  // The download now needs a fresh one-time code,
   // claimed at download time -- no more token URL. A failure (wrong code, wrong session,
   // expired) shows the backend's own generic message inline; the SAME code can be retried
   // if the failure was not the code's own fault (see rag_app.api.data_export's docstring).

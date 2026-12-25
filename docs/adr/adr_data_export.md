@@ -5,14 +5,14 @@
   `GET /account/export/status`, `POST /account/export/download`) exist in the normal (prod)
   shape until a reviewed promotion flips that one call site to `stage="launched"`. The page
   itself (`frontend/app/account/export/page.tsx`) mirrors the same gate with its own
-  `PAGE_STAGE` constant + `notFound()` (block sec-dsar-export, FE-L2). Documented launch
+  `PAGE_STAGE` constant + `notFound()`. Documented launch
   target: **15-P** (prose only, not a `register_router`/code attribute — this block adds
   no `rag_app.features.REGISTRY` entry at all, see "Self-reported boundaries" below). Frontend
   fragment (`frontend/lib/bffRoutesFeatures.ts`) mirrors the same stage, same "does not exist"
   guarantee at the BFF layer.
-- **Branch:** `blk/dsar-export` (worktree-policy-v2, DEC-074/075); hardened by block
-  sec-dsar-export (DEC-189 P09, DEC-190 P10): download-token removal, session binding, a
-  fresh 2FA code at download, export completeness and the page gate above.
+- **Branch:** `blk/dsar-export` (worktree-policy-v2); later hardened with
+  download-token removal, session binding, a fresh 2FA code at download, export completeness
+  and the page gate above.
 - **Related:** the phase-22-scope cascade review
   sec. 2.1 point 3 (the decision this implements); `docs/adr/adr_phase06_gdpr_erasure.md`
   (crypto-shred, the same per-user data key this block reuses to encrypt the export's own
@@ -34,12 +34,12 @@ e-mailed (there is no SMTP/ACS channel in this design at all for this feature).
 ## Decision
 
 **Categories.** The payload (`rag_app.privacy.export.build_export_payload`) always has every
-key the decision names: `profile` (incl. `role`/`last_login_at`/`must_change_password`, DL-M4),
-`conversations` (with nested `messages` and the decrypted conversation `summary`, DL-M4),
-`artefacts`, `settings`, `consents`, `sessions` (device hint + times, never a raw session id,
-DL-M4), `departments` (membership + any pending grant request, DL-M4), `request_log` (the
-user's own metadata-only rows, DL-M4), `usage` (`daily_token_budget` + `doc_token_buckets`,
-DL-M4), `audit_actions` (the user's own `audit_events` rows — event type, target, result,
+key the decision names: `profile` (incl. `role`/`last_login_at`/`must_change_password`),
+`conversations` (with nested `messages` and the decrypted conversation `summary`),
+`artefacts`, `settings`, `consents`, `sessions` (device hint + times, never a raw session id),
+`departments` (membership + any pending grant request), `request_log` (the
+user's own metadata-only rows), `usage` (`daily_token_budget` + `doc_token_buckets`),
+`audit_actions` (the user's own `audit_events` rows — event type, target, result,
 timestamp; never the IP hash, which is an internal correlation value, not the user's own
 data), `mfa` (enabled flag + confirmed date, never the secret), and `traces`.
 **`artefacts`/`settings`/`consents`/`traces` are empty today** — no such feature exists yet in
@@ -51,8 +51,8 @@ feature only has to fill a dict/list that already exists in every exported archi
 never add a new top-level key and break `schema_version` compatibility for exports taken before
 it existed.
 
-**Excluded, by construction (never read at all) — block sec-dsar-export, DL-M4 adds the
-checked completeness guard.** `password_hash`, the TOTP secret (`user_mfa.secret_encrypted`),
+**Excluded, by construction (never read at all) — a checked completeness guard enforces
+this list stays accurate.** `password_hash`, the TOTP secret (`user_mfa.secret_encrypted`),
 `user_keys.wrapped_key`, every one-time token/code table (`mfa_recovery_codes`,
 `password_reset_tokens`, `email_verification_tokens`, `mfa_lockouts`), this feature's own
 `data_exports` row, `deletion_requests` (internal erasure-progress bookkeeping), `admin_actions`
@@ -79,8 +79,8 @@ concurrent requests from the same user before the existence check + insert (the 
 job itself runs as a FastAPI `BackgroundTask` with its own engine/session, the same pattern
 `rag_app.purger.run_one_in_background` already established for the admin "purge now" action.
 
-**The one-use download, session-bound, re-checked with a fresh 2FA code (block
-sec-dsar-export, DEC-190 P10 — supersedes the original query-string-token shape below).**
+**The one-use download, session-bound, re-checked with a fresh 2FA code — supersedes the
+original query-string-token shape below.**
 There is no bearer token anywhere any more — no URL query string, no response field. The
 export is identified by its own `id` (already in every `POST /account/export`/`GET
 /account/export/status` response); `POST /account/export/download` carries that id plus a
@@ -136,7 +136,7 @@ gives every other encrypted column.
   failure (e.g. the data key briefly unavailable) leaves the user unable to retry for up to 24
   hours. Not special-cased in this version (the decision names only "max 1 export per 24h", not
   an exemption for failures); flagged here rather than silently accepted.
-- **Block sec-dsar-export.** The one-time download code shares its per-account lockout
+- **The one-time download code shares its per-account lockout**
   counter (`mfa_lockouts`, `rag_app.mfa.record_mfa_failure`/`mfa_locked_until`) with every
   other MFA-verification route (login, step-up, confirm, re-enrolment) — this is deliberate
   (an account already locked from guessing at login cannot reach the download code either),

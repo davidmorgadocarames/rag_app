@@ -43,7 +43,7 @@ const ME_FEATURES_ROUTES: readonly FeatureRoute[] = [
 // promotion flips `backend/src/rag_app/api/features/data_export.py`'s own registration to
 // `"launched"` (see `backend/src/rag_app/features.py`'s `launch_target` convention); same
 // "does not exist" guarantee in the normal shape as the dummy feature's own fragment above.
-// The download route is `POST` (block sec-dsar-export, P10 part 1): the one-use token is
+// The download route is `POST` now: the one-use token is
 // gone from the query string -- the export id + a fresh one-time code now travel in a
 // CSRF-protected JSON body instead.
 const DATA_EXPORT_ROUTES: readonly FeatureRoute[] = [

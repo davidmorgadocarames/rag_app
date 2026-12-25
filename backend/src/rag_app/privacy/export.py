@@ -1,5 +1,4 @@
-""" "Export my data" (T15.19.1, GDPR/UK GDPR arts. 15 + 20, block dsar-export, dormant/X13;
-completeness extended by block sec-dsar-export, DL-M4).
+""" "Export my data" (T15.19.1, GDPR/UK GDPR arts. 15 + 20, block dsar-export, dormant/X13).
 
 One ZIP per request: ``data.json`` (versioned, structured -- ``SCHEMA_VERSION``) + a readable
 ``README.md`` (date, scope, exclusions). **Included**: profile (incl. role, last login,
@@ -37,7 +36,7 @@ refused) -- the standard alternative to ``SELECT ... FOR UPDATE`` when there is 
 to lock yet (a brand-new user's first-ever request has nothing to select). Different users never
 contend with each other (the lock key is scoped by ``user_id``).
 
-**Async job, one-use download, session-bound + a fresh 2FA code (block sec-dsar-export, P10).**
+**Async job, one-use download, session-bound + a fresh 2FA code.**
 ``run_export_job`` is meant to be scheduled as a FastAPI ``BackgroundTask`` (same pattern as
 ``rag_app.purger.run_one_in_background``) -- it runs AFTER the response is sent, with its OWN
 engine/session. The download itself is identified by the export's own ``id`` (never a bearer
@@ -57,9 +56,9 @@ AND expires_at > now() RETURNING`` (same one-use shape as ``rag_app.invites.rede
 never a SELECT-then-UPDATE; a concurrent double-download can never both succeed. The built ZIP
 is nulled out in the SAME transaction that consumes the row (bounds how long the ciphertext
 sits in the table once it has served its purpose). ``download_token_hash``/
-``download_token_encrypted`` remain on the table (expand-only, DEC-075) but neither column is
-written or read by this module any more (the OLD query-string-token flow it supported, block
-dsar-export, is fully replaced by the session+code shape above).
+``download_token_encrypted`` remain on the table (expand-only) but neither column is
+written or read by this module any more (the OLD query-string-token flow they supported is
+fully replaced by the session+code shape above).
 
 **Self-cleaning (opportunistic) + proactive sweep (DEC-128, block dsar-sweep).** A
 never-downloaded, expired export's ``file_encrypted`` is nulled the next time this SAME user
@@ -108,7 +107,7 @@ SCHEMA_VERSION = 1
 EXPORT_RATE_LIMIT_HOURS = 24
 EXPORT_LINK_TTL_MINUTES = 15
 
-# DL-M4 (block sec-dsar-export): every OTHER table that carries a column literally named
+# Every OTHER table that carries a column literally named
 # ``user_id`` (FK-to-``users`` or not -- ``request_log.user_id`` deliberately has no FK, see
 # its own model docstring) and is NOT read by :func:`build_export_payload`, with the reason
 # it is deliberately excluded from the export rather than included. Checked by
@@ -195,9 +194,9 @@ def request_export(
 ) -> ExportRequestResult:
     """Creates a new ``pending`` :class:`DataExport` row, refusing it if this user already
     requested one within the last :data:`EXPORT_RATE_LIMIT_HOURS` (X10 -- see the module
-    docstring for the advisory-lock reasoning). ``session_hash`` (block sec-dsar-export, P10
-    part 2) is a hash of the requesting session's own id -- the download claim later requires
-    the SAME hash, binding the eventual download to THIS session. Caller commits (same
+    docstring for the advisory-lock reasoning). ``session_hash`` is a hash of the requesting
+    session's own id -- the download claim later requires the SAME hash, binding the
+    eventual download to THIS session. Caller commits (same
     convention as ``rag_app.invites.create_invite``/``rag_app.signup_cap.reserve_new_account``).
     """
     moment = now or dt.datetime.now(dt.UTC)
@@ -226,7 +225,7 @@ def request_export(
 
 
 def _profile_section(session: Session, user: User) -> dict[str, object]:
-    """DL-M4: ``role``/``must_change_password`` are already on the ORM ``User`` model;
+    """``role``/``must_change_password`` are already on the ORM ``User`` model;
     ``last_login_at`` is NOT (same "another block's column, raw SQL only" convention as
     ``conversations.model_id`` -- see ``rag_app.sessions``/``rag_app.accounts.inactivity``'s
     own comments for why)."""
@@ -258,7 +257,7 @@ def _conversations_section(
                 title = decrypt(key, conv.title_encrypted)
             except Exception:  # noqa: BLE001 - unreadable title, same as elsewhere in the app
                 title = None
-        # DL-M4: the running conversation-memory summary (0009) -- same "cannot be decrypted"
+        # The running conversation-memory summary (0009) -- same "cannot be decrypted"
         # fallback as a message's own content, never raised past this function.
         summary = None
         if conv.summary_encrypted is not None:
@@ -326,7 +325,7 @@ def _audit_actions_section(session: Session, user_id: uuid.UUID) -> list[dict[st
 
 
 def _sessions_section(session: Session, user_id: uuid.UUID) -> list[dict[str, object]]:
-    """DL-M4: the user's own live sessions -- device hint + times only, same "never a raw
+    """The user's own live sessions -- device hint + times only, same "never a raw
     session id" discipline as ``GET /account/sessions`` (``UserSession.id`` is the SHA-256
     hash of the raw cookie, but is never included here either: it identifies a LIVE session,
     not personal data about the user, and exporting it would hand out a value an attacker
@@ -358,7 +357,7 @@ _PENDING_DEPARTMENT_GRANTS_SQL = """
 
 
 def _departments_section(session: Session, user_id: uuid.UUID) -> dict[str, object]:
-    """DL-M4: the user's own department memberships (``user_departments``) and any
+    """The user's own department memberships (``user_departments``) and any
     not-yet-approved grant request for them (``department_grants_pending``) -- never the
     approving/requesting ADMIN's own identity (that is an internal four-eyes detail, not
     this user's personal data)."""
@@ -382,7 +381,7 @@ def _departments_section(session: Session, user_id: uuid.UUID) -> dict[str, obje
 
 
 def _request_log_section(session: Session, user_id: uuid.UUID) -> list[dict[str, object]]:
-    """DL-M4: the user's own rows in the live-requests metadata log (7-day retention) --
+    """The user's own rows in the live-requests metadata log (7-day retention) --
     ``kind``/``result``/``created_at`` only, never ``ip_hmac`` (an internal correlation
     value, same exclusion reasoning ``audit_actions`` already applies to
     ``audit_events.ip_hmac``) or ``suspicion_reason`` (an admin-triage label about the
@@ -403,7 +402,7 @@ _DOC_TOKEN_BUCKETS_SQL = """
 
 
 def _usage_section(session: Session, user_id: uuid.UUID) -> dict[str, object]:
-    """DL-M4: per-day LLM token usage (``daily_token_budget``) and the per-channel document
+    """Per-day LLM token usage (``daily_token_budget``) and the per-channel document
     request bucket state (``doc_token_buckets``, raw SQL -- dormant/X13, no ORM model exists
     for this table; see ``rag_app.quota.doc_bucket``) -- both pure usage counters, included
     as the user's own activity data, same tier as ``conversations``."""
@@ -574,7 +573,7 @@ def consume_download_for_user(
     *,
     now: dt.datetime | None = None,
 ) -> bytes | None:
-    """X10, no TOCTOU (block sec-dsar-export, P10): ONE atomic statement both claims the row
+    """X10, no TOCTOU: ONE atomic statement both claims the row
     (``FOR UPDATE`` on the ``victim`` CTE -- a concurrent double-download blocks on the row
     lock, then finds ``downloaded_at`` already set and matches nothing) and returns the
     ciphertext it is about to erase (``RETURNING victim.file_encrypted``, the value read

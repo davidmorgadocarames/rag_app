@@ -387,13 +387,12 @@ DATA_EXPORT_STATUSES = ("pending", "running", "done", "failed")
 class DataExport(Base):
     """One "export my data" request/run (0020, T15.19.1, block dsar-export, dormant/X13) --
     see ``rag_app.privacy.export`` for the full read/write shape. ``download_token_hash``/
-    ``download_token_encrypted`` are the OLD query-string-token shape (kept, expand-only,
-    DEC-075; no longer written or read -- block sec-dsar-export replaced it with
-    ``session_hash`` below + a one-time MFA code checked at download time). ``file_encrypted``
-    is the built ZIP, Fernet-encrypted with the OWNER's own per-user data key (not the master
-    key alone) -- crypto-shredded the moment ``user_keys`` is deleted, and nulled out earlier
-    still by the download endpoint (one-use consume) or the user's next request (an unclaimed,
-    expired export)."""
+    ``download_token_encrypted`` are the OLD query-string-token shape (kept, expand-only; no
+    longer written or read -- replaced by ``session_hash`` below + a one-time MFA code
+    checked at download time). ``file_encrypted`` is the built ZIP, Fernet-encrypted with the
+    OWNER's own per-user data key (not the master key alone) -- crypto-shredded the moment
+    ``user_keys`` is deleted, and nulled out earlier still by the download endpoint (one-use
+    consume) or the user's next request (an unclaimed, expired export)."""
 
     __tablename__ = "data_exports"
 
@@ -411,10 +410,9 @@ class DataExport(Base):
     expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     download_token_hash: Mapped[str | None] = mapped_column(String, unique=True, nullable=True)
     download_token_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
-    # 0026 (block sec-dsar-export, P10 part 2): a hash of the session id that requested this
-    # export -- the download claim also requires a match on THIS column (see
-    # rag_app.privacy.export.consume_download_for_user), binding the eventual download to
-    # the SAME session that requested it.
+    # 0026: a hash of the session id that requested this export -- the download claim also
+    # requires a match on THIS column (see rag_app.privacy.export.consume_download_for_user),
+    # binding the eventual download to the SAME session that requested it.
     session_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     downloaded_at: Mapped[dt.datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

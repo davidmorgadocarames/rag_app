@@ -1,11 +1,10 @@
-// T15.19.1 (block dsar-export); hardened by block sec-dsar-export (P10, FE-L2), against the
-// real, running app (scripts/gate.sh's step_e2e).
+// T15.19.1 (block dsar-export), against the real, running app (scripts/gate.sh's step_e2e).
 //
 // (1) The dormant posture (X13): none of the three `/account/export*` routes exist through
 //     the BFF -- same zero-attack-surface guarantee `dormant.spec.ts`/`stream-v2.spec.ts`
-//     already prove for their own dormant features. The download route is `POST` now (P10
-//     part 1 -- no more `?token=` query string).
-// (2) The page gate (FE-L2): `/account/export` itself now answers a real HTTP 404 with the
+//     already prove for their own dormant features. The download route is `POST` now --
+//     no more a `?token=` query string.
+// (2) The page gate: `/account/export` itself now answers a real HTTP 404 with the
 //     vault 404 page (same assertions `not-found.spec.ts` already makes for an unknown
 //     route), even for an authenticated session -- it no longer silently renders a working
 //     UI whose own API calls 404 underneath it.
@@ -37,7 +36,7 @@ test("the dormant data-export routes do not exist through the BFF (X13)", async 
   const status = await page.request.get("/api/account/export/status");
   expect(status.status()).toBe(404);
 
-  // P10 part 1: POST now, never a `?token=` query string.
+  // POST now, never a `?token=` query string.
   const download = await page.request.post("/api/account/export/download", {
     data: { export_id: "00000000-0000-0000-0000-000000000000", code: "123456" },
   });
@@ -51,7 +50,7 @@ test("GET /account/export/download (the old query-string shape) no longer exists
   expect(legacyGet.status()).toBe(404);
 });
 
-test("/account/export answers a real HTTP 404 and shows the vault 404 page, even for a logged-in session (FE-L2)", async ({
+test("/account/export answers a real HTTP 404 and shows the vault 404 page, even for a logged-in session", async ({
   page,
 }) => {
   await loginAndReachChat(page, PLAIN_USER_EMAIL as string, PASSWORD as string);

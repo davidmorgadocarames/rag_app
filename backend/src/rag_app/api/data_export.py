@@ -1,12 +1,12 @@
 """GDPR/UK GDPR arts. 15 + 20 "export my data" routes (T15.19.1, block dsar-export,
-dormant/X13; hardened by block sec-dsar-export, P10). The actual read/write logic lives in
-``rag_app.privacy.export`` -- this module is only the HTTP surface: request (MFA re-auth +
-the 24h cap, binds the export to THIS session), status (poll -- no longer shows a download
-token, see below), download (a ``POST`` with a JSON body, never a URL query string -- the
-export id, session-bound, plus a fresh one-time TOTP/recovery code claimed in the SAME
-transaction as the download itself, X10). Registered ``stage="dormant"`` by
-``rag_app.api.features.data_export`` -- none of these three routes exist in the normal (prod)
-shape; see that module and ``docs/adr/adr_data_export.md``."""
+dormant/X13). The actual read/write logic lives in ``rag_app.privacy.export`` -- this module
+is only the HTTP surface: request (MFA re-auth + the 24h cap, binds the export to THIS
+session), status (poll -- no longer shows a download token, see below), download (a ``POST``
+with a JSON body, never a URL query string -- the export id, session-bound, plus a fresh
+one-time TOTP/recovery code claimed in the SAME transaction as the download itself, X10).
+Registered ``stage="dormant"`` by ``rag_app.api.features.data_export`` -- none of these three
+routes exist in the normal (prod) shape; see that module and
+``docs/adr/adr_data_export.md``."""
 
 from __future__ import annotations
 
@@ -78,10 +78,10 @@ def request_export(
     MFA enrolled never has ``mfa_verified_at`` set at all, so it never reaches this body
     ("no MFA -> no export"). Refuses a second request within the last
     ``EXPORT_RATE_LIMIT_HOURS`` (X10, advisory lock -- see ``rag_app.privacy.export``).
-    ``session_hash`` (P10 part 2) binds the eventual download to THIS exact session -- a
-    missing cookie here would mean ``get_current_user`` had already rejected the request
-    with 401, so ``cookie_raw`` is always present in practice; the ``None`` fallback only
-    guards a type checker, never a real path."""
+    ``session_hash`` binds the eventual download to THIS exact session -- a missing cookie
+    here would mean ``get_current_user`` had already rejected the request with 401, so
+    ``cookie_raw`` is always present in practice; the ``None`` fallback only guards a type
+    checker, never a real path."""
     cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
     session_hash = hash_token(cookie_raw) if cookie_raw else None
     result = export_service.request_export(session, user.id, session_hash=session_hash)
@@ -116,8 +116,8 @@ def request_export(
 def export_status_route(user: CurrentUserDep, session: SessionDep) -> DataExportOut:
     """No MFA re-check -- the sensitive action (creating the export) already required a
     fresh step-up; polling its own status is ordinary authenticated "my own data" access,
-    same tier as ``GET /account/sessions``. P10 part 1: no longer returns a download
-    token -- the frontend downloads by the export's own ``id`` (already in this response),
+    same tier as ``GET /account/sessions``. No longer returns a download token -- the
+    frontend downloads by the export's own ``id`` (already in this response),
     re-authenticated at download time instead (session binding + a fresh one-time code)."""
     export_status = export_service.latest_export_status(session, user)
     if export_status is None:
@@ -144,10 +144,10 @@ def export_status_route(user: CurrentUserDep, session: SessionDep) -> DataExport
 def download_export(
     request: DownloadExportRequest, http: Request, user: CurrentUserDep, session: SessionDep
 ) -> Response:
-    """P10 part 1-3: no more a URL query parameter -- the export id travels in the
-    (CSRF-protected) JSON body, the row must also match THIS session's own hash (P10 part 2,
-    ``rag_app.privacy.export.consume_download_for_user``), and a fresh one-time TOTP/recovery
-    code is claimed in the SAME transaction as the download itself (P10 part 3, same atomic
+    """No more a URL query parameter -- the export id travels in the (CSRF-protected) JSON
+    body, the row must also match THIS session's own hash
+    (``rag_app.privacy.export.consume_download_for_user``), and a fresh one-time TOTP/
+    recovery code is claimed in the SAME transaction as the download itself (same atomic
     anti-replay claim every other step-up route uses). The code is checked and claimed FIRST
     (no download lookup happens at all on a wrong/replayed code -- no extra signal about
     whether the export id or session even exist); if the code is valid but the download claim
@@ -158,7 +158,7 @@ def download_export(
     if not cookie_raw:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
 
-    # Per-account MFA lockout (T15.11.1), shared with every other MFA-verification route
+    # Per-account MFA lockout, shared with every other MFA-verification route
     # (login, step-up, confirm, re-enrolment) -- checked BEFORE any code is verified, same
     # "fail fast" shape as those routes; an account already locked from login attempts
     # cannot even reach a code comparison here.
