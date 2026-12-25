@@ -197,6 +197,7 @@ migrations-roundtrip db 180
 backup-drill     db 300
 erasure-scale    db 600
 restart-check    docker 900
+sandbox-image    docker 300
 exam-env         seed 30
 eval             seed 1200
 adversarial-eval seed 120
@@ -1272,6 +1273,19 @@ step_restart-check() {
   env -u JWT_SECRET -u CSRF_SECRET -u CLIENT_IP_HMAC_KEYS -u DATA_MASTER_KEY -u ENV bash "$REPO_ROOT/scripts/restart_check.sh" \
     --project secrag-gate-rc --restart-project secrag-gate-rc2 --restart-master-key 2>&1 \
     | sed 's/^/  /'
+  return "${PIPESTATUS[0]}"
+}
+
+# Builds the code-fix sandbox image (deploy/k8s/sandbox/image/Dockerfile) and smoke-runs it
+# with the real Deployment shape (--network none, uid/gid 10001, tmpfs mounts read straight
+# from deploy/k8s/sandbox/deployment.yaml) -- own throwaway image/container, same `docker`
+# marker family as restart-check (not in --fast: a multi-stage build + container boot is too
+# heavy for that budget). CI's `sandbox-image` job runs the identical script, path-filtered.
+step_sandbox-image() {
+  docker info >/dev/null 2>&1 \
+    || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }
+  need_venv || return 1
+  SMOKE_PYTHON="$PY" bash "$REPO_ROOT/deploy/k8s/sandbox/image/smoke_test.sh" 2>&1 | sed 's/^/  /'
   return "${PIPESTATUS[0]}"
 }
 

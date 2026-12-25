@@ -365,6 +365,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | | | | `security-headers` | gate DB | 300 s |
 | | | | `zap-baseline` | gate DB | 600 s |
 | | | | `email-e2e` | gate DB | 180 s |
+| | | | `sandbox-image` | own throwaway image/container | 300 s |
 
 `--k8s`-only steps (T16.1.8, separate table — never part of `--fast`/`--full`/`--only`'s own count):
 
@@ -638,6 +639,13 @@ why: a jar enforces the session cookie's `Secure` flag against the actual, plain
 connection scheme). It refuses the development projects/volumes, an existing throwaway
 volume and a busy API/Mailpit port, and removes everything it created. It can run while the
 development stack is up.
+
+`sandbox-image` (block sandbox-image-ci, `deploy/k8s/sandbox/image/smoke_test.sh`; not in
+`--fast`): builds the code-fix sandbox image and smoke-runs it with the real Deployment shape
+(`--network none`, non-root uid/gid, the two tmpfs mounts, read from
+`deploy/k8s/sandbox/deployment.yaml` itself) against 4 fixtures (SQLi, XSS, clean, malformed),
+the same script CI's own `sandbox-image` job (path-filtered to `deploy/k8s/sandbox/image/**`
+and `backend/src/rag_app/codefix/sandbox_service.py`) runs.
 
 Gate-project setup (up + roles + migrate + seed restore) has its own 300 s budget; building a
 cached venv (below) has 900 s. Measured on the development machine (2026-10-01, end of
