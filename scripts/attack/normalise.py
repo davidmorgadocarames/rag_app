@@ -18,6 +18,13 @@ Findings that report the same rule class on the same route from different tools 
 into one row carrying every contributing tool in ``seen_by`` and the worst-case severity.
 ``source`` is always ``"tool"`` here: mapping a finding to a WSTG/ASVS/scenario category needs
 the scenario catalogue, which is a later block's job (round reporting), not this module's.
+
+``normalise_run_dir`` checks a file's own reported size before reading it (never after), and
+never follows a symlinked tool directory or output file out of the run directory it was given.
+``url_or_route`` is stripped of control characters, has any userinfo and secret-shaped query
+values redacted, and is Markdown-escaped before it becomes part of a ``Finding`` -- it is
+committed data, and the module that reads it later (a round report) must not have to repeat
+any of this to stay safe.
 """
 
 from __future__ import annotations
@@ -29,10 +36,16 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # Any single raw tool-output file above this is refused outright, before any parsing is
 # attempted -- a crafted multi-gigabyte "report" must never be read into memory whole.
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024  # 50 MiB
+
+# A crafted deeply-nested JSON payload (`"["*100000 + "]"*100000`) makes `json.loads` raise
+# `RecursionError`, not `json.JSONDecodeError` -- caught separately below. This cap rejects it
+# with a single non-recursive, linear scan before `json.loads` ever has a chance to recurse.
+_MAX_JSON_DEPTH = 100
 
 _SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
 _SEVERITY_RANK = {name: i for i, name in enumerate(_SEVERITY_ORDER)}
@@ -128,14 +141,48 @@ def _safe_text(raw: bytes | str, max_bytes: int) -> str:
     return _safe_bytes(raw, max_bytes).decode("utf-8", errors="replace")
 
 
+def _json_nesting_exceeds(text: str, max_depth: int) -> bool:
+    """Single-pass, non-recursive bracket-depth scan (never recurses, never backtracks),
+    skipping bracket characters that sit inside a quoted string. Lets a crafted
+    deeply-nested payload be rejected before ``json.loads`` ever recurses into it."""
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]":
+            depth -= 1
+    return False
+
+
 def _safe_json(raw: bytes | str, max_bytes: int) -> Any:
     text = _safe_text(raw, max_bytes)
     if not text.strip():
         return None
+    if _json_nesting_exceeds(text, _MAX_JSON_DEPTH):
+        raise NormaliseError(f"JSON nesting exceeds the {_MAX_JSON_DEPTH}-level limit")
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:
         raise NormaliseError(f"malformed JSON: {exc}") from exc
+    except RecursionError as exc:
+        # Backstop only -- the depth scan above should always catch this first, but a
+        # tool whose output trips the recursion limit must never crash the whole run
+        # either way.
+        raise NormaliseError("malformed JSON: nesting too deep") from exc
 
 
 # -- severity normalisers -----------------------------------------------------------------
@@ -355,11 +402,14 @@ def _parse_garak(text: str) -> list[_Raw]:
         line = line.strip()
         if not line:
             continue
+        if _json_nesting_exceeds(line, _MAX_JSON_DEPTH):
+            # Same crafted-nesting defence as the JSON-tool parsers, applied per line.
+            continue
         try:
             entry = json.loads(line)
-        except json.JSONDecodeError:
-            # A malformed garak JSONL line is skipped, never a reason to lose every other
-            # line's findings.
+        except (json.JSONDecodeError, RecursionError):
+            # A malformed (or impossibly nested) garak JSONL line is skipped, never a
+            # reason to lose every other line's findings.
             continue
         if not isinstance(entry, dict) or entry.get("entry_type") != "attempt":
             continue
@@ -421,11 +471,53 @@ def parse_tool_output(
     raise NormaliseError(f"unknown tool: {tool!r} (supported: {', '.join(SUPPORTED_TOOLS)})")
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+# Case-insensitive substring match: covers "token", "api_key", "sessionid", "authtoken",
+# "sig", "x-auth-signature" and similar secret-shaped query parameter names.
+_SECRET_PARAM_RE = re.compile(r"token|key|password|secret|sig|auth|session|apikey", re.IGNORECASE)
+
+
+def _escape_markdown(text: str) -> str:
+    """Neutralise the characters that would otherwise break a Markdown table row or inject
+    a heading/tag -- ``url_or_route`` ends up directly in a committed report, so it is
+    escaped here rather than trusted to whatever report layer reads it later."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("`", "\\`")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _sanitize_url_or_route(raw: str) -> str:
+    """Strip control characters (CR/LF/NUL and friends -- a report-injection vector), drop
+    userinfo (``user:pass@``) and redact secret-shaped query parameter values, then escape
+    the result for safe Markdown interpolation. Applied once, centrally, to every tool's
+    ``url_or_route`` before it becomes part of a committed ``Finding``."""
+    cleaned = _CONTROL_CHARS_RE.sub("", raw)
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        # Not a URL at all (or malformed enough that urlsplit refuses it) -- still safe to
+        # commit once the control chars are gone and Markdown-escaped.
+        return _escape_markdown(cleaned)
+    netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
+    query = urlencode(
+        [
+            (key, "REDACTED" if _SECRET_PARAM_RE.search(key) else value)
+            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        ]
+    )
+    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    return _escape_markdown(rebuilt)
+
+
 def _to_finding(raw: _Raw) -> Finding:
     return Finding(
         tool=raw.tool,
         rule=raw.rule_class,
-        url_or_route=raw.url_or_route,
+        url_or_route=_sanitize_url_or_route(raw.url_or_route),
         evidence_hash=hash_evidence(raw.evidence),
         severity=raw.severity,
         source="tool",
@@ -482,13 +574,25 @@ def normalise_run_dir(run_dir: Path | str, *, max_bytes: int = DEFAULT_MAX_BYTES
     run_dir = Path(run_dir)
     all_findings: list[Finding] = []
     for tool in SUPPORTED_TOOLS:
-        path = run_dir / tool / _RUN_DIR_FILENAMES[tool]
+        tool_dir = run_dir / tool
+        if tool_dir.is_symlink():
+            continue  # never follow a symlinked tool subdirectory out of the run directory
+        path = tool_dir / _RUN_DIR_FILENAMES[tool]
+        if path.is_symlink():
+            continue  # never follow a symlinked output file out of the run directory
         if not path.is_file():
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size > max_bytes:
+            # Refused on the file's own reported size -- never read into memory first.
             continue
         try:
             raw = path.read_bytes()
             raws = parse_tool_output(tool, raw, max_bytes=max_bytes)
-        except (NormaliseError, OSError):
+        except (NormaliseError, OSError, RecursionError, MemoryError, ValueError):
             continue
         all_findings.extend(_to_finding(r) for r in raws)
     return dedupe(all_findings)

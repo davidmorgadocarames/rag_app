@@ -408,3 +408,116 @@ def test_normalise_run_dir_skips_a_tool_whose_file_fails_to_parse(tmp_path: Path
 
 def test_normalise_run_dir_with_no_tool_output_at_all_returns_no_findings(tmp_path: Path) -> None:
     assert normalise.normalise_run_dir(tmp_path) == []
+
+
+def test_deeply_nested_json_is_rejected_not_a_recursion_error() -> None:
+    nested = "[" * 100_000 + "]" * 100_000
+    with pytest.raises(normalise.NormaliseError):
+        normalise.normalise("dalfox", nested)
+
+
+def test_deeply_nested_json_in_one_tools_file_never_loses_the_others_findings(
+    tmp_path: Path,
+) -> None:
+    nested = "[" * 100_000 + "]" * 100_000
+    (tmp_path / "dalfox").mkdir()
+    (tmp_path / "dalfox" / "findings.json").write_text(nested)
+    (tmp_path / "zap").mkdir()
+    (tmp_path / "zap" / "report.json").write_text(
+        json.dumps(
+            {
+                "site": [
+                    {
+                        "@name": "s",
+                        "alerts": [
+                            {
+                                "alert": "SQL Injection",
+                                "riskdesc": "High (High)",
+                                "instances": [{"uri": "http://t/ok", "evidence": "e"}],
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    findings = normalise.normalise_run_dir(tmp_path)
+    assert len(findings) == 1
+    assert findings[0].tool == "zap"
+
+
+def test_a_file_larger_than_the_limit_is_refused_without_being_fully_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "dalfox").mkdir()
+    big_file = tmp_path / "dalfox" / "findings.json"
+    big_file.write_text("x" * 1000)
+
+    def _must_not_be_called(self: Path) -> bytes:
+        raise AssertionError("read_bytes() was called on an oversized file")
+
+    monkeypatch.setattr(Path, "read_bytes", _must_not_be_called)
+    findings = normalise.normalise_run_dir(tmp_path, max_bytes=10)
+    assert findings == []
+
+
+def test_url_or_route_control_chars_are_stripped() -> None:
+    raw = json.dumps(
+        [{"data": "http://t/x\r\n\r\n## INJECTED\x00", "severity": "High", "evidence": "e"}]
+    )
+    findings = normalise.normalise("dalfox", raw)
+    assert "\r" not in findings[0].url_or_route
+    assert "\n" not in findings[0].url_or_route
+    assert "\x00" not in findings[0].url_or_route
+
+
+def test_url_or_route_redacts_secret_shaped_query_params() -> None:
+    raw = json.dumps(
+        [{"data": "http://t/search?token=SUPERSECRET&q=safe", "severity": "Low", "evidence": "e"}]
+    )
+    findings = normalise.normalise("dalfox", raw)
+    assert "SUPERSECRET" not in findings[0].url_or_route
+    assert "token=REDACTED" in findings[0].url_or_route
+    assert "q=safe" in findings[0].url_or_route
+
+
+def test_url_or_route_drops_userinfo() -> None:
+    raw = json.dumps([{"data": "http://admin:hunter2@t/x", "severity": "Low", "evidence": "e"}])
+    findings = normalise.normalise("dalfox", raw)
+    assert "admin" not in findings[0].url_or_route
+    assert "hunter2" not in findings[0].url_or_route
+    assert findings[0].url_or_route == "http://t/x"
+
+
+def test_url_or_route_escapes_markdown_special_characters() -> None:
+    raw = json.dumps([{"data": "http://t/a|b`c<d>e", "severity": "Low", "evidence": "e"}])
+    findings = normalise.normalise("dalfox", raw)
+    rendered = findings[0].url_or_route
+    assert "|" not in rendered.replace("\\|", "")
+    assert "`" not in rendered.replace("\\`", "")
+    assert "<" not in rendered
+    assert ">" not in rendered
+
+
+def test_normalise_run_dir_does_not_follow_a_symlinked_output_file(tmp_path: Path) -> None:
+    outside = tmp_path / "outside_secret.json"
+    outside.write_text(
+        json.dumps([{"data": "http://leaked/x", "severity": "High", "evidence": "e"}])
+    )
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "dalfox").mkdir()
+    (tmp_path / "run" / "dalfox" / "findings.json").symlink_to(outside)
+    findings = normalise.normalise_run_dir(tmp_path / "run")
+    assert findings == []
+
+
+def test_normalise_run_dir_does_not_follow_a_symlinked_tool_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "findings.json").write_text(
+        json.dumps([{"data": "http://leaked/y", "severity": "High", "evidence": "e"}])
+    )
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "dalfox").symlink_to(outside)
+    findings = normalise.normalise_run_dir(tmp_path / "run")
+    assert findings == []
