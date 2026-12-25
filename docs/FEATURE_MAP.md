@@ -118,6 +118,7 @@
 - Key source files: `backend/src/rag_app/retrieval.py`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/TRD.md`
+- Chat capability sentence (EN/ES): "answer questions grounded in {domain}, with citations" / "responder preguntas basándome en {domain}, con citas"
 
 **`rag-rerank`** -- Cross-encoder rerank
 
@@ -145,6 +146,7 @@
 - Key source files: `backend/src/rag_app/generation.py`
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/TRD.md`
+- Chat capability sentence (EN/ES): "tell you honestly when something is not covered in {domain}, instead of making an answer up" / "decirte con honestidad cuando algo no está cubierto en {domain}, en lugar de inventar una respuesta"
 
 **`rag-chitchat`** -- Chit-chat (incl. typo-tolerant small talk)
 
@@ -154,6 +156,7 @@
 - Key source files: `backend/src/rag_app/generation.py`
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/TRD.md`
+- Chat capability sentence (EN/ES): "chat casually (greetings, thanks, small talk)" / "charlar de forma distendida (saludos, agradecimientos, charla informal)"
 
 **`rag-sse-token-usage`** -- Streaming answers (SSE) + token usage
 
@@ -163,6 +166,7 @@
 - Key source files: `backend/src/rag_app/api/app.py`, `frontend/lib/api.ts`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/TRD.md`
+- Chat capability sentence (EN/ES): "stream the answer live, as it is generated" / "mostrar la respuesta en directo, a medida que se genera"
 
 **`rag-agentic-router`** -- Agentic router (query-rewrite retry, CRAG-lite)
 
@@ -197,6 +201,7 @@
 - Key source files: `backend/src/rag_app/assistant/core.py`, `backend/src/rag_app/assistant/router.py`, `backend/src/rag_app/assistant/fast_path.py`, `backend/src/rag_app/assistant/memory.py`, `backend/src/rag_app/assistant/replies.py`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/adr/adr_phase14_assistant.md`
+- Chat capability sentence (EN/ES): "remember the earlier part of this conversation, so you can ask a follow-up question" / "recordar la parte anterior de esta conversación, para que puedas hacer una pregunta de seguimiento"
 
 ### Quality
 
@@ -388,6 +393,7 @@
 - Key source files: `backend/src/rag_app/erasure.py`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/adr/adr_phase06_gdpr_erasure.md`
+- Chat capability sentence (EN/ES): "delete your account and your data on request" / "eliminar tu cuenta y tus datos si lo solicitas"
 
 **`privacy-deletion-replay`** -- Deletion replay (restore safety)
 
