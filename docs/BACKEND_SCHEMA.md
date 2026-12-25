@@ -549,7 +549,8 @@ worktree's head at the time this block started (0025_conversation_model); number
 | Table / column | Columns (type; nullable = null) | Notes |
 |---|---|---|
 | `audit_events.prev_hash` (0026) | text, nullable | The previous row's `hash` at write time (or a fixed genesis sentinel for the first hash-protected row), set by `rag_app.audit.record_event`. `NULL` on every row written before this migration — an honest "unprotected" marker, never a backfilled chain. |
-| `audit_events.hash` (0026) | text, nullable | `HMAC-SHA256(secret, prev_hash \|\| event_type \|\| result \|\| ip_hmac)` — never `user_id`/`target` (both can be legitimately pseudonymised after the row is written by `rag_app.erasure`). `NULL` on every pre-migration row, same reasoning as `prev_hash`. |
+| `audit_events.hash` (0026) | text, nullable | `HMAC-SHA256(secret, prev_hash \|\| event_type \|\| result \|\| ip_hmac \|\| target)` — `target` is included for every event type EXCEPT the two `rag_app.erasure` legitimately pseudonymises (`login_failure`/`lockout`); `user_id`/`user_id_hmac` are never inputs (see the next row). `NULL` on every pre-migration row, same reasoning as `prev_hash`. |
+| `audit_events.user_id_hmac` (0026) | text, nullable | `HMAC-SHA256(secret, user_id)`, write-time only, same dedicated secret as `hash`/`prev_hash`. NOT a hash-chain input — checked independently (`rag_app.audit.user_id_hmac_problem`) so a row reassigned to a different live `user_id` is detected even though the chain hash itself must stay verifiable after a legitimate erasure. `NULL` on every pre-migration row and whenever `user_id` is `NULL` (erasure nulls both together, see "Erasure" below). |
 
 **Tamper-evidence, not tamper-prevention.** The existing DB-role `REVOKE UPDATE, DELETE`
 (0010, §6 above) stops the restricted application role from rewriting history; this hash
@@ -560,14 +561,20 @@ Deleting the NEWEST row(s) outright leaves no internal trace (nothing downstream
 them) — a known, documented limitation, not something this control claims to catch; see
 `docs/adr/adr_phase15_security_advanced.md`'s own account.
 
-**Grants (0026).** No new grant needed — both columns live on the already-granted
-`audit_events` table; `secrag_app`'s existing table-level `INSERT` (0010) already covers
-every column with no column-level restriction narrowing it.
+**Grants (0026).** `prev_hash`/`hash` need no new grant — `secrag_app`'s existing
+table-level `INSERT` (0010) already covers them with no column-level restriction narrowing
+it, and they are never `UPDATE`d after insert. `user_id_hmac` is different: this migration
+runs `GRANT UPDATE (user_id_hmac) ON audit_events TO secrag_purger`, extending 0010's
+existing column-level grant (`UPDATE (user_id)`) to the new column — a column-level grant on
+a table does not automatically extend to a column added later.
 
-**Erasure (X3).** No `PURGE_STEPS` change — `rag_app.erasure`'s existing `audit_events`
-step (nulls `user_id`) and its separate `target`-scrub step (for `login_failure`/`lockout`
-rows) both already exclude `hash`/`prev_hash`, and the chain hash is computed only over
-fields neither step ever mutates.
+**Erasure (X3).** `rag_app.erasure`'s existing `audit_events` purge step now nulls
+`user_id_hmac` in the SAME `UPDATE` statement as `user_id` (a GDPR erasure must leave no
+durably reversible link between the two); the separate `target`-scrub step (for
+`login_failure`/`lockout` rows) is unchanged. `hash`/`prev_hash` stay untouched by any purge
+step — the chain hash is computed only over fields no purge step ever mutates.
 
-**Downgrade.** Always safe (unconditional `DROP COLUMN`) — a detection mechanism, nothing
-else in the schema depends on these columns existing.
+**Downgrade.** Always safe (unconditional `DROP COLUMN` on all three columns) — a detection
+mechanism, nothing else in the schema depends on these columns existing. Dropping
+`user_id_hmac` also drops its column-level grant automatically (a column privilege is tied
+to the column's lifetime), so no explicit `REVOKE` is needed either.

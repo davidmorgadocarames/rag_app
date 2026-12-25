@@ -35,7 +35,11 @@ walks, which is exactly why the skip-ormless logic generalizes instead of hardco
 0015/0016; block dsar-export's 0020 `data_exports` (`DataExport`) is the same kind of slide
 again (dropping 0016 `MfaLockout` out of the window), and block 15-reqpanel-be's own 0021
 `request_log` (`RequestLog`, renumbered from 0020 onto `next`'s actual head at update-merge
-time, DEC-075) slides it once more, dropping 0018 `Switch` out in turn)."""
+time, DEC-075) slides it once more, dropping 0018 `Switch` out in turn; a later migration
+adding three brand-new classes slid it again (dropping 0020/0021 back IN, since they are now
+both inside the window), and a migration after that added COLUMNS to an ALREADY-mapped class
+instead of a new class -- the first time the window has landed on that shape, which is why
+the exception test below now asserts column-level, not only class-level, absence)."""
 
 from __future__ import annotations
 
@@ -224,21 +228,33 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
     17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
     block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
-    plain FILE-position window would have silently anchored AFTER 0020/0021's real class
-    additions instead of before them. The two newest MODEL-CHANGING migrations are now 0020
-    (``data_exports``, block dsar-export -- adds ``DataExport``) and 0021 (``request_log``,
-    block 15-reqpanel-be, renumbered from 0020 onto `next`'s actual head at update-merge
-    time, DEC-075 -- adds ``RequestLog``); this assertion slides forward (via that function)
-    every time a later block's migration actually touches `db/models.py`; a future such
-    block's own assertions need updating to match, same as THIS merge did for 0018/0020
-    (``Switch`` dropped out of the window once 0021 `RequestLog` took its place as the newer
-    of the two model-touching migrations, so the "previous image" model now has `Switch`
-    again, same as it had before 0018 dropped out `MfaLockout`)."""
+    plain FILE-position window would have silently anchored AFTER later real class additions
+    instead of before them. The window slid again since the window last needed updating: the
+    two newest MODEL-CHANGING migrations are now one that adds brand-new ORM classes
+    (`Department`/`UserDepartment`/`DepartmentGrantPending`) and, newer still, one that adds
+    COLUMNS (`prev_hash`/`hash`/`user_id_hmac`) to an EXISTING class (`AuditEvent`) instead of
+    a new class -- the first time this window has landed on that shape. Assertions below are
+    keyed to class/column NAMES, never to a migration's own revision id (that id can be
+    reassigned onto a different number when a merge step renumbers it) -- so a renumber alone
+    never breaks this test; only another later block's migration that ALSO touches
+    `db/models.py` slides the window again, and that future block's own assertions need
+    updating to match, same as this one did."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
+    # Older model-touching migrations, still inside the two-wide window -- unchanged here.
     assert hasattr(old, "Switch")
-    assert not hasattr(old, "DataExport")
-    assert not hasattr(old, "RequestLog")
+    assert hasattr(old, "DataExport")
+    assert hasattr(old, "RequestLog")
+    # Second-newest model-touching migration: three brand-new classes, none yet in the old model.
+    assert not hasattr(old, "Department")
+    assert not hasattr(old, "UserDepartment")
+    assert not hasattr(old, "DepartmentGrantPending")
+    # Newest model-touching migration: new COLUMNS on the already-existing AuditEvent class,
+    # not a new class -- the old model still has AuditEvent, just without the new columns.
+    assert hasattr(old, "AuditEvent")
+    assert not hasattr(old.AuditEvent, "prev_hash")
+    assert not hasattr(old.AuditEvent, "hash")
+    assert not hasattr(old.AuditEvent, "user_id_hmac")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------
