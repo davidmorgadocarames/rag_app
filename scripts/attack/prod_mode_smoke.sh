@@ -9,9 +9,9 @@
 #
 #   cd security-lab
 #   CSRF_SECRET=... LOCKOUT_HMAC_SECRET=... CLIENT_IP_HMAC_KEYS=... DATA_MASTER_KEY=... \
-#     SECRAG_APP_PASSWORD=... ATTACK_DB_PASSWORD=... ATTACK_CSRF_SECRET=... \
-#     ATTACK_LOCKOUT_HMAC_SECRET=... ATTACK_CLIENT_IP_HMAC_KEYS=... ATTACK_DATA_MASTER_KEY=... \
-#     ../scripts/attack/prod_mode_smoke.sh
+#     SECRAG_APP_PASSWORD=... ATTACK_PROD_DB_PASSWORD=... ATTACK_DB_PASSWORD=... \
+#     ATTACK_CSRF_SECRET=... ATTACK_LOCKOUT_HMAC_SECRET=... ATTACK_CLIENT_IP_HMAC_KEYS=... \
+#     ATTACK_DATA_MASTER_KEY=... ../scripts/attack/prod_mode_smoke.sh
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../security-lab"
 

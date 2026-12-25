@@ -14,9 +14,11 @@
 #   this block's own `docker compose config` dry-run check (no containers started).
 #
 # Usage (heavy — builds images — scheduled by the orchestrator, not run as part of this
-# change; see security-lab/README.md "Bringing the lab up"):
+# change; see security-lab/README.md "Bringing the lab up"). ATTACK_PROD_DB_PASSWORD is this
+# project's own throwaway Postgres password (generated per run, never the dev stack's "rag"):
 #
-#   docker compose -p secrag-attack-prod -f ../docker-compose.yml \
+#   ATTACK_PROD_DB_PASSWORD=... \
+#     docker compose -p secrag-attack-prod -f ../docker-compose.yml \
 #     -f compose.prod-mode.override.yml up -d backend frontend
 #
 # `secrag_attack_net` is the SAME network every `scripts/attack/*.sh` wrapper joins
@@ -31,6 +33,19 @@
 # is already up) AND this project's new ports. `!override` discards the inherited entry AND
 # sets the new one (`!reset` alone only clears, confirmed it drops a value given alongside it
 # too — db below wants exactly that: no host port at all).
+#
+# `db` (fix round): the root compose file's `db` mounts the single, `external: true` named
+# volume `pgdata` (`rag_ia_pgdata` by default) with the literal dev password -- UNCHANGED, that
+# volume is the real developer's data, shared by every worktree, never touched by anything
+# other than the dev stack itself. `volumes: !override []` drops that mount entirely (ephemeral
+# storage only, same "no named volume on purpose" convention `compose.attack.yml`'s own `db`
+# already uses) and `POSTGRES_PASSWORD` is overridden to a throwaway value distinct from the
+# dev stack's literal `rag` -- `db-roles`/`migrate` (the two other services that connect as
+# that same superuser to bootstrap roles/run migrations) get the matching `DATABASE_URL`
+# override so authentication still succeeds; `backend`'s own `DATABASE_URL` is untouched (a
+# DIFFERENT role, `secrag_app`, already gated by its own required `SECRAG_APP_PASSWORD`).
+name: secrag-attack-prod
+
 networks:
   secrag_attack_net:
     external: true
@@ -55,7 +70,20 @@ services:
       - "127.0.0.1:${ATTACK_PROD_FRONTEND_PORT:-13100}:3000"
 
   db:
+    environment:
+      POSTGRES_PASSWORD: ${ATTACK_PROD_DB_PASSWORD:?security-lab sets ATTACK_PROD_DB_PASSWORD (throwaway, generated per run, never the dev stack's own password)}
+    # No volume at all -- never the dev stack's external, named `pgdata`/`rag_ia_pgdata`
+    # volume (that is the developer's real data, see the module note above).
+    volumes: !override []
     # No host port at all for this project's db -- scripts/attack/*.sh never target the DB
     # directly, and a second project publishing 127.0.0.1:5432 would collide with the dev
     # stack's own `docker-compose.yml`.
     ports: !reset []
+
+  db-roles:
+    environment:
+      DATABASE_URL: postgresql://rag:${ATTACK_PROD_DB_PASSWORD}@db:5432/rag
+
+  migrate:
+    environment:
+      DATABASE_URL: postgresql+psycopg://rag:${ATTACK_PROD_DB_PASSWORD}@db:5432/rag

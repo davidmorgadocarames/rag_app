@@ -24,11 +24,11 @@ assert_contains() {
 export RUN_ID="smoke-$$"
 export DRY_RUN=1
 
-out="$(./zap.sh http://localhost:3000/ 2>&1)"
-assert_contains "$out" "zap-full-scan.py -t http://localhost:3000/" "zap.sh dry-run builds the right command"
+out="$(./zap.sh http://localhost:13000/ 2>&1)"
+assert_contains "$out" "zap-full-scan.py -t http://localhost:13000/" "zap.sh dry-run builds the right command"
 
-out="$(./nuclei.sh http://127.0.0.1:8000/ 2>&1)"
-assert_contains "$out" "-u http://127.0.0.1:8000/" "nuclei.sh dry-run builds the right command"
+out="$(./nuclei.sh http://127.0.0.1:18000/ 2>&1)"
+assert_contains "$out" "-u http://127.0.0.1:18000/" "nuclei.sh dry-run builds the right command"
 
 # T22 (network reach): every tool joins secrag_attack_net, never localhost/host.docker.internal.
 out="$(./nuclei.sh http://secrag-attack-backend:8000/ 2>&1)"
@@ -45,7 +45,7 @@ assert_contains "$out" "--model_type rest" "garak.sh dry-run builds the right co
 out="$(./dalfox.sh http://secrag-attack-backend:8000/ 2>&1)"
 assert_contains "$out" "url http://secrag-attack-backend:8000/" "dalfox.sh dry-run builds the right command"
 
-out="$(./sqlmap.sh http://localhost:8000/api/x 2>&1)"
+out="$(./sqlmap.sh http://localhost:18000/api/x 2>&1)"
 assert_contains "$out" "--level 3 --risk 1" "sqlmap.sh dry-run always hard-codes --level 3 --risk 1"
 
 # RoE guard refuses an out-of-scope target (no DRY_RUN needed -- the guard runs before DRY_RUN
@@ -61,12 +61,27 @@ else
   assert_contains "$out" "not in docs/security/PENTEST_ROE.md" "RoE guard refuses an out-of-scope target"
 fi
 
+# RoE guard refuses the DEV STACK'S OWN ports on localhost/127.0.0.1 (fix round: the old
+# pattern accepted ANY port there) -- a real easy-to-make mistake, not just a public hostname.
+for dev_target in "http://localhost:8000/" "http://localhost:3000/" "http://localhost:5432/" "http://127.0.0.1:8000/"; do
+  set +e
+  out="$(DRY_RUN=1 ./nuclei.sh "$dev_target" 2>&1)"
+  rc=$?
+  set -e
+  if [[ $rc -eq 0 ]]; then
+    echo "FAIL: nuclei.sh accepted the dev stack's own target ($dev_target)" >&2
+    fail=1
+  else
+    assert_contains "$out" "not in docs/security/PENTEST_ROE.md" "RoE guard refuses the dev stack's own $dev_target"
+  fi
+done
+
 # Kill switch: once KILL exists under the run dir, the wrapper refuses even an in-scope target.
 run_dir="$HOME/secrag-attack-results/$RUN_ID"
 mkdir -p "$run_dir"
 touch "$run_dir/KILL"
 set +e
-out="$(DRY_RUN=1 ./nuclei.sh http://localhost:3000/ 2>&1)"
+out="$(DRY_RUN=1 ./nuclei.sh http://localhost:13000/ 2>&1)"
 rc=$?
 set -e
 if [[ $rc -eq 0 ]]; then
@@ -79,14 +94,14 @@ rm -rf "$run_dir"
 
 # DRY_RUN is unset entirely (the real-world "forgotten var" case) -- must STILL
 # only print, never attempt a real docker run.
-out="$(env -u DRY_RUN RUN_ID="$RUN_ID" ./nuclei.sh http://127.0.0.1:8000/ 2>&1)"
+out="$(env -u DRY_RUN RUN_ID="$RUN_ID" ./nuclei.sh http://127.0.0.1:18000/ 2>&1)"
 assert_contains "$out" "DRY_RUN nuclei:" "unset DRY_RUN defaults safe (dry-run, not live)"
 
 # DRY_RUN=0 (live) against an UNPINNED image (nuclei has no @sha256: yet) must
 # refuse before any docker invocation -- safe to actually set DRY_RUN=0 here because the
 # refusal happens first (never reaches `docker run`).
 set +e
-out="$(DRY_RUN=0 ./nuclei.sh http://127.0.0.1:8000/ 2>&1)"
+out="$(DRY_RUN=0 ./nuclei.sh http://127.0.0.1:18000/ 2>&1)"
 rc=$?
 set -e
 if [[ $rc -eq 0 ]]; then

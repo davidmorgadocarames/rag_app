@@ -35,8 +35,8 @@ def run_wrapper(script: str, *args: str, run_id: str) -> subprocess.CompletedPro
 @pytest.mark.parametrize(
     ("script", "target", "expected_fragment"),
     [
-        ("zap.sh", "http://localhost:3000/", "zap-full-scan.py -t http://localhost:3000/"),
-        ("nuclei.sh", "http://127.0.0.1:8000/", "-u http://127.0.0.1:8000/"),
+        ("zap.sh", "http://localhost:13000/", "zap-full-scan.py -t http://localhost:13000/"),
+        ("nuclei.sh", "http://127.0.0.1:18000/", "-u http://127.0.0.1:18000/"),
         (
             "dalfox.sh",
             "http://secrag-attack-backend:8000/",
@@ -113,13 +113,53 @@ def test_ffuf_also_joins_the_attack_network(tmp_path: Path) -> None:
 
 
 def test_sqlmap_always_hard_codes_level_and_risk(tmp_path: Path) -> None:
-    result = run_wrapper("sqlmap.sh", "http://localhost:8000/api/x", run_id=f"test-{tmp_path.name}")
+    run_id = f"test-{tmp_path.name}"
+    result = run_wrapper("sqlmap.sh", "http://localhost:18000/api/x", run_id=run_id)
     assert result.returncode == 0, result.stderr
     assert "--level 3 --risk 1" in result.stdout
 
 
 def test_roe_guard_refuses_an_out_of_scope_target(tmp_path: Path) -> None:
     result = run_wrapper("nuclei.sh", "https://example.com/", run_id=f"test-{tmp_path.name}")
+    assert result.returncode != 0
+    assert "docs/security/PENTEST_ROE.md" in result.stderr
+
+
+# fix round: a bare `(:[0-9]+)?` used to accept ANY port on localhost/127.0.0.1, including the
+# dev stack's own default ports -- every wrapper must refuse them, not just a public hostname.
+_DEV_STACK_TARGETS = [
+    "http://localhost:8000/",
+    "http://localhost:3000/",
+    "http://localhost:5432/",
+    "http://127.0.0.1:8000/",
+]
+_ALL_WRAPPERS = [
+    "zap.sh",
+    "nuclei.sh",
+    "dalfox.sh",
+    "sqlmap.sh",
+    "wapiti.sh",
+    "nikto.sh",
+    "schemathesis.sh",
+    "garak.sh",
+]
+
+
+@pytest.mark.parametrize("script", _ALL_WRAPPERS)
+@pytest.mark.parametrize("target", _DEV_STACK_TARGETS)
+def test_every_wrapper_refuses_the_dev_stacks_own_ports(
+    script: str, target: str, tmp_path: Path
+) -> None:
+    result = run_wrapper(script, target, run_id=f"test-{tmp_path.name}")
+    assert result.returncode != 0
+    assert "docs/security/PENTEST_ROE.md" in result.stderr
+
+
+@pytest.mark.parametrize("target", _DEV_STACK_TARGETS)
+def test_ffuf_refuses_the_dev_stacks_own_ports(target: str, tmp_path: Path) -> None:
+    wordlist = tmp_path / "wordlist.txt"
+    wordlist.write_text("admin\n")
+    result = run_wrapper("ffuf.sh", target, str(wordlist), run_id=f"test-{tmp_path.name}")
     assert result.returncode != 0
     assert "docs/security/PENTEST_ROE.md" in result.stderr
 
@@ -135,7 +175,7 @@ def test_kill_switch_stops_an_in_scope_wrapper(
     env = {**os.environ, "DRY_RUN": "1", "RUN_ID": run_id}
     env["SECRAG_ATTACK_RESULTS_DIR"] = str(tmp_path)
     result = subprocess.run(
-        [str(ATTACK_DIR / "nuclei.sh"), "http://localhost:3000/"],
+        [str(ATTACK_DIR / "nuclei.sh"), "http://localhost:13000/"],
         cwd=ATTACK_DIR,
         env=env,
         capture_output=True,
@@ -152,7 +192,7 @@ def test_unset_dry_run_defaults_safe(tmp_path: Path) -> None:
     env = {k: v for k, v in os.environ.items() if k != "DRY_RUN"}
     env["RUN_ID"] = f"test-{tmp_path.name}"
     result = subprocess.run(
-        [str(ATTACK_DIR / "nuclei.sh"), "http://127.0.0.1:8000/"],
+        [str(ATTACK_DIR / "nuclei.sh"), "http://127.0.0.1:18000/"],
         cwd=ATTACK_DIR,
         env=env,
         capture_output=True,
@@ -170,7 +210,7 @@ def test_unpinned_image_refuses_a_live_run(tmp_path: Path) -> None:
     exactly what is under test (it never reaches the real command)."""
     env = {**os.environ, "DRY_RUN": "0", "RUN_ID": f"test-{tmp_path.name}"}
     result = subprocess.run(
-        [str(ATTACK_DIR / "nuclei.sh"), "http://127.0.0.1:8000/"],
+        [str(ATTACK_DIR / "nuclei.sh"), "http://127.0.0.1:18000/"],
         cwd=ATTACK_DIR,
         env=env,
         capture_output=True,
@@ -184,13 +224,13 @@ def test_unpinned_image_refuses_a_live_run(tmp_path: Path) -> None:
 # T22 (digest pins): every tool still carrying a bare tag in security-lab/images.lock refuses
 # a live run; the same mechanism (attack_require_pinned_image) accepts a pinned one (below).
 _UNPINNED_CASES: list[tuple[str, list[str]]] = [
-    ("nuclei.sh", ["http://127.0.0.1:8000/"]),
-    ("dalfox.sh", ["http://127.0.0.1:8000/"]),
-    ("sqlmap.sh", ["http://127.0.0.1:8000/api/x"]),
-    ("wapiti.sh", ["http://127.0.0.1:8000/"]),
-    ("nikto.sh", ["http://127.0.0.1:8000/"]),
-    ("schemathesis.sh", ["http://127.0.0.1:8000/openapi.json"]),
-    ("garak.sh", ["http://127.0.0.1:11434"]),
+    ("nuclei.sh", ["http://127.0.0.1:18000/"]),
+    ("dalfox.sh", ["http://127.0.0.1:18000/"]),
+    ("sqlmap.sh", ["http://127.0.0.1:18000/api/x"]),
+    ("wapiti.sh", ["http://127.0.0.1:18000/"]),
+    ("nikto.sh", ["http://127.0.0.1:18000/"]),
+    ("schemathesis.sh", ["http://127.0.0.1:18000/openapi.json"]),
+    ("garak.sh", ["http://secrag-attack-ollama:11434"]),
 ]
 
 
@@ -216,7 +256,7 @@ def test_ffuf_refuses_a_live_run_unpinned(tmp_path: Path) -> None:
     wordlist.write_text("admin\n")
     env = {**os.environ, "DRY_RUN": "0", "RUN_ID": f"test-{tmp_path.name}"}
     result = subprocess.run(
-        [str(ATTACK_DIR / "ffuf.sh"), "http://127.0.0.1:8000/", str(wordlist)],
+        [str(ATTACK_DIR / "ffuf.sh"), "http://127.0.0.1:18000/", str(wordlist)],
         cwd=ATTACK_DIR,
         env=env,
         capture_output=True,
@@ -246,11 +286,11 @@ _PINNED_FAKE_DIGEST = "sha256:" + "a" * 64
 @pytest.mark.parametrize(
     ("script", "image_env", "args"),
     [
-        ("nuclei.sh", "NUCLEI_IMAGE", ["http://127.0.0.1:8000/"]),
-        ("wapiti.sh", "WAPITI_IMAGE", ["http://127.0.0.1:8000/"]),
-        ("nikto.sh", "NIKTO_IMAGE", ["http://127.0.0.1:8000/"]),
-        ("schemathesis.sh", "SCHEMATHESIS_IMAGE", ["http://127.0.0.1:8000/openapi.json"]),
-        ("garak.sh", "GARAK_IMAGE", ["http://127.0.0.1:11434"]),
+        ("nuclei.sh", "NUCLEI_IMAGE", ["http://127.0.0.1:18000/"]),
+        ("wapiti.sh", "WAPITI_IMAGE", ["http://127.0.0.1:18000/"]),
+        ("nikto.sh", "NIKTO_IMAGE", ["http://127.0.0.1:18000/"]),
+        ("schemathesis.sh", "SCHEMATHESIS_IMAGE", ["http://127.0.0.1:18000/openapi.json"]),
+        ("garak.sh", "GARAK_IMAGE", ["http://secrag-attack-ollama:11434"]),
     ],
 )
 def test_pinned_digest_is_accepted_for_a_live_run(
@@ -287,7 +327,7 @@ def test_ffuf_pinned_digest_is_accepted_for_a_live_run(tmp_path: Path, fake_dock
         "PATH": f"{fake_docker}:{os.environ['PATH']}",
     }
     result = subprocess.run(
-        [str(ATTACK_DIR / "ffuf.sh"), "http://127.0.0.1:8000/", str(wordlist)],
+        [str(ATTACK_DIR / "ffuf.sh"), "http://127.0.0.1:18000/", str(wordlist)],
         cwd=ATTACK_DIR,
         env=env,
         capture_output=True,

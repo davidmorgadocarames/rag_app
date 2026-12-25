@@ -35,6 +35,7 @@ def _render_prod_mode_config() -> dict:
         "CLIENT_IP_HMAC_KEYS": "render-check-" + os.urandom(8).hex(),
         "DATA_MASTER_KEY": "render-check-" + os.urandom(8).hex(),
         "SECRAG_APP_PASSWORD": "render-check-" + os.urandom(8).hex(),
+        "ATTACK_PROD_DB_PASSWORD": "render-check-" + os.urandom(8).hex(),
     }
     try:
         result = subprocess.run(
@@ -106,6 +107,44 @@ def test_prod_mode_target_never_publishes_the_dev_stacks_own_ports() -> None:
     assert "8000" not in backend_ports, backend_ports
     assert "3000" not in frontend_ports, frontend_ports
     assert db_ports == []
+
+
+def _service_volume_sources(service: dict) -> list[str]:
+    sources = []
+    for v in service.get("volumes") or []:
+        sources.append(v.get("source", "") if isinstance(v, dict) else str(v))
+    return sources
+
+
+def test_prod_mode_target_never_mounts_the_dev_stacks_external_volume() -> None:
+    """blocker fix: the root compose file's `db` mounts the single, `external: true` named
+    volume `pgdata` (`rag_ia_pgdata` by default) with the real dev password -- that is the
+    developer's actual data, shared by every worktree. No service in this target may mount it
+    (or any other named/external volume at all -- this target's data must be fully ephemeral)."""
+    doc = _render_prod_mode_config()
+    for name, service in doc["services"].items():
+        for source in _service_volume_sources(service):
+            assert (
+                "pgdata" not in source and "rag_ia_pgdata" not in source
+            ), f"{name} mounts {source!r} -- must never reference the dev stack's volume"
+    top_level_volumes = doc.get("volumes") or {}
+    for vol_name, vol_cfg in top_level_volumes.items():
+        assert not (vol_cfg or {}).get("external"), f"{vol_name} is external: {vol_cfg}"
+
+
+def test_dev_target_never_mounts_the_dev_stacks_external_volume() -> None:
+    """Same check, statically, on compose.attack.yml (the dev-flavoured target) -- it never
+    declared a `db` volume at all ("no named volume on purpose"), confirmed here so a future
+    edit can't silently add one back."""
+    import yaml
+
+    dev_doc = yaml.safe_load(DEV_COMPOSE.read_text())
+    for name, service in dev_doc.get("services", {}).items():
+        for v in service.get("volumes") or []:
+            source = v if isinstance(v, str) else v.get("source", "")
+            assert "pgdata" not in str(source) and "rag_ia_pgdata" not in str(
+                source
+            ), f"{name} mounts {source!r}"
 
 
 def test_dev_target_declares_the_shared_tool_network_internal() -> None:

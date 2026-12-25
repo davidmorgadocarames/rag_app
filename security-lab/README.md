@@ -45,7 +45,7 @@ container is the tool container itself, not the target. `scripts/attack/juicesho
 overrides `ATTACK_NETWORK` to Juice Shop's own `secrag_attack_juiceshop_net` (a separate,
 isolated network — the two targets are never on the same one).
 
-## accounts.sh: admin + MFA (T22.1.1's precondition, DEC-156)
+## accounts.sh: admin + MFA
 
 `accounts.sh create` seeds the plain user through `/auth/register` (the real signup path) and
 the admin through `python -m rag_app.admin create` (the ONLY code path that ever writes
@@ -77,9 +77,12 @@ outright under `ENV=prod` — `auth_allow_open_signup` is a `dev_only_flag`). `p
 use the Compose Specification's `!override`/`!reset` merge tags — plain YAML would UNION with
 the base compose file's own ports, republishing `127.0.0.1:8000`/`3000`/`5432` a second time (a
 bind conflict with the already-running dev stack) — verified with `docker compose config`
-(pure YAML merge, no pull/build/container). `scripts/attack/prod_mode_smoke.sh` is the live
-reachability + `docs_url`-absence check once both targets are actually brought up (heavy,
-deferred, same as everything else in this file).
+(pure YAML merge, no pull/build/container). `db` gets its own throwaway `ATTACK_PROD_DB_PASSWORD`
+and NO volume at all (`!override []`) — never the dev stack's `external: true`, named
+`pgdata`/`rag_ia_pgdata` volume (the developer's real data); `db-roles`/`migrate`'s
+`DATABASE_URL` are overridden to match the same throwaway password. `scripts/attack/
+prod_mode_smoke.sh` is the live reachability + `docs_url`-absence check once both targets are
+actually brought up (heavy, deferred, same as everything else in this file).
 
 ## Kill switch
 
@@ -96,7 +99,8 @@ never committed (§5).
 cd security-lab
 docker compose -p secrag-attack -f compose.attack.yml up -d
 docker compose -p secrag-attack-juiceshop -f compose.juiceshop.yml up -d
-docker compose -p secrag-attack-prod -f ../docker-compose.yml -f compose.prod-mode.override.yml \
+ATTACK_PROD_DB_PASSWORD=... \
+  docker compose -p secrag-attack-prod -f ../docker-compose.yml -f compose.prod-mode.override.yml \
   up -d backend frontend
 scripts/attack/accounts.sh create http://localhost:<attack-backend-port>
 ```

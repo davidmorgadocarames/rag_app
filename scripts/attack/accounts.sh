@@ -2,7 +2,7 @@
 # scripts/attack/accounts.sh create|erase <base_url>
 #
 # Creates/erases the lab's two test accounts: `attack-lab-user` (plain user, self-registered
-# through `/auth/register` -- the real signup path) and `attack-lab-admin` (DEC-156: every
+# through `/auth/register` -- the real signup path) and `attack-lab-admin` (every
 # account needs MFA at login, and `role='admin'` can only ever be written by
 # `python -m rag_app.admin` -- the SAME CLI path the gate's own `e2e_seed_admin.py` uses, never
 # a plain register call, which can never create a role other than `user`). Both accounts then
@@ -45,42 +45,6 @@ accounts_password() {
   LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$ACCOUNTS_PASSWORD_LENGTH" || true
 }
 
-# attack_csrf_from_jar <cookie_jar> <cookie_name> — the CSRF cookie
-# (`__Host-secrag_csrf`) is deliberately readable (not HttpOnly, rag_app.csrf's module
-# docstring) so client-side JS can echo it in the X-CSRF-Token header; a curl cookie jar is a
-# tab-separated Netscape-format file, field 6 = name, field 7 = value.
-attack_csrf_from_jar() {
-  local cookie_jar="$1" name="$2"
-  # `|| true`: a DRY_RUN login never actually writes $cookie_jar -- awk's "no such file"
-  # exit code must never trip `set -e` here, same reasoning as accounts_password's own
-  # trailing `|| true` above (an expected non-zero exit from a dry-run path, not a real error).
-  awk -F'\t' -v n="$name" '$6==n{v=$7} END{print v}' "$cookie_jar" 2>/dev/null || true
-}
-
-# attack_totp_code <base32_secret> — RFC 6238 TOTP, 6 digits/30 s/SHA1 (pyotp's own
-# defaults, which is what `mfa_service.generate_totp_secret`/`provisioning_uri` use
-# server-side) — stdlib only, no pyotp install needed on the host running this wrapper.
-attack_totp_code() {
-  local secret="$1"
-  python3 - "$secret" <<'PY'
-import base64
-import hmac
-import hashlib
-import struct
-import sys
-import time
-
-secret = sys.argv[1].strip().upper()
-secret += "=" * ((8 - len(secret) % 8) % 8)
-key = base64.b32decode(secret)
-counter = int(time.time() // 30)
-digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
-offset = digest[-1] & 0x0F
-code = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
-print(f"{code:06d}")
-PY
-}
-
 attack_create_account() {
   local email="$1" role="$2" password
   password="$(accounts_password)"
@@ -109,7 +73,7 @@ attack_create_admin_account() {
   chmod 600 "$creds_file"
 }
 
-# attack_enrol_mfa <email> <role> — DEC-156 (MFA for everyone): logs in, enrols TOTP
+# attack_enrol_mfa <email> <role> — every lab account needs MFA: logs in, enrols TOTP
 # (`/account/mfa/enroll`), computes the current code from the returned secret and confirms it
 # (`/account/mfa/confirm`) -- the real two-step path a user takes, never a DB shortcut. The
 # secret and recovery codes are appended to `$creds_file` (0600) only; never echoed/logged.

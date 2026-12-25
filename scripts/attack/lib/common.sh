@@ -12,8 +12,17 @@ set -euo pipefail
 
 # ROE §1 allow-list: hostnames/URLs a wrapper may ever point at. Local targets only — Azure
 # passive scans are a separate, user-agreed window and are never driven by these wrappers.
+# `localhost`/`127.0.0.1` is restricted to the lab's OWN published ports (fix round: a bare
+# `(:[0-9]+)?` used to accept ANY port on localhost, including the dev stack's own default
+# ports -- `accounts.sh` issues `curl` straight from the host network, so
+# `http://localhost:8000` would really have registered/MFA-enrolled/deleted accounts against
+# the real local dev stack, not a throwaway target). The five ports below are this lab's own
+# published defaults: `ATTACK_BACKEND_PORT`/`ATTACK_FRONTEND_PORT` (compose.attack.yml),
+# `ATTACK_PROD_BACKEND_PORT`/`ATTACK_PROD_FRONTEND_PORT` (compose.prod-mode.override.yml),
+# `JUICESHOP_PORT` (compose.juiceshop.yml) -- a target on any other port, including the dev
+# stack's own 8000/3000/5432, is refused.
 ATTACK_ALLOWED_TARGET_PATTERNS=(
-  '^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?(/.*)?$'
+  '^https?://(localhost|127\.0\.0\.1):(18000|13000|18100|13100|13001)(/.*)?$'
   '^https?://secrag-attack[-_a-z0-9]*(:[0-9]+)?(/.*)?$'
   '^https?://juice-?shop[-_a-z0-9]*(:[0-9]+)?(/.*)?$'
 )
@@ -139,4 +148,44 @@ attack_run_with_kill_watch() {
   kill "$watcher_pid" 2>/dev/null || true
   wait "$watcher_pid" 2>/dev/null || true
   return "$rc"
+}
+
+# attack_csrf_from_jar <cookie_jar> <cookie_name> — the CSRF cookie
+# (`__Host-secrag_csrf`) is deliberately readable (not HttpOnly, rag_app.csrf's module
+# docstring) so client-side JS can echo it in the X-CSRF-Token header; a curl cookie jar is a
+# tab-separated Netscape-format file, field 6 = name, field 7 = value.
+attack_csrf_from_jar() {
+  local cookie_jar="$1" name="$2"
+  # `|| true`: a DRY_RUN login never actually writes $cookie_jar -- awk's "no such file"
+  # exit code must never trip `set -e` here (an expected non-zero exit from a dry-run path,
+  # not a real error).
+  awk -F'\t' -v n="$name" '$6==n{v=$7} END{print v}' "$cookie_jar" 2>/dev/null || true
+}
+
+# attack_totp_code <base32_secret> [epoch_seconds] — RFC 6238 TOTP, 6 digits/30 s/SHA1
+# (pyotp's own defaults, which is what `mfa_service.generate_totp_secret`/`provisioning_uri`
+# use server-side) — stdlib only, no pyotp install needed on the host running this wrapper.
+# The optional second argument fixes the clock for a test (RFC 6238 Appendix B's published
+# vectors); omitted in every real call, where the current time is always used.
+attack_totp_code() {
+  local secret="$1" epoch="${2:-}"
+  python3 - "$secret" "$epoch" <<'PY'
+import base64
+import hmac
+import hashlib
+import struct
+import sys
+import time
+
+secret = sys.argv[1].strip().upper()
+secret += "=" * ((8 - len(secret) % 8) % 8)
+key = base64.b32decode(secret)
+epoch_arg = sys.argv[2]
+now = float(epoch_arg) if epoch_arg else time.time()
+counter = int(now // 30)
+digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+offset = digest[-1] & 0x0F
+code = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+print(f"{code:06d}")
+PY
 }
