@@ -25,6 +25,26 @@ wait, or raise `GATE_LOCK_TIMEOUT` if you know the run ahead of you is long. Ove
 `GATE_LOCK_FILE` only for isolated testing (see `backend/tests/test_gate_script.py`), never
 in normal use.
 
+## The `--timing` lane (load-sensitive steps)
+
+`erasure-scale` and `latency` assert against measured wall-clock time, so a busy machine
+can make a correct commit FAIL for no code reason. They stay in `--full`/`--only` as before,
+but they are also their own step class, run on their own with `scripts/gate.sh --timing`:
+
+- refuses to start (clear message, non-zero exit) if the 1-min load average is already above
+  `GATE_TIMING_MAX_LOAD` (default 4; raise it on a deliberately busier box);
+- aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code `4` — never `0`/PASS) if the
+  load average rises past that threshold between steps;
+- records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under
+  `~/.cache/secrag/timing-lane.state`; `scripts/gate.sh --timing-status` prints it, and
+  `scripts/gate.sh --timing-check <commit-ish>` fails unless the last recorded result is a
+  `PASS` on a commit that is an ancestor of (or equal to) the one given.
+
+Run it when the machine is otherwise idle (it takes the same shared gate lock as every other
+mode, so it still queues behind a running `--full`). `scripts/gate.sh --full --no-timing`
+skips the timing class entirely — a merge train uses this so a timing false-FAIL never
+forces a full re-run; plain `scripts/gate.sh --full` is unchanged and still runs every step.
+
 ## Per-worktree dev stack (T13.20.8)
 
 The dev stack's database lives in ONE fixed, external Docker volume, `rag_ia_pgdata`

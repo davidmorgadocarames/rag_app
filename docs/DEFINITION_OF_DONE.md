@@ -318,6 +318,13 @@ are a human/agent checklist.
   `SECRAG_GATE_PUBLISH=0` → no status (said in the gate output). By hand, after a `--full` PASS
   on a pushed SHA: `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted
   without running the gate — that is a deliberate act, not an accident (accepted in D-7).
+- **Timing-lane PASS before a push to `main`** — `erasure-scale`/`latency`
+  (`--timing`, above) are checked separately from `--full`'s own gate status: before
+  promoting, `scripts/gate.sh --timing-check <sha>` must succeed for the SHA being pushed. An
+  absent, `FAIL`, or `INCONCLUSIVE` last result, or a recorded `PASS` on a commit that is not
+  an ancestor of the one being pushed, all FAIL — a red or missing timing lane blocks `main`
+  regardless of what `--full`/CI say. On red, bisect the merge trains landed since the last
+  green `--timing` run to find the regression.
 - **Phase 15+ (untrusted-data wrapping, T15.4.1)** — any new piece of text a prompt sends to
   an LLM that did not come from our own fixed system-prompt constants (a retrieved chunk, a
   conversation summary/last turn, the user's own message, a corpus-derived hint) is wrapped
@@ -342,6 +349,9 @@ are a human/agent checklist.
 | `--k8s` (T16.1.8) | local-only, after `deploy/k8s/**`/probe/scaling changes, before pushing them | `k8s-chaos`, `k8s-autoscale`, `k8s-policies`, `k8s-restart-check`, `k8s-eval` against an **already-running** k3d cluster (`scripts/k8s/cluster-up.sh`) — this mode never brings one up or tears one down itself. A step whose real prerequisite does not exist yet in this codebase (KEDA/16-D, Kyverno/16-E, no scripted app-image build+push step yet) is an explicit **SKIP with a named reason**, never a fake PASS. A PASS writes `.gate/k8s-pass` (exact SHA) — see "pre-push `--k8s` scoping" below. **`.gate/k8s-pass` is a self-attested, non-cryptographic local marker** (DA-16-C-2), the same trust model as every other git-ignored `.gate/` state file in this repo — nothing stops a developer from hand-writing a false PASS for the SHA they are about to push. The exact-SHA match (`scripts/gate.sh`, `.githooks/pre-push`) only prevents *stale* reuse across commits, not forgery. Accepted as a residual risk for this solo-dev workflow, backstopped by CI's own `k8s-manifests-kind` job (a real kind cluster + Kyverno Audit, independent of this marker) and by 16-F's exact-SHA `--k8s` run at the promotion SHA |
 | `--final` (T15.10.6, DEC-076) | before Phase 22's freeze only | same steps as `--full`, PLUS: the `dormant` step additionally requires **zero** `rag_app.features.REGISTRY` entries with `stage == "dormant"` — the "every feature has actually launched" promotion gate. Sets `GATE_FINAL=1` for `step_dormant`'s own `--final` check (`scripts/gate/dormant_check.sh --final`); every other step is unaffected. A dormant feature still on the branch fails this mode (never `--full`, which only warns on an overdue `launch_target`) |
 | `--list` | — | step names, stack needs and budgets (plus the separate `--k8s` step table) |
+| `--timing` | once the machine is idle, at least nightly, and always before a push to `main` | runs ONLY the "timing" step class (`erasure-scale`, `latency` — the two steps whose own pass/fail assertion is a wall-clock threshold, so a busy machine can false-FAIL a correct commit). Refuses to start (clear message, non-zero exit) if the 1-min load average is above `GATE_TIMING_MAX_LOAD` (default 4, configurable); aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code 4 — never a PASS) if the load rises past that threshold between steps. Records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under `~/.cache/secrag/timing-lane.state` |
+| `--full --no-timing` | merge trains | same as `--full` minus the timing step class — the train runs the timing lane separately instead of repeating a 1 h+ `--full` over a false, load-caused FAIL. Plain `--full` is unchanged and still runs every step, timing included |
+| `--timing-status` / `--timing-check <commit-ish>` | — | prints the last recorded `--timing` result / fails (non-zero) unless that result is a `PASS` whose commit is an ancestor of (or equal to) the one given — absent state FAILs. The push-to-`main` gate requires this to pass for the commit being promoted |
 
 Steps and time budgets (a step that exceeds its budget is killed and fails):
 
