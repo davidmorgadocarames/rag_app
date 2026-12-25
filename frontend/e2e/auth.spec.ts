@@ -86,7 +86,11 @@ test("register, one streamed chat turn, logout, then login again", async ({ page
   // A chunk-grounded answer carries at least one citation (Citations component, ChatPage)
   // -- the hardcoded chitchat reply never has any. This is the actual proof that a
   // multi-chunk, retrieval-backed answer arrived, not just that SOME text did.
-  await expect(page.getByText("Sources")).toBeVisible();
+  // { exact: true }: the fake chat provider's own answer text includes the word "sources"
+  // (lower case, mid-sentence), so a non-exact, case-insensitive match resolves to BOTH that
+  // answer paragraph and the Citations heading -- exact keeps this asserting the real
+  // Citations label, not merely some text containing the substring.
+  await expect(page.getByText("Sources", { exact: true })).toBeVisible();
 
   await page.goto("/account");
   await page.getByRole("button", { name: "Sign out" }).click();

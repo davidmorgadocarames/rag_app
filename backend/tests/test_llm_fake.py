@@ -17,6 +17,7 @@ from rag_app import generation, llm
 from rag_app.api.app import create_app
 from rag_app.assistant import memory, router
 from rag_app.config import Settings, SettingsValidationError, validate_api_settings
+from rag_app.features import probe_llm_provider_configured
 from rag_app.llm import Usage
 from rag_app.llm_fake import FAKE_ANSWER_MARKER, FakeChat
 from rag_app.retrieval import RetrievedChunk
@@ -186,3 +187,50 @@ def test_chat_json_validates_through_the_schema() -> None:
 def test_rewrite_returns_the_query_unchanged() -> None:
     messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "sqli"}]
     assert FakeChat().chat(messages, call_type="rewrite") == "sqli"
+
+
+# --- (3) the health probe -----------------------------------------------------------------
+# `probe_llm_provider_configured` fell through to its catch-all "unknown LLM_PROVIDER"
+# branch for "fake" (it only recognised "ollama"/"azure_openai"), so the admin dashboard's
+# health probe reported the LLM provider feature as "down" -- a Critical alert -- on every
+# e2e run that uses the fake chat provider on purpose (found failing for real,
+# admin-dashboard.spec.ts's "renders the redesigned dashboard shell" test).
+
+
+def test_probe_reports_ok_for_the_fake_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "fake")
+    monkeypatch.setenv("ENV", "dev")
+    result = probe_llm_provider_configured()
+    assert result.status == "ok"
+    assert "fake" in result.detail
+
+
+def test_probe_still_reports_down_for_a_genuinely_unknown_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Edge case: the new "fake" branch must not widen the catch-all into accepting any
+    typo'd value -- only the three real provider names ("ollama"/"azure_openai"/"fake") are
+    ever "ok"."""
+    monkeypatch.setenv("LLM_PROVIDER", "made-up-provider")
+    result = probe_llm_provider_configured()
+    assert result.status == "down"
+    assert "made-up-provider" in result.detail
+
+
+def test_probe_still_reports_ok_for_ollama_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: the fix must not change the pre-existing branches."""
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+    assert probe_llm_provider_configured().status == "ok"
+
+
+def test_probe_still_reports_down_for_ollama_without_a_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # OLLAMA_HOST has a non-empty default, so an unset host alone would not reproduce the
+    # "down" branch -- an explicit empty value does.
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_HOST", "")
+    assert probe_llm_provider_configured().status == "down"

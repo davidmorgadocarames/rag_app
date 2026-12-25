@@ -47,6 +47,13 @@ re-runs.
    second pass after the main one, restarting only the backend with
    `E2E_LLM_PROVIDER=ollama` (same port, same keys, same frontend). It asserts a streamed
    answer with sources and the absence of the fake's marker.
+6. **The admin dashboard's "LLM provider" health probe recognises the fake as a third,
+   explicit state** (`rag_app.features.probe_llm_provider_configured`): `ok`, "configured:
+   fake (test-only, ENV=dev)" -- never the generic "down: unknown LLM_PROVIDER" a browser
+   walk would otherwise hit on every e2e run, surfacing as a false Critical alert on the
+   dashboard. Reporting it `ok` never hides a real-provider outage in a non-fake
+   environment: the same two fail-closed checks above mean `LLM_PROVIDER=fake` can only ever
+   be live in the same dev/e2e process that chose it on purpose.
 
 ## What the browser tests no longer prove
 
