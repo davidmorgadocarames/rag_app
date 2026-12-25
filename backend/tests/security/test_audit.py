@@ -30,6 +30,15 @@ def test_event_types_count_is_pinned() -> None:
     assert len(audit.EVENT_TYPES) == EXPECTED_EVENT_TYPE_COUNT
 
 
+def test_target_mutable_on_erasure_event_types_is_pinned() -> None:
+    """Widening this set is always a deliberate, reviewed change (same pin convention as
+    ``EXPECTED_EVENT_TYPE_COUNT`` above) -- it decides which event types' ``target`` the
+    tamper-evidence hash chain excludes (see ``test_audit_hash_chain.py``)."""
+    assert audit.TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES == frozenset(
+        {audit.EVENT_LOGIN_FAILURE, audit.EVENT_LOCKOUT}
+    )
+
+
 def test_the_three_security_alert_kinds_are_audit_event_types() -> None:
     """The e-mail alert ``kind`` strings (``record_security_event_safe(kind=...)`` at the
     ``generation.py``/``output_guard.py`` call sites) and the audit event types must be the

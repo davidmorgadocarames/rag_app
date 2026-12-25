@@ -26,32 +26,47 @@ module never calling ``UPDATE``/``DELETE`` itself.
 **Erasure (T15.3.5).** ``rag_app.erasure.PURGE_STEPS`` carries the ``audit_events``
 pseudonymisation step (nulls ``user_id``, row kept) -- see that module. The same module
 ALSO scrubs ``target`` for ``login_failure``/``lockout`` rows (it carries a keyed pseudonym
-of the erased email) -- both ``user_id`` and ``target`` are therefore legitimately mutable
-after a row is written, which is why neither is part of the hash chain's input below.
+of the erased email) -- ``TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES`` below is the SAME object
+``rag_app.erasure`` builds its scrub query from, so the two can never silently drift apart.
 
 **Tamper-evidence.** ``record_event`` also maintains a per-row keyed hash chain
 (``prev_hash``/``hash`` on ``AuditEvent``): the restricted app role's ``REVOKE UPDATE,
 DELETE`` (above) stops the *application* from rewriting history, but nothing stops a writer
 with direct database credentials (a compromised ``secrag_app`` credential, a mis-scoped
-migration, a restored backup). Each new row's ``hash = HMAC(secret, prev_hash || event_type
-|| result || ip_hmac)``, chained from the previous row's own ``hash`` -- found by following
-the link, never by ``created_at``/``id`` order (``id`` carries no implicit ordering
-guarantee, and two rows can share the same ``created_at`` down to the column's own
-resolution). This reuses ``LOCKOUT_HMAC_SECRET`` the same way ``ip_hmac`` below does; unlike
-``ip_hmac`` (a correlation digest, same boundary as the chain's genesis marker below), this
-is a security-integrity primitive protecting a DIFFERENT boundary, so the reuse here is a
-disclosed, NOT-yet-confirmed simplification -- flagged for a dedicated
-``AUDIT_CHAIN_HMAC_SECRET`` follow-up rather than silently treated as settled (see the
-block report / ADR). ``rag_app.audit_chain_verify`` (same offline-CLI convention as every
-other one-off operational script under ``rag_app``) walks the chain read-only and reports
-the first break. A hash chain is tamper-EVIDENCE, never
-tamper-PREVENTION: an attacker with both DB write access and the HMAC secret could
-recompute the whole chain after tampering, and deleting the newest row(s) outright leaves
-no internal trace (nothing downstream points at them) -- see the ADR's own account of both
-limitations. Pre-migration rows carry ``NULL`` in both columns (an honest "unprotected"
-marker, never a backfilled chain that would overstate their guarantee); ``record_event``
-only ever looks at rows with a non-``NULL`` ``hash`` when finding the current chain tip, so
-legacy rows are simply invisible to new links, never a false break.
+migration, a restored backup). Each new row's ``hash`` chains from the previous row's own
+``hash`` -- found by following the link, never by ``created_at``/``id`` order (``id``
+carries no implicit ordering guarantee, and two rows can share the same ``created_at`` down
+to the column's own resolution) -- and additionally covers:
+
+- ``target``, for every event type EXCEPT ``TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES``
+  (``login_failure``/``lockout`` -- the only two erasure ever pseudonymises); tampering
+  with ``target`` on any OTHER event type (``role_change``, ``admin_action``, an invite, a
+  session revocation, ...) is now detected.
+- ``user_id_hmac``, a per-row ``HMAC(secret, user_id)`` computed once at write time and
+  stored in its OWN column that erasure never touches (only the plain ``user_id`` column is
+  ever nulled, never reassigned to a different value) -- :func:`user_id_matches_check`
+  recomputes it from the row's CURRENT ``user_id`` and requires an exact match whenever
+  ``user_id`` is non-NULL, so reassigning a row to a different live user is detected; when
+  ``user_id`` is NULL the check is skipped (erasure's own null-out is indistinguishable here
+  from "never had a user" -- a documented residual limitation, not a gap unique to this
+  field: see the ADR's wider account of what this control cannot catch).
+
+This reuses ``LOCKOUT_HMAC_SECRET`` (:func:`_chain_secret`, the one place key selection is
+decided) the same way ``ip_hmac`` below does; unlike ``ip_hmac`` (a correlation digest, same
+boundary as the chain's genesis marker below), this is a security-integrity primitive
+protecting a DIFFERENT boundary, so the reuse here is a disclosed, NOT-yet-confirmed
+simplification -- the user decides whether a dedicated secret is warranted (see the block
+report / ADR); :func:`_chain_secret` isolates the choice to one function so switching is a
+one-line change. ``rag_app.audit_chain_verify`` (same offline-CLI convention as every other
+one-off operational script under ``rag_app``) walks the chain read-only and reports the
+first break. A hash chain is tamper-EVIDENCE, never tamper-PREVENTION: an attacker with
+both DB write access and the HMAC secret could recompute the whole chain after tampering,
+and deleting the newest row(s) outright leaves no internal trace (nothing downstream points
+at them) -- see the ADR's own account of both limitations. Pre-migration rows carry
+``NULL`` in ``prev_hash``/``hash`` (an honest "unprotected" marker, never a backfilled
+chain that would overstate their guarantee); ``record_event`` only ever looks at rows with
+a non-``NULL`` ``hash`` when finding the current chain tip, so legacy rows are simply
+invisible to new links, never a false break.
 
 **Retention (T15.3.4).** ``retention_sweep`` below is the daily audit-retention Job's own
 query (``secrag_retention``, ``DELETE`` only) -- age-based, same shape as
@@ -173,6 +188,16 @@ ANOMALY_EVENT_TYPES = frozenset(
     }
 )
 
+# The ONLY event types whose `target` a legitimate post-write mutation ever touches:
+# `rag_app.erasure`'s own scrub step nulls `target` for exactly these two (it carries a
+# keyed pseudonym of the erased email -- `auth.py`'s `login()`). `rag_app.erasure` builds
+# its own scrub query's parameter list from THIS SAME frozenset object (never a separate,
+# re-typed copy), so a future emitter change that starts mutating a THIRD event type's
+# `target` is a conscious edit here too, not a silent drift between the two modules. Pinned
+# by a dedicated test (`test_target_mutable_on_erasure_event_types_is_pinned`) so widening
+# it is always a deliberate, reviewed change.
+TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES = frozenset({EVENT_LOGIN_FAILURE, EVENT_LOCKOUT})
+
 
 def ip_hmac(secret: str, ip: str) -> str:
     """``HMAC-SHA256(secret, ip)``, hex-encoded -- never the raw address (see the module
@@ -206,16 +231,74 @@ _CHAIN_TIP_SQL = """
 """
 
 
+def _chain_secret() -> str:
+    """The ONE place the hash chain's HMAC key is decided -- currently
+    ``LOCKOUT_HMAC_SECRET`` (reused, see the module docstring for why this is disclosed but
+    NOT yet confirmed). Isolated here so switching to a dedicated secret (e.g.
+    ``AUDIT_CHAIN_HMAC_SECRET``) is a one-line change in this one function, never a
+    multi-call-site edit."""
+    return get_settings().lockout_hmac_secret
+
+
 def chain_hash(
-    secret: str, prev_hash: str, event_type: str, result: str | None, ip_hmac_value: str | None
+    secret: str,
+    prev_hash: str,
+    event_type: str,
+    result: str | None,
+    ip_hmac_value: str | None,
+    target: str | None,
+    user_id_hmac_value: str | None,
 ) -> str:
-    """``HMAC-SHA256`` over the chained, immutable fields -- never ``user_id``/``target``
-    (both can be legitimately pseudonymised after the row is written, see the module
-    docstring). A ``None`` ``result``/``ip_hmac_value`` hashes as an empty field (the row
-    itself may still fail a NOT NULL constraint at flush time; this function never raises on
-    that, so the chain computation never masks that separate failure)."""
-    payload = "\x1f".join((prev_hash, event_type, result or "", ip_hmac_value or ""))
+    """``HMAC-SHA256`` over the chained fields. ``target`` is included UNLESS
+    ``event_type`` is in ``TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES`` (where erasure legitimately
+    nulls it -- excluded there, same as before). ``user_id_hmac_value`` is the row's OWN
+    ``user_id_hmac`` column value (never the raw ``user_id``, and never recomputed from it
+    here -- see :func:`user_id_matches_check` for that separate, current-state check); it is
+    included so an attacker cannot blank out or forge that column without also breaking this
+    chain. A ``None`` ``result``/``ip_hmac_value``/``target``/``user_id_hmac_value`` hashes
+    as an empty field (the row itself may still fail a NOT NULL constraint on ``result`` at
+    flush time; this function never raises on that, so the chain computation never masks
+    that separate failure)."""
+    target_component = (
+        "EXCLUDED" if event_type in TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES else (target or "ABSENT")
+    )
+    payload = "\x1f".join(
+        (
+            prev_hash,
+            event_type,
+            result or "",
+            ip_hmac_value or "",
+            target_component,
+            user_id_hmac_value or "ABSENT",
+        )
+    )
     return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+
+
+def _user_id_hmac(secret: str, user_id: uuid.UUID) -> str:
+    """``HMAC-SHA256(secret, user_id)`` -- the value stored in ``AuditEvent.user_id_hmac``
+    at write time, and recomputed by :func:`user_id_matches_check` from the row's CURRENT
+    ``user_id`` at verify time."""
+    return hmac.new(secret.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()
+
+
+def user_id_matches_check(
+    secret: str, user_id: uuid.UUID | None, user_id_hmac_value: str | None
+) -> bool:
+    """True when the CURRENT ``user_id`` is consistent with the stored ``user_id_hmac``.
+
+    Always ``True`` when ``user_id`` is ``NULL``: ``rag_app.erasure``'s own ``PURGE_STEPS``
+    step only ever NULLS this column, never reassigns it -- so a NULL ``user_id`` cannot be
+    told apart, from current state alone, from a row that never had one. This is a
+    documented residual limitation (a direct-DB attacker nulling a row to hide its owner is
+    indistinguishable here from a legitimate erasure), not an oversight.
+
+    When ``user_id`` is non-NULL, requires an EXACT match against a fresh recomputation --
+    detects a row reassigned to a DIFFERENT live user, something a plain exclusion (the
+    pre-fix design) could never catch."""
+    if user_id is None:
+        return True
+    return _user_id_hmac(secret, user_id) == user_id_hmac_value
 
 
 _AUDIT_TEXT_DISALLOWED = re.compile(r"[^\x20-\x7e]")
@@ -253,10 +336,13 @@ def record_event(
     commit) and both would wrongly chain off the same previous row."""
     if event_type not in EVENT_TYPES:
         raise ValueError(f"unknown audit event type: {event_type!r}")
-    secret = get_settings().lockout_hmac_secret
+    secret = _chain_secret()
     session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _CHAIN_ADVISORY_LOCK_KEY})
     prev_hash = session.execute(text(_CHAIN_TIP_SQL)).scalar() or CHAIN_GENESIS_PREV_HASH
-    new_hash = chain_hash(secret, prev_hash, event_type, result, ip_hmac_value)
+    user_id_hmac_value = _user_id_hmac(secret, user_id) if user_id is not None else None
+    new_hash = chain_hash(
+        secret, prev_hash, event_type, result, ip_hmac_value, target, user_id_hmac_value
+    )
     session.add(
         AuditEvent(
             event_type=event_type,
@@ -266,6 +352,7 @@ def record_event(
             ip_hmac=ip_hmac_value,
             prev_hash=prev_hash,
             hash=new_hash,
+            user_id_hmac=user_id_hmac_value,
         )
     )
     session.flush()

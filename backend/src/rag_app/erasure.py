@@ -570,9 +570,12 @@ def _enqueue(session: Session, user_id: uuid.UUID, now: dt.datetime) -> None:
 
 # DA-15-C-fix2-1: audit_events.target carries lockout.lockout_key(secret, email) for exactly
 # these two event types (auth.py's login() -- EVENT_LOCKOUT always, EVENT_LOGIN_FAILURE
-# always since 15-C-fix2's per-address fix). Kept as an explicit tuple, not re-derived, so a
-# future emitter change is a conscious edit here too.
-_AUDIT_EMAIL_KEYED_EVENT_TYPES = (audit.EVENT_LOGIN_FAILURE, audit.EVENT_LOCKOUT)
+# always since 15-C-fix2's per-address fix). THE SAME frozenset object
+# `rag_app.audit`'s own hash-chain formula excludes `target` for (it hashes `target` for
+# every OTHER event type) -- never a separate, re-typed copy, so a future emitter change
+# that starts mutating a third event type's `target` is a conscious edit in ONE place, not a
+# silent drift between the two modules.
+_AUDIT_EMAIL_KEYED_EVENT_TYPES = audit.TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES
 
 _SCRUB_AUDIT_TARGET_SQL = """
     UPDATE audit_events SET target = NULL

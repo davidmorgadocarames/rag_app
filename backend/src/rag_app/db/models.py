@@ -699,10 +699,14 @@ class AuditEvent(Base):
     ``secrag_retention`` has ``SELECT, DELETE`` only (the daily retention Job, T15.3.4).
 
     ``prev_hash``/``hash``: the tamper-evidence hash chain ``rag_app.audit.record_event``
-    computes at write time -- see that module's docstring for the formula, why ``user_id``/
-    ``target`` are excluded, and the offline verifier. ``NULL`` in both columns on a row
-    written before this pair existed (an honest "unprotected" marker, never a backfilled
-    chain)."""
+    computes at write time -- see that module's docstring for the formula and the offline
+    verifier. ``target`` is covered by the chain for every event type EXCEPT
+    ``rag_app.audit.TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES`` (the two erasure legitimately
+    pseudonymises). ``user_id_hmac`` is a separate, write-time-only ``HMAC(secret,
+    user_id)`` erasure never touches (only ``user_id`` itself is nulled) -- see
+    ``rag_app.audit.user_id_matches_check`` for how a reassigned (vs. erased) ``user_id`` is
+    told apart. ``NULL`` in ``prev_hash``/``hash`` on a row written before this pair existed
+    (an honest "unprotected" marker, never a backfilled chain)."""
 
     __tablename__ = "audit_events"
 
@@ -719,6 +723,7 @@ class AuditEvent(Base):
     )
     prev_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    user_id_hmac: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class DailyTokenBudget(Base):

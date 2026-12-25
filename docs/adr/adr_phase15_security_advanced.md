@@ -2153,7 +2153,7 @@ SSE payload instead — a dormant feature with no real frontend consumer yet, so
 a placeholder; the LAUNCHING block (whichever ships `stage="launched"` for streaming-v2)
 must confirm the frontend handles it, not assume this ADR's placeholder is final UX.
 
-## audit-tamper-evidence (2026-12-25) — per-row keyed hash chain on `audit_events`
+## Tamper-evidence hash chain for the audit log (2026-12-25)
 
 **Why.** The existing DB-role `REVOKE UPDATE, DELETE` on `audit_events` (0010, T15.3.3)
 stops the restricted application role from rewriting history, but nothing stopped a writer

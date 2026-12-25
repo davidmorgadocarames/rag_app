@@ -290,3 +290,73 @@ def test_chain_tolerates_the_erasure_pseudonymisation_write(chain_engine: Engine
 
         ok, message = verify_chain(session, SECRET)
     assert ok, message
+
+
+def test_erasure_shares_the_target_mutable_event_types_constant_with_audit() -> None:
+    """`rag_app.erasure`'s own scrub query and `rag_app.audit`'s hash-exclusion rule read
+    the SAME frozenset object -- never two separately-typed copies that could silently
+    drift apart."""
+    assert erasure._AUDIT_EMAIL_KEYED_EVENT_TYPES is audit.TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES
+
+
+# --- target is covered by the chain outside the erasure-mutable event types ---------------
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [
+        audit.EVENT_ROLE_CHANGE,
+        audit.EVENT_ADMIN_ACTION,
+        audit.EVENT_INVITE_CREATED,
+        audit.EVENT_SESSION_REVOKED,
+    ],
+)
+def test_verify_chain_detects_target_tampering_outside_the_erasure_mutable_types(
+    chain_engine: Engine, event_type: str
+) -> None:
+    """`target` is hashed for every event type EXCEPT
+    `TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES` (the two erasure pseudonymises) -- tampering
+    with it on any OTHER type, including these four, must be detected. Fails on the
+    pre-fix code, which excluded `target` for EVERY event type."""
+    assert event_type not in audit.TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES
+    with Session(chain_engine) as session:
+        audit.record_event(session, event_type, target="original-target", result="n/a")
+        session.commit()
+        session.execute(text("UPDATE audit_events SET target = 'tampered-target'"))
+        session.commit()
+        ok, message = verify_chain(session, SECRET)
+    assert not ok
+    assert "stored hash does not match" in message
+
+
+# --- user_id is hashed when non-NULL, so a reassignment is detected -----------------------
+
+
+def test_verify_chain_detects_a_user_id_reassignment(chain_engine: Engine) -> None:
+    """A row's `user_id` changed to a DIFFERENT live user -- never something erasure's own
+    `PURGE_STEPS` step does (it only ever NULLS this column) -- must be detected. Fails on
+    the pre-fix code, which excluded `user_id` entirely."""
+    original = uuid.uuid4()
+    other_user = uuid.uuid4()
+    with Session(chain_engine) as session:
+        audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=original, result="ok")
+        session.commit()
+        session.execute(text("UPDATE audit_events SET user_id = :o"), {"o": other_user})
+        session.commit()
+        ok, message = verify_chain(session, SECRET)
+    assert not ok
+    assert "user_id does not match" in message
+
+
+def test_verify_chain_tolerates_a_user_id_nulled_via_raw_sql(chain_engine: Engine) -> None:
+    """The counterpart to the reassignment test above: nulling (rather than reassigning)
+    `user_id` is tolerated -- `rag_app.audit.user_id_matches_check`'s documented line
+    between the two outcomes."""
+    user_id = uuid.uuid4()
+    with Session(chain_engine) as session:
+        audit.record_event(session, audit.EVENT_LOGIN_SUCCESS, user_id=user_id, result="ok")
+        session.commit()
+        session.execute(text("UPDATE audit_events SET user_id = NULL"))
+        session.commit()
+        ok, message = verify_chain(session, SECRET)
+    assert ok, message

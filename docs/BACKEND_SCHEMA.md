@@ -542,7 +542,7 @@ request is pending — same discipline as 0006's role-downgrade refusal: once th
 exists, downgrading is not a rollback path, roll back images instead. The initial seed +
 demo backfill alone never blocks it.
 
-## 17. Migration 0026_audit_hash_chain (block audit-tamper-evidence) — written against this
+## 17. Migration 0026_audit_hash_chain — written against this
 worktree's head at the time this block started (0025_conversation_model); number/
 `down_revision` renumbered onto `next`'s actual head at merge time if needed (DEC-075)
 
