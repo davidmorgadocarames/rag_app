@@ -1,0 +1,6 @@
+# Current live color (generated -- see deploy/docker/upstreams/*.caddy for the source
+# templates scripts/docker/blue_green_switch.sh copies from). Default: blue, so a fresh
+# checkout that only ever runs `--profile blue up` works with no switch needed.
+reverse_proxy frontend-blue:3000 {
+	header_down X-Color blue
+}

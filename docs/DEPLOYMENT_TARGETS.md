@@ -27,7 +27,7 @@ The project runs, from the **same images and the same code**, on exactly three t
 | Target | What it is | Where the config lives |
 |---|---|---|
 | **Azure Container Apps** | the hosted cloud option (`secrag-cae`) — **frozen since 2026-12-09 (DEC-091), re-creatable, not actively maintained** | Azure CLI commands in the private runbook (no committed main-app env template — see "Known boundary" below); `deploy/azure/jobs/*.yaml` for the Jobs — removed from `next`/`main` (DEC-098), lives only on the `azure` branch now; the exact frozen state is tag `azure-final` / branch `azure` |
-| **Docker single server** | self-hosted, one machine, `docker compose` | `docker-compose.yml` + `.env` (copy of `.env.example`) |
+| **Docker single server** | self-hosted, one machine, `docker compose` | `docker-compose.yml` + `.env` (copy of `.env.example`) for development; `compose.prod.yml` (a standalone file, non-root images, TLS-terminating reverse proxy, blue/green deploy on the same host) for the production shape |
 | **Kubernetes (local only, no AKS)** | self-hosted, a real cluster (k3d locally, any conformant cluster in principle) | `deploy/k8s/base/**` + `deploy/k8s/overlays/local/**` |
 
 There is no fourth target and no managed Kubernetes option (DEC-073: AKS was considered and
