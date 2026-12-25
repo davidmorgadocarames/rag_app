@@ -183,9 +183,8 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
     # step_docker-prod() builds the production images and boots them with the real
     # docker-compose.yml/compose.prod.yml (TLS included -- same "own compose files, not the
     # gate stack" shape as restart-check above), then runs the blue/green switch and prod-boot
-    # verification scripts against them. Declared here ahead of its own STEP_TABLE row landing
-    # (a step gate_cache.py does not yet see in the tree is simply UNDECLARED -- always run,
-    # never a silent cache hit) so it is cacheable from the moment that row exists.
+    # verification scripts against them. Its STEP_TABLE row landed in the same merge that
+    # brought this fingerprint in, so it is live now, not a forward declaration.
     "docker-prod": [
         "docker-compose.yml",
         "compose.prod.yml",

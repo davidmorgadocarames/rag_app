@@ -42,13 +42,13 @@
 #   scripts/gate.sh ... --cache       OFF by default (plain --full/--only/--final behave
 #                                     exactly as before). With --cache, a named heavy step
 #                                     (eval, zap-baseline, security-headers, restart-check,
-#                                     backup-drill, the real --k8s steps) whose own declared
-#                                     fingerprint did not change since the last recorded PASS
-#                                     for this tree reuses that PASS ("PASS (reused from
-#                                     <sha>)") instead of running again; a FAIL is never
-#                                     reused (CACHE_STEPS below also lists `docker-prod`,
-#                                     added ahead of its own STEP_TABLE row landing). --full/
-#                                     --final with --cache also run only
+#                                     backup-drill, docker-prod, the real --k8s steps) whose
+#                                     own declared fingerprint did not change since the last
+#                                     recorded PASS for this tree reuses that PASS ("PASS
+#                                     (reused from <sha>)") instead of running again; a FAIL
+#                                     is never reused (docker-prod-static, the fast-tier
+#                                     companion step, is cheap enough it is never cached).
+#                                     --full/--final with --cache also run only
 #                                     `ci-parity`, never the duplicate `pytest` (same test
 #                                     suite twice) -- a developer's own --fast is unaffected.
 #   scripts/gate.sh ... --no-cache    always wins over --cache, even passed together: every
@@ -346,10 +346,12 @@ is_k8s_step() { [ -n "$(k8s_step_budget "$1")" ]; }
 # refuses (prints UNDECLARED) for any step name it does not itself declare a fingerprint for,
 # so a mismatch between the two lists only ever falls back to running the step for real,
 # never to a silent cache hit.
-# docker-prod is not a STEP_TABLE row in this tree yet (a separate, in-review change adds
-# it) -- listed here ahead of time so it is cacheable from the moment that row lands; until
-# then it is simply never looked up (is_step()/step_field() never match a name STEP_TABLE
-# does not have, so run_step() never calls cache_try for it).
+# docker-prod now has its own STEP_TABLE row, so the entry below is live from the start --
+# is_cache_step() matches it and cache_try/cache_save apply to it exactly like the other
+# heavy `docker`/`db`/`seed` steps. docker-prod-static (the fast-tier, pure-YAML-parsing
+# companion step) is deliberately NOT listed: it is cheap (20 s budget) and already covered
+# by the fast tier's
+# own low cost, the same reason no other fast ("-") step is cacheable here.
 CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
 is_cache_step() {
   local n
