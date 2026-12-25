@@ -2169,11 +2169,23 @@ audit_chain_verify` is the offline, read-only CLI that walks the chain and repor
 first break.
 
 **Design.**
-- `hash = HMAC(secret, prev_hash || event_type || result || ip_hmac || target)`, with
-  `target` EXCLUDED only for `login_failure`/`lockout` rows (the two types
-  `rag_app.erasure`'s own target-scrub step ever mutates after the row is written) — every
-  other event type's `target` is covered, so tampering with e.g. a `role_change`/
-  `admin_action`/invite/session-revocation row's `target` is detected. `user_id` is
+- `hash = HMAC(secret, domain_tag || field(prev_hash) || field(event_type) ||
+  field(result) || field(ip_hmac) || field(target))`, where `field(x)` is a length-prefixed
+  encoding (a presence byte, then a 4-byte big-endian UTF-8 byte length, then the UTF-8
+  bytes) rather than a bare separator character. An earlier version of this chain joined the
+  five fields with a bare `"\x1f"` separator; a direct-DB attacker could re-partition content
+  between two adjacent fields (e.g. `result`/`target`) by writing a value that itself
+  contained that separator byte and keep the exact same stored hash — concretely reachable
+  through the CSP-report endpoint, whose free-text `blocked-uri` fallback was logged
+  (and audited) verbatim. Length-prefixing each field makes that class of collision
+  impossible regardless of a field's content: a different split always changes at least one
+  field's encoded length. `target` EXCLUDED only for `login_failure`/`lockout` rows (the two
+  types `rag_app.erasure`'s own target-scrub step ever mutates after the row is written) —
+  every other event type's `target` is covered, so tampering with e.g. a `role_change`/
+  `admin_action`/invite/session-revocation row's `target` is detected. `None`, `""` and any
+  other value are three distinct encoded inputs for `result`/`ip_hmac`/`target` — the bare
+  separator design previously coerced a `None` into an empty-string field, one more way two
+  different rows could hash identically. `user_id` is
   deliberately EXCLUDED from the hash itself (erasure legitimately nulls it); instead, a
   separate per-row `user_id_hmac` column is checked INDEPENDENTLY — a reassignment to a
   different live user, or the two columns left inconsistent (one `NULL`, the other not,
@@ -2211,6 +2223,13 @@ not-yet-confirmed simplification; the user has since confirmed the dedicated-sec
 applied here (stored the same way as every other secret, `docs/security/KEY_MANAGEMENT.md`).
 
 **Known limitations (self-reported).**
+- **Log/field hygiene is defence in depth, not what makes the hash safe.** The chain's own
+  field framing (length-prefixed, above) is correct for any byte sequence a field might
+  hold; separately, `rag_app.csp_report.blocked_origin`'s non-URL fallback now also strips
+  CRLF/ANSI/control characters (`rag_app.audit.sanitize_audit_text`) before a hostile,
+  unauthenticated report's free text reaches either the log line or the audit row — this is
+  about keeping stored/logged text readable and free of log-injection, not about the chain's
+  correctness, which never depended on a field being "clean".
 - **Tamper-evidence, not tamper-prevention.** An attacker with BOTH direct database write
   access AND the HMAC secret could recompute the entire chain after tampering, leaving no
   detectable break. The realistic threat this defends against is a PARTIAL compromise: a

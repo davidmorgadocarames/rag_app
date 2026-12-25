@@ -28,13 +28,13 @@
 
 | Primitive | File:line | Key (setting) | Purpose |
 |---|---|---|---|
-| `hmac.new(..., hashlib.sha256)` | `audit.py:134` | `LOCKOUT_HMAC_SECRET` (reused here — both are "derive a one-way, per-identity audit/lockout key", not unrelated security boundaries) | `ip_hmac`: audit-log IP hashing, never the raw IP |
+| `hmac.new(..., hashlib.sha256)` | `audit.py:216` | `LOCKOUT_HMAC_SECRET` (reused here — both are "derive a one-way, per-identity audit/lockout key", not unrelated security boundaries) | `ip_hmac`: audit-log IP hashing, never the raw IP |
 | `hmac.new(..., hashlib.sha256)` | `client_ip.py:49` | `CLIENT_IP_HMAC_KEYS` (comma-separated, current key first — rotation-ready) | Signs/verifies the BFF's `X-SecRAG-Client-IP` header |
 | `hmac.new(..., hashlib.sha256)` | `csrf.py:38` | `CSRF_SECRET` | Double-submit CSRF token, bound to the session id |
 | `hmac.new(..., hashlib.sha256)` | `lockout.py:65` | `LOCKOUT_HMAC_SECRET` | Per-account lockout counter key, keyed by email (never the email itself) |
 | `hmac.new(..., hashlib.sha256)` | `email_abuse.py:102` | an in-process, randomly generated 256-bit salt (`secrets.token_bytes(32)`, `email_abuse.py:95` — never a setting, never persisted) | Hashes a recipient address for the per-process abuse-rate bucket |
-| `hmac.new(..., hashlib.sha256)` | `audit.py:277` (`chain_hash`) | `AUDIT_CHAIN_HMAC_SECRET` — DEDICATED, never shared with `LOCKOUT_HMAC_SECRET` (a different trust boundary: integrity of the permanent audit record, not a correlation/anomaly key) | `audit_events`' per-row tamper-evidence hash chain (`prev_hash \|\| event_type \|\| result \|\| ip_hmac \|\| target`); verified offline by `rag_app.audit_chain_verify` |
-| `hmac.new(..., hashlib.sha256)` | `audit.py:284` (`_user_id_hmac`) | `AUDIT_CHAIN_HMAC_SECRET` (same dedicated key as `chain_hash`, read via the SAME `_chain_secret()` function) | `audit_events.user_id_hmac`: an independent check value (not a hash-chain input) that detects a row reassigned to a different `user_id`, told apart from a legitimate erasure (`rag_app.audit.user_id_hmac_problem`) |
+| `hmac.new(..., hashlib.sha256)` | `audit.py:311` (`chain_hash`) | `AUDIT_CHAIN_HMAC_SECRET` — DEDICATED, never shared with `LOCKOUT_HMAC_SECRET` (a different trust boundary: integrity of the permanent audit record, not a correlation/anomaly key) | `audit_events`' per-row tamper-evidence hash chain, over a length-prefixed (never bare-separator) encoding of `prev_hash`/`event_type`/`result`/`ip_hmac`/`target` behind a fixed domain tag; verified offline by `rag_app.audit_chain_verify` |
+| `hmac.new(..., hashlib.sha256)` | `audit.py:318` (`_user_id_hmac`) | `AUDIT_CHAIN_HMAC_SECRET` (same dedicated key as `chain_hash`, read via the SAME `_chain_secret()` function) | `audit_events.user_id_hmac`: an independent check value (not a hash-chain input) that detects a row reassigned to a different `user_id`, told apart from a legitimate erasure (`rag_app.audit.user_id_hmac_problem`) |
 
 `CSRF_SECRET`, `LOCKOUT_HMAC_SECRET`, `CLIENT_IP_HMAC_KEYS` and `AUDIT_CHAIN_HMAC_SECRET` are
 four DIFFERENT settings on purpose (domain separation between unrelated security boundaries —

@@ -85,6 +85,20 @@ def test_blocked_origin_passes_through_non_url_tokens(token: str) -> None:
     assert blocked_origin(token) in (token, "(none)")
 
 
+def test_blocked_origin_sanitises_a_hostile_non_url_fallback_value() -> None:
+    """The non-URL fallback (``blocked-uri`` with no scheme/netloc) used to return the
+    attacker-controlled value verbatim, capped only by length -- a log-injection risk
+    (``logger.warning`` below) and a value that could carry a raw separator byte into the
+    audit log's ``target`` field. It must now go through the same CRLF/ANSI/control-strip as
+    ``_sanitize_directive``."""
+    result = blocked_origin("\x1f\x1finjected\r\n\x1b[31mX")
+    assert "\x1f" not in result
+    assert "\r" not in result
+    assert "\n" not in result
+    assert "\x1b" not in result
+    assert "X" in result
+
+
 def test_parse_report_entries_legacy_shape() -> None:
     payload = {
         "csp-report": {

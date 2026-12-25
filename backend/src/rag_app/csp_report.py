@@ -82,13 +82,18 @@ def blocked_origin(uri: str) -> str:
     """``scheme://host[:port]`` only -- never the path or query (no PII, no full URLs).
 
     ``uri`` may be a non-URL token the spec allows (``"inline"``, ``"eval"``, ``""``): those
-    are returned verbatim (capped) rather than guessed at.
+    are returned capped and sanitised (``rag_app.audit.sanitize_audit_text``) rather than
+    guessed at -- this fallback is the one place a fully attacker-controlled, free-text value
+    reaches both ``logger.warning`` below and the audit log's ``target`` field, so it gets the
+    same CRLF/ANSI/control-character stripping ``_sanitize_directive`` already applies to the
+    directive field (log-injection hygiene, defence in depth -- the hash chain's own field
+    framing stays correct regardless of this, see ``rag_app.audit.chain_hash``).
     """
     if not uri:
         return "(none)"
     parts = urlsplit(uri)
     if not parts.scheme or not parts.netloc:
-        return uri[:32]
+        return audit.sanitize_audit_text(uri, max_len=32)
     return f"{parts.scheme}://{parts.netloc}"
 
 

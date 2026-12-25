@@ -384,6 +384,142 @@ def test_verify_chain_detects_target_tampering_outside_the_erasure_mutable_types
     assert "stored hash does not match" in message
 
 
+# --- chain_hash's field framing is unambiguous (length-prefixed, never a bare separator) --
+
+
+def _bare_separator_join_hash(
+    secret: str,
+    prev_hash: str,
+    event_type: str,
+    result: str | None,
+    ip_hmac_value: str | None,
+    target: str | None,
+) -> str:
+    """A standalone copy of the body ``chain_hash`` had before this fix (a bare
+    ``"\\x1f".join(...)`` over the five fields, no length prefix) -- confirmed, via
+    ``git show`` against this branch's history (never a stash), to be byte-for-byte what the
+    function computed before. Kept here only to PROVE the collision below is real, not
+    hypothetical: this helper collides on the two splits the next test constructs; the
+    CURRENT ``audit.chain_hash`` must not."""
+    import hashlib as _hashlib
+    import hmac as _hmac
+
+    target_component = (
+        "EXCLUDED"
+        if event_type in audit.TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES
+        else (target or "ABSENT")
+    )
+    payload = "\x1f".join(
+        (prev_hash, event_type, result or "", ip_hmac_value or "", target_component)
+    )
+    return _hmac.new(secret.encode(), payload.encode(), _hashlib.sha256).hexdigest()
+
+
+def test_chain_hash_rejects_a_result_target_split_that_collided_on_the_old_bare_join() -> None:
+    """A direct-DB attacker who can rewrite ``result``/``target`` on an existing row, with no
+    edit to ``prev_hash``/``hash`` and no knowledge of the secret, used to be able to
+    re-partition content between the two fields and keep the exact same stored hash -- this
+    is the CSP-report shape (an unauthenticated report can make ``target`` carry a
+    ``\\x1f`` byte verbatim): splitting the same joined byte string one position later in
+    ``result`` and shifting the remainder into ``target`` produced an identical bare-join
+    payload either way."""
+    prev = "p" * 64
+    # Split A: an honest (result, target) pair, target carrying two raw 0x1f bytes (exactly
+    # what an unsanitised CSP `blocked-uri` could put there before this fix's own log-hygiene
+    # change).
+    result_a, target_a = "reported", "script-src:\x1f\x1fX"
+    # Split B: the SAME joined bytes, re-partitioned one field boundary later -- the shift a
+    # raw `UPDATE result = ..., target = ...` needs, no secret required.
+    result_b, target_b = "reported\x1f\x1fscript-src:", "X"
+
+    old_a = _bare_separator_join_hash(SECRET, prev, "csp_report", result_a, None, target_a)
+    old_b = _bare_separator_join_hash(SECRET, prev, "csp_report", result_b, None, target_b)
+    assert old_a == old_b, "the premise of this test (a real collision on the old code) failed"
+
+    new_a = audit.chain_hash(SECRET, prev, "csp_report", result_a, None, target_a)
+    new_b = audit.chain_hash(SECRET, prev, "csp_report", result_b, None, target_b)
+    assert new_a != new_b
+
+
+def test_chain_hash_none_empty_string_and_a_value_are_three_distinct_inputs() -> None:
+    """``result``/``ip_hmac_value``/``target`` being ``None`` vs ``""`` vs an actual value
+    must never hash the same -- length-prefixing distinguishes "field absent" from "field
+    present but empty" (a bare separator join could not)."""
+    prev = "q" * 64
+    none_result = audit.chain_hash(SECRET, prev, "login_success", None, None, None)
+    empty_result = audit.chain_hash(SECRET, prev, "login_success", "", None, None)
+    value_result = audit.chain_hash(SECRET, prev, "login_success", "ok", None, None)
+    assert len({none_result, empty_result, value_result}) == 3
+
+    none_target = audit.chain_hash(SECRET, prev, "role_change", "n/a", None, None)
+    empty_target = audit.chain_hash(SECRET, prev, "role_change", "n/a", None, "")
+    value_target = audit.chain_hash(SECRET, prev, "role_change", "n/a", None, "dept-1")
+    assert len({none_target, empty_target, value_target}) == 3
+
+
+def test_chain_hash_handles_unicode_fields_deterministically() -> None:
+    """A unicode ``target``/``result`` (e.g. a non-ASCII department name) must hash
+    deterministically (same inputs -> same hash, repeat calls) and differ from a
+    byte-similar ASCII value -- UTF-8 encoding, never a lossy ``str`` byte-cast."""
+    prev = "r" * 64
+    unicode_target = "dépt-éè-\U0001f600"
+    first = audit.chain_hash(SECRET, prev, "role_change", "ok", None, unicode_target)
+    second = audit.chain_hash(SECRET, prev, "role_change", "ok", None, unicode_target)
+    assert first == second
+    ascii_target = "dept-ee-x"
+    assert first != audit.chain_hash(SECRET, prev, "role_change", "ok", None, ascii_target)
+
+
+def test_verify_chain_detects_the_result_target_repartition_on_a_real_csp_report_row(
+    chain_engine: Engine,
+) -> None:
+    """The same attack as the pure-function regression above, end to end through
+    ``record_event``/``verify_chain`` against a real database: a CSP-report-shaped row whose
+    ``target`` carries raw ``\\x1f`` bytes verifies clean untouched, and a direct-DB
+    ``UPDATE`` that re-partitions ``result``/``target`` (no edit to ``prev_hash``/``hash``,
+    no secret needed) is now caught."""
+    with Session(chain_engine) as session:
+        audit.record_event(
+            session,
+            audit.EVENT_CSP_REPORT,
+            result="reported",
+            target="script-src:\x1f\x1fX",
+        )
+        session.commit()
+        ok_before, message_before = verify_chain(session, SECRET)
+        assert ok_before, message_before
+
+        session.execute(
+            text("UPDATE audit_events SET result = :r, target = :t"),
+            {"r": "reported\x1f\x1fscript-src:", "t": "X"},
+        )
+        session.commit()
+        ok_after, message_after = verify_chain(session, SECRET)
+    assert not ok_after
+    assert "stored hash does not match" in message_after
+
+
+def test_verify_chain_accepts_a_csp_report_row_with_control_characters_in_target(
+    chain_engine: Engine,
+) -> None:
+    """A CSP-report-shaped ``target`` containing other control bytes (not just ``\\x1f``) --
+    the shape a report's ``blocked-uri`` could still reach by writing straight to the
+    database, bypassing ``rag_app.csp_report.blocked_origin``'s own sanitiser entirely --
+    chains and verifies exactly like any other value; the fix is in the framing, never in
+    rejecting unusual bytes. (No ``\\x00``: a Postgres ``text`` column rejects a NUL byte
+    outright, a separate, pre-existing DB-level constraint not exercised here.)"""
+    with Session(chain_engine) as session:
+        audit.record_event(
+            session,
+            audit.EVENT_CSP_REPORT,
+            result="reported",
+            target="script-src:\x01\r\n\x1b[31mX",
+        )
+        session.commit()
+        ok, message = verify_chain(session, SECRET)
+    assert ok, message
+
+
 # --- user_id is hashed when non-NULL, so a reassignment is detected -----------------------
 
 

@@ -251,6 +251,34 @@ def _chain_secret() -> str:
     return get_settings().audit_chain_hmac_secret
 
 
+# A fixed domain-separation tag, included first in every payload: anchors the message format
+# with an explicit name and version so a future change to the field encoding below is always
+# a conscious, versioned decision, never a silent reinterpretation of old bytes under the
+# same key.
+_CHAIN_HASH_DOMAIN_TAG = b"secrag-audit-chain-v1"
+
+
+def _encode_chain_field(value: str | None) -> bytes:
+    """Unambiguous, length-prefixed encoding of one field going into :func:`chain_hash`.
+
+    A single presence byte (``\\x00`` for ``None``, ``\\x01`` for a present string --
+    including an empty one, so ``None``/``""``/a real value are three distinct encodings,
+    never collapsed into each other) followed, for a present string, by its UTF-8 byte
+    length (4-byte big-endian) and the UTF-8 bytes themselves.
+
+    Length-prefixing -- never a bare separator byte -- is what makes this unambiguous for
+    ANY field content, including a value that itself contains the byte a naive
+    ``"\\x1f".join(...)`` would use as a delimiter: a direct-DB attacker who reassigns
+    content between two adjacent fields (e.g. moving a trailing chunk of ``target`` into
+    ``result``) always changes at least one field's encoded length, so the two concatenations
+    can never collide, regardless of which bytes either field holds.
+    """
+    if value is None:
+        return b"\x00"
+    data = value.encode("utf-8")
+    return b"\x01" + len(data).to_bytes(4, "big") + data
+
+
 def chain_hash(
     secret: str,
     prev_hash: str,
@@ -259,22 +287,26 @@ def chain_hash(
     ip_hmac_value: str | None,
     target: str | None,
 ) -> str:
-    """``HMAC-SHA256`` over the chained fields. ``target`` is included UNLESS
-    ``event_type`` is in ``TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES`` (where erasure legitimately
-    nulls it). ``user_id``/``user_id_hmac`` are deliberately NOT inputs here -- erasure
-    pseudonymises both together (see the module docstring), and this chain's own hash must
-    stay verifiable forever even after that; :func:`user_id_hmac_problem` is the separate,
-    independent check for that pair. A ``None`` ``result``/``ip_hmac_value``/``target``
-    hashes as an empty field (the row itself may still fail a NOT NULL constraint on
-    ``result`` at flush time; this function never raises on that, so the chain computation
-    never masks that separate failure)."""
-    target_component = (
-        "EXCLUDED" if event_type in TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES else (target or "ABSENT")
+    """``HMAC-SHA256`` over the chained fields, each framed by :func:`_encode_chain_field`
+    (length-prefixed, never a bare separator -- see that function's docstring for the
+    collision this closes) behind a fixed domain tag (:data:`_CHAIN_HASH_DOMAIN_TAG`).
+    ``target`` is included UNLESS ``event_type`` is in
+    ``TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES`` (where erasure legitimately nulls it -- hashed
+    as a fixed ``"EXCLUDED"`` marker instead, so excluding the field is itself part of what
+    the hash commits to, not just a blind spot). ``user_id``/``user_id_hmac`` are
+    deliberately NOT inputs here -- erasure pseudonymises both together (see the module
+    docstring), and this chain's own hash must stay verifiable forever even after that;
+    :func:`user_id_hmac_problem` is the separate, independent check for that pair. ``None``,
+    ``""`` and any other value are three distinct inputs for ``result``/``ip_hmac_value``/
+    ``target`` (never coerced into each other) -- the row itself may still fail a NOT NULL
+    constraint on ``result`` at flush time; this function never raises on that, so the chain
+    computation never masks that separate failure."""
+    target_component = "EXCLUDED" if event_type in TARGET_MUTABLE_ON_ERASURE_EVENT_TYPES else target
+    payload = _CHAIN_HASH_DOMAIN_TAG + b"".join(
+        _encode_chain_field(field)
+        for field in (prev_hash, event_type, result, ip_hmac_value, target_component)
     )
-    payload = "\x1f".join(
-        (prev_hash, event_type, result or "", ip_hmac_value or "", target_component)
-    )
-    return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
 
 
 def _user_id_hmac(secret: str, user_id: uuid.UUID) -> str:
@@ -315,11 +347,13 @@ _AUDIT_TEXT_MAX_LEN = 256
 
 def sanitize_audit_text(value: str, *, max_len: int = _AUDIT_TEXT_MAX_LEN) -> str:
     """Strip CRLF/ANSI/control characters and cap length -- the same discipline
-    ``rag_app.csp_report``'s own directive sanitiser already applies to the one audit field
-    an unauthenticated caller can influence today. Every existing ``record_event`` call site
-    passes ``target`` as an opaque identifier already and does not need this; reuse it for
-    any FUTURE event type whose ``target``/``result`` carries free text from an untrusted
-    source, rather than inventing a new ad hoc rule."""
+    ``rag_app.csp_report``'s own directive sanitiser (``_sanitize_directive``) already
+    applies. Used by ``rag_app.csp_report.blocked_origin``'s own non-URL fallback (the one
+    ``record_event`` ``target`` component built from text an unauthenticated caller fully
+    controls) for log/audit-row hygiene: defence in depth, kept independent of
+    :func:`chain_hash`'s own unambiguous field framing, which stays correct regardless of
+    what a field contains. Reuse it for any OTHER caller whose ``target``/``result`` carries
+    free text from an untrusted source, rather than inventing a new ad hoc rule."""
     return _AUDIT_TEXT_DISALLOWED.sub("", value)[:max_len]
 
 
