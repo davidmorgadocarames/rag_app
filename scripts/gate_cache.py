@@ -63,13 +63,25 @@ ALWAYS_INVALIDATE: list[str] = [
     "backend/requirements-torch.lock.txt",
     "frontend/package-lock.json",
     "backend/migrations/**",
+    # alembic.ini sets script_location/version_table/etc. and is read by every `alembic
+    # upgrade head` call the gate (and docker-compose.yml's `migrate` service) makes -- a
+    # pure config change here is as invalidating as a migration file itself.
+    "backend/alembic.ini",
 ]
 
 # Added on top of ALWAYS_INVALIDATE for every step that boots the gate's own throwaway
 # compose stack (STEP_TABLE's `db`/`seed` category in gate.sh): the stack's own definition
 # can change a step's outcome (a different Postgres image, a removed service) without any
-# application file changing.
-_GATE_STACK_FILES: list[str] = ["compose.gate.yml"]
+# application file changing. stack_up() also applies db/roles.sql through
+# scripts/db/apply_roles.sh (which itself shells out to scripts/db/scram_verifier.pl) and
+# checks the stack's isolation via gate_compose.py before migrating -- directory globs (not
+# single files) so a new file added under db/ or scripts/db/ is covered without another audit.
+_GATE_STACK_FILES: list[str] = [
+    "compose.gate.yml",
+    "db/**",
+    "scripts/db/**",
+    "backend/src/rag_app/devtools/gate_compose.py",
+]
 
 # Added for the two --k8s steps that are not `deferred_to` stubs yet (k8s-chaos,
 # k8s-backup-objlock): any step driving a real k3d cluster depends on the manifests that
@@ -115,29 +127,25 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
         "backend/src/rag_app/config.py",
         "backend/src/rag_app/devtools/ollama_digest.py",
     ],
-    # step_zap-baseline() boots the native backend+frontend and points a ZAP baseline scan at
-    # the running frontend: it crawls the whole UI and whatever backend HTTP surface the UI
-    # reaches, then this project's own rag_app.devtools.zap_report judges the alerts against
-    # scripts/zap/zap-rules.tsv's accepted-alert list.
+    # step_zap-baseline() boots the REAL backend via `uvicorn rag_app.api.app:create_app
+    # --factory` (e2e_start_backend, shared with security-headers below) and then crawls the
+    # whole UI and whatever backend HTTP surface the UI reaches -- create_app imports
+    # essentially all of backend/src/rag_app/**, so the fingerprint is the whole backend
+    # source tree, the same "boots the real app end to end" reasoning restart-check's own
+    # comment already gives, plus this project's own rag_app.devtools.zap_report judging the
+    # alerts against scripts/zap/zap-rules.tsv's accepted-alert list.
     "zap-baseline": [
         "frontend/**",
-        "backend/src/rag_app/api/**",
-        "backend/src/rag_app/security.py",
-        "backend/src/rag_app/csp_report.py",
-        "backend/src/rag_app/csrf.py",
-        "backend/src/rag_app/devtools/zap_report.py",
+        "backend/src/**",
         "scripts/zap/zap-rules.tsv",
     ],
-    # step_security-headers() boots the same native stack, seeds its own admin (e2e_seed_admin)
-    # and walks /admin with frontend/e2e/security-headers.spec.ts, checking the response
-    # headers the frontend and the backend set.
+    # step_security-headers() boots the same native stack (same create_app import surface as
+    # zap-baseline above), seeds its own admin (e2e_seed_admin) and walks /admin with
+    # frontend/e2e/security-headers.spec.ts, checking the response headers the frontend and
+    # the backend set.
     "security-headers": [
         "frontend/**",
-        "backend/src/rag_app/api/**",
-        "backend/src/rag_app/security.py",
-        "backend/src/rag_app/csp_report.py",
-        "backend/src/rag_app/csrf.py",
-        "backend/src/rag_app/devtools/e2e_seed_admin.py",
+        "backend/src/**",
     ],
     # step_restart-check() runs scripts/restart_check.sh, which builds and boots the REAL
     # backend image (docker-compose.yml + scripts/restart_check.compose.yml) and then
@@ -145,20 +153,46 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
     # login/session, one chat turn and account erasure end-to-end against it -- a holistic
     # check of the whole backend package, not one module, so its fingerprint is the backend
     # source tree itself (its own lockfiles/migrations are already in ALWAYS_INVALIDATE).
+    # docker-compose.yml's `db-roles` service applies db/roles.sql via
+    # scripts/db/apply_roles.sh (+ scripts/db/scram_verifier.pl) before `migrate` ever runs,
+    # and `migrate` builds backend/Dockerfile.jobs (its own COPY'd requirements-jobs.txt, plus
+    # the scripts/db/** build context it copies backup.sh/backup_lib.sh from) -- restart-check
+    # uses its own compose files directly rather than the gate's compose.gate.yml, so these
+    # are listed here rather than relying on _GATE_STACK_FILES.
+    #
+    # Deliberately NOT fingerprinted: an optional root .env can override several of
+    # docker-compose.yml's `${VAR:-default}` entries this step's stack reads (e.g. AUTH_MODE,
+    # DAILY_ANSWER_CAP, AUTH_ALLOW_OPEN_SIGNUP) -- key() only ever hashes TRACKED content, so
+    # a host-local .env change would not bust this key. Not fixed here: the set of
+    # `${VAR:-default}` entries in docker-compose.yml is large and grows independently of
+    # this file, so a hardcoded allowlist of "the ones that matter" would itself be a second,
+    # unenforced source of truth that drifts the moment docker-compose.yml's own list changes
+    # -- worse than the gap it claims to close. The merge train runs from one controlled host
+    # with a known .env, not an arbitrary developer machine, which keeps the practical risk
+    # low; .env is also never readable for secret values here (key material, passwords) under
+    # any circumstance, which rules out the simplest "just hash the whole file" shortcut.
     "restart-check": [
         "backend/Dockerfile",
+        "backend/Dockerfile.jobs",
+        "backend/requirements-jobs.txt",
         "backend/src/**",
+        "db/**",
+        "scripts/db/**",
         "docker-compose.yml",
         "scripts/restart_check.compose.yml",
         "scripts/restart_check.sh",
     ],
     # step_backup-drill() runs scripts/db/backup_drill.sh (encrypt/restore round-trip) plus
-    # this project's own object-lock proof against a throwaway SeaweedFS container.
+    # this project's own object-lock proof (scripts/backup/local/s3_objlock.py, called six
+    # times, gate.sh) against a throwaway SeaweedFS container, including running
+    # test_s3_objlock.py directly.
     "backup-drill": [
         "scripts/db/backup_drill.sh",
         "scripts/db/backup_lib.sh",
         "scripts/db/backup.sh",
         "scripts/db/restore.sh",
+        "scripts/backup/local/s3_objlock.py",
+        "scripts/backup/local/test_s3_objlock.py",
         "backend/src/rag_app/crypto.py",
         "backend/src/rag_app/backup_blob.py",
         "backend/src/rag_app/keyrewrap.py",
@@ -170,11 +204,20 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
     # work -- they still get a declared fingerprint (the shared k8s base/overlay manifests
     # added by _IS_K8S_STEP below) so "every heavy step has a declared fingerprint" holds for
     # the whole --k8s table, and caching them is safe on the day they stop being stubs.
-    "k8s-chaos": ["scripts/k8s/deploy-local.sh"],
+    # scripts/k8s/deploy-local.sh itself calls two further scripts as part of the same apply
+    # this step runs: scripts/backup/local/s3_objlock.py (`init-bucket`) and
+    # scripts/k8s/roles-admin-repair.sh -- gate_cache.py never follows a shell script's own
+    # call graph automatically, so a file a declared script calls must be listed here too.
+    "k8s-chaos": [
+        "scripts/k8s/deploy-local.sh",
+        "scripts/backup/local/s3_objlock.py",
+        "scripts/k8s/roles-admin-repair.sh",
+    ],
     "k8s-backup-objlock": [
         "deploy/k8s/base/backup/**",
         "deploy/k8s/base/services/seaweedfs.yaml",
         "scripts/k8s/seal-seaweedfs-identities.sh",
+        "scripts/backup/local/s3_objlock.py",
     ],
     "k8s-autoscale": [],
     "k8s-policies": [],
