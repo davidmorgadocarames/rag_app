@@ -174,7 +174,7 @@ def test_timing_does_not_refuse_when_the_loadavg_file_is_unreadable(tmp_path: Pa
         repo,
         "--timing",
         GATE_LOADAVG_FILE=str(tmp_path / "does-not-exist"),
-        GATE_TIMING_STEPS="environment secrets",
+        GATE_TIMING_STEPS="secrets pinned-deps",
         GATE_TIMING_STATE_FILE=str(tmp_path / "state"),
     )
     assert "refuses to start" not in proc.stdout
@@ -195,7 +195,7 @@ def test_timing_pass_records_sha_result_and_timestamp(tmp_path: Path) -> None:
         repo,
         "--timing",
         GATE_LOADAVG_FILE=str(loadavg),
-        GATE_TIMING_STEPS="environment secrets",
+        GATE_TIMING_STEPS="secrets pinned-deps",
         GATE_TIMING_STATE_FILE=str(state),
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -255,8 +255,8 @@ def test_timing_status_when_absent(tmp_path: Path) -> None:
 def test_timing_aborts_inconclusive_when_load_rises_mid_run(tmp_path: Path) -> None:
     """GATE_TIMING_TEST_STEP_DELAY (a test-only hook, same shape as the existing
     GATE_LOCK_TEST_SLEEP) pauses the real run for a known, fixed window AFTER step 1
-    ("environment", which completes in well under a second with no stack) and BEFORE the
-    load check for step 2 ("secrets") -- this test sleeps for a fraction of that window
+    ("secrets", which completes in well under a second with no stack) and BEFORE the
+    load check for step 2 ("pinned-deps") -- this test sleeps for a fraction of that window
     (deterministic margin, not a race against gate.sh's own unknown work) and rewrites the
     plain GATE_LOADAVG_FILE from low to high in that gap. Proves: the step list ran up to
     the point load rose, step 2 never started, and the result is INCONCLUSIVE (distinct
@@ -276,7 +276,7 @@ def test_timing_aborts_inconclusive_when_load_rises_mid_run(tmp_path: Path) -> N
             repo,
             GATE_LOADAVG_FILE=str(loadavg),
             GATE_TIMING_MAX_LOAD="4",
-            GATE_TIMING_STEPS="environment secrets",
+            GATE_TIMING_STEPS="secrets pinned-deps",
             GATE_TIMING_STATE_FILE=str(state),
             GATE_TIMING_TEST_STEP_DELAY="3",
         ),
@@ -296,9 +296,9 @@ def test_timing_aborts_inconclusive_when_load_rises_mid_run(tmp_path: Path) -> N
 
     assert rc == 4, out
     assert "INCONCLUSIVE" in out
-    assert "environment" in out  # step 1 ran
-    # step 2 never ran: its own "== secrets ==" banner never got printed.
-    assert "== secrets" not in out
+    assert "secrets" in out  # step 1 ran
+    # step 2 never ran: its own "== pinned-deps ==" banner never got printed.
+    assert "== pinned-deps" not in out
     assert "result=INCONCLUSIVE" in state.read_text(encoding="utf-8")
 
 
