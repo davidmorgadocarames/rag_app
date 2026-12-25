@@ -5,9 +5,16 @@
 // existing account-page style and say so") -- kept in the SAME CSR-after-middleware-guard
 // convention and vault-steel/border styling as /account, /account/security and
 // /account/sessions. Dormant (X13): these three routes do not exist in the normal shape until
-// a reviewed promotion flips the backend's own registration to "launched" -- this page is
-// unreachable in prod until then, same as the feature itself.
-import { useRouter } from "next/navigation";
+// a reviewed promotion flips the backend's own registration to "launched" -- hardened by block
+// sec-dsar-export (FE-L2): the page itself now mirrors that SAME `stage` gate (`PAGE_STAGE`
+// below) instead of relying only on its API calls 404ing -- `notFound()` renders the real
+// vault 404 page (app/not-found.tsx) with a real HTTP 404 whenever the feature is not mounted,
+// exactly as if the backend router never existed. There is no live `previewAll` wiring from a
+// real request into this frontend today (see this block's ADR "self-reported boundaries"), so
+// `PAGE_STAGE` is checked with no previewAll argument -- same convention as
+// `rag_app.api.features.data_export`'s own `register_router(..., stage="dormant")` call site:
+// a future, reviewed promotion flips this ONE constant to "launched".
+import { notFound, useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useState } from "react";
 
 import {
@@ -20,18 +27,27 @@ import {
 } from "@/lib/api";
 import {
   type DataExportOut,
-  dataExportDownloadUrl,
   dataExportStatus,
+  downloadDataExport,
   requestDataExport,
 } from "@/lib/api/dataExport";
+import { isMounted, type Stage } from "@/lib/stage";
 
-type Stage = "loading" | "noMfa" | "ready";
+const PAGE_STAGE: Stage = "dormant";
+
+type ViewState = "loading" | "noMfa" | "ready";
 
 export default function AccountExportPage() {
+  if (!isMounted(PAGE_STAGE)) {
+    notFound();
+  }
+
   const router = useRouter();
-  const [stage, setStage] = useState<Stage>("loading");
+  const [state, setState] = useState<ViewState>("loading");
   const [stepUpCode, setStepUpCode] = useState("");
   const [exportStatus, setExportStatus] = useState<DataExportOut | null>(null);
+  const [downloadCode, setDownloadCode] = useState("");
+  const [justDownloaded, setJustDownloaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   function handleError(err: unknown) {
@@ -59,6 +75,7 @@ export default function AccountExportPage() {
   async function refreshStatus() {
     try {
       setExportStatus(await dataExportStatus());
+      setJustDownloaded(false);
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setExportStatus(null); // no export has been requested yet -- not an error
@@ -71,7 +88,7 @@ export default function AccountExportPage() {
   useEffect(() => {
     me()
       .then((info) => {
-        setStage(info.mfa_enabled ? "ready" : "noMfa");
+        setState(info.mfa_enabled ? "ready" : "noMfa");
         if (info.mfa_enabled) void refreshStatus();
       })
       .catch(() => router.replace("/login"));
@@ -84,7 +101,33 @@ export default function AccountExportPage() {
     try {
       await mfaStepUp(stepUpCode);
       setStepUpCode("");
+      setJustDownloaded(false);
       setExportStatus(await requestDataExport());
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  // P10 part 1-3 (block sec-dsar-export): the download now needs a fresh one-time code,
+  // claimed at download time -- no more token URL. A failure (wrong code, wrong session,
+  // expired) shows the backend's own generic message inline; the SAME code can be retried
+  // if the failure was not the code's own fault (see rag_app.api.data_export's docstring).
+  async function onDownload(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setError(null);
+    if (!exportStatus) return;
+    try {
+      const blob = await downloadDataExport(exportStatus.id, downloadCode);
+      setDownloadCode("");
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `secrag-export-${new Date().toISOString().slice(0, 10)}.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setJustDownloaded(true);
     } catch (err) {
       handleError(err);
     }
@@ -96,15 +139,16 @@ export default function AccountExportPage() {
       <p className="text-sm text-vault-steel">
         Download a copy of your account data (GDPR/UK GDPR arts. 15 and 20): profile,
         conversations, and your own security history. A fresh code from your authenticator
-        app is required, and you can request one export every 24 hours. The link is never
-        e-mailed -- it only ever appears here, for 15 minutes, and works once.
+        app is required both to request an export and to download it, and you can request one
+        export every 24 hours. The file is never e-mailed -- it only ever appears here, for 15
+        minutes, and downloads once.
       </p>
 
       {error && <p className="text-sm text-vault-danger-text">{error}</p>}
 
-      {stage === "loading" && <p className="text-sm text-vault-steel">Loading…</p>}
+      {state === "loading" && <p className="text-sm text-vault-steel">Loading…</p>}
 
-      {stage === "noMfa" && (
+      {state === "noMfa" && (
         <div className="border border-vault-danger p-4">
           <p className="text-sm text-vault-danger-text">
             Two-factor authentication is not enabled on this account. Enable it before
@@ -119,7 +163,7 @@ export default function AccountExportPage() {
         </div>
       )}
 
-      {stage === "ready" && (
+      {state === "ready" && (
         <>
           <form
             onSubmit={onStepUpAndRequest}
@@ -147,20 +191,25 @@ export default function AccountExportPage() {
               {exportStatus.error && (
                 <p className="text-sm text-vault-danger-text">Error: {exportStatus.error}</p>
               )}
-              {exportStatus.download_token ? (
-                <a
-                  href={dataExportDownloadUrl(exportStatus.download_token)}
-                  className="w-fit cursor-pointer border border-vault-amber px-4 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright"
-                >
-                  Download
-                </a>
-              ) : (
-                exportStatus.status === "done" && (
-                  <p className="text-sm text-vault-steel">
-                    This export has already been downloaded or its link has expired.
-                  </p>
-                )
+              {exportStatus.status === "done" && !justDownloaded && (
+                <form onSubmit={onDownload} className="flex flex-col gap-3">
+                  <label className="text-sm text-vault-steel-light">
+                    Enter a fresh authenticator or recovery code to download:
+                    <input
+                      value={downloadCode}
+                      onChange={(e) => setDownloadCode(e.target.value)}
+                      className="mt-1 w-full border border-vault-steel-dark bg-transparent px-3 py-2 text-vault-steel-light"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    className="w-fit cursor-pointer border border-vault-amber px-4 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright"
+                  >
+                    Download
+                  </button>
+                </form>
               )}
+              {justDownloaded && <p className="text-sm text-vault-steel">Downloaded.</p>}
               <button
                 type="button"
                 onClick={() => void refreshStatus()}
