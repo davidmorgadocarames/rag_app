@@ -1,0 +1,28 @@
+# Docker single-server TLS termination. Caddy's own internal CA issues a
+# self-signed leaf certificate for SECRAG_DOMAIN (compose env, default "localhost") -- no
+# company CA/ACME wiring here, the same "local CA for dev" shape used for the Kubernetes
+# target's TLS; a browser warning on first visit is expected (the same `tls internal` directive
+# doubles as the documented "bring-your-own cert" extension point: swap it for
+# `tls /path/to/cert /path/to/key` once an operator has a real certificate). A named host is
+# REQUIRED here, not a bare `:8443` catch-all: Caddy can only pre-issue a certificate for a
+# domain it knows ahead of time, and a client with no SNI (e.g. a direct connection to a bare
+# IP with no hostname) has nothing to present. Point SECRAG_DOMAIN at this server's real
+# hostname for anything beyond a single local operator visiting via `localhost`.
+#
+# Listens on 8443 (unprivileged) so this container never needs root/NET_BIND_SERVICE for the
+# real :443 -- `compose.prod.yml` publishes the privileged host port, not this process.
+#
+# `import active/upstream.caddy` is the ONLY thing `scripts/docker/blue_green_switch.sh`
+# rewrites at runtime (which color is live) -- this top-level file itself never changes across
+# a switch, so `caddy reload` (re-reading this same path) always picks up the new import with
+# no other edit.
+{
+	# This box's only job is TLS on 8443 -- no plaintext port 80 listener/redirect to manage.
+	auto_https disable_redirects
+}
+
+{$SECRAG_DOMAIN:localhost}:8443 {
+	tls internal
+
+	import /etc/caddy/active/upstream.caddy
+}
