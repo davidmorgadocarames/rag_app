@@ -1030,6 +1030,26 @@ Decisions 1–7, 9 and 10 landed in 11a (the italic notes say where); decisions 
    the isolated `secrag-gate` project (`down -v` after each run); `rag_ia_pgdata`'s
    `CreatedAt` unchanged throughout; native Ollama started only to satisfy the reachability
    check, stopped at the end; no Azure command.
+
+   **Addendum — a dedicated lane for the two load-sensitive steps.** `latency` above, and
+   separately `erasure-scale` (its own assertion is the erasure request's own wall-clock
+   latency under concurrent load), both compare measured wall-clock time against a fixed
+   threshold, so either one can FAIL on a correct commit if the machine running the gate is
+   simply busy with something else (another gate, a dev server, a background build) — a
+   false negative, not a caught regression. `scripts/gate.sh --timing` runs only this pair
+   on their own: it refuses to start if the current load is already above a configurable
+   threshold, and aborts the run as a distinct `INCONCLUSIVE` result (never treated as a
+   PASS) if the load rises between the two steps. `--full --no-timing` lets a batch of
+   automated runs skip this pair and rely on a separately scheduled `--timing` run instead,
+   recorded in a small state file so a later check can require the last recorded result to
+   be a PASS on an ancestor of the commit being promoted. **Known limitation, stated
+   up front:** a real slowdown introduced by a given change is only caught the next time the
+   `--timing` lane runs, not immediately — there is a window, bounded by how often the lane
+   runs, during which a regression has landed but not yet been flagged. The mitigating
+   control is that the lane is required to be green (and current) before anything reaches
+   `main`, and a red result is chased backward through whatever landed since the last green
+   run to find the culprit; the risk accepted here is a *detection delay*, never a missed
+   detection.
 9. Promotion hardening found while building 11a (R6-5 and the stream findings).
    *Landed in 11.2 (T11.2.15–17):* **log hygiene** — the emailer logs neither the address
    nor the link; the uvicorn access log redacts every query value (`/auth/verify?token=

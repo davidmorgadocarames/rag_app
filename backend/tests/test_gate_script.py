@@ -388,6 +388,27 @@ def test_list_includes_the_12a_e_steps_as_stack_only_not_fast(tmp_path: Path) ->
 
 
 @needs_tools
+def test_erasure_scale_and_latency_stay_in_only_and_full_unaffected_by_the_timing_mode(
+    tmp_path: Path,
+) -> None:
+    """The new `--timing`/`--no-timing` modes (backend/tests/test_gate_timing_lane.py has
+    their own dedicated coverage) must not change `erasure-scale`/`latency`'s pre-existing
+    identity as ordinary STEP_TABLE entries -- plain `--only` still dispatches them
+    directly, and `--list` still carries both (needing the gate DB/seed, same as before)."""
+    repo = _make_repo(tmp_path)
+    only = _gate(repo, "--only", "erasure-scale,latency,not-a-real-step")
+    assert only.returncode == 2, only.stdout
+    assert "unknown step: not-a-real-step" in only.stdout + only.stderr
+
+    listed = _gate(repo, "--list")
+    lines = {
+        line.split()[0]: line.split()[1] for line in listed.stdout.splitlines() if line.split()[:1]
+    }
+    assert lines.get("erasure-scale") == "db"
+    assert lines.get("latency") == "seed"
+
+
+@needs_tools
 def test_only_security_headers_and_zap_baseline_are_unknown_in_a_repo_without_the_app(
     tmp_path: Path,
 ) -> None:
