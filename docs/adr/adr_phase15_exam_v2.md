@@ -14,7 +14,9 @@
   originally proposed with two REAL golden-set items, via a PREPARED, fault-injected model
   reply — see the "abstain-contract fix round 3 (DEC-144)" section near the end.
   `exam-v2-quality` (T15.17.5/T15.17.6 — groundedness-label guard, thermometer) is a later
-  block.
+  block. **An offline output-language measurement** (comparing question vs. answer language
+  over committed eval artefacts) is added below in "Output-language measurement (offline, no
+  runtime check yet)" — no existing boundary here changes.
 - **Branch:** `blk/exam-v2-gate` (worktree-policy-v2, from `next`); `blk/exam-v2-facts` for
   T15.17.7.
 - **Related:** the exam/IaC cascading review (the
@@ -428,3 +430,54 @@ a shrinking or stale golden set would produce.
   golden set itself before re-running the script. That is the existing `corpus-change` skill
   discipline (triage happens before the one promotion, never at promotion time), not a new
   gap this block introduces.
+
+## Output-language measurement (offline, no runtime check yet)
+
+A security review had flagged that nothing in the pipeline verifies a grounded reply actually
+comes back in the language the question was asked in — the router/prompt picks the language
+upstream, but there was no independent check. Before building any runtime check, an offline
+script (`rag_app.eval.language_measure`) measures how often question language and answer
+language actually disagree over the eval artefacts already committed to the repo, so a
+runtime control (if one is built) is sized against a real number instead of a guess.
+
+**What it found.** No committed artefact holds a real model-generated final answer: the two
+places a live exam run writes one (`golden_set_v2_results.json`, the per-item `artefacts/`
+directory) are both gitignored, never committed. The only committed question/answer-shaped
+pairs are `eval/judge_labels.jsonl` (hand-written judge-calibration candidates, English only)
+and `eval/golden_set_v2.jsonl`'s per-turn `ground_truth`/`prepared_reply` (hand-written golden
+REFERENCE answers, EN+ES, deliberately written to match the question's own language). Measuring
+both gives, unsurprisingly, a measured mismatch rate of 0.000 over 66 scored pairs (2 more
+undetermined, short text with no reliable signal) — because these are reference/calibration
+text, not live system output, this number says nothing about real model behaviour; it only
+confirms the measurement mechanism itself works (it correctly reports `match` on the real
+Spanish question/answer pairs that exist, and correctly refuses to guess on short or
+code/id-heavy text).
+
+**Detection method.** A dependency-free stopword-ratio heuristic (no language-detection library
+is a dependency anywhere in the backend) over text with fenced/inline code, URLs, `[n]`
+citation markers and CVE/CWE/CAPEC/OWASP-category ids stripped first; fewer than 4 remaining
+tokens, or a tie between the English- and Spanish-stopword counts, reports `"undetermined"`
+rather than guessing — exactly the failure mode a review had flagged as the critical risk of
+a cheap heuristic on this corpus's own CVE/OWASP/citation-heavy text.
+
+**Recommendation for the runtime check's scope.** Because no committed data shows the real
+post-model rate, the next step should reuse this exact script against a real exam run's
+`golden_set_v2_results.json`/`artefacts/` output (both already carry `answer_text`/`reply_text`
+plus the turn's `language`; no new run mechanism is needed, just pointing the same loader at
+that schema) before deciding whether a runtime guard is justified at all. If a non-trivial
+real mismatch rate is found, size the runtime check to the SAME exclusions this offline script
+already applies (code/ids/citations/urls/short-answer ignored) so it does not fire on the
+corpus's own legitimate OWASP/CVE-heavy content — the exact false-positive risk a prior review
+raised against building that check blind.
+
+### Self-reported boundaries
+
+- **Zero real-world signal today.** The measured 0.000 rate is over reference/calibration text
+  written to already match, not live model output — it must not be read as "the real system
+  has no language-mismatch problem." It only validates the measurement tooling itself.
+- **English-only judge-calibration data.** `judge_labels.jsonl` has no Spanish rows, so its
+  contribution to the measured rate carries no cross-language signal at all.
+- **Stopword-ratio heuristic, not a real detector.** Short, highly technical, or heavily
+  code/id/citation-laden text is intentionally reported as undetermined rather than guessed;
+  a production-grade detector (if ever needed beyond this offline measurement) would need a
+  larger evaluated stopword/n-gram set or a dedicated library, not assumed here.

@@ -349,15 +349,42 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
     # step_docker-prod() builds the production images and boots them with the real
     # docker-compose.yml/compose.prod.yml (TLS included -- same "own compose files, not the
     # gate stack" shape as restart-check above), then runs the blue/green switch and prod-boot
-    # verification scripts against them. Declared here ahead of its own STEP_TABLE row landing
-    # (a step gate_cache.py does not yet see in the tree is simply UNDECLARED -- always run,
-    # never a silent cache hit) so it is cacheable from the moment that row exists.
+    # verification scripts against them. Its STEP_TABLE row landed in the same merge that
+    # brought this fingerprint in, so it is live now, not a forward declaration.
+    #
+    # Traced from compose.prod.yml itself, not just the two Dockerfiles, since both real
+    # images (not a thin wrapper) are built from their whole source tree and the stack boots
+    # two more bind mounts verify_prod_boot.sh's checks actually depend on:
+    #   - `backend/Dockerfile`'s `COPY src ./src` / `alembic.ini` / `migrations` (the last
+    #     already in ALWAYS_INVALIDATE) bakes the backend app code into the image -- same
+    #     reasoning as `restart-check`'s own "backend/src/**" entry above.
+    #   - `backend/Dockerfile.jobs` is a DIFFERENT file from `backend/Dockerfile` (fnmatch has
+    #     no wildcard in either name) and builds the `migrate` service's image, including its
+    #     own lock file (`requirements-jobs.txt`, not one of the three lock files already in
+    #     ALWAYS_INVALIDATE) and the `dbscripts` build context (`scripts/db/**`, below).
+    #   - `frontend/Dockerfile`'s `COPY . .` bakes the whole frontend source tree into the
+    #     image -- same reasoning `zap-baseline`/`security-headers` already apply to
+    #     "frontend/**" above.
+    #   - the `db-roles` service bind-mounts `./db:/secrag/db:ro` and
+    #     `./scripts/db:/secrag/scripts/db:ro`, then runs `apply_roles.sh` against
+    #     `roles.sql` before `migrate`/the backend are allowed to start.
+    #   - the `caddy` service bind-mounts `./deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro`
+    #     and `./deploy/docker/active:/etc/caddy/active` -- exactly what
+    #     verify_prod_boot.sh's TLS check depends on.
     "docker-prod": [
         "docker-compose.yml",
         "compose.prod.yml",
         "backend/Dockerfile",
+        "backend/Dockerfile.jobs",
+        "backend/alembic.ini",
+        "backend/requirements-jobs.txt",
+        "backend/src/**",
         "frontend/Dockerfile",
+        "frontend/**",
         "scripts/docker/**",
+        "db/**",
+        "scripts/db/**",
+        "deploy/docker/**",
     ],
 }
 
