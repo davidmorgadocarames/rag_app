@@ -4,6 +4,17 @@
 
 import type { ProxyConfig } from "./bffProxy.ts";
 
+// T15.11.3 (15-H-containers): server-only guard -- this module reads BACKEND_URL/secrets
+// from `process.env` and must never execute in a browser (a bundler mistake that pulled it
+// into a client component would otherwise leak that configuration into the client bundle).
+// `window` only ever exists in a browser/jsdom-like environment, never under Next's server
+// runtime or `node --test` (both of which exercise this file today) -- same defence-in-depth
+// reasoning as the npm `server-only` package, without adding a new dependency to a file this
+// repo deliberately keeps "plain TypeScript, no Next.js imports" (see the header above).
+if (typeof window !== "undefined") {
+  throw new Error("bffConfig.ts is server-only and must never run in the browser");
+}
+
 // DEC-006: the Azure ingress's own ~240s cutoff must stay the only limit a slow upstream
 // (a cold backend, a slow answer) hits -- the BFF's own timeout must never be shorter.
 export const MIN_TIMEOUT_MS = 240_000;

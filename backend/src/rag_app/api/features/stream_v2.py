@@ -22,6 +22,11 @@ routes are declared via ``declare_owned_route`` for the generated ownership-cove
 (T15.1.1); ``POST /stream/v2/chat`` takes its (optional) ``conversation_id`` in the BODY, not
 the path, so it is outside that walker's scope by construction -- it still runs the SAME
 ownership check by hand before ever creating a task.
+
+Per-user encryption at rest (block asvs-crypto): every event ``rag_app.streaming.runner``
+writes is encrypted with the owning user's per-user data key (see that module's own
+docstring); ``_decrypted`` below is this file's read-side mirror, called before any event
+ever reaches ``_sse_event`` -- the client always sees plaintext, the database never does.
 """
 
 from __future__ import annotations
@@ -51,8 +56,9 @@ from rag_app.api.deps import (
 )
 from rag_app.api.schemas import ChatStreamRequest
 from rag_app.authz import declare_owned_route, require_permission
+from rag_app.crypto import decrypt, unwrap_key
 from rag_app.csrf import require_csrf
-from rag_app.db.models import Conversation
+from rag_app.db.models import Conversation, User
 from rag_app.db.session import make_session_factory
 from rag_app.streaming.events import EventStore, PostgresEventStore, StreamTaskRecord
 from rag_app.streaming.runner import run_stream_chat_task
@@ -124,6 +130,50 @@ def _owned_task(session: Session, user_id: uuid.UUID, task_id: str) -> StreamTas
     return task
 
 
+# --- per-user encryption at rest (block asvs-crypto) -------------------------------------
+
+
+_UNREADABLE_EVENT: dict[str, object] = {"text": "[this event cannot be decrypted]"}
+
+
+def _user_key(user: User) -> bytes:
+    """Same shape as ``api.conversations._user_key`` -- duplicated, not imported (that
+    helper is private to its own module; this file is deliberately self-contained). Only
+    ever called on the WRITE path (starting a task): a user with no data key cannot start
+    one, same fail-fast rule the existing chat endpoint already applies to a NEW message."""
+    if user.key is None:  # pragma: no cover - a normal user always has a key
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "user has no data key")
+    return unwrap_key(user.key.wrapped_key)
+
+
+def _user_key_or_none(user: User) -> bytes | None:
+    """Same shape as ``api.conversations._user_key_or_none`` -- the READ path degrades to
+    "unreadable" instead of a 500 (wrong master key, damaged row)."""
+    if user.key is None:
+        return None
+    try:
+        return unwrap_key(user.key.wrapped_key)
+    except Exception as exc:  # noqa: BLE001 - any unwrap failure means "unreadable"
+        logger.warning("stream v2: data key cannot be unwrapped (%s)", type(exc).__name__)
+        return None
+
+
+def _decrypted(user_key: bytes | None, data: dict[str, object]) -> dict[str, object]:
+    """Reverses ``rag_app.streaming.runner``'s ``_encrypted`` -- every event this route
+    reads was written in that shape (``{"ciphertext": ...}``). Degrades to
+    ``_UNREADABLE_EVENT`` rather than raising: a client mid-stream must get SOME terminal-
+    looking payload, never a 500 that tears down the whole SSE connection."""
+    ciphertext = data.get("ciphertext")
+    if user_key is None or not isinstance(ciphertext, str):
+        return _UNREADABLE_EVENT
+    try:
+        decoded = json.loads(decrypt(user_key, ciphertext.encode()))
+    except Exception as exc:  # noqa: BLE001 - any decrypt/parse failure means "unreadable"
+        logger.warning("stream v2: event data cannot be decrypted (%s)", type(exc).__name__)
+        return _UNREADABLE_EVENT
+    return decoded if isinstance(decoded, dict) else _UNREADABLE_EVENT
+
+
 @router.post(
     CHAT_PATH,
     tags=[FEATURE_ID],
@@ -174,6 +224,10 @@ def start_chat_task(
         )
         raise HTTPException(code, ERROR_MESSAGES[blocked])
 
+    # Unwrapped once, on THIS request's own session, before handing off to the worker
+    # thread -- block asvs-crypto: every event the worker writes is encrypted with it.
+    user_key = _user_key(user)
+
     store: EventStore = PostgresEventStore(session)
     task = store.create_task(conversation_id=conv.id, kind="chat")
 
@@ -181,7 +235,12 @@ def start_chat_task(
         with _session_factory()() as worker_session:
             store = PostgresEventStore(worker_session)
             run_stream_chat_task(
-                store, worker_session, task.id, request.question, version=request.version
+                store,
+                worker_session,
+                task.id,
+                request.question,
+                version=request.version,
+                user_key=user_key,
             )
 
     threading.Thread(target=_work, name="stream-v2-task", daemon=True).start()
@@ -195,11 +254,15 @@ def _sse_event(seq: int, event_type: str, data: dict[str, object]) -> str:
 _TERMINAL_EVENT_TYPES = frozenset({"done", "stopped", "error"})
 
 
-def _replay_and_follow(task_id: uuid.UUID, since_seq: int) -> Generator[str, None, None]:
+def _replay_and_follow(
+    task_id: uuid.UUID, since_seq: int, user_key: bytes | None
+) -> Generator[str, None, None]:
     """Replays every stored event with ``seq > since_seq`` (duplicate-free: ``stream_events``
     enforces ``UNIQUE (task_id, seq)``), then polls for new ones until the task reaches a
     terminal status or ``MAX_FOLLOW_SECONDS`` elapses (a bounded wait -- never an unbounded
-    SSE connection). Opens its OWN session (outlives the request-scoped one)."""
+    SSE connection). Opens its OWN session (outlives the request-scoped one). ``user_key``
+    (resolved by the caller, which still has the request's own session) decrypts each event
+    before it is ever formatted as SSE -- see ``_decrypted``."""
     last_seq = since_seq
     deadline = time.monotonic() + MAX_FOLLOW_SECONDS
     with _session_factory()() as session:
@@ -207,7 +270,7 @@ def _replay_and_follow(task_id: uuid.UUID, since_seq: int) -> Generator[str, Non
         while True:
             for event in store.events_since(task_id, last_seq):
                 last_seq = event.seq
-                yield _sse_event(event.seq, event.type, event.data)
+                yield _sse_event(event.seq, event.type, _decrypted(user_key, event.data))
                 if event.type in _TERMINAL_EVENT_TYPES:
                     return
             task = store.get_task(task_id)
@@ -258,13 +321,14 @@ def stream_task_events(
     task_id: str, request: Request, session: SessionDep, user: CurrentUserDep
 ) -> StreamingResponse:
     task = _owned_task(session, user.id, task_id)
+    user_key = _user_key_or_none(user)
     last_event_id = request.headers.get("Last-Event-ID", "0")
     try:
         since_seq = int(last_event_id)
     except ValueError:
         since_seq = 0
     return _ClosingStreamingResponse(
-        _closing_body(_replay_and_follow(task.id, since_seq)),
+        _closing_body(_replay_and_follow(task.id, since_seq, user_key)),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )

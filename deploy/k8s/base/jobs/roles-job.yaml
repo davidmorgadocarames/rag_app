@@ -7,12 +7,13 @@
 #
 # This Job always runs TODAY's db/roles.sql as-is (it reads the repo's own file at
 # kustomize-build time, nothing hardcoded) -- `secrag_app`/`secrag_retention` already live
-# there alongside `secrag_purger`/`secrag_backup`. KNOWN BOUNDARY:
-# `SECRAG_RETENTION_PASSWORD` below is wired the same optional way as the two passwords
-# that already follow it, but `app-secrets` has no such key sealed yet -- `secrag_retention`
-# stays NOLOGIN in this cluster (same as `secrag_app`, which has no password env here
-# either) until the orchestrator seals one; `deploy/k8s/base/jobs/audit-retention-
-# cronjob.yaml` stays `suspend: true` until then.
+# there alongside `secrag_purger`/`secrag_backup`. KNOWN BOUNDARY: `SECRAG_APP_PASSWORD` and
+# `SECRAG_RETENTION_PASSWORD` below are wired the same optional way as the other passwords;
+# both are now sealed into `app-secrets` (human-only seal step, no agent reads/prints real
+# credential material), so `secrag_app`/`secrag_retention` get LOGIN once a cluster apply
+# rolls the sealed values out -- `deploy/k8s/base/backend/deployment.yaml`'s `DATABASE_URL`
+# already points at the least-privilege key name, and `deploy/k8s/base/jobs/audit-retention-
+# cronjob.yaml` stays `suspend: true` until that apply plus a cluster smoke run.
 #
 # Must run and complete BEFORE the migrate Job (ALTER DEFAULT PRIVILEGES must be set by the
 # OWNER role before any table is created) and before the backend Deployment is rolled out.
@@ -21,6 +22,13 @@
 # Job, then the apps -- the same "images -> migrate Job -> apps -> Jobs" order X1 already uses
 # for the Azure CD pipeline. Fail-closed: deploy-local.sh exits non-zero (never reaching the
 # migrate/apps stages) if this Job does not Complete in time.
+#
+# Connects as `rag` (the cluster owner, same credential as every other target -- X12), never
+# as a network superuser (user decision: no network superuser, even via a cluster-only
+# Secret). If `rag` ever lacks ADMIN on an already-existing secrag_* role -- see the ADR for
+# why that can happen and why rag alone can never repair it -- scripts/k8s/deploy-local.sh
+# runs scripts/k8s/roles-admin-repair.sh right before this Job on every deploy, re-asserting
+# rag's ADMIN via a local-socket `kubectl exec` into the primary pod (never the network).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -67,6 +75,12 @@ spec:
                 secretKeyRef:
                   name: app-secrets
                   key: SECRAG_RETENTION_PASSWORD
+                  optional: true
+            - name: SECRAG_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: SECRAG_APP_PASSWORD
                   optional: true
           resources:
             requests:

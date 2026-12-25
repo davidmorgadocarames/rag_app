@@ -1,21 +1,21 @@
-# Audit + request_log retention CronJob (T16.1.6; command/secret/boundary updated to cover
-# request_log too). The module and command now genuinely exist (`rag_app.audit.main`'s
-# `retain` sweeps `audit_events` AND `request_log` -- same `secrag_retention` role both
-# tables already grant, see `rag_app.audit`'s own module docstring) -- the ORIGINAL reason
-# this CronJob shipped suspended (no table, no command) no longer applies.
+# Audit + request_log retention CronJob (T16.1.6; command/secret/boundary cover request_log
+# too). The module and command genuinely exist (`rag_app.audit`'s `retain` sweeps
+# `audit_events` AND `request_log` -- same `secrag_retention` role already grants DELETE on
+# both tables, see `rag_app.audit`'s own module docstring and db/roles.sql/migration 0010) --
+# the original reason this CronJob shipped suspended (no table, no command) no longer applies.
 #
-# KNOWN BOUNDARY, still self-reported, for a DIFFERENT reason now: `suspend: true` stays
-# until (a) a real `SECRAG_RETENTION_DATABASE_URL` value is sealed into the `app-secrets`
-# SealedSecret (same shape as `SECRAG_PURGER_DATABASE_URL` below/in `purge-cronjob.yaml`) --
-# only the cluster-owning orchestrator can run `kubeseal` against the live controller, not an
-# agent — and (b) the real (non-`:placeholder`) jobs image lands (tracked separately).
-# `DATABASE_URL` below already points at the least-privilege
-# key name (not the DB owner's `secrag-db-credentials`, which this file used as a stand-in
-# placeholder before either table/command existed) -- `roles-job.yaml` already wires
-# `SECRAG_RETENTION_PASSWORD` (optional) so the role gets LOGIN the moment that same secret
-# value exists. Schedule mirrors the purge CronJob's cadence class (daily, not hourly --
-# retention is a housekeeping sweep, not a user-facing SLA) at 02:00, ahead of the CNPG
-# ScheduledBackup's 03:00 (T16.1.4) so a backup always reflects the already-retained state.
+# KNOWN BOUNDARY, still self-reported, for a DIFFERENT reason now (review H1+M3+M8):
+# `DATABASE_URL` below targets the least-privilege `SECRAG_RETENTION_DATABASE_URL` key (never
+# the DB owner's `secrag-db-credentials`, which this file used as a stand-in placeholder before
+# either the table or the command existed) -- `roles-job.yaml` wires `SECRAG_RETENTION_PASSWORD`
+# (optional) so the role gets LOGIN once that value is applied. Both `SECRAG_RETENTION_PASSWORD`
+# and `SECRAG_RETENTION_DATABASE_URL` are now sealed into `app-secrets` (only the
+# cluster-owning human can run `kubeseal` against the live controller, never an agent);
+# `suspend: true` stays until (a) a cluster apply actually rolls those sealed values out and
+# (b) a cluster smoke shows one `Complete` run -- neither has happened yet. Schedule mirrors the
+# purge CronJob's cadence class (daily, not hourly -- retention is a housekeeping sweep, not a
+# user-facing SLA) at 02:00, ahead of the CNPG ScheduledBackup's 03:00 (T16.1.4) so a backup
+# always reflects the already-retained state.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -25,7 +25,7 @@ metadata:
     app.kubernetes.io/name: audit-retention
     app.kubernetes.io/part-of: secrag
   annotations:
-    secrag.io/known-boundary: "suspended pending a sealed SECRAG_RETENTION_DATABASE_URL value and the real jobs image (see this file's header comment)"
+    secrag.io/known-boundary: "suspended pending a cluster apply of the sealed SECRAG_RETENTION_DATABASE_URL/SECRAG_RETENTION_PASSWORD values and a cluster smoke showing a Complete run (see this file's header comment)"
 spec:
   schedule: "0 2 * * *"
   suspend: true

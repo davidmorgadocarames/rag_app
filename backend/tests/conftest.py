@@ -35,6 +35,22 @@ from db_harness import (
 
 REQUIRE_ENV = "SECRAG_REQUIRE_DB_TESTS"
 
+# T15-tiny (test-port-fix): `Settings.metrics_port` defaults to the REAL, fixed port 9100
+# (`rag_app.config`) -- any test that builds a `Settings()`/`_valid(Settings)` without an
+# explicit `metrics_port` kwarg and then enters a real API lifespan (`with
+# TestClient(create_app())`) calls `rag_app.metrics.start_metrics_server(9100)`, which BINDS
+# that real port process-wide (first caller wins). Several pytest/gate runs on the same
+# machine collide on it (`OSError: [Errno 98] Address already in use`,
+# test_env_guard.py::test_api_lifespan_starts_with_the_real_registry). `start_metrics_server`
+# already supports `port=0` (OS-assigned, no collision) -- setting this env var here, once,
+# before any test module runs, makes every `Settings` built without an explicit
+# `metrics_port` pick 0 (pydantic-settings reads env vars case-insensitively by field name),
+# with no change to the PRODUCTION default (docker-compose.yml/Azure never go through
+# pytest's os.environ). A test that specifically asserts on the real port value (e.g.
+# `test_startup.py::test_the_api_lifespan_passes_the_configured_bind_addr_to_the_metrics_server`)
+# pins `metrics_port=` explicitly to override this.
+os.environ["METRICS_PORT"] = "0"
+
 # Module-level caches in app code that hold an engine/session factory built from settings.
 # Reset around every DB test so nothing built from another DATABASE_URL survives.
 APP_ENGINE_CACHES = (

@@ -211,6 +211,52 @@ recreated k3d cluster (2026-12-05): the roles Job completed with no fix needed f
 run (CNPG reconciled `rag` well within the existing `CNPG_HEALTHY` wait), consistent with the
 race being real but narrow — the new wait makes it impossible rather than merely unlikely.
 
+**Follow-up: the wait above cannot repair a cluster that is already broken.** It only ever
+prevents the race at the moment a `secrag_*` role is first created; if a role already exists
+without `rag`'s ADMIN OPTION on it — for any reason, including a narrower timing window the
+existing wait does not cover, or simply a long-lived cluster/PVC whose roles predate that fix —
+there is no SQL-level repair (see `test_roles_createrole_pg16.py`), and `db/roles.sql`'s
+`CREATE ROLE IF NOT EXISTS` never retries the grant on a later run: the gap silently survives
+every subsequent redeploy until the roles Job's `ALTER ROLE ... LOGIN PASSWORD` step fails and
+is noticed. This boundary was not called out when the earlier fix landed; it should have been.
+**Fix attempt (reverted, see Fix round 2 below): `cluster.yaml` set `enableSuperuserAccess:
+true`, and the roles Job connected as CNPG's own `postgres` superuser over the network (the
+`secrag-pg-superuser` Secret) instead of as `rag`.** A superuser never needs CREATEROLE/ADMIN
+to CREATE or ALTER any role, so this did close the whole class of failure — but it made the
+`postgres` account reachable over the network (previously its password was `NULL`, no network
+login at all), which the user rejected: no network superuser, even scoped to one Secret read by
+one Job. Superseded below.
+
+**Fix round 2 (user decision: no network superuser) — the permanent fix actually shipped.**
+`cluster.yaml` keeps `enableSuperuserAccess` unset; the roles Job keeps connecting as `rag`,
+exactly like every other target (X12). `scripts/k8s/roles-admin-repair.sh`, run by
+`scripts/k8s/deploy-local.sh`'s `stage_roles_job` right before every roles Job apply, connects
+as `postgres` via a **local-socket** `kubectl exec` into the CNPG primary pod (the same
+convention `scripts/gate.sh`'s CNPG failover drill already uses to write/read its marker row) —
+never over the network, no new Secret, no new credential. For every `secrag_*` role that
+already exists it runs `GRANT "<role>" TO "rag" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`
+(skipping roles that do not exist yet); a role without `rag`'s ADMIN now gets repaired on every
+deploy, not just once, closing the same class of failure as the superuser attempt above without
+widening network reachability at all. `stage_roles_job` also deletes a leftover
+finished/failed `roles` Job first (`kubectl -n secrag delete job roles --ignore-not-found
+--wait=true`): on the shared k3d cluster a concurrent block/train can leave one behind with a
+different spec, which `kubectl apply` then rejects ("field is immutable") — confirmed live
+during this fix.
+
+**Which path actually recreates/loses the grant (read-only finding, confirmed in the repo, not
+by re-running anything live).** `scripts/gate.sh`'s `step_k8s-chaos()` (around line 613) first
+re-runs `scripts/k8s/deploy-local.sh` in full (line ~620 — this is what re-applies the CNPG
+`Cluster` and re-runs the roles Job on every `gate.sh --k8s` chaos run, not only a fresh
+bring-up), then at the end of the same step calls `k8s_chaos_cnpg_failover()` (function at
+`scripts/gate.sh:750-785`), which deletes the CNPG primary pod (`kubectl delete pod
+"$old_primary"`, line 762) to force CNPG to promote a replica — the only code path in this repo
+that deletes/recreates a CNPG pod outside a human running `kubectl` by hand. `stage_roles_job`'s
+repair above already covers this path unconditionally: it does not matter *why* a `secrag_*`
+role lost `rag`'s ADMIN (the failover drill, a concurrent block's own superuser-path
+experiment, or a long-lived cluster/PVC that predates any fix) — the repair re-asserts the grant
+on every single `deploy-local.sh` run, including every run `step_k8s-chaos` itself triggers,
+before the roles Job that would otherwise fail.
+
 `cnpg/scheduledbackup.yaml` is this block's answer to T16.1.6's "backup CronJobs": rather than
 re-pointing the Azure-Blob-specific `scripts/db/backup.sh --blob` at a different object store
 (which would duplicate what Barman Cloud/CNPG already does correctly for a cluster it manages —
