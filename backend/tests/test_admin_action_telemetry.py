@@ -73,6 +73,23 @@ def _record_destructive(session: Session, admin_id: uuid.UUID, action: str, n: i
     session.commit()
 
 
+def _record_switch_set(
+    session: Session, admin_id: uuid.UUID, switch_id: str, mode: str, n: int
+) -> None:
+    """``n`` generic-switch-route audit rows for ``admin_id`` -- same
+    ``target=f"switch_set:{switch_id}"``/``result=mode`` shape
+    ``rag_app.api.admin_switches.admin_switches_set`` writes via ``record_admin_action``."""
+    for _ in range(n):
+        audit.record_event(
+            session,
+            audit.EVENT_ADMIN_ACTION,
+            user_id=admin_id,
+            target=f"switch_set:{switch_id}",
+            result=mode,
+        )
+    session.commit()
+
+
 def _age_audit_events(engine: Engine, minutes: float) -> None:
     """Pushes every ``audit_events`` row's ``created_at`` back by ``minutes`` -- same
     time-travel pattern ``tests/security/test_admin_api.py``'s ``_age_request`` uses for the
@@ -264,6 +281,116 @@ def test_the_signal_never_blocks_a_real_admin_action(db_engine: Engine) -> None:
     # linger once this test is done asserting against them.
     with db_engine.begin() as conn:
         conn.execute(delete(AdminAction).where(AdminAction.admin_user_id == admin_id))
+
+
+# --- DA-2: the generic switch-set route engages the same switches, must count too ---------
+
+
+def test_a_burst_via_the_generic_switch_route_alone_fires(db_engine: Engine) -> None:
+    from rag_app.switches.store import accounts_block_ip_id
+
+    _clear_audit_events(db_engine)
+    admin_id = uuid.uuid4()
+    with Session(db_engine) as session:
+        for _ in range(ADMIN_DESTRUCTIVE_ACTION_THRESHOLD):
+            _record_switch_set(
+                session, admin_id, accounts_block_ip_id(f"ip-hmac-{uuid.uuid4()}"), "on", 1
+            )
+        alerts = _admin_action_telemetry(session)
+    assert len(alerts) == 1
+
+
+def test_mixed_switch_and_request_action_routes_sum_together(db_engine: Engine) -> None:
+    """DA-3: 2+ DIFFERENT destructive kinds from one admin sum, not just repeats of one
+    kind -- here a mix of the generic switch route (suspend + feature-off) and the
+    request-log action route (block-IP + erase)."""
+    from rag_app.switches.store import accounts_suspend_user_id, rollout_id
+
+    _clear_audit_events(db_engine)
+    admin_id = uuid.uuid4()
+    half = ADMIN_DESTRUCTIVE_ACTION_THRESHOLD // 2
+    assert half >= 1
+    with Session(db_engine) as session:
+        _record_switch_set(session, admin_id, accounts_suspend_user_id(uuid.uuid4()), "on", half)
+        _record_switch_set(session, admin_id, rollout_id("some-feature"), "off", half)
+        _record_destructive(session, admin_id, "request_action:block_ip", half)
+        _record_destructive(session, admin_id, "erase_user", half)
+        alerts = _admin_action_telemetry(session)
+    # 4 * half destructive actions of 4 different kinds, well past the threshold.
+    assert len(alerts) == 1
+
+
+def test_switch_route_burst_below_threshold_never_fires(db_engine: Engine) -> None:
+    from rag_app.switches.store import accounts_suspend_user_id
+
+    _clear_audit_events(db_engine)
+    admin_id = uuid.uuid4()
+    with Session(db_engine) as session:
+        for _ in range(ADMIN_DESTRUCTIVE_ACTION_THRESHOLD - 1):
+            _record_switch_set(session, admin_id, accounts_suspend_user_id(uuid.uuid4()), "on", 1)
+        alerts = _admin_action_telemetry(session)
+    assert alerts == []
+
+
+def test_harmless_switch_toggles_are_never_counted_even_in_a_large_burst(
+    db_engine: Engine,
+) -> None:
+    """The HARMLESS direction of each switch kind (un-suspend/un-block: mode "off" on
+    accounts:* switches; turning a rollout ON, not off) must never count, however large the
+    burst -- same "soft signal, not noise" guarantee as the harmless-admin-action test above.
+    A non-accounts, non-rollout switch category (``chat``, ``email``, ``general``) toggled at
+    volume must not count either."""
+    from rag_app.switches.store import accounts_block_ip_id, accounts_suspend_user_id, rollout_id
+
+    _clear_audit_events(db_engine)
+    admin_id = uuid.uuid4()
+    n = ADMIN_DESTRUCTIVE_ACTION_THRESHOLD * 5
+    with Session(db_engine) as session:
+        _record_switch_set(session, admin_id, accounts_suspend_user_id(uuid.uuid4()), "off", n)
+        _record_switch_set(session, admin_id, accounts_block_ip_id("some-hmac"), "off", n)
+        _record_switch_set(session, admin_id, rollout_id("some-feature"), "on", n)
+        _record_switch_set(session, admin_id, "chat:pause_all", "on", n)
+        alerts = _admin_action_telemetry(session)
+    assert alerts == []
+
+
+def test_switch_clear_is_never_counted_even_on_a_destructive_switch(db_engine: Engine) -> None:
+    """``admin_switches.admin_switches_clear`` writes action ``"switch_clear"`` (removing a
+    switch, e.g. un-suspending/un-blocking) -- the opposite of engaging it, so it must never
+    be matched by the ``"switch_set:"`` prefix this signal looks for."""
+    from rag_app.switches.store import accounts_suspend_user_id
+
+    _clear_audit_events(db_engine)
+    admin_id = uuid.uuid4()
+    switch_id = accounts_suspend_user_id(uuid.uuid4())
+    with Session(db_engine) as session:
+        for _ in range(ADMIN_DESTRUCTIVE_ACTION_THRESHOLD * 3):
+            audit.record_event(
+                session,
+                audit.EVENT_ADMIN_ACTION,
+                user_id=admin_id,
+                target=f"switch_clear:{switch_id}",
+                result="cleared",
+            )
+        session.commit()
+        alerts = _admin_action_telemetry(session)
+    assert alerts == []
+
+
+# --- DA-1: a DB error must never fail the audit panel's own read ---------------------------
+
+
+class _RaisingSession:
+    """A minimal stand-in whose ``execute`` always raises -- enough to prove
+    ``_admin_action_telemetry`` swallows a query failure rather than propagating it."""
+
+    def execute(self, *args: object, **kwargs: object) -> None:
+        raise RuntimeError("simulated DB failure")
+
+
+def test_a_failing_query_never_raises_and_reports_no_signal() -> None:
+    alerts = _admin_action_telemetry(_RaisingSession())  # type: ignore[arg-type]
+    assert alerts == []
 
 
 # --- end-to-end: the dashboard's own read route carries the signal, separate from `alerts` --

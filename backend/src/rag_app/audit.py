@@ -164,6 +164,22 @@ ADMIN_DESTRUCTIVE_ACTIONS = frozenset(
     }
 )
 
+# The generic ``/admin/switches`` set route (``rag_app.api.admin_switches``) can engage the
+# EXACT SAME switches the request-log action route does (``accounts:suspend_user:<id>``,
+# ``accounts:block_ip:<ip_hmac>``, a ``rollout:<feature_id>`` turned off) through a different
+# action string ("switch_set", audited as ``target=f"switch_set:{switch_id}"``,
+# ``result=<mode>``) -- without this, an admin could evade the signal above by using the
+# generic path for the same destructive effect. Each pair names the switch id's own prefix
+# (``rag_app.switches.store.accounts_suspend_user_id``/``accounts_block_ip_id``/
+# ``rollout_id``) and the MODE that actually engages it (turning a switch "on" engages a
+# suspend/block; turning a rollout switch "off" is what disables a feature -- the opposite
+# mode on either kind is the harmless, non-destructive direction and must not count).
+ADMIN_DESTRUCTIVE_SWITCH_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("accounts:suspend_user:", "on"),
+    ("accounts:block_ip:", "on"),
+    ("rollout:", "off"),
+)
+
 
 def ip_hmac(secret: str, ip: str) -> str:
     """``HMAC-SHA256(secret, ip)``, hex-encoded -- never the raw address (see the module

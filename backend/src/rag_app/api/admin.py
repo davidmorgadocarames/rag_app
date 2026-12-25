@@ -776,13 +776,29 @@ ADMIN_DESTRUCTIVE_ACTION_THRESHOLD = 5
 
 # Grouped by the acting admin's own user_id (``record_admin_action`` always passes one) so
 # many DIFFERENT admins, each below the threshold, never sum into a false positive -- same
-# per-group-max shape as ``_AUDIT_ANOMALY_COUNT_SQL`` above, for the same reason.
+# per-group-max shape as ``_AUDIT_ANOMALY_COUNT_SQL`` above, for the same reason. Two DIFFERENT
+# destructive kinds from the SAME admin (e.g. an erase + a block-IP) sum together -- GROUP BY
+# is `user_id` alone, never also `event_type`/`target`, so the count is "how many destructive
+# actions did this admin take", not "how many of exactly one kind". The second disjunct
+# (`EXISTS ... unnest(:switch_prefixes, :switch_modes)`) matches the generic ``/admin/
+# switches`` route's own audit shape (``target = 'switch_set:<switch_id>'``, ``result =
+# <mode>``) for the SAME switches the first disjunct's ``request_action:*`` entries name --
+# see ``audit.ADMIN_DESTRUCTIVE_SWITCH_PREFIXES``' own comment for why only one mode per kind
+# counts.
 _ADMIN_DESTRUCTIVE_ACTION_BURST_SQL = """
     SELECT COALESCE(MAX(group_count), 0) FROM (
         SELECT count(*) AS group_count
           FROM audit_events
          WHERE event_type = :admin_action_type
-           AND target LIKE ANY(:prefixes)
+           AND (
+             target LIKE ANY(:action_prefixes)
+             OR EXISTS (
+                 SELECT 1 FROM unnest(
+                     CAST(:switch_prefixes AS text[]), CAST(:switch_modes AS text[])
+                 ) AS sw(prefix, mode)
+                 WHERE audit_events.target LIKE sw.prefix AND audit_events.result = sw.mode
+             )
+           )
            AND created_at > now() - make_interval(mins => :mins)
          GROUP BY user_id
     ) grouped
@@ -791,18 +807,35 @@ _ADMIN_DESTRUCTIVE_ACTION_BURST_SQL = """
 
 def _admin_action_telemetry(session: Session) -> list[AdminAlertOut]:
     """Soft signal only (telemetry, never `_banner_alerts`' incident list, never a throttle
-    on the admin making the calls): a burst of destructive admin actions from one admin
-    account in a short window. The message carries only an aggregate count and the window --
-    never a target id, an admin id or any other identifying/opaque value, so it cannot leak
-    which account or record was affected."""
-    count = session.execute(
-        text(_ADMIN_DESTRUCTIVE_ACTION_BURST_SQL),
-        {
-            "admin_action_type": audit.EVENT_ADMIN_ACTION,
-            "prefixes": [f"{a}:%" for a in audit.ADMIN_DESTRUCTIVE_ACTIONS],
-            "mins": ADMIN_DESTRUCTIVE_ACTION_WINDOW_MINUTES,
-        },
-    ).scalar_one()
+    on the admin making the calls): a burst of destructive admin actions -- via either the
+    request-log action route or the generic switch-set route, same effect either way -- from
+    one admin account in a short window. The message carries only an aggregate count and the
+    window -- never a target id, an admin id or any other identifying/opaque value, so it
+    cannot leak which account or record was affected.
+
+    Read-only and best-effort: a DB error here must never fail the audit panel's own read
+    (`GET /admin/audit/events`) that calls this -- caught, logged (the exception TYPE only,
+    never its content, which could otherwise echo a bound parameter), and treated as "nothing
+    to report" rather than propagating."""
+    try:
+        count = session.execute(
+            text(_ADMIN_DESTRUCTIVE_ACTION_BURST_SQL),
+            {
+                "admin_action_type": audit.EVENT_ADMIN_ACTION,
+                "action_prefixes": [f"{a}:%" for a in audit.ADMIN_DESTRUCTIVE_ACTIONS],
+                "switch_prefixes": [
+                    f"switch_set:{prefix}%"
+                    for prefix, _mode in audit.ADMIN_DESTRUCTIVE_SWITCH_PREFIXES
+                ],
+                "switch_modes": [mode for _prefix, mode in audit.ADMIN_DESTRUCTIVE_SWITCH_PREFIXES],
+                "mins": ADMIN_DESTRUCTIVE_ACTION_WINDOW_MINUTES,
+            },
+        ).scalar_one()
+    except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the read.
+        logger.warning(
+            "admin-action-telemetry query failed; reporting no signal: %s", type(exc).__name__
+        )
+        return []
     if count < ADMIN_DESTRUCTIVE_ACTION_THRESHOLD:
         return []
     return [
