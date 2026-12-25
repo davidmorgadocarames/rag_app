@@ -142,9 +142,10 @@ async function doRequest<T>(path: string, options: RequestInit, method: string):
       credentials: "same-origin", // the BFF is always same-origin: send the session cookie
     });
   } catch {
-    // The browser's own fetch to our same-origin BFF route never even got a response --
-    // nothing could have reached the backend either. ApiError with status === undefined is
-    // classified "safe" below (classifyWakeSignal(null, ...)).
+    // The browser's own fetch to our same-origin BFF route never got a response. FE-M4: this
+    // does NOT prove the request never reached the backend (see wakeUp.ts's own header
+    // comment) -- ApiError with status === undefined is classified "unsafe" below
+    // (classifyWakeSignal(null, ...)), so a non-idempotent call is never auto-resent.
     throw new ApiError("The server cannot be reached. Please try again.", undefined);
   }
   if (!response.ok) {

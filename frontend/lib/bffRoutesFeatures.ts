@@ -16,6 +16,12 @@
 import { type FeatureRoute } from "./bffRoutes.ts";
 import { isMounted } from "./stage.ts";
 
+// T15.11.3 (15-H-containers): server-only guard -- see bffConfig.ts's own comment for the
+// full reasoning; same trust-boundary role as bffRoutes.ts above.
+if (typeof window !== "undefined") {
+  throw new Error("bffRoutesFeatures.ts is server-only and must never run in the browser");
+}
+
 // T15.10.1: the dummy feature's own fragment -- `stage: "dormant"` forever (see
 // `backend/src/rag_app/api/features/dummy_feature.py`'s docstring; this is its frontend/BFF
 // counterpart, never actually called by any real UI). Proves a feature's BFF fragment is
