@@ -295,10 +295,17 @@ def classify_language(text: str) -> LanguageClass:
     tie-break happens to lean that way on one shared word). Otherwise falls through to that
     same binary call unchanged (``"en"``/``"es"``/``"undetermined"``) -- a stopword-poor but
     otherwise ordinary English/Spanish message (a short/technical security question) never
-    reaches the positive-evidence bar above and stays whatever that call already says."""
-    if _count_non_latin_script_letters(text) >= _MIN_NON_LATIN_LETTERS:
-        return "unsupported"
+    reaches the positive-evidence bar above and stays whatever that call already says.
+
+    Both the non-Latin-script check AND the stopword checks run on ``text`` with code/URLs/
+    ids already stripped (:func:`eval.language_measure._strip_non_signal`) -- a code block,
+    inline code or a URL/path can legitimately contain non-Latin characters (an identifier
+    name, a localised path segment) that carry no language signal about the surrounding
+    English/Spanish prose at all; counting them as positive evidence would fire a needless
+    notice on an otherwise ordinary EN/ES question."""
     cleaned = _strip_non_signal(text)
+    if _count_non_latin_script_letters(cleaned) >= _MIN_NON_LATIN_LETTERS:
+        return "unsupported"
     tokens = [tok.lower() for tok in _WORD_RE.findall(cleaned)]
     en_es_hits = sum(1 for tok in tokens if tok in EN_STOPWORDS or tok in ES_STOPWORDS)
     if en_es_hits <= _EN_ES_NOISE_MAX:

@@ -153,3 +153,37 @@ def test_a_single_foreign_word_alone_is_not_enough_evidence() -> None:
     """A single French/German/etc. word (e.g. quoted, borrowed) is not, by itself, several
     distinct hits -- the minimum-hits bar must not be satisfied by one word."""
     assert classify_language("bonjour") != "unsupported"
+
+
+# --- code/URLs/paths are stripped before BOTH the script and the stopword checks ------------
+
+
+def test_a_code_block_with_cyrillic_identifiers_in_an_english_question_is_not_unsupported() -> None:
+    """A code identifier inside a fenced block carries no language signal about the
+    surrounding English prose -- the whole block is stripped before the non-Latin-script
+    check runs, so it must never trigger the notice on its own."""
+    text = (
+        "```python\n"
+        "def функция():\n"
+        "    pass\n"
+        "```\n"
+        "How do I prevent SQL injection in my application today?"
+    )
+    assert classify_language(text) != "unsupported"
+
+
+def test_a_url_with_a_cjk_path_segment_is_not_unsupported() -> None:
+    """A URL's path segment can legitimately contain non-Latin characters (a localised
+    site) -- the whole URL is stripped before the script check runs."""
+    text = (
+        "Check this out: https://example.com/文档/测试/路径 for more detail on this "
+        "topic please."
+    )
+    assert classify_language(text) != "unsupported"
+
+
+def test_a_real_russian_sentence_plus_a_code_block_is_still_unsupported() -> None:
+    """Stripping the code block must never hide GENUINE foreign-language prose sitting
+    right next to it."""
+    text = "Как защитить приложение от SQL-инъекций?\n```python\ndef f():\n    pass\n```"
+    assert classify_language(text) == "unsupported"
