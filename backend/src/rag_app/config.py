@@ -639,6 +639,21 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     inactive_user_deactivate_days: int = Field(default=120, ge=1)
     inactive_user_erase_days: int = Field(default=180, ge=1)
     inactive_admin_warn_days: int = Field(default=30, ge=1)
+
+    # --- Admin-assisted lost-MFA reset (ASVS V6.4.4, block asvs-auth-recovery) ---
+    # The user's own, explicit decision (not the proposal's recommended 24h): a short wait
+    # between an admin requesting/approving a reset and it actually executing, during which
+    # the account owner gets an e-mail notice and could still intervene. A deployer may raise
+    # it; the reset itself (step-up, audit, all-sessions-revoked, forced re-enrolment) never
+    # changes shape, only the delay before it runs.
+    mfa_reset_wait_seconds: int = Field(default=60, ge=1)
+
+    # --- Concurrent session cap (ASVS V7.1.2, block asvs-auth-recovery) ---
+    # The OLDEST session (by created_at) is evicted on the next login once a user already has
+    # this many live sessions -- the newest login always succeeds. Kept as its own setting,
+    # not folded into the request-rate limiter (rag_app.ratelimit): a DB-row eviction on login
+    # and a request-rate token bucket are different mechanisms.
+    max_sessions_per_account: int = Field(default=10, ge=1)
     inactive_admin_deactivate_days: int = Field(default=45, ge=1)
 
     @model_validator(mode="after")

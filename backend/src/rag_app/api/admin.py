@@ -108,6 +108,7 @@ from rag_app.api.schemas import (
     MfaConfirmResponse,
     MfaEnrollRequest,
     MfaEnrollResponse,
+    MfaResetRequestOut,
     MfaStepUpRequest,
     PipelineStageLatencyOut,
     StageLatencyOut,
@@ -123,6 +124,7 @@ from rag_app.db.models import (
     Department,
     DepartmentGrantPending,
     MfaRecoveryCode,
+    MfaResetRequest,
     PasswordResetToken,
     PurgerRun,
     SignupInvite,
@@ -150,6 +152,20 @@ from rag_app.invites import create_invite, list_invites, revoke_invite
 from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
 from rag_app.metrics_backend import MetricsBackend
 from rag_app.mfa import claim_recovery_code, claim_totp_step, hash_recovery_code
+from rag_app.mfa_reset import (
+    OPEN_STATUSES as MFA_RESET_OPEN_STATUSES,
+)
+from rag_app.mfa_reset import (
+    STATUS_AWAITING_APPROVAL,
+    LastRemainingAdmin,
+    OpenRequestExists,
+    RequestExpired,
+    RequestNotFound,
+    RequestNotPending,
+    SelfActionNotAllowed,
+    approve_request,
+    create_request,
+)
 from rag_app.purger import run_one_in_background
 from rag_app.ratelimit import RateLimiter
 from rag_app.request_log.store import record_request_safe
@@ -1514,6 +1530,18 @@ def admin_list_users(
                     requested_at=grant.requested_at,
                 )
             )
+    # ASVS V6.4.4 (block asvs-auth-recovery): same "constant queries per page" discipline
+    # (DA-21-B-9) as pending_by_user above -- one extra query for this whole page, never
+    # one per row.
+    mfa_reset_pending_by_user: dict[uuid.UUID, str] = {}
+    if users:
+        for target_user_id, reset_status in session.execute(
+            select(MfaResetRequest.target_user_id, MfaResetRequest.status).where(
+                MfaResetRequest.target_user_id.in_([u.id for u in users]),
+                MfaResetRequest.status.in_(MFA_RESET_OPEN_STATUSES),
+            )
+        ).all():
+            mfa_reset_pending_by_user[target_user_id] = reset_status
     return AdminUsersResponse(
         users=[
             AdminUserOut(
@@ -1522,6 +1550,7 @@ def admin_list_users(
                 role=u.role,
                 departments=[_department_out(d) for d in u.departments],
                 pending_grants=pending_by_user.get(u.id, []),
+                mfa_reset_pending=mfa_reset_pending_by_user.get(u.id),
             )
             for u in users
         ],
@@ -1750,6 +1779,103 @@ def admin_remove_department(
         )
     session.commit()
     return MessageResponse(detail="Department membership updated.")
+
+
+# --- ASVS V6.4.4: admin-assisted lost-MFA-factor reset (block asvs-auth-recovery) ----------
+# See rag_app.mfa_reset for the state machine these two routes drive; the executor that
+# actually clears MFA once a request's wait timer elapses rides the hourly purger (rag_app.
+# mfa_reset.run_mfa_reset_cycle, called from rag_app.purger.Purger.run) -- there is no
+# "execute now" HTTP route, by design (the wait is the whole point of the control).
+
+
+@router.post(
+    "/admin/users/{user_id}/mfa-reset/request",
+    response_model=MfaResetRequestOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users",
+                route=("POST", "/admin/users/{user_id}/mfa-reset/request"),
+                matrix=False,
+            )
+        ),
+        Depends(rate_limit_account("admin_mfa_reset_request")),
+    ],
+)
+def admin_mfa_reset_request(
+    user_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> MfaResetRequestOut:
+    """ASVS V6.4.4 (DEC-156 Q2): requests an admin-assisted MFA reset for ``user_id``. A
+    non-admin target's wait timer starts immediately; an ADMIN target needs a second,
+    different admin to approve it first (``admin_mfa_reset_approve`` below). An admin may
+    not request a reset of their OWN account (403) -- ask another admin instead. The target
+    being the only remaining admin is refused outright (403, DEC-092) -- only the local
+    break-glass CLI (``python -m rag_app.admin mfa-reset``) may reset that account."""
+    target = session.get(User, user_id)
+    if target is None or target.deleted_at is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
+    try:
+        row = create_request(session, requesting_admin=admin, target=target)
+    except (SelfActionNotAllowed, LastRemainingAdmin) as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    except OpenRequestExists as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    session.commit()
+    detail = (
+        "Awaiting a second admin's approval."
+        if row.status == STATUS_AWAITING_APPROVAL
+        else "MFA reset scheduled."
+    )
+    return MfaResetRequestOut(request_id=str(row.id), status=row.status, detail=detail)
+
+
+@router.post(
+    "/admin/users/{user_id}/mfa-reset/{request_id}/approve",
+    response_model=MfaResetRequestOut,
+    tags=["admin"],
+    dependencies=[
+        Depends(require_csrf),
+        Depends(
+            require_permission_and_mfa(
+                "admin:users",
+                route=("POST", "/admin/users/{user_id}/mfa-reset/{request_id}/approve"),
+                matrix=False,
+            )
+        ),
+        Depends(rate_limit_account("admin_mfa_reset_approve")),
+    ],
+)
+def admin_mfa_reset_approve(
+    user_id: uuid.UUID, request_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
+) -> MfaResetRequestOut:
+    """A SECOND, different admin approves an admin-target reset (ASVS V6.4.4) -- refuses a
+    self-approval (403, also covers the target approving their own reset), an already-
+    resolved request (409) and an expired one (409, the row is marked ``cancelled`` as that
+    refusal's own side effect) -- same ``with_for_update`` double-approval-race guard as
+    ``admin_approve_department`` above: a second, concurrent approve call for the SAME
+    request blocks on this lock, then sees the status the first call already committed."""
+    try:
+        row = approve_request(session, approving_admin=admin, request_id=request_id)
+    except RequestExpired as exc:
+        session.commit()  # the expiry -> cancelled transition IS the outcome; persist it
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except RequestNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except RequestNotPending as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except (SelfActionNotAllowed, LastRemainingAdmin) as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    if row.target_user_id != user_id:
+        # Defence in depth: request_id alone already fully identifies the row -- this just
+        # refuses a path whose user_id does not match it, never trusting the path alone.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no pending request for that account")
+    session.commit()
+    return MfaResetRequestOut(
+        request_id=str(row.id), status=row.status, detail="MFA reset approved; now scheduled."
+    )
 
 
 # --- T13.1.8: admin erases another account (DEBT-002) --------------------------------------

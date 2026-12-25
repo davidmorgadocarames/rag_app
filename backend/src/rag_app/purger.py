@@ -233,6 +233,10 @@ class RunResult:
     # lockouts_purged/invites_purged above.
     alerts_sent: int = 0
     alerts_purged: int = 0
+    # ASVS V6.4.4 (block asvs-auth-recovery): admin-assisted MFA resets that became DUE
+    # (their wait timer elapsed) and actually ran this pass -- see
+    # rag_app.mfa_reset.execute_due_requests for the per-row transaction/notice contract.
+    mfa_resets_executed: int = 0
     # T15.19.2 (block inactive-accounts): one pass of rag_app.accounts.inactivity.
     # run_inactivity_cycle -- see that module's own docstring for the warn/deactivate/erase
     # (users) and warn/deactivate-never-erase (admins, never the last active one) policy.
@@ -296,6 +300,7 @@ class RunResult:
             f" deactivated, {self.inactive_erased} erased; admins:"
             f" {self.inactive_admin_warned} warned, {self.inactive_admin_deactivated}"
             f" deactivated, {self.inactive_last_admin_skipped} guarded (last active admin)",
+            f"mfa resets executed (due): {self.mfa_resets_executed}",
             f"export: {self.export or 'none'}; pruned {len(self.pruned)} old export(s)",
             still_open,
         ]
@@ -663,6 +668,18 @@ class Purger:
                 # bookkeeping that still follows.
                 result.errors += 1
                 result.last_error = f"inactive accounts processing: {_error_class(exc)}"
+            try:
+                # ASVS V6.4.4 (block asvs-auth-recovery): same Job/compose loop, no new
+                # Azure Job -- see rag_app.mfa_reset's own docstring for the state machine
+                # and why each due request commits in its own short transaction.
+                from rag_app.mfa_reset import run_mfa_reset_cycle
+
+                result.mfa_resets_executed = run_mfa_reset_cycle(self.engine)
+            except Exception as exc:  # noqa: BLE001 - same discipline as the alerts/
+                # inactivity blocks above: a bug here must never abort the export/
+                # bookkeeping that still follows.
+                result.errors += 1
+                result.last_error = f"mfa reset execution: {_error_class(exc)}"
             if self.export is not None:
                 try:
                     result.export, result.pruned, result.problems = self.export.publish(self.engine)

@@ -27,6 +27,7 @@ from sqlalchemy import delete, select, text, update
 from sqlalchemy.orm import Session
 
 from rag_app import audit
+from rag_app.config import get_settings
 from rag_app.db.models import User, UserSession
 from rag_app.security import hash_token
 
@@ -136,8 +137,14 @@ def create_session(
     ``user.last_login_at = moment`` -- the same reason: the ORM ``User`` model (``rag_app.
     db.models``) is owned by that same concurrently-running block, so this column is never
     declared as a mapped attribute, only read/written through ``text()`` (the purger/erasure
-    modules already do most of their own work this way)."""
+    modules already do most of their own work this way).
+
+    ASVS V7.1.2 (block asvs-auth-recovery): evicts the OLDEST live session first when
+    ``user`` already has ``Settings.max_sessions_per_account`` of them -- the NEW session
+    below is always still created (an 11th login always succeeds; only an OLD one is
+    evicted)."""
     moment = now if now is not None else _now()
+    evicted = _evict_oldest_session_over_cap(session, user.id)
     raw = secrets.token_urlsafe(SESSION_ID_BYTES)
     role = user.role or "user"
     session.add(
@@ -149,6 +156,7 @@ def create_session(
             idle_expires_at=moment + _idle_timeout(role),
             absolute_expires_at=moment + _absolute_timeout(role),
             device_hint=device_hint,
+            evicted_other_on_create=evicted,
         )
     )
     session.execute(
@@ -156,6 +164,40 @@ def create_session(
         {"moment": moment, "uid": user.id},
     )
     return raw
+
+
+def _evict_oldest_session_over_cap(session: Session, user_id: uuid.UUID) -> bool:
+    """ASVS V7.1.2 (block asvs-auth-recovery): row-locks every LIVE session of ``user_id``
+    (DEC-033 shape, same "lock before counting" pattern ``rag_app.api.admin.
+    admin_erase_user``'s last-admin guard uses) and, once the count already reaches
+    ``Settings.max_sessions_per_account``, deletes the single OLDEST one (by ``created_at``
+    -- a deliberately creation-time, not ``last_seen_at``, ordering: the brief's own wording
+    is "the OLDEST is closed", and ordering by ``last_seen_at`` would let an attacker keep
+    their own session "freshest" to force a legitimate, older one out instead, or vice
+    versa). Returns whether a row was actually evicted (``create_session`` stores this on
+    the NEW row so ``GET /account/sessions`` can show a one-time notice).
+
+    Locking every row of this user (not just a candidate oldest one) means a second,
+    concurrent login for the SAME user blocks on this same lock; by the time it is granted
+    it re-reads the (by then already evicted-and-inserted) current state, so two logins
+    landing together evict two DIFFERENT rows rather than racing over the same one or
+    leaving the account over/under the cap (same reasoning the admin last-admin guard's own
+    docstring gives for locking the whole set before deciding)."""
+    cap = get_settings().max_sessions_per_account
+    rows = session.scalars(
+        select(UserSession)
+        .where(UserSession.user_id == user_id)
+        .order_by(UserSession.created_at.asc(), UserSession.id.asc())
+        .with_for_update()
+    ).all()
+    if len(rows) < cap:
+        return False
+    oldest = rows[0]
+    _delete_row(session, oldest.id)
+    audit.record_event(
+        session, audit.EVENT_SESSION_REVOKED, user_id=user_id, result="session_cap_overflow"
+    )
+    return True
 
 
 def _row(session: Session, raw: str) -> UserSession | None:
@@ -297,6 +339,21 @@ def list_sessions(session: Session, user_id: uuid.UUID) -> list[UserSession]:
             .order_by(UserSession.last_seen_at.desc())
         )
     )
+
+
+def clear_session_cap_notice(session: Session, raw: str) -> bool:
+    """ASVS V7.1.2 (block asvs-auth-recovery): atomically reads-and-clears the ONE-TIME
+    ``evicted_other_on_create`` flag of the live session named by ``raw`` -- ``True`` iff it
+    WAS set (the caller, ``rag_app.api.auth.account_sessions``, only shows the notice when
+    this returns ``True``). One ``UPDATE ... WHERE evicted_other_on_create`` statement, not
+    a SELECT-then-UPDATE (X10): a page refreshed twice at once can never both see the
+    notice. Caller commits; a no-op (``False``) for an unknown/already-revoked raw id."""
+    cleared = session.execute(
+        update(UserSession)
+        .where(UserSession.id == hash_token(raw), UserSession.evicted_other_on_create)
+        .values(evicted_other_on_create=False)
+    )
+    return cleared.rowcount > 0
 
 
 def rotate(session: Session, raw: str, *, now: dt.datetime | None = None) -> str | None:

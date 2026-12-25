@@ -1102,11 +1102,20 @@ def account_sessions(
     even guard against). ``current`` is computed from the CURRENT request's own cookie
     (the frontend can never read it itself, HttpOnly) so the UI can mark "this device"
     without the backend ever handing back anything the raw cookie value could be
-    reconstructed from -- the row's own hashed ``id`` is already a one-way digest."""
+    reconstructed from -- the row's own hashed ``id`` is already a one-way digest.
+
+    ASVS V7.1.2 (block asvs-auth-recovery): ``session_cap_notice`` is read-and-cleared
+    (``clear_session_cap_notice``, X10) on the CURRENT session only -- a page refresh never
+    shows it twice."""
     cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
     current_id = hash_token(cookie_raw) if cookie_raw else None
+    notice = False
+    if cookie_raw:
+        notice = session_service.clear_session_cap_notice(session, cookie_raw)
+        session.commit()
     rows = session_service.list_sessions(session, user.id)
     return AccountSessionsResponse(
+        session_cap_notice=notice,
         sessions=[
             AccountSessionOut(
                 id=row.id,
@@ -1116,7 +1125,7 @@ def account_sessions(
                 current=row.id == current_id,
             )
             for row in rows
-        ]
+        ],
     )
 
 

@@ -663,6 +663,9 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # (never auto-backfilled after the fact) and no four-eyes request either.
         "user_departments": 0,
         "department_grants_pending": 0,
+        # ASVS V6.4.4 (0026, block asvs-auth-recovery): this user never had an open or
+        # executed MFA-reset request.
+        "mfa_reset_requests": 0,
         "users": 1,
     }
     assert result.batches >= 8 + 1 + 1 + 1 and result.max_transaction_seconds < 2
@@ -686,6 +689,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         "doc_token_buckets",
         "user_departments",
         "department_grants_pending",
+        "mfa_reset_requests",
         "users",
     ]
     gone = _counts(db_engine, user_id)

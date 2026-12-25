@@ -206,3 +206,21 @@ def send_password_reset_unknown_account_email(to_email: str) -> None:
         " instead. If it wasn't you, no action is needed.",
         kind="password_reset_unknown",
     )
+
+
+def send_mfa_reset_notice_email(to_email: str) -> None:
+    """ASVS V6.4.4 (block asvs-auth-recovery): sent when an admin-assisted (or break-glass)
+    MFA reset actually executes -- to the ACCOUNT's own address only, NEVER the requesting or
+    approving admin's (``rag_app.mfa_reset`` is the only caller, always with the target's own
+    email). Every session was just revoked and re-enrolment is required at the next login --
+    fire-and-forget like every other notice here (the reset itself already happened; this is
+    best-effort, not something a failure should roll back)."""
+    _send(
+        to_email,
+        "Your SecRAG multi-factor authentication was reset",
+        "An administrator reset your account's multi-factor authentication. Every one of"
+        " your sessions has been signed out, and you will need to set up multi-factor"
+        " authentication again the next time you log in. If you did not expect this,"
+        " contact your administrator immediately.",
+        kind="mfa_reset_notice",
+    )

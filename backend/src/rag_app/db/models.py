@@ -285,6 +285,11 @@ class UserSession(Base):
         DateTime(timezone=True), nullable=True
     )
     device_hint: Mapped[str | None] = mapped_column(String, nullable=True)
+    # ASVS V7.1.2 (block asvs-auth-recovery): set when THIS row's own creation evicted the
+    # account's oldest session for having reached MAX_SESSIONS_PER_ACCOUNT. GET /account/
+    # sessions clears it the first time it is read (one-time notice, same convention as a
+    # recovery code shown once) -- rag_app.sessions.create_session is the only writer.
+    evicted_other_on_create: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class UserMfa(Base):
@@ -861,6 +866,49 @@ class DepartmentGrantPending(Base):
     requested_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class MfaResetRequest(Base):
+    """Admin-assisted lost-MFA-factor reset (0026, ASVS V6.4.4, block asvs-auth-recovery): a
+    short-lived workflow object, not account state -- that is why this is its own table
+    rather than new columns on ``UserMfa`` (``rag_app.mfa_reset`` is the single writer of the
+    state machine below; see that module for the transition rules).
+
+    ``status`` is an explicit small vocabulary, never implicit from which columns are NULL:
+    ``"awaiting_approval"`` (a requested reset against an ADMIN target, before a second,
+    different admin approves it -- ``executes_at`` is still NULL), ``"waiting"`` (the wait
+    timer is running -- set immediately at request time for a non-admin target, or at
+    approval time for an admin target), ``"executed"`` (MFA cleared, sessions revoked) or
+    ``"cancelled"`` (refused/expired before it ran -- the row is kept, never deleted, as its
+    own short audit trail of what was requested and why it did not complete).
+
+    ``target_user_id`` cascades with the target account's own erasure (nothing to execute
+    against any more); ``rag_app.erasure.PURGE_STEPS`` still carries an explicit, batched step
+    for this table too (defence in depth, same "never rely on cascade alone" reasoning as the
+    ``sessions``/``user_mfa`` steps there). ``requesting_admin_id``/``approving_admin_id`` are
+    ``SET NULL`` instead -- same reasoning as ``AdminAction.admin_user_id``: an EXECUTED
+    request is a real, worthwhile audit trail that must survive the acting admin's own later
+    erasure, it is only the link to that now-gone account that is severed."""
+
+    __tablename__ = "mfa_reset_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    target_user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    requesting_admin_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approving_admin_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String, index=True)
+    requested_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    approved_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    executes_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    executed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class PasswordResetToken(Base):

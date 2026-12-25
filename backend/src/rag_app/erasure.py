@@ -382,6 +382,23 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM department_grants_pending WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM department_grants_pending WHERE user_id = :uid",
     ),
+    # mfa_reset_requests (0026, ASVS V6.4.4, block asvs-auth-recovery): the TARGET side
+    # (target_user_id) is a real FK to users.id, ON DELETE CASCADE already -- this is the
+    # same "still explicit, defence in depth with ON DELETE CASCADE" shape as sessions/
+    # user_mfa above, deleted outright, leaf-first, before users. The two ADMIN-id columns
+    # (requesting_admin_id/approving_admin_id) are deliberately NOT a step here -- see
+    # X3_EXEMPTIONS' entries for them, right below.
+    PurgeStep(
+        name="mfa_reset_requests",
+        table="mfa_reset_requests",
+        delete_batch="""
+            WITH victim AS (
+                SELECT id FROM mfa_reset_requests WHERE target_user_id = :uid
+                 LIMIT :n FOR UPDATE SKIP LOCKED)
+            DELETE FROM mfa_reset_requests WHERE id IN (SELECT id FROM victim)""",
+        remaining="SELECT EXISTS (SELECT 1 FROM mfa_reset_requests WHERE target_user_id = :uid)",
+        remaining_count="SELECT count(*) FROM mfa_reset_requests WHERE target_user_id = :uid",
+    ),
     # Lockout rows join here when 12b-B adds its table.
     PurgeStep(
         name="users",
@@ -434,6 +451,20 @@ X3_EXEMPTIONS: dict[tuple[str, str], str] = {
     " removed automatically when either the requesting admin's or the target member's own"
     " users row is purged; a pending four-eyes request has no value once either party is"
     " gone, never a separate batched step",
+    # mfa_reset_requests' two admin-id columns (0026, block asvs-auth-recovery): SET NULL,
+    # not CASCADE -- unlike department_grants_pending's requested_by_admin_id above, an
+    # EXECUTED reset request is a real, worthwhile audit trail that must survive the acting
+    # admin's own later erasure; only the link to that now-gone account is severed (same
+    # reasoning as AdminAction.admin_user_id). Declared explicitly here (not merely left to
+    # the mfa_reset_requests PURGE_STEPS entry's table-level "covered" status, which only
+    # actually handles the target_user_id side) -- same discipline DA-15-C-fix2-1
+    # established for audit_events.target.
+    ("mfa_reset_requests", "requesting_admin_id"): "ON DELETE SET NULL from users -- severs"
+    " the link to the (now-erased) requesting admin while keeping the request row itself as"
+    " its own audit trail, never a separate batched step",
+    ("mfa_reset_requests", "approving_admin_id"): "ON DELETE SET NULL from users -- severs"
+    " the link to the (now-erased) approving admin while keeping the request row itself as"
+    " its own audit trail, never a separate batched step",
 }
 
 X3_SCAN_SQL = r"""

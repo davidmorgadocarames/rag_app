@@ -5,6 +5,7 @@ writes ``role = 'admin'``. No API route can change ``role`` (grep-checked by
 
     python -m rag_app.admin create [--email EMAIL]
     python -m rag_app.admin demo-account [--email EMAIL]
+    python -m rag_app.admin mfa-reset [--email EMAIL]
 
 The admin password is always read from an interactive prompt (``getpass``, twice, never
 echoed) -- never a command-line argument (would land in shell history and the process
@@ -19,7 +20,14 @@ for the operator to copy -- erase it afterwards through the normal `DELETE /acco
 (or the admin CLI has no special-case deletion of its own). Full demo-account tooling
 (self-service, multiple accounts, reset-on-demand) stays in 18.1.2; this is only the
 "create one before a demo" step the 12b runbook procedure drives.
-"""
+
+``mfa-reset`` (ASVS V6.4.4, DEC-092 C5, block asvs-auth-recovery) is the break-glass path
+for the ONE case the normal admin-assisted reset (``POST /admin/users/{id}/mfa-reset/
+request``) refuses outright: the target is the only remaining admin account, so there is no
+second admin left to approve anything. Local, offline, direct-database-access only --
+``rag_app.mfa_reset.break_glass_reset`` still revokes every session, writes an audit row and
+sends the account its notice e-mail (the "local CLI, never over HTTP" property is about the
+TRANSPORT, never an exemption from that contract); idempotent against being run twice."""
 
 from __future__ import annotations
 
@@ -35,6 +43,7 @@ from rag_app import audit
 from rag_app.crypto import generate_user_key, wrap_key
 from rag_app.db.models import User, UserKey
 from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
+from rag_app.mfa_reset import break_glass_reset
 from rag_app.password_policy import validate_password
 from rag_app.security import hash_password
 
@@ -142,6 +151,11 @@ def main(argv: list[str] | None = None) -> int:
         "DEC-007/T12.4.11)",
     )
     demo.add_argument("--email", help="omit to be prompted")
+    mfa_reset = sub.add_parser(
+        "mfa-reset",
+        help="break-glass MFA reset for the last remaining admin (local only, DEC-092 C5)",
+    )
+    mfa_reset.add_argument("--email", help="omit to be prompted")
     args = parser.parse_args(argv)
 
     from rag_app.db.session import make_engine
@@ -179,6 +193,26 @@ def main(argv: list[str] | None = None) -> int:
             engine.dispose()
         print(f"demo account created: {user_id}")  # id only -- never the email (PII)
         print(f"password (shown once, never logged -- copy it now): {password}")
+        return 0
+
+    if args.cmd == "mfa-reset":
+        email = args.email or input("Email: ").strip()
+        engine = make_engine()
+        try:
+            with Session(engine) as session:
+                target = session.scalar(
+                    select(User).where(User.email == email, User.deleted_at.is_(None))
+                )
+                if target is None:
+                    print("mfa-reset: FAIL — no such account", file=sys.stderr)
+                    return 1
+                cleared = break_glass_reset(session, target=target)
+        finally:
+            engine.dispose()
+        if cleared:
+            print("mfa-reset: MFA cleared, every session revoked, account notified")
+        else:
+            print("mfa-reset: this account had no enabled MFA to clear (no-op)")
         return 0
 
     return 1  # pragma: no cover - argparse already rejects anything else
