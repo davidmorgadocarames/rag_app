@@ -13,5 +13,9 @@
     "edge": 0.8888888888888888,
     "found": 1.0
   },
-  "threshold": 0.6
+  "threshold": 0.6,
+  "judge_model": "qwen2.5:7b-instruct-q4_K_M",
+  "judge_prompt_sha256": "1de1ff45f8dbac4bc594e4580dd68ca6e3d3e737b4ea0a729f2ef14049ab2b03",
+  "labels_sha256": "0c77bab5af79d8b9445d5786e1d27724002232abf3c449248279e268339abe20",
+  "generated_at": "2026-12-25T08:48:18.358374+00:00"
 }

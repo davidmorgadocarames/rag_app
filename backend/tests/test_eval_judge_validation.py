@@ -176,6 +176,25 @@ def test_main_skip_under_require_fails_closed_and_writes_nothing(
     assert not validation_path.exists()
 
 
+# --- committed artifact schema (regression guard) -----------------------------------------
+#
+# The required-fields check above is only as good as the committed artifact it reads: a
+# prior commit added the check but shipped `eval/judge_validation.json` unchanged (still the
+# older, provenance-less shape) -- every real gate run failed deterministically on a legacy
+# report, a schema gap rather than a kappa or identity problem. This checks the REAL,
+# unpatched, git-tracked file (not a temp fixture) against the same required-fields list the
+# gate itself enforces, so a future commit that changes the required fields without
+# refreshing the committed artifact fails here instead of only surfacing downstream in a
+# full gate run. Deliberately schema-only (never compares `judge_model`/hash values against
+# the CURRENT environment's settings): those can legitimately differ across machines/CI
+# without the file being stale, and re-asserting identity here would just reintroduce the
+# same class of environment-coupling bug.
+def test_committed_judge_validation_report_has_every_required_field() -> None:
+    report = json.loads(gate.JUDGE_VALIDATION_PATH.read_text(encoding="utf-8"))
+    missing = [f for f in gate._JUDGE_VALIDATION_REQUIRED_FIELDS if report.get(f) is None]
+    assert missing == [], f"committed judge_validation.json missing field(s): {missing}"
+
+
 # --- hashing helpers ---------------------------------------------------------------------
 
 
