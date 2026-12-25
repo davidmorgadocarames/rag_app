@@ -544,7 +544,7 @@ demo backfill alone never blocks it.
 
 ## 17. Migration 0026_audit_hash_chain — written against this
 worktree's head at the time this block started (0025_conversation_model); number/
-`down_revision` renumbered onto `next`'s actual head at merge time if needed (DEC-075)
+`down_revision` renumbered onto `next`'s actual head at merge time if needed
 
 | Table / column | Columns (type; nullable = null) | Notes |
 |---|---|---|

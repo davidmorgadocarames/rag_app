@@ -2155,7 +2155,7 @@ must confirm the frontend handles it, not assume this ADR's placeholder is final
 
 ## Tamper-evidence hash chain for the audit log (2026-12-25)
 
-**Why.** The existing DB-role `REVOKE UPDATE, DELETE` on `audit_events` (0010, T15.3.3)
+**Why.** The existing DB-role `REVOKE UPDATE, DELETE` on `audit_events` (migration 0010)
 stops the restricted application role from rewriting history, but nothing stopped a writer
 with DIRECT database credentials (a compromised application credential, a mis-scoped
 migration, a superuser session, a restored backup) from silently rewriting or truncating
