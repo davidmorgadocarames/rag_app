@@ -87,3 +87,18 @@ services:
   migrate:
     environment:
       DATABASE_URL: postgresql+psycopg://rag:${ATTACK_PROD_DB_PASSWORD}@db:5432/rag
+
+  # EVERY service the root compose file publishes a port for gets the same treatment, not
+  # just backend/frontend/db -- `mailpit` is a hard `depends_on` of `backend` (so `up -d
+  # backend` always starts it), and `prometheus`/`alertmanager` are still part of the merged
+  # config even though nothing here depends on them. None of these three needs a host port
+  # for this target (no wrapper/test ever scans them) -- `!reset []` drops each one entirely
+  # rather than inventing three more lab-only port numbers.
+  mailpit:
+    ports: !reset []
+
+  prometheus:
+    ports: !reset []
+
+  alertmanager:
+    ports: !reset []

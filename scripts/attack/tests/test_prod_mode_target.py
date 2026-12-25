@@ -22,6 +22,7 @@ SECURITY_LAB = REPO_ROOT / "security-lab"
 BASE_COMPOSE = REPO_ROOT / "docker-compose.yml"
 OVERRIDE = SECURITY_LAB / "compose.prod-mode.override.yml"
 DEV_COMPOSE = SECURITY_LAB / "compose.attack.yml"
+JUICESHOP_COMPOSE = SECURITY_LAB / "compose.juiceshop.yml"
 
 
 def _render_prod_mode_config() -> dict:
@@ -65,6 +66,74 @@ def _render_prod_mode_config() -> dict:
     return json.loads(result.stdout)
 
 
+def _render_dev_stack_ports() -> set[str]:
+    """The dev stack's OWN published host ports, derived from the root `docker-compose.yml`
+    alone (no override) -- never hard-coded, so a future port change there is caught
+    automatically instead of silently going stale here."""
+    env = {
+        **os.environ,
+        "CSRF_SECRET": "render-check-" + os.urandom(8).hex(),
+        "LOCKOUT_HMAC_SECRET": "render-check-" + os.urandom(8).hex(),
+        "CLIENT_IP_HMAC_KEYS": "render-check-" + os.urandom(8).hex(),
+        "DATA_MASTER_KEY": "render-check-" + os.urandom(8).hex(),
+        "SECRAG_APP_PASSWORD": "render-check-" + os.urandom(8).hex(),
+    }
+    try:
+        result = subprocess.run(
+            [
+                "docker",
+                "compose",
+                "-p",
+                "secrag-dev-ports-check",
+                "-f",
+                str(BASE_COMPOSE),
+                "config",
+                "--format",
+                "json",
+            ],
+            cwd=SECURITY_LAB,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError:
+        pytest.skip("docker not available on this host")
+    if result.returncode != 0:
+        pytest.skip(
+            f"docker compose config could not render the root compose file: {result.stderr[:400]}"
+        )
+    doc = json.loads(result.stdout)
+    ports: set[str] = set()
+    for service in doc["services"].values():
+        for p in service.get("ports") or []:
+            ports.add(str(p["published"]))
+    return ports
+
+
+def _static_ports(compose_path: Path) -> set[str]:
+    """Published host ports declared directly in a compose file (short `"host:container"`
+    syntax, host segment possibly `${VAR:-default}`), parsed without `docker compose config`
+    -- `compose.attack.yml`/`compose.juiceshop.yml` have no root file to merge against, so a
+    static YAML read (resolving each `${VAR:-default}` to its own default, same value an
+    unset env var would actually use) is enough and needs no Docker at all. A plain `.split(":")`
+    would shatter `${VAR:-default}` itself (it contains a `:`), so this matches the whole
+    `[host_ip:]${VAR:-N}|N:container_port` string with one regex instead."""
+    import re
+
+    import yaml
+
+    doc = yaml.safe_load(compose_path.read_text())
+    host_port_re = re.compile(r"^(?:[\d.]+:)?(?:\$\{[A-Z_]+:-(\d+)\}|(\d+)):\d+$")
+    ports: set[str] = set()
+    for service in (doc.get("services") or {}).values():
+        for p in service.get("ports") or []:
+            match = host_port_re.match(str(p))
+            assert match, f"unrecognised ports entry in {compose_path.name}: {p!r}"
+            ports.add(match.group(1) or match.group(2))
+    return ports
+
+
 def test_both_compose_files_exist() -> None:
     assert BASE_COMPOSE.is_file()
     assert OVERRIDE.is_file()
@@ -97,16 +166,29 @@ def test_prod_mode_target_backend_and_frontend_join_the_tool_network() -> None:
 
 def test_prod_mode_target_never_publishes_the_dev_stacks_own_ports() -> None:
     """Ports are merge-BY-KEY in the Compose Specification -- a naive override would UNION
-    with the base entry instead of replacing it, publishing the dev stack's own
-    127.0.0.1:8000/3000/5432 a second time (a bind conflict the moment the dev stack is
-    already up). This is exactly the bug `!override`/`!reset` in the override file fix."""
+    with the base entry instead of replacing it, republishing a dev-stack port a second time
+    (a bind conflict the moment the dev stack is already up). Checked against EVERY service
+    the root compose file publishes a port for -- `mailpit` is a hard `depends_on` of
+    `backend`, so `up -d backend` always starts it too, not just backend/frontend/db -- and
+    the dev port list is derived from the root compose file itself, never hard-coded."""
+    dev_ports = _render_dev_stack_ports()
     doc = _render_prod_mode_config()
-    backend_ports = {p["published"] for p in (doc["services"]["backend"].get("ports") or [])}
-    frontend_ports = {p["published"] for p in (doc["services"]["frontend"].get("ports") or [])}
-    db_ports = doc["services"]["db"].get("ports") or []
-    assert "8000" not in backend_ports, backend_ports
-    assert "3000" not in frontend_ports, frontend_ports
-    assert db_ports == []
+    prod_ports: set[str] = set()
+    for service in doc["services"].values():
+        for p in service.get("ports") or []:
+            prod_ports.add(str(p["published"]))
+    collisions = dev_ports & prod_ports
+    assert not collisions, f"prod-mode target republishes dev-stack port(s): {collisions}"
+
+
+def test_dev_and_juiceshop_targets_never_publish_the_dev_stacks_own_ports() -> None:
+    """Same check for the two targets that never go through `docker compose config` against
+    the root file at all (`compose.attack.yml`/`compose.juiceshop.yml` are self-contained
+    projects) -- a static read of each file's own declared ports is enough."""
+    dev_ports = _render_dev_stack_ports()
+    for compose_path in (DEV_COMPOSE, JUICESHOP_COMPOSE):
+        collisions = dev_ports & _static_ports(compose_path)
+        assert not collisions, f"{compose_path.name} republishes dev-stack port(s): {collisions}"
 
 
 def _service_volume_sources(service: dict) -> list[str]:
