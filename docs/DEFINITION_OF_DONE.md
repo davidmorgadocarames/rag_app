@@ -375,6 +375,7 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 | | | | `security-headers` | gate DB | 300 s |
 | | | | `zap-baseline` | gate DB | 600 s |
 | | | | `email-e2e` | gate DB | 180 s |
+| `docker-prod-static` | - | 20 s | `docker-prod` | own throwaway projects | 900 s |
 
 `--k8s`-only steps (T16.1.8, separate table — never part of `--fast`/`--full`/`--only`'s own count):
 
@@ -648,6 +649,16 @@ why: a jar enforces the session cookie's `Secure` flag against the actual, plain
 connection scheme). It refuses the development projects/volumes, an existing throwaway
 volume and a busy API/Mailpit port, and removes everything it created. It can run while the
 development stack is up.
+
+`docker-prod-static` (fast tier + CI's `cheap-checks` job, pure YAML parsing, no Docker
+needed): `scripts/docker/tests/test_restart_policy.py` asserts every long-running service in
+`compose.prod.yml` carries a crash/reboot restart policy and both one-shot jobs
+(`db-roles`/`migrate`) stay `restart: "no"`. `docker-prod` (own throwaway projects, `--full`/
+`--only` only, local-only — not in CI): `scripts/docker/tests/test_blue_green.sh` proves the
+blue/green switch's drain and rollback behaviour against a deterministic fixture, then
+`scripts/docker/verify_prod_boot.sh` builds the real images and boots `compose.prod.yml`
+behind TLS, checking the backend/frontend containers run non-root. Both scripts own their
+throwaway compose project/ports/secrets and tear themselves down (EXIT trap) even on failure.
 
 Gate-project setup (up + roles + migrate + seed restore) has its own 300 s budget; building a
 cached venv (below) has 900 s. Measured on the development machine (2026-10-01, end of

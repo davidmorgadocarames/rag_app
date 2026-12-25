@@ -434,6 +434,126 @@ def test_manifests_is_a_fast_tier_step(tmp_path: Path) -> None:
     assert lines.get("manifests") == "-", "manifests must be a stack-free (fast-tier) step"
 
 
+# --- docker-prod-static / docker-prod (DA-16a-docker-3) ---------------------------------
+
+
+@needs_tools
+def test_docker_prod_static_is_a_fast_tier_step(tmp_path: Path) -> None:
+    """`docker-prod-static` only parses compose.prod.yml's YAML (no Docker daemon, no
+    stack), so it must run in --fast (and therefore CI's cheap-checks job) like `manifests`
+    does above."""
+    proc = _gate(_make_repo(tmp_path), "--list")
+    assert proc.returncode == 0, proc.stdout
+    lines = {
+        line.split()[0]: line.split()[1] for line in proc.stdout.splitlines() if line.split()[:1]
+    }
+    assert lines.get("docker-prod-static") == "-", "docker-prod-static must be a fast-tier step"
+
+
+@needs_tools
+def test_docker_prod_is_stack_only_not_fast(tmp_path: Path) -> None:
+    """`docker-prod` boots the real compose.prod.yml (image build + TLS), so it must need
+    the `docker` marker (own throwaway projects, same idiom as `restart-check`) and never
+    show up in --fast's own step set -- only --only/--full."""
+    proc = _gate(_make_repo(tmp_path), "--list")
+    assert proc.returncode == 0, proc.stdout
+    lines = {
+        line.split()[0]: line.split()[1] for line in proc.stdout.splitlines() if line.split()[:1]
+    }
+    assert lines.get("docker-prod") == "docker", "docker-prod must need the docker marker"
+
+
+@needs_tools
+def test_docker_prod_is_absent_from_fasts_resolved_list_present_in_fulls(
+    tmp_path: Path,
+) -> None:
+    """Same regression shape as `--list`'s marker check above, but against the step list
+    `--fast`/`--full` actually resolve and run (`--resolve-steps`, test-only, no stack/venv
+    needed) -- proves the selection logic itself, not only the table's own marker column."""
+    repo = _make_repo(tmp_path)
+    fast = _gate(repo, "--resolve-steps", "fast")
+    assert fast.returncode == 0, fast.stdout
+    fast_steps = fast.stdout.split()
+    assert "docker-prod-static" in fast_steps
+    assert "docker-prod" not in fast_steps
+
+    full = _gate(repo, "--resolve-steps", "full")
+    assert full.returncode == 0, full.stdout
+    full_steps = full.stdout.split()
+    assert "docker-prod-static" in full_steps
+    assert "docker-prod" in full_steps
+
+
+@needs_tools
+def test_only_docker_prod_static_and_docker_prod_are_known_steps(tmp_path: Path) -> None:
+    """Both new step names must be real, dispatchable `--only` targets, the same way every
+    other step name is validated (is_step) -- a typo here would silently no-op instead of
+    failing loud."""
+    proc = _gate(_make_repo(tmp_path), "--only", "docker-prod-static,docker-prod,not-a-real-step")
+    assert proc.returncode == 2, proc.stdout
+    assert "unknown step: not-a-real-step" in proc.stdout + proc.stderr
+
+
+@needs_tools
+def test_docker_prod_static_fails_red_when_restart_policy_is_dropped(tmp_path: Path) -> None:
+    """The gate step must actually run test_restart_policy.py, not just be listed: proves
+    the exact DA-16a-docker-3 regression (a stripped `restart:` line) fails through
+    `gate.sh --only docker-prod-static` the same way the bare script already proved it."""
+    repo = _make_repo(tmp_path)
+    scripts_docker = REPO_ROOT / "scripts" / "docker"
+    dest = repo / "scripts" / "docker"
+    shutil.copytree(scripts_docker, dest)
+    compose = repo / "compose.prod.yml"
+    compose.write_text(
+        "services:\n"
+        "  app:\n"
+        "    image: busybox\n"
+        "    restart: unless-stopped\n"
+        "  db-roles:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n'
+        "  migrate:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n',
+        encoding="utf-8",
+    )
+    # A real backend venv is needed for pytest/PyYAML -- reuse the shared venv gate.sh
+    # itself would resolve (dirname of `git rev-parse --git-common-dir`, same MAIN_ROOT
+    # logic as scripts/gate.sh: in a worktree this is the main checkout, not the worktree
+    # itself). Read-only: this only *runs* pytest against a copied test file, never
+    # installs anything into it.
+    git_common = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout.strip()
+    main_venv = (
+        Path(git_common).parent / "backend" / ".venv"
+        if git_common
+        else REPO_ROOT / "backend" / ".venv"
+    )
+    if not (main_venv / "bin" / "python").exists():
+        pytest.skip("no backend venv available to run pytest/PyYAML")
+    good = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(main_venv))
+    assert good.returncode == 0, good.stdout
+
+    compose.write_text(
+        "services:\n"
+        "  app:\n"
+        "    image: busybox\n"  # restart policy dropped -- the regression
+        "  db-roles:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n'
+        "  migrate:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n',
+        encoding="utf-8",
+    )
+    bad = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(main_venv))
+    assert bad.returncode != 0, bad.stdout
+
+
 @needs_tools
 def test_install_tools_check_verifies_only_the_requested_subset(tmp_path: Path) -> None:
     """DA-16-C-1 (16-C-fix): CI's `cheap-checks` job installs only

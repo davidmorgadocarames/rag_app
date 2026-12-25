@@ -217,6 +217,7 @@ migration-guard  - 20
 frontend         - 600
 dependency-audit - 240
 third-party-licences - 30
+docker-prod-static - 20
 db-tests         db 300
 security-suite   db 180
 defence-suite    db 240
@@ -224,6 +225,7 @@ migrations-roundtrip db 180
 backup-drill     db 300
 erasure-scale    db 600
 restart-check    docker 900
+docker-prod      docker 900
 exam-env         seed 30
 eval             seed 1200
 adversarial-eval seed 120
@@ -1003,6 +1005,16 @@ step_third-party-licences() {
   need_venv && "$PY" -m rag_app.devtools.third_party_licenses --root "$REPO_ROOT" --check
 }
 
+# DA-16a-docker-3: compose.prod.yml's restart policy, checked by pure YAML parsing (no
+# Docker daemon needed) -- every long-running service must recover from a crash/OOM/host
+# reboot (restart: unless-stopped), every one-shot job must not (db-roles/migrate stay "no").
+# Cheap and Docker-less, so it runs in the fast tier and in CI's cheap-checks job; the live
+# boot/drain/rollback proof is the separate `docker-prod` step below (marker `docker`,
+# --full/--only only).
+step_docker-prod-static() {
+  need_venv && "$PY" -m pytest "$REPO_ROOT/scripts/docker/tests/test_restart_policy.py" -q
+}
+
 step_db-tests() {
   need_venv || return 1
   # "and not security": backend/tests/security/ is also marked `db` but runs as its OWN
@@ -1343,6 +1355,20 @@ step_restart-check() {
     --project secrag-gate-rc --restart-project secrag-gate-rc2 --restart-master-key 2>&1 \
     | sed 's/^/  /'
   return "${PIPESTATUS[0]}"
+}
+
+# DA-16a-docker-3: the live half of the compose.prod.yml proof -- blue/green drain+rollback
+# against a deterministic fixture (test_blue_green.sh, never the real images) and a full
+# boot of the REAL compose.prod.yml behind TLS with non-root containers (verify_prod_boot.sh,
+# builds the backend/frontend images). Each script owns its own throwaway compose
+# project/ports/secrets and tears itself down (EXIT trap) even on failure -- never the dev
+# stack, never the gate's own secrag-gate-rc* project above. --full/--only only (marker
+# `docker`, same idiom as restart-check), never --fast, never CI (DEC-218: local-only).
+step_docker-prod() {
+  docker info >/dev/null 2>&1 \
+    || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }
+  bash "$REPO_ROOT/scripts/docker/tests/test_blue_green.sh" \
+    && bash "$REPO_ROOT/scripts/docker/verify_prod_boot.sh"
 }
 
 # T15.17.2 (exam-v2-gate, DEC-090 D2): verifies eval/exam_env.toml's FIXED fields against the
