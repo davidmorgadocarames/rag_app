@@ -833,7 +833,7 @@ def _admin_action_telemetry(session: Session) -> list[AdminAlertOut]:
         ).scalar_one()
     except Exception as exc:  # noqa: BLE001 - best-effort telemetry, never fails the read.
         logger.warning(
-            "admin-action-telemetry query failed; reporting no signal: %s", type(exc).__name__
+            "admin action telemetry query failed; reporting no signal: %s", type(exc).__name__
         )
         return []
     if count < ADMIN_DESTRUCTIVE_ACTION_THRESHOLD:

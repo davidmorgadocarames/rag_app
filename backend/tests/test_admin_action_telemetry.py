@@ -283,7 +283,7 @@ def test_the_signal_never_blocks_a_real_admin_action(db_engine: Engine) -> None:
         conn.execute(delete(AdminAction).where(AdminAction.admin_user_id == admin_id))
 
 
-# --- DA-2: the generic switch-set route engages the same switches, must count too ---------
+# --- the generic switch-set route engages the same switches, must count too ---------------
 
 
 def test_a_burst_via_the_generic_switch_route_alone_fires(db_engine: Engine) -> None:
@@ -301,7 +301,7 @@ def test_a_burst_via_the_generic_switch_route_alone_fires(db_engine: Engine) -> 
 
 
 def test_mixed_switch_and_request_action_routes_sum_together(db_engine: Engine) -> None:
-    """DA-3: 2+ DIFFERENT destructive kinds from one admin sum, not just repeats of one
+    """2+ DIFFERENT destructive kinds from one admin sum, not just repeats of one
     kind -- here a mix of the generic switch route (suspend + feature-off) and the
     request-log action route (block-IP + erase)."""
     from rag_app.switches.store import accounts_suspend_user_id, rollout_id
@@ -377,7 +377,7 @@ def test_switch_clear_is_never_counted_even_on_a_destructive_switch(db_engine: E
     assert alerts == []
 
 
-# --- DA-1: a DB error must never fail the audit panel's own read ---------------------------
+# --- a DB error must never fail the audit panel's own read ---------------------------------
 
 
 class _RaisingSession:
