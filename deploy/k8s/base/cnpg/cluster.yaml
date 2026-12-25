@@ -60,6 +60,15 @@ spec:
         ensure: present
         createrole: true
         login: true
+  # No `enableSuperuserAccess` here (user decision: no network superuser, even via a
+  # cluster-only Secret -- see the ADR). rag's own CREATEROLE above only lets rag CREATE a
+  # secrag_* role; PG16 self-grants ADMIN OPTION only to the role that itself runs CREATE
+  # ROLE, so rag can never repair a secrag_* role that already exists for any other reason
+  # (no SQL-level fix exists, confirmed by backend/tests/test_roles_createrole_pg16.py). The
+  # fix for that gap is scripts/k8s/roles-admin-repair.sh, run by deploy-local.sh right
+  # before the roles Job: it connects as `postgres` via `kubectl exec` into the primary
+  # pod's own local socket (never over the network) and re-grants rag's ADMIN on every
+  # secrag_* role that already exists.
   resources:
     requests:
       cpu: 250m
