@@ -47,6 +47,16 @@ def built(module: ModuleType) -> tuple[dict[str, bytes], list[dict]]:
     return module.build_all(SEED_DIR)
 
 
+def test_never_imports_imagemath_or_tiff_plugin() -> None:
+    """Pillow's GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940 (audit-exceptions.toml) needs
+    ImageMath run against a mode-I image decoded from a crafted TIFF. Static source check (no
+    Pillow import needed to run this one) -- proves the dependency-audit exception's own
+    reachability claim rather than just asserting it in prose."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "ImageMath" not in source
+    assert "Tiff" not in source and "TIFF" not in source
+
+
 def test_two_in_process_runs_produce_byte_identical_png_bytes(
     module: ModuleType, built: tuple[dict[str, bytes], list[dict]]
 ) -> None:

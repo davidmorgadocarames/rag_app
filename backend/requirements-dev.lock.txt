@@ -1,6 +1,6 @@
-# DEBT-008: hash-locked closure of requirements-dev.txt + requirements-torch.txt (dev tooling,
-# runtime deps and the torch CPU wheel together -- scripts/gate.sh's build_venv installs this
-# single file with --require-hashes, so the compile side mirrors that one-call shape).
+# Hash-locked closure of requirements-dev.txt + requirements-torch.txt (dev tooling, runtime
+# deps and the torch CPU wheel together -- scripts/gate.sh's build_venv installs this single
+# file with --require-hashes, so the compile side mirrors that one-call shape).
 # Regenerate (from backend/):
 #   uv pip compile requirements-dev.txt requirements-torch.txt --generate-hashes \
 #     --python-version 3.12 --no-header --annotation-style line \
