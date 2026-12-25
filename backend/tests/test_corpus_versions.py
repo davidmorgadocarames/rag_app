@@ -297,6 +297,57 @@ def test_activate_corpus_version_switches_the_active_flag_and_rebuilds_the_parti
     assert "corpus_version = 2" in index_def
 
 
+def test_activate_marks_a_live_version_retired_but_never_a_rejected_candidate(
+    db_engine: Engine,
+) -> None:
+    """L7 + DA-SAB-1 against real Postgres: a promoted-then-superseded version gets
+    ``retired_at``; a candidate rolled back with ``rejected=`` (eval FAIL) keeps it NULL, so
+    ``compare_corpus_versions``' ``active OR retired_at IS NOT NULL`` never admits it.
+    Restores v1-active and NULL ``retired_at`` on both rows (session-scoped database)."""
+
+    def _retired(session: Session) -> dict[int, bool]:
+        rows = session.execute(
+            text(
+                "SELECT version, retired_at IS NOT NULL FROM corpus_versions"
+                " WHERE version IN (1, 2)"
+            )
+        ).all()
+        return {int(v): bool(r) for v, r in rows}
+
+    with Session(db_engine) as session:
+        register_corpus_version(session, 2)
+        session.execute(
+            text("UPDATE corpus_versions SET retired_at = NULL WHERE version IN (1, 2)")
+        )
+        session.commit()
+        try:
+            activate_corpus_version(session, 2)  # candidate goes live for its eval gate
+            activate_corpus_version(session, 1, rejected=2)  # eval FAIL -> rollback
+            after_fail = _retired(session)
+            activate_corpus_version(session, 2)  # a later attempt PASSES ...
+            activate_corpus_version(session, 1)  # ... and is superseded normally
+            after_pass = _retired(session)
+            readable = (
+                session.execute(
+                    text(
+                        "SELECT version FROM corpus_versions WHERE (active OR retired_at IS NOT"
+                        " NULL) AND version IN (1, 2) ORDER BY version"
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        finally:
+            activate_corpus_version(session, 1)
+            session.execute(
+                text("UPDATE corpus_versions SET retired_at = NULL WHERE version IN (1, 2)")
+            )
+            session.commit()
+    assert after_fail == {1: True, 2: False}  # v1 was live before; v2 failed -> unreadable
+    assert after_pass == {1: True, 2: True}
+    assert readable == [1, 2]
+
+
 def test_vector_and_bm25_uids_default_to_the_active_corpus_version_only(db_engine: Engine) -> None:
     """Fails on pre-17-A code: ``_vector_uids``/``_bm25_uids`` had no ``corpus_version``
     parameter and no such filter at all -- a chunk from an inactive corpus version would
