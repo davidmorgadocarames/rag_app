@@ -22,9 +22,16 @@ the scenario catalogue, which is a later block's job (round reporting), not this
 ``normalise_run_dir`` checks a file's own reported size before reading it (never after), and
 never follows a symlinked tool directory or output file out of the run directory it was given.
 ``url_or_route`` is stripped of control characters, has any userinfo and secret-shaped query
-values redacted, and is Markdown-escaped before it becomes part of a ``Finding`` -- it is
-committed data, and the module that reads it later (a round report) must not have to repeat
-any of this to stay safe.
+AND fragment values redacted (covers the OAuth implicit-flow ``#access_token=...`` pattern as
+well as the query string), and is Markdown-escaped before it becomes part of a ``Finding`` --
+it is committed data, and the module that reads it later (a round report) must not have to
+repeat any of this to stay safe.
+
+Dedupe grouping (``dedupe``) runs on the RAW route, not the escaped/redacted display string:
+it lowercases scheme/host, sorts query keys and replaces secret VALUES with a fixed
+placeholder for the purpose of the grouping key only, so two scans of the same endpoint with
+different session tokens still collapse, while two genuinely different raw routes that would
+only coincidentally share the same escaped display text never do.
 """
 
 from __future__ import annotations
@@ -473,8 +480,12 @@ def parse_tool_output(
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Case-insensitive substring match: covers "token", "api_key", "sessionid", "authtoken",
-# "sig", "x-auth-signature" and similar secret-shaped query parameter names.
+# "sig", "x-auth-signature" and similar secret-shaped query/fragment parameter names.
 _SECRET_PARAM_RE = re.compile(r"token|key|password|secret|sig|auth|session|apikey", re.IGNORECASE)
+# A bare fragment (no "=") that is itself one long opaque token-like string (base64url/JWT
+# segments, hex, etc.) -- e.g. an implicit-flow fragment with no visible key name at all.
+_BARE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/-]{16,}=*$")
+_SECRET_PLACEHOLDER = "REDACTED"
 
 
 def _escape_markdown(text: str) -> str:
@@ -490,11 +501,33 @@ def _escape_markdown(text: str) -> str:
     )
 
 
+def _redact_pairs(query_string: str) -> list[tuple[str, str]]:
+    """Parse a query-string-shaped text and replace secret-shaped parameter VALUES with a
+    fixed placeholder. Shared by the URL query string and any fragment shaped like one."""
+    return [
+        (key, _SECRET_PLACEHOLDER if _SECRET_PARAM_RE.search(key) else value)
+        for key, value in parse_qsl(query_string, keep_blank_values=True)
+    ]
+
+
+def _redact_fragment(fragment: str) -> str:
+    """Apply the same redaction rule as the query string to a fragment shaped like one
+    (``#access_token=...&state=...``, the OAuth implicit-flow pattern); a fragment that is
+    itself one long opaque token (no ``=`` at all) is redacted outright."""
+    if not fragment:
+        return fragment
+    if "=" in fragment:
+        return urlencode(_redact_pairs(fragment))
+    if _BARE_TOKEN_RE.match(fragment):
+        return _SECRET_PLACEHOLDER
+    return fragment
+
+
 def _sanitize_url_or_route(raw: str) -> str:
     """Strip control characters (CR/LF/NUL and friends -- a report-injection vector), drop
-    userinfo (``user:pass@``) and redact secret-shaped query parameter values, then escape
-    the result for safe Markdown interpolation. Applied once, centrally, to every tool's
-    ``url_or_route`` before it becomes part of a committed ``Finding``."""
+    userinfo (``user:pass@``) and redact secret-shaped query/fragment parameter values, then
+    escape the result for safe Markdown interpolation. This is the DISPLAY/stored form of a
+    route -- dedupe grouping never uses it, see ``_canonical_route``."""
     cleaned = _CONTROL_CHARS_RE.sub("", raw)
     try:
         parts = urlsplit(cleaned)
@@ -503,14 +536,31 @@ def _sanitize_url_or_route(raw: str) -> str:
         # commit once the control chars are gone and Markdown-escaped.
         return _escape_markdown(cleaned)
     netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
-    query = urlencode(
-        [
-            (key, "REDACTED" if _SECRET_PARAM_RE.search(key) else value)
-            for key, value in parse_qsl(parts.query, keep_blank_values=True)
-        ]
-    )
-    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    query = urlencode(_redact_pairs(parts.query))
+    fragment = _redact_fragment(parts.fragment)
+    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
     return _escape_markdown(rebuilt)
+
+
+def _canonical_route(raw_route: str) -> str:
+    """Canonical form of a RAW (pre-sanitisation) route, used ONLY as a dedupe grouping key
+    -- never stored in a ``Finding``. Lowercases scheme/host, drops userinfo, sorts query
+    keys and replaces secret-shaped query/fragment VALUES with the same fixed placeholder as
+    the display form, so two scans of the same endpoint with different session/API tokens
+    still collapse into one finding. Deliberately does NOT Markdown-escape anything (unlike
+    ``_sanitize_url_or_route``): two raw routes that differ only because one happens to
+    contain the literal text produced by escaping the other (``a<b`` vs the literal
+    ``a&lt;b``) must stay two different findings, which only holds if dedupe groups on the
+    un-escaped text."""
+    cleaned = _CONTROL_CHARS_RE.sub("", raw_route)
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
+    query = urlencode(sorted(_redact_pairs(parts.query)))
+    fragment = _redact_fragment(parts.fragment)
+    return urlunsplit((parts.scheme.lower(), netloc.lower(), parts.path, query, fragment))
 
 
 def _to_finding(raw: _Raw) -> Finding:
@@ -525,32 +575,36 @@ def _to_finding(raw: _Raw) -> Finding:
     )
 
 
-def dedupe(findings: Iterable[Finding]) -> list[Finding]:
-    """Collapse findings that share the same (rule, route) into one row, carrying every
-    contributing tool in ``seen_by`` and the worst-case severity. First-seen order is kept,
-    so the output is deterministic for a given input order."""
-    groups: dict[tuple[str, str], Finding] = {}
+def dedupe(raws: Iterable[_Raw]) -> list[Finding]:
+    """Collapse raw findings that share the same (rule class, canonical route) into one
+    ``Finding``, carrying every contributing tool in ``seen_by`` and the worst-case severity.
+    Grouping happens on ``_canonical_route`` of the RAW route -- before
+    ``_sanitize_url_or_route`` ever escapes/redacts anything for display -- so two raw routes
+    that coincidentally produce the same escaped display string are never merged, while two
+    scans of the same endpoint differing only in a secret value still collapse. First-seen
+    order is kept, so the output is deterministic for a given input order."""
+    representative: dict[tuple[str, str], _Raw] = {}
+    tools: dict[tuple[str, str], tuple[str, ...]] = {}
     order: list[tuple[str, str]] = []
-    for finding in findings:
-        key = (finding.rule, finding.url_or_route)
-        if key not in groups:
-            groups[key] = finding
+    for raw in raws:
+        key = (raw.rule_class, _canonical_route(raw.url_or_route))
+        if key not in representative:
+            representative[key] = raw
+            tools[key] = (raw.tool,)
             order.append(key)
             continue
-        existing = groups[key]
-        merged_tools = tuple(sorted({*existing.seen_by, *finding.seen_by}))
-        groups[key] = replace(
-            existing,
-            severity=worse_severity(existing.severity, finding.severity),
-            seen_by=merged_tools,
+        existing = representative[key]
+        representative[key] = replace(
+            existing, severity=worse_severity(existing.severity, raw.severity)
         )
-    return [groups[key] for key in order]
+        tools[key] = tuple(sorted({*tools[key], raw.tool}))
+    return [replace(_to_finding(representative[key]), seen_by=tools[key]) for key in order]
 
 
 def normalise(tool: str, raw: bytes | str, *, max_bytes: int = DEFAULT_MAX_BYTES) -> list[Finding]:
     """Parse one tool's raw output into deduped ``Finding`` rows."""
     raws = parse_tool_output(tool, raw, max_bytes=max_bytes)
-    return dedupe(_to_finding(r) for r in raws)
+    return dedupe(raws)
 
 
 def normalise_many(
@@ -558,11 +612,10 @@ def normalise_many(
 ) -> list[Finding]:
     """Parse several tools' raw output and dedupe across all of them together -- this is
     what collapses e.g. a ZAP and a sqlmap finding on the same route into one row."""
-    all_findings: list[Finding] = []
+    all_raws: list[_Raw] = []
     for tool, raw in tool_outputs.items():
-        raws = parse_tool_output(tool, raw, max_bytes=max_bytes)
-        all_findings.extend(_to_finding(r) for r in raws)
-    return dedupe(all_findings)
+        all_raws.extend(parse_tool_output(tool, raw, max_bytes=max_bytes))
+    return dedupe(all_raws)
 
 
 def normalise_run_dir(run_dir: Path | str, *, max_bytes: int = DEFAULT_MAX_BYTES) -> list[Finding]:
@@ -572,7 +625,7 @@ def normalise_run_dir(run_dir: Path | str, *, max_bytes: int = DEFAULT_MAX_BYTES
     bad input from one tool must never stop every other tool's findings from being produced.
     This is the entry point the round blocks (dast/targeted/report) call directly."""
     run_dir = Path(run_dir)
-    all_findings: list[Finding] = []
+    all_raws: list[_Raw] = []
     for tool in SUPPORTED_TOOLS:
         tool_dir = run_dir / tool
         if tool_dir.is_symlink():
@@ -591,11 +644,10 @@ def normalise_run_dir(run_dir: Path | str, *, max_bytes: int = DEFAULT_MAX_BYTES
             continue
         try:
             raw = path.read_bytes()
-            raws = parse_tool_output(tool, raw, max_bytes=max_bytes)
+            all_raws.extend(parse_tool_output(tool, raw, max_bytes=max_bytes))
         except (NormaliseError, OSError, RecursionError, MemoryError, ValueError):
             continue
-        all_findings.extend(_to_finding(r) for r in raws)
-    return dedupe(all_findings)
+    return dedupe(all_raws)
 
 
 def to_json(findings: Iterable[Finding]) -> str:

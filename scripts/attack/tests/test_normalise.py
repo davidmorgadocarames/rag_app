@@ -521,3 +521,101 @@ def test_normalise_run_dir_does_not_follow_a_symlinked_tool_directory(tmp_path: 
     (tmp_path / "run" / "dalfox").symlink_to(outside)
     findings = normalise.normalise_run_dir(tmp_path / "run")
     assert findings == []
+
+
+# -- DA-7: fragment redaction --------------------------------------------------------------
+
+
+def test_url_or_route_redacts_secret_shaped_fragment_params() -> None:
+    raw = json.dumps(
+        [
+            {
+                "data": "http://t/callback#access_token=SUPERSECRETFRAG&state=keep",
+                "severity": "High",
+                "evidence": "e",
+            }
+        ]
+    )
+    findings = normalise.normalise("dalfox", raw)
+    out = normalise.to_json(findings)
+    assert "SUPERSECRETFRAG" not in out
+    assert "access_token=REDACTED" in findings[0].url_or_route
+    assert "state=keep" in findings[0].url_or_route
+
+
+def test_url_or_route_redacts_a_bare_opaque_token_fragment() -> None:
+    bare_token = "eyJhbGciOiJIUzI1NiJ9.aVeryLongOpaqueTokenValueHere123456"
+    raw = json.dumps([{"data": f"http://t/cb#{bare_token}", "severity": "High", "evidence": "e"}])
+    findings = normalise.normalise("dalfox", raw)
+    out = normalise.to_json(findings)
+    assert bare_token not in out
+    assert "REDACTED" in findings[0].url_or_route
+
+
+def test_url_or_route_keeps_a_short_non_secret_fragment() -> None:
+    raw = json.dumps([{"data": "http://t/docs#section1", "severity": "Low", "evidence": "e"}])
+    findings = normalise.normalise("dalfox", raw)
+    assert findings[0].url_or_route == "http://t/docs#section1"
+
+
+# -- DA-8: dedupe keys on the raw/canonical route, not the escaped display string ---------
+
+
+def _zap_xss_raw(uri: str, evidence: str = "e") -> str:
+    """A minimal ZAP fixture whose alert name classifies to the same "xss" rule class as
+    dalfox's hard-coded rule, so the two can be forced to collide on (rule, route) below."""
+    return json.dumps(
+        {
+            "site": [
+                {
+                    "@name": "s",
+                    "alerts": [
+                        {
+                            "alert": "Cross Site Scripting",
+                            "riskdesc": "Medium (Medium)",
+                            "instances": [{"uri": uri, "evidence": evidence}],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+
+def test_dedupe_does_not_collapse_two_different_raw_routes_that_escape_to_the_same_text() -> None:
+    raw_literal_angle_bracket = json.dumps(
+        [{"data": "http://t/a<b", "severity": "Low", "evidence": "e1"}]
+    )
+    raw_already_entity_text = _zap_xss_raw("http://t/a&lt;b")
+    # both raw routes escape to the identical display text "http://t/a&lt;b" ...
+    f1 = normalise.normalise("dalfox", raw_literal_angle_bracket)[0]
+    f2 = normalise.normalise("zap", raw_already_entity_text)[0]
+    assert f1.url_or_route == f2.url_or_route == "http://t/a&lt;b"
+    assert f1.rule == f2.rule == "xss"
+    # ... but feeding both raw routes into the SAME dedupe pass must keep them as two rows.
+    combined = normalise.normalise_many(
+        {"dalfox": raw_literal_angle_bracket, "zap": raw_already_entity_text}
+    )
+    assert len(combined) == 2
+
+
+def test_dedupe_collapses_the_same_route_with_different_token_values() -> None:
+    scan1 = _zap_xss_raw("http://t/x?token=AAA")
+    scan2 = json.dumps(
+        [{"data": "http://t/x?token=BBBBBBBB", "severity": "High", "evidence": "e2"}]
+    )
+    findings = normalise.normalise_many({"zap": scan1, "dalfox": scan2})
+    assert len(findings) == 1
+    assert set(findings[0].seen_by) == {"zap", "dalfox"}
+    assert findings[0].severity == "high"  # worst-case across the collapsed group
+
+
+def test_the_stored_value_never_contains_either_scans_secret_token() -> None:
+    scan1 = _zap_xss_raw("http://t/x?token=AAAASECRET")
+    scan2 = json.dumps(
+        [{"data": "http://t/x?token=BBBBSECRET", "severity": "Low", "evidence": "e2"}]
+    )
+    findings = normalise.normalise_many({"zap": scan1, "dalfox": scan2})
+    out = normalise.to_json(findings)
+    assert "AAAASECRET" not in out
+    assert "BBBBSECRET" not in out
