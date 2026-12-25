@@ -382,7 +382,7 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM department_grants_pending WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM department_grants_pending WHERE user_id = :uid",
     ),
-    # mfa_reset_requests (0026, ASVS V6.4.4, block asvs-auth-recovery): the TARGET side
+    # mfa_reset_requests (ASVS V6.4.4): the TARGET side
     # (target_user_id) is a real FK to users.id, ON DELETE CASCADE already -- this is the
     # same "still explicit, defence in depth with ON DELETE CASCADE" shape as sessions/
     # user_mfa above, deleted outright, leaf-first, before users. The two ADMIN-id columns
@@ -451,14 +451,14 @@ X3_EXEMPTIONS: dict[tuple[str, str], str] = {
     " removed automatically when either the requesting admin's or the target member's own"
     " users row is purged; a pending four-eyes request has no value once either party is"
     " gone, never a separate batched step",
-    # mfa_reset_requests' two admin-id columns (0026, block asvs-auth-recovery): SET NULL,
+    # mfa_reset_requests' two admin-id columns: SET NULL,
     # not CASCADE -- unlike department_grants_pending's requested_by_admin_id above, an
     # EXECUTED reset request is a real, worthwhile audit trail that must survive the acting
     # admin's own later erasure; only the link to that now-gone account is severed (same
     # reasoning as AdminAction.admin_user_id). Declared explicitly here (not merely left to
     # the mfa_reset_requests PURGE_STEPS entry's table-level "covered" status, which only
-    # actually handles the target_user_id side) -- same discipline DA-15-C-fix2-1
-    # established for audit_events.target.
+    # actually handles the target_user_id side) -- same discipline already established
+    # for audit_events.target elsewhere in this module.
     ("mfa_reset_requests", "requesting_admin_id"): "ON DELETE SET NULL from users -- severs"
     " the link to the (now-erased) requesting admin while keeping the request row itself as"
     " its own audit trail, never a separate batched step",

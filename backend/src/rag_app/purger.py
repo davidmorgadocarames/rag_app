@@ -233,7 +233,7 @@ class RunResult:
     # lockouts_purged/invites_purged above.
     alerts_sent: int = 0
     alerts_purged: int = 0
-    # ASVS V6.4.4 (block asvs-auth-recovery): admin-assisted MFA resets that became DUE
+    # ASVS V6.4.4: admin-assisted MFA resets that became DUE
     # (their wait timer elapsed) and actually ran this pass -- see
     # rag_app.mfa_reset.execute_due_requests for the per-row transaction/notice contract.
     mfa_resets_executed: int = 0
@@ -669,7 +669,7 @@ class Purger:
                 result.errors += 1
                 result.last_error = f"inactive accounts processing: {_error_class(exc)}"
             try:
-                # ASVS V6.4.4 (block asvs-auth-recovery): same Job/compose loop, no new
+                # ASVS V6.4.4: same Job/compose loop, no new
                 # Azure Job -- see rag_app.mfa_reset's own docstring for the state machine
                 # and why each due request commits in its own short transaction.
                 from rag_app.mfa_reset import run_mfa_reset_cycle

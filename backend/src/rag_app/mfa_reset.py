@@ -1,4 +1,4 @@
-"""Admin-assisted lost-MFA-factor reset (ASVS V6.4.4, block asvs-auth-recovery): the state
+"""Admin-assisted lost-MFA-factor reset (ASVS V6.4.4): the state
 machine behind the HTTP routes in ``rag_app.api.admin`` and the break-glass CLI in
 ``rag_app.admin``. Kept in its own module -- never imported into either of those two --
 because the PURGER's hourly executor (``execute_due_requests`` below, called from
@@ -24,10 +24,10 @@ only to then require someone else's approval would add a confusing extra state w
 benefit, and removes a plausible social-engineering angle (an attacker with an admin's
 password but not their MFA factor requesting a reset against that same admin).
 
-**Last remaining admin: refuse, point at break-glass (DEC-092 C5).** Checked at REQUEST time,
+**Last remaining admin: refuse, point at break-glass.** Checked at REQUEST time,
 at APPROVE time and again at EXECUTE time (status can change between any two of those steps)
 -- re-using the exact row-lock-then-count pattern ``rag_app.api.admin.admin_erase_user``'s own
-DEC-033 guard already established (lock every live admin row before counting, so two
+last-admin guard already established (lock every live admin row before counting, so two
 concurrent callers serialise on the lock instead of both reading "more than one left").
 
 **Abandoned-request TTL.** An ADMIN-target request that sits ``awaiting_approval`` for more
@@ -102,7 +102,7 @@ def _utc_now() -> dt.datetime:
 
 
 def _live_admin_ids_locked(session: Session) -> list[uuid.UUID]:
-    """Row-locks every live (non-erased) admin account -- same DEC-033 shape as
+    """Row-locks every live (non-erased) admin account -- same shape as
     ``rag_app.api.admin.admin_erase_user``'s own last-admin guard: two concurrent callers
     serialise on this lock instead of both reading "more than one left" and leaving none."""
     return list(
@@ -127,7 +127,7 @@ def create_request(
     """Caller commits. Raises :class:`SelfActionNotAllowed`, :class:`LastRemainingAdmin` or
     :class:`OpenRequestExists` -- ``rag_app.api.admin`` maps each to its own HTTP status."""
     moment = now if now is not None else _utc_now()
-    # Checked BEFORE self-request (DEC-092): the only way this HTTP route can even be
+    # Checked BEFORE self-request: the only way this HTTP route can even be
     # reached with ``target`` as the system's sole admin is a self-request (any OTHER
     # admin existing as the requester already pushes the live-admin count above one) --
     # leading with the more specific, operationally useful break-glass message rather than
@@ -276,7 +276,7 @@ def execute_due_requests(
     crash between them can never leave MFA cleared with the old sessions still live. Returns
     the number actually executed.
 
-    Re-checks last-admin status at execute time too (DEC-033 shape): if the target became
+    Re-checks last-admin status at execute time too: if the target became
     the last remaining admin since it was approved, this row is left ``waiting`` (never
     marked ``cancelled`` -- the condition may resolve later) and simply skipped; the next
     run retries it. ``deferred_ids`` excludes an already-skipped-this-call row from being
@@ -294,7 +294,9 @@ def execute_due_requests(
         if deferred_ids:
             query = query.where(MfaResetRequest.id.notin_(deferred_ids))
         row = session.scalar(
-            query.order_by(MfaResetRequest.executes_at.asc()).limit(1).with_for_update(skip_locked=True)
+            query.order_by(MfaResetRequest.executes_at.asc())
+            .limit(1)
+            .with_for_update(skip_locked=True)
         )
         if row is None:
             break
@@ -330,7 +332,7 @@ def run_mfa_reset_cycle(engine: Engine, *, now: dt.datetime | None = None) -> in
 
 
 def break_glass_reset(session: Session, *, target: User) -> bool:
-    """The local-only (DEC-092), never-over-HTTP CLI path (``rag_app.admin``) for the one
+    """The local-only, never-over-HTTP CLI path (``rag_app.admin``) for the one
     case the normal flow refuses outright: the target is the last remaining admin. There is
     no "acting admin" to record here -- whoever ran this already had direct database/
     filesystem access -- but the SAME effect as the normal flow still applies: sessions

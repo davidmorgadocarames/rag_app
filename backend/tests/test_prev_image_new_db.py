@@ -226,11 +226,11 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
     plain FILE-position window would have silently anchored AFTER later migrations' real
     class additions instead of before them. The two newest MODEL-CHANGING migrations are now
-    0024 (``departments``, block 21-B -- adds ``Department``/``UserDepartment``/
-    ``DepartmentGrantPending``) and 0026 (``mfa_reset``, block asvs-auth-recovery -- adds
+    0024 (``departments`` -- adds ``Department``/``UserDepartment``/
+    ``DepartmentGrantPending``) and 0026 (``mfa_reset`` -- adds
     ``MfaResetRequest``); this assertion slides forward (via that function) every time a
-    later block's migration actually touches `db/models.py`; a future such block's own
-    assertions need updating to match, same as THIS block did for 0021/0024 (``RequestLog``
+    later migration actually touches `db/models.py`; a future such migration's own
+    assertions need updating to match, same as THIS update did for 0021/0024 (``RequestLog``
     dropped out of the window once 0024 `Department` took its place as the newer of the two
     model-touching migrations, so the "previous image" model now has ``DataExport``/
     ``RequestLog`` again, same as it had before 0021 dropped out ``Switch``)."""

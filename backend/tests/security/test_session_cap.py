@@ -1,4 +1,4 @@
-"""Concurrent-session cap (ASVS V7.1.2, block asvs-auth-recovery): the account's OLDEST
+"""Concurrent-session cap (ASVS V7.1.2): the account's OLDEST
 session is evicted once ``Settings.max_sessions_per_account`` is already reached -- the NEW
 session from the login that triggers it always still succeeds."""
 
@@ -34,7 +34,7 @@ def _make_user(engine: Engine) -> uuid.UUID:
 def test_the_11th_login_leaves_exactly_the_cap_sessions_oldest_gone(
     db_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """T15.24.4's own done-when: the 11th login (cap is 10) leaves exactly 10 sessions,
+    """The 11th login (cap is 10) leaves exactly 10 sessions,
     the OLDEST gone, with an audit row and the new session flagged for the one-time
     Sessions-page notice."""
     monkeypatch.setenv("MAX_SESSIONS_PER_ACCOUNT", "10")

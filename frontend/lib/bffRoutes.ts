@@ -116,7 +116,7 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "POST", pattern: /^\/admin\/users\/[^/]+\/departments$/ },
   { method: "POST", pattern: /^\/admin\/users\/[^/]+\/departments\/[^/]+\/approve$/ },
   { method: "DELETE", pattern: /^\/admin\/users\/[^/]+\/departments\/[^/]+$/ },
-  // ASVS V6.4.4 (block asvs-auth-recovery): admin-assisted lost-MFA-factor reset -- same
+  // ASVS V6.4.4: admin-assisted lost-MFA-factor reset -- same
   // discipline as every other admin route above (require_permission_and_mfa + CSRF on the
   // backend; this allow-list only decides what reaches it at all).
   { method: "POST", pattern: /^\/admin\/users\/[^/]+\/mfa-reset\/request$/ },

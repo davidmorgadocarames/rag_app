@@ -139,7 +139,7 @@ def create_session(
     declared as a mapped attribute, only read/written through ``text()`` (the purger/erasure
     modules already do most of their own work this way).
 
-    ASVS V7.1.2 (block asvs-auth-recovery): evicts the OLDEST live session first when
+    ASVS V7.1.2: evicts the OLDEST live session first when
     ``user`` already has ``Settings.max_sessions_per_account`` of them -- the NEW session
     below is always still created (an 11th login always succeeds; only an OLD one is
     evicted)."""
@@ -167,12 +167,12 @@ def create_session(
 
 
 def _evict_oldest_session_over_cap(session: Session, user_id: uuid.UUID) -> bool:
-    """ASVS V7.1.2 (block asvs-auth-recovery): row-locks every LIVE session of ``user_id``
-    (DEC-033 shape, same "lock before counting" pattern ``rag_app.api.admin.
+    """ASVS V7.1.2: row-locks every LIVE session of ``user_id``
+    (same "lock before counting" pattern ``rag_app.api.admin.
     admin_erase_user``'s last-admin guard uses) and, once the count already reaches
     ``Settings.max_sessions_per_account``, deletes the single OLDEST one (by ``created_at``
-    -- a deliberately creation-time, not ``last_seen_at``, ordering: the brief's own wording
-    is "the OLDEST is closed", and ordering by ``last_seen_at`` would let an attacker keep
+    -- a deliberately creation-time, not ``last_seen_at``, ordering: "the OLDEST is closed",
+    and ordering by ``last_seen_at`` would let an attacker keep
     their own session "freshest" to force a legitimate, older one out instead, or vice
     versa). Returns whether a row was actually evicted (``create_session`` stores this on
     the NEW row so ``GET /account/sessions`` can show a one-time notice).
@@ -342,7 +342,7 @@ def list_sessions(session: Session, user_id: uuid.UUID) -> list[UserSession]:
 
 
 def clear_session_cap_notice(session: Session, raw: str) -> bool:
-    """ASVS V7.1.2 (block asvs-auth-recovery): atomically reads-and-clears the ONE-TIME
+    """ASVS V7.1.2: atomically reads-and-clears the ONE-TIME
     ``evicted_other_on_create`` flag of the live session named by ``raw`` -- ``True`` iff it
     WAS set (the caller, ``rag_app.api.auth.account_sessions``, only shows the notice when
     this returns ``True``). One ``UPDATE ... WHERE evicted_other_on_create`` statement, not

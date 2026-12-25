@@ -1,4 +1,4 @@
-"""Admin-assisted lost-MFA-factor reset (ASVS V6.4.4, block asvs-auth-recovery): the HTTP
+"""Admin-assisted lost-MFA-factor reset (ASVS V6.4.4): the HTTP
 routes in ``rag_app.api.admin``, the executor (``rag_app.mfa_reset.execute_due_requests``)
 and the break-glass CLI (``rag_app.admin``). Same cookie/CSRF harness as
 ``test_admin_departments.py``.
@@ -284,7 +284,7 @@ def _retire_every_live_admin(engine: Engine) -> None:
 def test_last_remaining_admin_is_refused_over_http_and_points_to_break_glass(
     api_env: Engine,
 ) -> None:
-    """DEC-092 C5: the only way this HTTP route is EVER reached with the target being the
+    """The only way this HTTP route is EVER reached with the target being the
     system's sole admin is a self-request (any OTHER admin existing as the requester
     already pushes the live-admin count above one -- ``rag_app.mfa_reset`` checks this
     BEFORE the self-request check for exactly that reason: it is the more specific,

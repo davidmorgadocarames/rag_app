@@ -28,6 +28,9 @@ export default function AccountSessionsPage() {
   const [sessions, setSessions] = useState<AccountSession[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loggedOutEverywhere, setLoggedOutEverywhere] = useState(false);
+  // ASVS V7.1.2 (block asvs-auth-recovery): "an older session was signed out because you
+  // reached the session limit" -- shown once, from the backend's own one-time flag.
+  const [sessionCapNotice, setSessionCapNotice] = useState(false);
 
   function handleError(err: unknown) {
     // T15.9.5: a forced-change session goes to /change-password, never /login.
@@ -56,7 +59,10 @@ export default function AccountSessionsPage() {
     // Same "CSR re-check" pattern as /account (T12.1.9): the middleware already redirected
     // a visitor with no session cookie at all before this ever renders.
     listSessions()
-      .then((res) => setSessions(res.sessions))
+      .then((res) => {
+        setSessions(res.sessions);
+        setSessionCapNotice(res.session_cap_notice);
+      })
       .catch(handleError);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- handleError is stable enough here
   }, [router]);
@@ -98,6 +104,12 @@ export default function AccountSessionsPage() {
       </h1>
 
       {error && <p className="text-sm text-vault-danger-text">{error}</p>}
+
+      {sessionCapNotice && (
+        <p className="text-sm text-vault-amber" role="status" data-testid="session-cap-notice">
+          An older session was signed out because you reached the session limit.
+        </p>
+      )}
 
       {sessions === null && <p className="text-sm text-vault-steel">Loading…</p>}
 

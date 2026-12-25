@@ -1104,7 +1104,7 @@ def account_sessions(
     without the backend ever handing back anything the raw cookie value could be
     reconstructed from -- the row's own hashed ``id`` is already a one-way digest.
 
-    ASVS V7.1.2 (block asvs-auth-recovery): ``session_cap_notice`` is read-and-cleared
+    ASVS V7.1.2: ``session_cap_notice`` is read-and-cleared
     (``clear_session_cap_notice``, X10) on the CURRENT session only -- a page refresh never
     shows it twice."""
     cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)

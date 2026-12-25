@@ -1,13 +1,14 @@
-"""mfa_reset_requests + sessions.evicted_other_on_create (ASVS V6.4.4/V7.1.2, block
-asvs-auth-recovery).
+"""mfa_reset_requests + sessions.evicted_other_on_create (ASVS V6.4.4/V7.1.2): the
+admin-assisted lost-MFA-factor reset workflow table and the concurrent-session-cap
+eviction notice column.
 
 Revision ID: 0026_mfa_reset
 Revises: 0025_conversation_model
 Create Date: 2026-12-25
 
-Written against `next`'s head at the time this block started (0025_conversation_model); the
-merge script (`tools/ops/wt_merge.sh`, DEC-075) renumbers this onto `next`'s ACTUAL head at
-merge time if another block has landed a migration there first -- never renumbered by hand.
+Written against `next`'s head at the time this migration was created
+(0025_conversation_model); the merge tooling renumbers this onto `next`'s ACTUAL head at
+merge time if another change has landed a migration there first -- never renumbered by hand.
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new table and one new
 column (boolean, ``DEFAULT false``) on an existing table -- no existing column changes shape,

@@ -1530,13 +1530,14 @@ def admin_list_users(
                     requested_at=grant.requested_at,
                 )
             )
-    # ASVS V6.4.4 (block asvs-auth-recovery): same "constant queries per page" discipline
-    # (DA-21-B-9) as pending_by_user above -- one extra query for this whole page, never
-    # one per row.
+    # ASVS V6.4.4: same "constant queries per page" discipline as pending_by_user above --
+    # one extra query for this whole page, never one per row.
     mfa_reset_pending_by_user: dict[uuid.UUID, tuple[str, str]] = {}
     if users:
         for req_id, target_user_id, reset_status in session.execute(
-            select(MfaResetRequest.id, MfaResetRequest.target_user_id, MfaResetRequest.status).where(
+            select(
+                MfaResetRequest.id, MfaResetRequest.target_user_id, MfaResetRequest.status
+            ).where(
                 MfaResetRequest.target_user_id.in_([u.id for u in users]),
                 MfaResetRequest.status.in_(MFA_RESET_OPEN_STATUSES),
             )
@@ -1782,7 +1783,7 @@ def admin_remove_department(
     return MessageResponse(detail="Department membership updated.")
 
 
-# --- ASVS V6.4.4: admin-assisted lost-MFA-factor reset (block asvs-auth-recovery) ----------
+# --- ASVS V6.4.4: admin-assisted lost-MFA-factor reset --------------------------------------
 # See rag_app.mfa_reset for the state machine these two routes drive; the executor that
 # actually clears MFA once a request's wait timer elapses rides the hourly purger (rag_app.
 # mfa_reset.run_mfa_reset_cycle, called from rag_app.purger.Purger.run) -- there is no
@@ -1809,11 +1810,11 @@ def admin_remove_department(
 def admin_mfa_reset_request(
     user_id: uuid.UUID, admin: CurrentUserDep, session: SessionDep
 ) -> MfaResetRequestOut:
-    """ASVS V6.4.4 (DEC-156 Q2): requests an admin-assisted MFA reset for ``user_id``. A
+    """ASVS V6.4.4: requests an admin-assisted MFA reset for ``user_id``. A
     non-admin target's wait timer starts immediately; an ADMIN target needs a second,
     different admin to approve it first (``admin_mfa_reset_approve`` below). An admin may
     not request a reset of their OWN account (403) -- ask another admin instead. The target
-    being the only remaining admin is refused outright (403, DEC-092) -- only the local
+    being the only remaining admin is refused outright (403) -- only the local
     break-glass CLI (``python -m rag_app.admin mfa-reset``) may reset that account."""
     target = session.get(User, user_id)
     if target is None or target.deleted_at is not None:

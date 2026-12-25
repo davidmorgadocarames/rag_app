@@ -2302,3 +2302,90 @@ checks could not reach):**
   one-account-per-concurrent-consumer pattern fix round 1 already used for
   `E2E_SESSIONS_ADMIN_EMAIL`/`E2E_NONADMIN_ENROLL_EMAIL` — `wakeup.spec.ts` itself keeps its
   original account, now used by that one file alone.
+
+## Admin-assisted lost-MFA-factor reset + concurrent-session cap (ASVS V6.4.4/V7.1.2)
+
+Closes `ASVS_L2_MATRIX.md` V6.4.4 ("not met" → `met`) and V7.1.2 ("not met" → `met`). Before
+this the app had no lost-MFA-factor path at all (the self-service password reset never
+touched `UserMfa`) and no concurrent-session cap.
+
+### Decision — the reset is a state machine, not a flag (`rag_app.mfa_reset`)
+
+`MfaResetRequest.status` is an explicit, small vocabulary (`awaiting_approval` / `waiting` /
+`executed` / `cancelled`), never implicit from which columns are `NULL` — a non-admin
+target's wait starts immediately (`waiting`); an admin target needs a SECOND, different
+admin to approve first (`awaiting_approval` until then). The domain logic lives in its own
+module, never imported into the admin API router or the CLI directly, so the executor (run
+from the hourly purger) never pulls `fastapi` onto its import chain — the slim Jobs image
+has no FastAPI installed.
+
+**Check ordering (request time): last-admin BEFORE self-request.** The only way the HTTP
+route is ever reached with the target being the system's sole admin is a self-request (any
+other admin existing as the requester already pushes the live-admin count above one) — the
+last-admin check runs first so that case gets the more specific, operationally useful
+break-glass message rather than the generic "ask another admin" one (there is no other
+admin to ask). A consequence, confirmed in review, not a bug: for two DIFFERENT accounts
+(a real requester, a real target), the last-admin refusal can structurally never fire at
+request time — the requester being a live admin already means the count is at least two.
+The SAME property holds at approve time (a real, distinct approving admin existing already
+implies the count is at least two); the execute-time re-check is where this condition
+actually matters for real, since admin accounts can be erased BETWEEN approval and
+execution (tested: the mid-flight last-admin case in the MFA-reset test suite).
+
+**One audit row per effect, not two.** The existing "revoke every session" helper already
+writes its own session-revoked audit row with a fixed, generic reason; calling it from the
+executor/break-glass path would have produced a SECOND, redundant row for the same event.
+A private helper inside the reset module does the same delete directly and writes exactly
+one row with the caller's own reason (clearing an admin-assisted reset vs. a break-glass
+one) instead.
+
+**The executor rides the hourly purger, not a new Azure Job** (same try/except isolation as
+the alerts/inactive-accounts sweeps already there) — a per-feature, stage-gated job-step
+registry exists elsewhere in this codebase and was considered, but not used here: that
+registry's gating is for a feature that can be dormant/launched/retired, and this executor
+is a core, always-on security control with no such lifecycle; using it would have required
+wiring that registry into the purger's run loop for the first time anyway, with no benefit
+over calling the function directly.
+
+### Decision — session cap: lock the whole set, then decide (ASVS V7.1.2)
+
+The eviction helper reuses the exact lock-before-count shape an existing admin last-admin
+guard elsewhere in this codebase already established: every live session row of the
+account is locked before counting, so two logins landing together serialise on the lock and
+each evicts a DIFFERENT row once unblocked, rather than both reading "at the cap" from a
+stale, unlocked count and together leaving the account above or below it. Ordered by
+creation time, never last-activity time — ordering by activity would let an attacker keep
+their own session "freshest" to force a legitimate, genuinely older session out instead
+(tested explicitly).
+
+The one-time Sessions-page notice (a plain boolean column on the session row, read-and-
+cleared by the sessions list endpoint) is carried on the NEW session's own row, not a
+login-response field — a session the cap evicted is gone by definition, so the only place
+left to show "this happened" is the surviving, new session the eviction made room for.
+
+### Self-reported boundaries
+
+- **The default wait (a short figure, the user's own explicit decision) interacts with the
+  hourly executor cadence.** A `waiting` request only actually executes the next time the
+  purger fires — potentially up to an hour after its timer elapsed, not immediately after.
+  The wait itself still runs (and is still enforced server-side, re-checked at execute
+  time, never trusted from a stale read), but the admin-facing "scheduled" status and the
+  account's own notice e-mail can both lag well past the nominal wait. Not fixed here — the
+  decision was about the wait duration, not the executor's polling interval; tightening the
+  timing would need either a dedicated scheduler or a database-level notify mechanism, both
+  out of scope here.
+- **The admin UI's new "MFA reset" column has no mockup.** Reuses the existing underlined
+  text-link button pattern already used for the department approve/cancel actions on the
+  same page (no new colour, spacing or layout invented) — this is a placeholder the user
+  should confirm or replace, not a final design decision.
+- **No e2e spec was written for this change.** A full end-to-end spec would need a SECOND
+  seeded admin account (the approving admin) wired into the e2e seeding step — a file
+  outside this change's own scope, and e2e itself only ever runs inside the full gate, which
+  this pass does not run. Backend coverage (a dedicated reset-flow suite and a dedicated
+  session-cap suite) exercises the full state machine, the HTTP routes, the break-glass CLI
+  and the session cap directly; the BFF allow-list and the admin page's own typed client are
+  covered by lightweight script-level guards. Flagged for a follow-up to add the seeding
+  wiring before a real e2e run.
+- **The concurrent-session cap stays its own setting**, not folded into the request-rate
+  limiter elsewhere in this codebase — a DB-row eviction on login and a request-rate token
+  bucket are different mechanisms. No code collision today.

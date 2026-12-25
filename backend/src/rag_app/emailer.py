@@ -209,7 +209,7 @@ def send_password_reset_unknown_account_email(to_email: str) -> None:
 
 
 def send_mfa_reset_notice_email(to_email: str) -> None:
-    """ASVS V6.4.4 (block asvs-auth-recovery): sent when an admin-assisted (or break-glass)
+    """ASVS V6.4.4: sent when an admin-assisted (or break-glass)
     MFA reset actually executes -- to the ACCOUNT's own address only, NEVER the requesting or
     approving admin's (``rag_app.mfa_reset`` is the only caller, always with the target's own
     email). Every session was just revoked and re-enrolment is required at the next login --

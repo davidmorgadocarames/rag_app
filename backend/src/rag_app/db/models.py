@@ -285,7 +285,7 @@ class UserSession(Base):
         DateTime(timezone=True), nullable=True
     )
     device_hint: Mapped[str | None] = mapped_column(String, nullable=True)
-    # ASVS V7.1.2 (block asvs-auth-recovery): set when THIS row's own creation evicted the
+    # ASVS V7.1.2: set when THIS row's own creation evicted the
     # account's oldest session for having reached MAX_SESSIONS_PER_ACCOUNT. GET /account/
     # sessions clears it the first time it is read (one-time notice, same convention as a
     # recovery code shown once) -- rag_app.sessions.create_session is the only writer.
@@ -869,7 +869,7 @@ class DepartmentGrantPending(Base):
 
 
 class MfaResetRequest(Base):
-    """Admin-assisted lost-MFA-factor reset (0026, ASVS V6.4.4, block asvs-auth-recovery): a
+    """Admin-assisted lost-MFA-factor reset (ASVS V6.4.4): a
     short-lived workflow object, not account state -- that is why this is its own table
     rather than new columns on ``UserMfa`` (``rag_app.mfa_reset`` is the single writer of the
     state machine below; see that module for the transition rules).

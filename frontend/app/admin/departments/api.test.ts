@@ -14,10 +14,12 @@ import { isAllowedUpstreamPath } from "../../../lib/bffRoutes.ts";
 
 import {
   adminApproveDepartment,
+  adminApproveMfaReset,
   adminAssignDepartment,
   adminListDepartments,
   adminListUsers,
   adminRemoveDepartment,
+  adminRequestMfaReset,
 } from "./api.ts";
 
 interface CapturedRoute {
@@ -54,6 +56,8 @@ const ROUTE_CALLS: Record<string, () => Promise<unknown>> = {
   adminAssignDepartment: () => adminAssignDepartment("user-1", "dept-1"),
   adminApproveDepartment: () => adminApproveDepartment("user-1", "dept-1"),
   adminRemoveDepartment: () => adminRemoveDepartment("user-1", "dept-1"),
+  adminRequestMfaReset: () => adminRequestMfaReset("user-1"),
+  adminApproveMfaReset: () => adminApproveMfaReset("user-1", "request-1"),
 };
 
 test("every route this page's api.ts calls is on the BFF allow-list", async () => {
@@ -72,6 +76,8 @@ test("every route this page's api.ts calls is on the BFF allow-list", async () =
     "GET /admin/users",
     "POST /admin/users/user-1/departments",
     "POST /admin/users/user-1/departments/dept-1/approve",
+    "POST /admin/users/user-1/mfa-reset/request",
+    "POST /admin/users/user-1/mfa-reset/request-1/approve",
   ]);
 });
 

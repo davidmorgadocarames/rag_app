@@ -16,9 +16,11 @@ import {
   type AdminUserOut,
   type DepartmentOut,
   adminApproveDepartment,
+  adminApproveMfaReset,
   adminAssignDepartment,
   adminListUsers,
   adminRemoveDepartment,
+  adminRequestMfaReset,
 } from "./api";
 
 function Th({ children }: { children: React.ReactNode }) {
@@ -141,6 +143,34 @@ function UserRow({
         )}
         {error && <p className="mt-1 text-xs text-vault-danger-text">{error}</p>}
       </td>
+      <td className="px-1.5 py-2 text-xs">
+        {user.mfa_reset_pending === "awaiting_approval" && user.mfa_reset_request_id ? (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-vault-amber-bright">awaiting a second admin</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                run(() => adminApproveMfaReset(user.id, user.mfa_reset_request_id as string))
+              }
+              className="cursor-pointer text-vault-amber-bright underline disabled:opacity-50"
+            >
+              approve
+            </button>
+          </span>
+        ) : user.mfa_reset_pending === "waiting" ? (
+          <span className="text-vault-text-muted">reset scheduled</span>
+        ) : (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => run(() => adminRequestMfaReset(user.id))}
+            className="cursor-pointer text-vault-danger-text underline disabled:opacity-50"
+          >
+            Reset MFA
+          </button>
+        )}
+      </td>
     </tr>
   );
 }
@@ -191,6 +221,7 @@ export default function DepartmentsAdmin({
             <Th>Email</Th>
             <Th>Role</Th>
             <Th>Departments</Th>
+            <Th>MFA reset</Th>
           </tr>
         </thead>
         <tbody>

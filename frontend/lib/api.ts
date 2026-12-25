@@ -348,6 +348,10 @@ export interface AccountSession {
 
 export interface AccountSessionsResponse {
   sessions: AccountSession[];
+  // ASVS V7.1.2 (block asvs-auth-recovery): true exactly once -- when THIS session's own
+  // creation evicted the account's oldest session for reaching the concurrent-session
+  // cap. The backend clears the underlying one-time flag the moment this is read.
+  session_cap_notice: boolean;
 }
 
 export function listSessions(wake: WakeHooks = {}): Promise<AccountSessionsResponse> {

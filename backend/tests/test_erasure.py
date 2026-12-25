@@ -123,7 +123,7 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # same shape as user_departments above. The requesting-admin side is cascade-only
         # (see the exempt set below).
         "department_grants_pending",
-        # ASVS V6.4.4 (0026, block asvs-auth-recovery): target_user_id's own step, same
+        # ASVS V6.4.4: target_user_id's own step, same
         # "still explicit" shape as the FK steps above -- before users.
         "mfa_reset_requests",
         "users",
@@ -141,7 +141,7 @@ def test_the_registry_is_leaf_first_with_users_last() -> None:
         # department_grants_pending.requested_by_admin_id (0024, block 21-B): ON DELETE
         # CASCADE from users, same shape as stream_tasks.conversation_id above.
         ("department_grants_pending", "requested_by_admin_id"),
-        # mfa_reset_requests' two admin-id columns (0026, block asvs-auth-recovery): ON
+        # mfa_reset_requests' two admin-id columns: ON
         # DELETE SET NULL from users -- see erasure.py's own comment for why (an executed
         # request is kept as its own audit trail, only the link to the now-gone admin is
         # severed).
@@ -672,7 +672,7 @@ def test_the_purger_removes_everything_leaf_first_in_batches(
         # (never auto-backfilled after the fact) and no four-eyes request either.
         "user_departments": 0,
         "department_grants_pending": 0,
-        # ASVS V6.4.4 (0026, block asvs-auth-recovery): this user never had an open or
+        # ASVS V6.4.4: this user never had an open or
         # executed MFA-reset request.
         "mfa_reset_requests": 0,
         "users": 1,

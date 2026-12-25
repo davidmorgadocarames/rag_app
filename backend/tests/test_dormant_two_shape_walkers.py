@@ -77,7 +77,7 @@ _NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         ("POST", "/admin/users/{user_id}/departments"),
         ("POST", "/admin/users/{user_id}/departments/{department_id}/approve"),
         ("DELETE", "/admin/users/{user_id}/departments/{department_id}"),
-        # ASVS V6.4.4 (block asvs-auth-recovery): see test_ownership_route_walker.py's own
+        # ASVS V6.4.4: see test_ownership_route_walker.py's own
         # copy of these two entries for the full reason (admin-only, no per-requester owner).
         ("POST", "/admin/users/{user_id}/mfa-reset/request"),
         ("POST", "/admin/users/{user_id}/mfa-reset/{request_id}/approve"),

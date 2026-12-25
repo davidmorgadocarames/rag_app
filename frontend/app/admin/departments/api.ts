@@ -31,12 +31,14 @@ export interface AdminUserOut {
   role: string;
   departments: DepartmentOut[];
   pending_grants: AdminPendingGrantOut[];
-  // ASVS V6.4.4 (block asvs-auth-recovery): this account's own open MFA-reset request
-  // status ("awaiting_approval"/"waiting"), or null when it has no open request.
+  // ASVS V6.4.4: this account's own open MFA-reset request --
+  // status ("awaiting_approval"/"waiting") and its id (needed by the approve button), or
+  // both null when it has no open request.
   mfa_reset_pending: string | null;
+  mfa_reset_request_id: string | null;
 }
 
-// ASVS V6.4.4 (block asvs-auth-recovery): request/approve an admin-assisted MFA reset.
+// ASVS V6.4.4: request/approve an admin-assisted MFA reset.
 export interface MfaResetRequestOut {
   request_id: string;
   status: string;

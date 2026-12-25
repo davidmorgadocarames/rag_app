@@ -21,7 +21,7 @@ for the operator to copy -- erase it afterwards through the normal `DELETE /acco
 (self-service, multiple accounts, reset-on-demand) stays in 18.1.2; this is only the
 "create one before a demo" step the 12b runbook procedure drives.
 
-``mfa-reset`` (ASVS V6.4.4, DEC-092 C5, block asvs-auth-recovery) is the break-glass path
+``mfa-reset`` (ASVS V6.4.4) is the break-glass path
 for the ONE case the normal admin-assisted reset (``POST /admin/users/{id}/mfa-reset/
 request``) refuses outright: the target is the only remaining admin account, so there is no
 second admin left to approve anything. Local, offline, direct-database-access only --
@@ -153,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     demo.add_argument("--email", help="omit to be prompted")
     mfa_reset = sub.add_parser(
         "mfa-reset",
-        help="break-glass MFA reset for the last remaining admin (local only, DEC-092 C5)",
+        help="break-glass MFA reset for the last remaining admin (local only)",
     )
     mfa_reset.add_argument("--email", help="omit to be prompted")
     args = parser.parse_args(argv)

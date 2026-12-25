@@ -171,7 +171,7 @@ class AccountSessionOut(BaseModel):
 
 
 class AccountSessionsResponse(BaseModel):
-    # ASVS V7.1.2 (block asvs-auth-recovery): True exactly once -- when the CURRENT
+    # ASVS V7.1.2: True exactly once -- when the CURRENT
     # session's own creation evicted the account's oldest session for having reached
     # the concurrent-session cap. rag_app.api.auth.account_sessions clears the underlying
     # one-time flag the moment it is read (same "shown once" convention as a recovery
@@ -593,7 +593,7 @@ class AdminUserOut(BaseModel):
     role: str
     departments: list[DepartmentOut]
     pending_grants: list[AdminPendingGrantOut]
-    # ASVS V6.4.4 (block asvs-auth-recovery): this account's own open MFA-reset request --
+    # ASVS V6.4.4: this account's own open MFA-reset request --
     # status ("awaiting_approval"/"waiting") and its id (needed by the approve button), or
     # both None when it has no open request.
     mfa_reset_pending: str | None = None
@@ -602,7 +602,7 @@ class AdminUserOut(BaseModel):
 
 class MfaResetRequestOut(BaseModel):
     """Response for both ``POST /admin/users/{user_id}/mfa-reset/request`` and its
-    ``.../approve`` counterpart (ASVS V6.4.4, block asvs-auth-recovery) -- ``status`` is the
+    ``.../approve`` counterpart (ASVS V6.4.4) -- ``status`` is the
     request's current state in ``rag_app.mfa_reset``'s small vocabulary."""
 
     request_id: str
