@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import hashlib
 import json
 import re
 import shutil
@@ -713,20 +715,20 @@ def test_docker_compose_is_no_longer_path_allow_listed_whole() -> None:
 
 
 def test_fixture_allowlist_entries_are_scoped_per_path_not_global() -> None:
-    """DEBT-086(1): every fixture-literal allowlist entry (everything except the
-    SealedSecret ciphertext VALUE-SHAPE rule, which is deliberately shape-based, and the
-    bare `.env.example` whole-file exemption) must use `condition = "and"` with a non-empty
-    `paths` OR `commits` list -- the bug this fixes is a single global `[allowlist]` table
-    whose default "OR" condition let any of its `regexes` through at ANY path in the repo.
-    A `commits`-scoped entry (one historical placeholder-credential commit in the key-
-    recovery test file) is scoped even narrower than by path, on purpose: it never has to
-    spell out that file's name in this allowlist at all (test_key_recovery.py's own
-    `test_gitleaks_allowlist_is_not_widened_for_recovery` guards exactly that)."""
-    scoped_exceptions = {"{300,}", r"\.env\.example$"}
+    """Every allowlist entry -- including the SealedSecret ciphertext rule and
+    `.env.example`'s own placeholder, neither of which used to be scoped this way -- must
+    use `condition = "and"` with a non-empty `paths` OR `commits` list -- the bug this
+    guards against is a single global `[allowlist]` table (or a bare whole-file/whole-shape
+    entry) whose default "OR" condition, or missing path check, let a `regexes` entry
+    through at ANY path in the repo. A `commits`-scoped entry (one historical placeholder-
+    credential commit in the key-recovery test file) is scoped even narrower than by path,
+    on purpose: it never has to spell out that file's name in this allowlist at all
+    (test_key_recovery.py's own `test_gitleaks_allowlist_is_not_widened_for_recovery`
+    guards exactly that)."""
     checked = 0
     for entry in GITLEAKS_CONFIG["allowlists"]:
         regexes = entry.get("regexes", [])
-        if not regexes or any(marker in r for r in regexes for marker in scoped_exceptions):
+        if not regexes:
             continue
         assert entry.get("condition") == "and", entry
         assert entry.get("paths") or entry.get("commits"), entry
@@ -734,7 +736,7 @@ def test_fixture_allowlist_entries_are_scoped_per_path_not_global() -> None:
     assert checked >= 10  # sanity: the real fixture entries were actually iterated
 
 
-# --- DA-15-E2-1 fix round: sealed-secrets allow-list is field-targeted, not path-wide -----
+# --- sealed-secrets allow-list: path AND value-shape scoped, never one without the other -----
 
 
 def _pinned_gitleaks_rev() -> str | None:
@@ -870,76 +872,80 @@ SEALED_SECRETS_MANIFEST = (
 )
 
 
-def _sealed_secrets_value_shape_regex() -> re.Pattern[str]:
+def _sealed_secrets_line_shape_regex() -> re.Pattern[str]:
     entry = _find_allowlist_entry("{300,}")
     (pattern,) = (r for r in entry["regexes"] if "{300,}" in r)
     return re.compile(pattern)
 
 
-def test_sealed_secrets_is_no_longer_path_allow_listed_whole() -> None:
-    """DA-15-E2-1: the blanket, unanchored path exemption (`sealed-secrets.*\\.yaml$`) is
-    gone -- the exact whole-file pattern DEBT-028 point (1) removed for docker-compose.yml."""
-    all_paths = [p for entry in GITLEAKS_CONFIG["allowlists"] for p in entry.get("paths", [])]
-    assert not any("sealed-secret" in p for p in all_paths)
+def test_sealed_secrets_allowlist_is_scoped_to_the_real_manifest_path() -> None:
+    """The SealedSecret ciphertext allow-list is scoped by BOTH path (the one real manifest,
+    never any other file) AND line shape (an `Ag`-prefixed 300+ char base64 run) -- a long
+    base64 run anywhere else in the repo, or a non-`Ag`-prefixed value in this same file,
+    is never exempted. Fails on a config that allow-lists the shape at any path (the
+    previous design here) or the whole file regardless of content."""
+    entry = _find_allowlist_entry("{300,}")
+    assert entry.get("condition") == "and", entry
+    assert entry.get("paths"), entry
+    assert all("sealed-secret" in p for p in entry["paths"])
+    rule = _sealed_secrets_line_shape_regex()
+    assert not rule.search("not_a_key: " + "A" * 400)  # no Ag prefix -> never allowed
+    assert rule.search("some_key: Ag" + "A" * 400)
 
 
 def test_sealed_secrets_allowlist_regex_matches_every_real_ciphertext_value() -> None:
-    """The new value-shape regex allow-lists exactly what the old path exemption allowed:
-    every live `encryptedData` ciphertext value in the real manifest.
-
-    16a-s3-auth fix round 2: parses real YAML (`spec.encryptedData` per SealedSecret document)
-    instead of a bare 4-space-indent `key: value` regex over the raw text -- the old regex also
-    matched unrelated 4-space-indented fields that happen to share that indent by coincidence
-    (e.g. a SealedSecret's own `template.type: Opaque`, present on the 3 SealedSecrets
-    `scripts/k8s/seal-seaweedfs-identities.sh` generates but not on the 2 pre-existing ones),
-    which is never ciphertext and was never meant to be checked against this rule."""
-    rule = _sealed_secrets_value_shape_regex()
+    """The line-shape regex allow-lists exactly what the manifest actually carries: every
+    live `encryptedData` ciphertext value, each rendered as gitleaks would see it on its own
+    source line (`key: value`)."""
+    rule = _sealed_secrets_line_shape_regex()
     manifest = SEALED_SECRETS_MANIFEST.read_text(encoding="utf-8")
-    values = [
-        v
+    pairs = [
+        (k, v)
         for doc in yaml.safe_load_all(manifest)
         if doc
-        for v in doc.get("spec", {}).get("encryptedData", {}).values()
+        for k, v in doc.get("spec", {}).get("encryptedData", {}).items()
     ]
-    assert len(values) >= 10  # sanity: the manifest's 5 SealedSecrets were actually parsed
-    assert all(rule.search(v) for v in values)
+    assert len(pairs) >= 10  # sanity: the manifest's SealedSecrets were actually parsed
+    assert all(rule.search(f"{k}: {v}") for k, v in pairs)
 
 
 def test_sealed_secrets_allowlist_regex_does_not_match_a_real_secret_shape() -> None:
-    """The value-shape regex must never accidentally allow-list a real secret this repo's
-    own rules/fixtures produce -- all far shorter than the 300-char floor."""
-    rule = _sealed_secrets_value_shape_regex()
-    assert not rule.search("Sup3rSecretPW9!@db.example.com")
-    assert not rule.search("aVeryLongRandomSecretValue1234567890")
-    assert not rule.search(Fernet.generate_key().decode())
+    """The line-shape regex must never accidentally allow-list a real secret this repo's
+    own rules/fixtures produce -- all far shorter than the 300-char floor, and none
+    `Ag`-prefixed."""
+    rule = _sealed_secrets_line_shape_regex()
+    assert not rule.search("DB_PASSWORD: Sup3rSecretPW9!@db.example.com")
+    assert not rule.search("JWT_SECRET: aVeryLongRandomSecretValue1234567890")
+    assert not rule.search(f"DATA_MASTER_KEY: {Fernet.generate_key().decode()}")
 
 
-@needs_gitleaks_binary
-def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
-    tmp_path: Path,
-) -> None:
-    """DA-15-E2-1's own ask: a real-looking secret placed in a sealed-secret file OUTSIDE
-    `encryptedData` is still detected -- run the REAL gitleaks binary against the project's
-    real `.gitleaks.toml`, the way `scripts/gate.sh`'s `step_gitleaks` does. Fails on the old
-    code (the blanket path allow-list exempted the whole file, this secret included)."""
-    manifest = SEALED_SECRETS_MANIFEST.read_text(encoding="utf-8")
-    fresh_key = Fernet.generate_key().decode()
-    injected = manifest + (
-        "\n# DA-15-E2-1 test fixture: a real-looking secret that was NEVER run through"
-        " kubeseal (the mistake the old blanket path allow-list would have hidden forever).\n"
-        f"DATA_MASTER_KEY={fresh_key}\n"
-    )
-    target_dir = tmp_path / "manifest"
-    target_dir.mkdir()
-    (target_dir / "sealed-secrets.yaml").write_text(injected, encoding="utf-8")
-    report_path = tmp_path / "report.json"
+def _run_gitleaks_git(repo_dir: Path, report_path: Path) -> list[dict[str, Any]]:
+    """Commits whatever is already written under `repo_dir` into a throwaway git repo and
+    scans it with the REAL gitleaks binary's `git` subcommand -- the same subcommand
+    `.pre-commit-config.yaml`'s `gitleaks`/`gitleaks-history` hooks run (`gitleaks git
+    --pre-commit --staged` / `gitleaks git ... .`), never `gitleaks dir`: path-scoped
+    allowlist entries are matched against the path git itself reports for each change,
+    which only the `git` subcommand reproduces faithfully."""
     gitleaks = _find_gitleaks_binary()
     assert gitleaks is not None
+    git_env = ["-c", "user.email=gitleaks-test@example.com", "-c", "user.name=gitleaks-test"]
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", *git_env, "add", "-A"], cwd=repo_dir, check=True, capture_output=True, text=True
+    )
+    subprocess.run(
+        ["git", *git_env, "commit", "-q", "-m", "test fixture"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     subprocess.run(
         [
             str(gitleaks),
-            "dir",
-            str(target_dir),
+            "git",
+            "--no-banner",
+            ".",
             "--config",
             str(REPO_ROOT / ".gitleaks.toml"),
             "--report-format",
@@ -948,19 +954,106 @@ def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
             str(report_path),
             "--exit-code",
             "0",
-            "--no-banner",
         ],
+        cwd=repo_dir,
         check=True,
         capture_output=True,
         text=True,
         timeout=60,
     )
-    findings = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
+    return json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else []
+
+
+def _deterministic_high_entropy_blob(label: str, nbytes: int) -> str:
+    """A fixed (never random) base64 value, long/high-entropy enough to represent a pasted
+    secret, built from a hash of `label` rather than `os.urandom` -- a random draw made these
+    detection tests genuinely flaky: gitleaks' own default `generic-api-key` rule suppresses a
+    match whose captured value happens to CONTAIN one of ~1450 common-word "stopwords" (noise
+    reduction against English text that merely looks key-like), and a long enough random base64
+    string has a real, measured chance (about 10% at 320 chars, about 40% at 2000 chars -- the
+    longer the blob, the more chances for a coincidental hit) of containing one by pure luck.
+    `label` was chosen, once, by checking the derived value offline against that same stopword
+    list; it is not itself secret-shaped so it never trips gitleaks scanning this source file."""
+    raw = b""
+    counter = 1
+    while len(raw) < nbytes:
+        raw += hashlib.sha256(f"{label}{counter}".encode()).digest()
+        counter += 1
+    return base64.b64encode(raw[:nbytes]).decode()
+
+
+def _deterministic_fernet_key(label: str) -> str:
+    """A fixed, structurally valid Fernet key (32 raw bytes, urlsafe-base64, same shape
+    `Fernet.generate_key()` produces) derived from a hash of `label` instead of `os.urandom` --
+    `Fernet.generate_key()` is as flaky here as the base64 blobs above, for the same reason
+    (see `_deterministic_high_entropy_blob`). `label` was checked offline the same way."""
+    raw = hashlib.sha256(label.encode()).digest()
+    return base64.urlsafe_b64encode(raw).decode()
+
+
+@needs_gitleaks_binary
+def test_gitleaks_still_catches_a_real_secret_pasted_outside_encrypted_data(
+    tmp_path: Path,
+) -> None:
+    """A real-looking secret placed in a sealed-secret file OUTSIDE `encryptedData` is still
+    detected -- run the REAL gitleaks binary against the project's real `.gitleaks.toml`,
+    the way `scripts/gate.sh`'s `step_gitleaks` does. Also proves the real ciphertext values
+    already in the manifest are never flagged alongside it."""
+    manifest = SEALED_SECRETS_MANIFEST.read_text(encoding="utf-8")
+    fresh_key = _deterministic_fernet_key("secrag-fresh-secret-fixture-v1")
+    injected = manifest + (
+        "\n# test fixture: a real-looking secret that was never run through kubeseal.\n"
+        f"DATA_MASTER_KEY={fresh_key}\n"
+    )
+    repo_dir = tmp_path / "repo"
+    manifest_path = repo_dir / "deploy" / "k8s" / "overlays" / "local" / "sealed-secrets.yaml"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(injected, encoding="utf-8")
+    findings = _run_gitleaks_git(repo_dir, tmp_path / "report.json")
     secrets_found = [f["Secret"] for f in findings]
     assert any(fresh_key in s for s in secrets_found), secrets_found
     # None of the real ciphertext values (712-936 chars each, see the ADR) were ever flagged
     # -- only our short injected secret was.
     assert all(len(s) < 300 for s in secrets_found)
+
+
+@needs_gitleaks_binary
+def test_gitleaks_catches_a_base64_blob_in_a_plain_secret_outside_sealed_secrets_yaml(
+    tmp_path: Path,
+) -> None:
+    """A 2 KB base64 TLS key pasted into a plain `kind: Secret` manifest that is NOT the
+    one allow-listed sealed-secrets path is still detected -- the allow-list's path scoping
+    never reaches an unrelated file."""
+    blob = _deterministic_high_entropy_blob("secrag-tls-cert-fixture-v1", 1500)
+    target = tmp_path / "repo" / "deploy" / "k8s" / "overlays" / "local" / "tls-cert.yaml"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        f"apiVersion: v1\nkind: Secret\nmetadata:\n  name: tls-cert\ndata:\n  tls.key: {blob}\n",
+        encoding="utf-8",
+    )
+    findings = _run_gitleaks_git(target.parents[4], tmp_path / "report.json")
+    secrets_found = [f["Secret"] for f in findings]
+    assert any(blob in s for s in secrets_found), secrets_found
+
+
+@needs_gitleaks_binary
+def test_gitleaks_catches_a_base64_blob_without_the_ag_prefix_inside_sealed_secrets_yaml(
+    tmp_path: Path,
+) -> None:
+    """The SAME 300+ char base64 shape, at the SAME allow-listed path, is still detected
+    when it does NOT start with the SealedSecret v2 ciphertext prefix `Ag` -- proving the
+    allow-list checks the value shape, not just the file path. Fails on a config that
+    allow-lists the whole file by path alone."""
+    raw = _deterministic_high_entropy_blob("secrag-sealed-secrets-non-ag-fixture-v1", 240)
+    blob = "Zz" + raw[2:]  # force a non-"Ag" prefix, same length/shape otherwise
+    assert not blob.startswith("Ag")
+    repo_dir = tmp_path / "repo"
+    manifest_path = repo_dir / "deploy" / "k8s" / "overlays" / "local" / "sealed-secrets.yaml"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(f"spec:\n  encryptedData:\n    FAKE_KEY: {blob}\n", encoding="utf-8")
+    findings = _run_gitleaks_git(repo_dir, tmp_path / "report.json")
+    secrets_found = [f["Secret"] for f in findings]
+    assert any(blob in s for s in secrets_found), secrets_found
 
 
 @needs_gitleaks_binary

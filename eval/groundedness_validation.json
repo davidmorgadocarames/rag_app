@@ -1,0 +1,42 @@
+{
+  "n": 40,
+  "accuracy": 0.925,
+  "grounded_kappa": 0.8507462686567167,
+  "n_sufficiency": 10,
+  "sufficiency_kappa": 0.2647058823529412,
+  "confusion": {
+    "tp": 19,
+    "fp": 0,
+    "tn": 18,
+    "fn": 3
+  },
+  "sufficiency_confusion": {
+    "sufficient": {
+      "sufficient": 3,
+      "partial": 0,
+      "insufficient": 0
+    },
+    "partial": {
+      "sufficient": 1,
+      "partial": 1,
+      "insufficient": 1
+    },
+    "insufficient": {
+      "sufficient": 2,
+      "partial": 1,
+      "insufficient": 1
+    }
+  },
+  "per_bucket_accuracy": {
+    "contradicting": 1.0,
+    "grounded": 1.0,
+    "rank_claim": 1.0,
+    "subtle_ungrounded": 1.0,
+    "sufficiency": 0.7
+  },
+  "threshold": 0.6,
+  "model_name": "qwen2.5:7b-instruct-q4_K_M",
+  "model_digest": "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
+  "groundedness_prompt_sha256": "6e0b8258f87b9729f41597cf3a865c52fa78f22cf85f6936af6abbcd14c140b0",
+  "labels_file_sha256": "afe27dbb423ddde5841e111806296670bdef56c50d13fdefecd1bb81632841be"
+}
