@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 
 import VaultDoor from "@/components/VaultDoor";
 import WakeBanner from "@/components/WakeBanner";
-import { login, resendVerification } from "@/lib/api";
+import { login, loginMfa, resendVerification } from "@/lib/api";
 import { createRetryGuard } from "@/lib/retryGuard";
 import { useWakeState } from "@/lib/useWakeState";
 import { WakeUpError } from "@/lib/wakeUp";
@@ -19,6 +19,11 @@ export default function LoginPanel() {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // T15.24.1 (ASVS V6.3.3, DEC-156 Q1): once the password step succeeds for an account that
+  // already has MFA enabled, the form swaps to this second step (same page, same style --
+  // the brief's own suggestion for LoginPanel.tsx) instead of redirecting to /chat.
+  const [mfaStep, setMfaStep] = useState(false);
+  const [mfaCode, setMfaCode] = useState("");
   // T12.4.4: with ENV=prod (REQUIRE_EMAIL_VERIFICATION defaults on), an unverified account
   // cannot log in at all -- and has no session, so /account's own "Resend verification"
   // button is unreachable too. Offering it right here, on the exact failed-login error, is
@@ -58,12 +63,28 @@ export default function LoginPanel() {
       // (no error, no retry signal at all) during a scale-from-zero. clearPending() runs
       // whatever the outcome, so a fast login never shows it at all.
       wake.startPending();
+      let result;
       try {
-        await login(email, password, { onWaking: wake.onWaking, onRecovered: wake.onRecovered });
+        result = await login(email, password, {
+          onWaking: wake.onWaking,
+          onRecovered: wake.onRecovered,
+        });
       } finally {
         wake.clearPending();
       }
       wake.reset();
+      // T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a correct password alone no longer finishes a
+      // login for ANY account. No MFA enabled yet -> the forced, full-page enrolment flow
+      // (DEC-157: reuses /account/security verbatim, no new mockup). MFA already enabled ->
+      // this SAME form asks for the code next, instead of redirecting.
+      if (result.mfa_enrollment_required) {
+        router.push("/account/security");
+        return;
+      }
+      if (result.mfa_required) {
+        setMfaStep(true);
+        return;
+      }
       // The session is a cookie the BFF/backend just set (T12.1.3/T12.1.7) -- nothing to
       // store client-side; /chat's own guard (middleware + a real API call) takes it from
       // here, incl. redirecting a forced-change session on to /change-password (T15.9.5).
@@ -81,9 +102,28 @@ export default function LoginPanel() {
     }
   }
 
+  async function submitMfaCode() {
+    setBusy(true);
+    setError(null);
+    try {
+      await loginMfa(mfaCode.trim());
+      router.push("/chat");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Something went wrong");
+      setMfaCode("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     await submitLogin();
+  }
+
+  async function onSubmitMfa(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await submitMfaCode();
   }
 
   async function onRetryLogin() {
@@ -120,66 +160,97 @@ export default function LoginPanel() {
           opened ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
-        <form onSubmit={onSubmit} className="flex w-[min(320px,84vw)] flex-col gap-4">
-          <h1 className="mb-1 text-sm font-normal tracking-[0.28em] text-vault-amber">
-            IDENTIFY YOURSELF
-          </h1>
-          <input
-            type="email"
-            required
-            placeholder="email"
-            autoComplete="username"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className="border-0 border-b border-vault-steel-dark bg-transparent px-0.5 py-2 text-vault-steel-light outline-none placeholder:text-vault-steel-dark focus:border-vault-amber"
-          />
-          <input
-            type="password"
-            required
-            minLength={12}
-            placeholder="password (min 12 characters)"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="border-0 border-b border-vault-steel-dark bg-transparent px-0.5 py-2 text-vault-steel-light outline-none placeholder:text-vault-steel-dark focus:border-vault-amber"
-          />
-          {message && <p className="text-xs text-vault-steel">{message}</p>}
-          {error && <p className="text-xs text-vault-danger-text">{error}</p>}
-          <WakeBanner state={wake.state} onRetry={() => void onRetryLogin()} retrying={retrying} />
-          {showResend && (
+        {mfaStep ? (
+          // T15.24.1: the account already has MFA enabled -- same page, same visual style,
+          // just the second factor instead of email/password (the brief's own suggestion
+          // for this file: reuse the existing input/button look, no new page/mockup).
+          <form onSubmit={onSubmitMfa} className="flex w-[min(320px,84vw)] flex-col gap-4">
+            <h1 className="mb-1 text-sm font-normal tracking-[0.28em] text-vault-amber">
+              VERIFY IDENTITY
+            </h1>
+            <p className="text-xs text-vault-steel">
+              Enter the 6-digit code from your authenticator app, or a recovery code.
+            </p>
+            <input
+              type="text"
+              required
+              placeholder="code"
+              autoComplete="one-time-code"
+              value={mfaCode}
+              onChange={(e) => setMfaCode(e.target.value)}
+              className="border-0 border-b border-vault-steel-dark bg-transparent px-0.5 py-2 text-vault-steel-light outline-none placeholder:text-vault-steel-dark focus:border-vault-amber"
+            />
+            {error && <p className="text-xs text-vault-danger-text">{error}</p>}
             <button
-              type="button"
-              onClick={onResend}
-              className="w-fit cursor-pointer text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
+              type="submit"
+              disabled={busy}
+              className="mt-2 cursor-pointer border border-vault-amber bg-transparent px-4 py-2.5 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright disabled:opacity-40"
             >
-              Resend verification email
+              {busy ? "…" : "VERIFY"}
             </button>
-          )}
-          <button
-            type="submit"
-            disabled={busy}
-            className="mt-2 cursor-pointer border border-vault-amber bg-transparent px-4 py-2.5 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright disabled:opacity-40"
-          >
-            {busy ? "…" : "ENTER"}
-          </button>
-          {/* T15.9.1/T15.9.5 (DEC-072): no open, always-visible self-service signup any more
-              (closed signup in both AUTH_MODE values) -- this links to /register, which itself
-              shows a neutral "by invitation" message with no form unless the URL carries a
-              real invite token (an admin-generated link, never typed in by hand here). */}
-          <a
-            href="/register"
-            className="text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
-          >
-            Need access?
-          </a>
-          {/* T12.4.6: the forgot-password request form lives on its own page. */}
-          <a
-            href="/forgot-password"
-            className="text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
-          >
-            Forgot password?
-          </a>
-        </form>
+          </form>
+        ) : (
+          <form onSubmit={onSubmit} className="flex w-[min(320px,84vw)] flex-col gap-4">
+            <h1 className="mb-1 text-sm font-normal tracking-[0.28em] text-vault-amber">
+              IDENTIFY YOURSELF
+            </h1>
+            <input
+              type="email"
+              required
+              placeholder="email"
+              autoComplete="username"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="border-0 border-b border-vault-steel-dark bg-transparent px-0.5 py-2 text-vault-steel-light outline-none placeholder:text-vault-steel-dark focus:border-vault-amber"
+            />
+            <input
+              type="password"
+              required
+              minLength={12}
+              placeholder="password (min 12 characters)"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="border-0 border-b border-vault-steel-dark bg-transparent px-0.5 py-2 text-vault-steel-light outline-none placeholder:text-vault-steel-dark focus:border-vault-amber"
+            />
+            {message && <p className="text-xs text-vault-steel">{message}</p>}
+            {error && <p className="text-xs text-vault-danger-text">{error}</p>}
+            <WakeBanner state={wake.state} onRetry={() => void onRetryLogin()} retrying={retrying} />
+            {showResend && (
+              <button
+                type="button"
+                onClick={onResend}
+                className="w-fit cursor-pointer text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
+              >
+                Resend verification email
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={busy}
+              className="mt-2 cursor-pointer border border-vault-amber bg-transparent px-4 py-2.5 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright disabled:opacity-40"
+            >
+              {busy ? "…" : "ENTER"}
+            </button>
+            {/* T15.9.1/T15.9.5 (DEC-072): no open, always-visible self-service signup any more
+                (closed signup in both AUTH_MODE values) -- this links to /register, which itself
+                shows a neutral "by invitation" message with no form unless the URL carries a
+                real invite token (an admin-generated link, never typed in by hand here). */}
+            <a
+              href="/register"
+              className="text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
+            >
+              Need access?
+            </a>
+            {/* T12.4.6: the forgot-password request form lives on its own page. */}
+            <a
+              href="/forgot-password"
+              className="text-xs tracking-[0.1em] text-vault-steel-dark transition-colors hover:text-vault-steel"
+            >
+              Forgot password?
+            </a>
+          </form>
+        )}
       </div>
     </>
   );

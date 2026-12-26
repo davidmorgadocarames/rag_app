@@ -10,6 +10,7 @@ rate limit, CSRF, the response shape, and the two DB writes.
 
 from __future__ import annotations
 
+import datetime as dt
 import uuid
 
 import pytest
@@ -51,12 +52,20 @@ def _creds() -> dict[str, str]:
 
 
 def _admin_headers(engine: Engine, *, stepped_up: bool) -> dict[str, str]:
+    """T15.24.1: ``ensure_mfa_enrolled`` is unconditional; ``stepped_up=False`` decays
+    ``mfa_verified_at`` into the past rather than never setting it, so the login-MFA gate
+    still passes and only the admin step-up check is exercised."""
+    from conftest import ensure_mfa_enrolled
+
     creds = _creds()
     with Session(engine) as session:
         user = create_admin(session, creds["email"], creds["password"])
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     return {

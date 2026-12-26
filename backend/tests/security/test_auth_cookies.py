@@ -72,16 +72,59 @@ def _credentials() -> dict[str, str]:
     }
 
 
-def _register_and_login(client: TestClient, creds: dict[str, str] | None = None):  # noqa: ANN201
+def _register_and_login(
+    client: TestClient, creds: dict[str, str] | None = None, *, engine: Engine | None = None
+):  # noqa: ANN201
     """T12.4.4: register no longer opens a session -- every test below that just wants an
     AUTHENTICATED client (as opposed to testing register's own contract) registers, then
-    logs in, and uses the LOGIN response's cookie/token. Returns (creds, login_response)."""
+    logs in, and uses the LOGIN response's cookie/token. Returns (creds, login_response,
+    mfa_secret).
+
+    T15.24.1: ``engine``, when given, satisfies the new login-MFA gate directly in the DB
+    (``ensure_mfa_enrolled`` + ``set_mfa_verified``, same test-harness convention as
+    ``conftest.cookie_auth_headers``) -- for a caller that goes on to call an ordinary
+    authenticated route (``/account/sessions``, `/account`, ...) this file's own tests
+    exist to exercise, not MFA itself. ``mfa_secret`` is ``None`` when ``engine`` is not
+    given; otherwise it is the real TOTP secret, so a caller that logs in a SECOND time
+    for the SAME (now MFA-enabled) account can complete that session's own
+    ``/auth/login/mfa`` step too (``_complete_login_mfa`` below)."""
     creds = creds or _credentials()
     register = client.post("/auth/register", json=creds)
     assert register.status_code == 202, register.text
     login = client.post("/auth/login", json=creds)
     assert login.status_code == 200, login.text
-    return creds, login
+    mfa_secret = None
+    if engine is not None:
+        from conftest import ensure_mfa_enrolled
+        from rag_app.sessions import set_mfa_verified
+
+        raw = login.cookies.get(SESSION_COOKIE_NAME)
+        assert raw
+        with Session(engine) as session:
+            user_id = session.scalar(select(User.id).where(User.email == creds["email"]))
+            assert user_id
+            mfa_secret = ensure_mfa_enrolled(session, user_id)
+            set_mfa_verified(session, raw)
+            session.commit()
+    return creds, login, mfa_secret
+
+
+def _complete_login_mfa(client: TestClient, login, secret: str):  # noqa: ANN001, ANN201
+    """T15.24.1: a SECOND (or later) ``/auth/login`` for an account that already has MFA
+    enabled returns ``mfa_required`` -- this finishes it with a real TOTP code, same route
+    the real UI uses (``POST /auth/login/mfa``)."""
+    import pyotp
+
+    from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
+
+    token = login.cookies.get(CSRF_COOKIE_NAME)
+    assert token
+    verify = client.post(
+        "/auth/login/mfa",
+        json={"code": pyotp.TOTP(secret).now()},
+        headers={CSRF_HEADER_NAME: token},
+    )
+    assert verify.status_code == 200, verify.text
 
 
 def test_register_no_longer_sets_a_session_or_returns_a_token(api_env: Engine) -> None:
@@ -106,7 +149,7 @@ def test_login_also_sets_a_session_cookie(api_env: Engine) -> None:
 
 def test_the_cookie_authenticates(api_env: Engine) -> None:
     client = _client()
-    creds, _login = _register_and_login(client)
+    creds, _login, _secret = _register_and_login(client)
 
     # The client's jar already holds the cookie from the login response.
     via_cookie = client.get("/auth/me")
@@ -170,7 +213,7 @@ def test_the_session_cookie_override_pattern_never_duplicates_the_cookie_header(
     regression back to the single-client one: exactly one ``Cookie:`` occurrence for the
     name, carrying the forged value, never the real one."""
     client = _client()
-    _, login = _register_and_login(client)
+    _, login, _secret = _register_and_login(client)
     real_cookie = login.cookies.get(SESSION_COOKIE_NAME)
     assert real_cookie
 
@@ -200,7 +243,7 @@ def test_the_session_cookie_override_pattern_never_duplicates_the_cookie_header(
 
 def test_logout_makes_the_cookie_fail_server_side(api_env: Engine) -> None:
     client = _client()
-    _, login = _register_and_login(client)
+    _, login, _secret = _register_and_login(client)
     raw_cookie = login.cookies.get(SESSION_COOKIE_NAME)
     assert raw_cookie
 
@@ -223,7 +266,7 @@ def test_logout_without_a_cookie_is_a_no_op_not_an_error(api_env: Engine) -> Non
 
 def test_erasure_revokes_every_session(api_env: Engine) -> None:
     client = _client()
-    creds, login = _register_and_login(client)
+    creds, login, secret = _register_and_login(client, engine=api_env)
     first_cookie = login.cookies.get(SESSION_COOKIE_NAME)
     assert first_cookie
     # T12.5.3: no token to decode the user id from any more -- look it up the same way the
@@ -237,6 +280,8 @@ def test_erasure_revokes_every_session(api_env: Engine) -> None:
     second_login = client.post("/auth/login", json=creds)
     second_cookie = second_login.cookies.get(SESSION_COOKIE_NAME)
     assert second_login.status_code == 200 and second_cookie and second_cookie != first_cookie
+    assert secret is not None
+    _complete_login_mfa(client, second_login, secret)
 
     # The client's cookie jar now carries the SECOND session's cookie (login overwrote the
     # first one), so this cookie-authenticated DELETE needs ITS CSRF token, not the first's.
@@ -271,7 +316,7 @@ def test_login_rehashes_a_password_stored_under_stale_argon2_parameters(
     from argon2 import PasswordHasher
 
     client = _client()
-    creds, _login = _register_and_login(client)
+    creds, _login, _secret = _register_and_login(client)
     stale_hash = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1).hash(creds["password"])
     with api_env.begin() as conn:
         conn.execute(
@@ -314,6 +359,19 @@ def test_login_stores_a_coarse_device_hint_from_the_user_agent(api_env: Engine) 
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"},
     )
     assert login.status_code == 200
+    # T15.24.1: this test is about the device hint, not MFA -- satisfy the login-MFA gate
+    # directly in the DB so /account/sessions below reaches its own handler.
+    from conftest import ensure_mfa_enrolled
+    from rag_app.sessions import set_mfa_verified
+
+    raw = login.cookies.get(SESSION_COOKIE_NAME)
+    assert raw
+    with Session(api_env) as session:
+        user_id = session.scalar(select(User.id).where(User.email == creds["email"]))
+        assert user_id
+        ensure_mfa_enrolled(session, user_id)
+        set_mfa_verified(session, raw)
+        session.commit()
 
     sessions_resp = client.get("/account/sessions")
     assert sessions_resp.status_code == 200
@@ -326,7 +384,7 @@ def test_account_sessions_marks_the_current_one_and_lists_every_device_no_raw_ip
     api_env: Engine,
 ) -> None:
     client = _client()
-    creds, login = _register_and_login(client)
+    creds, login, secret = _register_and_login(client, engine=api_env)
     first_cookie = login.cookies.get(SESSION_COOKIE_NAME)
     assert first_cookie
 
@@ -334,6 +392,8 @@ def test_account_sessions_marks_the_current_one_and_lists_every_device_no_raw_ip
     assert second_login.status_code == 200
     second_cookie = second_login.cookies.get(SESSION_COOKIE_NAME)
     assert second_cookie and second_cookie != first_cookie
+    assert secret is not None
+    _complete_login_mfa(client, second_login, secret)
 
     # The client jar now carries the SECOND session's cookie -- that one is "current".
     resp = client.get("/account/sessions")
@@ -353,9 +413,9 @@ def test_account_sessions_marks_the_current_one_and_lists_every_device_no_raw_ip
 
 def test_account_sessions_only_lists_this_users_own_rows(api_env: Engine) -> None:
     client_a = _client()
-    _creds_a, login_a = _register_and_login(client_a)
+    _creds_a, login_a, _secret_a = _register_and_login(client_a, engine=api_env)
     client_b = _client()
-    _register_and_login(client_b)
+    _register_and_login(client_b, engine=api_env)
 
     resp = client_a.get("/account/sessions")
     assert resp.status_code == 200
@@ -366,11 +426,13 @@ def test_logout_everywhere_revokes_every_session_including_the_current_one(
     api_env: Engine,
 ) -> None:
     client = _client()
-    creds, login = _register_and_login(client)
+    creds, login, secret = _register_and_login(client, engine=api_env)
     first_cookie = login.cookies.get(SESSION_COOKIE_NAME)
     second_login = client.post("/auth/login", json=creds)
     second_cookie = second_login.cookies.get(SESSION_COOKIE_NAME)
     assert first_cookie and second_cookie and first_cookie != second_cookie
+    assert secret is not None
+    _complete_login_mfa(client, second_login, secret)
 
     # The jar now holds the SECOND session's cookie -- "log out everywhere" from here must
     # still kill the FIRST one too, not just itself.
