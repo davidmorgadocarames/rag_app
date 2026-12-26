@@ -50,21 +50,94 @@ export async function registerAndReachChat(
   await page.getByPlaceholder("email").fill(email);
   await page.getByPlaceholder(/password/).fill(password);
   await page.getByRole("button", { name: "ENTER" }).click();
+  // T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a brand-new account has no enabled UserMfa record,
+  // so login() routes it to the forced enrolment screen (/account/security) instead of
+  // /chat -- this function deliberately keeps that PRE-BLOCK-SHAPED behaviour (register/log
+  // in through the UI, nothing more) rather than auto-completing enrolment itself:
+  // `mfa.spec.ts` needs THIS exact call to land on /account/security with MFA still
+  // untouched (it tests the enrolment UI itself next) -- a FIRST ATTEMPT at a one-size-
+  // fits-all auto-MFA inside this function broke that spec for real while drafting the
+  // original block. A caller that wants an ordinary /chat session instead calls the
+  // dedicated `completeForcedEnrollment` helper below right after this one (T15.24.1 fix
+  // round 1: admin.spec.ts, security-headers.spec.ts's own inline register).
 }
 
 /** Logs in an ALREADY-EXISTING account (T13.2.10: the e2e admin, seeded directly in the
  * database by `scripts/gate.sh`'s `e2e_seed_admin` -- never through a route, T12.3.3) --
- * `registerAndReachChat` above always registers a brand new one first. */
+ * `registerAndReachChat` above always registers a brand new one first.
+ *
+ * T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): login() now forces EVERY account through
+ * an MFA step. Two shapes the seeded account can be in, both handled here so every EXISTING
+ * caller keeps reaching /chat without its own edit (the DA review's own recommendation --
+ * fixing it once here is far cheaper than auditing every spec by hand):
+ *   - seeded `--with-mfa` (`scripts/gate.sh`'s `E2E_TOTP_SECRET`, shared by every such
+ *     account): the password step swaps the SAME `/login` page to a "VERIFY IDENTITY" code
+ *     form (`LoginPanel.tsx`) instead of navigating anywhere -- completed below with
+ *     `mfaSecret` (an explicit override, for an account this suite enrolled itself with its
+ *     OWN random secret -- e.g. a second `loginAndReachChat` call reusing `adminSecret` from
+ *     an earlier `enrolAndStepUpMfa`) or, by default, the shared `E2E_TOTP_SECRET`.
+ *   - still genuinely unenrolled (the default -- most seeded admins are deliberately left
+ *     this way so their OWN spec can do a REAL first-time enrolment through the UI,
+ *     DEBT-051/DEC-041's precedent): the backend redirects straight to `/account/security`;
+ *     nothing to complete here, the caller's own `enrolAndStepUpMfa` picks it up from there,
+ *     exactly as before this fix. */
 export async function loginAndReachChat(
   page: Page,
   email: string,
   password: string,
+  mfaSecret?: string,
 ): Promise<void> {
   await page.goto("/login");
   await openVaultDoor(page);
   await page.getByPlaceholder("email").fill(email);
   await page.getByPlaceholder(/password/).fill(password);
   await page.getByRole("button", { name: "ENTER" }).click();
+
+  const codeInput = page.getByPlaceholder("code");
+  const mfaCodeStepShown = await codeInput
+    .waitFor({ state: "visible", timeout: 3_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!mfaCodeStepShown) return;
+
+  const secret = mfaSecret ?? process.env.E2E_TOTP_SECRET;
+  if (!secret) {
+    throw new Error(
+      "loginAndReachChat: the account already has MFA enabled but no secret was given " +
+        "(pass mfaSecret explicitly, or set E2E_TOTP_SECRET for a --with-mfa seeded account)",
+    );
+  }
+  await waitForFreshTotpStep();
+  await codeInput.fill(totpCode(secret));
+  await page.getByRole("button", { name: "VERIFY" }).click();
+}
+
+/** T15.24.1 fix round 1 (DEC-156 Q1): completes the forced FIRST-login enrolment screen
+ * (`registerAndReachChat` always lands a brand-new account here, never on /chat) for a
+ * caller that just wants an ordinary logged-in session and does not itself test the
+ * enrolment UI -- `mfa.spec.ts` deliberately does NOT call this (it tests that screen next,
+ * right after a bare `registerAndReachChat`). Confirming a brand-new secret already
+ * satisfies this session's own login-MFA proof (`rag_app.api.admin.mfa_confirm`), so unlike
+ * `enrolAndStepUpMfa` (which re-enrols an ALREADY-authenticated session and needs a
+ * separate step-up call after), one confirm is enough here -- the page's own "Continue to
+ * the app" link (DEC-157) is the real exit, never a raw `page.goto`. */
+export async function completeForcedEnrollment(page: Page, password: string): Promise<string> {
+  await expect(page).toHaveURL(/\/account\/security$/);
+  await page.getByLabel(/Confirm your current password/).fill(password);
+  await page.getByRole("button", { name: "Start enrolment" }).click();
+
+  const secretText = await page.getByText(/^Secret: /).textContent();
+  const secret = secretText?.replace("Secret: ", "").trim();
+  if (!secret) throw new Error("MFA secret was not rendered");
+
+  await waitForFreshTotpStep();
+  await page.getByLabel(/6-digit code your app shows/).fill(totpCode(secret));
+  await page.getByRole("button", { name: "CONFIRM" }).click();
+  await expect(page.getByText("Two-factor authentication is enabled.")).toBeVisible();
+
+  await page.getByRole("link", { name: "Continue to the app" }).click();
+  await expect(page).toHaveURL(/\/chat$/);
+  return secret;
 }
 
 /** T13.2.10: enrol + confirm + step up MFA for real through the UI (a real TOTP code
@@ -82,8 +155,13 @@ export async function loginAndReachChat(
  * code and gets refused because real time had not yet caught up to the already-claimed
  * future step -- found failing for real in `admin-dashboard.spec.ts`). Advancing the
  * EARLIER call backwards instead keeps every claim at or behind real time. */
-export async function enrolAndStepUpMfa(page: Page): Promise<string> {
+export async function enrolAndStepUpMfa(page: Page, password: string): Promise<string> {
+  // T15.24.2 (ASVS V7.5.1, require_fresh_reauth): the account's own current password is
+  // now required before enrolling at all -- the SAME field the UI reuses for the
+  // re-enrolment form (`stepUpOnlyMfa`'s own screen never shows "Start enrolment" at all,
+  // so it needs no password fill here).
   await page.goto("/account/security");
+  await page.getByLabel(/Confirm your current password/).fill(password);
   await page.getByRole("button", { name: "Start enrolment" }).click();
 
   const secretText = await page.getByText(/^Secret: /).textContent();

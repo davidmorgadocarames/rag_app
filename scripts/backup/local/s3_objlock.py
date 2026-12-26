@@ -202,6 +202,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 REGION = "us-east-1"  # SeaweedFS ignores the region; any value signs correctly against it
 SERVICE = "s3"
@@ -318,6 +319,15 @@ class S3Client:
         status, _h, body = self._request(
             "PUT", f"/{bucket}", None, b"", {"x-amz-bucket-object-lock-enabled": "true"}
         )
+        if status not in (200,):
+            raise S3Error(status, body.decode(errors="replace"))
+
+    def create_bucket(self, bucket: str) -> None:
+        """Plain CreateBucket, no Object Lock header -- used only by the SEPARATE lakehouse S3
+        store (deploy/k8s/base/services/lakehouse-s3.yaml), never by the backup store's own
+        init-bucket (which always locks). The lakehouse bucket needs normal overwrite/delete
+        semantics for Delta commits/vacuum, which an Object-Lock bucket would refuse."""
+        status, _h, body = self._request("PUT", f"/{bucket}", None, b"", {})
         if status not in (200,):
             raise S3Error(status, body.decode(errors="replace"))
 
@@ -487,6 +497,15 @@ class S3Client:
             raise S3Error(status, body.decode(errors="replace"))
         return body
 
+    def get_object_plain(self, bucket: str, key: str) -> bytes:
+        """GetObject with no `versionId` -- the lakehouse bucket is plain (no Object Lock, so
+        never auto-versioned by SeaweedFS, unlike the backup bucket). Used only by
+        `mirror-bucket`, never by the WORM backup codepaths above."""
+        status, _h, body = self._request("GET", f"/{bucket}/{key}", None, b"", {})
+        if status != 200:
+            raise S3Error(status, body.decode(errors="replace"))
+        return body
+
     def delete_object(self, bucket: str, key: str, version_id: str) -> tuple[int, str]:
         status, _h, body = self._request(
             "DELETE", f"/{bucket}/{key}", {"versionId": version_id}, b"", {}
@@ -615,6 +634,42 @@ def cmd_init_bucket(args: argparse.Namespace) -> int:
     print(f"init-bucket: created {args.bucket} with Object Lock Enabled, default retention "
           f"{args.retention_days}d {args.mode}")
     _apply_deny_policy(client, args.bucket, args.write_identity_name)
+    return 0
+
+
+def cmd_init_plain_bucket(args: argparse.Namespace) -> int:
+    """Idempotent plain-bucket creation for the lakehouse S3 store ONLY (never the backup
+    store -- no Object Lock, no Deny policy; this store has exactly one identity, which is
+    already the one creating the bucket)."""
+    client = _client_from_args(args)
+    if client.head_bucket(args.bucket):
+        print(f"init-plain-bucket: {args.bucket} already exists -- nothing to do")
+        return 0
+    client.create_bucket(args.bucket)
+    print(f"init-plain-bucket: created {args.bucket}")
+    return 0
+
+
+def cmd_mirror_bucket(args: argparse.Namespace) -> int:
+    """Backup inclusion: downloads every object in `bucket` into `--dest-dir`,
+    preserving the key as a relative path (Delta tables are nested: `_delta_log/*.json`,
+    partitioned `part-*.parquet`, ...). Used by scripts/backup/local/lakehouse_backup.sh to
+    stage a local copy before tar+age -- never for the WORM backup bucket (that one is restored
+    via restore.sh's own age-decrypt path, not a mirror). Refuses any key whose resolved path
+    would land outside `--dest-dir` (e.g. `../../etc/passwd`) -- a malicious/corrupted key name
+    must never let this write outside the staging directory."""
+    client = _client_from_args(args)
+    dest_root = Path(args.dest_dir).resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    keys = client.list_prefix(args.bucket, "")
+    for key in keys:
+        target = (dest_root / key).resolve()
+        if target != dest_root and dest_root not in target.parents:
+            raise S3Error(0, f"refusing key {key!r}: resolves outside --dest-dir {dest_root}")
+        data = client.get_object_plain(args.bucket, key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    print(f"mirror-bucket: copied {len(keys)} object(s) from {args.bucket} into {dest_root}")
     return 0
 
 
@@ -1141,7 +1196,8 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    for name in ("init-bucket", "push", "drill", "verify-credential-scope", "verify-auth-enforced",
+    for name in ("init-bucket", "init-plain-bucket", "mirror-bucket", "push", "drill",
+                 "verify-credential-scope", "verify-auth-enforced",
                  "verify-expired-lock-deletable", "verify-bucket-config-denied"):
         p = sub.add_parser(name)
         p.add_argument("--endpoint", required=True)
@@ -1158,6 +1214,12 @@ def main(argv: list[str]) -> int:
              "one running init-bucket) in the server's -s3.config file."
     )
     sub.choices["init-bucket"].set_defaults(func=cmd_init_bucket)
+
+    sub.choices["init-plain-bucket"].set_defaults(func=cmd_init_plain_bucket)
+
+    mirror_p = sub.choices["mirror-bucket"]
+    mirror_p.add_argument("--dest-dir", required=True)
+    mirror_p.set_defaults(func=cmd_mirror_bucket)
 
     push_p = sub.choices["push"]
     push_p.add_argument("--file", required=True)

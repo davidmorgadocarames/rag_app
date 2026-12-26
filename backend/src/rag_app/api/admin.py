@@ -47,7 +47,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import StreamingResponse
-from sqlalchemy import Engine, delete, func, or_, select, text, update
+from sqlalchemy import Engine, delete, func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, joinedload
 
@@ -55,7 +55,12 @@ from rag_app import audit, metrics, spray_guard
 from rag_app import mfa as mfa_service
 from rag_app import sessions as session_service
 from rag_app.admin_audit import record_admin_action
-from rag_app.api.auth import CurrentUserDep, set_csrf_cookie, set_session_cookie
+from rag_app.api.auth import (
+    CurrentUserDep,
+    require_fresh_reauth,
+    set_csrf_cookie,
+    set_session_cookie,
+)
 from rag_app.api.deps import (
     RATE_LIMIT_BLOCK_ACTION_WAKE,
     RATE_LIMIT_DEPENDENCIES,
@@ -144,7 +149,7 @@ from rag_app.features import REGISTRY, feature_expected_here, run_health_probe
 from rag_app.invites import create_invite, list_invites, revoke_invite
 from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
 from rag_app.metrics_backend import MetricsBackend
-from rag_app.mfa import hash_recovery_code
+from rag_app.mfa import claim_recovery_code, claim_totp_step, hash_recovery_code
 from rag_app.purger import run_one_in_background
 from rag_app.ratelimit import RateLimiter
 from rag_app.request_log.store import record_request_safe
@@ -221,60 +226,9 @@ def _rate_limit_mfa(
 RATE_LIMIT_DEPENDENCIES.add(_rate_limit_mfa)
 
 
-def claim_recovery_code(session: Session, user_id: uuid.UUID, code: str) -> bool:
-    """X10 (no TOCTOU, DA-12bA-2/DEBT: see ``docs/security/THREAT_MODEL.md`` X10): claims
-    ONE unused recovery code in a SINGLE ``UPDATE ... WHERE used_at IS NULL`` statement --
-    never a SELECT to check ``used_at`` followed by a separate UPDATE. Under READ COMMITTED
-    (Postgres' default), a second concurrent UPDATE targeting the same row blocks on the
-    first's row lock, then re-evaluates its own ``WHERE`` against the row the first call
-    already committed -- so at most one caller's ``UPDATE`` ever matches a row, whatever the
-    scheduling. A SELECT-then-UPDATE shape would instead let two transactions both read
-    ``used_at IS NULL`` before either writes, and both then "claim" the same code.
-
-    Returns whether THIS call is the one that claimed it (``rowcount > 0``). Caller commits
-    -- extracted out of the route handler so a concurrency test
-    (``test_mfa.py::test_concurrent_claims_of_the_same_recovery_code_let_exactly_one_through``)
-    exercises the EXACT statement production uses, not a re-typed copy of it. This is the
-    template 12b-B's lockout counters and 12b-C's reset/verify token consume should follow.
-    """
-    claimed = session.execute(
-        update(MfaRecoveryCode)
-        .where(
-            MfaRecoveryCode.user_id == user_id,
-            MfaRecoveryCode.code_hash == hash_recovery_code(code),
-            MfaRecoveryCode.used_at.is_(None),
-        )
-        .values(used_at=dt.datetime.now(dt.UTC))
-    )
-    return claimed.rowcount > 0
-
-
-def claim_totp_step(session: Session, user_id: uuid.UUID, step: int) -> bool:
-    """X10 (no TOCTOU, T15.2.12/DEBT-052): atomically accepts TOTP time-step ``step`` for
-    this account only if it is strictly newer than the last one accepted -- ONE
-    ``UPDATE ... WHERE user_id = :uid AND (last_totp_step IS NULL OR last_totp_step <
-    :step)`` statement, never a SELECT-then-UPDATE (same shape as ``claim_recovery_code``
-    above). Under READ COMMITTED, a second concurrent call for the SAME step blocks on the
-    first's row lock, then re-evaluates its own ``WHERE`` against the row the first call
-    already committed (``last_totp_step`` now equals ``step``, so ``last_totp_step < step``
-    is false) -- at most one caller's ``UPDATE`` ever matches, whatever the scheduling. This
-    makes the SAME 6-digit code (same time-step) unacceptable a second time, for
-    ``/account/mfa/confirm``, ``/account/mfa/step-up`` and ``/account/mfa/enroll``'s
-    re-enrolment proof alike -- all three call this with the step
-    ``rag_app.mfa.verify_totp_code_with_step`` returns, never a re-derived one.
-
-    Returns whether THIS call is the one that claimed it (``rowcount > 0``). Caller commits
-    -- extracted out of the route handlers for the same reason as ``claim_recovery_code``:
-    a concurrency test exercises the EXACT statement production uses."""
-    claimed = session.execute(
-        update(UserMfa)
-        .where(
-            UserMfa.user_id == user_id,
-            or_(UserMfa.last_totp_step.is_(None), UserMfa.last_totp_step < step),
-        )
-        .values(last_totp_step=step)
-    )
-    return claimed.rowcount > 0
+# T15.24.1 (asvs-auth-mfa): claim_recovery_code/claim_totp_step moved to rag_app.mfa
+# (imported above) so rag_app.api.auth's /auth/login/mfa route can reuse the SAME atomic
+# claims without a circular import (admin.py imports from auth.py already).
 
 
 @router.get(
@@ -1912,16 +1866,21 @@ def mfa_enroll(
     user: CurrentUserDep,
     http: Request,
     session: SessionDep,
-    request: MfaEnrollRequest | None = None,
+    request: MfaEnrollRequest,
 ) -> MfaEnrollResponse:
     """(Re-)start enrolment: a fresh, PENDING secret -- MFA is OFF (or off again, if it was
     already on) until ``/account/mfa/confirm`` proves the user can generate a valid code.
     Any earlier recovery codes are invalidated at the same time (they belonged to the old
     secret).
 
+    T15.24.2 (ASVS V7.5.1): ``require_fresh_reauth`` now checks the CURRENT password on
+    BOTH branches below -- first-time enrolment used to need nothing but a live session;
+    DEC-041's own re-enrolment code-check (next paragraph) stays exactly as it was, this is
+    an ADDITIONAL check, not a replacement.
+
     DEBT-051/DEC-041: first-time enrolment (no record, or a record that was started but
-    never confirmed) is UNCHANGED -- a plain authenticated session is enough, exactly like
-    before. Re-enrolling an ALREADY-ENABLED record is different: a session cookie + CSRF
+    never confirmed) otherwise unchanged -- re-enrolling an ALREADY-ENABLED record is
+    different: a session cookie + CSRF
     token alone would let a stolen admin session swap the account's second factor for the
     attacker's and sail straight through step-up next -- found in the 13-P smoke (DEC-041).
     So that path additionally requires a valid CURRENT TOTP code or an unused recovery code
@@ -1947,9 +1906,10 @@ def mfa_enroll(
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, "maintenance: key rotation in progress"
         )
+    require_fresh_reauth(user, request.current_password)
     record = session.get(UserMfa, user.id)
     if record is not None and record.enabled:
-        code = request.code if request is not None else None
+        code = request.code
         step = (
             mfa_service.verify_totp_code_with_step(
                 unwrap_key(record.secret_encrypted).decode(), code
@@ -2017,8 +1977,18 @@ def mfa_enroll(
     ],
 )
 def mfa_confirm(
-    request: MfaConfirmRequest, user: CurrentUserDep, session: SessionDep
+    request: MfaConfirmRequest, http: Request, user: CurrentUserDep, session: SessionDep
 ) -> MfaConfirmResponse:
+    """T15.24.2 (ASVS V7.5.1): ``require_fresh_reauth`` checks the current password before
+    the code below is even looked at -- confirming is the step that actually turns MFA on,
+    same reasoning as ``mfa_enroll``'s own new check.
+
+    T15.24.1: the code just proven here ALSO satisfies this session's login-time MFA proof
+    (``session_service.set_mfa_verified``) -- a forced-first-enrolment account (ASVS
+    V6.3.3) that just confirmed its OWN brand-new secret has already demonstrated
+    possession of the second factor for this login; asking it to immediately re-enter
+    ANOTHER code through ``/auth/login/mfa`` would add friction with no security benefit."""
+    require_fresh_reauth(user, request.current_password)
     record = session.get(UserMfa, user.id)
     if record is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "no pending MFA enrolment")
@@ -2044,6 +2014,9 @@ def mfa_confirm(
     for code in codes:
         session.add(MfaRecoveryCode(user_id=user.id, code_hash=hash_recovery_code(code)))
     audit.record_event(session, audit.EVENT_MFA_CONFIRM, user_id=user.id, result="success")
+    cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
+    if cookie_raw:
+        session_service.set_mfa_verified(session, cookie_raw)
     session.commit()
     return MfaConfirmResponse(recovery_codes=codes)
 
