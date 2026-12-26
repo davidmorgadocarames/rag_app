@@ -15,6 +15,19 @@
 # gauges, also no new code: cnpg_collector_last_failed_backup_timestamp /
 # cnpg_collector_last_available_backup_timestamp (verified live on this cluster's CNPG exporter,
 # port 9187) -- see docs/BACKUP_RESTORE.md "Signals for alerting".
+#
+# DA-k8s-stale-jobs-1 fix round: `concurrencyPolicy: Forbid` + no bound is the EXACT defect
+# class `purge-cronjob.yaml` hit live (14 days of silently missed hourly runs -- see that
+# file's own header). This drill runs on the same `:placeholder` jobs image (still not built,
+# per this file's and objlock-init-job.yaml's own header comments) -- any stuck pod would
+# freeze this weekly schedule the same way. Two bounds, same pattern as purge-cronjob.yaml:
+#   - `jobTemplate.spec.activeDeadlineSeconds: 600` (10 min): the drill itself is a handful of
+#     S3 calls (write a tiny test object, attempt-and-confirm a refused delete, prove an
+#     overwrite is safe -- see command below), not a batched sweep like purge, so a much
+#     shorter cap than purge's 2700s is still generous -- and it sits nowhere near the next
+#     weekly (604800s) slot.
+#   - `startingDeadlineSeconds: 600` (10 min): same 10-minute controller-catch-up margin as
+#     `audit-retention-cronjob.yaml`'s own (also a low-frequency, off-peak CronJob).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -26,11 +39,13 @@ metadata:
 spec:
   schedule: "0 4 * * 0"
   concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       backoffLimit: 0
+      activeDeadlineSeconds: 600
       template:
         metadata:
           labels:

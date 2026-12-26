@@ -11,6 +11,11 @@
 # backup bucket, for the identical reason). Committed here for parity/completeness, not wired
 # into deploy-local.sh (kept small/untouched on purpose -- that script is being rewritten
 # elsewhere and is still in flight).
+#
+# DA-k8s-stale-jobs-1 fix round: same unbounded-run risk as ../backup/objlock-init-job.yaml
+# (also still `:placeholder`-imaged -- a stuck pod never reaches a terminal condition on its
+# own). Same sizing: one bucket-creation call, no table scan, no large data movement -- the
+# 300s bound `roles-job.yaml` already uses for that shape of work.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -21,6 +26,7 @@ metadata:
     app.kubernetes.io/part-of: secrag
 spec:
   backoffLimit: 0
+  activeDeadlineSeconds: 300
   ttlSecondsAfterFinished: 3600
   template:
     metadata:
