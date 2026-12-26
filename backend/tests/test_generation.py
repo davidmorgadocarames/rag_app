@@ -3760,6 +3760,9 @@ def test_answer_question_stream_catches_a_leak_of_the_real_process_wide_canary_t
             return fallback
 
     monkeypatch.setattr(generation, "hybrid_search", lambda *_a, **_k: [_chunk()])
+    # Same convention as every other `answer_question_stream` test in this file: the real
+    # embed call hits a live Ollama server, which is not available in CI.
+    monkeypatch.setattr(generation, "embed_query", lambda *_a, **_k: [0.0])
 
     events = list(
         generation.answer_question_stream(
