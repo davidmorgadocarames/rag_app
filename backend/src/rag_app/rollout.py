@@ -36,7 +36,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy.orm import Session
 
@@ -313,7 +313,7 @@ def is_enabled_for(session: Session, feature_id: str, user: User) -> bool:
     return False  # pragma: no cover - ROLLOUT_MODES is exhaustive; defensive only
 
 
-def require_rollout(feature_id: str):  # noqa: ANN201 - returns fastapi.params.Depends
+def require_rollout(feature_id: str) -> Any:  # returns fastapi.params.Depends
     """FastAPI dependency factory: 404s the request -- the EXACT same body a
     dormant route's absence already produces, never a 403 (no existence leak) -- unless
     :func:`is_enabled_for` says ``feature_id`` is enabled for the caller. ``rag_app.api.app``'s
@@ -344,7 +344,9 @@ def require_rollout(feature_id: str):  # noqa: ANN201 - returns fastapi.params.D
     user_dependency = Depends(get_current_user)
     session_dependency = Depends(get_session)
 
-    def _check(user=user_dependency, session=session_dependency) -> None:
+    def _check(  # type: ignore[no-untyped-def]
+        user=user_dependency, session=session_dependency
+    ) -> None:
         if not is_enabled_for(session, feature_id, user):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Not Found")
 

@@ -116,7 +116,7 @@ def _make_user(db_engine: Engine, *, role: str = "user") -> tuple[uuid.UUID, str
     """Enrolled + stepped-up (``ensure_mfa_enrolled`` + ``set_mfa_verified``): the fixture
     router this file exercises depends on ``CurrentUserDep`` (``get_current_user``), whose
     login-MFA gate 403s any account with no enabled ``UserMfa`` row, same as every other
-    protected route (T15.24.1)."""
+    protected route."""
     from conftest import ensure_mfa_enrolled
 
     with Session(db_engine) as session:
