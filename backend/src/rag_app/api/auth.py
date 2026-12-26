@@ -304,7 +304,10 @@ def register(
         if settings.auth_mode == "invite" and request.invite:
             if not reserve_new_account(session, settings.new_account_daily_cap):
                 metrics.SIGNUP_BLOCKED_TOTAL.labels(reason="new_account_cap").inc()
-                audit.record_event(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
+                # Telemetry-only: `reserve_new_account` already committed its own cap check
+                # above, so a failure writing just this audit row must never turn the
+                # already-decided 429 into an unrelated 500.
+                audit.record_event_safe(session, audit.EVENT_NEW_ACCOUNT_CAP_HIT, result="blocked")
                 session.commit()
                 raise HTTPException(
                     status.HTTP_429_TOO_MANY_REQUESTS, "daily new-account limit reached"
