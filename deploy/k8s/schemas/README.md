@@ -22,8 +22,11 @@ the step **fail** (never silently skip) until that schema is added here.
 - `k8s/` — core/built-in kinds, named exactly as the upstream schema project names them
   (`{kind}-{short-group}-{version}.json`, e.g. `deployment-apps-v1.json`; no group segment for
   the core `v1` group, e.g. `service-v1.json`).
-- `crds/{group}/{kind}_{version}.json` — the four CRDs the overlays use, named exactly as the
-  CRD catalog below names them (lower-cased kind).
+- `crds/{group}/{kind}_{version}.json` — the four CRD API groups the overlays use (8 files:
+  `SealedSecret`, the `Gateway`/`GatewayClass`/`HTTPRoute` trio, CNPG's `Cluster`/
+  `ScheduledBackup`, `ExternalSecret`/`SecretStore`), named `{lower-cased kind}_{version}.json`
+  (the naming convention the CRDs-catalog below uses, kept for every file regardless of which
+  source it actually comes from — see the table below).
 
 ## Sources, pins and sha256 (refreshed: 2026-12-26)
 
@@ -43,12 +46,22 @@ the step **fail** (never silently skip) until that schema is added here.
 | `k8s/serviceaccount-v1.json` | yannh/kubernetes-json-schema | `v1.34.11-standalone-strict` | `8193d6c3561475c6d3d5c44e1faedb1df53905373d904bc17015694326d659cf` |
 | `crds/postgresql.cnpg.io/cluster_v1.json` | datreeio/CRDs-catalog | commit `61bcda00d70c1f40e6f4a5e51b5c159aac932860` | `a1ce79eb4a72a1a0f8348f93706b6c67598937d7f371da8cf6d92e09fedb4769` |
 | `crds/postgresql.cnpg.io/scheduledbackup_v1.json` | datreeio/CRDs-catalog | commit `61bcda00d70c1f40e6f4a5e51b5c159aac932860` | `50efa2cae452b43dacf9a4aac5cd9dc99ce5bb97c828b8a631f608d1a30a25f2` |
-| `crds/bitnami.com/sealedsecret_v1alpha1.json` | datreeio/CRDs-catalog | commit `eb53ba0436c2577a9a9f0ece5f2a66ce2c48253f` | `b7bf1e1442b9aefce8ee80ce1faf4e0ee36a89a91d12f6a20cad298b2bfa85aa` |
-| `crds/gateway.networking.k8s.io/gateway_v1.json` | datreeio/CRDs-catalog | commit `949aa8790a8382b195262b7b0655f7c91989fb62` | `e4fd9daefc465c13ce7f3ca5e743ce6c0eb1925dcbc75c2611f1c08aa7a0f4e2` |
-| `crds/gateway.networking.k8s.io/gatewayclass_v1.json` | datreeio/CRDs-catalog | commit `949aa8790a8382b195262b7b0655f7c91989fb62` | `415693c95afc9ff4e8bf1d10a175132478282f2e57f3ef6400ed86ff083d5733` |
-| `crds/gateway.networking.k8s.io/httproute_v1.json` | datreeio/CRDs-catalog | commit `949aa8790a8382b195262b7b0655f7c91989fb62` | `4a159fa12dae2b2d5fb461449d53689525ea045c65357320d14b31f26721fc65` |
+| `crds/bitnami.com/sealedsecret_v1alpha1.json` | bitnami-labs/sealed-secrets (own CRD, not a third-party catalog) | tag `v0.41.2` | `4f31af66ef69a47852c39e3744954556c88b1cc1b1ac54c702b23794cf0c7e48` |
+| `crds/gateway.networking.k8s.io/gateway_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `24e51d42ec2088af2e77fc74b62f2bb94a3b01053e99b635d977de5a47249225` |
+| `crds/gateway.networking.k8s.io/gatewayclass_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `4d74ff6432647c14584d5b8be7d2afae87e81195a80702a0ba11c0f57d91c06e` |
+| `crds/gateway.networking.k8s.io/httproute_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `df9bc27b1c65ab4ea2caff41d01a38b1bb9d452150a12b90eb33e44a14f60d7c` |
 | `crds/external-secrets.io/externalsecret_v1.json` | datreeio/CRDs-catalog | commit `949aa8790a8382b195262b7b0655f7c91989fb62` | `7634aa711997c50e952970bc149fad4b2ac9e1fbc90047bc43e28e8c2682d570` |
 | `crds/external-secrets.io/secretstore_v1.json` | datreeio/CRDs-catalog | commit `949aa8790a8382b195262b7b0655f7c91989fb62` | `94db482fe614022da3c4280e18b3e5af3dec1dc90359a507b8d027306ebab012` |
+
+`sealedsecret_v1alpha1.json` and the three `gateway.networking.k8s.io` files are no longer
+sourced from the third-party CRDs-catalog: they are extracted straight from each project's own
+CRD YAML at the exact tag that matches what this repo actually installs/targets (see the pins
+above), via `refresh.sh`'s `fetch_crd_schema` (pulls `spec.versions[*].schema.openAPIV3Schema`
+out of the raw `CustomResourceDefinition` — the same JSON Schema shape kubeconform needs, no
+transformation). Pinned by git **tag**, never a bare 40-hex commit hash, for both: a commit
+hash next to either CRD's name/group tripped a secret scanner's `generic-api-key` rule during
+this change even with no `*SECRET*`-named shell variable involved (the value shape alone was
+enough) — a version tag string carries no such risk, and is also more readable provenance.
 
 ## Known pin mismatches (self-reported)
 
@@ -57,16 +70,18 @@ the step **fail** (never silently skip) until that schema is added here.
   vendoring time (`v1.34.11` was the newest). The core-kind schemas below (Deployment, Job,
   Service, …) have been stable across these minors for every field this repo's manifests use;
   re-run `refresh.sh k8s` once a `v1.37.x` (or later) directory appears upstream.
-- **Gateway API / external-secrets.io CRDs**: neither Envoy Gateway's bundled Gateway API CRD
-  version nor an external-secrets.io controller version is independently pinned anywhere else
-  in this repo (Envoy Gateway's Helm chart installs its own CRDs; the `aks` overlay's
-  `ExternalSecret`/`SecretStore` are render/validate-only, never applied against a live
-  cluster) — the catalog's newest commit at vendoring time was used as the best available
-  schema, not matched to a specific installed version.
-- **SealedSecret CRD**: the controller installed is app `v0.41.2`
-  (`scripts/k8s/install-tools.sh`'s `KUBESEAL_VERSION`), but the catalog's newest snapshot for
-  this CRD is from its `v0.32.2` release — the CRD's schema (an opaque `encryptedData` map)
-  has not changed shape since.
+- **external-secrets.io CRDs**: no external-secrets.io controller version is independently
+  pinned anywhere else in this repo (the `aks` overlay's `ExternalSecret`/`SecretStore` are
+  render/validate-only, never applied against a live controller, so there is no "actually
+  installed version" to match against) — the CRDs-catalog's newest commit at vendoring time
+  remains the best available schema for these two files only.
+
+Resolved (no longer a known mismatch): **SealedSecret CRD** and **Gateway API CRDs**
+(`Gateway`/`GatewayClass`/`HTTPRoute`) are now fetched from an exact-match source each —
+Sealed Secrets' own `v0.41.2` release (matching `scripts/k8s/install-tools.sh`'s
+`KUBESEAL_VERSION`) and the Gateway API's own `v1.6.1` release (matching
+`GATEWAY_API_VERSION` pinned in Envoy Gateway's `v1.10.0` `Makefile`, confirmed by reading
+that file at that tag) — rather than a third-party catalog's nearest available snapshot.
 
 ## Refreshing
 

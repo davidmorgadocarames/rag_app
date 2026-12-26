@@ -23,7 +23,7 @@
           "type": "string",
           "x-kubernetes-validations": [
             {
-              "message": "field is immutable",
+              "message": "Value is immutable",
               "rule": "self == oldSelf"
             }
           ]
@@ -68,15 +68,13 @@
             "kind",
             "name"
           ],
-          "type": "object",
-          "additionalProperties": false
+          "type": "object"
         }
       },
       "required": [
         "controllerName"
       ],
-      "type": "object",
-      "additionalProperties": false
+      "type": "object"
     },
     "status": {
       "default": {
@@ -152,8 +150,7 @@
               "status",
               "type"
             ],
-            "type": "object",
-            "additionalProperties": false
+            "type": "object"
           },
           "maxItems": 8,
           "type": "array",
@@ -174,8 +171,7 @@
             "required": [
               "name"
             ],
-            "type": "object",
-            "additionalProperties": false
+            "type": "object"
           },
           "maxItems": 64,
           "type": "array",
@@ -185,8 +181,7 @@
           "x-kubernetes-list-type": "map"
         }
       },
-      "type": "object",
-      "additionalProperties": false
+      "type": "object"
     }
   },
   "required": [
