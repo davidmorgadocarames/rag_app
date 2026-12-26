@@ -396,8 +396,9 @@ Steps and time budgets (a step that exceeds its budget is killed and fails):
 
 `manifests` (T16.1.7, fast tier + CI's `cheap-checks` job): `kustomize build` of both overlays
 (`--load-restrictor LoadRestrictionsNone` — the roles Job's `configMapGenerator` reads
-`db/roles.sql` from outside `deploy/k8s/**` by design, DEC-051) + `kubeconform -strict
--ignore-missing-schemas` + `kube-linter lint --config deploy/k8s/.kube-linter.yaml` (every
+`db/roles.sql` from outside `deploy/k8s/**` by design, DEC-051) + `kubeconform -strict` against
+the schemas vendored under `deploy/k8s/schemas/` (no network at run time; see that directory's
+README.md) + `kube-linter lint --config deploy/k8s/.kube-linter.yaml` (every
 finding fails except the two project-wide, dated exceptions that file documents — no image
 under `deploy/k8s/**` sets a non-root user or a read-only root filesystem yet, T16.4.2/16-E
 fixes both together) + the T16.1.2 "aks overlay carries no dev-only flag" assertion.
