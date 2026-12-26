@@ -1,0 +1,5 @@
+{
+  "_comment": "Frozen snapshot (2026-12-23) of the slug prefixes present in data/corpus_manifest.json + data/corpus_manifest_extended.json, computed once by lakehouse.catalogue.manifest_slugs() after running scripts/fetch_corpus.py and scripts/fetch_corpus.py --extended. Used by test_catalogue_vs_manifest.py so the already-in-v2 check is reproducible in CI without needing the (git-ignored) manifests present at test time. Refresh by re-running the same two fetch commands and this computation if the corpus changes.",
+  "prefixes_present": ["asvs", "cs", "top10"],
+  "total_slugs": 173
+}

@@ -211,6 +211,52 @@ recreated k3d cluster (2026-12-05): the roles Job completed with no fix needed f
 run (CNPG reconciled `rag` well within the existing `CNPG_HEALTHY` wait), consistent with the
 race being real but narrow — the new wait makes it impossible rather than merely unlikely.
 
+**Follow-up: the wait above cannot repair a cluster that is already broken.** It only ever
+prevents the race at the moment a `secrag_*` role is first created; if a role already exists
+without `rag`'s ADMIN OPTION on it — for any reason, including a narrower timing window the
+existing wait does not cover, or simply a long-lived cluster/PVC whose roles predate that fix —
+there is no SQL-level repair (see `test_roles_createrole_pg16.py`), and `db/roles.sql`'s
+`CREATE ROLE IF NOT EXISTS` never retries the grant on a later run: the gap silently survives
+every subsequent redeploy until the roles Job's `ALTER ROLE ... LOGIN PASSWORD` step fails and
+is noticed. This boundary was not called out when the earlier fix landed; it should have been.
+**Fix attempt (reverted, see Fix round 2 below): `cluster.yaml` set `enableSuperuserAccess:
+true`, and the roles Job connected as CNPG's own `postgres` superuser over the network (the
+`secrag-pg-superuser` Secret) instead of as `rag`.** A superuser never needs CREATEROLE/ADMIN
+to CREATE or ALTER any role, so this did close the whole class of failure — but it made the
+`postgres` account reachable over the network (previously its password was `NULL`, no network
+login at all), which the user rejected: no network superuser, even scoped to one Secret read by
+one Job. Superseded below.
+
+**Fix round 2 (user decision: no network superuser) — the permanent fix actually shipped.**
+`cluster.yaml` keeps `enableSuperuserAccess` unset; the roles Job keeps connecting as `rag`,
+exactly like every other target (X12). `scripts/k8s/roles-admin-repair.sh`, run by
+`scripts/k8s/deploy-local.sh`'s `stage_roles_job` right before every roles Job apply, connects
+as `postgres` via a **local-socket** `kubectl exec` into the CNPG primary pod (the same
+convention `scripts/gate.sh`'s CNPG failover drill already uses to write/read its marker row) —
+never over the network, no new Secret, no new credential. For every `secrag_*` role that
+already exists it runs `GRANT "<role>" TO "rag" WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`
+(skipping roles that do not exist yet); a role without `rag`'s ADMIN now gets repaired on every
+deploy, not just once, closing the same class of failure as the superuser attempt above without
+widening network reachability at all. `stage_roles_job` also deletes a leftover
+finished/failed `roles` Job first (`kubectl -n secrag delete job roles --ignore-not-found
+--wait=true`): on the shared k3d cluster a concurrent block/train can leave one behind with a
+different spec, which `kubectl apply` then rejects ("field is immutable") — confirmed live
+during this fix.
+
+**Which path actually recreates/loses the grant (read-only finding, confirmed in the repo, not
+by re-running anything live).** `scripts/gate.sh`'s `step_k8s-chaos()` (around line 613) first
+re-runs `scripts/k8s/deploy-local.sh` in full (line ~620 — this is what re-applies the CNPG
+`Cluster` and re-runs the roles Job on every `gate.sh --k8s` chaos run, not only a fresh
+bring-up), then at the end of the same step calls `k8s_chaos_cnpg_failover()` (function at
+`scripts/gate.sh:750-785`), which deletes the CNPG primary pod (`kubectl delete pod
+"$old_primary"`, line 762) to force CNPG to promote a replica — the only code path in this repo
+that deletes/recreates a CNPG pod outside a human running `kubectl` by hand. `stage_roles_job`'s
+repair above already covers this path unconditionally: it does not matter *why* a `secrag_*`
+role lost `rag`'s ADMIN (the failover drill, a concurrent block's own superuser-path
+experiment, or a long-lived cluster/PVC that predates any fix) — the repair re-asserts the grant
+on every single `deploy-local.sh` run, including every run `step_k8s-chaos` itself triggers,
+before the roles Job that would otherwise fail.
+
 `cnpg/scheduledbackup.yaml` is this block's answer to T16.1.6's "backup CronJobs": rather than
 re-pointing the Azure-Blob-specific `scripts/db/backup.sh --blob` at a different object store
 (which would duplicate what Barman Cloud/CNPG already does correctly for a cluster it manages —
@@ -1357,3 +1403,113 @@ the intended callers can reach the S3 port, on either target, through any route 
 `16a-s3-auth`. The gate's own `step_backup-drill`/`backup_drill_objlock` (a standalone `weed`
 binary on the host, never through `compose.backup.yml`) — untouched and unaffected, since it
 never used `backup-store`'s host port to begin with.
+
+## Docker single-server production mode (2026-12-24)
+
+**Decision.** `compose.prod.yml` is a brand-new, **standalone** compose file at the repo root
+(never `-f docker-compose.yml -f compose.prod.yml`): the dev file's own assumptions (native
+Ollama via `host.docker.internal`, loopback-only published ports, no TLS, one backend/frontend
+pair) do not hold for a self-hosted production box, so overlaying it risked leaking a dev-only
+bind mount or port into production; re-declaring the service topology was the smaller, safer
+change. It reuses, not re-derives, the non-root image convention already adopted for the
+backend and frontend images (`backend` uid 10001, `frontend` the image's own `node` user, both
+read-only root FS + a `/tmp` tmpfs).
+
+**Blue/green design.** One compose project, `backend-<color>`/`frontend-<color>` service pairs
+gated by compose profiles `blue`/`green` (a YAML merge-key template, `x-backend`/`x-frontend`,
+keeps both colors' service bodies identical except `profiles:`/`container_name:` — `x`-prefixed
+top-level keys are ignored by the Compose Specification, so the template itself is never
+started). `db`/`migrate` are shared by both colors — one database, only the app code differs
+between colors, matching the project's own expand-only migration guard. Caddy is the only
+service with a published port and only ever reverse-proxies to the LIVE color's
+`frontend-<color>` (the frontend's own BFF routes already proxy to `backend-<color>`
+server-side, same pattern as `docker-compose.yml`) — nothing else needs a published/exposed
+path. `scripts/docker/blue_green_switch.sh <blue|green>` is the one script that drives a
+switch: start the idle color, poll Docker's own `healthcheck` status (never an app-specific
+check — this is what makes the script reusable against both the real compose file and a tiny
+test fixture), rewrite Caddy's upstream snippet and `caddy reload` (a **graceful** reload, never
+a restart — an already-accepted connection to the old color is never interrupted by the
+reload itself), update the on-disk active-color state file, then stop the old color only after
+a drain window. Exit codes are the script's stable interface for whatever release/upgrade
+tooling ends up driving it: 0 = switched (or already live, no-op), 1 = the target never became
+healthy within the timeout (rolled back: the half-started target is stopped, Caddy's upstream
+is left untouched, the previous color keeps serving throughout), 2 = usage error.
+
+**TLS.** Caddy's own internal CA (`tls internal`), the same "local CA for dev" shape already
+used for the Kubernetes target's TLS — no company CA/ACME wiring in this stack, and the same
+directive is the documented extension point for a real certificate later. The Caddyfile's site
+address is `{$SECRAG_DOMAIN:localhost}:8443`, a NAMED host, not a bare `:8443` catch-all: Caddy
+can only pre-issue a certificate for a domain it knows ahead of time, and a client that sends no
+SNI at all (e.g. connecting straight to a bare IP) has nothing to present — found live, the
+first attempt at a bare-port site address produced a `tlsv1 alert internal error` on every
+connection with no cert ever issued. `SECRAG_DOMAIN` defaults to `localhost` for a single local
+operator; a real install sets it to the server's own hostname. Caddy listens on container port
+8443 (unprivileged) and only the HOST side of the port mapping is privileged
+(`${PROD_HTTPS_PORT:-443}:8443`), so this container never needs root/`NET_BIND_SERVICE` for
+that reason — it still runs as the official image's own default root user for other reasons,
+see "Known boundary" below.
+
+**Readiness probes.** Docker `healthcheck:` blocks hit the exact same endpoints the Kubernetes
+probes already use (cross-target parity): `backend-<color>` polls `GET /health/ready` with
+`python -c ...` (already in the image, no new binary), `frontend-<color>` polls
+`GET /api/health` with `node -e ...`. Found live: Next's standalone `server.js` binds to
+`$HOSTNAME`, and Docker sets that variable to the container's own short id by default — bound
+to the container's real network interface, not loopback — so the in-container healthcheck
+(which connects via `localhost`) got `ECONNREFUSED` even though Caddy, a *different*
+container, reached the exact same service fine over the compose network the whole time. Fixed
+with an explicit `HOSTNAME: "0.0.0.0"` in the frontend environment (listen on every interface,
+loopback included) rather than rewriting the healthcheck to use the container's own IP, which
+the healthcheck command has no portable way to discover from inside the container anyway.
+
+**Tests.** `scripts/docker/tests/test_blue_green.sh` proves the switch script's own mechanics
+against a tiny, deterministic fixture (`fixture-compose.yml` + `slow_server.py`, stdlib-only
+stand-in services, never the slow-to-build real app images) — a drain scenario (an in-flight
+request on `blue`, started before a concurrent switch to `green`, still completes and is
+answered by `blue`; a new request right after the switch lands on `green`; `blue` is stopped
+only after the drain window) and a rollback scenario (`green`'s healthcheck is broken, the
+switch returns 1, every request during and after the attempt still answers `blue`, the
+never-promoted `green` container ends up stopped). `scripts/docker/verify_prod_boot.sh` proves
+the one thing the fixture cannot: a fresh `compose.prod.yml` boots the REAL images to a page
+served over TLS through Caddy, with `backend-blue`/`frontend-blue` confirmed non-root
+(`id -u` inside each container: 10001 / 1000) — found both real bugs above. Both scripts use a
+throwaway Compose project name, a random high host port and fresh random secrets, and tear
+down everything they start on exit.
+
+**Recovery.** `db`, `caddy` and both `backend-<color>`/`frontend-<color>` pairs (via the
+`x-backend`/`x-frontend` templates) carry `restart: unless-stopped` — a crash, OOM-kill, or a
+host reboot brings the stack back up on its own, matching the recovery a Kubernetes Deployment
+gives for free (Compose's own default, `restart: "no"`, does not). `db-roles`/`migrate` stay
+`restart: "no"`: they are one-shot jobs that must run to completion exactly once per boot/
+upgrade, not be restarted. This never fights `blue_green_switch.sh`: compose profiles still
+gate which color's containers exist at all, and the script's own `compose stop` on the drained
+color is an *explicit* stop, which Docker's restart manager honors (it does not auto-restart a
+container someone/something just told it to stop) — proven by
+`scripts/docker/tests/test_blue_green.sh`'s drain scenario, which now also re-checks the
+stopped color a few seconds later to rule out a delayed auto-restart, against a fixture whose
+own `restart: unless-stopped` mirrors this file's policy on purpose.
+`scripts/docker/tests/test_restart_policy.py` is a static check (PyYAML, resolves the merge-key
+templates) that every long-running service has a restart policy and every one-shot service
+stays `"no"` — it fails loud if a future service is ever added to this file without one.
+
+**Known boundary (self-reported).** Caddy's own container runs as the official image's default
+root user. The non-root hardening this stack reuses covers exactly `backend`, `frontend` and
+the jobs image; Caddy and the other third-party infra images in this stack (`db`) are used
+as-is, matching the existing `docker-compose.yml` precedent for
+`prometheus`/`mailpit`/`alertmanager`/`node-exporter` (no `user:` override forced onto an
+upstream image this project does not control, either). Not re-derived here; a later ASVS pass
+that wants every container non-root, including third-party ones, would need to revisit this.
+On top of that still-root boundary, Caddy's Linux capabilities are reduced to the minimum: every
+capability is dropped (`cap_drop: [ALL]`) and only `NET_BIND_SERVICE` is added back (Caddy itself
+never actually needs it here — it listens on the unprivileged container port 8443; the host-side
+`ports:` mapping does the privileged `:443` binding, not the process inside the container — the
+capability is kept only in case the Caddyfile is ever pointed at a privileged port directly), plus
+`security_opt: ["no-new-privileges:true"]` (the process and its children can never gain more
+privileges than they start with, e.g. via a setuid binary). Verified live with
+`scripts/docker/verify_prod_boot.sh` on the hardened container: the TLS-served page through Caddy
+still comes back unaffected.
+
+**Not touched.** `backend/Dockerfile`, `frontend/Dockerfile`, `Dockerfile.jobs` — the non-root
+convention they already carry is reused, not re-derived. `docker-compose.yml` (the dev stack)
+and `compose.gate.yml` (the gate stack) — unrelated, standalone files by design (see "Decision"
+above). Whatever future release/upgrade tooling ends up calling `blue_green_switch.sh` — out of
+scope here; it is the only other caller, by name and exit code only, not built in this change.
