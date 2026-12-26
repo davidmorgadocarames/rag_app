@@ -108,8 +108,9 @@ defers it with a `DEBT-`/`DEC-` row rather than inventing its own one-off dorman
   the original gap).
 - **`launch_target` + the gate's exceeded-target warning**
   (`rag_app.features.PROMOTION_ORDER`/`overdue_dormant_features`,
-  `scripts/gate/dormant_check.sh`): `rag-answer-cache` declares `launch_target="15-P"`
-  (DA-cache-A-3).
+  `scripts/gate/dormant_check.sh`): `rag-answer-cache` declares `launch_target="16b-P"`
+  (DA-cache-A-3; moved from `15-P` once the Valkey/concurrency hardening it needs was
+  scheduled for 16b instead).
 - **Authenticated `/me/features`** (`backend/src/rag_app/api/me_features.py`,
   `frontend/lib/features.ts`): lists only `stage == "launched"` features, 401 with no
   session, never a dormant/retired id even to a logged-in caller.
@@ -137,6 +138,19 @@ must call
 
 ## Self-reported boundaries (not hidden)
 
+- **Fixed.** `security_signoff._GRANDFATHERED_IDS` used to be COMPUTED from `REGISTRY` at
+  import time (every id already `stage == "launched"`) rather than a frozen literal --
+  flipping any dormant entry's own `stage` to `"launched"` in source swept it into the
+  grandfather set automatically on the next process start, so the real sign-off check never
+  fired for a genuine launch. Now a literal, pinned by an exact-size test the same way
+  `_DOD_GRANDFATHERED_IDS` already is -- only a reviewed edit can ever change it, and it may
+  only shrink. Alongside this, every `register_router` id that ships real product code now
+  has a matching `REGISTRY` entry too, closing a second, related gap: a feature with NO
+  `REGISTRY` entry at all was structurally invisible to `check_signoffs`, whatever its own
+  `stage`. `NOT_IN_REGISTRY` is the explicit allow-list for the ids that genuinely stay off
+  (the permanent `dummy-feature` fixture, and the handful of "core" routers registered
+  directly in `create_app()` before this convention existed, already covered by the older
+  `router_tags` tag-claim check instead).
 - **Fixed (gaps-sec, 2026-12-15 -- was a self-reported boundary).**
   `rag_app.security_signoff.feature_code_hash` used to fall back to a stable identity string
   for a route-only feature (no `modules` listed), so a change to its actual route handler

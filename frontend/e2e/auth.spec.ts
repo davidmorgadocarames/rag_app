@@ -19,7 +19,7 @@
 // (`eval/golden_set.jsonl`, id "sqli-prevent"), so the answer is expected to be grounded.
 import { expect, test } from "@playwright/test";
 
-import { openVaultDoor, uniqueEmail } from "./helpers.ts";
+import { completeForcedEnrollment, loginAndReachChat, uniqueEmail } from "./helpers.ts";
 import { extractToken, waitForEmailBody } from "./mailpit.ts";
 
 const SECURITY_QUESTION = "How do I prevent SQL injection?";
@@ -44,12 +44,12 @@ test("register, one streamed chat turn, logout, then login again", async ({ page
   });
   expect(registerResponse.ok()).toBe(true);
 
-  await page.goto("/login");
-  await openVaultDoor(page);
-  await page.getByPlaceholder("email").fill(email);
-  await page.getByPlaceholder(/password/).fill(password);
-  await page.getByRole("button", { name: "ENTER" }).click();
-  await expect(page).toHaveURL(/\/chat$/);
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): a brand-new account has no MFA either --
+  // the forced-login gate lands it on /account/security, never /chat, until this completes
+  // it. The returned secret satisfies the SAME-session login-MFA proof already (no second
+  // code needed here), and is reused below for the post-logout re-login's own code step.
+  await loginAndReachChat(page, email, password);
+  const secret = await completeForcedEnrollment(page, password);
 
   await page.getByPlaceholder("Ask a security question…").fill(SECURITY_QUESTION);
   const turnStarted = Date.now();
@@ -83,10 +83,9 @@ test("register, one streamed chat turn, logout, then login again", async ({ page
   await page.goto("/chat");
   await expect(page).toHaveURL(/\/login$/);
 
-  await openVaultDoor(page);
-  await page.getByPlaceholder("email").fill(email);
-  await page.getByPlaceholder(/password/).fill(password);
-  await page.getByRole("button", { name: "ENTER" }).click();
+  // T15.24.1 fix round 1: the account is now enrolled (the secret from `completeForced
+  // Enrollment` above) -- the forced-login gate needs its code this time, not enrolment.
+  await loginAndReachChat(page, email, password, secret);
   await expect(page).toHaveURL(/\/chat$/);
 });
 
@@ -118,12 +117,11 @@ test("register, verify via Mailpit, then login reaches chat", async ({ page }) =
   await page.getByRole("button", { name: "VERIFY EMAIL" }).click();
   await expect(page.getByText("Email verified. You can now log in.")).toBeVisible();
 
-  await page.goto("/login");
-  await openVaultDoor(page);
-  await page.getByPlaceholder("email").fill(email);
-  await page.getByPlaceholder(/password/).fill(password);
-  await page.getByRole("button", { name: "ENTER" }).click();
-  await expect(page).toHaveURL(/\/chat$/);
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): a brand-new account has no MFA either --
+  // the forced-login gate lands it on /account/security, never /chat, until this completes
+  // it; this test's own point (the verification round trip) is already proven above.
+  await loginAndReachChat(page, email, password);
+  await completeForcedEnrollment(page, password);
 });
 
 test("a forged session cookie still gets 401 from the backend (T12.1.8)", async ({ page }) => {

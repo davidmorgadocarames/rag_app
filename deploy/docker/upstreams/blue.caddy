@@ -1,0 +1,6 @@
+# Rendered into ./deploy/docker/active/upstream.caddy by scripts/docker/blue_green_switch.sh
+# when `blue` is the live color -- never edited in place (the switch script always copies from
+# this committed template, so a fresh checkout and a switched-back checkout are identical).
+reverse_proxy frontend-blue:3000 {
+	header_down X-Color blue
+}

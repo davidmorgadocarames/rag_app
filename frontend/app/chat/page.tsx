@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import ChatSidebar from "@/components/ChatSidebar";
+import ModelPicker from "@/components/ModelPicker";
 import PlanPanel from "@/components/PlanPanel";
 import WakeBanner from "@/components/WakeBanner";
 import {
@@ -15,6 +16,8 @@ import {
   getConversation,
   isAdmin as checkIsAdmin,
   isForcedPasswordChangeError,
+  isMfaEnrollmentRequiredError,
+  isMfaVerificationRequiredError,
   listConversations,
   renameConversation as apiRenameConversation,
   streamChat,
@@ -130,6 +133,20 @@ export default function ChatPage() {
       // T15.9.5: a forced-change session goes to /change-password instead.
       if (isForcedPasswordChangeError(err)) {
         router.replace("/change-password");
+        return;
+      }
+      // T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a session with no MFA enabled yet goes to the
+      // forced enrolment flow (DEC-157: the existing /account/security screen, reused
+      // verbatim); one that has MFA enabled but has not yet verified THIS login goes back
+      // to /login, which shows the code step again (LoginPanel has no state to resume a
+      // mid-login session across a full page navigation -- a fresh /login visit re-asks
+      // for the password, same UX as any other re-authentication).
+      if (isMfaEnrollmentRequiredError(err)) {
+        router.replace("/account/security");
+        return;
+      }
+      if (isMfaVerificationRequiredError(err)) {
+        router.replace("/login");
         return;
       }
       // other list errors are ignored; the thread still works
@@ -443,6 +460,7 @@ export default function ChatPage() {
           </div>
           <div className="flex items-center gap-4">
             <span className="text-xs text-vault-steel-dark">{convTotal} tokens</span>
+            <ModelPicker conversationId={activeId} />
             {isAdmin && (
               <Link
                 href="/account/security"

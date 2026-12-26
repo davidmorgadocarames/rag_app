@@ -314,7 +314,7 @@ def test_the_whole_auth_flow_logs_no_email_or_token(
 ) -> None:
     from rag_app.api import auth
     from rag_app.api.app import create_app
-    from rag_app.db.models import User
+    from rag_app.db.models import User, UserSession
 
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
     monkeypatch.setenv("JWT_SECRET", "t" * 48)
@@ -361,6 +361,26 @@ def test_the_whole_auth_flow_logs_no_email_or_token(
         csrf = _cookie_value(server.last_set_cookies, CSRF_COOKIE_NAME)
         session_cookies.append(_cookie_value(server.last_set_cookies, SESSION_COOKIE_NAME))
         csrf_tokens.append(csrf)
+        # T15.24.1: this test is about log hygiene, not MFA -- satisfy the login-MFA gate
+        # directly in the DB (same test-harness convention as conftest.cookie_auth_headers)
+        # so /conversations below reaches its own handler, not an earlier 403. Looks the
+        # user up BY THE SESSION ROW (``UserSession.user_id``, keyed off the cookie's own
+        # hash -- the SAME lookup ``rag_app.sessions.authenticate`` does), never by email:
+        # this whole block runs INSIDE the log-capture window, and a plain
+        # ``User.email == email`` query would log the raw address as a bind parameter
+        # (``db_engine`` has no ``hide_parameters``, unlike the app's own engine) -- found
+        # failing this exact test for real while drafting this fix.
+        from conftest import ensure_mfa_enrolled
+        from rag_app.security import hash_token
+        from rag_app.sessions import set_mfa_verified
+
+        raw_session_cookie = session_cookies[-1]
+        with Session(db_engine) as mfa_session:
+            session_row = mfa_session.get(UserSession, hash_token(raw_session_cookie))
+            assert session_row is not None
+            ensure_mfa_enrolled(mfa_session, session_row.user_id)
+            set_mfa_verified(mfa_session, raw_session_cookie)
+            mfa_session.commit()
         assert server.call("GET", "/auth/me", cookie=cookie)[0] == 200
         assert server.call("GET", "/conversations", cookie=cookie)[0] == 200
         assert server.call("DELETE", "/account", cookie=cookie, csrf=csrf)[0] == 202

@@ -76,15 +76,24 @@ _FILE_SUFFIX: dict[str, str] = {"python": ".py", "javascript": ".js"}
 # code change; defaults are deliberately tight -- a single snippet never needs more).
 TOOL_TIMEOUT_SECONDS = int(os.environ.get("SANDBOX_TOOL_TIMEOUT_SECONDS", "20"))
 TOOL_CPU_SECONDS = int(os.environ.get("SANDBOX_TOOL_CPU_SECONDS", "10"))
-TOOL_MEMORY_BYTES = int(os.environ.get("SANDBOX_TOOL_MEMORY_BYTES", str(512 * 1024 * 1024)))
-# DA-20-C1 medium finding: caps how many EXTRA processes/threads the analyser (and anything it
+# 2 GiB (not the previous 512 MiB): this is a virtual-ADDRESS-SPACE cap (RLIMIT_AS), not a
+# physical-memory one -- Node/V8 reserves several GiB of virtual address space up front for its
+# code range/pointer-compression cage on process start regardless of how little JS it actually
+# runs, so ESLint crashed immediately ("Fatal process out of memory: Failed to reserve virtual
+# memory for CodeRange") under the previous cap on a real container run; the pod's own cgroup
+# memory limit (deploy/k8s/sandbox/deployment.yaml, 256Mi) still bounds actual physical usage.
+TOOL_MEMORY_BYTES = int(os.environ.get("SANDBOX_TOOL_MEMORY_BYTES", str(2 * 1024 * 1024 * 1024)))
+# Caps how many EXTRA processes/threads the analyser (and anything it
 # forks) may create under this UID, on top of whatever that UID already owns the moment the tool
 # starts (RLIMIT_NPROC is a per-UID ceiling on Linux -- it counts every process AND thread for
 # that UID system-wide, not just this subprocess's own descendants, so an ABSOLUTE cap would
 # break on any UID that already runs other processes -- e.g. a shared dev/test user -- even
 # though it is safe in the sandbox's own dedicated, near-empty UID 10001). A fork-bomb-shaped
-# analyser invocation still hits this relative ceiling quickly.
-TOOL_MAX_EXTRA_PROCESSES = int(os.environ.get("SANDBOX_TOOL_MAX_EXTRA_PROCESSES", "16"))
+# analyser invocation still hits this relative ceiling quickly. 64 (not the previous 16): on a
+# real container run, semgrep's own startup overhead (background threads for its disabled
+# telemetry client) needed >16 (measured floor ~24) and Node/ESLint's own worker-thread pool
+# needed even more (measured floor ~40); 64 keeps a safety margin above both measured floors.
+TOOL_MAX_EXTRA_PROCESSES = int(os.environ.get("SANDBOX_TOOL_MAX_EXTRA_PROCESSES", "64"))
 MAX_TOOL_OUTPUT_BYTES = 1_000_000
 
 # Where the Semgrep rule pack / self-contained ESLint config live inside the image (their own
@@ -287,11 +296,16 @@ def _bandit_spec() -> ToolSpec:
 def _eslint_spec() -> ToolSpec:
     return ToolSpec(
         name="eslint",
+        # ESLint 9's flat config (the "eslint.config.js"-style file ESLINT_CONFIG_PATH points
+        # at) already ignores any ambient .eslintrc.* file on its own -- unlike
+        # ESLint 8's classic config mode, flat config has no "--no-eslintrc" flag at all. Passing
+        # it is a hard CLI parse error on ESLint 9 (exit code 2, "Invalid option"), which the
+        # ToolCrashedError check below (code outside {0, 1}) would otherwise report as a crash
+        # against every JavaScript snippet.
         build_command=lambda path: [
             "eslint",
             "--format",
             "json",
-            "--no-eslintrc",
             "-c",
             str(ESLINT_CONFIG_PATH),
             str(path),
@@ -303,8 +317,17 @@ def _eslint_spec() -> ToolSpec:
 def _semgrep_spec() -> ToolSpec:
     return ToolSpec(
         name="semgrep",
-        # --metrics=off: no telemetry call even if egress were ever permitted (defense in depth
-        # alongside the NetworkPolicy's own default-deny egress).
+        # --metrics=off + --disable-version-check: no telemetry call AND no "is a newer version
+        # available" lookup against semgrep.dev, even if egress were ever permitted (defense in
+        # depth alongside the NetworkPolicy's own default-deny egress) -- with no network at all
+        # (the NetworkPolicy's real deny, or local --network none), the version-check's own HTTP
+        # client otherwise blocks for several times its own configured timeout before giving up,
+        # instead of failing instantly. --jobs 1: semgrep's default parallelism is one worker
+        # process per host CPU core, which on any multi-core host (the sandbox pod itself only
+        # requests a quarter of one CPU, never bursts) forks far more processes than
+        # `_apply_resource_limits`'s RLIMIT_NPROC headroom allows, crashing with "Resource
+        # temporarily unavailable" before the scan even starts -- single-file, single-snippet
+        # analysis gets no benefit from parallel workers anyway.
         build_command=lambda path: [
             "semgrep",
             "--config",
@@ -312,6 +335,9 @@ def _semgrep_spec() -> ToolSpec:
             "--json",
             "--quiet",
             "--metrics=off",
+            "--disable-version-check",
+            "--jobs",
+            "1",
             str(path),
         ],
         parse_output=_parse_semgrep_output,

@@ -10,6 +10,7 @@ paginated, constant-query user list (DA-21-B-9) are asserted explicitly below.
 
 from __future__ import annotations
 
+import datetime as dt
 import threading
 import time
 import uuid
@@ -68,13 +69,24 @@ def _admin_headers(engine: Engine, *, stepped_up: bool = True) -> dict[str, str]
     return _admin_with_id(engine, stepped_up=stepped_up)[0]
 
 
-def _admin_with_id(engine: Engine, *, stepped_up: bool = True) -> tuple[dict[str, str], str]:
+def _admin_with_id(
+    engine: Engine, *, stepped_up: bool = True, login_mfa_done: bool = True
+) -> tuple[dict[str, str], str]:
+    """T15.24.1 (merge with asvs-auth-mfa): ``ensure_mfa_enrolled`` is unconditional;
+    ``stepped_up=False`` decays ``mfa_verified_at`` into the past rather than never setting
+    it, so the login-MFA gate still passes and only the admin step-up check is exercised.
+    ``login_mfa_done=False`` leaves the session pre-MFA (password only, no ``/auth/login/mfa``
+    proof) to exercise the login gate itself."""
+    from conftest import ensure_mfa_enrolled
+
     creds = _creds()
     with Session(engine) as session:
         user = create_admin(session, creds["email"], creds["password"])
         raw = create_session(session, user)
-        if stepped_up:
-            set_mfa_verified(session, raw)
+        ensure_mfa_enrolled(session, user.id)
+        if login_mfa_done:
+            decayed = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20)
+            set_mfa_verified(session, raw, now=None if stepped_up else decayed)
         session.commit()
         admin_id = str(user.id)
     csrf = csrf_token(get_settings().csrf_secret, raw)
@@ -407,6 +419,35 @@ def test_an_admin_without_a_fresh_step_up_cannot_list(api_env: Engine, path: str
     headers = _admin_headers(api_env, stepped_up=False)
     response = client.get(path, headers=headers)
     assert response.status_code == 403, response.text
+
+
+# --- T15.24.1 x 21-B: a pre-MFA admin session never reaches a department route --------------
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/admin/departments"),
+        ("GET", "/admin/users"),
+        ("POST", "/admin/users/{uid}/departments"),
+        ("POST", "/admin/users/{uid}/departments/{did}/approve"),
+        ("DELETE", "/admin/users/{uid}/departments/{did}"),
+    ],
+)
+def test_a_pre_mfa_admin_session_is_refused_on_every_department_route(
+    api_env: Engine, method: str, path: str
+) -> None:
+    """The login-time MFA gate (``get_current_user``) covers 21-B's routes too: an admin
+    cookie issued after the password step but before ``/auth/login/mfa`` gets the gate's own
+    403, never the route's own validation/404/409 answer."""
+    client = _client()
+    headers, _ = _admin_with_id(api_env, login_mfa_done=False)
+    target = _make_live_user(api_env)
+    url = path.format(uid=target, did=_department_id(api_env, "demo"))
+    body = {"department_id": _department_id(api_env, "demo")} if method == "POST" else None
+    response = client.request(method, url, headers=headers, json=body)
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "MFA verification required"
 
 
 # --- DA-21-B-2: every department change is audited WITH the department ----------------------
