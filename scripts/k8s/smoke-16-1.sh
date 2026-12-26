@@ -18,11 +18,19 @@
 # Security `restricted`) fixes together -- see that file's own header for the full rationale.
 # Every other finding is a real failure, including on a check this file does not yet know
 # about (a future kube-linter default-check addition shows up here, not silently).
+#
+# kubeconform's schemas are vendored under deploy/k8s/schemas/ (that directory's own
+# README.md has sources/pins/sha256 and how to refresh them) -- this makes NO HTTP(S) request.
+# `-ignore-missing-schemas` is deliberately NOT passed: every kind either overlay renders has
+# a vendored schema, so a future kind with none makes this FAIL loudly instead of silently
+# skipping it (SealedSecret, Gateway/GatewayClass/HTTPRoute, CNPG's Cluster/ScheduledBackup and
+# ExternalSecret/SecretStore used to be silently skipped this way).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OVERLAYS_DIR="$REPO_ROOT/deploy/k8s/overlays"
+SCHEMAS_DIR="$REPO_ROOT/deploy/k8s/schemas"
 pass=0
 fail=0
 
@@ -49,7 +57,10 @@ for overlay in local aks; do
     continue
   fi
 
-  if kubeconform -strict -summary -ignore-missing-schemas "$out" >"$tmp/$overlay.kubeconform" 2>&1; then
+  if kubeconform -strict -summary \
+      -schema-location "$SCHEMAS_DIR/k8s/{{.ResourceKind}}{{.KindSuffix}}.json" \
+      -schema-location "$SCHEMAS_DIR/crds/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+      "$out" >"$tmp/$overlay.kubeconform" 2>&1; then
     ok "kubeconform-$overlay ($(tail -1 "$tmp/$overlay.kubeconform"))"
   else
     bad "kubeconform-$overlay" "$(cat "$tmp/$overlay.kubeconform")"

@@ -397,7 +397,7 @@ comment header says so.
 
 **`manifests` gate step (T16.1.7).** Promotes `scripts/k8s/smoke-16-1.sh` (16-B's own static
 manifest smoke) from informational to the project's real gate step: `kustomize build` of both
-overlays + `kubeconform -strict -ignore-missing-schemas` + `kube-linter lint` + the T16.1.2
+overlays + `kubeconform -strict` + `kube-linter lint` + the T16.1.2
 "aks carries no dev-only flag" assertion. Stack-free (fast tier, also CI's `cheap-checks`
 job). kube-linter is now **enforced** (was informational in 16-B): two project-wide, dated
 exceptions in the new `deploy/k8s/.kube-linter.yaml` (`run-as-non-root`, `no-read-only-root-fs`
