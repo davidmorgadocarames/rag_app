@@ -80,9 +80,11 @@ const CSRF_COOKIE_NAME = "__Host-secrag_csrf"; // must stay in sync with lib/api
 test("an admin sets and clears emergency switches, sees honest enforcement + a refused security-control rollout + the audit trail", async ({
   page,
 }) => {
+  // T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): un-enrolled on purpose (its own real
+  // first-time enrolment below), so the forced-login gate lands it on /account/security.
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await expect(page).toHaveURL(/\/account\/security$/);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await page.getByTestId("admin-nav-switches").click();
