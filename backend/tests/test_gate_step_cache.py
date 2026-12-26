@@ -849,7 +849,7 @@ def test_every_non_glob_fingerprint_path_exists_in_the_repo() -> None:
     tracked paths), so it silently stops fingerprinting whatever it used to cover. This test
     runs against the REAL repo tree (REPO_ROOT), not a throwaway git repo like the rest of this
     file, specifically so a file deleted by a later commit (e.g. the Azure Blob backup module
-    removed by azure-code-cleanup, DEC-123/DEBT-092) gets caught here instead of leaving a
+    removed during a cleanup pass) gets caught here instead of leaving a
     silent dead entry behind."""
     dead: list[tuple[str, str]] = []
     for step, paths in gate_cache.STEP_FINGERPRINTS.items():
