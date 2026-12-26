@@ -224,22 +224,75 @@ describe("sanitizeAssistantOutput: allowMarkdown=true, narrow subset", () => {
 // `"![a](".repeat(40_000)`). Each case below is exactly 200 KB of a single adversarial shape,
 // plus one mixed-garbage case combining all of them.
 describe("tokenizeInline: linear time on adversarial input (no algorithmic-complexity DoS)", () => {
-  const TIME_BUDGET_MS = 500; // generous vs. the pre-fix multi-second hang, to avoid CI flakes
-  const cases: Array<[string, string]> = [
-    ["200 KB of unmatched '['", "[".repeat(200_000)],
-    ["200 KB of unmatched '![a]('", "![a](".repeat(40_000)],
-    ["200 KB of unmatched ']('", "](".repeat(100_000)],
-    ["200 KB of unmatched backticks", "`".repeat(200_000)],
-    ["200 KB of unmatched '**'", "**".repeat(100_000)],
-    ["200 KB of mixed adversarial garbage", "[`*!(a)".repeat(Math.ceil(200_000 / 7))],
+  // Machine-independent check, not an absolute millisecond budget: run the tokenizer on an
+  // input of size N and on one SIZE_FACTOR times larger, and compare the per-call cost. A
+  // linear tokenizer's cost should scale by roughly SIZE_FACTOR; a quadratic regression would
+  // scale by roughly SIZE_FACTOR^2. MAX_RATIO sits well between the two (the geometric mean),
+  // so this still fails deterministically on a quadratic implementation while tolerating
+  // timer noise/JIT jitter/a slow or loaded CI runner -- no wall-clock threshold that a busy
+  // runner can miss by being merely slow (as opposed to algorithmically broken).
+  const SIZE_FACTOR = 8;
+  const SMALL_N = 25_000;
+  const LARGE_N = SMALL_N * SIZE_FACTOR;
+  const MAX_RATIO = SIZE_FACTOR ** 1.5; // ~22.6: above linear's ~8x, well below quadratic's ~64x
+
+  // Runs `fn` repeatedly until the cumulative time clears `minTotalMs`, then returns the
+  // average per-call time. This amplifies a fast call enough to be resolved above
+  // `performance.now()` noise, on whatever machine runs it, instead of relying on a single
+  // measurement or a fixed repeat count tuned for one machine's speed.
+  function averageCallMs(fn: () => void, minTotalMs = 30): number {
+    const hardDeadlineMs = 4_000; // safety net so a real quadratic blow-up can't hang the suite
+    const start = performance.now();
+    let total = 0;
+    let iterations = 0;
+    while (total < minTotalMs && performance.now() - start < hardDeadlineMs) {
+      const callStart = performance.now();
+      fn();
+      total += performance.now() - callStart;
+      iterations += 1;
+    }
+    return total / Math.max(iterations, 1);
+  }
+
+  function median(values: number[]): number {
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+  }
+
+  const cases: Array<[string, (n: number) => string]> = [
+    ["unmatched '['", (n) => "[".repeat(n)],
+    ["unmatched '![a]('", (n) => "![a](".repeat(Math.ceil(n / 5))],
+    ["unmatched ']('", (n) => "](".repeat(Math.ceil(n / 2))],
+    ["unmatched backticks", (n) => "`".repeat(n)],
+    ["unmatched '**'", (n) => "**".repeat(Math.ceil(n / 2))],
+    ["mixed adversarial garbage", (n) => "[`*!(a)".repeat(Math.ceil(n / 7))],
   ];
-  for (const [label, input] of cases) {
+  for (const [label, makeInput] of cases) {
     test(label, () => {
-      assert.ok(input.length >= 200_000, `fixture too short: ${input.length}`);
-      const start = Date.now();
-      const nodes = sanitizeAssistantOutput(input, { allowMarkdown: true });
-      const elapsedMs = Date.now() - start;
-      assert.ok(elapsedMs < TIME_BUDGET_MS, `${label} took ${elapsedMs}ms (budget ${TIME_BUDGET_MS}ms)`);
+      const small = makeInput(SMALL_N);
+      const large = makeInput(LARGE_N);
+      assert.ok(large.length >= LARGE_N, `fixture too short: ${large.length}`);
+
+      // Warm up the JIT on both sizes before the timed runs below.
+      sanitizeAssistantOutput(small, { allowMarkdown: true });
+      const nodes = sanitizeAssistantOutput(large, { allowMarkdown: true });
+
+      const smallMs = Math.max(
+        median([1, 2, 3].map(() => averageCallMs(() => sanitizeAssistantOutput(small, { allowMarkdown: true })))),
+        // Floor avoids a division by ~0 from timer noise when the small case is too fast to
+        // measure meaningfully even after amplification.
+        0.001,
+      );
+      const largeMs = median(
+        [1, 2, 3].map(() => averageCallMs(() => sanitizeAssistantOutput(large, { allowMarkdown: true }))),
+      );
+      const ratio = largeMs / smallMs;
+
+      assert.ok(
+        ratio < MAX_RATIO,
+        `${label}: ${SIZE_FACTOR}x input took ${ratio.toFixed(1)}x longer (small ${smallMs.toFixed(3)}ms, large ${largeMs.toFixed(3)}ms; budget ${MAX_RATIO.toFixed(1)}x) -- looks quadratic, not linear`,
+      );
       // Smoke check only here -- the mixed-garbage case can legitimately match stray
       // constructs (e.g. two of its backticks forming a valid, if meaningless, code span),
       // so a full-text round-trip is not the right assertion; per-construct correctness is
