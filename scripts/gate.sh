@@ -42,13 +42,13 @@
 #   scripts/gate.sh ... --cache       OFF by default (plain --full/--only/--final behave
 #                                     exactly as before). With --cache, a named heavy step
 #                                     (eval, zap-baseline, security-headers, restart-check,
-#                                     backup-drill, the real --k8s steps) whose own declared
-#                                     fingerprint did not change since the last recorded PASS
-#                                     for this tree reuses that PASS ("PASS (reused from
-#                                     <sha>)") instead of running again; a FAIL is never
-#                                     reused (CACHE_STEPS below also lists `docker-prod`,
-#                                     added ahead of its own STEP_TABLE row landing). --full/
-#                                     --final with --cache also run only
+#                                     backup-drill, docker-prod, the real --k8s steps) whose
+#                                     own declared fingerprint did not change since the last
+#                                     recorded PASS for this tree reuses that PASS ("PASS
+#                                     (reused from <sha>)") instead of running again; a FAIL
+#                                     is never reused (docker-prod-static, the fast-tier
+#                                     companion step, is cheap enough it is never cached).
+#                                     --full/--final with --cache also run only
 #                                     `ci-parity`, never the duplicate `pytest` (same test
 #                                     suite twice) -- a developer's own --fast is unaffected.
 #   scripts/gate.sh ... --no-cache    always wins over --cache, even passed together: every
@@ -238,6 +238,7 @@ migration-guard  - 20
 frontend         - 600
 dependency-audit - 240
 third-party-licences - 30
+docker-prod-static - 20
 db-tests         db 300
 security-suite   db 180
 defence-suite    db 240
@@ -246,6 +247,7 @@ backup-drill     db 300
 erasure-scale    db 600
 latency          seed 900
 restart-check    docker 900
+docker-prod      docker 900
 exam-env         seed 30
 eval             seed 1200
 adversarial-eval seed 120
@@ -344,10 +346,12 @@ is_k8s_step() { [ -n "$(k8s_step_budget "$1")" ]; }
 # refuses (prints UNDECLARED) for any step name it does not itself declare a fingerprint for,
 # so a mismatch between the two lists only ever falls back to running the step for real,
 # never to a silent cache hit.
-# docker-prod is not a STEP_TABLE row in this tree yet (a separate, in-review change adds
-# it) -- listed here ahead of time so it is cacheable from the moment that row lands; until
-# then it is simply never looked up (is_step()/step_field() never match a name STEP_TABLE
-# does not have, so run_step() never calls cache_try for it).
+# docker-prod now has its own STEP_TABLE row, so the entry below is live from the start --
+# is_cache_step() matches it and cache_try/cache_save apply to it exactly like the other
+# heavy `docker`/`db`/`seed` steps. docker-prod-static (the fast-tier, pure-YAML-parsing
+# companion step) is deliberately NOT listed: it is cheap (20 s budget) and already covered
+# by the fast tier's
+# own low cost, the same reason no other fast ("-") step is cacheable here.
 CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
 is_cache_step() {
   local n
@@ -1059,6 +1063,16 @@ step_third-party-licences() {
   need_venv && "$PY" -m rag_app.devtools.third_party_licenses --root "$REPO_ROOT" --check
 }
 
+# compose.prod.yml's restart policy, checked by pure YAML parsing (no
+# Docker daemon needed) -- every long-running service must recover from a crash/OOM/host
+# reboot (restart: unless-stopped), every one-shot job must not (db-roles/migrate stay "no").
+# Cheap and Docker-less, so it runs in the fast tier and in CI's cheap-checks job; the live
+# boot/drain/rollback proof is the separate `docker-prod` step below (marker `docker`,
+# --full/--only only).
+step_docker-prod-static() {
+  need_venv && "$PY" -m pytest "$REPO_ROOT/scripts/docker/tests/test_restart_policy.py" -q
+}
+
 step_db-tests() {
   need_venv || return 1
   # "and not security": backend/tests/security/ is also marked `db` but runs as its OWN
@@ -1399,6 +1413,21 @@ step_restart-check() {
     --project secrag-gate-rc --restart-project secrag-gate-rc2 --restart-master-key 2>&1 \
     | sed 's/^/  /'
   return "${PIPESTATUS[0]}"
+}
+
+# The live half of the compose.prod.yml proof -- blue/green drain+rollback
+# against a deterministic fixture (test_blue_green.sh, never the real images) and a full
+# boot of the REAL compose.prod.yml behind TLS with non-root containers (verify_prod_boot.sh,
+# builds the backend/frontend images). Each script owns its own throwaway compose
+# project/ports/secrets and tears itself down (EXIT trap) even on failure -- never the dev
+# stack, never the gate's own secrag-gate-rc* project above. --full/--only only (marker
+# `docker`, same idiom as restart-check), never --fast, never CI: the image build + full
+# compose boot is kept local-only, same as restart-check today.
+step_docker-prod() {
+  docker info >/dev/null 2>&1 \
+    || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }
+  bash "$REPO_ROOT/scripts/docker/tests/test_blue_green.sh" \
+    && bash "$REPO_ROOT/scripts/docker/verify_prod_boot.sh"
 }
 
 # T15.17.2 (exam-v2-gate, DEC-090 D2): verifies eval/exam_env.toml's FIXED fields against the
@@ -1946,6 +1975,12 @@ step_e2e() {
   # E2E_REQPANEL_USER_EMAIL plain user the spec itself drives a few real login attempts
   # against (never shared with another spec's own real MFA enrolment/login traffic, same
   # DEBT-051/DEC-041 reasoning as every other admin fixture above).
+  # model-picker.spec.ts: added to this explicit list for the SAME reason -- the dormant
+  # model-catalogue routes against the real BFF/backend, and the chat composer's model
+  # picker with the backend MOCKED at the browser's network layer (no extra env needed,
+  # reuses E2E_PLAIN_USER_EMAIL's own session, same reasoning as stream-v2.spec.ts's own
+  # comment above for why a mocked preview is used here instead of a real dormant-route
+  # round trip).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -1972,7 +2007,8 @@ step_e2e() {
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
-      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts)
+      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts \
+      e2e/model-picker.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
