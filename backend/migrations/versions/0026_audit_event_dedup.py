@@ -1,12 +1,16 @@
 """audit_event_dedup (T15.24.5, block asvs-audit, V16.3.2/V16.3.4)
 
-Revision ID: 0024_audit_event_dedup
-Revises: 0023_doc_token_buckets
+Revision ID: 0026_audit_event_dedup
+Revises: 0025_conversation_model
 Create Date: 2026-12-22
 
 Written against `next`'s head at the time this block started (0023_doc_token_buckets); the
 merge script (`tools/ops/wt_merge.sh`, DEC-075) renumbers this onto `next`'s ACTUAL head at
 merge time if another block has landed a migration there first -- never renumbered by hand.
+Renumbered 0024 -> 0026 and rechained onto `next`'s real head (2026-12-26 update merge,
+orchestrator): `next` had landed two more migrations since this block's own 0023 pin --
+`0024_departments` (block 21-B) and `0025_conversation_model` -- so this file now follows
+`0025_conversation_model`, never 0023, to keep a single alembic head.
 
 Expand-only (docs/DEFINITION_OF_DONE.md, "Expand/contract"): one brand-new table; the
 previous image never reads or writes it.
@@ -44,8 +48,8 @@ from collections.abc import Sequence
 from alembic import op
 from sqlalchemy import text
 
-revision: str = "0024_audit_event_dedup"
-down_revision: str | None = "0023_doc_token_buckets"
+revision: str = "0026_audit_event_dedup"
+down_revision: str | None = "0025_conversation_model"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

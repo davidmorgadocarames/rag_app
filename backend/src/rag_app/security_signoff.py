@@ -39,12 +39,68 @@ from rag_app.features import REGISTRY, FeatureEntry, overdue_dormant_features
 SIGNOFFS: dict[str, str] = {}
 
 # Every REGISTRY id that was ALREADY `stage == "launched"` before this mechanism existed --
-# retroactively signing off 36 historical features would prove nothing (nobody re-reviewed
+# retroactively signing off 42 historical features would prove nothing (nobody re-reviewed
 # them for this), so they are grandfathered, same pattern/reasoning as
 # `rag_app.features._DOD_GRANDFATHERED_IDS`. A FUTURE transition (a currently-dormant feature
 # becoming launched) is never added here -- it goes through `SIGNOFFS` for real instead.
+#
+# FROZEN as a literal: this used to be COMPUTED from REGISTRY at import time, which meant
+# flipping any dormant entry's `stage` to `"launched"` grandfathered it automatically -- the
+# real sign-off check never fired for it. A literal can only ever be edited by a reviewed
+# commit, same discipline as `_DOD_GRANDFATHERED_IDS`;
+# `test_the_grandfather_list_is_frozen_and_only_lists_real_entries` pins its exact size so a
+# later edit is always a visible diff, and it may only SHRINK (closing a grandfathered entry
+# removes its id here AND lowers the pinned count in the same change -- never add a new id).
 _GRANDFATHERED_IDS: frozenset[str] = frozenset(
-    entry.id for entry in REGISTRY if entry.stage == "launched"
+    {
+        "abuse-email-abuse-limits",
+        "abuse-rate-limiting",
+        "abuse-signed-client-ip",
+        "abuse-signup-risk",
+        "admin-api",
+        "admin-defence-lab",
+        "assistant-conversational-core",
+        # Already live when this list was frozen -- a retroactive sign-off would prove
+        # nothing (same reasoning as every other id here).
+        "auth-closed-signup",
+        "azure-internal-ingress",
+        "browser-csp-reports",
+        "browser-exposed-files",
+        "browser-security-headers",
+        "identity-email-verification-reset",
+        "identity-lockout",
+        "identity-login-sessions",
+        "identity-mfa",
+        "identity-password-policy-reset",
+        "identity-permission-map",
+        "identity-registration-verification",
+        # Registered `stage="launched"` since it shipped, with no REGISTRY entry at all
+        # until this list was frozen (one was added alongside this change) -- grandfathered
+        # for the same reason as `auth-closed-signup` just above.
+        "inactive-accounts",
+        "privacy-asynchronous-erasure",
+        "privacy-deletion-replay",
+        "privacy-encrypted-conversations",
+        "quality-eval-vs-baseline",
+        "quality-judge-kappa",
+        "quality-misspelling-probe",
+        "quality-per-stage-latency",
+        "rag-abstention",
+        "rag-agentic-router",
+        "rag-chitchat",
+        "rag-generation-groundedness",
+        "rag-hybrid-retrieval",
+        "rag-rerank",
+        "rag-sse-token-usage",
+        "stack-coldstart-warmup",
+        "stack-embeddings",
+        "stack-health-endpoint",
+        "stack-llm-provider",
+        "stack-migrations",
+        "stack-postgres",
+        "stack-prometheus",
+        "stack-reranker",
+    }
 )
 
 

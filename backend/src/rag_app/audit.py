@@ -33,7 +33,9 @@ query (``secrag_retention``, ``DELETE`` only) -- age-based, same shape as
 **Dedup (T15.24.5, V16.3.2/V16.3.4).** ``audit_events`` stays strictly append-only (above) --
 a permission-probing/error-triggering scanner must not be able to flood it with one row per
 request. ``record_deduped_event`` keeps the counter/window state in a SEPARATE tiny table,
-``audit_event_dedup`` (migration 0024), never on ``audit_events`` itself: ONE atomic
+``audit_event_dedup`` (migration 0026, renumbered from 0024 at the 2026-12-26 update merge
+to keep a single alembic head -- see that file's own header), never on ``audit_events``
+itself: ONE atomic
 ``INSERT ... ON CONFLICT (dedup_key) DO UPDATE`` (X10, no SELECT-then-write, same template as
 ``rag_app.lockout.record_failed_login``/``rag_app.alerts.events.record_security_event``)
 both advances/resets the window and tells the caller, via the returned
@@ -53,12 +55,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import uuid
 
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
 from rag_app.db.models import AuditEvent
+
+logger = logging.getLogger("rag_app.audit")
 
 # --- event types (T15.3.2) -----------------------------------------------------------------
 
@@ -111,6 +116,15 @@ EVENT_EXPORT_DOWNLOADED = "export_downloaded"
 # str(exc), which could otherwise echo back whatever triggered it.
 EVENT_AUTHZ_DENIED = "authz_denied"
 EVENT_UNEXPECTED_ERROR = "unexpected_error"
+# A canary leak, a blocked jailbreak attempt or an identity/capability override claim
+# already trigger a ``rag_app.alerts.record_security_event_safe`` e-mail (30-day dedup row)
+# -- these three ALSO get a permanent row here (90-day AUDIT_RETENTION_DAYS, same as every
+# other event type) so an attempt older than the alert table's retention still leaves a
+# trace. No new mechanism: same call sites, same session, same "caller commits" contract as
+# every other ``record_event`` call.
+EVENT_CANARY_LEAK = "canary_leak"
+EVENT_JAILBREAK_BLOCKED = "jailbreak_blocked"
+EVENT_IDENTITY_OVERRIDE = "identity_override"
 
 EVENT_TYPES = frozenset(
     {
@@ -139,6 +153,9 @@ EVENT_TYPES = frozenset(
         EVENT_EXPORT_DOWNLOADED,
         EVENT_AUTHZ_DENIED,
         EVENT_UNEXPECTED_ERROR,
+        EVENT_CANARY_LEAK,
+        EVENT_JAILBREAK_BLOCKED,
+        EVENT_IDENTITY_OVERRIDE,
     }
 )
 
@@ -245,6 +262,44 @@ def record_deduped_event(
             ip_hmac_value=ip_hmac_value,
         )
     return occurrence_count
+
+
+def record_event_safe(
+    session: Session,
+    event_type: str,
+    *,
+    user_id: uuid.UUID | None = None,
+    target: str | None = None,
+    result: str = "n/a",
+    ip_hmac_value: str | None = None,
+) -> None:
+    """Best-effort wrapper around :func:`record_event` for a hot-path caller that shares ITS
+    OWN uncommitted work in the same ``session`` and must never let an audit-row problem
+    change its own outcome (same SAVEPOINT pattern as
+    ``rag_app.alerts.record_security_event_safe``). Runs the write inside a SAVEPOINT
+    (``session.begin_nested()``) and flushes immediately so any failure -- a bad
+    ``event_type``, a flush/commit-time DB error -- surfaces and is caught right here,
+    rolling back ONLY this row, never the caller's own pending write. Any exception is
+    caught, one fixed, PII-free line is logged (the event type literal only, never
+    exception args that could echo untrusted text), and the function returns normally."""
+    try:
+        with session.begin_nested():
+            record_event(
+                session,
+                event_type,
+                user_id=user_id,
+                target=target,
+                result=result,
+                ip_hmac_value=ip_hmac_value,
+            )
+            session.flush()
+    except Exception as exc:  # noqa: BLE001 - best-effort audit write, must never change
+        # the caller's own outcome or roll back the caller's own pending write.
+        logger.warning(
+            "record_event failed (event_type=%s); continuing without an audit row: %s",
+            event_type,
+            type(exc).__name__,
+        )
 
 
 # --- retention (T15.3.4, age-based, no X3 purge step: this is NOT a per-user batch) --------
