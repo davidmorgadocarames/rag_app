@@ -1,6 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ESLint } from "eslint";
 import {
@@ -239,8 +240,10 @@ describe("tokenizeInline: linear time on adversarial input (no algorithmic-compl
   // Runs `fn` repeatedly until the cumulative time clears `minTotalMs`, then returns the
   // average per-call time. This amplifies a fast call enough to be resolved above
   // `performance.now()` noise, on whatever machine runs it, instead of relying on a single
-  // measurement or a fixed repeat count tuned for one machine's speed.
-  function averageCallMs(fn: () => void, minTotalMs = 30): number {
+  // measurement or a fixed repeat count tuned for one machine's speed. `minTotalMs` is high
+  // enough that a single scheduler hiccup/GC pause inside the loop is a small fraction of the
+  // total, not the whole measurement.
+  function averageCallMs(fn: () => void, minTotalMs = 60): number {
     const hardDeadlineMs = 4_000; // safety net so a real quadratic blow-up can't hang the suite
     const start = performance.now();
     let total = 0;
@@ -278,15 +281,35 @@ describe("tokenizeInline: linear time on adversarial input (no algorithmic-compl
       sanitizeAssistantOutput(small, { allowMarkdown: true });
       const nodes = sanitizeAssistantOutput(large, { allowMarkdown: true });
 
+      // Seven trials (odd, so the median is a single real sample, not an average of two),
+      // each measuring small then large back-to-back -- and alternating which size goes
+      // first each trial -- so a transient load burst lands close to equally on both sizes
+      // instead of hitting a whole block of same-size measurements (e.g. all-small-then-
+      // all-large would let one burst skew only one side and inflate/deflate the ratio).
+      const TRIALS = 7;
+      const smallSamples: number[] = [];
+      const largeSamples: number[] = [];
+      for (let trial = 0; trial < TRIALS; trial += 1) {
+        const measureSmall = () =>
+          smallSamples.push(averageCallMs(() => sanitizeAssistantOutput(small, { allowMarkdown: true })));
+        const measureLarge = () =>
+          largeSamples.push(averageCallMs(() => sanitizeAssistantOutput(large, { allowMarkdown: true })));
+        if (trial % 2 === 0) {
+          measureSmall();
+          measureLarge();
+        } else {
+          measureLarge();
+          measureSmall();
+        }
+      }
+
       const smallMs = Math.max(
-        median([1, 2, 3].map(() => averageCallMs(() => sanitizeAssistantOutput(small, { allowMarkdown: true })))),
+        median(smallSamples),
         // Floor avoids a division by ~0 from timer noise when the small case is too fast to
         // measure meaningfully even after amplification.
         0.001,
       );
-      const largeMs = median(
-        [1, 2, 3].map(() => averageCallMs(() => sanitizeAssistantOutput(large, { allowMarkdown: true }))),
-      );
+      const largeMs = median(largeSamples);
       const ratio = largeMs / smallMs;
 
       assert.ok(
@@ -353,58 +376,82 @@ function findDangerousRenderingViolations(frontendRoot: string): string[] {
 describe("gate check: no dangerous rendering outside SafeAssistantOutput.tsx", () => {
   const frontendRoot = path.resolve(import.meta.dirname, "..");
 
+  // Each scratch case below gets its own `mkdtemp`-made directory, scanned directly (the
+  // scanner takes an injectable root, so this never walks or writes into the real source
+  // tree) and removed in `finally`. A fixed path under the real `components/` directory would
+  // race across concurrent runs/subtests under load: two processes could write, read and
+  // unlink the same filename out of step with each other. A unique temp directory per test
+  // invocation makes that collision impossible instead of just unlikely.
+  function withScratchDir(run: (scratchRoot: string) => void | Promise<void>): void | Promise<void> {
+    const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), "safe-output-gate-"));
+    const cleanup = () => fs.rmSync(scratchRoot, { recursive: true, force: true });
+    let result: void | Promise<void>;
+    try {
+      result = run(scratchRoot);
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+    if (result instanceof Promise) {
+      return result.finally(cleanup);
+    }
+    cleanup();
+    return result;
+  }
+
   test("the real tree has zero violations today", () => {
     assert.deepEqual(findDangerousRenderingViolations(frontendRoot), []);
   });
 
   test("a scratch dangerouslySetInnerHTML violation is detected, then clean again once removed", () => {
-    const scratchPath = path.join(frontendRoot, "components", "__scratchRenderViolation.tsx");
-    const scratchMarkup = "<div " + "dangerouslySetInnerHTML" + "={{ __html: x }} />";
-    fs.writeFileSync(scratchPath, `export const Scratch = () => (${scratchMarkup});\n`);
-    try {
-      const violations = findDangerousRenderingViolations(frontendRoot);
-      assert.ok(violations.includes(scratchPath));
-    } finally {
+    withScratchDir((scratchRoot) => {
+      const scratchPath = path.join(scratchRoot, "ScratchRenderViolation.tsx");
+      const scratchMarkup = "<div " + "dangerouslySetInnerHTML" + "={{ __html: x }} />";
+      fs.writeFileSync(scratchPath, `export const Scratch = () => (${scratchMarkup});\n`);
+      assert.ok(findDangerousRenderingViolations(scratchRoot).includes(scratchPath));
       fs.unlinkSync(scratchPath);
-    }
-    assert.deepEqual(findDangerousRenderingViolations(frontendRoot), []);
+      assert.deepEqual(findDangerousRenderingViolations(scratchRoot), []);
+    });
   });
 
   test("a scratch markdown-library import violation is detected, then clean again once removed", () => {
-    const scratchPath = path.join(frontendRoot, "components", "__scratchMarkdownImport.tsx");
-    fs.writeFileSync(scratchPath, 'import Markdown from "react-markdown";\nexport default Markdown;\n');
-    try {
-      const violations = findDangerousRenderingViolations(frontendRoot);
-      assert.ok(violations.includes(scratchPath));
-    } finally {
+    withScratchDir((scratchRoot) => {
+      const scratchPath = path.join(scratchRoot, "ScratchMarkdownImport.tsx");
+      fs.writeFileSync(scratchPath, 'import Markdown from "react-markdown";\nexport default Markdown;\n');
+      assert.ok(findDangerousRenderingViolations(scratchRoot).includes(scratchPath));
       fs.unlinkSync(scratchPath);
-    }
-    assert.deepEqual(findDangerousRenderingViolations(frontendRoot), []);
+      assert.deepEqual(findDangerousRenderingViolations(scratchRoot), []);
+    });
   });
 
   // Neither a `name=`-only regex nor `react/no-danger` (both AST/text-matching a literal
   // JSXAttribute) sees a prop-spread carrying the same dangerous prop under an object-literal
   // key. Both checks below must now catch it.
-  test("a scratch dangerouslySetInnerHTML via an object spread is caught by the gate check and the ESLint rule", async () => {
-    const scratchPath = path.join(frontendRoot, "components", "__scratchSpreadBypass.tsx");
-    const scratchSource =
-      'const danger = { dangerouslySetInnerHTML: { __html: "<img src=x onerror=alert(1)>" } };\n' +
-      "export const ScratchSpread = () => <div {...danger} />;\n";
-    fs.writeFileSync(scratchPath, scratchSource);
-    try {
-      const violations = findDangerousRenderingViolations(frontendRoot);
-      assert.ok(violations.includes(scratchPath), "gate check did not flag the spread bypass");
+  test("a scratch dangerouslySetInnerHTML via an object spread is caught by the gate check and the ESLint rule", () =>
+    withScratchDir(async (scratchRoot) => {
+      const scratchPath = path.join(scratchRoot, "ScratchSpreadBypass.tsx");
+      const scratchSource =
+        'const danger = { dangerouslySetInnerHTML: { __html: "<img src=x onerror=alert(1)>" } };\n' +
+        "export const ScratchSpread = () => <div {...danger} />;\n";
+      fs.writeFileSync(scratchPath, scratchSource);
 
-      const eslint = new ESLint({ cwd: frontendRoot });
+      assert.ok(
+        findDangerousRenderingViolations(scratchRoot).includes(scratchPath),
+        "gate check did not flag the spread bypass",
+      );
+
+      // `cwd` must be the scratch directory itself (ESLint's flat config ignores any file
+      // outside its base path) while `overrideConfigFile` points back at the real project
+      // config so the actual `no-restricted-syntax` rule under test still applies.
+      const eslint = new ESLint({
+        cwd: scratchRoot,
+        overrideConfigFile: path.join(frontendRoot, "eslint.config.mjs"),
+      });
       const results = await eslint.lintFiles([scratchPath]);
       const ruleIds = results.flatMap((r) => r.messages.map((m) => m.ruleId));
       assert.ok(
         ruleIds.includes("no-restricted-syntax"),
         `ESLint did not flag the spread bypass (got: ${ruleIds.join(", ")})`,
       );
-    } finally {
-      fs.unlinkSync(scratchPath);
-    }
-    assert.deepEqual(findDangerousRenderingViolations(frontendRoot), []);
-  });
+    }));
 });
