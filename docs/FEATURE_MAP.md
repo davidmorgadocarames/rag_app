@@ -573,9 +573,25 @@
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/adr/adr_phase15_inactive_accounts.md`
 
+### Sso
+
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `sso` | Optional generic OIDC SSO (group -&gt; department mapping, break-glass admin) | 21 | enabled | dormant | frontend/app/login/sso/page.tsx -- a single link; dormant (X13), reachable only with create_app(preview_all=True) | `GET /auth/sso/login` registered | — | mutating |
+
+**`sso`** -- Optional generic OIDC SSO (group -> department mapping, break-glass admin)
+
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `unset`
+- Prerequisites: none -- unauthenticated by design, same as a local login
+- User steps: GET /auth/sso/login to start the OIDC round trip (redirects to the IdP), GET /auth/sso/callback?code=...&state=... to finish it and mint a session; the admin group->department mapping table is managed via GET/POST /admin/sso/group-map and DELETE /admin/sso/group-map/{id} (role=admin + MFA step-up + CSRF)
+- Observable result: a login with a mapped IdP group claim lands in that department; an admin-shaped claim grants nothing; a plain 404 on every route outside preview-all
+- Key source files: `backend/src/rag_app/api/sso.py`, `backend/src/rag_app/sso/oidc.py`, `backend/src/rag_app/sso/login.py`, `backend/src/rag_app/sso/state.py`
+- Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
+- Docs: `docs/SSO.md`
+
 ## Coverage: features with no e2e spec
 
-**30 of 47** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
+**31 of 48** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
 
 - `stack-health-endpoint` -- Liveness endpoint (/health)
 - `stack-postgres` -- Postgres
@@ -607,4 +623,5 @@
 - `docgen-bucket` -- Document-generation token bucket (admin-editable, web + MCP)
 - `data-export` -- GDPR/UK GDPR "export my data" (ZIP, one-use download link)
 - `inactive-accounts` -- Inactive-account lifecycle (warn / deactivate / crypto-erase)
+- `sso` -- Optional generic OIDC SSO (group -> department mapping, break-glass admin)
 

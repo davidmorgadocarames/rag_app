@@ -2042,6 +2042,24 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
             "backend/src/rag_app/accounts/inactivity.py",
         ),
     ),
+    "sso": FeatureDoc(
+        page="frontend/app/login/sso/page.tsx -- a single link; dormant (X13), reachable only"
+        " with create_app(preview_all=True)",
+        prerequisites="none -- unauthenticated by design, same as a local login",
+        steps="GET /auth/sso/login to start the OIDC round trip (redirects to the IdP), GET"
+        " /auth/sso/callback?code=...&state=... to finish it and mint a session; the admin"
+        " group->department mapping table is managed via GET/POST /admin/sso/group-map and"
+        " DELETE /admin/sso/group-map/{id} (role=admin + MFA step-up + CSRF)",
+        observable="a login with a mapped IdP group claim lands in that department; an"
+        " admin-shaped claim grants nothing; a plain 404 on every route outside preview-all",
+        key_files=(
+            "backend/src/rag_app/api/sso.py",
+            "backend/src/rag_app/sso/oidc.py",
+            "backend/src/rag_app/sso/login.py",
+            "backend/src/rag_app/sso/state.py",
+        ),
+        mode="mutating",
+    ),
 }
 
 
