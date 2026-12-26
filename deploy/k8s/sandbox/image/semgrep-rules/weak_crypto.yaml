@@ -1,0 +1,42 @@
+# CWE-327/328/330/916 (code-fix sandbox rule pack). Own rules against this
+# project's golden set. Scope: a fast unsalted hash used for passwords (md5/sha1), a
+# non-cryptographic PRNG used for a token/key, or a block cipher in ECB mode. The fix switches to
+# a password KDF (bcrypt), a CSPRNG (secrets/crypto.randomBytes) or an authenticated mode
+# (AES-GCM/HMAC), which never matches these patterns.
+rules:
+  - id: weak-crypto-primitive-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Weak cryptographic primitive: unsalted fast hash for a password, a non-cryptographic PRNG
+      for a token, or a block cipher in ECB mode (CWE-327/CWE-330/CWE-916). Use bcrypt/argon2,
+      the `secrets` module, or AES-GCM instead.
+    metadata:
+      category: weak_crypto
+      cwe: CWE-327
+    patterns:
+      - pattern-either:
+          - pattern: hashlib.md5(...)
+          - pattern: hashlib.sha1(...)
+          - pattern: random.random()
+          - pattern: $CIPHER.new(..., $MODE.MODE_ECB)
+
+  - id: weak-crypto-primitive-javascript
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Weak cryptographic primitive: unsalted fast hash for a password/signature, a
+      non-cryptographic PRNG for a token, or a block cipher in ECB mode (CWE-327/CWE-328/CWE-330/
+      CWE-916). Use bcrypt, `crypto.randomBytes`, `crypto.createHmac`, or an AEAD mode (e.g.
+      `aes-256-gcm`) instead.
+    metadata:
+      category: weak_crypto
+      cwe: CWE-327
+    patterns:
+      - pattern-either:
+          - pattern: crypto.createHash("md5")
+          - pattern: crypto.createHash("sha1")
+          - pattern: Math.random()
+          - pattern: crypto.createCipheriv("des-ecb", ...)
+          - pattern: crypto.createCipheriv("aes-128-ecb", ...)
+          - pattern: crypto.createCipheriv("aes-256-ecb", ...)

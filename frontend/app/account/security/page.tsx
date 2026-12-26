@@ -25,6 +25,7 @@ import {
   ApiError,
   adminPing,
   isForcedPasswordChangeError,
+  isMfaVerificationRequiredError,
   me,
   mfaConfirm,
   mfaEnroll,
@@ -59,6 +60,11 @@ export default function AccountSecurityPage() {
   const [stepUpMessage, setStepUpMessage] = useState<string | null>(null);
   const [reenrollOpen, setReenrollOpen] = useState(false);
   const [reenrollCode, setReenrollCode] = useState("");
+  // T15.24.2 (ASVS V7.5.1, require_fresh_reauth): the backend now demands the account's
+  // CURRENT password on enrol/confirm/re-enrol -- one field, entered once, reused for every
+  // call this visit needs (a fresh proof each time, same literal password; this is not a
+  // one-time token).
+  const [currentPassword, setCurrentPassword] = useState("");
   // T13.7.4 (user request 2026-11-17): shown only once this session has actually proven
   // itself against an admin-permissioned route (reuses the existing `/admin/ping`
   // step-up+role gate's pass/fail -- never a new "what is my role" read anywhere).
@@ -70,6 +76,12 @@ export default function AccountSecurityPage() {
     // authenticated -- it is just blocked everywhere else until it changes its password).
     if (isForcedPasswordChangeError(err)) {
       router.replace("/change-password");
+      return;
+    }
+    // T15.24.1: a session with MFA enabled but not yet verified THIS login (e.g. this page
+    // reached directly, without finishing /auth/login/mfa) goes back to /login.
+    if (isMfaVerificationRequiredError(err)) {
+      router.replace("/login");
       return;
     }
     if (err instanceof ApiError && err.status === 401) {
@@ -101,7 +113,7 @@ export default function AccountSecurityPage() {
   async function onStartFirstEnroll() {
     setError(null);
     try {
-      const res = await mfaEnroll();
+      const res = await mfaEnroll(currentPassword);
       setSecret(res.secret);
       setProvisioningUri(res.provisioning_uri);
       setStage("enrolling");
@@ -114,7 +126,7 @@ export default function AccountSecurityPage() {
     e.preventDefault();
     setError(null);
     try {
-      const res = await mfaEnroll(reenrollCode.trim() || undefined);
+      const res = await mfaEnroll(currentPassword, reenrollCode.trim() || undefined);
       setSecret(res.secret);
       setProvisioningUri(res.provisioning_uri);
       setReenrollOpen(false);
@@ -138,7 +150,7 @@ export default function AccountSecurityPage() {
     e.preventDefault();
     setError(null);
     try {
-      const res = await mfaConfirm(confirmCode);
+      const res = await mfaConfirm(confirmCode, currentPassword);
       setRecoveryCodes(res.recovery_codes);
       setStage("confirmed");
     } catch (err) {
@@ -213,13 +225,27 @@ export default function AccountSecurityPage() {
       {stage === "loading" && <p className="text-sm text-vault-steel">Loading…</p>}
 
       {stage === "firstEnroll" && (
-        <button
-          type="button"
-          onClick={onStartFirstEnroll}
-          className="w-fit cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm tracking-[0.1em] text-vault-steel transition-colors hover:border-vault-steel hover:text-vault-steel-light"
-        >
-          Start enrolment
-        </button>
+        <>
+          {/* T15.24.2 (require_fresh_reauth): proving the CURRENT password before this
+              session can start an enrolment -- reused for the confirm step right after. */}
+          <label className="text-sm text-vault-steel-light">
+            Confirm your current password to continue:
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              className="mt-1 w-full border border-vault-steel-dark bg-transparent px-3 py-2 text-vault-steel-light"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={onStartFirstEnroll}
+            className="w-fit cursor-pointer border border-vault-steel-dark px-4 py-2 text-sm tracking-[0.1em] text-vault-steel transition-colors hover:border-vault-steel hover:text-vault-steel-light"
+          >
+            Start enrolment
+          </button>
+        </>
       )}
 
       {stage === "returning" && (
@@ -243,6 +269,18 @@ export default function AccountSecurityPage() {
               </button>
             ) : (
               <form onSubmit={onReenroll} className="mt-3 flex flex-col gap-3">
+                {/* T15.24.2 (require_fresh_reauth): the password check added ALONGSIDE the
+                    existing current-code check below (DEC-041), never instead of it. */}
+                <label className="text-sm text-vault-steel-light">
+                  Confirm your current password:
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="mt-1 w-full border border-vault-steel-dark bg-transparent px-3 py-2 text-vault-steel-light"
+                  />
+                </label>
                 <label className="text-sm text-vault-steel-light">
                   Current 6-digit code or a recovery code:
                   <input
@@ -339,6 +377,16 @@ export default function AccountSecurityPage() {
             {stepUpMessage && <p className="text-sm text-vault-steel">{stepUpMessage}</p>}
           </form>
           {adminPanelLink}
+          {/* T15.24.1 (DEC-156 Q1): the forced-enrolment flow's own exit -- a first login
+              that just confirmed its enrolment here already satisfies this session's
+              login-time MFA proof (rag_app.api.admin.mfa_confirm), so the app is reachable
+              right away, no second code entry. */}
+          <a
+            href="/chat"
+            className="w-fit cursor-pointer border border-vault-amber px-4 py-2 text-xs tracking-[0.18em] text-vault-amber transition-colors hover:text-vault-amber-bright"
+          >
+            Continue to the app
+          </a>
         </div>
       )}
     </main>

@@ -24,10 +24,16 @@ import { expect, test } from "@playwright/test";
 import { loginAndReachChat } from "./helpers.ts";
 
 // T13.2.10-style seeded accounts (scripts/gate.sh's `e2e_seed_admin`) -- same env-var
-// convention admin-dashboard.spec.ts/security-headers.spec.ts already use. This spec's
-// admin case is read-only (no MFA enrolment/erasure/role writes), so it reuses
-// E2E_ADMIN_EMAIL/E2E_ADMIN_PASSWORD rather than needing its own dedicated account.
-const ADMIN_EMAIL = process.env.E2E_ADMIN_EMAIL;
+// convention admin-dashboard.spec.ts/security-headers.spec.ts already use.
+//
+// T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): this test used to reuse E2E_ADMIN_EMAIL
+// (read-only here, no MFA enrolment/erasure/role writes of its own), but that account must
+// now stay genuinely UN-enrolled for admin-dashboard.spec.ts's own real first-time
+// enrolment proof -- and `playwright.config.ts`'s `workers` > 1 means the two spec FILES
+// can run concurrently, so sharing one account between a "stays un-enrolled" spec and a
+// "needs a bare login to reach /chat" spec is a real race, not just a style choice. A
+// dedicated account, seeded `--with-mfa` (`scripts/gate.sh`), removes it.
+const ADMIN_EMAIL = process.env.E2E_SESSIONS_ADMIN_EMAIL;
 const ADMIN_PASSWORD = process.env.E2E_ADMIN_PASSWORD;
 const SESSIONS_EMAIL = process.env.E2E_SESSIONS_EMAIL;
 const SESSIONS_PASSWORD = process.env.E2E_ADMIN_PASSWORD;
@@ -51,7 +57,8 @@ test.describe("T15.2.10: the /chat Admin button", () => {
   test("is shown to a real admin, before any MFA step-up", async ({ page }) => {
     test.skip(
       !ADMIN_EMAIL || !ADMIN_PASSWORD,
-      "E2E_ADMIN_EMAIL/E2E_ADMIN_PASSWORD not set -- only scripts/gate.sh's e2e step seeds them",
+      "E2E_SESSIONS_ADMIN_EMAIL/E2E_ADMIN_PASSWORD not set -- only scripts/gate.sh's e2e step" +
+        " seeds them",
     );
     await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
     await expect(page).toHaveURL(/\/chat$/);
