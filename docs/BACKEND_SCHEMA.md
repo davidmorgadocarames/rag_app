@@ -542,14 +542,14 @@ request is pending — same discipline as 0006's role-downgrade refusal: once th
 exists, downgrading is not a rollback path, roll back images instead. The initial seed +
 demo backfill alone never blocks it.
 
-## 17. Migration 0025_sso_group_map (optional generic OIDC SSO, dormant/X13) — written
+## 17. Migration 0026_sso_group_map (optional generic OIDC SSO, dormant/X13) — written
 against `next`'s head at the time this block started (0024_departments); renumbered onto
-`next`'s actual head at merge time if needed
+`next`'s actual head (0025_conversation_model, block 15-model-fe) at this merge
 
 | Table | Columns (type; nullable = null) | Notes |
 |---|---|---|
-| `sso_group_department_map` (0025) | `id` uuid PK default `gen_random_uuid()` · `group_value` text UNIQUE · `department_id` uuid → `departments` (CASCADE) · `created_at` timestamptz default `now()` | Admin-managed: one row per IdP group claim value, resolving it to a department. The claim NAME itself (default `groups`) is a setting (`sso_group_claim`), not stored here. A group value with no row here falls back to the placeholder `demo` department — never an error, never a default role with access. |
-| `sso_identities` (0025) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid UNIQUE → `users` (CASCADE) · `issuer` text · `subject` text · `department_id` uuid NULL → `departments` (SET NULL) · `created_at` timestamptz default `now()` · UNIQUE `(issuer, subject)` | The stable IdP identity → local account link (`(issuer, subject)` is the OIDC-correct identity key — `sub` alone is only unique WITHIN one issuer, RFC 7519); a SEPARATE table rather than a column on `users` (keeps SSO entirely additive to one of the hottest, most-edited tables). `department_id` is the ONE department SSO itself most recently granted this account, re-resolved on every login — a group removed at the IdP removes the department here too. |
+| `sso_group_department_map` (0026) | `id` uuid PK default `gen_random_uuid()` · `group_value` text UNIQUE · `department_id` uuid → `departments` (CASCADE) · `created_at` timestamptz default `now()` | Admin-managed: one row per IdP group claim value, resolving it to a department. The claim NAME itself (default `groups`) is a setting (`sso_group_claim`), not stored here. A group value with no row here falls back to the placeholder `demo` department — never an error, never a default role with access. |
+| `sso_identities` (0026) | `id` uuid PK default `gen_random_uuid()` · `user_id` uuid UNIQUE → `users` (CASCADE) · `issuer` text · `subject` text · `department_id` uuid NULL → `departments` (SET NULL) · `created_at` timestamptz default `now()` · UNIQUE `(issuer, subject)` | The stable IdP identity → local account link (`(issuer, subject)` is the OIDC-correct identity key — `sub` alone is only unique WITHIN one issuer, RFC 7519); a SEPARATE table rather than a column on `users` (keeps SSO entirely additive to one of the hottest, most-edited tables). `department_id` is the ONE department SSO itself most recently granted this account, re-resolved on every login — a group removed at the IdP removes the department here too. |
 
 **Erasure (X3).** `sso_identities.user_id` gets an explicit leaf-first `PURGE_STEPS` DELETE
 entry (same "still explicit, defence in depth with `ON DELETE CASCADE`" shape as
