@@ -539,6 +539,109 @@ def test_manifests_step_passes_with_no_network_available(tmp_path: Path) -> None
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
+def _load_close_objects():
+    """Loads deploy/k8s/schemas/close_objects.py by file path (it is a private ops script,
+    never installed as part of the backend package) so its close_objects() function can be
+    unit-tested directly, without going through refresh.sh or a real CRD download."""
+    import importlib.util
+
+    path = REPO_ROOT / "deploy" / "k8s" / "schemas" / "close_objects.py"
+    spec = importlib.util.spec_from_file_location("close_objects", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.close_objects
+
+
+def test_close_objects_unit_behaviour_on_a_synthetic_schema() -> None:
+    """DA-kubeconform-offline-5: unit-level proof of close_objects()'s own behaviour (not
+    just the 4 real vendored files, which happen to have no patternProperties/definitions
+    today) -- nested objects get closed, an x-kubernetes-preserve-unknown-fields: true node
+    is itself left open but its own declared sub-properties are still visited, an existing
+    typed-map additionalProperties schema is left alone but its nested object schema is still
+    closed, and patternProperties/definitions/$defs values are recursed into and closed."""
+    close_objects = _load_close_objects()
+    schema = {
+        "type": "object",
+        "properties": {
+            "spec": {
+                "type": "object",
+                "properties": {
+                    "nested": {"type": "object", "properties": {"x": {"type": "string"}}},
+                    "preserved": {
+                        "type": "object",
+                        "x-kubernetes-preserve-unknown-fields": True,
+                        "properties": {
+                            "y": {"type": "object", "properties": {"q": {"type": "string"}}}
+                        },
+                    },
+                    "mapLike": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {"z": {"type": "string"}},
+                        },
+                    },
+                    "withPattern": {
+                        "type": "object",
+                        "patternProperties": {
+                            "^foo-": {"type": "object", "properties": {"w": {"type": "string"}}}
+                        },
+                    },
+                    "list": {
+                        "type": "array",
+                        "items": {"type": "object", "properties": {"v": {"type": "string"}}},
+                    },
+                },
+            },
+        },
+        "definitions": {
+            "Thing": {"type": "object", "properties": {"u": {"type": "string"}}},
+        },
+    }
+
+    close_objects(schema)
+
+    spec_props = schema["properties"]["spec"]["properties"]
+    assert schema["additionalProperties"] is False, "root object with properties must be closed"
+    assert schema["properties"]["spec"]["additionalProperties"] is False
+    assert (
+        spec_props["nested"]["additionalProperties"] is False
+    ), "a plain nested object must be closed"
+
+    preserved = spec_props["preserved"]
+    assert (
+        "additionalProperties" not in preserved
+    ), "x-kubernetes-preserve-unknown-fields: true must be left open, never closed"
+    assert (
+        preserved["properties"]["y"]["additionalProperties"] is False
+    ), "a preserve-unknown-fields node's OWN declared sub-properties must still be closed"
+
+    map_like = spec_props["mapLike"]
+    # A typed-map additionalProperties schema (not plain `false`) must be left as a schema,
+    # never overwritten -- but its own nested object schema must still get closed.
+    assert map_like["additionalProperties"] == {
+        "type": "object",
+        "properties": {"z": {"type": "string"}},
+        "additionalProperties": False,
+    }
+
+    pattern_schema = spec_props["withPattern"]["patternProperties"]["^foo-"]
+    assert (
+        pattern_schema["additionalProperties"] is False
+    ), "a patternProperties value must be recursed into and closed"
+    assert (
+        "additionalProperties" not in spec_props["withPattern"]
+    ), "withPattern itself has no 'properties' key, so it must not get additionalProperties"
+
+    assert (
+        spec_props["list"]["items"]["additionalProperties"] is False
+    ), "array items must be recursed into"
+    assert (
+        schema["definitions"]["Thing"]["additionalProperties"] is False
+    ), "definitions/$defs entries must be recursed into and closed"
+
+
 def test_every_vendored_crd_schema_closes_its_object_sub_schemas() -> None:
     """A raw CustomResourceDefinition's openAPIV3Schema has no `additionalProperties: false`
     anywhere by itself (the Kubernetes apiserver already prunes unknown fields, so the CRD
