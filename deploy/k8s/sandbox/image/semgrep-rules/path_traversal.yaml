@@ -1,0 +1,74 @@
+# CWE-22 (code-fix sandbox rule pack). Own rules against this project's golden set.
+# Scope: a filesystem/archive sink called with a path built directly from untrusted input (string
+# concatenation/f-string/template literal, or an archive member name used as-is). The fix either
+# resolves the path and checks containment first, sanitizes the filename, or validates it with an
+# allow-list regex before the same sink call -- `pattern-not-inside` excludes call sites that
+# follow one of those guards in the same function body.
+rules:
+  - id: path-traversal-unchecked-join-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Filesystem/archive path built directly from untrusted input, with no containment check or
+      allow-list validation before use (CWE-22/Zip Slip). Resolve the final path and verify it is
+      still inside the intended base directory (or validate the name against an allow-list) before
+      opening/extracting it.
+    metadata:
+      category: path_traversal
+      cwe: CWE-22
+    patterns:
+      - pattern-either:
+          - pattern: open("..." + ...)
+          - pattern: open(f"...")
+          - pattern: os.path.join(..., $UNSAFE)
+          - pattern: $ZF.extractall(..., members=[$NAME])
+      - pattern-not-inside: |
+          if not $RE.fullmatch(...): ...
+          ...
+      - pattern-not-inside: |
+          $TARGET = ($BASE / ...).resolve()
+          ...
+      - pattern-not-inside: |
+          $NAME = secure_filename(...)
+          ...
+          os.path.join(..., $NAME)
+
+  - id: path-traversal-unchecked-join-javascript
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Filesystem path built directly from untrusted input (template literal/concatenation) and
+      handed to a filesystem/response sink with no containment check first (CWE-22). Resolve the
+      final path and verify `target.startsWith(base + sep)` (or an allow-list regex) before using it.
+    metadata:
+      category: path_traversal
+      cwe: CWE-22
+    patterns:
+      - pattern-either:
+          - pattern: res.sendFile(path.join($DIR, ..., $UNTRUSTED), ...)
+          - pattern: res.sendFile(`...${...}...`, ...)
+          - pattern: res.download(`...${...}...`, ...)
+          - pattern: res.download($A + $B, ...)
+          - pattern: fs.$FN(`...${...}...`, ...)
+          - pattern: fs.$FN($A + $B, ...)
+          - pattern: $ZIP.extractAllTo(...)
+      - pattern-not: |
+          if (!$TARGET.startsWith(...)) return ...;
+          ...
+          res.sendFile($TARGET)
+      - pattern-not: |
+          if (!$TARGET.startsWith(...)) return ...;
+          ...
+          res.download($TARGET)
+      - pattern-not: |
+          if (!$TARGET.startsWith(...)) return ...;
+          ...
+          fs.$FN($TARGET, ...)
+      - pattern-not-inside: |
+          if (!$RE.test($NAME)) throw ...;
+          ...
+          fs.$FN(...)
+      - pattern-not-inside: |
+          for (const $ENTRY of $ZIP.getEntries()) { ... }
+          ...
+          $ZIP.extractAllTo(...)
