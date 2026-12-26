@@ -35,12 +35,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import uuid
 
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
 from rag_app.db.models import AuditEvent
+
+logger = logging.getLogger("rag_app.audit")
 
 # --- event types (T15.3.2) -----------------------------------------------------------------
 
@@ -95,6 +98,15 @@ EVENT_SSO_ACCOUNT_CREATED = "sso_account_created"
 # changes which department SSO itself manages for this account (e.g. a group was removed at
 # the IdP). Keyed by the account's own user_id, `target` is the NEW department code.
 EVENT_SSO_DEPARTMENT_CHANGED = "sso_department_changed"
+# A canary leak, a blocked jailbreak attempt or an identity/capability override claim
+# already trigger a ``rag_app.alerts.record_security_event_safe`` e-mail (30-day dedup row)
+# -- these three ALSO get a permanent row here (90-day AUDIT_RETENTION_DAYS, same as every
+# other event type) so an attempt older than the alert table's retention still leaves a
+# trace. No new mechanism: same call sites, same session, same "caller commits" contract as
+# every other ``record_event`` call.
+EVENT_CANARY_LEAK = "canary_leak"
+EVENT_JAILBREAK_BLOCKED = "jailbreak_blocked"
+EVENT_IDENTITY_OVERRIDE = "identity_override"
 
 EVENT_TYPES = frozenset(
     {
@@ -124,6 +136,9 @@ EVENT_TYPES = frozenset(
         EVENT_SSO_LOGIN,
         EVENT_SSO_ACCOUNT_CREATED,
         EVENT_SSO_DEPARTMENT_CHANGED,
+        EVENT_CANARY_LEAK,
+        EVENT_JAILBREAK_BLOCKED,
+        EVENT_IDENTITY_OVERRIDE,
     }
 )
 
@@ -173,6 +188,44 @@ def record_event(
             ip_hmac=ip_hmac_value,
         )
     )
+
+
+def record_event_safe(
+    session: Session,
+    event_type: str,
+    *,
+    user_id: uuid.UUID | None = None,
+    target: str | None = None,
+    result: str = "n/a",
+    ip_hmac_value: str | None = None,
+) -> None:
+    """Best-effort wrapper around :func:`record_event` for a hot-path caller that shares ITS
+    OWN uncommitted work in the same ``session`` and must never let an audit-row problem
+    change its own outcome (same SAVEPOINT pattern as
+    ``rag_app.alerts.record_security_event_safe``). Runs the write inside a SAVEPOINT
+    (``session.begin_nested()``) and flushes immediately so any failure -- a bad
+    ``event_type``, a flush/commit-time DB error -- surfaces and is caught right here,
+    rolling back ONLY this row, never the caller's own pending write. Any exception is
+    caught, one fixed, PII-free line is logged (the event type literal only, never
+    exception args that could echo untrusted text), and the function returns normally."""
+    try:
+        with session.begin_nested():
+            record_event(
+                session,
+                event_type,
+                user_id=user_id,
+                target=target,
+                result=result,
+                ip_hmac_value=ip_hmac_value,
+            )
+            session.flush()
+    except Exception as exc:  # noqa: BLE001 - best-effort audit write, must never change
+        # the caller's own outcome or roll back the caller's own pending write.
+        logger.warning(
+            "record_event failed (event_type=%s); continuing without an audit row: %s",
+            event_type,
+            type(exc).__name__,
+        )
 
 
 # --- retention (T15.3.4, age-based, no X3 purge step: this is NOT a per-user batch) --------
