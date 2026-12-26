@@ -371,10 +371,10 @@ def _client() -> TestClient:
 
 
 def _admin_headers(db_engine: Engine) -> dict[str, str]:
-    # T15.24.1 (merged from asvs-auth-mfa after this file was first written): the
-    # login-MFA gate refuses every route for an account with no ENABLED UserMfa row at
-    # all, regardless of what this session's own mfa_verified_at says -- same
-    # test-harness convention as conftest.cookie_auth_headers / test_switches_api.py.
+    # Forced MFA enrolment: the login-MFA gate refuses every route for an account
+    # with no ENABLED UserMfa row at all, regardless of what this session's own
+    # mfa_verified_at says -- same test-harness convention as
+    # conftest.cookie_auth_headers / test_switches_api.py.
     from conftest import ensure_mfa_enrolled
 
     creds_email = f"reason-sanitize-admin-{uuid.uuid4().hex[:10]}@example.test"
