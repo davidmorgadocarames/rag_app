@@ -13,6 +13,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -436,6 +437,118 @@ def test_manifests_is_a_fast_tier_step(tmp_path: Path) -> None:
         line.split()[0]: line.split()[1] for line in proc.stdout.splitlines() if line.split()[:1]
     }
     assert lines.get("manifests") == "-", "manifests must be a stack-free (fast-tier) step"
+
+
+# --- docker-prod-static / docker-prod ---------------------------------------------------
+
+
+@needs_tools
+def test_docker_prod_static_is_a_fast_tier_step(tmp_path: Path) -> None:
+    """`docker-prod-static` only parses compose.prod.yml's YAML (no Docker daemon, no
+    stack), so it must run in --fast (and therefore CI's cheap-checks job) like `manifests`
+    does above."""
+    proc = _gate(_make_repo(tmp_path), "--list")
+    assert proc.returncode == 0, proc.stdout
+    lines = {
+        line.split()[0]: line.split()[1] for line in proc.stdout.splitlines() if line.split()[:1]
+    }
+    assert lines.get("docker-prod-static") == "-", "docker-prod-static must be a fast-tier step"
+
+
+@needs_tools
+def test_docker_prod_is_stack_only_not_fast(tmp_path: Path) -> None:
+    """`docker-prod` boots the real compose.prod.yml (image build + TLS), so it must need
+    the `docker` marker (own throwaway projects, same idiom as `restart-check`) and never
+    show up in --fast's own step set -- only --only/--full."""
+    proc = _gate(_make_repo(tmp_path), "--list")
+    assert proc.returncode == 0, proc.stdout
+    lines = {
+        line.split()[0]: line.split()[1] for line in proc.stdout.splitlines() if line.split()[:1]
+    }
+    assert lines.get("docker-prod") == "docker", "docker-prod must need the docker marker"
+
+
+@needs_tools
+def test_docker_prod_is_absent_from_fasts_resolved_list_present_in_fulls(
+    tmp_path: Path,
+) -> None:
+    """Same regression shape as `--list`'s marker check above, but against the step list
+    `--fast`/`--full` actually resolve and run (`--resolve-steps`, test-only, no stack/venv
+    needed) -- proves the selection logic itself, not only the table's own marker column."""
+    repo = _make_repo(tmp_path)
+    fast = _gate(repo, "--resolve-steps", "fast")
+    assert fast.returncode == 0, fast.stdout
+    fast_steps = fast.stdout.split()
+    assert "docker-prod-static" in fast_steps
+    assert "docker-prod" not in fast_steps
+
+    full = _gate(repo, "--resolve-steps", "full")
+    assert full.returncode == 0, full.stdout
+    full_steps = full.stdout.split()
+    assert "docker-prod-static" in full_steps
+    assert "docker-prod" in full_steps
+
+
+@needs_tools
+def test_only_docker_prod_static_and_docker_prod_are_known_steps(tmp_path: Path) -> None:
+    """Both new step names must be real, dispatchable `--only` targets, the same way every
+    other step name is validated (is_step) -- a typo here would silently no-op instead of
+    failing loud."""
+    proc = _gate(_make_repo(tmp_path), "--only", "docker-prod-static,docker-prod,not-a-real-step")
+    assert proc.returncode == 2, proc.stdout
+    assert "unknown step: not-a-real-step" in proc.stdout + proc.stderr
+
+
+@needs_tools
+def test_docker_prod_static_fails_red_when_restart_policy_is_dropped(tmp_path: Path) -> None:
+    """The gate step must actually run test_restart_policy.py, not just be listed: proves
+    a dropped `restart:` line fails through `gate.sh --only docker-prod-static` the same
+    way a bare invocation of the script already proves it red/green."""
+    repo = _make_repo(tmp_path)
+    scripts_docker = REPO_ROOT / "scripts" / "docker"
+    dest = repo / "scripts" / "docker"
+    shutil.copytree(scripts_docker, dest)
+    compose = repo / "compose.prod.yml"
+    compose.write_text(
+        "services:\n"
+        "  app:\n"
+        "    image: busybox\n"
+        "    restart: unless-stopped\n"
+        "  db-roles:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n'
+        "  migrate:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n',
+        encoding="utf-8",
+    )
+    # pytest/PyYAML are needed to run the step -- both are guaranteed on the CURRENT
+    # interpreter's own venv (sys.prefix), since this very test is itself a backend test
+    # and PyYAML is a pinned backend/requirements-dev.txt dependency: whatever venv runs
+    # THIS test already has both. Point GATE_VENV straight at sys.prefix instead of
+    # resolving a separate backend/.venv path by convention, so the check never depends on
+    # that directory existing on disk (DA finding: the "Backend" CI job has no
+    # backend/.venv, which made this test silently skip there).
+    current_venv = Path(sys.prefix)
+    if not (current_venv / "bin" / "python").exists():  # practically never true
+        pytest.fail(f"no python at {current_venv}/bin/python -- cannot run the check")
+    good = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(current_venv))
+    assert good.returncode == 0, good.stdout
+
+    compose.write_text(
+        "services:\n"
+        "  app:\n"
+        "    image: busybox\n"  # restart policy dropped -- the regression
+        "  db-roles:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n'
+        "  migrate:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n',
+        encoding="utf-8",
+    )
+    bad = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(current_venv))
+    assert bad.returncode != 0, bad.stdout
 
 
 @needs_tools
@@ -1003,6 +1116,135 @@ def test_migrations_chain12_is_stable_across_different_absolute_paths(tmp_path: 
     ]
     assert chains[0] == chains[1] != CHAIN12_NO_VERSIONS
     assert len(chains[0]) == 12
+
+
+# ---------------------------------------------------------------------------
+# ensure_e2e_env's stale-cache detection: a cached e2e.env written before this function
+# learned to write a new key used to pass its own "[ -f "$E2E_ENV" ] && return 0" guard
+# unchanged, leaving the new key unset in the shell that later sources it — `set -u` then
+# failed the whole step with "unbound variable" on first use. These tests exercise
+# ensure_e2e_env() directly via gate.sh's own --ensure-e2e-env-for-test re-entrant entry
+# point (same pattern as --migrations-chain12 above): a throwaway $GATE_STATE under the
+# throwaway repo, a stubbed venv python (so no real cryptography/pyotp install is needed),
+# no Docker/DB/lock/log/real e2e stack. Fails on the pre-fix gate.sh, whose guard would
+# have reported REUSED (and left the new key missing) for every "missing a key" case below.
+# ---------------------------------------------------------------------------
+
+ENSURE_E2E_ENV_KEYS = (
+    "E2E_CSRF_SECRET",
+    "E2E_LOCKOUT_SECRET",
+    "E2E_CLIENT_IP_KEY",
+    "E2E_MASTER_KEY",
+    "E2E_ADMIN_PASSWORD",
+    "E2E_TOTP_SECRET",
+)
+
+
+def _stub_venv_python(repo: Path) -> Path:
+    """A fake `$VENV/bin/python` that answers any `-c ...` call with a fixed, non-empty
+    string -- ensure_e2e_env() only cares that the two `"$PY" -c ...` calls it makes
+    (cryptography's Fernet key, pyotp's base32 secret) produce SOME value, never which."""
+    venv = repo / "stub-venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/usr/bin/env bash\necho stub-generated-value\n", encoding="utf-8")
+    python.chmod(0o755)
+    return venv
+
+
+def _ensure_e2e_env_for_test(repo: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(repo / "scripts" / "gate.sh"), "--ensure-e2e-env-for-test"],
+        cwd=repo,
+        env=_gate_env(repo, GATE_VENV=str(_stub_venv_python(repo)), **env),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@needs_tools
+def test_ensure_e2e_env_generates_a_missing_file_from_scratch(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout, f"{key} missing from a freshly generated file"
+    e2e_env = repo / ".gate" / "e2e.env"
+    assert e2e_env.is_file()
+    assert stat.S_IMODE(e2e_env.stat().st_mode) == 0o600
+
+
+@needs_tools
+def test_ensure_e2e_env_reuses_a_file_that_already_has_every_key(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    original = "\n".join(f"{key}=original-{key}" for key in ENSURE_E2E_ENV_KEYS) + "\n"
+    e2e_env.write_text(original, encoding="utf-8")
+    e2e_env.chmod(0o600)
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REUSED" in proc.stdout
+    assert e2e_env.read_text(encoding="utf-8") == original  # untouched, not rewritten
+
+
+@needs_tools
+def test_ensure_e2e_env_regenerates_a_stale_file_missing_one_key(tmp_path: Path) -> None:
+    """The exact shape of the reproduced bug: every OTHER key present, only the newest one
+    (added after the rest, by a later change) missing from a cache written before it
+    existed."""
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    stale_keys = [k for k in ENSURE_E2E_ENV_KEYS if k != "E2E_TOTP_SECRET"]
+    stale = "\n".join(f"{key}=stale-{key}" for key in stale_keys) + "\n"
+    e2e_env.write_text(stale, encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout
+    # Regenerated wholesale, not patched in place: the old placeholder values are gone too.
+    assert "stale-E2E_CSRF_SECRET" not in e2e_env.read_text(encoding="utf-8")
+
+
+@needs_tools
+def test_ensure_e2e_env_regenerates_an_empty_file(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    (gate_dir / "e2e.env").write_text("", encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout
+
+
+@needs_tools
+def test_ensure_e2e_env_treats_a_present_but_empty_value_as_not_stale(tmp_path: Path) -> None:
+    """Documents a boundary, not a new guarantee: the staleness check only asks whether a
+    `KEY=` line exists, not whether its value is non-empty -- a key present with an empty
+    value (never produced by this function itself; openssl/python always print something)
+    is reused as-is, same as any other complete file."""
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    lines = [
+        f"{key}=" if key == "E2E_TOTP_SECRET" else f"{key}=original-{key}"
+        for key in ENSURE_E2E_ENV_KEYS
+    ]
+    original = "\n".join(lines) + "\n"
+    e2e_env.write_text(original, encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REUSED" in proc.stdout
+    assert e2e_env.read_text(encoding="utf-8") == original
 
 
 # ---------------------------------------------------------------------------

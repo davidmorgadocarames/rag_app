@@ -42,13 +42,13 @@
 #   scripts/gate.sh ... --cache       OFF by default (plain --full/--only/--final behave
 #                                     exactly as before). With --cache, a named heavy step
 #                                     (eval, zap-baseline, security-headers, restart-check,
-#                                     backup-drill, the real --k8s steps) whose own declared
-#                                     fingerprint did not change since the last recorded PASS
-#                                     for this tree reuses that PASS ("PASS (reused from
-#                                     <sha>)") instead of running again; a FAIL is never
-#                                     reused (CACHE_STEPS below also lists `docker-prod`,
-#                                     added ahead of its own STEP_TABLE row landing). --full/
-#                                     --final with --cache also run only
+#                                     backup-drill, docker-prod, the real --k8s steps) whose
+#                                     own declared fingerprint did not change since the last
+#                                     recorded PASS for this tree reuses that PASS ("PASS
+#                                     (reused from <sha>)") instead of running again; a FAIL
+#                                     is never reused (docker-prod-static, the fast-tier
+#                                     companion step, is cheap enough it is never cached).
+#                                     --full/--final with --cache also run only
 #                                     `ci-parity`, never the duplicate `pytest` (same test
 #                                     suite twice) -- a developer's own --fast is unaffected.
 #   scripts/gate.sh ... --no-cache    always wins over --cache, even passed together: every
@@ -238,6 +238,7 @@ migration-guard  - 20
 frontend         - 600
 dependency-audit - 240
 third-party-licences - 30
+docker-prod-static - 20
 db-tests         db 300
 security-suite   db 180
 defence-suite    db 240
@@ -246,6 +247,7 @@ backup-drill     db 300
 erasure-scale    db 600
 latency          seed 900
 restart-check    docker 900
+docker-prod      docker 900
 exam-env         seed 30
 eval             seed 1200
 adversarial-eval seed 120
@@ -344,10 +346,12 @@ is_k8s_step() { [ -n "$(k8s_step_budget "$1")" ]; }
 # refuses (prints UNDECLARED) for any step name it does not itself declare a fingerprint for,
 # so a mismatch between the two lists only ever falls back to running the step for real,
 # never to a silent cache hit.
-# docker-prod is not a STEP_TABLE row in this tree yet (a separate, in-review change adds
-# it) -- listed here ahead of time so it is cacheable from the moment that row lands; until
-# then it is simply never looked up (is_step()/step_field() never match a name STEP_TABLE
-# does not have, so run_step() never calls cache_try for it).
+# docker-prod now has its own STEP_TABLE row, so the entry below is live from the start --
+# is_cache_step() matches it and cache_try/cache_save apply to it exactly like the other
+# heavy `docker`/`db`/`seed` steps. docker-prod-static (the fast-tier, pure-YAML-parsing
+# companion step) is deliberately NOT listed: it is cheap (20 s budget) and already covered
+# by the fast tier's
+# own low cost, the same reason no other fast ("-") step is cacheable here.
 CACHE_STEPS="eval zap-baseline security-headers restart-check backup-drill docker-prod k8s-chaos k8s-backup-objlock k8s-autoscale k8s-policies k8s-restart-check k8s-eval"
 is_cache_step() {
   local n
@@ -1059,6 +1063,16 @@ step_third-party-licences() {
   need_venv && "$PY" -m rag_app.devtools.third_party_licenses --root "$REPO_ROOT" --check
 }
 
+# compose.prod.yml's restart policy, checked by pure YAML parsing (no
+# Docker daemon needed) -- every long-running service must recover from a crash/OOM/host
+# reboot (restart: unless-stopped), every one-shot job must not (db-roles/migrate stay "no").
+# Cheap and Docker-less, so it runs in the fast tier and in CI's cheap-checks job; the live
+# boot/drain/rollback proof is the separate `docker-prod` step below (marker `docker`,
+# --full/--only only).
+step_docker-prod-static() {
+  need_venv && "$PY" -m pytest "$REPO_ROOT/scripts/docker/tests/test_restart_policy.py" -q
+}
+
 step_db-tests() {
   need_venv || return 1
   # "and not security": backend/tests/security/ is also marked `db` but runs as its OWN
@@ -1401,6 +1415,21 @@ step_restart-check() {
   return "${PIPESTATUS[0]}"
 }
 
+# The live half of the compose.prod.yml proof -- blue/green drain+rollback
+# against a deterministic fixture (test_blue_green.sh, never the real images) and a full
+# boot of the REAL compose.prod.yml behind TLS with non-root containers (verify_prod_boot.sh,
+# builds the backend/frontend images). Each script owns its own throwaway compose
+# project/ports/secrets and tears itself down (EXIT trap) even on failure -- never the dev
+# stack, never the gate's own secrag-gate-rc* project above. --full/--only only (marker
+# `docker`, same idiom as restart-check), never --fast, never CI: the image build + full
+# compose boot is kept local-only, same as restart-check today.
+step_docker-prod() {
+  docker info >/dev/null 2>&1 \
+    || { echo "  FAIL: docker is not reachable from WSL — start Docker Desktop"; return 1; }
+  bash "$REPO_ROOT/scripts/docker/tests/test_blue_green.sh" \
+    && bash "$REPO_ROOT/scripts/docker/verify_prod_boot.sh"
+}
+
 # T15.17.2 (exam-v2-gate, DEC-090 D2): verifies eval/exam_env.toml's FIXED fields against the
 # live Ollama -- a changed model digest, or a manifest edited away from its one sane setting,
 # FAILS here before a single exam question is asked. "Absorbs" DEC-089 A's OLLAMA_NUM_PARALLEL
@@ -1509,6 +1538,18 @@ E2E_PLAIN_USER_EMAIL="e2e-plain-user@example.test"
 # enrols/step-ups MFA on that exact account) can never interleave with wakeup.spec.ts's own
 # chat/login traffic on the one account.
 E2E_WAKEUP_EMAIL="e2e-wakeup@example.test"
+# Dedicated, never-shared accounts for wakeup-slow.spec.ts/wakeup-pipeline.spec.ts -- these
+# two files and wakeup.spec.ts above all drive a REAL login (now a real login+MFA claim)
+# against their own account; `playwright.config.ts`'s multi-worker run schedules different
+# spec FILES concurrently, so sharing ONE account across all three meant their login-MFA
+# calls raced for the same account's single-use TOTP step and intermittently rejected each
+# other as "code already used" (found running the e2e suite for real: wakeup-slow.spec.ts
+# and wakeup-pipeline.spec.ts failing with that exact detail, never the same two specs
+# twice, confirming a race rather than a deterministic bug). A dedicated account per file
+# removes the shared single-use step entirely -- the per-account anti-replay check never
+# sees two concurrent claimants once each file claims against nobody else's account.
+E2E_WAKEUP_SLOW_EMAIL="e2e-wakeup-slow@example.test"
+E2E_WAKEUP_PIPELINE_EMAIL="e2e-wakeup-pipeline@example.test"
 # T14.4.1-fix (block 14-D2-fix): plan-panel.spec.ts's own plain user, seeded directly for the
 # SAME signup-velocity reason as E2E_PLAIN_USER_EMAIL/E2E_WAKEUP_EMAIL above. 14-D2 itself
 # wired this spec through `registerAndReachChat` (a real `/auth/register` call) -- the 5th
@@ -1569,6 +1610,22 @@ E2E_INACTIVE_DEACTIVATED_EMAIL="e2e-inactive-deactivated@example.test"
 # directly-seeded fixture in this file).
 E2E_REQPANEL_ADMIN_EMAIL="e2e-reqpanel-admin@example.test"
 E2E_REQPANEL_USER_EMAIL="e2e-reqpanel-user@example.test"
+# T15.24.1 fix round 1: admin-dashboard.spec.ts's "Admin panel link never shown to a
+# non-admin, even after a real step-up" test used to reuse E2E_PLAIN_USER_EMAIL for its own
+# from-scratch enrolment -- that account is now seeded `--with-mfa` (bare-login-only
+# dormant.spec.ts/stream-v2.spec.ts need it already enrolled), which would make a SECOND
+# from-scratch enrolment on it impossible (an already-enabled record shows the re-enrol UI,
+# never "Start enrolment"). A dedicated, never-pre-seeded account keeps that test's own real
+# first-time enrolment proof intact.
+E2E_NONADMIN_ENROLL_EMAIL="e2e-nonadmin-enroll@example.test"
+# T15.24.1 fix round 1: sessions.spec.ts's "Admin button shown to a real admin" test used to
+# reuse E2E_ADMIN_EMAIL for a bare login expecting /chat -- that account must stay
+# un-enrolled (admin-dashboard.spec.ts enrols it for real, for ITS OWN test, with its own
+# random secret) and workers>1 (playwright.config.ts) means the two spec FILES can run
+# concurrently, so sharing one account between a "stays un-enrolled" spec and a
+# "needs-already-enrolled" spec is not just ugly, it is a real race. A dedicated,
+# `--with-mfa` account removes the race.
+E2E_SESSIONS_ADMIN_EMAIL="e2e-sessions-admin@example.test"
 # DEC-036 (DA-13-C-6): step_security-headers's own admin for its /admin walk -- separate from
 # step_e2e's so the two steps' real MFA enrolments never collide in one gate DB lifetime.
 E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
@@ -1583,7 +1640,21 @@ E2E_SECHDR_ADMIN_EMAIL="e2e-sechdr-admin@example.test"
 # key here is never a stale-data risk, only ever a throwaway local secret).
 E2E_ENV="$GATE_STATE/e2e.env"
 ensure_e2e_env() {
-  [ -f "$E2E_ENV" ] && return 0
+  # "Regenerated only when missing" used to mean "file exists -> skip", even when the file
+  # predates a variable this function now also writes (a line added after the others). A
+  # cached file from before that addition sourced cleanly but left the new variable unset,
+  # and `set -u` later failed the whole step with "unbound variable" on first use. The
+  # missing-key check below makes "missing" include "missing any key this function
+  # writes", not just "file absent", so a stale cache self-heals on the next call instead
+  # of silently staying one generation behind the script.
+  if [ -f "$E2E_ENV" ]; then
+    local _e2e_key _e2e_stale=0
+    for _e2e_key in E2E_CSRF_SECRET E2E_LOCKOUT_SECRET E2E_CLIENT_IP_KEY E2E_MASTER_KEY \
+      E2E_ADMIN_PASSWORD E2E_TOTP_SECRET; do
+      grep -q "^${_e2e_key}=" "$E2E_ENV" || _e2e_stale=1
+    done
+    [ "$_e2e_stale" -eq 0 ] && return 0
+  fi
   mkdir -p "$GATE_STATE" || return 1
   chmod 700 "$GATE_STATE" || return 1
   (
@@ -1596,6 +1667,14 @@ ensure_e2e_env() {
       echo "E2E_CLIENT_IP_KEY=$(openssl rand -hex 16)"
       echo "E2E_MASTER_KEY=$("$PY" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
       echo "E2E_ADMIN_PASSWORD=$(openssl rand -hex 24)"
+      # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): every seeded e2e/security-headers
+      # account now needs an enabled UserMfa row before login works at all. ONE shared,
+      # test-only TOTP secret (pyotp's own RFC 4648 base32 generator, a backend dependency
+      # -- never a hand-typed literal) for every seeded account in this gate run; never
+      # valid in production (this file is git-ignored, 0600, scoped to one throwaway e2e
+      # stack, regenerated fresh whenever missing -- same lifecycle as E2E_ADMIN_PASSWORD
+      # above, which every seeded account already shares the same way).
+      echo "E2E_TOTP_SECRET=$("$PY" -c 'import pyotp; print(pyotp.random_base32())')"
     } >"$E2E_ENV.tmp" && mv -f "$E2E_ENV.tmp" "$E2E_ENV"
   )
 }
@@ -1742,6 +1821,17 @@ e2e_start_stack() {
 # decrypted right now". Every account seeded here had simply never sent a chat message
 # before (enrol/MFA/admin-panel/erasure-target checks don't decrypt anything) -- nothing
 # wakeup.spec.ts's OWN BFF/wake-up code could have caused.
+# T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): login() now forces EVERY account through
+# an MFA step before a session is usable -- a seeded account with no UserMfa row at all is
+# correctly forced to the SAME enrolment screen a real first login would see, and most
+# accounts below are LEFT THAT WAY ON PURPOSE: their own spec enrols MFA for real through
+# the UI (DEBT-051/DEC-041's precedent), and a pre-seeded record would make `enrolAndStepUp
+# Mfa`'s "Start enrolment" flow unreachable (an ALREADY-enabled record shows the re-enrol/
+# step-up UI instead). `--with-mfa` is opt-in, passed only for accounts whose OWN spec does
+# nothing but a bare login (no enrolment/step-up call anywhere for that email) -- those
+# would otherwise never get past the forced-enrolment gate at all with no human to click
+# through it. Every `--with-mfa` account shares the ONE `E2E_TOTP_SECRET` generated above
+# (frontend/e2e/helpers.ts's `loginAndReachChat` computes the same code from it).
 e2e_seed_admin() {
   (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
@@ -1753,17 +1843,23 @@ e2e_seed_admin() {
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ERASE_TARGET_EMAIL" --role user) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
-    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAIN_USER_EMAIL" --role user) \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAIN_USER_EMAIL" --role user --with-mfa) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
-    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_EMAIL" --role user) \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_EMAIL" --role user --with-mfa) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
-    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAN_PANEL_EMAIL" --role user) \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_SLOW_EMAIL" --role user --with-mfa) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
-    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_EMAIL" --role user) \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_WAKEUP_PIPELINE_EMAIL" --role user --with-mfa) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_PLAN_PANEL_EMAIL" --role user --with-mfa) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_EMAIL" --role user --with-mfa) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_ACCESS_MODES_ADMIN_EMAIL" --role admin) \
@@ -1785,7 +1881,13 @@ e2e_seed_admin() {
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_ADMIN_EMAIL" --role admin) \
     && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     DATA_MASTER_KEY="$E2E_MASTER_KEY" \
-    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_USER_EMAIL" --role user)
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_REQPANEL_USER_EMAIL" --role user) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_NONADMIN_ENROLL_EMAIL" --role user) \
+    && (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
+    DATA_MASTER_KEY="$E2E_MASTER_KEY" E2E_ADMIN_TOTP_SECRET="$E2E_TOTP_SECRET" \
+    "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SESSIONS_ADMIN_EMAIL" --role admin --with-mfa)
 }
 
 step_e2e() {
@@ -1873,6 +1975,12 @@ step_e2e() {
   # E2E_REQPANEL_USER_EMAIL plain user the spec itself drives a few real login attempts
   # against (never shared with another spec's own real MFA enrolment/login traffic, same
   # DEBT-051/DEC-041 reasoning as every other admin fixture above).
+  # model-picker.spec.ts: added to this explicit list for the SAME reason -- the dormant
+  # model-catalogue routes against the real BFF/backend, and the chat composer's model
+  # picker with the backend MOCKED at the browser's network layer (no extra env needed,
+  # reuses E2E_PLAIN_USER_EMAIL's own session, same reasoning as stream-v2.spec.ts's own
+  # comment above for why a mocked preview is used here instead of a real dormant-route
+  # round trip).
   (cd "$REPO_ROOT/frontend" && E2E_BASE_URL="http://localhost:$E2E_FRONTEND_PORT" \
     MAILPIT_API_URL="http://127.0.0.1:$GATE_MAILPIT_API_PORT" \
     E2E_ADMIN_EMAIL="$E2E_ADMIN_EMAIL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
@@ -1880,6 +1988,8 @@ step_e2e() {
     E2E_ERASE_TARGET_EMAIL="$E2E_ERASE_TARGET_EMAIL" \
     E2E_PLAIN_USER_EMAIL="$E2E_PLAIN_USER_EMAIL" \
     E2E_WAKEUP_EMAIL="$E2E_WAKEUP_EMAIL" \
+    E2E_WAKEUP_SLOW_EMAIL="$E2E_WAKEUP_SLOW_EMAIL" \
+    E2E_WAKEUP_PIPELINE_EMAIL="$E2E_WAKEUP_PIPELINE_EMAIL" \
     E2E_PLAN_PANEL_EMAIL="$E2E_PLAN_PANEL_EMAIL" \
     E2E_SESSIONS_EMAIL="$E2E_SESSIONS_EMAIL" \
     E2E_ACCESS_MODES_ADMIN_EMAIL="$E2E_ACCESS_MODES_ADMIN_EMAIL" \
@@ -1890,11 +2000,15 @@ step_e2e() {
     E2E_INACTIVE_DEACTIVATED_EMAIL="$E2E_INACTIVE_DEACTIVATED_EMAIL" \
     E2E_REQPANEL_ADMIN_EMAIL="$E2E_REQPANEL_ADMIN_EMAIL" \
     E2E_REQPANEL_USER_EMAIL="$E2E_REQPANEL_USER_EMAIL" \
+    E2E_NONADMIN_ENROLL_EMAIL="$E2E_NONADMIN_ENROLL_EMAIL" \
+    E2E_SESSIONS_ADMIN_EMAIL="$E2E_SESSIONS_ADMIN_EMAIL" \
+    E2E_TOTP_SECRET="$E2E_TOTP_SECRET" \
     npx playwright test e2e/auth.spec.ts e2e/admin.spec.ts e2e/admin-dashboard.spec.ts \
       e2e/mfa.spec.ts e2e/wakeup.spec.ts e2e/wakeup-slow.spec.ts e2e/wakeup-pipeline.spec.ts \
       e2e/not-found.spec.ts e2e/plan-panel.spec.ts e2e/sessions.spec.ts \
       e2e/access-modes.spec.ts e2e/dormant.spec.ts e2e/switches.spec.ts \
-      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts)
+      e2e/stream-v2.spec.ts e2e/inactive-accounts.spec.ts e2e/requests-panel.spec.ts \
+      e2e/model-picker.spec.ts)
 }
 
 # T12.4.9: register -> Mailpit API -> open the link -> verified, and the same shape for
@@ -1931,7 +2045,10 @@ step_security-headers() {
   fi
 
   e2e_start_stack "$GATE_STATE/security-headers" || return 1
-  # DEC-036: seed this step's own admin (same mechanism as e2e_seed_admin) for the /admin walk.
+  # DEC-036: seed this step's own admin (same mechanism as e2e_seed_admin) for the /admin
+  # walk -- left genuinely un-enrolled (no --with-mfa) on purpose: the spec itself enrols
+  # MFA for real through the UI (DEBT-051/DEC-041's precedent), same as every other admin
+  # account below this one in e2e_seed_admin's own definition.
   (cd "$REPO_ROOT/backend" && DATABASE_URL="$DATABASE_URL" E2E_ADMIN_PASSWORD="$E2E_ADMIN_PASSWORD" \
     "$VENV/bin/python" -m rag_app.devtools.e2e_seed_admin --email "$E2E_SECHDR_ADMIN_EMAIL" --role admin) \
     || return 1
@@ -3137,6 +3254,24 @@ case "${1:-}" in
     # real 300s/5s bounds so the FAIL path does not take 5 minutes to prove.
     k8s_wait_cnpg_healthy_before_drill
     exit $?
+    ;;
+  --ensure-e2e-env-for-test)
+    # Test-only re-entrant entry point, same shape as --migrations-chain12: exercises
+    # ensure_e2e_env()'s stale-cache detection directly against a throwaway $GATE_STATE, no
+    # Docker/DB/lock/log/real e2e stack needed. Prints REUSED/REGENERATED (by comparing the
+    # file's content before and after -- mtime has only 1s resolution, too coarse for a run
+    # that completes within the same second) then the key names it ends up with, one per
+    # line — never a value.
+    before_content="$(cat "$E2E_ENV" 2>/dev/null || true)"
+    ensure_e2e_env || exit 1
+    after_content="$(cat "$E2E_ENV" 2>/dev/null || true)"
+    if [ -n "$before_content" ] && [ "$before_content" = "$after_content" ]; then
+      echo "ENSURE_E2E_ENV=REUSED"
+    else
+      echo "ENSURE_E2E_ENV=REGENERATED"
+    fi
+    cut -d= -f1 "$E2E_ENV" | grep -v '^#' | sort
+    exit 0
     ;;
 esac
 

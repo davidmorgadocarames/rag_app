@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from rag_app import audit, lockout, metrics, spray_guard, warmup
+from rag_app import mfa as mfa_service
 from rag_app import sessions as session_service
 from rag_app.api.deps import (
     SessionDep,
@@ -27,7 +28,9 @@ from rag_app.api.schemas import (
     AccountSessionsResponse,
     ChangePasswordRequest,
     ForgotPasswordRequest,
+    LoginMfaRequest,
     LoginRequest,
+    LoginResponse,
     MessageResponse,
     RegisterRequest,
     ResendVerificationRequest,
@@ -37,7 +40,7 @@ from rag_app.api.schemas import (
     VerifyEmailRequest,
 )
 from rag_app.config import get_settings
-from rag_app.crypto import generate_user_key, wrap_key
+from rag_app.crypto import generate_user_key, unwrap_key, wrap_key
 from rag_app.csrf import CSRF_COOKIE_NAME, csrf_token, require_csrf, require_origin
 from rag_app.db.models import EmailVerificationToken, PasswordResetToken, User, UserKey, UserMfa
 from rag_app.emailer import (
@@ -54,6 +57,7 @@ from rag_app.erasure import (
 )
 from rag_app.invites import redeem_invite
 from rag_app.keyrewrap_guard import acquire_writer_lock, rotation_in_progress
+from rag_app.mfa import claim_recovery_code, claim_totp_step
 from rag_app.password_policy import validate_password
 from rag_app.request_log.store import record_request_safe
 from rag_app.risk import is_disposable, is_high_risk, signup_risk_score
@@ -178,6 +182,65 @@ FORCED_CHANGE_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
+# T15.24.1 (ASVS V6.3.3, DEC-156 Q1): while an account has no ENABLED UserMfa record, every
+# authenticated route is refused except this short allow-list -- same shape, and same
+# "forced-change-style" allow-list idea, as FORCED_CHANGE_ALLOWED_ROUTES above. "MFA-enrol"
+# again covers start + confirm; `/auth/me` is here because the enrolment screen (reused
+# verbatim from frontend/app/account/security, DEC-157) reads its own mfa_enabled flag from
+# it; `/auth/change-password` is here too so an admin-created account can do both forced
+# steps (password, then MFA) in either order without being blocked out of this one.
+MFA_ENROLL_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/auth/me"),
+        ("POST", "/auth/logout"),
+        ("POST", "/auth/change-password"),
+        ("POST", "/account/mfa/enroll"),
+        ("POST", "/account/mfa/confirm"),
+    }
+)
+
+# T15.24.1: while an account HAS MFA enabled but THIS session has not yet completed its
+# login-time proof (`session_service.login_mfa_verified`, never decays -- see its own
+# docstring), every authenticated route is refused except this allow-list. Deliberately
+# narrower than MFA_ENROLL_ALLOWED_ROUTES above: a session that already knows the account is
+# MFA-enabled gets no password-change shortcut here (unlike the enrolment-pending case,
+# there is no forced-setup step to interleave with).
+LOGIN_MFA_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/auth/me"),
+        ("POST", "/auth/logout"),
+        ("POST", "/auth/login/mfa"),
+    }
+)
+
+
+def require_fresh_reauth(user: User, current_password: str | None) -> None:
+    """T15.24.2 (ASVS V7.5.1): the account's CURRENT password, proved again on THIS
+    request -- a session cookie + CSRF token alone must never be enough to enrol/confirm a
+    second factor (a stolen cookie should not be able to lock the real owner out by
+    enrolling the attacker's own authenticator). Same constant-time discipline as
+    ``login()``'s own password check (``dummy_password_hash`` runs even when
+    ``current_password`` is missing, so a missing-vs-wrong field costs the same argon2 work
+    and takes the same code path -- no timing or branch difference an attacker could use to
+    tell "no password sent" from "wrong password sent" apart).
+
+    Deliberately password-ONLY: it does not also re-check a TOTP/recovery code, even when
+    the account already has MFA enabled (e.g. re-enrolling an already-enabled record,
+    DEC-041). ``claim_totp_step``/``claim_recovery_code`` are each a single-use atomic claim
+    (X10) -- calling them a second time here, on the SAME code the caller's own surrounding
+    logic already claims, would always fail (the first claim already advanced
+    ``last_totp_step``/marked the recovery code used), breaking re-enrolment outright. Every
+    call site that also needs a fresh code (today: only the re-enrolment branch of
+    ``rag_app.api.admin.mfa_enroll``) keeps that check as its own, separate step, exactly as
+    it already did before this function existed -- this function only ever adds the password
+    half. Documented here and in the ADR (self-reported boundary, not a gap: a hypothetical
+    future caller that needs BOTH checks from one place would have to claim the code itself
+    and pass nothing further to this function)."""
+    password_hash = user.password_hash if user.password_hash is not None else dummy_password_hash()
+    valid = current_password is not None and verify_password(current_password, password_hash)
+    if user.password_hash is None or not valid:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "re-authentication required")
+
 
 def get_current_user(session: SessionDep, http: Request) -> User:
     """T12.1.3 + T12.5.3: the ``__Host-secrag_session`` cookie is the ONLY way to
@@ -227,6 +290,26 @@ def get_current_user(session: SessionDep, http: Request) -> User:
         and (http.method, http.url.path) not in FORCED_CHANGE_ALLOWED_ROUTES
     ):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "password change required")
+    # T15.24.1 (ASVS V6.3.3, DEC-156 Q1): MFA is required at login for EVERY account,
+    # including demo/showcase accounts -- no exemption. Checked AFTER must_change_password
+    # on purpose (an admin-created account sets its own password first; both forced steps
+    # stay reachable together via the two allow-lists' shared routes). A session whose
+    # account has no ENABLED UserMfa record is forced through enrolment; one that DOES have
+    # MFA enabled but has not yet completed ITS OWN login-time proof on this exact session
+    # is forced through POST /auth/login/mfa instead. This cookie was issued by `login()`
+    # the moment the password/lockout/suspension/lockdown checks passed, same as before --
+    # it just never becomes a fully-usable session until one of these two gates clears, so
+    # it can never be used to reach any OTHER route in the meantime (verified directly by
+    # backend/tests/security/test_mfa_login.py: a stolen pre-MFA cookie gets 403 everywhere
+    # outside the allow-list, never a 200).
+    route = (http.method, http.url.path)
+    mfa_record = session.get(UserMfa, user.id)
+    if mfa_record is None or not mfa_record.enabled:
+        if route not in MFA_ENROLL_ALLOWED_ROUTES:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "MFA enrolment required")
+    elif not session_service.login_mfa_verified(session, cookie_raw):
+        if route not in LOGIN_MFA_ALLOWED_ROUTES:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "MFA verification required")
     http.state.user_id = user.id  # T12.1.6: rate_limit_chat keys on this, not just the IP
     # T12.3.5: admin-grade routes (rag_app.authz.require_permission_and_mfa) read this.
     http.state.mfa_verified_at = session_service.mfa_verified_at(session, cookie_raw)
@@ -654,13 +737,13 @@ def reset_password(request: ResetPasswordRequest, session: SessionDep) -> Messag
 
 @router.post(
     "/auth/login",
-    response_model=MessageResponse,
+    response_model=LoginResponse,
     tags=["identity"],
     dependencies=[Depends(require_origin), Depends(rate_limit_login)],
 )
 def login(
     request: LoginRequest, http: Request, session: SessionDep, response: Response
-) -> MessageResponse:
+) -> LoginResponse:
     """T12.4.1 (constant-time, F3 user enumeration via timing) + T12.4.2 (lockout, F5/API-6).
 
     A dummy argon2 verify runs on EVERY failing path (no such email, no password hash, or a
@@ -668,7 +751,15 @@ def login(
     not (``rag_app.security.dummy_password_hash``). The lockout counter (X10, one atomic
     statement, ``rag_app.lockout``) is kept BEFORE the email-verification gate so a correct
     password always clears it, but only incremented on an actually wrong credential --
-    never on a correct-password-but-unverified attempt, which proves nothing malicious."""
+    never on a correct-password-but-unverified attempt, which proves nothing malicious.
+
+    T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a correct password alone no longer finishes a login
+    for ANY account, including demo/showcase ones -- see ``get_current_user``'s own MFA gate
+    just above this file's ``FORCED_CHANGE_ALLOWED_ROUTES``. The session + cookies below are
+    still issued on every successful password check exactly as before (needed to reach the
+    enrolment/verification routes at all), but that gate refuses every OTHER route until the
+    caller clears it -- this route's own ``LoginResponse`` tells the caller which of the two
+    paths it is on."""
     settings = get_settings()
     lock = lockout.locked_until(session, settings.lockout_hmac_secret, request.email)
     if lock is not None and lock > dt.datetime.now(dt.UTC):
@@ -835,7 +926,114 @@ def login(
     # DEC-050 (T13.J4-fix, DA-13-J3J4-5): a SUCCESSFUL login triggers the Ollama warm-up
     # (rag_app.warmup's single-flight guard, same one the API lifespan uses at start-up) --
     # never an unauthenticated /wake ping any more. Non-blocking, failure-tolerant (see that
-    # module's own contract); never delays or fails a login response either way.
+    # module's own contract); never delays or fails a login response either way. T15.24.1:
+    # fired HERE, on the password check alone, regardless of whether an MFA step is still
+    # pending below -- the account is about to use the app either way (enrolment/
+    # verification first), so there is no reason to delay pre-warming the LLM pipeline.
+    warmup.trigger_warm_up()
+    # T15.24.1: the cookie above is NOT a fully-usable session yet while either MFA gate is
+    # still pending -- `get_current_user` refuses every route outside MFA_ENROLL_ALLOWED_
+    # ROUTES/LOGIN_MFA_ALLOWED_ROUTES until one of them clears. Checked in the SAME order as
+    # that gate (no enabled record -> enrolment; enabled but not yet proven THIS session ->
+    # the login-mfa step) so the response always matches what the very next request would
+    # see.
+    mfa_record = session.get(UserMfa, user.id)
+    if mfa_record is None or not mfa_record.enabled:
+        return LoginResponse(detail="MFA enrolment required.", mfa_enrollment_required=True)
+    if not session_service.login_mfa_verified(session, raw_session):
+        return LoginResponse(detail="MFA verification required.", mfa_required=True)
+    return LoginResponse(detail="Logged in.")
+
+
+@router.post(
+    "/auth/login/mfa",
+    response_model=MessageResponse,
+    tags=["identity"],
+    # No `require_permission` dependency here (unlike the other MFA routes in
+    # rag_app.api.admin) -- `rag_app.authz` itself imports `CurrentUserDep` from THIS
+    # module, so the reverse import would be circular. `CurrentUserDep` below already
+    # requires a live, authenticated session, and `get_current_user`'s own
+    # LOGIN_MFA_ALLOWED_ROUTES gate is what actually decides who may reach this route at
+    # all (every role has `user:base` regardless, so a permission check here would never
+    # refuse anyone `get_current_user` had not already refused first).
+    dependencies=[Depends(require_csrf), Depends(rate_limit_login)],
+)
+def login_mfa(
+    request: LoginMfaRequest, http: Request, user: CurrentUserDep, session: SessionDep
+) -> MessageResponse:
+    """T15.24.1: the second step of a login for an account that already has MFA enabled --
+    reached only through the cookie the SAME ``/auth/login`` call just issued
+    (``get_current_user``'s gate lets exactly this route through while the login-time proof
+    is still pending, see ``LOGIN_MFA_ALLOWED_ROUTES``). A valid TOTP code OR an unused
+    recovery code marks THIS session's own ``mfa_verified_at`` (``session_service.
+    set_mfa_verified`` -- the SAME writer ``mfa_step_up`` uses). Deliberately does NOT
+    rotate the session id the way ``mfa_step_up`` does: that rotation protects an
+    ALREADY-ESTABLISHED session from fixation across a mid-session trust elevation: here the
+    session was created by this exact login a moment earlier and has not been used for
+    anything else yet, so there is nothing a rotation would protect that the fresh
+    ``raw_session`` from ``login()`` does not already provide. Same per-account MFA lockout
+    (``rag_app.mfa.mfa_locked_until``/``record_mfa_failure``) as ``mfa_step_up``, reusing the
+    SAME atomic anti-replay claims (``rag_app.mfa.claim_totp_step``/``claim_recovery_code``)
+    -- a code already used on ``mfa_step_up``/``mfa_confirm``/``mfa_enroll`` cannot replay
+    here either, and vice versa (all four share ``user_mfa.last_totp_step``)."""
+    record = session.get(UserMfa, user.id)
+    if record is None or not record.enabled:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "MFA is not enabled on this account")
+    cookie_raw = http.cookies.get(session_service.SESSION_COOKIE_NAME)
+    if not cookie_raw:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "not authenticated")
+
+    lock = mfa_service.mfa_locked_until(session, user.id)
+    if lock is not None and lock > dt.datetime.now(dt.UTC):
+        retry_after = max(1, int((lock - dt.datetime.now(dt.UTC)).total_seconds()))
+        metrics.MFA_LOCKOUT_HITS_TOTAL.inc()
+        audit.record_event(session, audit.EVENT_MFA_LOCKOUT, user_id=user.id, result="blocked")
+        session.commit()
+        record_request_safe(
+            kind="mfa",
+            result="locked",
+            user_id=user.id,
+            suspicion_reason="repeated_failures",
+            ip_hmac=audit.ip_hmac(get_settings().lockout_hmac_secret, _client_ip(http)),
+        )
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "too many failed attempts; MFA temporarily locked",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    secret = unwrap_key(record.secret_encrypted).decode()
+    step = mfa_service.verify_totp_code_with_step(secret, request.code)
+    verified = step is not None and claim_totp_step(session, user.id, step)
+    if not verified:
+        verified = claim_recovery_code(session, user.id, request.code)
+
+    if not verified:
+        audit.record_event(
+            session, audit.EVENT_MFA_STEPUP_FAILURE, user_id=user.id, result="failure"
+        )
+        mfa_service.record_mfa_failure(session, user.id)
+        session.commit()
+        record_request_safe(
+            kind="mfa",
+            result="failure",
+            user_id=user.id,
+            ip_hmac=audit.ip_hmac(get_settings().lockout_hmac_secret, _client_ip(http)),
+        )
+        spray_guard.record_spray_failure(http, "mfa")
+        detail = "code already used" if step is not None else "invalid code"
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail)
+
+    session_service.set_mfa_verified(session, cookie_raw)
+    audit.record_event(session, audit.EVENT_MFA_STEPUP_SUCCESS, user_id=user.id, result="success")
+    mfa_service.clear_mfa_lockout(session, user.id)
+    session.commit()
+    record_request_safe(
+        kind="mfa",
+        result="success",
+        user_id=user.id,
+        ip_hmac=audit.ip_hmac(get_settings().lockout_hmac_secret, _client_ip(http)),
+    )
     warmup.trigger_warm_up()
     return MessageResponse(detail="Logged in.")
 
