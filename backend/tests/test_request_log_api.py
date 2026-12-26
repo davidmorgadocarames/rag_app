@@ -76,9 +76,9 @@ def _admin_headers_and_id(
     last-active-admin and self-block-ip guard tests below need to act AS that admin against
     a request-log row that names the admin's own account/IP.
 
-    T15.24.1: ``ensure_mfa_enrolled`` is unconditional, same as ``_admin_headers`` -- the
-    login-MFA gate refuses every route for an account with no enabled ``UserMfa`` row at all,
-    regardless of ``stepped_up``."""
+    ``ensure_mfa_enrolled`` is unconditional, same as ``_admin_headers`` -- the login-MFA gate
+    refuses every route for an account with no enabled ``UserMfa`` row at all, regardless of
+    ``stepped_up``."""
     from conftest import ensure_mfa_enrolled
 
     creds_email = f"reqpanel-admin-{uuid.uuid4().hex[:10]}@example.test"
