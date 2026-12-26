@@ -121,10 +121,20 @@ def _retire_every_live_admin(engine: Engine) -> None:
         session.commit()
 
 
-def _user_headers(client: TestClient) -> dict[str, str]:
+def _user_headers(client: TestClient, engine: Engine) -> dict[str, str]:
     """An ordinary, logged-in user (never admin) -- register + login, same as
     ``test_client_tampering.py``'s ``_register_and_login``, returning request headers
-    (session + CSRF) instead of relying on the client's cookie jar."""
+    (session + CSRF) instead of relying on the client's cookie jar.
+
+    A fresh account's login session is also forced through enrolment and the login-time
+    MFA gate before it can reach ANY route -- satisfied directly in the DB
+    (``ensure_mfa_enrolled`` + ``set_mfa_verified``, the same test-harness convention
+    ``_register_and_login``/``_admin_headers`` already use), so a caller's 403 on an
+    erasure action is provably the role/ownership check below, never this unrelated gate."""
+    from conftest import ensure_mfa_enrolled
+    from rag_app.db.models import User
+    from rag_app.sessions import set_mfa_verified
+
     creds = _creds()
     register = client.post("/auth/register", json=creds)
     assert register.status_code == 202, register.text
@@ -132,6 +142,14 @@ def _user_headers(client: TestClient) -> dict[str, str]:
     assert login.status_code == 200, login.text
     token = login.cookies.get(CSRF_COOKIE_NAME)
     assert token
+    raw = login.cookies.get(SESSION_COOKIE_NAME)
+    assert raw
+    with Session(engine) as session:
+        user = session.scalar(select(User).where(User.email == creds["email"]))
+        assert user is not None
+        ensure_mfa_enrolled(session, user.id)
+        set_mfa_verified(session, raw)
+        session.commit()
     return {CSRF_HEADER_NAME: token}
 
 
@@ -1119,7 +1137,7 @@ def test_retry_refuses_a_request_that_is_not_failed(api_env: Engine) -> None:
 
 def test_a_plain_user_gets_403_on_every_erasure_action(api_env: Engine) -> None:
     client = _client()
-    headers = _user_headers(client)
+    headers = _user_headers(client, api_env)
     request_id = _open_request_id(api_env, f"user-403-{uuid.uuid4().hex[:8]}@example.test")
     for path in (
         f"/admin/erasure/{request_id}/purge-now",
@@ -1127,6 +1145,8 @@ def test_a_plain_user_gets_403_on_every_erasure_action(api_env: Engine) -> None:
     ):
         response = client.post(path, headers=headers)
         assert response.status_code == 403, (path, response.text)
+        # pins the reason: the role check's own detail, not a differently-worded MFA 403.
+        assert response.json()["detail"] == "forbidden", (path, response.text)
 
 
 def test_an_admin_without_mfa_stepup_gets_403_on_every_erasure_action(api_env: Engine) -> None:
@@ -1236,7 +1256,7 @@ def test_erase_user_on_an_unknown_email_is_404_not_500(api_env: Engine) -> None:
 
 def test_a_plain_user_gets_403_on_erase_user(api_env: Engine) -> None:
     client = _client()
-    headers = _user_headers(client)
+    headers = _user_headers(client, api_env)
     target_email = f"user-cant-{uuid.uuid4().hex[:8]}@example.test"
     _make_live_user(api_env, target_email)
     response = client.post(
@@ -1245,6 +1265,8 @@ def test_a_plain_user_gets_403_on_erase_user(api_env: Engine) -> None:
         headers=headers,
     )
     assert response.status_code == 403
+    # pins the reason: the role check's own detail, not a differently-worded MFA 403.
+    assert response.json()["detail"] == "forbidden"
 
 
 def test_an_admin_without_mfa_stepup_gets_403_on_erase_user(api_env: Engine) -> None:
