@@ -7,8 +7,8 @@ Revises: 0025_conversation_model
 Create Date: 2026-12-23
 
 Written against the integration branch's head at the time this work started
-(0024_departments); renumbered onto the branch's ACTUAL head (0025_conversation_model,
-landed by block 15-model-fe) at this merge, since that migration landed a sibling head here
+(0024_departments); renumbered onto the migration already at the branch's ACTUAL head
+(0025_conversation_model) at this merge, since that migration landed a sibling head here
 first -- the merge tooling's own renumbering, done at merge time as this docstring always
 said it would be, never by hand mid-block.
 
