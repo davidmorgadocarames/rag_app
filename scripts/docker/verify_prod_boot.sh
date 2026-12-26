@@ -26,6 +26,9 @@ cleanup() {
   compose down -v --remove-orphans >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 export PROD_HTTPS_PORT="$PORT"
 export SECRAG_DOMAIN=localhost
