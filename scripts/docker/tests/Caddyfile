@@ -1,0 +1,12 @@
+# Fixture-only Caddyfile (scripts/docker/tests/test_blue_green.sh) -- same shape as
+# deploy/docker/Caddyfile (tls internal, import the active upstream file), on 8443 so the
+# fixture's own privileged-port reasoning matches the real compose.prod.yml.
+{
+	auto_https disable_redirects
+}
+
+{$SECRAG_DOMAIN:localhost}:8443 {
+	tls internal
+
+	import /etc/caddy/active/upstream.caddy
+}

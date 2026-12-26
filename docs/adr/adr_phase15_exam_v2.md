@@ -14,7 +14,9 @@
   originally proposed with two REAL golden-set items, via a PREPARED, fault-injected model
   reply — see the "abstain-contract fix round 3 (DEC-144)" section near the end.
   `exam-v2-quality` (T15.17.5/T15.17.6 — groundedness-label guard, thermometer) is a later
-  block.
+  block. **An offline output-language measurement** (comparing question vs. answer language
+  over committed eval artefacts) is added below in "Output-language measurement (offline, no
+  runtime check yet)" — no existing boundary here changes.
 - **Branch:** `blk/exam-v2-gate` (worktree-policy-v2, from `next`); `blk/exam-v2-facts` for
   T15.17.7.
 - **Related:** the exam/IaC cascading review (the
@@ -291,6 +293,95 @@ use. `eval/golden_set.jsonl` is now 17 items (14 original + `neg-no-chunks` + th
 `backend/tests/test_eval_dialogue.py`'s two hard-coded counts are updated to match (same
 pattern as the previous `14 -> 15` fix in `c646ec2`).
 
+## Groundedness/sufficiency judge validation decision
+
+The two deterministic checks (citation-only, citation-validity) and the `required_facts`
+check are pure Python — they never need validating against a human label. The pipeline's own
+groundedness/sufficiency verifier (`generation.check_groundedness`) is the opposite case: an
+LLM call, and the whole abstention contract (`unsupported_claim`/`contradictory_evidence`/
+`below_threshold`) depends on it being right. This block adds the same discipline
+`validate_judge.py` already applies to the correctness judge, but for THIS verifier:
+`eval/groundedness_labels.jsonl` (40 hand-written items, EN+ES, covering clearly-grounded,
+subtly-ungrounded — one unsupported claim added to an otherwise faithful answer — directly
+contradicting, and the rank/code deterministic short-circuit) plus
+`backend/src/rag_app/eval/validate_groundedness.py`, which runs `check_groundedness` on each
+and reports accuracy, a binary Cohen's kappa for the `grounded` axis, and provenance (model
+name/digest from `eval/exam_env.toml`, a sha256 of `_GROUNDEDNESS_SYSTEM`, a sha256 of the
+labels file) so a report can never be read against a different judge/prompt than the one that
+produced it.
+
+**Why `sufficiency` gets its own, separate, multi-class kappa.** The `grounded` axis is
+binary (`cohen_kappa`, `rag_app.eval.metrics`, already validated and out of this block's
+touches); `sufficiency` is 3-class (`sufficient`/`partial`/`insufficient`), so a NEW function
+(`multiclass_kappa`, in `validate_groundedness.py` itself) generalises the same
+chance-corrected-agreement maths over N classes instead of 2. 10 of the 40 labelled items
+carry a `label_sufficiency` specifically to measure this axis, including the "on-topic but
+does not answer the actual procedure" class a prior corpus promotion review surfaced for a
+pair of configuration-style questions (restricting access by IP, rotating cloud credentials):
+the judge sees a real, cited, faithful statement and must still recognise that it never
+addresses the procedure the question actually asked for.
+
+**Self-grading bias is a real, reported limitation, not just a design note.** The same model
+(`eval/exam_env.toml`) both answers questions and judges groundedness/sufficiency in normal
+operation — a model is not a fully independent judge of its own failure modes, and this
+limitation is NOT closed by this block; the labelled set measures how well it does, it does
+not remove the self-grading structure itself. The one real local run committed in
+`eval/groundedness_validation.json` (40 items, Ollama up) found `grounded_kappa` well above
+the 0.6 threshold, but `sufficiency_kappa` BELOW it: the per-class confusion matrix shows the
+judge repeatedly calling a true-`insufficient` item `sufficient` — the exact self-grading-
+friendly failure the on-topic-but-no-procedure class predicts (a plausible-sounding, genuinely
+cited answer is harder for the SAME model to recognise as not actually answering the question
+than an answer that is factually wrong). This is kept as honest, uncomfortable evidence that a
+mechanism to catch and retry an insufficient answer after the fact is still missing from the
+pipeline: the rule for this class of tooling is never to tune a judge's own prompt to make ITS
+OWN kappa number clear a threshold — the labelled set must work for any judge, not just the one
+deployed today. The guard's own exit code reflects this fairly: it fails when either kappa is
+below 0.6, with no special case for `sufficiency_kappa` being the newer, noisier one.
+
+**No Spanish-specific judge examples were added here.** A prior, dedicated measurement found
+the judge's language was at fault in 0 of 3 sampled cases — this block's own EN/ES mix (16 of
+40 items in Spanish, spread across every bucket including the sufficiency-dedicated items) is
+a routine corpus-mix precaution, not a language-specific fix.
+
+**Negation-blind required facts — closed.** `check_required_facts`
+(`rag_app.eval.deterministic`) matched a required fact as a plain, normalised substring: "use
+parameterized queries" is still a literal, contiguous substring of an answer that actually
+says "do not use parameterized queries" — the check reported the fact as present when the
+answer in fact negates it. Fixed by rejecting a match with a negation marker (EN
+`not`/`no`/`never`/`cannot`/`without`/an `n't` contraction, ES
+`sin`/`nunca`/`jamas`/`tampoco`/`ni`) anywhere in the SAME clause up to a few words before it,
+UNLESS at least one other occurrence of the same fact in the answer is not negated. A first
+version of this fix anchored the negation marker to the exact character position right before
+the match, so one intervening filler or modal word ("do **not actually** use X", "no **debe**
+usar X", "it is **not recommended to** use X") already defeated detection — that narrower real
+boundary was corrected by scanning a bounded same-clause WORD window instead (clause
+boundaries are `.`/`;`/`:`/`,` and the conjunctions `but`/`pero`/`sino`), so it survives 1-2
+filler/modal words. Widening the window to WORDS instead of characters then over-fired on set
+phrases built on a negation marker that are not themselves negating the fact that follows —
+"Without further ado, use X.", "Never forget to use X." — caught by a DA re-check; fixed by
+treating a comma as a clause boundary too, plus a fixed list of idioms that are not a real
+negation even when the comma is missing (`without further ado/doubt/question/fail`,
+`sin duda`/`sin falta`, `never forget`, `no olvides`/`nunca olvides`). Double negation ("not
+uncommon to use X", "no es raro usar X") and the "not only X but also Y" / "no solo X sino
+tambien Y" correlative are matched as fixed exceptions the same way. **The boundary that
+remains, for the record:** the window is bounded to the CURRENT clause only (a negation several
+clauses earlier in a long answer is correctly ignored by design), and the marker/exception
+lists are fixed phrases, not open-ended NLP — a negation, or a negation-marker idiom that is
+not a real negation, expressed through wording none of those lists cover is out of scope for a
+plain-Python check and would need the judge instead; see
+`backend/tests/test_eval_deterministic.py` for the exact covered/uncovered cases.
+
+**User review of a sample.** 10 of the 40 items (at least 3 sufficiency, 2 Spanish, 2
+ungrounded) were picked for the user's own review, written to a short private sheet outside
+this repository; the user's verdicts are not invented here and the sample's own agreement
+check stays pending until they are recorded.
+
+**Exam thermometer.** Repeated same-exam runs measuring per-item flip rate is private
+tooling, kept outside the public repository alongside the project's other maintenance
+scripts — never blocking, and reading its engine from `eval/exam_env.toml` rather than
+hard-coding Ollama (the same rule every other piece of this exam environment already follows:
+a future alternative inference engine must work with the same thermometer unchanged).
+
 ## Shadow exam now blocks promotion and verifies its own cache (2026-12-23)
 
 The eval-gates review found the corpus shadow exam (`rag_app.eval.shadow`, `corpus-change`
@@ -339,3 +430,54 @@ a shrinking or stale golden set would produce.
   golden set itself before re-running the script. That is the existing `corpus-change` skill
   discipline (triage happens before the one promotion, never at promotion time), not a new
   gap this block introduces.
+
+## Output-language measurement (offline, no runtime check yet)
+
+A security review had flagged that nothing in the pipeline verifies a grounded reply actually
+comes back in the language the question was asked in — the router/prompt picks the language
+upstream, but there was no independent check. Before building any runtime check, an offline
+script (`rag_app.eval.language_measure`) measures how often question language and answer
+language actually disagree over the eval artefacts already committed to the repo, so a
+runtime control (if one is built) is sized against a real number instead of a guess.
+
+**What it found.** No committed artefact holds a real model-generated final answer: the two
+places a live exam run writes one (`golden_set_v2_results.json`, the per-item `artefacts/`
+directory) are both gitignored, never committed. The only committed question/answer-shaped
+pairs are `eval/judge_labels.jsonl` (hand-written judge-calibration candidates, English only)
+and `eval/golden_set_v2.jsonl`'s per-turn `ground_truth`/`prepared_reply` (hand-written golden
+REFERENCE answers, EN+ES, deliberately written to match the question's own language). Measuring
+both gives, unsurprisingly, a measured mismatch rate of 0.000 over 66 scored pairs (2 more
+undetermined, short text with no reliable signal) — because these are reference/calibration
+text, not live system output, this number says nothing about real model behaviour; it only
+confirms the measurement mechanism itself works (it correctly reports `match` on the real
+Spanish question/answer pairs that exist, and correctly refuses to guess on short or
+code/id-heavy text).
+
+**Detection method.** A dependency-free stopword-ratio heuristic (no language-detection library
+is a dependency anywhere in the backend) over text with fenced/inline code, URLs, `[n]`
+citation markers and CVE/CWE/CAPEC/OWASP-category ids stripped first; fewer than 4 remaining
+tokens, or a tie between the English- and Spanish-stopword counts, reports `"undetermined"`
+rather than guessing — exactly the failure mode a review had flagged as the critical risk of
+a cheap heuristic on this corpus's own CVE/OWASP/citation-heavy text.
+
+**Recommendation for the runtime check's scope.** Because no committed data shows the real
+post-model rate, the next step should reuse this exact script against a real exam run's
+`golden_set_v2_results.json`/`artefacts/` output (both already carry `answer_text`/`reply_text`
+plus the turn's `language`; no new run mechanism is needed, just pointing the same loader at
+that schema) before deciding whether a runtime guard is justified at all. If a non-trivial
+real mismatch rate is found, size the runtime check to the SAME exclusions this offline script
+already applies (code/ids/citations/urls/short-answer ignored) so it does not fire on the
+corpus's own legitimate OWASP/CVE-heavy content — the exact false-positive risk a prior review
+raised against building that check blind.
+
+### Self-reported boundaries
+
+- **Zero real-world signal today.** The measured 0.000 rate is over reference/calibration text
+  written to already match, not live model output — it must not be read as "the real system
+  has no language-mismatch problem." It only validates the measurement tooling itself.
+- **English-only judge-calibration data.** `judge_labels.jsonl` has no Spanish rows, so its
+  contribution to the measured rate carries no cross-language signal at all.
+- **Stopword-ratio heuristic, not a real detector.** Short, highly technical, or heavily
+  code/id/citation-laden text is intentionally reported as undetermined rather than guessed;
+  a production-grade detector (if ever needed beyond this offline measurement) would need a
+  larger evaluated stopword/n-gram set or a dedicated library, not assumed here.
