@@ -1146,7 +1146,10 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         modules=("rag_app.api.sso", "rag_app.sso.oidc", "rag_app.sso.login", "rag_app.sso.state"),
         docs="docs/SSO.md",
         stage="dormant",
-        launch_target="21-P",
+        # No launch_target yet: docs/SSO.md's "Launch dependency" section names an explicit,
+        # still-open precondition (login-time MFA covering this callback) rather than a
+        # fixed promotion id -- naming one here would overclaim readiness.
+        launch_target=None,
     ),
 )
 
