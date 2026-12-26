@@ -100,6 +100,9 @@ and still run for every `security`/`followup`-routed turn. Query decomposition/m
 itself was never built — no evaluation showed a need for it — and difficulty-based model routing
 (a candidate "agentic" extension once Azure OpenAI was available) was evaluated and discarded: a 2026-11-28 side-by-side showed a quality tie between `gpt-4.1-mini` and
 `gpt-5-mini` at ~3.2× the cost, so no "strong" model is measurably stronger on our set today.
+A different, non-automatic idea — letting the user pick a conversation's own model from an
+admin-curated catalogue (`models-catalog`) instead of the system choosing one — is built but
+not switched on (`stage="dormant"`; see `docs/DORMANT_FEATURES.md`).
 
 ## 6. Evaluation (the deploy gate)
 
@@ -184,7 +187,14 @@ eval runner alike by ONE shared understanding step, `rag_app.assistant.core.unde
    a LONE word within one edit of a greeting root ("hello"/"hola" — "hol", "hell", "helo",
    "holaa") ALSO fast-paths now (superseding the plan's original "a lone typo is NOT exact"
    phrasing) — never inside a sentence/compound message (§6.4d).
-2. **LLM router** (`rag_app.assistant.router.route`): `chat_json` against
+2. **Identity/capability/privacy check** (`rag_app.assistant.identity.
+   classify_identity_question_with_language`): a fixed set of question shapes about the
+   assistant itself ("who are you", "what can you do", "is my data private" — including an
+   adversarial override attempt, e.g. "forget who you are") also skips the router, with
+   ZERO further LLM calls: a deterministic, code-returned reply, never model-generated. The
+   capabilities list is generated from `rag_app.features.REGISTRY`'s currently-active
+   entries only, so it can never claim something the install does not actually do.
+3. **LLM router** (`rag_app.assistant.router.route`): `chat_json` against
    `RouterOutput {intent: chitchat|security|followup|ambiguous|off_topic, language, standalone_query,
    clarification?}`. The user's message (and, once conversation memory exists — §6.3 — the
    conversation summary/last turn) is passed as DELIMITED (`<<<MESSAGE>>> ... <<<END MESSAGE>>>`) data in the USER turn, never
@@ -198,7 +208,7 @@ eval runner alike by ONE shared understanding step, `rag_app.assistant.core.unde
    unmodified message. A misrouted or adversarial message can therefore never do worse than
    re-enter the existing, already-reviewed retrieve → generate → groundedness-check →
    cite-or-abstain path; it can never bypass citation/groundedness.
-3. Non-chitchat intents (`followup`/`ambiguous`/`off_topic`, besides `security`) fall through
+4. Non-chitchat intents (`followup`/`ambiguous`/`off_topic`, besides `security`) fall through
    to the SAME retrieve-and-answer path as `security` today — their own dedicated replies
    (a clarifying question, a polite redirect) are not built yet (see §6.5).
 
@@ -1113,6 +1123,9 @@ catalogue analysis; this is the implementation summary.
   /admin/users/erase` (last-admin guard), and `GET
   /admin/alerts` (below; `feature_ids` per alert). Every mutating call is audited in `admin_actions`
   (migration 0008, [BACKEND_SCHEMA §5](BACKEND_SCHEMA.md#5-as-implemented-migrations-0001-0009)).
+  Any admin-typed free-text reason (a request decision, a switch change) is sanitised
+  (CRLF/control-char/length denylist) before it reaches that audit row, a log line or a DB
+  column.
   `FeatureHealthOut.docs` passes the registry's own `docs` reference straight
   through, so the dashboard's feature drawer shows a docs/ADR pointer without a second,
   possibly-drifting lookup table.

@@ -121,6 +121,7 @@ visible, pending that server-side per-user answer.
 |---|---|---|
 | `rag-answer-cache` | Exact-match, permission-safe answer cache (keyed after retrieval) | Wired into `generation.answer_question`/`answer_question_stream`, but inert — never looks up, never stores — until its `stage` is flipped to `launched` |
 | `streaming-v2` | A second, durable streaming surface for one chat turn (start/poll/stop), additive to the existing `/chat/stream` | Its three routes do not exist in the normal (prod) shape; only mounted with `preview_all=True` |
+| `models-catalog` | Model catalogue + per-conversation model choice (`GET /models`, `GET`/`PATCH /conversations/{id}/model`) | Its routes exist in the registry but are not mounted outside `preview_all` — the chat composer's `ModelPicker` and the admin "Models" panel treat the resulting 404s as "nothing to show yet", never an error |
 | `data-export` | A data-export feature surface | None of its routes exist in the normal (prod) shape |
 | `docgen-bucket` | A per-document token-bucket feature surface | Neither of its routes exists in the normal (prod) shape |
 

@@ -62,6 +62,10 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
   uncited answer. A bounded, per-conversation memory (topics/entities/OWASP edition/open
   questions, encrypted) lets a follow-up question be understood without the user repeating
   context. Security/follow-up questions still run the full cited RAG pipeline unchanged.
+  The same step also answers a fixed set of identity/capability/privacy questions about
+  the assistant itself (e.g. "who are you", "is my data private") deterministically — no
+  LLM call, so no risk of an invented capability — with the capabilities list generated
+  from the features actually enabled.
   - *Acceptance*: measured on the dialogue-based golden set v2 (`eval/golden_set_v2.jsonl`) —
     intent accuracy, conversational reply rate and router latency floors, see TRD §6.
 - **F5 — Authentication**: accounts are admin-created, or self-registered through a
@@ -103,6 +107,8 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
   quality gain.
 - Figure/diagram captioning during ingestion (vision model).
 - Exact-match, permission-safe answer cache for cost/latency: built, not yet switched on.
+- Per-conversation model choice (a model catalogue + a picker in the chat composer): built,
+  not yet switched on.
 
 ## 6. Non-goals
 

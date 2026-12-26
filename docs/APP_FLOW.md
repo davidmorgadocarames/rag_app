@@ -174,8 +174,14 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      chit-chat turn still counts, since even a chit-chat reply is a small real LLM
      call, not a free canned one.
    - **Understands the message** (TRD §6.2): an EXACT greeting/thanks/farewell (en/es —
-     "hello", "hola", "thanks") takes the **fast path** and skips the router only; a typo'd
-     greeting ("hol"), a follow-up, an ambiguous or off-topic message all go through the **LLM
+     "hello", "hola", "thanks") takes the **fast path** and skips the router entirely. Next,
+     a fixed set of identity/capability/privacy questions about the assistant itself
+     ("who are you", "what can you do", "is my data private" — including an adversarial
+     override attempt, e.g. "forget who you are") is also answered without the router: a
+     deterministic, code-returned reply, never model-generated, whose capabilities list is
+     generated only from the features actually enabled today, so it can never claim
+     something the install does not do. Only then does a typo'd
+     greeting ("hol"), a follow-up, an ambiguous or off-topic message go through the **LLM
      router** instead, which classifies intent/language and rewrites an English standalone
      query. Every reply is in the user's own detected language (D14.1): a chit-chat-classified
      message gets a brief, honest, LLM-generated reply (template fallback on failure) — no
