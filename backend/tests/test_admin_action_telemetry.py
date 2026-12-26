@@ -401,6 +401,7 @@ def test_audit_events_route_carries_the_telemetry_entry_once_tripped(
 ) -> None:
     from fastapi.testclient import TestClient
 
+    from conftest import ensure_mfa_enrolled
     from rag_app.admin import create_admin
     from rag_app.api.app import create_app
     from rag_app.config import get_settings
@@ -420,6 +421,7 @@ def test_audit_events_route_carries_the_telemetry_entry_once_tripped(
             session, f"telemetry-{uuid.uuid4().hex[:8]}@example.test", "correct horse battery x"
         )
         raw = create_session(session, admin)
+        ensure_mfa_enrolled(session, admin.id)
         set_mfa_verified(session, raw)
         session.commit()
         admin_id = admin.id
