@@ -6,7 +6,15 @@ from __future__ import annotations
 import pytest
 
 from rag_app.agents import registry
-from rag_app.agents.tools import TOOL_SPECS, ToolContext, ToolSpec
+from rag_app.agents.tools import (
+    COMPARE_CORPUS_VERSIONS,
+    SEARCH_CORPUS,
+    TOOL_SPECS,
+    SearchCorpusArgs,
+    ToolContext,
+    ToolScope,
+    ToolSpec,
+)
 from rag_app.switches import store as switches_store
 
 # --- the table test (Done-when): every intent x department maps to <= 5 tools -------------
@@ -182,3 +190,86 @@ def test_eight_external_tools_are_allowed() -> None:
     specs = {name: _noop_spec(name, exposure="external") for name in names}
     registry.validate_registry({}, specs)
     assert len(registry.external_tool_names(specs)) == registry.MAX_EXTERNAL_TOOLS
+
+
+# --- M4: argument schema/size validation happens in call_tool, before `run` ----------------
+
+
+def test_call_tool_rejects_an_oversized_query_argument() -> None:
+    """Fails on old code: `call_tool` passed `kwargs` straight to `run` with no schema at
+    all, so an oversized `query` would have reached `search_corpus` unchanged."""
+    ctx = ToolContext(session=None)
+    allow_list = (SEARCH_CORPUS,)
+    with pytest.raises(registry.ToolArgumentError):
+        registry.call_tool(SEARCH_CORPUS, allow_list, ctx, query="x" * 2001)
+
+
+def test_call_tool_rejects_an_unexpected_extra_argument() -> None:
+    ctx = ToolContext(session=None)
+    allow_list = (SEARCH_CORPUS,)
+    with pytest.raises(registry.ToolArgumentError):
+        registry.call_tool(SEARCH_CORPUS, allow_list, ctx, query="ok", extra_injected="x")
+
+
+def test_call_tool_rejects_a_string_version_for_compare_corpus_versions() -> None:
+    ctx = ToolContext(session=None, scope=ToolScope(department=None))
+    allow_list = (COMPARE_CORPUS_VERSIONS,)
+    with pytest.raises(registry.ToolArgumentError):
+        registry.call_tool(
+            COMPARE_CORPUS_VERSIONS,
+            allow_list,
+            ctx,
+            document="h",
+            from_version="1",
+            to_version=2,
+        )
+
+
+def test_call_tool_validates_before_the_tool_body_ever_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Done-when: "validated before the tool runs" -- a schema violation must never reach
+    `ToolSpec.run` at all."""
+    called = {"n": 0}
+
+    def _exploding_run(_ctx: object, **_kwargs: object) -> str:
+        called["n"] += 1
+        raise AssertionError("must never run")
+
+    monkeypatch.setitem(
+        TOOL_SPECS,
+        "schema_tool",
+        ToolSpec(
+            "schema_tool",
+            "test tool",
+            simple=True,
+            run=_exploding_run,
+            args_model=SearchCorpusArgs,
+        ),
+    )
+    ctx = ToolContext(session=None)
+    with pytest.raises(registry.ToolArgumentError):
+        registry.call_tool("schema_tool", ("schema_tool",), ctx, query="x" * 5000)
+    assert called["n"] == 0
+
+
+def test_call_tool_refuses_a_tool_with_no_args_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DA-SAB-3: a spec with no `args_model` must be refused (fail closed), never run with
+    unvalidated kwargs. Fails on the fix-round-0 code, which passed it through."""
+    called = {"n": 0}
+
+    def _run(_ctx: object, **_kwargs: object) -> str:
+        called["n"] += 1
+        return "ran"
+
+    monkeypatch.setitem(
+        TOOL_SPECS,
+        "unvalidated_tool",
+        ToolSpec("unvalidated_tool", "test tool", simple=True, run=_run),
+    )
+    ctx = ToolContext(session=None)
+    with pytest.raises(registry.ToolArgumentError, match="no argument schema"):
+        registry.call_tool("unvalidated_tool", ("unvalidated_tool",), ctx, anything="x")
+    assert called["n"] == 0
