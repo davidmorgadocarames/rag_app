@@ -166,7 +166,14 @@ def client(env: None, db_engine: Engine) -> Iterator[Any]:
         conn.execute(text("DELETE FROM usage_daily"))
     app = create_app()
     app.dependency_overrides[get_rate_limiter] = lambda: RateLimiter(100_000, 1_000.0)
-    yield TestClient(app)
+    try:
+        yield TestClient(app)
+    finally:
+        # Cleans up on teardown too, not just on setup: a test using this fixture is never
+        # the one leaving a row (e.g. at the frozen `env` day) for whichever test runs next,
+        # regardless of file order.
+        with db_engine.begin() as conn:
+            conn.execute(text("DELETE FROM usage_daily"))
 
 
 def _today() -> dt.date:
