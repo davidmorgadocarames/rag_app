@@ -86,7 +86,9 @@ A feature in development ships **dormant**:
   sign-off fails the `dormant` step in every mode, `--warn` included.
 - **A target promotion + the gate's exceeded-target warning**
   (`rag_app.features.PROMOTION_ORDER`/`overdue_dormant_features`,
-  `scripts/gate/dormant_check.sh`).
+  `scripts/gate/dormant_check.sh`): `rag-answer-cache` declares `launch_target="16b-P"`
+  (DA-cache-A-3; moved from `15-P` once the Valkey/concurrency hardening it needs was
+  scheduled for 16b instead).
 - **Authenticated `/me/features`** (`backend/src/rag_app/api/me_features.py`,
   `frontend/lib/features.ts`): lists only `stage == "launched"` features, 401 with no
   session, never a dormant/retired id even to a logged-in caller.
@@ -127,17 +129,34 @@ the authoritative source for what it does; this table is a pointer, not a duplic
 
 ## Self-reported boundaries (not hidden)
 
-- **Fixed.** `rag_app.security_signoff.feature_code_hash` used to fall back to a stable
-  identity string for a route-only feature (no `modules` listed), so a change to its actual
-  route handler code never invalidated its sign-off automatically. Every REGISTRY entry that
-  declares `router_tags` now ALSO declares `modules` naming the real file(s) that define its
-  routes (e.g. `identity-registration-verification` -> `rag_app.api.auth`, `admin-api` ->
-  `rag_app.api.admin`) — the fallback string is now only ever used for entries with NEITHER
-  `router_tags` nor `modules` (a handful of narrative/documentation-only entries that have no
-  single backing module to hash at all, e.g. `rag-rerank`). `backend/tests/
-  test_dormant_security_signoff.py` proves a route-only entry's hash now changes when its
-  module's source changes.
-- The per-user `percentage`/`groups` rollout evaluation described above is not built yet (see
-  "Rollout persistence").
-- "Only a reviewed commit may edit `rag_app.security_signoff.SIGNOFFS`" is a process rule
-  today, not yet enforced by a repository ownership/review-requirement setting.
+- **Fixed.** `security_signoff._GRANDFATHERED_IDS` used to be COMPUTED from `REGISTRY` at
+  import time (every id already `stage == "launched"`) rather than a frozen literal --
+  flipping any dormant entry's own `stage` to `"launched"` in source swept it into the
+  grandfather set automatically on the next process start, so the real sign-off check never
+  fired for a genuine launch. Now a literal, pinned by an exact-size test the same way
+  `_DOD_GRANDFATHERED_IDS` already is -- only a reviewed edit can ever change it, and it may
+  only shrink. Alongside this, every `register_router` id that ships real product code now
+  has a matching `REGISTRY` entry too, closing a second, related gap: a feature with NO
+  `REGISTRY` entry at all was structurally invisible to `check_signoffs`, whatever its own
+  `stage`. `NOT_IN_REGISTRY` is the explicit allow-list for the ids that genuinely stay off
+  (the permanent `dummy-feature` fixture, and the handful of "core" routers registered
+  directly in `create_app()` before this convention existed, already covered by the older
+  `router_tags` tag-claim check instead).
+- **Fixed (gaps-sec, 2026-12-15 -- was a self-reported boundary).**
+  `rag_app.security_signoff.feature_code_hash` used to fall back to a stable identity string
+  for a route-only feature (no `modules` listed), so a change to its actual route handler
+  code never invalidated its sign-off automatically. Every REGISTRY entry that declares
+  `router_tags` now ALSO declares `modules` naming the real file(s) that define its routes
+  (e.g. `identity-registration-verification` -> `rag_app.api.auth`, `admin-api` ->
+  `rag_app.api.admin`) -- the fallback string is now only ever used for entries with
+  NEITHER `router_tags` nor `modules` (a handful of narrative/documentation-only entries
+  that have no single backing module to hash at all, e.g. `rag-rerank`). The fallback
+  itself is unchanged for that narrower, genuinely-code-free case.
+  `backend/tests/test_dormant_security_signoff.py` proves a route-only entry's hash now
+  changes when its module's source changes.
+- `isFeatureVisible` (`frontend/lib/features.ts`) treats `"percentage"`/`"groups"` rollout as
+  visible -- the PER-USER evaluation of those two modes (e.g. "is THIS user in the rolled-out
+  10%") is `15-switches-be`'s own server-side answer, not built here.
+- "Only the orchestrator may edit `rag_app.security_signoff.SIGNOFFS`" is a PROCESS rule
+  today (reviewed commit), not yet CODEOWNERS-enforced -- `15-OSS-gh` (T15.12.1) is where
+  that enforcement lands.
