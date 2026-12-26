@@ -3,23 +3,38 @@ import { test } from "node:test";
 
 import { createCrossTabActivity, createStorageFallbackActivity } from "./crossTabActivity.ts";
 
-test("FE-M5: a ping from one tab is received by another tab on the same channel", async () => {
+// A fixed sleep before checking "was the message delivered" is flaky on a slow/noisy CI
+// runner: BroadcastChannel delivery is asynchronous, and a busy host can take longer than any
+// small fixed wait to schedule the callback even though delivery itself is not broken. This
+// resolves as soon as the subscribed callback actually fires (or `timeoutMs` elapses with no
+// delivery at all, which is a real failure, not noise) -- deterministic regardless of host
+// speed, and still proves the property within a generous bound.
+function waitForActivity(
+  subscribe: (onActivity: () => void) => () => void,
+  timeoutMs = 5_000,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const unsubscribe = subscribe(() => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve(true);
+    });
+    timer = setTimeout(() => {
+      unsubscribe();
+      resolve(false);
+    }, timeoutMs);
+  });
+}
+
+test("a ping from one tab is received by another tab on the same channel", async () => {
   const tabA = createCrossTabActivity("fe-m5-test-1");
   const tabB = createCrossTabActivity("fe-m5-test-1");
   assert.ok(tabA && tabB);
   try {
-    let received = false;
-    const unsubscribe = tabB!.subscribe(() => {
-      received = true;
-    });
-    try {
-      tabA!.notify();
-      // BroadcastChannel delivery is asynchronous even within one process.
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      assert.equal(received, true);
-    } finally {
-      unsubscribe();
-    }
+    const received = waitForActivity((cb) => tabB!.subscribe(cb));
+    tabA!.notify();
+    assert.equal(await received, true);
   } finally {
     // Always close both channels, even if an assertion above threw: an open
     // BroadcastChannel keeps the Node event loop alive, hanging the whole test file.
@@ -121,16 +136,20 @@ test("notify() is throttled -- two calls in quick succession produce only one pi
       count += 1;
     });
 
+    // A second, one-shot listener on the same channel just to know "delivery happened" --
+    // registered after the counting listener above, so by the time it resolves the count
+    // listener has already run for the same message (listeners on one EventTarget fire
+    // synchronously, in registration order, per dispatched event).
+    const firstDelivery = waitForActivity((cb) => tabB!.subscribe(cb));
     tabA!.notify();
     tabA!.notify(); // e.g. two scroll events a few ms apart -- must not post a second time
-    // BroadcastChannel delivery is asynchronous even within one process (same wait the
-    // other tests in this file already use) -- a real timer, unaffected by the mocked Date.
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(await firstDelivery, true);
     assert.equal(count, 1);
 
     t.mock.timers.tick(6_000); // past NOTIFY_THROTTLE_MS
+    const secondDelivery = waitForActivity((cb) => tabB!.subscribe(cb));
     tabA!.notify();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(await secondDelivery, true);
     assert.equal(count, 2);
   } finally {
     tabA!.close();
