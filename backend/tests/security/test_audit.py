@@ -18,11 +18,11 @@ pytestmark = pytest.mark.db
 # future PR adding a new event type must touch this number deliberately, not silently widen
 # the vocabulary a test never checks.
 EXPECTED_EVENT_TYPE_COUNT = 27  # T15.9.1/T15.9.2: +2; T15.9.4: +3 invite_* events
-# T15.11.1: +1 mfa_lockout (block 15-H-mfa)
-# T15.19.1: +2 export_requested/export_downloaded (block dsar-export, dormant/X13)
+# T15.11.1: +1 mfa_lockout
+# T15.19.1: +2 export_requested/export_downloaded
 # +3 canary_leak/jailbreak_blocked/identity_override (also written to the permanent audit
 # log now, not only the 30-day security-alert e-mail table)
-# +1 hidden_text_detected (block 21-E2a): a flagged citation actually shown to a user
+# +1 hidden_text_detected: a flagged citation actually shown to a user
 
 
 def test_event_types_count_is_pinned() -> None:
