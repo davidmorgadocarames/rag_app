@@ -227,6 +227,21 @@ def mfa_verified_at(
     return row.mfa_verified_at
 
 
+def login_mfa_verified(session: Session, raw: str) -> bool:
+    """T15.24.1 (ASVS V6.3.3, DEC-156 Q1): has THIS session ever completed its login-time
+    MFA proof? Unlike ``mfa_verified_at`` above, this NEVER decays -- a login-time proof
+    (``rag_app.api.auth.login_mfa``) or an equivalent first-enrolment confirm (``rag_app.
+    api.admin.mfa_confirm``, which already demands a current code) must satisfy the login
+    gate for the session's WHOLE lifetime, not just ``MFA_STEP_UP_TTL_MINUTES`` -- an
+    ordinary user would otherwise be asked for a fresh code again every 15 idle minutes just
+    to keep using the app, which is the step-up TTL's job for ADMIN-grade actions, not this
+    one. Reads the SAME raw column ``set_mfa_verified`` already writes -- no new
+    session-table column, no migration (the design this block's brief preferred). ``False``
+    for an unknown/already-revoked raw id, same fail-closed collapse as ``authenticate``."""
+    row = _row(session, raw)
+    return row is not None and row.mfa_verified_at is not None
+
+
 def set_mfa_verified(session: Session, raw: str, *, now: dt.datetime | None = None) -> None:
     """Mark the live session named by ``raw`` as having completed MFA step-up (T12.3.5) at
     ``now``. A no-op if ``raw`` does not name a live session. Caller commits.

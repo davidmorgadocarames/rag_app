@@ -118,6 +118,7 @@ export class ApiError extends Error {
 // by default; everything else is not, UNLESS the caller knows better -- see `login` below).
 export interface WakeHooks {
   idempotent?: boolean;
+  neverRetry?: boolean;
   onWaking?: () => void;
   onRecovered?: () => void;
   // Test-only override of the retry budget/clock, threaded straight through to
@@ -176,6 +177,7 @@ export async function request<T>(
     classifyError: (err) =>
       err instanceof ApiError ? classifyWakeSignal(err.status ?? null, err.message) : "none",
     idempotent: wake.idempotent ?? method === "GET",
+    neverRetry: wake.neverRetry,
     onWaking: wake.onWaking,
     onRecovered: wake.onRecovered,
     budgetMs: wake.budgetMs,
@@ -201,6 +203,17 @@ export function register(
   });
 }
 
+// T15.24.1 (ASVS V6.3.3, DEC-156 Q1): a correct password alone no longer finishes a login --
+// `mfa_enrollment_required`/`mfa_required` tell the caller which of the two follow-up steps
+// (if any) is still pending. Both default false (plain BaseModel fields, pydantic's own
+// default), so an OLDER caller that only reads `detail` keeps working for the case where
+// neither flag is set.
+export interface LoginResult {
+  detail: string;
+  mfa_enrollment_required: boolean;
+  mfa_required: boolean;
+}
+
 // T13.9.1 (reworded, DA-13-H-2): `idempotent: true` -- unlike a chat question, repeating a
 // login has no HARMFUL side effect, so a cold-start-shaped failure here is always retried
 // automatically with backoff, never just a single soft fail. What actually happens on a
@@ -210,11 +223,34 @@ export function register(
 // row to expire later on its own idle/absolute timeout. It cannot double-count the lockout
 // counter either: a real 401 is classified "none" by `classifyWakeSignal` and is never
 // retried at all, and that check runs BEFORE `create_session` on the backend.
-export function login(email: string, password: string, wake: WakeHooks = {}): Promise<void> {
+export function login(
+  email: string,
+  password: string,
+  wake: WakeHooks = {},
+): Promise<LoginResult> {
   return request(
     "/auth/login",
     { method: "POST", body: JSON.stringify({ email, password }) },
     { ...wake, idempotent: true },
+  );
+}
+
+// T15.24.1: the second step of a login for an account that already has MFA enabled -- the
+// SAME session cookie `login()` just set, now carrying a TOTP/recovery code.
+//
+// `neverRetry: true` (found running the e2e suite for real, under host load): a TOTP/
+// recovery code is single-use, so unlike `login()` (idempotent: true, a password resend has
+// no side effect either way) this call must never be resent automatically even on a "safe"
+// classification (status === null, the browser's own fetch to this same-origin route
+// failed to come back) -- under heavy local resource contention the route can genuinely
+// have already reached the backend and claimed the code before the response made it back,
+// so "safe" is not a guarantee here the way it is for a true network-level failure. A
+// single real failure surfaces immediately; the user types a fresh code.
+export function loginMfa(code: string): Promise<{ detail: string }> {
+  return request(
+    "/auth/login/mfa",
+    { method: "POST", body: JSON.stringify({ code }) },
+    { neverRetry: true },
   );
 }
 
@@ -274,6 +310,24 @@ export function isForcedPasswordChangeError(err: unknown): boolean {
   );
 }
 
+// --- forced MFA (T15.24.1, ASVS V6.3.3, DEC-156 Q1) ----------------------------------------
+// The EXACT 403 details `rag_app.api.auth.get_current_user`'s two MFA gates raise -- same
+// `err.message ===` precedent as `isForcedPasswordChangeError` above.
+export const MFA_ENROLLMENT_REQUIRED_DETAIL = "MFA enrolment required";
+export const MFA_VERIFICATION_REQUIRED_DETAIL = "MFA verification required";
+
+export function isMfaEnrollmentRequiredError(err: unknown): boolean {
+  return (
+    err instanceof ApiError && err.status === 403 && err.message === MFA_ENROLLMENT_REQUIRED_DETAIL
+  );
+}
+
+export function isMfaVerificationRequiredError(err: unknown): boolean {
+  return (
+    err instanceof ApiError && err.status === 403 && err.message === MFA_VERIFICATION_REQUIRED_DETAIL
+  );
+}
+
 // T15.9.2: the authenticated counterpart of `confirmPasswordReset` -- no token, the session
 // cookie + CSRF header are the proof. Ends every session including this one on success (same
 // "logout everywhere" semantics as the backend route), so the caller always ends up back at
@@ -323,23 +377,42 @@ export interface MfaConfirmResponse {
   recovery_codes: string[];
 }
 
-// T13.7.4/DEBT-051: `code` is required only to re-enrol an ALREADY-ENABLED record (the
-// backend's `MfaEnrollRequest.code`, DEC-041) -- omitted entirely (no body at all, never an
-// empty string: the backend's `code: str | None` would reject a blank string on length
-// alone) for first-time enrolment, where there is nothing yet to prove.
-export function mfaEnroll(code?: string): Promise<MfaEnrollResponse> {
-  return request("/account/mfa/enroll", {
-    method: "POST",
-    body: code ? JSON.stringify({ code }) : undefined,
-  });
+// T15.24.2 (ASVS V7.5.1): `currentPassword` is now required on EVERY call (the backend's
+// `require_fresh_reauth`) -- T13.7.4/DEBT-051's `code` stays optional, required only to
+// re-enrol an ALREADY-ENABLED record (the backend's `MfaEnrollRequest.code`, DEC-041),
+// omitted entirely for first-time enrolment, where there is nothing yet to prove.
+// `neverRetry: true` on all three calls below, same reasoning as `loginMfa`: the
+// re-enrolment `code`/confirm `code`/step-up `code` are each a single-use atomic claim --
+// an automatic "safe" retry could resubmit one that the backend already consumed on an
+// attempt whose own response just failed to come back in time, turning a real success into
+// a confusing "already used" failure.
+export function mfaEnroll(currentPassword: string, code?: string): Promise<MfaEnrollResponse> {
+  return request(
+    "/account/mfa/enroll",
+    {
+      method: "POST",
+      body: JSON.stringify(code ? { current_password: currentPassword, code } : { current_password: currentPassword }),
+    },
+    { neverRetry: true },
+  );
 }
 
-export function mfaConfirm(code: string): Promise<MfaConfirmResponse> {
-  return request("/account/mfa/confirm", { method: "POST", body: JSON.stringify({ code }) });
+// T15.24.2: `currentPassword` is now required (the backend's `require_fresh_reauth`) --
+// confirm is the step that actually turns MFA on.
+export function mfaConfirm(code: string, currentPassword: string): Promise<MfaConfirmResponse> {
+  return request(
+    "/account/mfa/confirm",
+    { method: "POST", body: JSON.stringify({ code, current_password: currentPassword }) },
+    { neverRetry: true },
+  );
 }
 
 export function mfaStepUp(code: string): Promise<{ detail: string }> {
-  return request("/account/mfa/step-up", { method: "POST", body: JSON.stringify({ code }) });
+  return request(
+    "/account/mfa/step-up",
+    { method: "POST", body: JSON.stringify({ code }) },
+    { neverRetry: true },
+  );
 }
 
 export function adminPing(): Promise<{ detail: string }> {

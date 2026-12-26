@@ -240,17 +240,26 @@ def _free_port() -> int:
 
 
 def _seed(owner_url: str, load_users: int, big_users: int) -> dict[str, Any]:
+    import pyotp
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import Session
 
     from rag_app.crypto import encrypt, generate_user_key, wrap_key
-    from rag_app.db.models import Conversation, Message, User, UserKey
+    from rag_app.db.models import Conversation, Message, User, UserKey, UserMfa
     from rag_app.security import hash_password
 
     engine = create_engine(owner_url)
     password_hash = hash_password(PASSWORD)
     accounts: list[str] = []
     big: list[tuple[str, Any]] = []
+    # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): login() now forces every account
+    # through an MFA step -- every synthetic user below needs an enabled UserMfa row too, or
+    # `Load._work`'s own login (and the erase loop's) would never get past it. ONE secret,
+    # shared by every synthetic user in this one throwaway database/run (same "one known
+    # secret, never valid elsewhere" pattern as scripts/gate.sh's own E2E_TOTP_SECRET) --
+    # never a hand-typed literal, generated fresh per run, dropped with the database at the
+    # end.
+    totp_secret = pyotp.random_base32()
     try:
         with Session(engine) as session:
             for i in range(load_users):
@@ -258,6 +267,14 @@ def _seed(owner_url: str, load_users: int, big_users: int) -> dict[str, Any]:
                 user = User(email=email, password_hash=password_hash, email_verified=True)
                 session.add(user)
                 session.flush()
+                session.add(
+                    UserMfa(
+                        user_id=user.id,
+                        secret_encrypted=wrap_key(totp_secret.encode()),
+                        enabled=True,
+                        confirmed_at=dt.datetime.now(dt.UTC),
+                    )
+                )
                 data_key = generate_user_key()
                 session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(data_key)))
                 for c in range(3):
@@ -281,6 +298,14 @@ def _seed(owner_url: str, load_users: int, big_users: int) -> dict[str, Any]:
                 user = User(email=email, password_hash=password_hash, email_verified=True)
                 session.add(user)
                 session.flush()
+                session.add(
+                    UserMfa(
+                        user_id=user.id,
+                        secret_encrypted=wrap_key(totp_secret.encode()),
+                        enabled=True,
+                        confirmed_at=dt.datetime.now(dt.UTC),
+                    )
+                )
                 session.add(UserKey(user_id=user.id, wrapped_key=wrap_key(generate_user_key())))
                 big.append((email, user.id))
             session.commit()
@@ -314,7 +339,12 @@ def _seed(owner_url: str, load_users: int, big_users: int) -> dict[str, Any]:
                 ).scalar_one()
                 if count != MESSAGES:
                     _fail(f"seeded {count} messages, expected {MESSAGES}")
-        return {"accounts": accounts, "big": big, "seed_seconds": time.monotonic() - t0}
+        return {
+            "accounts": accounts,
+            "big": big,
+            "seed_seconds": time.monotonic() - t0,
+            "totp_secret": totp_secret,
+        }
     finally:
         engine.dispose()
 
@@ -323,8 +353,9 @@ class Load:
     """Concurrent sessions: a login, then conversation listings and a read (+ a few stub
     chat calls)."""
 
-    def __init__(self, base: str, accounts: list[str], workers: int) -> None:
+    def __init__(self, base: str, accounts: list[str], workers: int, totp_secret: str) -> None:
         self.base, self.accounts, self.workers = base, accounts, workers
+        self.totp_secret = totp_secret
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.latencies: dict[str, list[float]] = {}
@@ -340,6 +371,7 @@ class Load:
 
     def _work(self, index: int) -> None:
         import httpx
+        import pyotp
 
         from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
         from rag_app.sessions import SESSION_COOKIE_NAME
@@ -367,6 +399,19 @@ class Load:
                     continue
                 cookies = {SESSION_COOKIE_NAME: r.cookies.get(SESSION_COOKIE_NAME) or ""}
                 csrf = {CSRF_HEADER_NAME: r.cookies.get(CSRF_COOKIE_NAME) or ""}
+                # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): login() alone no longer
+                # finishes a login -- every seeded account here has MFA enabled (`_seed`
+                # above), so this ALWAYS needs one more round trip before /conversations
+                # (not in the MFA allow-list) stops refusing. Deliberately NOT timed under
+                # "login" (this measures the SAME round trip the real app would make, not
+                # the erasure criterion this script exists to prove).
+                if r.json().get("mfa_required"):
+                    code = pyotp.TOTP(self.totp_secret).now()
+                    mfa = client.post(
+                        "/auth/login/mfa", json={"code": code}, headers=csrf, cookies=cookies
+                    )
+                    if mfa.status_code != 200:
+                        continue
                 for _ in range(LISTINGS_PER_LOGIN):
                     t = time.monotonic()
                     r = client.get("/conversations", cookies=cookies)
@@ -520,12 +565,14 @@ def run(args: argparse.Namespace) -> int:
         else:
             _fail("the API did not answer /health within 120 s")
 
+        import pyotp
+
         from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
         from rag_app.sessions import SESSION_COOKIE_NAME
 
         samples: list[dict[str, Any]] = []
         with httpx.Client(base_url=base, timeout=30) as client:
-            with Load(base, seed["accounts"], args.workers) as load:
+            with Load(base, seed["accounts"], args.workers, seed["totp_secret"]) as load:
                 time.sleep(args.warmup)
                 for email, uid in seed["big"]:
                     # T12.5.3: no Bearer -- login right before this user's own delete (the
@@ -546,6 +593,17 @@ def run(args: argparse.Namespace) -> int:
                         _fail(f"login of a synthetic user: HTTP {login.status_code}")
                     cookies = {SESSION_COOKIE_NAME: login.cookies.get(SESSION_COOKIE_NAME) or ""}
                     csrf = {CSRF_HEADER_NAME: login.cookies.get(CSRF_COOKIE_NAME) or ""}
+                    # T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1): DELETE /account is not
+                    # on the login-MFA allow-list -- this one extra round trip happens
+                    # BEFORE the `t = time.monotonic()` below, so it never counts against
+                    # the erasure-request latency criterion this script exists to measure.
+                    if login.json().get("mfa_required"):
+                        code = pyotp.TOTP(seed["totp_secret"]).now()
+                        mfa = client.post(
+                            "/auth/login/mfa", json={"code": code}, headers=csrf, cookies=cookies
+                        )
+                        if mfa.status_code != 200:
+                            _fail(f"login-MFA of a synthetic user: HTTP {mfa.status_code}")
                     t = time.monotonic()
                     r = client.delete("/account", headers=csrf, cookies=cookies)
                     ms = (time.monotonic() - t) * 1000

@@ -2157,6 +2157,156 @@ SSE payload instead — a dormant feature with no real frontend consumer yet, so
 a placeholder; the LAUNCHING block (whichever ships `stage="launched"` for streaming-v2)
 must confirm the frontend handles it, not assume this ADR's placeholder is final UX.
 
+### MFA required at login for every account + fresh re-auth before MFA changes (block
+asvs-auth-mfa, T15.24.1/T15.24.2, ASVS V6.3.3 + V7.5.1, DEC-156 Q1)
+
+**Rejected design (the proposal's own recommendation): a `MFA_REQUIRED_FOR` setting
+(`all`/`non-demo`/`admins`).** The user overrode it (DEC-156 Q1, 2026-12-22 00:58): MFA at
+login is required for EVERY account, including demo/showcase accounts, with no exemption.
+The policy is therefore a code constant, not a setting — `rag_app.settings.auth_mode.py` is
+unchanged, and no new `settings/mfa_policy.py` was added; there is nothing to configure.
+
+**Login-MFA boundary design — the highest-risk decision in this block.** `login()`
+(`rag_app/api/auth.py`) still creates the session and sets the cookie exactly as before the
+block, the instant the password/lockout/suspension/lockdown checks pass (needed so the
+caller can reach the enrolment/verification routes at all) — but that cookie is NOT a
+fully-usable session until one of two gates clears, enforced in `get_current_user` (the
+SAME single choke point every authenticated route already goes through, same pattern as the
+existing `must_change_password` gate):
+
+- No `UserMfa` row, or one that is not `enabled` → every route is refused except a short
+  allow-list (`MFA_ENROLL_ALLOWED_ROUTES`: `/auth/me`, `/auth/logout`,
+  `/auth/change-password`, `/account/mfa/enroll`, `/account/mfa/confirm`) — this is the
+  forced first-login enrolment path (demo/showcase accounts included, DEC-156 Q1).
+- `UserMfa.enabled` but this SESSION has not yet proven its own login-time code → every
+  route is refused except `/auth/me`, `/auth/logout` and the new `POST /auth/login/mfa`.
+
+**Reused `UserSession.mfa_verified_at` — no new session-table column, no migration.** The
+brief's own preferred option. The column already existed for admin step-up freshness
+(`rag_app.sessions.mfa_verified_at`, decays after `MFA_STEP_UP_TTL_MINUTES`); this block adds
+a SECOND reader, `rag_app.sessions.login_mfa_verified`, that reads the SAME raw column but
+NEVER decays — "has this session ever completed its login-time proof", for the session's
+whole lifetime, versus "is the step-up still FRESH enough for an admin-grade action right
+now". Both readers are consulted by different callers for different reasons; the decaying
+one is untouched. `POST /auth/login/mfa` (new route, mirrors `mfa_step_up`'s shape but
+deliberately does NOT rotate the session — the session was created by this exact login a
+moment earlier and has not been used for anything else yet, so there is nothing a rotation
+would protect that the fresh cookie does not already) and `mfa_confirm` (first-enrolment
+completion) both call `set_mfa_verified` — confirming a brand-new secret already proves
+possession of the second factor, so it satisfies the login gate too; no second code entry.
+
+**`require_fresh_reauth` (T15.24.2) checks the password ONLY — a documented, deliberate
+boundary, not an oversight.** It does not also re-verify a TOTP/recovery code even when the
+account's MFA is already enabled (e.g. `mfa_enroll`'s re-enrolment branch, DEC-041).
+`claim_totp_step`/`claim_recovery_code` are each a single-use atomic claim (X10) — calling
+them a second time inside `require_fresh_reauth` on the SAME code the caller's own
+surrounding logic already claims would always fail (the first claim already advanced
+`last_totp_step`/marked the recovery code used), breaking re-enrolment outright. Every call
+site that also needs a fresh code keeps that check as its own, separate step, exactly as
+before this function existed. `claim_recovery_code`/`claim_totp_step` moved from
+`rag_app.api.admin` to `rag_app.mfa` (bodies unchanged) so `rag_app.api.auth`'s new
+`/auth/login/mfa` route can reuse them without a circular import (`rag_app.authz` already
+imports `CurrentUserDep` from `rag_app.api.auth`, so `auth.py` cannot import `authz.py`, and
+`admin.py` imports from `auth.py` — the only cycle-free home for these claims is `mfa.py`).
+
+**Self-reported boundaries:**
+- `require_fresh_reauth` has no dedicated audit event for a failed password check (a 403,
+  but no `audit.record_event` row) — adding one would mean touching `audit.py`'s
+  `EVENT_TYPES`, out of this block's `touches` and inside `asvs-audit`'s own scope
+  (`EVENT_AUTHZ_DENIED` et al.); flagged for that block, not duplicated here.
+- `POST /auth/login/mfa` has no `require_permission` dependency (unlike every other MFA
+  route in `rag_app.api.admin`) for the same import-cycle reason as the `claim_*` move above;
+  it is registered for the route walker via `rag_app.authz.declare_permission` in
+  `rag_app.api.app`, the same mechanism `/auth/me`/`/auth/change-password` already use.
+- **e2e widening (brief §6/§8) is NOT complete.** `frontend/e2e/helpers.ts`'s
+  `enrolAndStepUpMfa` now takes the account's password (required by `require_fresh_reauth`)
+  and every one of its 9 call sites across 8 spec files was updated. `registerAndReachChat`/
+  `loginAndReachChat`, however, deliberately keep their PRE-BLOCK behaviour (no automatic
+  MFA completion): `mfa.spec.ts` needs `registerAndReachChat` to land on the forced-enrolment
+  screen untouched (it tests that screen next) and was fixed directly (its stale
+  `toHaveURL(/\/chat$/)` assertion now expects `/account/security`); most other specs already
+  call `enrolAndStepUpMfa`/`stepUpOnlyMfa` right after, which `page.goto` to
+  `/account/security` themselves regardless. A first attempt at a one-size-fits-all auto-MFA
+  inside the shared helpers was reverted after it broke `mfa.spec.ts` — every OTHER spec that
+  assumed an unenrolled account reaches `/chat` straight after login (a bare login with no
+  follow-up MFA step) still needs its own review once the real app runs under Playwright;
+  this is the orchestrator's `--full` e2e run, not a blind guess here.
+- **Demo/showcase account seeding (DEC-156 Q1) is NOT done.** Whatever script seeds
+  demo/showcase/e2e accounts (`scripts/gate.sh`'s `e2e_seed_admin` and friends) needs a KNOWN
+  TOTP secret per seeded account so the harness/presenter can complete the SAME forced
+  enrolment or login-MFA step a real account would — out of this block's `touches`; flagged
+  for the orchestrator/21-P/18-C per the plan's own notes.
+- A fresh-reauth failure (wrong/missing password) and a wrong TOTP/recovery code on the SAME
+  `mfa_enroll` re-enrolment call are both a generic 403 — no new oracle, but also no attempt
+  to make the TWO checks share one combined, more informative error; kept separate on
+  purpose (see the point above).
+
+**Fix round 1 (DA review NO-GO on the e2e-seeding blocker above):** the gate's own seed
+scripts, `restart_check.sh` and `erasure_scale.py` now give every account they log into a
+real, working MFA path, closing the two boundaries above for the gate's own run:
+- `backend/src/rag_app/devtools/e2e_seed_admin.py` gained an opt-in `--with-mfa` flag (an
+  enabled `UserMfa` row from `E2E_ADMIN_TOTP_SECRET`, a `pyotp.random_base32()` value
+  generated fresh per gate run into `scripts/gate.sh`'s own git-ignored `E2E_ENV` file —
+  never a literal, never valid outside that one throwaway run). `scripts/gate.sh` passes it
+  only for the accounts a spec only ever logs into BARE (`E2E_PLAIN_USER_EMAIL`,
+  `E2E_WAKEUP_EMAIL`, `E2E_PLAN_PANEL_EMAIL`, `E2E_SESSIONS_EMAIL`) — every OTHER seeded
+  admin stays genuinely un-enrolled on purpose (DEBT-051/DEC-041: its own spec still does a
+  REAL first-time enrolment through the UI; a pre-seeded record would make that
+  unreachable). Two accounts that used to be SHARED between an "stays un-enrolled" spec and
+  a "needs a bare login" spec (`E2E_ADMIN_EMAIL`/sessions.spec.ts,
+  `E2E_PLAIN_USER_EMAIL`/admin-dashboard.spec.ts's own non-admin test) got a dedicated
+  replacement instead (`E2E_SESSIONS_ADMIN_EMAIL` with MFA, `E2E_NONADMIN_ENROLL_EMAIL`
+  without) — `playwright.config.ts`'s `workers > 1` means the two spec FILES involved can
+  run concurrently, so sharing was a real race, not just untidy.
+- `frontend/e2e/helpers.ts`'s `loginAndReachChat` now completes the login-MFA code step
+  itself (the shared secret by default, or an explicit secret override for an account this
+  same test file already enrolled with its own real one) before returning — every EXISTING
+  caller keeps reaching `/chat` with no edit of its own. A new `completeForcedEnrollment`
+  helper does the same for `registerAndReachChat` callers that want an ordinary `/chat`
+  session (`admin.spec.ts`, `security-headers.spec.ts`'s own inline register, `auth.spec.ts`)
+  — `mfa.spec.ts` still calls neither, keeping its own untouched-landing proof.
+  Every spec whose immediate post-login assertion assumed the pre-block "/chat straight
+  away" shape was fixed to the new, correct one.
+- `backend/src/rag_app/devtools/erasure_scale.py`'s synthetic users get the same
+  shared-secret `UserMfa` row at seed time; its concurrent load loop and its sequential
+  erase loop both complete `/auth/login/mfa` before touching a gated route — deliberately
+  OUTSIDE the timed window the `< 200 ms` erasure-latency criterion measures.
+- `scripts/restart_check.sh`'s own dedicated account completes the forced first-login
+  enrolment (computing a real TOTP code INSIDE the backend container, the one place
+  `pyotp` — a backend dependency — is guaranteed present) and, on every later restart's
+  re-login, the login-MFA code step with the same secret.
+- `backend/src/rag_app/devtools/e2e_seed_inactive_accounts.py` and
+  `backend/src/rag_app/devtools/email_e2e_check.py` were audited and need no change: the
+  warned/deactivated fixtures the former seeds never log in themselves (only an admin looks
+  at their rows), and every route the latter calls (`/auth/login`, `/auth/me`,
+  `/auth/forgot-password`, `/auth/reset`) is either on the login-MFA allow-list already or
+  only ever checked by HTTP status code, never by reaching a gated route.
+- Not run in this fix round (code-reviewed and unit/targeted-tested only, per the relay
+  boundary): `scripts/gate.sh`'s own `erasure-scale`/`restart-check` steps themselves
+  (`--full`-only, Docker-heavy, outside this round's budget) — flagged for the
+  orchestrator's own `--full`/CI confirmation.
+
+**Fix round 2 (a real e2e run surfaced two further gaps fix round 1's component-level
+checks could not reach):**
+- `frontend/e2e/admin-dashboard.spec.ts`'s re-enrolment test pressed Enter on an EMPTY code
+  field without first filling the (now-required) current-password field, so the request
+  422'd on that field's own validation before the code check it meant to exercise ever ran
+  — a test gap this block's own password field introduced, not a pre-existing one. Fixed by
+  filling the correct password first, so the request reaches the intended "invalid code"
+  403 path.
+- `E2E_WAKEUP_EMAIL` was shared across THREE spec files (`wakeup.spec.ts`,
+  `wakeup-slow.spec.ts`, `wakeup-pipeline.spec.ts`) that `playwright.config.ts`'s multi-worker
+  run schedules concurrently. Before this block, a shared bare-login account across
+  concurrent files was safe (plain logins never contend); once login itself needs a
+  login-MFA TOTP claim, the account's single-use step became a real resource those three
+  files' concurrent real logins raced for, rejecting each other as "code already used" —
+  reproduced running the e2e suite for real twice, a different pair of specs failing each
+  time (the signature of a race, not a deterministic bug). Fixed with two further dedicated
+  `--with-mfa` accounts (`E2E_WAKEUP_SLOW_EMAIL`, `E2E_WAKEUP_PIPELINE_EMAIL`), the same
+  one-account-per-concurrent-consumer pattern fix round 1 already used for
+  `E2E_SESSIONS_ADMIN_EMAIL`/`E2E_NONADMIN_ENROLL_EMAIL` — `wakeup.spec.ts` itself keeps its
+  original account, now used by that one file alone.
+
 ## Client-side output-rendering hardening (2026-12-24)
 
 ### Context
