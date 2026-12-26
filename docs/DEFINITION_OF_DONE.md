@@ -295,7 +295,13 @@ are a human/agent checklist.
   SHA; and the **`main-ci` ruleset itself requires the `secrag/gate-full` context**
   (`scripts/github/apply_governance.sh`), so GitHub refuses the merge even if the local hook
   were bypassed. `scripts/cd/gate_status.sh` itself stayed (`scripts/gate.sh` still calls it,
-  via `gate_publish.sh`, on every real `--full` run, on any target). **Recovery** when the status is missing (the detached background publisher
+  via `gate_publish.sh`, on every real `--full` run, on any target). The same hook also
+  enforces the two promotion-evidence rules below before any push to `refs/heads/main`: it
+  refuses the push unless `scripts/gate.sh --timing-check <sha>` succeeds for that exact SHA
+  (**"Timing-lane PASS before a push to `main`"**), and it always invokes the `--full` gate
+  itself with `--no-cache` explicit (**"Heavy-step cache never reused before a push to
+  `main`..."**) — neither rule is left as a convention the person promoting has to remember to
+  run by hand. **Recovery** when the status is missing (the detached background publisher
   was killed outright — a machine sleep, a Docker Desktop/WSL restart, a reboot — between its
   "waiting" log line and ever posting or timing out, 11b block D; see
   `.git/secrag-gate/publish-status.log`): after a `--full` PASS for that SHA,
@@ -328,17 +334,22 @@ are a human/agent checklist.
   `bash scripts/cd/gate_status.sh publish <sha>`. A status can still be posted without
   running the gate — that is a deliberate act, not an accident (accepted in D-7).
 - **Timing-lane PASS before a push to `main`** — `erasure-scale`/`latency`
-  (`--timing`, above) are checked separately from `--full`'s own gate status: before
-  promoting, `scripts/gate.sh --timing-check <sha>` must succeed for the SHA being pushed. An
+  (`--timing`, above) are checked separately from `--full`'s own gate status:
+  `scripts/gate.sh --timing-check <sha>` must succeed for the SHA being pushed. An
   absent, `FAIL`, or `INCONCLUSIVE` last result, or a recorded `PASS` on a commit that is not
   an ancestor of the one being pushed, all FAIL — a red or missing timing lane blocks `main`
-  regardless of what `--full`/CI say. On red, bisect the merge trains landed since the last
-  green `--timing` run to find the regression.
+  regardless of what `--full`/CI say. `.githooks/pre-push` enforces this itself for every push
+  to `refs/heads/main` (not only a convention run by hand before promoting): it refuses the
+  push with the helper's own message when `--timing-check` fails, before the gate itself ever
+  runs. On red, bisect the merge trains landed since the last green `--timing` run to find the
+  regression.
 - **Heavy-step cache never reused before a push to `main` or at a phase close** — a merge
   train opts into `--cache` (below), which can skip a heavy step whose own declared
   fingerprint has not changed. The promotion/phase-close check is always `scripts/gate.sh
   --full --no-cache`: every heavy step runs for real that time, so a promoted SHA is never
-  vouched for only on a reused result. If a step still fails there after being reused earlier
+  vouched for only on a reused result. `.githooks/pre-push` passes `--no-cache` explicitly on
+  every `--full` run it triggers for a push to `refs/heads/main`, rather than relying on the
+  cache being off by default. If a step still fails there after being reused earlier
   in a train, its fingerprint missed a file that actually matters — fix the fingerprint
   (`scripts/gate_cache.py`) and record it as a process failure, not a one-off.
 - **Phase 15+ (untrusted-data wrapping, T15.4.1)** — any new piece of text a prompt sends to

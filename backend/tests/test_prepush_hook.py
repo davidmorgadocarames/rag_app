@@ -87,11 +87,15 @@ exit 1
 """
 
 
-def _make_main_repo(tmp_path: Path, gate_status_script: str | None) -> Path:
+def _make_main_repo(
+    tmp_path: Path, gate_status_script: str | None, gate_sh_script: str | None = None
+) -> Path:
     repo = tmp_path / "mainrepo"
     (repo / "scripts" / "cd").mkdir(parents=True)
     (repo / ".githooks").mkdir()
-    (repo / "scripts" / "gate.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (repo / "scripts" / "gate.sh").write_text(
+        gate_sh_script or "#!/usr/bin/env bash\nexit 0\n", encoding="utf-8"
+    )
     shutil.copy(HOOK, repo / ".githooks" / "pre-push")
     chmod_paths = [repo / "scripts" / "gate.sh", repo / ".githooks" / "pre-push"]
     if gate_status_script is not None:
@@ -184,3 +188,87 @@ def test_main_push_with_no_gh_or_network_never_skips(tmp_path: Path) -> None:
     proc = _run_repo_hook(repo, f"refs/heads/main {sha} refs/heads/main {ZERO}\n", dry_run=False)
     assert proc.returncode == 0, proc.stderr
     assert "(worktree" in proc.stdout
+
+
+# A push to `refs/heads/main` also needs `scripts/gate.sh --timing-check <sha>` to succeed (the
+# dedicated, load-controlled timing lane's last PASS, an ancestor of or equal to the pushed
+# SHA) -- independent of the `secrag/gate-full` status check above. These stubs make the
+# throwaway repo's own `scripts/gate.sh` respond to `--timing-check` without running anything
+# real; any other argument (the actual `--full`/`--fast` gate run) still exits 0.
+
+GATE_SH_TIMING_ABSENT = """#!/usr/bin/env bash
+if [ "$1" = "--timing-check" ]; then
+  echo "FAIL: no --timing lane result recorded (~/.cache/secrag/timing-lane.state)" >&2
+  exit 1
+fi
+exit 0
+"""
+
+GATE_SH_TIMING_PASS = """#!/usr/bin/env bash
+if [ "$1" = "--timing-check" ]; then
+  echo "OK: --timing lane PASS at deadbeef, an ancestor of $2"
+  exit 0
+fi
+exit 0
+"""
+
+GATE_SH_TIMING_STALE = """#!/usr/bin/env bash
+if [ "$1" = "--timing-check" ]; then
+  echo "FAIL: last --timing lane PASS (deadbeef) is not an ancestor of $2" >&2
+  exit 1
+fi
+exit 0
+"""
+
+
+def test_main_push_without_a_recorded_timing_pass_is_refused(tmp_path: Path) -> None:
+    """No `--timing` lane result at all -- the push is refused before the gate even runs,
+    regardless of the `secrag/gate-full` status (here: verified, which on its own would let
+    the push through)."""
+    repo = _make_main_repo(tmp_path, GATE_STATUS_VERIFIED, GATE_SH_TIMING_ABSENT)
+    sha = _rev_parse(repo)
+    proc = _run_repo_hook(repo, f"refs/heads/main {sha} refs/heads/main {ZERO}\n", dry_run=False)
+    assert proc.returncode != 0
+    assert "no --timing lane result recorded" in proc.stderr
+    assert "scripts/gate.sh --timing" in proc.stderr
+    assert "(worktree" not in proc.stdout  # the gate was never entered
+
+
+def test_main_push_with_a_recorded_timing_pass_for_the_exact_sha_is_allowed(
+    tmp_path: Path,
+) -> None:
+    """A recorded `--timing` lane PASS covering this SHA lets the push through and the real
+    gate still runs (here: `secrag/gate-full` refused, so only the timing check lets it pass
+    this far, and the `--full` gate below must still run for real)."""
+    repo = _make_main_repo(tmp_path, GATE_STATUS_REFUSED, GATE_SH_TIMING_PASS)
+    sha = _rev_parse(repo)
+    proc = _run_repo_hook(repo, f"refs/heads/main {sha} refs/heads/main {ZERO}\n", dry_run=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "timing lane PASS" in proc.stdout
+    assert "(worktree" in proc.stdout  # the --full gate still ran for real
+
+
+def test_main_push_with_a_stale_timing_pass_for_another_sha_is_refused(tmp_path: Path) -> None:
+    """A recorded `--timing` lane PASS that is NOT an ancestor of (nor equal to) the pushed SHA
+    -- e.g. an unrelated or older commit -- refuses the push just like an absent result."""
+    repo = _make_main_repo(tmp_path, GATE_STATUS_VERIFIED, GATE_SH_TIMING_STALE)
+    sha = _rev_parse(repo)
+    proc = _run_repo_hook(repo, f"refs/heads/main {sha} refs/heads/main {ZERO}\n", dry_run=False)
+    assert proc.returncode != 0
+    assert "not an ancestor of" in proc.stderr
+    assert "(worktree" not in proc.stdout
+
+
+def test_non_main_push_is_unaffected_by_the_timing_lane_requirement(tmp_path: Path) -> None:
+    """A push to a branch other than `main` never calls `--timing-check` at all -- a stub that
+    would refuse ANY `--timing-check` call still lets the push through and the (fast) gate
+    still runs for real."""
+    repo = _make_main_repo(tmp_path, None, GATE_SH_TIMING_ABSENT)
+    sha = _rev_parse(repo)
+    proc = _run_repo_hook(
+        repo, f"refs/heads/phase-11a {sha} refs/heads/phase-11a {ZERO}\n", dry_run=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "(worktree" in proc.stdout
+    assert "timing lane" not in proc.stdout
+    assert "timing lane" not in proc.stderr
