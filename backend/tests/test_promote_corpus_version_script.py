@@ -45,11 +45,15 @@ def _make_fake_venv(
     eval_exit: int = 0,
     preflight_exit: int = 0,
     shadow_exit: int = 0,
+    shadow_stdout: str = "",
 ) -> Path:
     """A fake venv (``<dir>/bin/python``) that logs every invocation to ``<dir>/log.txt``
     and exits ``activate_exit``/``eval_exit``/``preflight_exit``/``shadow_exit`` depending
     on which module it was asked to run -- enough to drive the shell script's own if/else
-    and trap logic without any real Postgres/Ollama/DB."""
+    and trap logic without any real Postgres/Ollama/DB. ``shadow_stdout``, printed before
+    the shadow branch exits, lets a test simulate the real ``rag_app.eval.shadow``'s own
+    "pass_to_fail item(s) not accepted" line so the script's message-choosing grep has
+    something to match, without a real pipeline run."""
     venv = tmp_path / "fake-venv"
     bin_dir = venv / "bin"
     bin_dir.mkdir(parents=True)
@@ -61,6 +65,7 @@ def _make_fake_venv(
         'if [[ "$*" == *"rag_app.eval.preflight"* ]]; then\n'
         f"  exit {preflight_exit}\n"
         'elif [[ "$*" == *"rag_app.eval.shadow"* ]]; then\n'
+        f'  echo "{shadow_stdout}"\n'
         f"  exit {shadow_exit}\n"
         'elif [[ "$*" == *"rag_app.eval.gate"* ]]; then\n'
         f'  sleep "${{FAKE_EVAL_SLEEP:-0}}"\n'
@@ -154,7 +159,7 @@ def test_rolls_back_to_the_previous_version_on_eval_fail(tmp_path: Path) -> None
     activate_calls = [line for line in log_lines if "--activate" in line]
     assert activate_calls == [
         "-m rag_app.indexing --activate 2",
-        "-m rag_app.indexing --activate 1",
+        "-m rag_app.indexing --activate 1 --reject 2",
     ]  # new, then rollback
 
 
@@ -238,6 +243,43 @@ def test_refuses_to_activate_when_the_shadow_exam_fails_to_run(tmp_path: Path) -
 
 
 @needs_bash
+def test_refuses_to_activate_with_a_different_message_when_the_shadow_exam_found_a_regression(
+    tmp_path: Path,
+) -> None:
+    """Fails on pre-fix code: both a crash and a found-but-unaccepted pass_to_fail made
+    the script print the same "FAILED TO RUN" message. The real `rag_app.eval.shadow`
+    prints its own "pass_to_fail item(s) not accepted" line in that second case; the
+    script greps for it to choose the accurate message instead."""
+    venv = _make_fake_venv(
+        tmp_path,
+        activate_exit=0,
+        eval_exit=0,
+        shadow_exit=1,
+        shadow_stdout="shadow exam: FAIL -- 1 pass_to_fail item(s) not accepted: ['x']",
+    )
+    log_path = tmp_path / "log.txt"
+    ollama = _make_fake_ollama(tmp_path)
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2", "1"],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, venv, ollama_pid=ollama.pid),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        ollama.terminate()
+        ollama.wait(timeout=10)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "shadow exam found an unaccepted regression" in result.stdout
+    assert "shadow exam FAILED TO RUN" not in result.stdout
+    log_lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert not any("--activate" in line for line in log_lines)  # never reached activate
+
+
+@needs_bash
 def test_runs_preflight_and_shadow_before_activating_on_the_happy_path(tmp_path: Path) -> None:
     venv = _make_fake_venv(tmp_path, activate_exit=0, eval_exit=0)
     log_path = tmp_path / "log.txt"
@@ -304,5 +346,5 @@ def test_interrupt_before_the_eval_verdict_rolls_back_too(tmp_path: Path) -> Non
     activate_calls = [line for line in log_lines if "--activate" in line]
     assert activate_calls == [
         "-m rag_app.indexing --activate 2",
-        "-m rag_app.indexing --activate 1",
+        "-m rag_app.indexing --activate 1 --reject 2",
     ]  # new, then rollback
