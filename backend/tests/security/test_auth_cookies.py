@@ -155,18 +155,32 @@ def test_an_unknown_cookie_is_rejected(api_env: Engine) -> None:
 def test_the_session_cookie_override_pattern_never_duplicates_the_cookie_header(
     api_env: Engine,
 ) -> None:
-    """Regression guard for the artefact fixed above: a FRESH client presenting a cookie via
-    ``cookies={...}`` (the pattern every "bad cookie" test in this module now uses) must send
-    exactly ONE ``Cookie:`` entry for ``SESSION_COOKIE_NAME`` -- never duplicated alongside an
-    unrelated jar entry. Uses ``httpx``'s own (public) ``event_hooks`` to inspect the real
-    outgoing request, so it exercises whichever HTTP backend ``starlette.testclient`` actually
-    picked (plain ``httpx`` or ``httpx2``), not a reimplementation of either."""
+    """Regression guard for the artefact fixed above. The weak version of this test (removed
+    by deps-cve-guard, 2026-12-22) sent the override through a client whose jar was EMPTY --
+    trivially one occurrence no matter what httpx/starlette does, so it could never fail,
+    i.e. it did not actually guard anything. A real guard needs a REAL valid session cookie
+    to exist first: ``client`` logs in (jar now holds it), then the override is sent through
+    a SEPARATE, fresh client (``fresh_client``) -- the exact two-client pattern the 3 tests
+    above now use. Empirically confirmed (gate run, 2026-12-22, real app, not a reimplementation):
+    reusing the SAME client for both login and the override -- the single-client pattern
+    those 3 tests used to have, before deps-cve-transformers fix round 1 -- sends
+    ``__Host-secrag_session=<forged>; __Host-secrag_session=<real>`` (TWO occurrences, the
+    real cookie LAST) and the server answers 200, not 401: the forged cookie silently loses.
+    This test proves the two-client pattern does not have that problem, and would catch a
+    regression back to the single-client one: exactly one ``Cookie:`` occurrence for the
+    name, carrying the forged value, never the real one."""
+    client = _client()
+    _, login = _register_and_login(client)
+    real_cookie = login.cookies.get(SESSION_COOKIE_NAME)
+    assert real_cookie
+
     captured: list[str | None] = []
     fresh_client = _client()
     fresh_client.event_hooks = {
         "request": [lambda request: captured.append(request.headers.get("cookie"))]
     }
-    fresh_client.get("/auth/me", cookies={SESSION_COOKIE_NAME: "garbage-not-a-real-session"})
+    forged = "forged-not-a-real-session"
+    fresh_client.get("/auth/me", cookies={SESSION_COOKIE_NAME: forged})
 
     assert captured, "the request event hook never fired"
     cookie_header = captured[0] or ""
@@ -175,6 +189,12 @@ def test_the_session_cookie_override_pattern_never_duplicates_the_cookie_header(
         f"expected exactly one '{SESSION_COOKIE_NAME}=' in the Cookie header, found"
         f" {occurrences} ({cookie_header!r}) -- a test reusing an already-authenticated"
         " client's jar for this cookie name would reintroduce the fix-round-1 artefact"
+    )
+    override_wins = f"{SESSION_COOKIE_NAME}={forged}" in cookie_header
+    no_leak = real_cookie not in cookie_header
+    assert override_wins and no_leak, (
+        f"the override did not carry the forged value cleanly ({cookie_header!r}) -- the"
+        " real session cookie leaked into a client that never logged in"
     )
 
 
@@ -235,6 +255,50 @@ def test_erasure_revokes_every_session(api_env: Engine) -> None:
             text("SELECT count(*) FROM sessions WHERE user_id = :uid"), {"uid": user_id}
         ).scalar_one()
     assert remaining == 0
+
+
+# --- ASVS V11.2.2 (block asvs-crypto): rehash-on-login, wired end to end at /auth/login -----
+
+
+def test_login_rehashes_a_password_stored_under_stale_argon2_parameters(
+    api_env: Engine,
+) -> None:
+    """RED-on-old-code proof (test plan §4): a stored hash with deliberately weaker argon2
+    parameters than ``rag_app.security``'s current ``_hasher`` is UNCHANGED after a
+    successful login on the pre-block code (no rehash hook exists); post-block, the SAME
+    successful login rewrites it to the current parameters -- never on a failed attempt
+    (would be a new enumeration signal, T12.4.1)."""
+    from argon2 import PasswordHasher
+
+    client = _client()
+    creds, _login = _register_and_login(client)
+    stale_hash = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1).hash(creds["password"])
+    with api_env.begin() as conn:
+        conn.execute(
+            text("UPDATE users SET password_hash = :h WHERE email = :e"),
+            {"h": stale_hash, "e": creds["email"]},
+        )
+
+    # A WRONG password against the stale hash must never rehash it (failure path, T12.4.1).
+    wrong = client.post("/auth/login", json={**creds, "password": "not-the-password"})
+    assert wrong.status_code == 401
+    with api_env.connect() as conn:
+        after_failure = conn.execute(
+            text("SELECT password_hash FROM users WHERE email = :e"), {"e": creds["email"]}
+        ).scalar_one()
+    assert after_failure == stale_hash
+
+    # The CORRECT password succeeds and rehashes it to the current argon2 parameters.
+    response = client.post("/auth/login", json=creds)
+    assert response.status_code == 200
+    with api_env.connect() as conn:
+        rehashed = conn.execute(
+            text("SELECT password_hash FROM users WHERE email = :e"), {"e": creds["email"]}
+        ).scalar_one()
+    assert rehashed != stale_hash
+    # Login with the SAME plaintext password still works against the new hash.
+    again = client.post("/auth/login", json=creds)
+    assert again.status_code == 200
 
 
 # --- T15.2.1: /account/sessions ------------------------------------------------------------

@@ -1223,6 +1223,14 @@ deliberately separate, idempotent registries now own that:
   forever) spans both backend packages and both frontend extension points — the literal
   T15.10.1 done-when test (`test_registry_dummy_feature.py`) added the fixture's OWN files
   only, with no edit to any pre-existing file needed to wire it in on the backend.
+- **Fixed.** `rag_app.security_signoff`'s grandfather list is now a
+  frozen literal rather than a value recomputed from the registry at import time, so a new
+  launch always needs a real code-hash sign-off instead of inheriting one automatically; the
+  same fix gives every router registered through `rag_app.api.registry` a matching entry in
+  `rag_app.features.REGISTRY` (or an explicit allow-list entry), closing the related gap
+  where a feature with no registry entry at all was invisible to that check regardless of
+  its own stage. See `docs/adr/adr_phase15_dormant_mechanism.md` for the sign-off mechanism's
+  own design.
 
 **Self-reported boundary (frontend auto-discovery gap, written at design time per the
 DA-13-J2-1 rule).** The backend's `pkgutil` scan has no frontend equivalent without extra
@@ -1372,7 +1380,9 @@ into yet** (14.7-switch is a future block) — a self-reported boundary, not sil
   that same fix had its own bug, fixed in 15-stream-be-fix (DA-15-stream-be-1, 2026-12-04),
   narrowed to a smaller, now genuinely-proven residual gap.**
   `generation._stream_answer_tokens` now routes every `StreamToken` delta through
-  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128`, chosen to
+  `_StreamGuard`: a bounded trailing look-behind window (`_LOOKBEHIND_CHARS = 128` at design
+  time, raised to 161 in the 2026-12-22 security review, block `sec-small-1`, to stay above the
+  widened email-domain-label bound — see `MAX_PII_MATCH_CHARS` in `guardrails.py` — chosen to
   cover the canary token — 32 hex chars — and the longest BOUNDED
   `guardrails.redact_personal_data` pattern, IBAN/card-or-id ~34-37 chars, with margin) is
   always held back and re-checked (`contains_canary`/`redact_personal_data`) before any text
@@ -1709,25 +1719,21 @@ not assumed):**
   variable nor an f-string placeholder is ever a literal secret) plus a handful of narrow
   literal allow-list regexes for the remaining doc/test placeholders — same convention as the
   pre-existing `rag:rag@` entry, never a path-level exemption.
-- `deploy/k8s/overlays/local/sealed-secrets.yaml`'s `JWT_SECRET` entry is a `kind:
-  SealedSecret` `encryptedData` value — ciphertext only decryptable by the k3d cluster's own
-  Sealed Secrets private key, which never leaves the cluster. **DA-15-E2-1 fix round
-  (2026-12-14):** the first version of this block allow-listed it by PATH
-  (`sealed-secrets.*\.yaml$`, unanchored) — the DA correctly flagged this as the exact
-  whole-file-exemption pattern DEBT-028 point (1) removed for `docker-compose.yml`: it would
-  have silently hidden a real plaintext secret pasted into the same file by mistake (e.g. a
-  forgotten `kubeseal` step), and the unanchored regex could grow to cover an unintended
-  future file. Replaced with a VALUE-SHAPE allow-list regex
-  (`[A-Za-z0-9+/]{300,}={0,2}`) in `.gitleaks.toml`'s `regexes`, scoped to the ciphertext
-  itself rather than any file: every live `encryptedData` value in the repo is 700+ base64
-  characters, while the longest real secret shape this repo's own rules/fixtures produce is
-  44 characters (a Fernet key) — proven by `backend/tests/test_devtools.py` against the real
-  `gitleaks` binary, both that the real file stays clean and that a real-looking secret
-  placed outside `encryptedData` in the same file is still caught. **Self-reported
-  boundary:** this is a length heuristic, not a cryptographic check — a hypothetical future
-  secret of 300+ unbroken base64 characters anywhere in the repo would also be allow-listed;
-  no real secret in this project is remotely that long (the next longest is two orders of
-  magnitude shorter), so the risk is theoretical, not practical, but it is not zero.
+- `deploy/k8s/overlays/local/sealed-secrets.yaml`'s `encryptedData` values are `kind:
+  SealedSecret` ciphertext — only decryptable by the k3d cluster's own Sealed Secrets
+  private key, which never leaves the cluster. The gitleaks allow-list for this ciphertext
+  checks BOTH the path (the one real sealed-secrets manifest, anchored, never any other
+  file) AND the line shape (an identifier, a colon, then a base64 run of 300+ characters
+  starting with the SealedSecret v2 ciphertext prefix `Ag`) — `condition = "and"` in
+  `.gitleaks.toml`. A real plaintext secret pasted into the same file (e.g. a forgotten
+  `kubeseal` step, so the value never got the `Ag` prefix), or a long base64 run anywhere
+  else in the repo, is still caught by whichever rule normally flags it — proven by
+  `backend/tests/test_devtools.py` against the real `gitleaks` binary (the real manifest
+  stays clean; an injected secret outside `encryptedData`, a base64 blob in an unrelated
+  file, and a non-`Ag`-prefixed blob at the same path are all still reported). An earlier
+  version of this allow-list exempted the base64 shape at ANY path, with no path check at
+  all — a long base64 run anywhere in the repo was allowed, not just in the one manifest
+  that actually needs it; this was fixed by adding the path condition described above.
 - The test fixtures proving the two new rules fire on a real-looking secret
   (`backend/tests/test_devtools.py`) are themselves literal secret-shaped strings in a
   tracked file — allow-listed by their exact value (same pattern as the pre-existing
@@ -1872,3 +1878,385 @@ SMTP hiccup (e.g. Mailpit's container not yet accepting connections right after 
 compose up`, which `_send()`'s own docstring documents as "never a 500") must not page
 anyone; 3+ failures inside 10 minutes, sustained for 5 minutes, is a real SMTP
 outage/misconfiguration.
+
+## 15-H-containers (2026-12-21) — Non-root + read-only containers, `.next` bundle secret scan, `server-only` BFF guards (T15.11.3)
+
+**Non-root images.** `backend/Dockerfile` now creates `secrag` (uid 10001, same convention as
+`Dockerfile.jobs`). The user is created right BEFORE the reranker download step (T11.4.2),
+together with its cache dir `HF_HOME=/app/.cache/huggingface` (moved from the default
+`/root/.cache`), and the download itself runs as uid 10001 — so the user owns exactly
+`$HF_HOME` and nothing else. Everything copied afterwards (`src/`, `migrations/`,
+`alembic.ini`) stays root-owned and world-readable: the runtime user can read but never
+rewrite app code, even where the root FS is not read-only (ACA). A first version ran a final
+`chown -R secrag:secrag /app` after `COPY src` instead (DA-15-H-containers-1): on overlayfs
+that copies the whole ~2.2 GB snapshot into a new layer (image 4.6 → 6.7 GB) and, sitting
+after `COPY src`, re-ran on every commit — defeating DA-11bC-1's cached download layer.
+`test_backend_image.py` now forbids any recursive `chown`/`COPY --chown` and pins the order
+user → `USER 10001` → download → `COPY src`. `frontend/Dockerfile` uses `node:22-slim`'s own
+built-in `node` user, declared NUMERICALLY (`USER 1000:1000`, DA-15-H-containers-3): k8s
+`runAsNonRoot` can only verify a numeric uid and refuses to start a pod whose image names a
+user.
+
+**Read-only root FS.** `docker-compose.yml` sets `read_only: true` on `backend`, `frontend`,
+`migrate`, `purger`, `audit-retention` (a `/tmp` tmpfs on each) and on `db-roles` (`user:
+postgres`, no tmpfs — the role script never writes to disk). `purger` additionally keeps its
+pre-existing `./.tombstones` bind mount (the one directory it is actually supposed to write
+to). Verified empirically, not assumed: `docker build` + `docker run --rm --network none
+--read-only --tmpfs /tmp --user 10001:10001` against the real `backend/Dockerfile` still
+reranks offline successfully — the CrossEncoder's own cache-read file lock under
+`HF_HOME/hub/.locks/**` (huggingface_hub takes a lock even on a pure cache READ) did not need
+a NEW write once that lock file already existed from the image build, so no second,
+lock-specific tmpfs mount was needed. `frontend`'s standalone server answers its health
+endpoint the same way (no ISR, no `next/image` optimisation in this app, confirmed by `grep`
+— neither writes to `.next` at run time).
+
+**`.next` built-bundle secret scan (the row's own Done-when).** `step_gitleaks` (and CI's own
+`gitleaks` job) only ever scan TRACKED/staged files — the Next.js build output under
+`frontend/.next` is git-ignored by design and never reaches either. A secret accidentally
+baked into it at build time — most importantly a real value behind a `NEXT_PUBLIC_` variable,
+which Next inlines into the CLIENT bundle (`frontend/.next/static`) and ships to every
+browser — would otherwise never fail the gate. `scripts/gate/bundle_secret_scan.sh <dir>`
+closes that gap: `gitleaks detect --no-git --source <dir>`, reusing the EXACT gitleaks binary
+`pre-commit` already built for `step_gitleaks` rather than a second, separately-pinned copy —
+the binary-vs-action drift class F109 already found once. The binary is resolved through
+pre-commit's own repo database by (repo, the `.pre-commit-config.yaml` `rev:`), never "the
+first `golangenv-default/bin/gitleaks` in the cache" (DA-15-H-containers-6: older revs stay
+cached until `pre-commit gc` and one could stand in for the pin); a source-built hook binary
+reports no version of its own, so that database key is the only reliable pin, and a missing
+pinned rev is a missing tool (FAIL under `--full`, SKIP under `--fast`).
+A NEXT_PUBLIC_ value lands in a minified chunk as a BARE string literal — the variable name
+is gone, so the repo's name-anchored `secrag-data-master-key` rule cannot fire on it
+(DA-15-H-containers-2). Two additions cover that: a bundle-only rule
+(`secrag-bundle-bare-fernet-key`) for a quoted 43-char urlsafe-base64 + `=` literal (the
+shape of every Fernet key in this app, `DATA_MASTER_KEY` included; entropy ≥ 3.5) — kept out
+of the root `.gitleaks.toml`, where the name rule is the precise one — and a build-time check,
+`bundle_secret_scan.sh --env frontend`, run in `step_frontend` BEFORE `npm run build`: every
+`NEXT_PUBLIC_*` variable in the environment and in `frontend/.env*` (never `*.example`) is
+written to a private temp file and scanned with the same rules (values never printed), so a
+secret-shaped value fails before Next can inline it. The app uses no `NEXT_PUBLIC_` variable
+today (T12.1.7), so that check normally scans zero variables. Wired into `step_frontend`, right
+after `npm run build`, against the real `frontend/.next`. A real `docker build`/`npm run
+build` of this block's own images, scanned clean; planting a 44-char fake `DATA_MASTER_KEY`-
+shaped value into the built output made the same scan fail (exit 1) — the pytest suite
+(`backend/tests/test_bundle_secret_scan_sh.py`) proves the same thing on a throwaway
+directory, generating the fake key at runtime (never a literal in the tracked test file,
+F107/F109). The scan's own config, `scripts/gate/bundle_secret_scan.gitleaks.toml`, extends
+the repo's `.gitleaks.toml` and allow-lists one class of noise specific to a built `.next`
+tree: Next.js's own internal preview/prerender signing metadata (`prerender-manifest.json`,
+`preview-props.json`, `server-reference-manifest.json`, `.rscinfo`, `.previewinfo`) — a
+random key Next generates itself at every build, unrelated to any app secret, which the
+default `generic-api-key` rule otherwise flags by shape alone; these filenames only exist
+inside `.next` (git-ignored), so the allow-list can never weaken the tracked-file scan.
+
+**`server-only` guards on the BFF modules.** `bffConfig.ts`, `bffProxy.ts`, `bffRoutes.ts`,
+`bffRoutesFeatures.ts` each throw at module-evaluation time when `typeof window !==
+"undefined"` — defence in depth against a future bundler mistake that pulls one of them into
+a client component (which would otherwise risk inlining `BACKEND_URL`/signing-key handling
+into the client bundle). This is a deliberate few-line guard, not the npm `server-only`
+package: these four files are "plain TypeScript, no Next.js imports" by design (their own
+header comments), tested directly with `node --test`; adding the real `server-only` package
+would have added a new `frontend/package.json`/`package-lock.json` dependency outside this
+block's declared `touches` for a guarantee this repo does not otherwise need yet (none of
+these modules is imported by any client component today — confirmed by `grep`). The throw
+alone is runtime-only — by the time it fires in a browser the module is already in the
+client bundle — so the build-time half (DA-15-H-containers-4) is
+`frontend/lib/bffClientImports.test.ts`: it walks every `"use client"` file's imports
+(`@/` and relative, transitively, `import type` excluded since TypeScript erases it) and
+fails `npm test` — hence the gate's `frontend` step, before `next build` — if any of them
+reaches `lib/bff*`. A node test rather than an ESLint `no-restricted-imports` rule: it also
+catches the transitive case (client file → helper → bff module) and keeps
+`eslint.config.mjs` untouched. The runtime guard is proven per module by
+`frontend/lib/bffServerOnly.test.ts` (DA-15-H-containers-5): ES modules evaluate their
+dependencies first, so a plain `window = {}` + `import("./bffProxy.ts")` would reject with a
+DEPENDENCY's error and stay green without bffProxy's own guard. Each module is therefore
+imported under a unique `?serverOnlyProbe=` URL with `window` defined only while that URL is
+on the call stack, and the rejection must carry that module's own message.
+
+**Self-reported boundaries.**
+- **The bare-literal bundle rule knows one shape.** `secrag-bundle-bare-fernet-key` matches
+  the Fernet-key shape only; a different bare secret (a random hex token, a password) inlined
+  without its name would still pass the post-build scan unless gitleaks' default/prefix rules
+  recognise it (AWS/GitHub/PEM/JWT/postgres URLs do). The `--env` pre-build check narrows the
+  gap for the only inlining path Next has (`NEXT_PUBLIC_*`), but it too judges values by the
+  same rules — the real control remains "no `NEXT_PUBLIC_` secrets", which the BFF design
+  (T12.1.7) already enforces by having none.
+- **The client-import walker is regex-based.** It reads `import … from "…"`, side-effect and
+  literal dynamic imports; a computed `import(variable)` or a `require()` in a client file is
+  not followed (neither is used in this codebase).
+- **Third-party images unchanged.** `db` (pgvector/pgvector), `ollama`, `mailpit`,
+  `prometheus`, `alertmanager`, `node-exporter` keep their own images' default user/FS mode —
+  changing those would mean maintaining a fork of each upstream Dockerfile, outside this
+  block's `touches` and this row's own scope (backend/frontend/jobs images + compose). The one
+  exception fixed here, `db-roles`, was a clear, low-risk gap this block happened to find: it
+  overrides the pgvector image's own entrypoint (which normally re-execs itself as `postgres`
+  via `gosu`) with a plain `bash` call, so without the new `user: postgres` it would have run
+  AS ROOT.
+- **`deploy/k8s/**` untouched by design.** `adr_phase16_kubernetes.md`'s own 16-C section
+  already defers the `run-as-non-root`/`no-read-only-root-fs` kube-linter exceptions to
+  "T16.4.2/16-E" — this block is that prerequisite (non-root, RO-FS-compatible images), never
+  the k8s-level enforcement itself. 16-E still needs to set `securityContext.runAsNonRoot: true`
+  / `readOnlyRootFilesystem: true` (+ matching `fsGroup`/volume mounts for `migrate`'s Job,
+  `purge-cronjob`/`audit-retention-cronjob`) on the manifests and re-run the kube-linter/PSA
+  restricted proof on an actual cluster — not re-proven here (Docker Compose only).
+  `scripts/db/backup_drill.sh`-triggered Jobs and the CNPG/Valkey/Prometheus sidecars are also
+  untouched for the same reason.
+- **`BlobExport`'s own `tempfile.TemporaryDirectory()` (Azure path, `rag_app/purger.py`) not
+  exercised under read-only.** The local compose `purger` service uses the `LocalExport` path
+  (writes straight into the `/tombstones` bind mount); `BlobExport` is reachable only with an
+  Azure Blob client configured, never through local compose. If a future local target ever
+  wires that path in, it will need its own `/tmp` write target — already provided by the
+  `/tmp` tmpfs this block added, but not proven against that specific code path.
+
+## `asvs-crypto` (2026-12-22) — crypto inventory, key-management policy, crypto agility (ASVS V11.1.1/V11.1.2/V11.2.2)
+
+DEC-156 (user 2026-12-22, Q5 approved), closing the ASVS review's three remaining
+cryptography gaps. Closes `ASVS_L2_MATRIX.md` V11.1.1 ("not met" → `met`), V11.1.2
+("not met" → `met`), V11.2.2 ("not met" → `met`).
+
+### Decision — master key = `MultiFernet`, per-user data key = plain `Fernet` (the central split)
+
+`rag_app.crypto._master()` now returns a `cryptography.fernet.MultiFernet` built from
+`DATA_MASTER_KEY` (current, always first) and `DATA_MASTER_KEY_PREVIOUS` (comma-separated,
+decrypt-only old keys) — the same "current key first" convention `rag_app.client_ip`'s
+`CLIENT_IP_HMAC_KEYS` already established for HMAC rotation, reused here for the PATTERN
+only (not the code — Fernet rotation and HMAC rotation are unrelated mechanisms).
+`encrypt`/`decrypt` (the PER-USER Fernet, keyed by each user's own unwrapped data key) stay
+single-`Fernet` on purpose: a per-user key is generated fresh, once, for exactly one user —
+it never has an "old version" of ITSELF to decrypt, so `MultiFernet`'s whole point (several
+versions of the SAME logical secret) does not apply to it. Getting this split backwards
+(wrapping per-user keys in a `MultiFernet`, or leaving the master key single-`Fernet`) would
+be meaningless — confirmed with the orchestrator's brief before coding, per the brief's own
+risk note.
+
+`rag_app.keyrewrap` (the existing, offline rotation CLI, T15.2.11/DEBT-041) needed **no
+change**: it already builds its own `Fernet(OLD_DATA_MASTER_KEY)`/`Fernet(NEW_DATA_MASTER_
+KEY)` directly from two operator-supplied env vars, never through `rag_app.crypto`'s public
+functions — verified by reading it, not assumed (the brief's own instruction). What changed
+is what the RUNNING APP can do while a rotation is in flight: before this block, the app
+only ever held one key, so a rotation required a maintenance window (restart on the old key,
+run `keyrewrap`, restart on the new key, with a window of unreadable data in between if any
+request landed mid-rotation). Now the app can hold both keys at once
+(`DATA_MASTER_KEY_PREVIOUS`), so `keyrewrap` can run against a LIVE app with zero unreadable-
+ciphertext window — see `docs/security/KEY_MANAGEMENT.md` §4 for the full five-step
+procedure, and `backend/tests/security/test_keyrewrap.py::
+test_multifernet_registry_reads_every_ciphertext_before_and_after_a_real_rotation` for the
+proof (the single most important test in this block — a bug there means real data loss, per
+the brief's own risk note).
+
+**Dropping an old key is a separate, deliberate operator action, never automatic.**
+`DATA_MASTER_KEY_PREVIOUS` is never cleared by `keyrewrap` itself or by any deploy step —
+only an operator, after confirming every row was re-wrapped, removes it. Automating the drop
+would make ANY row that somehow escaped the rewrap (there should be none, given
+`keyrewrap`'s own all-or-nothing transaction, but "should be none" is not the same guarantee
+as "verified none") permanently unreadable the instant the key disappears.
+
+### Decision — rehash-on-login (ASVS V11.2.2, crypto agility for argon2 parameters)
+
+`rag_app.security.maybe_rehash_password(user, plain_password)` calls argon2-cffi's
+`PasswordHasher.check_needs_rehash` against the user's STORED hash; if the hash's own
+embedded parameters no longer match `_hasher`'s CURRENT ones, it re-hashes in place
+(mutates `user.password_hash`, never commits itself — the caller's own transaction does).
+Wired into `api/auth.py`'s `login()` on the SUCCESS path only, right after `lockout.
+clear_lockout` and before `session_service.create_session` — i.e. in the SAME transaction
+that commits the new session, and strictly AFTER every other gate (email verification,
+suspension, lockdown) has already passed. **Never called on a failure path**: `verify_
+password` already returned `True` before this runs, so a wrong password can never trigger
+it — no new timing/enumeration signal is introduced (T12.4.1's constant-time discipline is
+unaffected, since `dummy_password_hash()`/the failure branch never reaches this code at
+all). A no-op today (argon2 parameters in `security.py` have never changed since this hook
+shipped) — proven with a deliberately stale hash
+(`backend/tests/test_security.py::test_maybe_rehash_password_rehashes_a_hash_with_stale_
+argon2_parameters`), independent of whether real parameters have ever drifted, per the
+brief's own test-plan note.
+
+**Deviation from the brief's suggested signature:** the brief sketched
+`maybe_rehash_password(session, user, plain_password)`; the shipped signature drops
+`session` — the function only mutates the already-session-attached `user` ORM object and
+never issues its own query, so the parameter would have been unused (DEC-100, smallest
+complete solution). The caller still persists the change by committing its own transaction,
+unchanged from the brief's intent.
+
+### Decision — HMAC "one place" means one algorithm/convention, never one shared secret
+
+Resolved the ambiguity the brief itself flagged (§3): `audit.py`'s `ip_hmac`, `client_ip.
+py`'s `_signature` and `csrf.py`'s `csrf_token` keep their OWN separate settings
+(`LOCKOUT_HMAC_SECRET`, `CLIENT_IP_HMAC_KEYS`, `CSRF_SECRET`) — reusing one secret across
+CSRF/client-IP/lockout would be a REGRESSION (collapsing unrelated security boundaries), not
+crypto agility. "One place" (this block's own title) means: one shared algorithm choice
+(HMAC-SHA256, confirmed as the only HMAC hash used anywhere in `backend/src`) and one
+documented rotation convention (comma-separated, current key first — already established by
+`CLIENT_IP_HMAC_KEYS`, now written down centrally in `docs/security/KEY_MANAGEMENT.md` §4 so
+`CSRF_SECRET`/`LOCKOUT_HMAC_SECRET` can adopt the identical shape without inventing a new one
+if they ever need to rotate). `audit.py:134`'s `ip_hmac` was found to already reuse
+`LOCKOUT_HMAC_SECRET` rather than a secret of its own — left as-is (both are "derive a
+one-way, per-identity key for an anomaly/lockout purpose", not two unrelated boundaries);
+documented explicitly in `docs/security/CRYPTO_INVENTORY.md` §3 rather than silently treated
+as already correct.
+
+### Decision — the crypto-inventory drift test scans by FILE, not by exact line
+
+`backend/tests/security/test_crypto_inventory.py` regex-scans `backend/src` (never test
+files — matches the plan's own wording) for the literal call shapes named in the plan
+(`Fernet`, `MultiFernet`, `hmac.new`, `hashlib.sha256`/`sha1`/`md5`, `PasswordHasher`,
+`secrets.token_*`) and requires every FILE with a hit to be named somewhere in `docs/
+security/CRYPTO_INVENTORY.md`. Chosen over exact `file:line` matching because line numbers
+drift on any unrelated edit (a comment added above an already-inventoried call) — that kind
+of churn is not the drift V11.1.2 cares about, and a line-exact check would need constant,
+noisy doc updates unrelated to any real new primitive. The trade-off (per the brief's own
+request to state it): this cannot prove a SPECIFIC call site within an already-listed file
+is still accurately described, only that the file as a whole is not silently undocumented.
+A pure `ast`-walk alternative was considered and rejected for this block — it would resolve
+import aliasing (catching e.g. `from cryptography.fernet import Fernet as F`), which the
+regex genuinely misses, but at meaningfully more complexity for a codebase where no such
+aliasing exists today; documented here as a known gap rather than silently accepted.
+
+**Known gap (regex scope).** The scan only matches the literal primitive names above —
+`pyotp.random_base32()` (MFA TOTP secret) and `secrets.choice` (MFA recovery codes) are real
+crypto primitives it does not detect at all (still manually listed in `CRYPTO_INVENTORY.md`
+§6). A human review at the next `asvs`-leaf re-score is the documented follow-up for both
+gaps (import aliasing and the uncovered primitive names), never a silent one.
+
+### Fix (asvs-data-docs finding, 2026-12-22) — `stream_events.data` was plaintext JSONB
+
+`asvs-data-docs`'s own review found that `stream_events.data` (the dormant streaming-v2
+feature, T15.13.1, X13) stored every SSE event — including the token-by-token and final
+answer TEXT — as plaintext JSONB, unlike `messages.content_encrypted`. That review asked for
+a real fix here, not a doc-only acknowledgement, and for the files this needed to be
+declared up front (recorded before any of these files were touched).
+
+**Fix, not a schema change.** `rag_app.streaming.runner` now encrypts every event's `data`
+dict whole, with the owning conversation's per-user data key (the SAME `rag_app.crypto.
+encrypt`/`decrypt` `messages.content_encrypted` already uses), into the single JSON-
+compatible shape `{"ciphertext": "<fernet token>"}` — still stored in the SAME `JSONB`
+column (`db/models.py`'s `StreamEvent.data`), so **no migration was needed**: the column's
+shape (JSONB) is unchanged, only the DICT VALUE it holds is now one opaque field instead of
+the event's real fields. `api.features.stream_v2._decrypted` is the read-side mirror,
+called before every event is formatted as SSE (`_replay_and_follow`) — the client still
+sees real plaintext fields; only the database and any backup of it never do.
+`rag_app.streaming.events.EventStore` itself was deliberately left encryption-agnostic (its
+own `append_event`/`events_since` contract, and the future Valkey adapter — 16b-valkey-
+events — that will also implement it, have no notion of "which user" a task belongs to);
+encryption lives entirely in the two call-site modules that DO know the user, the same
+"private helper, not a shared abstraction" convention `api.conversations`'s own `_user_key`/
+`_encrypt_json` already uses for the non-dormant chat path.
+
+Every field of every event is encrypted uniformly (not just `token.text`/`done.answer`) —
+deliberately, to avoid a per-event-type branch deciding what counts as "sensitive" (DEC-100:
+the smallest complete fix that still closes the gap in full, not a partial one that still
+needs that judgement call later). `stage`/`step` metadata (e.g. `{"stage": "retrieving"}`)
+is not independently sensitive, but encrypting it too costs nothing extra and keeps the
+mechanism (and its test coverage) uniform across every event type.
+
+**Self-reported boundary.** The write path (`api.features.stream_v2.start_chat_task`)
+unwraps the user's key once, before handing it to the worker thread — if a user's key
+cannot be unwrapped (damaged row, wrong master key), task CREATION itself now fails with a
+400 (`_user_key`, same fail-fast rule `api.conversations` already applies to a NEW message),
+rather than silently starting a task that could never have encrypted anything. The READ path
+(`_user_key_or_none`) degrades to a fixed `{"text": "[this event cannot be decrypted]"}`
+SSE payload instead — a dormant feature with no real frontend consumer yet, so this shape is
+a placeholder; the LAUNCHING block (whichever ships `stage="launched"` for streaming-v2)
+must confirm the frontend handles it, not assume this ADR's placeholder is final UX.
+
+## Client-side output-rendering hardening (2026-12-24)
+
+### Context
+
+A review of this app's attack surface for enterprise-grade LLM applications flagged a
+missing control: nothing stops a future Markdown/HTML renderer of model or tool output from
+auto-loading a remote image, rendering raw `<script>`/event-handler HTML, or following an
+`href`/`src` using a `javascript:`/`data:`/`vbscript:` scheme. A grep across the frontend
+(`react-markdown`, `dompurify`, `rehype`, `remark`, `dangerouslySetInnerHTML`) found none of
+these exist anywhere today — the chat page renders the assistant's reply as a plain JSX text
+child (`<p>{m.content}</p>`), which React escapes automatically. That absence is real, but it
+is an accident of the current UI's plainness, not an enforced property: the day a richer
+surface is added (a code-fix diff viewer, a downloadable artifact preview, an HTML report, a
+clickable citation), the gap reopens with nothing to catch it, under whatever time pressure
+that later block is built under.
+
+### Decision — a structural allow-list, not a denylist filter
+
+`frontend/lib/safeAssistantOutput.ts` turns raw text into a small, explicit tree of typed
+nodes (`text`/`bold`/`italic`/`code`/`codeBlock`/`link`) by recognising only a narrow,
+hand-written set of well-formed constructs. Anything that is not exactly one of those —
+raw HTML, a malformed link, an unsafe-scheme href, an image (no domain is allow-listed by
+default) — is never specially interpreted: it simply stays a `text` node. `frontend/
+components/SafeAssistantOutput.tsx` then maps each node type to a fixed, hand-written React
+element (never `dangerouslySetInnerHTML`, never a markdown-library string-to-HTML pass);
+every `text` node is passed as a plain JSX child, so React's own escaping is the only thing
+standing between untrusted text and the DOM, exactly as it already is for today's chat page.
+
+This is deliberately the opposite shape from "strip the dangerous substring out of the
+string": there is no step whose job is "find and remove `javascript:`" that could itself be
+incomplete — nothing outside the allow-list is ever treated as markup in the first place.
+The href/src scheme check (`sanitizeHref`) still exists as its own small, directly tested
+function (needed because a link's destination, unlike its visible text, cannot be escaped
+away — it has to be judged safe or refused), and is deliberately strict about obfuscation: it
+runs Unicode NFKC normalisation (folds full-width/compatibility forms to their plain ASCII
+equivalents) and strips zero-width characters (`U+200B`-`U+200D`, `U+FEFF`, `U+2060`) before
+lower-casing and checking the scheme, so `j<zero-width>avascript:` and a full-width Unicode
+spelling of `javascript:` are rejected exactly like the literal string would be.
+
+A fenced code block's content is extracted before any other parsing and spliced back in
+verbatim afterwards (as its own `codeBlock` node) -- markdown-looking text typed inside a
+code block (`**not bold**`, `[not](javascript:...)`) is never re-interpreted as a link or
+emphasis, it stays literal text inside a `<pre><code>`.
+
+### Decision — an enforced boundary, not a third hand-written promise
+
+Three existing components (`PlanPanel.tsx`, `NotFoundVault.tsx`, `QrCode.tsx`) each already
+carry their own hand-written code comment promising they never use
+`dangerouslySetInnerHTML`/a markdown renderer -- correct today, but each one is a separate,
+unenforced promise with nothing that fails if a fourth component breaks the pattern. Two
+mechanical checks now make that an enforced property instead: an ESLint rule pair
+(`react/no-danger`, `no-script-url`) fails `npm run lint` the moment the prop appears as a
+literal JSX attribute, and a filesystem-walking test (run as part of the existing unit-test
+command) fails if any `.tsx` file other than the sanitizing wrapper's own component contains a
+markdown-library import, a `dangerouslySetInnerHTML` prop assignment/object-literal key
+(`\s*[=:]`), the identifier split across a string concatenation (`"dangerouslySet" +
+"InnerHTML"`-shaped), or BOTH an object spread (`{...x}`) and the bare identifier anywhere in
+the same file (a prop-spread wrapper that forwards the dangerous prop under a different local
+name reaches the identifier via the spread object, not a literal attribute, so the
+spread+identifier combination is flagged even though neither half alone proves anything).
+
+### Self-reported boundaries (written at design time, not discovered later)
+
+- **No live consumer yet.** This wrapper is not wired into `app/chat/page.tsx` -- today's
+  plain `<p>{m.content}</p>` is left exactly as it was, and nothing in the app imports the
+  new component outside its own tests. Whether its public API (one
+  `sanitizeAssistantOutput(text, {allowMarkdown}) -> SafeContentNode[]` function plus the
+  wrapper component) actually fits a real future renderer's needs is a question deferred to
+  whichever block builds the first one; until then this is a built-but-unconsumed primitive,
+  with the bit-rot risk that implies, mitigated only by keeping that public surface small.
+- **The narrow Markdown subset is intentionally not CommonMark-compliant.** Bold/italic use a
+  simple, non-recursive single-pass regex (one level of emphasis, no nested
+  bold-inside-italic-inside-link handling) -- enough for the plausible near-term use (a short
+  citation, a code diff, a highlighted term), not a general-purpose Markdown engine. A future
+  consumer with a genuinely richer formatting need should extend this module's tokenizer
+  deliberately rather than assume it already covers an arbitrary CommonMark document.
+- **The image allow-list is empty, so no image renders at all today**, including one with an
+  otherwise-safe `https://` source -- by design (a future block adding a real image source
+  must add its own reviewed domain, not rely on an existing green test as cover), but this
+  means the module provides no actual image-rendering capability yet, only the refusal.
+- **The existing enforcing Content-Security-Policy (`frontend/lib/csp.ts`) is complementary,
+  not a substitute control.** It blocks inline/unnonced script execution; it has no opinion
+  on a malicious `<img>`/`<a>` DOM node a future markdown library might otherwise render,
+  which is exactly the gap this wrapper closes at the DOM-construction level instead.
+- **The inline tokenizer's negated-class capture bodies are length-bounded (512 chars for
+  link/image text, 2048 for an href/src), not unbounded.** An unbounded negated class lets a
+  long run of unmatched `[`/`![` turn every failed match attempt into an O(remaining-length)
+  scan, i.e. O(n^2) overall on adversarial input (measured: seconds on a 200 KB message of
+  nothing but `[` before this bound existed) -- a real availability risk once this module
+  reads retrieved/tool text, which this app already treats as untrusted. The length bound
+  caps each attempt at O(1), making the whole pass linear; the trade-off is that a link/image
+  whose text or href exceeds the bound never matches as a link/image, degrading to plain text
+  like any other unsupported construct -- an accepted, disclosed loss of markup fidelity
+  on an already-adversarial-shaped input, not a silent correctness bug.
+- **The gate check and the ESLint rule are both still pattern/AST-based against a known set of
+  evasions, not a complete prohibition.** `react/no-danger` sees a literal `JSXAttribute`,
+  not a value reached through a spread, a computed key built at runtime, or re-exported through
+  an intermediate helper component; the filesystem-walking regex is stronger after this round
+  (object-literal key, spread+identifier, one split-literal shape) but is still text matching,
+  not a full AST walk -- a sufficiently indirect construction (e.g. building the key name
+  character-by-character, or funnelling it through a non-`.tsx` file the walker does not scan)
+  would not be caught. Moving to an AST-based custom ESLint rule would close more of this gap;
+  not done here because it is a larger, separate piece of work than this fix round's scope.

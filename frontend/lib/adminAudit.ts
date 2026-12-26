@@ -20,3 +20,19 @@ export function actorCellText(userId: string | null, actorRole: string | null): 
 export function auditNavTag(events: AuditEventOut[] | null): string {
   return events === null ? "n/a" : `${events.length} recent`;
 }
+
+/** FE-M3 (bugs-now, 2026-12-23): AdminDashboard's lazy-load effect decides whether to fire
+ * `refreshAudit()` again. Before this fix the condition was only `section === "audit" &&
+ * events === null && !loading`: a failed fetch leaves `events` at `null` forever, so on a
+ * persistent 4xx (an expired MFA step-up, a 429, ...) the effect re-ran at round-trip speed
+ * for as long as the Audit tab stayed open. `error` (set by `refreshAudit`'s own catch, null
+ * once more on a successful fetch) breaks that loop: a failed attempt stays failed until the
+ * panel's own "Refresh" button is clicked again, never retried automatically. */
+export function shouldAutoLoadAudit(
+  section: string,
+  events: unknown | null,
+  loading: boolean,
+  error: string | null,
+): boolean {
+  return section === "audit" && events === null && !loading && !error;
+}

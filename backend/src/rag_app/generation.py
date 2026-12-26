@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy.orm import Session
 
-from rag_app import metrics, timing
+from rag_app import audit, metrics, timing
 from rag_app.abstention import AbstentionReason
 from rag_app.assistant.core import (
     generation_query,
@@ -62,7 +62,7 @@ from rag_app.guardrails import (
     strip_links,
     wrap_untrusted,
 )
-from rag_app.llm import ChatClient, Message, Usage, make_chat_client
+from rag_app.llm import ChatClient, Message, Usage, _estimate_prompt_tokens, make_chat_client
 from rag_app.metrics import observe_stage, observe_step
 from rag_app.retrieval import RetrievedChunk, embed_query, hybrid_search
 
@@ -1326,12 +1326,25 @@ def answer_from_chunks(
 # for every other kind, with no new code here. The import is deferred for the same reason
 # `lockout.py`/`mfa.py` defer it: this module's own callers (the eval harness, `agentic.py`)
 # must stay importable with no `rag_app.alerts` -> `emailer` chain.
+#
+# The SAME ``session``, in the SAME call, also gets a permanent `audit.record_event_safe`
+# row (90-day retention) -- never the 30-day alert table alone any more. This hot path
+# commits the session once per yielded event further up the call stack (the streaming
+# reply generator); a plain `audit.record_event` only ever adds the row (no SQL sent until
+# that later flush/commit), so a write failure would surface there instead and could turn
+# an already-decided, safe abstention into an unhandled pipeline error -- exactly what
+# `record_security_event_safe` above already exists to prevent for the alert row.
+# `record_event_safe` closes the same gap for the audit row: its own SAVEPOINT plus an
+# immediate flush catches a failure right here and never raises, so this call can never
+# change the caller's own reply. No user_id/target carried here (neither helper is given
+# one) -- the event type itself is the whole payload, no prompt/answer text, no PII.
 def _record_canary_leak_alert(session: Session | None) -> None:
     if session is None:
         return
     from rag_app.alerts import record_security_event_safe
 
     record_security_event_safe(session, kind="canary_leak", dedup_key="canary_leak")
+    audit.record_event_safe(session, audit.EVENT_CANARY_LEAK)
 
 
 def _record_jailbreak_blocked_alert(session: Session | None) -> None:
@@ -1340,6 +1353,7 @@ def _record_jailbreak_blocked_alert(session: Session | None) -> None:
     from rag_app.alerts import record_security_event_safe
 
     record_security_event_safe(session, kind="jailbreak_blocked", dedup_key="jailbreak_blocked")
+    audit.record_event_safe(session, audit.EVENT_JAILBREAK_BLOCKED)
 
 
 def _jailbreak_guard(query: str, session: Session | None = None) -> Answer | None:
@@ -1809,8 +1823,7 @@ StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 # DA-15-D-1 (2026-12-04, block 15-stream-be): how many trailing characters
 # ``_StreamGuard`` always holds back before releasing anything as a ``StreamToken``. Must
 # cover the canary token (``secrets.token_hex(16)`` = 32 hex chars, ``config.py``) and
-# ``guardrails.MAX_PII_MATCH_CHARS`` (127, derivation in ``guardrails.py``) with margin --
-# derived (not guessed): 128 is more than 3x the longest bounded pattern (card-or-id, 38), so
+# ``guardrails.MAX_PII_MATCH_CHARS`` (160, derivation in ``guardrails.py``) with margin --
 # a pattern can never be more than one delta's width into the released prefix once ``feed``
 # checks the whole held buffer (see DA-15-stream-be-1 below) before slicing anything off it.
 # **gaps-sec fix (2026-12-15):** every ``guardrails`` PII regex quantifier is now itself
@@ -1823,7 +1836,11 @@ StreamEvent = StreamStage | StreamStep | StreamToken | StreamResult
 # _LOOKBEHIND_CHARS`` is therefore no longer merely a realistic-case design choice -- every
 # PII pattern's own worst case is PROVABLY inside the window, the same guarantee the canary
 # token already had. The existing whole-answer check below remains the backstop either way.
-_LOOKBEHIND_CHARS = 128
+# **L8 fix (2026-12-22, block `sec-small-1`):** ``guardrails._EMAIL_RE``'s first domain label
+# was raised from 30 to 63 characters (RFC 1035's own DNS label limit), moving
+# ``MAX_PII_MATCH_CHARS`` from 127 to 160 -- past the old 128 window. Raised to 161 here (same
+# 1-char margin as before) so the import-time assert below keeps holding.
+_LOOKBEHIND_CHARS = 161
 # Fails at import time, not just in a test, if a future regex edit widens
 # ``guardrails.MAX_PII_MATCH_CHARS`` past this window without updating both.
 assert (
@@ -2093,6 +2110,20 @@ def _stream_answer_tokens(
     finally:
         if stream_start is not None and not token_stream_recorded:
             timing.record_step("generating", "token_stream", time.perf_counter() - stream_start)
+        # Both providers report `usage` only in their FINAL streamed
+        # chunk (llm.py), so a stream cut short by an exception or a client disconnect
+        # (GeneratorExit thrown into whichever `yield` above is suspended) never fills it —
+        # `usage.total_tokens` would stay 0 even though a real generation call was made and
+        # billed by the provider. This `finally` runs on every exit from this generator
+        # (success, raised exception, GeneratorExit alike), so it is the one reliable place
+        # to charge an estimate instead of silently charging nothing: prompt length (chars/4,
+        # same convention as `_estimate_prompt_tokens`) plus this call's own `max_tokens`
+        # bound. Deliberately an approximation, not a reconstruction of the real cost — see
+        # the ADR note for the known over/under-charge bias.
+        if usage.total_tokens == 0:
+            usage.prompt_tokens = _estimate_prompt_tokens(messages)
+            usage.completion_tokens = max_tokens or 0
+            usage.estimated = True
 
 
 def answer_question_stream(
@@ -2107,8 +2138,18 @@ def answer_question_stream(
     summary: str | None = None,
     last_turn: str | None = None,
     previous_intent: str | None = None,
+    usage: Usage | None = None,
 ) -> Iterator[StreamEvent]:
     """Streaming RAG: emit stage/token events, then a final grounded (or abstained) result.
+
+    ``usage``: optional, additive, default ``None`` — when a caller
+    passes its own :class:`Usage` instance, every generation/groundedness call in this turn
+    fills THAT object directly (it is the one threaded into ``_stream_answer_tokens`` /
+    ``_check_groundedness_counted`` below), so the caller still sees whatever was billed so
+    far even if this generator is interrupted before yielding a final ``StreamResult`` — the
+    caller's object is mutated in place, not just returned once at the end. ``answer_question``
+    and the eval runner do not pass it and are unaffected (a fresh, private ``Usage()`` is
+    created here exactly as before).
 
     Mirrors ``answer_question`` but yields progress so the UI can show what is happening
     and stream the answer. ``answer_question`` itself is left untouched (eval gate) and
@@ -2207,7 +2248,7 @@ def answer_question_stream(
     settings = get_settings()
     top_n = top_n or settings.rerank_top_n
     chat = chat or make_chat_client()
-    usage = Usage()
+    usage = usage if usage is not None else Usage()
 
     with timing.recorder(streaming=True, on_stage=observe_stage, on_step=observe_step):
         yield StreamStage(stage="classifying")

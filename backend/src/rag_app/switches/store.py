@@ -30,6 +30,7 @@ from typing import Literal
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from rag_app.alerts.events import sanitise_free_text
 from rag_app.db.models import Switch
 from rag_app.rollout import ROLLOUT_MODES, RolloutMode, validate_rollout_target
 
@@ -52,6 +53,13 @@ TOGGLE_MODES: tuple[str, ...] = ("on", "off")
 ROLLOUT_CATEGORY: SwitchCategory = "rollout"
 
 MAX_PERCENTAGE = 100
+
+# ``reason`` is an admin-typed free-text field (``api.admin_requests``/``api.admin_switches``
+# both forward a request body straight through to :func:`set_switch`) with no caller-side
+# sanitisation of its own -- stripped and length-capped here, the one place every caller
+# (including this module's internal, caller-controlled callers) goes through, same reused
+# control/line-break/bidi denylist as ``rag_app.alerts.events``'s own kind/detail fields.
+_MAX_REASON_LEN = 500
 
 
 class SwitchValidationError(ValueError):
@@ -220,7 +228,11 @@ def set_switch(
     """Validates FIRST (raises :class:`SwitchValidationError`/``RolloutValidationError``,
     never writes a row that fails), then upserts by ``switch_id`` (its own unique
     constraint). Caller commits and audits (``rag_app.admin_audit.record_admin_action``) in
-    the same transaction -- see this module's own docstring."""
+    the same transaction -- see this module's own docstring.
+
+    ``reason`` is sanitised (control/line-break/bidi chars stripped, length capped at
+    :data:`_MAX_REASON_LEN`) before it reaches the row -- the admin-typed free text never
+    reaches a DB column, a future log line or an audit row unescaped."""
     _validate(
         switch_id=switch_id, category=category, mode=mode, percentage=percentage, groups=groups
     )
@@ -233,7 +245,7 @@ def set_switch(
     row.mode = mode
     row.percentage = percentage
     row.groups = list(groups) if groups else None
-    row.reason = reason
+    row.reason = sanitise_free_text(reason, max_len=_MAX_REASON_LEN) if reason is not None else None
     row.admin_user_id = admin_user_id
     row.expires_at = expires_at
     row.updated_at = now
