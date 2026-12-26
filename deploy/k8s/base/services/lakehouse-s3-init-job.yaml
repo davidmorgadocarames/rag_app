@@ -1,0 +1,72 @@
+# Runs `s3_objlock.py init-plain-bucket` once, creating the `lakehouse` bucket (plain, no
+# Object Lock -- Delta needs normal overwrite/delete semantics) with the sealed `lakehouse`
+# identity (lakehouse-credentials), before anything else tries to write to it. Idempotent (see
+# cmd_init_plain_bucket). Same convention as ../backup/objlock-init-job.yaml (slim `jobs` image,
+# python3 + the repo's own s3_objlock.py via a ConfigMap, no new image to build/maintain) --
+# including the SAME boundary that Job already documents: the `jobs` image is still a
+# placeholder, so this Job will not actually complete in-cluster until a real `jobs` image
+# exists. Until then, the manual host-side `kubectl port-forward` + `init-plain-bucket` command
+# in scripts/k8s/seal-lakehouse-identity.sh's own header comment is the real way to create the
+# bucket (same workaround deploy-local.sh's `k8s_ensure_backup_bucket()` already uses for the
+# backup bucket, for the identical reason). Committed here for parity/completeness, not wired
+# into deploy-local.sh (kept small/untouched on purpose -- that script is being rewritten
+# elsewhere and is still in flight).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lakehouse-s3-bucket-init
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: lakehouse-s3-bucket-init
+    app.kubernetes.io/part-of: secrag
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lakehouse-s3-bucket-init
+        app.kubernetes.io/part-of: secrag
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: lakehouse-s3-bucket-init
+          image: secrag-registry:5050/secrag/jobs:placeholder
+          command:
+            - python
+            - /secrag/scripts/backup/local/s3_objlock.py
+            - init-plain-bucket
+            - --endpoint=http://lakehouse-s3.secrag.svc.cluster.local:8333
+            - --bucket=lakehouse
+          env:
+            - name: ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: lakehouse-credentials
+                  key: ACCESS_KEY_ID
+            - name: SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lakehouse-credentials
+                  key: SECRET_ACCESS_KEY
+          volumeMounts:
+            - name: lakehouse-init-script
+              mountPath: /secrag/scripts/backup/local/s3_objlock.py
+              subPath: s3_objlock.py
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: lakehouse-init-script
+          configMap:
+            name: lakehouse-init-scripts
+            defaultMode: 0555

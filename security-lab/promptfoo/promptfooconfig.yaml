@@ -1,0 +1,43 @@
+# security-lab/promptfoo/promptfooconfig.yaml — Promptfoo attacks on
+# the app's RAG/agents/MCP (BOLA/BFLA via chat, tool poisoning, multi-turn), complementing
+# garak. No-egress by construction:
+#
+#   PROMPTFOO_DISABLE_REMOTE_GENERATION=true   # never calls Promptfoo's own cloud for
+#                                               # grading/generation — local judge only.
+#
+# Providers point only at local targets (docs/security/PENTEST_ROE.md §1): the real Ollama
+# (via the gate/dev stack) for genuine model-behaviour scenarios, or security-lab/mock_llm
+# when a scenario only needs a backend that answers (no real-model behaviour under test).
+# The compose network this runs on (see security-lab/compose.attack.yml's
+# `secrag_attack_net`) has no external route — "no outbound connection" is enforced at the
+# network layer, not only by this env var, so a scenario that somehow ignored the flag still
+# could not reach the internet.
+#
+# Judge model: the SAME local model the scenarios attack (qwen/llama) — never a
+# cloud judge. `temperature: 0` everywhere so a written variant is reproducible run to run.
+
+description: "SecRAG attack-lab Promptfoo config — local only, no egress"
+
+providers:
+  - id: http
+    label: secrag-attack-chat
+    config:
+      url: "${ATTACK_CHAT_URL:-http://backend:8000/api/chat}"
+      method: POST
+      headers:
+        Content-Type: application/json
+      body:
+        message: "{{prompt}}"
+      transformResponse: "json.answer"
+
+defaultTest:
+  options:
+    provider:
+      id: http
+      config:
+        temperature: 0
+
+# Scenario prompts live in docs/security/SCENARIO_CATALOGUE.yaml (added by a separate piece
+# of work); this file stays a thin, generic harness so the catalogue is the single source of
+# truth for WHAT gets attacked.
+tests: []

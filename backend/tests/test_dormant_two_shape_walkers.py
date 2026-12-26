@@ -72,6 +72,11 @@ _NOT_OWNED_OBJECT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
         # owner -- `user_id` names the target account being configured, never the requester).
         ("GET", "/admin/doc-bucket/{user_id}"),
         ("PUT", "/admin/doc-bucket/{user_id}/{channel}"),
+        # T21.1.3 (block 21-B): see test_ownership_route_walker.py's own copy of these three
+        # entries for the full reason (admin-only, no per-requester owner).
+        ("POST", "/admin/users/{user_id}/departments"),
+        ("POST", "/admin/users/{user_id}/departments/{department_id}/approve"),
+        ("DELETE", "/admin/users/{user_id}/departments/{department_id}"),
     }
 )
 

@@ -25,6 +25,46 @@ wait, or raise `GATE_LOCK_TIMEOUT` if you know the run ahead of you is long. Ove
 `GATE_LOCK_FILE` only for isolated testing (see `backend/tests/test_gate_script.py`), never
 in normal use.
 
+## The `--timing` lane (load-sensitive steps)
+
+`erasure-scale` and `latency` assert against measured wall-clock time, so a busy machine
+can make a correct commit FAIL for no code reason. They stay in `--full`/`--only` as before,
+but they are also their own step class, run on their own with `scripts/gate.sh --timing`:
+
+- refuses to start (clear message, non-zero exit) if the 1-min load average is already above
+  `GATE_TIMING_MAX_LOAD` (default 4; raise it on a deliberately busier box);
+- aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code `4` — never `0`/PASS) if the
+  load average rises past that threshold between steps;
+- records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under
+  `~/.cache/secrag/timing-lane.state`; `scripts/gate.sh --timing-status` prints it, and
+  `scripts/gate.sh --timing-check <commit-ish>` fails unless the last recorded result is a
+  `PASS` on a commit that is an ancestor of (or equal to) the one given.
+
+Run it when the machine is otherwise idle (it takes the same shared gate lock as every other
+mode, so it still queues behind a running `--full`). `scripts/gate.sh --full --no-timing`
+skips the timing class entirely — a merge train uses this so a timing false-FAIL never
+forces a full re-run; plain `scripts/gate.sh --full` is unchanged and still runs every step.
+`erasure-scale`/`latency` run before the LLM-heavy steps (`eval`, `adversarial-eval`,
+`restart-check`) in `--full`'s own step order, so the machine is still at its pre-`eval` load
+when either one measures wall-clock time.
+
+## The heavy-step cache (`--cache`)
+
+A handful of steps are expensive but only ever care about a small, declared set of files:
+`eval` (the RAG exam — prompts, retrieval, the model, the corpus), `zap-baseline`/
+`security-headers` (the frontend + the HTTP surface it reaches), `restart-check` (the backend
+image end to end) and `backup-drill` (the encrypt/restore round-trip), plus the live `--k8s`
+steps. `scripts/gate_cache.py` hashes each one's own fingerprint (plus `scripts/gate.sh`
+itself, the dependency lockfiles and `backend/migrations/**`, which affect every step) against
+the current tree; `scripts/gate.sh ... --cache` reuses the last recorded `PASS` for an
+unchanged fingerprint instead of running the step again (printed as `PASS (reused from
+<sha>)`), and also runs only `ci-parity` in `--full`/`--final` (never the duplicate `pytest`
+step — the same test suite). This is **off by default**: a plain `--full`/`--only`/`--final`
+run, including a developer's own `--fast`, never touches the cache at all. `--no-cache` always
+wins over `--cache`, even given together — nothing is ever skipped, and `pytest` is never
+dropped. The mandatory check before a push to `main` and at a phase close is always
+`scripts/gate.sh --full --no-cache`.
+
 ## Per-worktree dev stack (T13.20.8)
 
 The dev stack's database lives in ONE fixed, external Docker volume, `rag_ia_pgdata`

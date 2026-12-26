@@ -21,6 +21,15 @@
 // A real 4xx (401/403/404/422/429/...) is never any of the above and must never be treated as
 // "waking up".
 //
+// FE-M4 (bugs-now, 2026-12-23): the browser's own `fetch()` to the BFF route ALSO rejects
+// with no response at all after the request has already reached the BFF and been forwarded
+// -- a connection reset or network change mid-flight, an HTTP/2 GOAWAY, the BFF process
+// itself restarting while it waits for headers, a mobile network handover. In every one of
+// those cases the backend may already be mid-processing a non-idempotent call. The ONLY
+// signal that actually proves "never reached the backend" is the BFF's OWN 502 `upstream
+// unreachable` body (classified "safe" below) -- a bare rejection from the browser's `fetch`
+// itself is classified "unsafe" instead, exactly like a BFF timeout/pass-through.
+//
 // Idempotency policy (the "explain your choice" the block's prompt asks for):
 //   - "safe" (provably never reached the backend) -> ALWAYS retried automatically, with
 //     backoff, up to a bounded total budget, whatever the HTTP method.
@@ -38,11 +47,14 @@ export type WakeClass = "none" | "safe" | "unsafe";
 
 /**
  * Classify a failed BFF response. `status === null` means the client's own `fetch()` to the
- * BFF route itself rejected (no HTTP response at all) -- the BFF route handler never even
- * started, so nothing reached the backend either: always "safe".
+ * BFF route itself rejected (no HTTP response at all). FE-M4: this does NOT prove the BFF
+ * route handler never started -- a connection reset or similar can happen after the request
+ * was already forwarded upstream -- so it is "unsafe", never "safe" (see this module's own
+ * header comment for the full reasoning; only the BFF's own `upstream unreachable` 502 is a
+ * real proof of "never reached the backend").
  */
 export function classifyWakeSignal(status: number | null, detail: string | null): WakeClass {
-  if (status === null) return "safe";
+  if (status === null) return "unsafe";
   if (status !== 502 && status !== 503 && status !== 504) return "none";
   if (status === 502 && detail === "upstream unreachable") return "safe";
   return "unsafe";

@@ -13,6 +13,13 @@
 import { allowedFeatureRoutes } from "./bffRoutesFeatures.ts";
 import { type Stage } from "./stage.ts";
 
+// T15.11.3 (15-H-containers): server-only guard -- see bffConfig.ts's own comment for the
+// full reasoning. This file's own allow-list is not itself a secret, but it is part of the
+// BFF's trust boundary and must only ever run server-side like every other bff*.ts module.
+if (typeof window !== "undefined") {
+  throw new Error("bffRoutes.ts is server-only and must never run in the browser");
+}
+
 export interface AllowedRoute {
   method: string;
   pattern: RegExp;
@@ -98,6 +105,14 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "GET", pattern: /^\/admin\/switches$/ },
   { method: "POST", pattern: /^\/admin\/switches$/ },
   { method: "DELETE", pattern: /^\/admin\/switches\/[^/]+$/ },
+  // T21.1.1/T21.1.3 (block 21-B): departments + the "Users & departments" admin page --
+  // same discipline as every other admin route above (require_permission[_and_mfa] + CSRF
+  // on the backend; this allow-list only decides what reaches it at all).
+  { method: "GET", pattern: /^\/admin\/departments$/ },
+  { method: "GET", pattern: /^\/admin\/users$/ },
+  { method: "POST", pattern: /^\/admin\/users\/[^/]+\/departments$/ },
+  { method: "POST", pattern: /^\/admin\/users\/[^/]+\/departments\/[^/]+\/approve$/ },
+  { method: "DELETE", pattern: /^\/admin\/users\/[^/]+\/departments\/[^/]+$/ },
 ];
 
 /** Whether ``method path`` (upstream path, no "/api" prefix) is on the allow-list.

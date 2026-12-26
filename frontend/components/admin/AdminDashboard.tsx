@@ -29,9 +29,10 @@ import {
   type AdminEvalResponse,
   type AdminFeaturesResponse,
   type AdminLatencyResponse,
+  ApiError,
   type FeatureHealthOut,
 } from "@/lib/api";
-import { auditNavTag } from "@/lib/adminAudit";
+import { auditNavTag, shouldAutoLoadAudit } from "@/lib/adminAudit";
 import {
   alertSeverityCounts,
   chatLatencySummary,
@@ -55,6 +56,7 @@ import ErasurePanel from "./ErasurePanel";
 import FeatureDrawer from "./FeatureDrawer";
 import InactiveAccountsPanel from "./InactiveAccountsPanel";
 import LatencyPanel from "./LatencyPanel";
+import ModelsPanel from "./ModelsPanel";
 import QualityPanel from "./QualityPanel";
 import RequestsPanel from "./RequestsPanel";
 import StatusBadge from "./StatusBadge";
@@ -64,6 +66,20 @@ import TriagePanel from "./TriagePanel";
 // Azure (T13.4.2): low frequency + a manual "Refresh now" button, never a tight loop --
 // Container Apps scale-to-zero + internal ingress make this the server-side-decided mode.
 const POLL_INTERVAL_MS = 60_000;
+
+// FE-M3 (bugs-now, 2026-12-23): same message/shape as SwitchesPanel.tsx/RequestsPanel.tsx/
+// DocBucketPanel.tsx's own `stepUpAwareMessage` (not shared via import -- each panel keeps
+// its own small, independently-styled copy, same precedent those three already set).
+const STEP_UP_MESSAGE =
+  "Admin routes require a fresh two-factor step-up. Verify again in Account security, then retry.";
+
+function stepUpAwareMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) return STEP_UP_MESSAGE;
+    return err.message;
+  }
+  return "Something went wrong.";
+}
 
 interface AdminDashboardProps {
   initial: AdminFeaturesResponse;
@@ -89,6 +105,9 @@ type Section =
   // stage "dormant" below, same reason as dummy-feature (no consumer, no real
   // account-type signal yet) but a REAL panel/routes once previewed, not a fixture.
   | "doc-bucket"
+  // The model catalogue's admin read-only list -- `stage: "dormant"` below, same reason as
+  // doc-bucket just above: the backend routes this panel calls are themselves dormant.
+  | "models"
   // T15.10.1: the dummy feature's own admin-section fixture (stage "dormant" below) --
   // proves SECTION_DEFS filters a dormant entry out of the nav exactly like a dormant
   // backend route/BFF fragment, never rendered in the normal (previewAll=false) shape.
@@ -120,6 +139,7 @@ const SECTION_DEFS: { key: Section; label: string; stage: Stage }[] = [
   // (17-doc-gen/17-mcp-docgen), so there is nothing for an admin to usefully configure
   // ahead of real traffic; the backend routes it calls are themselves stage="dormant".
   { key: "doc-bucket", label: "Doc bucket", stage: "dormant" },
+  { key: "models", label: "Models", stage: "dormant" },
   { key: "dummy-feature", label: "Dummy feature", stage: "dormant" },
 ];
 
@@ -286,6 +306,9 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
   // after an action, not the eager initial-load effect every other section uses).
   const [auditEvents, setAuditEvents] = useState<AdminAuditEventsResponse | null>(null);
   const [auditLoading, setAuditLoading] = useState(false);
+  // FE-M3 (bugs-now, 2026-12-23): set on a failed `refreshAudit()`, cleared on success --
+  // the lazy-load effect below stops retrying once this is non-null (see its own comment).
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [alerts, setAlerts] = useState<AdminAlertOut[]>(initial.alerts ?? []);
   const [banner, setBanner] = useState<string | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -366,30 +389,38 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
   // T15.3.6 (15-C-fix): no `onWaking`/`onRecovered` wiring here on purpose -- this section
   // is opened occasionally, never part of the page-load wake-up race the trio below guards
   // (deliberately NOT using the shared `wake` banner for a section nobody is staring at on
-  // first paint); a failure here just leaves the panel's own "Refreshing..." state cleared,
-  // with nothing new rendered, same as any other ordinary fetch failure.
+  // first paint); a failure here sets `auditError` (FE-M3) instead of rendering nothing new.
   const refreshAudit = useCallback(async () => {
     setAuditLoading(true);
     try {
-      setAuditEvents(await adminAuditEvents());
+      const events = await adminAuditEvents();
+      setAuditEvents(events);
+      setAuditError(null);
+    } catch (err) {
+      // FE-M3 (bugs-now, 2026-12-23): without this catch, the rejection was unhandled AND
+      // `auditEvents` stayed `null` -- the lazy-load effect below re-ran on every
+      // auditLoading true->false flip, at round-trip speed, for as long as the Audit tab
+      // stayed open (a step-up-expired admin, or a 429/403, retried forever).
+      setAuditError(stepUpAwareMessage(err));
     } finally {
       setAuditLoading(false);
     }
   }, []);
 
   // Lazy load: the FIRST time the Audit nav item is opened, never before (and never again
-  // automatically after that -- the panel's own "Refresh" button covers a manual re-fetch).
+  // automatically after that -- the panel's own "Refresh" button covers a manual re-fetch,
+  // and a failed attempt stays failed until that explicit retry -- see `auditError` above).
   useEffect(() => {
-    if (section === "audit" && auditEvents === null && !auditLoading) {
+    if (shouldAutoLoadAudit(section, auditEvents, auditLoading, auditError)) {
       // T15.5.2 (Next 16 upgrade, eslint-plugin-react-hooks v7): deliberate lazy-load-once
       // effect (see the comment above) -- `refreshAudit` sets `auditLoading` synchronously as
       // its own in-flight guard, which the new `set-state-in-effect` rule's static analysis
-      // flags; the `auditLoading` guard in this effect's own condition already prevents a
-      // render loop. Accepted pattern, not a behaviour change.
+      // flags; `shouldAutoLoadAudit`'s own `loading`/`error` checks already prevent a render
+      // loop (FE-M3, lib/adminAudit.ts). Accepted pattern, not a behaviour change.
       // eslint-disable-next-line react-hooks/set-state-in-effect
       void refreshAudit();
     }
-  }, [section, auditEvents, auditLoading, refreshAudit]);
+  }, [section, auditEvents, auditLoading, auditError, refreshAudit]);
 
   // First client-side load (SSR only fetched /admin/features) -- regardless of live mode.
   // T13.9.1: wired to the same wake hooks as refreshAll, so a cold-start-shaped failure
@@ -519,6 +550,8 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
     // T17.3b.6: never shown in the normal shape (filtered out below) -- only reachable with
     // previewAll, same reason as dummy-feature right below.
     "doc-bucket": "dormant",
+    // Same "never shown in the normal shape" reason as doc-bucket just above.
+    models: "dormant",
     // T15.10.1: never shown in the normal shape (filtered out below) -- only reachable with
     // previewAll.
     "dummy-feature": "dormant",
@@ -653,6 +686,17 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
               Defence lab appears only on a local stack; it is hidden on Azure.
             </p>
           )}
+          {/* T21.1.3 (block 21-B): its own page (app/admin/departments/**), not an in-place
+              section -- a plain nav link rather than a new SECTION_DEFS entry so this file
+              does not grow a `section === "departments"` branch for a page that already
+              does its own SSR guard + data load. */}
+          <a
+            href="/admin/departments"
+            data-testid="admin-nav-departments"
+            className="flex min-h-11 items-center rounded-admin-nav px-3 py-2 text-left text-sm text-vault-steel-light hover:text-vault-amber-bright"
+          >
+            Users &amp; departments
+          </a>
         </nav>
 
         <div className="flex min-w-0 flex-1 flex-col gap-4">
@@ -681,7 +725,12 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
             <ErasurePanel erasure={erasure} onChanged={refreshErasure} />
           )}
           {section === "audit" && (
-            <AuditPanel events={auditEvents} loading={auditLoading} onRefresh={refreshAudit} />
+            <AuditPanel
+              events={auditEvents}
+              loading={auditLoading}
+              error={auditError}
+              onRefresh={refreshAudit}
+            />
           )}
           {section === "accounts" && <AccountsPanel />}
           {section === "switches" && <SwitchesPanel />}
@@ -692,6 +741,7 @@ export default function AdminDashboard({ initial, previewAll = false }: AdminDas
               the nav) outside previewAll, same as the dummy-feature fixture right below, but
               this one is a real panel making real (dormant) backend calls once previewed. */}
           {section === "doc-bucket" && <DocBucketPanel />}
+          {section === "models" && <ModelsPanel />}
           {/* T15.10.1: the dummy feature's fixture panel -- stage "dormant", never reachable
               (and never in the nav) outside previewAll; proves the section filter above has
               teeth without needing a real backend call. */}

@@ -265,13 +265,16 @@ removed — the function itself stays (the eval runner/CLI/tests still call it d
 it has no HTTP route of its own any more; `/chat/stream` is the only chat entry point.
 
 **Write** (`assistant.memory.summarize_turn`, T14.2.6): one bounded `chat_json` call against
-`ConversationSummary {topics, entities, owasp_version, open_questions}` (≤
+`ConversationSummary {topics, entities, open_questions}` (≤
 `MEMORY_SUMMARY_MAX_TOKENS` ≈ 300 tokens, `num_ctx=settings.num_ctx_answer` — same reused
 pattern as the router/chit-chat calls, §6.2's own "no new num_ctx setting" decision), merging
 the PREVIOUS summary + the last turn + the turn just answered. Runs **after** the final
 answer is already persisted (`_persist_message`), **before** the stream's own `done`/`error`
 event closes the turn (T14.2.6's own ordering requirement) — so a memory-write failure can
-never turn an already-successful answer into a failed stream.
+never turn an already-successful answer into a failed stream. `active_topics`/`recent_topics`/
+`scope`/`last_intent` are a SEPARATE, always-run update computed by code from the raw
+message, in `api.conversations._update_conversation_summary` — refreshed even when the LLM
+call above fails or is dropped.
 
 **Skipped on an exact fast-path turn (14-C1-fix, DA-14-C1 finding 1).** Both call sites
 (`api.conversations._chat_events`/`eval.runner.evaluate_dialogues`) skip this call entirely
