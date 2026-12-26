@@ -37,7 +37,7 @@
 advisory = "GHSA-rr9w-vmjp-9cg9"  # alias of CVE-2026-137940
 package = "pillow"
 ecosystem = "pypi"
-reason = "Pillow is a dev-only dependency (backend/requirements-dev.txt) for eval/enterprise/generate_images.py's E7 image fixtures -- never imported by the shipped backend/src/rag_app tree. The advisory needs ImageMath.lambda_eval on a mode-I image derived from a crafted TIFF with a -1 divisor; generate_images.py never imports PIL.ImageMath and never opens or writes a TIFF (it only reads seed JSONL and writes PNG via Image.save), so the vulnerable path is not reachable even within this dev-only script. No fixed Pillow release exists yet -- 13.0.0, the latest, is still listed last_affected by the advisory."
+reason = "PERMANENT (no fixed version published; 13.0.0, the latest, is still listed last_affected by the advisory). ImageMath.lambda_eval divide/modulo INT32_MIN / -1 overflow on a mode-I image derived from a crafted TIFF. Not reachable: Pillow is a dev-only dependency (backend/requirements-dev.txt) for eval/enterprise/generate_images.py's E7 image fixtures, never imported by the shipped backend/src/rag_app tree, and generate_images.py never imports PIL.ImageMath and never opens or writes a TIFF (it only reads seed JSONL and writes PNG via Image.save). Re-review at the date or when a fix is published."
 severity = "medium"
 added = 2026-12-25
 expires = 2027-03-20
