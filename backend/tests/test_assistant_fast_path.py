@@ -267,6 +267,38 @@ def test_generate_chitchat_reply_answers_a_joke_naming_a_security_topic_with_no_
     assert chat.messages is None
 
 
+# --- Identity/capability/privacy questions never reach the LLM either -- same precedent as
+# the joke check above. Fails on the old code: ``_FakeChat()`` (no ``reply``) would raise
+# ``AssertionError`` the moment ``.chat()`` were actually called.
+
+
+def test_generate_chitchat_reply_answers_an_identity_question_without_any_llm_call() -> None:
+    from rag_app.assistant.identity import identity_reply
+
+    chat = _FakeChat()  # would raise AssertionError if .chat() were ever called
+    reply = generate_chitchat_reply(chat, "Who are you?", "en")  # type: ignore[arg-type]
+    assert reply == identity_reply("en")
+    assert chat.messages is None
+
+
+def test_generate_chitchat_reply_answers_a_capabilities_question_without_any_llm_call() -> None:
+    from rag_app.assistant.identity import capabilities_reply
+
+    chat = _FakeChat()
+    reply = generate_chitchat_reply(chat, "¿Qué puedes hacer?", "es")  # type: ignore[arg-type]
+    assert reply == capabilities_reply("es")
+    assert chat.messages is None
+
+
+def test_generate_chitchat_reply_answers_a_privacy_question_without_any_llm_call() -> None:
+    from rag_app.assistant.identity import privacy_reply
+
+    chat = _FakeChat()
+    reply = generate_chitchat_reply(chat, "Is my data private?", "en")  # type: ignore[arg-type]
+    assert reply == privacy_reply("en")
+    assert chat.messages is None
+
+
 def test_generate_chitchat_reply_still_calls_the_llm_for_ordinary_small_talk() -> None:
     """Negative control: a non-joke chitchat message (e.g. plain small talk that reaches
     this function directly, bypassing the greeting/thanks/farewell regex fast path) is

@@ -118,6 +118,7 @@
 - Key source files: `backend/src/rag_app/retrieval.py`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/TRD.md`
+- Chat capability sentence (EN/ES): "answer questions grounded in {domain}, with citations" / "responder preguntas basándome en {domain}, con citas"
 
 **`rag-rerank`** -- Cross-encoder rerank
 
@@ -145,6 +146,7 @@
 - Key source files: `backend/src/rag_app/generation.py`
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/TRD.md`
+- Chat capability sentence (EN/ES): "tell you honestly when something is not covered in {domain}, instead of making an answer up" / "decirte con honestidad cuando algo no está cubierto en {domain}, en lugar de inventar una respuesta"
 
 **`rag-chitchat`** -- Chit-chat (incl. typo-tolerant small talk)
 
@@ -154,6 +156,7 @@
 - Key source files: `backend/src/rag_app/generation.py`
 - Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
 - Docs: `docs/TRD.md`
+- Chat capability sentence (EN/ES): "chat casually (greetings, thanks, small talk)" / "charlar de forma distendida (saludos, agradecimientos, charla informal)"
 
 **`rag-sse-token-usage`** -- Streaming answers (SSE) + token usage
 
@@ -163,6 +166,7 @@
 - Key source files: `backend/src/rag_app/api/app.py`, `frontend/lib/api.ts`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/TRD.md`
+- Chat capability sentence (EN/ES): "stream the answer live, as it is generated" / "mostrar la respuesta en directo, a medida que se genera"
 
 **`rag-agentic-router`** -- Agentic router (query-rewrite retry, CRAG-lite)
 
@@ -175,7 +179,7 @@
 
 **`rag-answer-cache`** -- Permission-safe answer cache (exact-match, keyed after retrieval)
 
-- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `15-P`
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `16b-P`
 - Prerequisites: none observable today -- see 'steps' below
 - User steps: inert end-to-end while dormant; backend/tests/test_cache*.py and backend/tests/security/test_answer_cache*.py exercise rag_app.cache directly (build_cache_key, check_eligibility, AnswerCache.get/put, answer_cache_lookup/answer_cache_store, extract_provider_cache_usage); backend/tests/test_generation.py's cache-wiring tests monkeypatch the stage to 'launched' to prove the real pipeline hits/misses correctly
 - Observable result: unit/security tests pass; ANSWER_CACHE_OUTCOME_TOTAL/ANSWER_CACHE_BYPASS_TOTAL counters move under those tests, never under real chat traffic until the feature is launched
@@ -197,6 +201,7 @@
 - Key source files: `backend/src/rag_app/assistant/core.py`, `backend/src/rag_app/assistant/router.py`, `backend/src/rag_app/assistant/fast_path.py`, `backend/src/rag_app/assistant/memory.py`, `backend/src/rag_app/assistant/replies.py`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/adr/adr_phase14_assistant.md`
+- Chat capability sentence (EN/ES): "remember the earlier part of this conversation, so you can ask a follow-up question" / "recordar la parte anterior de esta conversación, para que puedas hacer una pregunta de seguimiento"
 
 ### Quality
 
@@ -388,6 +393,7 @@
 - Key source files: `backend/src/rag_app/erasure.py`
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/adr/adr_phase06_gdpr_erasure.md`
+- Chat capability sentence (EN/ES): "delete your account and your data on request" / "eliminar tu cuenta y tus datos si lo solicitas"
 
 **`privacy-deletion-replay`** -- Deletion replay (restore safety)
 
@@ -488,9 +494,88 @@
 - Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
 - Docs: `docs/security/THREAT_MODEL.md`
 
+### Streaming
+
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `streaming-v2` | Streaming v2 (durable chat-turn tasks, SSE replay + stop) | 15 | enabled | dormant | N/A today -- no page of its own; dormant (X13), reachable only with create_app(preview_all=True) | `POST /stream/v2/chat` registered | — | read-only |
+
+**`streaming-v2`** -- Streaming v2 (durable chat-turn tasks, SSE replay + stop)
+
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `unset`
+- Prerequisites: auth; owns the conversation the task belongs to
+- User steps: POST /stream/v2/chat to start a task, GET /stream/v2/{task_id} to follow its SSE events (Last-Event-ID replay), POST /stream/v2/{task_id}/stop to cancel
+- Observable result: unit/API tests pass (backend/tests/test_stream_v2_api.py); a plain 404 on all three routes outside preview-all
+- Key source files: `backend/src/rag_app/api/features/stream_v2.py`, `backend/src/rag_app/streaming/runner.py`, `backend/src/rag_app/streaming/events.py`
+- Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
+- Docs: `docs/adr/adr_phase15_streaming_v2.md`
+
+### Models
+
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `models-catalog` | Model catalogue + per-conversation model choice | 15 | enabled | dormant | N/A today -- no page of its own; dormant (X13), reachable only with create_app(preview_all=True) | `GET /models` registered | — | read-only |
+
+**`models-catalog`** -- Model catalogue + per-conversation model choice
+
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `16b-P`
+- Prerequisites: auth; owns the conversation for the per-conversation routes
+- User steps: GET /models for the offered list; GET/PATCH /conversations/{conversation_id}/model to read/set a conversation's model
+- Observable result: unit/API tests pass; a plain 404 on all three routes outside preview-all
+- Key source files: `backend/src/rag_app/api/models.py`, `backend/src/rag_app/models_catalog/catalog.py`
+- Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
+- Docs: `docs/adr/adr_phase15_model_catalog.md`
+
+### Docgen
+
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `docgen-bucket` | Document-generation token bucket (admin-editable, web + MCP) | 17 | enabled | dormant | N/A today -- no page of its own; dormant (X13), reachable only with create_app(preview_all=True) | `GET /admin/doc-bucket/{user_id}` registered | — | read-only |
+
+**`docgen-bucket`** -- Document-generation token bucket (admin-editable, web + MCP)
+
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `17-P`
+- Prerequisites: auth; role=admin; MFA step-up; CSRF (for the write route)
+- User steps: GET /admin/doc-bucket/{user_id} to read both channels' state; PUT /admin/doc-bucket/{user_id}/{channel} to set custom capacity/refill limits
+- Observable result: unit/API tests pass; a plain 404 on both routes outside preview-all
+- Key source files: `backend/src/rag_app/api/features/doc_bucket.py`, `backend/src/rag_app/quota/doc_bucket.py`
+- Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
+- Docs: `docs/adr/adr_phase17_docgen_bucket.md`
+
+### Data
+
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `data-export` | GDPR/UK GDPR "export my data" (ZIP, one-use download link) | 15 | enabled | dormant | N/A today -- no page of its own; dormant (X13), reachable only with create_app(preview_all=True) | `POST /account/export` registered | — | mutating |
+
+**`data-export`** -- GDPR/UK GDPR "export my data" (ZIP, one-use download link)
+
+- **Dormant** (X13) -- not mounted/run in the normal shape; only visible with `preview_all=True`. launch_target: `15-P`
+- Prerequisites: auth; MFA step-up (request only)
+- User steps: POST /account/export to request a ZIP, GET /account/export/status to poll, GET /account/export/download?token=... to download once
+- Observable result: unit/API tests pass; a plain 404 on all three routes outside preview-all
+- Key source files: `backend/src/rag_app/api/data_export.py`, `backend/src/rag_app/privacy/export.py`
+- Remote-write mode: `mutating` (running its covering e2e spec(s) against a remote --base-url creates/changes real state -- needs --allow-remote-writes)
+- Docs: `docs/adr/adr_data_export.md`
+
+### Inactive
+
+| id | name | phase | status | stage | page | health/quality probe | e2e spec(s) | mode |
+|---|---|---|---|---|---|---|---|---|
+| `inactive-accounts` | Inactive-account lifecycle (warn / deactivate / crypto-erase) | 15 | enabled | launched | N/A -- no page of its own yet | `rag_app.accounts.inactivity` importable | — | read-only |
+
+**`inactive-accounts`** -- Inactive-account lifecycle (warn / deactivate / crypto-erase)
+
+- Prerequisites: auth for the self-service route; role=admin + MFA step-up + CSRF for the admin routes
+- User steps: GET /account/inactivity-notice (self); GET /admin/inactive/accounts and POST /admin/inactive/accounts/{user_id}/reactivate (admin)
+- Observable result: a warned account's notice is non-null; a reactivated account's notice clears
+- Key source files: `backend/src/rag_app/api/features/inactivity.py`, `backend/src/rag_app/accounts/inactivity.py`
+- Remote-write mode: `read-only` (safe to run against a remote --base-url with no extra flag)
+- Docs: `docs/adr/adr_phase15_inactive_accounts.md`
+
 ## Coverage: features with no e2e spec
 
-**25 of 42** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
+**30 of 47** registry entries have no covering `frontend/e2e/*.spec.ts` file today (backend-only infrastructure, CI/offline quality checks, or an Azure-only property -- not necessarily a gap, but every one below falls back to its own health/quality probe instead of a Playwright run):
 
 - `stack-health-endpoint` -- Liveness endpoint (/health)
 - `stack-postgres` -- Postgres
@@ -517,4 +602,9 @@
 - `browser-exposed-files` -- Exposed-files check (.git/.env/source maps never served)
 - `azure-internal-ingress` -- Internal ingress (backend has no public URL)
 - `auth-closed-signup` -- AUTH_MODE closed signup + admin-created accounts
+- `streaming-v2` -- Streaming v2 (durable chat-turn tasks, SSE replay + stop)
+- `models-catalog` -- Model catalogue + per-conversation model choice
+- `docgen-bucket` -- Document-generation token bucket (admin-editable, web + MCP)
+- `data-export` -- GDPR/UK GDPR "export my data" (ZIP, one-use download link)
+- `inactive-accounts` -- Inactive-account lifecycle (warn / deactivate / crypto-erase)
 

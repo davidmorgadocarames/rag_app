@@ -35,6 +35,17 @@ function every ``chitchat`` call site (``generation.answer_question``,
 putting the check here -- instead of in each of those three call sites -- keeps this block's
 footprint to this module plus ``assistant/replies.py`` (both already touched by the joke
 feature) rather than three additional, unplanned files.
+
+**Identity/capability/privacy questions:** same precedent, one more check first --
+:func:`rag_app.assistant.identity.classify_identity_question` catches an identity/capability/
+privacy question (including an adversarial override attempt) and returns the
+install's own fixed, deployment-profile-driven text, again with zero LLM call. Most of these
+never even reach this function in the first place -- ``assistant.core.understand`` already
+short-circuits them before the router, same spot ``match_fast_path`` does (see
+``assistant.identity``'s own module docstring) -- but checking here too means a question the
+router itself classifies ``chitchat`` (its own system prompt already treats "meta question
+about the assistant" as chitchat) still gets the fixed text, never a model-phrased one, even
+on the rare case where ``understand()``'s own regex missed it.
 """
 
 from __future__ import annotations
@@ -42,6 +53,12 @@ from __future__ import annotations
 import logging
 import re
 
+from rag_app.assistant.identity import (
+    capabilities_reply,
+    classify_identity_question,
+    identity_reply,
+    privacy_reply,
+)
 from rag_app.assistant.replies import is_joke_request, joke_reply
 from rag_app.config import get_settings
 from rag_app.llm import ChatClient, Message
@@ -223,7 +240,18 @@ def generate_chitchat_reply(chat: ChatClient, query: str, language: str) -> str:
 
     **DEC-148 (block chitchat-jokes):** a joke request (:func:`rag_app.assistant.replies.
     is_joke_request`) returns one of the app's own fixed jokes immediately, with no LLM call
-    at all -- checked first, before anything else in this function."""
+    at all -- checked first, before anything else in this function.
+
+    Checked before the joke request too -- an identity/capability/privacy question
+    (:func:`rag_app.assistant.identity.classify_identity_question`) returns the install's own
+    fixed text immediately, with no LLM call either."""
+    identity_kind = classify_identity_question(query)
+    if identity_kind == "identity":
+        return identity_reply(language)
+    if identity_kind == "capabilities":
+        return capabilities_reply(language)
+    if identity_kind == "privacy":
+        return privacy_reply(language)
     if is_joke_request(query):
         return joke_reply()
     system = _CHITCHAT_SYSTEM_ES if language == "es" else _CHITCHAT_SYSTEM_EN
