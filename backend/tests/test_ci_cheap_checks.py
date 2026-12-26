@@ -83,12 +83,12 @@ def test_cheap_checks_runs_the_vendored_crd_schema_tests_after_the_toolchain_ins
 
 
 def test_vendored_crd_schema_pytest_step_fails_closed_on_an_all_skipped_run() -> None:
-    """DA-kubeconform-offline-4: a plain `pytest -k vendored_crd_schema` run exits 0 both for
-    "all passed" AND for "0 failed, N skipped" (e.g. if kubeconform silently goes missing from
-    PATH in this job by some future mistake) -- a CI step that only checks the exit code would
-    stay green while testing nothing. The step must capture the pytest summary and fail
-    closed on either an all-skipped run or a 0-tests-collected run (pytest exit 5, caught by
-    `set -o pipefail` through the `tee`), never relying on pytest's own exit code alone."""
+    """A plain `pytest -k vendored_crd_schema` run exits 0 both for "all passed" AND for
+    "0 failed, N skipped" (e.g. if kubeconform silently goes missing from PATH in this job by
+    some future mistake) -- a CI step that only checks the exit code would stay green while
+    testing nothing. The step must capture the pytest summary and fail closed on either an
+    all-skipped run or a 0-tests-collected run (pytest exit 5, caught by `set -o pipefail`
+    through the `tee`), never relying on pytest's own exit code alone."""
     steps = _cheap_checks_steps()
     pytest_step = next(s for s in steps if "vendored_crd_schema" in s.get("run", ""))
     run = pytest_step["run"]

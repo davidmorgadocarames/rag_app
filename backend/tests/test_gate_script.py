@@ -554,12 +554,12 @@ def _load_close_objects():
 
 
 def test_close_objects_unit_behaviour_on_a_synthetic_schema() -> None:
-    """DA-kubeconform-offline-5: unit-level proof of close_objects()'s own behaviour (not
-    just the 4 real vendored files, which happen to have no patternProperties/definitions
-    today) -- nested objects get closed, an x-kubernetes-preserve-unknown-fields: true node
-    is itself left open but its own declared sub-properties are still visited, an existing
-    typed-map additionalProperties schema is left alone but its nested object schema is still
-    closed, and patternProperties/definitions/$defs values are recursed into and closed."""
+    """Unit-level proof of close_objects()'s own behaviour (not just the 4 real vendored
+    files, which happen to have no patternProperties/definitions today) -- nested objects
+    get closed, an x-kubernetes-preserve-unknown-fields: true node is itself left open but
+    its own declared sub-properties are still visited, an existing typed-map
+    additionalProperties schema is left alone but its nested object schema is still closed,
+    and patternProperties/definitions/$defs values are recursed into and closed."""
     close_objects = _load_close_objects()
     schema = {
         "type": "object",
