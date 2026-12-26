@@ -1135,6 +1135,19 @@ REGISTRY: tuple[FeatureEntry, ...] = (
         # `rag_app.security_signoff._GRANDFATHERED_IDS` alongside `auth-closed-signup`, not
         # given a real sign-off retroactively (see that module's own comment).
     ),
+    FeatureEntry(
+        id="sso",
+        name="Optional generic OIDC SSO (group -> department mapping, break-glass admin)",
+        phase="21",
+        status="enabled",
+        health_probe=route_probe("GET", "/auth/sso/login", preview_all=True),
+        metrics=("secrag_rate_limit_hits_total",),
+        router_tags=("sso",),
+        modules=("rag_app.api.sso", "rag_app.sso.oidc", "rag_app.sso.login", "rag_app.sso.state"),
+        docs="docs/SSO.md",
+        stage="dormant",
+        launch_target="21-P",
+    ),
 )
 
 # Every id ever passed to `rag_app.api.registry.register_router` that is deliberately NOT a

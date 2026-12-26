@@ -33,6 +33,7 @@
 | `hmac.new(..., hashlib.sha256)` | `csrf.py:38` | `CSRF_SECRET` | Double-submit CSRF token, bound to the session id |
 | `hmac.new(..., hashlib.sha256)` | `lockout.py:65` | `LOCKOUT_HMAC_SECRET` | Per-account lockout counter key, keyed by email (never the email itself) |
 | `hmac.new(..., hashlib.sha256)` | `email_abuse.py:102` | an in-process, randomly generated 256-bit salt (`secrets.token_bytes(32)`, `email_abuse.py:95` — never a setting, never persisted) | Hashes a recipient address for the per-process abuse-rate bucket |
+| `hashlib.sha256` (key derivation, `sso/state.py:26`) + `hmac.new(..., hashlib.sha256)` (`sso/state.py:33,44`) | `sso/state.py` | `DATA_MASTER_KEY`, domain-separated with a fixed label before use — never the master key's own bytes directly | Signs/verifies the short-lived, HttpOnly SSO login-attempt cookie (OAuth `state` + PKCE verifier + OIDC `nonce`) carried between `/auth/sso/login` and `/auth/sso/callback`; no server-side storage |
 
 `CSRF_SECRET`, `LOCKOUT_HMAC_SECRET` and `CLIENT_IP_HMAC_KEYS` are three DIFFERENT settings
 on purpose (domain separation between unrelated security boundaries — see
@@ -64,6 +65,7 @@ only) and re-hashes in place when the stored hash's own embedded parameters no l
 | `hashlib.sha256` | `security.py:47` | `hash_token`: stores a hash of verification/reset/session tokens, never the raw token | no (one-way; the token itself is the secret) |
 | `hashlib.sha256` | `security_signoff.py:65` | Sign-off source digest (audit trail, not a secret) | no |
 | `hashlib.sha256` | `eval/validate_groundedness.py:141,142` | Provenance fingerprint for a judge-validation report (verifier prompt text, labels-file bytes) — proves which prompt/labels build a report was produced against, not a secret | no |
+| `hashlib.sha256` | `sso/oidc.py:47` | PKCE `code_challenge` (RFC 7636 S256): a one-way transform of the random verifier below, sent to the IdP on `/auth/sso/login` | no — the verifier itself, never sent until the token exchange, is the secret |
 
 ## 6. CSPRNG token generation (`secrets` module)
 
@@ -75,6 +77,8 @@ only) and re-hashes in place when the stored hash's own embedded parameters no l
 | `secrets.token_hex(16)` | `config.py:605` | `canary_token` default (`Settings`, dev-only guard) | 128 |
 | `secrets.token_bytes(32)` | `email_abuse.py:95` | Per-process HMAC salt for recipient hashing (§3) | 256 |
 | `secrets.token_urlsafe(...)` / `secrets.token_hex(...)` | `admin.py:129`, `devtools/erasure_scale.py`, `devtools/negative_control.py` | Demo-account password; dev-only load-test/negative-control tool fixtures (throwaway emails, db names, in-process secrets for an isolated test database) — never reachable from the running API | n/a |
+| `secrets.token_urlsafe(32)` | `api/sso.py:76,77` | OAuth `state` parameter and OIDC `nonce`, generated fresh on every `/auth/sso/login` call | 256 each |
+| `secrets.token_urlsafe(PKCE_VERIFIER_BYTES)` | `sso/oidc.py:46` | PKCE code verifier (RFC 7636); `PKCE_VERIFIER_BYTES` is sized so the resulting base64url string meets the spec's 43-128 character range | n/a (byte count, not a fixed bit width) |
 
 **Not covered by the drift test's regex scan (documented limitation, see the ADR):**
 `mfa.py`'s `pyotp.random_base32()` (TOTP secret, 160 bits) and `secrets.choice` (MFA
