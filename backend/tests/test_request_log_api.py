@@ -74,12 +74,19 @@ def _admin_headers_and_id(
 ) -> tuple[dict[str, str], uuid.UUID]:
     """Same as :func:`_admin_headers` but also returns the created admin's own id -- the
     last-active-admin and self-block-ip guard tests below need to act AS that admin against
-    a request-log row that names the admin's own account/IP."""
+    a request-log row that names the admin's own account/IP.
+
+    T15.24.1: ``ensure_mfa_enrolled`` is unconditional, same as ``_admin_headers`` -- the
+    login-MFA gate refuses every route for an account with no enabled ``UserMfa`` row at all,
+    regardless of ``stepped_up``."""
+    from conftest import ensure_mfa_enrolled
+
     creds_email = f"reqpanel-admin-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, creds_email, "correct horse battery staple 9")
         admin_id = user.id
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, admin_id)
         if stepped_up:
             set_mfa_verified(session, raw)
         session.commit()
