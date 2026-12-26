@@ -17,12 +17,12 @@
 # admin identity is never mounted into any recurring Job/CronJob/Pod, only this one-off
 # install-time Job.
 #
-# DA-k8s-stale-jobs-1 fix round: same defect class the roles/migrate Jobs had (a pod stuck
-# ImagePullBackOff on the X1 placeholder image -- see this Job's own header above -- never
-# reaches a terminal condition, so it would run "forever" instead of failing). `roles-job.yaml`
-# sizes its own bound at 300s for "a handful of ... statements, no table scan; real runs finish
-# in seconds" -- this Job does the same shape of work (one bucket-policy init call, no table
-# scan, no large data movement), so the same bound applies.
+# Same unbounded-run gap the roles/migrate Jobs had (a pod stuck ImagePullBackOff on the X1
+# placeholder image -- see this Job's own header above -- never reaches a terminal condition,
+# so it would run "forever" instead of failing). `roles-job.yaml` sizes its own bound at 300s
+# for "a handful of ... statements, no table scan; real runs finish in seconds" -- this Job
+# does the same shape of work (one bucket-policy init call, no table scan, no large data
+# movement), so the same bound applies.
 apiVersion: batch/v1
 kind: Job
 metadata:

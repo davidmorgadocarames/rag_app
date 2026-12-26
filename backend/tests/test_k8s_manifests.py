@@ -8,8 +8,8 @@ nothing else ever removes it. Confirmed live: a stale ``migrate`` Job sat ``Imag
 for 95 minutes and fail-closed two unrelated ``deploy-local.sh`` runs on the shared cluster; the
 ``purge`` CronJob (``concurrencyPolicy: Forbid``) hit the same defect and silently missed every
 hourly run for 14 days because the controller still saw an "Active" run that would never finish.
-The same gap was then found (DA-k8s-stale-jobs-1) in three more manifests outside
-``deploy/k8s/base/jobs/**`` -- ``deploy/k8s/base/backup/objlock-init-job.yaml``,
+The same gap was then found in three more manifests outside ``deploy/k8s/base/jobs/**`` --
+``deploy/k8s/base/backup/objlock-init-job.yaml``,
 ``deploy/k8s/base/backup/objlock-drill-cronjob.yaml`` (also ``Forbid``, same live-risk class as
 ``purge``) and ``deploy/k8s/base/services/lakehouse-s3-init-job.yaml``.
 
@@ -142,10 +142,10 @@ def test_forbid_cronjobs_also_set_a_starting_deadline_seconds() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Overlay-rendered coverage (DA-k8s-stale-jobs-1): every Job/CronJob kustomize actually
-# assembles for a real overlay build, from the WHOLE deploy/k8s/base/** tree -- not just
-# JOBS_DIR. Catches a future Job/CronJob added anywhere in the base with no deadline, even if
-# it is never placed under deploy/k8s/base/jobs/.
+# Overlay-rendered coverage: every Job/CronJob kustomize actually assembles for a real overlay
+# build, from the WHOLE deploy/k8s/base/** tree -- not just JOBS_DIR. Catches a future
+# Job/CronJob added anywhere in the base with no deadline, even if it is never placed under
+# deploy/k8s/base/jobs/.
 # ---------------------------------------------------------------------------
 
 
