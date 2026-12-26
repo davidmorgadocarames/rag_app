@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
-from sqlalchemy import Engine, create_engine, event, func, select, text
+from sqlalchemy import Engine, create_engine, event, func, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -452,6 +452,128 @@ def test_a_lock_timeout_on_delete_account_is_a_retryable_503(
     assert state["keys"] == 1 and state["tombstone"] is None  # nothing changed
     assert client.get("/auth/me", headers=auth).status_code == 200  # still signed in
     assert client.delete("/account", headers=auth).status_code == 202
+
+
+def _make_admin(engine: Engine) -> uuid.UUID:
+    from rag_app.db.models import User
+    from rag_app.security import hash_password
+
+    with Session(engine) as session:
+        user = User(
+            email=f"admin-{uuid.uuid4().hex[:10]}@example.test",
+            password_hash=hash_password("correct horse battery"),
+            role="admin",
+        )
+        session.add(user)
+        session.flush()
+        session.commit()
+        return user.id
+
+
+def _retire_every_live_admin(engine: Engine) -> None:
+    """Test-only clean slate for the last-admin-guard tests below -- same helper and same
+    reasoning as ``backend/tests/security/test_admin_api.py``'s own copy: ``db_url`` is
+    session-scoped (one physical database for the whole pytest run), so earlier tests have
+    already created admin accounts that are still live. Marks them ``deleted_at`` only (NOT
+    a real erasure: no email scrub, no session revoke) so "only remaining admin" is
+    deterministic regardless of execution order."""
+    from rag_app.db.models import User
+
+    with Session(engine) as session:
+        session.execute(
+            update(User)
+            .where(User.role == "admin", User.deleted_at.is_(None))
+            .values(deleted_at=dt.datetime.now(dt.UTC))
+        )
+        session.commit()
+
+
+@pytest.mark.db
+def test_delete_account_409s_when_the_caller_is_the_only_remaining_admin(
+    db_engine: Engine, master_key: str
+) -> None:
+    """Security review 2026-12-22 M2: self-service erasure (``DELETE /account``) used to let
+    the last admin erase themselves with no recovery path left (only the offline
+    ``rag_app.admin`` CLI). Same 409, same wording as
+    ``rag_app.api.admin.admin_erase_user``'s own DEC-033 guard -- this fails on the old
+    code (no guard existed in ``delete_account`` at all)."""
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers
+    from rag_app.api.app import create_app
+
+    _retire_every_live_admin(db_engine)  # only THIS admin stays live
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    client = TestClient(create_app())
+
+    response = client.delete("/account", headers=auth)
+    assert response.status_code == 409, response.text
+    assert "only remaining admin" in response.json()["detail"]
+
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is None  # nothing changed
+    assert client.get("/auth/me", headers=auth).status_code == 200  # still a live session
+
+
+@pytest.mark.db
+def test_delete_account_allows_an_admin_to_self_erase_while_another_admin_remains(
+    db_engine: Engine, master_key: str
+) -> None:
+    """The guard only ever counts how many LIVE admin rows are left (DEC-033's own rule,
+    shared via ``rag_app.switches.store.guard_last_live_admin``) -- self-erase stays allowed
+    whenever at least one OTHER admin remains."""
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers
+    from rag_app.api.app import create_app
+
+    _other_admin = _make_admin(db_engine)  # keeps at least one admin alive after this erase
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    client = TestClient(create_app())
+
+    response = client.delete("/account", headers=auth)
+    assert response.status_code == 202, response.text
+
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is not None
+
+
+@pytest.mark.db
+def test_a_lock_timeout_in_the_last_admin_guard_is_a_retryable_503(
+    db_engine: Engine, master_key: str
+) -> None:
+    """DA-sec-last-admin-3: the guard's ``FOR UPDATE`` runs inside the same DEC-035
+    503 + Retry-After handling as ``request_erasure`` (it used to sit before that ``try`` --
+    a lock timeout there was a 500 on the old code)."""
+    from fastapi.testclient import TestClient
+
+    from conftest import cookie_auth_headers
+    from rag_app.api.app import create_app
+
+    bystander_admin = _make_admin(db_engine)
+    admin_id = _make_admin(db_engine)
+    auth = cookie_auth_headers(db_engine, admin_id)
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    with db_engine.connect() as holder:
+        holder.begin()
+        holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": bystander_admin})
+        busy = client.delete("/account", headers=auth)
+        holder.rollback()
+    assert busy.status_code == 503, busy.text
+    assert busy.headers["Retry-After"] == str(erasure.ERASURE_RETRY_AFTER_SECONDS)
+    with db_engine.connect() as conn:
+        deleted_at = conn.execute(
+            text("SELECT deleted_at FROM users WHERE id = :u"), {"u": admin_id}
+        ).scalar_one()
+    assert deleted_at is None  # nothing changed
 
 
 @pytest.mark.db

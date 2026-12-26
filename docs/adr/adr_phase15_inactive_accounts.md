@@ -92,6 +92,39 @@ documented exception, flagged for a one-line relocation once that block merges.
   same row-lock-before-count shape as `run_inactivity_cycle`'s own guard and
   `rag_app.api.admin.admin_erase_user`'s DEC-033.
 
+**Fix round 2 (security review 2026-12-22 M2+L4, block `sec-last-admin`):**
+
+- **The last-active-admin guard moved into `rag_app.switches.store.set_switch` itself**
+  (`guard_last_active_admin`), raising `LastActiveAdminError` instead of each caller
+  re-implementing the same row-lock shape. `run_inactivity_cycle`'s own admin-deactivate step
+  (above) now just catches that exception instead of carrying its own copy of the lock/count
+  logic; the requests-panel `suspend_user` action (`rag_app.api.admin_requests`, which had NO
+  guard at all until now) inherits it for free too.
+- **"Reactivate" no longer lifts a security suspension.** Before this fix, inactivity
+  deactivation and an incident-response suspension (`/admin/switches`,
+  `/admin/requests/.../actions`) both wrote the exact same `accounts:suspend_user:<id>`
+  switch, so an admin triaging "expiring accounts" could silently undo an unrelated incident
+  suspension. `rag_app.accounts.inactivity.reactivate_account` now refuses (raises
+  `SecuritySuspensionError`, surfaced as 409) when the live switch's `admin_user_id` is not
+  `None` — this module's own `_set_system_switch` always writes `admin_user_id=None`, so a
+  human-engaged suspension (always a non-null `admin_user_id`) is distinguishable without a
+  new switch id or a migration.
+- **Fix round 1 of that block (DA-sec-last-admin-1/2/3/4).** `admin_user_id IS NULL` alone
+  was not a safe marker: `rag_app.erasure` nulls `switches.admin_user_id` when the acting
+  admin is later erased (FK `ON DELETE SET NULL`), turning an incident suspension into a
+  look-alike. The single predicate `is_inactivity_suspension` now also requires the reason to
+  start with `AUTO_DEACTIVATED_REASON_PREFIX` (`"auto-deactivated:"`, the exact text the
+  cycle writes -- rows written before this fix already match). It is applied in three places:
+  `reactivate_account` (409 otherwise), the cycle's erase step (an incident-suspended account
+  is never auto-erased -- it is evidence) and `list_expiring_accounts` (an incident-suspended
+  account is not listed; it is managed from `/admin/switches`). A lock timeout in the shared
+  last-admin guard now maps to the DEC-035 503 + `Retry-After` on `DELETE /account`,
+  `POST /admin/switches` and the requests-panel actions, and the guard locks admin rows in
+  `ORDER BY id`. **Residual boundary:** an admin who hand-types a reason starting with that
+  prefix on `/admin/switches` and is later erased produces a row the predicate reads as an
+  inactivity suspension (deliberate mimicry plus erasure; a dedicated marker column would
+  close it and is not built here, DEC-100).
+
 ## Self-reported boundaries (written alongside the design, DA-13-J2-1's lesson)
 
 - **A manual "reactivate" is only a grace window, not an override.** Clearing the suspend

@@ -12,7 +12,7 @@ import uuid
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, select, text, update
 from sqlalchemy.orm import Session
 
 from rag_app.admin import create_admin
@@ -22,8 +22,10 @@ from rag_app.config import get_settings
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
 from rag_app.db.models import AdminAction, User
 from rag_app.email_abuse import EmailAbuseLimiter
+from rag_app.erasure import ERASURE_RETRY_AFTER_SECONDS
 from rag_app.risk import SignupTracker
 from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
+from rag_app.switches.store import is_user_suspended
 
 pytestmark = [pytest.mark.db, pytest.mark.security]
 
@@ -228,6 +230,43 @@ def _retire_every_live_admin(engine: Engine) -> None:
             .values(deleted_at=dt.datetime.now(dt.UTC))
         )
         session.commit()
+
+
+def test_a_lock_timeout_in_the_last_admin_guard_is_a_retryable_503(db_engine: Engine) -> None:
+    """DA-sec-last-admin-3: the shared guard's ``FOR UPDATE`` timing out is the DEC-035
+    503 + Retry-After, not a 500 (old code: ``OperationalError`` escaped the route)."""
+    client = TestClient(create_app(), base_url=BASE_URL, raise_server_exceptions=False)
+    headers = _admin_headers(db_engine, stepped_up=True)
+    with Session(db_engine) as session:
+        target = create_admin(
+            session,
+            f"switches-busy-target-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        bystander = create_admin(
+            session,
+            f"switches-busy-bystander-{uuid.uuid4().hex[:10]}@example.test",
+            "correct horse battery staple 9",
+        )
+        target_id, bystander_id = target.id, bystander.id
+        session.commit()
+    with db_engine.connect() as holder:
+        holder.begin()
+        holder.execute(text("SELECT 1 FROM users WHERE id = :u FOR UPDATE"), {"u": bystander_id})
+        busy = client.post(
+            "/admin/switches",
+            headers=headers,
+            json={
+                "switch_id": f"accounts:suspend_user:{target_id}",
+                "category": "accounts",
+                "mode": "on",
+            },
+        )
+        holder.rollback()
+    assert busy.status_code == 503, busy.text
+    assert busy.headers["Retry-After"] == str(ERASURE_RETRY_AFTER_SECONDS)
+    with Session(db_engine) as session:
+        assert is_user_suspended(session, target_id) is False
 
 
 def test_admin_switches_set_refuses_to_suspend_the_only_remaining_active_admin(
