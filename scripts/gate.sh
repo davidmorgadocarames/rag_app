@@ -1647,9 +1647,9 @@ ensure_e2e_env() {
   # and `set -u` later failed the whole step with "unbound variable" on first use. The
   # missing-key check below makes "missing" include "missing any key this function
   # writes", not just "file absent", so a stale cache self-heals on the next call instead
-  # of silently staying one generation behind the script. AUDIT_CHAIN_HMAC_SECRET (the
-  # audit-tamper-evidence block) is checked the same way, folded into this general list
-  # rather than its own narrower one-key special case.
+  # of silently staying one generation behind the script. The audit hash chain's own
+  # secret (AUDIT_CHAIN_HMAC_SECRET) is checked the same way, folded into this general
+  # list rather than its own narrower one-key special case.
   if [ -f "$E2E_ENV" ]; then
     local _e2e_key _e2e_stale=0
     for _e2e_key in E2E_CSRF_SECRET E2E_LOCKOUT_SECRET E2E_CLIENT_IP_KEY E2E_MASTER_KEY \
@@ -1678,9 +1678,9 @@ ensure_e2e_env() {
       # stack, regenerated fresh whenever missing -- same lifecycle as E2E_ADMIN_PASSWORD
       # above, which every seeded account already shares the same way).
       echo "E2E_TOTP_SECRET=$("$PY" -c 'import pyotp; print(pyotp.random_base32())')"
-      # audit-tamper-evidence: a dedicated secret for the audit hash chain (never reuse
-      # LOCKOUT_HMAC_SECRET -- see that block's own ADR decision), same throwaway-local-
-      # secret lifecycle as every other key above.
+      # A dedicated secret for the audit log's own tamper-evidence hash chain (never
+      # reuse LOCKOUT_HMAC_SECRET -- see the ADR's own domain-separation decision), same
+      # throwaway-local-secret lifecycle as every other key above.
       echo "E2E_AUDIT_CHAIN_SECRET=$(openssl rand -hex 24)"
     } >"$E2E_ENV.tmp" && mv -f "$E2E_ENV.tmp" "$E2E_ENV"
   )
