@@ -238,7 +238,11 @@ if [ "${SECRAG_PREPUSH_DRY_RUN:-0}" = 1 ]; then
   echo "[pre-push] plan: gate $mode on ${shas[*]}"
   for sha in "${shas[@]}"; do
     if [ "${remote_ref_of[$sha]:-}" = "refs/heads/main" ]; then
-      echo "[pre-push] plan: $sha needs a recorded 'scripts/gate.sh --timing' PASS for an ancestor of (or equal to) this commit"
+      if out="$(timing_lane_pass_recorded "$MAIN_ROOT" "$sha" 2>&1)"; then
+        echo "[pre-push] plan: ${sha:0:12}: timing lane PASS — $out"
+      else
+        echo "[pre-push] plan: ${sha:0:12}: timing lane check would refuse this push — $out"
+      fi
     fi
     if decide_skip "$MAIN_ROOT" "$sha" "${remote_ref_of[$sha]:-}" "plan: "; then
       continue

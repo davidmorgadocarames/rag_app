@@ -342,7 +342,12 @@ are a human/agent checklist.
   to `refs/heads/main` (not only a convention run by hand before promoting): it refuses the
   push with the helper's own message when `--timing-check` fails, before the gate itself ever
   runs. On red, bisect the merge trains landed since the last green `--timing` run to find the
-  regression.
+  regression. **`~/.cache/secrag/timing-lane.state` is also a self-attested, non-cryptographic
+  local marker**, the same trust model as `.gate/k8s-pass` above — nothing stops a developer
+  from hand-editing a false `PASS`/`sha` line into it. Unlike `.gate/k8s-pass`, which CI
+  backstops with an independent job, this marker has **no CI backstop at all**: the `--timing`
+  lane's own steps (`erasure-scale`/`latency`) are deliberately excluded from CI as
+  load-sensitive. Accepted as the same residual risk, for the same solo-dev workflow.
 - **Heavy-step cache never reused before a push to `main` or at a phase close** — a merge
   train opts into `--cache` (below), which can skip a heavy step whose own declared
   fingerprint has not changed. The promotion/phase-close check is always `scripts/gate.sh

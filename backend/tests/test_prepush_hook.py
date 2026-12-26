@@ -272,3 +272,27 @@ def test_non_main_push_is_unaffected_by_the_timing_lane_requirement(tmp_path: Pa
     assert "(worktree" in proc.stdout
     assert "timing lane" not in proc.stdout
     assert "timing lane" not in proc.stderr
+
+
+def test_main_push_dry_run_plan_matches_the_real_decision_for_timing_too(
+    tmp_path: Path,
+) -> None:
+    """The dry-run plan must call the real timing-lane check for a push to `main`, not print a
+    static line -- same parity goal as `test_main_push_dry_run_plan_matches_the_real_decision`
+    above, but for the timing dimension this fix round added (an absent/refused result must say
+    so in the plan; a PASS for the exact SHA must say so too)."""
+    absent_repo = _make_main_repo(tmp_path / "absent", GATE_STATUS_VERIFIED, GATE_SH_TIMING_ABSENT)
+    sha_absent = _rev_parse(absent_repo)
+    plan_absent = _run_repo_hook(
+        absent_repo, f"refs/heads/main {sha_absent} refs/heads/main {ZERO}\n", dry_run=True
+    )
+    assert "would refuse this push" in plan_absent.stdout
+    assert "timing lane PASS" not in plan_absent.stdout
+
+    pass_repo = _make_main_repo(tmp_path / "pass", GATE_STATUS_REFUSED, GATE_SH_TIMING_PASS)
+    sha_pass = _rev_parse(pass_repo)
+    plan_pass = _run_repo_hook(
+        pass_repo, f"refs/heads/main {sha_pass} refs/heads/main {ZERO}\n", dry_run=True
+    )
+    assert "timing lane PASS" in plan_pass.stdout
+    assert "would refuse this push" not in plan_pass.stdout
