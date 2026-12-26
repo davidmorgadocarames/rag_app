@@ -370,6 +370,7 @@ def test_a_state_mismatch_is_refused_before_any_idp_call(
 
 
 def _admin_headers(engine: Engine) -> dict[str, str]:
+    from conftest import ensure_mfa_enrolled
     from rag_app.admin import create_admin
     from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
     from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
@@ -378,6 +379,7 @@ def _admin_headers(engine: Engine) -> dict[str, str]:
     creds_password = "correct horse battery staple " + uuid.uuid4().hex[:6]
     with Session(engine) as session:
         user = create_admin(session, creds_email, creds_password)
+        ensure_mfa_enrolled(session, user.id)
         raw = create_session(session, user)
         set_mfa_verified(session, raw)
         session.commit()
@@ -389,6 +391,7 @@ def _admin_headers(engine: Engine) -> dict[str, str]:
 
 
 def test_a_plain_user_cannot_create_a_group_mapping(api_env: Engine) -> None:
+    from conftest import ensure_mfa_enrolled
     from rag_app.admin import create_verified_user
     from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
     from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
@@ -400,6 +403,9 @@ def test_a_plain_user_cannot_create_a_group_mapping(api_env: Engine) -> None:
             "correct horse battery staple " + uuid.uuid4().hex[:6],
             role="user",
         )
+        # Enrol MFA so this test's 403 provably comes from the role check on
+        # /admin/sso/group-map, not from the (now unconditional) login-MFA enrolment gate.
+        ensure_mfa_enrolled(session, user.id)
         raw = create_session(session, user)
         set_mfa_verified(session, raw)
         session.commit()
