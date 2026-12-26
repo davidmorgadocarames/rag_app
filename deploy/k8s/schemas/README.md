@@ -46,10 +46,10 @@ the step **fail** (never silently skip) until that schema is added here.
 | `k8s/serviceaccount-v1.json` | yannh/kubernetes-json-schema | `v1.34.11-standalone-strict` | `8193d6c3561475c6d3d5c44e1faedb1df53905373d904bc17015694326d659cf` |
 | `crds/postgresql.cnpg.io/cluster_v1.json` | datreeio/CRDs-catalog | commit `61bcda00d70c1f40e6f4a5e51b5c159aac932860` | `a1ce79eb4a72a1a0f8348f93706b6c67598937d7f371da8cf6d92e09fedb4769` |
 | `crds/postgresql.cnpg.io/scheduledbackup_v1.json` | datreeio/CRDs-catalog | commit `61bcda00d70c1f40e6f4a5e51b5c159aac932860` | `50efa2cae452b43dacf9a4aac5cd9dc99ce5bb97c828b8a631f608d1a30a25f2` |
-| `crds/bitnami.com/sealedsecret_v1alpha1.json` | bitnami-labs/sealed-secrets (own CRD, not a third-party catalog) | tag `v0.41.2` | `4f31af66ef69a47852c39e3744954556c88b1cc1b1ac54c702b23794cf0c7e48` |
-| `crds/gateway.networking.k8s.io/gateway_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `24e51d42ec2088af2e77fc74b62f2bb94a3b01053e99b635d977de5a47249225` |
-| `crds/gateway.networking.k8s.io/gatewayclass_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `4d74ff6432647c14584d5b8be7d2afae87e81195a80702a0ba11c0f57d91c06e` |
-| `crds/gateway.networking.k8s.io/httproute_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `df9bc27b1c65ab4ea2caff41d01a38b1bb9d452150a12b90eb33e44a14f60d7c` |
+| `crds/bitnami.com/sealedsecret_v1alpha1.json` | bitnami-labs/sealed-secrets (own CRD, not a third-party catalog) | tag `v0.41.2` | `46054344d76a4172bbc4c00fc4387646257db2066157f872fae2bf63d64a1215` |
+| `crds/gateway.networking.k8s.io/gateway_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `4317fb3217d4f74a94f1ca91dd57914b2661cec2d16e08c2556868f8cce96e73` |
+| `crds/gateway.networking.k8s.io/gatewayclass_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `26ff34c23c2300c8c671b98b6fdf69fd6876dc5a449a9845ed0693a9b579ea92` |
+| `crds/gateway.networking.k8s.io/httproute_v1.json` | kubernetes-sigs/gateway-api (own CRD bundle, not a third-party catalog) | tag `v1.6.1` | `e163143e2bf0d3f62593a5ee4b329b00d9e604c0fcb16e241c4db6d12c37b440` |
 | `crds/external-secrets.io/externalsecret_v1.json` | datreeio/CRDs-catalog | commit `949aa8790a8382b195262b7b0655f7c91989fb62` | `7634aa711997c50e952970bc149fad4b2ac9e1fbc90047bc43e28e8c2682d570` |
 | `crds/external-secrets.io/secretstore_v1.json` | datreeio/CRDs-catalog | commit `949aa8790a8382b195262b7b0655f7c91989fb62` | `94db482fe614022da3c4280e18b3e5af3dec1dc90359a507b8d027306ebab012` |
 
@@ -57,8 +57,15 @@ the step **fail** (never silently skip) until that schema is added here.
 sourced from the third-party CRDs-catalog: they are extracted straight from each project's own
 CRD YAML at the exact tag that matches what this repo actually installs/targets (see the pins
 above), via `refresh.sh`'s `fetch_crd_schema` (pulls `spec.versions[*].schema.openAPIV3Schema`
-out of the raw `CustomResourceDefinition` — the same JSON Schema shape kubeconform needs, no
-transformation). Pinned by git **tag**, never a bare 40-hex commit hash, for both: a commit
+out of the raw `CustomResourceDefinition`). A raw `openAPIV3Schema` has no
+`additionalProperties: false` anywhere by itself (the Kubernetes apiserver already prunes
+unknown fields, so the CRD YAML never needs to say so) — `fetch_crd_schema` adds it to every
+object sub-schema that defines `properties` and does not already opt out via
+`x-kubernetes-preserve-unknown-fields: true`, mirroring the same strict conversion the
+third-party catalogs below already apply themselves. Without this, kubeconform's own
+`-strict` flag has nothing to reject an unknown field with on these 4 kinds — see
+`backend/tests/test_gate_script.py`'s `vendored_crd_schema` tests for the negative/positive
+controls that prove it. Pinned by git **tag**, never a bare 40-hex commit hash, for both: a commit
 hash next to either CRD's name/group tripped a secret scanner's `generic-api-key` rule during
 this change even with no `*SECRET*`-named shell variable involved (the value shape alone was
 enough) — a version tag string carries no such risk, and is also more readable provenance.

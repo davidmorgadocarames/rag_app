@@ -1,4 +1,5 @@
 {
+  "additionalProperties": false,
   "description": "HTTPRoute provides a way to route HTTP requests. This includes the capability\nto match requests by hostname, path, header, or query param. Filters can be\nused to specify additional processing steps. Backends specify where matching\nrequests should be routed.",
   "properties": {
     "apiVersion": {
@@ -13,6 +14,7 @@
       "type": "object"
     },
     "spec": {
+      "additionalProperties": false,
       "description": "Spec defines the desired state of HTTPRoute.",
       "properties": {
         "hostnames": {
@@ -31,6 +33,7 @@
         "parentRefs": {
           "description": "ParentRefs references the resources (usually Gateways) that a Route wants\nto be attached to. Note that the referenced parent resource needs to\nallow this for the attachment to be complete. For Gateways, that means\nthe Gateway needs to allow attachment from Routes of this kind and\nnamespace. For Services, that means the Service must either be in the same\nnamespace for a \"producer\" route, or the mesh implementation must support\nand allow \"consumer\" routes for the referenced Service. ReferenceGrant is\nnot applicable for governing ParentRefs to Services - it is not possible to\ncreate a \"producer\" route for a Service in a different namespace from the\nRoute.\n\nThere are two kinds of parent resources with \"Core\" support:\n\n* Gateway (Gateway conformance profile)\n* Service (Mesh conformance profile, ClusterIP Services only)\n\nThis API may be extended in the future to support additional kinds of parent\nresources.\n\nParentRefs must be _distinct_. This means either that:\n\n* They select different objects.  If this is the case, then parentRef\n  entries are distinct. In terms of fields, this means that the\n  multi-part key defined by `group`, `kind`, `namespace`, and `name` must\n  be unique across all parentRef entries in the Route.\n* They do not select different objects, but for each optional field used,\n  each ParentRef that selects the same object must set the same set of\n  optional fields to different values. If one ParentRef sets a\n  combination of optional fields, all must set the same combination.\n\nSome examples:\n\n* If one ParentRef sets `sectionName`, all ParentRefs referencing the\n  same object must also set `sectionName`.\n* If one ParentRef sets `port`, all ParentRefs referencing the same\n  object must also set `port`.\n* If one ParentRef sets `sectionName` and `port`, all ParentRefs\n  referencing the same object must also set `sectionName` and `port`.\n\nIt is possible to separately reference multiple distinct objects that may\nbe collapsed by an implementation. For example, some implementations may\nchoose to merge compatible Gateway Listeners together. If that is the\ncase, the list of routes attached to those resources should also be\nmerged.\n\nNote that for ParentRefs that cross namespace boundaries, there are specific\nrules. Cross-namespace references are only valid if they are explicitly\nallowed by something in the namespace they are referring to. For example,\nGateway has the AllowedRoutes field, and ReferenceGrant provides a\ngeneric way to enable other kinds of cross-namespace reference.",
           "items": {
+            "additionalProperties": false,
             "description": "ParentReference identifies an API object (usually a Gateway) that can be considered\na parent of this resource (usually a route). There are two kinds of parent resources\nwith \"Core\" support:\n\n* Gateway (Gateway conformance profile)\n* Service (Mesh conformance profile, ClusterIP Services only)\n\nThis API may be extended in the future to support additional kinds of parent\nresources.\n\nThe API object must be valid in the cluster; the Group and Kind must\nbe registered in the cluster for this reference to be valid.",
             "properties": {
               "group": {
@@ -110,19 +113,23 @@
           ],
           "description": "Rules are a list of HTTP matchers, filters and actions.",
           "items": {
+            "additionalProperties": false,
             "description": "HTTPRouteRule defines semantics for matching an HTTP request based on\nconditions (matches), processing it (filters), and forwarding the request to\nan API object (backendRefs).",
             "properties": {
               "backendRefs": {
                 "description": "BackendRefs defines the backend(s) where matching requests should be\nsent.\n\nFailure behavior here depends on how many BackendRefs are specified and\nhow many are invalid.\n\nIf *all* entries in BackendRefs are invalid, and there are also no filters\nspecified in this route rule, *all* traffic which matches this rule MUST\nreceive a 500 status code.\n\nSee the HTTPBackendRef definition for the rules about what makes a single\nHTTPBackendRef invalid.\n\nWhen a HTTPBackendRef is invalid, 500 status codes MUST be returned for\nrequests that would have otherwise been routed to an invalid backend. If\nmultiple backends are specified, and some are invalid, the proportion of\nrequests that would otherwise have been routed to an invalid backend\nMUST receive a 500 status code.\n\nFor example, if two backends are specified with equal weights, and one is\ninvalid, 50 percent of traffic must receive a 500. Implementations may\nchoose how that 50 percent is determined.\n\nWhen a HTTPBackendRef refers to a Service that has no ready endpoints,\nimplementations SHOULD return a 503 for requests to that backend instead.\nIf an implementation chooses to do this, all of the above rules for 500 responses\nMUST also apply for responses that return a 503.\n\nSupport: Core for Kubernetes Service\n\nSupport: Extended for Kubernetes ServiceImport\n\nSupport: Implementation-specific for any other resource\n\nSupport for weight: Core",
                 "items": {
+                  "additionalProperties": false,
                   "description": "HTTPBackendRef defines how a HTTPRoute forwards a HTTP request.\n\nNote that when a namespace different than the local namespace is specified, a\nReferenceGrant object is required in the referent namespace to allow that\nnamespace's owner to accept the reference. See the ReferenceGrant\ndocumentation for details.",
                   "properties": {
                     "filters": {
                       "description": "Filters defined at this level should be executed if and only if the\nrequest is being forwarded to the backend defined here.\n\nSupport: Implementation-specific (For broader support of filters, use the\nFilters field in HTTPRouteRule.)",
                       "items": {
+                        "additionalProperties": false,
                         "description": "HTTPRouteFilter defines processing steps that must be completed during the\nrequest or response lifecycle. HTTPRouteFilters are meant as an extension\npoint to express processing that may be done in Gateway implementations. Some\nexamples include request or response modification, implementing\nauthentication strategies, rate-limiting, and traffic shaping. API\nguarantee/conformance is defined based on the type of the filter.",
                         "properties": {
                           "cors": {
+                            "additionalProperties": false,
                             "description": "CORS defines a schema for a filter that responds to the\ncross-origin request based on HTTP response header.\n\nSupport: Extended",
                             "properties": {
                               "allowCredentials": {
@@ -218,6 +225,7 @@
                             "type": "object"
                           },
                           "extensionRef": {
+                            "additionalProperties": false,
                             "description": "ExtensionRef is an optional, implementation-specific extension to the\n\"filter\" behavior.  For example, resource \"myroutefilter\" in group\n\"networking.example.net\"). ExtensionRef MUST NOT be used for core and\nextended filters.\n\nThis filter can be used multiple times within the same rule.\n\nSupport: Implementation-specific",
                             "properties": {
                               "group": {
@@ -248,11 +256,13 @@
                             "type": "object"
                           },
                           "requestHeaderModifier": {
+                            "additionalProperties": false,
                             "description": "RequestHeaderModifier defines a schema for a filter that modifies request\nheaders.\n\nSupport: Core",
                             "properties": {
                               "add": {
                                 "description": "Add adds the given header(s) (name, value) to the request\nbefore the action. It appends to any existing values associated\nwith the header name.\n\nInput:\n  GET /foo HTTP/1.1\n  my-header: foo\n\nConfig:\n  add:\n  - name: \"my-header\"\n    value: \"bar,baz\"\n\nOutput:\n  GET /foo HTTP/1.1\n  my-header: foo,bar,baz",
                                 "items": {
+                                  "additionalProperties": false,
                                   "description": "HTTPHeader represents an HTTP Header name and value as defined by RFC 7230.",
                                   "properties": {
                                     "name": {
@@ -294,6 +304,7 @@
                               "set": {
                                 "description": "Set overwrites the request with the given header (name, value)\nbefore the action.\n\nInput:\n  GET /foo HTTP/1.1\n  my-header: foo\n\nConfig:\n  set:\n  - name: \"my-header\"\n    value: \"bar\"\n\nOutput:\n  GET /foo HTTP/1.1\n  my-header: bar",
                                 "items": {
+                                  "additionalProperties": false,
                                   "description": "HTTPHeader represents an HTTP Header name and value as defined by RFC 7230.",
                                   "properties": {
                                     "name": {
@@ -327,9 +338,11 @@
                             "type": "object"
                           },
                           "requestMirror": {
+                            "additionalProperties": false,
                             "description": "RequestMirror defines a schema for a filter that mirrors requests.\nRequests are sent to the specified destination, but responses from\nthat destination are ignored.\n\nThis filter can be used multiple times within the same rule. Note that\nnot all implementations will be able to support mirroring to multiple\nbackends.\n\nSupport: Extended",
                             "properties": {
                               "backendRef": {
+                                "additionalProperties": false,
                                 "description": "BackendRef references a resource where mirrored requests are sent.\n\nMirrored requests must be sent only to a single destination endpoint\nwithin this BackendRef, irrespective of how many endpoints are present\nwithin this BackendRef.\n\nIf the referent cannot be found, this BackendRef is invalid and must be\ndropped from the Gateway. The controller must ensure the \"ResolvedRefs\"\ncondition on the Route status is set to `status: False` and not configure\nthis backend in the underlying implementation.\n\nIf there is a cross-namespace reference to an *existing* object\nthat is not allowed by a ReferenceGrant, the controller must ensure the\n\"ResolvedRefs\"  condition on the Route is set to `status: False`,\nwith the \"RefNotPermitted\" reason and not configure this backend in the\nunderlying implementation.\n\nIn either error case, the Message of the `ResolvedRefs` Condition\nshould be used to provide more detail about the problem.\n\nSupport: Extended for Kubernetes Service\n\nSupport: Implementation-specific for any other resource\n\nIf the backend service requires TLS, use BackendTLSPolicy to tell the\nimplementation to supply the TLS details to be used to connect to that\nbackend.",
                                 "properties": {
                                   "group": {
@@ -380,6 +393,7 @@
                                 ]
                               },
                               "fraction": {
+                                "additionalProperties": false,
                                 "description": "Fraction represents the fraction of requests that should be\nmirrored to BackendRef.\n\nOnly one of Fraction or Percent may be specified. If neither field\nis specified, 100% of requests will be mirrored.",
                                 "properties": {
                                   "denominator": {
@@ -425,6 +439,7 @@
                             ]
                           },
                           "requestRedirect": {
+                            "additionalProperties": false,
                             "description": "RequestRedirect defines a schema for a filter that responds to the\nrequest with an HTTP redirection.\n\nSupport: Core",
                             "properties": {
                               "hostname": {
@@ -435,6 +450,7 @@
                                 "type": "string"
                               },
                               "path": {
+                                "additionalProperties": false,
                                 "description": "Path defines parameters used to modify the path of the incoming request.\nThe modified path is then used to construct the `Location` header. When\nempty, the request path is used as-is.\n\nSupport: Extended",
                                 "properties": {
                                   "replaceFullPath": {
@@ -510,11 +526,13 @@
                             "type": "object"
                           },
                           "responseHeaderModifier": {
+                            "additionalProperties": false,
                             "description": "ResponseHeaderModifier defines a schema for a filter that modifies response\nheaders.\n\nSupport: Extended",
                             "properties": {
                               "add": {
                                 "description": "Add adds the given header(s) (name, value) to the request\nbefore the action. It appends to any existing values associated\nwith the header name.\n\nInput:\n  GET /foo HTTP/1.1\n  my-header: foo\n\nConfig:\n  add:\n  - name: \"my-header\"\n    value: \"bar,baz\"\n\nOutput:\n  GET /foo HTTP/1.1\n  my-header: foo,bar,baz",
                                 "items": {
+                                  "additionalProperties": false,
                                   "description": "HTTPHeader represents an HTTP Header name and value as defined by RFC 7230.",
                                   "properties": {
                                     "name": {
@@ -556,6 +574,7 @@
                               "set": {
                                 "description": "Set overwrites the request with the given header (name, value)\nbefore the action.\n\nInput:\n  GET /foo HTTP/1.1\n  my-header: foo\n\nConfig:\n  set:\n  - name: \"my-header\"\n    value: \"bar\"\n\nOutput:\n  GET /foo HTTP/1.1\n  my-header: bar",
                                 "items": {
+                                  "additionalProperties": false,
                                   "description": "HTTPHeader represents an HTTP Header name and value as defined by RFC 7230.",
                                   "properties": {
                                     "name": {
@@ -602,6 +621,7 @@
                             "type": "string"
                           },
                           "urlRewrite": {
+                            "additionalProperties": false,
                             "description": "URLRewrite defines a schema for a filter that modifies a request during forwarding.\n\nSupport: Extended",
                             "properties": {
                               "hostname": {
@@ -612,6 +632,7 @@
                                 "type": "string"
                               },
                               "path": {
+                                "additionalProperties": false,
                                 "description": "Path defines a path rewrite.\n\nSupport: Extended",
                                 "properties": {
                                   "replaceFullPath": {
@@ -815,9 +836,11 @@
               "filters": {
                 "description": "Filters define the filters that are applied to requests that match\nthis rule.\n\nWherever possible, implementations SHOULD implement filters in the order\nthey are specified.\n\nImplementations MAY choose to implement this ordering strictly, rejecting\nany combination or order of filters that cannot be supported. If implementations\nchoose a strict interpretation of filter ordering, they MUST clearly document\nthat behavior.\n\nTo reject an invalid combination or order of filters, implementations SHOULD\nconsider the Route Rules with this configuration invalid. If all Route Rules\nin a Route are invalid, the entire Route would be considered invalid. If only\na portion of Route Rules are invalid, implementations MUST set the\n\"PartiallyInvalid\" condition for the Route.\n\nConformance-levels at this level are defined based on the type of filter:\n\n- ALL core filters MUST be supported by all implementations.\n- Implementers are encouraged to support extended filters.\n- Implementation-specific custom filters have no API guarantees across\n  implementations.\n\nSpecifying the same filter multiple times is not supported unless explicitly\nindicated in the filter.\n\nAll filters are expected to be compatible with each other except for the\nURLRewrite and RequestRedirect filters, which may not be combined. If an\nimplementation cannot support other combinations of filters, they must clearly\ndocument that limitation. In cases where incompatible or unsupported\nfilters are specified and cause the `Accepted` condition to be set to status\n`False`, implementations may use the `IncompatibleFilters` reason to specify\nthis configuration error.\n\nSupport: Core",
                 "items": {
+                  "additionalProperties": false,
                   "description": "HTTPRouteFilter defines processing steps that must be completed during the\nrequest or response lifecycle. HTTPRouteFilters are meant as an extension\npoint to express processing that may be done in Gateway implementations. Some\nexamples include request or response modification, implementing\nauthentication strategies, rate-limiting, and traffic shaping. API\nguarantee/conformance is defined based on the type of the filter.",
                   "properties": {
                     "cors": {
+                      "additionalProperties": false,
                       "description": "CORS defines a schema for a filter that responds to the\ncross-origin request based on HTTP response header.\n\nSupport: Extended",
                       "properties": {
                         "allowCredentials": {
@@ -913,6 +936,7 @@
                       "type": "object"
                     },
                     "extensionRef": {
+                      "additionalProperties": false,
                       "description": "ExtensionRef is an optional, implementation-specific extension to the\n\"filter\" behavior.  For example, resource \"myroutefilter\" in group\n\"networking.example.net\"). ExtensionRef MUST NOT be used for core and\nextended filters.\n\nThis filter can be used multiple times within the same rule.\n\nSupport: Implementation-specific",
                       "properties": {
                         "group": {
@@ -943,11 +967,13 @@
                       "type": "object"
                     },
                     "requestHeaderModifier": {
+                      "additionalProperties": false,
                       "description": "RequestHeaderModifier defines a schema for a filter that modifies request\nheaders.\n\nSupport: Core",
                       "properties": {
                         "add": {
                           "description": "Add adds the given header(s) (name, value) to the request\nbefore the action. It appends to any existing values associated\nwith the header name.\n\nInput:\n  GET /foo HTTP/1.1\n  my-header: foo\n\nConfig:\n  add:\n  - name: \"my-header\"\n    value: \"bar,baz\"\n\nOutput:\n  GET /foo HTTP/1.1\n  my-header: foo,bar,baz",
                           "items": {
+                            "additionalProperties": false,
                             "description": "HTTPHeader represents an HTTP Header name and value as defined by RFC 7230.",
                             "properties": {
                               "name": {
@@ -989,6 +1015,7 @@
                         "set": {
                           "description": "Set overwrites the request with the given header (name, value)\nbefore the action.\n\nInput:\n  GET /foo HTTP/1.1\n  my-header: foo\n\nConfig:\n  set:\n  - name: \"my-header\"\n    value: \"bar\"\n\nOutput:\n  GET /foo HTTP/1.1\n  my-header: bar",
                           "items": {
+                            "additionalProperties": false,
                             "description": "HTTPHeader represents an HTTP Header name and value as defined by RFC 7230.",
                             "properties": {
                               "name": {
@@ -1022,9 +1049,11 @@
                       "type": "object"
                     },
                     "requestMirror": {
+                      "additionalProperties": false,
                       "description": "RequestMirror defines a schema for a filter that mirrors requests.\nRequests are sent to the specified destination, but responses from\nthat destination are ignored.\n\nThis filter can be used multiple times within the same rule. Note that\nnot all implementations will be able to support mirroring to multiple\nbackends.\n\nSupport: Extended",
                       "properties": {
                         "backendRef": {
+                          "additionalProperties": false,
                           "description": "BackendRef references a resource where mirrored requests are sent.\n\nMirrored requests must be sent only to a single destination endpoint\nwithin this BackendRef, irrespective of how many endpoints are present\nwithin this BackendRef.\n\nIf the referent cannot be found, this BackendRef is invalid and must be\ndropped from the Gateway. The controller must ensure the \"ResolvedRefs\"\ncondition on the Route status is set to `status: False` and not configure\nthis backend in the underlying implementation.\n\nIf there is a cross-namespace reference to an *existing* object\nthat is not allowed by a ReferenceGrant, the controller must ensure the\n\"ResolvedRefs\"  condition on the Route is set to `status: False`,\nwith the \"RefNotPermitted\" reason and not configure this backend in the\nunderlying implementation.\n\nIn either error case, the Message of the `ResolvedRefs` Condition\nshould be used to provide more detail about the problem.\n\nSupport: Extended for Kubernetes Service\n\nSupport: Implementation-specific for any other resource\n\nIf the backend service requires TLS, use BackendTLSPolicy to tell the\nimplementation to supply the TLS details to be used to connect to that\nbackend.",
                           "properties": {
                             "group": {
@@ -1075,6 +1104,7 @@
                           ]
                         },
                         "fraction": {
+                          "additionalProperties": false,
                           "description": "Fraction represents the fraction of requests that should be\nmirrored to BackendRef.\n\nOnly one of Fraction or Percent may be specified. If neither field\nis specified, 100% of requests will be mirrored.",
                           "properties": {
                             "denominator": {
@@ -1120,6 +1150,7 @@
                       ]
                     },
                     "requestRedirect": {
+                      "additionalProperties": false,
                       "description": "RequestRedirect defines a schema for a filter that responds to the\nrequest with an HTTP redirection.\n\nSupport: Core",
                       "properties": {
                         "hostname": {
@@ -1130,6 +1161,7 @@
                           "type": "string"
                         },
                         "path": {
+                          "additionalProperties": false,
                           "description": "Path defines parameters used to modify the path of the incoming request.\nThe modified path is then used to construct the `Location` header. When\nempty, the request path is used as-is.\n\nSupport: Extended",
                           "properties": {
                             "replaceFullPath": {
@@ -1205,11 +1237,13 @@
                       "type": "object"
                     },
                     "responseHeaderModifier": {
+                      "additionalProperties": false,
                       "description": "ResponseHeaderModifier defines a schema for a filter that modifies response\nheaders.\n\nSupport: Extended",
                       "properties": {
                         "add": {
                           "description": "Add adds the given header(s) (name, value) to the request\nbefore the action. It appends to any existing values associated\nwith the header name.\n\nInput:\n  GET /foo HTTP/1.1\n  my-header: foo\n\nConfig:\n  add:\n  - name: \"my-header\"\n    value: \"bar,baz\"\n\nOutput:\n  GET /foo HTTP/1.1\n  my-header: foo,bar,baz",
                           "items": {
+                            "additionalProperties": false,
                             "description": "HTTPHeader represents an HTTP Header name and value as defined by RFC 7230.",
                             "properties": {
                               "name": {
@@ -1251,6 +1285,7 @@
                         "set": {
                           "description": "Set overwrites the request with the given header (name, value)\nbefore the action.\n\nInput:\n  GET /foo HTTP/1.1\n  my-header: foo\n\nConfig:\n  set:\n  - name: \"my-header\"\n    value: \"bar\"\n\nOutput:\n  GET /foo HTTP/1.1\n  my-header: bar",
                           "items": {
+                            "additionalProperties": false,
                             "description": "HTTPHeader represents an HTTP Header name and value as defined by RFC 7230.",
                             "properties": {
                               "name": {
@@ -1297,6 +1332,7 @@
                       "type": "string"
                     },
                     "urlRewrite": {
+                      "additionalProperties": false,
                       "description": "URLRewrite defines a schema for a filter that modifies a request during forwarding.\n\nSupport: Extended",
                       "properties": {
                         "hostname": {
@@ -1307,6 +1343,7 @@
                           "type": "string"
                         },
                         "path": {
+                          "additionalProperties": false,
                           "description": "Path defines a path rewrite.\n\nSupport: Extended",
                           "properties": {
                             "replaceFullPath": {
@@ -1459,11 +1496,13 @@
                 ],
                 "description": "Matches define conditions used for matching the rule against incoming\nHTTP requests. Each match is independent, i.e. this rule will be matched\nif **any** one of the matches is satisfied.\n\nFor example, take the following matches configuration:\n\n```\nmatches:\n- path:\n    value: \"/foo\"\n  headers:\n  - name: \"version\"\n    value: \"v2\"\n- path:\n    value: \"/v2/foo\"\n```\n\nFor a request to match against this rule, a request must satisfy\nEITHER of the two conditions:\n\n- path prefixed with `/foo` AND contains the header `version: v2`\n- path prefix of `/v2/foo`\n\nSee the documentation for HTTPRouteMatch on how to specify multiple\nmatch conditions that should be ANDed together.\n\nIf no matches are specified, the default is a prefix\npath match on \"/\", which has the effect of matching every\nHTTP request.\n\nProxy or Load Balancer routing configuration generated from HTTPRoutes\nMUST prioritize matches based on the following criteria, continuing on\nties. Across all rules specified on applicable Routes, precedence must be\ngiven to the match having:\n\n* \"Exact\" path match.\n* \"Prefix\" path match with largest number of characters.\n* Method match.\n* Largest number of header matches.\n* Largest number of query param matches.\n\nNote: The precedence of RegularExpression path matches are implementation-specific.\n\nIf ties still exist across multiple Routes, matching precedence MUST be\ndetermined in order of the following criteria, continuing on ties:\n\n* The oldest Route based on creation timestamp.\n* The Route appearing first in alphabetical order by\n  \"{namespace}/{name}\".\n\nIf ties still exist within an HTTPRoute, matching precedence MUST be granted\nto the FIRST matching rule (in list order) with a match meeting the above\ncriteria.\n\nWhen no rules matching a request have been successfully attached to the\nparent a request is coming from, a HTTP 404 status code MUST be returned.",
                 "items": {
+                  "additionalProperties": false,
                   "description": "HTTPRouteMatch defines the predicate used to match requests to a given\naction. Multiple match types are ANDed together, i.e. the match will\nevaluate to true only if all conditions are satisfied.\n\nFor example, the match below will match a HTTP request only if its path\nstarts with `/foo` AND it contains the `version: v1` header:\n\n```\nmatch:\n\n\tpath:\n\t  value: \"/foo\"\n\theaders:\n\t- name: \"version\"\n\t  value \"v1\"\n\n```",
                   "properties": {
                     "headers": {
                       "description": "Headers specifies HTTP request header matchers. Multiple match values are\nANDed together, meaning, a request must match all the specified headers\nto select the route.",
                       "items": {
+                        "additionalProperties": false,
                         "description": "HTTPHeaderMatch describes how to select a HTTP route by matching HTTP request\nheaders.",
                         "properties": {
                           "name": {
@@ -1518,6 +1557,7 @@
                       "type": "string"
                     },
                     "path": {
+                      "additionalProperties": false,
                       "default": {
                         "type": "PathPrefix",
                         "value": "/"
@@ -1592,6 +1632,7 @@
                     "queryParams": {
                       "description": "QueryParams specifies HTTP query parameter matchers. Multiple match\nvalues are ANDed together, meaning, a request must match all the\nspecified query parameters to select the route.\n\nSupport: Extended",
                       "items": {
+                        "additionalProperties": false,
                         "description": "HTTPQueryParamMatch describes how to select a HTTP route by matching HTTP\nquery parameters.",
                         "properties": {
                           "name": {
@@ -1645,6 +1686,7 @@
                 "type": "string"
               },
               "timeouts": {
+                "additionalProperties": false,
                 "description": "Timeouts defines the timeouts that can be configured for an HTTP request.\n\nSupport: Extended",
                 "properties": {
                   "backendRequest": {
@@ -1706,16 +1748,19 @@
       "type": "object"
     },
     "status": {
+      "additionalProperties": false,
       "description": "Status defines the current state of HTTPRoute.",
       "properties": {
         "parents": {
           "description": "Parents is a list of parent resources (usually Gateways) that are\nassociated with the route, and the status of the route with respect to\neach parent. When this route attaches to a parent, the controller that\nmanages the parent must add an entry to this list when the controller\nfirst sees the route and should update the entry as appropriate when the\nroute or gateway is modified.\n\nNote that parent references that cannot be resolved by an implementation\nof this API will not be added to this list. Implementations of this API\ncan only populate Route status for the Gateways/parent resources they are\nresponsible for.\n\nA maximum of 32 Gateways will be represented in this list. An empty list\nmeans the route has not been attached to any Gateway.",
           "items": {
+            "additionalProperties": false,
             "description": "RouteParentStatus describes the status of a route with respect to an\nassociated Parent.",
             "properties": {
               "conditions": {
                 "description": "Conditions describes the status of the route with respect to the Gateway.\nNote that the route's availability is also subject to the Gateway's own\nstatus conditions and listener status.\n\nIf the Route's ParentRef specifies an existing Gateway that supports\nRoutes of this kind AND that Gateway's controller has sufficient access,\nthen that Gateway's controller MUST set the \"Accepted\" condition on the\nRoute, to indicate whether the route has been accepted or rejected by the\nGateway, and why.\n\nA Route MUST be considered \"Accepted\" if at least one of the Route's\nrules is implemented by the Gateway.\n\nThere are a number of cases where the \"Accepted\" condition may not be set\ndue to lack of controller visibility, that includes when:\n\n* The Route refers to a nonexistent parent.\n* The Route is of a type that the controller does not support.\n* The Route is in a namespace to which the controller does not have access.",
                 "items": {
+                  "additionalProperties": false,
                   "description": "Condition contains details for one aspect of the current state of this API Resource.",
                   "properties": {
                     "lastTransitionTime": {
@@ -1782,6 +1827,7 @@
                 "type": "string"
               },
               "parentRef": {
+                "additionalProperties": false,
                 "description": "ParentRef corresponds with a ParentRef in the spec that this\nRouteParentStatus struct describes the status of.",
                 "properties": {
                   "group": {

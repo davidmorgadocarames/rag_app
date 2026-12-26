@@ -64,6 +64,23 @@ def test_cheap_checks_installs_the_manifests_toolchain_before_the_gate_step() ->
     ), "the toolchain install step must run BEFORE the gate.sh --only step"
 
 
+def test_cheap_checks_runs_the_vendored_crd_schema_tests_after_the_toolchain_install() -> None:
+    """The vendored CRD schema strict-mode tests (backend/tests/test_gate_script.py, `-k
+    vendored_crd_schema`) exercise the real kubeconform binary and skip when it is absent --
+    the `Backend` CI job's pytest run never installs the k8s toolchain, so they would skip
+    there. `cheap-checks` already installs kustomize/kubeconform/kube-linter, so they must
+    actually run for real in this job instead of only ever being skipped everywhere."""
+    steps = _cheap_checks_steps()
+    install_step = next(s for s in steps if "install-tools.sh" in s.get("run", ""))
+    pytest_step = next(s for s in steps if "vendored_crd_schema" in s.get("run", ""))
+    assert "pytest" in pytest_step["run"]
+    assert "backend/tests/test_gate_script.py" in pytest_step["run"]
+    assert steps.index(install_step) < steps.index(pytest_step), (
+        "the toolchain install step must run BEFORE the vendored-CRD-schema pytest step, or "
+        "kubeconform would not be on PATH yet and every one of those tests would skip"
+    )
+
+
 def test_k8s_manifests_kind_job_is_unaffected_by_the_cheap_checks_fix() -> None:
     """DA-16-C-1's fix only touches `cheap-checks` -- the separate, free-runner
     `k8s-manifests-kind` job (real kind cluster + Kyverno Audit) must still exist, unchanged,

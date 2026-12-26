@@ -35,7 +35,15 @@ fetch_crd_schema() {
   # Downloads a project's own CustomResourceDefinition YAML (its exact installed/pinned
   # release, not a third-party catalog snapshot) and extracts the one version's
   # openAPIV3Schema -- the exact JSON Schema kubeconform needs, straight from the source of
-  # truth.
+  # truth. A raw openAPIV3Schema has no `additionalProperties: false` anywhere (Kubernetes'
+  # own apiserver already enforces pruning, so the CRD YAML never needs to say so) -- without
+  # it, kubeconform's own `-strict` has nothing to reject an unknown field WITH on every
+  # object sub-schema that defines `properties`, silently accepting typos/renamed fields.
+  # The third-party catalogs this repo also vendors from (CRDs-catalog, kubernetes-json-
+  # schema) already run this same "openapi2jsonschema" strict conversion themselves; this
+  # mirrors it here so a schema from either kind of source is equally strict: every object
+  # sub-schema with `properties` and neither an existing `additionalProperties` key nor
+  # `x-kubernetes-preserve-unknown-fields: true` gets `additionalProperties: false` added.
   local url="$1" crd_name="$2" crd_version="$3" out="$SCRIPT_DIR/$4" bundle
   mkdir -p "$(dirname "$out")"
   bundle="$(mktemp)"
@@ -54,6 +62,35 @@ crd = next(
 )
 version = next(v for v in crd["spec"]["versions"] if v["name"] == crd_version)
 schema = version["schema"]["openAPIV3Schema"]
+
+
+def close_objects(node):
+    """Recursively add additionalProperties: false to every object sub-schema that
+    defines `properties` and does not already have an additionalProperties key or opt out
+    via x-kubernetes-preserve-unknown-fields: true."""
+    if not isinstance(node, dict):
+        return
+    if (
+        "properties" in node
+        and "additionalProperties" not in node
+        and node.get("x-kubernetes-preserve-unknown-fields") is not True
+    ):
+        node["additionalProperties"] = False
+    for key, value in node.items():
+        if key == "properties" and isinstance(value, dict):
+            for sub in value.values():
+                close_objects(sub)
+        elif key == "items":
+            close_objects(value)
+        elif key == "additionalProperties" and isinstance(value, dict):
+            close_objects(value)
+        elif key in ("oneOf", "anyOf", "allOf") and isinstance(value, list):
+            for sub in value:
+                close_objects(sub)
+
+
+close_objects(schema)
+
 with open(out_path, "w") as f:
     json.dump(schema, f, indent=2, sort_keys=True)
     f.write("\n")

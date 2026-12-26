@@ -590,3 +590,9 @@ jobs:
         env:
           GATE_VENV: ${{ github.workspace }}/backend/.venv
         run: bash scripts/gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard,docker-prod-static
+      # The vendored CRD schema strict-mode tests (backend/tests/test_gate_script.py) only
+      # exercise the real kubeconform binary when it is on PATH -- the "Backend" job's own
+      # pytest run has no k8s toolchain installed, so those tests skip there. This job
+      # already installs kustomize/kubeconform/kube-linter above, so run them here for real.
+      - name: pytest (vendored CRD schema strict-mode tests, needs kubeconform)
+        run: backend/.venv/bin/python -m pytest backend/tests/test_gate_script.py -k vendored_crd_schema -v
