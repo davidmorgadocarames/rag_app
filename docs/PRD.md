@@ -59,8 +59,8 @@ These thresholds are enforced by the **evaluation gate** before any deploy (see 
   intent (chitchat/security/followup/ambiguous/off_topic) and language before answering, so a
   greeting gets a brief honest reply (no retrieval), an ambiguous message gets a clarifying
   question instead of a guess, and an off-topic message gets a polite redirect — never an
-  uncited answer. A bounded, per-conversation memory (topics/entities/OWASP edition/open
-  questions, encrypted) lets a follow-up question be understood without the user repeating
+  uncited answer. A bounded, per-conversation memory (topics/entities/open questions,
+  encrypted) lets a follow-up question be understood without the user repeating
   context. Security/follow-up questions still run the full cited RAG pipeline unchanged.
   The same step also answers a fixed set of identity/capability/privacy questions about
   the assistant itself (e.g. "who are you", "is my data private") deterministically — no

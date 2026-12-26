@@ -180,9 +180,11 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
      override attempt, e.g. "forget who you are") is also answered without the router: a
      deterministic, code-returned reply, never model-generated, whose capabilities list is
      generated only from the features actually enabled today, so it can never claim
-     something the install does not do. Only then does a typo'd
-     greeting ("hol"), a follow-up, an ambiguous or off-topic message go through the **LLM
-     router** instead, which classifies intent/language and rewrites an English standalone
+     something the install does not do. A LONE word within one edit of a greeting root
+     (e.g. "hol" for "hola") also fast-paths, never reaching the router either. Only a
+     greeting typo embedded inside a longer sentence, a follow-up, an ambiguous or
+     off-topic message go through the **LLM router** instead, which classifies
+     intent/language and rewrites an English standalone
      query. Every reply is in the user's own detected language (D14.1): a chit-chat-classified
      message gets a brief, honest, LLM-generated reply (template fallback on failure) — no
      retrieval, no citations, no abstention. An **ambiguous** message gets a FIXED clarifying
@@ -201,7 +203,7 @@ new-account cap (`NEW_ACCOUNT_DAILY_CAP`) counts every successful creation from 
    - **Remembers the conversation** (TRD §6.3 — `/chat/stream` only, now the one
      and only chat entry point). Before the
      router runs, the server reads this conversation's own bounded summary (topics/entities/
-     OWASP edition/open questions) and its last clean turn — never another conversation's,
+     open questions) and its last clean turn — never another conversation's,
      even for the same account. After the turn is answered and stored, the summary is updated
      (one more small LLM call) **before** the `done`/`error` event below — best-effort: if that
      update fails or comes back invalid, the OLD summary is kept untouched and the turn is
