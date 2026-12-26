@@ -293,7 +293,22 @@ def test_two_concurrent_candidate_exams_never_touch_each_others_files_or_the_act
     same process raced over that shared, mutable state. Here, a barrier forces genuine overlap
     between two threads; ``fake_main`` only ever touches the explicit paths it was called
     with, never the module globals -- proving the active files are never written by either
-    candidate run."""
+    candidate run.
+
+    Both candidates share one ``engine_model_name`` ("m1:latest"), so the two threads also
+    race on ``_llm_model_override``'s own ``os.environ["LLM_MODEL"]`` mutation -- a known,
+    accepted boundary (``run_model_exam`` is only ever invoked from a separate OS process in
+    production today, see the module docstring), but genuinely exercised here on purpose. A
+    real gate run hit exactly this: the race left ``LLM_MODEL`` permanently set to
+    ``"m1:latest"`` in the test process's own environment after this test returned, which
+    then made a LATER, unrelated live-model test in ``test_generation.py`` ask Ollama for a
+    model that was never pulled (404) instead of the one actually configured. This test must
+    therefore restore the ambient ``LLM_MODEL`` itself once the race is over, rather than
+    trust ``_llm_model_override``'s own (deliberately raced) restore -- never ``monkeypatch``
+    here, since the mutation happens on a different thread than the one ``monkeypatch`` would
+    revert from."""
+    import os
+
     active_results = tmp_path / "active" / "results.json"
     active_v2_results = tmp_path / "active" / "golden_set_v2_results.json"
     active_results.parent.mkdir(parents=True)
@@ -321,12 +336,23 @@ def test_two_concurrent_candidate_exams_never_touch_each_others_files_or_the_act
         except BaseException as exc:  # pragma: no cover - surfaced via `errors` below
             errors.append(exc)
 
+    ambient_llm_model = os.environ.get("LLM_MODEL")
     threads = [threading.Thread(target=run, args=(mid,)) for mid in ("cand-x", "cand-y")]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=5)
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+    finally:
+        # Unconditional, regardless of how the race above resolved -- see the docstring.
+        if ambient_llm_model is None:
+            os.environ.pop("LLM_MODEL", None)
+        else:
+            os.environ["LLM_MODEL"] = ambient_llm_model
 
+    assert (
+        os.environ.get("LLM_MODEL") == ambient_llm_model
+    ), "this test must never leak LLM_MODEL into later tests in the same pytest process"
     assert not errors
     dir_x = exam_gate._candidate_results_dir("cand-x")
     dir_y = exam_gate._candidate_results_dir("cand-y")
