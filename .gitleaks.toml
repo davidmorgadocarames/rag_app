@@ -11,19 +11,16 @@ useDefault = true
 # (gitleaks refuses both at once), so this is a full replacement, not an addition: each fixture
 # literal now gets its own `[[allowlists]]` table with `condition = "and"` -- allowed ONLY when
 # BOTH the path matches one of the named files AND the regex matches. A real secret pasted into
-# any OTHER tracked file is still caught by whichever rule normally flags it. `.env.example`
-# keeps its own whole-file path allowlist (every value in it is a documented placeholder/empty
-# default by construction, never a real secret) and the Sealed Secrets ciphertext rule keeps its
-# existing VALUE-SHAPE (not path) exemption -- see both below for why.
+# any OTHER tracked file is still caught by whichever rule normally flags it. Every entry below,
+# including `.env.example` and the Sealed Secrets ciphertext rule, is now path+shape scoped the
+# same way -- no entry exempts a whole file by path alone, and no entry allows a value shape at
+# any path.
 
-# `.env.example`: every value is a documented placeholder/empty default by construction.
+# Local dev credentials for the throwaway Postgres container (user:pass = rag:rag). Also covers
+# .env.example's own DATABASE_URL placeholder line -- the only secret-shaped value that file
+# ever carries (every other value in it is empty or a non-secret default).
 [[allowlists]]
-description = ".env.example: documented placeholder/empty defaults only, never a real secret"
-paths = ['''\.env\.example$''']
-
-# Local dev credentials for the throwaway Postgres container (user:pass = rag:rag).
-[[allowlists]]
-description = "rag:rag@ dev-only Postgres placeholder -- docker-compose.yml, config.py's own docstring example, the DB-tooling test suite's fixtures, and the ADR's narrated history"
+description = "rag:rag@ dev-only Postgres placeholder -- docker-compose.yml, config.py's own docstring example, the DB-tooling test suite's fixtures, .env.example's own placeholder, and the ADR's narrated history"
 condition = "and"
 paths = [
   '''^docker-compose\.yml$''',
@@ -33,6 +30,7 @@ paths = [
   '''^backend/tests/test_devtools\.py$''',
   '''^backend/tests/test_backups\.py$''',
   '''^docs/adr/adr_phase15_security_advanced\.md$''',
+  '''^\.env\.example$''',
 ]
 regexes = ['''rag:rag@''']
 
@@ -181,22 +179,23 @@ condition = "and"
 paths = ['''^backend/tests/test_devtools\.py$''']
 regexes = ['''aVeryLongRandomSecretValue1234567890''']
 
-# DA-15-E2-1 fix round (2026-12-14): a Sealed Secrets v2 `encryptedData` value -- an
-# RSA-OAEP-wrapped session key followed by an AES-GCM payload, always 700+ base64 characters in
-# this repo's 4096-bit cluster key (checked: shortest live value is 712 chars; see
-# deploy/k8s/overlays/local/sealed-secrets.yaml). 300+ consecutive base64 characters is far
-# beyond any real secret this repo's own rules/fixtures ever produce (the longest,
-# secrag-jwt-secret's test fixture, is 36 chars; a Fernet key is 44; even a JWT access token
-# uses '.'/'-'/'_' separators that break a 300-char unbroken [A-Za-z0-9+/] run) -- this is a
-# VALUE-shape exemption, not a path exemption BY DESIGN (unlike every entry above): a real
-# secret pasted into this, or any OTHER, file outside `encryptedData` is still caught by
-# whatever rule normally flags it (proven by backend/tests/test_devtools.py's real-gitleaks-
-# binary test), so scoping it to one path would not add any safety here and would only make it
-# brittle against a future SealedSecret manifest living at a different path. DEBT-086(1) is
-# about fixture literals tied to specific known files, not about this shape-based rule.
+# A Sealed Secrets v2 `encryptedData` value -- an RSA-OAEP-wrapped session key followed by an
+# AES-GCM payload, always 700+ base64 characters in this repo's 4096-bit cluster key (checked:
+# shortest live value is 712 chars; see deploy/k8s/overlays/local/sealed-secrets.yaml), and
+# always starting with the SealedSecret v2 ciphertext prefix "Ag". Both the PATH (the one real
+# sealed-secrets manifest, never any other file) AND the line shape (an identifier, a colon,
+# then an "Ag"-prefixed 300+ char base64 run) must match -- a long base64 run in any OTHER
+# tracked file, or a value in this same file that is NOT "Ag"-prefixed (never went through
+# kubeseal), is still caught by whichever rule normally flags it (proven by
+# backend/tests/test_devtools.py's real-gitleaks-binary tests). `regexTarget = "line"` is
+# required here: the default target ("secret") would check a shorter, rule-dependent capture
+# that does not reliably include the leading key name every custom/default rule produces.
 [[allowlists]]
-description = "Sealed Secrets v2 encryptedData ciphertext (300+ base64 chars) -- value-shape, intentionally not path-scoped"
-regexes = ['''[A-Za-z0-9+/]{300,}={0,2}''']
+description = "Sealed Secrets v2 encryptedData ciphertext (300+ base64 chars, Ag-prefixed) -- path+shape scoped to the one real sealed-secrets manifest"
+condition = "and"
+paths = ['''^deploy/k8s/overlays/local/sealed-secrets\.yaml$''']
+regexTarget = "line"
+regexes = ['''^\s*[A-Za-z0-9_.-]+:\s*Ag[A-Za-z0-9+/]{300,}={0,2}\s*$''']
 
 # DEBT-042 (2026-11-14, user request): the project's OWN sender mailbox (SMTP_FROM / ACS
 # sender) must never reach the public repo. The address itself is never written here --
