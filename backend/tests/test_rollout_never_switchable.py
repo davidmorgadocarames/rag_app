@@ -65,10 +65,13 @@ def _admin_headers(db_engine: Engine) -> dict[str, str]:
 
     from sqlalchemy.orm import Session
 
+    from conftest import ensure_mfa_enrolled
+
     creds_email = f"rollout-never-switchable-{uuid.uuid4().hex[:10]}@example.test"
     with Session(db_engine) as session:
         user = create_admin(session, creds_email, "correct horse battery staple 9")
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         set_mfa_verified(session, raw)
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)

@@ -27,7 +27,7 @@ from rag_app.rollout import (
     RolloutNotSwitchableError,
     reset_rollout_cache_for_tests,
 )
-from rag_app.sessions import SESSION_COOKIE_NAME, create_session
+from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
 from rag_app.switches import store
 
 pytestmark = pytest.mark.db
@@ -113,6 +113,12 @@ def _client() -> TestClient:
 
 
 def _make_user(db_engine: Engine, *, role: str = "user") -> tuple[uuid.UUID, str]:
+    """Enrolled + stepped-up (``ensure_mfa_enrolled`` + ``set_mfa_verified``): the fixture
+    router this file exercises depends on ``CurrentUserDep`` (``get_current_user``), whose
+    login-MFA gate 403s any account with no enabled ``UserMfa`` row, same as every other
+    protected route (T15.24.1)."""
+    from conftest import ensure_mfa_enrolled
+
     with Session(db_engine) as session:
         user = User(
             email=f"rollout-test-{uuid.uuid4().hex[:10]}@example.test",
@@ -123,6 +129,8 @@ def _make_user(db_engine: Engine, *, role: str = "user") -> tuple[uuid.UUID, str
         session.add(user)
         session.flush()
         raw_session = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
+        set_mfa_verified(session, raw_session)
         user_id = user.id
         session.commit()
     return user_id, raw_session
@@ -297,6 +305,7 @@ def test_fixture_router_groups_mode_a_department_coded_like_a_role_never_satisfi
     """``ROLE_GROUP_PREFIX``/``DEPARTMENT_GROUP_PREFIX`` keep the two vocabularies disjoint
     -- a department whose own code equals a role name, or a case/whitespace variant of one,
     must never satisfy a role-scoped ``groups`` row (or vice versa)."""
+    from conftest import ensure_mfa_enrolled
     from rag_app.db.models import UserDepartment
 
     feature_id = f"__test_fixture_grp_dept_{uuid.uuid4().hex[:8]}__"
@@ -317,6 +326,8 @@ def test_fixture_router_groups_mode_a_department_coded_like_a_role_never_satisfi
             session.flush()
             session.add(UserDepartment(user_id=plain_user.id, department_id=dept.id))
             raw_session = create_session(session, plain_user)
+            ensure_mfa_enrolled(session, plain_user.id)
+            set_mfa_verified(session, raw_session)
             session.commit()
 
         # A plain "user"-role member of a department coded like the "admin" role (any
