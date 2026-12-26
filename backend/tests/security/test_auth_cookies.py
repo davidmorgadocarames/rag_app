@@ -213,7 +213,7 @@ def test_the_session_cookie_override_pattern_never_duplicates_the_cookie_header(
     regression back to the single-client one: exactly one ``Cookie:`` occurrence for the
     name, carrying the forged value, never the real one."""
     client = _client()
-    _, login = _register_and_login(client)
+    _, login, _secret = _register_and_login(client)
     real_cookie = login.cookies.get(SESSION_COOKIE_NAME)
     assert real_cookie
 

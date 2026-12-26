@@ -33,3 +33,4 @@ aa690694bd4f29b0f8a5f7f9c9521693934a1224:deploy/k8s/overlays/local/sealed-secret
 aa690694bd4f29b0f8a5f7f9c9521693934a1224:deploy/k8s/overlays/local/sealed-secrets.yaml:generic-api-key:25
 aa690694bd4f29b0f8a5f7f9c9521693934a1224:deploy/k8s/overlays/local/sealed-secrets.yaml:generic-api-key:27
 aa690694bd4f29b0f8a5f7f9c9521693934a1224:deploy/k8s/overlays/local/sealed-secrets.yaml:generic-api-key:59
+c682f45a970cdc9ef2cc7bab1fb653455d7f9a53:.env.example:secrag-jwt-secret:26
