@@ -64,6 +64,31 @@ def test_cheap_checks_installs_the_manifests_toolchain_before_the_gate_step() ->
     ), "the toolchain install step must run BEFORE the gate.sh --only step"
 
 
+def test_cheap_checks_runs_the_kustomize_rendered_overlay_deadline_tests() -> None:
+    """The `*_in_every_overlay_*` tests in test_k8s_manifests.py SKIP in the plain "Backend"
+    pytest job (no kustomize on PATH there) and no other CI job calls pytest at all -- so
+    without a dedicated step here they never run with a server-side signal, only on a
+    developer's own machine. The step must select exactly those tests and fail closed if any
+    of them is skipped (pytest itself exits 0 on an all-skipped run)."""
+    steps = _cheap_checks_steps()
+    pytest_step = next(
+        s for s in steps if "test_k8s_manifests.py" in s.get("run", "") and "-k" in s.get("run", "")
+    )
+    run = pytest_step["run"]
+    assert (
+        "in_every_overlay" in run
+    ), "the step must select the overlay-rendered tests, not the whole file"
+    assert (
+        "skipped" in run
+    ), "the step must guard against a silent all-skipped run (pytest exits 0 otherwise)"
+    assert "passed" in run, "the step must guard against 0 tests being selected"
+
+    install_step = next(s for s in steps if "install-tools.sh" in s.get("run", ""))
+    assert steps.index(install_step) < steps.index(
+        pytest_step
+    ), "kustomize must be installed before this pytest step runs, or every overlay test skips"
+
+
 def test_k8s_manifests_kind_job_is_unaffected_by_the_cheap_checks_fix() -> None:
     """DA-16-C-1's fix only touches `cheap-checks` -- the separate, free-runner
     `k8s-manifests-kind` job (real kind cluster + Kyverno Audit) must still exist, unchanged,

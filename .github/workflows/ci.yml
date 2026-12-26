@@ -590,3 +590,20 @@ jobs:
         env:
           GATE_VENV: ${{ github.workspace }}/backend/.venv
         run: bash scripts/gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard,docker-prod-static
+      # The kustomize-rendered overlay Job/CronJob deadline tests in
+      # backend/tests/test_k8s_manifests.py (the *_in_every_overlay_* tests) SKIP whenever
+      # `kustomize` is not on PATH -- true for the plain "Backend" pytest job above, which
+      # never installs it -- so without this step they never ran anywhere with a server-side
+      # signal. kustomize is already on PATH here (install step above). pytest itself exits 0
+      # even when every selected test is skipped, so this step greps the summary line and
+      # fails closed if anything was skipped or nothing was selected, same pattern the
+      # `manifests` gate step above already uses to avoid a silent no-op.
+      - name: pytest (kustomize-rendered overlay deadline guard, must not skip)
+        run: |
+          set -o pipefail
+          backend/.venv/bin/pytest -rs backend/tests/test_k8s_manifests.py -k in_every_overlay | tee /tmp/overlay-deadline-pytest.log
+          if grep -qE '[1-9][0-9]* skipped' /tmp/overlay-deadline-pytest.log; then
+            echo "::error::overlay deadline tests were skipped in CI -- kustomize must be on PATH"
+            exit 1
+          fi
+          grep -qE '[1-9][0-9]* passed' /tmp/overlay-deadline-pytest.log
