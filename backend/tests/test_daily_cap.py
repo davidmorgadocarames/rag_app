@@ -530,8 +530,16 @@ def test_an_exact_spanish_greeting_is_not_counted_and_works_at_the_cap_on_chat_s
 
 @pytest.mark.db
 def test_the_counter_starts_again_every_utc_day(db_engine: Engine) -> None:
+    """This test reads an open-ended ``day >= '2031-01-01'`` range and, unlike the
+    ``client`` fixture, never deletes ``usage_daily`` itself. The `env` fixture's frozen
+    clock falls inside that range, so a sibling test that ran earlier via ``client``
+    (which deletes only on ITS OWN setup, not on teardown) could leave a row at the frozen
+    day that this test's broad query then picked up as an extra, unexpected row. Isolate
+    explicitly instead of relying on run order."""
     from rag_app.usage_cap import add_tokens, reserve_answer
 
+    with db_engine.begin() as conn:
+        conn.execute(text("DELETE FROM usage_daily"))
     day1 = dt.datetime(2031, 1, 1, 23, 59, tzinfo=dt.UTC)
     day2 = dt.datetime(2031, 1, 2, 0, 1, tzinfo=dt.UTC)
     with Session(db_engine) as session:
