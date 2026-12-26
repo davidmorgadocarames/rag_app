@@ -317,7 +317,6 @@ STEP_FINGERPRINTS: dict[str, list[str]] = {
         "scripts/backup/local/s3_objlock.py",
         "scripts/backup/local/test_s3_objlock.py",
         "backend/src/rag_app/crypto.py",
-        "backend/src/rag_app/backup_blob.py",
         "backend/src/rag_app/keyrewrap.py",
         "backend/src/rag_app/keyrewrap_guard.py",
     ],

@@ -843,6 +843,24 @@ def test_every_declared_step_has_a_non_empty_matched_set_when_its_own_files_exis
         assert globs, f"{step} has no globs at all, not even from ALWAYS_INVALIDATE"
 
 
+def test_every_non_glob_fingerprint_path_exists_in_the_repo() -> None:
+    """A literal (non-glob) path in STEP_FINGERPRINTS that no longer exists is a dead entry --
+    it can never match anything in matched_entries() (which only ever sees `git ls-files`'
+    tracked paths), so it silently stops fingerprinting whatever it used to cover. This test
+    runs against the REAL repo tree (REPO_ROOT), not a throwaway git repo like the rest of this
+    file, specifically so a file deleted by a later commit (e.g. the Azure Blob backup module
+    removed by azure-code-cleanup, DEC-123/DEBT-092) gets caught here instead of leaving a
+    silent dead entry behind."""
+    dead: list[tuple[str, str]] = []
+    for step, paths in gate_cache.STEP_FINGERPRINTS.items():
+        for path in paths:
+            if any(ch in path for ch in "*?["):
+                continue  # a glob pattern, not a literal path -- nothing to check for existence
+            if not (REPO_ROOT / path).exists():
+                dead.append((step, path))
+    assert not dead, f"STEP_FINGERPRINTS has literal paths to files that no longer exist: {dead}"
+
+
 @needs_git
 def test_head_mismatch_with_base_sha_raises_instead_of_silently_keying_wrong_tree(
     tmp_path: Path,
