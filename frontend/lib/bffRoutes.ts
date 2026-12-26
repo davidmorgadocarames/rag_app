@@ -32,6 +32,9 @@ export interface FeatureRoute extends AllowedRoute {
 export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "POST", pattern: /^\/auth\/register$/ },
   { method: "POST", pattern: /^\/auth\/login$/ },
+  // T15.24.1 (ASVS V6.3.3, DEC-156 Q1): the second step of a login for an account that
+  // already has MFA enabled -- reached only with the cookie /auth/login itself just set.
+  { method: "POST", pattern: /^\/auth\/login\/mfa$/ },
   { method: "POST", pattern: /^\/auth\/logout$/ },
   { method: "GET", pattern: /^\/auth\/me$/ },
   // T12.4.5: POST now (body token), not a GET query param -- a mail scanner pre-fetching

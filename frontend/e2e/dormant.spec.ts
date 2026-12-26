@@ -50,9 +50,12 @@ test("GET /me/features is refused without a session", async ({ page }) => {
 test("the admin Triage panel shows 'Dormant' for rag-answer-cache, never 'Critical'/'Off here'", async ({
   page,
 }) => {
+  // T15.24.1 fix round 1: this seeded admin is deliberately left un-enrolled (DEBT-051/
+  // DEC-041 precedent -- `enrolAndStepUpMfa` right below does a REAL first-time enrolment
+  // through the UI), so the forced-login gate lands it on /account/security, never /chat.
   await loginAndReachChat(page, ADMIN_EMAIL as string, ADMIN_PASSWORD as string);
-  await expect(page).toHaveURL(/\/chat$/);
-  await enrolAndStepUpMfa(page);
+  await expect(page).toHaveURL(/\/account\/security$/);
+  await enrolAndStepUpMfa(page, ADMIN_PASSWORD as string);
 
   await page.goto("/admin");
   await expect(page.getByTestId("admin-triage-panel")).toBeVisible();
