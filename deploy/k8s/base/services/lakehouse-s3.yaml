@@ -1,0 +1,160 @@
+# A SEPARATE, dedicated S3-compatible store for the lakehouse (Delta bronze/silver/gold
+# tables) -- NOT the backup store (seaweedfs.yaml), which stays exactly as it is: never widen
+# its network boundary or add a third identity to it. Two independent `weed server` instances,
+# two independent buckets, two independent NetworkPolicies, two independent sealed identities:
+# nothing here is reachable from, or reaches, the backup store's pod/Service/NetworkPolicy.
+#
+# Persistent storage (PVC, cluster default StorageClass -- k3d's `local-path` -- survives pod
+# restarts, NOT `cluster-down.sh`; see docs/BACKUP_RESTORE.md and lakehouse/README.md for the
+# "PVC is not the backup" boundary): unlike the backup store's intentional `emptyDir` (losing
+# backup history only means losing WORM evidence, never live app data -- see seaweedfs.yaml's own
+# comment), losing the lakehouse's data would lose Delta's history/time-travel, which is the
+# whole point of using a dedicated store here -- hence a PVC, and hence this bucket is ALSO
+# included in the encrypted 14-day local backup routine (scripts/backup/**).
+#
+# Single identity ("lakehouse", actions: Admin) sealed by the USER via
+# scripts/k8s/seal-lakehouse-identity.sh (never by an agent). Unlike the backup store's
+# write/admin split (needed because MULTIPLE distinct callers with different trust levels talk
+# to it -- CNPG's Barman Cloud client, the human operator, an install-time Job), this store has
+# exactly ONE caller (Dagster/the lakehouse tooling, a later block, always via
+# `kubectl port-forward` on 127.0.0.1, never in-cluster) and exactly ONE bucket (`lakehouse`), so
+# a single identity scoped to this entire (otherwise empty) store is equivalent in practice to
+# "scoped to bucket lakehouse" -- there is nothing else on this store it could reach.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lakehouse-s3
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: lakehouse-s3
+    app.kubernetes.io/part-of: secrag
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lakehouse-s3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lakehouse-s3
+        app.kubernetes.io/part-of: secrag
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: lakehouse-s3
+          # Same pinned digest as the backup store's seaweedfs.yaml (same verified build, 4.55).
+          image: chrislusf/seaweedfs@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+          args:
+            - server
+            - -dir=/data
+            - -s3
+            - -s3.config=/etc/seaweedfs/s3_config.json
+            - -s3.port=8333
+            - -volume.max=0
+            - -master.volumeSizeLimitMB=1024
+          ports:
+            - name: s3
+              containerPort: 8333
+            - name: master
+              containerPort: 9333
+            - name: volume
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: s3
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: s3-config
+              mountPath: /etc/seaweedfs
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: lakehouse-s3-data
+        - name: s3-config
+          secret:
+            secretName: lakehouse-s3-config
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lakehouse-s3-data
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: lakehouse-s3
+    app.kubernetes.io/part-of: secrag
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # Cluster default StorageClass (k3d: local-path) -- no explicit storageClassName, same
+  # convention as the rest of deploy/k8s/base (nothing else pins one). The measured size
+  # estimate (docs/corpus/SOURCES.md) projects well under 1 Gi for the bronze/gold tables this
+  # phase's corpus sources need; sized generously for the raw+bronze+silver+gold copies Delta
+  # keeps.
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lakehouse-s3
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: lakehouse-s3
+    app.kubernetes.io/part-of: secrag
+spec:
+  selector:
+    app.kubernetes.io/name: lakehouse-s3
+  ports:
+    - name: s3
+      port: 8333
+      targetPort: s3
+    - name: master
+      port: 9333
+      targetPort: master
+    - name: volume
+      port: 8080
+      targetPort: volume
+---
+# Deny-all ingress except the pod's own internal traffic (the single `weed server` process's
+# master/volume/filer sub-components register with each other via the POD'S OWN IP, same
+# observation as seaweedfs.yaml's own NetworkPolicy comment -- without this rule the policy
+# would also block SeaweedFS's own internal traffic and the Deployment would never become
+# Available). Host access is via `kubectl port-forward` ONLY -- that path goes through the
+# kubelet directly, not through in-cluster pod-to-pod networking, so it is unaffected by this
+# policy (documented here, not re-verified live in this block: this store is not yet consumed
+# by anything -- a later block is the first real port-forward user and is where this gets
+# exercised for real). No other pod in the `secrag` namespace (CNPG, the backend, the backup
+# store, anything) can reach this Service -- this store has exactly one legitimate caller
+# (Dagster/the lakehouse tooling, running on the host) and it is never that caller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lakehouse-s3-ingress
+  namespace: secrag
+  labels:
+    app.kubernetes.io/name: lakehouse-s3
+    app.kubernetes.io/part-of: secrag
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: lakehouse-s3
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: lakehouse-s3
