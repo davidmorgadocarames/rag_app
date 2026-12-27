@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy import Engine, create_engine, delete, event, insert, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
@@ -240,6 +240,47 @@ def _db_tests_use_the_harness_database(request: pytest.FixtureRequest) -> Iterat
         reset_app_engine_caches()
 
 
+@pytest.fixture(autouse=True)
+def _switches_table_restored(request: pytest.FixtureRequest) -> Iterator[None]:
+    """The ``switches`` table (``rag_app.db.models.Switch``) is one shared set of rows across
+    every ``db`` test in this session-scoped harness database (``db_url``'s own docstring) --
+    a test that sets a switch and forgets (or fails before) clearing it leaks that row into
+    every later test, in ANY file, that reads the same ``switch_id`` and assumes it starts
+    "off" (found exactly this way: ``test_switches_enforcement.py::
+    test_account_creation_is_refused_while_frozen`` left ``accounts:freeze_creation`` "on",
+    breaking ``test_switches_store.py::test_is_account_creation_frozen``'s very first
+    assertion whenever the two run in the same session). Snapshots the table's exact rows
+    before every ``db`` test and restores EXACTLY that snapshot afterwards, in a ``finally``
+    so a test that fails or raises mid-way still restores -- and regardless of whatever was
+    already there when the test started (a row left "on" by something else is put back
+    exactly as found, never assumed absent, so this is correct however the table looked at
+    the start). Uses its own connection, independent of ``db_engine``/the app's own session
+    factory, so it also undoes writes the app's HTTP routes commit through a different
+    connection (``TestClient`` calls in ``test_switches_enforcement.py``). The individual
+    cleanup calls already in several of these tests stay -- harmless, now redundant -- rather
+    than being ripped out test by test."""
+    if request.node.get_closest_marker("db") is None:
+        yield
+        return
+    db_url = request.getfixturevalue("db_url")
+    from rag_app.db.models import Switch
+
+    columns = tuple(Switch.__table__.columns)
+    engine = create_engine(db_url, future=True)
+    try:
+        with engine.begin() as conn:
+            snapshot = [dict(row._mapping) for row in conn.execute(select(*columns))]
+        try:
+            yield
+        finally:
+            with engine.begin() as conn:
+                conn.execute(delete(Switch))
+                if snapshot:
+                    conn.execute(insert(Switch), snapshot)
+    finally:
+        engine.dispose()
+
+
 # DBAPI module(s) a non-``db`` test may use freely (an in-memory/throwaway SQLite engine, a
 # couple of genuinely DB-less unit tests build one — never a risk to any real data).
 # Anything else reaching a real "connect" is exactly the DA-B-3 violation this guard exists
@@ -332,22 +373,78 @@ def db_engine(db_url: URL) -> Iterator[Engine]:
         engine.dispose()
 
 
-def cookie_auth_headers(engine: Engine, user_id: uuid.UUID) -> dict[str, str]:
+def ensure_mfa_enrolled(session: Session, user_id: uuid.UUID) -> str:
+    """T15.24.1 (ASVS V6.3.3, DEC-156 Q1), test harness only: inserts an ENABLED
+    ``UserMfa`` row for ``user_id`` if one is not already there -- ``get_current_user``'s
+    login-MFA gate now refuses EVERY route for an account with no enabled record at all,
+    regardless of anything a test does with ``mfa_verified_at`` afterwards (that column only
+    decides whether THIS session has completed ITS OWN proof -- see ``rag_app.sessions.
+    login_mfa_verified``/``mfa_verified_at``'s own docstrings). A throwaway secret; never
+    asserted on, this helper has no opinion about TOTP.
+
+    ``INSERT ... ON CONFLICT (user_id) DO NOTHING`` (not a ``get``-then-``add`` check) --
+    several tests call this concurrently (threads racing the SAME ``user_id``, e.g.
+    ``test_daily_cap.py``'s own concurrency tests), where a plain check-then-insert would
+    race and raise a duplicate-key error. Returns the secret actually stored (base32,
+    usable with ``pyotp.TOTP`` to complete a real ``/auth/login/mfa``/``/account/mfa/
+    step-up`` call) -- if a row already existed (a race, or a caller that enrolled for
+    real through the API earlier), that EXISTING secret is read back and returned instead
+    of the one generated here, which Postgres discarded. Caller commits."""
+    import datetime as dt
+
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from rag_app.crypto import unwrap_key, wrap_key
+    from rag_app.db.models import UserMfa
+    from rag_app.mfa import generate_totp_secret
+
+    secret = generate_totp_secret()
+    session.execute(
+        pg_insert(UserMfa)
+        .values(
+            user_id=user_id,
+            secret_encrypted=wrap_key(secret.encode()),
+            enabled=True,
+            confirmed_at=dt.datetime.now(dt.UTC),
+        )
+        .on_conflict_do_nothing(index_elements=["user_id"])
+    )
+    row = session.get(UserMfa, user_id)
+    assert row is not None
+    return unwrap_key(row.secret_encrypted).decode()
+
+
+def cookie_auth_headers(
+    engine: Engine, user_id: uuid.UUID, *, mfa_satisfied: bool = True
+) -> dict[str, str]:
     """T12.5.3: the legacy Bearer path is gone -- a test that needs an authenticated call
     for a user it created directly in the database (bypassing ``/auth/login``, which needs
     the real plaintext password) opens a real session row the same way
     ``rag_app.api.auth.login`` does, and returns the ``Cookie``/``X-CSRF-Token`` headers a
     cookie-only client needs. Headers are returned explicitly (never left in a TestClient's
-    shared cookie jar) so concurrent requests for DIFFERENT users never race on jar state."""
+    shared cookie jar) so concurrent requests for DIFFERENT users never race on jar state.
+
+    T15.24.1 (ASVS V6.3.3, DEC-156 Q1): ``get_current_user`` now refuses every route outside
+    a short allow-list for a session that has not cleared the login-time MFA gate -- every
+    EXISTING caller of this helper wants the pre-block "fully authenticated session"
+    behaviour (they are testing something else entirely), so ``mfa_satisfied=True`` is the
+    default: ``ensure_mfa_enrolled`` (above) plus marking THIS session's own login-time
+    proof (``session_service.set_mfa_verified``, the same writer a real ``/auth/login/mfa``
+    call uses). A test that specifically needs a PENDING-MFA session (to exercise the gate
+    itself) passes ``mfa_satisfied=False``."""
     from rag_app.config import get_settings
     from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, csrf_token
     from rag_app.db.models import User
-    from rag_app.sessions import SESSION_COOKIE_NAME, create_session
+    from rag_app.sessions import SESSION_COOKIE_NAME, create_session, set_mfa_verified
 
     with Session(engine) as session:
         user = session.get(User, user_id)
         assert user is not None, f"no such user: {user_id}"
+        if mfa_satisfied:
+            ensure_mfa_enrolled(session, user_id)
         raw_session = create_session(session, user)
+        if mfa_satisfied:
+            set_mfa_verified(session, raw_session)
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw_session)
     return {

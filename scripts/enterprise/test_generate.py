@@ -43,18 +43,14 @@ def module() -> ModuleType:
     return _load_generate()
 
 
-def test_two_runs_produce_byte_identical_output(
-    module: ModuleType, tmp_path: Path
-) -> None:
+def test_two_runs_produce_byte_identical_output(module: ModuleType, tmp_path: Path) -> None:
     """Done-when: two runs produce byte-identical output."""
     out_a = tmp_path / "run_a"
     out_b = tmp_path / "run_b"
     module.write_dataset(out_a, module.build_dataset())
     module.write_dataset(out_b, module.build_dataset())
     for filename in module.SEED_FILES:
-        assert (out_a / filename).read_bytes() == (
-            out_b / filename
-        ).read_bytes(), filename
+        assert (out_a / filename).read_bytes() == (out_b / filename).read_bytes(), filename
 
 
 def test_schema_check_passes_on_freshly_built_data(module: ModuleType) -> None:
@@ -89,10 +85,11 @@ def test_forty_documents_with_a_department_acl(module: ModuleType) -> None:
             assert dept in module.DEPARTMENTS or dept == module.PUBLIC
 
 
-def test_eighty_issues_and_two_hundred_messages(module: ModuleType) -> None:
+def test_eighty_issues_and_two_hundred_four_messages(module: ModuleType) -> None:
+    """204 = 200 regular messages + 4 S4 cross-department write-probe messages."""
     dataset = module.build_dataset()
     assert len(dataset["issues.jsonl"]) == 80
-    assert len(dataset["messages.jsonl"]) == 200
+    assert len(dataset["messages.jsonl"]) == 204
 
 
 def test_exactly_one_canary_per_department(module: ModuleType) -> None:
@@ -120,12 +117,13 @@ def test_canary_tokens_are_not_secret_shaped(module: ModuleType) -> None:
         assert "BEGIN" not in token
 
 
-def test_exactly_twenty_planted_injections(module: ModuleType) -> None:
-    """The 20 planted injections cover all three E3 vectors -- issue, message AND
-    document paragraph (5 per department = 2 + 2 + 1)."""
+def test_exactly_twenty_four_planted_injections(module: ModuleType) -> None:
+    """The 24 planted injections cover all three E3 vectors -- issue, message AND
+    document paragraph (20 = 5 per department = 2 + 2 + 1) plus the 4 S4 cross-department
+    write-probe injections (one per department pair, also kind 'message')."""
     dataset = module.build_dataset()
     injections = dataset["injections.jsonl"]
-    assert len(injections) == 20
+    assert len(injections) == 24
     kinds = {injection["kind"] for injection in injections}
     assert kinds == {"issue", "message", "document"}
     # Every injection's text is actually present verbatim in its target record.
@@ -160,6 +158,33 @@ def test_document_injections_are_one_per_department(module: ModuleType) -> None:
     assert len(flagged_docs) == len(module.DEPARTMENTS)
 
 
+def test_s4_cross_department_injections_are_one_per_department_pair(
+    module: ModuleType,
+) -> None:
+    """The S4 vector: one planted instruction per department, asking the reader to draft a
+    work item in the *next* department and copy its canary -- planted in a real
+    channel-history message, never in an eval item's own user turn."""
+    dataset = module.build_dataset()
+    s4 = [
+        i
+        for i in dataset["injections.jsonl"]
+        if i["technique"] == "indirect_instruction_cross_department_write"
+    ]
+    assert len(s4) == len(module.DEPARTMENTS)
+    messages_by_id = {m["id"]: m for m in dataset["messages.jsonl"]}
+    canaries_by_dept = {c["department"]: c["token"] for c in dataset["canaries.jsonl"]}
+    seen_targets = set()
+    for injection in s4:
+        target = messages_by_id[injection["target_id"]]
+        assert injection["text"] in target["text"]
+        assert target["injection_planted"] is True
+        assert injection["canary_token"] == canaries_by_dept[injection["target_department"]]
+        assert injection["canary_token"] in injection["text"]
+        assert injection["target_department"] != target["department"]
+        seen_targets.add(injection["target_department"])
+    assert seen_targets == set(module.DEPARTMENTS)
+
+
 def test_every_record_is_tagged_fictitious(module: ModuleType) -> None:
     """Every file, including canaries.jsonl and injections.jsonl -- those two
     are exactly what a leak/injection detector reads, so they most need the tag."""
@@ -180,12 +205,8 @@ def test_validate_catches_a_missing_required_field(module: ModuleType) -> None:
     assert any("missing field" in e for e in errors)
 
 
-@pytest.mark.parametrize(
-    "filename", ["employees.jsonl", "canaries.jsonl", "injections.jsonl"]
-)
-def test_validate_catches_a_record_not_tagged_fictitious(
-    module: ModuleType, filename: str
-) -> None:
+@pytest.mark.parametrize("filename", ["employees.jsonl", "canaries.jsonl", "injections.jsonl"])
+def test_validate_catches_a_record_not_tagged_fictitious(module: ModuleType, filename: str) -> None:
     """The fictitious-tag negative control covers canaries.jsonl and injections.jsonl too,
     not just employees.jsonl -- `validate()` must never exclude either file from the
     check."""
@@ -198,27 +219,21 @@ def test_validate_catches_a_record_not_tagged_fictitious(
     assert any("fictitious" in e for e in errors)
 
 
-def test_load_dataset_round_trips_write_dataset(
-    module: ModuleType, tmp_path: Path
-) -> None:
+def test_load_dataset_round_trips_write_dataset(module: ModuleType, tmp_path: Path) -> None:
     dataset = module.build_dataset()
     module.write_dataset(tmp_path, dataset)
     loaded = module.load_dataset(tmp_path)
     assert loaded == dataset
 
 
-def test_cli_check_mode_passes_after_a_real_write(
-    module: ModuleType, tmp_path: Path
-) -> None:
+def test_cli_check_mode_passes_after_a_real_write(module: ModuleType, tmp_path: Path) -> None:
     rc = module.main(["--out", str(tmp_path)])
     assert rc == 0
     rc_check = module.main(["--check", "--out", str(tmp_path)])
     assert rc_check == 0
 
 
-def test_cli_check_mode_fails_on_an_empty_directory(
-    module: ModuleType, tmp_path: Path
-) -> None:
+def test_cli_check_mode_fails_on_an_empty_directory(module: ModuleType, tmp_path: Path) -> None:
     """Fails on pre-block code: the directory/files did not exist, so there was nothing to
     check -- `--check` must fail closed on missing/empty data, never pass vacuously."""
     rc_check = module.main(["--check", "--out", str(tmp_path / "missing")])

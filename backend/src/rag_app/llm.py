@@ -1,7 +1,8 @@
 """Chat clients for the LLM tier.
 
 ``OllamaChat`` (local qwen) implements the ``ChatClient`` interface; ``make_chat_client``
-builds it from ``LLM_PROVIDER``. The HTTP call is isolated from message building so
+builds it from ``LLM_PROVIDER`` (plus the test-only ``fake``, ``rag_app.llm_fake``,
+refused unless ``ENV=dev``). The HTTP call is isolated from message building so
 callers/tests can construct prompts without a live server.
 
 ``chat_json`` (T14.1.1/T14.1.2) is the structured-output variant: Ollama's ``format``
@@ -344,4 +345,14 @@ def make_chat_client(
     provider = settings.llm_provider
     if provider == "ollama":
         return OllamaChat(model=model_override)
-    raise ValueError(f"unknown LLM_PROVIDER: {provider!r} (expected 'ollama')")
+    if provider == "fake":
+        # T16.3.3/DEC-170: test-only provider. Refused here too (not only by
+        # config.validate_api_settings at API start-up) so a Job/CLI that never runs the API
+        # checks cannot reach it either; ENV defaults to "prod", so only an explicit ENV=dev
+        # passes (fail closed).
+        if settings.env != "dev":
+            raise ValueError("LLM_PROVIDER=fake is test-only and is refused unless ENV=dev")
+        from rag_app.llm_fake import FakeChat
+
+        return FakeChat()
+    raise ValueError(f"unknown LLM_PROVIDER: {provider!r} (expected 'ollama' or 'fake')")

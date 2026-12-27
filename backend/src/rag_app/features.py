@@ -331,6 +331,11 @@ def probe_llm_provider_configured() -> HealthProbeResult:
         if settings.ollama_host:
             return HealthProbeResult("ok", "configured: ollama")
         return HealthProbeResult("down", "OLLAMA_HOST not set")
+    if settings.llm_provider == "fake":
+        # Test-only provider: `make_chat_client` already refuses it outside ENV=dev, so
+        # reporting it "ok" here never hides a real-provider outage in prod/stage -- it only
+        # ever fires in the same dev/e2e runs that chose it on purpose.
+        return HealthProbeResult("ok", "configured: fake (test-only, ENV=dev)")
     return HealthProbeResult("down", f"unknown LLM_PROVIDER '{settings.llm_provider}'")
 
 
