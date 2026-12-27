@@ -130,7 +130,7 @@ groups:
           severity: warning
         annotations:
           summary: "No successful Docker-mode backup drill in over 8 days"
-          description: "secrag_backup_last_success_timestamp_seconds{backup_job=\"drill\"} is more than 8d old (DEBT-022: the drill is a manual/scheduled task, not yet an automated weekly job)."
+          description: "secrag_backup_last_success_timestamp_seconds{backup_job=\"drill\"} is more than 8d old (the drill is currently a manual/scheduled task, not yet an automated weekly job)."
       - alert: SecragBackupDrillFailed
         expr: secrag_backup_last_failure_timestamp_seconds{backup_job="drill"} > secrag_backup_last_success_timestamp_seconds{backup_job="drill"}
         for: 10m

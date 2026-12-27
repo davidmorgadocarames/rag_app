@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# T16.7.5 (16a-backup), Docker mode periodic drill: runs the EXISTING, unchanged
-# scripts/db/backup_drill.sh (full DB-level proof: backup -> erase -> restore -> still erased,
-# T11.2.10), proves the WORM layer end to end with its OWN disposable test object
+# Docker mode periodic drill: runs the EXISTING, unchanged
+# scripts/db/backup_drill.sh (full DB-level proof: backup -> erase -> restore -> still erased),
+# proves the WORM layer end to end with its OWN disposable test object
 # (scripts/backup/local/s3_objlock.py drill: a locked object refuses a real delete and
 # survives a real overwrite), and checks that a REAL backup
 # (backups/secrag-<ts>.dump.age) actually exists, is recent, locked and age-encrypted
 # (s3_objlock.py check-latest-backup) -- the drill above never looked at a real backup at
 # all, so it could stay green with none off-site. All three must pass. Meant to run on a
-# schedule (cron / Task Scheduler, DEBT-022) -- its exit code and the presence of a final
-# "backup-drill: PASS (object lock verified)" line are the "backup/drill failed or overdue"
-# signal for the app notifier (16a-alerting); see docs/BACKUP_RESTORE.md.
+# schedule (cron / Task Scheduler -- not yet automated) -- its exit code and the presence of
+# a final "backup-drill: PASS (object lock verified)" line are the "backup/drill failed or
+# overdue" signal for the app notifier; see docs/BACKUP_RESTORE.md.
 #
 # DRILL_ADMIN_URL / SECRAG_BACKUP_PASSWORD / SECRAG_PURGER_PASSWORD: as backup_drill.sh.
 # BACKUP_OBJLOCK_ENDPOINT / BACKUP_OBJLOCK_BUCKET / BACKUP_OBJLOCK_ACCESS_KEY_ID /

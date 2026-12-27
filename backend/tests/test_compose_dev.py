@@ -742,7 +742,7 @@ def test_backup_store_has_no_host_port_and_host_docker_internal_cannot_reach_it_
 
 @pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
 def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Path) -> None:
-    """DEC-150 (backup-jobs-in-net), proof (b): init-bucket -> push -> drill ->
+    """Proof: init-bucket -> push -> drill ->
     check-latest-backup all run as one-shot `docker compose run --rm
     objlock-job ...` containers on `backup-net` -- the exact invocation shape push.sh/
     drill.sh/init_bucket.sh now use internally (see their own diffs) -- and the full WORM
