@@ -1,0 +1,42 @@
+# CWE-78 (code-fix sandbox rule pack). Own rules against this project's golden set.
+# Scope: a shell-interpreted call (os.system/os.popen/subprocess with shell=True, or the Node
+# exec/execSync/spawn-with-shell family) whose command text is built by formatting/concatenation.
+# The fix calls the program directly with an argument list (no shell re-parsing), which never
+# matches these patterns.
+rules:
+  - id: os-command-injection-shell-string-python
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Shell-interpreted command built by string formatting/concatenation (CWE-78). Call the
+      program directly with an argument list (no shell=True), so the OS never re-parses the string.
+    metadata:
+      category: os_command_injection
+      cwe: CWE-78
+    patterns:
+      - pattern-either:
+          - pattern: os.system(... + ...)
+          - pattern: os.system(f"...")
+          - pattern: os.popen(... + ...)
+          - pattern: os.popen(f"...")
+          - pattern: subprocess.run(f"...", ..., shell=True, ...)
+          - pattern: subprocess.call(... % ..., shell=True, ...)
+          - pattern: subprocess.call(... % ...)
+
+  - id: os-command-injection-shell-string-javascript
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      Shell-interpreted command built by a template literal/concatenation, or passed with
+      `shell: true` (CWE-78). Use execFile/execFileSync/spawn with an argument array instead.
+    metadata:
+      category: os_command_injection
+      cwe: CWE-78
+    patterns:
+      - pattern-either:
+          - pattern: exec(`...${...}...`, ...)
+          - pattern: exec("..." + ..., ...)
+          - pattern: execSync(`...${...}...`)
+          - pattern: 'exec(..., { shell: "..." }, ...)'
+          - pattern: spawn(`...${...}...`, ...)
+          - pattern: 'spawn(..., { shell: true })'

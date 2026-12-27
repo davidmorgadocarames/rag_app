@@ -59,6 +59,12 @@ data/corpus_manifest.json
 # committed, same as the curated raw_md/ above.
 data/raw_md_extended/*
 !data/raw_md_extended/.gitkeep
+# The --extended fetch also rebases the curated corpus's 2 PDFs into their own extended-side
+# dir (scripts/fetch_corpus.py's EXTENDED_PDF_DIR) -- this mirror of data/raw_pdfs/ above was
+# missing its own ignore rule (self-reported gap, found while regenerating
+# data/corpus_manifest_extended.json for the source catalogue's already-in-v2 diff).
+data/raw_pdfs_extended/*
+!data/raw_pdfs_extended/.gitkeep
 data/corpus_manifest_extended.json
 # T17.pre.3 (block 17-B): the extended corpus's own ingestion output dirs (python -m
 # rag_app.ingestion --markdown-out/--chunks-out), same "never committed" rule as the
@@ -80,8 +86,8 @@ eval/latency_concurrency*.json
 # T-corpus-eval-process (DEC-151): the shadow exam's own diff report, overwritten every run
 # (same "per-worktree, no accumulation" convention as the files above).
 eval/shadow_report.json
-# T15.17.4 (exam-v2-gate): per-item exam artefacts, overwritten every run (deviation --
-# noted in status/blocks/exam-v2-gate.md before this edit, per the living-graph rule)
+# Per-item exam artefacts, overwritten every run (same "per-worktree, no accumulation"
+# convention as the files above).
 eval/artefacts/
 
 # --- Vector store / caches / models ---
