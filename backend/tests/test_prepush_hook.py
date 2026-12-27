@@ -296,3 +296,110 @@ def test_main_push_dry_run_plan_matches_the_real_decision_for_timing_too(
     )
     assert "timing lane PASS" in plan_pass.stdout
     assert "would refuse this push" not in plan_pass.stdout
+
+
+# A push to `refs/heads/main` also runs `scripts/gate.sh --timing-trend` live (the SHORT,
+# per-push trend check) -- independent of the age-based `--timing-check` above (no expiry was
+# ever added there; this is the separate, always-live check instead). These stubs make the
+# throwaway repo's own `scripts/gate.sh` respond to `--timing-trend` without running
+# anything real; `--timing-check` keeps answering PASS so each test isolates the trend
+# dimension on its own.
+
+GATE_SH_TREND_PASS = """#!/usr/bin/env bash
+if [ "$1" = "--timing-check" ]; then
+  echo "OK: --timing lane PASS at deadbeef, an ancestor of $2"
+  exit 0
+fi
+if [ "$1" = "--timing-trend" ]; then
+  echo "GATE: PASS"
+  exit 0
+fi
+exit 0
+"""
+
+GATE_SH_TREND_BLOCK = """#!/usr/bin/env bash
+if [ "$1" = "--timing-check" ]; then
+  echo "OK: --timing lane PASS at deadbeef, an ancestor of $2"
+  exit 0
+fi
+if [ "$1" = "--timing-trend" ]; then
+  echo "BLOCK: step 'latency' took 42s, more than 1.2x the 30.00s mean of the last 5 good runs" >&2
+  exit 1
+fi
+exit 0
+"""
+
+GATE_SH_TREND_INCONCLUSIVE = """#!/usr/bin/env bash
+if [ "$1" = "--timing-check" ]; then
+  echo "OK: --timing lane PASS at deadbeef, an ancestor of $2"
+  exit 0
+fi
+if [ "$1" = "--timing-trend" ]; then
+  echo "INCONCLUSIVE: 1-min load average stayed above the threshold for 3 attempts" >&2
+  exit 4
+fi
+exit 0
+"""
+
+
+def test_main_push_blocked_by_a_timing_trend_regression_names_the_step_and_baseline(
+    tmp_path: Path,
+) -> None:
+    repo = _make_main_repo(tmp_path, GATE_STATUS_VERIFIED, GATE_SH_TREND_BLOCK)
+    sha = _rev_parse(repo)
+    proc = _run_repo_hook(repo, f"refs/heads/main {sha} refs/heads/main {ZERO}\n", dry_run=False)
+    assert proc.returncode != 0
+    assert "timing-trend check refused the push" in proc.stderr
+    assert "step 'latency' took 42s" in proc.stderr
+    assert "30.00s mean of the last 5 good runs" in proc.stderr
+    assert "scripts/gate.sh --timing-trend" in proc.stderr
+    assert "(worktree" not in proc.stdout  # the gate was never entered
+
+
+def test_main_push_with_an_inconclusive_timing_trend_is_refused_never_treated_as_pass(
+    tmp_path: Path,
+) -> None:
+    """INCONCLUSIVE (load never settled) refuses the push the same way a real regression
+    does -- fail-closed, never a silent PASS."""
+    repo = _make_main_repo(tmp_path, GATE_STATUS_VERIFIED, GATE_SH_TREND_INCONCLUSIVE)
+    sha = _rev_parse(repo)
+    proc = _run_repo_hook(repo, f"refs/heads/main {sha} refs/heads/main {ZERO}\n", dry_run=False)
+    assert proc.returncode != 0
+    assert "INCONCLUSIVE" in proc.stderr
+    assert "(worktree" not in proc.stdout
+
+
+def test_main_push_with_a_passing_timing_trend_check_still_runs_the_real_gate(
+    tmp_path: Path,
+) -> None:
+    repo = _make_main_repo(tmp_path, GATE_STATUS_REFUSED, GATE_SH_TREND_PASS)
+    sha = _rev_parse(repo)
+    proc = _run_repo_hook(repo, f"refs/heads/main {sha} refs/heads/main {ZERO}\n", dry_run=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "timing-trend check PASS" in proc.stdout
+    assert "(worktree" in proc.stdout  # the --full gate still ran for real
+
+
+def test_non_main_push_is_unaffected_by_the_timing_trend_requirement(tmp_path: Path) -> None:
+    """A push to a branch other than `main` never calls `--timing-trend` at all -- a stub
+    that would BLOCK any `--timing-trend` call still lets the push through."""
+    repo = _make_main_repo(tmp_path, None, GATE_SH_TREND_BLOCK)
+    sha = _rev_parse(repo)
+    proc = _run_repo_hook(
+        repo, f"refs/heads/phase-11a {sha} refs/heads/phase-11a {ZERO}\n", dry_run=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "(worktree" in proc.stdout
+    assert "timing-trend" not in proc.stdout
+    assert "timing-trend" not in proc.stderr
+
+
+def test_main_push_dry_run_plan_never_actually_runs_timing_trend(tmp_path: Path) -> None:
+    """A dry run only reports that a live `--timing-trend` check will be required -- it never
+    actually invokes it (that would be a real ~5 min run writing to the shared history)."""
+    repo = _make_main_repo(tmp_path, GATE_STATUS_VERIFIED, GATE_SH_TREND_BLOCK)
+    sha = _rev_parse(repo)
+    plan = _run_repo_hook(repo, f"refs/heads/main {sha} refs/heads/main {ZERO}\n", dry_run=True)
+    assert "will be required (not run in a dry run)" in plan.stdout
+    assert "BLOCK" not in plan.stdout
+    assert "timing-trend check refused" not in plan.stdout

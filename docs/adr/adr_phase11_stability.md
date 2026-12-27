@@ -1063,6 +1063,30 @@ Decisions 1–7, 9 and 10 landed in 11a (the italic notes say where); decisions 
    run to find the culprit; the risk accepted here is a *detection delay*, never a missed
    detection.
 
+   **Addendum — a short, live trend check right before a push to `main`.** The recorded
+   `--timing` lane PASS above is never required to be recent (no age cutoff was added): a
+   lane result stays valid for `--timing-check` no matter how old it is, as long as its
+   commit is an ancestor of the one being pushed. Instead, a push to `refs/heads/main` also
+   runs `scripts/gate.sh --timing-trend` live, right then: the same two steps, with fewer
+   repetitions so the whole thing stays around five minutes, each recording its own elapsed
+   seconds (commit, timestamp, load) to its own per-step history. A step is compared against
+   the mean of its last five runs recorded good there; more than 20% slower blocks the push
+   outright, naming the step, the measured number and the baseline it lost to — a regression
+   is caught at push time, not only the next time someone happens to run the dedicated lane.
+   A step with fewer than five good samples yet only warns (baseline-building), and a
+   blocked or failed run is still written to the history (marked not-good) so it can never
+   pull its own future baseline up. Under load this check waits and retries itself (the same
+   load guard as the lane above, up to three attempts, since it runs unattended from the
+   push hook) rather than asking a human to intervene; exhausting every attempt reports
+   `INCONCLUSIVE` and blocks the push exactly as a real regression would — an uncertain
+   result is never treated as a green light. **Known limitation, stated up front:** the
+   trend baseline is a plain mean of the last five good runs, with no outlier rejection, so
+   one unusually slow-but-still-good run can pull the baseline up enough to mask a real,
+   smaller regression on the very next push; it self-corrects within a handful of runs as
+   older samples roll off the window, and the dedicated `--timing` lane's own absolute
+   wall-clock thresholds (never relative to a moving baseline) remain the backstop that
+   catches a slow drift this comparison alone could miss.
+
    **Addendum — the two timing-class steps now run before the LLM-heavy ones.** A local LLM
    run inside `eval` leaves CPU load well above `GATE_TIMING_MAX_LOAD` for a while after it
    finishes, so a plain `--full`/`--only` run that still interleaves `eval`/`adversarial-eval`

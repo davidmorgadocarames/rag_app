@@ -2697,6 +2697,24 @@ def test_timing_class_steps_run_before_eval_and_adversarial_eval_in_full_order(
     assert order.index("latency") < order.index("restart-check")
 
 
+@needs_tools
+def test_timing_trend_mode_is_unaffected_by_full_only_and_the_timing_lane(
+    tmp_path: Path,
+) -> None:
+    """Adding `--timing-trend` (backend/tests/test_gate_timing_trend.py has its own, dedicated
+    coverage) never changes what `--full`/`--only`/`--timing` themselves resolve to -- it
+    reuses the exact same TIMING_STEPS list as `--timing`, never a parallel copy that could
+    drift."""
+    repo = _make_repo(tmp_path)
+    full = _gate(repo, "--resolve-steps", "full", "0", "0")
+    timing = _gate(repo, "--resolve-steps", "timing")
+    trend = _gate(repo, "--resolve-steps", "timing-trend")
+    assert full.returncode == timing.returncode == trend.returncode == 0
+    assert trend.stdout == timing.stdout
+    assert "erasure-scale" in full.stdout.split()
+    assert "latency" in full.stdout.split()
+
+
 # --- --timing state: atomic write, corrupt state, descendant sha, concurrent read ----------
 
 

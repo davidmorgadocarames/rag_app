@@ -48,6 +48,29 @@ forces a full re-run; plain `scripts/gate.sh --full` is unchanged and still runs
 `restart-check`) in `--full`'s own step order, so the machine is still at its pre-`eval` load
 when either one measures wall-clock time.
 
+### The `--timing-trend` short check
+
+The `--timing-check` above never expires with age by itself — instead, every push to
+`refs/heads/main` also runs `scripts/gate.sh --timing-trend` live, right then: a SHORT
+(~5 min) re-run of the same two steps with fewer repetitions (set via
+`ERASURE_SCALE_EXTRA_ARGS`/`LATENCY_EXTRA_ARGS`, unless you already set one yourself).
+
+- each step's elapsed seconds, SHA, timestamp and 1-min load are appended to
+  `~/.cache/secrag/timing-trend.history`;
+- a step is compared against the mean of its own **last 5 runs recorded `GOOD`** there;
+  **more than 20% slower BLOCKS** the push (the message names the step, the measured number
+  and the baseline it lost to) — exactly 20% slower is not a regression;
+- a step with fewer than 5 good samples yet is **baseline-building**: it warns, never blocks;
+- a blocked or functionally-failed run is still written to the history (marked not-`GOOD`),
+  so it can never pull its own baseline up even if the push is later retried and lands;
+- under load it waits and retries itself (same `GATE_TIMING_MAX_LOAD` guard, up to 3
+  attempts) instead of a one-shot refusal, since this runs unattended from the pre-push hook;
+  exhausting every attempt reports `GATE: INCONCLUSIVE` (exit 4) and the pre-push hook
+  refuses the push exactly as it would on a real regression.
+
+Run it by hand the same way (`scripts/gate.sh --timing-trend`) to see where a step stands
+before pushing, rather than finding out from a blocked push.
+
 ## The heavy-step cache (`--cache`)
 
 A handful of steps are expensive but only ever care about a small, declared set of files:

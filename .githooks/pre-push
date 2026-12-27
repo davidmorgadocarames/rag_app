@@ -42,6 +42,17 @@
 # gate itself, when it does run for `main`, is always invoked with `--no-cache` explicitly, so
 # a push to `main` never relies on the heavy-step cache's off-by-default behaviour.
 #
+# That recorded PASS never expires with age on its own (no cutoff was ever added
+# -- the ancestor/equal rule above is unchanged), but a push to `main` ALSO runs a SHORT
+# (~5 min) live check right now -- `scripts/gate.sh --timing-trend` (see
+# timing_trend_check() below) -- that re-runs the same timing-class steps with fewer
+# repetitions and compares each one against the mean of its own last 5 GOOD runs
+# (docs/DEFINITION_OF_DONE.md "Timing-lane PASS before a push to `main`"): more than 20%
+# slower BLOCKS the push with a message naming the step, the number and the baseline; under
+# load it waits and retries by itself (up to 3 attempts) and reports INCONCLUSIVE rather
+# than a false PASS if the machine never goes idle -- INCONCLUSIVE blocks the push the same
+# as a regression (fail-closed: an uncertain result is never treated as a green light).
+#
 # 2026-12-10 incident: creating a new ref (branch/tag) that points at a commit ALREADY ON a
 # known remote-tracking ref -- e.g. freezing branch `azure` at an old `main` commit -- used to
 # re-run TODAY's gate against YESTERDAY's code, which can legitimately fail checks that old
@@ -149,6 +160,20 @@ timing_lane_pass_recorded() {
   bash "$root/scripts/gate.sh" --timing-check "$sha"
 }
 
+# timing_trend_check <main_root>: 0 (true) when `scripts/gate.sh --timing-trend`
+# itself PASSes right now -- a live, SHORT re-run of the timing-class steps (fewer
+# repetitions) that records its own numbers and compares them against each step's trend
+# history, rather than trusting how old a previously recorded PASS is. Runs in `root`
+# (the main tree, same as every other gate invocation here) -- never in the temporary
+# pushed-SHA worktree, since the trend history is a machine-wide, cross-push record, not
+# something scoped to one checkout. Non-zero covers a real regression (BLOCK), a functional
+# step failure, AND INCONCLUSIVE (load never settled after 3 attempts) -- all three refuse
+# the push the same way (fail-closed): see the note above.
+timing_trend_check() {
+  local root="$1"
+  bash "$root/scripts/gate.sh" --timing-trend
+}
+
 # sha_known_on_remote <main_root> <sha>: 0 (true) when <sha> is itself, or is an ancestor of,
 # some ref already under a TRUSTED `refs/remotes/origin/*` namespace in this clone (known from
 # the last fetch of `origin` -- never triggers one): `main`, `next`, `azure`, `blk/*`,
@@ -243,6 +268,10 @@ if [ "${SECRAG_PREPUSH_DRY_RUN:-0}" = 1 ]; then
       else
         echo "[pre-push] plan: ${sha:0:12}: timing lane check would refuse this push — $out"
       fi
+      # Never actually run `--timing-trend` in a dry run: it is a real, ~5 min
+      # live gate run that writes to the shared trend history -- a dry run only reports
+      # what it would require, same as the k8s-touch note below.
+      echo "[pre-push] plan: ${sha:0:12}: a live 'scripts/gate.sh --timing-trend' short check will be required (not run in a dry run)"
     fi
     if decide_skip "$MAIN_ROOT" "$sha" "${remote_ref_of[$sha]:-}" "plan: "; then
       continue
@@ -267,6 +296,24 @@ for sha in "${shas[@]}"; do
     exit 1
   fi
   echo "[pre-push] ${sha:0:12}: timing lane PASS — $out"
+done
+
+# Timing-trend check: a live, SHORT re-run of the timing-class steps right now,
+# comparing against each step's own trend history -- independent of the age-based lane check
+# above (that one never expires on its own either). Runs once per push invocation,
+# not once per SHA: the history/baseline is machine-wide, not per-commit, so re-running it
+# for every SHA in a multi-ref push would only repeat the exact same live measurement.
+for sha in "${shas[@]}"; do
+  [ "${remote_ref_of[$sha]:-}" = "refs/heads/main" ] || continue
+  if ! out="$(timing_trend_check "$MAIN_ROOT" 2>&1)"; then
+    echo "[pre-push] ${sha:0:12}: timing-trend check refused the push" >&2
+    echo "[pre-push] $out" >&2
+    echo "[pre-push] a push to refs/heads/main needs a current 'scripts/gate.sh --timing-trend' PASS: no regression over 20% slower than the mean of the last 5 good runs, and not INCONCLUSIVE under load." >&2
+    echo "[pre-push] Run: scripts/gate.sh --timing-trend   then push again." >&2
+    exit 1
+  fi
+  echo "[pre-push] ${sha:0:12}: timing-trend check PASS"
+  break
 done
 
 for sha in "${shas[@]}"; do

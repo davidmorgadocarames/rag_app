@@ -39,6 +39,20 @@
 #                                     --timing lane instead, never duplicated per train).
 #                                     Plain --full is unchanged and still runs every step.
 #   scripts/gate.sh --timing-status   prints the last recorded --timing result
+#   scripts/gate.sh --timing-trend    a SHORT (~5 min) run of the same timing-class steps,
+#                                     with fewer repetitions, used right before a push to
+#                                     `main`: records elapsed seconds per step (sha,
+#                                     timestamp, 1-min load) under
+#                                     ~/.cache/secrag/timing-trend.history and compares each
+#                                     step against the MEAN of its last 5 GOOD runs there --
+#                                     more than 20% slower BLOCKS (exit 1, names the step, the
+#                                     number and the baseline); fewer than 5 good samples for a
+#                                     step warns (baseline-building) rather than blocking. This
+#                                     check always runs live instead of trusting how old a
+#                                     previously recorded `--timing` PASS is. Under load it
+#                                     waits and retries (GATE_TIMING_MAX_LOAD, up to 3
+#                                     attempts) before giving up with GATE: INCONCLUSIVE (exit
+#                                     4, never a PASS).
 #   scripts/gate.sh ... --cache       OFF by default (plain --full/--only/--final behave
 #                                     exactly as before). With --cache, a named heavy step
 #                                     (eval, zap-baseline, security-headers, restart-check,
@@ -147,6 +161,22 @@ GATE_TIMING_MAX_LOAD="${GATE_TIMING_MAX_LOAD:-4}"
 # never sets it. Gives a test a deterministic window to rewrite GATE_LOADAVG_FILE between
 # two timing steps without racing the real (sub-second) step execution.
 GATE_TIMING_TEST_STEP_DELAY="${GATE_TIMING_TEST_STEP_DELAY:-0}"
+# Per-step elapsed/measured numbers recorded by every `--timing-trend` run (sha,
+# elapsed, timestamp, load, GOOD/BAD) -- a SEPARATE file from GATE_TIMING_STATE above (that
+# one is the dedicated, idle-only `--timing` lane's own last PASS/FAIL/INCONCLUSIVE marker;
+# this one is the short live check's own trend history, read back by itself on every run,
+# never by `--timing-check`). GATE_TIMING_HISTORY_FILE overrides it (tests only).
+GATE_TIMING_HISTORY="${GATE_TIMING_HISTORY_FILE:-$HOME/.cache/secrag/timing-trend.history}"
+GATE_TIMING_TREND_BASELINE_N="${GATE_TIMING_TREND_BASELINE_N:-5}"
+GATE_TIMING_TREND_MAX_RATIO="${GATE_TIMING_TREND_MAX_RATIO:-1.2}"   # >20% slower blocks
+GATE_TIMING_TREND_MAX_ATTEMPTS="${GATE_TIMING_TREND_MAX_ATTEMPTS:-3}"
+GATE_TIMING_TREND_RETRY_SLEEP="${GATE_TIMING_TREND_RETRY_SLEEP:-60}"   # seconds; tests shrink this
+# Test-only hook (same shape as GATE_TIMING_TEST_STEP_DELAY above): when set, every step's
+# recorded elapsed value is THIS number instead of the real wall-clock measurement -- the
+# real steps in TIMING_STEPS finish in well under a second, which leaves no room to test the
+# regression arithmetic (an exact 20% boundary, an outlier in the last 5, ...) against a real
+# run. Empty (the default) never changes the real code path.
+GATE_TIMING_TREND_TEST_ELAPSED="${GATE_TIMING_TREND_TEST_ELAPSED:-}"
 # scripts/gate_cache.py is stdlib-only (its own module docstring) -- it never needs the
 # backend venv that $PY points at, so the heavy-step cache uses a plain interpreter on PATH
 # instead of coupling it to resolve_venv()'s own (possibly failed) choice. GATE_CACHE_PY
@@ -314,9 +344,12 @@ resolve_steps_for_mode() {
       fi
       ;;
     k8s) mapfile -t steps < <(k8s_step_names) ;;
-    timing)
+    timing | timing-trend)
       # shellcheck disable=SC2206 # TIMING_STEPS is our own fixed, space-separated list (no
       # globbing/injection risk) -- intentional word splitting, one step name per element.
+      # `--timing-trend` runs the exact same step list, only with fewer
+      # repetitions (set by main() before the steps run) and its own history/regression
+      # check instead of (or in addition to) the dedicated lane's PASS/FAIL marker.
       steps=($TIMING_STEPS)
       ;;
   esac
@@ -1407,9 +1440,16 @@ step_erasure-scale() {
   # shellcheck source=/dev/null
   . "$ROLES_ENV"
   set +a
+  local extra=()
+  # shellcheck disable=SC2206 # ERASURE_SCALE_EXTRA_ARGS is our own space-separated flag
+  # list (same idiom as LATENCY_EXTRA_ARGS/EVAL_EXTRA_ARGS below) -- `--timing-trend`
+  # sets it to fewer workers/users/messages so the short pre-main check stays
+  # around ~5 min; a plain `--timing`/`--full` run leaves it unset and gets the real,
+  # full-scale defaults unchanged.
+  [ -n "${ERASURE_SCALE_EXTRA_ARGS:-}" ] && extra=($ERASURE_SCALE_EXTRA_ARGS)
   (cd "$REPO_ROOT/backend" \
     && SCALE_ADMIN_URL="postgresql://$GATE_DB_USER:$GATE_DB_PASSWORD@127.0.0.1:$GATE_DB_PORT/postgres" \
-       env -u DATA_MASTER_KEY -u JWT_SECRET "$PY" -m rag_app.devtools.erasure_scale run 2>&1 \
+       env -u DATA_MASTER_KEY -u JWT_SECRET "$PY" -m rag_app.devtools.erasure_scale run "${extra[@]}" 2>&1 \
     | sed 's/^/  /'; exit "${PIPESTATUS[0]}")
 }
 
@@ -2850,6 +2890,131 @@ timing_check() {
   return 0
 }
 
+# --- the --timing-trend short check (live, per-push, history + regression) --------------
+
+# timing_trend_wait_for_idle: like the --timing lane's own one-shot refusal
+# (over_timing_load_threshold above), but retries up to GATE_TIMING_TREND_MAX_ATTEMPTS times
+# (sleeping GATE_TIMING_TREND_RETRY_SLEEP seconds between attempts) instead of giving up on
+# the first busy reading -- this check runs unattended from the pre-push hook, so a
+# transient load spike (another agent's own gate run) should not need a human to re-run it
+# by hand. Exhausting every attempt is INCONCLUSIVE (return 1), never a PASS -- the caller
+# treats that the same as a blocked push (fail-closed).
+timing_trend_wait_for_idle() {
+  local attempt=1
+  while over_timing_load_threshold; do
+    if [ "$attempt" -ge "$GATE_TIMING_TREND_MAX_ATTEMPTS" ]; then
+      echo "" >&2
+      echo "INCONCLUSIVE: scripts/gate.sh --timing-trend -- 1-min load average ($(read_load_avg)) stayed above GATE_TIMING_MAX_LOAD ($GATE_TIMING_MAX_LOAD) for $GATE_TIMING_TREND_MAX_ATTEMPTS attempts. Never treated as a PASS -- retry once the machine is idle." >&2
+      return 1
+    fi
+    echo "scripts/gate.sh --timing-trend: 1-min load average ($(read_load_avg)) is above GATE_TIMING_MAX_LOAD ($GATE_TIMING_MAX_LOAD) -- waiting ${GATE_TIMING_TREND_RETRY_SLEEP}s (attempt $attempt/$GATE_TIMING_TREND_MAX_ATTEMPTS) before retrying." >&2
+    sleep "$GATE_TIMING_TREND_RETRY_SLEEP"
+    attempt=$((attempt + 1))
+  done
+  return 0
+}
+
+# append_timing_trend_history <line>: appends one fixed-shape line to GATE_TIMING_HISTORY
+# under a short flock on its OWN lock file (never the main GATE_LOCK_FILE -- this is a tiny,
+# sub-second read-modify-write, not a gate run), so two concurrent `--timing-trend` runs
+# never interleave a half-written line. Same tmp-file-then-rename idiom as
+# write_timing_state: a concurrent READER (which never locks) always sees either the old
+# complete file or the new complete one, never a torn write.
+append_timing_trend_history() {
+  # fd 9 is scoped to the `{ ...; } 9>"$lock"` compound command below, NOT opened with a
+  # bare `exec` -- `exec {fd}>file` with no command attached would reopen that fd (and any
+  # redirect written on the same exec line, e.g. a tempting `2>/dev/null`) for the REST OF
+  # THE CURRENT SHELL/FUNCTION, not just this call (found live: it silently redirected every
+  # later stderr write, including this function's own caller's BLOCK/WARN messages, to
+  # /dev/null for the rest of the run). A `{ list; } 9>file` redirect, by contrast, is
+  # closed automatically once the compound command finishes.
+  local line="$1" dir lock tmp
+  dir="$(dirname "$GATE_TIMING_HISTORY")"
+  (umask 077 && mkdir -p "$dir") 2>/dev/null
+  lock="$GATE_TIMING_HISTORY.lock"
+  : >>"$lock" 2>/dev/null
+  {
+    if flock -w 10 9 2>/dev/null; then
+      tmp="$(mktemp "$dir/.timing-trend.XXXXXX" 2>/dev/null)"
+      if [ -n "$tmp" ]; then
+        chmod 600 "$tmp" 2>/dev/null || true
+        { [ -r "$GATE_TIMING_HISTORY" ] && cat "$GATE_TIMING_HISTORY"; printf '%s\n' "$line"; } >"$tmp" 2>/dev/null
+        mv -f "$tmp" "$GATE_TIMING_HISTORY" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+      fi
+    else
+      # Could not lock (no flock, unwritable dir) -- fail open with a plain append rather
+      # than losing the sample entirely; a lost race here only risks one interleaved line,
+      # never a crash, and is exactly as likely-or-unlikely as two agents pushing to main at
+      # once.
+      printf '%s\n' "$line" >>"$GATE_TIMING_HISTORY" 2>/dev/null
+    fi
+  } 9>"$lock" 2>/dev/null
+}
+
+# timing_trend_good_samples <step> <n>: the elapsed values (one per line, oldest first) of
+# the last <n> history entries recorded as GOOD for <step>. A malformed/corrupt line (a
+# truncated write, a hand-edited file) matches neither grep pattern and is silently
+# skipped, never crashes this. An absent, empty or fully-corrupt history file is
+# indistinguishable from "zero good samples yet" -- exactly the baseline-building case
+# (fewer than GATE_TIMING_TREND_BASELINE_N good samples -> warn, never block).
+timing_trend_good_samples() {
+  local step="$1" n="$2"
+  [ -r "$GATE_TIMING_HISTORY" ] || return 0
+  grep -E "^step=${step} sha=[^ ]+ elapsed=[0-9]+(\.[0-9]+)? at=[^ ]+ load=[^ ]* result=(GOOD|BAD)\$" \
+    "$GATE_TIMING_HISTORY" 2>/dev/null \
+    | grep -E ' result=GOOD$' \
+    | sed -E 's/.*elapsed=([0-9]+(\.[0-9]+)?) .*/\1/' \
+    | tail -n "$n"
+}
+
+# record_timing_trend_step <step> <status PASS|FAIL|SKIP> <elapsed seconds>: the per-step
+# half of `--timing-trend` -- decides GOOD/BAD and, for a functionally-PASSing
+# step with at least GATE_TIMING_TREND_BASELINE_N prior GOOD samples, whether this run is a
+# regression: strictly more than GATE_TIMING_TREND_MAX_RATIO times the mean of the last N
+# GOOD runs ("more than 20% slower" -- exactly the threshold ratio never blocks, the
+# boundary case). Sets the global TREND_BLOCKED=1 and appends a human-readable line to
+# TREND_MESSAGES naming the step, the measured number and the baseline on either a
+# regression or a functional failure; a baseline-building step (fewer than N good samples
+# yet) only warns. Always appends one line to the history, GOOD or BAD, so the file is the
+# complete, literal record of every `--timing-trend` run, never just the ones that passed
+# the comparison -- a BAD entry (regression or functional failure) is excluded from future
+# baselines (timing_trend_good_samples only reads result=GOOD) so a blocked, slower run can
+# never drag the baseline up even if it is later overridden and landed anyway.
+TREND_BLOCKED=0
+declare -a TREND_MESSAGES=()
+record_timing_trend_step() {
+  local step="$1" status="$2" elapsed="${GATE_TIMING_TREND_TEST_ELAPSED:-$3}" load at result="GOOD" msg=""
+  load="$(read_load_avg)"
+  at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [ "$status" != PASS ]; then
+    result="BAD"
+    msg="BLOCK: step '$step' failed on its own merits (status $status, not a timing-trend regression) -- see its own step output above"
+  else
+    local -a good=()
+    mapfile -t good < <(timing_trend_good_samples "$step" "$GATE_TIMING_TREND_BASELINE_N")
+    local count="${#good[@]}"
+    if [ "$count" -lt "$GATE_TIMING_TREND_BASELINE_N" ]; then
+      msg="WARN: step '$step' is still baseline-building ($count/$GATE_TIMING_TREND_BASELINE_N good samples) -- not compared yet"
+    else
+      local mean
+      mean="$(printf '%s\n' "${good[@]}" | awk '{s+=$1} END { if (NR>0) printf "%.2f", s/NR }')"
+      if awk -v e="$elapsed" -v m="$mean" -v r="$GATE_TIMING_TREND_MAX_RATIO" 'BEGIN { exit !(m > 0 && e > m * r) }'; then
+        result="BAD"
+        msg="BLOCK: step '$step' took ${elapsed}s, more than ${GATE_TIMING_TREND_MAX_RATIO}x the ${mean}s mean of the last $GATE_TIMING_TREND_BASELINE_N good runs"
+      fi
+    fi
+  fi
+  append_timing_trend_history "step=$step sha=${GATE_START_SHA:-unknown} elapsed=$elapsed at=$at load=${load:-unknown} result=$result"
+  if [ "$result" = BAD ]; then
+    TREND_BLOCKED=1
+    TREND_MESSAGES+=("$msg")
+    echo "  $msg" >&2
+  elif [ -n "$msg" ]; then
+    TREND_MESSAGES+=("$msg")
+    echo "  $msg"
+  fi
+}
+
 # --- heavy-step result cache ------------------------------------------------------------
 # OFF by default: a plain --full/--only/--final run never looks at the cache store at all,
 # so its behaviour is exactly what it was before this existed. A caller opts in with --cache
@@ -2991,7 +3156,7 @@ run_step() {
     budget="$(k8s_step_budget "$name")"
     echo ""
     echo "== $name (budget ${budget}s) =="
-    if cache_try "$name"; then return; fi
+    if cache_try "$name"; then LAST_STEP_STATUS=PASS; LAST_STEP_ELAPSED=0; return; fi
     t0=$SECONDS
     timeout -k 10 "$budget" bash "$SELF" --run-step "$name"
     rc=$?
@@ -3006,12 +3171,13 @@ run_step() {
     echo "  $status (${elapsed}s)"
     RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' "$name" "$status" "$elapsed" "$budget")")
     cache_save "$name" "$status" "$elapsed"
+    LAST_STEP_STATUS="$status"; LAST_STEP_ELAPSED="$elapsed"
     return
   fi
   budget="$(step_field "$name" 3)"
   echo ""
   echo "== $name (budget ${budget}s) =="
-  if cache_try "$name"; then return; fi
+  if cache_try "$name"; then LAST_STEP_STATUS=PASS; LAST_STEP_ELAPSED=0; return; fi
   t0=$SECONDS
   local need
   need="$(step_field "$name" 2)"
@@ -3036,6 +3202,10 @@ run_step() {
   echo "  $status (${elapsed}s)"
   RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' "$name" "$status" "$elapsed" "$budget")")
   cache_save "$name" "$status" "$elapsed"
+  # Read by record_timing_trend_step (--timing-trend only) right after this call --
+  # a plain global rather than a second return channel, same idiom CACHE_KEY already uses
+  # above; harmless for every other mode, which never reads it.
+  LAST_STEP_STATUS="$status"; LAST_STEP_ELAPSED="$elapsed"
 }
 
 usage() { sed -n '2,39p' "$SELF" | sed 's/^# \{0,1\}//'; }
@@ -3055,6 +3225,7 @@ main() {
       --make-seed) mode=seed ;;
       --k8s) mode=k8s ;;
       --timing) mode=timing ;;
+      --timing-trend) mode=timing-trend ;;
       --no-timing) exclude_timing=1 ;;
       --timing-status) mode=timing-status ;;
       --timing-check) shift; mode=timing-check; timing_check_target="${1:-}" ;;
@@ -3108,7 +3279,7 @@ main() {
     *) mapfile -t steps < <(resolve_steps_for_mode "$mode" "$exclude_timing" "$(cache_flags_on && echo 1 || echo 0)") ;;
   esac
   case "$mode" in
-    full | only | k8s | final | timing) export GATE_MODE="$mode" ;;
+    full | only | k8s | final | timing | timing-trend) export GATE_MODE="$mode" ;;
     *) export GATE_MODE=fast ;;
   esac
   [ "$exclude_timing" -eq 1 ] && [ "$mode" != full ] && [ "$mode" != final ] \
@@ -3123,6 +3294,21 @@ main() {
   if [ "$mode" = timing ] && over_timing_load_threshold; then
     echo "FAIL: scripts/gate.sh --timing refuses to start -- 1-min load average ($(read_load_avg)) is above the GATE_TIMING_MAX_LOAD threshold ($GATE_TIMING_MAX_LOAD). Wait for the machine to go idle, or raise GATE_TIMING_MAX_LOAD if this is a deliberately busier box." >&2
     return 1
+  fi
+  # --timing-trend: same idea, but retries instead of a single refusal -- it runs
+  # unattended right before a push to `main`, so a transient load spike should not need a
+  # human to re-run it by hand. Exhausting every attempt is INCONCLUSIVE (exit 4), never a
+  # PASS -- see timing_trend_wait_for_idle()'s own comment.
+  if [ "$mode" = timing-trend ] && ! timing_trend_wait_for_idle; then
+    return 4
+  fi
+  # --timing-trend runs the same two timing-class steps with FEWER repetitions than a real
+  # `--timing`/`--full` run -- only the defaults below, never overriding a value the caller
+  # (a test, or a deliberate one-off) already set in its own environment.
+  if [ "$mode" = timing-trend ]; then
+    : "${ERASURE_SCALE_EXTRA_ARGS:=--workers 2 --load-users 2 --big-users 1 --warmup 0.5 --cooldown 0.5}"
+    : "${LATENCY_EXTRA_ARGS:=--runs 1}"
+    export ERASURE_SCALE_EXTRA_ARGS LATENCY_EXTRA_ARGS
   fi
 
   echo "gate: mode=$mode, tree=$REPO_ROOT${REPO_ROOT:+ @ $(git rev-parse --short HEAD 2>/dev/null)}"
@@ -3173,20 +3359,25 @@ main() {
     RESULTS+=("$(printf '%-20s %-5s %5ss / %ss' stack "$stack_status" "$((SECONDS - s0))" "$STACK_BUDGET")")
   fi
 
-  local inconclusive=0
+  local inconclusive=0 timing_flag_label="--timing"
+  [ "$mode" = timing-trend ] && timing_flag_label="--timing-trend"
   for name in "${steps[@]}"; do
-    # For --timing only, a load rise BETWEEN steps aborts the rest of the run as
-    # INCONCLUSIVE rather than letting a now-busy machine produce false FAILs on the
-    # remaining steps. Checked before each step, never mid-step (a single step's own
-    # elapsed time is its own problem to measure).
-    if [ "$mode" = timing ] && [ "$inconclusive" -eq 0 ] && over_timing_load_threshold; then
+    # For --timing/--timing-trend, a load rise BETWEEN steps aborts the rest of the run as
+    # INCONCLUSIVE rather than letting a now-busy machine produce false FAILs (or a false
+    # trend regression, for --timing-trend) on the remaining steps. Checked before each
+    # step, never mid-step (a single step's own elapsed time is its own problem to measure).
+    if { [ "$mode" = timing ] || [ "$mode" = timing-trend ]; } \
+      && [ "$inconclusive" -eq 0 ] && over_timing_load_threshold; then
       echo ""
-      echo "INCONCLUSIVE: 1-min load average rose above $GATE_TIMING_MAX_LOAD before step '$name' -- aborting the rest of the --timing lane. Never treated as a PASS." >&2
+      echo "INCONCLUSIVE: 1-min load average rose above $GATE_TIMING_MAX_LOAD before step '$name' -- aborting the rest of the $timing_flag_label lane. Never treated as a PASS." >&2
       inconclusive=1
     fi
     [ "$inconclusive" -eq 1 ] && break
     run_step "$name"
-    if [ "$mode" = timing ]; then
+    if [ "$mode" = timing-trend ]; then
+      record_timing_trend_step "$name" "$LAST_STEP_STATUS" "$LAST_STEP_ELAPSED"
+    fi
+    if [ "$mode" = timing ] || [ "$mode" = timing-trend ]; then
       # shellcheck disable=SC2015 # test-only hook, not a real error-handling chain
       [ "$GATE_TIMING_TEST_STEP_DELAY" != 0 ] 2>/dev/null && sleep "$GATE_TIMING_TEST_STEP_DELAY"
     fi
@@ -3202,11 +3393,17 @@ main() {
   if [ "$mode" = full ] && [ "$total" -gt "$FULL_TARGET_SECONDS" ]; then
     echo "WARNING: --full took ${total}s, over the ${FULL_TARGET_SECONDS}s target (X5)"
   fi
-  if [ "$mode" = timing ] && [ "$inconclusive" -eq 1 ]; then
-    echo "GATE: INCONCLUSIVE — load rose mid-run; re-run --timing once the machine is idle (never treated as PASS)"
+  if { [ "$mode" = timing ] || [ "$mode" = timing-trend ]; } && [ "$inconclusive" -eq 1 ]; then
+    echo "GATE: INCONCLUSIVE — load rose mid-run; re-run $timing_flag_label once the machine is idle (never treated as PASS)"
     echo "============================================"
-    write_timing_state "$GATE_START_SHA" INCONCLUSIVE
+    [ "$mode" = timing ] && write_timing_state "$GATE_START_SHA" INCONCLUSIVE
     return 4
+  fi
+  # --timing-trend: a step's own regression (or functional failure) BLOCKS even
+  # when every OTHER step passed -- $fail alone would miss a trend-only regression on an
+  # otherwise-PASSing step, since record_timing_trend_step never touches $fail itself.
+  if [ "$mode" = timing-trend ] && [ "$TREND_BLOCKED" -eq 1 ]; then
+    fail=1
   fi
   if [ "$fail" -eq 0 ]; then
     echo "GATE: PASS"
@@ -3305,6 +3502,15 @@ case "${1:-}" in
       echo "ENSURE_E2E_ENV=REGENERATED"
     fi
     cut -d= -f1 "$E2E_ENV" | grep -v '^#' | sort
+    exit 0
+    ;;
+  --append-timing-trend-history)
+    # Test-only re-entrant entry point, same shape as --resolve-seed-files: exercises
+    # append_timing_trend_history() directly (its own flock, tmp-file-then-rename), with no
+    # stack/gate-lock/log needed -- lets a test spawn several concurrent appends cheaply to
+    # prove no interleaved/lost line, without a real (~5 min) --timing-trend run.
+    shift
+    append_timing_trend_history "$1"
     exit 0
     ;;
 esac

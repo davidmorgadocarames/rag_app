@@ -348,6 +348,24 @@ are a human/agent checklist.
   backstops with an independent job, this marker has **no CI backstop at all**: the `--timing`
   lane's own steps (`erasure-scale`/`latency`) are deliberately excluded from CI as
   load-sensitive. Accepted as the same residual risk, for the same solo-dev workflow.
+- **Timing-trend check before a push to `main`** — the recorded timing-lane PASS above never
+  expires with age on its own; instead a push to `refs/heads/main` also runs a SHORT (~5 min)
+  LIVE check right now: `scripts/gate.sh --timing-trend` re-runs `erasure-scale`/`latency`
+  with fewer repetitions and records each step's elapsed seconds (SHA, timestamp, 1-min load)
+  under `~/.cache/secrag/timing-trend.history`, then compares the new number against the mean
+  of that step's last 5 runs recorded `GOOD` there. **More than 20% slower BLOCKS the push**
+  with a message naming the step, the measured number and the baseline it was compared
+  against; exactly 20% slower is not a regression (the rule is "more than", not
+  "at least"). A step with fewer than 5 good samples yet is still **baseline-building**: it
+  warns and does not block. Under machine load the check waits and retries itself (the same
+  `GATE_TIMING_MAX_LOAD` guard as `--timing`, up to 3 attempts) rather than asking a human to
+  re-run it; exhausting every attempt reports `GATE: INCONCLUSIVE` (exit 4) — never treated as
+  a PASS, and `.githooks/pre-push` refuses the push on INCONCLUSIVE exactly as it does on a
+  real regression (fail-closed). A run that is BLOCKed or functionally FAILs is still
+  recorded in the history (marked not-`GOOD`), so a regression that gets overridden some
+  other way can never drag its own baseline up. Same self-attested, no-CI-backstop trust
+  model and residual risk as the timing-lane state file above (a developer could hand-edit
+  the history file) — accepted for the same reason.
 - **Heavy-step cache never reused before a push to `main` or at a phase close** — a merge
   train opts into `--cache` (below), which can skip a heavy step whose own declared
   fingerprint has not changed. The promotion/phase-close check is always `scripts/gate.sh
@@ -384,6 +402,7 @@ are a human/agent checklist.
 | `--timing` | once the machine is idle, at least nightly, and always before a push to `main` | runs ONLY the "timing" step class (`erasure-scale`, `latency` — the two steps whose own pass/fail assertion is a wall-clock threshold, so a busy machine can false-FAIL a correct commit). Refuses to start (clear message, non-zero exit) if the 1-min load average is above `GATE_TIMING_MAX_LOAD` (default 4, configurable); aborts the rest of the run as `GATE: INCONCLUSIVE` (exit code 4 — never a PASS) if the load rises past that threshold between steps. Records the result (commit, `PASS`/`FAIL`/`INCONCLUSIVE`, timestamp) under `~/.cache/secrag/timing-lane.state` |
 | `--full --no-timing` | merge trains | same as `--full` minus the timing step class — the train runs the timing lane separately instead of repeating a 1 h+ `--full` over a false, load-caused FAIL. Plain `--full` is unchanged and still runs every step, timing included |
 | `--timing-status` / `--timing-check <commit-ish>` | — | prints the last recorded `--timing` result / fails (non-zero) unless that result is a `PASS` whose commit is an ancestor of (or equal to) the one given — absent state FAILs. The push-to-`main` gate requires this to pass for the commit being promoted |
+| `--timing-trend` | always before a push to `main` | a SHORT (~5 min) live run of the same timing step class, with fewer repetitions (`ERASURE_SCALE_EXTRA_ARGS`/`LATENCY_EXTRA_ARGS` default to a smaller workload unless already set). Appends each step's elapsed seconds, SHA, timestamp and load to `~/.cache/secrag/timing-trend.history` and compares it against the mean of that step's last 5 runs recorded `GOOD` there: more than 20% slower **BLOCKS** (names the step, the number, the baseline); fewer than 5 good samples yet only warns (baseline-building). Waits and retries under load (`GATE_TIMING_MAX_LOAD`, up to 3 attempts) before `GATE: INCONCLUSIVE` (exit 4 — never a PASS) |
 | `... --cache` | merge trains | OFF by default. A named heavy step (`eval`, `zap-baseline`, `security-headers`, `restart-check`, `backup-drill`, the live `--k8s` steps) whose own declared file fingerprint did not change since the last recorded PASS for this tree reuses that PASS ("`PASS (reused from <sha>)`") instead of running again; a `FAIL` is never reused. `--full`/`--final` with `--cache` also run only `ci-parity`, never the duplicate `pytest` step (same test suite, run twice otherwise) — a developer's own `--fast` is unaffected |
 | `... --no-cache` | mandatory before `main`/a phase close | always wins over `--cache`, even passed together: every heavy step runs for real and `pytest` is never dropped |
 
