@@ -2018,6 +2018,19 @@ FEATURE_DOCS: dict[str, FeatureDoc] = {
             "backend/src/rag_app/quota/doc_bucket.py",
         ),
     ),
+    "jobs": FeatureDoc(
+        page="N/A today -- no page of its own; dormant (X13), reachable only with"
+        " create_app(preview_all=True)",
+        prerequisites="auth; owns the job (every {job_id} route 404s for another user's job)",
+        steps="POST /jobs to enqueue; GET /jobs/{job_id} to poll status; GET"
+        " /jobs/{job_id}/events for SSE progress; POST /jobs/{job_id}/cancel to cancel",
+        observable="unit/API tests pass; a plain 404 on all four routes outside preview-all",
+        key_files=(
+            "backend/src/rag_app/jobs/queue.py",
+            "backend/src/rag_app/jobs/worker.py",
+            "backend/src/rag_app/api/features/jobs.py",
+        ),
+    ),
     "data-export": FeatureDoc(
         page="N/A today -- no page of its own; dormant (X13), reachable only with"
         " create_app(preview_all=True)",
