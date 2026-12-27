@@ -88,13 +88,22 @@ def api_env(db_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Engine:
 
 
 def _admin_session(engine: Engine, *, stepped_up: bool) -> tuple[uuid.UUID, str]:
-    """A fresh admin account with a live session; returns (user_id, raw_session_token)."""
+    """A fresh admin account with a live session; returns (user_id, raw_session_token).
+
+    T15.24.1: ``ensure_mfa_enrolled`` is unconditional; ``stepped_up=False`` decays
+    ``mfa_verified_at`` into the past rather than never setting it, so the login-MFA gate
+    still passes and only the admin step-up check is exercised."""
+    from conftest import ensure_mfa_enrolled
+
     creds = _creds()
     with Session(engine) as session:
         user = create_admin(session, creds["email"], creds["password"])
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
         return user.id, raw
 

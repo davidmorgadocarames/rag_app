@@ -84,9 +84,13 @@ def _stepped_up_admin(db_engine: Engine, client: TestClient) -> dict[str, str]:
     login = client.post("/auth/login", json={"email": email, "password": password})
     assert login.status_code == 200, login.text
     csrf = _csrf_header(login)
-    enroll = client.post("/account/mfa/enroll", headers=csrf)
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
-    client.post("/account/mfa/confirm", json={"code": pyotp.TOTP(secret).now()}, headers=csrf)
+    client.post(
+        "/account/mfa/confirm",
+        json={"code": pyotp.TOTP(secret).now(), "current_password": password},
+        headers=csrf,
+    )
     totp = pyotp.TOTP(secret)
     next_code = totp.at(dt.datetime.now() + dt.timedelta(seconds=totp.interval))
     step_up = client.post("/account/mfa/step-up", json={"code": next_code}, headers=csrf)

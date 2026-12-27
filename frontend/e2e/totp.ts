@@ -13,6 +13,10 @@ const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /** RFC 4648 base32 decode (no padding required) -- the shape pyotp's secrets use. */
 export function base32Decode(input: string): Buffer {
+  // A falsy `input` (undefined/empty) means some earlier step never actually produced a
+  // secret -- failing here with a clear message beats a bare `TypeError: Cannot read
+  // properties of undefined (reading 'replace')` that gives no hint which caller passed it.
+  if (!input) throw new Error(`base32Decode needs a non-empty secret, got: ${JSON.stringify(input)}`);
   const clean = input.replace(/=+$/, "").toUpperCase();
   let bits = "";
   for (const char of clean) {

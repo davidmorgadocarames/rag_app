@@ -4,17 +4,45 @@ Each user has a data key (Fernet) that encrypts their content. The data key is s
 wrapped by a master key (from settings). Deleting the wrapped key makes the user's
 ciphertext unrecoverable; combined with hard deletion (see rag_app.erasure) this gives
 defense-in-depth erasure that also covers ciphertext lingering in backups.
+
+**Master-key agility (ASVS V11.2.2, block asvs-crypto).** ``_master()`` returns a
+``cryptography.fernet.MultiFernet`` built from ``DATA_MASTER_KEY`` (current, always first)
+and ``DATA_MASTER_KEY_PREVIOUS`` (comma-separated old keys, decrypt-only) -- the same
+"current key first, old keys after" convention ``rag_app.client_ip``'s
+``CLIENT_IP_HMAC_KEYS`` already uses for HMAC key rotation. ``MultiFernet.encrypt``/
+``.wrap`` *always* uses the first (current) key; ``.decrypt``/``.unwrap`` tries every key in
+order, so a row wrapped under a key that has since been rotated out of ``DATA_MASTER_KEY``
+(but not yet dropped from ``DATA_MASTER_KEY_PREVIOUS``) still reads. ``rag_app.keyrewrap``
+is the deliberate, offline, one-shot way to actually re-wrap every row onto a NEW current
+key; this registry is what makes that rotation possible without a maintenance-window
+restart split into two incompatible single-key processes -- see
+``docs/security/KEY_MANAGEMENT.md`` for the full swap/re-encrypt procedure.
+
+**Per-user data keys stay single-``Fernet`` on purpose.** Each per-user key
+(:func:`generate_user_key`) is generated once, fresh, for exactly one user -- it never has
+an "old version" of itself to decrypt, so :class:`MultiFernet` (a multi-KEY-VERSION-of-the-
+SAME-secret concept) does not apply to :func:`encrypt`/:func:`decrypt`. Only the ONE master
+key that wraps every per-user key needs agility.
 """
 
 from __future__ import annotations
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 
 from rag_app.config import get_settings
 
 
-def _master() -> Fernet:
-    return Fernet(get_settings().data_master_key.encode())
+def _master_keys() -> list[str]:
+    """``DATA_MASTER_KEY`` (current) first, then every non-empty, comma-separated entry of
+    ``DATA_MASTER_KEY_PREVIOUS`` (old keys, decrypt-only) -- same order convention as
+    ``rag_app.client_ip``'s ``CLIENT_IP_HMAC_KEYS``."""
+    settings = get_settings()
+    previous = [k.strip() for k in settings.data_master_key_previous.split(",") if k.strip()]
+    return [settings.data_master_key, *previous]
+
+
+def _master() -> MultiFernet:
+    return MultiFernet([Fernet(key.encode()) for key in _master_keys()])
 
 
 def generate_user_key() -> bytes:
@@ -23,12 +51,13 @@ def generate_user_key() -> bytes:
 
 
 def wrap_key(user_key: bytes) -> bytes:
-    """Encrypt a per-user key with the master key for storage."""
+    """Encrypt a per-user key with the CURRENT master key for storage (``MultiFernet``
+    always encrypts with the first key in its list -- never an old one)."""
     return _master().encrypt(user_key)
 
 
 def unwrap_key(wrapped_key: bytes) -> bytes:
-    """Decrypt a stored per-user key with the master key."""
+    """Decrypt a stored per-user key with the current OR any listed previous master key."""
     return _master().decrypt(wrapped_key)
 
 

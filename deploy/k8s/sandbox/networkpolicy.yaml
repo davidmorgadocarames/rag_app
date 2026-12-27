@@ -1,0 +1,55 @@
+# Default-deny (this block's own design goal: "default-deny with no egress, ingress only
+# from the worker"). `podSelector: {}` with no `ingress`/`egress` rules under `policyTypes:
+# [Ingress, Egress]` denies EVERY connection both ways for every pod in this namespace -- proven
+# enforced on this project's k3s version (see deploy/k8s/base/ollama/networkpolicy.yaml.tmpl's
+# CORRECTION: k3s v1.35.5+k3s1 enforces NetworkPolicy, it is not a no-op). The runner's own
+# Deployment makes NO outbound calls by construction (sandbox_service.py imports no network/DB
+# client at all -- see that module's `test_module_has_no_egress_capable_imports`); this policy is
+# the second, independent layer that would still hold even if that ever regressed.
+#
+# `sandbox-runner-ingress` below is the ONLY hole: the runner's own pods may receive inbound
+# traffic on 8090, but only from a pod in the `secrag` namespace labelled
+# `app.kubernetes.io/name: worker`. FORWARD REFERENCE (self-reported boundary, 20-C1): as of this
+# block, `deploy/k8s/base` has no such Deployment yet -- the project's own roadmap names the
+# future async-task runner "worker = same backend image, different command", so `worker` is the
+# expected label, not a confirmed one. If block 17-C1 (or whichever block ships it) gives that
+# Deployment a different `app.kubernetes.io/name`, this selector must be updated at the same time
+# the sandbox is first wired up (20-C2/20-D) -- until then this rule is inert (no such pod exists
+# to match it), which is the correct, fail-closed default for a dormant feature.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: secrag-sandbox
+  labels:
+    app.kubernetes.io/part-of: secrag
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-runner-ingress
+  namespace: secrag-sandbox
+  labels:
+    app.kubernetes.io/part-of: secrag
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sandbox-runner
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: secrag
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: worker
+      ports:
+        - protocol: TCP
+          port: 8090
