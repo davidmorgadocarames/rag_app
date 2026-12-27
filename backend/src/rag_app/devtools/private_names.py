@@ -297,8 +297,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  DENYLISTED {hit}", file=sys.stderr)
     print(f"private-names: {len(id_hits)} private-id-shaped line(s) found (WARN-only)")
     if args.verbose_ids:
-        for hit in id_hits:
-            print(f"  WARN-ID {hit}", file=sys.stderr)
+        for id_hit in id_hits:
+            print(f"  WARN-ID {id_hit}", file=sys.stderr)
     else:
         _print_id_summary(id_hits)
 
@@ -318,8 +318,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"line(s) since {args.fail_on_added}:",
                 file=sys.stderr,
             )
-            for hit in added_hits:
-                print(f"  FAIL-ADDED {hit}", file=sys.stderr)
+            for added_hit in added_hits:
+                print(f"  FAIL-ADDED {added_hit}", file=sys.stderr)
             exit_code = 1
 
     return exit_code
