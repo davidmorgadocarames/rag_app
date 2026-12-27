@@ -22,8 +22,8 @@ ISSUER = "https://idp.example.test"
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DATA_MASTER_KEY is deliberately UNSET in CI's "Pytest (DB tests)" step (DEBT-076/F52)
-    -- every other DB test module sets its own throwaway key the same way (see e.g.
+    """DATA_MASTER_KEY is deliberately UNSET in CI's "Pytest (DB tests)" step -- every other
+    DB test module sets its own throwaway key the same way (see e.g.
     test_switches_enforcement.py's `_env` fixture); find_or_create_user always wraps a fresh
     per-user data key (rag_app.crypto.wrap_key), which needs one."""
     monkeypatch.setenv("DATA_MASTER_KEY", Fernet.generate_key().decode())
