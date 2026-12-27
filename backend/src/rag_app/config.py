@@ -38,7 +38,8 @@ from rag_app.settings.auth_mode import AuthModeSettings
 # (plain `bool`, `bool | None`, `Optional[bool]` or `StrictBool`)
 # whose NAME looks development-only (DEV_ONLY_NAME) counts as dev-only even when it was not
 # declared that way, and a unit test fails on it. A development-only VALUE of a non-boolean
-# field (e.g. a future LLM_PROVIDER=fake) needs its own validator in that phase.
+# field needs its own validator: LLM_PROVIDER=fake (T16.3.3) is refused in
+# `validate_api_settings` (and again by `rag_app.llm.make_chat_client`).
 DEV_ONLY_MARK = "dev_only"
 DEV_ONLY_NAME = re.compile(
     r"(^|_)(fake|mock|stub|lab|labs|explorer|code_fix|codefix|dev|debug|demo|unsafe|insecure)(_|$)"
@@ -196,6 +197,7 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
 
     # --- LLM provider selection ---
     # "ollama" (local/free, the dev default) or "azure_openai" (hosted, cloud path).
+    # "fake" (T16.3.3/DEC-170, rag_app.llm_fake) is test-only: refused unless ENV=dev.
     # The Azure_* keys are only read when llm_provider == "azure_openai"; see ADR phase 10.
     llm_provider: str = "ollama"
     azure_openai_endpoint: str = ""
@@ -446,6 +448,13 @@ class Settings(JobSettings, AuthModeSettings, AlertsSettings):
     # --- Auth / security ---
     # Master key (urlsafe base64, 32 bytes) that wraps per-user data keys. Set in .env.
     data_master_key: str = ""
+    # ASVS V11.2.2 (block asvs-crypto, crypto agility): comma-separated, OLD master keys
+    # that may still DECRYPT (never encrypt -- `rag_app.crypto`'s `MultiFernet` always
+    # encrypts with `data_master_key` above). Empty = no rotation in flight (today's
+    # single-key behaviour, unchanged). Populated only during the window between running
+    # `rag_app.keyrewrap` and the operator's own deliberate decision to drop an old key --
+    # see docs/security/KEY_MANAGEMENT.md.
+    data_master_key_previous: str = ""
     # T12.4.4: the DEFAULT depends on ENV (see `_default_require_email_verification_with_prod`
     # below) -- off in dev, on in prod, unless explicitly set either way (model_fields_set,
     # same pattern as `_database_url_problem`'s "explicitly set" check). An explicit
@@ -733,12 +742,15 @@ def validate_api_settings(settings: Settings) -> None:
     Checks ``DATABASE_URL`` (a PostgreSQL URL; explicitly set when ``ENV=prod``),
     ``CSRF_SECRET`` (at least ``SECRET_MIN_LENGTH`` characters, T12.1.4),
     ``LOCKOUT_HMAC_SECRET`` (same length rule, T12.4.2),
-    ``DATA_MASTER_KEY`` (a valid Fernet key) and ``ENV`` (``dev``/``prod``),
+    ``DATA_MASTER_KEY`` (a valid Fernet key), ``DATA_MASTER_KEY_PREVIOUS`` (every
+    comma-separated entry, if any, must also be a valid Fernet key -- block asvs-crypto)
+    and ``ENV`` (``dev``/``prod``),
     ``DAILY_ANSWER_CAP`` (never negative; positive with ``ENV=prod``),
     ``EMBED_TIMEOUT_SECONDS`` (always positive, and at most ``EMBED_TIMEOUT_MAX_SECONDS`` --
     DA-11bH-4), ``CLIENT_IP_HMAC_KEYS`` (at least one key set with ``ENV=prod`` --
     T12.1.6), ``AUTH_MODE`` (explicitly set with ``ENV=prod`` -- T15.9.1) and
-    ``NEW_ACCOUNT_DAILY_CAP`` (never negative; positive with ``ENV=prod`` -- T15.9.1).
+    ``NEW_ACCOUNT_DAILY_CAP`` (never negative; positive with ``ENV=prod`` -- T15.9.1), and
+    ``LLM_PROVIDER`` (never the test-only ``fake`` with ``ENV=prod`` -- T16.3.3).
     ``JWT_SECRET`` is no longer checked here at all (T15.2.5 — the setting itself
     is gone). Every problem is reported at once, by setting name only.
     """
@@ -764,6 +776,16 @@ def validate_api_settings(settings: Settings) -> None:
         problems.append(
             "DATA_MASTER_KEY is not a valid Fernet key (32 url-safe base64-encoded bytes)"
         )
+    for _previous_key in (
+        k.strip() for k in settings.data_master_key_previous.split(",") if k.strip()
+    ):
+        try:
+            Fernet(_previous_key.encode())
+        except Exception:  # noqa: BLE001 - never echo the key
+            problems.append(
+                "DATA_MASTER_KEY_PREVIOUS contains an entry that is not a valid Fernet key"
+            )
+            break
     if settings.daily_answer_cap < 0:
         problems.append("DAILY_ANSWER_CAP must be 0 (off, ENV=dev only) or a positive number")
     elif settings.env == "prod" and settings.daily_answer_cap == 0:
@@ -796,6 +818,9 @@ def validate_api_settings(settings: Settings) -> None:
         problems.append(
             "DAILY_TOKEN_BUDGET_PER_USER must be positive with ENV=prod (0 = off is dev only)"
         )
+    # T16.3.3/DEC-170: the deterministic fake chat provider is test-only (gate e2e).
+    if settings.env == "prod" and settings.llm_provider == "fake":
+        problems.append("LLM_PROVIDER=fake is test-only and is refused with ENV=prod")
     if problems:
         raise SettingsValidationError(
             "refusing to start — invalid settings: " + "; ".join(problems)

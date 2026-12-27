@@ -6,12 +6,16 @@ clone's configuration, hooks or venv.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import signal
 import stat
 import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -20,6 +24,7 @@ from rag_app.devtools import ollama_digest, venv_sync
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GATE = REPO_ROOT / "scripts" / "gate.sh"
+GATE_CACHE = REPO_ROOT / "scripts" / "gate_cache.py"
 
 needs_tools = pytest.mark.skipif(
     shutil.which("bash") is None or shutil.which("git") is None, reason="needs bash and git"
@@ -388,6 +393,27 @@ def test_list_includes_the_12a_e_steps_as_stack_only_not_fast(tmp_path: Path) ->
 
 
 @needs_tools
+def test_erasure_scale_and_latency_stay_in_only_and_full_unaffected_by_the_timing_mode(
+    tmp_path: Path,
+) -> None:
+    """The new `--timing`/`--no-timing` modes (backend/tests/test_gate_timing_lane.py has
+    their own dedicated coverage) must not change `erasure-scale`/`latency`'s pre-existing
+    identity as ordinary STEP_TABLE entries -- plain `--only` still dispatches them
+    directly, and `--list` still carries both (needing the gate DB/seed, same as before)."""
+    repo = _make_repo(tmp_path)
+    only = _gate(repo, "--only", "erasure-scale,latency,not-a-real-step")
+    assert only.returncode == 2, only.stdout
+    assert "unknown step: not-a-real-step" in only.stdout + only.stderr
+
+    listed = _gate(repo, "--list")
+    lines = {
+        line.split()[0]: line.split()[1] for line in listed.stdout.splitlines() if line.split()[:1]
+    }
+    assert lines.get("erasure-scale") == "db"
+    assert lines.get("latency") == "seed"
+
+
+@needs_tools
 def test_only_security_headers_and_zap_baseline_are_unknown_in_a_repo_without_the_app(
     tmp_path: Path,
 ) -> None:
@@ -411,6 +437,436 @@ def test_manifests_is_a_fast_tier_step(tmp_path: Path) -> None:
         line.split()[0]: line.split()[1] for line in proc.stdout.splitlines() if line.split()[:1]
     }
     assert lines.get("manifests") == "-", "manifests must be a stack-free (fast-tier) step"
+
+
+def test_manifests_kubeconform_invocation_has_no_network_schema_location() -> None:
+    """kubeconform used to resolve schemas over HTTPS (the tool's own default, plus
+    `-ignore-missing-schemas` for the CRDs it had no schema for) -- a transient network
+    failure there failed the step with no code change involved (CI, 2026-12-25/26, "failed
+    downloading schema ... giving up after 3 attempt(s)"). Every `-schema-location` the
+    `manifests` step's kubeconform invocation passes must now be a local path under
+    deploy/k8s/schemas/ -- never an http(s):// URL -- and `-ignore-missing-schemas` must be
+    gone (every kind the overlays render has a vendored schema; an unvendored future kind
+    must FAIL the step, not silently skip). This test fails on the pre-fix smoke-16-1.sh,
+    which had no `-schema-location` flag at all."""
+    smoke = REPO_ROOT / "scripts" / "k8s" / "smoke-16-1.sh"
+    text = smoke.read_text(encoding="utf-8")
+    # The kubeconform invocation itself (not the surrounding comments, which legitimately
+    # mention http(s) when explaining what used to happen).
+    match = re.search(
+        r"if kubeconform .*?\"\$out\" >\"\$tmp/\$overlay\.kubeconform\"", text, re.DOTALL
+    )
+    assert match, "could not find the kubeconform invocation in smoke-16-1.sh"
+    invocation = match.group(0)
+    assert "http://" not in invocation and "https://" not in invocation, (
+        "the manifests step's kubeconform invocation must never reach the network: " + invocation
+    )
+    assert "-ignore-missing-schemas" not in invocation, (
+        "an unvendored kind must FAIL the step, not be silently skipped: " + invocation
+    )
+    assert invocation.count("-schema-location") >= 2, (
+        "expected at least one -schema-location for core kinds and one for CRDs: " + invocation
+    )
+    assert "deploy/k8s/schemas" in invocation or "SCHEMAS_DIR" in invocation
+
+
+def test_vendored_schema_dirs_cover_every_kind_both_overlays_render() -> None:
+    """The vendored schema set must stay in sync with what the overlays actually render --
+    a future manifest edit that introduces a new kind with no vendored schema should be
+    caught here, in a cheap no-cluster/no-kubeconform test, rather than only at gate time."""
+    schemas_dir = REPO_ROOT / "deploy" / "k8s" / "schemas"
+    assert (schemas_dir / "k8s").is_dir()
+    assert (schemas_dir / "crds").is_dir()
+    # The CRDs the local/aks overlays use today: SealedSecret, the Gateway API trio, CNPG's
+    # Cluster/ScheduledBackup, and external-secrets.io's pair.
+    expected_crds = {
+        schemas_dir / "crds" / "bitnami.com" / "sealedsecret_v1alpha1.json",
+        schemas_dir / "crds" / "gateway.networking.k8s.io" / "gateway_v1.json",
+        schemas_dir / "crds" / "gateway.networking.k8s.io" / "gatewayclass_v1.json",
+        schemas_dir / "crds" / "gateway.networking.k8s.io" / "httproute_v1.json",
+        schemas_dir / "crds" / "postgresql.cnpg.io" / "cluster_v1.json",
+        schemas_dir / "crds" / "postgresql.cnpg.io" / "scheduledbackup_v1.json",
+        schemas_dir / "crds" / "external-secrets.io" / "externalsecret_v1.json",
+        schemas_dir / "crds" / "external-secrets.io" / "secretstore_v1.json",
+    }
+    for path in expected_crds:
+        assert path.is_file(), f"missing vendored CRD schema: {path}"
+    expected_core = {
+        "deployment-apps-v1.json",
+        "cronjob-batch-v1.json",
+        "job-batch-v1.json",
+        "networkpolicy-networking-v1.json",
+        "poddisruptionbudget-policy-v1.json",
+        "clusterrole-rbac-v1.json",
+        "clusterrolebinding-rbac-v1.json",
+        "configmap-v1.json",
+        "namespace-v1.json",
+        "persistentvolumeclaim-v1.json",
+        "service-v1.json",
+        "serviceaccount-v1.json",
+    }
+    for name in expected_core:
+        assert (schemas_dir / "k8s" / name).is_file(), f"missing vendored core schema: {name}"
+
+
+@needs_tools
+def test_manifests_step_passes_with_no_network_available(tmp_path: Path) -> None:
+    """Proves the Done-when end to end: `gate.sh --only manifests` passes even when every
+    HTTP(S) request would fail (an unreachable proxy for the subprocess only -- the test's
+    own process keeps its network). Skipped when kubeconform/kustomize/kube-linter are not on
+    PATH (same `needs_tools`-style gate as the rest of this toolchain's tests elsewhere in
+    this file use their own stub/skip patterns for)."""
+    if not (
+        shutil.which("kustomize") and shutil.which("kubeconform") and shutil.which("kube-linter")
+    ):
+        pytest.skip("kustomize/kubeconform/kube-linter not installed")
+    # Own, test-unique HOME (never the real $HOME) so this never shares the real global gate
+    # lock/log dir with a concurrently running real gate invocation.
+    env = _gate_env(
+        REPO_ROOT,
+        HOME=str(tmp_path / "scratch-home"),
+        HTTPS_PROXY="http://127.0.0.1:1",
+        HTTP_PROXY="http://127.0.0.1:1",
+    )
+    proc = subprocess.run(
+        ["bash", str(GATE), "--only", "manifests"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _load_close_objects():
+    """Loads deploy/k8s/schemas/close_objects.py by file path (it is a private ops script,
+    never installed as part of the backend package) so its close_objects() function can be
+    unit-tested directly, without going through refresh.sh or a real CRD download."""
+    import importlib.util
+
+    path = REPO_ROOT / "deploy" / "k8s" / "schemas" / "close_objects.py"
+    spec = importlib.util.spec_from_file_location("close_objects", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.close_objects
+
+
+def test_close_objects_unit_behaviour_on_a_synthetic_schema() -> None:
+    """Unit-level proof of close_objects()'s own behaviour (not just the 4 real vendored
+    files, which happen to have no patternProperties/definitions today) -- nested objects
+    get closed, an x-kubernetes-preserve-unknown-fields: true node is itself left open but
+    its own declared sub-properties are still visited, an existing typed-map
+    additionalProperties schema is left alone but its nested object schema is still closed,
+    and patternProperties/definitions/$defs values are recursed into and closed."""
+    close_objects = _load_close_objects()
+    schema = {
+        "type": "object",
+        "properties": {
+            "spec": {
+                "type": "object",
+                "properties": {
+                    "nested": {"type": "object", "properties": {"x": {"type": "string"}}},
+                    "preserved": {
+                        "type": "object",
+                        "x-kubernetes-preserve-unknown-fields": True,
+                        "properties": {
+                            "y": {"type": "object", "properties": {"q": {"type": "string"}}}
+                        },
+                    },
+                    "mapLike": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {"z": {"type": "string"}},
+                        },
+                    },
+                    "withPattern": {
+                        "type": "object",
+                        "patternProperties": {
+                            "^foo-": {"type": "object", "properties": {"w": {"type": "string"}}}
+                        },
+                    },
+                    "list": {
+                        "type": "array",
+                        "items": {"type": "object", "properties": {"v": {"type": "string"}}},
+                    },
+                },
+            },
+        },
+        "definitions": {
+            "Thing": {"type": "object", "properties": {"u": {"type": "string"}}},
+        },
+    }
+
+    close_objects(schema)
+
+    spec_props = schema["properties"]["spec"]["properties"]
+    assert schema["additionalProperties"] is False, "root object with properties must be closed"
+    assert schema["properties"]["spec"]["additionalProperties"] is False
+    assert (
+        spec_props["nested"]["additionalProperties"] is False
+    ), "a plain nested object must be closed"
+
+    preserved = spec_props["preserved"]
+    assert (
+        "additionalProperties" not in preserved
+    ), "x-kubernetes-preserve-unknown-fields: true must be left open, never closed"
+    assert (
+        preserved["properties"]["y"]["additionalProperties"] is False
+    ), "a preserve-unknown-fields node's OWN declared sub-properties must still be closed"
+
+    map_like = spec_props["mapLike"]
+    # A typed-map additionalProperties schema (not plain `false`) must be left as a schema,
+    # never overwritten -- but its own nested object schema must still get closed.
+    assert map_like["additionalProperties"] == {
+        "type": "object",
+        "properties": {"z": {"type": "string"}},
+        "additionalProperties": False,
+    }
+
+    pattern_schema = spec_props["withPattern"]["patternProperties"]["^foo-"]
+    assert (
+        pattern_schema["additionalProperties"] is False
+    ), "a patternProperties value must be recursed into and closed"
+    assert (
+        "additionalProperties" not in spec_props["withPattern"]
+    ), "withPattern itself has no 'properties' key, so it must not get additionalProperties"
+
+    assert (
+        spec_props["list"]["items"]["additionalProperties"] is False
+    ), "array items must be recursed into"
+    assert (
+        schema["definitions"]["Thing"]["additionalProperties"] is False
+    ), "definitions/$defs entries must be recursed into and closed"
+
+
+def test_every_vendored_crd_schema_closes_its_object_sub_schemas() -> None:
+    """A raw CustomResourceDefinition's openAPIV3Schema has no `additionalProperties: false`
+    anywhere by itself (the Kubernetes apiserver already prunes unknown fields, so the CRD
+    YAML never needs to say so) -- without it, kubeconform's own `-strict` has nothing to
+    reject an unknown field WITH. Every vendored CRD schema (whichever upstream it came
+    from) must have at least one `additionalProperties: false`, static/no-tool check."""
+    crds_dir = REPO_ROOT / "deploy" / "k8s" / "schemas" / "crds"
+    schema_files = sorted(crds_dir.glob("*/*.json"))
+    assert len(schema_files) >= 8, f"expected at least 8 vendored CRD schemas, found {schema_files}"
+    for path in schema_files:
+        text = path.read_text(encoding="utf-8")
+        assert '"additionalProperties": false' in text, (
+            f"{path.relative_to(REPO_ROOT)} has no additionalProperties: false anywhere -- "
+            "kubeconform -strict cannot reject an unknown field on this CRD"
+        )
+
+
+# Minimal valid/bogus-extra-field fixtures for every CRD kind this block's refresh.sh
+# fetches straight from its own project (not a third-party catalog that already applies the
+# openapi2jsonschema strict conversion itself) -- these are exactly the 4 kinds whose
+# fetch_crd_schema() extraction needed its own additionalProperties: false post-processing.
+_CRD_STRICT_FIXTURES: dict[str, tuple[str, str]] = {
+    "SealedSecret": (
+        "apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: t\n"
+        "  namespace: secrag\nspec:\n  encryptedData:\n    foo: AAAA\n",
+        "apiVersion: bitnami.com/v1alpha1\nkind: SealedSecret\nmetadata:\n  name: t\n"
+        "  namespace: secrag\nspec:\n  encryptedData:\n    foo: AAAA\n"
+        "  totallyBogusField: x\n",
+    ),
+    "Gateway": (
+        "apiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nmetadata:\n  name: t\n"
+        "  namespace: secrag\nspec:\n  gatewayClassName: envoy\n  listeners:\n"
+        "  - name: http\n    port: 80\n    protocol: HTTP\n",
+        "apiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nmetadata:\n  name: t\n"
+        "  namespace: secrag\nspec:\n  gatewayClassName: envoy\n  listeners:\n"
+        "  - name: http\n    port: 80\n    protocol: HTTP\n  totallyBogusField: x\n",
+    ),
+    "GatewayClass": (
+        "apiVersion: gateway.networking.k8s.io/v1\nkind: GatewayClass\nmetadata:\n"
+        "  name: t\nspec:\n  controllerName: gateway.envoyproxy.io/gatewayclass-controller\n",
+        "apiVersion: gateway.networking.k8s.io/v1\nkind: GatewayClass\nmetadata:\n"
+        "  name: t\nspec:\n  controllerName: gateway.envoyproxy.io/gatewayclass-controller\n"
+        "  totallyBogusField: x\n",
+    ),
+    "HTTPRoute": (
+        "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata:\n  name: t\n"
+        "  namespace: secrag\nspec:\n  parentRefs:\n  - name: gw\n  rules:\n"
+        "  - backendRefs:\n    - name: frontend\n      port: 3000\n",
+        "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata:\n  name: t\n"
+        "  namespace: secrag\nspec:\n  parentRefs:\n  - name: gw\n  rules:\n"
+        "  - backendRefs:\n    - name: frontend\n      port: 3000\n"
+        "  totallyBogusField: x\n",
+    ),
+}
+
+
+def _kubeconform_on(tmp_path: Path, yaml_text: str) -> subprocess.CompletedProcess[str]:
+    schemas_dir = REPO_ROOT / "deploy" / "k8s" / "schemas"
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(yaml_text, encoding="utf-8")
+    return subprocess.run(
+        [
+            "kubeconform",
+            "-strict",
+            "-summary",
+            "-schema-location",
+            str(schemas_dir / "k8s" / "{{.ResourceKind}}{{.KindSuffix}}.json"),
+            "-schema-location",
+            str(
+                schemas_dir
+                / "crds"
+                / "{{.Group}}"
+                / "{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+            ),
+            str(manifest),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("kind", sorted(_CRD_STRICT_FIXTURES))
+def test_vendored_crd_schema_rejects_an_unknown_field(kind: str, tmp_path: Path) -> None:
+    """Negative control: a manifest with a bogus extra field must FAIL kubeconform against
+    the vendored schema for every CRD kind this block fetches straight from its own
+    project (SealedSecret, Gateway, GatewayClass, HTTPRoute). Fails on 53909b9's schema
+    files (extracted from the raw CRD YAML with no additionalProperties: false
+    post-processing), where the same bogus manifest reports Valid: 1 instead -- proven
+    without stashing by running this exact check against those old files directly."""
+    if not shutil.which("kubeconform"):
+        pytest.skip("kubeconform not installed")
+    _, bogus_yaml = _CRD_STRICT_FIXTURES[kind]
+    proc = _kubeconform_on(tmp_path, bogus_yaml)
+    assert proc.returncode != 0, (
+        f"{kind}: a manifest with an unknown field should FAIL kubeconform -strict, "
+        f"but it passed:\n{proc.stdout}{proc.stderr}"
+    )
+    assert "Invalid: 1" in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize("kind", sorted(_CRD_STRICT_FIXTURES))
+def test_vendored_crd_schema_accepts_a_valid_manifest(kind: str, tmp_path: Path) -> None:
+    """Positive control for the same fixtures above: the valid half of each pair must still
+    PASS -- the strictness fix must not have made the schema reject real fields too."""
+    if not shutil.which("kubeconform"):
+        pytest.skip("kubeconform not installed")
+    valid_yaml, _ = _CRD_STRICT_FIXTURES[kind]
+    proc = _kubeconform_on(tmp_path, valid_yaml)
+    assert (
+        proc.returncode == 0
+    ), f"{kind}: expected a valid manifest to PASS:\n{proc.stdout}{proc.stderr}"
+    assert "Valid: 1" in proc.stdout, proc.stdout
+
+
+# --- docker-prod-static / docker-prod ---------------------------------------------------
+
+
+@needs_tools
+def test_docker_prod_static_is_a_fast_tier_step(tmp_path: Path) -> None:
+    """`docker-prod-static` only parses compose.prod.yml's YAML (no Docker daemon, no
+    stack), so it must run in --fast (and therefore CI's cheap-checks job) like `manifests`
+    does above."""
+    proc = _gate(_make_repo(tmp_path), "--list")
+    assert proc.returncode == 0, proc.stdout
+    lines = {
+        line.split()[0]: line.split()[1] for line in proc.stdout.splitlines() if line.split()[:1]
+    }
+    assert lines.get("docker-prod-static") == "-", "docker-prod-static must be a fast-tier step"
+
+
+@needs_tools
+def test_docker_prod_is_stack_only_not_fast(tmp_path: Path) -> None:
+    """`docker-prod` boots the real compose.prod.yml (image build + TLS), so it must need
+    the `docker` marker (own throwaway projects, same idiom as `restart-check`) and never
+    show up in --fast's own step set -- only --only/--full."""
+    proc = _gate(_make_repo(tmp_path), "--list")
+    assert proc.returncode == 0, proc.stdout
+    lines = {
+        line.split()[0]: line.split()[1] for line in proc.stdout.splitlines() if line.split()[:1]
+    }
+    assert lines.get("docker-prod") == "docker", "docker-prod must need the docker marker"
+
+
+@needs_tools
+def test_docker_prod_is_absent_from_fasts_resolved_list_present_in_fulls(
+    tmp_path: Path,
+) -> None:
+    """Same regression shape as `--list`'s marker check above, but against the step list
+    `--fast`/`--full` actually resolve and run (`--resolve-steps`, test-only, no stack/venv
+    needed) -- proves the selection logic itself, not only the table's own marker column."""
+    repo = _make_repo(tmp_path)
+    fast = _gate(repo, "--resolve-steps", "fast")
+    assert fast.returncode == 0, fast.stdout
+    fast_steps = fast.stdout.split()
+    assert "docker-prod-static" in fast_steps
+    assert "docker-prod" not in fast_steps
+
+    full = _gate(repo, "--resolve-steps", "full")
+    assert full.returncode == 0, full.stdout
+    full_steps = full.stdout.split()
+    assert "docker-prod-static" in full_steps
+    assert "docker-prod" in full_steps
+
+
+@needs_tools
+def test_only_docker_prod_static_and_docker_prod_are_known_steps(tmp_path: Path) -> None:
+    """Both new step names must be real, dispatchable `--only` targets, the same way every
+    other step name is validated (is_step) -- a typo here would silently no-op instead of
+    failing loud."""
+    proc = _gate(_make_repo(tmp_path), "--only", "docker-prod-static,docker-prod,not-a-real-step")
+    assert proc.returncode == 2, proc.stdout
+    assert "unknown step: not-a-real-step" in proc.stdout + proc.stderr
+
+
+@needs_tools
+def test_docker_prod_static_fails_red_when_restart_policy_is_dropped(tmp_path: Path) -> None:
+    """The gate step must actually run test_restart_policy.py, not just be listed: proves
+    a dropped `restart:` line fails through `gate.sh --only docker-prod-static` the same
+    way a bare invocation of the script already proves it red/green."""
+    repo = _make_repo(tmp_path)
+    scripts_docker = REPO_ROOT / "scripts" / "docker"
+    dest = repo / "scripts" / "docker"
+    shutil.copytree(scripts_docker, dest)
+    compose = repo / "compose.prod.yml"
+    compose.write_text(
+        "services:\n"
+        "  app:\n"
+        "    image: busybox\n"
+        "    restart: unless-stopped\n"
+        "  db-roles:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n'
+        "  migrate:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n',
+        encoding="utf-8",
+    )
+    # pytest/PyYAML are needed to run the step -- both are guaranteed on the CURRENT
+    # interpreter's own venv (sys.prefix), since this very test is itself a backend test
+    # and PyYAML is a pinned backend/requirements-dev.txt dependency: whatever venv runs
+    # THIS test already has both. Point GATE_VENV straight at sys.prefix instead of
+    # resolving a separate backend/.venv path by convention, so the check never depends on
+    # that directory existing on disk (DA finding: the "Backend" CI job has no
+    # backend/.venv, which made this test silently skip there).
+    current_venv = Path(sys.prefix)
+    if not (current_venv / "bin" / "python").exists():  # practically never true
+        pytest.fail(f"no python at {current_venv}/bin/python -- cannot run the check")
+    good = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(current_venv))
+    assert good.returncode == 0, good.stdout
+
+    compose.write_text(
+        "services:\n"
+        "  app:\n"
+        "    image: busybox\n"  # restart policy dropped -- the regression
+        "  db-roles:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n'
+        "  migrate:\n"
+        "    image: busybox\n"
+        '    restart: "no"\n',
+        encoding="utf-8",
+    )
+    bad = _gate(repo, "--only", "docker-prod-static", GATE_VENV=str(current_venv))
+    assert bad.returncode != 0, bad.stdout
 
 
 @needs_tools
@@ -978,6 +1434,135 @@ def test_migrations_chain12_is_stable_across_different_absolute_paths(tmp_path: 
     ]
     assert chains[0] == chains[1] != CHAIN12_NO_VERSIONS
     assert len(chains[0]) == 12
+
+
+# ---------------------------------------------------------------------------
+# ensure_e2e_env's stale-cache detection: a cached e2e.env written before this function
+# learned to write a new key used to pass its own "[ -f "$E2E_ENV" ] && return 0" guard
+# unchanged, leaving the new key unset in the shell that later sources it — `set -u` then
+# failed the whole step with "unbound variable" on first use. These tests exercise
+# ensure_e2e_env() directly via gate.sh's own --ensure-e2e-env-for-test re-entrant entry
+# point (same pattern as --migrations-chain12 above): a throwaway $GATE_STATE under the
+# throwaway repo, a stubbed venv python (so no real cryptography/pyotp install is needed),
+# no Docker/DB/lock/log/real e2e stack. Fails on the pre-fix gate.sh, whose guard would
+# have reported REUSED (and left the new key missing) for every "missing a key" case below.
+# ---------------------------------------------------------------------------
+
+ENSURE_E2E_ENV_KEYS = (
+    "E2E_CSRF_SECRET",
+    "E2E_LOCKOUT_SECRET",
+    "E2E_CLIENT_IP_KEY",
+    "E2E_MASTER_KEY",
+    "E2E_ADMIN_PASSWORD",
+    "E2E_TOTP_SECRET",
+)
+
+
+def _stub_venv_python(repo: Path) -> Path:
+    """A fake `$VENV/bin/python` that answers any `-c ...` call with a fixed, non-empty
+    string -- ensure_e2e_env() only cares that the two `"$PY" -c ...` calls it makes
+    (cryptography's Fernet key, pyotp's base32 secret) produce SOME value, never which."""
+    venv = repo / "stub-venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/usr/bin/env bash\necho stub-generated-value\n", encoding="utf-8")
+    python.chmod(0o755)
+    return venv
+
+
+def _ensure_e2e_env_for_test(repo: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(repo / "scripts" / "gate.sh"), "--ensure-e2e-env-for-test"],
+        cwd=repo,
+        env=_gate_env(repo, GATE_VENV=str(_stub_venv_python(repo)), **env),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@needs_tools
+def test_ensure_e2e_env_generates_a_missing_file_from_scratch(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout, f"{key} missing from a freshly generated file"
+    e2e_env = repo / ".gate" / "e2e.env"
+    assert e2e_env.is_file()
+    assert stat.S_IMODE(e2e_env.stat().st_mode) == 0o600
+
+
+@needs_tools
+def test_ensure_e2e_env_reuses_a_file_that_already_has_every_key(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    original = "\n".join(f"{key}=original-{key}" for key in ENSURE_E2E_ENV_KEYS) + "\n"
+    e2e_env.write_text(original, encoding="utf-8")
+    e2e_env.chmod(0o600)
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REUSED" in proc.stdout
+    assert e2e_env.read_text(encoding="utf-8") == original  # untouched, not rewritten
+
+
+@needs_tools
+def test_ensure_e2e_env_regenerates_a_stale_file_missing_one_key(tmp_path: Path) -> None:
+    """The exact shape of the reproduced bug: every OTHER key present, only the newest one
+    (added after the rest, by a later change) missing from a cache written before it
+    existed."""
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    stale_keys = [k for k in ENSURE_E2E_ENV_KEYS if k != "E2E_TOTP_SECRET"]
+    stale = "\n".join(f"{key}=stale-{key}" for key in stale_keys) + "\n"
+    e2e_env.write_text(stale, encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout
+    # Regenerated wholesale, not patched in place: the old placeholder values are gone too.
+    assert "stale-E2E_CSRF_SECRET" not in e2e_env.read_text(encoding="utf-8")
+
+
+@needs_tools
+def test_ensure_e2e_env_regenerates_an_empty_file(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    (gate_dir / "e2e.env").write_text("", encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REGENERATED" in proc.stdout
+    for key in ENSURE_E2E_ENV_KEYS:
+        assert key in proc.stdout
+
+
+@needs_tools
+def test_ensure_e2e_env_treats_a_present_but_empty_value_as_not_stale(tmp_path: Path) -> None:
+    """Documents a boundary, not a new guarantee: the staleness check only asks whether a
+    `KEY=` line exists, not whether its value is non-empty -- a key present with an empty
+    value (never produced by this function itself; openssl/python always print something)
+    is reused as-is, same as any other complete file."""
+    repo = _make_repo(tmp_path)
+    gate_dir = repo / ".gate"
+    gate_dir.mkdir()
+    e2e_env = gate_dir / "e2e.env"
+    lines = [
+        f"{key}=" if key == "E2E_TOTP_SECRET" else f"{key}=original-{key}"
+        for key in ENSURE_E2E_ENV_KEYS
+    ]
+    original = "\n".join(lines) + "\n"
+    e2e_env.write_text(original, encoding="utf-8")
+    proc = _ensure_e2e_env_for_test(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ENSURE_E2E_ENV=REUSED" in proc.stdout
+    assert e2e_env.read_text(encoding="utf-8") == original
 
 
 # ---------------------------------------------------------------------------
@@ -1789,3 +2374,409 @@ def test_cnpg_failover_drill_passes_immediately_when_already_healthy(tmp_path: P
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "waited 0s" in proc.stdout
+
+
+# ===========================================================================================
+# Heavy-step result cache (--cache/--no-cache), train-mode pytest/ci-parity dedupe, the
+# timing-class step reorder, and the --timing lane's atomic state write.
+# ===========================================================================================
+
+
+def _commit(repo: Path, message: str = "init") -> None:
+    _git(repo, "add", "-A")
+    _git(
+        repo, "-c", "user.email=t@example.test", "-c", "user.name=t", "commit", "-q", "-m", message
+    )
+
+
+def _rev_parse(repo: Path, rev: str = "HEAD") -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", rev], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _make_cache_repo(tmp_path: Path) -> Path:
+    """Same minimal shape as _make_repo, plus a real commit (a cache key hashes the tracked
+    blob shas at HEAD, so there must be a HEAD) and a copy of scripts/gate_cache.py --
+    ALWAYS_INVALIDATE hashes that file too, and it must exist on disk for gate.sh's own
+    cache calls to run it."""
+    repo = _make_repo(tmp_path)
+    (repo / "scripts" / "gate_cache.py").write_text(
+        GATE_CACHE.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    _commit(repo)
+    return repo
+
+
+def _cache_home(repo: Path) -> Path:
+    """The same scratch HOME _gate_env() gives every call against `repo` -- gate_cache.py
+    resolves its default store under Path.home(), so a setup call made directly with this
+    HOME lands in the exact store a later _gate(repo, ...) call will read."""
+    return repo.parent / "scratch-home"
+
+
+def _store_path(repo: Path) -> Path:
+    return _cache_home(repo) / ".cache" / "secrag" / "gate-cache" / "store.json"
+
+
+def _inject_stub_functions(repo: Path, *defs: str) -> None:
+    """Overrides one or more function definitions (step_*, stack_up/stack_down,
+    ollama_reachable) in the repo's own copy of gate.sh. Bash keeps only the LAST definition
+    of a given name encountered while sourcing the file, so inserting fresh ones right before
+    the runner section -- after every real step_*/stack_* definition, before the stub is ever
+    called -- wins over the original without needing a real Docker/Postgres/Ollama stack.
+    Re-stages the file so a cache key computed afterwards hashes the edited content, exactly
+    like a real code change would."""
+    path = repo / "scripts" / "gate.sh"
+    content = path.read_text(encoding="utf-8")
+    marker = "# --- runner " + "-" * 77
+    assert marker in content, "runner-section marker not found -- gate.sh layout changed"
+    content = content.replace(marker, "\n".join(defs) + "\n\n" + marker, 1)
+    path.write_text(content, encoding="utf-8")
+    _git(repo, "add", "-A")
+
+
+STUB_STACK_OK = (
+    'stack_up() { STACK_ERROR=""; SEED_ERROR=""; }',
+    "stack_down() { :; }",
+    "ollama_reachable() { return 1; }",
+)
+
+
+def _fake_venv(tmp_path: Path) -> Path:
+    """A `$GATE_VENV` whose `bin/python` is a real python3 -- `tool_version_python()` (and
+    gate.sh's own `resolve_venv`/need_venv) need a python that actually runs; nothing in this
+    block needs the rag_app package itself, since every stub below never imports it."""
+    venv = tmp_path / "fakevenv"
+    (venv / "bin").mkdir(parents=True)
+    python3 = shutil.which("python3") or shutil.which("python")
+    assert python3, "no python3 on PATH -- needed to fake a venv for the cache tests"
+    os.symlink(python3, venv / "bin" / "python")
+    return venv
+
+
+def _fake_node_bin(bin_dir: Path, version: str = "v22.13.0") -> Path:
+    """A directory with just a `node` script printing `version` -- `tool_version_node()`
+    only ever shells out to `node --version`, so this is enough without a real Node.js."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    node = bin_dir / "node"
+    node.write_text(f"#!/bin/sh\necho {version}\n", encoding="utf-8")
+    node.chmod(0o755)
+    return bin_dir
+
+
+def _security_headers_env(tmp_path: Path, node_version: str = "v22.13.0") -> dict[str, str]:
+    """`security-headers`'s own tool-versions probe needs `$PY` (python) and `node` to both
+    resolve -- the cheapest cacheable step to drive end to end without Docker/Ollama/k3d."""
+    venv = _fake_venv(tmp_path)
+    node_bin = _fake_node_bin(tmp_path / f"fakebin-{node_version}", version=node_version)
+    return {
+        "GATE_CACHE_PY": "python3",
+        "GATE_VENV": str(venv),
+        "PATH": f"{node_bin}:{os.environ.get('PATH', '')}",
+    }
+
+
+@needs_tools
+def test_cache_hit_skips_the_step_entirely(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers")
+    env = _security_headers_env(tmp_path)
+
+    first = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "STUB-RAN" in first.stdout
+    assert "reused from" not in first.stdout  # nothing was cached yet
+
+    second = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "STUB-RAN" not in second.stdout  # the step itself was never invoked this time
+    assert f"PASS (reused from {_rev_parse(repo)})" in second.stdout
+
+
+@needs_tools
+def test_cache_miss_runs_the_step_for_real_and_then_records_it(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers")
+    env = _security_headers_env(tmp_path)
+
+    proc = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "STUB-RAN" in proc.stdout
+    assert "reused from" not in proc.stdout
+
+    store = json.loads(_store_path(repo).read_text(encoding="utf-8"))
+    records = store["records"]["security-headers"]
+    assert len(records) == 1
+    ((_, record),) = records.items()
+    assert record["result"] == "PASS"
+
+
+@needs_tools
+def test_no_cache_always_wins_over_cache_even_with_a_stored_pass(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers")
+    env = _security_headers_env(tmp_path)
+    _gate(repo, "--only", "security-headers", "--cache", **env)  # populates the store
+
+    proc = _gate(repo, "--only", "security-headers", "--cache", "--no-cache", **env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "STUB-RAN" in proc.stdout
+    assert "reused from" not in proc.stdout
+
+
+@needs_tools
+def test_a_recorded_fail_is_never_reused(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 1; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers (always fails)")
+    env = _security_headers_env(tmp_path)
+
+    first = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert first.returncode == 1
+    assert "STUB-RAN" in first.stdout
+
+    second = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert second.returncode == 1
+    assert "STUB-RAN" in second.stdout  # the old FAIL was never reused -- ran for real again
+    assert "reused from" not in second.stdout
+
+
+@needs_tools
+def test_tool_version_change_misses_even_with_an_unchanged_fingerprint(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo, "step_security-headers() { echo STUB-RAN; return 0; }", *STUB_STACK_OK
+    )
+    _commit(repo, "stub security-headers")
+    env_v1 = _security_headers_env(tmp_path, node_version="v22.13.0")
+
+    _gate(repo, "--only", "security-headers", "--cache", **env_v1)
+    same = _gate(repo, "--only", "security-headers", "--cache", **env_v1)
+    assert "reused from" in same.stdout  # sanity: the SAME env really does hit
+
+    env_v2 = dict(env_v1)
+    env_v2["PATH"] = (
+        f"{_fake_node_bin(tmp_path / 'fakebin-v24.0.0', version='v24.0.0')}:"
+        f"{os.environ.get('PATH', '')}"
+    )
+    changed = _gate(repo, "--only", "security-headers", "--cache", **env_v2)
+    assert changed.returncode == 0, changed.stdout + changed.stderr
+    assert "STUB-RAN" in changed.stdout  # node version differs -- ran for real, not reused
+    assert "reused from" not in changed.stdout
+
+
+@needs_tools
+def test_unresolvable_tool_version_never_caches_the_step(tmp_path: Path) -> None:
+    """`eval`'s tool-versions probe needs `$PY` plus a real `backend/` package to resolve the
+    configured model names and reach Ollama -- none of that exists in this throwaway repo, so
+    it must never be cached, in either direction, however many times it runs."""
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(repo, "step_eval() { echo STUB-RAN; return 0; }", *STUB_STACK_OK)
+    _commit(repo, "stub eval")
+
+    first = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "STUB-RAN" in first.stdout
+    assert "reused from" not in first.stdout
+
+    second = _gate(repo, "--only", "eval", "--cache", GATE_CACHE_PY="python3")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "STUB-RAN" in second.stdout  # never cached in the first place -- still runs
+    assert "reused from" not in second.stdout
+
+
+@needs_tools
+def test_dirty_tree_refuses_cache_lookup_and_save(tmp_path: Path) -> None:
+    repo = _make_cache_repo(tmp_path)
+    _inject_stub_functions(
+        repo,
+        "step_security-headers() { echo STUB-RAN; "
+        '[ -n "${STUB_FAIL:-}" ] && return 1; return 0; }',
+        *STUB_STACK_OK,
+    )
+    _commit(repo, "stub security-headers (togglable)")
+    env = _security_headers_env(tmp_path)
+
+    clean = _gate(repo, "--only", "security-headers", "--cache", **env)
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    store_before = json.loads(_store_path(repo).read_text(encoding="utf-8"))
+    records_before = store_before["records"]["security-headers"]
+    assert len(records_before) == 1
+
+    stray = repo / "stray-untracked.txt"
+    stray.write_text("dirty\n", encoding="utf-8")
+    try:
+        dirty = _gate(repo, "--only", "security-headers", "--cache", STUB_FAIL="1", **env)
+        assert dirty.returncode == 1, dirty.stdout + dirty.stderr  # the step itself FAILs
+        assert "STUB-RAN" in dirty.stdout  # a dirty tree refuses the lookup -- ran for real
+        assert "reused from" not in dirty.stdout
+    finally:
+        stray.unlink()
+
+    store_after = json.loads(_store_path(repo).read_text(encoding="utf-8"))
+    assert (
+        store_after["records"]["security-headers"] == records_before
+    ), "a dirty-tree run must never write to the cache store at all"
+
+
+@needs_tools
+def test_an_uncacheable_step_ignores_cache_entirely(tmp_path: Path) -> None:
+    """`git-modes` has no declared fingerprint -- --cache never changes its behaviour."""
+    repo = _make_cache_repo(tmp_path)
+    proc = _gate(repo, "--only", "git-modes", "--cache", GATE_CACHE_PY="python3")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "reused from" not in proc.stdout
+
+
+@needs_tools
+def test_full_with_cache_drops_pytest_but_keeps_ci_parity(tmp_path: Path) -> None:
+    proc = _gate(_make_repo(tmp_path), "--resolve-steps", "full", "0", "1")
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert "pytest" not in lines
+    assert "ci-parity" in lines
+
+
+@needs_tools
+def test_full_without_cache_keeps_both_pytest_and_ci_parity(tmp_path: Path) -> None:
+    proc = _gate(_make_repo(tmp_path), "--resolve-steps", "full", "0", "0")
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert "pytest" in lines
+    assert "ci-parity" in lines
+
+
+@needs_tools
+def test_fast_mode_dedupe_argument_is_a_no_op(tmp_path: Path) -> None:
+    """A developer's own --fast run never drops pytest, whatever the 3rd arg is -- the dedupe
+    only applies to full/final in resolve_steps_for_mode()."""
+    proc = _gate(_make_repo(tmp_path), "--resolve-steps", "fast", "0", "1")
+    assert proc.returncode == 0, proc.stderr
+    assert "pytest" in proc.stdout.splitlines()
+
+
+@needs_tools
+def test_cache_cli_flags_parse_without_an_unknown_argument_error(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    proc = _gate(
+        repo,
+        "--full",
+        "--cache",
+        "--no-cache",
+        "--list",
+        HOME=str(_cache_home(repo)),
+        GATE_LOCK_FILE=str(tmp_path / "lock"),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "unknown argument" not in proc.stderr
+
+
+@needs_tools
+def test_timing_class_steps_run_before_eval_and_adversarial_eval_in_full_order(
+    tmp_path: Path,
+) -> None:
+    proc = _gate(_make_repo(tmp_path), "--resolve-steps", "full", "0", "0")
+    assert proc.returncode == 0, proc.stderr
+    order = proc.stdout.split()
+    assert order.index("erasure-scale") < order.index("eval")
+    assert order.index("latency") < order.index("eval")
+    assert order.index("latency") < order.index("adversarial-eval")
+    assert order.index("erasure-scale") < order.index("restart-check")
+    assert order.index("latency") < order.index("restart-check")
+
+
+# --- --timing state: atomic write, corrupt state, descendant sha, concurrent read ----------
+
+
+@needs_tools
+def test_timing_check_corrupt_state_file_is_a_clean_fail_not_a_crash(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    state = tmp_path / "state"
+    state.write_bytes(b"not-a-valid-state-file\n\x00binary-garbage\xff\n")
+    proc = _gate(repo, "--timing-check", "HEAD", GATE_TIMING_STATE_FILE=str(state))
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    assert "not PASS" in proc.stderr
+
+
+@needs_tools
+def test_timing_check_fails_when_the_recorded_sha_is_a_descendant_of_the_target(
+    tmp_path: Path,
+) -> None:
+    """The recorded PASS belongs to a commit NEWER than the one being promoted (on the SAME
+    linear history, unlike the sibling-branch case covered elsewhere) -- still not an
+    ancestor of the (older) target, so this must fail exactly like any other mismatch."""
+    repo = _make_repo(tmp_path)
+    _commit(repo, "base")
+    base = _rev_parse(repo)
+    (repo / "extra.txt").write_text("x\n", encoding="utf-8")
+    _commit(repo, "newer")
+    newer = _rev_parse(repo)
+    state = tmp_path / "state"
+    state.write_text(f"sha={newer}\nresult=PASS\nat=2026-12-25T00:00:00Z\n", encoding="utf-8")
+    proc = _gate(repo, "--timing-check", base, GATE_TIMING_STATE_FILE=str(state))
+    assert proc.returncode == 1
+    assert "not an ancestor" in proc.stderr
+
+
+@needs_tools
+def test_timing_state_write_is_atomic_under_concurrent_writers_and_readers(
+    tmp_path: Path,
+) -> None:
+    """Several real --timing runs (same state file, serialised by the shared gate lock) race
+    against several concurrent --timing-status reads (which never take that lock). Every read
+    must see either "absent" or a fully well-formed 3-line record -- never a half-written
+    file -- proving write_timing_state()'s temp-file-plus-rename is atomic."""
+    repo = _make_repo(tmp_path)
+    loadavg = tmp_path / "loadavg"
+    loadavg.write_text("0.1 0.1 0.1 1/1 1\n", encoding="utf-8")
+    state = tmp_path / "state"
+    lock = tmp_path / "lock"
+
+    def writer() -> subprocess.CompletedProcess[str]:
+        return _gate(
+            repo,
+            "--timing",
+            GATE_LOADAVG_FILE=str(loadavg),
+            GATE_TIMING_STEPS="secrets",
+            GATE_TIMING_STATE_FILE=str(state),
+            GATE_LOCK_FILE=str(lock),
+        )
+
+    def reader() -> subprocess.CompletedProcess[str]:
+        return _gate(repo, "--timing-status", GATE_TIMING_STATE_FILE=str(state))
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        writers = [pool.submit(writer) for _ in range(6)]
+        readers = [pool.submit(reader) for _ in range(10)]
+        writer_results = [f.result() for f in writers]
+        reader_results = [f.result() for f in readers]
+
+    for proc in writer_results:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    line_re = re.compile(r"^(sha=\S*|result=(PASS|FAIL|INCONCLUSIVE)|at=\S*)$")
+    for proc in reader_results:
+        out = proc.stdout.strip()
+        if "no --timing lane result recorded" in out:
+            continue
+        lines = out.splitlines()
+        assert len(lines) == 3, f"torn/partial read: {out!r}"
+        assert [line.split("=")[0] for line in lines] == ["sha", "result", "at"]
+        for line in lines:
+            assert line_re.match(line), f"corrupt line in a torn read: {line!r}"
+
+    final_lines = state.read_text(encoding="utf-8").splitlines()
+    assert len(final_lines) == 3
