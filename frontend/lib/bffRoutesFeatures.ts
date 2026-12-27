@@ -94,6 +94,17 @@ const DOC_BUCKET_ROUTES: readonly FeatureRoute[] = [
   { method: "PUT", pattern: /^\/admin\/doc-bucket\/[^/]+\/[^/]+$/, stage: "dormant" },
 ];
 
+// The model catalogue list + the per-conversation model choice -- `stage: "dormant"` until
+// a promotion flips the backend router's own registration to `"launched"`; same "does not
+// exist" guarantee in the normal shape as the fragments above. The chat picker and the
+// admin Models list both call these; neither is reachable (nor rendered, since both
+// self-gate on a failed call) outside a shape where these routes actually exist.
+const MODELS_ROUTES: readonly FeatureRoute[] = [
+  { method: "GET", pattern: /^\/models$/, stage: "dormant" },
+  { method: "GET", pattern: /^\/conversations\/[^/]+\/model$/, stage: "dormant" },
+  { method: "PATCH", pattern: /^\/conversations\/[^/]+\/model$/, stage: "dormant" },
+];
+
 const FEATURE_ROUTES: readonly FeatureRoute[] = [
   ...DUMMY_FEATURE_ROUTES,
   ...ME_FEATURES_ROUTES,
@@ -102,6 +113,7 @@ const FEATURE_ROUTES: readonly FeatureRoute[] = [
   ...INACTIVE_ACCOUNTS_ROUTES,
   ...REQUESTS_ROUTES,
   ...DOC_BUCKET_ROUTES,
+  ...MODELS_ROUTES,
 ];
 
 /** Every feature-route fragment that should be allowed right now, in the given shape --

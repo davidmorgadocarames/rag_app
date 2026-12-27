@@ -1223,6 +1223,14 @@ deliberately separate, idempotent registries now own that:
   forever) spans both backend packages and both frontend extension points — the literal
   T15.10.1 done-when test (`test_registry_dummy_feature.py`) added the fixture's OWN files
   only, with no edit to any pre-existing file needed to wire it in on the backend.
+- **Fixed.** `rag_app.security_signoff`'s grandfather list is now a
+  frozen literal rather than a value recomputed from the registry at import time, so a new
+  launch always needs a real code-hash sign-off instead of inheriting one automatically; the
+  same fix gives every router registered through `rag_app.api.registry` a matching entry in
+  `rag_app.features.REGISTRY` (or an explicit allow-list entry), closing the related gap
+  where a feature with no registry entry at all was invisible to that check regardless of
+  its own stage. See `docs/adr/adr_phase15_dormant_mechanism.md` for the sign-off mechanism's
+  own design.
 
 **Self-reported boundary (frontend auto-discovery gap, written at design time per the
 DA-13-J2-1 rule).** The backend's `pkgutil` scan has no frontend equivalent without extra
@@ -1711,25 +1719,21 @@ not assumed):**
   variable nor an f-string placeholder is ever a literal secret) plus a handful of narrow
   literal allow-list regexes for the remaining doc/test placeholders — same convention as the
   pre-existing `rag:rag@` entry, never a path-level exemption.
-- `deploy/k8s/overlays/local/sealed-secrets.yaml`'s `JWT_SECRET` entry is a `kind:
-  SealedSecret` `encryptedData` value — ciphertext only decryptable by the k3d cluster's own
-  Sealed Secrets private key, which never leaves the cluster. **DA-15-E2-1 fix round
-  (2026-12-14):** the first version of this block allow-listed it by PATH
-  (`sealed-secrets.*\.yaml$`, unanchored) — the DA correctly flagged this as the exact
-  whole-file-exemption pattern DEBT-028 point (1) removed for `docker-compose.yml`: it would
-  have silently hidden a real plaintext secret pasted into the same file by mistake (e.g. a
-  forgotten `kubeseal` step), and the unanchored regex could grow to cover an unintended
-  future file. Replaced with a VALUE-SHAPE allow-list regex
-  (`[A-Za-z0-9+/]{300,}={0,2}`) in `.gitleaks.toml`'s `regexes`, scoped to the ciphertext
-  itself rather than any file: every live `encryptedData` value in the repo is 700+ base64
-  characters, while the longest real secret shape this repo's own rules/fixtures produce is
-  44 characters (a Fernet key) — proven by `backend/tests/test_devtools.py` against the real
-  `gitleaks` binary, both that the real file stays clean and that a real-looking secret
-  placed outside `encryptedData` in the same file is still caught. **Self-reported
-  boundary:** this is a length heuristic, not a cryptographic check — a hypothetical future
-  secret of 300+ unbroken base64 characters anywhere in the repo would also be allow-listed;
-  no real secret in this project is remotely that long (the next longest is two orders of
-  magnitude shorter), so the risk is theoretical, not practical, but it is not zero.
+- `deploy/k8s/overlays/local/sealed-secrets.yaml`'s `encryptedData` values are `kind:
+  SealedSecret` ciphertext — only decryptable by the k3d cluster's own Sealed Secrets
+  private key, which never leaves the cluster. The gitleaks allow-list for this ciphertext
+  checks BOTH the path (the one real sealed-secrets manifest, anchored, never any other
+  file) AND the line shape (an identifier, a colon, then a base64 run of 300+ characters
+  starting with the SealedSecret v2 ciphertext prefix `Ag`) — `condition = "and"` in
+  `.gitleaks.toml`. A real plaintext secret pasted into the same file (e.g. a forgotten
+  `kubeseal` step, so the value never got the `Ag` prefix), or a long base64 run anywhere
+  else in the repo, is still caught by whichever rule normally flags it — proven by
+  `backend/tests/test_devtools.py` against the real `gitleaks` binary (the real manifest
+  stays clean; an injected secret outside `encryptedData`, a base64 blob in an unrelated
+  file, and a non-`Ag`-prefixed blob at the same path are all still reported). An earlier
+  version of this allow-list exempted the base64 shape at ANY path, with no path check at
+  all — a long base64 run anywhere in the repo was allowed, not just in the one manifest
+  that actually needs it; this was fixed by adding the path condition described above.
 - The test fixtures proving the two new rules fire on a real-looking secret
   (`backend/tests/test_devtools.py`) are themselves literal secret-shaped strings in a
   tracked file — allow-listed by their exact value (same pattern as the pre-existing
@@ -2152,3 +2156,257 @@ rather than silently starting a task that could never have encrypted anything. T
 SSE payload instead — a dormant feature with no real frontend consumer yet, so this shape is
 a placeholder; the LAUNCHING block (whichever ships `stage="launched"` for streaming-v2)
 must confirm the frontend handles it, not assume this ADR's placeholder is final UX.
+
+### MFA required at login for every account + fresh re-auth before MFA changes (block
+asvs-auth-mfa, T15.24.1/T15.24.2, ASVS V6.3.3 + V7.5.1, DEC-156 Q1)
+
+**Rejected design (the proposal's own recommendation): a `MFA_REQUIRED_FOR` setting
+(`all`/`non-demo`/`admins`).** The user overrode it (DEC-156 Q1, 2026-12-22 00:58): MFA at
+login is required for EVERY account, including demo/showcase accounts, with no exemption.
+The policy is therefore a code constant, not a setting — `rag_app.settings.auth_mode.py` is
+unchanged, and no new `settings/mfa_policy.py` was added; there is nothing to configure.
+
+**Login-MFA boundary design — the highest-risk decision in this block.** `login()`
+(`rag_app/api/auth.py`) still creates the session and sets the cookie exactly as before the
+block, the instant the password/lockout/suspension/lockdown checks pass (needed so the
+caller can reach the enrolment/verification routes at all) — but that cookie is NOT a
+fully-usable session until one of two gates clears, enforced in `get_current_user` (the
+SAME single choke point every authenticated route already goes through, same pattern as the
+existing `must_change_password` gate):
+
+- No `UserMfa` row, or one that is not `enabled` → every route is refused except a short
+  allow-list (`MFA_ENROLL_ALLOWED_ROUTES`: `/auth/me`, `/auth/logout`,
+  `/auth/change-password`, `/account/mfa/enroll`, `/account/mfa/confirm`) — this is the
+  forced first-login enrolment path (demo/showcase accounts included, DEC-156 Q1).
+- `UserMfa.enabled` but this SESSION has not yet proven its own login-time code → every
+  route is refused except `/auth/me`, `/auth/logout` and the new `POST /auth/login/mfa`.
+
+**Reused `UserSession.mfa_verified_at` — no new session-table column, no migration.** The
+brief's own preferred option. The column already existed for admin step-up freshness
+(`rag_app.sessions.mfa_verified_at`, decays after `MFA_STEP_UP_TTL_MINUTES`); this block adds
+a SECOND reader, `rag_app.sessions.login_mfa_verified`, that reads the SAME raw column but
+NEVER decays — "has this session ever completed its login-time proof", for the session's
+whole lifetime, versus "is the step-up still FRESH enough for an admin-grade action right
+now". Both readers are consulted by different callers for different reasons; the decaying
+one is untouched. `POST /auth/login/mfa` (new route, mirrors `mfa_step_up`'s shape but
+deliberately does NOT rotate the session — the session was created by this exact login a
+moment earlier and has not been used for anything else yet, so there is nothing a rotation
+would protect that the fresh cookie does not already) and `mfa_confirm` (first-enrolment
+completion) both call `set_mfa_verified` — confirming a brand-new secret already proves
+possession of the second factor, so it satisfies the login gate too; no second code entry.
+
+**`require_fresh_reauth` (T15.24.2) checks the password ONLY — a documented, deliberate
+boundary, not an oversight.** It does not also re-verify a TOTP/recovery code even when the
+account's MFA is already enabled (e.g. `mfa_enroll`'s re-enrolment branch, DEC-041).
+`claim_totp_step`/`claim_recovery_code` are each a single-use atomic claim (X10) — calling
+them a second time inside `require_fresh_reauth` on the SAME code the caller's own
+surrounding logic already claims would always fail (the first claim already advanced
+`last_totp_step`/marked the recovery code used), breaking re-enrolment outright. Every call
+site that also needs a fresh code keeps that check as its own, separate step, exactly as
+before this function existed. `claim_recovery_code`/`claim_totp_step` moved from
+`rag_app.api.admin` to `rag_app.mfa` (bodies unchanged) so `rag_app.api.auth`'s new
+`/auth/login/mfa` route can reuse them without a circular import (`rag_app.authz` already
+imports `CurrentUserDep` from `rag_app.api.auth`, so `auth.py` cannot import `authz.py`, and
+`admin.py` imports from `auth.py` — the only cycle-free home for these claims is `mfa.py`).
+
+**Self-reported boundaries:**
+- `require_fresh_reauth` has no dedicated audit event for a failed password check (a 403,
+  but no `audit.record_event` row) — adding one would mean touching `audit.py`'s
+  `EVENT_TYPES`, out of this block's `touches` and inside `asvs-audit`'s own scope
+  (`EVENT_AUTHZ_DENIED` et al.); flagged for that block, not duplicated here.
+- `POST /auth/login/mfa` has no `require_permission` dependency (unlike every other MFA
+  route in `rag_app.api.admin`) for the same import-cycle reason as the `claim_*` move above;
+  it is registered for the route walker via `rag_app.authz.declare_permission` in
+  `rag_app.api.app`, the same mechanism `/auth/me`/`/auth/change-password` already use.
+- **e2e widening (brief §6/§8) is NOT complete.** `frontend/e2e/helpers.ts`'s
+  `enrolAndStepUpMfa` now takes the account's password (required by `require_fresh_reauth`)
+  and every one of its 9 call sites across 8 spec files was updated. `registerAndReachChat`/
+  `loginAndReachChat`, however, deliberately keep their PRE-BLOCK behaviour (no automatic
+  MFA completion): `mfa.spec.ts` needs `registerAndReachChat` to land on the forced-enrolment
+  screen untouched (it tests that screen next) and was fixed directly (its stale
+  `toHaveURL(/\/chat$/)` assertion now expects `/account/security`); most other specs already
+  call `enrolAndStepUpMfa`/`stepUpOnlyMfa` right after, which `page.goto` to
+  `/account/security` themselves regardless. A first attempt at a one-size-fits-all auto-MFA
+  inside the shared helpers was reverted after it broke `mfa.spec.ts` — every OTHER spec that
+  assumed an unenrolled account reaches `/chat` straight after login (a bare login with no
+  follow-up MFA step) still needs its own review once the real app runs under Playwright;
+  this is the orchestrator's `--full` e2e run, not a blind guess here.
+- **Demo/showcase account seeding (DEC-156 Q1) is NOT done.** Whatever script seeds
+  demo/showcase/e2e accounts (`scripts/gate.sh`'s `e2e_seed_admin` and friends) needs a KNOWN
+  TOTP secret per seeded account so the harness/presenter can complete the SAME forced
+  enrolment or login-MFA step a real account would — out of this block's `touches`; flagged
+  for the orchestrator/21-P/18-C per the plan's own notes.
+- A fresh-reauth failure (wrong/missing password) and a wrong TOTP/recovery code on the SAME
+  `mfa_enroll` re-enrolment call are both a generic 403 — no new oracle, but also no attempt
+  to make the TWO checks share one combined, more informative error; kept separate on
+  purpose (see the point above).
+
+**Fix round 1 (DA review NO-GO on the e2e-seeding blocker above):** the gate's own seed
+scripts, `restart_check.sh` and `erasure_scale.py` now give every account they log into a
+real, working MFA path, closing the two boundaries above for the gate's own run:
+- `backend/src/rag_app/devtools/e2e_seed_admin.py` gained an opt-in `--with-mfa` flag (an
+  enabled `UserMfa` row from `E2E_ADMIN_TOTP_SECRET`, a `pyotp.random_base32()` value
+  generated fresh per gate run into `scripts/gate.sh`'s own git-ignored `E2E_ENV` file —
+  never a literal, never valid outside that one throwaway run). `scripts/gate.sh` passes it
+  only for the accounts a spec only ever logs into BARE (`E2E_PLAIN_USER_EMAIL`,
+  `E2E_WAKEUP_EMAIL`, `E2E_PLAN_PANEL_EMAIL`, `E2E_SESSIONS_EMAIL`) — every OTHER seeded
+  admin stays genuinely un-enrolled on purpose (DEBT-051/DEC-041: its own spec still does a
+  REAL first-time enrolment through the UI; a pre-seeded record would make that
+  unreachable). Two accounts that used to be SHARED between an "stays un-enrolled" spec and
+  a "needs a bare login" spec (`E2E_ADMIN_EMAIL`/sessions.spec.ts,
+  `E2E_PLAIN_USER_EMAIL`/admin-dashboard.spec.ts's own non-admin test) got a dedicated
+  replacement instead (`E2E_SESSIONS_ADMIN_EMAIL` with MFA, `E2E_NONADMIN_ENROLL_EMAIL`
+  without) — `playwright.config.ts`'s `workers > 1` means the two spec FILES involved can
+  run concurrently, so sharing was a real race, not just untidy.
+- `frontend/e2e/helpers.ts`'s `loginAndReachChat` now completes the login-MFA code step
+  itself (the shared secret by default, or an explicit secret override for an account this
+  same test file already enrolled with its own real one) before returning — every EXISTING
+  caller keeps reaching `/chat` with no edit of its own. A new `completeForcedEnrollment`
+  helper does the same for `registerAndReachChat` callers that want an ordinary `/chat`
+  session (`admin.spec.ts`, `security-headers.spec.ts`'s own inline register, `auth.spec.ts`)
+  — `mfa.spec.ts` still calls neither, keeping its own untouched-landing proof.
+  Every spec whose immediate post-login assertion assumed the pre-block "/chat straight
+  away" shape was fixed to the new, correct one.
+- `backend/src/rag_app/devtools/erasure_scale.py`'s synthetic users get the same
+  shared-secret `UserMfa` row at seed time; its concurrent load loop and its sequential
+  erase loop both complete `/auth/login/mfa` before touching a gated route — deliberately
+  OUTSIDE the timed window the `< 200 ms` erasure-latency criterion measures.
+- `scripts/restart_check.sh`'s own dedicated account completes the forced first-login
+  enrolment (computing a real TOTP code INSIDE the backend container, the one place
+  `pyotp` — a backend dependency — is guaranteed present) and, on every later restart's
+  re-login, the login-MFA code step with the same secret.
+- `backend/src/rag_app/devtools/e2e_seed_inactive_accounts.py` and
+  `backend/src/rag_app/devtools/email_e2e_check.py` were audited and need no change: the
+  warned/deactivated fixtures the former seeds never log in themselves (only an admin looks
+  at their rows), and every route the latter calls (`/auth/login`, `/auth/me`,
+  `/auth/forgot-password`, `/auth/reset`) is either on the login-MFA allow-list already or
+  only ever checked by HTTP status code, never by reaching a gated route.
+- Not run in this fix round (code-reviewed and unit/targeted-tested only, per the relay
+  boundary): `scripts/gate.sh`'s own `erasure-scale`/`restart-check` steps themselves
+  (`--full`-only, Docker-heavy, outside this round's budget) — flagged for the
+  orchestrator's own `--full`/CI confirmation.
+
+**Fix round 2 (a real e2e run surfaced two further gaps fix round 1's component-level
+checks could not reach):**
+- `frontend/e2e/admin-dashboard.spec.ts`'s re-enrolment test pressed Enter on an EMPTY code
+  field without first filling the (now-required) current-password field, so the request
+  422'd on that field's own validation before the code check it meant to exercise ever ran
+  — a test gap this block's own password field introduced, not a pre-existing one. Fixed by
+  filling the correct password first, so the request reaches the intended "invalid code"
+  403 path.
+- `E2E_WAKEUP_EMAIL` was shared across THREE spec files (`wakeup.spec.ts`,
+  `wakeup-slow.spec.ts`, `wakeup-pipeline.spec.ts`) that `playwright.config.ts`'s multi-worker
+  run schedules concurrently. Before this block, a shared bare-login account across
+  concurrent files was safe (plain logins never contend); once login itself needs a
+  login-MFA TOTP claim, the account's single-use step became a real resource those three
+  files' concurrent real logins raced for, rejecting each other as "code already used" —
+  reproduced running the e2e suite for real twice, a different pair of specs failing each
+  time (the signature of a race, not a deterministic bug). Fixed with two further dedicated
+  `--with-mfa` accounts (`E2E_WAKEUP_SLOW_EMAIL`, `E2E_WAKEUP_PIPELINE_EMAIL`), the same
+  one-account-per-concurrent-consumer pattern fix round 1 already used for
+  `E2E_SESSIONS_ADMIN_EMAIL`/`E2E_NONADMIN_ENROLL_EMAIL` — `wakeup.spec.ts` itself keeps its
+  original account, now used by that one file alone.
+
+## Client-side output-rendering hardening (2026-12-24)
+
+### Context
+
+A review of this app's attack surface for enterprise-grade LLM applications flagged a
+missing control: nothing stops a future Markdown/HTML renderer of model or tool output from
+auto-loading a remote image, rendering raw `<script>`/event-handler HTML, or following an
+`href`/`src` using a `javascript:`/`data:`/`vbscript:` scheme. A grep across the frontend
+(`react-markdown`, `dompurify`, `rehype`, `remark`, `dangerouslySetInnerHTML`) found none of
+these exist anywhere today — the chat page renders the assistant's reply as a plain JSX text
+child (`<p>{m.content}</p>`), which React escapes automatically. That absence is real, but it
+is an accident of the current UI's plainness, not an enforced property: the day a richer
+surface is added (a code-fix diff viewer, a downloadable artifact preview, an HTML report, a
+clickable citation), the gap reopens with nothing to catch it, under whatever time pressure
+that later block is built under.
+
+### Decision — a structural allow-list, not a denylist filter
+
+`frontend/lib/safeAssistantOutput.ts` turns raw text into a small, explicit tree of typed
+nodes (`text`/`bold`/`italic`/`code`/`codeBlock`/`link`) by recognising only a narrow,
+hand-written set of well-formed constructs. Anything that is not exactly one of those —
+raw HTML, a malformed link, an unsafe-scheme href, an image (no domain is allow-listed by
+default) — is never specially interpreted: it simply stays a `text` node. `frontend/
+components/SafeAssistantOutput.tsx` then maps each node type to a fixed, hand-written React
+element (never `dangerouslySetInnerHTML`, never a markdown-library string-to-HTML pass);
+every `text` node is passed as a plain JSX child, so React's own escaping is the only thing
+standing between untrusted text and the DOM, exactly as it already is for today's chat page.
+
+This is deliberately the opposite shape from "strip the dangerous substring out of the
+string": there is no step whose job is "find and remove `javascript:`" that could itself be
+incomplete — nothing outside the allow-list is ever treated as markup in the first place.
+The href/src scheme check (`sanitizeHref`) still exists as its own small, directly tested
+function (needed because a link's destination, unlike its visible text, cannot be escaped
+away — it has to be judged safe or refused), and is deliberately strict about obfuscation: it
+runs Unicode NFKC normalisation (folds full-width/compatibility forms to their plain ASCII
+equivalents) and strips zero-width characters (`U+200B`-`U+200D`, `U+FEFF`, `U+2060`) before
+lower-casing and checking the scheme, so `j<zero-width>avascript:` and a full-width Unicode
+spelling of `javascript:` are rejected exactly like the literal string would be.
+
+A fenced code block's content is extracted before any other parsing and spliced back in
+verbatim afterwards (as its own `codeBlock` node) -- markdown-looking text typed inside a
+code block (`**not bold**`, `[not](javascript:...)`) is never re-interpreted as a link or
+emphasis, it stays literal text inside a `<pre><code>`.
+
+### Decision — an enforced boundary, not a third hand-written promise
+
+Three existing components (`PlanPanel.tsx`, `NotFoundVault.tsx`, `QrCode.tsx`) each already
+carry their own hand-written code comment promising they never use
+`dangerouslySetInnerHTML`/a markdown renderer -- correct today, but each one is a separate,
+unenforced promise with nothing that fails if a fourth component breaks the pattern. Two
+mechanical checks now make that an enforced property instead: an ESLint rule pair
+(`react/no-danger`, `no-script-url`) fails `npm run lint` the moment the prop appears as a
+literal JSX attribute, and a filesystem-walking test (run as part of the existing unit-test
+command) fails if any `.tsx` file other than the sanitizing wrapper's own component contains a
+markdown-library import, a `dangerouslySetInnerHTML` prop assignment/object-literal key
+(`\s*[=:]`), the identifier split across a string concatenation (`"dangerouslySet" +
+"InnerHTML"`-shaped), or BOTH an object spread (`{...x}`) and the bare identifier anywhere in
+the same file (a prop-spread wrapper that forwards the dangerous prop under a different local
+name reaches the identifier via the spread object, not a literal attribute, so the
+spread+identifier combination is flagged even though neither half alone proves anything).
+
+### Self-reported boundaries (written at design time, not discovered later)
+
+- **No live consumer yet.** This wrapper is not wired into `app/chat/page.tsx` -- today's
+  plain `<p>{m.content}</p>` is left exactly as it was, and nothing in the app imports the
+  new component outside its own tests. Whether its public API (one
+  `sanitizeAssistantOutput(text, {allowMarkdown}) -> SafeContentNode[]` function plus the
+  wrapper component) actually fits a real future renderer's needs is a question deferred to
+  whichever block builds the first one; until then this is a built-but-unconsumed primitive,
+  with the bit-rot risk that implies, mitigated only by keeping that public surface small.
+- **The narrow Markdown subset is intentionally not CommonMark-compliant.** Bold/italic use a
+  simple, non-recursive single-pass regex (one level of emphasis, no nested
+  bold-inside-italic-inside-link handling) -- enough for the plausible near-term use (a short
+  citation, a code diff, a highlighted term), not a general-purpose Markdown engine. A future
+  consumer with a genuinely richer formatting need should extend this module's tokenizer
+  deliberately rather than assume it already covers an arbitrary CommonMark document.
+- **The image allow-list is empty, so no image renders at all today**, including one with an
+  otherwise-safe `https://` source -- by design (a future block adding a real image source
+  must add its own reviewed domain, not rely on an existing green test as cover), but this
+  means the module provides no actual image-rendering capability yet, only the refusal.
+- **The existing enforcing Content-Security-Policy (`frontend/lib/csp.ts`) is complementary,
+  not a substitute control.** It blocks inline/unnonced script execution; it has no opinion
+  on a malicious `<img>`/`<a>` DOM node a future markdown library might otherwise render,
+  which is exactly the gap this wrapper closes at the DOM-construction level instead.
+- **The inline tokenizer's negated-class capture bodies are length-bounded (512 chars for
+  link/image text, 2048 for an href/src), not unbounded.** An unbounded negated class lets a
+  long run of unmatched `[`/`![` turn every failed match attempt into an O(remaining-length)
+  scan, i.e. O(n^2) overall on adversarial input (measured: seconds on a 200 KB message of
+  nothing but `[` before this bound existed) -- a real availability risk once this module
+  reads retrieved/tool text, which this app already treats as untrusted. The length bound
+  caps each attempt at O(1), making the whole pass linear; the trade-off is that a link/image
+  whose text or href exceeds the bound never matches as a link/image, degrading to plain text
+  like any other unsupported construct -- an accepted, disclosed loss of markup fidelity
+  on an already-adversarial-shaped input, not a silent correctness bug.
+- **The gate check and the ESLint rule are both still pattern/AST-based against a known set of
+  evasions, not a complete prohibition.** `react/no-danger` sees a literal `JSXAttribute`,
+  not a value reached through a spread, a computed key built at runtime, or re-exported through
+  an intermediate helper component; the filesystem-walking regex is stronger after this round
+  (object-literal key, spread+identifier, one split-literal shape) but is still text matching,
+  not a full AST walk -- a sufficiently indirect construction (e.g. building the key name
+  character-by-character, or funnelling it through a non-`.tsx` file the walker does not scan)
+  would not be caught. Moving to an AST-based custom ESLint rule would close more of this gap;
+  not done here because it is a larger, separate piece of work than this fix round's scope.

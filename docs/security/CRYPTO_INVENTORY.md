@@ -63,6 +63,7 @@ only) and re-hashes in place when the stored hash's own embedded parameters no l
 | `hashlib.sha256` | `guardrails.py:293` | Guardrail-content hash | no |
 | `hashlib.sha256` | `security.py:47` | `hash_token`: stores a hash of verification/reset/session tokens, never the raw token | no (one-way; the token itself is the secret) |
 | `hashlib.sha256` | `security_signoff.py:65` | Sign-off source digest (audit trail, not a secret) | no |
+| `hashlib.sha256` | `eval/validate_groundedness.py:141,142` | Provenance fingerprint for a judge-validation report (verifier prompt text, labels-file bytes) — proves which prompt/labels build a report was produced against, not a secret | no |
 
 ## 6. CSPRNG token generation (`secrets` module)
 
