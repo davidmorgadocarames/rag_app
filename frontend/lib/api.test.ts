@@ -8,8 +8,12 @@ import {
   CSRF_COOKIE_NAME,
   deleteAccount,
   login,
+  loginMfa,
   logout,
   me,
+  mfaConfirm,
+  mfaEnroll,
+  mfaStepUp,
   readCookie,
   register,
   resendVerification,
@@ -249,6 +253,50 @@ test("adminFeatures (a GET): an ambiguous 503 is retried automatically even thou
     globalThis.fetch = original;
   }
   assert.equal(calls, 2);
+});
+
+// --- single-use MFA code submissions never auto-retry (neverRetry) --------------------
+//
+// Fails on the pre-fix code: a "safe" classification (status === null, the browser's own
+// fetch to the same-origin route itself failed) used to be retried unconditionally,
+// whatever the HTTP method -- harmless for login() (a password resend has no side effect
+// either way) but wrong for a call that claims a single-use TOTP/recovery code, where a
+// resend after the first attempt actually reached the backend turns a real success into a
+// confusing "already used" failure.
+
+test("loginMfa: a 'safe' failure (no response at all) is never auto-retried -- one attempt only", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    throw new TypeError("fetch failed"); // status === null, classified "safe"
+  }) as typeof fetch;
+  try {
+    await assert.rejects(
+      () => loginMfa("123456"),
+      (err: unknown) => err instanceof ApiError && err.status === undefined,
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(calls, 1, "a single-use code must never be resubmitted automatically");
+});
+
+test("mfaStepUp/mfaConfirm/mfaEnroll: the same 'safe' failure is never auto-retried either", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    throw new TypeError("fetch failed");
+  }) as typeof fetch;
+  try {
+    await assert.rejects(() => mfaStepUp("123456"));
+    await assert.rejects(() => mfaConfirm("123456", "hunter2x"));
+    await assert.rejects(() => mfaEnroll("hunter2x", "123456"));
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(calls, 3, "exactly one attempt per call, never a retry");
 });
 
 function sseBody(...lines: string[]): ReadableStream<Uint8Array> {
