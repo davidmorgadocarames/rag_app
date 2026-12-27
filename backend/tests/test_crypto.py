@@ -33,6 +33,27 @@ def test_wrong_key_cannot_decrypt(monkeypatch: pytest.MonkeyPatch) -> None:
         decrypt(key_b, token)
 
 
+def test_missing_data_master_key_fails_clearly_not_a_bare_fernet_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A test (or deployment) that forgets DATA_MASTER_KEY must not crash with Fernet's own
+    generic, setting-agnostic message -- the error must name the setting. Set to the empty
+    string, not deleted: an unset env var falls back to backend/.env locally (pydantic-settings
+    precedence), which would mask this on a machine that has a real key there -- an explicit
+    empty value always wins over the file, in CI and locally alike."""
+    monkeypatch.setenv("DATA_MASTER_KEY", "")
+    with pytest.raises(ValueError, match="DATA_MASTER_KEY"):
+        wrap_key(generate_user_key())
+
+
+def test_malformed_data_master_key_fails_clearly_not_a_bare_fernet_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATA_MASTER_KEY", "not-a-valid-fernet-key")
+    with pytest.raises(ValueError, match="DATA_MASTER_KEY"):
+        wrap_key(generate_user_key())
+
+
 # --- block asvs-crypto: MultiFernet master-key registry (ASVS V11.2.2, crypto agility) ------
 
 

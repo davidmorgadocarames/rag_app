@@ -42,7 +42,22 @@ def _master_keys() -> list[str]:
 
 
 def _master() -> MultiFernet:
-    return MultiFernet([Fernet(key.encode()) for key in _master_keys()])
+    """Build the master-key ``MultiFernet``, failing clearly (naming the setting, never the
+    value) when ``DATA_MASTER_KEY``/``DATA_MASTER_KEY_PREVIOUS`` is missing or malformed --
+    ``Fernet(...)`` on its own only raises "Fernet key must be 32 url-safe base64-encoded
+    bytes.", which gives no clue which of possibly several keys is wrong or that a setting is
+    even involved; every direct caller of :func:`wrap_key`/:func:`unwrap_key` (tests, the SSO
+    login path, etc.) hits this before ``validate_api_settings`` -- the API lifespan's own
+    fail-fast check -- ever gets a chance to run, so this is the only place that actually
+    catches a misconfigured key for those callers."""
+    try:
+        return MultiFernet([Fernet(key.encode()) for key in _master_keys()])
+    except ValueError as exc:
+        raise ValueError(
+            "DATA_MASTER_KEY (or an entry in DATA_MASTER_KEY_PREVIOUS) is not a valid Fernet"
+            " key (32 url-safe base64-encoded bytes) -- check that setting, never the key"
+            " value itself"
+        ) from exc
 
 
 def generate_user_key() -> bytes:
