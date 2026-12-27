@@ -4,7 +4,7 @@ job yet (16b-roles-be's `chat_generation` is the first, later). Four routes:
 - ``POST /jobs`` -- enqueues a job (``rag_app.jobs.queue.enqueue``), returns its id.
 - ``GET /jobs/{job_id}`` -- status polling fallback (T17.2.3).
 - ``GET /jobs/{job_id}/events`` -- SSE progress, `Last-Event-ID` = the job's own `revision`
-  (coarser than `stream_v2`'s full per-seq replay -- see migration 0024's docstring for why).
+  (coarser than `stream_v2`'s full per-seq replay -- see migration 0026's docstring for why).
 - ``POST /jobs/{job_id}/cancel`` -- the cancel button's backend
   (``rag_app.jobs.queue.request_cancel``).
 
@@ -147,7 +147,7 @@ def _follow(job_id: uuid.UUID, since_revision: int) -> Generator[str, None, None
     """Emits the CURRENT state once if it is newer than `since_revision` (the `Last-Event-ID`
     the client sent), then polls for further changes until the job reaches a terminal status
     or `MAX_FOLLOW_SECONDS` elapses. Coarser than `stream_v2`'s full replay log on purpose --
-    see migration 0024's own docstring.
+    see migration 0026's own docstring.
 
     **Fresh-connection exception (DA-17-D1 low, fix round 1).** A client that opens this
     stream right after `POST /jobs`, with no `Last-Event-ID` header (`since_revision == 0`),

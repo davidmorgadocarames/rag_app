@@ -1,4 +1,4 @@
-"""The `jobs` queue (0024, T17.2.1, block 17-D1): claim/lease/cancel primitives against a
+"""The `jobs` queue (0026, T17.2.1, block 17-D1): claim/lease/cancel primitives against a
 real Postgres database (`FOR UPDATE SKIP LOCKED`, `pg_notify`, Fernet-encrypted payload)."""
 
 from __future__ import annotations
@@ -13,6 +13,18 @@ from sqlalchemy.orm import Session
 from rag_app.jobs import queue
 
 pytestmark = pytest.mark.db
+
+
+@pytest.fixture(autouse=True)
+def _empty_jobs_table(db_engine: Engine) -> None:
+    """``db_url`` (``conftest.py``) is session-scoped -- one real database for every `db`
+    test in the run, this file's own tests included. Several tests here assert a GLOBAL
+    property of the queue (e.g. "nothing is queued"/"claim sees nothing"), which only holds
+    if no earlier test (this file or test_jobs_worker.py/test_jobs_api.py, same table, same
+    session when the whole suite runs together) left a row behind -- same "clear the shared
+    table before each test" precedent as test_stream_v2_api.py's own `client` fixture."""
+    with db_engine.begin() as conn:
+        conn.execute(text("DELETE FROM jobs"))
 
 
 def _make_user(engine: Engine, *, with_key: bool = True) -> uuid.UUID:

@@ -8,12 +8,23 @@ import time
 import uuid
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from rag_app.jobs import queue, worker
 
 pytestmark = pytest.mark.db
+
+
+@pytest.fixture(autouse=True)
+def _empty_jobs_table(db_engine: Engine) -> None:
+    """Same "clear the shared table before each test" precedent as test_jobs_queue.py's own
+    fixture of the same name -- ``run_worker_loop(iterations=1)`` claims whatever is OLDEST
+    eligible in the table, so a row left by an earlier test (this file, or test_jobs_queue.py/
+    test_jobs_api.py sharing the same session-scoped database when the whole suite runs
+    together) would be claimed instead of the one each test here just enqueued."""
+    with db_engine.begin() as conn:
+        conn.execute(text("DELETE FROM jobs"))
 
 
 def _make_user(engine: Engine) -> uuid.UUID:

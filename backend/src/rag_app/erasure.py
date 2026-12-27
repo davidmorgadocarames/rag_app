@@ -349,7 +349,7 @@ PURGE_STEPS: tuple[PurgeStep, ...] = (
         remaining="SELECT EXISTS (SELECT 1 FROM doc_token_buckets WHERE user_id = :uid)",
         remaining_count="SELECT count(*) FROM doc_token_buckets WHERE user_id = :uid",
     ),
-    # jobs (0024, T17.2.1, block 17-D1, dormant/X13): a real, direct FK to users.id, same
+    # jobs (0026, T17.2.1, block 17-D1, dormant/X13): a real, direct FK to users.id, same
     # "still explicit, defence in depth with ON DELETE CASCADE" shape as doc_token_buckets'
     # own 0023 step -- a job (queue state + its encrypted payload) is disposable operational
     # state, never a security record, deleted outright, leaf-first, before users.
