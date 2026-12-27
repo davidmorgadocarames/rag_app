@@ -481,3 +481,77 @@ raised against building that check blind.
   code/id/citation-laden text is intentionally reported as undetermined rather than guessed;
   a production-grade detector (if ever needed beyond this offline measurement) would need a
   larger evaluated stopword/n-gram set or a dedicated library, not assumed here.
+
+## Per-item retrieval trace + a one-off determinism check (block `exam-trace-repeat`)
+
+Context item 3 above ("a failed exam item's only diagnostic trail was an aggregate metric
+number") is closed here for the chunk-level detail an aggregate score has always discarded:
+which chunks were retrieved, in what order, with what score, which of them the answer actually
+cited, and whether the correctness verdict came from a real LLM judge call at all.
+
+**What the trace stores.** `rag_app.eval.trace.build_retrieval_trace` is a pure function
+(no LLM call, no DB access) called from `eval.runner.evaluate`/`evaluate_dialogues` right after
+an item/turn's answer and judge verdict are already computed — attaching it can never change a
+score, because nothing in `eval.metrics.compute_metrics`/`compute_dialogue_metrics` reads it.
+Per item/turn, as a plain JSON-serialisable dict on `ItemResult.trace`/`DialogueTurnResult.trace`
+(threaded into the existing per-item artefact row `eval/gate.py`'s `_write_v1_artefacts`/
+`_write_v2_artefacts` already write — never a second artefact file):
+
+- `retrieved`: `[{chunk_uid, heading (truncated to 200 chars), score, rank}]`, in the EXACT
+  order `reranking.retrieve()` returned (the post-rerank order, not the pre-rerank fusion
+  order — that is what actually reached the model/user, and what an "explain a failure" trace
+  needs to reconstruct).
+- `cited_chunk_uids`: the chunk ids the answer's own `Citation` list names.
+- `cited_not_retrieved`: any cited id NOT in `retrieved` — a real, known failure class
+  (citing outside the retrieved range) surfaced explicitly instead of silently dropped.
+- `correct` / `abstention_no_claims`: the same plain booleans already on `ItemResult`/
+  `DialogueTurnResult`.
+- `verdict_source`: `"llm_judge"` (the correctness judge was actually called — only possible
+  for an answerable, non-abstained item), `"deterministic_abstained"` (the item abstained, so
+  `eval.runner` set `correct=False` directly — no judge call happened at all, covering every
+  abstention cause including a deterministic groundedness short-circuit, F73, upstream — never
+  silently attributed to the LLM judge), or `"not_applicable"` (an unanswerable item/turn —
+  `correct` is always `None`).
+
+No secret/PII risk: every input is the exam's own synthetic golden-set corpus, never a real
+account. The trace never stores a chunk's own body text, only its id/truncated heading/score —
+bounded size regardless of how long the underlying corpus text is.
+
+**Self-reported boundary.** `verdict_source` distinguishes "an LLM judge call happened" from
+"it did not" for the correctness verdict precisely (derived from `answerable`/`abstained`,
+already known to the runner with no new instrumentation) — it does NOT separately distinguish,
+for a non-abstained `grounded=False` answer, whether `generation.check_groundedness`'s own
+`_verified_rank_claim` deterministic short-circuit (F73) or its LLM groundedness judge decided
+that groundedness verdict: both map to the same `abstention_reason="contradictory_evidence"`
+one layer up and neither is currently surfaced past `generation.answer_from_chunks`'s boundary.
+Resolving that finer distinction would mean exposing additional internal state from
+`generation.py`, outside this block's scope (`eval/gate.py`/`eval/trace.py`/`eval/runner.py`/
+`eval/metrics.py` only) — left for a future block if a real failure ever needs it.
+
+### Determinism check (DEC-206 a)
+
+Every call this pipeline makes already pins `temperature=0.0` (the answer call in
+`generation.answer_from_chunks`, the groundedness check inside it, the correctness/no-claims
+judges in `eval.judge`) — DEC-064's own seed-42/temperature-0 story (see "Related" above). DEC-206(a) asks
+whether reality actually lives up to that promise: `rag_app.eval.determinism_check` (a
+standalone script, same convention as `validate_groundedness.py`/`validate_judge.py` — **not**
+wired into `scripts/gate.sh`'s per-run steps, proportional rigour, a one-off measurement) runs
+each golden-set item's retrieve + answer 3x and compares (a) the post-rerank chunk-id ranking
+and (b) the exact answer text. A scripted `prepared_reply` item (DEC-144) is skipped (nothing
+real to repeat); one run's own exception is reported as that item's `"error"` status without
+aborting the check for every other item. A purely cosmetic citation-bracket-order difference
+(same cited-chunk SET, different `[n]` order) is reported as `"differs"` on the raw, exact-text
+signal (the honest raw signal DEC-206(a) asks for) with a SEPARATE `citation_set_stable` flag
+alongside it, rather than either hiding it or overstating it as full instability.
+
+**Real result (one run against the committed `eval/golden_set.jsonl`, 17 items, local Ollama
+qwen2.5:7b-instruct-q4_K_M + bge-m3, committed at `eval/determinism_check.json`):** [FILLED IN
+BELOW, after the real run — see that file for the authoritative numbers].
+
+**DEC-206(a)'s own gating rule, applied:** repeated runs become part of the regular exams ONLY
+if this check's `differs` list is non-empty. A zero-difference result is itself the answer — no
+further change to the exams is made; `tools/ops/exam_thermo.sh`'s nightly 5-run thermometer
+(a DIFFERENT mechanism — run-to-run flip-rate stability over many nights, not a one-off
+temperature-0 sanity check) keeps reporting flip-rate only, unless a future, larger determinism
+run ever finds real differences, at which point it would need to become a per-item *averaged*
+metric instead.
