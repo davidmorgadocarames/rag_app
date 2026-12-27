@@ -13,6 +13,7 @@ from sqlalchemy import text
 from rag_app import __version__, authz, csp_report, metrics, reranking, timing, wake, warmup
 from rag_app.api import admin, auth, conversations, me_features
 from rag_app.api import registry as feature_registry
+from rag_app.api.body_limit import BodyLimitMiddleware
 from rag_app.api.deps import SessionDep, load_block_ip_cache_at_startup, request_ip_is_blocked
 from rag_app.api.schemas import HealthResponse
 from rag_app.config import Settings, check_dev_only_flags, get_settings, validate_api_settings
@@ -191,6 +192,12 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     # same security headers every other response does.
     _add_ip_block_enforcement(app)
     _add_security_headers(app)
+    # FE-M1 (bugs-now, 2026-12-23): added LAST, so it ends up the OUTERMOST middleware --
+    # a too-large body is rejected before the IP-block check, the security headers wrapper,
+    # or any route/background task ever sees it. Pure ASGI, added via `add_middleware`
+    # (Starlette inserts at the front of its own list, so the last one added wins the
+    # outermost slot -- same rule `_add_ip_block_enforcement`'s docstring explains).
+    app.add_middleware(BodyLimitMiddleware)
     # T12.5.3: CORS removed entirely (the BFF-based frontend is the only caller, same-origin
     # server-to-server, never a browser preflight) -- the legacy Bearer-only frontend that
     # needed cross-origin access is gone (see `get_current_user` in `rag_app.api.auth`).
@@ -215,6 +222,9 @@ def create_app(*, preview_all: bool = False) -> FastAPI:
     # T15.9.2: same reasoning -- CurrentUserDep (+ require_csrf) already authenticates it;
     # this only registers it for the walker.
     authz.declare_permission("POST", "/auth/change-password", "user:base")
+    # T15.24.1: same reasoning -- CurrentUserDep (+ require_csrf) already authenticates it;
+    # this only registers it for the walker.
+    authz.declare_permission("POST", "/auth/login/mfa", "user:base")
     feature_registry.register_router("conversations", conversations.router, stage="launched")
     feature_registry.register_router("csp-report", csp_report.router, stage="launched")
     feature_registry.register_router("wake", wake.router, stage="launched")

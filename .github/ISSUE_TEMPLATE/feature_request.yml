@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a new capability or a change in direction.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve
+      description: The gap or need this closes — not the solution yet.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: Your idea, if you have one. It is fine to leave this for discussion.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: markdown
+    attributes:
+      value: |
+        Please open this **before** a pull request for anything non-trivial — see
+        `CONTRIBUTING.md`.

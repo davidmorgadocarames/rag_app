@@ -239,6 +239,7 @@ from pydantic import BaseModel
 from rag_app import metrics
 from rag_app.assistant.fast_path import escape_delimiter_markers
 from rag_app.config import get_settings
+from rag_app.corpus.profile import DEFAULT_PROFILE
 from rag_app.llm import ChatClient, Message
 
 if TYPE_CHECKING:
@@ -511,14 +512,12 @@ def _resolves_a_reference(query: str, standalone_query: str, context: str) -> bo
 # --- router-reliability (DEC-066) change 3: a self-contained security question is never ----
 # "ambiguous" -------------------------------------------------------------------------------
 
+# The recognisable domain terms live on the active profile's own vocabulary (data only --
+# this alternation-building CODE is unchanged); built once at import time from
+# ``DEFAULT_PROFILE`` (the only profile today), byte-identical to the previous hard-coded
+# alternation (``test_assistant_router.py`` diffs the compiled pattern).
 _SECURITY_TERM_RE = re.compile(
-    r"\b(owasp|inject\w*|inyecc\w*|sql|xss|csrf|ssrf|vulnerab\w*|exploit\w*|ataque\w*"
-    r"|attack\w*|auth\w*|autentic\w*|access\s+control|control\s+de\s+acceso|encrypt\w*"
-    r"|cifrad\w*|password|contrase[ñn]a|token|secur\w*|segur\w*|sanitiz\w*"
-    r"|prepared\s+statement|consulta\s+preparada|command|comando|payload|cross[-\s]?site"
-    r"|deserializ\w*|prevent\w*|prevenir|mitigat\w*|mitigar|firewall|proxy|waf|tls|ssl|vpn"
-    r"|cve|cwe)\b",
-    re.IGNORECASE,
+    r"\b(" + "|".join(DEFAULT_PROFILE.domain_terms) + r")\b", re.IGNORECASE
 )
 
 
@@ -542,9 +541,9 @@ def _previous_turn_asked_the_clarification(previous_intent: str | None) -> bool:
     question mark ("Would you like to ask about application security instead?"), which would
     make a text-only heuristic misfire on an unrelated, already-correct multi-turn-back
     follow-up (DEC-066 change 5's own dialogues) -- see ``understand()``/``route()``'s
-    ``previous_intent`` parameter and ``eval.runner.evaluate_dialogues``, the one caller that
-    actually tracks it today (self-reported boundary: ``api.conversations`` does not yet
-    persist a per-turn intent, so this change only benefits the deterministic eval for now)."""
+    ``previous_intent`` parameter: both ``eval.runner.evaluate_dialogues`` and the live chat
+    path (``api.conversations``, via ``assistant.memory.previous_intent_from_summary``
+    reading the stored ``ConversationSummary.last_intent``) track and pass it."""
     return previous_intent == "ambiguous"
 
 
@@ -554,21 +553,9 @@ def _previous_turn_asked_the_clarification(previous_intent: str | None) -> bool:
 # Generic reference words (en/es) that never, on their own, name a NEW security subject --
 # "what rank does it have in the 2025 edition?" / "¿en qué puesto está en la edición de
 # 2025?" reduce to nothing but these once tokenised (>=3 letters, see `_content_words`).
-_BARE_REFERENCE_STOPWORDS = frozenset(
-    {
-        # English function/question words
-        "what", "where", "which", "does", "have", "has", "the", "about", "and", "for",
-        "its", "that", "this", "now", "today", "owasp",
-        # English reference nouns
-        "rank", "ranks", "ranking", "position", "edition", "editions", "version", "versions",
-        "top",
-        # Spanish function/question words
-        "que", "qué", "cual", "cuál", "esta", "está", "del", "las", "los", "con", "para", "una",
-        # Spanish reference nouns
-        "puesto", "posicion", "posición", "edicion", "edición", "lugar", "clasificacion",
-        "clasificación",
-    }
-)  # fmt: skip
+# Data only (the active profile's own vocabulary) -- byte-identical to the previous
+# hard-coded set, built once at import time from ``DEFAULT_PROFILE``.
+_BARE_REFERENCE_STOPWORDS = frozenset(DEFAULT_PROFILE.reference_stopwords)
 
 
 def _is_bare_reference_query(query: str) -> bool:
@@ -719,6 +706,20 @@ def _standalone_topic_is_grounded(query: str, standalone_query: str, context: st
     return True
 
 
+def _prefix_subject_without_dropping_query(subject: str, query: str) -> str:
+    """Build ``"<subject> <query>"`` for the two memory-assembled rewrites below without
+    letting ``route()``'s own final length cap (:func:`_truncate`,
+    ``ROUTER_STANDALONE_QUERY_MAX_CHARS``) cut into ``query`` -- a long conversation's own
+    ``subject`` (the stored topics/entities, several turns' worth) can grow past that cap on
+    its own; truncating the COMBINED string from the end would silently drop the user's own
+    words (the suffix) instead of the memory-derived prefix. Only ``subject`` is shortened
+    when the combination would not otherwise fit; ``query`` always survives intact."""
+    budget = ROUTER_STANDALONE_QUERY_MAX_CHARS - len(query) - 1
+    if budget <= 0:
+        return query
+    return f"{subject[:budget]} {query}".strip()
+
+
 def _correct_ungrounded_followup_topic(
     result: RouterOutput, query: str, context: str, summary: str | None, last_turn: str | None
 ) -> RouterOutput:
@@ -748,7 +749,7 @@ def _correct_ungrounded_followup_topic(
     return RouterOutput(
         intent="followup",
         language=result.language,
-        standalone_query=f"{subject} {query}".strip(),
+        standalone_query=_prefix_subject_without_dropping_query(subject, query),
         clarification=None,
     )
 
@@ -768,7 +769,8 @@ def route(
 
     ``previous_intent`` (router-reliability, DEC-066 change 4): the PREVIOUS turn's own
     ``Understanding.intent`` (or fast-path ``"chitchat"``), when the caller tracks it --
-    ``None`` by default (today only ``eval.runner.evaluate_dialogues`` passes it; see
+    ``None`` by default (today both ``eval.runner.evaluate_dialogues`` and the live chat
+    path, ``api.conversations``, pass it; see
     :func:`_previous_turn_asked_the_clarification`'s own docstring for why this is NOT
     inferred from ``last_turn`` text instead)."""
     fallback = _security_fallback(query, guess_language(query))
@@ -875,7 +877,7 @@ def route(
             result = RouterOutput(
                 intent="followup",
                 language=result.language,
-                standalone_query=f"{subject} {query}".strip(),
+                standalone_query=_prefix_subject_without_dropping_query(subject, query),
                 clarification=None,
             )
 
@@ -899,6 +901,21 @@ def route(
         result = RouterOutput(
             intent="security", language=result.language, standalone_query=query, clarification=None
         )
+
+    # The suspicious-output screen above only ever looked at the model's OWN raw reply. Two
+    # of the tie-breakers above (the bare-reference and ungrounded-followup corrections) can
+    # themselves assemble a NEW `standalone_query` straight from stored memory -- a stored
+    # topic carrying a forged delimiter/role-prefix marker would otherwise reach retrieval/
+    # generation unscreened. Re-running the same screen here, now that every tie-breaker has
+    # had its say, closes that gap without weakening the earlier screen (a suspicious raw
+    # reply still falls back before any tie-breaker logic ever runs, unchanged).
+    if _looks_suspicious(result):
+        logger.warning(
+            "router output looked suspicious after tie-breaker corrections; falling back "
+            "to security intent"
+        )
+        metrics.observe_router_fallback(fallback.intent)
+        return fallback
 
     # Part 2j: a server-side length cap, applied ONCE here after every tie-breaker above has
     # had its say, to whatever text `result` carries at this point -- never to `fallback`

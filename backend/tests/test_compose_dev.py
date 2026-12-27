@@ -120,6 +120,67 @@ def test_migrate_one_shot_runs_after_the_roles_and_before_the_backend(services: 
     }
 
 
+# T15.11.3 (15-H-containers): read-only root FS where possible, with an explicit tmpfs/
+# volume only where a service actually needs to write. The old compose file (before this
+# block) set none of this -- every one of these services ran with a fully writable root FS.
+@pytest.mark.parametrize(
+    "name,expected_tmpfs",
+    [
+        ("backend", ["/tmp"]),
+        ("frontend", ["/tmp"]),
+        ("migrate", ["/tmp"]),
+        ("purger", ["/tmp"]),
+        ("audit-retention", ["/tmp"]),
+    ],
+)
+def test_read_only_root_fs_with_an_explicit_tmpfs(
+    services: dict, name: str, expected_tmpfs: list[str]
+) -> None:
+    service = services[name]
+    assert service["read_only"] is True
+    assert service["tmpfs"] == expected_tmpfs
+
+
+def test_db_roles_is_read_only_and_runs_as_the_images_own_non_root_postgres_user(
+    services: dict,
+) -> None:
+    """db-roles overrides the pgvector image's own entrypoint (which normally re-execs
+    itself as `postgres` via gosu) with a plain `bash` call -- without an explicit `user:`
+    it would run the whole script AS ROOT. The script itself never writes to disk (psql +
+    a client-side SCRAM verifier only), so no tmpfs is needed."""
+    roles = services["db-roles"]
+    assert roles["user"] == "postgres"
+    assert roles["read_only"] is True
+    assert "tmpfs" not in roles
+
+
+def _dockerfile_text(relative: str) -> str:
+    return (COMPOSE.parent / relative).read_text(encoding="utf-8")
+
+
+def test_backend_dockerfile_never_runs_as_root() -> None:
+    text = _dockerfile_text("backend/Dockerfile")
+    assert "USER 10001" in text
+    user_idx = text.index("USER 10001")
+    useradd_idx = text.index("useradd")
+    expose_idx = text.index("EXPOSE 8000")
+    # The switch happens before EXPOSE/CMD, and only after the user actually exists.
+    assert useradd_idx < user_idx < expose_idx
+
+
+def test_frontend_dockerfile_never_runs_as_root() -> None:
+    """DA-15-H-containers-3: the USER must be NUMERIC -- with k8s `runAsNonRoot: true`
+    (T16.4.2) the kubelet refuses a named user it cannot map to a uid ("image has non-numeric
+    user, cannot verify user is non-root"), as kube-state-metrics already hit here."""
+    text = _dockerfile_text("frontend/Dockerfile")
+    users = [line for line in text.splitlines() if line.startswith("USER")]
+    assert users == ["USER 1000:1000"], users
+    runner_idx = text.index("AS runner")
+    user_idx = text.index("USER 1000:1000")
+    cmd_idx = text.index('CMD ["node", "server.js"]')
+    assert runner_idx < user_idx < cmd_idx
+
+
 def _docker_ready() -> bool:
     if shutil.which("docker") is None or shutil.which("bash") is None:
         return False
