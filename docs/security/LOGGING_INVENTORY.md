@@ -119,8 +119,9 @@
 ## 8. Langfuse (the tracing integration, not yet merged)
 
 - **Status**: planned, not yet in `next` at the time this document was written (soft
-  dependency on the department-scoping, tracing, and account-recovery work, all still
-  pending merge). This section is a placeholder row so the inventory's shape already has a
+  dependency on the tracing integration and the account-recovery work, both still pending
+  merge; the department-scoped authorization work this section used to also wait on has
+  since landed). This section is a placeholder row so the inventory's shape already has a
   slot for it; the tracing integration (or a follow-up to this one) fills in
   What/Format/Storage/Access/Retention, not a proposal — filled in once that code lands.
 

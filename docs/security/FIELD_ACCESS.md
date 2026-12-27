@@ -26,7 +26,8 @@ matter which endpoint. The server is the only writer.
 | Field | Column(s) | Who writes it today | Why it must never be client-writable |
 |---|---|---|---|
 | `role` | `users.role` | The offline admin-bootstrap CLI only (`rag_app.admin`, `backend/src/rag_app/db/models.py:84-87`). | Privilege escalation: a self-granted `admin` role bypasses every other authorization control in the app (V8.6). |
-| `department`, `department_id` | *(planned department-scoped authorization work, not yet merged)* | Will be admin-only, same reasoning as `role`. | Authorization scoping by department must be exactly as server-controlled as `role` — a client that could pick its own department could read/act on another department's data. Listed here now so the drift test already protects the column the day it lands (soft dependency on that later change). |
+| `department_id` | `user_departments.department_id` | Admin-only, through exactly two admin-gated routes: `POST /admin/users` (mandatory on account creation) and `POST /admin/users/{user_id}/departments` (reassignment, or a four-eyes request for a department that requires approval). Both require the `admin:users` permission plus a fresh MFA step-up (`rag_app.authz.require_permission_and_mfa`), a permission the `user` role never holds (`rag_app.authz.ROLE_PERMISSIONS`). | Authorization scoping by department must be exactly as server-controlled as `role` — a client that could pick its own (or another user's) department could read/act on another department's data. `department_id` is the one field in this table where two SPECIFIC request models (`AdminCreateUserRequest`, `AdminAssignDepartmentRequest`) are allowed to declare it — never a blanket exemption of the field itself: `test_admin_only_protected_fields_are_served_only_by_admin_gated_routes` proves both routes are gated by a permission the `user` role never holds, and `test_the_admin_only_allowance_does_not_cover_an_unlisted_model` proves a third, unlisted model declaring the same field is still rejected. |
+| `department` | *(no column of this name exists — kept as a defensive placeholder in case a future column is literally named `department` rather than `department_id`)* | N/A | Same reasoning as `department_id` — blocked pre-emptively rather than only protecting the column that happens to exist today. |
 | `deleted_at` | `users.deleted_at` | The GDPR erasure request path only (`rag_app.erasure`). | Setting this is "delete my account" with none of the erasure workflow's auditing/confirmation; clearing it ("undelete") would resurrect an account the owner asked to be forgotten. |
 | `mfa_verified_at` | `sessions.mfa_verified_at` | The MFA step-up verification route only (`rag_app.mfa`). | This is literally "I have passed my second factor" — a client-writable copy of this field defeats MFA entirely (the exact field `test_ownership_mass_assignment.py`'s mass-assignment suite already probes for on every schema). |
 | `enabled` (on `user_mfa`) | `user_mfa.enabled` | `POST /account/mfa/confirm` only, after a real TOTP code is verified (`backend/src/rag_app/api/admin.py:1485-1560` enrol/confirm/re-enrol flow). | A client-writable `enabled` flips MFA on/off (or silently reports it on) without ever proving possession of the factor. |
@@ -53,7 +54,12 @@ internal state the API surfaces only through a derived boolean where relevant
    (`rag_app.api.schemas`, `rag_app.api.admin_requests`, `rag_app.api.admin_switches`,
    `rag_app.api.features.doc_bucket` — found by the AST scan, not hand-listed) by
    asserting none of §1's protected names is a **declared** field (`model.model_fields`)
-   of any of them.
+   of any of them — with one named, test-proven exception per field where legitimate
+   (`ADMIN_ONLY_FIELD_ALLOWANCES`, today only `department_id` on `AdminCreateUserRequest`/
+   `AdminAssignDepartmentRequest`): the general check still rejects the field on any OTHER
+   model, and a second generated test independently proves every route accepting an
+   allow-listed model is gated by a permission the `user` role never holds — the exception
+   is earned by the route's own auth dependency, never by weakening the check itself.
 3. **Response models never echo these fields raw** (manual review, §1's "read access"
    paragraph) — not generated-test-enforced in this block; tracked as a documented
    boundary, not a gap this block's `gate: fast` scope fixes (would need a response-model

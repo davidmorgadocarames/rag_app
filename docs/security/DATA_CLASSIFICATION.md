@@ -112,6 +112,11 @@ level.
 | `password_reset_tokens` | `id`, `user_id` | L2 | |
 | `password_reset_tokens` | `token_hash` | L4 | Single-use token hash. |
 | `password_reset_tokens` | `expires_at`, `used_at`, `created_at` | L1 | |
+| `departments` | `*` | L1 | Admin-addable lookup/config table of org units (e.g. `hr`, `engineering`); no personal data (`rag_app.db.models.Department`'s own docstring, `backend/migrations/versions/0024_departments.py`). |
+| `user_departments` | `user_id`, `department_id` | L2 | `user_id` is the opaque FK to the account (same pattern as `sessions.user_id`); `department_id` is authorization/access-scope metadata tied to the account, same reasoning as `users.role` — never client-writable except through the admin-gated department-assignment routes (`docs/security/FIELD_ACCESS.md`). `secrag_purger` holds `SELECT, DELETE, UPDATE (user_id)` on this table for its own leaf-first purge step (`backend/migrations/versions/0024_departments.py`). |
+| `user_departments` | `*` | L1 | Covers `created_at`. |
+| `department_grants_pending` | `id`, `user_id`, `department_id`, `requested_by_admin_id` | L2 | A pending four-eyes approval request: `user_id`/`requested_by_admin_id` are opaque FKs to accounts (same pattern as `admin_actions.admin_user_id`); `department_id` carries the same access-scope sensitivity as above. `user_id` gets the same `secrag_purger` purge step as `user_departments`; `requested_by_admin_id` is deliberately left to its own `ON DELETE CASCADE` alone, no batched purge step (`backend/migrations/versions/0024_departments.py`'s own docstring). |
+| `department_grants_pending` | `*` | L1 | Covers `requested_at`. |
 
 ## 3. Known gap: `stream_events.data`
 
