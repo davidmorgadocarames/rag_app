@@ -4,8 +4,7 @@ re-authentication before MFA enrol/confirm (T15.24.2, ASVS V7.5.1, DEC-156).
 Before this block: ``login()`` never checked MFA at all -- a correct password alone issued a
 fully-usable session, whatever the account's own ``UserMfa`` state. The tests below prove the
 new behaviour for every account-creation path this codebase has TODAY (ordinary user, admin,
-invite-redeemed user -- a "demo department" account, DEC-092 C5, does not exist yet in this
-branch; flagged in the ADR/block report for whichever block lands it next)."""
+invite-redeemed user)."""
 
 from __future__ import annotations
 
@@ -16,13 +15,14 @@ import pyotp
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from rag_app.admin import create_admin, create_verified_user
 from rag_app.api.app import create_app
 from rag_app.api.deps import get_email_abuse_limiter, get_signup_tracker
 from rag_app.csrf import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
+from rag_app.db.models import Department
 from rag_app.email_abuse import EmailAbuseLimiter
 from rag_app.mfa import MFA_LOCKOUT_THRESHOLD, generate_recovery_codes, hash_recovery_code
 from rag_app.risk import SignupTracker
@@ -252,8 +252,8 @@ def test_forced_enrolment_for_a_fresh_admin_account(api_env: Engine) -> None:
 def test_forced_enrolment_for_an_invite_redeemed_account(
     api_env: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The invite-redemption signup path (T15.9.4) creates a plain user row -- no MFA
-    shortcut just because the account arrived through an invite link."""
+    """The invite-redemption signup path creates a plain user row -- no MFA shortcut just
+    because the account arrived through an invite link."""
     from rag_app.invites import create_invite
 
     monkeypatch.setenv("AUTH_MODE", "invite")
@@ -262,7 +262,9 @@ def test_forced_enrolment_for_an_invite_redeemed_account(
         admin_id = create_admin(
             session, f"inv-admin-{uuid.uuid4().hex[:10]}@example.test", _password()
         ).id
-        _, raw_token, _ = create_invite(session, admin_id)
+        dept = session.scalar(select(Department).where(Department.code == "engineering"))
+        assert dept is not None, "seed department 'engineering' missing"
+        _, raw_token, _ = create_invite(session, admin_id, department_id=dept.id)
 
     email = f"invited-{uuid.uuid4().hex[:10]}@example.test"
     password = _password()
