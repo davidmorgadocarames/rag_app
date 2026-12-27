@@ -1,4 +1,4 @@
-"""Per-exam-item retrieval trace (DEC-206 b).
+"""Per-exam-item retrieval trace.
 
 Every exam-gate run already computes, per item/turn, the retrieved chunks (with rerank
 score and order), the citations the answer actually used and the judge verdict(s) -- but
@@ -38,7 +38,7 @@ _MAX_HEADING_CHARS = 200
 # "llm_judge": the correctness judge (`eval.judge.judge_correctness`) was actually called.
 # "deterministic_abstained": the item abstained, so `rag_app.eval.runner` set `correct=False`
 #   directly -- no judge call happened at all (covers every abstention reason, including a
-#   deterministic groundedness short-circuit, F73, that never reaches the LLM).
+#   deterministic groundedness short-circuit that never reaches the LLM).
 # "not_applicable": the item/turn is not answerable -- `correct` is always `None`, no judge
 #   verdict exists to attribute to anything.
 VerdictSource = Literal["llm_judge", "deterministic_abstained", "not_applicable"]

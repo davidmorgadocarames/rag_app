@@ -180,9 +180,9 @@ def evaluate(
         else:
             correct = judge_correctness(chat, item.question, item.ground_truth, answer.text)
 
-        # DEC-206(b): a pure read of data already computed above -- never a new LLM call, so
-        # this can never change the correctness/grounded/abstained verdicts just computed
-        # (see rag_app.eval.trace's own module docstring).
+        # A pure read of data already computed above -- never a new LLM call, so this can
+        # never change the correctness/grounded/abstained verdicts just computed (see
+        # rag_app.eval.trace's own module docstring).
         trace = build_retrieval_trace(
             chunks=chunks,
             cited_chunk_uids=[c.chunk_uid for c in answer.citations],
@@ -350,9 +350,9 @@ def evaluate_dialogues(
             # docstring (a no-op for every turn that has never been version-scoped).
             turn = raw_turn.effective(resolved_corpus_version)
             start = time.perf_counter()
-            # DEC-206(b): default for every zero-retrieval branch below (coverage-followup/
-            # chitchat/ambiguous/off_topic) -- only the real `retrieve()` branch reassigns
-            # this; `build_retrieval_trace` below then sees an empty-but-present trace row
+            # Default for every zero-retrieval branch below (coverage-followup/chitchat/
+            # ambiguous/off_topic) -- only the real `retrieve()` branch reassigns this;
+            # `build_retrieval_trace` below then sees an empty-but-present trace row
             # instead of crashing/omitting the turn.
             chunks: list = []
 
@@ -475,9 +475,8 @@ def evaluate_dialogues(
             if answer.abstained:
                 abstention_no_claims = judge_no_claims(chat, turn.message, answer.text)
 
-            # DEC-206(b): pure read of data already computed above -- see
-            # rag_app.eval.runner.evaluate's identical comment / rag_app.eval.trace's own
-            # module docstring.
+            # A pure read of data already computed above -- see this module's `evaluate`'s
+            # identical comment / rag_app.eval.trace's own module docstring.
             trace = build_retrieval_trace(
                 chunks=chunks,
                 cited_chunk_uids=[c.chunk_uid for c in answer.citations],

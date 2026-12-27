@@ -1,7 +1,7 @@
-"""Unit tests for ``rag_app.eval.trace`` (DEC-206 b, block exam-trace-repeat).
+"""Unit tests for ``rag_app.eval.trace`` (the per-exam-item retrieval trace).
 
-No DB/LLM: :func:`build_retrieval_trace` is pure. Every test here fails on pre-exam-trace-repeat
-code with an ``ImportError`` (``rag_app.eval.trace`` does not exist yet) or an
+No DB/LLM: :func:`build_retrieval_trace` is pure. Every test here fails on code that predates
+this trace with an ``ImportError`` (``rag_app.eval.trace`` does not exist yet) or an
 ``AttributeError``/``TypeError`` (``ItemResult``/``DialogueTurnResult`` have no ``trace``
 field, ``eval/gate.py``'s artefact rows have no ``"trace"`` key).
 """
@@ -144,7 +144,7 @@ def test_build_retrieval_trace_verdict_source_deterministic_when_abstained() -> 
     """An abstained answerable item never reaches `judge_correctness` at all --
     `rag_app.eval.runner` sets `correct=False` directly -- so this must say so plainly,
     never silently attribute the verdict to the LLM judge (covers every abstention cause,
-    including a deterministic rank-claim groundedness short-circuit, F73, upstream)."""
+    including a deterministic rank-claim groundedness short-circuit upstream)."""
     trace = build_retrieval_trace(
         chunks=[_chunk("doc-a::0")],
         cited_chunk_uids=[],
@@ -321,8 +321,9 @@ def test_write_v1_artefacts_survives_an_unwritable_target_and_still_writes_the_r
     """An unwritable artefact target (here: a directory already sitting where the file
     should go -- a portable, permission-bit-independent way to force the same ``OSError`` a
     read-only directory would raise) must be logged and swallowed, never crash the whole
-    write pass -- a diagnostic-only file (DEC-206(b) made it bigger, so more likely to ever
-    hit a disk-full/permission failure) must never take the real exam verdict down with it."""
+    write pass -- a diagnostic-only file (the retrieval trace field made it bigger, so more
+    likely to ever hit a disk-full/permission failure) must never take the real exam verdict
+    down with it."""
 
     def _unanswerable_item(item_id: str) -> GoldenItem:
         return GoldenItem(

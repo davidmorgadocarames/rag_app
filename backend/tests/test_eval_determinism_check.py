@@ -1,14 +1,15 @@
-"""Unit tests for ``rag_app.eval.determinism_check`` (DEC-206 a, block exam-trace-repeat).
+"""Unit tests for ``rag_app.eval.determinism_check`` (the one-off determinism check).
 
 No DB/LLM: ``retrieve``/``answer_from_chunks`` are monkeypatched on their SOURCE modules
 (``rag_app.reranking``/``rag_app.generation``), the same style ``test_eval.py``'s
 ``test_evaluate_forwards_an_explicit_corpus_version_to_retrieve`` already uses -- both are
 imported locally inside ``check_item_determinism`` so monkeypatching the source attribute is
-enough. Every test here fails on pre-exam-trace-repeat code with an ``ImportError``
+enough. Every test here fails on code that predates this module with an ``ImportError``
 (``rag_app.eval.determinism_check`` does not exist yet).
 
-Temperature-0 assumption (DEC-206 a's own premise -- "with temperature 0 they are expected
-to be identical"): this pipeline already pins ``temperature=0.0`` on every call it makes
+Temperature-0 assumption (this check's own premise -- "run each question a few times; with
+temperature 0 the ranking and the answer are expected to be identical"): this pipeline
+already pins ``temperature=0.0`` on every call it makes
 (``generation.answer_from_chunks``'s "answer" call, ``eval.judge``'s judge calls) --
 confirmed by reading those call sites, not re-asserted here against a live model. What THIS
 module measures is whether reality (an actual local Ollama run) actually lives up to that
@@ -148,8 +149,9 @@ def test_check_item_determinism_reports_citation_set_stable_despite_bracket_orde
 def test_check_item_determinism_skips_a_scripted_prepared_reply_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A `prepared_reply` item (DEC-144) has no real model call to repeat -- the canned reply
-    is byte-identical by construction, so it is skipped rather than mis-flagged either way."""
+    """A `prepared_reply` item (a scripted, canned model reply) has no real model call to
+    repeat -- the reply is byte-identical by construction, so it is skipped rather than
+    mis-flagged either way."""
     monkeypatch.setattr(
         "rag_app.reranking.retrieve",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not retrieve")),
@@ -180,7 +182,7 @@ def test_check_item_determinism_reports_error_without_raising(
 def test_run_determinism_check_sets_the_gating_flag_when_an_item_differs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DEC-206(a)'s own rule, applied: `repeats_should_join_exams` is exactly `bool(differs)`."""
+    """The gating rule, applied: `repeats_should_join_exams` is exactly `bool(differs)`."""
     answers = iter(["a.", "a.", "b."])
     monkeypatch.setattr("rag_app.reranking.get_shared_reranker", lambda: object())
     monkeypatch.setattr("rag_app.reranking.retrieve", lambda *_a, **_kw: [_chunk("x::0")])

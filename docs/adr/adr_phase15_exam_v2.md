@@ -482,7 +482,7 @@ raised against building that check blind.
   a production-grade detector (if ever needed beyond this offline measurement) would need a
   larger evaluated stopword/n-gram set or a dedicated library, not assumed here.
 
-## Per-item retrieval trace + a one-off determinism check (block `exam-trace-repeat`)
+## Per-item retrieval trace + a one-off determinism check
 
 Context item 3 above ("a failed exam item's only diagnostic trail was an aggregate metric
 number") is closed here for the chunk-level detail an aggregate score has always discarded:
@@ -509,7 +509,7 @@ Per item/turn, as a plain JSON-serialisable dict on `ItemResult.trace`/`Dialogue
 - `verdict_source`: `"llm_judge"` (the correctness judge was actually called — only possible
   for an answerable, non-abstained item), `"deterministic_abstained"` (the item abstained, so
   `eval.runner` set `correct=False` directly — no judge call happened at all, covering every
-  abstention cause including a deterministic groundedness short-circuit, F73, upstream — never
+  abstention cause including a deterministic groundedness short-circuit upstream — never
   silently attributed to the LLM judge), or `"not_applicable"` (an unanswerable item/turn —
   `correct` is always `None`).
 
@@ -521,37 +521,46 @@ bounded size regardless of how long the underlying corpus text is.
 "it did not" for the correctness verdict precisely (derived from `answerable`/`abstained`,
 already known to the runner with no new instrumentation) — it does NOT separately distinguish,
 for a non-abstained `grounded=False` answer, whether `generation.check_groundedness`'s own
-`_verified_rank_claim` deterministic short-circuit (F73) or its LLM groundedness judge decided
-that groundedness verdict: both map to the same `abstention_reason="contradictory_evidence"`
-one layer up and neither is currently surfaced past `generation.answer_from_chunks`'s boundary.
-Resolving that finer distinction would mean exposing additional internal state from
-`generation.py`, outside this block's scope (`eval/gate.py`/`eval/trace.py`/`eval/runner.py`/
-`eval/metrics.py` only) — left for a future block if a real failure ever needs it.
+deterministic rank-claim short-circuit or its LLM groundedness judge decided that groundedness
+verdict: both map to the same `abstention_reason="contradictory_evidence"` one layer up and
+neither is currently surfaced past `generation.answer_from_chunks`'s boundary. Resolving that
+finer distinction would mean exposing additional internal state from `generation.py`, outside
+this change's own scope (`eval/gate.py`/`eval/trace.py`/`eval/runner.py`/`eval/metrics.py`
+only) — left for later if a real failure ever needs it.
 
-### Determinism check (DEC-206 a)
+### Determinism check
 
 Every call this pipeline makes already pins `temperature=0.0` (the answer call in
 `generation.answer_from_chunks`, the groundedness check inside it, the correctness/no-claims
-judges in `eval.judge`) — DEC-064's own seed-42/temperature-0 story (see "Related" above). DEC-206(a) asks
-whether reality actually lives up to that promise: `rag_app.eval.determinism_check` (a
-standalone script, same convention as `validate_groundedness.py`/`validate_judge.py` — **not**
-wired into `scripts/gate.sh`'s per-run steps, proportional rigour, a one-off measurement) runs
-each golden-set item's retrieve + answer 3x and compares (a) the post-rerank chunk-id ranking
-and (b) the exact answer text. A scripted `prepared_reply` item (DEC-144) is skipped (nothing
-real to repeat); one run's own exception is reported as that item's `"error"` status without
-aborting the check for every other item. A purely cosmetic citation-bracket-order difference
-(same cited-chunk SET, different `[n]` order) is reported as `"differs"` on the raw, exact-text
-signal (the honest raw signal DEC-206(a) asks for) with a SEPARATE `citation_set_stable` flag
-alongside it, rather than either hiding it or overstating it as full instability.
+judges in `eval.judge`) — the fixed-seed/temperature-0 determinism story phase 14's own ADR
+already tells (see "Related" above). This asks whether reality actually lives up to that
+promise: `rag_app.eval.determinism_check` (a standalone script, same convention as
+`validate_groundedness.py`/`validate_judge.py` — **not** wired into `scripts/gate.sh`'s
+per-run steps, proportional rigour, a one-off measurement) runs each golden-set item's
+retrieve + answer 3x and compares (a) the post-rerank chunk-id ranking and (b) the exact answer
+text. A scripted `prepared_reply` item is skipped (nothing real to repeat); one run's own
+exception is reported as that item's `"error"` status without aborting the check for every
+other item. A purely cosmetic citation-bracket-order difference (same cited-chunk SET,
+different `[n]` order) is reported as `"differs"` on the raw, exact-text signal (the honest raw
+signal this check is meant to give) with a SEPARATE `citation_set_stable` flag alongside it,
+rather than either hiding it or overstating it as full instability.
 
-**Real result (one run against the committed `eval/golden_set.jsonl`, 17 items, local Ollama
-qwen2.5:7b-instruct-q4_K_M + bge-m3, committed at `eval/determinism_check.json`):** [FILLED IN
-BELOW, after the real run — see that file for the authoritative numbers].
+**Real result** (one run against the committed `eval/golden_set.jsonl`, 17 items, local Ollama
+qwen2.5:7b-instruct-q4_K_M + bge-m3, full report committed at `eval/determinism_check.json`):
+10 stable, 5 differ, 2 skipped (scripted), 0 errored. For every one of the 5 differing items
+(`sqli-prevent`, `sqli-prepared`, `sqli-least-priv`, `injection-what`, `bac-prevent`) the
+post-rerank ranking AND the cited-chunk set were identical across all three runs —
+`ranking_stable=true`, `citation_set_stable=true` — only the exact answer text's wording
+differed (`text_stable=false`). So the real instability found here is in the model's own
+generated phrasing, at the local Ollama serving stack, not in retrieval/reranking and not in
+which sources the answer actually used.
 
-**DEC-206(a)'s own gating rule, applied:** repeated runs become part of the regular exams ONLY
-if this check's `differs` list is non-empty. A zero-difference result is itself the answer — no
-further change to the exams is made; `tools/ops/exam_thermo.sh`'s nightly 5-run thermometer
-(a DIFFERENT mechanism — run-to-run flip-rate stability over many nights, not a one-off
-temperature-0 sanity check) keeps reporting flip-rate only, unless a future, larger determinism
-run ever finds real differences, at which point it would need to become a per-item *averaged*
-metric instead.
+**The gating rule, applied:** repeated runs become part of the regular exams ONLY if this
+check's `differs` list is non-empty. This run's `differs` list is non-empty (5 items) — repeated
+runs should join the exams for those items; deciding exactly how (every item vs. only the
+affected ones, and whether the wording-only nature of the difference changes the right answer)
+is a follow-up decision, not made here. A nightly thermometer already run elsewhere (a
+DIFFERENT mechanism — run-to-run flip-rate stability over many nights, not a one-off
+temperature-0 sanity check) keeps reporting flip-rate only; if a future, larger determinism run
+ever finds differences in retrieval ranking or the cited-chunk set itself (not just wording), it
+would need to become a per-item *averaged* metric instead.

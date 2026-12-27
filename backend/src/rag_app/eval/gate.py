@@ -863,15 +863,15 @@ def _write_v1_artefacts(
             "correct": result.correct,
             "deterministic_failures": deterministic,
             "env_hash": env_hash,
-            # DEC-206(b): see rag_app.eval.trace.build_retrieval_trace's own docstring --
-            # already a plain dict (or None), so no extra serialisation step is needed here.
+            # See rag_app.eval.trace.build_retrieval_trace's own docstring -- already a
+            # plain dict (or None), so no extra serialisation step is needed here.
             "trace": result.trace,
         }
         _write_artefact_file(directory / _artefact_filename(result.id), row)
 
 
 def _write_artefact_file(path: Path, row: dict[str, Any]) -> None:
-    """Writes one per-item artefact JSON file -- an OSError here (DEC-206(b): the trace field
+    """Writes one per-item artefact JSON file -- an OSError here (the retrieval trace field
     makes this write bigger, and bigger makes a disk-full/permission failure more likely to
     actually happen) is logged and swallowed, never raised: this file is diagnostic-only
     (same "never crash the whole eval run over a diagnostic-only file" principle already

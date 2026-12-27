@@ -1,4 +1,4 @@
-"""One-off determinism check (DEC-206 a).
+"""One-off determinism check.
 
 Every call this exam pipeline makes already pins ``temperature=0.0`` (the answer call in
 ``generation.answer_from_chunks``, the groundedness check in ``generation.check_groundedness``,
@@ -10,14 +10,14 @@ post-rerank chunk-id ranking and (b) the final answer text across the runs.
 
 A standalone script, like ``validate_groundedness.py``/``validate_judge.py`` -- **not** wired
 into ``scripts/gate.sh``'s per-run steps (proportional rigour: this is a one-off measurement,
-not a thing that needs to run every gate). Per DEC-206(a)'s own rule: repeated runs become
-part of the regular exams ONLY if this check finds a real difference; a zero-difference result
-is itself the answer (no further change needed elsewhere), and must be reported as such, not
-silently treated as "nothing to see".
+not a thing that needs to run every gate). Repeated runs become part of the regular exams ONLY
+if this check finds a real difference; a zero-difference result is itself the answer (no
+further change needed elsewhere), and must be reported as such, not silently treated as
+"nothing to see".
 
-A scripted item (``GoldenItem.prepared_reply``, DEC-144) has no real model call to repeat --
-skipped, not mis-flagged as either stable or unstable (there is nothing non-deterministic to
-measure: the canned reply is returned byte-identical every time by construction).
+A scripted item (``GoldenItem.prepared_reply``) has no real model call to repeat -- skipped,
+not mis-flagged as either stable or unstable (there is nothing non-deterministic to measure:
+the canned reply is returned byte-identical every time by construction).
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ from rag_app.llm import ChatClient, OllamaChat
 
 REPORT_PATH = REPO_ROOT / "eval" / "determinism_check.json"
 
-# 3x per DEC-206(a)'s own wording ("run each exam question a few times... with temperature 0
-# they are expected to be identical").
+# Each question is run 3x: with temperature 0 pinned everywhere, the ranking and the final
+# answer are expected to be identical across all three runs.
 RUNS = 3
 
 
@@ -150,8 +150,8 @@ def run_determinism_check(
         "differs": differs,
         "skipped_scripted": skipped,
         "errored": errored,
-        # DEC-206(a)'s own gating rule, applied (not just described): repeats join the exams
-        # ONLY when this is true.
+        # Applied, not just described: repeated runs join the regular exams ONLY when this
+        # is true.
         "repeats_should_join_exams": bool(differs),
         "items": [r.as_dict() for r in results],
     }
@@ -192,9 +192,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     if report["differs"]:
         print(f"DIFFERS: {report['differs']}")
-        print("repeats SHOULD join the exams (DEC-206 a) for these items.")
+        print("repeats SHOULD join the exams for these items.")
     else:
-        print("All items stable at temperature 0 -- repeats do NOT join the exams (DEC-206 a).")
+        print("All items stable at temperature 0 -- repeats do NOT need to join the exams.")
     if report["errored"]:
         print(f"ERRORED (not measured): {report['errored']}")
         return 1
