@@ -247,7 +247,7 @@ def test_admin_only_protected_fields_are_served_only_by_admin_gated_routes() -> 
 
 
 def test_the_admin_gate_check_also_requires_mfa_not_permission_alone() -> None:
-    """Negative control (DA-13) for the MFA half of ``_assert_route_is_admin_gated``: a
+    """Negative control for the MFA half of ``_assert_route_is_admin_gated``: a
     route that declares an admin-only permission (never granted to ``user``) but is NOT
     registered as requiring MFA step-up -- e.g. a future route reusing an allow-listed
     model behind ``require_permission(..., route=...)`` instead of
@@ -281,7 +281,7 @@ def test_the_admin_only_allowance_does_not_cover_an_unlisted_model() -> None:
 
 
 def test_a_same_named_class_in_another_module_is_not_exempted() -> None:
-    """Edge case (DA-14): the allowance is keyed by ``(module, qualname)``, not by bare
+    """Edge case: the allowance is keyed by ``(module, qualname)``, not by bare
     class name -- a toy class sharing the EXACT name ``AdminCreateUserRequest`` but defined
     in a different module (here, this test module, not ``rag_app.api.schemas``) must still
     be flagged for ``department_id``. A bare-name key would silently exempt this class too
