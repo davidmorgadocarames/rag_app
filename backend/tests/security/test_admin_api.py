@@ -56,13 +56,22 @@ def _admin_headers(db_engine: Engine, *, stepped_up: bool) -> dict[str, str]:
     """A fresh admin account, with a live session -- MFA-stepped-up or not, set DIRECTLY on
     the session row (no TOTP round trip, faster/more deterministic than
     ``test_client_tampering.py``'s ``_stepped_up_admin``; both approaches exercise the same
-    ``require_permission_and_mfa`` gate, which only ever reads ``mfa_verified_at``)."""
+    ``require_permission_and_mfa`` gate, which only ever reads ``mfa_verified_at``).
+
+    T15.24.1: ``ensure_mfa_enrolled`` is unconditional; ``stepped_up=False`` decays
+    ``mfa_verified_at`` into the past rather than never setting it, so the login-MFA gate
+    still passes and only the admin step-up check is exercised."""
+    from conftest import ensure_mfa_enrolled
+
     creds = _creds()
     with Session(db_engine) as session:
         user = create_admin(session, creds["email"], creds["password"])
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     return {
@@ -76,12 +85,17 @@ def _admin_session_with_email(
 ) -> tuple[str, dict[str, str]]:
     """Like ``_admin_headers`` but also returns the created admin's own email -- needed for
     the self-erase tests below, where the caller must submit its own address as the target."""
+    from conftest import ensure_mfa_enrolled
+
     creds = _creds()
     with Session(engine) as session:
         user = create_admin(session, creds["email"], creds["password"])
         raw = create_session(session, user)
+        ensure_mfa_enrolled(session, user.id)
         if stepped_up:
             set_mfa_verified(session, raw)
+        else:
+            set_mfa_verified(session, raw, now=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=20))
         session.commit()
     csrf = csrf_token(get_settings().csrf_secret, raw)
     headers = {

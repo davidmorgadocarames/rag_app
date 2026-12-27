@@ -8,6 +8,7 @@ import {
   ApiError,
   deleteAccount,
   isForcedPasswordChangeError,
+  isMfaEnrollmentRequiredError,
   logout,
   me,
   resendVerification,
@@ -48,7 +49,14 @@ export default function AccountPage() {
       .then(setUser)
       .catch((err) => {
         // T15.9.5: a forced-change session goes to /change-password, never /login.
-        router.replace(isForcedPasswordChangeError(err) ? "/change-password" : "/login");
+        // T15.24.1: an unenrolled session goes to the forced enrolment flow instead.
+        if (isForcedPasswordChangeError(err)) {
+          router.replace("/change-password");
+        } else if (isMfaEnrollmentRequiredError(err)) {
+          router.replace("/account/security");
+        } else {
+          router.replace("/login");
+        }
       });
     accountInactivityNotice()
       .then((res) => setInactivityNotice(res.notice))
