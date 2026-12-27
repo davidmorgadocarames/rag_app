@@ -2,7 +2,8 @@
 
 Two interchangeable providers implement the same ``ChatClient`` interface:
 ``OllamaChat`` (local qwen, the free/dev default) and ``AzureOpenAIChat`` (the hosted
-cloud provider). ``make_chat_client`` picks one from ``LLM_PROVIDER``. The HTTP call is
+cloud provider). ``make_chat_client`` picks one from ``LLM_PROVIDER`` (plus the test-only
+``fake``, ``rag_app.llm_fake``, refused unless ``ENV=dev``). The HTTP call is
 isolated from message building so callers/tests can construct prompts without a live
 server.
 
@@ -82,10 +83,17 @@ def _warn_if_may_overflow(
 
 @dataclass
 class Usage:
-    """Token accounting for one or more LLM calls (from Ollama's *_count fields)."""
+    """Token accounting for one or more LLM calls (from Ollama's *_count fields).
+
+    ``estimated``: set by a caller that filled this object with an
+    approximation (prompt length + the interrupted call's ``max_tokens`` bound) instead of a
+    real provider-reported count, because the stream was cut short before the final chunk
+    (both providers report ``usage`` only there — see ``chat_stream``'s own callers). Never
+    set by ``add()`` itself, which only ever combines real provider counts."""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    estimated: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -886,12 +894,35 @@ class AzureOpenAIChat:
         return _chat_json_with_retry(_call, schema, fallback, call_type=call_type)
 
 
-def make_chat_client(settings: Settings | None = None) -> ChatClient:
-    """Return the chat client selected by ``LLM_PROVIDER`` (default: local Ollama)."""
+def make_chat_client(
+    settings: Settings | None = None, *, model_override: str | None = None
+) -> ChatClient:
+    """Return the chat client selected by ``LLM_PROVIDER`` (default: local Ollama).
+
+    ``model_override`` (T15.16.1, block 15-model-be): picks a specific model/deployment name
+    for whichever provider ``LLM_PROVIDER`` already selects -- e.g. the model catalogue's
+    ``rag_app.models_catalog.catalog.build_chat_client`` passes a catalogue entry's own
+    ``engine_model_name`` here. The PROVIDER itself is never inferred from the override
+    string (an override can only pick a model/deployment WITHIN the already-configured
+    provider); ``None`` (the default) keeps today's exact behaviour -- each client falls back
+    to ``settings.llm_model``/``settings.azure_openai_deployment`` as before.
+    """
     settings = settings or get_settings()
     provider = settings.llm_provider
     if provider == "ollama":
-        return OllamaChat()
+        return OllamaChat(model=model_override)
     if provider == "azure_openai":
-        return AzureOpenAIChat()
-    raise ValueError(f"unknown LLM_PROVIDER: {provider!r} (expected 'ollama' or 'azure_openai')")
+        return AzureOpenAIChat(deployment=model_override)
+    if provider == "fake":
+        # T16.3.3/DEC-170: test-only provider. Refused here too (not only by
+        # config.validate_api_settings at API start-up) so a Job/CLI that never runs the API
+        # checks cannot reach it either; ENV defaults to "prod", so only an explicit ENV=dev
+        # passes (fail closed).
+        if settings.env != "dev":
+            raise ValueError("LLM_PROVIDER=fake is test-only and is refused unless ENV=dev")
+        from rag_app.llm_fake import FakeChat
+
+        return FakeChat()
+    raise ValueError(
+        f"unknown LLM_PROVIDER: {provider!r} (expected 'ollama', 'azure_openai' or 'fake')"
+    )

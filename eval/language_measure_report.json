@@ -1,0 +1,45 @@
+{
+  "examples": {
+    "mismatch": [],
+    "undetermined": [
+      {
+        "answer_language": "undetermined",
+        "id": "edge-terse",
+        "question_language": "en",
+        "question_language_hint": null,
+        "source": "judge_labels.jsonl"
+      },
+      {
+        "answer_language": "en",
+        "id": "found-injection-what",
+        "question_language": "undetermined",
+        "question_language_hint": null,
+        "source": "judge_labels.jsonl"
+      }
+    ]
+  },
+  "mismatch_rate_scored": 0.0,
+  "n_match": 66,
+  "n_mismatch": 0,
+  "n_total": 68,
+  "n_undetermined": 2,
+  "notes": [
+    "No committed artefact holds a real model-generated answer: eval/golden_set_v2_results.json and eval/artefacts/ (the two places a live exam run writes answer_text/reply_text) are both gitignored, never committed.",
+    "judge_labels.jsonl rows are hand-written judge-calibration candidates (English only); golden_set_v2.jsonl ground_truth/prepared_reply rows are hand-written golden REFERENCE answers (EN+ES), not model output -- both measured here as reference text, not live system behaviour.",
+    "mismatch_rate_scored excludes 'undetermined' pairs from its denominator (code/id/url/citation/short-answer text that the heuristic deliberately refuses to guess on)."
+  ],
+  "per_source": {
+    "golden_set_v2.jsonl": {
+      "match": 52,
+      "mismatch": 0,
+      "total": 52,
+      "undetermined": 0
+    },
+    "judge_labels.jsonl": {
+      "match": 14,
+      "mismatch": 0,
+      "total": 16,
+      "undetermined": 2
+    }
+  }
+}

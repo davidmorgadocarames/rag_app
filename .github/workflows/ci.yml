@@ -586,7 +586,29 @@ jobs:
           kubeconform -v | grep -q "0.8.0"
           kube-linter version | grep -q "0.8.3"
           actionlint --version | grep -qx "1.7.7"
-      - name: gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard
+      - name: gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard,docker-prod-static
         env:
           GATE_VENV: ${{ github.workspace }}/backend/.venv
-        run: bash scripts/gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard
+        run: bash scripts/gate.sh --only git-modes,shellcheck,workflow-lint,venv,dependency-audit,adr-links,private-names,threat-catalogue,registry,parity,dormant,manifests,migration-guard,docker-prod-static
+      # The vendored CRD schema strict-mode tests (backend/tests/test_gate_script.py) only
+      # exercise the real kubeconform binary when it is on PATH -- the "Backend" job's own
+      # pytest run has no k8s toolchain installed, so those tests skip there. This job
+      # already installs kustomize/kubeconform/kube-linter above, so run them here for real.
+      # Fails closed: a plain pytest run here would exit 0 even if every one of these tests
+      # were silently skipped (e.g. kubeconform missing from PATH by some future mistake,
+      # or the -k filter matching nothing after a rename) -- pytest treats "0 failed, N
+      # skipped" and "no tests collected" as success. Capture the summary line and reject
+      # both of those shapes explicitly; require at least one test to have actually passed.
+      - name: pytest (vendored CRD schema strict-mode tests, needs kubeconform)
+        run: |
+          set -o pipefail
+          backend/.venv/bin/python -m pytest backend/tests/test_gate_script.py -k vendored_crd_schema -v \
+            | tee /tmp/vendored_crd_schema_pytest.log
+          if grep -qE '[1-9][0-9]* skipped' /tmp/vendored_crd_schema_pytest.log; then
+            echo "vendored CRD schema tests were skipped -- kubeconform must be on PATH in this job" >&2
+            exit 1
+          fi
+          grep -qE '[1-9][0-9]* passed' /tmp/vendored_crd_schema_pytest.log || {
+            echo "no vendored CRD schema tests passed -- check the -k filter still matches" >&2
+            exit 1
+          }
