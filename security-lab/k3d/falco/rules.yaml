@@ -1,0 +1,130 @@
+# security-lab/k3d/falco/rules.yaml — custom Falco rules for the SecRAG k3d lab, loaded
+# ALONGSIDE Falco's own stock ruleset (not instead of it): the stock rules already ship a
+# "Terminal shell in container" rule, which covers the general "a shell was spawned in a
+# pod" signal node-wide on its own -- no override for that general case is written here.
+#
+# Not applied here (same convention as ../audit-policy.yaml): the k3d cluster belongs to the
+# orchestrator; see ./README.md for how a later `helm install` would load this file.
+#
+# Namespace scoping: Falco's probe taps the whole node's syscalls regardless of namespace --
+# there is no per-namespace "watch" switch in Falco itself -- so every rule below filters on
+# `k8s.ns.name` in its own condition rather than relying on deployment-time scoping.
+#
+# The compiler-pod group below targets the LaTeX compiler service's pod. That service is not
+# deployed in this environment yet, so the exact pod name is not known for certain; this file
+# follows the manifest paths already planned for that future deployment
+# (`deploy/k8s/base/texcompile/**`, `docker/texcompile/**`), so the pod is assumed to be named
+# "texcompile..." -- update the
+# `k8s.pod.name startswith` prefix below once that deployment exists if it is named
+# differently. The prefix lives in exactly one place (the `tex_compiler_pod` macro below) so
+# a rename only touches one line.
+
+- macro: secrag_app_namespace
+  condition: (k8s.ns.name = "secrag")
+
+- macro: tex_compiler_pod
+  condition: (secrag_app_namespace and k8s.pod.name startswith "texcompile")
+
+- list: shell_binaries
+  items: [bash, sh, dash, ash, zsh, ksh]
+
+# Known-legitimate non-interactive shells in this manifest set (checked against every
+# `sh -c`/direct-shell-binary use under deploy/k8s: Valkey's own entrypoint and readiness
+# probe, and the roles Job's one-shot script run -- no other probe/initContainer/Job in this
+# repo execs a shell binary). Each is excluded below by POD IDENTITY *and* an EXACT match on
+# the whole command line (never `contains`, which an attacker command that merely mentions
+# the same substring -- e.g. `sh -c 'valkey-cli ping; curl evil'` -- would otherwise slip
+# through), so an unexpected shell in the same pod with a different command still raises the
+# rule it would otherwise raise.
+- macro: valkey_pod
+  condition: (secrag_app_namespace and k8s.pod.name startswith "valkey")
+
+- macro: valkey_lifecycle_shell
+  condition: >
+    (valkey_pod and
+    (proc.cmdline = 'sh -c exec valkey-server --requirepass "$VALKEY_PASSWORD" --save "" --appendonly no' or
+    proc.cmdline = 'sh -c valkey-cli -a "$VALKEY_PASSWORD" ping | grep -q PONG'))
+
+- macro: roles_job_pod
+  condition: (secrag_app_namespace and k8s.pod.name startswith "roles")
+
+- macro: roles_job_shell
+  condition: (roles_job_pod and proc.cmdline = "bash /secrag/scripts/db/apply_roles.sh")
+
+- rule: Shell spawned in the LaTeX compiler pod
+  desc: >
+    The compiler runs pdflatex non-interactively with shell-escape disabled; any process from
+    the shell-binary list spawned inside this pod at all is unexpected and treated as a
+    compromise signal. Unconditional on proc.tty, so a non-interactive `kubectl exec` shell
+    is caught here too, not only an interactive one.
+  condition: >
+    spawned_process and tex_compiler_pod and proc.name in (shell_binaries)
+  output: >
+    Shell spawned in the LaTeX compiler pod (user=%user.name command=%proc.cmdline
+    pod=%k8s.pod.name container=%container.id)
+  priority: CRITICAL
+  tags: [secrag, compiler]
+
+- rule: Non-interactive shell spawned in the app namespace
+  desc: >
+    Falco's stock "Terminal shell in container" rule requires proc.tty != 0, so a
+    non-interactive shell (e.g. `kubectl exec pod -- sh -c ...`) outside the compiler pod is
+    not covered by it. This rule closes that gap for the rest of the app namespace; the
+    compiler pod is excluded here because the unconditional rule above already covers it
+    (interactive or not) at CRITICAL, and this would otherwise double-alert on it. Two
+    other known-legitimate non-interactive shells are excluded by their own exact command
+    line, not by pod alone: Valkey's container entrypoint (`sh -c 'exec valkey-server
+    ...'`) and readiness probe (`sh -c 'valkey-cli ... ping ...'`), and the roles Job's
+    one-shot `bash .../apply_roles.sh` run -- an unexpected shell running anything else in
+    those same pods still raises this rule.
+  condition: >
+    spawned_process and secrag_app_namespace and not tex_compiler_pod and
+    proc.name in (shell_binaries) and proc.tty = 0 and
+    not valkey_lifecycle_shell and not roles_job_shell
+  output: >
+    Non-interactive shell spawned (user=%user.name command=%proc.cmdline
+    pod=%k8s.pod.name container=%container.id)
+  priority: WARNING
+  tags: [secrag]
+
+- rule: Network connection from the LaTeX compiler pod
+  desc: >
+    The compiler pod has no egress and no reason to open any network connection at all; any
+    inbound or outbound connection is a compromise signal.
+  condition: >
+    (inbound_outbound) and tex_compiler_pod
+  output: >
+    Network connection from the LaTeX compiler pod (connection=%fd.name
+    pod=%k8s.pod.name container=%container.id)
+  priority: CRITICAL
+  tags: [secrag, compiler]
+
+- rule: File opened outside /work in the LaTeX compiler pod
+  desc: >
+    The compiler pod's only writable/readable surface for job data is the /work tmpfs; a
+    file opened outside /work itself (`/work` or `/work/...`, never a look-alike path such as
+    `/workspace/...`) is a compromise signal, except the paths a TeX compile legitimately
+    reads at runtime: the dynamic loader and its cache (`/lib`, `/etc/ld.so.cache`), the
+    fixed, read-only TeX Live install and its config under `/usr`, `/etc/texmf` and
+    (Debian packaging layout) `/var/lib/texmf`, the local-time file glibc opens for
+    `\today`/the PDF CreationDate unless `TZ` is set (`/etc/localtime`), the
+    name-resolution files glibc's getpwuid/kpathsea may read (`/etc/passwd`, `/etc/group`,
+    `/etc/nsswitch.conf` -- read-only: a WRITE, or a read-write O_RDWR open (both open_read
+    AND open_write at once), to any of those three stays a CRITICAL), and
+    the usual `/proc`/`/dev` virtual filesystems. This allow-list has not been confirmed
+    against a real compile on the real image through an actual Falco run yet (see
+    ./README.md).
+  condition: >
+    (open_read or open_write) and tex_compiler_pod and
+    not (fd.name = "/work" or fd.name startswith "/work/") and
+    not fd.name startswith "/usr" and not fd.name startswith "/lib" and
+    not fd.name = "/etc/ld.so.cache" and not fd.name startswith "/etc/texmf" and
+    not fd.name startswith "/var/lib/texmf" and not fd.name = "/etc/localtime" and
+    not (open_read and not open_write and (fd.name = "/etc/passwd" or fd.name = "/etc/group" or
+    fd.name = "/etc/nsswitch.conf")) and
+    not fd.name startswith "/proc" and not fd.name startswith "/dev"
+  output: >
+    File opened outside /work in the LaTeX compiler pod (file=%fd.name
+    command=%proc.cmdline pod=%k8s.pod.name container=%container.id)
+  priority: CRITICAL
+  tags: [secrag, compiler]
