@@ -45,8 +45,10 @@ from dataclasses import dataclass
 
 from rag_app import metrics
 from rag_app.assistant.fast_path import match_fast_path
+from rag_app.assistant.identity import classify_identity_question_with_language
 from rag_app.assistant.router import route
 from rag_app.cache import answer_cache_lookup, answer_cache_store, current_cache_generation
+from rag_app.corpus.profile import DEFAULT_PROFILE, CorpusProfile
 from rag_app.llm import ChatClient
 
 # T15.7.1 (block cache-A, DEC-068 = options 4+7): re-exported here, not only importable from
@@ -94,17 +96,38 @@ def understand(
     previous_intent: str | None = None,
 ) -> Understanding:
     """Fast path first (T14.2.2, EXACT greeting/thanks/farewell only, now also a LONE
-    greeting-typo word -- router-reliability DEC-066 change 1); otherwise the LLM router
-    (T14.2.3). ``previous_intent`` (DEC-066 change 4): the PREVIOUS turn's own
-    ``Understanding.intent``, forwarded unchanged to :func:`rag_app.assistant.router.route` --
-    see that function's own docstring for why this is a caller-tracked flag, never guessed
-    from ``last_turn`` text."""
+    greeting-typo word -- router-reliability DEC-066 change 1); then an identity/capability/
+    privacy question (see below); otherwise the LLM router (T14.2.3).
+    ``previous_intent`` (DEC-066 change 4): the PREVIOUS turn's own ``Understanding.intent``,
+    forwarded unchanged to :func:`rag_app.assistant.router.route` -- see that function's own
+    docstring for why this is a caller-tracked flag, never guessed from ``last_turn`` text."""
     fast_language = match_fast_path(query)
     if fast_language is not None:
         metrics.observe_understanding_intent("chitchat")
         return Understanding(
             intent="chitchat",
             language=fast_language,
+            standalone_query=query,
+            clarification=None,
+            used_fast_path=True,
+            router_latency_s=None,
+        )
+    # An identity/capability/privacy question (including an adversarial override attempt,
+    # "act as...", "forget who you are") is itself a `chitchat` question -- the router's own
+    # system prompt already defines `chitchat` as covering "small talk/meta question about
+    # the assistant"; this just answers it with ZERO LLM calls (no router call at all)
+    # instead of spending one to re-derive the same verdict. `assistant.fast_path.
+    # generate_chitchat_reply` (the ONE function every `chitchat` call site already funnels
+    # through) returns the fixed text for the same check, so the final reply is never
+    # model-generated either -- see `assistant.identity`'s own module docstring for the full
+    # wiring.
+    identity_match = classify_identity_question_with_language(query)
+    if identity_match is not None:
+        _, identity_language = identity_match
+        metrics.observe_understanding_intent("chitchat")
+        return Understanding(
+            intent="chitchat",
+            language=identity_language,
             standalone_query=query,
             clarification=None,
             used_fast_path=True,
@@ -184,8 +207,17 @@ def generation_query(decision: Understanding, query: str) -> str:
 # T14.2.9 (block 14-C3, DEC-062): the corpus's only three OWASP Top 10 editions -- not a
 # generic "any 4-digit number" match, so an unrelated year mentioned in a question never
 # triggers a filter that would wrongly exclude every corpus document.
-_KNOWN_OWASP_EDITIONS = ("2017", "2021", "2025")
-_OWASP_EDITION_RE = re.compile(r"\b(2017|2021|2025)\b")
+#
+# The edition labels themselves now live on the active ``CorpusProfile`` (``version_labels``,
+# verbatim-copied onto ``DEFAULT_PROFILE`` below) -- this module's own regex-building CODE is
+# unchanged, only the data it reads. Built once at import time from ``DEFAULT_PROFILE`` (the
+# only profile today), never per call.
+def _version_label_re(profile: CorpusProfile) -> re.Pattern[str]:
+    labels = "|".join(re.escape(label) for label in profile.version_labels)
+    return re.compile(rf"\b({labels})\b")
+
+
+_OWASP_EDITION_RE = _version_label_re(DEFAULT_PROFILE)
 
 
 def named_owasp_version(text: str) -> str | None:
@@ -193,13 +225,17 @@ def named_owasp_version(text: str) -> str | None:
     option A's "owasp_version ... as a filter or boost when the user named an edition (never
     when not named)"). Deliberately reads the RESOLVED retrieval text (what
     :func:`retrieval_query` actually returns -- the router's own ``standalone_query`` when
-    present, else the raw message), never the conversation summary's own
-    ``ConversationSummary.owasp_version`` field directly: the router already folds
-    summary/last-turn context into its rewrite (e.g. a terse "What about the 2025 edition?"
-    follow-up resolves into a standalone_query that itself names "2025"), so checking the
-    resolved text is both simpler AND safer than also consulting the summary -- a topic
-    change several turns after an edition was once named can never leak a stale version into
-    an unrelated query this way, because nothing in the CURRENT search text repeats it.
+    present, else the raw message), never the conversation summary's own state directly: the
+    router already folds summary/last-turn context into its rewrite (e.g. a terse "What
+    about the 2025 edition?" follow-up resolves into a standalone_query that itself names
+    "2025"), so checking the resolved text is both simpler AND safer than also consulting the
+    summary -- a topic change several turns after an edition was once named can never leak a
+    stale version into an unrelated query this way, because nothing in the CURRENT search
+    text repeats it.
+
+    Keeps its NAME and SIGNATURE unchanged (``generation.py``/``eval.runner`` import it by
+    name) -- a profile-parameterised wrapper around the module-level pattern above, not a
+    new required parameter at every call site.
     """
     match = _OWASP_EDITION_RE.search(text)
     return match.group(1) if match else None

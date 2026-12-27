@@ -15,12 +15,18 @@ import { expect, test } from "@playwright/test";
 import { loginAndReachChat } from "./helpers.ts";
 
 const SECURITY_QUESTION = "How do I prevent SQL injection?";
-const WAKEUP_EMAIL = process.env.E2E_WAKEUP_EMAIL;
+// A DEDICATED account, never e2e/wakeup.spec.ts's own E2E_WAKEUP_EMAIL: both files log in
+// for real (now a real login+MFA claim, not just a plain login) and run as concurrent
+// Playwright workers -- sharing one account meant their login-MFA calls raced for the same
+// account's single-use TOTP step and intermittently rejected each other as "code already
+// used" (found running the e2e suite for real, never the same two specs twice, confirming
+// a race rather than a deterministic bug). A dedicated account per file removes the race.
+const WAKEUP_EMAIL = process.env.E2E_WAKEUP_SLOW_EMAIL;
 const WAKEUP_PASSWORD = process.env.E2E_ADMIN_PASSWORD;
 
 test.skip(
   !WAKEUP_EMAIL || !WAKEUP_PASSWORD,
-  "E2E_WAKEUP_EMAIL/E2E_ADMIN_PASSWORD not set -- only scripts/gate.sh's step_e2e sets these",
+  "E2E_WAKEUP_SLOW_EMAIL/E2E_ADMIN_PASSWORD not set -- only scripts/gate.sh's step_e2e sets these",
 );
 
 test("chat: a slow (HELD, never refused) cold start shows the waking banner after ~3s, then the real answer arrives exactly once", async ({
