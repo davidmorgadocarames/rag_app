@@ -74,7 +74,12 @@ parameters or path parameters — SecRAG has none that name a privileged attribu
 no route takes `role`, `department`, `enabled`, `deleted_at` or `mfa_verified_at` as a
 query/path param; `backend/tests/security/test_route_walker.py` already walks every route's
 parameter list for the unrelated BOLA/ownership concern and would need a companion probe if
-that ever changed — out of this block's scope).
+that ever changed — out of this block's scope). `department_id` IS a path parameter on two
+admin-gated routes (`POST .../departments/{department_id}/approve`,
+`DELETE .../departments/{department_id}`) — this is selecting WHICH existing membership or
+pending request the admin is acting on, not writing the field, and is already covered by the
+ownership/BOLA suites (`test_ownership_route_walker.py`, `test_body_id_ownership.py`), not a
+gap this document's field-access check needs to also enforce.
 
 ## 4. Cross-references
 
