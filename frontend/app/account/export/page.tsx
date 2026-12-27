@@ -10,7 +10,14 @@
 import { useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useState } from "react";
 
-import { ApiError, isForcedPasswordChangeError, me, mfaStepUp } from "@/lib/api";
+import {
+  ApiError,
+  isForcedPasswordChangeError,
+  isMfaEnrollmentRequiredError,
+  isMfaVerificationRequiredError,
+  me,
+  mfaStepUp,
+} from "@/lib/api";
 import {
   type DataExportOut,
   dataExportDownloadUrl,
@@ -30,6 +37,16 @@ export default function AccountExportPage() {
   function handleError(err: unknown) {
     if (isForcedPasswordChangeError(err)) {
       router.replace("/change-password");
+      return;
+    }
+    // T15.24.1: an unenrolled session goes to the forced enrolment flow; one that has not
+    // yet verified THIS login goes back to /login.
+    if (isMfaEnrollmentRequiredError(err)) {
+      router.replace("/account/security");
+      return;
+    }
+    if (isMfaVerificationRequiredError(err)) {
+      router.replace("/login");
       return;
     }
     if (err instanceof ApiError && err.status === 401) {
