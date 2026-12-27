@@ -28,7 +28,11 @@ from fastapi.routing import APIRoute
 
 from rag_app.api.app import create_app
 from rag_app.api.schemas import StrictModel
-from rag_app.authz import DECLARED_PERMISSION_ROUTES, ROLE_PERMISSIONS
+from rag_app.authz import (
+    DECLARED_PERMISSION_ROUTES,
+    DECLARED_ROUTE_REQUIRES_MFA,
+    ROLE_PERMISSIONS,
+)
 from rag_app.features import iter_routes
 
 pytestmark = pytest.mark.security
@@ -50,14 +54,23 @@ PROTECTED_FIELDS = frozenset(
 
 # A named, test-proven exception (ASVS V8.1.2): a protected field MAY be declared by one of
 # these EXACT model classes, never by the bare field name -- see
-# docs/security/FIELD_ACCESS.md §1's `department_id` row. The exception is only as good as
-# the proof below (`test_admin_only_protected_fields_are_served_only_by_admin_gated_routes`),
-# which checks every route actually serving each listed model is gated by a permission the
-# `user` role never holds -- this is never a weakening of the general check, which still
-# rejects the SAME field on any OTHER model (see
+# docs/security/FIELD_ACCESS.md §1's `department_id` row. Keyed by ``(module, qualname)``,
+# not by bare class name -- a bare-name key would silently exempt (and collide with) any
+# unrelated class elsewhere in the tree that happens to share the name (see
+# `test_a_same_named_class_in_another_module_is_not_exempted`). The exception is only as
+# good as the proof below
+# (`test_admin_only_protected_fields_are_served_only_by_admin_gated_routes`), which checks
+# every route actually serving each listed model is gated by BOTH a permission the `user`
+# role never holds AND a fresh MFA step-up -- this is never a weakening of the general
+# check, which still rejects the SAME field on any OTHER model (see
 # `test_the_admin_only_allowance_does_not_cover_an_unlisted_model`).
-ADMIN_ONLY_FIELD_ALLOWANCES: dict[str, frozenset[str]] = {
-    "department_id": frozenset({"AdminCreateUserRequest", "AdminAssignDepartmentRequest"}),
+ADMIN_ONLY_FIELD_ALLOWANCES: dict[str, frozenset[tuple[str, str]]] = {
+    "department_id": frozenset(
+        {
+            ("rag_app.api.schemas", "AdminCreateUserRequest"),
+            ("rag_app.api.schemas", "AdminAssignDepartmentRequest"),
+        }
+    ),
 }
 
 
@@ -124,15 +137,17 @@ def test_scanned_modules_cover_the_known_request_schema_files() -> None:
 
 
 def _offenders_for(field: str, models: list[type[StrictModel]]) -> list[str]:
-    """The check's actual rule, factored out so the edge-case test below can run it against
-    a planted model list without touching the real schemas. A model name in
-    ``ADMIN_ONLY_FIELD_ALLOWANCES[field]`` is excluded -- never the bare field, so an
-    unlisted model declaring the same field is still caught."""
+    """The check's actual rule, factored out so the edge-case tests below can run it against
+    a planted model list without touching the real schemas. A model whose
+    ``(__module__, __qualname__)`` is in ``ADMIN_ONLY_FIELD_ALLOWANCES[field]`` is excluded
+    -- never the bare field, and never the bare class name either, so an unlisted model
+    (including one that merely shares a class NAME with an allowed one) is still caught."""
     allowed_models = ADMIN_ONLY_FIELD_ALLOWANCES.get(field, frozenset())
     return [
         model.__name__
         for model in models
-        if field in model.model_fields and model.__name__ not in allowed_models
+        if field in model.model_fields
+        and (model.__module__, model.__qualname__) not in allowed_models
     ]
 
 
@@ -167,30 +182,89 @@ def _routes_accepting(model: type) -> list[tuple[str, str]]:
     return found
 
 
+def _assert_route_is_admin_gated(
+    route_key: tuple[str, str],
+    model_name: str,
+    field: str,
+    *,
+    permission_routes: dict[tuple[str, str], str],
+    mfa_routes: dict[tuple[str, str], bool],
+    user_permissions: frozenset[str],
+) -> None:
+    """The per-route assertion inside
+    `test_admin_only_protected_fields_are_served_only_by_admin_gated_routes`, factored out
+    so the negative-control test below can run it against a planted, permission-only route
+    without needing a second real FastAPI route. Checks BOTH halves of the "earned, not
+    assumed" claim: the route must declare a permission the ``user`` role never holds, AND
+    ``rag_app.authz.DECLARED_ROUTE_REQUIRES_MFA`` must say that route requires a fresh MFA
+    step-up -- a permission-only gate alone is not enough for a protected field this
+    document treats as equivalent to ``role``."""
+    permission = permission_routes.get(route_key)
+    assert permission is not None, (
+        f"{route_key} accepts {model_name} but declares no permission"
+        " (rag_app.authz.DECLARED_PERMISSION_ROUTES)"
+    )
+    assert permission not in user_permissions, (
+        f"{route_key} accepts {model_name} (which declares protected field"
+        f" {field!r}) but its permission {permission!r} is granted to the"
+        " 'user' role too -- not an admin-only gate"
+    )
+    assert mfa_routes.get(route_key) is True, (
+        f"{route_key} accepts {model_name} but does not require MFA step-up"
+        " (rag_app.authz.DECLARED_ROUTE_REQUIRES_MFA)"
+    )
+
+
 def test_admin_only_protected_fields_are_served_only_by_admin_gated_routes() -> None:
     """Proves the ``ADMIN_ONLY_FIELD_ALLOWANCES`` exception is earned, not assumed: every
-    route that actually accepts one of the allow-listed models must declare a permission
-    (``rag_app.authz.DECLARED_PERMISSION_ROUTES``) that the ``user`` role is never granted
-    (``rag_app.authz.ROLE_PERMISSIONS["user"]``) -- i.e. the field can only ever be set by an
-    admin-gated request, never by an ordinary authenticated user."""
-    models_by_name = {model.__name__: model for model in _concrete_strict_models()}
+    route that actually accepts one of the allow-listed models must declare BOTH a
+    permission (``rag_app.authz.DECLARED_PERMISSION_ROUTES``) that the ``user`` role is
+    never granted (``rag_app.authz.ROLE_PERMISSIONS["user"]``) AND a fresh MFA step-up
+    (``rag_app.authz.DECLARED_ROUTE_REQUIRES_MFA``) -- i.e. the field can only ever be set
+    by an admin-gated, MFA-stepped-up request, never by an ordinary authenticated user nor
+    by a permission-only admin route."""
+    models_by_identity = {
+        (model.__module__, model.__qualname__): model for model in _concrete_strict_models()
+    }
     for field, allowed_models in ADMIN_ONLY_FIELD_ALLOWANCES.items():
-        for model_name in allowed_models:
-            model = models_by_name.get(model_name)
-            assert model is not None, f"{model_name} (allowed for {field!r}) no longer exists"
+        for identity in allowed_models:
+            module_name, qualname = identity
+            model = models_by_identity.get(identity)
+            assert (
+                model is not None
+            ), f"{module_name}.{qualname} (allowed for {field!r}) no longer exists"
             routes = _routes_accepting(model)
-            assert routes, f"{model_name} is declared but no route accepts it"
+            assert routes, f"{qualname} is declared but no route accepts it"
             for route_key in routes:
-                permission = DECLARED_PERMISSION_ROUTES.get(route_key)
-                assert permission is not None, (
-                    f"{route_key} accepts {model_name} but declares no permission"
-                    " (rag_app.authz.DECLARED_PERMISSION_ROUTES)"
+                _assert_route_is_admin_gated(
+                    route_key,
+                    qualname,
+                    field,
+                    permission_routes=DECLARED_PERMISSION_ROUTES,
+                    mfa_routes=DECLARED_ROUTE_REQUIRES_MFA,
+                    user_permissions=ROLE_PERMISSIONS["user"],
                 )
-                assert permission not in ROLE_PERMISSIONS["user"], (
-                    f"{route_key} accepts {model_name} (which declares protected field"
-                    f" {field!r}) but its permission {permission!r} is granted to the"
-                    " 'user' role too -- not an admin-only gate"
-                )
+
+
+def test_the_admin_gate_check_also_requires_mfa_not_permission_alone() -> None:
+    """Negative control (DA-13) for the MFA half of ``_assert_route_is_admin_gated``: a
+    route that declares an admin-only permission (never granted to ``user``) but is NOT
+    registered as requiring MFA step-up -- e.g. a future route reusing an allow-listed
+    model behind ``require_permission(..., route=...)`` instead of
+    ``require_permission_and_mfa`` -- must still be rejected. Without the MFA assertion,
+    this planted scenario would pass (the permission half alone is satisfied), proving the
+    assertion really does carry weight rather than being redundant with the permission
+    check."""
+    route_key = ("POST", "/admin/toy-permission-only-route")
+    with pytest.raises(AssertionError, match="does not require MFA"):
+        _assert_route_is_admin_gated(
+            route_key,
+            "AdminCreateUserRequest",
+            "department_id",
+            permission_routes={route_key: "admin:users"},
+            mfa_routes={route_key: False},
+            user_permissions=ROLE_PERMISSIONS["user"],
+        )
 
 
 def test_the_admin_only_allowance_does_not_cover_an_unlisted_model() -> None:
@@ -204,6 +278,24 @@ def test_the_admin_only_allowance_does_not_cover_an_unlisted_model() -> None:
 
     offenders = _offenders_for("department_id", [_ToyNonAdminRequestWithDepartment])
     assert offenders == ["_ToyNonAdminRequestWithDepartment"]
+
+
+def test_a_same_named_class_in_another_module_is_not_exempted() -> None:
+    """Edge case (DA-14): the allowance is keyed by ``(module, qualname)``, not by bare
+    class name -- a toy class sharing the EXACT name ``AdminCreateUserRequest`` but defined
+    in a different module (here, this test module, not ``rag_app.api.schemas``) must still
+    be flagged for ``department_id``. A bare-name key would silently exempt this class too
+    (and would also collide with the real one in any ``dict`` keyed by name alone)."""
+
+    class AdminCreateUserRequest(StrictModel):
+        department_id: str
+
+    assert (
+        AdminCreateUserRequest.__module__,
+        AdminCreateUserRequest.__qualname__,
+    ) not in ADMIN_ONLY_FIELD_ALLOWANCES["department_id"]
+    offenders = _offenders_for("department_id", [AdminCreateUserRequest])
+    assert offenders == ["AdminCreateUserRequest"]
 
 
 def test_the_protected_field_check_has_teeth() -> None:
