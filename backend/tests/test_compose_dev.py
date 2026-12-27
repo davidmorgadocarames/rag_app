@@ -517,9 +517,10 @@ def test_backup_store_command_validates_all_four_keys_itself(backup_services: di
 
 @pytest.mark.skipif(not _docker_ready(), reason="needs a reachable docker")
 def test_push_and_drill_run_with_the_write_identity_alone_live() -> None:
-    """Live proof: `docker compose ... config` must succeed with ONLY the write pair set (push.sh/drill.sh's
-    own documented env) and, separately, with ONLY the admin pair set (init_bucket.sh's own
-    documented env) -- never both required together. No state change (`config`, not `up`)."""
+    """Live proof: `docker compose ... config` must succeed with ONLY the write pair set
+    (push.sh/drill.sh's own documented env) and, separately, with ONLY the admin pair set
+    (init_bucket.sh's own documented env) -- never both required together. No state change
+    (`config`, not `up`)."""
     write_only = {
         **{k: v for k, v in os.environ.items() if not k.startswith("BACKUP_OBJLOCK_ADMIN")},
         "BACKUP_OBJLOCK_ACCESS_KEY_ID": "e2e-writer",
@@ -529,13 +530,19 @@ def test_push_and_drill_run_with_the_write_identity_alone_live() -> None:
     write_only.pop("BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY", None)
     proc = subprocess.run(
         ["docker", "compose", "-f", str(BACKUP_COMPOSE), "config", "--services"],
-        env=write_only, capture_output=True, text=True, timeout=30,
+        env=write_only,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
 
     admin_only = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("BACKUP_OBJLOCK_")
-           or k.startswith("BACKUP_OBJLOCK_ADMIN")},
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("BACKUP_OBJLOCK_") or k.startswith("BACKUP_OBJLOCK_ADMIN")
+        },
         "BACKUP_OBJLOCK_ADMIN_ACCESS_KEY_ID": "e2e-admin",
         "BACKUP_OBJLOCK_ADMIN_SECRET_ACCESS_KEY": "e2e-admin-secret",
     }
@@ -543,7 +550,10 @@ def test_push_and_drill_run_with_the_write_identity_alone_live() -> None:
     admin_only.pop("BACKUP_OBJLOCK_SECRET_ACCESS_KEY", None)
     proc2 = subprocess.run(
         ["docker", "compose", "-f", str(BACKUP_COMPOSE), "config", "--services"],
-        env=admin_only, capture_output=True, text=True, timeout=30,
+        env=admin_only,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert proc2.returncode == 0, proc2.stderr
 
@@ -776,7 +786,17 @@ def test_objlock_job_push_and_drill_work_end_to_end_via_compose_run(tmp_path: Pa
         # process's own environment, never argv (no `ps` exposure of the credential).
         call_env = {**job_env, "ACCESS_KEY_ID": access_key, "SECRET_ACCESS_KEY": secret_key}
         return subprocess.run(
-            [*compose_cmd, "run", "--rm", "-T", "-e", "ACCESS_KEY_ID", "-e", "SECRET_ACCESS_KEY", *args],
+            [
+                *compose_cmd,
+                "run",
+                "--rm",
+                "-T",
+                "-e",
+                "ACCESS_KEY_ID",
+                "-e",
+                "SECRET_ACCESS_KEY",
+                *args,
+            ],
             env=call_env,
             capture_output=True,
             text=True,

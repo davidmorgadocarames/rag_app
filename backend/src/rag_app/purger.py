@@ -748,6 +748,8 @@ def _write_purge_metric(outcome: str) -> None:
     directory = os.environ.get("BACKUP_METRICS_DIR")
     if not directory:
         return
+    success_metric = 'secrag_backup_last_success_timestamp_seconds{backup_job="purge"}'
+    failure_metric = 'secrag_backup_last_failure_timestamp_seconds{backup_job="purge"}'
     try:
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, "secrag_backup_purge.prom")
@@ -756,9 +758,9 @@ def _write_purge_metric(outcome: str) -> None:
             try:
                 with open(path, encoding="utf-8") as f:
                     for line in f:
-                        if line.startswith('secrag_backup_last_success_timestamp_seconds{backup_job="purge"}'):
+                        if line.startswith(success_metric):
                             old_success = line.rsplit(" ", 1)[1].strip() or "0"
-                        elif line.startswith('secrag_backup_last_failure_timestamp_seconds{backup_job="purge"}'):
+                        elif line.startswith(failure_metric):
                             old_failure = line.rsplit(" ", 1)[1].strip() or "0"
             except (OSError, IndexError, UnicodeDecodeError) as exc:
                 print(
@@ -777,11 +779,11 @@ def _write_purge_metric(outcome: str) -> None:
                     "# HELP secrag_backup_last_success_timestamp_seconds Unix time of the"
                     " last successful Docker-mode backup/drill/purge run.\n"
                     "# TYPE secrag_backup_last_success_timestamp_seconds gauge\n"
-                    f'secrag_backup_last_success_timestamp_seconds{{backup_job="purge"}} {success}\n'
+                    f"{success_metric} {success}\n"
                     "# HELP secrag_backup_last_failure_timestamp_seconds Unix time of the"
                     " last failed Docker-mode backup/drill/purge run.\n"
                     "# TYPE secrag_backup_last_failure_timestamp_seconds gauge\n"
-                    f'secrag_backup_last_failure_timestamp_seconds{{backup_job="purge"}} {failure}\n'
+                    f"{failure_metric} {failure}\n"
                 )
             os.chmod(tmp_path, 0o644)
             os.replace(tmp_path, path)

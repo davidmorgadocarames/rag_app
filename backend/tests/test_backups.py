@@ -1390,7 +1390,9 @@ def test_write_purge_metric_writes_backup_job_purge_and_preserves_the_other_fiel
     assert [p.name for p in tmp_path.iterdir()] == ["secrag_backup_purge.prom"]
 
 
-def test_write_purge_metric_survives_a_malformed_existing_file(monkeypatch, tmp_path, capsys) -> None:
+def test_write_purge_metric_survives_a_malformed_existing_file(
+    monkeypatch, tmp_path, capsys
+) -> None:
     """Fix round: a line that starts with the expected metric name but has no trailing
     " <value>" (e.g. truncated by a crash mid-write on the pre-atomic version of this
     function, or hand-edited) used to raise IndexError from ``.rsplit(" ", 1)[1]``, escaping
@@ -1413,7 +1415,9 @@ def test_write_purge_metric_survives_a_malformed_existing_file(monkeypatch, tmp_
     assert "could not parse" in capsys.readouterr().err
 
 
-def test_write_purge_metric_survives_invalid_utf8_in_existing_file(monkeypatch, tmp_path, capsys) -> None:
+def test_write_purge_metric_survives_invalid_utf8_in_existing_file(
+    monkeypatch, tmp_path, capsys
+) -> None:
     """Same contract, the other real-world corruption: the existing file is not even valid
     UTF-8 (e.g. a half-written disk-full byte sequence) -- ``UnicodeDecodeError`` must be
     caught too, not just ``IndexError``."""

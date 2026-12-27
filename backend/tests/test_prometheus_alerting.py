@@ -138,7 +138,9 @@ def test_restore_drill_failed_reads_the_cronjob_not_a_stale_failed_job() -> None
     CronJob's own schedule-vs-success timestamps, which self-clear on the next success."""
     text = (ALERTS_DIR / "backup.yml").read_text(encoding="utf-8")
     assert "kube_job_status_failed" not in text
-    rule = next(r for r in _backup_group("secrag-backup")["rules"] if r["alert"] == "RestoreDrillFailed")
+    rule = next(
+        r for r in _backup_group("secrag-backup")["rules"] if r["alert"] == "RestoreDrillFailed"
+    )
     assert "kube_cronjob_status_last_schedule_time" in rule["expr"]
     assert "kube_cronjob_status_last_successful_time" in rule["expr"]
     assert rule["for"] == "2h"
@@ -176,15 +178,27 @@ def test_no_backup_metric_ever_uses_the_reserved_job_or_instance_label() -> None
     every metric on that scrape, not just this one)."""
     import re as _re
 
-    metrics_sh = (REPO_ROOT / "scripts" / "backup" / "local" / "metrics.sh").read_text(encoding="utf-8")
-    purger_py = (REPO_ROOT / "backend" / "src" / "rag_app" / "purger.py").read_text(encoding="utf-8")
-    prometheus_yml = (REPO_ROOT / "deploy" / "prometheus" / "prometheus.yml").read_text(encoding="utf-8")
+    metrics_sh = (REPO_ROOT / "scripts" / "backup" / "local" / "metrics.sh").read_text(
+        encoding="utf-8"
+    )
+    purger_py = (REPO_ROOT / "backend" / "src" / "rag_app" / "purger.py").read_text(
+        encoding="utf-8"
+    )
+    prometheus_yml = (REPO_ROOT / "deploy" / "prometheus" / "prometheus.yml").read_text(
+        encoding="utf-8"
+    )
     backup_yml = (ALERTS_DIR / "backup.yml").read_text(encoding="utf-8")
     # The actual metric-emission/selection shape, never prose explaining the bug: a metric
     # NAME immediately followed by `{job="` (or `{instance="`) is the bug signature itself.
     bad = _re.compile(r'_timestamp_seconds\{(job|instance)="')
-    for source, name in [(metrics_sh, "metrics.sh"), (purger_py, "purger.py"), (backup_yml, "backup.yml")]:
-        assert not bad.search(source), f"{name} must label with backup_job, never the reserved job/instance"
+    for source, name in [
+        (metrics_sh, "metrics.sh"),
+        (purger_py, "purger.py"),
+        (backup_yml, "backup.yml"),
+    ]:
+        assert not bad.search(
+            source
+        ), f"{name} must label with backup_job, never the reserved job/instance"
     assert "backup_job=" in backup_yml
     assert "honor_labels" not in prometheus_yml
 
@@ -231,7 +245,10 @@ def test_target_down_and_drill_never_succeeded_watchdog_rules() -> None:
     # `and on() (up{job="..."} == 1)` guard naming the exporter that actually produces the
     # series it is checking for, on top of the "for: equals the lookback window" arming.
     never_succeeded_expectations = {
-        "RestoreDrillNeverSucceeded": ("kube_cronjob_status_last_successful_time", "kube-state-metrics"),
+        "RestoreDrillNeverSucceeded": (
+            "kube_cronjob_status_last_successful_time",
+            "kube-state-metrics",
+        ),
         "SecragBackupPushNeverSucceeded": (
             'secrag_backup_last_success_timestamp_seconds{backup_job="push"}',
             "secrag-backup-node-exporter",
@@ -294,9 +311,7 @@ def test_purger_service_writes_into_the_same_textfile_collector_directory() -> N
     otherwise its metric write is silently a no-op (best-effort, see purger.py)."""
     purger = _compose_services()["purger"]
     assert purger["environment"]["BACKUP_METRICS_DIR"] == "/secrag-backup-metrics"
-    mount = next(
-        v for v in purger["volumes"] if v.split(":")[1] == "/secrag-backup-metrics"
-    )
+    mount = next(v for v in purger["volumes"] if v.split(":")[1] == "/secrag-backup-metrics")
     assert not mount.endswith(":ro")
     assert mount.startswith("./deploy/prometheus/textfile-collector")
 
