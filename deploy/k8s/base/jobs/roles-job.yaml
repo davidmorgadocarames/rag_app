@@ -9,11 +9,12 @@
 # kustomize-build time, nothing hardcoded) -- `secrag_app`/`secrag_retention` already live
 # there alongside `secrag_purger`/`secrag_backup`. KNOWN BOUNDARY: `SECRAG_APP_PASSWORD` and
 # `SECRAG_RETENTION_PASSWORD` below are wired the same optional way as the other passwords;
-# both are now sealed into `app-secrets` (human-only seal step, no agent reads/prints real
-# credential material), so `secrag_app`/`secrag_retention` get LOGIN once a cluster apply
-# rolls the sealed values out -- `deploy/k8s/base/backend/deployment.yaml`'s `DATABASE_URL`
-# already points at the least-privilege key name, and `deploy/k8s/base/jobs/audit-retention-
-# cronjob.yaml` stays `suspend: true` until that apply plus a cluster smoke run.
+# both are now sealed into `app-secrets` (committed ciphertext, human-only seal step, no agent
+# reads/prints real credential material), so `secrag_app`/`secrag_retention` get LOGIN once a
+# cluster apply rolls the sealed values out and a cluster smoke confirms it --
+# `deploy/k8s/base/backend/deployment.yaml`'s `DATABASE_URL` already points at the
+# least-privilege key name, and `deploy/k8s/base/jobs/audit-retention-cronjob.yaml` stays
+# `suspend: true` until that apply plus a cluster smoke run.
 #
 # Must run and complete BEFORE the migrate Job (ALTER DEFAULT PRIVILEGES must be set by the
 # OWNER role before any table is created) and before the backend Deployment is rolled out.

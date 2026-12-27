@@ -9,8 +9,8 @@
 # the DB owner's `secrag-db-credentials`, which this file used as a stand-in placeholder before
 # either the table or the command existed) -- `roles-job.yaml` wires `SECRAG_RETENTION_PASSWORD`
 # (optional) so the role gets LOGIN once that value is applied. Both `SECRAG_RETENTION_PASSWORD`
-# and `SECRAG_RETENTION_DATABASE_URL` are now sealed into `app-secrets` (only the
-# cluster-owning human can run `kubeseal` against the live controller, never an agent);
+# and `SECRAG_RETENTION_DATABASE_URL` are now sealed into `app-secrets` (committed ciphertext;
+# only the cluster-owning human can run `kubeseal` against the live controller, never an agent);
 # `suspend: true` stays until (a) a cluster apply actually rolls those sealed values out and
 # (b) a cluster smoke shows one `Complete` run -- neither has happened yet. Schedule mirrors the
 # purge CronJob's cadence class (daily, not hourly -- retention is a housekeeping sweep, not a
