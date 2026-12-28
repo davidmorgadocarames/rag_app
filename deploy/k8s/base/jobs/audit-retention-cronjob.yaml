@@ -7,11 +7,12 @@
 # `DATABASE_URL` below now targets the least-privilege `SECRAG_RETENTION_DATABASE_URL` key
 # (never the DB owner's `secrag-db-credentials`, which this file used as a stand-in placeholder
 # before either the table or the command existed) -- `roles-job.yaml` wires
-# `SECRAG_RETENTION_PASSWORD` (optional) so the role gets LOGIN the moment that value is sealed.
-# `suspend: true` stays until (a) a human seals a real `SECRAG_RETENTION_PASSWORD`/
-# `SECRAG_RETENTION_DATABASE_URL` pair into `app-secrets` (only the cluster-owning human can run
-# `kubeseal` against the live controller, never an agent) and (b) a cluster smoke actually shows
-# one `Complete` run -- neither has happened yet. Schedule mirrors the purge CronJob's cadence
+# `SECRAG_RETENTION_PASSWORD` (optional) so the role gets LOGIN once that value is applied.
+# `app-secrets` already carries a real, sealed `SECRAG_RETENTION_PASSWORD`/
+# `SECRAG_RETENTION_DATABASE_URL` pair (committed ciphertext; only the cluster-owning human ever
+# ran `kubeseal` against the live controller, never an agent). `suspend: true` stays until a
+# cluster apply picks up that secret and a smoke run actually shows one `Complete` run -- that
+# has not happened yet. Schedule mirrors the purge CronJob's cadence
 # class (daily, not hourly -- retention is a housekeeping sweep, not a user-facing SLA) at
 # 02:00, ahead of the CNPG ScheduledBackup's 03:00 (T16.1.4) so a backup always reflects the
 # already-retained state.
@@ -24,7 +25,7 @@ metadata:
     app.kubernetes.io/name: audit-retention
     app.kubernetes.io/part-of: secrag
   annotations:
-    secrag.io/known-boundary: "suspended pending a sealed SECRAG_RETENTION_DATABASE_URL value and a cluster smoke showing a Complete run (see this file's header comment)"
+    secrag.io/known-boundary: "suspended pending a cluster apply of the already-sealed SECRAG_RETENTION_DATABASE_URL value and a cluster smoke showing a Complete run (see this file's header comment)"
 spec:
   schedule: "0 2 * * *"
   suspend: true
