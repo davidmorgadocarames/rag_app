@@ -233,12 +233,22 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     block's own assertions need updating to match, same as THIS merge did for 0018/0020
     (``Switch`` dropped out of the window once 0021 `RequestLog` took its place as the newer
     of the two model-touching migrations, so the "previous image" model now has `Switch`
-    again, same as it had before 0018 dropped out `MfaLockout`)."""
+    again, same as it had before 0018 dropped out `MfaLockout`).
+
+    Slides forward once more: a later migration adds a boolean flag to the existing
+    ``Chunk`` class (same commit also edits ``db/models.py``), becoming the new newest
+    model-touching migration. The actual second-newest model-touching migration turns out to
+    be 0024 (adds ``Department``/``UserDepartment``/``DepartmentGrantPending``), NOT 0021 --
+    0024 also edited ``db/models.py`` in its own add-commit and sorts after 0021 by file name,
+    so it is found first by the newest-first walk. The "previous image" now predates
+    ``Department`` but keeps every earlier addition (``RequestLog``, ``DataExport``,
+    ``Switch``), same "slides forward" pattern as every earlier note above."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
     assert hasattr(old, "Switch")
-    assert not hasattr(old, "DataExport")
-    assert not hasattr(old, "RequestLog")
+    assert hasattr(old, "DataExport")
+    assert hasattr(old, "RequestLog")
+    assert not hasattr(old, "Department")
 
 
 # --- the expand-only proof itself (gate's isolated harness database) -----------------------
