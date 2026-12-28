@@ -243,6 +243,10 @@
     },
     {
       "method": "POST",
+      "path": "/auth/login/mfa"
+    },
+    {
+      "method": "POST",
       "path": "/auth/logout"
     },
     {
