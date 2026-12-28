@@ -18,6 +18,17 @@ from rag_app.eval import shadow
 from rag_app.eval.gate import golden_set_sha256
 from rag_app.eval.metrics import DialogueTurnResult, ItemResult
 
+# A stable "currently configured model" for every test below, so the cache-provenance
+# fixtures (`_fresh_cache_fields`) never depend on whatever `LLM_MODEL` happens to be set to
+# in the ambient test environment.
+_TEST_ACTIVE_MODEL = "qwen2.5:7b-instruct-q4_K_M"
+
+
+@pytest.fixture(autouse=True)
+def _stable_active_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shadow, "_active_model_identity", lambda: _TEST_ACTIVE_MODEL)
+
+
 # --- _item_passed / _turn_passed (pure, per-item pass/fail verdict) -----------------------
 
 
@@ -143,6 +154,7 @@ def _fresh_cache_fields(
         "golden_set_sha256": golden_set_sha256(golden_path),
         "golden_set_v2_sha256": golden_set_sha256(v2_path),
         "verdict": "PASS",
+        "active_model": _TEST_ACTIVE_MODEL,
     }
 
 
@@ -220,15 +232,24 @@ def test_run_shadow_exam_uses_the_cached_active_results_without_rerunning(
         {"golden_set_sha256": "stale-hash"},
         {"corpus_version": 99},
         {"verdict": "FAIL"},
+        {"active_model": "candidate-model:other-tag"},
     ],
-    ids=["stale-golden-hash", "wrong-corpus-version", "non-pass-verdict"],
+    ids=[
+        "stale-golden-hash",
+        "wrong-corpus-version",
+        "non-pass-verdict",
+        # The exact mix-up this fix targets: a PASS written for a DIFFERENT model (e.g. a
+        # candidate exam whose run ended up at this path) must never be trusted as the
+        # active model's own run, even though every other field matches.
+        "different-active-model",
+    ],
 )
 def test_run_shadow_exam_reruns_the_active_side_when_the_cache_is_not_fresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_fields: dict[str, object]
 ) -> None:
-    """A cache written for a DIFFERENT corpus version, a DIFFERENT golden set, or a
-    non-PASS verdict is never trusted -- `run_shadow_exam` re-runs the active side instead of
-    reading stale results."""
+    """A cache written for a DIFFERENT corpus version, a DIFFERENT golden set, a DIFFERENT
+    model, or a non-PASS verdict is never trusted -- `run_shadow_exam` re-runs the active side
+    instead of reading stale (or wrong-model) results."""
     golden_path = tmp_path / "golden.jsonl"
     golden_path.write_text("golden-v1-content\n", encoding="utf-8")
     v2_path = tmp_path / "golden_v2.jsonl"
@@ -266,6 +287,150 @@ def test_run_shadow_exam_reruns_the_active_side_when_the_cache_is_not_fresh(
 
     # the stale cache is rejected -> the active side (version 1) is re-run, same as the
     # candidate (version 2)
+    assert sorted(v for v in evaluate_calls if v is not None) == [1, 2]
+
+
+# --- _cache_is_fresh / _load_cached_v1 / _load_cached_v2: edge cases ------------------------
+
+
+def test_cache_is_fresh_fails_closed_when_the_active_model_field_is_missing() -> None:
+    """A cache written before the `active_model` field existed (or by any other writer that
+    never set it) is exactly as untrustworthy as a wrong-model one -- missing is treated as
+    stale, the safe default, never as "no opinion, trust the rest"."""
+    raw = {
+        "corpus_version": 1,
+        "golden_set_sha256": "h1",
+        "golden_set_v2_sha256": "h2",
+        "verdict": "PASS",
+        # no "active_model" key at all
+    }
+    assert (
+        shadow._cache_is_fresh(
+            raw, active_version=1, golden_sha256="h1", golden_v2_sha256="h2", active_model="m1"
+        )
+        is False
+    )
+
+
+def test_cache_is_fresh_rejects_the_same_catalogue_model_at_a_different_digest() -> None:
+    """Two engine tags of 'the same' logical model (different quantisation/build) must never
+    be treated as interchangeable -- the full tag string is the identity, not a looser notion
+    of 'model family'."""
+    raw = {
+        "corpus_version": 1,
+        "golden_set_sha256": "h1",
+        "golden_set_v2_sha256": "h2",
+        "verdict": "PASS",
+        "active_model": "qwen2.5:7b-instruct-q4_K_M",
+    }
+    assert (
+        shadow._cache_is_fresh(
+            raw,
+            active_version=1,
+            golden_sha256="h1",
+            golden_v2_sha256="h2",
+            active_model="qwen2.5:7b-instruct-q8_0",
+        )
+        is False
+    )
+
+
+def test_load_cached_v1_treats_a_corrupted_results_file_as_stale(tmp_path: Path) -> None:
+    """A truncated/corrupted cache file must never crash the shadow exam -- it is exactly as
+    untrustworthy as a missing one, so the active side is simply re-run instead."""
+    path = tmp_path / "results.json"
+    path.write_text("{not valid json", encoding="utf-8")
+    result = shadow._load_cached_v1(
+        path, active_version=1, golden_sha256="h1", golden_v2_sha256="h2", active_model="m1"
+    )
+    assert result is None
+
+
+def test_load_cached_v2_treats_a_corrupted_results_file_as_stale(tmp_path: Path) -> None:
+    path = tmp_path / "v2_results.json"
+    path.write_text("not even json at all {{{", encoding="utf-8")
+    result = shadow._load_cached_v2(
+        path, active_version=1, golden_sha256="h1", golden_v2_sha256="h2", active_model="m1"
+    )
+    assert result is None
+
+
+def test_load_cached_v1_treats_a_non_object_json_file_as_stale(tmp_path: Path) -> None:
+    """Valid JSON that is not an object (e.g. a bare list, from some unrelated writer) must
+    not crash `.get(...)` lookups -- treated as stale, same as a missing/corrupted file."""
+    path = tmp_path / "results.json"
+    path.write_text("[1, 2, 3]", encoding="utf-8")
+    result = shadow._load_cached_v1(
+        path, active_version=1, golden_sha256="h1", golden_v2_sha256="h2", active_model="m1"
+    )
+    assert result is None
+
+
+def test_run_shadow_exam_never_trusts_a_candidate_exam_pass_as_the_active_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exact scenario this fix targets: a candidate exam's PASS run (a different model,
+    same corpus version, same golden-set content) ends up at the SAME path the active cache
+    is read from (e.g. isolation failed upstream) -- `run_shadow_exam` must still re-run the
+    active side rather than diffing the candidate against itself and reporting no change."""
+    golden_path = tmp_path / "golden.jsonl"
+    golden_path.write_text("golden-v1-content\n", encoding="utf-8")
+    v2_path = tmp_path / "golden_v2.jsonl"
+    v2_path.write_text("golden-v2-content\n", encoding="utf-8")
+    candidate_fields = {
+        **_fresh_cache_fields(golden_path, v2_path, active_version=1),
+        "active_model": "candidate-model:latest",  # NOT the active model under test
+    }
+
+    results_path = tmp_path / "results.json"
+    results_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "sqli-prevent",
+                        "answerable": True,
+                        "retrieved_docs": ["docA"],
+                        "expected_doc": "docA",
+                        "abstained": False,
+                        "grounded": True,
+                        "correct": True,
+                    }
+                ],
+                **candidate_fields,
+            }
+        ),
+        encoding="utf-8",
+    )
+    v2_results_path = tmp_path / "golden_set_v2_results.json"
+    v2_results_path.write_text(json.dumps({"turns": [], **candidate_fields}), encoding="utf-8")
+
+    monkeypatch.setattr(shadow, "RESULTS_PATH", results_path)
+    monkeypatch.setattr(shadow, "V2_RESULTS_PATH", v2_results_path)
+    monkeypatch.setattr(shadow, "load_golden_set", lambda _path: [])
+    monkeypatch.setattr(shadow, "load_dialogues", lambda _path: [])
+
+    evaluate_calls: list[int | None] = []
+
+    def fake_evaluate(
+        _session: object, _items: object, *, corpus_version: int | None = None
+    ) -> list[ItemResult]:
+        evaluate_calls.append(corpus_version)
+        return []
+
+    monkeypatch.setattr(shadow, "evaluate", fake_evaluate)
+    monkeypatch.setattr(shadow, "evaluate_dialogues", lambda *_a, **_kw: [])
+
+    shadow.run_shadow_exam(
+        None,  # type: ignore[arg-type]
+        candidate_version=2,
+        active_version=1,
+        golden_path=golden_path,
+        v2_path=v2_path,
+    )
+
+    # the candidate's own cache is rejected for the active side -> the active version is
+    # actually re-run, never silently trusted just because corpus_version/hashes/verdict matched
     assert sorted(v for v in evaluate_calls if v is not None) == [1, 2]
 
 

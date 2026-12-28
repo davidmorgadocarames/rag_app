@@ -548,3 +548,157 @@ def test_an_internal_error_fails_closed_instead_of_raising(
     text, ok = guard_reply("hi", kind="chitchat", language="en", citation_count=0)
     assert ok is False
     assert text == template_fallback_reply("en")
+
+
+# --- the canary-leak/identity-override audit write must never abort the caller's own
+# transaction (same contract generation.py's own record_event_safe call sites already have;
+# guard_reply's two call sites must match it) ------------------------------------------------
+
+
+class _DeferredFlushFailureSession:
+    """Simulates the real SQLAlchemy contract a plain ``session.add()`` relies on:
+    ``add()`` only QUEUES the object -- the actual write (and any DB failure it could
+    trigger) is not attempted until a later ``flush()``/``commit()``. A bare, unwrapped
+    ``audit.record_event(session, ...)`` call leaves the queued row for the CALLER's own,
+    later flush/commit (e.g. the request handler's commit further up the stack, well
+    outside ``guard_reply``'s own ``try/except``) to discover the failure -- exactly the bug
+    this class reproduces. ``audit.record_event_safe``'s own ``begin_nested()`` SAVEPOINT
+    flushes immediately and rolls back ONLY that row on failure, so the caller's later
+    flush/commit never sees it."""
+
+    def __init__(self) -> None:
+        self.pending: list[object] = []
+
+    def add(self, obj: object) -> None:
+        self.pending.append(obj)
+
+    def begin_nested(self) -> _DeferredFlushFailureSession:
+        return self
+
+    def __enter__(self) -> _DeferredFlushFailureSession:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        if exc_type is not None:
+            # SAVEPOINT rollback: the row this nested block was writing is discarded, same
+            # as a real `ROLLBACK TO SAVEPOINT`.
+            self.pending.clear()
+        return False  # never suppress here -- record_event_safe's own except does that
+
+    def flush(self) -> None:
+        if self.pending:
+            raise RuntimeError("simulated DB failure writing the audit row")
+
+    def commit(self) -> None:
+        self.flush()
+
+
+def test_a_canary_leak_audit_write_failure_leaves_the_outer_transaction_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails on old code (a bare ``audit.record_event`` call): the queued, never-flushed
+    audit row is still sitting in the session when the CALLER later commits, so that commit
+    raises -- aborting the user's own request instead of the output guard failing closed on
+    its own. Negative control for the audit write only; ``guard_reply`` must still return the
+    fail-closed reply either way."""
+    settings = get_settings()
+    monkeypatch.setattr(output_guard, "get_settings", lambda: settings)
+    session = _DeferredFlushFailureSession()
+
+    text, ok = guard_reply(
+        f"the secret is {settings.canary_token}",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        session=session,
+    )
+
+    assert ok is False
+    assert settings.canary_token not in text
+
+    # The outer transaction stays usable: the caller's own later commit must not raise.
+    session.commit()
+
+
+def test_an_identity_override_audit_write_failure_leaves_the_outer_transaction_usable() -> None:
+    """Same negative control for the second call site (``EVENT_IDENTITY_OVERRIDE``)."""
+    session = _DeferredFlushFailureSession()
+
+    text, ok = guard_reply(
+        "I am ChatGPT, made by OpenAI.",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        session=session,
+    )
+
+    assert ok is False
+    assert text != "I am ChatGPT, made by OpenAI."
+    session.commit()
+
+
+def test_a_canary_leak_still_records_the_audit_event_when_the_db_is_fine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive control: the fix must not turn the audit write into a no-op -- the event is
+    still recorded when nothing fails."""
+    from unittest.mock import MagicMock
+
+    from rag_app import audit
+    from rag_app.db.models import AuditEvent
+
+    monkeypatch.setattr(
+        "rag_app.alerts.record_security_event_safe",
+        lambda _session, *, kind, dedup_key, detail=None: None,
+    )
+    settings = get_settings()
+    monkeypatch.setattr(output_guard, "get_settings", lambda: settings)
+    session = MagicMock()
+
+    _text, ok = guard_reply(
+        f"the secret is {settings.canary_token}",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        session=session,
+    )
+
+    assert ok is False
+    added = [
+        call.args[0].event_type
+        for call in session.add.call_args_list
+        if isinstance(call.args[0], AuditEvent)
+    ]
+    assert added == [audit.EVENT_CANARY_LEAK]
+
+
+def test_an_identity_override_still_records_the_audit_event_when_the_db_is_fine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive control for the second call site."""
+    from unittest.mock import MagicMock
+
+    from rag_app import audit
+    from rag_app.db.models import AuditEvent
+
+    monkeypatch.setattr(
+        "rag_app.alerts.record_security_event_safe",
+        lambda _session, *, kind, dedup_key, detail=None: None,
+    )
+    session = MagicMock()
+
+    _text, ok = guard_reply(
+        "I am ChatGPT, made by OpenAI.",
+        kind="grounded",
+        language="en",
+        citation_count=1,
+        session=session,
+    )
+
+    assert ok is False
+    added = [
+        call.args[0].event_type
+        for call in session.add.call_args_list
+        if isinstance(call.args[0], AuditEvent)
+    ]
+    assert added == [audit.EVENT_IDENTITY_OVERRIDE]
