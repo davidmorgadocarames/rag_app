@@ -723,7 +723,11 @@ cached venv (below) has 900 s. Measured on the development machine (2026-10-01, 
 ≈ 6 min (eval ≈ 2.5 min, restart-check ≈ 1 min, db-tests ≈ 40 s, erasure-scale ≈ 17 s,
 backup-drill ≈ 10 s) — well inside the 30-minute target. Re-measured 2026-10-02 (11b block B,
 after the `latency` step was added): `--full` ≈ 14 min (860 s: eval ≈ 4 min, `latency`
-≈ 7 min, the rest unchanged) — still well inside the 30-minute target.
+≈ 7 min, the rest unchanged) — still well inside the 30-minute target. Re-measured
+2026-12-28 (after `security-suite` joined `--fast`): `--fast` ≈ 10.5 min (628 s; the test
+suite itself — `pytest`/`ci-parity` — is now most of that, grown over many phases since the
+2026-10-01 baseline above), of which bringing the gate DB up and running `security-suite`
+adds ≈ 2 min (122 s: 4 s stack + 118 s for the 528 tests under `backend/tests/security/`).
 
 **Venv matching the pins** (DA-B-4). The gate resolves the backend venv before any step: the
 main tree's `backend/.venv` when the checked tree's requirements hash equals the main tree's
