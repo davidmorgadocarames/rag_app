@@ -11,6 +11,7 @@ These tests parse `.github/workflows/ci.yml` directly, same pattern as
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -62,6 +63,41 @@ def test_cheap_checks_installs_the_manifests_toolchain_before_the_gate_step() ->
     assert steps.index(install_step) < steps.index(
         gate_step
     ), "the toolchain install step must run BEFORE the gate.sh --only step"
+
+
+def test_cheap_checks_runs_the_vendored_crd_schema_tests_after_the_toolchain_install() -> None:
+    """The vendored CRD schema strict-mode tests (backend/tests/test_gate_script.py, `-k
+    vendored_crd_schema`) exercise the real kubeconform binary and skip when it is absent --
+    the `Backend` CI job's pytest run never installs the k8s toolchain, so they would skip
+    there. `cheap-checks` already installs kustomize/kubeconform/kube-linter, so they must
+    actually run for real in this job instead of only ever being skipped everywhere."""
+    steps = _cheap_checks_steps()
+    install_step = next(s for s in steps if "install-tools.sh" in s.get("run", ""))
+    pytest_step = next(s for s in steps if "vendored_crd_schema" in s.get("run", ""))
+    assert "pytest" in pytest_step["run"]
+    assert "backend/tests/test_gate_script.py" in pytest_step["run"]
+    assert steps.index(install_step) < steps.index(pytest_step), (
+        "the toolchain install step must run BEFORE the vendored-CRD-schema pytest step, or "
+        "kubeconform would not be on PATH yet and every one of those tests would skip"
+    )
+
+
+def test_vendored_crd_schema_pytest_step_fails_closed_on_an_all_skipped_run() -> None:
+    """A plain `pytest -k vendored_crd_schema` run exits 0 both for "all passed" AND for
+    "0 failed, N skipped" (e.g. if kubeconform silently goes missing from PATH in this job by
+    some future mistake) -- a CI step that only checks the exit code would stay green while
+    testing nothing. The step must capture the pytest summary and fail closed on either an
+    all-skipped run or a 0-tests-collected run (pytest exit 5, caught by `set -o pipefail`
+    through the `tee`), never relying on pytest's own exit code alone."""
+    steps = _cheap_checks_steps()
+    pytest_step = next(s for s in steps if "vendored_crd_schema" in s.get("run", ""))
+    run = pytest_step["run"]
+    assert (
+        "set -o pipefail" in run
+    ), "no pipefail -- a pytest exit 5 (no tests collected) would be masked by tee"
+    assert re.search(r"skipped", run), "no check for an all-skipped run in the step"
+    assert re.search(r"passed", run), "no check that at least one test actually passed"
+    assert "exit 1" in run, "the guard must actually fail the step, not just echo a warning"
 
 
 def test_k8s_manifests_kind_job_is_unaffected_by_the_cheap_checks_fix() -> None:

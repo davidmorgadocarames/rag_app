@@ -224,21 +224,44 @@ def test_previous_image_user_model_lacks_the_newest_columns(tmp_path: Path) -> N
     Uses :func:`find_base_sha_for_model_changes`, not plain :func:`find_base_sha` (block
     17-A, DA-17-A-1/DA-17-A-2): 0017 (`answer_cache_generation`) and 0019 (`corpus_versions`,
     block 17-A) are both "ormless" migrations (raw SQL only, no `db.models` class), so the
-    plain FILE-position window would have silently anchored AFTER later migrations' real
-    class additions instead of before them. The two newest MODEL-CHANGING migrations are now
-    0024 (``departments`` -- adds ``Department``/``UserDepartment``/
-    ``DepartmentGrantPending``) and 0026 (``mfa_reset`` -- adds
-    ``MfaResetRequest``); this assertion slides forward (via that function) every time a
-    later migration actually touches `db/models.py`; a future such migration's own
-    assertions need updating to match, same as THIS update did for 0021/0024 (``RequestLog``
-    dropped out of the window once 0024 `Department` took its place as the newer of the two
-    model-touching migrations, so the "previous image" model now has ``DataExport``/
-    ``RequestLog`` again, same as it had before 0021 dropped out ``Switch``)."""
+    plain FILE-position window would have silently anchored AFTER 0020/0021's real class
+    additions instead of before them. The two newest MODEL-CHANGING migrations were 0020
+    (``data_exports``, block dsar-export -- adds ``DataExport``) and 0021 (``request_log``,
+    block 15-reqpanel-be, renumbered from 0020 onto `next`'s actual head at update-merge
+    time, DEC-075 -- adds ``RequestLog``); this assertion slides forward (via that function)
+    every time a later block's migration actually touches `db/models.py`; a future such
+    block's own assertions need updating to match, same as THIS merge did for 0018/0020
+    (``Switch`` dropped out of the window once 0021 `RequestLog` took its place as the newer
+    of the two model-touching migrations, so the "previous image" model now has `Switch`
+    again, same as it had before 0018 dropped out `MfaLockout`).
+
+    Slides forward once more: a later migration adds a boolean flag to the existing
+    ``Chunk`` class (same commit also edits ``db/models.py``), becoming a model-touching
+    migration without adding a new class. The second-newest model-touching migration turns
+    out to be 0024 (adds ``Department``/``UserDepartment``/``DepartmentGrantPending``), NOT
+    0021 -- 0024 also edited ``db/models.py`` in its own add-commit and sorts after 0021 by
+    file name, so it is found first by the newest-first walk. The "previous image" now
+    predates ``Department`` but keeps every earlier addition (``RequestLog``,
+    ``DataExport``, ``Switch``), same "slides forward" pattern as every earlier note above.
+
+    Slides forward again at this merge: ``mfa_reset`` (adds ``MfaResetRequest``) and
+    ``chunk_hidden_text`` (edits the existing ``Chunk`` class, adds no new one) both land as
+    file ``0026`` in parallel, from two independently-developed migrations; the
+    walk's file-name tie-break (``mfa_reset`` sorts after ``chunk_hidden_text``) picks
+    ``mfa_reset`` as the newest and ``chunk_hidden_text`` as the second-newest
+    model-touching migration, so the "previous image" now predates both and keeps every
+    earlier addition (``Department``/``UserDepartment``/``DepartmentGrantPending``,
+    ``DataExport``, ``RequestLog``, ``Switch``) -- there is nothing class-level to assert
+    absent for ``chunk_hidden_text`` itself, since it only adds columns to the existing
+    ``Chunk`` class rather than a new one. The merge-time migration renumber that follows
+    this round reassigns one of the two 0026 files onto `next`'s real head, which slides the
+    window once more next time."""
     base_sha = find_base_sha_for_model_changes()
     old = load_models_module_at(base_sha, "rag_app_prev_models_check", tmp_path)
+    assert hasattr(old, "Switch")
     assert hasattr(old, "DataExport")
     assert hasattr(old, "RequestLog")
-    assert not hasattr(old, "Department")
+    assert hasattr(old, "Department")
     assert not hasattr(old, "MfaResetRequest")
 
 

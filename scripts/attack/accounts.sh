@@ -29,7 +29,10 @@ creds_file="$run_dir/accounts.env"
 accounts_password() {
   # One throwaway password per account per run, never echoed to the terminal/log, never
   # DATA_MASTER_KEY-derived — plain local /dev/urandom is enough for a throwaway test account.
-  LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$ACCOUNTS_PASSWORD_LENGTH"
+  # `head -c` closing its input early makes `tr` exit via SIGPIPE (128+13=141); under
+  # `pipefail` that would otherwise fail the whole pipeline even though the output is correct,
+  # so the trailing `|| true` neutralises only that expected SIGPIPE.
+  LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$ACCOUNTS_PASSWORD_LENGTH" || true
 }
 
 attack_create_account() {
@@ -55,7 +58,9 @@ attack_erase_account() {
   attack_maybe_run "login $role (for erasure)" \
     curl -sS -c "$cookie_jar" -X POST "$base_url/auth/login" \
     -H 'Content-Type: application/json' \
-    --data-binary "{\"email\": \"$email\", \"password\": \"$password\"}"
+    --data-binary @- <<EOF
+{"email": "$email", "password": "$password"}
+EOF
   attack_maybe_run "erase $role" \
     curl -sS -b "$cookie_jar" -X DELETE "$base_url/account"
   rm -f "$cookie_jar"
