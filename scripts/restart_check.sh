@@ -276,6 +276,35 @@ http() {
 status_of() { tail -n1 <<<"$1"; }
 body_of() { sed '$d' <<<"$1"; }
 json_get() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+json_get_bool() { python3 -c 'import json,sys; print(bool(json.load(sys.stdin).get(sys.argv[1], False)))' "$1"; }
+
+# T15.24.1 fix round 1 (ASVS V6.3.3, DEC-156 Q1, no exemption): login() now forces every
+# account through an MFA step before a session is fully usable -- this script's own
+# bootstrapped account is no exception. `totp_code` computes a real RFC 6238 code from the
+# account's own secret INSIDE the backend container (`compose exec`, the one place `pyotp`
+# -- a backend dependency, not installed in this script's bare host `python3` -- is already
+# guaranteed present), the same primitive `frontend/e2e/totp.ts` uses for Playwright.
+totp_code() {  # <project> <secret>
+  compose "$1" exec -T backend python -c \
+    'import pyotp, sys; print(pyotp.TOTP(sys.argv[1]).now())' "$2"
+}
+
+# complete_login_mfa <project> <login_res>: given `http POST /auth/login`'s own "<body>\n
+# <status>" pair, finishes the login-MFA step if the account already has MFA enabled
+# (`mfa_required: true` -- true for every login AFTER the first, once MFA_SECRET below is
+# set) and returns the resulting "<body>\n<status>" in its place; returns the ORIGINAL pair
+# unchanged on anything else (non-200, or a first-ever login that instead needs the
+# enrolment flow below, which the step-3 code handles directly). Never used before
+# MFA_SECRET exists.
+complete_login_mfa() {
+  local project="$1" res="$2" body required code
+  [ "$(status_of "$res")" = 200 ] || { echo "$res"; return; }
+  body="$(body_of "$res")"
+  required="$(json_get_bool mfa_required <<<"$body")"
+  [ "$required" = True ] || { echo "$res"; return; }
+  code="$(totp_code "$project" "$MFA_SECRET")"
+  http POST /auth/login/mfa "{\"code\": \"$code\"}"
+}
 
 email="restart-check-$(rand 6)@example.com"
 
@@ -325,6 +354,23 @@ res="$(http POST /auth/login "$creds")"
 [ "$(status_of "$res")" = 200 ] || fail "register" "HTTP $(status_of "$res") on /auth/login right after bootstrap"
 [ -s "$SESSION_COOKIE_FILE" ] || fail "register" "login did not set the session cookie"
 
+# T15.24.1 fix round 1: a brand-new account (just bootstrapped, no UserMfa row) is forced
+# through enrolment before any other route works (ASVS V6.3.3, DEC-156 Q1 -- no exemption,
+# demo accounts included). Complete it the same way a real first login would: enrol, confirm
+# with a real code (computed inside the backend container, see `totp_code` above).
+# `/account/mfa/confirm` also satisfies THIS session's own login-MFA proof (auth.py's
+# `mfa_confirm`) -- no separate `/auth/login/mfa` call needed for this first login.
+mfa_enrollment_required="$(json_get_bool mfa_enrollment_required <<<"$(body_of "$res")")"
+[ "$mfa_enrollment_required" = True ] \
+  || fail "register" "expected mfa_enrollment_required=true on a brand-new account's login"
+res="$(http POST /account/mfa/enroll "{\"current_password\": \"$password\"}")"
+[ "$(status_of "$res")" = 200 ] || fail "mfa enrol" "HTTP $(status_of "$res") on /account/mfa/enroll"
+MFA_SECRET="$(json_get secret <<<"$(body_of "$res")")"
+mfa_code="$(totp_code "$project" "$MFA_SECRET")"
+res="$(http POST /account/mfa/confirm "{\"current_password\": \"$password\", \"code\": \"$mfa_code\"}")"
+[ "$(status_of "$res")" = 200 ] || fail "mfa confirm" "HTTP $(status_of "$res") on /account/mfa/confirm"
+say "forced-enrolment MFA completed for the dedicated account"
+
 session="$(cat "$SESSION_COOKIE_FILE")"
 csrf="$(cat "$CSRF_COOKIE_FILE")"
 stream="$(curl -sS -N -X POST -H "Cookie: __Host-secrag_session=$session; __Host-secrag_csrf=$csrf" \
@@ -341,10 +387,13 @@ for line in sys.stdin.read().splitlines():
 [ -n "$conv" ] || fail "conversation" "no 'done' event with a conversation id from /chat/stream"
 say "conversation created (one encrypted user message)"
 
-# login_and_read <step>: login with the account (cookie, no Bearer), read the conversation,
-# decrypt check.
+# login_and_read <step> <project>: login with the account (cookie, no Bearer), complete the
+# login-MFA step (T15.24.1 fix round 1 -- MFA is already enabled on this account since step
+# 3, so this always needs /auth/login/mfa, never the enrolment flow again), read the
+# conversation, decrypt check. <project> is whichever compose project currently answers on
+# $API (`totp_code`'s own `compose exec` target).
 login_and_read() {
-  local step="$1" res first
+  local step="$1" proj="$2" res first
   res="$(http POST /auth/login "$creds")"
   if [ "$(status_of "$res")" != 200 ]; then
     if [ "$(status_of "$res")" = 401 ] && [ "$vol_before" != "$vol_after" ]; then
@@ -353,6 +402,9 @@ volume $vol_after, the data was written to $vol_before (a project-derived volume
     fi
     fail "$step" "FAIL (unexpected): HTTP $(status_of "$res") on /auth/login (volume $vol_before → $vol_after)"
   fi
+  res="$(complete_login_mfa "$proj" "$res")"
+  [ "$(status_of "$res")" = 200 ] \
+    || fail "$step" "HTTP $(status_of "$res") on /auth/login/mfa after the restart"
   res="$(http GET "/conversations/$conv")"
   [ "$(status_of "$res")" = 200 ] \
     || fail "$step" "HTTP $(status_of "$res") reading the conversation after the restart (logged in fine: \
@@ -367,7 +419,7 @@ say "restart: compose -p $project down (volumes kept)"
 compose "$project" down >/dev/null 2>&1
 up "$restart_project" || fail "restart $restart_project" "the backend exited: $(tail -n 3 <<<"$UP_LOGS" | tr '\n' ' ')"
 vol_after="$(resolved_volumes "$restart_project" pgdata)"
-login_and_read "login + read after restart"
+login_and_read "login + read after restart" "$restart_project"
 say "login + decrypted read OK after the restart (project $project → $restart_project, volume $vol_after)"
 
 # --- 5. a changed master key must refuse to start (DA-D-2, T11.2.4) -------------------------------
@@ -393,7 +445,7 @@ mismatch: $(grep -m1 -E 'Error|error' <<<"$UP_LOGS" | cut -c1-200)"
   DATA_MASTER_KEY="$original_key"
   export DATA_MASTER_KEY
   up "$restart_project" || fail "restart with the original key" "the backend exited: $(tail -n 3 <<<"$UP_LOGS" | tr '\n' ' ')"
-  login_and_read "login + read with the original key"
+  login_and_read "login + read with the original key" "$restart_project"
   say "original key: starts again, data readable"
 fi
 
