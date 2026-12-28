@@ -91,9 +91,7 @@ def _stepped_up_admin(db_engine: Engine, client: TestClient) -> dict[str, str]:
     # ASVS V7.5.1 (require_fresh_reauth): both enrol and confirm also need the account's
     # current password -- a session cookie + CSRF token alone is no longer enough (see
     # schemas.MfaEnrollRequest/MfaConfirmRequest).
-    enroll = client.post(
-        "/account/mfa/enroll", json={"current_password": password}, headers=csrf
-    )
+    enroll = client.post("/account/mfa/enroll", json={"current_password": password}, headers=csrf)
     secret = enroll.json()["secret"]
     confirm = client.post(
         "/account/mfa/confirm",
@@ -281,7 +279,9 @@ def _register_and_login(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def _lock_the_account(
-    client: TestClient, login, password: str  # noqa: ANN001
+    client: TestClient,
+    login,
+    password: str,  # noqa: ANN001
 ) -> tuple[str, dict[str, str]]:
     # ASVS V7.5.1 (require_fresh_reauth): both enrol and confirm also need the account's
     # current password (see schemas.MfaEnrollRequest/MfaConfirmRequest).
