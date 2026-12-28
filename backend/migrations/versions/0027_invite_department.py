@@ -1,7 +1,7 @@
 """signup_invites.department_id (the department an admin chooses when creating an invite).
 
-Revision ID: 0026_invite_department
-Revises: 0025_conversation_model
+Revision ID: 0027_invite_department
+Revises: 0026_chunk_hidden_text
 Create Date: 2026-12-23
 
 Written against `next`'s head at the time this block started (0024_departments); the merge
@@ -44,8 +44,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0026_invite_department"
-down_revision: str | None = "0025_conversation_model"
+revision: str = "0027_invite_department"
+down_revision: str | None = "0026_chunk_hidden_text"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
