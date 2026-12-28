@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy import Engine, create_engine, delete, event, insert, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
@@ -238,6 +238,47 @@ def _db_tests_use_the_harness_database(request: pytest.FixtureRequest) -> Iterat
         yield
     finally:
         reset_app_engine_caches()
+
+
+@pytest.fixture(autouse=True)
+def _switches_table_restored(request: pytest.FixtureRequest) -> Iterator[None]:
+    """The ``switches`` table (``rag_app.db.models.Switch``) is one shared set of rows across
+    every ``db`` test in this session-scoped harness database (``db_url``'s own docstring) --
+    a test that sets a switch and forgets (or fails before) clearing it leaks that row into
+    every later test, in ANY file, that reads the same ``switch_id`` and assumes it starts
+    "off" (found exactly this way: ``test_switches_enforcement.py::
+    test_account_creation_is_refused_while_frozen`` left ``accounts:freeze_creation`` "on",
+    breaking ``test_switches_store.py::test_is_account_creation_frozen``'s very first
+    assertion whenever the two run in the same session). Snapshots the table's exact rows
+    before every ``db`` test and restores EXACTLY that snapshot afterwards, in a ``finally``
+    so a test that fails or raises mid-way still restores -- and regardless of whatever was
+    already there when the test started (a row left "on" by something else is put back
+    exactly as found, never assumed absent, so this is correct however the table looked at
+    the start). Uses its own connection, independent of ``db_engine``/the app's own session
+    factory, so it also undoes writes the app's HTTP routes commit through a different
+    connection (``TestClient`` calls in ``test_switches_enforcement.py``). The individual
+    cleanup calls already in several of these tests stay -- harmless, now redundant -- rather
+    than being ripped out test by test."""
+    if request.node.get_closest_marker("db") is None:
+        yield
+        return
+    db_url = request.getfixturevalue("db_url")
+    from rag_app.db.models import Switch
+
+    columns = tuple(Switch.__table__.columns)
+    engine = create_engine(db_url, future=True)
+    try:
+        with engine.begin() as conn:
+            snapshot = [dict(row._mapping) for row in conn.execute(select(*columns))]
+        try:
+            yield
+        finally:
+            with engine.begin() as conn:
+                conn.execute(delete(Switch))
+                if snapshot:
+                    conn.execute(insert(Switch), snapshot)
+    finally:
+        engine.dispose()
 
 
 # DBAPI module(s) a non-``db`` test may use freely (an in-memory/throwaway SQLite engine, a

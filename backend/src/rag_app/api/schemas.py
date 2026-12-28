@@ -30,6 +30,11 @@ class CitationOut(BaseModel):
     heading: str
     version: str
     effective_date: str | None
+    # New, optional-shaped fields (default falsy) -- an older stored message's decrypted
+    # payload has neither key, same backwards compatibility convention as
+    # ``MessageOut.abstention_reason``.
+    hidden_text: bool = False
+    hidden_text_reasons: list[str] = []
 
 
 class RegisterRequest(StrictModel):
